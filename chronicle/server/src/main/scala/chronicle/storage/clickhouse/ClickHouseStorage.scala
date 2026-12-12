@@ -402,7 +402,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
     val snapshot = SnapshotProjection(request)
     val admitted = reading { view =>
-      Ingest.read(view, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, None, revision = true, jobs = true) match {
+      Ingest.read(view, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, None, revision = true) match {
         case Ingested.Replayed(receipt) => Left(receipt)
         case ready: Ingested.Admitted =>
           val source = ready.source.fold(UUID.randomUUID())(_.id)

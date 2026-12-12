@@ -300,14 +300,20 @@ private[clickhouse] object RawFiles {
   def metadata(view: ReadView, id: UUID, revision: Int): Manifest = {
     if (revision < 1) noRevision()
     val key = RevRow.key(id, revision)
-    view.select(SnapshotQuery("SELECT JSONExtractString(body, 'binding') AS binding, s1 AS epoch, s2 AS segments, JSONExtractRaw(body, 'files') AS files FROM raw_revision WHERE key = {held:String}",
-      List(SnapshotTable("raw_revision", Rev.name, key)), List("held" -> Parameter.Text(key)))) { record =>
-      def idOf(column: String): UUID = try UUID.fromString(record.text(column)) catch { case _: IllegalArgumentException => broken() }
-      val segments = record.text("segments").toIntOption.filter(_ >= 0).getOrElse(broken())
-      val files = io.circe.parser.parse(record.text("files")).flatMap(_.as[List[StoredFile]]).getOrElse(broken())
-      consistent(files.forall(_.bytes >= 0))
-      Manifest(id, revision, idOf("binding"), idOf("epoch"), segments, files.zipWithIndex.map((file, i) => RawFileInfo(i, file.path, file.sha256, file.bytes)))
+    val columns = "SELECT JSONExtractString(body, 'binding') AS binding, JSONExtractString(body, 'epoch') AS bound_epoch, " +
+      "JSONExtractRaw(body, 'segments') AS bound_segments, s1 AS epoch, s2 AS segments, JSONExtractRaw(body, 'files') AS files " +
+      "FROM raw_revision WHERE key = {held:String}"
+    val projected = view.select(SnapshotQuery(columns, List(SnapshotTable("raw_revision", Rev.name, key)), List("held" -> Parameter.Text(key)))) { record =>
+      (record.text("binding"), record.text("bound_epoch"), record.text("bound_segments"), record.text("epoch"), record.text("segments"), record.text("files"))
     }.headOption.getOrElse(noRevision())
+    val (binding, boundEpoch, boundSegments, epoch, segmentText, fileText) = projected
+    // A pin cannot bind the metadata and digest of one revision to another revision's bytes, even on its first read.
+    consistent(epoch == boundEpoch && segmentText == boundSegments)
+    def uuid(text: String): UUID = try UUID.fromString(text) catch { case _: IllegalArgumentException => broken() }
+    val segments = segmentText.toIntOption.filter(_ >= 0).getOrElse(broken())
+    val files = io.circe.parser.parse(fileText).flatMap(_.as[List[StoredFile]]).getOrElse(broken())
+    consistent(files.forall(_.bytes >= 0))
+    Manifest(id, revision, uuid(binding), uuid(epoch), segments, files.zipWithIndex.map((file, i) => RawFileInfo(i, file.path, file.sha256, file.bytes)))
   }
 
   def file(view: ReadView, extent: NativeExtent, entry: RawFileInfo): RawFile = {

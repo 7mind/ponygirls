@@ -1285,12 +1285,17 @@ On an owned 26.10.4.207 server, a 128 MiB ingest took 5.0 s: 134,241,994 encoded
 commit including the head switch. On a scaled engine a 128 KiB ingest fit a 15-version block exactly; one byte
 more needed another reference and was refused, with no stages or control changes. Fetching 61 bytes late in a
 40 MiB merged stage read one of three payload primary-key granules (10 rows / 10,486,870 bytes in the separate
-payload measurement; 222 encoded answer bytes with the naming check). The naming relation separately read
-673 control rows / 148,157 bytes; the bucket lookup read 673 rows / 148,894 bytes, answering 260 bytes. These
-are MergeTree scan costs, not the number of bytes returned by byte-oriented SQL `substring`; physical reads
-include the containing granule. Windows are at most 1 MiB and scale down with the wire bound, without lowering
-`maxRawReadBytes`. A missing offset is an inconsistency, not a fallback scan. Logical purge removes offsets
-before segment names; collection reclaims their old control versions and the eligible unnamed payload.
+payload measurement; 222 encoded answer bytes with the naming check). A window costs up to a granule of
+payload for each granule its rows touch, whatever the window's size. At a 1 MiB row size the selected granule
+here held 10 rows (about 10 MiB). The naming relation separately read 673 control rows / 148,157 bytes; the
+bucket lookup read 673 rows / 148,894 bytes, answering 260 bytes. These are MergeTree scan costs, not the
+number of bytes returned by byte-oriented SQL `substring`. With 67 real appends and scaled 16-row control
+marks, the index seek selected one control granule versus five for the full offset history (17 rows / 5,118
+bytes read, 257 bytes answered); the payload check above did not scale its granularity. Windows are at most
+1 MiB and scale down with the wire bound, without lowering `maxRawReadBytes`. Missing offsets or a mismatch
+between a revision's typed and bound extents fail `internal`, not by scanning payload. Raw ingest reads
+bounded pages of unfinished jobs only after admission; a replay does not query job history. Logical purge
+removes offsets before segment names; collection reclaims their old control versions and eligible unnamed payload.
 
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one

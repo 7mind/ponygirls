@@ -4,7 +4,7 @@ import chronicle.{ArchiveProjection, Check, ClaimRule, DomainError, EpochWriter,
 import chronicle.api.{IngestReceipt, IngestRequest, JobState}
 import chronicle.storage.files.ExtentOwner
 import java.util.UUID
-import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
+import ponygirls.clickhouse.{Columns, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
 
 /** What an ingest finds of its request at one head. */
 private[clickhouse] enum Ingested {
@@ -12,15 +12,16 @@ private[clickhouse] enum Ingested {
   case Replayed(receipt: IngestReceipt)
   /** The request may become the next revision of its source: the owner's target, the source as the head holds it (none
     * for a source's first revision), its head revision where that was asked for, the head's description for the
-    * archive index, and the source's unfinished jobs, where they were asked for. */
-  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], jobs: Vector[StoredJob], indexing: Ingest.Indexing)
+    * archive index. No jobs are read to make the decision. */
+  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], indexing: Ingest.Indexing)
 }
 
 /** An ingest's reads and its one block (the design's 2.4, "Ingest and revisions"; `SessionArchive.ingest`).
   *
   * '''The unit''' ([[commit]]) reads, at its head and in one statement, the owner's user row and target, the row that
-  * names the source of the owner's source key, the source, the receipt of the request id, the head's description and
-  * the source's jobs (the head revision's own row, which never changes, was read before the staging); and writes, in its one block, the revision (`ch.rev`), the segment it
+  * names the source of the owner's source key, the source, the receipt of the request id and the head's description
+  * (the head revision's own row was read before staging). Only after admission it reads bounded pages of unfinished
+  * jobs. It writes, in its one block, the revision (`ch.rev`), the segment it
   * staged (`ch.seg`, which names the stages), the source with its new head (`ch.src`; `ch.source` with a first
   * revision), the head's description (`ch.srcby`), the receipt, the new revision's job with its index rows, and every
   * unfinished job of an older revision ended superseded, with the partial answers kept for it, but a Running one
@@ -55,8 +56,7 @@ private[clickhouse] object Ingest {
   /** The last revision a source can have: a revision is an `Int`. */
   val MaxRevision: Int = Int.MaxValue
   val RevisionLimit: String = s"a source has at most $MaxRevision revisions"
-  /** The jobs of a source that a unit reads with the source's rows; a source that has more is asked for its unfinished
-    * jobs by a statement of its own ([[unfinished]]). */
+  /** The most unfinished jobs of a source in one page, further bounded by the engine's wire allowance. */
   val JobPage = 64
   /** The most unfinished jobs of one source that a head switch ends in its unit: one for each revision and profile that
     * a claim still holds or that waits, which is a few. */
@@ -68,15 +68,12 @@ private[clickhouse] object Ingest {
     * `owner`'s ingest under the source key `key`. `hint`: the source a caller expects the key to name, whose rows are
     * then read in the same statement as the owner's; without one, or when the key names another source, they are a
     * second statement. `revision`: whether the head revision's row is read, which the staging needs and the unit does
-    * not. `jobs`: whether the source's unfinished jobs are read. */
+    * not. */
   def read(view: ReadView, catalog: IndexProfileCatalog, policy: ponygirls.auth.IndexingPolicy, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
-    hint: Option[UUID], revision: Boolean, jobs: Boolean): Ingested = {
-    def about(source: UUID): (Vector[(String, String)], Vector[KeyRange]) = (Vector(Src.name -> Src.key(source), Receipt.name -> ReceiptRow.key(source, request.requestId),
-      SrcBy.name -> SrcBy.key(owner, source)) ++ Option.when(revision && request.expectedRevision >= 1)(Rev.name -> RevRow.key(source, request.expectedRevision)),
-      if (jobs) Vector(JobSrc.page(source)(None, JobPage)) else Vector.empty)
-    val asked = hint.map(about)
-    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner)) ++ asked.fold(Vector.empty)(_._1),
-      asked.fold(Vector.empty)(_._2))
+    hint: Option[UUID], revision: Boolean): Ingested = {
+    def about(source: UUID): Vector[(String, String)] = Vector(Src.name -> Src.key(source), Receipt.name -> ReceiptRow.key(source, request.requestId),
+      SrcBy.name -> SrcBy.key(owner, source)) ++ Option.when(revision && request.expectedRevision >= 1)(Rev.name -> RevRow.key(source, request.expectedRevision))
+    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner)) ++ hint.toVector.flatMap(about))
     /** The store's own bound of a request the port admits: the row of its revision, at its longest. */
     def kept(): Unit = {
       val row = Measure.of(RevRow.row(RevRow.largest(snapshot)))
@@ -97,9 +94,9 @@ private[clickhouse] object Ingest {
         val admitted = target
         Check(request.expectedRevision == 0, "conflict", "expected revision mismatch; current=0")
         kept()
-        Admitted(admitted, None, None, None, Vector.empty, indexing)
+        Admitted(admitted, None, None, None, indexing)
       case Some(source) =>
-        val (rows, ranges) = if (hint.contains(source)) (found.rows.drop(4), found.ranges) else { val (keys, pages) = about(source); val again = Reads.all(view, keys, pages); (again.rows, again.ranges) }
+        val rows = if (hint.contains(source)) found.rows.drop(4) else Reads.all(view, about(source)).rows
         rows(1).map(ReceiptRow.value) match {
           case Some((bound, receipt)) =>
             Check(bound == digest, "conflict", "request ID bound to different payload")
@@ -115,24 +112,31 @@ private[clickhouse] object Ingest {
             Check(stored.head < MaxRevision, "too-large", RevisionLimit)
             val head = Option.when(revision)(rows.lift(3).flatten.map(RevRow.value).getOrElse(throw DomainError("internal", "head revision of a live source is missing")))
             kept()
-            // Before staging, no raw publication budget is needed for an unchanged raw prefix. In particular do
-            // not query a long job history twice for an ingest which names no raw bytes.
-            val noRaw = head.exists(previous => Content.extendable(snapshot) && previous.files.size == 1 &&
-              previous.files.head.path == snapshot.files.head.path && previous.files.head.sha256 == snapshot.files.head.sha256 && previous.messages == snapshot.messages.size &&
-              previous.rawState.nonEmpty && Content.hex(chronicle.MessageChain.extend(chronicle.MessageChain.initial, snapshot.messages)) == previous.chain)
-            val open = if (noRaw) Vector.empty else ranges.headOption.fold(Vector.empty)(first => unfinished(view, source, first))
-            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), open, indexing)
+            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), indexing)
         }
     }
   }
-  /** The unfinished jobs of `source` in the unit's state, given the first page of its jobs: those of the page, or, where
-    * the source has more jobs than a page (one for each revision it ever had), the jobs that the server selects by
-    * their state, so that a head switch reads what it changes and not the source's history. */
-  private def unfinished(view: ReadView, source: UUID, first: Vector[Row]): Vector[StoredJob] = if (first.size < JobPage) first.map(row => JobRows.value(JobSrc, row.body)).filter(_.unfinished) else {
-    val found = view.select(SnapshotQuery(s"SELECT body FROM jobs WHERE n1 IN (${JobRows.state(JobState.Queued)}, ${JobRows.state(JobState.Running)}) ORDER BY key ASC LIMIT {most:UInt64}",
-      List(SnapshotTable("jobs", JobSrc.name, JobSrc.prefix(source))), List("most" -> Parameter.Whole(UnfinishedJobs + 1L))))(_.text("body"))
-    Check(found.size <= UnfinishedJobs, "internal", s"a source holds more than $UnfinishedJobs unfinished jobs")
-    found.map(body => JobRows.value(JobSrc, body))
+
+  /** A replay or a refused head does not pay for this query. The server filters by state before paging; the wire
+    * allowance bounds both the page size and its projection. An unusually wide job travels by its own key, not in
+    * a page of other (possibly also wide) bodies. */
+  private def unfinished(view: ReadView, source: UUID): Vector[StoredJob] = {
+    val jsonFraming = 256L // two source/job UUIDs, field names, quotes and line ending, with room
+    val usualRow = 8192L
+    val limit = (view.maxAnswerBytes / usualRow).max(1L).min(JobPage.toLong)
+    val bodyRoom = (view.maxAnswerBytes / limit - jsonFraming) / 6L
+    val prefix = JobSrc.prefix(source)
+    val table = List(SnapshotTable("jobs", JobSrc.name, prefix))
+    def page(after: String): Vector[(String, String)] = view.select(SnapshotQuery(
+      s"SELECT key, if(length(body) <= {body_bound:UInt64}, body, '') AS body FROM jobs WHERE n1 IN (${JobRows.state(JobState.Queued)}, ${JobRows.state(JobState.Running)}) " +
+        "AND key > {after:String} ORDER BY key ASC LIMIT {most:UInt64}", table,
+      List("body_bound" -> Parameter.Whole(bodyRoom), "after" -> Parameter.Text(after), "most" -> Parameter.Whole(limit))))(row => row.text("key") -> row.text("body"))
+    val rows = Iterator.iterate(page(prefix))(last => if (last.size == limit) page(last.last._1) else Vector.empty).takeWhile(_.nonEmpty).flatten.take(UnfinishedJobs + 1).toVector
+    Check(rows.size <= UnfinishedJobs, "internal", s"a source holds more than $UnfinishedJobs unfinished jobs")
+    rows.map { (key, body) =>
+      val value = if (body.nonEmpty) body else view.get(JobSrc.name, key).getOrElse(throw DomainError("internal", "a projected job is missing")).body
+      JobRows.value(JobSrc, value)
+    }
   }
 
   /** Reserve the ordinary switch's versions before allowing a plan to spend any of the block on raw offsets.
@@ -140,9 +144,19 @@ private[clickhouse] object Ingest {
   def rawBudget(view: ReadView, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest,
     digest: String, admission: Admitted, source: UUID): (List[RawFiles.AtFile], Int, List[RawRange], Boolean) => Unit = {
     val next = request.expectedRevision + 1
-    val ended = admission.jobs.filter(job => job.revision < next && !(job.state == JobState.Running && job.until.exists(_ > view.stamp)))
+    // An unchanged raw prefix needs no offset budget. Do not query its jobs twice for a metadata-only switch.
+    val unchanged = admission.head.exists(previous => Content.extendable(snapshot) && previous.files.size == 1 &&
+      previous.files.head.path == snapshot.files.head.path && previous.files.head.sha256 == snapshot.files.head.sha256 && previous.messages == snapshot.messages.size &&
+      previous.rawState.nonEmpty && Content.hex(chronicle.MessageChain.extend(chronicle.MessageChain.initial, snapshot.messages)) == previous.chain)
+    val jobs = if (unchanged || snapshot.files.forall(_.content.isEmpty)) Vector.empty else admission.source.toVector.flatMap(known => unfinished(view, known.id))
+    val ended = jobs.filter(job => job.revision < next && !(job.state == JobState.Running && job.until.exists(_ > view.stamp)))
     val partials = ended.filter(_.kept).flatMap { job =>
-      Partials.rest(view, job.id, view.range(PartialRow.ofJob(job.id))).map(row => Measure.deletion(row.kind, row.key))
+      val kind = PartialRow.kind
+      val table = SnapshotTable("partials", kind.name, kind.prefix(job.id))
+      view.select(SnapshotQuery("SELECT count() AS rows, sum(length(key)) AS keys FROM partials", List(table), Nil)) { record =>
+        val rows = record.whole("rows")
+        rows -> (record.whole("keys") + rows * Measure.deletion(kind.name, ""))
+      }
     }
     val old = ended.flatMap(job => JobRows.rows(job.superseded.copy(kept = false)).map(Measure.of) :+ Measure.deletion(JobQ.name, JobQ.key(job.id)))
     (files, segment, ranges, hasSegment) => if (files.nonEmpty) {
@@ -160,8 +174,8 @@ private[clickhouse] object Ingest {
       if (stored.exists(row => RawFiles.maxControlLine(row) > limits.rawUnitRowJson))
         RawFiles.oversized("raw-index", s"a raw head-switch row can exceed the ${limits.rawUnitRowJson} byte control row bound")
       val (indexRows, indexBytes) = RawFiles.size(files, segment, limits.rawUnitRowJson)
-      val rows = 1L + stored.size + old.size + partials.size + indexRows
-      val bytes = Measure.HeaderBytes + stored.map(Measure.of).sum + old.sum + partials.sum + indexBytes
+      val rows = 1L + stored.size + old.size + partials.iterator.map(_._1).sum + indexRows
+      val bytes = Measure.HeaderBytes + stored.map(Measure.of).sum + old.sum + partials.iterator.map(_._2).sum + indexBytes
       if (rows > limits.unitRows || bytes > limits.unitBytes)
         RawFiles.oversized("raw-index", s"the raw index and head switch need up to $rows versions and $bytes bytes; a block takes ${limits.unitRows} versions and ${limits.unitBytes} bytes")
     }
@@ -172,15 +186,16 @@ private[clickhouse] object Ingest {
     * other source or head has refused the request before this is asked (`internal` otherwise). Returns the receipt:
     * the new one, or the one the request id was bound to meanwhile. */
   def commit(view: WriteView, catalog: IndexProfileCatalog, policy: ponygirls.auth.IndexingPolicy, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
-    staged: StagedRevision): IngestReceipt = read(view, catalog, policy, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false, jobs = true) match {
+    staged: StagedRevision): IngestReceipt = read(view, catalog, policy, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false) match {
     case Replayed(receipt) => receipt
-    case Admitted(target, source, _, described, jobs, indexing) =>
+    case Admitted(target, source, _, described, indexing) =>
       Check(source.forall(_.id == staged.source) && source.map(_.head) == staged.base.map(_.revision), "internal", "an ingest's rows were staged for another head")
       staged.metadata.foreach {
         case MetadataFragments.Kept(stage) => Check(described.exists(_.metadataStage == stage), "internal", "the head's description names other fragments than the ingest kept")
         case MetadataFragments.Fresh(_) => ()
       }
       val next = request.expectedRevision + 1
+      val jobs = source.toVector.flatMap(known => unfinished(view, known.id))
       // The staged rows get their names: the unit records each stage, and the block alone makes them a revision's.
       val segment = staged.segment.map(of => StoredSegment(staged.source, staged.epoch, of.number, of.first, of.messages, of.raw, of.firstRecord, of.records, of.fragments,
         of.stages.map(_.fold("")(view.record))))

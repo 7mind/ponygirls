@@ -21,18 +21,42 @@ final class ClickHouseRawFilesTest extends munit.FunSuite with ClickHouseContent
   }
   private def metric(answer: WireAnswer, name: String): Long =
     io.circe.parser.parse(answer.summary.getOrElse("{}")).toOption.flatMap(_.hcursor.get[String](name).toOption).flatMap(_.toLongOption).getOrElse(0L)
-  private final class Costs(inner: ClickHouseWire) extends ClickHouseWire {
+  private final class Costs(inner: ClickHouseWire, controlGranularity: Option[Int] = None) extends ClickHouseWire {
     @volatile var measuring = false
     @volatile var requests = List.empty[WireRequest]
     @volatile var measured = List.empty[(String, Long, Long, Long)]
     def send(request: WireRequest): WireAnswer = {
-      val answer = inner.send(request)
+      val text = ClickHouseFixture.text(request)
+      val wire = controlGranularity.filter(_ => text.startsWith("CREATE TABLE IF NOT EXISTS control(")).fold(request) { granularity =>
+        request.copy(body = (text + s", index_granularity = $granularity").getBytes(UTF_8))
+      }
+      val answer = inner.send(wire)
       if (measuring) {
         requests = request :: requests
         measured = (ClickHouseFixture.text(request), metric(answer, "read_rows"), metric(answer, "read_bytes"), answer.body.length.toLong) :: measured
       }
       answer
     }
+  }
+
+  private final case class PrimaryPlan(operator: String, keys: List[String], selected: Int, total: Int, text: String)
+  private def primary(text: String, table: String): PrimaryPlan = {
+    val lines = text.linesIterator.dropWhile(line => !line.contains(s".$table)")).takeWhile(line => !line.contains("ReadFrom") || line.contains(s".$table)")).toList
+    assert(lines.nonEmpty && lines.exists(_.contains("PrimaryKey")), text)
+    val operator = lines.head.takeWhile(_ != '(').dropWhile(_ != 'R').trim
+    val normalized = lines.map(_.dropWhile(char => !char.isLetterOrDigit).trim)
+    val keys = normalized.dropWhile(!_.startsWith("Keys:")).drop(1).takeWhile(!_.startsWith("Condition:"))
+    assert(keys.nonEmpty, text)
+    val granules = "Granules: ([0-9]+)/([0-9]+)".r.findFirstMatchIn(lines.mkString("\n")).getOrElse(fail(text))
+    PrimaryPlan(operator, keys, granules.group(1).toInt, granules.group(2).toInt, lines.mkString("\n"))
+  }
+  private def inspect(fixture: ClickHouseFixture, statement: WireRequest, text: String): WireAnswer =
+    fixture.db.wire().send(statement.copy(query = statement.query.filterNot(_._1 == "query_id"), body = text.getBytes(UTF_8)))
+  private def explain(fixture: ClickHouseFixture, statement: WireRequest, query: String, table: String): PrimaryPlan = {
+    val plan = inspect(fixture, statement, "EXPLAIN indexes=1 " + query.stripSuffix(" FORMAT JSONEachRow"))
+    val explained = new String(plan.body, UTF_8)
+    assertEquals(plan.status, 200, explained)
+    primary(explained, table)
   }
 
   test("a long JSONL record is laid out in bounded native payload rows without changing its bytes or provenance") { ClickHouseFixture { fixture =>
@@ -78,27 +102,33 @@ final class ClickHouseRawFilesTest extends munit.FunSuite with ClickHouseContent
     val statement = costs.requests.find(request => ClickHouseFixture.text(request).contains(s"FROM ${ChronicleTables.Raw.name} WHERE")).get
     val text = ClickHouseFixture.text(statement)
     println(s"chronicle-clickhouse raw seek: $size stage bytes, total payload statement $scanned rows / $scannedBytes bytes / $wire wire, index $seekRows rows / $seekBytes bytes / $seekWire wire")
-    val diagnostic = fixture.db.wire()
-    def run(query: String): WireAnswer = diagnostic.send(statement.copy(query = statement.query.filterNot(_._1 == "query_id"), body = query.getBytes(UTF_8)))
-    val plan = run("EXPLAIN indexes=1 " + text.stripSuffix(" FORMAT JSONEachRow"))
-    val explained = new String(plan.body, UTF_8)
-    assertEquals(plan.status, 200, explained)
     val table = ChronicleTables.Raw.name
-    val seeking = explained.linesIterator.dropWhile(line => !line.contains(s".$table)")).takeWhile(line => !line.contains("ReadFrom") || line.contains(s".$table)")).mkString("\n")
-    assert(seeking.contains("PrimaryKey") && seeking.contains("ordinal in") && seeking.contains("Granules: 1/"), seeking)
+    val plan = explain(fixture, statement, text, table)
+    assert(plan.text.contains("ordinal in"), plan.text)
+    val marks = fixture.db.rows(s"SELECT ordinal, rows_in_granule FROM mergeTreeIndex(currentDatabase(), '$table') WHERE rows_in_granule > 0")
+    assert(marks.size > 1, "the merged production payload has more than one granule")
+    assertEquals((plan.selected, plan.total), (1, marks.size), plan.text)
+    val ordinal = statement.query.toMap.apply("param_ord0").toLong
+    val containing = marks.find(row => ordinal >= row.whole("ordinal") && ordinal - row.whole("ordinal") < row.whole("rows_in_granule")).get
+    val markStart = containing.whole("ordinal")
+    val markRows = containing.whole("rows_in_granule")
+    // Six String columns: charge eight offset bytes and a String terminator for each, plus the UInt32 ordinal.
+    val granuleBytes = fixture.db.rows(s"SELECT sum(length(content) + length(namespace) + length(source) + length(stage) + length(file) + length(byte_offset) + 6 * 9 + 4) AS bytes " +
+      s"FROM $table WHERE ordinal >= $markStart AND ordinal < ${markStart + markRows}").head.whole("bytes")
     val split = text.indexOf(" SELECT stage, ordinal, file")
     val guard = text.indexOf("AND (stage, ordinal) IN (")
     val limit = text.indexOf("LIMIT {rows:UInt64}", guard)
-    val control = run(text.take(split) + " SELECT a1[2] FROM owners FORMAT JSONEachRow")
-    val physical = run(text.substring(split, guard).stripPrefix(" ") + text.substring(limit))
+    val control = inspect(fixture, statement, text.take(split) + " SELECT a1[2] FROM owners FORMAT JSONEachRow")
+    val physical = inspect(fixture, statement, text.substring(split, guard).stripPrefix(" ") + text.substring(limit))
     assertEquals((control.status, physical.status), (200, 200))
     val rawRows = metric(physical, "read_rows")
     val rawBytes = metric(physical, "read_bytes")
     val controlRows = metric(control, "read_rows")
     val controlBytes = metric(control, "read_bytes")
     println(s"chronicle-clickhouse raw seek: payload-only $rawRows rows / $rawBytes bytes, naming-control-only $controlRows rows / $controlBytes bytes")
-    assert(rawRows > 0 && rawRows < size / EpochWriter.segmentBytes && rawBytes > 0 && rawBytes < size / 2L)
-    assert(scanned >= rawRows && scannedBytes >= rawBytes && scannedBytes < size / 2L)
+    assert(rawRows > 0 && rawRows <= markRows && rawBytes > 0 && rawBytes <= granuleBytes,
+      s"isolated payload read $rawRows rows / $rawBytes bytes; the chosen granule holds $markRows rows / up to $granuleBytes bytes")
+    assert(scanned >= rawRows && scannedBytes >= rawBytes)
     assert(seekRows > 0 && seekWire < 1024L && wire < 512L)
   }}
 
@@ -222,33 +252,98 @@ final class ClickHouseRawFilesTest extends munit.FunSuite with ClickHouseContent
   }}
 
 
-  test("a late seek uses only its bucket across a long append history without moving an earlier pin") { ClickHouseFixture { fixture =>
-    val ref = new java.util.concurrent.atomic.AtomicReference[Costs]()
-    val engine = fixture.over(inner => { val cost = new Costs(inner); ref.set(cost); cost })
+  test("a late seek uses fewer index granules than scanning the append history and does not move an earlier pin") { ClickHouseFixture { fixture =>
     val steps = Ingest.JobPage + 3
     val fileBytes = (RawFiles.BucketBytes * steps).toInt
-    val storage = started(fixture, engine, config.copy(maxFileBytes = fileBytes.toLong, maxBodyBytes = fileBytes + EpochWriter.segmentBytes))
+    val of = config.copy(maxFileBytes = fileBytes.toLong, maxBodyBytes = fileBytes + EpochWriter.segmentBytes)
     val record = exact(RawFiles.BucketBytes.toInt).content
-    val initial = request(exact(RawFiles.BucketBytes.toInt))
-    val first = storage.ingest("a", initial)
-    val raws = storage.rawStore(64)
-    val original = raws.pin("a", judge, first.sessionId, 1, 0)
-    val head = (2 to steps).foldLeft(first) { (prior, n) =>
-      val next = record * n
-      val digest = Wire.hash(next)
-      storage.ingest("a", again(initial, prior.revision).copy(files = List(RawFile(initial.files.head.path, digest, next)), digest = digest))
+    def observe(owned: ClickHouseFixture, controlGranularity: Option[Int], revisions: Int): (String, PrimaryPlan, PrimaryPlan) = {
+      val ref = new java.util.concurrent.atomic.AtomicReference[Costs]()
+      val engine = owned.over(inner => { val cost = new Costs(inner, controlGranularity); ref.set(cost); cost })
+      val storage = started(owned, engine, of)
+      val initial = request(exact(RawFiles.BucketBytes.toInt))
+      val first = storage.ingest("a", initial)
+      val raws = storage.rawStore(64)
+      val original = raws.pin("a", judge, first.sessionId, 1, 0)
+      val head = (2 to revisions).foldLeft(first) { (prior, n) =>
+        val next = record * n
+        val digest = Wire.hash(next)
+        storage.ingest("a", again(initial, prior.revision).copy(files = List(RawFile(initial.files.head.path, digest, next)), digest = digest))
+      }
+      owned.db.command("OPTIMIZE TABLE control FINAL")
+      val late = raws.pin("a", judge, head.sessionId, head.revision, 0)
+      val epoch = revisionOf(storage, head.sessionId, head.revision).epoch
+      val costs = ref.get()
+      costs.measuring = true
+      val expected = record.takeRight(59).getBytes(UTF_8).toList
+      assertEquals(raws.window("a", judge, late, late.file.bytes - 59, late.file.bytes).toList, expected)
+      costs.measuring = false
+      val index = costs.requests.filter(request => ClickHouseFixture.text(request).contains("FROM spans WHERE"))
+      assertEquals(index.size, 1)
+      val query = ClickHouseFixture.text(index.head)
+      val seek = explain(owned, index.head, query, "control")
+      val prefix = ChronicleKinds.RawSpan.prefix(head.sessionId, epoch, 0)
+      val whole = explain(owned, index.head, s"SELECT key FROM control WHERE kind = '${ChronicleKinds.RawSpan.name}' AND startsWith(key, '$prefix')", "control")
+      val (_, rows, bytes, wire) = costs.measured.find(_._1 == query).get
+      assert(rows > 0 && bytes > 0 && wire < 1024L)
+      println(s"chronicle-clickhouse raw append seek: $revisions segments, control ${seek.selected}/${seek.total} granules vs ${whole.selected}/${whole.total} for whole history, $rows rows / $bytes bytes / $wire wire")
+      assertEquals(raws.window("a", judge, original, original.file.bytes - 59, original.file.bytes).toList, expected)
+      (query, seek, whole)
     }
-    val late = raws.pin("a", judge, head.sessionId, head.revision, 0)
-    val costs = ref.get()
-    costs.measuring = true
-    assertEquals(raws.window("a", judge, late, late.file.bytes - 59, late.file.bytes).toList, record.takeRight(59).getBytes(UTF_8).toList)
-    costs.measuring = false
-    val seek = costs.measured.filter(_._1.contains("FROM spans WHERE"))
-    assertEquals(seek.size, 1)
-    val (_, rows, bytes, wire) = seek.head
-    assert(rows > 0 && wire < 1024L && bytes < late.file.bytes)
-    println(s"chronicle-clickhouse raw append seek: $steps segments, late index reads $rows rows / $bytes bytes / $wire wire")
-    assertEquals(raws.window("a", judge, original, original.file.bytes - 59, original.file.bytes).toList, record.takeRight(59).getBytes(UTF_8).toList)
+    val (normalQuery, normalPlan, _) = ClickHouseFixture(owned => observe(owned, None, 1))
+    // Only this fixture's control table uses 16-row marks: 67 real appends then fill several marks after merge.
+    // The production statement does not know this; the 40 MiB payload case uses production granularity throughout.
+    val (query, sought, whole) = observe(fixture, Some(16), steps)
+    assertEquals(query, normalQuery)
+    assertEquals((sought.operator, sought.keys), (normalPlan.operator, normalPlan.keys))
+    assert(whole.selected > 1 && sought.selected > 0 && sought.selected < whole.selected, s"seek:\n${sought.text}\nwhole history:\n${whole.text}")
+  }}
+
+  test("a corrupt revision extent cannot read bytes of an equal-length replacement") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val original = exact(64)
+    val changed = original.content.replace('x', 'y')
+    val replacement = original.copy(content = changed, sha256 = Wire.hash(changed))
+    val initial = request(original)
+    val one = storage.ingest("a", initial)
+    val two = storage.ingest("a", again(initial, 1).copy(files = List(replacement), digest = replacement.sha256))
+    val heading = revisionOf(storage, one.sessionId, one.revision)
+    val later = revisionOf(storage, one.sessionId, two.revision)
+    assertNotEquals(heading.epoch, later.epoch)
+    assertEquals((heading.segments, later.segments), (1, 1))
+    val held = RevRow.row(heading)
+    val raws = storage.rawStore(64)
+    storage.writing(_.put(held.copy(columns = held.columns.copy(s1 = later.epoch.toString))))
+    def read(): Array[Byte] = {
+      val pin = raws.pin("a", judge, one.sessionId, 1, 0)
+      raws.window("a", judge, pin, 9L, 19L)
+    }
+    assertEquals(code(read())._1, "internal")
+    assertEquals(code(raws.pin("a", judge, one.sessionId, 1, 0))._1, "internal")
+    storage.writing(_.put(held.copy(columns = held.columns.copy(s2 = "2"))))
+    assertEquals(code(raws.manifest("a", judge, one.sessionId, Some(1)))._1, "internal")
+  }}
+
+  test("a receipt and a head refusal do not read job history larger than the wire answer") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val initial = request(exact(64))
+    val first = storage.ingest("a", initial)
+    val head = (1 until Ingest.JobPage).foldLeft(first) { (prior, _) => storage.ingest("a", again(initial, prior.revision)) }
+    val answerBytes = 24 * 1024L
+    val history = storage.reading(_.range(ChronicleKinds.JobSrc.page(first.sessionId)(None, Ingest.JobPage)))
+    assert(history.iterator.map(_.body.getBytes(UTF_8).length.toLong).sum > answerBytes)
+    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = answerBytes))
+    val narrow = fixture.storage(engine, config, limits)
+    val inventory = (slots(fixture), stages(fixture))
+    assertEquals(narrow.ingest("a", initial), first)
+    assertEquals(code(narrow.ingest("a", again(initial, 1)))._1, "conflict")
+    assertEquals((slots(fixture), stages(fixture)), inventory)
+    val appended = initial.files.head.content + "{}\n"
+    val digest = Wire.hash(appended)
+    val delta = again(initial, head.revision).copy(files = List(initial.files.head.copy(content = appended, sha256 = digest)), digest = digest)
+    val next = narrow.ingest("a", delta)
+    assertEquals(next.revision, head.revision + 1)
+    assertEquals(narrow.rawStore(64).raw("a", first.sessionId, None).files, delta.files)
   }}
 
 }
