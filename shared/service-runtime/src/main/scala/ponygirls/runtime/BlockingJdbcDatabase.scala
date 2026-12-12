@@ -7,6 +7,13 @@ import scala.concurrent.duration.{Deadline, DurationInt, FiniteDuration}
 /** The transactions of a blocking facade, through one of its admissions. */
 sealed trait BlockingJdbcTransactions {
   def transaction[A](f: Connection => A): A
+  /** A configured transaction only if this admission grants a work slot without queueing or passing a waiter.
+    * `None` means the callback did not run. Once admitted, connection acquisition and the transaction have
+    * the same bounds, cleanup and failures as [[transaction]]. */
+  final def tryTransaction[A](f: Connection => A): Option[A] = this match {
+    case pool: BlockingJdbcDatabase => pool.tryRequestTransaction(f)
+    case admission: BlockingAdmission => admission.tryAdmitted(f)
+  }
   /** A transaction whose statements may run up to `timeout` (restart-robustness spec §4, publication), above the
     * configured statement timeout and a stricter role setting; lock and idle-in-transaction timeouts stay configured. */
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A
@@ -42,6 +49,7 @@ final class BlockingJdbcDatabase private (config: JdbcConfig, factory: JdbcConne
   private val reservedWork = if (carved == 0) backgroundWork else admission(carved)
   private val admissions = List(requests, backgroundWork, reservedWork).distinct
   def transaction[A](f: Connection => A): A = requests.transaction(f)
+  private[runtime] def tryRequestTransaction[A](f: Connection => A): Option[A] = requests.tryTransaction(f)
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = requests.extendedTransaction(timeout)(f)
   def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = requests.transactionWithin(deadline)(f)
   /** The background view: the same pool through the background admission (the request admission without background
@@ -106,6 +114,25 @@ private final class BlockingAdmission(policy: AdmissionConfig, engine: JdbcTrans
     if (closed && admitted == 0) notifyAll()
   }
   def transaction[A](f: Connection => A): A = admitted(policy.queueTimeout)(engine.transaction(f))
+  private def reserveTry(): Boolean = try { reserve(); true } catch {
+    case RuntimeFailure("admission-full") => false
+  }
+  def tryAdmitted[A](f: Connection => A): Option[A] = if (!reserveTry()) None else {
+    var acquired = false
+    try {
+      // A zero-time timed try, unlike the bare tryAcquire, obeys the semaphore's FIFO queue.
+      try acquired = permits.tryAcquire(0L, TimeUnit.NANOSECONDS)
+      catch { case _: InterruptedException => Thread.currentThread().interrupt(); throw RuntimeFailure("admission-interrupted") }
+      if (!acquired) None
+      else {
+        synchronized { if (closed) throw RuntimeFailure("runtime-closed") }
+        Some(engine.transaction(f))
+      }
+    } finally {
+      if (acquired) permits.release()
+      release()
+    }
+  }
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = admitted(policy.queueTimeout)(engine.extendedTransaction(timeout)(f))
   def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = {
     val left = deadline.timeLeft
