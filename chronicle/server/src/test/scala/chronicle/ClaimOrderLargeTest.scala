@@ -22,7 +22,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   private def on(needed: StorePart*)(options: munit.TestOptions)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(options)(body)
   import ClaimOrderFixtures.*
   /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]],
-    * [[restartFlagOnBound]], [[workerRunBound]], [[twoLargeLanesBound]]). */
+    * [[restartFlagOnBound]], [[workerRunBound]], [[twoLargeLanesBound]], [[leaseEndedRunBound]]). */
   private val startingBound=new ThreadLocal[Duration]
   /** The bound of a case of this suite: the suite's own, 5 minutes (sources of up to 9,600 messages indexed through
     * the worker, and queues of 702 sources), or, for a case that a leg gives a bound of its own, that bound;
@@ -60,6 +60,11 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   private object TwoLargeLanes extends munit.Tag("TwoLargeLanes")
   /** The bound that a leg declares for that case in the place of the suite's (None: the suite's), as [[restartFlagOffBound]]. */
   protected def twoLargeLanesBound: Option[FiniteDuration] = None
+  /** Marks the case of a lease-ended Running job that a class lane reclaims and runs ("T5: a Running incremental job
+    * whose lease ended"), as [[RestartFlagOff]] marks its own. */
+  private object LeaseEndedRun extends munit.Tag("LeaseEndedRun")
+  /** The bound that a leg declares for that case in the place of the suite's (None: the suite's), as [[restartFlagOffBound]]. */
+  protected def leaseEndedRunBound: Option[FiniteDuration] = None
   /** `test` under the bound a leg declares for it, read when the case starts. */
   private def bounded(test: Test,declared: => Option[FiniteDuration]): Test = test.withBody(() => declared match {
     case None => test.body()
@@ -67,7 +72,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   })
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("a leg's own bound of a case",test =>
     if(test.tags(RestartFlagOff)) bounded(test,restartFlagOffBound) else if(test.tags(RestartFlagOn)) bounded(test,restartFlagOnBound) else if(test.tags(WorkerRun)) bounded(test,workerRunBound)
-    else if(test.tags(TwoLargeLanes)) bounded(test,twoLargeLanesBound) else test)
+    else if(test.tags(TwoLargeLanes)) bounded(test,twoLargeLanesBound) else if(test.tags(LeaseEndedRun)) bounded(test,leaseEndedRunBound) else test)
   private val large=LargeJobs.windows+1
   protected def deferrals(log: WorkerLog): List[String] = log.lines.filter(_.startsWith("large job deferred"))
   protected def claimLine(log: WorkerLog,job: UUID): List[String] = log.lines.filter(_.startsWith(s"job claimed jobId=$job"))
@@ -112,7 +117,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(after.count(_=="released"),1,s"released by the cancellation: $events")
   }
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5: a Running incremental job whose lease ended, total 113 windows of which it indexes 10 (the incident's 1,013 and 10 scaled down), is reclaimed by a class lane and runs there without a deferral; today's lanes without the permit pass it") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5: a Running incremental job whose lease ended, total 113 windows of which it indexes 10 (the incident's 1,013 and 10 scaled down), is reclaimed by a class lane and runs there without a deferral; today's lanes without the permit pass it".tag(LeaseEndedRun)) { store(adapter) { s =>
     val c=s.config; val a=s.archive
     val request=windows(103,"live")
     val first=a.ingest("a",request)
@@ -454,4 +459,21 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
     * passed, and it is the bound that fails a slow run of the case. */
   private val twoLargeLanesOnClickHouse: FiniteDuration=15.minutes
   override protected def twoLargeLanesBound: Option[FiniteDuration] = Some(twoLargeLanesOnClickHouse)
+  /** The bound of "T5: a Running incremental job whose lease ended, ..." on this leg: 15 minutes, by the owner's rule
+    * for a case of a ClickHouse or MongoDB leg that exceeds its limit or comes within a tenth of it in an otherwise
+    * passing run (decision Q604, 12 December 2026: such a case "gets a limit of about three times its largest measured
+    * time, stated beside it with the measurements and reported each time. First use: T5 gets 15 minutes.").
+    *
+    * Measured, the case on this leg under the suite's 5 minutes, in whole runs of the leg's lane or of a verification
+    * on a host shared with other suites and lanes (11 and 12 December 2026): it passed after 282.4 s, 288.2 s and
+    * 289.6 s, each within a tenth of the bound; the bound failed it after 306.7 s, 325.3 s, 348.4 s and 369.3 s in
+    * such runs and after 319.3 s run alone (one-minute load 86 at its start), and cut it at 301.3 s in a verification
+    * at a load of about 100. Three times the longest passing time, 289.6 s, is 869 s: 15 minutes, which is also more
+    * than twice the longest time seen. Nothing of the case's body is changed for the bound; the in-memory and the
+    * PostgreSQL leg keep the suite's bound.
+    *
+    * The case waits for nothing by a time of its own: it runs the worker twice on the calling thread, so it is the
+    * bound that fails a slow run of it. */
+  private val leaseEndedRunOnClickHouse: FiniteDuration=15.minutes
+  override protected def leaseEndedRunBound: Option[FiniteDuration] = Some(leaseEndedRunOnClickHouse)
 }
