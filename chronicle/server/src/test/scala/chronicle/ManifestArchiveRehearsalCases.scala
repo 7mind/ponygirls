@@ -6,7 +6,7 @@ import chronicle.api.*
 import java.util.UUID
 import scala.collection.mutable
 import scala.concurrent.duration.*
-import scala.util.{Failure,Success,Try}
+import scala.util.{Failure,Try}
 import ManifestArchiveBaselineFixtures.*
 import ManifestArchiveBaselineRunner.*
 import ManifestArchiveInterfaces.Surface
@@ -47,7 +47,7 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
     def evidenceFollowsRows: Boolean = evidence.map(_._1)==rows.map(_._1).filter(evidence.map(_._1).contains)
   }
   private case class Seen(step: Step,answer: Either[String,AnswerPage])
-  private class Trace(c: Corpus) {
+  private class Trace(c: Corpus,sharedPlant: Boolean) {
     val sent = mutable.LinkedHashMap.empty[(String,Surface,Int),Seen]
     def record(step: Step): Unit = {
       val prefix = (step.label,step.surface)
@@ -55,7 +55,7 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
       val plants = c.all.map(p => p.id -> p).toMap
       def role(id: UUID): String = plants.get(id).fold(s"unplanted:$id")(_.role)
       def view(id: UUID,v: ContentView): View = View(v.revision,v.generationId.map(g =>
-        c.publications(id).indexOf(v) match {
+        if(sharedPlant) Left(g) else c.publications(id).indexOf(v) match {
           case -1 => Left(g)
           case n => Right(n)
         }))
@@ -63,12 +63,12 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
         val rows = result.page.rows.map { r =>
           val id = r.head.id
           val p = plants.getOrElse(id,fail(s"unplanted row $id for ${step.label}"))
-          val source = if(r.head.source==p.request.source) r.head.source.copy(collectorNamespace=p.role) else r.head.source
-          val head = r.head.copy(id=normalizedId,source=source,view=r.head.view.copy(generationId=None))
+          val source = if(!sharedPlant && r.head.source==p.request.source) r.head.source.copy(collectorNamespace=p.role) else r.head.source
+          val head = if(sharedPlant) r.head else r.head.copy(id=normalizedId,source=source,view=r.head.view.copy(generationId=None))
           val job = r.headJob.map { j =>
             // Job UUIDs have different allocations in the two plants. Check the relationship to the row before erasing them.
             assertEquals(j.sessionId,id,s"job attribution for ${p.role}")
-            j.copy(id=normalizedId,sessionId=normalizedId)
+            if(sharedPlant) j else j.copy(id=normalizedId,sessionId=normalizedId)
           }
           p.role -> Projected(head,view(id,r.head.view),r.publishedView.map(view(id,_)),r.matchedView.map(view(id,_)),
             r.lastTimestamp,r.messageCount,r.tags,job,r.publishedFormat)
@@ -83,42 +83,50 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
   }
   private val normalizedId = new UUID(0L,0L)
 
-  // Each legacy scenario has its own writes interleaved with reads. In particular the admission callback
-  // changes consent and the second-space scenario retargets the archive. Replay both scripts independently.
+  private type Observed = List[((String,Surface,Int),Seen)]
+  private type Replay = (Observed,Try[Unit])
+
+  private def collect(name: String,corpus: Corpus,side: Door,request: Backend => Request,sharedPlant: Boolean)
+      (run: Driver => Unit): Replay = {
+    val trace = new Trace(corpus,sharedPlant)
+    val drive = new Driver(name,corpus.backend,corpus,request,side,trace.record)
+    val verdict = Try { try run(drive) finally drive.fixture() }
+    (trace.sent.toList,verdict)
+  }
+
+  override protected def unchangedRun[A](name: String,plant: Corpus => A)(run: (A,Driver) => Unit): Unit = backend { store =>
+    val corpus = new Corpus(store)
+    val seeded = plant(corpus)
+    val left = collect(name,corpus,Door.Legacy,legacyDoor,true)(run(seeded,_))
+    val right = collect(name,corpus,Door.Shared,door,true)(run(seeded,_))
+    compareReplays(left,right)
+  }
+
+  // Mutating scenarios (including the admission callback and deployment retarget) each get a fresh plant.
   override protected def scenarioRun(name: String)(run: (Corpus,Driver) => Unit): Unit = {
-    def replay(side: Door,request: Backend => Request): (List[((String,Surface,Int),Seen)],Try[Unit]) = {
+    def replay(side: Door,request: Backend => Request): Replay = {
       var observed = List.empty[((String,Surface,Int),Seen)]
       val verdict = Try { backend { store =>
         val corpus = new Corpus(store)
-        val trace = new Trace(corpus)
-        val drive = new Driver(name,store,corpus,request,side,trace.record)
-        try run(corpus,drive) finally {
-          observed = trace.sent.toList
-          drive.fixture()
-        }
+        val (trace,result) = collect(name,corpus,side,request,false)(run(corpus,_))
+        observed = trace
+        result.get
       }}
       (observed,verdict)
     }
-    val (left,legacyVerdict) = replay(Door.Legacy,legacyDoor)
-    val (right,sharedVerdict) = replay(Door.Shared,door)
-    val findings = compare(left,right)
-    val errors = List(Door.Legacy -> legacyVerdict,Door.Shared -> sharedVerdict).collect { case (side,Failure(e)) => side -> e }
+    compareReplays(replay(Door.Legacy,legacyDoor),replay(Door.Shared,door))
+  }
+
+  private def compareReplays(left: Replay,right: Replay): Unit = {
+    val findings = compare(left._1,right._1)
+    val errors = List(Door.Legacy -> left._2,Door.Shared -> right._2).collect { case (side,Failure(e)) => side -> e }
     if(findings.nonEmpty) fail((findings ++ errors.map((side,e) => s"$side planted check: ${e.getMessage}")).mkString("\n"))
     errors.headOption.foreach { case (_,e) => throw e }
   }
 
-  private type Observed = List[((String,Surface,Int),Seen)]
-  // In these walks the same UUID tie can straddle pages in one plant but not the other. The legacy
-  // assertions (executed on each plant) check the precise local order/seek. Compare the full set of
-  // projected rows and evidence across the walk, as well as each step's total/size/scope/continuation.
-  private def uuidWalk(label: String): Option[String] = {
-    if(label.startsWith("project-Asc-")) Some("project-Asc")
-    else if(label.startsWith("project-Desc-")) Some("project-Desc")
-    else if(label=="flat-ties" || label.startsWith("flat-ties-seek-")) Some(if(label=="flat-ties") label else "flat-ties-seek")
-    else if(label=="cards-first" || label=="cards-last") Some("cards")
-    else if(label.matches("title-[0-9]+")) Some("title")
-    else None
-  }
+  // UUID ties can straddle different pages on separately planted live heads. Assert each walk's
+  // exact UUID order in the scenario, and compare the payloads by role across the complete walk.
+  private def uuidWalk(label: String): Boolean = label.matches("title-[0-9]+")
   private val repeatedTitleAnchor = Set("before-purge","column-to-fallback")
   // These are list/fallback relevance requests, not clause ranking. Compare membership and per-role
   // payloads, with evidence in row order on each door. Cursor-walk order and scores remain in the trace.
@@ -148,7 +156,7 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
               val label = x.label
               if(listOrdering(label)) {
                 if(p.byRole!=q.byRole) finding(s"list payload differs: ${payloadDifference(p,q)}")
-              } else if(uuidWalk(label).isEmpty && !listWalk(label) && !repeatedTitleAnchor(label)) {
+              } else if(!uuidWalk(label) && !listWalk(label) && !repeatedTitleAnchor(label)) {
                 if(p.rows!=q.rows || p.evidence!=q.evidence) finding(s"ordered payload differs: ${payloadDifference(p,q)}")
               }
             case (Left(lc),Left(rc)) if lc==rc => ()
@@ -160,7 +168,7 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
     def acrossWalk(observed: Observed) = observed.flatMap { (_,s) =>
       val label = s.step.label
       for {
-        group <- uuidWalk(label).orElse(Option.when(listWalk(label))("list-score"))
+        group <- Option.when(uuidWalk(label))("title").orElse(Option.when(listWalk(label))("list-score"))
         page <- s.answer.toOption
       } yield group -> page
     }.groupMap(_._1)(_._2).view.mapValues { pages =>
@@ -204,24 +212,32 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
       assertEquals(o.answer.left.toOption.map(_.code),Some(code))
     }
     def entryIds(pages: List[ArchiveSearchResult]): List[UUID] = pages.flatMap(_.page.rows.map(_.head.id))
+    def shape(p: ArchiveSearchResult) = (p.page.total,p.page.textScope,p.page.annChunkLimitPerOperand,
+      p.page.relevanceOrdered,p.page.nextCursor.nonEmpty)
+    def delivered(p: ArchiveSearchResult) = (p.page.rows,p.evidence,shape(p))
     val size = plants.size
     try {
       for(surface <- List(Table,Cards)) {
         val q = ArchiveQuery("mode:semantic compass",ArchiveSort.LastTimestamp,SortDirection.Desc,None,1,true)
         val walks = drivers.map(suffix(_,"ranked-native",surface,q,None,size))
         walks.foreach(pages => assertEquals(entryIds(pages).sorted,plants.map(_.id).sorted))
-        for(i <- drivers.indices) {
-          val (receiving,make) = doors(i)
-          val replacement = open(receiving,make)
+        val replacements = doors.map((side,make) => open(side,make))
+        val attempts = replacements.zipWithIndex.map { (replacement,i) =>
           val original = walks(1-i).head.page.nextCursor.getOrElse(fail("missing ranked token to exchange"))
-          rejected(replacement("ranked-foreign",surface,q.copy(cursor=Some(original))),"invalid")
+          replacement("ranked-foreign",surface,q.copy(cursor=Some(original)))
+        }
+        attempts.foreach(rejected(_,"invalid"))
+        for((replacement,i) <- replacements.zipWithIndex) {
           val restarted = suffix(replacement,"ranked-restart",surface,q,None,size)
-          assertEquals(entryIds(restarted),entryIds(walks(i)))
-          assertEquals(restarted.map(_.evidence),walks(i).map(_.evidence))
+          assertEquals(restarted.map(delivered),walks(i).map(delivered))
         }
         if(surface==Cards) {
           assertEquals(entryIds(walks.head),plants.map(_.id))
-          assertEquals(walks(1).map(_.evidence),walks.head.map(_.evidence))
+          assertEquals(walks(1).map(delivered),walks.head.map(delivered))
+        } else {
+          val projected = walks.map(_.flatMap(_.page.rows).sortBy(_.head.id))
+          assertEquals(projected(1),projected.head)
+          assertEquals(walks(1).map(shape),walks.head.map(shape))
         }
       }
       val column = ArchiveQuery("",ArchiveSort.Title,SortDirection.Asc,None,1,false)
@@ -231,8 +247,8 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
       val tokens = walks.map(_.head.page.nextCursor.getOrElse(fail("missing column token to exchange")))
       for(i <- drivers.indices) {
         val transfer = suffix(drivers(i),"column-foreign",Table,column,Some(tokens(1-i)),size-1)
-        assertEquals(transfer.map(_.page.rows),walks(i).tail.map(_.page.rows))
-        assertEquals(transfer.map(_.page.rows),walks(1-i).tail.map(_.page.rows))
+        assertEquals(transfer.map(delivered),walks(i).tail.map(delivered))
+        assertEquals(transfer.map(delivered),walks(1-i).tail.map(delivered))
       }
       c.purge(expected.head)
       for(i <- drivers.indices) rejected(drivers(i)("column-foreign-purged",Table,column.copy(cursor=Some(tokens(1-i)))),"conflict")
