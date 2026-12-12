@@ -12,55 +12,68 @@ private[clickhouse] object ClickHouseUploadCommit {
 
   /** A part's stage handles have already been spent by its acceptance block. Transfer the names, not the handles
     * or their contents. At the old head each stage belongs to its part; at the new head each belongs to a segment. */
-  def publish(view: WriteView, limits: StorageLimits, a: StoredUpload, source: Option[StoredSource], target: OwnerTarget,
+  def publish(view: WriteView, limits: StorageLimits, a: StoredUpload, source: Option[StoredSource], base: Option[StoredRevision], target: OwnerTarget,
     indexing: Ingest.Indexing): IngestReceipt = {
     val f = a.frontier
     val parts = partsOf(view, a)
     val envelope = Uploads.envelope(a.declaration)
     val revision = StoredRevision(a.source, a.declaration.expectedRevision + 1, UUID.randomUUID(), a.epoch, f.segments, a.messageEnd, f.recordEnd,
       f.messageBytes, f.fragments, List(StoredFile(a.declaration.rawPath, a.declaration.digest, a.rawEnd)),
-      f.chain, f.rawState, f.messageTime, RevRow.described(envelope), Wire.parse(EpochWriter.envelope(envelope)))
+      f.chain, a.root.fold(f.rawState)(RevRow.packedRaw(_, f.rawState)), f.messageTime, RevRow.described(envelope), Wire.parse(EpochWriter.envelope(envelope)))
     if (Measure.of(RevRow.row(revision)) > limits.rowBytes)
       RawFiles.oversized("upload-revision-row", s"the upload's revision must fit a ${limits.rowBytes}-byte projected row")
-    val base = a.declaration.base.map { _ =>
-      val head = view.get(Rev.name, RevRow.key(a.source, a.declaration.expectedRevision)).map(RevRow.value).getOrElse(Stored.broken(Rev))
-      if (head.epoch != a.epoch) Stored.broken(Upload)
-      head
-    }
+    if (base.exists(_.epoch != a.epoch)) Stored.broken(Upload)
     var segmentNumber = base.fold(0)(_.segments)
     var offset = base.fold(0L)(_.files.head.bytes)
     var messages = base.fold(0)(_.messages)
     var records = base.fold(0)(_.records)
     var indexes = 0L
+    var fileVersions = 0L
+    val rawSlot = ChronicleTables.SegmentTables.indexOf(ChronicleTables.Raw)
     val rawPlans = parts.flatMap { part =>
       val planned = part.segment.map { segment =>
         if (segment.source != a.source || segment.epoch != a.epoch || segment.number != segmentNumber || segment.first != messages || segment.firstRecord != records ||
-          segment.raw.size > 1 || segment.stages.forall(_.isEmpty) || segment.messages < 0 || segment.records < 0) Stored.broken(Part)
+          segment.raw.size > 1 || (segment.stages.forall(_.isEmpty) && part.file.isEmpty) || segment.messages < 0 || segment.records < 0 ||
+          (a.root.nonEmpty && (segment.stages(rawSlot).nonEmpty || part.lengths.nonEmpty))) Stored.broken(Part)
         segmentNumber = Math.incrementExact(segmentNumber)
         messages = Math.addExact(messages, segment.messages)
         records = Math.addExact(records, segment.records)
         val raw = segment.raw.headOption.map { range =>
-          if (range.file != 0 || range.offset != offset || range.bytes <= 0L || part.lengths.exists(n => n <= 0 || n > EpochWriter.segmentBytes) ||
-            part.lengths.iterator.map(_.toLong).sum != range.bytes) Stored.broken(Part)
+          if (range.file != 0 || range.offset != offset || range.bytes <= 0L) Stored.broken(Part)
           offset = Math.addExact(offset, range.bytes)
-          val plan = RawFiles.FilePlan(RawFiles.token(a.source, a.epoch, a.id), range.bytes, part.lengths, Vector.empty)
-          val file = RawFiles.AtFile(range.file, range.offset, 0L, plan)
-          indexes += RawFiles.indexRows(List(file), segment.number).size.toLong
-          file
+          a.root match {
+            case None =>
+              if (part.file.nonEmpty || part.lengths.exists(n => n <= 0 || n > EpochWriter.segmentBytes) ||
+                part.lengths.iterator.map(_.toLong).sum != range.bytes) Stored.broken(Part)
+              val plan = RawFiles.FilePlan(RawFiles.token(a.source, a.epoch, a.id), range.bytes, part.lengths, Vector.empty)
+              val file = RawFiles.AtFile(range.file, range.offset, 0L, plan)
+              val rows = RawFiles.indexRows(List(file), segment.number).size.toLong
+              indexes += rows
+              fileVersions += rows
+              Left(file)
+            case Some(_) =>
+              val fs = ClickHouseUploadFiles.promotion(view, a, part)
+              indexes += fs.proofs.size.toLong
+              fileVersions += fs.rows
+              Right(fs)
+          }
         }
-        if (raw.isEmpty && part.lengths.nonEmpty) Stored.broken(Part)
+        if (raw.isEmpty && (part.lengths.nonEmpty || part.file.nonEmpty)) Stored.broken(Part)
         (part, segment, raw)
       }
-      if (part.ends.exists(_ != ClickHouseTransferUploadsChecks.Ends(messages, offset, records))) Stored.broken(Part)
+      if ((a.root.nonEmpty && part.ends.isEmpty) || part.ends.exists(_ != ClickHouseTransferUploadsChecks.Ends(messages, offset, records))) Stored.broken(Part)
       planned
     }
     Check((segmentNumber, offset, messages, records, indexes) == (f.segments, f.rawEnd, f.messageEnd, f.recordEnd, f.indexRows),
       "internal", "the upload's part names do not reproduce its frontiers")
     val singleEmpty = parts.filter(p => a.parts == 1 && p.segment.isEmpty && p.ends.nonEmpty)
-    val minimumRows = 1L + 2L * rawPlans.size + indexes + singleEmpty.size
+    val minimumRows = 1L + 2L * rawPlans.size + fileVersions + singleEmpty.size
     if (minimumRows > view.unitLimits.rows) RawFiles.oversized("upload-promotion", s"the upload's parts and offsets alone need $minimumRows versions with the header")
     rawPlans.foreach { (part, segment, raw) =>
-      raw.foreach(file => RawFiles.Native.name(RawFiles.Naming(view, segment, file), ExtentOwner(file.plan.token.owner, file.file), file.offset, file.plan))
+      raw.foreach {
+        case Left(file) => RawFiles.Native.name(RawFiles.Naming(view, segment, file), ExtentOwner(file.plan.token.owner, file.file), file.offset, file.plan)
+        case Right(fs) => fs.name(view, a.root.getOrElse(ClickHouseFileRows.bindingFailure()))
+      }
       view.put(SegRow.row(segment))
       view.put(partRow(part.released(keepEnds = a.parts > 1)))
     }

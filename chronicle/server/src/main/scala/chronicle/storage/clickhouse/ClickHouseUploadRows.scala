@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{EpochWriter, UploadAttempt, Uploads, Wire}
+import chronicle.storage.files.{ObjectId, RootBinding}
 import chronicle.storage.transfer.{Manifest as M, Refusal}
 import chronicle.storage.transfer.Manifest.Bytes
 import ClickHouseTransferUploadsChecks.{Dependencies, Ends, Values}
@@ -17,7 +18,7 @@ private[clickhouse] final case class UploadFrontier(parts: Int, messages: Int, r
 
 private[clickhouse] final case class StoredUpload(id: UUID, owner: String, key: String, source: UUID, epoch: UUID, serial: Int, declaration: UploadOpen,
   phase: UploadPhase, frontier: UploadFrontier, lease: Long, terminal: Option[Long], cleaned: Boolean,
-  receipt: Option[IngestReceipt], failure: Option[String], observed: Long, history: Option[UploadHistory]) extends UploadAttempt {
+  receipt: Option[IngestReceipt], failure: Option[String], observed: Long, history: Option[UploadHistory], root: Option[RootBinding] = None) extends UploadAttempt {
   def expiresMicros: Long = history.fold(ClickHouseUploadRows.micros(lease))(_.expires)
   def endedMicros: Option[Long] = history.map(_.ended).orElse(terminal.map(ClickHouseUploadRows.micros))
   def requestId: UUID = declaration.requestId
@@ -41,8 +42,9 @@ private[clickhouse] final case class UploadHistory(expires: Long, ended: Long, b
 private[clickhouse] final case class UploadBaseMeasures(records: Option[Int], messageBytes: Option[Long], fragments: Option[Long])
 
 /** A private part is the sole keeper of every stage it names. Releasing it leaves the marker but not its authority. */
-private[clickhouse] final case class StoredUploadPart(upload: UUID, ordinal: Int, digest: String, segment: Option[StoredSegment], lengths: Vector[Int], ends: Option[Ends]) {
-  def released(keepEnds: Boolean): StoredUploadPart = copy(segment = None, lengths = Vector.empty, ends = ends.filter(_ => keepEnds))
+private[clickhouse] final case class StoredUploadPart(upload: UUID, ordinal: Int, digest: String, segment: Option[StoredSegment], lengths: Vector[Int], ends: Option[Ends],
+  file: Option[ObjectId] = None) {
+  def released(keepEnds: Boolean): StoredUploadPart = copy(segment = None, lengths = Vector.empty, ends = ends.filter(_ => keepEnds), file = None)
 }
 
 private[clickhouse] object ClickHouseUploadRows {
@@ -83,7 +85,8 @@ private[clickhouse] object ClickHouseUploadRows {
         "messageBytes" -> b.messageBytes.fold(Json.Null)(Json.fromLong), "fragments" -> b.fragments.fold(Json.Null)(Json.fromLong)))
       body.deepMerge(Json.obj("history" -> Json.obj("base" -> base, "retained" -> maybe(history.retained.map(bytes => Content.hex(bytes.toArray))))))
     }
-    Row(Upload.name, Upload.key(a.id), json.noSpaces,
+    val placed = a.root.fold(json)(r => json.mapObject(_.add("rawRoot", Json.fromString(ClickHouseFileRows.rootText(r)))))
+    Row(Upload.name, Upload.key(a.id), placed.noSpaces,
       Columns.empty.copy(s1 = a.owner, s2 = a.source.toString, n1 = phase(a.phase), n2 = if (a.cleaned) 1L else 0L,
         t1 = a.endedMicros.getOrElse(a.expiresMicros)))
   }
@@ -122,11 +125,13 @@ private[clickhouse] object ClickHouseUploadRows {
     }
     def stampOf(value: Long): Long = if (history.isEmpty) value else value / MicrosPerMillis
     val value = StoredUpload(upload, row.columns.s1, a.text(Upload, "key"), id(Upload, row.columns.s2), a.id(Upload, "epoch"), a.number(Upload, "serial"),
-      declaration, status, frontier, stampOf(expires), ended.map(stampOf), row.columns.n2 == 1L, receipt, a.maybeText(Upload, "failure"), stamp, history)
+      declaration, status, frontier, stampOf(expires), ended.map(stampOf), row.columns.n2 == 1L, receipt, a.maybeText(Upload, "failure"), stamp, history,
+      a("rawRoot").map(r => ClickHouseFileRows.rootValue(r.asString.getOrElse(broken(Upload)))))
     if (row.columns.n1 != phase(status) || (row.columns.n2 != 0L && row.columns.n2 != 1L) || row.columns.t1 != value.endedMicros.getOrElse(value.expiresMicros) ||
       value.terminal.isDefined == (status == UploadPhase.Open) || frontier.rawState.isDefined != (status == UploadPhase.Open) ||
       receipt.isDefined != (status == UploadPhase.Committed) || (status == UploadPhase.Open && value.cleaned) ||
-      (status == UploadPhase.Committed && !value.cleaned) || pending.size != frontier.pending.size || frontier.parts < 0 ||
+      (status == UploadPhase.Committed && !value.cleaned) || value.root.exists(_ => status != UploadPhase.Open || !frontier.rawState.exists(ClickHouseFilePlacement.validMidstate(_, frontier.rawEnd))) ||
+      pending.size != frontier.pending.size || frontier.parts < 0 ||
       frontier.lastPart.isDefined != (history.isEmpty && frontier.parts > 0) || value.serial <= 0 || value.owner.isEmpty ||
       value.key != Uploads.sourceKey(declaration.source)) broken(Upload)
     history.foreach { h =>
@@ -201,7 +206,7 @@ private[clickhouse] object ClickHouseUploadRows {
     if (a.phase != UploadPhase.Open || as == UploadPhase.Open) broken(Upload)
     // The resumable state includes literal raw bytes. Only an Open attempt can need them.
     val next = a.copy(phase = as, frontier = a.frontier.copy(rawState = None), terminal = Some(view.stamp), failure = failure, receipt = receipt,
-      cleaned = as == UploadPhase.Committed)
+      cleaned = as == UploadPhase.Committed, root = None)
     view.put(attemptRow(next))
     view.delete(UploadBy.name, UploadBy.key(a.owner, a.id))
     view.delete(UploadSrc.name, UploadSrc.key(a.owner, a.key))
@@ -264,12 +269,13 @@ private[clickhouse] object ClickHouseUploadRows {
 
   def partRow(p: StoredUploadPart): Row = {
     val segment = p.segment.map(SegRow.row)
-    Row(Part.name, Part.key(p.upload, p.ordinal), Json.obj("digest" -> Json.fromString(p.digest),
+    val body = Json.obj("digest" -> Json.fromString(p.digest),
       "segmentKey" -> maybe(segment.map(_.key)), "segment" -> maybe(segment.map(_.body)),
       "first" -> segment.fold(Json.Null)(s => Json.fromLong(s.columns.n1)), "messages" -> segment.fold(Json.Null)(s => Json.fromLong(s.columns.n2)),
       "lengths" -> Json.fromValues(p.lengths.map(Json.fromInt)), "ends" -> p.ends.fold(Json.Null)(e =>
-        Json.obj("messages" -> Json.fromInt(e.messages), "raw" -> Json.fromLong(e.raw), "records" -> Json.fromInt(e.records)))).noSpaces,
-      Columns.empty.copy(a1 = segment.toVector.flatMap(_.columns.a1)))
+        Json.obj("messages" -> Json.fromInt(e.messages), "raw" -> Json.fromLong(e.raw), "records" -> Json.fromInt(e.records))))
+    val placed = p.file.fold(body)(id => body.mapObject(_.add("file", Json.fromString(ClickHouseFileRows.keyId(id).toString))))
+    Row(Part.name, Part.key(p.upload, p.ordinal), placed.noSpaces, Columns.empty.copy(a1 = segment.toVector.flatMap(_.columns.a1)))
   }
   /** The part can be fetched with a bounded page regardless of the declaration or payload sizes. */
   val PartRowBytes = 4096L
@@ -296,6 +302,8 @@ private[clickhouse] object ClickHouseUploadRows {
       if (end.messages < 0 || end.raw < 0L || end.records < 0) broken(Part)
       end
     }
-    StoredUploadPart(id(Part, key(0)), number(Part, key(1), 10), p.text(Part, "digest"), segment, lengths, ends)
+    val file = p("file").map(value => ClickHouseFileRows.objectId(value.asString.getOrElse(broken(Part))))
+    if (file.nonEmpty && (lengths.nonEmpty || !segment.exists(_.raw.nonEmpty))) broken(Part)
+    StoredUploadPart(id(Part, key(0)), number(Part, key(1), 10), p.text(Part, "digest"), segment, lengths, ends, file)
   }
 }

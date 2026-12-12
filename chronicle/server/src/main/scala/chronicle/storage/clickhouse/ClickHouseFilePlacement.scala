@@ -132,6 +132,11 @@ private[clickhouse] object ClickHouseFilePlacement {
     digest
   }
   def midstate(hash: ResumableSha256): String = Content.hex(hash.state.take(HashStateBytes))
+  def validMidstate(state: String, length: Long): Boolean = state.length == HashStateBytes * 2 && length >= 0L &&
+    state.forall(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) &&
+    ByteBuffer.wrap(Content.unhex(state)).getLong(HashStateBytes - java.lang.Long.BYTES) == length
+  def pendingBytes(length: Long): Int = (length % HashBlockBytes).toInt
+  def proofCuts(from: Long, length: Long): Iterator[(Long, Long)] = cuts(from, length)
 
   def reserve(view: WriteView, binding: RootBinding, extents: List[Prepared]): Unit = {
     checkRoot(view, binding)

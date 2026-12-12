@@ -355,6 +355,24 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     seam.left(name)
     answer
   }
+  private[clickhouse] def filesystemUploads: Boolean = files.nonEmpty
+  private[clickhouse] def publishUploadFile[A](work: WriteView => A): Either[Throwable, A] = {
+    val name = ClickHouseUploads.PartUnit
+    val commit = seam.unit(name, work)
+    // The reservation used the ordinary guarded unit and committed on this handle before the byte put.
+    val answer = try Right(engine.writeHolding { raw =>
+      try {
+        if (serving.get().isEmpty) ClickHouseTransferRows.check(false, chronicle.storage.transfer.Refusal.NotReady)
+        commit(LiveSources.writing(raw))
+      } catch { case scala.util.control.NonFatal(error) => throw new ClickHouseFilePlacement.Unsubmitted(error) }
+    }.unsafeRunSync()(using runtime)) catch {
+      case error: ClickHouseFilePlacement.Unsubmitted => Left(error.error)
+      case scala.util.control.NonFatal(error) if ClickHouseFilePlacement.refused(error) => Left(error)
+      case scala.util.control.NonFatal(error) => throw Failures.ofStore(error)
+    }
+    answer.foreach(_ => seam.left(name))
+    answer
+  }
   private[clickhouse] def within[A](deadline: Deadline, name: String)(work: WriteView => A): A = {
     def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some("deadline"), new java.util.concurrent.TimeoutException(text))
     if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")

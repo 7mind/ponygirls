@@ -1962,6 +1962,49 @@ tombstone) and the ordinary purge claims, erases and acknowledges it. The scan d
 unknown result, absence does not prove that a block the server has already judged will never name the object.
 No automatic reconciliation or operator tool clears such reservations in this cut.
 
+**Filesystem part uploads (dark).** The same explicit resource also supports uploads; no configuration selects it,
+no serving or standby is enabled, and transfer has no filesystem leg. A native handle cannot start or promote
+an upload into a filesystem archive, even for an empty revision; the filesystem handle must match the ready root
+and, on an append, the base revision. Committed receipts still replay without looking for the private bytes.
+
+An open attempt keeps its root, SHA-256 chaining words and length, and the same logical frontiers and ordinal
+receipts as native. A fresh nonempty part reserves its exact object ID and writer generation in `ch.fileobject`
+**before** creating either filename. It forces the inode and installs without replacement, then forces the shard,
+objects directory and root. One acceptance block rechecks the old lease on the server and names private proofs
+(`ch.uploadfileproof`), structured stages and the ordinal, with the renewed frontier. It writes no native raw
+rows. The hash can resume with at most 63 logical tail bytes, across the committed base and several private
+parts; it reads and verifies the bucket slices that hold those bytes. Promotion creates ordinary `ch.filespan`
+and `ch.fileowned` names for the existing IDs, with the segment, job, head and receipt in the same block that
+releases the private names. Neither promotion nor a replay copies or installs the bytes. A terminal attempt
+has the native form, with no placement or private hash retention.
+
+Sweep and purge keep the exact private ordinal as a cleanup cursor. They acquire its shard, commit the ID's
+claim, durably unlink and acknowledge; no age wait applies to known work. Interrupted claims or unlinks resume.
+The orphan rules above also apply to uploads: an unresolved `Pending` reservation in `ch.fileobject` with an
+`upload` member identifies the attempt and ordinal, and `owner.length` is the reserved byte count (there may
+be no file if the reservation's reply was lost). Up to one object can accumulate per unresolved naming; age
+alone does not release it. A positively confirmed late private name outside the current frontier can be reclaimed
+by a committed ticket without exposing it through an upload or revision. The scan is not scheduled by this change.
+
+Per nonempty part the raw object cap is 128 MiB (`upload-file-bytes`); the neutral record, body and revision
+bounds still apply. The private proofs cap is 4,096 per attempt (`upload-offsets`), and the native 128-part,
+32,768 structured-row / 64 MiB structured-stage, and 4,096-key/parent bounds still apply. The part preflights
+its reservation and acceptance, and the eraser refuses an acknowledgement that cannot fit (`upload-erase`)
+before unlink. Promotion charges both release and ordinary proof rows as well as the head switch; the engine's
+unit and answer bounds still apply. A 24 KiB answer could open, replay, accept and reclaim the wide declaration
+above, but the revision row was too large to promote.
+
+On an owned server (one-minute load about 80), the first 128 MiB part used a 12-statement, 1,238-byte reservation
+block (two versions) and four forces, 700 ms from the confirmed reservation to the durable install, and a
+13-statement acceptance with 2,054 versions (908,301 encoded control bytes), one structured staged row (213 bytes)
+and no native raw rows; the call took 4,942 ms with validation. Two such parts reached the 4,096-proof boundary and
+promoted in 1,231 ms: 36 statements, 8,218 versions, 3,758,284 encoded control bytes, and only the head's metadata
+newly staged. Sweeping two such abandoned parts (268,435,456 bytes, two forces) took 1,665 ms in 72 statements and
+4,111 versions. One more raw byte at the object bound, or another proof at the attempt bound, was refused without a
+new object. A late 63-byte pin read one 65,536-byte disk slice in eight statements; resuming the hash for a 63-byte
+tail read one 65,535-byte slice. Scaled one-part acceptance, promotion and erase acknowledgement used seven, 22 and
+four versions and refused one fewer without accepting a part or changing the head.
+
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one
 `EngineConfig` it opens the engine with (the design's slice A7; the suites' fixture does so). That takes the

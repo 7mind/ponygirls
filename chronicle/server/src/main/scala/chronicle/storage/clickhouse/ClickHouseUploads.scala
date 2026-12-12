@@ -78,6 +78,12 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
   private def revision(view: ReadView, id: UUID, number: Int): StoredRevision =
     view.get(Rev.name, RevRow.key(id, number)).map(RevRow.value).getOrElse(Stored.broken(Rev))
   private def lease(view: ReadView): Long = Math.addExact(view.stamp, policy.ttl.toMillis)
+  private def selected = storage.filePlacement.map(_.binding)
+  private def baseOf(view: ReadView, a: StoredUpload): Option[StoredRevision] = a.declaration.base.map { _ =>
+    val base = revision(view, a.source, a.declaration.expectedRevision)
+    ClickHouseUploadFiles.checkBase(base, a.root)
+    base
+  }
 
   def open(owner: String, declaration: UploadOpen): UploadState = {
     Uploads.declared(declaration, config)
@@ -104,6 +110,7 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
               val a = openPointer(view, owner, key, p)
               if (a.requestId != open.requestId) throw Uploads.sourceBusy
               if (!binding.exists(_.upload == a.id)) Stored.broken(Intent)
+              ClickHouseUploadFiles.checkAttempt(view, a, selected)
               state(view, a)
             case None =>
               target(view, owner)
@@ -111,9 +118,12 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
               val head = known.fold(0)(_.head)
               Uploads.startable(head, open)
               val id = known.fold(UUID.randomUUID())(_.id)
+              val root = selected
+              ClickHouseFileRows.checkPlacement(ClickHouseFileRows.archiveRoot(view), root)
               val base = open.base.map { declared =>
                 val rev = revision(view, id, head)
-                if (rev.rawState.isEmpty || rev.files.size != 1 ||
+                ClickHouseUploadFiles.checkBase(rev, root)
+                if (RevRow.rawEncoding(rev.rawState)._2.isEmpty || rev.files.size != 1 ||
                   !Uploads.continues(open, declared, rev.files.head.path, rev.files.head.sha256, rev.files.head.bytes, rev.messages, Content.unhex(rev.chain)))
                   throw Uploads.baseMismatch
                 rev
@@ -121,10 +131,10 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
               Uploads.withinOwnerBound(liveCount(view, owner), policy)
               val initial = UploadFrontier(0, 0, 0L, base.fold(0)(_.messages), base.fold(0L)(_.files.head.bytes), base.fold(0)(_.records),
                 base.fold(0L)(_.messageBytes), base.fold(0L)(_.fragments), base.fold(0)(_.segments), 0L,
-                Some(base.flatMap(_.rawState).getOrElse(Content.hex(ResumableSha256().state))), base.fold(Content.hex(MessageChain.initial))(_.chain), -1, None,
+                Some(base.flatMap(rev => RevRow.rawEncoding(rev.rawState)._2).getOrElse(Content.hex(ResumableSha256().state))), base.fold(Content.hex(MessageChain.initial))(_.chain), -1, None,
                 base.flatMap(_.messageTime), Set.empty)
               val a = StoredUpload(UUID.randomUUID(), owner, key, id, base.fold(UUID.randomUUID())(_.epoch), binding.fold(1)(b => Math.incrementExact(b.serial)),
-                open, UploadPhase.Open, initial, lease(view), None, cleaned = false, None, None, view.stamp, None)
+                open, UploadPhase.Open, initial, lease(view), None, cleaned = false, None, None, view.stamp, None, root)
               previous.foreach(p => end(view, openPointer(view, owner, key, p), UploadPhase.Expired, None, None))
               begin(view, a, digest)
               decided(OpenUnit)
@@ -140,42 +150,93 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
     state(view, if (a.phase == UploadPhase.Open) end(view, a, UploadPhase.Aborted, None, None) else a)
   }
 
+  private def replay(view: ReadView, a: StoredUpload, sent: UploadPart): Option[UploadState] = Option.when(sent.ordinal < a.parts) {
+    val marker = view.get(Part.name, Part.key(a.id, sent.ordinal)).map(part).getOrElse(Stored.broken(Part))
+    Uploads.replayed(marker.digest, sent)
+    state(view, a)
+  }
+
+  private final case class Planned(before: StoredUpload, updated: StoredUpload, part: StoredUploadPart, layout: PartPlan)
+  private def plan(view: WriteView, a: StoredUpload, sent: UploadPart, received: Uploads.Received, raw: Array[Byte]): Planned = {
+    Uploads.admitted(config, a, sent, received)
+    if (a.parts >= MaxParts) oversized("upload-parts", s"the upload cannot keep more than $MaxParts parts in one promotion and sweep")
+    val base = baseOf(view, a)
+    val pending = parents(view, storage.limits.statement, a, base, received)
+    val layout = PartPlan.build(storage.limits, a, sent, received)
+    val hash = storage.filePlacement.fold(ResumableSha256.resume(a.rawState))(ClickHouseUploadFiles.resume(view, a, base, _)).update(raw)
+    val rawState = if (a.root.nonEmpty) ClickHouseFilePlacement.midstate(hash) else Content.hex(hash.state)
+    val f = a.frontier
+    val advanced = UploadFrontier(a.parts + 1, a.messages + received.messages.size, a.rawBytes + received.rawBytes,
+      a.messageEnd + received.messages.size, a.rawEnd + received.rawBytes, f.recordEnd + received.records, f.messageBytes + layout.messageBytes,
+      f.fragments + layout.fragmentBound, f.segments + layout.segment.size, f.indexRows + layout.indexRows,
+      Some(rawState), Content.hex(MessageChain.extend(a.chain, received.messages)), math.max(a.maxRecordIndex, received.maxRecordIndex.getOrElse(-1)),
+      Some(sent.sha256), (f.messageTime.map(Instant.parse).toList ++ received.messageTime).maxOption.map(_.toString), pending)
+    val updated = a.copy(frontier = advanced, lease = lease(view))
+    val prepared = StoredUploadPart(a.id, sent.ordinal, sent.sha256, layout.segment, layout.raw.toVector.flatMap(_.plan.lengths),
+      Some(ClickHouseTransferUploadsChecks.ends(updated)), layout.file.map(_ => ClickHouseUploadFiles.DummyId))
+    preflight(view, storage.limits, updated, prepared, layout.file)
+    Planned(a, updated, prepared, layout)
+  }
+
+  private def accept(view: WriteView, ready: Planned, file: Option[ClickHouseUploadFiles.Installed]): UploadState = {
+    val updated = ready.updated.copy(observed = view.stamp, lease = lease(view))
+    val named = ready.part.copy(segment = ready.layout.stage(view, ready.before), file = file.map(_.reservation.id))
+    file.foreach(ClickHouseUploadFiles.name(view, ready.before, named, _))
+    view.relyOnLease(ready.before.lease)
+    putOpen(view, updated)
+    view.put(partRow(named))
+    decided(PartUnit)
+    state(view, updated)
+  }
+
+  private final class ReplayedPart(val answer: UploadState) extends RuntimeException
   def appendPart(owner: String, id: UUID, sent: UploadPart, bodyBytes: Long): UploadState = {
     val received = Uploads.received(sent, bodyBytes, config)
-    try settled(PartUnit) { view =>
+    lazy val raw = sent.raw.getBytes(UTF_8)
+    def enter[A](view: WriteView)(fresh: StoredUpload => A): Either[DomainError, Either[UploadState, A]] = {
       val a = current(view, owner, id)
       Uploads.writable(a).toLeft {
+        ClickHouseUploadFiles.checkAttempt(view, a, selected)
         sameSource(view, a)
-        if (sent.ordinal < a.parts) {
-          val replay = view.get(Part.name, Part.key(id, sent.ordinal)).map(part).getOrElse(Stored.broken(Part))
-          Uploads.replayed(replay.digest, sent)
-          state(view, a)
-        } else {
-          Uploads.admitted(config, a, sent, received)
-          if (a.parts >= MaxParts) oversized("upload-parts", s"the upload cannot keep more than $MaxParts parts in one promotion and sweep")
-          val base = a.declaration.base.map(_ => revision(view, a.source, a.declaration.expectedRevision))
-          val pending = parents(view, storage.limits.statement, a, base, received)
-          val layout = PartPlan.build(storage.limits, a, sent, received)
-          val rawState = ResumableSha256.resume(a.rawState).update(sent.raw.getBytes(UTF_8))
-          val f = a.frontier
-          val advanced = UploadFrontier(a.parts + 1, a.messages + received.messages.size, a.rawBytes + received.rawBytes,
-            a.messageEnd + received.messages.size, a.rawEnd + received.rawBytes, f.recordEnd + received.records, f.messageBytes + layout.messageBytes,
-            f.fragments + layout.fragmentBound, f.segments + layout.segment.size, f.indexRows + layout.indexRows,
-            Some(Content.hex(rawState.state)), Content.hex(MessageChain.extend(a.chain, received.messages)), math.max(a.maxRecordIndex, received.maxRecordIndex.getOrElse(-1)),
-            Some(sent.sha256), (f.messageTime.map(Instant.parse).toList ++ received.messageTime).maxOption.map(_.toString), pending)
-          val updated = a.copy(frontier = advanced, lease = lease(view))
-          val prepared = StoredUploadPart(id, sent.ordinal, sent.sha256, layout.segment, layout.raw.toVector.flatMap(_.plan.lengths),
-            Some(ClickHouseTransferUploadsChecks.ends(updated)))
-          preflight(view, storage.limits, updated, prepared)
-          val named = layout.stage(view, a)
-          view.relyOnLease(a.lease)
-          putOpen(view, updated)
-          view.put(partRow(prepared.copy(segment = named)))
-          decided(PartUnit)
-          state(view, updated)
-        }
+        replay(view, a, sent).toLeft(fresh(a))
       }
-    } catch { case refused: ClickHouseFailure if refused.kind == ClickHouseFailure.Kind.LeaseEnded => throw Uploads.expired }
+    }
+    def prepare(view: WriteView, a: StoredUpload): Planned = plan(view, a, sent, received, raw)
+    try {
+      if (!storage.filesystemUploads || received.rawBytes == 0L) settled(PartUnit)(view => enter(view)(a => accept(view, prepare(view, a), None)).map(_.merge))
+      else settled(PreparePartUnit)(view => enter(view)(prepare(view, _))) match {
+        case Left(answer) => answer
+        case Right(ready) =>
+          val placement = storage.filePlacement.getOrElse(ClickHouseFileRows.bindingFailure())
+          def recheck(view: WriteView): Option[UploadState] = {
+            val a = owned(view, owner, id)
+            Uploads.writable(a).foreach(error => throw error)
+            authority(view, a)
+            if (a.lease <= view.stamp) throw Uploads.expired
+            ClickHouseUploadFiles.checkAttempt(view, a, Some(placement.binding))
+            sameSource(view, a)
+            baseOf(view, a)
+            replay(view, a, sent).orElse {
+              Check(a.copy(observed = ready.before.observed) == ready.before, "conflict", "the upload frontier changed before acceptance")
+              None
+            }
+          }
+          ClickHouseUploadFiles.install(storage, placement, ready.layout.file.getOrElse(Stored.broken(Part)), raw) { view =>
+            recheck(view).foreach(answer => throw new ReplayedPart(answer))
+            view.relyOnLease(ready.before.lease)
+          } { installed =>
+            storage.publishUploadFile { view =>
+              recheck(view) match {
+                case Some(answer) => answer -> false
+                case None => accept(view, ready, Some(installed)) -> true
+              }
+            }
+          }
+      }
+    } catch {
+      case replay: ReplayedPart => replay.answer
+      case refused: ClickHouseFailure if refused.kind == ClickHouseFailure.Kind.LeaseEnded => throw Uploads.expired
+    }
   }
 
   def commit(owner: String, id: UUID): IngestReceipt = try settled(CommitUnit) { view =>
@@ -184,7 +245,14 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
       Uploads.writable(a) match {
         case Some(refusal) => Left(refusal)
         case None =>
-          Uploads.failing(a, a.frontier.pending.size.toLong) match {
+          val placement = storage.filePlacement
+          ClickHouseUploadFiles.checkAttempt(view, a, placement.map(_.binding))
+          val base = baseOf(view, a)
+          val transient = placement.fold(a) { fs =>
+            val state = ClickHouseUploadFiles.resume(view, a, base, fs).state
+            a.copy(frontier = a.frontier.copy(rawState = Some(Content.hex(state))))
+          }
+          Uploads.failing(transient, a.frontier.pending.size.toLong) match {
             case Some(refusal) =>
               end(view, a, UploadPhase.Failed, Some(refusal.code), None)
               Left(refusal)
@@ -192,7 +260,7 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
               val known = sameSource(view, a)
               val (admitted, indexing) = target(view, owner)
               decided(CommitUnit)
-              Right(ClickHouseUploadCommit.publish(view, storage.limits, a, known, admitted, indexing))
+              Right(ClickHouseUploadCommit.publish(view, storage.limits, a, known, base, admitted, indexing))
           }
       }
     }(Right(_))
@@ -204,6 +272,7 @@ private[clickhouse] object ClickHouseUploads {
   val OpenUnit = "openUpload"
   val PartUnit = "appendUploadPart"
   val CommitUnit = "commitUpload"
+  val PreparePartUnit = "prepareUploadPart"
   val AbortUnit = "abortUpload"
   val StatusUnit = "uploadStatus"
 
@@ -252,14 +321,21 @@ private[clickhouse] object ClickHouseUploads {
     pending
   }
 
-  private def preflight(view: WriteView, limits: StorageLimits, a: StoredUpload, p: StoredUploadPart): Unit = {
+  private def preflight(view: WriteView, limits: StorageLimits, a: StoredUpload, p: StoredUploadPart, file: Option[ClickHouseUploadFiles.ObjectPlan]): Unit = {
     val attempt = ClickHouseUploadRows.attemptRow(a)
     val part = ClickHouseUploadRows.partRow(p)
     if (Measure.of(part) > ClickHouseUploadRows.PartRowBytes || Measure.of(part) > limits.rowBytes)
       oversized("upload-part-row", "the part's ordinal row would no longer fit one bounded answer")
     val byOwner = Row(UploadBy.name, UploadBy.key(a.owner, a.id), "", ponygirls.clickhouse.Columns.empty)
     val bySource = Row(UploadSrc.name, UploadSrc.key(a.owner, a.key), a.id.toString, ponygirls.clickhouse.Columns.empty)
-    val rows = List(attempt, part, byOwner, bySource)
+    file.foreach { f =>
+      List(f.reserveRow, f.claimRow).foreach { row =>
+        if (view.unitLimits.rows < 2 || Measure.HeaderBytes + Measure.of(row) > view.unitLimits.bytes ||
+          RawFiles.maxControlLine(row) > view.unitLimits.rowJson)
+          oversized("upload-file-reservation", "the upload's reservation or erase ticket does not fit its block")
+      }
+    }
+    val rows = List(attempt, part, byOwner, bySource) ++ file.toList.flatMap(_.acceptRows)
     val bytes = Measure.HeaderBytes + rows.iterator.map(Measure.of).sum
     if (rows.size + 1 > view.unitLimits.rows || bytes > view.unitLimits.bytes || rows.exists(RawFiles.maxControlLine(_) > view.unitLimits.rowJson))
       oversized("upload-part-block", s"the part needs ${rows.size + 1} versions and $bytes measured bytes in its naming block")
@@ -272,7 +348,7 @@ private[clickhouse] object ClickHouseUploads {
       row.values.iterator.map { case StagedValue.Text(value) => Measure.json(value); case _ => Stored.broken(Part) }.sum
   }
 
-  private final case class PartPlan(segment: Option[StoredSegment], raw: Option[RawFiles.AtFile], body: Vector[(StagedRow, Long)],
+  private final case class PartPlan(segment: Option[StoredSegment], raw: Option[RawFiles.AtFile], file: Option[ClickHouseUploadFiles.ObjectPlan], body: Vector[(StagedRow, Long)],
     messages: Vector[StagedRow], records: Vector[StagedRow], fragments: Vector[StagedRow], messageBytes: Long, fragmentBound: Long, indexRows: Long) {
     def stage(view: WriteView, a: StoredUpload): Option[StoredSegment] = segment.map { s =>
       val staging = view.staging
@@ -284,13 +360,17 @@ private[clickhouse] object ClickHouseUploads {
   }
   private object PartPlan {
     def build(limits: StorageLimits, a: StoredUpload, sent: UploadPart, content: Uploads.Received): PartPlan = {
-      if (content.rawBytes > MaxStagedBytes) oversized("upload-part-stages", s"one part stages at most $MaxStagedBytes encoded bytes")
+      if (a.root.isEmpty && content.rawBytes > MaxStagedBytes) oversized("upload-part-stages", s"one part stages at most $MaxStagedBytes encoded bytes")
+      if (a.root.nonEmpty && content.rawBytes > RawFiles.MaxIngestBytes)
+        oversized("upload-file-bytes", s"one filesystem part can keep at most ${RawFiles.MaxIngestBytes} bytes")
       val f = a.frontier
       val token = RawFiles.token(a.source, a.epoch, a.id)
-      val raw = Option.when(content.rawBytes != 0L)(RawFiles.AtFile(0, a.rawEnd, 0L, RawFiles.Native.prepare(token, RawFiles.blocks(sent.raw, 0, content.rawBytes))))
+      val file = a.root.filter(_ => content.rawBytes != 0L).map(root => ClickHouseUploadFiles.ObjectPlan(root, a.source, a.epoch, f.segments, a.rawEnd,
+        content.rawBytes, ClickHouseFileRows.UploadOwner(a.id, sent.ordinal)))
+      val raw = Option.when(content.rawBytes != 0L && file.isEmpty)(RawFiles.AtFile(0, a.rawEnd, 0L, RawFiles.Native.prepare(token, RawFiles.blocks(sent.raw, 0, content.rawBytes))))
       val payload = RawFiles.payload(a.owner, a.source, raw.toList, limits.stagedRowBytes)
-      val ranges = raw.toList.map(file => RawRange(file.file, file.offset, file.plan.length))
-      val (indexRows, _) = RawFiles.size(raw.toList, f.segments, limits.rawUnitRowJson)
+      val ranges = raw.toList.map(file => RawRange(file.file, file.offset, file.plan.length)) ++ file.toList.map(d => RawRange(0, d.from, d.length))
+      val indexRows = file.fold(RawFiles.size(raw.toList, f.segments, limits.rawUnitRowJson)._1)(f => f.proofs(ClickHouseUploadFiles.DummyId).size.toLong)
       if (f.indexRows + indexRows > MaxOffsetRows) oversized("upload-offsets", s"one upload can promote $MaxOffsetRows raw offsets")
       var (messageBytes, fragmentBound) = (0L, 0L)
       val messages = content.messages.iterator.zipWithIndex.map { (m, ordinal) =>
@@ -314,9 +394,9 @@ private[clickhouse] object ClickHouseUploads {
         bytes
       }.sum }.sum
       if (rows > MaxStagedRows || bytes > MaxStagedBytes) oversized("upload-part-stages", s"the part needs $rows staged rows and $bytes encoded bytes; at most $MaxStagedRows and $MaxStagedBytes")
-      val segment = Option.when(staged.exists(_.nonEmpty))(StoredSegment(a.source, a.epoch, f.segments, a.messageEnd, content.messages.size,
+      val segment = Option.when(ranges.nonEmpty || staged.exists(_.nonEmpty))(StoredSegment(a.source, a.epoch, f.segments, a.messageEnd, content.messages.size,
         ranges, f.recordEnd, content.records, fragments.size, staged.map(rows => if (rows.nonEmpty) RawFiles.StageWidthPlaceholder else "")))
-      PartPlan(segment, raw, payload, messages, records, fragments, messageBytes, fragmentBound, indexRows)
+      PartPlan(segment, raw, file, payload, messages, records, fragments, messageBytes, fragmentBound, indexRows)
     }
   }
 }
