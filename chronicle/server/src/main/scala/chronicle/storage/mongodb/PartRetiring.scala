@@ -24,7 +24,7 @@ private[mongodb] final class PartRetiring(storage: StorageUnits) {
       var more = true
       var after = Option.empty[String]
       while (more) storage.unit(Units.RetireParts)(step(_, scope, after)) match {
-        case More(key) => after = Some(key)
+        case More(next) => after = next
         case Done => more = false
         case Blocked(_, _, error) => throw error
       }
@@ -74,10 +74,9 @@ private[mongodb] final class PartRetiring(storage: StorageUnits) {
       }
       if (scope.forall(_.source == own.source) && evidence.ended(own)) {
         if (own.chunks < 1) StoredKeys.broken(Work.collection, "chunks")
-        val cursorCost = if (scope.isEmpty && (after.nonEmpty || position + 1 < page.size)) Cost.cursor(own.at.key) else Cost.empty
         val withoutEdges = Cost(1L + own.chunks, Work.collection.entries.toLong + own.chunks, ContentRows.size(row))
-        val available = math.min(bounds.documents - cursorCost.documents - withoutEdges.documents,
-          (bounds.indexEntries - cursorCost.entries - withoutEdges.entries) / Work.collection.entries)
+        val available = math.min(bounds.documents - withoutEdges.documents,
+          (bounds.indexEntries - withoutEdges.entries) / Work.collection.entries)
         // One sentinel proves non-fit, and the total number of reverse rows fetched in this unit is bounded
         // even when many candidates are pinned. A partially examined group starts afresh in the next unit.
         val edgeLimit = math.max(0L, available).toInt + 1
@@ -90,16 +89,14 @@ private[mongodb] final class PartRetiring(storage: StorageUnits) {
           case _ => false
         }
         if (valid && evidence.endedAll(edges)) {
-          if (read < edgeLimit && references.size == read) answer = Some(More(last.get))
+          if (read < edgeLimit && references.size == read) answer = Some(More(last))
           else {
             val metadata = withoutEdges + Cost(references.size.toLong, references.size.toLong * Work.collection.entries, references.iterator.map(ContentRows.size).sum)
-            val alone = cursorCost + metadata
-            val cost = if (fits(alone)) metadata + Cost(0, 0, chunkBytes(unit, own)) else metadata
-            if (!fits(cursorCost + cost) && position == 0) {
-              val failure = refusal(cursorCost + cost)
-              answer = Some(Blocked(after, own.at.key, failure))
-            } else if (!fits(cursorCost + total + cost)) {
-              answer = Some(More(last.get))
+            val cost = if (fits(metadata)) metadata + Cost(0, 0, chunkBytes(unit, own)) else metadata
+            if (!fits(cost) && position == 0) {
+              answer = Some(Blocked(after, own.at.key, refusal(cost)))
+            } else if (!fits(total + cost)) {
+              answer = Some(More(last))
             } else {
               groups += Group(own, edges.map(_.at.key))
               total += cost
@@ -110,23 +107,26 @@ private[mongodb] final class PartRetiring(storage: StorageUnits) {
       if (answer.isEmpty) last = Some(own.at.key)
       position += 1
     }
-    val result = answer.getOrElse(if (page.size > candidates) More(last.get) else Done)
+    val result = answer.getOrElse(if (page.size > candidates) More(last) else Done)
     result match {
-      case _: Blocked => ()
+      case blocked: Blocked => blocked
       case _ =>
-        val next = result match { case More(key) => Some(key); case _ => None }
+        val next = result match { case More(key) => key; case _ => None }
         val move = scope.isEmpty && after != next
         val charged = if (move) total + Cost.cursor(next.orElse(after).get) else total
-        admit(charged)
+        // The end of a page need not move the cursor. If a move is useful but would not fit beside
+        // the deletions, the deleted keys themselves make progress: resume from the unchanged cursor.
+        val keep = total.documents > 0 && !fits(charged)
+        admit(if (keep) total else charged)
         val selected = groups.result()
         remove(unit, Work.collection, selected.flatMap(group => group.own.at.key +: group.edges))
         remove(unit, Values.collection, selected.flatMap(group => (0 until group.own.chunks).map(group.own.place.key)))
-        if (move) next match {
+        if (move && !keep) next match {
           case Some(key) => cursorRows.in(unit).put(cursorDoc(key))
           case None => cursorRows.in(unit).delete(CursorId); ()
         }
+        if (keep) More(after) else result
     }
-    result
   }
 
   private def fits(cost: Cost): Boolean = cost.documents <= bounds.documents && cost.entries <= bounds.indexEntries && cost.bytes <= UnitBytes
@@ -159,7 +159,7 @@ private[mongodb] object PartRetiring {
   }
   private sealed trait Step
   private case object Done extends Step
-  private final case class More(after: String) extends Step
+  private final case class More(after: Option[String]) extends Step
   private final case class Blocked(prior: Option[String], key: String, error: StorageFailure) extends Step
   private final case class Group(own: StoredCheckpoint, edges: Vector[String])
   private final case class Cost(documents: Long, entries: Long, bytes: Long) {

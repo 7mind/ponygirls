@@ -161,6 +161,41 @@ final class MongoPartRetirementTest extends munit.FunSuite with MongoPublication
       assertEquals((head(storage), rows(storage, held*)), (settled, empty))
     }}
 
+  test("maintenance removes an exact-fit group before a live candidate without writing a cursor") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val claim = claimed(storage)
+    val live = checkpoint(storage, claim, embedding, 0)
+    val ended = live.copy(at = live.at.copy(run = new UUID(0L, 0L)))
+    assert(Keys.textOrder.lt(ended.at.key, live.at.key))
+    storage.writing(unit => Work.inserting(ended).and(Values.writing(ended.place, Vector(output.noSpaces))).write(unit))
+    val edge = reference(storage, ended, claim, ended.at.run, 1)
+    val narrow = scaled(fixture, UnitBounds(3, 18), UnitSeam.none)
+    val before = head(storage)
+    val log = new StatementLog(fixture)
+    val statements = try log.during(narrow.maintenance.retire.unsafeRunSync()) finally log.close()
+    val cursorWrites = statements.filter(s => s.collection == PartRetiring.cursorRows.name && s.operation != "query")
+    assertEquals(cursorWrites, Vector.empty[Statement])
+    assertEquals(rows(storage, ended, edge, live), Vector(false -> 0, false -> 0, true -> 1))
+    assertEquals(head(storage), before + 1)
+    narrow.maintenance.retire.unsafeRunSync()
+    assertEquals(head(storage), before + 1)
+  }}
+
+  test("an exact-fit batch can leave the cursor unchanged and still make progress to another fitting group") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val claim = claimed(storage)
+    val parts = (0 to 1).map(checkpoint(storage, claim, embedding, _)).toVector
+    val edges = parts.map(own => reference(storage, own, claim, UUID.randomUUID(), own.at.part))
+    complete(storage, claim)
+    val narrow = scaled(fixture, UnitBounds(3, 18), UnitSeam.none)
+    val before = head(storage)
+    narrow.maintenance.retire.unsafeRunSync()
+    assertEquals(rows(storage, (parts ++ edges)*), Vector.fill(4)(false -> 0))
+    assertEquals(head(storage), before + 2)
+  }}
+
   test("maintenance reports a whole oversized group and its next pass reaches an unrelated fitting group") { MongoFixture { fixture =>
     val storage = started(fixture)
     source(storage)
@@ -255,7 +290,7 @@ final class MongoPartRetirementTest extends munit.FunSuite with MongoPublication
     assertEquals(rows(reopened, pending.last), Vector(false -> 0))
   }}
 
-  test("large chunks are charged by BSON size without fetching their texts and put fitting groups in separate commits") { MongoFixture { fixture =>
+  test("large chunks are measured by indexed probes and put fitting groups in separate commits") { MongoFixture { fixture =>
     val storage = started(fixture)
     source(storage)
     val claim = claimed(storage)
