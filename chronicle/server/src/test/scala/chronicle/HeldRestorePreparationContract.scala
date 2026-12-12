@@ -194,7 +194,11 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     }
     def resume()=new HeldRestoreWriter(fault).advance(Cursor.Preparing(before.cursor),1)
     if(kind=="identical") { assert(resume().isInstanceOf[Outcome.More]); assertEquals(saved(l,h.id).get.pairs.count,h.pairs.size) }
-    else { assertEquals(intercept[RetrievalError](resume()).code,"conflict"); assertEquals(saved(l,h.id),Some(before)) }
+    else {
+      assertEquals(intercept[RetrievalError](resume()).code,"conflict"); assertEquals(saved(l,h.id),Some(before))
+      assertEquals(intercept[RetrievalError](new HeldRestoreWriter(l).advance(Cursor.Preparing(before.cursor),1)).code,"conflict")
+      assertEquals(saved(l,h.id),Some(before))
+    }
   })}
   /** Install a supported historical state, then lend a storage-only substitution and its undo. */
   protected def changeHeldLeaf(a: SessionArchive,id: UUID): () => (() => Unit)
