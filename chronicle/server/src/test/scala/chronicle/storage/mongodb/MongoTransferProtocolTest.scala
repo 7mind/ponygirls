@@ -574,7 +574,12 @@ final class MongoTransferProtocolTest extends ServerSuite {
       open(db, seed).use { target => for {
         admitted <- prepare(pair.source, target, seed)
         error <- expect(pair.source.exporting(Single)(target.preflight(admitted._1, admitted._2, _)), Refusal.UnrepresentableStaging)
-        _ <- IO(assertEquals(error.kind, Some(Kind.Source)))
+        _ <- IO {
+          val installed = MongoTransfer.installedKinds(Single)
+          val firstDeferred = admitted._2.kinds.find(s => s.count > 0L && s.kind.id >= Kind.Source.id &&
+            s.kind != Kind.ValueBlock && !installed(s.kind)).get.kind
+          assertEquals(error.kind, Some(firstDeferred))
+        }
         state <- target.standing()
         _ <- IO(assert(state.isInstanceOf[TargetStanding.Empty]))
       } yield () }

@@ -542,7 +542,9 @@ private[mongodb] object MongoTransfer {
 
   private val installed: Vector[Bounds => MongoTransferKindSeam] = Vector(
     bounds => new MongoTransferRegistryImport(bounds),
+    bounds => new MongoTransferPublicationImport(bounds),
   )
+  private[mongodb] def installedKinds(bounds: Bounds): Set[Kind] = installed.iterator.flatMap(_(bounds).kinds).toSet
 
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
     open(endpoint, limits, config, bounds, seam, installed.map(_(bounds)))

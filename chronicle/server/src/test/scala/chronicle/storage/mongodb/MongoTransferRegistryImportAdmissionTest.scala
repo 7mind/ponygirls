@@ -113,7 +113,8 @@ final class MongoTransferRegistryImportAdmissionTest extends ServerSuite {
           def page(kind: Kind, after: Option[Cursor]) = requireUnchanged *> IO.pure(Page(Vector.empty, None))
           def fileWindow(file: FileId, offset: Long, length: Int) = requireUnchanged *> IO.pure(Vector.empty[Byte])
         }
-        _ <- Kind.values.toVector.filter(k => k.id >= Kind.Source.id && k.id < Kind.ValueBlock.id).traverse_ { k =>
+        installed = MongoTransfer.installedKinds(Wide)
+        _ <- Kind.values.toVector.filter(k => k.id >= Kind.Source.id && k.id < Kind.ValueBlock.id && !installed(k)).traverse_ { k =>
           val occupied = new KindAccumulator(k)
           records.iterator.filter(_.kind == k).toVector.sortBy(key)(using keyOrder).foreach(occupied.add)
           val summary = occupied.finish()
