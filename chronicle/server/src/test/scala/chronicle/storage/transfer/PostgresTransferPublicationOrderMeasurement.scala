@@ -114,7 +114,11 @@ object PostgresTransferPublicationOrderMeasurement {
     def origin(n: Int) = new UUID(0,n+1L)
     def passage(n: Int,p: Int) = new UUID(1,(n.toLong << 32) + p)
     def chunkFirst(n: Int): Long = (2L << 59)+(n.toLong << 32)
-    def slices(n: Int): Iterator[(Int,Int)] = (0 until n by 2048).iterator.map(lo => lo -> math.min(lo+2047,n-1))
+    val statementRows = 2048
+    def slices(n: Int): Iterator[(Int,Int)] = (0 until n by statementRows).iterator.map(lo => lo -> math.min(lo+statementRows-1,n-1))
+    // Keep the transaction shape and WAL durability. Split only a large planting statement.
+    def statements[A](batch: Seq[A])(count: A => Int): Seq[Seq[A]] =
+      if (batch.map(count).sum <= statementRows) Vector(batch) else batch.map(Vector(_))
     shape.indices.iterator.grouped(256).foreach { batch => f.db.transaction { c =>
       val values = batch.map(_ => "(?::uuid)").mkString(",")
       Sql.exec(c,s"""INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,retired)
@@ -132,18 +136,23 @@ object PostgresTransferPublicationOrderMeasurement {
     }}
     shape.iterator.zipWithIndex.flatMap((a,n) => slices(a.pieces).map((lo,hi) => (n,a.passages,lo,hi)))
       .grouped(4).foreach { batch => f.db.transaction { c =>
-        val values = batch.map(_ => "(?::uuid,?::bigint,?::int,?::int,?::int)").mkString(",")
-        val args = batch.flatMap((n,fan,lo,hi) => Vector[Sql.Param](origin(n),chunkFirst(n),fan,lo,hi))
-        val from = s"FROM (VALUES $values) AS v(g,start_id,fan,lo,hi) CROSS JOIN LATERAL pg_catalog.generate_series(v.lo,v.hi) q(i)"
+        val queries = statements(batch)((_,_,lo,hi) => hi-lo+1).map { part =>
+          val values = part.map(_ => "(?::uuid,?::bigint,?::int,?::int,?::int)").mkString(",")
+          val args = part.flatMap((n,fan,lo,hi) => Vector[Sql.Param](origin(n),chunkFirst(n),fan,lo,hi))
+          val from = s"FROM (VALUES $values) AS v(g,start_id,fan,lo,hi) CROSS JOIN LATERAL pg_catalog.generate_series(v.lo,v.hi) q(i)"
+          from -> args
+        }
         val id = "pg_catalog.lpad(pg_catalog.to_hex(v.start_id+i),32,'0')::uuid"
-        Sql.exec(c,s"INSERT INTO ch_chunks(id,generation,ordinal,value) SELECT $id,v.g,i,'{}'::jsonb $from",args*)
-        Sql.exec(c,s"INSERT INTO ch_problem_pieces(generation,chunk_id,piece_ordinal,passage_ordinal) SELECT v.g,$id,i,i%v.fan $from",args*)
+        queries.foreach((from,args) => Sql.exec(c,s"INSERT INTO ch_chunks(id,generation,ordinal,value) SELECT $id,v.g,i,'{}'::jsonb $from",args*))
+        queries.foreach((from,args) => Sql.exec(c,s"INSERT INTO ch_problem_pieces(generation,chunk_id,piece_ordinal,passage_ordinal) SELECT v.g,$id,i,i%v.fan $from",args*))
       }}
     passages().flatMap((n,p,count) => slices(count).map((lo,hi) => (n,p,lo,hi))).grouped(4).foreach { batch => f.db.transaction { c =>
-      val values = batch.map(_ => "(?::uuid,?::uuid,?::int,?::int)").mkString(",")
-      val args = batch.flatMap((n,p,lo,hi) => Vector[Sql.Param](origin(n),passage(n,p),lo,hi))
-      Sql.exec(c,s"""INSERT INTO ch_problem_spans(generation,passage_id,ordinal,message_id,message_position,start_byte,end_byte)
-        SELECT v.g,v.p,i,'fixture',i,0,1 FROM (VALUES $values) AS v(g,p,lo,hi) CROSS JOIN LATERAL pg_catalog.generate_series(v.lo,v.hi) q(i)""",args*)
+      statements(batch)((_,_,lo,hi) => hi-lo+1).foreach { part =>
+        val values = part.map(_ => "(?::uuid,?::uuid,?::int,?::int)").mkString(",")
+        val args = part.flatMap((n,p,lo,hi) => Vector[Sql.Param](origin(n),passage(n,p),lo,hi))
+        Sql.exec(c,s"""INSERT INTO ch_problem_spans(generation,passage_id,ordinal,message_id,message_position,start_byte,end_byte)
+          SELECT v.g,v.p,i,'fixture',i,0,1 FROM (VALUES $values) AS v(g,p,lo,hi) CROSS JOIN LATERAL pg_catalog.generate_series(v.lo,v.hi) q(i)""",args*)
+      }
     }}
   }
 
