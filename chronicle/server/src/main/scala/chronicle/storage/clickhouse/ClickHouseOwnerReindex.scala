@@ -161,7 +161,7 @@ private[clickhouse] final class ClickHouseOwnerReindex(catalog: IndexProfileCata
   }
   private def selection(view: ReadView, owner: String, current: OwnerTarget, indexingEpoch: Long): Selection = {
     val destination = catalog.preferred
-    val registered = view.getAll(Vector(Profile.name -> Profile.key(destination.profile), Space.name -> Space.key(destination.embedding.id)), Nil).rows
+    val registered = Reads.all(view, Vector(Profile.name -> Profile.key(destination.profile), Space.name -> Space.key(destination.embedding.id))).rows
     Check(registered(0).exists(ProfileRow.same(_, destination)) && registered(1).exists(SpaceRow.same(_, destination)),
       "unavailable", "index profile has no verified descriptor")
     new Selection(view, owner, current, destination.profile, indexingEpoch)

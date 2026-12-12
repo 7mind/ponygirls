@@ -250,7 +250,20 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     assertEquals(code(direct(storage, service, applied, plan)), "unauthorized")
   }}
 
-  test("status distinguishes activated completion, a still leased older revision, failure, and folded members") { ClickHouseFixture { fixture =>
+  test("an empty rebuild previews and applies when the registered destination descriptors fit only as separate reads") { ClickHouseFixture { fixture =>
+    start(fixture.storage())
+    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 4096L))
+    val narrow = fixture.storage(engine, config, limits)
+    val service = handler()
+    val request = UUID.randomUUID()
+    val plan = preview(narrow, service)
+    assertEquals((plan.heads, plan.replacements), (0L, 0L))
+    assertEquals(direct(narrow, service, request, plan), OwnerReindexOutcome(request, profile, 0L, 0L, 0L, 0L))
+    assertEquals(readStatus(narrow, service, request), ReindexStatusResult(request, profile, 0L, 0L, 0L, 0L, 0L))
+    assert(completed(narrow, service))
+  }}
+
+  test("status distinguishes activated and materialized completion, a still leased older revision, failure, and folded members") { ClickHouseFixture { fixture =>
     val storage = fixture.storage(); start(storage)
     val withLease = Fixtures.snapshot()
     val live = storage.ingest(owner, withLease)
@@ -294,11 +307,23 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     new ClickHouseOwnerMutations(storage, catalog).mutate(owner)(unit => assert(unit.purge(other.sessionId)))
     status(1, 1, 0, 0)
     storage.writing { view =>
+      view.put(CohortMemberRow.row(member.copy(completion = MemberWitness(Some(witness.root), None))))
+      view.delete(Gen.name, GenRow.key(other.sessionId, witness.root))
+    }
+    status(1, 1, 0, 0)
+    storage.writing { view =>
       val held = CohortRows.request(view, owner, request).get
       view.put(CohortRequestRow.row(held.copy(purgedComplete = 1L)))
       CohortRows.memberRows(member).foreach(row => view.delete(row.kind, row.key))
-      view.delete(Gen.name, GenRow.key(other.sessionId, witness.root))
     }
+    status(1, 1, 0, 0)
+    new ClickHouseOwnerMutations(storage, catalog).mutate(owner)(unit => assert(unit.purge(live.sessionId)))
+    storage.writing { view =>
+      val held = CohortRows.request(view, owner, request).get
+      view.put(CohortRequestRow.row(held.copy(purgedSuperseded = 1L)))
+      CohortRows.memberRows(members(older.jobId)).foreach(row => view.delete(row.kind, row.key))
+    }
+    assert(storage.reading(view => CohortRows.byRequest(view, owner, request).isEmpty))
     status(1, 1, 0, 0)
   }}
 
