@@ -16,7 +16,9 @@ private[mongodb] object MongoTransferArchiveImportProof {
   import MongoTransferArchiveImportValues.*
   import MongoTransferArchiveNative.*
 
-  final class Cut(val id: RevisionId, val origin: ArchiveOrigin, val messages: Int, val base: Int, val files: Vector[Record.RevisionFile],
+  private val RequestIdentityBytes = 40L
+
+  final class Cut(val id: RevisionId, val requestId: UUID, val origin: ArchiveOrigin, val messages: Int, val base: Int, val files: Vector[Record.RevisionFile],
     val prefix: Option[Prefix], val envelopeStage: Long, val envelopeWindows: Long) {
     var observedMessages: Messages = emptyMessages
     var messageStageBytes: Long = 0L
@@ -30,7 +32,7 @@ private[mongodb] object MongoTransferArchiveImportProof {
     }
   }
 
-  private final class Rows(source: ExportView, kind: Kind, bounds: Bounds) {
+  final class Rows(source: ExportView, kind: Kind, bounds: Bounds) {
     private var after = Option.empty[Cursor]
     private var rows = Iterator.empty[Record]
     private var exhausted = false
@@ -162,8 +164,8 @@ private[mongodb] object MongoTransferArchiveImportProof {
         // Hash the full SHA state proof: the logical cut keeps no pending raw bytes.
         val prefix = row.prefix.map(p => p.copy(rawState = Digest.hash(p.rawState).bytes))
         val windows = windowCharge(row, ValueField.Envelope, row.envelope)
-        val cut = new Cut(row.id, row.origin, row.messages, base, parts, prefix, stageBytes(row), windows)
-        charge(row, 400L, 304L + (if (windows > 0) 192L else 0L))
+        val cut = new Cut(row.id, request.requestId, row.origin, row.messages, base, parts, prefix, stageBytes(row), windows)
+        charge(row, 400L + RequestIdentityBytes, 304L + (if (windows > 0) 192L else 0L))
         cuts.put(row.id, cut)
         group += cut
         lastRevision = Some(cut)

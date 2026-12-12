@@ -50,6 +50,9 @@ private[mongodb] object MongoTransferArchiveImportRows {
     case Some(_) => Some(prefix(in.nested("prefix")))
     case None => throw MongoFailure.stored(Scratch, "prefix")
   }
+  private def base(b: UploadBase): BsonDocument = Doc("messages" -> Doc.int(b.messageCount), "raw" -> Doc.long(b.rawBytes),
+    "records" -> Doc.int(b.recordCount), "bytes" -> Doc.long(b.messageBytes), "fragments" -> Doc.long(b.fragmentCount))
+  private def base(in: Stored): UploadBase = UploadBase(in.int("messages"), in.long("raw"), in.int("records"), in.long("bytes"), in.long("fragments"))
   private def bad(kind: Kind): Nothing = throw TransferFailure(Refusal.InvalidRecord, Some(kind))
 
   def stage(row: Record): BsonDocument = row match {
@@ -66,6 +69,15 @@ private[mongodb] object MongoTransferArchiveImportRows {
       "path" -> Doc.text(r.path), "prefix" -> ref(r.prefix))
     case r: Record.File => Doc("file" -> file(r.id), "length" -> ref(r.length))
     case r: Record.FileBlock => Doc("file" -> file(r.file), "offset" -> Doc.long(r.offset), "bytes" -> Doc.bytes(r.bytes.toArray))
+    case r: Record.IngestReceipt => Doc("owner" -> Doc.text(r.owner), "sourceKey" -> Doc.text(r.sourceKey), "request" -> uuid(r.request),
+      "digest" -> Doc.text(r.digest), "result" -> datum(r.result))
+    case r: Record.TerminalUpload => Doc("upload" -> uuid(r.upload), "owner" -> Doc.text(r.owner), "sourceKey" -> Doc.text(r.sourceKey),
+      "request" -> uuid(r.request), "attempt" -> Doc.int(r.attempt), "source" -> uuid(r.session), "epoch" -> uuid(r.epoch), "append" -> Doc.flag(r.append),
+      "declaration" -> datum(r.declaration), "digest" -> Doc.text(r.declarationDigest), "base" -> base(r.base), "end" -> prefix(r.end),
+      "parts" -> Doc.int(r.parts), "max" -> Doc.int(r.maxRecordIndex), "terminal" -> Doc.int(r.terminal.ordinal), "receipt" -> Doc.optional(r.receipt)(datum),
+      "failure" -> Doc.optional(r.failure)(Doc.text), "expires" -> Doc.text(r.expiresAt.toString), "ended" -> Doc.text(r.terminalAt.toString))
+    case r: Record.UploadPart => Doc("upload" -> uuid(r.upload), "position" -> Doc.int(r.position), "digest" -> Doc.text(r.sha256),
+      "messages" -> Doc.int(r.messageEnd), "raw" -> Doc.long(r.rawEnd), "records" -> Doc.int(r.recordEnd))
     case _ => bad(row.kind)
   }
   def restore(kind: Kind, document: BsonDocument): Record = {
@@ -82,6 +94,13 @@ private[mongodb] object MongoTransferArchiveImportRows {
         in.text("path"), ref(in.nested("prefix")))
       case Kind.File => Record.File(file(in.nested("file")), ref(in.nested("length")))
       case Kind.FileBlock => Record.FileBlock(file(in.nested("file")), in.long("offset"), in.bytes("bytes").toVector)
+      case Kind.IngestReceipt => Record.IngestReceipt(in.text("owner"), in.text("sourceKey"), uuid(in, "request"), in.text("digest"), datum(in.nested("result"), kind))
+      case Kind.TerminalUpload => Record.TerminalUpload(uuid(in, "upload"), in.text("owner"), in.text("sourceKey"), uuid(in, "request"), in.int("attempt"),
+        uuid(in, "source"), uuid(in, "epoch"), in.flag("append"), datum(in.nested("declaration"), kind), in.text("digest"), base(in.nested("base")), prefix(in.nested("end")),
+        in.int("parts"), in.int("max"), Terminal.values.lift(in.int("terminal")).getOrElse(bad(kind)),
+        Option(in.document.get("receipt")).map(v => if (v.isNull) None else Some(datum(in.nested("receipt"), kind))).getOrElse(bad(kind)),
+        in.textOption("failure"), Instant.parse(in.text("expires")), Instant.parse(in.text("ended")))
+      case Kind.UploadPart => Record.UploadPart(uuid(in, "upload"), in.int("position"), in.text("digest"), in.int("messages"), in.long("raw"), in.int("records"))
       case _ => bad(kind)
     } catch { case _: MongoFailure | _: IllegalArgumentException | _: java.time.DateTimeException => bad(kind) }
   }
