@@ -322,6 +322,7 @@ object ChronicleKinds {
 
   val Continue: Kind = kind("continue", List(Id("source"), Id("job"), Id("run")), "predecessor job and run", "", "ch_run_continuations", "A3-4")
   val SpaceChange: Kind = kind("spacechange", List(Number("sequence", 19)), "change profile, space, time and counts", "", "ch_embedding_space_changes", "A3-4")
+  val PartPosition: Kind = kind("partposition", List(Fixed(List("parts"))), "last inspected checkpoint key", "", "embedding part retirement position", "A3")
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
   val All: Vector[Kind] = Vector(FileRoot, FileObject, FileSpan, FileObserved, FileOrphan, FileOwned) ++
@@ -331,6 +332,7 @@ object ChronicleKinds {
     PubTag, LTag, GCount, Producer, Retire, Reindex, ReindexLatest, CohortMember, CohortRun, CohortSource, PinRetirement, RetirementGuard, RetirementTicket, Collector, Layout, AccountFence) ++
     Vector(UploadPurge)
     ++ Vector(Continue, SpaceChange)
+    ++ Vector(PartPosition)
 
   val AccountFenceKey: String = AccountFence.key("account")
   val LayoutKey: String = Layout.key("chronicle")

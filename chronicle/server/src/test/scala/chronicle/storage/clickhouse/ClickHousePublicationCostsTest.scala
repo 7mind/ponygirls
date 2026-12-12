@@ -63,6 +63,8 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
   private val floor = ClickHouseFixture.Floor
   private val clock = ClickHouseFixture.Clock
   private val ticketScan = List("opening read", "statement: a page of rows", floor)
+  private val claimPartProbe = List("opening read", "range of ch.ckpt")
+  private val maintenancePartProbe = List("opening read", "key of ch.partposition", "range of ch.ckpt")
   /** A unit that records the stages of the part staged before it. */
   private val recording = reads ++ List("key of engine.floor", "block", "read-back")
   /** The record of a part of pieces that have tags: it reads the staged generation's counts of the tags it changes. */
@@ -105,9 +107,9 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     // put and the staged change deleted.
     val last = slots(fixture)
     assertEquals((last - 3 to last).map(rowsOf(fixture, _)).toList, List(1L, 5L, 6L, 22L))
-    cost("retire, nothing to retire", List("opening read", "statement: a page of rows", floor) ++ ticketScan)(storage.retire(claim))
+    cost("retire, nothing to retire", List("opening read", "statement: a page of rows", floor) ++ ticketScan ++ claimPartProbe)(storage.retire(claim))
     cost("sweepStaged, nothing staged", List("opening read", "statement: a page of rows", floor, "opening read", "statement: a page of rows", floor) ++ ticketScan)(storage.maintenance.sweepStaged.unsafeRunSync())
-    cost("the maintenance's retire, nothing to retire", List("opening read", "statement: a page of rows", floor) ++ ticketScan)(storage.maintenance.retire.unsafeRunSync())
+    cost("the maintenance's retire, nothing to retire", List("opening read", "statement: a page of rows", floor) ++ ticketScan ++ maintenancePartProbe)(storage.maintenance.retire.unsafeRunSync())
     // The reads of the generation, each with the read's last step (an opening read alone while the head did not move).
     val session = claim.sessionId
     val pinned = reads ++ List("key of ch.gen", "key of ch.pinretirement")
@@ -177,7 +179,8 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     assert(worker(new ForwardingArchive(storage) { override def retire(claim: Claim): Unit = () }).once.unsafeRunSync())
     seam.units.clear()
     val (retired, milliseconds) = timed(sent(wire)(storage.maintenance.retire.unsafeRunSync()))
-    assertEquals(retired, List("opening read", "statement: a page of rows", floor, "opening read", "several reads", "statement: parts that name vectors", floor, "block", "read-back") ++ ticketScan)
+    assertEquals(retired, List("opening read", "statement: a page of rows", floor, "opening read", "several reads", "statement: parts that name vectors", floor, "block", "read-back") ++ ticketScan ++ maintenancePartProbe ++
+      List("several reads", "several reads", "statement: SELECT donor, seen, measured, admitted, ", floor, "block", "read-back"))
     println(s"chronicle-clickhouse cost: the maintenance's retire, one replaced lineage of ${units(Units.Retire).size} unit: ${retired.size}: ${retired.mkString(", ")}; $milliseconds ms (load $load)")
     // A staged generation whose job ended: the sweep's unit, and the unit that removes its recorded parts.
     val stopped = storage.ingest("b", request(dense(70)))

@@ -119,7 +119,10 @@ abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSui
     test(s"BG/GoodCommunication: actual HTTP passage retries ${if(exhaust) "exhaust five" else "only the truncated window"} without recomputing embedded prefixes") { withArchive { (config,catalog,delegate,_) =>
       val archive=new Recording(delegate); val request=source((0 until 160).map(i => s"A substep $i").toList); archive.ingest("a",request)
       val embedding=new Embeddings; val requests=ListBuffer.empty[Json]
-      val clock=new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO])
+      // A successful publication can outlast the telemetry window. This case checks accounting, not expiry.
+      val clock=if(exhaust) new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]) else new ModelTelemetryClock {
+        def read: IO[ModelTelemetryTime] = IO.pure(ModelTelemetryTime(0L,java.time.Instant.EPOCH))
+      }
       val store=ModelTelemetry.make(clock).unsafeRunSync()
       val admission=ModelAdmission.make(config.indexing).unsafeRunSync()
       val app: HttpApp[IO]=cats.data.Kleisli { req => req.as[String].map { body =>

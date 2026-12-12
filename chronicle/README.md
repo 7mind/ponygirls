@@ -2301,6 +2301,34 @@ unbuilt, and the store remains unselectable. The older inventory below predates 
 `LVer` locates versions above zero: rows are removed only after generation retirement or during lineage purge,
 so a missing row for a live published generation above the root is corruption outside this guarantee.
 
+**Ended-run embedding parts (ClickHouse).** The worker unlinks only its claim's run after the switch, separately
+from lineage and cohort cleanup. Maintenance visits all jobs with a durable wrapping checkpoint cursor (32 keys
+per unit, up to eight steps per pass). Both use the writer's head: a missing or inconsistent job/source, a Failed
+head, or a Queued or Running holder of the same run (even if its lease expired) is not evidence that a run ended.
+Only the part, its exact stage-qualified hash posting if named, and its ended inbound embedding references go.
+Annotation, published content/vectors and epochs stay. Purge owns the retained rows of a purged source. The staged
+value is unnamed, not physically deleted by retirement.
+
+The native key is a holder address, so each writer page with eligible work scans `CkRef` at its fenced head,
+grouping exact inbound edges by donor before applying result limits. A donor beyond 4,096 edges or 4 MiB of
+measured reference metadata (or the engine's smaller safe answer bound) is refused whole, without using other
+donors' result budget. Fitting groups beyond the cumulative page budget are revisited, never treated as empty.
+The query asks ClickHouse to throw at its 131,072 native rows, 64 MiB read or 96 MiB memory guards. Up to 512 job/source proof keys and 8 MiB
+of proof and checkpoint metadata are charged separately. The engine's statement and unit deadlines and commit
+budget still apply. The limit per deletion unit is 500 tombstones, in
+addition to the commit header and a cursor change when needed, both charged to the engine. A direct nonfit raises
+`UnitTooLarge`; background maintenance warns with safe coordinates and the limiting meter, advances separately
+past a refused group, and continues. It never splits a group or uses a reverse index.
+
+In one owned-server run, two parts of one completed job each staged one small value row and had a hash posting.
+Edges came from one older run of that job. That census had 997 reference rows (904,279 measured bytes). The fitting
+498-edge group committed in 384 ms at one-minute load 75.92: 502 versions including header and cursor reset,
+313,711 measured bytes and 207,815 wire bytes. A 499-edge group needed 501 tombstones and refused in 238 ms
+(`part-delete-rows`), with no block and all rows intact. The pass logged it, removed the fitting group, and reached
+index collection. These are measurements of this shape, not archive capacity or timing guarantees. The complete
+embedding-part contract leg awaits the joined second-space start implementation. A hardening review of the importers
+is owed before any production transfer; production stays on PostgreSQL.
+
 **ClickHouse owner rebuild, mass retry and same-space profile switch.** The adapter implements these operations;
 serving selection remains refused. Browser previews and cohort status judge credentials in their read snapshot. An apply
 judges credentials before it looks up the digest-bound receipt, reselects inside its writer if it executes, and

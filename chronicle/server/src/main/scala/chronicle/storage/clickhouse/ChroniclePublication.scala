@@ -555,5 +555,6 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
   def retire(claim: Claim): Unit = {
     retiring.left(claim.sessionId, RetireRow.Lineage)
     retiring.cohorts(Some(claim.sessionId))
+    retiring.embeddingParts(Some(claim))
   }
 }

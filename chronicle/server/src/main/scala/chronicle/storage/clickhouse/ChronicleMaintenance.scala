@@ -31,6 +31,12 @@ import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadLimits, ReadView,
 private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, bytes: Long) {
   import ChronicleKinds.*
   require(bound >= 1, "a unit of the maintenance changes at least one row")
+  private val parts = new ClickHousePartRetiring(storage, bound)
+  def embeddingParts(claim: Option[chronicle.Claim]): Unit = claim match {
+    case Some(of) => parts.claim(of)
+    case None => parts.pass()
+  }
+
   private def entries(prefix: String): Vector[Retirement] = storage.reading { view =>
     Paged.all(view, SnapshotTable("retirements", Retire.name, prefix), "body", bytes, None) { row =>
       RetireRow.value(Row(Retire.name, row.text("key"), row.text("body"), Columns.empty))
@@ -131,6 +137,7 @@ private[clickhouse] final class ClickHouseMaintenance(retiring: Retiring, purged
   def retire: IO[Unit] = IO.blocking {
     retiring.all(RetireRow.Lineage)
     retiring.cohorts(None)
+    retiring.embeddingParts(None)
   }
   // This store's Chronicle writes do not reach the shared retrieval index yet.
   def collectIndex: IO[Unit] = IO.unit
