@@ -1,0 +1,108 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.api.*
+import java.util.UUID
+
+final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with ClickHouseContentFixtures {
+  import ChronicleKinds.*
+
+  private def claimed(storage: ClickHouseStorage, owner: String): Claim =
+    storage.claim(IndexProfileCatalog.current(config).knownProfiles, ClaimScope.Owner(owner), 300).get
+
+  private def root(storage: ClickHouseStorage, owner: String): (StoredSource, StoredGeneration) = {
+    val receipt = storage.ingest(owner, PublicationFixtures.request(PublicationFixtures.long(3)))
+    val claim = claimed(storage, owner)
+    assert(storage.publishProblems(claim, new SyntheticRows(claim, 1, 2, config.embedding.dimensions)))
+    val src = source(storage, receipt.sessionId)
+    val gen = storage.reading(_.get(Gen.name, GenRow.key(src.id, src.published.get.generation)).map(GenRow.value)).get
+    src -> gen
+  }
+
+  test("a published flat pin round-trips through the source and still resolves its own batches after an append") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val (src, gen) = root(storage, "a")
+    val before = storage.pageChunks("a", src.id, 0, 100, None)
+    assert(before.chunks.nonEmpty)
+    val flat = PublishedGeneration.Flat(gen.id, gen.revision)
+    storage.writing { view =>
+      view.delete(LVer.name, LVer.key(gen.lineage, gen.version.get))
+      Points.kinds.foreach(k => view.delete(LSeg.name, LSegRow.key(Segment(gen.lineage, k, 0, (0, 0L), Points.Open, gen.id, Segment.Open))))
+      view.put(GenRow.row(gen.copy(version = None)))
+      view.put(SrcRow.row(src.copy(published = Some(flat))))
+    }
+    val reopened = started(fixture, fixture.engine())
+    val request = store(reopened).headSnapshot("a", src.id)
+    reopened.ingest("a", PublicationFixtures.request(request.messages :+ PublicationFixtures.context(request.messages.size), Some(request.source), gen.revision))
+    val advanced = source(reopened, src.id)
+    assert(advanced.head > gen.revision)
+    assertEquals(advanced.published, Some(flat))
+    assertEquals(reopened.pageChunks("a", src.id, 0, 100, None), before)
+  }}
+
+  private def outcome(work: => Boolean): Either[(StorageFailureClass, Option[String]), Boolean] = try Right(work) catch {
+    case failure: StorageFailure => Left(failure.failureClass -> failure.state)
+  }
+  private val invalid = Left(StorageFailureClass.Fault -> Some("stored-row"))
+
+  test("a root switch seeing another source's pointer cannot queue retirement of that source's vectors and tags") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val (foreign, gen) = root(storage, "b")
+    val receipt = storage.ingest("a", Fixtures.snapshot())
+    val claim = claimed(storage, "a")
+    val a = source(storage, receipt.sessionId)
+    val gate = new UnitGate
+    val writer = fixture.storage(fixture.engine(), config, fixture.limits, gate)
+    var head = -1L
+    gate.before = name => if (name == Units.PublishSwitch) {
+      storage.writing(_.put(SrcRow.row(a.copy(published = foreign.published))))
+      head = slots(fixture)
+    }
+    val job = jobOf(storage, claim.jobId)
+    def holdings = storage.reading { view =>
+      val pieces = view.range(Batch.page(gen.lineage, GenerationRows.Kind.Piece.sql)(None, 100)).map(BatchRow.value)
+      pieces -> TagCounts.all(view, LTag, gen.lineage)
+    }
+    val held = holdings
+    assert(held._1.exists(_.second.nonEmpty) && held._2.nonEmpty)
+    val switched = outcome(writer.publishProblems(claim, new SyntheticRows(claim, 1, 2, config.embedding.dimensions)))
+    val after = slots(fixture)
+    val queued = storage.reading(_.range(Retire.page(a.id)(None, 10)))
+    storage.maintenance.retire.unsafeRunSync()
+    assertEquals((switched, after - head, queued.size, holdings == held), (invalid, 0L, 0, true))
+    assertEquals(source(storage, a.id).published, foreign.published)
+    assertEquals(jobOf(storage, job.id), job)
+  }}
+
+  test("an incremental switch rejects an absent parent generation even when its latest-version row and pointer survive") { ClickHouseFixture { fixture =>
+    import PublicationFixtures.*
+    val storage = started(fixture)
+    def once(archive: SessionArchive) = ModelFixtures.worker(archive, new Scripted, new Vectors, config, new WorkerLog().logger).once.unsafeRunSync()
+    val receipt = storage.ingest("a", request(long(150)))
+    assert(once(storage))
+    val prior = source(storage, receipt.sessionId).published.get
+    val next = storage.ingest("a", request(long(260), Some(store(storage).headSnapshot("a", receipt.sessionId).source), prior.revision))
+    val gate = new UnitGate
+    val (engine, wire) = fixture.recorded()
+    val writer = fixture.storage(engine, config, fixture.limits, gate)
+    var from = 0
+    var head = -1L
+    gate.before = name => if (name == Units.PublishSwitch) {
+      from = wire.requests.size
+      storage.writing(_.delete(Gen.name, GenRow.key(receipt.sessionId, prior.generation)))
+      head = slots(fixture)
+    }
+    var observed = Option.empty[(Option[UUID], Either[(StorageFailureClass, Option[String]), Boolean], Long, JobState)]
+    assert(once(new ForwardingArchive(storage) {
+      override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = {
+        val result = outcome(writer.publishProblems(claim, rows))
+        println(s"incremental switch: ${wire.requests.drop(from).map(ClickHouseFixture.named).mkString(", ")}")
+        observed = Some((rows.parent.map(_.generation), result, slots(fixture) - head, jobOf(storage, next.jobId).state))
+        false
+      }
+    }))
+    assertEquals(observed, Some((Some(prior.generation), invalid, 0L, JobState.Running)))
+    assertEquals(source(storage, receipt.sessionId).published, Some(prior))
+  }}
+}
