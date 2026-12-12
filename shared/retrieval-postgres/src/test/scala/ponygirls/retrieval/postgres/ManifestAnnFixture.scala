@@ -31,17 +31,28 @@ object ManifestAnnFixture {
       require(vectors.map(_._2).sum==end-start && vectors.forall(_._1!=null) && (!repeated || vectors.size==1),
         "raw fixture must address exactly its new vector rows")
       ManifestAnnIntern.ensureEntries(c,ns,profile,space,vectors.iterator.map((v,_) => VectorText(v)).toVector)
-      require(exec(c,s"""WITH addressed AS MATERIALIZED (
-          SELECT slot,vector_send(embedding) AS bits FROM pony_retrieval_mf_pieces
-          WHERE namespace=? AND part=? AND slot>=? AND slot<?
-        ), resolved AS MATERIALIZED (
-          SELECT a.slot,e.id FROM addressed a CROSS JOIN LATERAL (
-            SELECT id FROM $Entries WHERE namespace=? AND profile=? AND space=?
-              AND digest=sha256(a.bits) AND vector_send(embedding)=a.bits OFFSET 0
-          ) e
-        ) UPDATE pony_retrieval_mf_pieces p SET $EntryId=e.id FROM resolved e
-          WHERE p.namespace=? AND p.part=? AND p.slot=e.slot""",
-        ns,part,start,end,ns,profile,space,ns,part)==end-start,"raw fixture ANN binding or bytes do not match")
+      val changed=if(repeated) {
+        // Resolve the one key once. Every target must still match its bytes, not just its digest.
+        exec(c,s"""WITH chosen AS MATERIALIZED (
+            SELECT id,vector_send(embedding) AS bits FROM $Entries
+            WHERE namespace=? AND profile=? AND space=? AND digest=sha256(vector_send(?::vector))
+          ) UPDATE pony_retrieval_mf_pieces p SET $EntryId=e.id FROM chosen e
+            WHERE p.namespace=? AND p.part=? AND p.slot>=? AND p.slot<? AND vector_send(p.embedding)=e.bits""",
+          ns,profile,space,VectorText(vectors.head._1),ns,part,start,end)
+      } else {
+        exec(c,s"""WITH addressed AS MATERIALIZED (
+            SELECT slot,vector_send(embedding) AS bits FROM pony_retrieval_mf_pieces
+            WHERE namespace=? AND part=? AND slot>=? AND slot<?
+          ), resolved AS MATERIALIZED (
+            SELECT a.slot,e.id FROM addressed a CROSS JOIN LATERAL (
+              SELECT id FROM $Entries WHERE namespace=? AND profile=? AND space=?
+                AND digest=sha256(a.bits) AND vector_send(embedding)=a.bits OFFSET 0
+            ) e
+          ) UPDATE pony_retrieval_mf_pieces p SET $EntryId=e.id FROM resolved e
+            WHERE p.namespace=? AND p.part=? AND p.slot=e.slot""",
+          ns,part,start,end,ns,profile,space,ns,part)
+      }
+      require(changed==end-start,"raw fixture ANN binding or bytes do not match")
     }
   }
 }
