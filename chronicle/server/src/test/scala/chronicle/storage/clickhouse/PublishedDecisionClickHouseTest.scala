@@ -1,0 +1,5 @@
+package chronicle.storage.clickhouse
+
+import chronicle.PublishedDecisionContract
+
+final class PublishedDecisionClickHouseTest extends PublishedDecisionContract(ClickHouseAdapter)
