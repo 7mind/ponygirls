@@ -219,7 +219,7 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     assertEquals(rows(fixture, PieceDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000003"), "value" -> text(encoded.noSpaces), "cost" -> Doc.long(ReadBudget.bytes(Json.obj("value" -> encoded))),
       "passage" -> Doc.int(2), "position" -> Doc.int(9))))
     val info = PassageInfo(pid, 2, "passage 2", List("p", "t2"), PassagePoint("m1", 0, 0), PassagePoint("m2", 1, 7), 70L, 4L, 3L)
-    assertEquals(rows(fixture, PassageDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000002"), "pid" -> text(pid.toString), "value" -> text(Wire.encode(PassageInfo.codecJson, info).noSpaces))))
+    assertEquals(rows(fixture, PassageDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000002"), "pid" -> text(pid.toString), "initial" -> text(closed.initialSummary), "value" -> text(Wire.encode(PassageInfo.codecJson, info).noSpaces))))
     assertEquals(rows(fixture, SpanDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000002/0000000000000000012"),
       "value" -> text(Wire.encode(PassageSourceSpan.codecJson, PassageSourceSpan("m7", 5, 100, 164)).noSpaces))))
     val stored = rows(fixture, PieceDocs.collection).map(Stored(PieceDocs.collection.name, _)).head

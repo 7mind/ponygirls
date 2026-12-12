@@ -2,6 +2,7 @@ package chronicle.storage.mongodb
 
 import baboon.runtime.shared.BaboonJsonCodec
 import chronicle.{DomainError, GenerationRows, ProblemRows, StagedGeneration, StagedPhase, StorageFailure, Wire}
+import chronicle.storage.transfer.Manifest
 import com.mongodb.client.model.{Aggregates, Filters}
 import java.util.UUID
 import org.bson.{BsonArray, BsonDocument, BsonInt32, BsonInt64, BsonValue}
@@ -45,7 +46,7 @@ private[mongodb] object PublicationRows {
 /** The last point that a recorded part of a staged generation added of each kind of row: a repeat's part writes the
   * points above it and no other. -1 where no part added a row of the kind; the point of a span is its passage's
   * ordinal and its own. */
-private[mongodb] final case class Last(passage: Long, spanMajor: Int, span: Long, piece: Long) {
+private[mongodb] final case class Last(passage: Long, spanMajor: Int, span: Long, piece: Long, context: Long = -1L) {
   def spanPoint: Points.Point = (spanMajor, span)
 }
 private[mongodb] object Last {
@@ -66,6 +67,7 @@ private[mongodb] object Last {
   * @param invalid embedding parts of the run were discarded while its pieces were being staged: the recorded pieces
   *                are removed and written again from the first step
   * @param last for each kind of row the last point that a recorded part of the run added
+  * @param openings the original payloads of opened passages not yet closed by a recorded part
   * @param open the passages that were open when the last recorded part ended, each with its ordinal: a passage's
   *             row is written when it closes, and the spans that a later step releases of one that opened in an
   *             earlier step name it by its id alone
@@ -75,7 +77,8 @@ private[mongodb] object Last {
   * @param abandoned no run continues it: its job's next start or the maintenance deletes it
   * @param rev the revision of the document, which every unit that changes it advances */
 private[mongodb] final case class StoredStaging(job: UUID, run: UUID, generation: UUID, source: UUID, lineage: UUID, parent: Option[UUID], horizon: Int, phase: StagedPhase, step: Int,
-  counts: Option[ProblemRows.Counts], invalid: Boolean, last: Last, open: Vector[(UUID, Int)], rewritten: Vector[Long], rows: Boolean, described: Boolean, abandoned: Boolean, rev: Long) {
+  counts: Option[ProblemRows.Counts], invalid: Boolean, last: Last, open: Vector[(UUID, Int)], rewritten: Vector[Long], rows: Boolean, described: Boolean, abandoned: Boolean, rev: Long,
+  openings: Vector[PassageDocs.Opening] = Vector.empty) {
   /** The staged generation as the publication's rules read it. */
   def point: StagedGeneration = StagedGeneration(generation, phase, step, counts, invalid, lineageTags = parent.isEmpty, parent, Some(horizon))
 }
@@ -91,7 +94,8 @@ private[mongodb] final case class StoredStaging(job: UUID, run: UUID, generation
   * | `phase` | text | `Passages` or `Pieces` |
   * | `counts` | array of three int, or null | the publication's steps, passages and pieces |
   * | `invalid`, `rows`, `described`, `abandoned` | flag | [[StoredStaging]] |
-  * | `last` | document | `passage` long, `spanMajor` int, `span` long, `piece` long ([[Last]]) |
+  * | `last` | document | `passage` long, `spanMajor` int, `span` long, `piece` long, and `context` long once recorded ([[Last]]) |
+  * | `openings` | array, optional | the original passage payloads held until closure |
   * | `open` | array of {`id` text, `ordinal` int} | the passages open after the last recorded part |
   * | `rewritten` | array of long | the first pieces of the windows before the parent's cut that it wrote again |
   * | `rev` | long | the document's revision |
@@ -105,13 +109,18 @@ private[mongodb] object StagedDocs {
     * neither switched nor was deleted, which is one or two. */
   val OfJob = 64
   def key(job: UUID, run: UUID): String = Keys.of(Keys.id(job), Keys.id(run))
-  def document(staging: StoredStaging): BsonDocument = Doc("_id" -> Doc.text(key(staging.job, staging.run)), "generation" -> Doc.text(staging.generation.toString),
+  def document(staging: StoredStaging): BsonDocument = {
+    val row = Doc("_id" -> Doc.text(key(staging.job, staging.run)), "generation" -> Doc.text(staging.generation.toString),
     Source -> Doc.text(staging.source.toString), "lineage" -> Doc.text(staging.lineage.toString), "parent" -> Doc.optional(staging.parent)(parent => Doc.text(parent.toString)),
     "horizon" -> Doc.int(staging.horizon), "phase" -> Doc.text(staging.phase.toString), "step" -> Doc.int(staging.step),
     "counts" -> Doc.optional(staging.counts)(counts => Doc.array(List(counts.steps, counts.passages, counts.pieces).map(Doc.int))), "invalid" -> Doc.flag(staging.invalid),
-    "last" -> Doc("passage" -> Doc.long(staging.last.passage), "spanMajor" -> Doc.int(staging.last.spanMajor), "span" -> Doc.long(staging.last.span), "piece" -> Doc.long(staging.last.piece)),
+    "last" -> Doc((Vector("passage" -> Doc.long(staging.last.passage), "spanMajor" -> Doc.int(staging.last.spanMajor), "span" -> Doc.long(staging.last.span), "piece" -> Doc.long(staging.last.piece)) ++
+      Option.when(staging.last.context >= 0)("context" -> Doc.long(staging.last.context)))*),
     "open" -> Doc.array(staging.open.map((id, ordinal) => Doc("id" -> Doc.text(id.toString), "ordinal" -> Doc.int(ordinal)))), "rewritten" -> Doc.array(staging.rewritten.map(Doc.long)),
     "rows" -> Doc.flag(staging.rows), "described" -> Doc.flag(staging.described), "abandoned" -> Doc.flag(staging.abandoned), "rev" -> Doc.long(staging.rev))
+    if (staging.openings.nonEmpty) row.put("openings", Doc.array(staging.openings.map(PassageDocs.openingDocument)))
+    row
+  }
   /** The staged generation that a document of the collection holds. */
   def staging(document: BsonDocument): StoredStaging = {
     import PublicationRows.*
@@ -127,8 +136,10 @@ private[mongodb] object StagedDocs {
     val last = stored.nested("last")
     StoredStaging(key(0), key(1), id(collection, stored, "generation"), id(collection, stored, Source), id(collection, stored, "lineage"), idOption(collection, stored, "parent"),
       stored.int("horizon"), StagedPhase.values.find(_.toString == stored.text("phase")).getOrElse(broken(collection, "phase")), stored.int("step"), counts, stored.flag("invalid"),
-      Last(last.long("passage"), last.int("spanMajor"), last.long("span"), last.long("piece")), documents(collection, stored, "open").map(open => id(collection, open, "id") -> open.int("ordinal")),
-      longs(collection, stored, "rewritten"), stored.flag("rows"), stored.flag("described"), stored.flag("abandoned"), stored.long("rev"))
+      Last(last.long("passage"), last.int("spanMajor"), last.long("span"), last.long("piece"),
+        if (last.document.containsKey("context")) last.long("context") else -1L), documents(collection, stored, "open").map(open => id(collection, open, "id") -> open.int("ordinal")),
+      longs(collection, stored, "rewritten"), stored.flag("rows"), stored.flag("described"), stored.flag("abandoned"), stored.long("rev"),
+      if (document.containsKey("openings")) documents(collection, stored, "openings").map(PassageDocs.opening) else Vector.empty)
   }
   /** The staged generation of the run `run` of the job `job`, in the unit's state. */
   def get(unit: ReadUnit, job: UUID, run: UUID): Option[StoredStaging] = collection.in(unit).get(key(job, run)).map(staging)
@@ -156,7 +167,15 @@ private[mongodb] object StagedDocs {
 }
 
 /** A version of a lineage: its generation, and the run and the job that published it. */
-private[mongodb] final case class StoredVersion(lineage: UUID, version: Int, generation: UUID, run: UUID, job: UUID)
+private[mongodb] final case class StoredVersion(lineage: UUID, version: Int, generation: UUID, publishingRun: Option[UUID], publishingJob: Option[UUID]) {
+  def coordinates: Option[(UUID, UUID)] = publishingJob.flatMap(id => publishingRun.map(id -> _))
+  def run: UUID = publishingRun.getOrElse(PublicationRows.broken(GenerationDocs.collection, "run"))
+  def job: UUID = publishingJob.getOrElse(PublicationRows.broken(GenerationDocs.collection, "job"))
+}
+private[mongodb] object StoredVersion {
+  def apply(lineage: UUID, version: Int, generation: UUID, run: UUID, job: UUID): StoredVersion =
+    StoredVersion(lineage, version, generation, Some(run), Some(job))
+}
 
 /** A generation as the store keeps it, without its cut ([[GenerationDocs.cut]]).
   *
@@ -165,20 +184,33 @@ private[mongodb] final case class StoredVersion(lineage: UUID, version: Int, gen
   * it is a published generation, and stays one for the views that name it when a later switch replaces it. Nothing
   * else changes a published generation but the marks `format` and `retired`.
   *
-  * @param format the passage format it was published in; a version of a lineage after its root has
+  * @param format the nullable passage format it was published in; a version of a lineage after its root has
   *               `GenerationRows.lineageFormat`
   * @param passages its count of passages, and `pieces` of pieces: of everything that it holds
-  * @param version its version of its lineage, from its switch on; None while it is staged
+  * @param version its version of its lineage, absent while staged or for a flat publication
   * @param parent the published generation that it continues; None for a root
   * @param retired an explicit rebuild retired it: a view of it is refused
   * @param held what it holds, from its switch on ([[Held]]) */
-private[mongodb] final case class StoredGeneration(id: UUID, source: UUID, profile: String, format: String, lineage: UUID, run: UUID, job: UUID, revision: Int, passages: Int, pieces: Int,
-  version: Option[Int], parent: Option[UUID], retired: Boolean, held: Option[Held]) extends ViewedGeneration {
+private[mongodb] final case class StoredGeneration(id: UUID, source: UUID, profile: String, format: String | Null, lineageId: Option[UUID], publishingRun: Option[UUID],
+  publishingJob: Option[UUID], revision: Int, passages: Int, pieces: Int, version: Option[Int], parent: Option[UUID], retired: Boolean, held: Option[Held]) extends ViewedGeneration {
+  /** A flat singleton may use its own UUID in a serving projection. It still has no wire lineage. */
+  def lineage: UUID = lineageId.getOrElse(id)
+  def flat: Boolean = version.isEmpty && held.nonEmpty && parent.isEmpty && lineageId.forall(_ == id)
+  def published: Boolean = flat || (held.nonEmpty && version.exists(_ >= 0) && lineageId.nonEmpty)
+  def formatLabel: Option[String] = Option(format)
+  def run: UUID = publishingRun.getOrElse(PublicationRows.broken(GenerationDocs.collection, "run"))
+  def job: UUID = publishingJob.getOrElse(PublicationRows.broken(GenerationDocs.collection, "job"))
   /** In a format that this release's readers answer. */
-  def current: Boolean = GenerationRows.formats.contains(format)
+  def current: Boolean = formatLabel.exists(GenerationRows.formats.contains)
   /** What a published generation holds; a generation that holds nothing yet is `stored-row` to whoever reads its
     * rows. */
   def holds: Held = held.getOrElse(PublicationRows.broken(GenerationDocs.collection, GenerationDocs.HeldField))
+}
+private[mongodb] object StoredGeneration {
+  /** The product's normal writer always knows the run, job, format and lineage. */
+  def apply(id: UUID, source: UUID, profile: String, format: String, lineage: UUID, run: UUID, job: UUID, revision: Int, passages: Int, pieces: Int,
+    version: Option[Int], parent: Option[UUID], retired: Boolean, held: Option[Held]): StoredGeneration =
+    StoredGeneration(id, source, profile, format, Some(lineage), Some(run), Some(job), revision, passages, pieces, version, parent, retired, held)
 }
 
 /** The generations of the store, a document each under the generation's id (`ch_generations`):
@@ -187,11 +219,13 @@ private[mongodb] final case class StoredGeneration(id: UUID, source: UUID, profi
   * |---|---|---|
   * | `source`, `profile`, `format`, `lineage`, `run`, `job` | text | the source, the profile and the format it was published under, its lineage, and the run and the job that published it |
   * | `revision`, `passages`, `pieces` | int | the revision, and its counts of passages and pieces |
-  * | `version` | int or null | its version of its lineage; null while it is staged |
+  * | `version` | int or null | its version of its lineage; null while staged or if published flat |
   * | `parent` | text or null | the generation that it continues |
   * | `cut` | text or null | where its lineage's next version continues, as JSON (`ProblemRows.Cut.json`) |
   * | `retired` | flag | an explicit rebuild retired it |
-  * | `held` | document or null | for each of `piece`, `passage` and `span` an array of runs {`g` text, `loMajor` int, `lo` long, `hiMajor` int, `hi` long}, the end exclusive; null while it is staged |
+  * | `held` | document or null | active membership, null while staged. The three serving lanes contain the origin and half-open points; exact version membership additionally has the Context lane and each interval's introduction and provenance. An ordinary root's intervals are implicit in its ownership. |
+  * | `closedIntervals` | document, optional | that version's closed intervals, under their lane; their exclusive end version is the enclosing generation's version |
+  * | `lastWindow` | int or null, optional | the historical decision boundary, only when it is not the cut's window |
   *
   * The index [[Lineage]] (`lineage`, `version`) answers the versions of a lineage in their order, and its latest. A
   * staged generation has no version and is none of them.
@@ -202,40 +236,205 @@ private[mongodb] final case class StoredGeneration(id: UUID, source: UUID, profi
   * publication's parent is asked for it: every other read of a generation leaves it in the store. */
 private[mongodb] object GenerationDocs {
   val HeldField = "held"
-  private val Cut = "cut"
+  val Cut = "cut"
+  private val LastWindow = "lastWindow"
   private val Version = "version"
   private val LineageOf = "lineage"
+  private val Closed = "closedIntervals"
+  private val Exact = "exactMembership"
   val Lineage: Index = Index("lineage", Doc(LineageOf -> Doc.int(1), Version -> Doc.int(1)), unique = false)
-  val collection: Collection = Collection("ch_generations", Vector(Lineage, Index("source", Doc("source" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)))
-  private def runs(of: Vector[Run]): BsonValue = Doc.array(of.map(run => Doc("g" -> Doc.text(run.origin.toString), "loMajor" -> Doc.int(run.lo._1), "lo" -> Doc.long(run.lo._2),
-    "hiMajor" -> Doc.int(run.hi._1), "hi" -> Doc.long(run.hi._2))))
+  val BySource: Index = Index("source", Doc("source" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)
+  val collection: Collection = Collection("ch_generations", Vector(Lineage, BySource))
+  private def runDocument(run: Run): BsonDocument = Doc("g" -> Doc.text(run.origin.toString), "loMajor" -> Doc.int(run.lo._1), "lo" -> Doc.long(run.lo._2),
+    "hiMajor" -> Doc.int(run.hi._1), "hi" -> Doc.long(run.hi._2))
+  private def readRun(run: Stored): Run = Run(PublicationRows.id(collection, run, "g"), (run.int("loMajor"), run.long("lo")), (run.int("hiMajor"), run.long("hi")))
+  private def runs(of: Vector[Run]): BsonValue = Doc.array(of.map(runDocument))
+  private def interval(active: PublicationMembership.Active): BsonDocument = {
+    val row = runDocument(active.run)
+    row.put("since", Doc.int(active.since))
+    row.put("stage", Doc.optional(active.stagedBy)(id => Doc.text(id.toString)))
+    row
+  }
+  private def readInterval(row: Stored): PublicationMembership.Active =
+    PublicationMembership.Active(readRun(row), row.int("since"), PublicationRows.idOption(collection, row, "stage"))
+  private def open(of: PublicationMembership.Slice): BsonDocument =
+    Doc(PublicationMembership.lanes.map(kind => kind.sql -> Doc.array(of.of(kind).map(interval)))*)
+  private def closed(of: PublicationMembership.Slice): BsonDocument =
+    Doc(PublicationMembership.lanes.map(kind => kind.sql -> Doc.array(of.closed.collect { case PublicationMembership.Closed(`kind`, row) => interval(row) }))*)
   private def held(of: Held): BsonValue = Doc(Points.kinds.map(kind => kind.sql -> runs(of.of(kind)))*)
   /** A generation's document, with its cut. */
   def document(generation: StoredGeneration, cut: Option[String]): BsonDocument = Doc("_id" -> Doc.text(generation.id.toString), "source" -> Doc.text(generation.source.toString),
-    "profile" -> Doc.text(generation.profile), "format" -> Doc.text(generation.format), LineageOf -> Doc.text(generation.lineage.toString), "run" -> Doc.text(generation.run.toString),
-    "job" -> Doc.text(generation.job.toString), "revision" -> Doc.int(generation.revision), "passages" -> Doc.int(generation.passages), "pieces" -> Doc.int(generation.pieces),
+    "profile" -> Doc.text(generation.profile), "format" -> Doc.optional(generation.formatLabel)(Doc.text), LineageOf -> Doc.optional(generation.lineageId)(id => Doc.text(id.toString)),
+    "run" -> Doc.optional(generation.publishingRun)(id => Doc.text(id.toString)), "job" -> Doc.optional(generation.publishingJob)(id => Doc.text(id.toString)),
+    "revision" -> Doc.int(generation.revision), "passages" -> Doc.int(generation.passages), "pieces" -> Doc.int(generation.pieces),
     Version -> Doc.optional(generation.version)(Doc.int), "parent" -> Doc.optional(generation.parent)(parent => Doc.text(parent.toString)), Cut -> Doc.optional(cut)(Doc.text),
     "retired" -> Doc.flag(generation.retired), HeldField -> Doc.optional(generation.held)(held))
   /** The generation that a document of the collection holds, whole or without its cut. */
   def generation(document: BsonDocument): StoredGeneration = {
     import PublicationRows.*
     val stored = Stored(collection.name, document)
-    def read(of: Stored, kind: GenerationRows.Kind): Vector[Run] = documents(collection, of, kind.sql).map(run => Run(id(collection, run, "g"), (run.int("loMajor"), run.long("lo")), (run.int("hiMajor"), run.long("hi"))))
+    def read(of: Stored, kind: GenerationRows.Kind): Vector[Run] = documents(collection, of, kind.sql).map(readRun)
     val holds = nullable(collection, stored, HeldField) {
       case value: BsonDocument => val of = Stored(collection.name, value); Held(read(of, GenerationRows.Kind.Piece), read(of, GenerationRows.Kind.Passage), read(of, GenerationRows.Kind.Span))
       case _ => broken(collection, HeldField)
     }
-    StoredGeneration(ContentRows.uuid(collection, "_id", stored.id), id(collection, stored, "source"), stored.text("profile"), stored.text("format"), id(collection, stored, LineageOf),
-      id(collection, stored, "run"), id(collection, stored, "job"), stored.int("revision"), stored.int("passages"), stored.int("pieces"), stored.intOption(Version),
+    StoredGeneration(ContentRows.uuid(collection, "_id", stored.id), id(collection, stored, "source"), stored.text("profile"), stored.textOption("format").orNull, idOption(collection, stored, LineageOf),
+      idOption(collection, stored, "run"), idOption(collection, stored, "job"), stored.int("revision"), stored.int("passages"), stored.int("pieces"), stored.intOption(Version),
       idOption(collection, stored, "parent"), stored.flag("retired"), holds)
   }
-  private val withoutCut: Bson = Doc(Cut -> Doc.int(0))
+  /** `closedIntervals` is publication history, never part of a serving selection or the parent switch. */
+  private val withoutCut: Bson = Doc(Cut -> Doc.int(0), Closed -> Doc.int(0), LastWindow -> Doc.int(0))
+  val membershipFields: Bson = Doc(Cut -> Doc.int(0), LastWindow -> Doc.int(0))
+  final case class IntervalLocation(generation: UUID, kind: GenerationRows.Kind, index: Int, closed: Boolean)
+
+  /** A point lookup of one descriptor, not a read of the lineage or of another lane. The identity
+    * of an implicit root's interval is proved by the generation census before a locator exists. */
+  def locatedInterval(unit: ReadUnit, at: IntervalLocation): Manifest.Record.Interval = {
+    val path = (if (at.closed) Closed else HeldField) + "." + at.kind.sql
+    val descriptor = Doc("$arrayElemAt" -> Doc.array(List(Doc.text(s"$$$path"), Doc.int(at.index))))
+    val fields = Doc(LineageOf -> Doc.int(1), Version -> Doc.int(1), Exact -> Doc.int(1), "interval" -> descriptor)
+    val document = collection.in(unit).aggregate(Seq(Aggregates.`match`(Filters.eq("_id", at.generation.toString)), Aggregates.project(fields)), None)
+      .headOption.getOrElse(PublicationRows.broken(collection, "_id"))
+    val doc = Stored(collection.name, document)
+    val lineage = PublicationRows.id(collection, doc, LineageOf)
+    val version = doc.int(Version)
+    val active = if (document.containsKey(Exact)) {
+      if (!doc.flag(Exact)) PublicationRows.broken(collection, Exact)
+      readInterval(doc.nested("interval"))
+    } else {
+      if (lineage != at.generation || version != 0 || at.closed || at.index != 0) PublicationRows.broken(collection, Exact)
+      PublicationMembership.root(lineage).of(at.kind).head
+    }
+    PublicationMembership.record(lineage, at.kind, active, Option.when(at.closed)(version))
+  }
+  /** Read just the one lane shared by the supplied locators, in bounded batches of generation ids. */
+  def locatedIntervals(unit: ReadUnit, locations: Vector[IntervalLocation]): Map[IntervalLocation, Manifest.Record.Interval] = {
+    if (locations.isEmpty) return Map.empty
+    val kind = locations.head.kind
+    if (!locations.forall(_.kind == kind)) PublicationRows.broken(collection, Exact)
+    val path = kind.sql
+    val fields = ContentRows.only(LineageOf, Version, Exact, s"$HeldField.$path", s"$Closed.$path")
+    locations.groupBy(_.generation).iterator.grouped(128).flatMap { batch =>
+      val next = batch.toMap
+      val rows = collection.in(unit).all(Query(Filters.in("_id", next.keysIterator.map(_.toString).toSeq.asJava)).projected(fields))
+      if (rows.size != next.size) PublicationRows.broken(collection, Exact)
+      rows.iterator.flatMap { document =>
+        val row = Stored(collection.name, document)
+        val generation = ContentRows.uuid(collection, "_id", row.id)
+        val lineage = PublicationRows.id(collection, row, LineageOf)
+        val version = row.int(Version)
+        val selected = next(generation)
+        val active = if (document.containsKey(Exact)) {
+          if (!row.flag(Exact)) PublicationRows.broken(collection, Exact)
+          PublicationRows.documents(collection, row.nested(HeldField), path).map(readInterval)
+        } else {
+          if (lineage != generation || version != 0) PublicationRows.broken(collection, Exact)
+          PublicationMembership.root(lineage).of(kind)
+        }
+        val shut = if (!selected.exists(_.closed)) Vector.empty else PublicationRows.documents(collection, row.nested(Closed), path).map(readInterval)
+        selected.iterator.map { address =>
+          val at = (if (address.closed) shut else active).lift(address.index).getOrElse(PublicationRows.broken(collection, Exact))
+          address -> PublicationMembership.record(lineage, kind, at, Option.when(address.closed)(version))
+        }
+      }
+    }.toMap
+  }
+  /** Read the one projected lane needed by a membership group check; no cut or other lane is read. */
+  def activeByGroup(unit: ReadUnit, lineage: UUID, kind: GenerationRows.Kind, limit: Int)(consume: (Int, Vector[Manifest.Record.Interval]) => Unit): Unit = {
+    val path = kind.sql
+    val fields = ContentRows.only(Version, Exact, s"$HeldField.$path")
+    collection.in(unit).foreach(Query(versioned(lineage, None)).projected(fields).sorted(Lineage.keys).hinted(Lineage.keys).limited(limit)) { doc =>
+      val row = Stored(collection.name, doc)
+      val version = row.int(Version)
+      val active = if (doc.containsKey(Exact)) {
+        if (!row.flag(Exact)) PublicationRows.broken(collection, Exact)
+        PublicationRows.documents(collection, row.nested(HeldField), path).map(readInterval)
+      } else {
+        if (row.id != lineage.toString || version != 0) PublicationRows.broken(collection, Exact)
+        PublicationMembership.root(lineage).of(kind)
+      }
+      consume(version, active.map(PublicationMembership.record(lineage, kind, _, None)))
+    }
+  }
+  def membership(document: BsonDocument, of: StoredGeneration, history: Boolean): Option[PublicationMembership.Slice] = {
+    val stored = Stored(collection.name, document)
+    if (document.containsKey(Exact)) {
+      import PublicationMembership.*
+      if (!stored.flag(Exact) || !of.published || of.version.isEmpty) PublicationRows.broken(collection, Exact)
+      val current = stored.nested(HeldField)
+      val opened = lanes.iterator.map(kind => kind -> PublicationRows.documents(collection, current, kind.sql).map(readInterval)).toMap
+      val shut = if (!history) Vector.empty else {
+        val prior = stored.nested(GenerationDocs.Closed)
+        lanes.toVector.flatMap(kind => PublicationRows.documents(collection, prior, kind.sql).map(row => PublicationMembership.Closed(kind, readInterval(row))))
+      }
+      Some(Slice(opened, shut))
+    } else Option.when(of.lineageId.contains(of.id) && of.version.contains(0) && of.held.contains(Runs.root(of.id)))(PublicationMembership.root(of.id))
+  }
+  def forSwitch(unit: ReadUnit, id: UUID): Option[(StoredGeneration, Option[PublicationMembership.Slice])] =
+    collection.in(unit).first(Query.id(id.toString).projected(withoutCut)).map { doc =>
+      val gen = generation(doc)
+      gen -> membership(doc, gen, history = false)
+    }
+
+  /** A snapshot of active and closed intervals is a product membership; active serving runs are encoded in
+    * its three lanes. An ordinary root's implicit lanes cost only what they did before. */
+  private def exactMembership(generation: UUID, version: Int, of: PublicationMembership.Slice): Vector[(String, BsonValue)] =
+    if (version == 0 && of == PublicationMembership.root(generation)) Vector(HeldField -> held(of.held))
+    else Vector(HeldField -> open(of), Exact -> Doc.flag(true), Closed -> closed(of))
+
+  def withMembership(document: BsonDocument, of: PublicationMembership.Slice, limits: PublicationLimits = PublicationLimits.production): BsonDocument = {
+    val gen = generation(document)
+    val v = gen.version.getOrElse(PublicationRows.broken(collection, Version))
+    val key = Manifest.Key(Manifest.Kind.Generation, Vector(Manifest.Part.Id(gen.source), Manifest.Part.Id(gen.id)))
+    def limit(): Nothing = throw chronicle.storage.transfer.TransferFailure(chronicle.storage.transfer.Refusal.Limit, Some(key.kind), Some(Manifest.rangeOf(key)))
+    if (of.held.size > limits.runs || cut(document).exists(_.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong > limits.cutBytes)) limit()
+    exactMembership(gen.id, v, of).foreach((field, value) => document.put(field, value))
+    if (ContentRows.size(document) > ponygirls.mongodb.MongoStore.DocumentBytes) limit()
+    document
+  }
+  def preparingSwitch(unit: ReadUnit, id: UUID): Option[BsonDocument] = collection.in(unit).get(id.toString)
+  def writeSwitch(unit: WriteUnit, document: BsonDocument, version: Int, holds: Held, membership: Option[PublicationMembership.Slice]): Unit = {
+    val key = Stored(collection.name, document).id
+    val id = ContentRows.uuid(collection, "_id", key)
+    val fields = Vector(Version -> Doc.int(version)) ++ membership.fold(Vector(HeldField -> held(holds)))(exactMembership(id, version, _))
+    val combined = document.clone()
+    fields.foreach((name, value) => combined.put(name, value))
+    if (ContentRows.size(combined) > ponygirls.mongodb.MongoStore.DocumentBytes)
+      Publication.tooLarge(Publication.Beyond.Runs, "the cut and interval membership do not fit their generation document")
+    set(unit, id, fields*)
+  }
   /** The generation `id` in the unit's state, without its cut; `within` is the statement's own time bound. */
   def get(unit: ReadUnit, id: UUID, within: Option[FiniteDuration]): Option[StoredGeneration] =
     collection.in(unit).first(ContentRows.bounded(Query.id(id.toString).projected(withoutCut), within)).map(generation)
+  /** Whether an origin can have published payload. No cut or membership array crosses the unit. */
+  def ownsPublishedPayload(unit: ReadUnit, id: UUID): Option[Boolean] = {
+    val fields = Doc("heldType" -> Doc("$type" -> Doc.text(s"$$$HeldField")), Version -> Doc.int(1), LineageOf -> Doc.int(1), "parent" -> Doc.int(1))
+    collection.in(unit).aggregate(Seq(Aggregates.`match`(Filters.eq("_id", id.toString)), Aggregates.project(fields)), None).headOption.map { doc =>
+      val row = Stored(collection.name, doc)
+      val lineage = PublicationRows.idOption(collection, row, LineageOf)
+      row.text("heldType") == "object" && row.intOption(Version).fold(
+        lineage.forall(_ == id) && PublicationRows.idOption(collection, row, "parent").isEmpty)(v => v >= 0 && lineage.nonEmpty)
+    }
+  }
+  def cut(document: BsonDocument): Option[String] = Stored(collection.name, document).textOption(Cut)
   /** The cut of the generation `id`, by a statement that answers nothing else of it; None for a generation that the
     * store does not have and for one that recorded none. */
-  def cut(unit: ReadUnit, id: UUID): Option[String] = collection.in(unit).first(Query.id(id.toString).projected(ContentRows.only(Cut))).flatMap(document => Stored(collection.name, document).textOption(Cut))
+  def cut(unit: ReadUnit, id: UUID): Option[String] = collection.in(unit).first(Query.id(id.toString).projected(ContentRows.only(Cut))).flatMap(cut)
+
+  /** A historical decision boundary may be absent even with a cut, or may be another window. Keep this
+    * distinction on the cut's owning document, only when it is not recoverable by decoding the cut. */
+  def lastWindow(document: BsonDocument, session: UUID, namespace: UUID): Option[Int] = {
+    val stored = Stored(collection.name, document)
+    if (document.containsKey(LastWindow)) stored.intOption(LastWindow) else cut(document).map(restored(_, session, namespace).window)
+  }
+  def withLastWindow(document: BsonDocument, session: UUID, namespace: UUID, exact: Option[Int]): BsonDocument = {
+    if (exact.exists(_ < 0)) PublicationRows.broken(collection, LastWindow)
+    if (cut(document).map(restored(_, session, namespace).window) != exact) document.put(LastWindow, Doc.optional(exact)(Doc.int))
+    else document.remove(LastWindow)
+    document
+  }
+  def decisionStart(unit: ReadUnit, id: UUID, session: UUID, run: UUID): Option[Int] =
+    collection.in(unit).first(Query.id(id.toString).projected(ContentRows.only(Cut, LastWindow))).flatMap(lastWindow(_, session, run))
   /** The cut that `text` holds, the cut of a generation's document, as the run `run` of the session `session`
     * continues it. A text that is no JSON, JSON of another shape, a cut that the rule of a cut refuses
     * (`ProblemRows.Cut`) or one with a value that cannot be read as what it stands for (an id that is none) is no
@@ -249,8 +448,8 @@ private[mongodb] object GenerationDocs {
   }
   private def version(document: BsonDocument): StoredVersion = {
     val stored = Stored(collection.name, document)
-    StoredVersion(PublicationRows.id(collection, stored, LineageOf), stored.int(Version), ContentRows.uuid(collection, "_id", stored.id), PublicationRows.id(collection, stored, "run"),
-      PublicationRows.id(collection, stored, "job"))
+    StoredVersion(PublicationRows.id(collection, stored, LineageOf), stored.int(Version), ContentRows.uuid(collection, "_id", stored.id), PublicationRows.idOption(collection, stored, "run"),
+      PublicationRows.idOption(collection, stored, "job"))
   }
   private val versionFields: Bson = ContentRows.only(LineageOf, Version, "run", "job")
   private def versioned(lineage: UUID, upTo: Option[Int]): Bson =
@@ -273,8 +472,11 @@ private[mongodb] object GenerationDocs {
     if (!collection.in(unit).update(Filters.eq("_id", id.toString), Doc("$set" -> Doc(fields*)))) throw DomainError("internal", "a generation that a unit writes to is not in the unit's state")
   /** The switch of a generation that the unit has read staged: its version of its lineage and what it holds. */
   def publish(unit: WriteUnit, id: UUID, version: Int, holds: Held): Unit = set(unit, id, Version -> Doc.int(version), HeldField -> held(holds))
+  def publish(unit: WriteUnit, id: UUID, version: Int, membership: PublicationMembership.Slice): Unit =
+    set(unit, id, (Vector(Version -> Doc.int(version)) ++ exactMembership(id, version, membership))*)
   /** The marks of a generation that the unit has read: its format and whether it is retired. */
-  def mark(unit: WriteUnit, id: UUID, format: String, retired: Boolean): Unit = set(unit, id, "format" -> Doc.text(format), "retired" -> Doc.flag(retired))
+  def mark(unit: WriteUnit, id: UUID, format: String, retired: Boolean): Unit = mark(unit, id, Some(format), retired)
+  def mark(unit: WriteUnit, id: UUID, format: Option[String], retired: Boolean): Unit = set(unit, id, "format" -> Doc.optional(format)(Doc.text), "retired" -> Doc.flag(retired))
   def delete(unit: WriteUnit, id: UUID): Unit = { collection.in(unit).delete(id.toString); () }
 }
 

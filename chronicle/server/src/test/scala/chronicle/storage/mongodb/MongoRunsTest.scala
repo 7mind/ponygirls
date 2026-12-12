@@ -63,7 +63,9 @@ final class MongoRunsTest extends munit.FunSuite {
     assertEquals(next.passage, Vector(Run(id(0), (0, 0L), (0, 4L)), Run(id(1), (0, 4L), Points.Open)))
     assertEquals(next.span, Vector(Run(id(0), (0, 0L), (4, 2L)), Run(id(1), (4, 2L), Points.Open)))
     assertEquals((next.size, next.of(kinds.Span), next.of(kinds.Piece)), (8, next.span, next.piece))
-    intercept[IllegalArgumentException](next.of(kinds.Context))
+    val publication = PublicationMembership.next(PublicationMembership.root(id(0)), List(kinds.Context -> List(((0, 7L), Points.Open))), id(1), 1)
+    val context = publication.of(kinds.Context).map(_.run)
+    assertEquals((origin(context, (0, 6L)), origin(context, (0, 7L))), (id(0), id(1)))
     intercept[IllegalArgumentException](Runs.next(root, List(kinds.Piece -> List(((0, 1L), Points.Open))), id(1)))
   }
 
