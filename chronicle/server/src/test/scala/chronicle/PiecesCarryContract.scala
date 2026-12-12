@@ -29,7 +29,8 @@ private[chronicle] object PiecesCarryFixture {
     var beforeRead: () => Unit = () => ()
     var readCommitted: () => Unit = () => ()
     var readRefused: () => Unit = () => ()
-    var seals=0
+    val sealRequests=ArrayBuffer.empty[(StageToken,Int)]
+    def seals: Int = sealRequests.size
     var sealedVersion=false
     var units=0
     private def proxy[A](cls: Class[A],real: A)(handle: (String,Array[AnyRef],() => AnyRef) => AnyRef): A =
@@ -78,7 +79,11 @@ private[chronicle] object PiecesCarryFixture {
               }
               parts+=append
               part(append,() => run().asInstanceOf[StageProgress])
-            case "sealStage" => val result=run().asInstanceOf[SealProgress]; seals+=1; sealedVersion=result.sealedVersion; result
+            case "sealStage" =>
+              val result=run().asInstanceOf[SealProgress]
+              sealRequests+=((args(0).asInstanceOf[StageToken],args(2).asInstanceOf[Int]))
+              sealedVersion=result.sealedVersion
+              result
             case _ => run()
           }}
           val j=proxy(classOf[Journal],scope.journal) { (name,_,run) =>
@@ -584,6 +589,43 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       assert(trace.begins.forall(_.parent.contains(old)))
     }}
   }
+
+  protected final def carryFromResumedSeal(): Unit = fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+    var switches=Vector.empty[ManifestPin]
+    def publish(trace: Trace): Boolean = f.atSwitch(PiecesPreparationContract.SwitchStop.Committed)(() => switches :+= line.head.get.pin) {
+      f.traceCarry(trace)(f.archive.publishProblems(child,rows))
+    }
+    val stopped=new Trace(Working)
+    stopped.committed=() => if(stopped.seals>0 && !stopped.sealedVersion)
+      throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new IllegalStateException("lost nonfinal seal response"))
+    assertEquals(intercept[StorageFailure](publish(stopped)).failureClass,StorageFailureClass.OutcomeUnknown)
+    val key=Key(line.session,f.staged(child))
+    val saved=line.history(key).last
+    val token=saved.stage.get
+    assertEquals(saved.state,State.Preparing)
+    assert(saved.checked>0)
+    assertEquals(f.readIndex((i,_) => i.stageStatus(token)),StageStatus(saved.appended,Some(SealProgress(saved.checked,false)),None))
+    assertEquals(line.head.map(_.pin),Some(old))
+    assertEquals(switches,Vector.empty)
+
+    val resumed=new Trace(Working)
+    assert(publish(resumed))
+    assertEquals(resumed.sealRequests.headOption,Some(token -> saved.checked))
+    val pin=line.head.get.pin
+    assertEquals(switches,Vector(pin))
+    assertEquals(line.key,key)
+    assertEquals(line.history(key).last.stage,Some(token))
+    assertEquals(line.history(key).last.receipt,Some(Receipt.Installed(pin)))
+    assertEquals(f.readIndex((i,_) => i.stageStatus(token).installed),Some(pin))
+
+    val next=line.next(3)
+    val carried=new Trace(Working)
+    assert(f.traceCarry(carried)(f.archive.publishProblems(next,line.child(next,ChildCount+23,Vector.empty,Vector.empty))))
+    assertEquals(line.view.revision,3)
+    assertEquals(carried.begins.map(_.parent).toVector,Vector(Some(pin)))
+    assert(carried.parts.exists(_.parentFirst.isDefined))
+    compareAppends(carried)
+  }}
 
   for(point <- List("append rollback","lost append answer","lost seal answer")) test(s"$point replays the carried checkpoint without switching early") {
     fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
