@@ -78,9 +78,16 @@ private[mongodb] object MongoTransferArchiveContentMeasurements {
       val revision = StoredRevision(session, id.revision, binding, id.revision, legacyMessages, List(StoredFile("measured.jsonl", sha, legacyBytes)),
         MessageChain.extend(MessageChain.initial, (0 until legacyMessages).iterator.map(line)).toVector, false, None,
         Revisions.described(request), Revisions.envelope(request))
-      val sourceRow = Sources.document(source)
-      val revisionRow = Revisions.document(revision)
-      written(Vector(Written(Sources.collection, sourceRow, ContentRows.size(sourceRow)), Written(Revisions.collection, revisionRow, ContentRows.size(revisionRow))))
+      val sourceBytes = ContentRows.size(Sources.document(source))
+      val revisionBytes = ContentRows.size(Revisions.document(revision))
+      documents += 2
+      keys += Sources.collection.entries + Revisions.collection.entries
+      nativeBytes += sourceBytes + revisionBytes
+      largest = math.max(largest, math.max(sourceBytes, revisionBytes))
+      storage.writing { unit =>
+        Sources.insert(unit, source)
+        Revisions.insert(unit, revision)
+      }
     }
     println(s"native-product documents=$documents keys=$keys bson-bytes=$nativeBytes largest-document=$largest")
     val at = witness(storage, fixture.db.name)
