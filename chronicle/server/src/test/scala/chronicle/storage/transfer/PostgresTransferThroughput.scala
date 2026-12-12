@@ -4,9 +4,9 @@ import chronicle.{Fixtures as PgFixtures, *}
 import java.lang.management.ManagementFactory
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.nio.file.{Files,Path}
-import java.sql.{Connection,DriverManager,PreparedStatement,Statement}
+import java.sql.{Connection,DriverManager,PreparedStatement,ResultSet,Statement}
 import java.time.Duration
-import java.util.Properties
+import java.util.{Properties,UUID}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong,LongAdder}
 import jdk.jfr.Recording
@@ -42,6 +42,10 @@ object PostgresTransferThroughput {
 
   final class Traffic extends JdbcConnectionFactory {
     val executes, commits, checks = new LongAdder
+    private[transfer] var countOrdinals = false
+    private[transfer] var ordinalRows = 0L
+    private[transfer] var distinctOrdinals = 0L
+    private[transfer] var lastOrdinal = Option.empty[(UUID,Int,UUID)]
     private val pids = ConcurrentHashMap.newKeySet[Int]()
     def backendRss: Long = pids.asScala.iterator.map { pid =>
       try Files.readAllLines(Path.of(s"/proc/$pid/status")).asScala.find(_.startsWith("VmRSS:")).fold(0L)(_.split("\\s+")(1).toLong*1024)
@@ -51,13 +55,33 @@ object PostgresTransferThroughput {
       try m.invoke(target,Option(a).getOrElse(Array.empty[AnyRef])*) catch { case e: InvocationTargetException => throw e.getCause }
     private def wrap[A](t: Class[A])(call: (Method,Array[AnyRef]) => AnyRef): A =
       t.cast(Proxy.newProxyInstance(t.getClassLoader,Array(t),(_,m,a) => call(m,a)))
-    private def stmt[A <: Statement](t: Class[A],statement: AnyRef,sql: String): A = wrap(t) { (m,a) =>
+    private def stmt[A <: Statement](t: Class[A],statement: AnyRef,sql: String): A = {
+      // Only for the Piece order phase. Its real native seek visits at most one origin and
+      // re-reads the unconsumed sentinel at the start of the next seek. Count the SQL rows,
+      // and the ordered identities after removing that repeat, not an assumed page width.
+      val prefix = countOrdinals && (sql.startsWith("SELECT ordinal,id FROM ONLY ") || sql.startsWith("SELECT piece_ordinal,chunk_id FROM ONLY "))
+      var origin = Option.empty[UUID]
+      wrap(t) { (m,a) =>
+      if (prefix && m.getName == "setObject" && a(0) == Integer.valueOf(1)) origin = Some(classOf[UUID].cast(a(1)))
       if (m.getName.startsWith("execute")) {
         executes.increment()
         val text = Option(a).flatMap(_.headOption).collect { case s: String => s }.getOrElse(sql)
         if (text == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY") checks.increment()
       }
-      invoke(statement,m,a)
+      val result = invoke(statement,m,a)
+      if (!prefix || m.getName != "executeQuery") result else {
+        val rs = classOf[ResultSet].cast(result)
+        wrap(classOf[ResultSet]) { (method,args) =>
+          val got = invoke(rs,method,args)
+          if (method.getName == "next" && got == java.lang.Boolean.TRUE) {
+            val pos = (origin.get,rs.getInt(1),rs.getObject(2,classOf[UUID]))
+            ordinalRows += 1
+            if (!lastOrdinal.contains(pos)) distinctOrdinals += 1
+            lastOrdinal = Some(pos)
+          }; got
+        }
+      }
+      }
     }
     def open(url: String,properties: Properties): Connection = {
       val c = DriverManager.getConnection(url,properties)
@@ -77,6 +101,7 @@ object PostgresTransferThroughput {
   }
 
   final class Counts {
+    var steps = 0L
     var rows = 0L; var pages = 0L; var bytes = 0L; var candidates = 0L; var charged = 0L
     var empty = 0L; var singleton = 0L; var eof = false; var observations = 0L
     private def add(p: Page, framed: Long): Unit = {
@@ -115,6 +140,8 @@ object PostgresTransferThroughput {
     }
     def phase[A](phase: String,kind: Option[Kind])(use: Counts => A): A = {
       val count = new Counts
+      traffic.countOrdinals = phase == "prepare-order" && kind.contains(Kind.Piece)
+      traffic.ordinalRows = 0; traffic.distinctOrdinals = 0; traffic.lastOrdinal = None
       val peakHeap,peakBackend = new AtomicLong
       val running = new AtomicBoolean(true)
       def sample(): Unit = {
@@ -138,15 +165,17 @@ object PostgresTransferThroughput {
         def rate(a: Long,b: Double): String = if (b == 0) "NA" else f"${a/b}%.4f"
         val hasPage = count.pages != 0
         val reads = hasPage && count.observations == count.pages
+        val unavailable = if (hasPage) "\"not returned by the assembly on this base\"" else "NA"
+        val ordinal = if (traffic.countOrdinals) s" examinedOrdinals=${traffic.ordinalRows} distinctOrdinals=${traffic.distinctOrdinals} ordinalsPerS=${rate(traffic.distinctOrdinals,secs)}" else ""
         println(s"M fixture=$label phase=$phase kind=${kind.fold("-")(_.toString)} profile=$profile seconds=$secs cpuSeconds=$cpuSec " +
           s"load=$load0->$load checked=${traffic.checks.sum()-u} executes=$sql commits=${traffic.commits.sum()-c} forces=${force.fold("NA")(_.toString)} " +
           s"sampledHeapPeak=${peakHeap.get} sampledBackendRSSPeak=${peakBackend.get} databaseTempBytesDelta=${temp()-tmp} " +
           s"pages=${count.pages} emptyPages=${count.empty} singletonPages=${count.singleton} eof=${if (hasPage) count.eof else "NA"} " +
-          s"rows=${count.rows} candidates=${if (reads) count.candidates else "NA"} nativeCharge=${if (reads) count.charged else "NA"} " +
-          s"frameBytes=${if (hasPage) count.bytes else "NA"} rowsPerS=${rate(count.rows,secs)} frameMBPerS=${if (hasPage) rate(count.bytes,secs*1e6) else "NA"} " +
-          s"occupancy=${rate(count.rows,count.pages.toDouble)} executesPerRow=${rate(sql,count.rows.toDouble)} forcesPerPage=${force.fold("NA")(rate(_,count.pages.toDouble))}")
+          s"steps=${count.steps} returned=${count.rows} consumedParents=${if (reads) count.rows else unavailable} candidates=${if (reads) count.candidates else unavailable} nativeCharge=${if (reads) count.charged else unavailable} " +
+          s"frameBytes=${if (hasPage) count.bytes else "NA"} rowsPerS=${if (hasPage) rate(count.rows,secs) else "NA"} frameMBPerS=${if (hasPage) rate(count.bytes,secs*1e6) else "NA"} " +
+          s"occupancy=${rate(count.rows,count.pages.toDouble)} executesPerRow=${rate(sql,count.rows.toDouble)} forcesPerPage=${force.fold("NA")(rate(_,count.pages.toDouble))}$ordinal")
         result
-      } finally { running.set(false); if (sampler.isAlive) sampler.join(); rec.foreach(_.close()) }
+      } finally { traffic.countOrdinals = false; running.set(false); if (sampler.isAlive) sampler.join(); rec.foreach(_.close()) }
     }
   }
 }

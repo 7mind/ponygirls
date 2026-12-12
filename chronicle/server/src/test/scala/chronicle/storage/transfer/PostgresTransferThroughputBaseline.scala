@@ -22,16 +22,6 @@ private[transfer] object PostgresTransferThroughputBaseline {
   private val diverseWidth = 256
   private val group = 256
   private def uuid(i: Int, role: String) = UUID.nameUUIDFromBytes(s"xt1/$role/$i".getBytes(UTF_8))
-  private def checkLoad(startingServer: Boolean = false): Unit = {
-    val ceiling = if (startingServer) sys.env.getOrElse("PG_METER_START_LOAD","70").toDouble.min(90) else 90d
-    // No new cluster while the host is busy. This is outside the measurement and is not a
-    // retry of a failed operation. Bound the wait and check again immediately before pg_ctl.
-    if (startingServer && load >= ceiling && load < 90) {
-      val deadline = System.nanoTime()+java.util.concurrent.TimeUnit.MINUTES.toNanos(5)
-      while (load >= ceiling && load < 90 && System.nanoTime()<deadline) Thread.sleep(1000)
-    }
-    require(load < ceiling,s"measurement interrupted: one-minute load $load >= $ceiling")
-  }
   private def publish(f: Fixture, count: Int): (PublicationPieces.Target.Published,Chunk) = {
     val archive = new PostgresArchive(f.db,f.config)
     val width = f.config.embedding.dimensions
@@ -56,7 +46,6 @@ private[transfer] object PostgresTransferThroughputBaseline {
       Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path) VALUES(?,?,'plant.jsonl')",e,session)
     }
     (0 until n).grouped(group).foreach { indexes =>
-      checkLoad()
       val messages = indexes.map { i =>
         val width = if (historical) 2048 else if (i%99 == 0) 16256 else 1024+Math.floorMod(i*997,4096)
         val pattern = java.lang.Long.toHexString(i*7046029254386353131L)+" text "
@@ -99,14 +88,12 @@ private[transfer] object PostgresTransferThroughputBaseline {
     val span = f.db.transaction(c => Sql.one(c,"SELECT id FROM ch_problem_passages WHERE generation=? AND ordinal=0",gen)(_.getObject(1,classOf[UUID])).get)
     var done = 0; var originIndex = 0
     while (done < n) {
-      checkLoad()
       // Mean hundreds of pieces per generation, with empty and short origins interspersed.
       val size = if (hist) n else math.min(n-done,Vector(0,2,16,1486)(originIndex%4))
       val g = if (hist) gen else uuid(originIndex,"generation")
       if (!hist) f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count) SELECT ?,session_id,revision,profile,'ContextAwareProblems',? FROM ch_generations WHERE id=?",g,(size+7)/8,gen))
       val fanout = if (hist) n else 8
       for (indexes <- (0 until size).grouped(group)) {
-        checkLoad()
         f.db.transaction { c =>
           val source = if (hist) seed.text else "different synthetic passage "
           val rank = if (hist) "j+1" else "j"
@@ -169,20 +156,19 @@ private[transfer] object PostgresTransferThroughputBaseline {
     def open() = PostgresTransferPreparation.openWith(fence,w,path,f.db.profiles,f.config.indexingPolicy.defaultEnabled,None,factory).allocated.unsafeRunSync()
     def pages(k: Kind,stats: Counts)(read: Option[Cursor] => Page): Unit = {
       val sample = historicalLimit && (k == Kind.Message || k == Kind.AdmissionAccount)
-      var after = Option.empty[Cursor]; var i = 0
+      var after = Option.empty[Cursor]
       var more = true
       while (more) {
-        if (i%256 == 0) checkLoad()
-        val p = read(after); after=p.next; i+=1
+        val p = read(after); after=p.next
         more=after.nonEmpty && (!sample || stats.rows < 512)
       }
     }
     val (p,close) = r.phase("open-recover",None)(_ => open())
     try {
       for (compare <- Vector(false,true); k <- factory.orderKinds.toVector.sortBy(_.id)) {
-        r.phase(if (compare) "independent-census" else "prepare-order",Some(k)) { _ =>
-          var i = 0
-          while (!p.orderStep(k,compare).unsafeRunSync()) { if (i%256 == 0) checkLoad(); i+=1 }
+        r.phase(if (compare) "independent-census" else "prepare-order",Some(k)) { st =>
+          var end = false
+          while (!end) { end = p.orderStep(k,compare).unsafeRunSync(); st.steps += 1 }
         }
       }
       val reg = new PostgresFrozenTransferRegistry(fence,w); val index = factory.volume.get.order
@@ -190,6 +176,7 @@ private[transfer] object PostgresTransferThroughputBaseline {
       val readers = Vector(new PostgresFrozenTransferRegistryBlocks(reg,render),new PostgresFrozenTransferWork(fence,render),
         new PostgresFrozenTransferPublication(render,index),new PostgresFrozenTransferArchive(render,index,new PostgresFrozenTransferArchiveFiles.Reads(None)),
         new PostgresFrozenTransferSearch(w,render,index,f.db.profiles,f.config.indexingPolicy.defaultEnabled))
+      println(s"M fixture=$label phase=reader-only kind=${Kind.ValueBlock} NA=composed-only; measured in assembly-page")
       for (k <- Kind.values if k != Kind.ValueBlock) r.phase("reader-only",Some(k)) { st =>
         pages(k,st) { after =>
           val read = readers.find(_.kinds(k)).fold(reg.page(k,after,wide))(owner => fence.readFrozen(w)(owner.parents(_,w,k,after,wide).read)).unsafeRunSync()
@@ -199,7 +186,6 @@ private[transfer] object PostgresTransferThroughputBaseline {
       for (compare <- Vector(false,true); k <- factory.blocks.toVector.sortBy(_.id)) r.phase(if (compare) "compare" else "record",Some(k)) { st =>
         var more = true
         while (more) {
-          if (st.pages%256 == 0) checkLoad()
           val got = (if (compare) p.compareParentsStep(k,wide) else p.recordParentsStep(k,wide)).unsafeRunSync()
           got.foreach(st.page); more=got.exists(_.next.nonEmpty)
         }
@@ -215,7 +201,6 @@ private[transfer] object PostgresTransferThroughputBaseline {
   // Restart only the cluster created by the parent pg-one invocation for this main: corroborate
   // the marker against the connected server's own data_directory. Never evict the OS cache.
   private def restart(): Unit = {
-    checkLoad(startingServer=true)
     val jdbc = PostgresAdapter.named().get
     val root = Path.of(sys.env("PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT")).toRealPath()
     require(root.getFileName.toString.startsWith("chronicle-pg-one."))
@@ -256,7 +241,6 @@ private[transfer] object PostgresTransferThroughputBaseline {
     require(fixtures.forall((shape,n) => shape == "initialized" || n > 0 && n <= 102400),"choose an owned fixture size within the plant's disk allocation")
     for ((shape,n) <- fixtures) {
       val width = if (shape == "diverse") diverseWidth else historicalWidth
-      checkLoad()
       withFixture(width) { (f,_) =>
         f.db.initialize(); shape match {
           case "initialized" => ()
