@@ -126,7 +126,7 @@ class ManifestRankAdmissionTest extends munit.FunSuite {
     fixture(4) { (c,adapter) =>
       val mixed="a"; val second="🦄"; val near="nearest"
       val carry=Vector(row("clip","plain",vector),row("unknown","plain",orthogonal),row("known","mute",orthogonal))
-      val (a,b,n)=unit(c,adapter) { u =>
+      val (a,b,n,w)=unit(c,adapter) { u =>
         allow(u,broadReader,broadGroup)
         def whole(id: String,rs: Vector[(InputChunk,Option[List[Double]])])=
           install(u,id,"whole",broadReader,active,mode,rs,Vector(pieces(0,rs)),None)
@@ -135,11 +135,13 @@ class ManifestRankAdmissionTest extends munit.FunSuite {
         val a=install(u,mixed,"child",broadReader,active,mode,carry.tail,Vector(StagePart.Carried(0,2,1)),Some(parent))
         val b=whole(second,Vector(row("other","plain",orthogonal)))
         val n=whole(near,Vector(row("far","plain",List(1d,0.20001d,0d)),row("near","plain",List(1d,0.2d,0d))))
-        (a,b,n)
+        val wordRows=Vector(InputChunk("word","distant",provenance) -> None)
+        val word=install(u,"words","v",broadReader,active,ManifestMode.WordsOnly,wordRows,Vector(pieces(0,wordRows)),None)
+        (a,b,n,word)
       }
       assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET legacy_tie=true,tie_ordinal=NULL WHERE namespace=? AND chunk_id=?",
         key(adapter.namespace),key("unknown")),1)
-      val requestIds=RankRestriction.of(List(near,mixed,second))
+      val requestIds=RankRestriction.of(List(near,mixed,second,"words"))
       val q=request(broadReader).copy(restriction=Some(requestIds))
       val ns=key(adapter.namespace)
       val compiler=new RankingSql(ns,4,true,IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,_),manifest=true)
@@ -159,6 +161,24 @@ class ManifestRankAdmissionTest extends munit.FunSuite {
         assertEquals(adapter.rank(c,req,Some(vector)),result(expected,groups,4,4))
         assertEquals(adapter.rank(c,req.copy(excluded=veto,page=RankPage.Page(1,1)),Some(vector)),
           result(List(if(order==SourceOrder.Utf8) unknown.copy(placeInSource=1) else other),2,4,4))
+      }
+      val hybrid=q.copy(mode=Hybrid,plan=Some(LexicalRule.compileWeb("distant")),reach=HybridReach.Every,
+        policy=ponygirls.retrieval.lexical.WordCandidates.BoundedPieces,excluded=veto)
+      val witnesses=List(leaders.head.copy(score=1d/61),leaders.last.copy(score=1d/62))
+      val surviving=unknown.copy(score=1d/63,placeInSource=1)
+      val word=RankedRef("words","v",Some(w.id),0,"word",true,1L,None,1d/61,1)
+      // Adding the padding source to the restriction makes that same word common. Its independent
+      // cut then contributes nothing; neither the vetoed vector slot nor the missing word is refilled.
+      ManifestVectorIndexFixture.padIdentical(c,adapter,broadReader)
+      exec(c,ManifestAnnIndex.createSql(profile.space.dimensions))
+      val schema=one(c,"SELECT current_schema()")(_.getString(1)).get
+      c.commit(); c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      exec(c,s"SET LOCAL search_path TO $schema,public")
+      val approx=PostgresRetrieval.manifest(adapter.namespace,Some(profile),4,Some(service -> policy),ManifestRankScan.Approximate)
+      val common=hybrid.copy(restriction=Some(RankRestriction.of(requestIds.values+"padding")))
+      for(handle <- List(adapter,approx)) {
+        assertEquals(handle.rank(c,hybrid,Some(vector)),result(witnesses++List(word,surviving),3,8,4))
+        assertEquals(handle.rank(c,common,Some(vector)),result(witnesses:+surviving,2,8,4))
       }
     }
   }
