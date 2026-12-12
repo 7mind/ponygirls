@@ -3,6 +3,9 @@ package chronicle.storage.transfer
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import chronicle.{ArchiveProjection, SessionProjection, Wire}
+import chronicle.api.{Chunk, ContentView, IngestRequest, Message, SessionInfo}
+import io.circe.Json
 import Fixtures.*
 import Manifest.*
 
@@ -169,6 +172,42 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
     case b: Record.ValueBlock => b.offset == 0
     case _ => true
   }), Refusal.InvalidBytes)
+  rejectsSeed("closure refuses a missing heads admission edge even with its authoritative membership present", {
+    val source = seed()
+    source.copy(records = source.records.filterNot {
+      case r: Record.AdmissionMember => r.namespace == SessionProjection.headsNamespace && r.account == owner
+      case _ => false
+    })
+  }, Refusal.MissingLink)
+
+  private def blockedChunk: Seed = {
+    val archive = seed()
+    val chunk = nativeChunk(omittedPiece.id, unindexed).copy(text = text + (" " * BlockBytes))
+    val bytes = canonicalJson(Wire.encode(Chunk.codecJson, chunk))
+    val parent = archive.records.collectFirst { case p: Record.Piece if p.id == omittedPiece => p }.get
+    val staged = parent.copy(payload = Value.Blocked(ValueForm.SemanticJson, ref(bytes)))
+    val blocks = bytes.grouped(BlockBytes).zipWithIndex.map { (block, i) =>
+      Record.ValueBlock(key(staged), ValueField.Payload, i.toLong * BlockBytes, block)
+    }.toVector
+    archive.copy(records = archive.records.map {
+      case p: Record.Piece if p.id == staged.id => staged
+      case row => row
+    } ++ blocks)
+  }
+  exercise("a legacy posting is rebuilt by reading the verified blocks of its chunk", blockedChunk) { (p, s) =>
+    for {
+      ready <- imported(p, s)
+      _ <- readback(p.target, ready)
+      read <- p.target.exporting(one)(records(_, Kind.Piece))
+      _ <- IO {
+        val piece = read.collectFirst { case row: Record.Piece if row.id == omittedPiece => row }.get
+        assert(piece.payload.isInstanceOf[Value.Blocked])
+        val evidence = PostingEvidence.fromWords(owner, unindexed, IndexSubject.Publication(omitted), omittedPiece.id.toString, expectedWords)
+        assertEquals(piece.legacySearch.get.postings, evidence)
+      }
+    } yield ()
+  }
+
   rejectsSeed("replacement bytes of equal length fail the whole-file proof", seed().replace {
     case b: Record.FileBlock => b.copy(bytes = b.bytes.updated(0, 0.toByte))
   }, Refusal.InvalidBytes)
@@ -207,39 +246,89 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
     } yield ()
   }
 
-  exercise("bounded link/fill progress is durable and replayable, not an instruction to relink the same data") { (p, s) =>
+  private def copyToLink(p: Pair, r: Reservation)(change: ImportUnit => ImportUnit): IO[Progress] = {
+    def loop(at: Progress): IO[Progress] = at.phase match {
+      case _: Phase.Link => IO.pure(at)
+      case _ => copyUnit(p, r, at, many).map(change).flatMap(p.target.commit).flatMap(e => loop(e.next))
+    }
+    loop(Progress.Initial)
+  }
+  private def chargedBytes(e: JournalEntry): Long = e.evidence match {
+    case CommitEvidence.Mongo(_, cost) => cost.bsonBytes
+    case CommitEvidence.ClickHouse(_, cost, _) => cost.chargedBytes
+  }
+
+  exercise("bounded link/fill progress is durable and replayable, not an instruction to relink the same data", seed(large = true)) { (p, s) =>
+    val bounds = Bounds(1, BlockBytes.toLong + 256)
+    def charge(e: JournalEntry): Unit = {
+      assert(chargedBytes(e) > 0)
+      assert(chargedBytes(e) <= bounds.bytes, "validation, link and fill charge the work within the requested bytes")
+    }
+    def finish(target: StoreImport, r: Reservation, at: Progress, validationUnits: Long, linked: Int, expected: Long): IO[Unit] =
+      at.phase match {
+        case Phase.Ready => IO(assert(linked > 0))
+        case _ => target.fill(r, at, bounds).flatMap { entry =>
+          p.linkedRecords.flatMap { nowLinked => IO {
+            charge(entry)
+            assert(nowLinked >= linked && nowLinked - linked <= bounds.records)
+            if (linked == 0 && nowLinked > 0) assert(validationUnits >= expected,
+              s"promotion started after $validationUnits validation units, with $expected frames to check")
+          } *> finish(target, r, entry.next, validationUnits + (if (nowLinked == 0) 1 else 0), nowLinked, expected) }
+        }
+      }
     for {
       ready <- prepare(p, s)
       a <- admission(p, ready)
       r = ready.reservation
       _ <- p.target.reserve(a)
-      beforeLink <- {
-        def toLink(at: Progress): IO[Progress] = at.phase match {
-          case _: Phase.Link => IO.pure(at)
-          case _ => copyUnit(p, r, at, many).flatMap(p.target.commit).flatMap(e => toLink(e.next))
-        }
-        toLink(Progress.Initial)
-      }
+      beforeLink <- copyToLink(p, r)(identity)
       _ <- p.interrupt(FailurePoint.BeforeCommit)
-      _ <- check(p.target.fill(r, beforeLink, one), Refusal.Interrupted)
+      _ <- check(p.target.fill(r, beforeLink, bounds), Refusal.Interrupted)
       held <- p.target.journal(r)
       _ <- IO(assertEquals(held, beforeLink))
       _ <- p.interrupt(FailurePoint.LostReply)
-      _ <- check(p.target.fill(r, beforeLink, one), Refusal.Interrupted)
+      _ <- check(p.target.fill(r, beforeLink, bounds), Refusal.Interrupted)
       reopened <- p.reopenTarget
       stored <- reopened.committed(r, beforeLink.sequence).map(_.get)
-      replay <- reopened.fill(r, beforeLink, one)
+      replay <- reopened.fill(r, beforeLink, bounds)
+      linked <- p.linkedRecords
       _ <- IO {
         assertEquals(replay, stored)
         assert(stored.next.phase match { case Phase.Link(Some(_)) => true; case _ => false }, "more than one link unit must remain")
-        val workBytes = stored.evidence match {
-          case CommitEvidence.Mongo(_, cost) => cost.bsonBytes
-          case CommitEvidence.ClickHouse(_, cost, _) => cost.chargedBytes
-        }
-        assert(workBytes > 0)
+        charge(stored)
+        assertEquals(linked, 0, "first closure unit must not promote data")
       }
-      _ <- copyAndFill(p, r, one)
+      _ <- finish(reopened, r, stored.next, 1, linked, ready.manifest.kinds.map(_.count).sum)
       _ <- readback(reopened, ready)
+    } yield ()
+  }
+
+  exercise("a damaged last staged block refuses during paged validation without any promotion", seed(large = true)) { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      a <- admission(p, ready)
+      r = ready.reservation
+      _ <- p.target.reserve(a)
+      at <- copyToLink(p, r) { unit =>
+        val altered = unit.page.records.map {
+          case b: Record.ValueBlock if b.offset > 0 => b.copy(bytes = b.bytes.updated(0, 0.toByte))
+          case row => row
+        }
+        ImportUnit.prepare(r, unit.expected, unit.page.copy(records = altered), many)
+      }
+      _ <- {
+        def untilRefused(at: Progress, units: Int): IO[Unit] = p.target.fill(r, at, one).attempt.flatMap {
+          case Right(next) => p.linkedRecords.flatMap(n => IO(assertEquals(n, 0))) *>
+            untilRefused(next.next, units + 1)
+          case Left(e: TransferFailure) => IO {
+            assertEquals(e.code, Refusal.ManifestMismatch)
+            assertEquals(e.kind, Some(Kind.ValueBlock))
+            assert(units > 1, "the defect is in the last staged block, not the first validation page")
+          } *> p.target.journal(r).flatMap(held => IO(assertEquals(held, at)))
+          case Left(other) => IO.raiseError(other)
+        }
+        untilRefused(at, 0)
+      }
     } yield ()
   }
 
@@ -311,7 +400,10 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       restarted <- p.reopenTarget
       retry <- restarted.disable(cancelling)
       state <- restarted.standing(Some(r.id))
-      _ <- IO { assertEquals(retry, disabled); assertEquals(state, TargetStanding.Disabled(disabled)) }
+      current <- restarted.standing()
+      _ <- IO {
+        assertEquals(retry, disabled); assertEquals(state, TargetStanding.Disabled(disabled)); assertEquals(current, state)
+      }
       _ <- check(restarted.verifyAt(r, read), Refusal.Disabled)
       _ <- check(p.source.retire(r, verified), Refusal.WrongRetirement)
       thawed <- p.source.thaw(cancelling, disabled, None)
@@ -351,6 +443,8 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
         sources <- records(v, Kind.Source)
         installations <- records(v, Kind.IndexInstallation)
         pieces <- records(v, Kind.IndexPiece)
+        revisions <- records(v, Kind.Revision)
+        messages <- records(v, Kind.Message)
         _ <- IO {
           val source = sources.collectFirst { case r: Record.Source if r.session == legacySession => r }.get
           assertEquals(source.published, None)
@@ -361,6 +455,23 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
           assert(part.nonEmpty)
           assertEquals(part.head.id, "0")
           assert(part.forall(_.piece.isEmpty))
+          val rev = revisions.collectFirst { case r: Record.Revision if r.id.session == legacySession && r.id.revision == source.revision => r }.get
+          val envelope = rev.envelope.asInstanceOf[Value.SemanticJson].json.mapObject(
+            _.add("messages", Json.arr()).add("files", Json.arr()))
+          val request = Wire.decode(IngestRequest.codecJson, envelope)
+          val revisionMessages = messages.collect {
+            case m: Record.Message if m.origin == rev.origin && m.position < rev.messages => Wire.decode(Message.codecJson, m.message.asInstanceOf[Value.SemanticJson].json)
+          }
+          val projected = SessionProjection.liveHead(SessionInfo(ContentView(source.revision, None), source.session, source.owner,
+            source.revision, None, request.metadata, request.source, request.completion, request.redacted),
+            ArchiveProjection.latest(request.metadata, revisionMessages.iterator))
+          val pairs = Value.SemanticJson(Json.fromValues(projected.attributes.map(a =>
+            Json.arr(Json.fromString(a.key.value), Json.fromString(a.value.value)))))
+          assertEquals(head.description.attributes, pairs)
+          assertEquals(part.map(p => p.id -> p.segments), projected.chunks.map(c => c.id -> strings(c.segments)).toVector)
+          assertEquals(part.map(_.postings), projected.chunks.map { c =>
+            PostingEvidence.fromWords(source.owner, source.session, head.id.subject, c.id, counted(c.segments))
+          }.toVector)
         }
       } yield () }
       _ <- p.mutate(Mutation.SubstituteHeadPosting)

@@ -210,7 +210,8 @@ private[chronicle] final case class Sequence(value: Long) {
 }
 private[chronicle] enum Phase {
   case Copy(kind: Kind, after: Option[Cursor])
-  /** Logical operation positions (keysets or issuer-bound durable positions); never a native stage name. */
+  /** Begins with bounded validation of the staged closure. Retain its own durable continuation in the importer-
+    * owned position; only then advance to link work. Positions are logical, never native stage names. */
   case Link(after: Option[Bytes])
   case Fill(after: Option[Bytes])
   case Ready
@@ -342,8 +343,9 @@ private[chronicle] trait StoreImport extends StoreExport {
     * and progress join atomically. Exact replay returns original entry, including after a lost reply. A gap or a
     * divergent replay must leave no changes. Native bounds can split earlier, or refuse a singleton by kind/limit. */
   def commit(unit: ImportUnit): IO[JournalEntry]
-  /** One bounded link/fill unit at the supplied position. Link only closed verified references, regenerate product
-    * projections, no embedding/forged consent; no new omissions. Replaying a committed position yields its entry. */
+  /** One bounded validation, link or fill unit at the supplied position. Bound reads and selection as well as
+    * writes; journal validation progress and charge its work. No product rows are linked before the staged closure
+    * passes. Regenerate projections without embedding, forged consent or new omissions. Replay yields the stored entry. */
   def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry]
   /** Permanently record a negative reservation even on Empty or matching Verified. The caller must first win
     * beginCancel; only retirement closes cancellation. Verify/complete cannot serve a disabled reservation. */

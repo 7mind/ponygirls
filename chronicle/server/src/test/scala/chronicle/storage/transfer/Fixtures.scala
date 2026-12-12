@@ -3,9 +3,9 @@ package chronicle.storage.transfer
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import chronicle.storage.files.{FileLayout, ObjectId, RootBinding}
-import chronicle.{EpochWriter, MessageChain, ResumableSha256, SearchWords, SessionProjection, Wire}
+import chronicle.{ArchiveProjection, EpochWriter, MessageChain, ResumableSha256, SearchWords, SessionProjection, Wire}
 import chronicle.api.{Chunk, Completion, ContentView, IngestRequest, Message, Metadata, PassageInfo, PassagePoint, SessionInfo, SourceFormat, SourceIdentity, Span}
-import ponygirls.retrieval.{InputChunk, SourceProjection, StageProgress}
+import ponygirls.retrieval.{InputChunk, StageProgress}
 import ponygirls.retrieval.lexical.LexicalRule
 import io.circe.Json
 import java.nio.ByteBuffer
@@ -72,8 +72,6 @@ private[chronicle] object Fixtures {
   private def metadata(label: String): Metadata = Metadata(label, Some("project"), None, None, Some("main"), None, "pi", None,
     Some(now.toString), None, List(tagText))
   private def sourceIdentity(label: String): SourceIdentity = SourceIdentity("transfer-fixture", "native", SourceFormat.Pi, label, None)
-  private def info(revision: RevisionId, owner: String, label: String): SessionInfo =
-    SessionInfo(ContentView(revision.revision, None), revision.session, owner, revision.revision, None, metadata(label), sourceIdentity(label), Completion.Quiescent, false)
   val message: Message = Message("text", None, "user", text, Some(now.toString), 0)
   val secondMessage: Message = Message("second", Some("text"), "assistant", "new", Some(now.plusSeconds(1).toString), 1)
   def envelope(label: String, bytes: Bytes, expectedRevision: Int): Value = semantic(EpochWriter.envelope(IngestRequest(id(71), sourceIdentity(label),
@@ -182,19 +180,27 @@ private[chronicle] object Fixtures {
       Record.IndexPiece(install, p.ordinal, in.id, Some(p), Option.when(p.ordinal == 1)(87), true, vector,
         value(in.text), provenance(in), strings(in.segments), actual)
     }
-    def head(revision: RevisionId, account: String, label: String): Vector[Record] = {
-      val in = SessionProjection.liveHead(info(revision, account, label), Some(now))
-      val subject = IndexSubject.Head(revision.revision)
-      val id = IndexId(SessionProjection.headsNamespace, revision.session, subject, in.version)
+    def head(revision: Record.Revision, account: String, messages: Iterator[Message]): Vector[Record] = {
+      val envelope = revision.envelope match {
+        case Value.SemanticJson(json) => json.mapObject(_.add("messages", Json.arr()).add("files", Json.arr()))
+        case _ => throw TransferFailure(Refusal.InvalidRecord, Some(revision.kind))
+      }
+      val request = Wire.decode(IngestRequest.codecJson, envelope)
+      val r = revision.id
+      val info = SessionInfo(ContentView(r.revision, None), r.session, account, r.revision, None,
+        request.metadata, request.source, request.completion, request.redacted)
+      val in = SessionProjection.liveHead(info, ArchiveProjection.latest(request.metadata, messages))
+      val subject = IndexSubject.Head(r.revision)
+      val id = IndexId(SessionProjection.headsNamespace, r.session, subject, in.version)
       val attrs = Value.SemanticJson(Json.fromValues(in.attributes.map(a => Json.arr(Json.fromString(a.key.value), Json.fromString(a.value.value)))))
       val desc = Description(in.eligible, in.archived, in.expiresAt.map(_.value), in.audience.toVector, in.attributes.size, attrs,
         Digest.hash(canonicalJson(attrs.asInstanceOf[Value.SemanticJson].json)))
       val progress = in.chunks.foldLeft(StageProgress.Empty)((h, c) => StageProgress.append(h, c, None))
       val pieces = in.chunks.zipWithIndex.map { (c, slot) =>
-        val words = PostingEvidence.fromWords(account, revision.session, subject, c.id, counted(c.segments))
+        val words = PostingEvidence.fromWords(account, r.session, subject, c.id, counted(c.segments))
         Record.IndexPiece(id, slot, c.id, None, None, false, VectorBits.Absent, value(c.text), provenance(c), strings(c.segments), words)
       }
-      Vector(Record.IndexExpectation(id.namespace, revision.session, 1, true, Some(account), None, None, IndexPolicy.Install, Some(id), Some(desc)),
+      Vector(Record.IndexExpectation(id.namespace, r.session, 1, true, Some(account), None, None, IndexPolicy.Install, Some(id), Some(desc)),
         Record.IndexInstallation(id, 1, None, None, in.owners.toVector, in.admissionOwner, InstallationState.Installed,
           pieces.size, Digest.parse(progress.digest), desc, None, LexicalRule.id, None)) ++ pieces
     }
@@ -215,8 +221,19 @@ private[chronicle] object Fixtures {
         OmissionBinding(PreparationOrigin.Claimed(omissionRun, 7L), owner, omittedRevision, id(62), profile, 2, 1, None, 1,
           Some(OmissionIndex(IndexLife(1, true), None, HeldVectorForm.Float32, "omitted-version", hash, 0, hash, None))),
         Omission.Piece, OmissionReceipt(Some(Detached(IndexLife(1, true), None)), IndexLife(2, false))))
-    Seed(header(placement), core ++ legacyRows ++ spanIntervals ++ indexPieces ++ fileRecords ++ valueRecords ++ omission ++
-      head(legacyRevision, "reserved", "Unpublished title") ++ head(revision, owner, "Source title") ++ head(omittedRevision, owner, "Omission title"),
+    val archive = core ++ legacyRows ++ spanIntervals ++ indexPieces ++ fileRecords ++ valueRecords ++ omission
+    val heads = archive.collect { case source: Record.Source if !source.tombstone => source }.flatMap { source =>
+      val revision = archive.collectFirst {
+        case r: Record.Revision if r.id == RevisionId(source.session, source.revision) => r
+      }.get
+      val messages = archive.collect {
+        case m: Record.Message if m.origin == revision.origin && m.position < revision.messages => m
+      }.sortBy(_.position).iterator.map { m =>
+        Wire.decode(Message.codecJson, m.message.asInstanceOf[Value.SemanticJson].json)
+      }
+      head(revision, source.owner, messages)
+    }
+    Seed(header(placement), archive ++ heads,
       if (placement == Placement.Store) Map.empty else Map(objectId -> (utf8("@!") ++ bytes ++ utf8("suffix"))))
   }
 
@@ -313,9 +330,19 @@ private[chronicle] object Fixtures {
     def mutate(mutation: Mutation): IO[Unit]
     def ordinaryWrite: IO[Unit]
     def emptyNonfinalPages: IO[Int]
+    /** Logical product rows already promoted, not staged rows, account writes or journal markers. */
+    def linkedRecords: IO[Int]
   }
 
   def memory(seed: Seed, options: Options): Resource[IO, Pair] = Resource.eval(accounts.map(a => new InMemory(seed, options, a)))
+
+  private val namespaces = Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace)
+  private def admissionRows(row: Record): Vector[Record] = row match {
+    case u: Record.User if u.enabled => namespaces.map(Record.AdmissionAccount(_, u.id))
+    case m: Record.Member => namespaces.map(Record.AdmissionMember(_, m.user, m.group.toString))
+    case _ => Vector.empty
+  }
+  private def isAdmission(row: Record): Boolean = row.kind == Kind.AdmissionAccount || row.kind == Kind.AdmissionMember
 
   private final case class NativePosting(owner: String, session: UUID, origin: IndexSubject, id: String, words: Vector[CountedWord]) {
     def evidence: PostingEvidence = PostingEvidence.fromWords(owner, session, origin, id, words)
@@ -341,7 +368,24 @@ private[chronicle] object Fixtures {
     private var completeReceipt = Option.empty[Complete]
     private var progress = Progress.Initial
     private var ledger = Map.empty[Sequence, JournalEntry]
-    private var staging = TreeMap.empty[Key, Record](using keyOrder)
+    private final case class Frame(length: Long, digest: Digest)
+    private def frame(row: Record): Frame = {
+      val bytes = encode(row)
+      Frame(bytes.size.toLong, Digest.hash(bytes))
+    }
+    private final case class Stored(row: Record, length: Long)
+    private def emptyIndex[A]: TreeMap[Key, A] = TreeMap.empty(using keyOrder)
+    // Admission results are caller-side read evidence in this fixture, not writes to the target database. Reserve
+    // persists the certificate it used. It holds frame proofs, never payloads, and is not used as product data.
+    private var pendingCertificates = Map.empty[Admission, TreeMap[Key, Frame]]
+    private var certificate = emptyIndex[Frame]
+    private var staging = emptyIndex[Stored]
+    private var accountFrames = Map.empty[Key, Frame]
+    private var promotion = emptyIndex[Stored]
+    private var extents = emptyIndex[Record.FileExtent]
+    private var postingsToBuild = emptyIndex[Stored]
+    private var origins = Map.empty[UUID, UUID]
+    private var installations = Map.empty[IndexId, Record.IndexInstallation]
     private var product = Map.empty[Key, Record]
     private var words = Map.empty[Key, NativePosting]
     private val targetAccounts = new MemoryAccountStorage(clock)
@@ -368,6 +412,7 @@ private[chronicle] object Fixtures {
     def target: StoreImport = new Importer
     def interrupt(point: FailurePoint): IO[Unit] = unit { fault = Some(point) }
     def emptyNonfinalPages: IO[Int] = unit(emptyPages)
+    def linkedRecords: IO[Int] = unit(product.size)
     def foreign: IO[Unit] = unit { foreignObject = true } // does not mutate the runtime head
     def ordinaryWrite: IO[Unit] = unit {
       demand(completeReceipt.nonEmpty, Refusal.NotReady)
@@ -494,7 +539,7 @@ private[chronicle] object Fixtures {
     private def view(at: ExportWitness, issuer: UUID, bounds: Bounds, check: () => Unit, rows: () => Vector[Record]): ExportView = new ExportView {
       val witness: ExportWitness = at
       def requireUnchanged: IO[Unit] = unit(check())
-      def validateClosure: IO[Unit] = unit { check(); validate(rows(), at.header.placement) }
+      def validateClosure: IO[Unit] = unit { check(); validate(rows(), at.header.placement, at.isInstanceOf[ExportWitness.Source]) }
       def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = unit {
         check(); window(rows(), file, offset, length)
       }
@@ -545,10 +590,18 @@ private[chronicle] object Fixtures {
       demand(bytes.size == length, Refusal.InvalidBytes)
       bytes
     }
-    private def validate(rows: Vector[Record], placement: Placement): Unit = {
+    private def validate(rows: Vector[Record], placement: Placement, onSource: Boolean): Unit = {
       def types[A <: Record](collect: PartialFunction[Record, A]): Vector[A] = rows.collect(collect)
       val keyed = rows.map(r => key(r) -> r).toMap
       demand(rows.size == keyed.size, Refusal.Duplicate)
+      // Target readback compares actual admission to the source seal. On the source (and before any link), insist
+      // that the sealed facts agree with the directory; the target's actual missing edge is a seal mismatch.
+      if (onSource) {
+        val expectedAdmission = rows.iterator.flatMap(admissionRows).map(key).toSet
+        val carriedAdmission = rows.iterator.filter(isAdmission).map(key).toSet
+        val mismatch = (expectedAdmission -- carriedAdmission) ++ (carriedAdmission -- expectedAdmission)
+        demand(mismatch.isEmpty, Refusal.MissingLink, mismatch.headOption.map(_.kind))
+      }
       val generations = types { case r: Record.Generation => r }.map(r => r.id.id -> r).toMap
       val passages = types { case r: Record.Passage => r }
       val pieces = types { case r: Record.Piece => r }
@@ -670,48 +723,95 @@ private[chronicle] object Fixtures {
       demand(words.keysIterator.forall(product.contains), Refusal.InvalidPosting)
       read ++ accountRows(targetAccounts).map(Record.Account(_))
     }
-    private def nativePosting(row: Record, linked: Map[Key, Record]): Option[NativePosting] = {
-      val sources = linked.valuesIterator.collect { case s: Record.Source => s.session -> s.owner }.toMap
-      row match {
-        case p: Record.Piece if p.legacySearch.nonEmpty =>
-          val source = linked.valuesIterator.collectFirst { case g: Record.Generation if g.id.id == p.id.origin => g.id.session }.get
-          val chunk = Wire.decode(Chunk.codecJson, p.payload.asInstanceOf[Value.SemanticJson].json)
-          val terms = SearchWords.of(SearchWords.document(chunk)).groupMapReduce(identity)(_ => 1L)(_ + _).iterator.map(CountedWord.apply).toVector
-          Some(NativePosting(sources(source), source, IndexSubject.Publication(p.id.origin), p.id.id.toString, terms))
-        case p: Record.IndexPiece =>
-          val owner = linked.valuesIterator.collectFirst { case i: Record.IndexInstallation if i.id == p.installation => i.admissionOwner }.flatten.get
-          val segments = p.segments.asInstanceOf[Value.SemanticJson].json.as[Vector[String]].fold(throw _, identity)
-          Some(NativePosting(owner, p.installation.session, p.piece.fold(p.installation.subject)(o => IndexSubject.Publication(o.origin)),
-            p.id, counted(segments)))
-        case _ => None
+    private def semanticInput(row: Record, field: ValueField, value: Value): Json = value match {
+      case Value.SemanticJson(json) => json
+      case Value.Blocked(ValueForm.SemanticJson, ref) =>
+        val check = new ByteCheck(ref)
+        val out = Vector.newBuilder[Byte]
+        val parent = key(row)
+        while (check.offset < ref.length) {
+          val at = check.offset
+          val k = Key(Kind.ValueBlock, Vector(Part.Parent(parent), Part.Num(field.ordinal), Part.Num(at)))
+          val block = product.get(k).collect { case b: Record.ValueBlock => b.bytes }
+            .getOrElse(throw TransferFailure(Refusal.InvalidBytes, Some(row.kind)))
+          check.block(at, block)
+          out ++= block
+        }
+        check.finish()
+        io.circe.parser.parse(raw(out.result())).fold(_ => throw TransferFailure(Refusal.InvalidBytes, Some(row.kind)), identity)
+      case _ => throw TransferFailure(Refusal.InvalidRecord, Some(row.kind))
+    }
+    private def postingInput(row: Record): Option[(ValueField, Value)] = row match {
+      case p: Record.Piece if p.legacySearch.nonEmpty => Some(ValueField.Payload -> p.payload)
+      case p: Record.IndexPiece => Some(ValueField.Segments -> p.segments)
+      case _ => None
+    }
+    private def postingBytes(stored: Stored): Long = {
+      val extra = postingInput(stored.row).fold(0L) {
+        case (_, Value.Blocked(_, ref)) => ref.length
+        case _ => 0L // inline data already counts in the record length
       }
+      demand(extra <= Long.MaxValue - stored.length, Refusal.Limit, Some(stored.row.kind))
+      stored.length + extra
+    }
+    private def nativePosting(row: Record): NativePosting = row match {
+      case p: Record.Piece =>
+        val session = origins(p.id.origin)
+        val source = product(Key(Kind.Source, Vector(Part.Id(session)))).asInstanceOf[Record.Source]
+        val chunk = Wire.decode(Chunk.codecJson, semanticInput(p, ValueField.Payload, p.payload))
+        val terms = SearchWords.of(SearchWords.document(chunk)).groupMapReduce(identity)(_ => 1L)(_ + _).iterator.map(CountedWord.apply).toVector
+        NativePosting(source.owner, session, IndexSubject.Publication(p.id.origin), p.id.id.toString, terms)
+      case p: Record.IndexPiece =>
+        val owner = installations(p.installation).admissionOwner.get
+        val segments = semanticInput(p, ValueField.Segments, p.segments).as[Vector[String]].fold(throw _, identity)
+        NativePosting(owner, p.installation.session, p.piece.fold(p.installation.subject)(o => IndexSubject.Publication(o.origin)),
+          p.id, counted(segments))
+      case _ => throw TransferFailure(Refusal.InvalidPosting, Some(row.kind))
     }
 
     private final class Importer extends StoreImport {
       private def inspecting(freeze: Option[FreezeId]): TargetStanding = {
-        (freeze.flatMap(negatives.get), completeReceipt, verified, targetReservation) match {
+        val disabled = freeze.flatMap(negatives.get).orElse(targetReservation.flatMap(r => negatives.get(r.id)))
+        (disabled, completeReceipt, verified, targetReservation) match {
           case (Some(d), _, _, _) => TargetStanding.Disabled(d)
           case (_, Some(c), _, _) => TargetStanding.Complete(c)
           case (_, _, Some(v), _) => TargetStanding.Verified(v)
-          case (_, _, _, Some(r)) => negatives.get(r.id).fold[TargetStanding](TargetStanding.Reserved(r, progress))(TargetStanding.Disabled(_))
+          case (_, _, _, Some(r)) => TargetStanding.Reserved(r, progress)
           case _ => if (foreignObject || head != pristine) TargetStanding.Occupied else TargetStanding.Empty(inventory)
         }
       }
       def standing(freeze: Option[FreezeId]): IO[TargetStanding] = unit(inspecting(freeze))
       def preflight(r: Reservation, manifest: SealedManifest, view: ExportView): IO[Admission] = {
-        def check(after: Option[Cursor]): IO[Unit] = view.page(Kind.Job, after).flatMap { p =>
-          IO(p.records.foreach { case j: Record.Job => options.precision.check(j); case _ => throw TransferFailure(Refusal.InvalidRecord) }) *>
-            p.next.fold(IO.unit)(c => check(Some(c)))
-        }
-        (unit {
+        val inspect = unit {
           r.matches(manifest)
           demand(r.target == targetId && view.witness == ExportWitness.Source(r.frozen), Refusal.WrongReservation)
           demand(r.placement == adoptedPlacement, Refusal.Placement)
           val incoming = r.frozen.header
           demand(incoming.accountKeyIdentity == accountKey, Refusal.AccountKey)
           demand(incoming.deployment == deployment && incoming.adoption == adoption && incoming.policy == policy, Refusal.Deployment)
-          val observed = inventory; observed.requireEmpty(); observed
-        }, view.validateClosure *> check(None) *> view.requireUnchanged).mapN((i, _) => Admission(r, i))
+          val observed = inventory; observed.requireEmpty(); Admission(r, observed)
+        }
+        inspect.flatMap { admission =>
+          var certified = emptyIndex[Frame]
+          val traced = new ExportView {
+            def witness: ExportWitness = view.witness
+            def validateClosure: IO[Unit] = view.validateClosure
+            def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = view.fileWindow(file, offset, length)
+            def requireUnchanged: IO[Unit] = view.requireUnchanged
+            def page(kind: Kind, after: Option[Cursor]): IO[Page] = view.page(kind, after).map { page =>
+              page.records.foreach { row =>
+                row match { case j: Record.Job => options.precision.check(j); case _ => () }
+                val k = key(row)
+                demand(!certified.contains(k), Refusal.Duplicate, Some(kind))
+                certified += k -> frame(row)
+              }
+              page
+            }
+          }
+          ExportView.scan(traced, Bounds.Production).flatMap { observed =>
+            IO(manifest.requireSame(observed)) *> unit { pendingCertificates += admission -> certified; admission }
+          }
+        }
       }
       def reserve(admission: Admission): IO[TargetStanding] = unit {
         val r = admission.reservation
@@ -723,6 +823,8 @@ private[chronicle] object Fixtures {
             authorizedRoot(r.frozen.request)
             val observed = inventory; observed.requireEmpty()
             demand(observed == admission.inventory, Refusal.TargetChanged)
+            certificate = pendingCertificates.getOrElse(admission, throw TransferFailure(Refusal.WrongReservation))
+            pendingCertificates = Map.empty
             targetReservation = Some(r); head = advanced
         }
         inspecting(Some(r.id))
@@ -753,94 +855,161 @@ private[chronicle] object Fixtures {
           case None =>
             demand(copy.expected.sequence == progress.sequence, Refusal.JournalGap)
             demand(copy.expected == progress, Refusal.JournalDivergence)
-            val keyed = copy.page.records.collect { case row if row.kind.accountKind.isEmpty => key(row) -> row }
-            demand(keyed.map(_._1).distinct.size == keyed.size && keyed.forall((k, _) => !staging.contains(k)), Refusal.Duplicate)
-            val newStaging = staging ++ keyed
+            val keyed = copy.page.records.map(r => (key(r), r, frame(r)))
+            demand(keyed.map(_._1).distinct.size == keyed.size && keyed.forall { (k, _, _) =>
+              !staging.contains(k) && !accountFrames.contains(k)
+            }, Refusal.Duplicate)
             val next = copy.next
-            val bytes = copy.page.records.map(r => encode(r).size.toLong).sum
+            val bytes = keyed.map(_._3.length).sum
             before()
             try targetAccounts.imported(copy.page.records.collect { case r: Record.Account => r.account })
             catch {
               case e: AccountImportRefused => throw TransferFailure(if (e.refusal == ponygirls.auth.AccountImportRefusal.Duplicate) Refusal.Duplicate else Refusal.InvalidRecord)
             }
-            staging = newStaging
+            keyed.foreach { (k, row, evidence) => row match {
+              case _: Record.Account => accountFrames += k -> evidence
+              case _ =>
+                val stored = Stored(row, evidence.length)
+                staging += k -> stored
+                if (!isAdmission(row)) promotion += k -> stored
+                admissionRows(row).foreach { a => promotion += key(a) -> Stored(a, encode(a).size.toLong) }
+                row match { case e: Record.FileExtent => extents += k -> e; case _ => () }
+            }}
             val entry = record(r, next, copy.digest, copy.page.records.size, bytes)
             after(); entry
         }
       }
-      private def bounded(rows: Iterator[(Key, Record)], bounds: Bounds): (Vector[(Key, Record)], Boolean, Long) = {
+      private def bounded[A](rows: Iterator[(Key, A)], bounds: Bounds)(weight: A => Long): (Vector[(Key, A)], Boolean, Long) = {
         val pending = rows.buffered
-        val out = Vector.newBuilder[(Key, Record)]
+        val out = Vector.newBuilder[(Key, A)]
         var byteCount = 0L
         var count = 0
         var fits = true
         while (pending.hasNext && count < bounds.records && fits) {
-          val cost = encode(pending.head._2).size.toLong
-          fits = byteCount + cost <= bounds.bytes
+          val cost = weight(pending.head._2)
+          fits = cost <= bounds.bytes - byteCount
           if (fits) { out += pending.next(); byteCount += cost; count += 1 }
         }
         demand(count != 0 || !pending.hasNext, Refusal.Limit, if (pending.hasNext) Some(pending.head._1.kind) else None)
         (out.result(), pending.hasNext, byteCount)
       }
-      def fill(r: Reservation, previous: Progress, bounds: Bounds): IO[JournalEntry] = {
-        // Pre-link validation of this small in-memory fixture is read-only. Native pairs use bounded sweeps.
-        val closure = if (previous.phase == Phase.Link(None)) unit {
-          writable(r)
-          if (previous == progress && !ledger.contains(previous.sequence))
-            validate(staging.valuesIterator.toVector ++ accountRows(targetAccounts).map(Record.Account(_)), r.placement)
-        } else IO.unit
-        closure *> unit {
-          writable(r)
-          ledger.get(previous.sequence) match {
-            case Some(old) => demand(old.expected == previous, Refusal.JournalDivergence); old
-            case None =>
-              demand(previous.sequence == progress.sequence, Refusal.JournalGap)
-              demand(previous == progress, Refusal.JournalDivergence)
-              val snapshot = ExportWitness.Source(r.frozen).snapshot
-              val (work, next, link, cost) = previous.phase match {
-                case Phase.Link(after) =>
-                  val pending = after.fold(staging.iterator) { bytes =>
-                    val cursor = decodeCursor(new String(bytes.toArray, java.nio.charset.StandardCharsets.UTF_8))
-                    cursor.check(cursor.kind, snapshot)
-                    val last = cursor.position.asInstanceOf[CursorPosition.Keyset].last
-                    staging.iteratorFrom(last).dropWhile(_._1 == last)
-                  }
-                  val (page, more, bytes) = bounded(pending, bounds)
-                  val next = Option.when(more) {
-                    val key = page.last._1
-                    utf8(encodeCursor(Cursor(key.kind, snapshot, CursorPosition.Keyset(key))))
-                  }
-                  (page, next, true, bytes)
-                case Phase.Fill(after) =>
-                  val at = after.fold(0)(b => ByteBuffer.wrap(b.toArray).getLong.toInt)
-                  val pending = product.toVector.filter((k, _) => k.kind == Kind.Piece || k.kind == Kind.IndexPiece).sortBy(_._1)(using keyOrder).iterator.drop(at)
-                  val (page, more, bytes) = bounded(pending, bounds)
-                  (page, Option.when(more)(longBytes(at + page.size)), false, bytes)
-                case _ => throw TransferFailure(Refusal.NotImporting)
-              }
-              val made = if (link) Vector.empty else work.flatMap((k, row) => nativePosting(row, product).map(k -> _))
-              val digest = TheJournal.maintenanceDigest(r, previous, next, frameDigest("memory-fill", work.map((_, v) => encode(v))*))
-              val updated = Progress.maintained(previous, next)
-              before()
-              if (link) {
-                work.foreach { (k, row) =>
-                  row match {
-                    case a: Record.AdmissionAccount =>
-                      val u = product.get(Key(Kind.User, Vector(Part.Text(a.account)))).collect { case user: Record.User => user }
-                      u.filter(_.enabled).foreach(user => product += (k -> Record.AdmissionAccount(a.namespace, user.id)))
-                    case a: Record.AdmissionMember =>
-                      val group = UUID.fromString(a.group)
-                      val m = product.get(Key(Kind.Member, Vector(Part.Id(group), Part.Text(a.account)))).collect { case member: Record.Member => member }
-                      m.foreach(member => product += (k -> Record.AdmissionMember(a.namespace, member.user, member.group.toString)))
-                    case other => product += k -> other
-                  }
-                }
-                if (next.isEmpty) staging = TreeMap.empty(using keyOrder)
-              }
-              words ++= made
-              val entry = record(r, updated, digest, if (link) work.size else made.size, cost)
-              after(); entry
+
+      // Link's bytes are importer-owned. Distinct durable continuations keep validation and promotion separate.
+      private val Proof = 1.toByte
+      private val Extent = 2.toByte
+      private val Promote = 3.toByte
+      private def cursor(snapshot: Digest, key: Key): Bytes = {
+        // Account comparison order is local to this checker, not an export cursor. Its fingerprint key is a
+        // private durable position just like the remaining keys (treat the whole position as redacted).
+        val portable = if (key.kind.accountKind.isEmpty) Cursor(key.kind, snapshot, CursorPosition.Keyset(key))
+          else Cursor(key.kind, snapshot, CursorPosition.Account(targetIssuer, key.parts.head.asInstanceOf[Part.Hash].value.bytes))
+        utf8(encodeCursor(portable))
+      }
+      private def position(snapshot: Digest, bytes: Bytes): Key = {
+        val c = decodeCursor(raw(bytes))
+        c.check(c.kind, snapshot)
+        c.position match {
+          case CursorPosition.Keyset(k) => k
+          case _: CursorPosition.Account => Key(c.kind, Vector(Part.Hash(Digest(c.accountPosition(targetIssuer)))))
+        }
+      }
+      private def beyond[A](rows: TreeMap[Key, A], after: Bytes, snapshot: Digest): Iterator[(Key, A)] =
+        if (after.isEmpty) rows.iterator else {
+          val last = position(snapshot, after)
+          rows.iteratorFrom(last).dropWhile(_._1 == last)
+        }
+      private final case class Plan(next: Option[Bytes], digest: Digest, rows: Int, bytes: Long, apply: () => Unit)
+
+      private def prove(after: Bytes, snapshot: Digest, bounds: Bounds): Plan = {
+        demand(certificate.size.toLong == staging.size.toLong + accountFrames.size, Refusal.ManifestMismatch)
+        // The certificate design avoids rereading an entire file/prefix or reassembling a blocked value in a
+        // transaction: source closure is bound to the exact sealed frames; check that exact image piece by piece.
+        val (page, more, bytes) = bounded(beyond(certificate, after, snapshot), bounds)(_.length)
+        page.foreach { (k, expected) =>
+          val found = if (k.kind.accountKind.nonEmpty) accountFrames.get(k) else staging.get(k).filter(_.length == expected.length).map(s => frame(s.row))
+          demand(found.contains(expected), Refusal.ManifestMismatch, Some(k.kind), Some(rangeOf(k)))
+        }
+        val next = if (more) Vector(Proof) ++ cursor(snapshot, page.last._1)
+          else if (extents.nonEmpty) Vector(Extent) else Vector(Promote)
+        Plan(Some(next), frameDigest("memory-closure", page.map(_._2.digest.bytes)*), page.size, bytes, () => ())
+      }
+
+      /** Shared filesystem bytes aren't staged frames: independently rehash each slice before the first link. */
+      private def proveExtent(after: Bytes, snapshot: Digest, bounds: Bounds): Plan = {
+        val (k, e, hash) = if (after.isEmpty) {
+          val (k, e) = extents.head
+          (k, e, ResumableSha256())
+        } else {
+          val n = after.head & 255
+          val k = position(snapshot, after.drop(1 + n))
+          val state = if (n == 0) ResumableSha256() else ResumableSha256.resume(after.slice(1, 1 + n).toArray)
+          (k, extents(k), state)
+        }
+        val count = math.min(math.min(e.length - hash.length, bounds.bytes), BlockBytes).toInt
+        val start = e.objectOffset + hash.length
+        val data = objectBytes.getOrElse(e.objectId, throw TransferFailure(Refusal.InvalidBytes, Some(e.kind)))
+        demand(count > 0 && start <= data.size.toLong - count, Refusal.InvalidBytes, Some(e.kind))
+        val chunk = data.slice(start.toInt, (start + count).toInt)
+        hash.update(chunk.toArray)
+        val next = if (hash.length == e.length) {
+          demand(Digest(hash.digest.toVector) == e.sha256, Refusal.InvalidBytes, Some(e.kind))
+          extents.iteratorFrom(k).drop(1).nextOption().fold(Vector(Promote)) { (nextKey, _) =>
+            Vector(Extent, 0.toByte) ++ cursor(snapshot, nextKey)
           }
+        } else {
+          val state = hash.state.toVector
+          Vector(Extent, state.size.toByte) ++ state ++ cursor(snapshot, k)
+        }
+        Plan(Some(next), frameDigest("memory-extent", encodeKey(k), Digest.hash(chunk).bytes), 1, count, () => ())
+      }
+
+      private def link(after: Bytes, snapshot: Digest, bounds: Bounds): Plan = {
+        val (page, more, bytes) = bounded(beyond(promotion, after, snapshot), bounds)(_.length)
+        val next = Option.when(more)(Vector(Promote) ++ cursor(snapshot, page.last._1))
+        Plan(next, frameDigest("memory-link", page.map((_, v) => encode(v.row))*), page.size, bytes, () => {
+          page.foreach { (k, stored) =>
+            val row = stored.row
+            product += k -> row
+            if (postingInput(row).nonEmpty) postingsToBuild += k -> stored
+            row match {
+              case g: Record.Generation => origins += g.id.id -> g.id.session
+              case i: Record.IndexInstallation => installations += i.id -> i
+              case _ => ()
+            }
+          }
+          if (next.isEmpty) {
+            staging = emptyIndex; certificate = emptyIndex; promotion = emptyIndex; extents = emptyIndex; accountFrames = Map.empty
+          }
+        })
+      }
+
+      def fill(r: Reservation, previous: Progress, bounds: Bounds): IO[JournalEntry] = unit {
+        writable(r)
+        ledger.get(previous.sequence) match {
+          case Some(old) => demand(old.expected == previous, Refusal.JournalDivergence); old
+          case None =>
+            demand(previous.sequence == progress.sequence, Refusal.JournalGap)
+            demand(previous == progress, Refusal.JournalDivergence)
+            val snapshot = ExportWitness.Source(r.frozen).snapshot
+            val plan = previous.phase match {
+              case Phase.Link(None) => prove(Vector.empty, snapshot, bounds)
+              case Phase.Link(Some(at)) if at.head == Proof => prove(at.tail, snapshot, bounds)
+              case Phase.Link(Some(at)) if at.head == Extent => proveExtent(at.tail, snapshot, bounds)
+              case Phase.Link(Some(at)) if at.head == Promote => link(at.tail, snapshot, bounds)
+              case Phase.Fill(after) =>
+                val (page, more, bytes) = bounded(beyond(postingsToBuild, after.getOrElse(Vector.empty), snapshot), bounds)(postingBytes)
+                val next = Option.when(more)(cursor(snapshot, page.last._1))
+                val made = page.map((k, row) => k -> nativePosting(row.row))
+                val digest = frameDigest("memory-postings", made.flatMap((k, p) => Vector(encodeKey(k), p.evidence.digest.bytes))*)
+                Plan(next, digest, made.size, bytes, () => { words ++= made })
+              case _ => throw TransferFailure(Refusal.NotImporting)
+            }
+            val digest = TheJournal.maintenanceDigest(r, previous, plan.next, plan.digest)
+            val next = Progress.maintained(previous, plan.next)
+            before()
+            plan.apply()
+            val entry = record(r, next, digest, plan.rows, plan.bytes)
+            after(); entry
         }
       }
       def disable(c: Cancelling): IO[Disabled] = unit {
