@@ -703,7 +703,8 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
       byteStore(open(engine, fixture.limits, of, selection, UnitSeam.none)).binding
     }
     Using.resource(DiskImmutableBytes.openExclusive(path, binding)) { disk =>
-      val bytes = new ObservedImmutableBytes(disk, (_, _, _) => fail("the measured disk chooses its own object ID"))
+      val bytes = new ObservedImmutableBytes(disk, (_, _, _) => fail("the measured disk chooses its own object ID"),
+        (_, _, _, _, _) => fail("the ClickHouse placement does not reserve object IDs"))
       Using.resource(ClickHouseFilePlacement.withBytes(binding, bytes)) { selection =>
         val storage = open(engine, fixture.limits, of, selection, UnitSeam.none)
         val (requests, answers) = captured.get()
