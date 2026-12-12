@@ -642,12 +642,48 @@ leaves earlier caller writes intact. Failure to restore abandons the caller tran
 `min(legSize, admitted logical pieces)` **before** exclusions, fusion, grouping and paging, not ANN recall.
 Neither exclusions nor words refill the vector leg.
 
+The four-argument Manifest factory still defaults to exact. To opt into selective exact and exact rescue,
+construct a separate handle, for example
+`PostgresRetrieval.manifest(namespace, profile, legSize, indexing, ManifestCompletionBudget(125000, 500000))`.
+This changes only the opted-in handle's Completed Manifest rank; ordinary search and the scan-enum factory
+retain their existing behaviour. The selective threshold cannot be below the existing counted-exact threshold,
+and the rescue threshold must be at least as large as the selective threshold. The budget counts declared
+compatible logical slots in the same restricted and admitted population used by both cuts, once up to
+`1 + max(legSize, exactRescueSlots)`.
+Through the inclusive selective threshold it ranks exactly without checking the index. Above it a ready
+index is required. A complete first or wider cut is rescored normally, even above the rescue threshold.
+After a short wider cut or a wider DECLARE/FETCH cancelled after spending its armed statement timeout, the
+adapter discards both pick sets and runs the full exact rank only through the inclusive rescue threshold.
+It restores both scan scopes first and spends only the original read deadline's remaining time. An earlier
+operator cancellation propagates after rewind; cursor cleanup or failed recovery never starts rescue.
+PostgreSQL uses SQLSTATE `57014` for both timers and operator cancellation. If a cancel arrives after the
+armed interval has elapsed on the client clock but before the server timer fires, it is indistinguishable and
+is treated as a timeout. No diagnostic text is matched. A short exact result or missing required vector is a
+whole `unavailable/incomplete` refusal, not a smaller page. The caller still supplies the request deadline.
+
 To measure this intersection, run `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestRankRestrictionMeasurement`
 on a fresh local `chronicle` test database with the Chronicle ownership marker (`CHRONICLE_TEST_JDBC` and
 `PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT`).
 The runner pairs both handles on one synthetic corpus. The one-head sample includes a 20,001-slot install;
 `small` instead selects one singleton. `plans=true` records the actual bound cursor plans in the server log
 with `auto_explain`; `plans=false` reports elapsed times without that instrumentation.
+
+On the same kind of fresh owned database, `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestCompletionMeasurement`
+compares the default, old Approximate and budgeted handles over 256 half-rounded stored components. An optional
+piece count (20,000, 125,000 or 500,000) selects that row of the matrix. It logs unforced cursor estimates,
+executed plans and buffers (`server.log`), phase times, refusals and synthetic witness overlap. It removes
+each plant after its cell. The 20,000- and 125,000-slot cells completed on the budgeted counted-exact route;
+short and timed-out wider-pass rescue was exercised in the owned integration fixture. On the 500,000-slot
+unrestricted plant, at a one-minute host load of 89–109, the unchanged exact query and first ANN pass both
+exhausted the 30 s allowance and refused `unavailable/deadline-exceeded`. Neither widening nor rescue started.
+The thresholds select routes, not a latency guarantee or a plan speedup. Neither the timing nor the synthetic
+overlap establishes production ANN recall.
+
+Completeness is checked before exclusions and grouping, not by comparing final page lengths. In the 125,000-slot
+cell restricted to 5,000 IDs, the old ANN and budgeted exact routes both filled their 1,000-slot legs in one
+repeatable snapshot, but grouped into 907 and 901 sources respectively (worktree evidence:
+`.local/evidence-plans/measure-large.WCPYst/125000_5000/run.log`). A deep page follows the exact window on the exact
+route; its length is not tied to ANN's groups. That deep page was not separately measured.
 
 ### Operating the Manifest vector index
 
