@@ -4310,6 +4310,10 @@ continuation. At an 8 MiB unit bound the reserved staged-row envelopes are about
 171 KiB for an owner target; these conservative caps leave room for their linked user even on the largest
 admitted authority-row shape. None of these measurements is a capacity or outage claim for the full archive.
 
+Preflight also charges a singleton's cumulative readback allocation: native BSON, render work where needed,
+and its emitted frame. With a 256 MiB JVM heap, a change with a 1 MiB ASCII profile label fit, while a
+3 MiB label refused before reservation even though its BSON and frame individually fit the unit byte bound.
+
 None of this enables an import command or a storage selection, initializes the shared retrieval layout,
 or supports filesystem placement or nonempty archive/work/publication/search kinds. There is no new fence
 against independent native MongoDB writes. The two-store PostgreSQL-to-MongoDB rehearsal remains required.

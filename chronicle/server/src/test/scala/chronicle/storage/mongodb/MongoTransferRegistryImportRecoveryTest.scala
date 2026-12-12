@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
+import cats.effect.std.Hotswap
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.{ArchiveDeclaration, DomainError, IndexProfileCatalog}
@@ -39,22 +40,25 @@ final class MongoTransferRegistryImportRecoveryTest extends ServerSuite {
     Durable(read.read(_.head), observed.map(db.rows))
   }
   private def transition(db: TestDatabase, reader: ponygirls.mongodb.MongoStore, r: Reservation, at: Progress,
-    observer: MongoTransfer, fault: Fault, before: Step, after: Step, label: String, records: Int,
-    productsFault: Boolean = false)(work: IO[JournalEntry], replay: IO[JournalEntry]): IO[Progress] = for {
+    faulting: MongoTransfer, reopen: IO[MongoTransfer], fault: Fault, before: Step, after: Step, label: String, records: Int,
+    productsFault: Boolean = false)(work: MongoTransfer => IO[JournalEntry]): IO[(MongoTransfer, Progress)] = for {
     stable <- snapshot(db, reader)
     _ <- fault.arm(before, false)
-    _ <- refused(work, Refusal.Interrupted)
-    aborted <- observer.journal(r)
-    absent <- observer.committed(r, at.sequence)
+    _ <- refused(work(faulting), Refusal.Interrupted)
+    afterAbort <- reopen
+    aborted <- afterAbort.journal(r)
+    absent <- afterAbort.committed(r, at.sequence)
     untouched <- snapshot(db, reader)
     _ <- IO { assertEquals(aborted, at); assertEquals(absent, None); assertEquals(untouched, stable) }
-    _ <- IO.whenA(productsFault) {
-      fault.arm(Step.Products, true) *> refused(work, Refusal.Interrupted) *> snapshot(db, reader).map(s => assertEquals(s, stable))
-    }
+    beforeCommit <- if (productsFault)
+      fault.arm(Step.Products, true) *> refused(work(afterAbort), Refusal.Interrupted) *>
+        snapshot(db, reader).map(s => assertEquals(s, stable)) *> reopen
+    else IO.pure(afterAbort)
     _ <- fault.arm(after, true)
-    _ <- measured(db, label + " commit (lost reply)", records)(refused(work, Refusal.Interrupted))
-    saved <- observer.committed(r, at.sequence).map(_.getOrElse(fail("lost reply has no durable receipt")))
-    committed <- observer.journal(r)
+    _ <- measured(db, label + " commit (lost reply)", records)(refused(work(beforeCommit), Refusal.Interrupted))
+    fresh <- reopen
+    saved <- fresh.committed(r, at.sequence).map(_.getOrElse(fail("lost reply has no durable receipt")))
+    committed <- fresh.journal(r)
     advanced <- snapshot(db, reader)
     _ <- IO {
       assertEquals(saved.expected, at)
@@ -66,16 +70,20 @@ final class MongoTransferRegistryImportRecoveryTest extends ServerSuite {
         case _ => fail("the MongoDB commit did not report native costs")
       }
     }
-    again <- measured(db, label + " replay", records)(replay)
+    again <- measured(db, label + " replay", records)(work(fresh))
     same <- snapshot(db, reader)
     _ <- IO { assertEquals(again, saved); assertEquals(same, advanced) }
-  } yield saved.next
+  } yield fresh -> committed
 
-  private def ready(db: TestDatabase, seed: F.Seed, fault: Fault)(body: (StoreRetirement, MongoTransfer, MongoTransfer, Admission, SealedManifest, ponygirls.mongodb.MongoStore) => IO[Unit]): IO[Unit] =
+  private def ready(db: TestDatabase, seed: F.Seed, fault: Fault)(body: (StoreRetirement, MongoTransfer, IO[MongoTransfer], Admission, SealedManifest, ponygirls.mongodb.MongoStore) => IO[Unit]): IO[Unit] =
     F.memory(seed, F.Options()).use { pair =>
-      (open(db, seed, seam = fault, bounds = Wide), open(db, seed, bounds = Wide)).tupled.use { (target, observer) =>
-        preflight(pair.source, target, seed, Wide).flatMap { (a, m) =>
-          target.reserve(a) *> IO.blocking(db.store()).flatMap(body(pair.source, target, observer, a, m, _))
+      Hotswap.create[IO, MongoTransfer].use { handles =>
+        // Each swap releases the old importer. A replay and the next new unit both use the fresh handle.
+        val reopen = handles.swap(open(db, seed, seam = fault, bounds = Wide))
+        reopen.flatMap { target =>
+          preflight(pair.source, target, seed, Wide).flatMap { (a, m) =>
+            target.reserve(a) *> IO.blocking(db.store()).flatMap(body(pair.source, target, reopen, a, m, _))
+          }
         }
       }
     }
@@ -84,9 +92,9 @@ final class MongoTransferRegistryImportRecoveryTest extends ServerSuite {
     timed("copy boundaries") {
       val seed = history(config, BlockBytes)
       val fault = new Fault
-      ready(db, seed, fault) { (source, t, seen, a, seal, reader) =>
+      ready(db, seed, fault) { (source, initial, reopen, a, seal, reader) =>
         val r = a.reservation
-        def copy(at: Progress): IO[Progress] = at.phase match {
+        def copy(t: MongoTransfer, at: Progress): IO[(MongoTransfer, Progress)] = at.phase match {
           case Phase.Copy(k, _) => next(source, r, at, Wide).flatMap { u =>
             val work = if ((k.family == Manifest.Family.Registry || k == Kind.ValueBlock) && u.page.records.nonEmpty)
               IO.whenA(k == Kind.Adoption) {
@@ -95,17 +103,18 @@ final class MongoTransferRegistryImportRecoveryTest extends ServerSuite {
                   stable <- snapshot(db, reader)
                   e <- open(db, seed, limits = tight, bounds = Wide).use(t => refused(t.commit(u), Refusal.Limit))
                   after <- snapshot(db, reader)
-                  absent <- seen.committed(r, at.sequence)
+                  absent <- t.committed(r, at.sequence)
                   _ <- IO { assertEquals(e.kind, Some(k)); assertEquals(after, stable); assertEquals(absent, None) }
                 } yield ()
-              } *> transition(db, reader, r, at, seen, fault, Step.Copy, Step.Copy, s"copy $k", u.page.records.size)(t.commit(u), seen.commit(u))
-            else t.commit(u).map(_.next)
-            work.flatMap(p => IO.defer(copy(p)))
+              } *> transition(db, reader, r, at, t, reopen, fault, Step.Copy, Step.Copy, s"copy $k", u.page.records.size)(_.commit(u))
+            else t.commit(u).map(e => t -> e.next)
+            work.flatMap((fresh, next) => IO.defer(copy(fresh, next)))
           }
-          case _ => IO.pure(at)
+          case _ => IO.pure(t -> at)
         }
         for {
-          p <- copy(Progress.Initial)
+          resumed <- copy(initial, Progress.Initial)
+          (t, p) = resumed
           before <- snapshot(db, reader)
           _ <- open(db, seed, bounds = One).use { other =>
             refused(other.journal(r), Refusal.Deployment) *> refused(other.fill(r, p, One), Refusal.Deployment)
@@ -135,26 +144,27 @@ final class MongoTransferRegistryImportRecoveryTest extends ServerSuite {
     timed("validation and coverage boundaries") {
       val fault = new Fault
       val seed = history(config, BlockBytes)
-      ready(db, seed, fault) { (source, t, seen, a, seal, reader) =>
+      ready(db, seed, fault) { (source, initial, reopen, a, seal, reader) =>
         val r = a.reservation
-        def validate(p: Progress, sweptOne: Boolean): IO[Progress] = IO.defer {
+        def validate(t: MongoTransfer, p: Progress, sweptOne: Boolean): IO[(MongoTransfer, Progress)] = IO.defer {
           val at = position(p).getOrElse(fail("expected validation"))
-          if (at.promoting) IO.pure(p)
+          if (at.promoting) IO.pure(t -> p)
           else {
             val registrySweep = at.coverage.contains(ImportClosure.FamilyOrder.Registry)
             val local = Option.unless(at.coverage.nonEmpty)(focus(db, at)).flatten.filter(_.family == Manifest.Family.Registry)
             val answer = if (registrySweep || local.nonEmpty) {
               val finalSweep = registrySweep && sweptOne
               val label = local.fold(if (finalSweep) "Validated" else "coverage")(k => s"validate $k")
-              transition(db, reader, r, p, seen, fault, Step.Validate, if (finalSweep) Step.Validated else Step.Validate, label, if (finalSweep) 0 else 1)(
-                t.fill(r, p, Wide), seen.fill(r, p, Wide))
-            } else t.fill(r, p, Wide).map(_.next)
-            answer.flatMap(next => validate(next, sweptOne || registrySweep))
+              transition(db, reader, r, p, t, reopen, fault, Step.Validate, if (finalSweep) Step.Validated else Step.Validate, label, if (finalSweep) 0 else 1)(
+                _.fill(r, p, Wide))
+            } else t.fill(r, p, Wide).map(e => t -> e.next)
+            answer.flatMap((fresh, next) => validate(fresh, next, sweptOne || registrySweep))
           }
         }
         for {
-          p <- until(t, source, r, Wide, Progress.Initial)(_.phase.isInstanceOf[Phase.Link])
-          v <- validate(p, false)
+          p <- until(initial, source, r, Wide, Progress.Initial)(_.phase.isInstanceOf[Phase.Link])
+          resumed <- validate(initial, p, false)
+          (t, v) = resumed
           _ <- IO(products.foreach(name => assertEquals(db.rows(name), Vector.empty)))
           _ <- until(t, source, r, Wide, v)(_ => false)
           _ <- t.exporting(Wide)(ReadbackWitness.scan(seal, _, Wide))
@@ -167,29 +177,29 @@ final class MongoTransferRegistryImportRecoveryTest extends ServerSuite {
     timed("promotion and verify boundaries") {
       val fault = new Fault
       val seed = history(config, BlockBytes)
-      ready(db, seed, fault) { (source, t, seen, a, seal, reader) =>
+      ready(db, seed, fault) { (source, initial, reopen, a, seal, reader) =>
         val r = a.reservation
         val wanted = seed.records.collect { case row if row.kind.family == Manifest.Family.Registry => row.kind }.toSet
         val witnessed = scala.collection.mutable.Set.empty[Kind]
-        def promote(p: Progress): IO[Progress] = IO.defer {
+        def promote(t: MongoTransfer, p: Progress): IO[MongoTransfer] = IO.defer {
           position(p) match {
             case Some(at) =>
               focus(db, at).filter(_.family == Manifest.Family.Registry) match {
                 case Some(k) =>
                   val firstRegistryProduct = witnessed.isEmpty
                   witnessed += k
-                  transition(db, reader, r, p, seen, fault, Step.Link, Step.Link, s"promote $k", 1, productsFault = true)(
-                    t.fill(r, p, Wide), seen.fill(r, p, Wide)).flatMap { next =>
-                    if (firstRegistryProduct) fence(db, reader) *> promote(next) else promote(next)
+                  transition(db, reader, r, p, t, reopen, fault, Step.Link, Step.Link, s"promote $k", 1, productsFault = true)(
+                    _.fill(r, p, Wide)).flatMap { (fresh, next) =>
+                    IO.whenA(firstRegistryProduct)(fence(db, reader)) *> promote(fresh, next)
                   }
-                case None => t.fill(r, p, Wide).flatMap(e => promote(e.next))
+                case None => t.fill(r, p, Wide).flatMap(e => promote(t, e.next))
               }
-            case None => until(t, source, r, Wide, p)(_ => false)
+            case None => until(t, source, r, Wide, p)(_ => false).as(t)
           }
         }
         for {
-          p <- until(t, source, r, Wide, Progress.Initial)(p => position(p).exists(_.promoting))
-          _ <- promote(p)
+          p <- until(initial, source, r, Wide, Progress.Initial)(p => position(p).exists(_.promoting))
+          t <- promote(initial, p)
           _ <- IO(assertEquals(witnessed.toSet, wanted))
           witness <- measured(db, "readback scan", seal.kinds.map(_.count.toInt).sum)(t.exporting(Wide)(ReadbackWitness.scan(seal, _, Wide)))
           stable <- snapshot(db, reader)
@@ -197,8 +207,10 @@ final class MongoTransferRegistryImportRecoveryTest extends ServerSuite {
           _ <- refused(t.verifyAt(r, witness), Refusal.Interrupted)
           abort <- snapshot(db, reader)
           _ <- IO(assertEquals(abort, stable))
+          afterAbort <- reopen
           _ <- fault.arm(Step.Verify, true)
-          _ <- refused(t.verifyAt(r, witness), Refusal.Interrupted)
+          _ <- refused(afterAbort.verifyAt(r, witness), Refusal.Interrupted)
+          seen <- reopen
           standing <- seen.standing()
           verified = standing match {
             case TargetStanding.Verified(v) => v

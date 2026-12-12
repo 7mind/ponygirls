@@ -34,13 +34,17 @@ private[mongodb] final class MongoTransferRegistryImport(bounds: Bounds) extends
         predecessor(r, input.source, bounds).map { prior =>
           adjacency(r, prior)
           room(r, stageBytes(r) + prior.fold(0L)(stageBytes))
-          costing(r, Manifests, AdoptionFixedBson + utf8(document).size.toLong)
+          val size = AdoptionFixedBson + utf8(document).size.toLong
+          val budget = nativeReadback(r, size)
+          budget.admit(r.kind, rangeOf(key(r)), LedgerDocumentAllocation * document.length)
+          costing(r, Manifests, size, budget)
         }
       case r if value(r).nonEmpty => descriptorCost(r, input)
       case r => IO {
         joinRoom(r, stageBytes(r), 0L)
         val (collection, doc) = native(r, None)
-        costing(r, collection, ContentRows.size(doc))
+        val size = ContentRows.size(doc)
+        costing(r, collection, size, nativeReadback(r, size))
       }
     }
     measure
@@ -124,8 +128,16 @@ private[mongodb] final class MongoTransferRegistryImport(bounds: Bounds) extends
 
   private def stageBytes(row: Record): Long = ContentRows.size(MongoTransferStage.envelope(ShapeBinding, row, stage(row)))
   private def room(row: Record, size: Long): Unit = need(size <= bounds.bytes, Refusal.Limit, row)
-  private def costing(row: Record, collection: Collection, size: Long): Cost = {
-    room(row, encode(row).size.toLong)
+  private def nativeReadback(row: Record, size: Long): MongoTransferRegistryValues.Budget = {
+    val budget = new MongoTransferRegistryValues.Budget
+    budget.admitNative(row.kind, rangeOf(key(row)), size)
+    budget
+  }
+  private def costing(row: Record, collection: Collection, size: Long, budget: MongoTransferRegistryValues.Budget): Cost = {
+    val framed = encode(row).size.toLong
+    room(row, framed)
+    // MongoTransferRegistry.finish charges the frame on top of the fetched BSON and any rendering work.
+    budget.admit(row.kind, rangeOf(key(row)), FrameReadbackAllocation * framed)
     val continuation = row match {
       case r: Record.OwnerTarget => coverageCursor(ShapeBinding, key(r)).size
       case r if blockedDescriptor(r).nonEmpty => NativeInverse.size
@@ -156,7 +168,7 @@ private[mongodb] final class MongoTransferRegistryImport(bounds: Bounds) extends
       offsets.traverse(input.block(ValueField.Descriptor, _)).map { windows =>
         val (c, doc) = native(row, Some(materialize(row, ref, offsets.iterator.zip(windows.iterator), budget)))
         inverse(row, c, doc, budget)
-        costing(row, c, ContentRows.size(doc))
+        costing(row, c, ContentRows.size(doc), budget)
       }
     case Some(Value.SemanticJson(json)) => IO {
       val budget = new MongoTransferRegistryValues.Budget
@@ -164,7 +176,7 @@ private[mongodb] final class MongoTransferRegistryImport(bounds: Bounds) extends
       joinRoom(row, stageBytes(row), 0L)
       val (c, doc) = native(row, Some(json))
       inverse(row, c, doc, budget)
-      costing(row, c, ContentRows.size(doc))
+      costing(row, c, ContentRows.size(doc), budget)
     }
     case _ => IO.raiseError(failure(row, Refusal.InvalidRecord))
   }
@@ -216,6 +228,9 @@ private[mongodb] object MongoTransferRegistryImport {
   // Chronicle's ledger namespace key, 64-digit id, source tag, microsecond timestamp and BSON
   // framing (including the document field's length): all fixed once the document octets are removed.
   private val AdoptionFixedBson = 168L
+  // Allocation charges used by the registry reader for a ledger document's text and for each emitted frame.
+  private val LedgerDocumentAllocation = 24L
+  private val FrameReadbackAllocation = 16L
   private val BlockWorkBytes = 16L
   private val NanosPerMicro = 1000
   private val EmptyUser = Record.User("", "", false, "")

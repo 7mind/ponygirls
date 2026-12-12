@@ -2,6 +2,7 @@ package chronicle.storage.mongodb
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.{Fixtures as F}
@@ -124,10 +125,24 @@ final class MongoTransferRegistryImportIntegrityTest extends ServerSuite {
         cut = ImportUnit.prepare(r, p, Page(Vector(blocks.head), Some(Cursor(Kind.ValueBlock, ExportWitness.Source(r.frozen).snapshot,
           CursorPosition.Keyset(key(blocks.head))))), Wide)
         first <- t.commit(cut)
+        reader <- IO.blocking(db.store())
+        head <- IO.blocking(reader.read(_.head))
         before <- IO(db.rows(MongoTransferStage.collection.name))
-        _ <- refused(t.commit(ImportUnit.prepare(r, first.next, Page(Vector(blocks.last.copy(bytes = blocks.last.bytes.updated(0, 0.toByte))), None), Wide)), Refusal.InvalidBytes)
-        _ <- IO { assertEquals(db.rows(MongoTransferStage.collection.name), before); noProducts(db) }
-        resumed <- next(source, r, first.next, Wide).flatMap(t.commit)
+        obligations <- IO(db.rows(MongoTransferJournal.control.name))
+        tail = blocks.last
+        _ <- refused(t.commit(ImportUnit.prepare(r, first.next, Page(Vector(tail.copy(bytes = tail.bytes.updated(0, 0.toByte))), None), Wide)), Refusal.InvalidBytes)
+        surplus = tail.copy(bytes = tail.bytes :+ 0.toByte)
+        over <- refused(t.commit(ImportUnit.prepare(r, first.next, Page(Vector(surplus), None), Wide)), Refusal.InvalidBytes)
+        _ <- IO(assertEquals(over.kind, Some(Kind.ValueBlock)))
+        durable <- open(db, seed, bounds = Wide).use(t => (t.journal(r), t.committed(r, first.next.sequence)).tupled)
+        _ <- IO.blocking {
+          assertEquals(durable, (first.next, None))
+          assertEquals(reader.read(_.head), head)
+          assertEquals(db.rows(MongoTransferStage.collection.name), before)
+          assertEquals(db.rows(MongoTransferJournal.control.name), obligations)
+          noProducts(db)
+        }
+        resumed <- next(source, r, durable._1, Wide).flatMap(t.commit)
         _ <- until(t, source, r, Wide, resumed.next)(_ => false)
         _ <- t.exporting(Wide)(ReadbackWitness.scan(seal, _, Wide))
       } yield () }.unsafeRunSync()
