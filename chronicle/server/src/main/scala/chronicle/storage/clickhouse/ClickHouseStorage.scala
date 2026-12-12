@@ -731,16 +731,17 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * a failed call created stays and the next call uses it); then the first phase, one unit ([[prepare]], [[project]]). This
     * store has no later phase: no earlier release wrote one. A second process that commits between this unit's opening
     * read and its block makes it fail `conflict-with-writer`; nothing of it exists then, and the start made again
-    * reads what the other wrote. `report` gets the fill's line once the unit has committed. */
+    * reads what the other wrote. `report` gets the fill and latest space change once the unit has committed. */
   def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
     if (serving.get().isEmpty) run(engine.laidOut.flatMap { tables =>
       if (tables.control && tables.incarnation) engine.read(view => admitted(view.get(transferKey._1, transferKey._2))).void else IO.unit
     })
     run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
-    val filled = writing { view =>
+    val (filled, changed) = writing { view =>
       val profiles = declaration.profiles
       val prepared = prepare(view, profiles)
       val writes = new AccountWrites(view)
+      lazy val targets = Users.rest(view, ChronicleKinds.Target, prepared.targets).map(TargetRow.value).toMap
       val declared = declaration.users
       DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
       val directory = chronicle.DeclaredUsers.directoryOf(declared)
@@ -750,34 +751,35 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       try {
         ClickHouseAccounts.initialize(view)
         ClickHouseAccounts.writing(writes, Clock.systemUTC(), identity, chronicle.ChronicleAccounts.rules,
-          writes.effects(() => project(view, prepared, profiles.preferred.profile, declared, enabled)))(
+          writes.effects(() => project(view, prepared, targets, profiles.preferred.profile, declared, enabled)))(
           _.install(enabled, directory, directory.users, Some(managed)))
         writes.usable()
       } catch { case failure: AccountFailure => throw DomainError(failure.code, chronicle.PostgresLifecycle.installationRefused) }
-      prepared.filled
+      // Capture the ordinary repair inputs before changing any job's state or run. The switch classifies jobs
+      // from that same before-image; ordinary supersession must not first turn an unfinished job into Failed.
+      val queue = if (prepared.hasQueue) QueueStart.unfinished(view, limits.rowBytes) else Vector.empty
+      val retarget = ClickHouseSpaceRetarget.plan(view, profiles.preferred.profile, targets, prepared.latest)
+      retarget.install(view)
+      QueueStart.start(view, queue.filterNot((job, _) => retarget.jobs(job.id))) -> retarget.latest
     }
     report(ArchiveLifecycle.startFillLine(filled))
+    changed.foreach(record => report(record.line))
   }
 
-  private final case class Prepared(users: Vector[Row], logins: Vector[Row], targets: Vector[Row], security: Long, filled: Int)
+  private final case class Prepared(users: Vector[Row], logins: Vector[Row], targets: Vector[Row], security: Long, hasQueue: Boolean,
+    latest: Option[(Long, chronicle.EmbeddingSpaceChange.Record)])
 
   /** The start's layout, queue and profile steps, before the account declaration is read.
     *
-    * Reads: one statement gives the layout's row, the two counters, the rows of the declaration's profiles and spaces
-    * and the first page of the users, of the logins, of the targets and of the queue's index (a page of each more for
-    * every [[Users.PageRows]] rows beyond it). The declaration is read inside the unit, each part where its step needs it:
-    * one that cannot be read refuses the unit, which then sends no block.
+    * Reads: one statement gives the layout's row, the two counters, the rows of the declaration's profiles and spaces,
+    * the latest space change, and the first page of the users, logins, targets and queue. A declaration that cannot
+    * be read refuses the unit, which then sends no block.
     *
     * Writes are all in the unit's one block. The archive projection writes only differing rows; the shared installer
     * can also update fingerprints, tokens or sessions. An unchanged state and declaration send no block.
     *
     *  1. The layout. A store without the layout's row is laid out: the row with [[ChronicleKinds.LayoutVersion]] and
     *     both counters at 0. A store of another number is refused, `migration-required`, before any other row is read.
-    *  1. Jobs ([[QueueStart.start]]): the unfinished jobs of revisions older than their source's head end superseded,
-    *     whatever their lease, with the partial answers kept for them; every unfinished job that lacks a time since
-    *     which it waits, or a class, is given the missing one. The queue's index names the unfinished jobs: its first
-    *     page is read with the rows above, and each job's row and its source's by further statements (none on a
-    *     store without unfinished jobs).
     *  1. The declaration's profiles are registered: a space and a profile that the store does not know are written;
     *     one it knows must be described the same, or the start is refused, `config`.
     *  1. The users. Every user the store knows is disabled, then each declared user is written in the declaration's
@@ -788,13 +790,16 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     *  1. An active imperative account is projected enabled only while the imperative plane is on. The shared
     *     installer checks imperative name collisions before this projection step, and reconciles fingerprints,
     *     configured tokens and sessions in the same unit. Each session removed advances the security epoch.
-    *  1. Every user without a target gets the declaration's preferred profile at epoch 0. */
+    *  1. Every user without a target gets the declaration's preferred profile at epoch 0.
+    *  1. Retarget owners from another embedding space of the same stored annotation identity, then repair the jobs
+    *     that the switch did not write ([[QueueStart.start]]). */
   private def prepare(view: WriteView, catalog: IndexProfileCatalog): Prepared = {
     import ChronicleKinds.*
     val profiles = catalog.profiles
     val registry = ChronicleRegistry.keys(profiles)
     val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey, FileRoot.name -> ClickHouseFileRows.RootKey)
-    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, 1))
+    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows),
+      JobQ.page()(None, 1), SpaceChangeRow.latest)
     val asked = own ++ registry.take(ReadLimits.MaxKeys - own.size)
     val found = view.getAll(asked, pages)
     val stored = (asked.zip(found.rows) ++ registry.drop(asked.size - own.size).map(key => key -> view.get(key._1, key._2))).collect { case (key, Some(row)) => key -> row }.toMap
@@ -816,18 +821,17 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val security = stored.get(Epoch.name -> SecurityKey).map(EpochRow.value)
       .getOrElse(if (stored.contains(Layout.name -> LayoutKey)) throw DomainError("security-state", Epochs.SecurityUnavailable) else 0L)
 
-    // 2. Jobs: the unfinished ones of older revisions end superseded, and the claim-order values that are missing are filled.
-    val filled = QueueStart.start(view, found.ranges(3).nonEmpty, limits.rowBytes)
-
-    // 3. The registry of profiles.
+    // The registry of profiles.
     ChronicleRegistry.install(view, profiles, stored)
 
-    Prepared(found.ranges(0), found.ranges(1), found.ranges(2), security, filled)
+    Prepared(found.ranges(0), found.ranges(1), found.ranges(2), security, found.ranges(3).nonEmpty,
+      found.ranges(4).headOption.map(SpaceChangeRow.value))
   }
 
   /** The projection after the shared installer has ruled out imperative login collisions, and before it changes
     * any fingerprint, session or token. */
-  private def project(view: WriteView, prepared: Prepared, profile: String, declaredUsers: List[DeclaredUser], accountsEnabled: Boolean): Unit = {
+  private def project(view: WriteView, prepared: Prepared, targets: Map[String, OwnerTarget], profile: String,
+    declaredUsers: List[DeclaredUser], accountsEnabled: Boolean): Unit = {
     import ChronicleKinds.*
     // 4. The users: all disabled, then the declared ones written, over the users as the unit read them.
     val known = Users.rest(view, User, prepared.users).map(UserRow.value).map(user => user.id -> user).toMap
@@ -851,7 +855,6 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     Epochs.secure(view, prepared.security, changed)
 
     // 6. The targets.
-    val targets = Users.rest(view, Target, prepared.targets).map(TargetRow.value).toMap
     val preferred = OwnerTarget(profile, 0L)
     users.keysIterator.filterNot(targets.contains).foreach(owner => view.put(TargetRow.row(owner -> preferred)))
   }

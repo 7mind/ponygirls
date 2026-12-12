@@ -51,9 +51,10 @@ private[clickhouse] object Statuses {
 private[clickhouse] object QueueStart {
   import ChronicleKinds.*
   /** Retried jobs need no cohort lookup. Otherwise resolve the owner-qualified exact run, including at epoch zero,
-    * then judge the member's source, revision and target. An exact run alone isolates reuse, not claim order. */
-  private def bulkWork(view: ReadView, jobs: Vector[StoredJob]): Set[java.util.UUID] = {
-    val (retried, ordinary) = jobs.partition(_.retryEpoch > 0L)
+    * then judge the member's source, revision and target. An earlier publication on another space of the same
+    * annotation identity is bulk too; a publication of this space or another identity is not. */
+  private def bulkWork(view: ReadView, jobs: Vector[(StoredJob, StoredSource)]): Set[java.util.UUID] = {
+    val (retried, ordinary) = jobs.map(_._1).partition(_.retryEpoch > 0L)
     val linked = ordinary.grouped(ReadLimits.MaxKeys).flatMap { group =>
       val keys = group.map(job => CohortRun.name -> CohortRun.key(job.owner, job.id, job.run))
       group.zip(Reads.all(view, keys).rows).flatMap { (job, row) => row.map { held =>
@@ -73,17 +74,29 @@ private[clickhouse] object QueueStart {
     val targets = members.map(_.ref.owner).distinct.grouped(ReadLimits.MaxKeys).flatMap { owners =>
       Reads.all(view, owners.map(owner => Target.name -> Target.key(owner))).rows.flatten.map(TargetRow.value)
     }.toMap
-    retried.iterator.map(_.id).toSet ++ members.iterator.filter(member =>
+    val alreadyBulk = retried.iterator.map(_.id).toSet ++ members.iterator.filter(member =>
       targets.get(member.ref.owner).contains(chronicle.OwnerTarget(member.profile, member.targetEpoch))).map(_.job)
+    val profiles = new ClickHouseSpaceRetarget.Profiles(view)
+    val publications = scala.collection.mutable.Map.empty[java.util.UUID, Option[(String, Int)]]
+    alreadyBulk ++ jobs.iterator.collect { case (job, source) if !alreadyBulk(job.id) && source.published.nonEmpty && (for {
+      pointed <- publications.getOrElseUpdate(source.id, ClickHouseSpaceRetarget.publication(view, source))
+      if pointed._1 != job.profile
+      earlier <- profiles.get(pointed._1)
+      target <- profiles.get(job.profile)
+    } yield earlier.space != target.space && earlier.identifies(target)).contains(true) => job.id }
   }
   /** Page the admitted queue, not the underlying index (which may still hold jobs of purged sources). */
-  def unfinished(view: ReadView, bytes: Long): Vector[(StoredJob, Option[Int])] = {
+  def unfinished(view: ReadView, bytes: Long): Vector[(StoredJob, StoredSource)] = {
     val ids = Paged.all(view, SnapshotTable("queue", JobQ.name, ""), "n1", bytes, None)(row => Stored.id(JobQ, row.text("key")))
     val jobs = ids.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(id => Job.name -> Job.key(id))).rows.flatten).map(row => JobRows.value(Job, row.body))
     Check(jobs.size == ids.size && jobs.forall(_.unfinished), "internal", "the queue's index names a job that is not in the queue")
     val heads = jobs.map(_.source).distinct.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(source => Src.name -> Src.key(source))).rows.flatten)
-      .map(SrcRow.value).map(source => source.id -> source.head).toMap
-    jobs.map(job => job -> heads.get(job.source))
+      .map(SrcRow.value).map(source => source.id -> source).toMap
+    jobs.map { job =>
+      val source = heads.getOrElse(job.source, Stored.broken(JobQ))
+      if (source.tombstone || source.owner != job.owner) Stored.broken(JobQ)
+      job -> source
+    }
   }
   /** The first phase's work on jobs, in the port's order: the unfinished jobs of revisions older than their source's
     * head end superseded as every supersession of this store ends a job (`StoredJob.superseded`: whatever lease they
@@ -91,20 +104,19 @@ private[clickhouse] object QueueStart {
     * for them; then every unfinished job without a time since which it waits, or without a class, is given the
     * missing one, the phase's one time and `bulkWork`. Returns how many jobs were so filled. No job that ended
     * superseded before this start has a partial answer left: every unit that ends one removes them ([[Partials]]). */
-  def start(view: WriteView, hasQueue: Boolean, bytes: Long): Int = {
-    val jobs = if (hasQueue) unfinished(view, bytes) else Vector.empty
-    val (older, heads) = jobs.partition((job, head) => head.exists(_ > job.revision))
+  def start(view: WriteView, jobs: Vector[(StoredJob, StoredSource)]): Int = {
+    val (older, heads) = jobs.partition((job, source) => source.head > job.revision)
     Partials.superseded(view, older.map(_._1))
-    val missing = heads.map(_._1).filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
-    val bulk = bulkWork(view, missing.filter(_.bulk.isEmpty))
-    missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(view.stamp)), bulk = job.bulk.orElse(Some(bulk(job.id))))))
+    val missing = heads.filter((job, _) => job.waitingSince.isEmpty || job.bulk.isEmpty)
+    val bulk = bulkWork(view, missing.filter(_._1.bulk.isEmpty))
+    missing.foreach((job, _) => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(view.stamp)), bulk = job.bulk.orElse(Some(bulk(job.id))))))
     missing.size
   }
   /** `reseedClaimOrder`: every unfinished job waits from the unit's one time and is filed by `bulkWork`. */
   def reseed(view: WriteView, bytes: Long): chronicle.ClaimOrderReseed = {
-    val jobs = unfinished(view, bytes).map(_._1)
+    val jobs = unfinished(view, bytes)
     val bulk = bulkWork(view, jobs)
-    jobs.foreach(job => JobRows.put(view, job.copy(waitingSince = Some(view.stamp), bulk = Some(bulk(job.id)))))
+    jobs.foreach((job, _) => JobRows.put(view, job.copy(waitingSince = Some(view.stamp), bulk = Some(bulk(job.id)))))
     chronicle.ClaimOrderReseed(jobs.size, bulk.size)
   }
 }

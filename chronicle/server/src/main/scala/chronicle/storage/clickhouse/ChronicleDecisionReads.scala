@@ -159,6 +159,38 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
       }.map(_._2)
   }
 
+  /** Follow only this source's edges. A donor must prove its input (including carry) under its own stored
+    * revision, run and profile; a reference must prove that both its holder and the checkpoint it names did so. */
+  private def predecessor(key: CheckpointKey): Option[StoredCheckpoint] = {
+    val start = claim.jobId -> claim.runId
+    val seen = scala.collection.mutable.HashSet(start)
+    def previous(run: ContinuedRunRow.Run): Option[ContinuedRunRow.Run] = ContinuedRunRow.previous(view, claim.sessionId, run)
+    var next = previous(start)
+    while (next.nonEmpty) {
+      val pair = next.get
+      if (!seen.add(pair)) return None
+      val (id, run) = pair
+      val found = for {
+        holder <- job(id) if compatible(holder.profile).nonEmpty
+        bound <- revision(holder.revision)
+        verified <- {
+          def names(hash: String): Boolean = matches(bound, holder.profile, run, key.window, hash, key.input)
+          own(id, run, key.window) match {
+            case Some(checkpoint) => Option.when(names(checkpoint.input))(checkpoint)
+            case None =>
+              view.get(CkRef.name, CkRefRow.key(id, run, annotation, key.window, 0)).map(CkRefRow.value)
+                .filter(ref => ref.sourceStage == annotation && ref.sourcePart == 0 && ref.sourceWindow >= 0 && names(ref.input))
+                .flatMap { ref => view.get(Ckpt.name, ref.named).map(CkptRow.value)
+                  .filter(named => named.output == ref.output && verifies(named, key.input)) }
+          }
+        }
+      } yield verified
+      if (found.nonEmpty) return found
+      next = previous(pair)
+    }
+    None
+  }
+
   def choose(source: StoredSource, key: CheckpointKey, published: Boolean): Either[WindowDecision, StoredCheckpoint] = {
     val current = for {
       pointer <- source.published
@@ -168,7 +200,7 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
     positional match {
       case Some(Right(found)) => Right(found)
       case Some(Left(missed)) if published => Left(WindowDecision.Unmatched(missed))
-      case _ => fallback(current, key).toRight(WindowDecision.Undecided)
+      case _ => (if (published) None else predecessor(key)).orElse(fallback(current, key)).toRight(WindowDecision.Undecided)
     }
   }
 }
