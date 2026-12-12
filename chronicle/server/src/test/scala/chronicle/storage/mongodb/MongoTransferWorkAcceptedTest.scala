@@ -21,7 +21,7 @@ final class MongoTransferWorkAcceptedTest extends MongoCheckpointCases {
   private def witness(storage: MongoStorage, fixture: MongoFixture): ExportWitness.Target = {
     val target = TargetId(UUID.randomUUID(), fixture.db.name, Backend.MongoDB)
     val request = FreezeRequest(FreezeId(UUID.randomUUID()), target, Placement.Store)
-    val frozen = Frozen(request, Header(PostgresTransferFence.Marker, UUID.randomUUID(), request.id.value, clock, Placement.Store, digest, digest, digest, digest))
+    val frozen = Frozen(request, Header(PostgresLifecycle.searchFillSchema._2, UUID.randomUUID(), request.id.value, clock, Placement.Store, digest, digest, digest, digest))
     ExportWitness.Target(Reservation(frozen, digest), NativeHead(target, head(storage), digest.bytes))
   }
   private def page(store: MongoStorage, at: ExportWitness.Target, kind: Kind, after: Option[Cursor] = None, bounds: Bounds = Bounds.Production): Page =
