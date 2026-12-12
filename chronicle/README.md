@@ -3389,3 +3389,36 @@ The collector (`chronicle/collector`, [README](collector/README.md)) uploads thr
 Job `completedWindows`/`totalWindows` count actual source windows, advancing only after annotation and embedding finish. Claim fencing, current revision and target profile gate progress updates; retries/new claims reset to zero/unknown. Historical jobs without measurements remain unknown rather than fabricated 100% completion. Publication still uses the existing generation transaction/fence.
 
 The default ingest body bound remains 8MiB; the named hard maximum is 512MiB. Size the explicit body limit for JSON encoding overhead, not raw source bytes alone. The observed import needs a 256MiB body limit, 256MiB per-file bound and 100,000-message bound; configure these explicitly rather than raising every deployment's defaults. Only ingestion uses the larger limit. Login remains capped at 16KiB; MCP, WebSocket frames and collector progress remain capped at 64KiB. Each small transport also respects a smaller configured body limit. Request streams remain bounded. Native resources include migrations001–005.
+
+### MongoDB transfer protocol (offline; no command is wired yet)
+
+Before freezing PostgreSQL, the runner opens the import-only target and obtains the MongoDB UUID of its
+runtime-head collection. Together with the database name this identifies the successor, including on reopen.
+Admission inventories the whole database on the primary: the exact runtime genesis and only declared,
+empty schemas are allowed, including empty indexes produced by a racing ordinary start. Collection options
+and installed index definitions must agree; even an empty foreign namespace is occupied. `listCollections`
+cannot run in a MongoDB transaction. The importer inspects before reservation, after its durable commit,
+and before verifying; it refuses newly visible foreign objects without undoing a committed reservation.
+Another principal's DDL between inspections can create an empty object, which the next inspection reports.
+The guarantee does not cover uncoordinated native DML, an older binary without the guard, or a database
+restore. Ordinary Chronicle writers of this build, including maintenance, serialize with reservation at the
+runtime head and refuse inside their transaction;
+an ordinary start also checks the guard before layout and bootstrap. No reserved, importing or disabled
+archive is available to serve. Treat those targets as stores of secrets: their private stages and product
+rows can contain credentials. Keep that protection until completion or drop; cancellation does not erase data.
+
+Each copied or maintained unit stores its reservation binding, expected and successor positions, digest,
+resulting native head and measured cost, not record payloads, with the data in one majority-journaled
+transaction. A refusal advances neither cursor nor head. A lost reply is resolved by standing or the
+sequence's stored entry; replay does not apply the writes again. The native counts include the control row,
+journal marker, runtime fence, actual indexed keys and BSON. A 4-document/6-key copy of one user includes
+all three control writes and the staged uniqueness entries. A separate bounded scan of staged authority
+validates its source commitment and links before promotion. Verification reads the actual product rows at
+one stable head, then records both that head and the post-verification head. Completion compares the latter
+against the runner's matching retirement witness; exact completed retries ignore newer serving writes.
+
+This slice handles authority only (users, groups, members, invitations, mutation receipts, epochs and the
+six opaque shared-account kinds). Nonempty deferred kinds, including the admission rows required by enabled
+users or group members, and blocked mutation payloads are refused before reservation. Filesystem placement is
+not supported by this slice. Later importers must extend the staged closure, product read-back and bounded
+link/fill work for those kinds; an ordinary bootstrap is not a substitute for importing registry or admission.

@@ -63,9 +63,10 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
     s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")
   private def classified[A](work: => A): A = try work catch { case NonFatal(error) => throw Failures.ofStore(error) }
   private[mongodb] def reading[A](work: ReadUnit => A): A = classified(store.read(work))
-  private[mongodb] def writing[A](work: WriteUnit => A): A = classified(store.write(work))
+  private def admitted[A](work: WriteUnit => A)(unit: WriteUnit): A = { MongoTransferJournal.guard(unit); work(unit) }
+  private[mongodb] def writing[A](work: WriteUnit => A): A = classified(store.write(admitted(work)))
   private[mongodb] def unit[A](name: String)(work: WriteUnit => A): A = {
-    val answer = classified(store.write(seam.unit(name, work)))
+    val answer = classified(store.write(admitted(seam.unit(name, work))))
     seam.left(name)
     answer
   }
@@ -73,7 +74,7 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
     def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some(MongoStorage.DeadlineState), new TimeoutException(text))
     if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
     val guarded = seam.unit(name, work)
-    val task = new FutureTask[A](() => classified(store.write(guarded)))
+    val task = new FutureTask[A](() => classified(store.write(admitted(guarded))))
     val thread = new Thread(task, MongoStorage.TryThread)
     thread.setDaemon(true)
     thread.start()
