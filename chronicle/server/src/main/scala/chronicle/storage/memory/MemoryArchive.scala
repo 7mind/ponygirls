@@ -1008,6 +1008,31 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     SearchHit(info,List(manifestChunk(ref).copy(score=ref.score)),ref.score)
   }
 
+  private[memory] def archiveDoorRows(reader: String,ids: Option[Set[String]]): Iterator[ManifestArchiveFields.Entry] = {
+    val byJob=jobs.valuesIterator.map(j => (j.claim.sessionId,j.claim.revision,j.claim.profile) -> j).toMap
+    val selected=ids.fold(sources.valuesIterator)(_.iterator.flatMap(searchVerifyIds.get).flatMap(sources.get))
+    selected.filter(readable(_,reader)).map { h =>
+      val r=h.request; val view=indexedView(h).map(_._1); val generation=view.flatMap(_.generationId)
+      val info=SessionInfo(ContentView(h.revision,None),h.id,h.owner,h.revision,indexedRevision(h),r.metadata,r.source,r.completion,r.redacted)
+      val row=ArchiveRow(info,view,None,ArchiveProjection.latest(r.metadata,r.messages.iterator).map(_.toString),r.messages.size,Nil,
+        byJob.get((h.id,h.revision,storedTarget(h.owner).profile)).map(shown),generation.flatMap(generations.get).flatMap(_.format))
+      new ManifestArchiveFields.Entry(row,eligibility(h.owner)._1,() => ArchiveRows.tags(r.metadata.tags++generation.toList.flatMap(publications.generatedTags)))
+    }
+  }
+  private[memory] def archiveDoorAnchor(reader: String,id: UUID,revision: Int): Option[(String,Metadata)] =
+    for { k <- searchVerifyIds.get(id.toString); h <- sources.get(k) if readable(h,reader); r <- revisions.get((id,revision)) } yield (h.owner,r.metadata)
+  private[memory] def archiveDoorSource(reader: String,id: UUID): Option[ManifestArchiveHydration.Source] =
+    searchVerifyIds.get(id.toString).flatMap(sources.get).filter(readable(_,reader)).map { h =>
+      val serving=for { (view,_,_) <- indexedView(h); g <- view.generationId; kept <- generations.get(g) if kept.sessionId==id && kept.view==view
+        binding <- revisionIdentities.get((id,view.revision)) } yield {
+        def slot(n: Int): Option[Chunk]=kept.problems.flatMap(_.chunkSlots.lift(n)).map(_.chunk)
+        ManifestArchiveHydration.Publication(view,binding,retired(g),kept.format.contains(PassageFormat.ContextAwareProblems),
+          n => slot(n).map(c=>(c.sessionId,c.id)),n => slot(n).map(c=>ReadBudget.bytes(Json.obj("value"->Wire.encode(Chunk.codecJson,c)))),slot)
+      }
+      ManifestArchiveHydration.Source(h.owner,h.revision,eligibility(h.owner)._1,
+        ArchiveProjection.metadataValues(h.request.metadata,h.request.source).size,serving,() => viewBytes(h))
+    }
+
   /** The queue and the viewer's Activity corpus, authorized and copied under the same lock. */
   private[memory] def activityReading(owner: String,executed: Option[Set[String]]): ActivityReading = committed {
     // The clock may reenter the archive. Sample it before copying any part of the Activity state.
