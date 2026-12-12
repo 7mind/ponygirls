@@ -2187,10 +2187,11 @@ Only the part, its exact stage-qualified hash posting if named, and its ended in
 Annotation, published content/vectors and epochs stay. Purge owns the retained rows of a purged source. The staged
 value is unnamed, not physically deleted by retirement.
 
-The native key is a holder address, so each writer page with eligible work reads a complete `CkRef` census before
-it plans deletes. It refuses whole rather than infer absence from a partial census. Scan guards: 4,096 live reference
-rows and 4 MiB measured reference metadata (or the engine's smaller safe answer bound); the query asks ClickHouse
-to throw at its 131,072 native rows, 64 MiB read or 96 MiB memory guards. Up to 512 job/source proof keys and 8 MiB
+The native key is a holder address, so each writer page with eligible work scans `CkRef` at its fenced head,
+grouping exact inbound edges by donor before applying result limits. A donor beyond 4,096 edges or 4 MiB of
+measured reference metadata (or the engine's smaller safe answer bound) is refused whole, without using other
+donors' result budget. Fitting groups beyond the cumulative page budget are revisited, never treated as empty.
+The query asks ClickHouse to throw at its 131,072 native rows, 64 MiB read or 96 MiB memory guards. Up to 512 job/source proof keys and 8 MiB
 of proof and checkpoint metadata are charged separately. The engine's statement and unit deadlines and commit
 budget still apply. The limit per deletion unit is 500 tombstones, in
 addition to the commit header and a cursor change when needed, both charged to the engine. A direct nonfit raises
@@ -2198,9 +2199,9 @@ addition to the commit header and a cursor change when needed, both charged to t
 past a refused group, and continues. It never splits a group or uses a reverse index.
 
 In one owned-server run, two parts of one completed job each staged one small value row and had a hash posting.
-Edges came from one older run of that job. The census saw 997 reference rows (904,279 measured bytes). The fitting
-498-edge group committed in 228 ms at one-minute load 84.47: 502 versions including header and cursor reset,
-313,711 measured bytes and 207,815 wire bytes. A 499-edge group needed 501 tombstones and refused in 228 ms
+Edges came from one older run of that job. That census had 997 reference rows (904,279 measured bytes). The fitting
+498-edge group committed in 384 ms at one-minute load 75.92: 502 versions including header and cursor reset,
+313,711 measured bytes and 207,815 wire bytes. A 499-edge group needed 501 tombstones and refused in 238 ms
 (`part-delete-rows`), with no block and all rows intact. The pass logged it, removed the fitting group, and reached
 index collection. These are measurements of this shape, not archive capacity or timing guarantees. The complete
 embedding-part contract leg awaits the joined second-space start implementation. A hardening review of the importers

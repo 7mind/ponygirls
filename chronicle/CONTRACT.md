@@ -170,7 +170,7 @@ belongs to erasure. The worker stays within its claim's run. Maintenance wraps a
 leaves any oversized group whole, reports the limiting meter and continues unrelated work. A direct nonfit is
 `UnitTooLarge`. A complete scan of the holder-keyed reference rows is required, not the first page. Under the
 500-tombstone limit, the owned-server measurement committed 498 inbound references with one hashed part in
-228 ms; 499 refused with no block in 228 ms. Header, cursor, scan budgets and retained state are described in
+384 ms; 499 refused with no block in 238 ms. Header, cursor, scan budgets and retained state are described in
 [the ClickHouse upkeep notes](README.md#storage-on-clickhouse).
 
 There is no exactly-once provider-call claim across response/commit crashes: only committed accepted work, and (with `indexing.annotationContinuations`) a window's committed kept parts, are reusable. Rejection diagnostics use typed stable reason tokens and bounded numeric/enum structural fields, never transcript text, summaries, tags or rejected values. Annotation call telemetry records provider usage before decoder validation; an HTTP-success response rejected by the annotation decoder counts as a failed annotation call while retaining observed usage. `JobInfo.failureStage` is required-present nullable Annotation/Embedding/Publication; unknown historical stages remain null. Failed retry retains the prior error/stage; supersession or lease exhaustion replaces it with an unknown stage, and completion clears it.

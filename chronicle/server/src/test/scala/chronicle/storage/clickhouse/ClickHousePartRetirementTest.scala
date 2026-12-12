@@ -36,7 +36,9 @@ final class ClickHousePartRetirementTest extends munit.FunSuite with ClickHouseC
     Set(Ckpt.name -> CkptRow.key(part.job, part.run, part.stage, part.window, part.part),
       CkHash.name -> CkHashRow.key(claim.sessionId, claim.profile, part, part.content.get))
 
-  test("an expired Running holder pins its exact part; after it ends only the part, posting and inbound embedding edge go") {
+  for (large <- List(false, true))
+  test(if (large) "a pinned fan-in does not consume deletion capacity; after rotation it can be refused whole"
+    else "an expired Running holder pins its exact part; after it ends only the part, posting and inbound embedding edge go") {
     ClickHouseFixture { fixture =>
       val storage = started(fixture)
       val donor = claimed(storage)
@@ -47,11 +49,11 @@ final class ClickHousePartRetirementTest extends munit.FunSuite with ClickHouseC
       val held = storage.ingest("a", revision(store(storage).headSnapshot("a", donor.sessionId).source, 1, List("m0" -> "piece", "m1" -> "append")))
       val holder = storage.claim(Set(config.profile), ClaimScope.Owner("a"), 300).getOrElse(fail("no holder claim"))
       assertEquals(holder.jobId, held.jobId)
-      val emb = CkRefRow.row(edge(holder, 0, pinned))
+      val edges = Vector.tabulate(if (large) StorageLimits.MaintenanceRows - 1 else 1)(i => CkRefRow.row(edge(holder, i, pinned)))
       val ann = CkRefRow.row(edge(holder, 0, decision))
-      storage.writing { view => view.put(emb); view.put(ann) }
+      storage.writing { view => edges.foreach(view.put); view.put(ann) }
       setJob(storage, holder.jobId)(_.copy(until = Some(0L)))
-      val pinnedRows = partKeys(donor, pinned) + (emb.kind -> emb.key)
+      val pinnedRows = partKeys(donor, pinned) ++ edges.map(row => row.kind -> row.key)
       val decisionRows = partKeys(donor, decision) + (ann.kind -> ann.key)
       val before = state(fixture)
       val reader = store(storage)
@@ -64,17 +66,37 @@ final class ClickHousePartRetirementTest extends munit.FunSuite with ClickHouseC
       storage.retire(holder)
       val afterHolder = state(fixture)
       assert(pinnedRows.subsetOf(afterHolder.keySet))
-      storage.retire(donor)
-      assertEquals(state(fixture), afterHolder -- pinnedRows)
+      if (large) {
+        assertEquals(failure(storage.retire(donor)), (Some(StorageFailureClass.UnitTooLarge), Some("part-delete-rows")))
+        assertEquals(state(fixture), afterHolder)
+      } else {
+        storage.retire(donor)
+        assertEquals(state(fixture), afterHolder -- pinnedRows)
+      }
       assertEquals(PublicationFixtures.content(reader, "a", donor.sessionId, storage.session("a", donor.sessionId).view), publication)
       assertEquals(storage.security() -> storage.indexing(), epochs)
     }
   }
 
+  private def epochPass(storage: ClickHouseStorage): Unit = {
+    import cats.effect.{Deferred, IO}
+    import cats.effect.std.Queue
+    val own = storage.maintenance
+    (for {
+      turns <- Queue.bounded[IO, Unit](1)
+      reached <- Deferred[IO, Unit]
+      steps = new StorageMaintenance {
+        export own.{pruneCandidates, deletePurged, sweepUploads, tune, sweepStaged, retire}
+        def collectIndex: IO[Unit] = own.collectIndex *> reached.complete(()).void
+      }
+      _ <- EpochMaintenance.resource(steps, new WorkerLog().logger, EpochMaintenance.interval, _ => turns.take).use { _ =>
+        turns.offer(()) *> reached.get.timeout(ClickHouseAdapter.LegBound)
+      }
+    } yield ()).unsafeRunSync()
+  }
+
   test("an oversized legacy group stays whole while later work and collection finish") {
     ClickHouseFixture { fixture =>
-      import cats.effect.{Deferred, IO}
-      import cats.effect.std.Queue
       import scala.jdk.CollectionConverters.*
       val (engine, wire) = fixture.recorded()
       val seam = new RecordedUnits(wire)
@@ -95,20 +117,9 @@ final class ClickHousePartRetirementTest extends munit.FunSuite with ClickHouseC
       val (refusal, refusedMs) = timed(failure(storage.retire(donor)))
       assertEquals(refusal, (Some(StorageFailureClass.UnitTooLarge), Some("part-delete-rows")))
       assertEquals((state(fixture), slots(fixture)), (before, beforeSlot))
-      val own = storage.maintenance
       seam.units.clear()
       val sentBefore = wire.requests.size
-      (for {
-        turns <- Queue.bounded[IO, Unit](1)
-        reached <- Deferred[IO, Unit]
-        steps = new StorageMaintenance {
-          export own.{pruneCandidates, deletePurged, sweepUploads, tune, sweepStaged, retire}
-          def collectIndex: IO[Unit] = own.collectIndex *> reached.complete(()).void
-        }
-        _ <- EpochMaintenance.resource(steps, new WorkerLog().logger, EpochMaintenance.interval, _ => turns.take).use { _ =>
-          turns.offer(()) *> reached.get.timeout(ClickHouseAdapter.LegBound)
-        }
-      } yield ()).unsafeRunSync()
+      epochPass(storage)
       val gone = partKeys(donor, fit) ++ fitting.map(row => row.kind -> row.key)
       val after = state(fixture)
       assertEquals(after, before -- gone)
@@ -123,6 +134,26 @@ final class ClickHousePartRetirementTest extends munit.FunSuite with ClickHouseC
       val afterSlot = slots(fixture)
       started(fixture).maintenance.retire.unsafeRunSync()
       assertEquals((state(fixture), slots(fixture)), (after, afterSlot))
+    }
+  }
+
+  test("a donor over the reference result limit does not starve a donor with no references") {
+    ClickHouseFixture { fixture =>
+      val storage = started(fixture)
+      val donor = claimed(storage)
+      val large = checkpoint(storage, donor, embedding, 0)
+      val fit = checkpoint(storage, donor, embedding, 1)
+      val holder = donor.copy(runId = UUID.randomUUID())
+      val planted = Vector.tabulate(4097)(i => CkRefRow.row(edge(holder, i, large)))
+      storage.writing(view => planted.foreach(view.put))
+      assert(storage.publishProblems(donor, new SyntheticRows(donor, 1, 1, 3)))
+      val before = state(fixture)
+      val beforeSlot = slots(fixture)
+      assertEquals(failure(storage.retire(donor)), (Some(StorageFailureClass.UnitTooLarge), Some("part-reference-rows")))
+      assertEquals((state(fixture), slots(fixture)), (before, beforeSlot))
+      epochPass(storage)
+      epochPass(storage)
+      assertEquals(state(fixture), before -- partKeys(donor, fit))
     }
   }
 

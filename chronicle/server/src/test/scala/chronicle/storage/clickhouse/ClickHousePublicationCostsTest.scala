@@ -180,7 +180,7 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     seam.units.clear()
     val (retired, milliseconds) = timed(sent(wire)(storage.maintenance.retire.unsafeRunSync()))
     assertEquals(retired, List("opening read", "statement: a page of rows", floor, "opening read", "several reads", "statement: parts that name vectors", floor, "block", "read-back") ++ ticketScan ++ maintenancePartProbe ++
-      List("several reads", "several reads", "statement: a page of rows", floor, "block", "read-back"))
+      List("several reads", "several reads", "statement: SELECT donor, seen, measured, admitted, ", floor, "block", "read-back"))
     println(s"chronicle-clickhouse cost: the maintenance's retire, one replaced lineage of ${units(Units.Retire).size} unit: ${retired.size}: ${retired.mkString(", ")}; $milliseconds ms (load $load)")
     // A staged generation whose job ended: the sweep's unit, and the unit that removes its recorded parts.
     val stopped = storage.ingest("b", request(dense(70)))

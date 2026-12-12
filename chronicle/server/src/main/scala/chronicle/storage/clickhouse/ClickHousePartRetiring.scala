@@ -52,7 +52,7 @@ private[clickhouse] final class ClickHousePartRetiring(storage: StorageUnits, bo
     val page = view.range(KeyRange(Ckpt.name, prefix, after, Candidates + 1, reverse = false))
     val evidence = new Evidence(view)
     evidence.charge(page)
-    val candidates = page.take(Candidates)
+    val candidates = page.take(Candidates).map(row => row.key -> CkptRow.value(row))
     val selected = Vector.newBuilder[(String, String)]
     var rows = 0
     var measured = Measure.HeaderBytes
@@ -60,36 +60,38 @@ private[clickhouse] final class ClickHousePartRetiring(storage: StorageUnits, bo
     var result = Option.empty[Progress]
     var position = 0
     // No census is needed if no checkpoint on this page is eligible, and never one census per candidate.
-    lazy val inbound = references(view, candidates(position).key).groupBy(_.named)
+    lazy val inbound = references(view, candidates.collect { case (key, part) if part.stage == Embedding => key })
     val maxDeletes = math.min(bound, view.unitLimits.rows - 1)
     while (position < candidates.size && result.isEmpty) {
-      val row = candidates(position)
-      val part = CkptRow.value(row)
+      val (key, part) = candidates(position)
       if (part.stage == Embedding) {
         try evidence.ended(part.job, part.run).filter(job => claim.forall(of => of.sessionId == job.source && of.owner == job.owner)).foreach { job =>
-          val edges = inbound.getOrElse(row.key, Vector.empty)
-          // Bad or cross-source legacy bindings aren't evidence for deleting a reference (nor its target).
-          if (edges.forall(edge => edge.stage == Embedding && edge.output == part.output)) {
-            val changes = Vector(Ckpt.name -> row.key) ++ part.content.map(content => CkHash.name -> CkHashRow.key(job.source, job.profile, part, content)) ++
-              edges.map(edge => CkRef.name -> CkRefRow.key(edge.job, edge.run, edge.stage, edge.window, edge.part))
-            val cost = changes.iterator.map((kind, key) => Measure.deletion(kind, key)).sum
-            if (changes.size > maxDeletes) throw Limit("part-delete-rows", changes.size.toLong, maxDeletes.toLong)
-            if (cost + Measure.HeaderBytes > view.unitLimits.bytes) throw Limit("part-delete-bytes", cost + Measure.HeaderBytes, view.unitLimits.bytes)
-            if (edges.nonEmpty) evidence.load(edges.map(_.job))
-            if (edges.forall(edge => evidence.ended(edge.job, edge.run).exists(holder => holder.source == job.source && holder.owner == job.owner))) {
-              if (rows + changes.size > maxDeletes || measured + cost > view.unitLimits.bytes) result = Some(Next(last.get))
-              else {
-                selected ++= changes
-                rows += changes.size
-                measured += cost
+          inbound.getOrElse(key, References.All(Vector.empty)) match {
+            case References.Over(limit) => throw limit
+            case References.Later => result = Some(Next(last.get))
+            case References.All(edges) =>
+              // Prove holders before considering deletion cost. A pin is not a proposed deletion.
+              val removable = edges.forall(edge => edge.stage == Embedding && edge.output == part.output) &&
+                evidence.endedEdges(edges, job)
+              if (removable) {
+                val changes = Vector(Ckpt.name -> key) ++ part.content.map(content => CkHash.name -> CkHashRow.key(job.source, job.profile, part, content)) ++
+                  edges.map(edge => CkRef.name -> CkRefRow.key(edge.job, edge.run, edge.stage, edge.window, edge.part))
+                val cost = changes.iterator.map((kind, key) => Measure.deletion(kind, key)).sum
+                if (changes.size > maxDeletes) throw Limit("part-delete-rows", changes.size.toLong, maxDeletes.toLong)
+                if (cost + Measure.HeaderBytes > view.unitLimits.bytes) throw Limit("part-delete-bytes", cost + Measure.HeaderBytes, view.unitLimits.bytes)
+                if (rows + changes.size > maxDeletes || measured + cost > view.unitLimits.bytes) result = Some(Next(last.get))
+                else {
+                  selected ++= changes
+                  rows += changes.size
+                  measured += cost
+                }
               }
-            }
           }
         } catch { case limit: Limit =>
-          result = Some(if (last == after) Blocked(after, row.key, limit, position + 1 < page.size) else Next(last.get))
+          result = Some(if (last == after) Blocked(after, key, limit, position + 1 < page.size) else Next(last.get))
         }
       }
-      if (result.isEmpty) last = Some(row.key)
+      if (result.isEmpty) last = Some(key)
       position += 1
     }
     result.getOrElse(if (page.size > Candidates) Next(last.get) else Done) match {
@@ -150,32 +152,64 @@ private[clickhouse] object ClickHousePartRetiring {
     }
   }
 
-  private final case class Edge(key: String, body: String, seen: Long, bytes: Long)
-  /** CkRef keys are holder addresses, not donor addresses. No prefix, including a claim's, proves absence.
-    * Read their exact targets from one complete bounded census. On overflow the answer contains only the
-    * measurement, never a prefix that can be used as evidence. Bound the native read including old versions. */
-  private def references(view: ReadView, first: String): Vector[StoredReference] = {
+  private enum References {
+    case All(edges: Vector[StoredReference])
+    case Over(limit: Limit)
+    case Later
+  }
+  private final case class Edge(donor: Int, key: String, body: String, seen: Long, bytes: Long, admitted: Boolean)
+  private val Uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+  private val Digits = 10
+  private val Ordinal = s"(0|[1-9][0-9]{0,${Digits - 1}})"
+
+  /** CkRef keys are holder addresses, not donor addresses. Scan the native reference domain at this head;
+    * admit complete donor groups, not a prefix of any group's edges. A nonfit has only its own sentinel and
+    * spends none of the other groups' result budget. A fitting group outside the page's cumulative budget
+    * is revisited on the next keyset step, never read as an empty result. */
+  private def references(view: ReadView, donors: Vector[String]): Map[String, References] = {
     val bytes = ReferenceBytes.min(ReadLimits.of(view.maxAnswerBytes).answerBytes)
-    val fits = s"seen <= $ReferenceRows AND measured <= $bytes"
+    val fits = s"donor > 0 AND seen <= $ReferenceRows AND measured <= $bytes"
+    val prefix = "OVER (ORDER BY donor RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
     val weight = s"${Measure.HeaderBytes + CkRef.name.length} + length(key) + length(body)"
-    val query = SnapshotQuery(s"SELECT if($fits, key, '') AS edge_key, if($fits, body, '') AS edge_body, seen, measured FROM " +
-      s"(SELECT key, body, count() OVER () AS seen, sum($weight) OVER () AS measured, row_number() OVER () AS ordinal " +
-      s"FROM (SELECT key, body FROM refs LIMIT ${ReferenceRows + 1})) WHERE ($fits) OR ordinal = 1 " +
+    // The address is derived from the body, even if the holder's stage is not Embedding. Treat an invalid or
+    // ambiguous target as unknown, not as evidence that the row cannot name any of these donors.
+    val stages = IndexingStage.values.iterator.map(stage => s"'$stage'").mkString(",")
+    val valid = s"isValidJSON(body) AND length(fields) = arrayUniq(arrayMap(member -> member.1, fields)) AND " +
+      s"match(job, '^$Uuid$$') AND match(run, '^$Uuid$$') AND stage IN ($stages) AND " +
+      s"match(win, '^$Ordinal$$') AND match(part, '^$Ordinal$$') AND toInt64OrNull(win) <= ${Int.MaxValue} AND toInt64OrNull(part) <= ${Int.MaxValue}"
+    val address = s"if($valid, concat(job, '/', run, '/', stage, '/', leftPad(win, $Digits, '0'), '/', leftPad(part, $Digits, '0')), '')"
+    val query = SnapshotQuery("SELECT donor, seen, measured, admitted, if(admitted, key, '') AS edge_key, if(admitted, body, '') AS edge_body FROM " +
+      s"(SELECT *, toUInt8($fits AND prefix_rows <= $ReferenceRows AND prefix_bytes <= $bytes) AS admitted FROM " +
+      s"(SELECT *, sumIf(toUInt64(1), $fits) $prefix AS prefix_rows, sumIf(weight, $fits) $prefix AS prefix_bytes FROM " +
+      "(SELECT *, count() OVER (PARTITION BY donor) AS seen, sum(weight) OVER (PARTITION BY donor) AS measured, " +
+      "row_number() OVER (PARTITION BY donor) AS ordinal FROM " +
+      s"(SELECT key, body, $weight AS weight, indexOf(splitByChar(' ', {donors:String}), target) AS donor FROM " +
+      s"(SELECT key, body, $address AS target FROM " +
+      "(SELECT key, body, JSONExtractString(body, 'job') AS job, JSONExtractString(body, 'run') AS run, " +
+      "JSONExtractString(body, 'stage') AS stage, JSONExtractRaw(body, 'window') AS win, JSONExtractRaw(body, 'part') AS part, " +
+      "JSONExtractKeysAndValuesRaw(body) AS fields FROM refs)) WHERE donor > 0 OR target = '')))) WHERE admitted OR ordinal = 1 " +
       s"SETTINGS max_threads=1, max_rows_to_read=$NativeRows, max_bytes_to_read=$NativeBytes, max_memory_usage=$NativeMemory, read_overflow_mode='throw'",
-      List(SnapshotTable("refs", CkRef.name, "")), Nil)
-    def refused(meter: String, detail: String): Nothing =
-      throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(meter), new CensusLimit(first, meter, detail))
-    val found = try view.select(query)(r => Edge(r.text("edge_key"), r.text("edge_body"), r.whole("seen"), r.whole("measured")))
+      List(SnapshotTable("refs", CkRef.name, "")), List("donors" -> Parameter.Text(donors.mkString(" "))))
+    val found = try view.select(query)(r => Edge(r.whole("donor").toInt, r.text("edge_key"), r.text("edge_body"), r.whole("seen"), r.whole("measured"), r.whole("admitted") == 1L))
       catch { case error: ClickHouseFailure if error.exception.exists(NativeLimits.contains) =>
         val (meter, limit) = NativeLimits(error.exception.get)
-        refused(meter, s"limit=$limit")
+        throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(meter), new CensusLimit(donors.head, meter, s"limit=$limit"))
       }
-    found.headOption.foreach { head =>
-      if (head.seen > ReferenceRows) refused("part-reference-rows", s"atLeast=${head.seen} limit=$ReferenceRows")
-      if (head.bytes > bytes) refused("part-reference-bytes", s"atLeast=${head.bytes} limit=$bytes")
-      if (head.seen != found.size || found.iterator.map(row => Measure.of(Row(CkRef.name, row.key, row.body, Columns.empty))).sum != head.bytes) Stored.broken(CkRef)
+    found.groupBy(_.donor).map { (index, group) =>
+      val donor = donors.lift(index - 1).getOrElse(Stored.broken(CkRef))
+      val head = group.head
+      val proof = if (head.seen > ReferenceRows) References.Over(Limit("part-reference-rows", head.seen, ReferenceRows.toLong))
+      else if (head.bytes > bytes) References.Over(Limit("part-reference-bytes", head.bytes, bytes))
+      else if (!head.admitted) References.Later
+      else {
+        val rows = group.map(row => Row(CkRef.name, row.key, row.body, Columns.empty))
+        if (head.seen != rows.size || rows.iterator.map(Measure.of).sum != head.bytes) Stored.broken(CkRef)
+        val edges = rows.map(CkRefRow.value)
+        if (!edges.forall(_.named == donor)) Stored.broken(CkRef)
+        References.All(edges)
+      }
+      donor -> proof
     }
-    found.map(row => CkRefRow.value(Row(CkRef.name, row.key, row.body, Columns.empty)))
   }
 
   private final class Evidence(view: ReadView) {
@@ -202,6 +236,11 @@ private[clickhouse] object ClickHousePartRetiring {
       find(Job, ids, row => JobRows.value(Job, row.body))(jobs)
       find(Src, ids.flatMap(id => jobs(id).filter(_.id == id).map(_.source)), SrcRow.value)(sources)
     }
+    def endedEdges(edges: Vector[StoredReference], donor: StoredJob): Boolean =
+      edges.map(edge => edge.job -> edge.run).distinct.grouped(ProofBatch).forall { batch =>
+        load(batch.map(_._1))
+        batch.forall((id, run) => ended(id, run).exists(holder => holder.source == donor.source && holder.owner == donor.owner))
+      }
     def ended(id: UUID, run: UUID): Option[StoredJob] = {
       load(Vector(id))
       jobs(id).filter(job => job.id == id && sources(job.source).exists { source =>
