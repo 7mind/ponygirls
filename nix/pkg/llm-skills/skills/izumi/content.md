@@ -100,7 +100,7 @@ is known not to work (section 10).
    (`...Dummy`, `...Prod`), and a `SpecWiring` for the launcher.
 10. **The application starts with every integration point on its dummy**,
     one `-u` for each axis it uses:
-    `sbt "runMain app.Launcher -u repo:dummy -u world:mock :all-roles"`
+    `sbt -batch "runMain app.Launcher -u repo:dummy -u world:mock :all-roles"`
     (`:all-roles` starts every service role).
 
 Before reporting the work as done, run these in the module and read what
@@ -113,7 +113,7 @@ rg -n '\bthrow\b|IzLogger|LoggerFactory|def main\(|@main\b|extends App\b' src/ma
 rg -n 'munit|zio\.test|AnyFunSuite|AnyWordSpec|[Mm]ockito|\bmock\[' src/test   # nothing
 rg -n 'Dummy' src/main   # a dummy of every integration point, next to its interface, and its binding
 rg -n 'tagged\(|tag\(' src/main   # both implementations of every integration point (a module-level `tag` covers its module)
-sbt test   # the dummy leg green; the real leg green, or cancelled and reported with the reason
+sbt -batch test   # the dummy leg green; the real leg green, or cancelled and reported with the reason
 ```
 
 ## 3. The skeleton
@@ -175,7 +175,7 @@ logger { levels = {}, json = false }
 // src/main/scala/shortener/model.scala
 package shortener
 
-/** A slug is made only here, so every `Slug` in the system is safe as a file name and in a URL. */
+/** A slug is made only here, so every `Slug` in the system is a short lower-case alphanumeric string. */
 final class Slug private (val value: String) extends AnyVal {
   override def toString: String = s"Slug($value)"
 }
@@ -237,9 +237,11 @@ object Links {
 
   /** Real implementation: one file per slug. An expected outcome becomes a typed error, anything else is a defect. */
   final class Files[F[+_, +_]: IO2](dir: LinksDir, blocking: BlockingIO2[F]) extends Links[F] with IntegrationCheck[F[Throwable, _]] {
+    private def file(slug: Slug): Path = dir.path.resolve(s"link-${slug.value}")
+
     override def put(slug: Slug, url: Url): F[SlugTaken, Unit] =
       blocking
-        .syncBlocking(JFiles.write(dir.path.resolve(slug.value), url.value.getBytes(UTF_8), StandardOpenOption.CREATE_NEW))
+        .syncBlocking(JFiles.write(file(slug), url.value.getBytes(UTF_8), StandardOpenOption.CREATE_NEW))
         .void
         .catchAll {
           case _: FileAlreadyExistsException => F.fail(SlugTaken(slug))
@@ -248,7 +250,7 @@ object Links {
 
     override def get(slug: Slug): F[Nothing, Option[Url]] =
       blocking
-        .syncBlocking(Option(Url(new String(JFiles.readAllBytes(dir.path.resolve(slug.value)), UTF_8))))
+        .syncBlocking(Option(Url(new String(JFiles.readAllBytes(file(slug)), UTF_8))))
         .catchAll {
           case _: NoSuchFileException => F.pure(None)
           case defect                 => F.terminate(defect)
@@ -256,8 +258,8 @@ object Links {
 
     /** Checked when this is provisioned, before anything uses it. A returned failure stops the application and cancels a test. */
     override def resourcesAvailable(): F[Throwable, ResourceCheck] = F.sync {
-      if (JFiles.isDirectory(dir.path) && JFiles.isReadable(dir.path) && JFiles.isWritable(dir.path)) ResourceCheck.Success()
-      else ResourceCheck.ResourceUnavailable(s"${dir.path} is not a readable and writable directory", None)
+      if (JFiles.isDirectory(dir.path) && JFiles.isWritable(dir.path) && JFiles.isExecutable(dir.path)) ResourceCheck.Success()
+      else ResourceCheck.ResourceUnavailable(s"${dir.path} is not a directory in which files can be created and opened", None)
     }
   }
 
@@ -324,7 +326,7 @@ object Shortener {
 
     private def validate(raw: String): Either[ShortenError, Url] =
       Try(new URI(raw)).toOption
-        .filter(uri => uri.getHost != null && Option(uri.getScheme).map(_.toLowerCase).exists(Set("http", "https")))
+        .filter(uri => uri.getRawAuthority != null && Option(uri.getScheme).map(_.toLowerCase).exists(Set("http", "https")))
         .map(_ => Url(raw))
         .toRight(ShortenError.InvalidUrl(raw))
   }
@@ -567,9 +569,9 @@ abstract class ShortenerTest extends ShortenerSpec {
     "resolve what it shortened" in {
       (shortener: Shortener[IO]) =>
         for {
-          slug <- shortener.shorten("https://example.org/page")
+          slug <- shortener.shorten("HTTPS://b%C3%BCcher.example/page")
           url  <- shortener.resolve(slug)
-          _    <- assertIO(url == Url("https://example.org/page"))
+          _    <- assertIO(url == Url("HTTPS://b%C3%BCcher.example/page"))
         } yield ()
     }
     "refuse what is not an http(s) url" in {
@@ -597,7 +599,8 @@ constructor call in the wiring (5); both `Links` always bound, chosen by
 `-u repo:dummy` or by the test's activation (6); two roles, no `main` (7);
 the same test bodies on both implementations (9).
 
-Run it: `sbt test`; `sbt "runMain shortener.Launcher -u repo:dummy :shortener"`;
+Run it: `sbt -batch test`;
+`sbt -batch "runMain shortener.Launcher -u repo:dummy :shortener"`;
 `... -u repo:dummy :import -- https://example.org`; `... :help`. A packaged
 application gets a script around the same main class; "the launcher" below
 means either.
@@ -695,8 +698,9 @@ makeSubcontext[H](submodule).localDependency[RequestId] // consumer: `Subcontext
 - **Everything is a singleton of its graph, and only what the roots need
   is built.** Roots are the roles named at launch, or the arguments of a
   test. A binding that no root needs is never provisioned, so always bind
-  both implementations. Construct nothing in the module itself:
-  `fromValue(new X(...))` runs when the module is defined.
+  both implementations. Do not construct components in the module itself:
+  `fromValue(new X(...))` runs when the module is defined. `fromValue` is
+  for values that already exist and for cheap constants.
 - **Cleanup is a `Lifecycle`**: `Lifecycle.make(acquire)(release)`,
   `Lifecycle.fromCats(resource)`, or a class extending `Lifecycle.Make`,
   `Lifecycle.LiftF` (no release), `Lifecycle.Of`, `Lifecycle.OfCats`. Prefer
@@ -707,14 +711,15 @@ makeSubcontext[H](submodule).localDependency[RequestId] // consumer: `Subcontext
   provisions what the real implementations need), `Mode` (`Prod`/`Test`).
   An own axis is `object Transport extends Axis { case object Http extends
   AxisChoiceDef; case object InProcess extends AxisChoiceDef }`, on the
-  command line `transport:inprocess`. A binding contradicted by the
-  activation is dropped. Of those left, a binding whose tags include all
-  tags of another and more is the more specific and wins (a count of tags
-  decides nothing); an untagged binding is a default, used only when
-  every tagged alternative is contradicted. Two candidates of which
-  neither wins are an error: an axis they differ on is unset, or the key
-  is bound twice. Never branch on a flag inside a binding and never keep a
-  plugin per environment.
+  command line `transport:inprocess`. For a `make`: a binding contradicted
+  by the activation is dropped, and if one is left it is used. If several
+  are left, one of them wins only when all its axes are set and its tags
+  include the tags of every other one and more; so an untagged binding
+  serves as a default only when every tagged alternative is contradicted.
+  Anything else is an error: an axis is unset, or the key is bound twice.
+  The simple way to stay inside this rule: tag both alternatives with the
+  choices of one axis, and give every axis a default. Never branch on a
+  flag inside a binding and never keep a plugin per environment.
 - **Config** is read from resources named `<name>.conf`,
   `<name>-reference.conf` and `<name>-reference-dev.conf`, where `<name>`
   is each launched role, then `application`, then `common`; the earlier
@@ -789,9 +794,9 @@ make[AnalyticsClient[F]].tagged(Transport.Http).from[AnalyticsClient.Http[F]]   
   `SpecIdentity` without effects. Suites are ScalaTest word specs:
   `"X" should { "do y" in { (dep: Dep[F]) => ... } }`. The arguments of the
   function are the roots of that test's graph; an effectful body returns
-  `F[_, Unit]` or `F[_, Assertion]`. An error that escapes fails the test
-  (one that is not a `Throwable` as "unexpectedly got bad branch"): assert
-  on `.attempt`.
+  `F[_, Unit]` or `F[_, Assertion]`. An ordinary error that escapes fails
+  the test (one that is not a `Throwable` as "unexpectedly got bad
+  branch"); ScalaTest's `cancel(...)` cancels it. Assert on `.attempt`.
 - **`TestConfig`**, changed with `super.config.copy(...)`: `pluginConfig`
   (the launcher's plugins, not a graph made for tests); `activation`
   (default `mode:test repo:prod world:real scene:managed`);
@@ -804,12 +809,13 @@ make[AnalyticsClient[F]].tagged(Transport.Http).from[AnalyticsClient.Http[F]]   
 - **Environments.** A memoization root and all it depends on (a pool, a
   container, the DDL) is built once and shared by the suites of one
   environment, when a test reaches it: listing a key there does not make
-  it a root. Suites are in one environment when their configs agree in
-  what the memoized part is made of (plugins, activation, overrides) and
-  in the execution options (log level, parallelism, planning options).
-  Derive every suite from one base class and change its config only
-  through `super.config.copy`; the `Dummy` and `Prod` traits differ by
-  activation, so each has instances of its own.
+  it a root. Suites share an environment only while their configs are
+  alike: a difference in almost any field (plugins, activation, overrides,
+  bootstrap, log level, planning options) can split them. Derive every
+  suite from one base class and change its config only through
+  `super.config.copy`; the `Dummy` and `Prod` traits differ by activation,
+  so each has instances of its own. `debugOutput = true` prints the
+  environments.
 - **Tests run in parallel on shared state.** Each test creates its own
   data under random identifiers and asserts nothing about the whole store.
 - **An integration check that returns a failure cancels the test, it does
@@ -932,7 +938,7 @@ a "dummy".
 | A route answers 404 in a test; an API is missing from a `Set` | A weak set element without a root: add its key to `forcedRoots`. |
 | A container or a pool per suite; slow tests | The suites' configs differ, or the component is not among the memoization roots. One base class, no overrides of memoized parts. |
 | `Test failed, unexpectedly got bad branch. Typed error of class=...` | A typed error that is not a `Throwable` left the test body. |
-| `Could not find implicit for izumi.distage.plugins.ForcedRecompilationToken[T]` at `extends PluginDef` | Scala 3.10 with izumi 1.2.25. Use Scala 3.9.x or 3.3 LTS. |
+| `Could not find implicit for izumi.distage.plugins.ForcedRecompilationToken[T]` at `extends PluginDef` | Scala 3.10 with izumi 1.2.25. Use Scala 3.9.0 or 3.3.7. |
 | `Expected scalaVersion to be 2.13.18 or later` | A dependency was built with a newer Scala 2.13 patch than the project's: raise `scalaVersion`. |
 | `Undefined macro parameter product-name` (info) | The `-Xmacro-settings` of the skeleton's `build.sbt`. The `git-*` ones come from sbt-git and can be ignored. |
 | `F[Throwable, _] takes no type parameters, expected: 1` (Scala 2); `Type argument F[Throwable, ?] does not have the same kind as its bound` (Scala 3) | The kind-projector options of the skeleton's `build.sbt` are missing. |

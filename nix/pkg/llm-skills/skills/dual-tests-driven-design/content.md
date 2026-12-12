@@ -227,12 +227,14 @@ launcher from them; what the roles must share is the wiring framework.
 These are ports of distage: modules of bindings, axes and activations,
 verification that every activation gives a plan, lifecycles, and a role
 launcher with `-u axis:choice :role`. The ports are young: each README
-gives its status and the language version it needs, and none has the
-integration checks, the configuration binding or the testkit of the Scala
-original, so those parts are done as in *By hand*. Read the README of the
-one in use before writing against it. Keep the wiring tool a project
-already has; adding a port to a project is a dependency decision to
-propose, not to take.
+gives the language version it needs (those of gore and chibi-izumi also
+their status), and none documents the integration checks, the
+configuration binding or the testkit of the Scala original, so those parts
+are done as in *By hand*. Read the README of the one in use before writing
+against it. In a new project a port is a choice to state together with its
+status, so that the owner can strike it. Inside an existing application
+keep the wiring tool it has: adding a port there is a dependency decision
+to propose, not to take.
 
 ### By hand
 
