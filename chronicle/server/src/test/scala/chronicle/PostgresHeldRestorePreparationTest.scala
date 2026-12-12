@@ -7,6 +7,12 @@ final class PostgresHeldRestorePreparationTest extends HeldRestorePreparationCon
     a.asInstanceOf[PostgresArchive].db.transaction { c => Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=CASE ordinal WHEN 1 THEN NULL WHEN 2 THEN 31 ELSE ordinal END WHERE generation=?",g) }
     Vector.tabulate(n) { case 1 => None; case 2 => Some(31); case i => Some(i) }
   }
+  def firstPart(a: SessionArchive,token: ponygirls.retrieval.StageToken): () => Boolean = {
+    val db=a.asInstanceOf[PostgresArchive].db
+    val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(token.namespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    val part=db.transaction(c => Sql.one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0",ns,token.id)(_.getString(1)).get)
+    () => db.transaction(c => Sql.one(c,"SELECT 1 FROM pony_retrieval_mf_pieces WHERE namespace=? AND part=? AND slot=0",ns,part)(_ => true).nonEmpty)
+  }
   def damagePosting(a: SessionArchive,chunk: java.util.UUID): Unit = a.asInstanceOf[PostgresArchive].db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ch_search_chunks WHERE id=?",chunk),1))
 
   def clearDisabledTarget(a: SessionArchive): Unit=a.asInstanceOf[PostgresArchive].db.transaction { c => Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner=?",PiecesPreparationContract.Owner); () }

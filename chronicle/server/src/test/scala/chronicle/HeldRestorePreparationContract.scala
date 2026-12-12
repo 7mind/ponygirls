@@ -13,6 +13,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
   override val munitTimeout=2.minutes
   protected def lane(a: SessionArchive): HeldRestoreWork.Lane
   protected def maintenance(a: SessionArchive): Unit
+  protected def firstPart(a: SessionArchive,token: StageToken): () => Boolean
   protected def damagePosting(a: SessionArchive,chunk: UUID): Unit
   protected def ordinals(a: SessionArchive,generation: UUID,count: Int): Vector[Option[Int]]
   protected val config=PiecesCarryFixture.config
@@ -22,9 +23,9 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     def key=PiecesPreparationJournal.Key(id,g)
     def pairs=SessionProjection.publishedAttributes(SessionProjection.Publication(g,1,None,job.snapshot.metadata,chunks.flatMap(_.tags).distinct.toList)).sorted(using ProjectionAttribute.ordering)
   }
-  private def plant(f: PublicationFixture,n: Int,v: List[Double]=direction): Plant = {
+  private def plant(f: PublicationFixture,n: Int,v: List[Double]=direction,labels: Int=3): Plant = {
     val id=f.archive.ingest(Owner,request(n,None,0)).sessionId; val c=claim(f,config)
-    val made=Vector.newBuilder[Chunk]; val actual=rows(c,3,v)
+    val made=Vector.newBuilder[Chunk]; val actual=rows(c,labels,v)
     assert(f.withoutPreparation(f.archive.publishProblems(c,new ProblemRows {
       def parent=actual.parent
       def passages(from: Int)(write: (Int,ProblemRows.Passages) => Unit)=actual.passages(from)(write)
@@ -152,6 +153,30 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     val written=drive(p,p.open(h.id),2)(_ => false).asInstanceOf[Outcome.Prepared]; assertNotEquals(written.token,token)
     assertEquals(written.row.effective.target.replaces,Some(token.stage)); assertEquals(written.row.appended.digest,old.effective.held.contentDigest)
   })}
+  test("a physically collected restore leaf retains its exact replacement anchor, then the next cycle names only its successor") { fixture({ (f,h,a,l) =>
+    val old=at(h.id,l,Phase.Verify); val t=old.stage.get.stage; val present=firstPart(a,t); assert(present())
+    // The consent changes invalidate authority; the named retirement and the ordinary collector are
+    // separate committed steps. Read the actual old payload address, not just its retired status.
+    f.indexing(false); f.indexing(true); val fresh=at(h.id,l,Phase.Description)
+    assertEquals(fresh.effective.target.replaces,Some(t)); maintenance(a); assert(!present())
+    val next=at(h.id,l,Phase.Append); val assigned=next.stage.get.stage; assertNotEquals(assigned,t)
+    assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(assigned))
+    f.indexing(false); f.indexing(true); assertEquals(at(h.id,l,Phase.Description).effective.target.replaces,Some(assigned))
+  })}
+  test("resume from a generated-tag seek after losing the final nonempty description page acknowledgement") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val h=plant(f,145,labels=146); val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      val r=at(h.id,l,Phase.Pairs); val p=new HeldRestoreWriter(l); p.advance(Cursor.Preparing(r.cursor),1)
+      val prefix=saved(l,h.id).get
+      assert(prefix.pairs.count>0 && prefix.pairs.count<h.pairs.size); assert(prefix.seek.exists(_.fixed.isEmpty))
+      val pages=Vector.newBuilder[Vector[ProjectionAttribute]]
+      val replay=captured(lose(l,true)) { (name,args) => if(name=="appendDescription") pages+=args(2).asInstanceOf[Vector[ProjectionAttribute]] }
+      val worker=new HeldRestoreWriter(replay); val committed=worker.advance(Cursor.Preparing(prefix.cursor),3)
+      val offered=pages.result(); assertEquals(offered,Vector.fill(2)(h.pairs.drop(prefix.pairs.count)))
+      val last=saved(l,h.id).get; assertEquals(last.pairs.count,h.pairs.size)
+      assertEquals(drive(p,committed,2)(_ => false).asInstanceOf[Outcome.Prepared].row.pairs,last.seal.pairs)
+    }
+  }
   test("late creator cannot revive purged source; stable damaged posting leaves only a reusable empty life") { fixture({ (f,h,a,real) =>
     val p=new HeldRestoreWriter(real); val absent=p.open(h.id).asInstanceOf[Outcome.More].cursor
     val live=p.advance(absent,1); val point=f.readIndex((i,_) => PiecesSwitch.point(i,h.id.toString)); assert(point.life.live && point.head.isEmpty)

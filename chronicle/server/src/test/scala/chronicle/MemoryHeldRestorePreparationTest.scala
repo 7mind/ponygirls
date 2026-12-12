@@ -6,6 +6,13 @@ final class MemoryHeldRestorePreparationTest extends HeldRestorePreparationContr
   def lane(a: SessionArchive)=new MemoryHeldRestorePreparation(a.asInstanceOf[MemoryArchive])
   def maintenance(a: SessionArchive): Unit = { import cats.effect.unsafe.implicits.global; val m=a.asInstanceOf[MemoryArchive]; (m.sweepStaged *> m.collectIndex).unsafeRunSync() }
   def ordinals(a: SessionArchive,g: java.util.UUID,n: Int)=Vector.tabulate(n)(Some(_))
+  def firstPart(a: SessionArchive,token: ponygirls.retrieval.StageToken): () => Boolean = {
+    import chronicle.storage.memory.MemorySearchUnits
+    val archive=a.asInstanceOf[MemoryArchive]; val field=classOf[MemorySearchUnits].getDeclaredField("state"); field.setAccessible(true)
+    val state=field.get(archive.publicationSearchUnits); val rows=state.getClass.getMethod("rows").invoke(state)
+    val has=classOf[ponygirls.retrieval.MemoryRetrieval.Rows].getMethod("hasManifestPart",classOf[ponygirls.retrieval.StageToken],classOf[Int])
+    () => archive.locked(has.invoke(rows,token,Integer.valueOf(0)).asInstanceOf[Boolean])
+  }
   def damagePosting(a: SessionArchive,chunk: java.util.UUID): Unit = {
     val m=a.asInstanceOf[MemoryArchive]; m.locked {
       val pubs=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(m).asInstanceOf[chronicle.storage.memory.MemoryPublications]
