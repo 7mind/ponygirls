@@ -5,7 +5,7 @@ import cats.effect.unsafe.IORuntime
 import chronicle.{MessageContextPolicy, MessageSearchCursors, SessionMessageSearchPolicy, TextFold}
 import chronicle.api.{MessageContextResult, MessageSearchHit, SessionMessageSearchResult, Span}
 import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, ArchiveDeclaration, ArchiveLifecycle, Check, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome,
-  ClaimScope, Config, DeclaredDirectoryRule, DeclaredUser, DomainError, EmbeddingSpaceChange, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
+  ClaimScope, Config, DeclaredDirectoryRule, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
   ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
@@ -749,7 +749,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   }
 
   private final case class Prepared(users: Vector[Row], logins: Vector[Row], targets: Vector[Row], security: Long, hasQueue: Boolean,
-    latest: Option[(Long, EmbeddingSpaceChange.Record)])
+    latest: Option[(Long, chronicle.EmbeddingSpaceChange.Record)])
 
   /** The start's layout, queue and profile steps, before the account declaration is read.
     *
