@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Claim, GenerationRows, PassageStorage, ProblemPassages, ProblemRows, StagedPhase, StorageFailureClass, Wire}
+import chronicle.{Claim, GenerationRows, PassageStorage, ProblemPassages, ProblemRows, StagedPhase, StorageFailure, StorageFailureClass, Wire}
 import chronicle.api.{ContentView, JobState}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Run as _, *}
@@ -440,6 +440,25 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     // Both extents exist on the new claim's own source; only binding the generation detects substitution.
     val newerClaim = claimed(storage)
     assertEquals(storage.publicationParent(newerClaim), None)
+
+    def foreignSearch = Vector(SearchDocs.words, SearchDocs.vectors, TagCounts.counts.collection).map { collection =>
+      fixture.db.rows(collection.name).filter(_.getString("_id").getValue.startsWith(s"${foreignPoint.lineage}/")).sortBy(_.getString("_id").getValue)
+    }
+    val before = foreignSearch
+    assert(before.forall(_.nonEmpty))
+    val scope = storage.reading(Published.get(_, foreign.session))
+    val attempted = scala.util.Try(storage.publishProblems(newerClaim, rootRows(newerClaim, shape.copy(session = own.session))))
+    val queued = storage.reading(Leftovers.of(_, own.session, None, 1))
+    storage.retire(newerClaim)
+
+    assertEquals(foreignSearch, before, "retirement must not remove the other source's words, vectors or lineage tag counts")
+    assertEquals(storage.reading(Published.get(_, foreign.session)), scope)
+    assertEquals(publishedOf(storage, foreign.session), Some(foreignPoint))
+    assertEquals(attempted.failed.toOption.map(error => (StorageFailure.classOf(error), StorageFailure.state(error))),
+      Some((Some(StorageFailureClass.Fault), Some("stored-row"))))
+    assertEquals(publishedOf(storage, own.session), Some(foreignPoint))
+    assertEquals(storage.reading(JobDocs.get(_, newerClaim.jobId)).map(_.state), Some(JobState.Running))
+    assertEquals(queued, Vector.empty)
   } }}
 
   test("nullable generation facts and explicit decision boundaries survive; a substituted invalid cut cannot render") { timed("cut override and substitution") { MongoFixture { fixture =>

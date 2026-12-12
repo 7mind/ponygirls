@@ -359,9 +359,18 @@ private[mongodb] object Publication {
       Check(GenerationDocs.latest(unit, of.lineage).exists(latest => latest.generation == of.generation && latest.version == of.version), "internal",
         "an incremental publication's parent is not its lineage's latest version")
       val (stored, exact) = GenerationDocs.forSwitch(unit, of.generation).getOrElse(throw DomainError("internal", "an incremental publication's parent is not in the store"))
-      Check(stored.source == claim.sessionId, "stale-claim", "an incremental publication's parent belongs to another source")
       val written = staging.rewritten.toSet
       (stored, PublicationRules.ownRanges(of.cut, PublicationRules.rewriteWindows(of.cut).filter((lo, _) => written(lo)).toList), exact)
+    }
+    // Bind the retiring pointer in the switch's snapshot; the pointer alone does not authorize cleanup.
+    val replaced = source.published.map { point =>
+      val previous = before.map(_._1).orElse(GenerationDocs.get(unit, point.generation, None)).filter { stored =>
+        stored.published && stored.source == source.id && stored.id == point.generation && stored.revision == point.revision && (point match {
+          case PublishedGeneration.Lineage(_, _, lineage, version) => stored.lineageId.contains(lineage) && stored.version.contains(version)
+          case _: PublishedGeneration.Flat => stored.flat && stored.lineageId.isEmpty
+        })
+      }.getOrElse(PublicationRows.broken(Sources.collection, "published"))
+      point -> previous
     }
     val membership = before match {
       case None => Some(PublicationMembership.root(generation.id))
@@ -394,11 +403,9 @@ private[mongodb] object Publication {
       case Some((of, own, _)) =>
         val pieces = own.collectFirst { case (GenerationRows.Kind.Piece, ranges) => ranges }.getOrElse(throw DomainError("internal", "a version without its ranges of pieces"))
         Runs.superseded(of.holds.piece, pieces, of.pieces).map((origin, lo, hi) => Leftover.Range(source.id, origin, lo, lo, hi))
-      case None => source.published.toVector.flatMap {
-        case PublishedGeneration.Lineage(_, _, lineage, _) if lineage != staging.lineage => Vector(Leftover.Lineage(source.id, lineage, 0))
-        case PublishedGeneration.Flat(id, revision) =>
-          val previous = GenerationDocs.get(unit, id, None).filter(g => g.flat && g.source == source.id && g.revision == revision)
-            .getOrElse(throw DomainError("internal", "a source's flat publication is missing"))
+      case None => replaced.toVector.flatMap {
+        case (PublishedGeneration.Lineage(_, _, lineage, _), _) if lineage != staging.lineage => Vector(Leftover.Lineage(source.id, lineage, 0))
+        case (PublishedGeneration.Flat(id, _), previous) =>
           Option.when(previous.pieces > 0)(Leftover.Range(source.id, id, 0L, 0L, previous.pieces.toLong)).toVector
         case _ => Vector.empty
       }
