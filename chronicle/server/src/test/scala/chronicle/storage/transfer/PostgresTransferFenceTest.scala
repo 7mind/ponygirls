@@ -299,11 +299,13 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
       Using.resource(f.connection()) { observer =>
         Sql.exec(observer,"ALTER ROLE CURRENT_USER SET default_transaction_isolation TO 'repeatable read'")
         // Observe the exact waiter/holder pair before letting the real decision commit.
-        val app = s"xt8-reader-${uuid()}"
+        import scala.jdk.CollectionConverters.*
+        val readerPids = java.util.concurrent.ConcurrentHashMap.newKeySet[Integer]()
         val pool = new JdbcConnectionFactory {
           def open(url: String, props: Properties): Connection = {
-            val named = new Properties; named.putAll(props); named.setProperty("ApplicationName",app)
-            DriverManager.getConnection(url,named)
+            val c = DriverManager.getConnection(url,props)
+            readerPids.add(c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID)
+            c
           }
         }
         Using.resource(Database.withFactory(f.config,f.db.profiles,pool)) { db =>
@@ -317,10 +319,13 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
               Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,m,args) => {
                 if (m.getName == "commit") {
                   val pending = beside(run(empty.attempt)); waiting = Some(pending)
-                  def blocked = Sql.one(observer,"""SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks w JOIN pg_catalog.pg_locks h
-                    USING(locktype,database,classid,objid,objsubid) JOIN pg_catalog.pg_stat_activity a ON a.pid=w.pid
-                    WHERE a.application_name=? AND h.pid=? AND w.locktype='advisory'
-                    AND w.mode='ShareLock' AND NOT w.granted AND h.granted AND h.mode='ExclusiveLock')""",app,holder)(_.getBoolean(1)).get
+                  def blocked: Boolean = {
+                    val pids = readerPids.asScala.iterator.map(_.intValue).toVector
+                    pids.nonEmpty && Sql.one(observer,s"""SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks w JOIN pg_catalog.pg_locks h
+                      USING(locktype,database,classid,objid,objsubid) WHERE h.pid=? AND w.pid IN (${pids.map(_ => "?").mkString(",")})
+                      AND w.locktype='advisory' AND w.mode='ShareLock' AND NOT w.granted AND h.granted AND h.mode='ExclusiveLock')""",
+                      (holder +: pids)*)(_.getBoolean(1)).get
+                  }
                   val until = System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
                   var saw = blocked
                   while (!saw && !pending.isDone && System.nanoTime() < until) saw = blocked
