@@ -23,7 +23,9 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
 
   val family = FamilyOrder.Search
   val kinds = Set(Kind.AdmissionAccount, Kind.AdmissionMember)
-  val collections = Vector(Accounts, Edges)
+  val collections = Vector(Accounts, Edges, Layouts)
+  // One fixed _id and an int32, including BSON framing. The adapter declares the document and its primary key.
+  override val firstCopy = Some(FirstCopy(1, 1, 64, MongoRetrieval.initialize(_: WriteUnit)))
   /** One census of a namespace's keys is held in memory at readback, ordered by the manifest. */
   private val census = GroupLimit(1, bounds.records, bounds.bytes / 3)
   override val groups = kinds.map(_ -> census).toMap
@@ -221,6 +223,7 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
 }
 
 private[mongodb] object MongoTransferSearchAdmission {
+  private val Layouts = Collection(MongoRetrieval.Layouts, MongoRetrieval.Collections.toMap.apply(MongoRetrieval.Layouts).toVector)
   private val Accounts = Collection(MongoRetrieval.AdmissionAccounts, MongoRetrieval.Collections.toMap.apply(MongoRetrieval.AdmissionAccounts).toVector)
   private val Edges = Collection(MongoRetrieval.AdmissionEdges, MongoRetrieval.Collections.toMap.apply(MongoRetrieval.AdmissionEdges).toVector)
   private val Namespaces = Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace).sorted(using textOrder)

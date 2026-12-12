@@ -18,6 +18,9 @@ private[mongodb] trait MongoTransferKindSeam {
     * on the native selection before allocating it. No alternate order or payload index. */
   def groups: Map[Kind, GroupLimit] = Map.empty
 
+  /** Product layout initialized on the first journaled copy, before any product data exists. */
+  def firstCopy: Option[FirstCopy] = None
+
   /** Reversible, native, scratch-only representation. Control recomputes key, links and blocked fields from
     * the restored record and supplies the binding. Additional native uniqueness identities are kind-local. */
   def stage(row: Record): NativeRow
@@ -55,6 +58,7 @@ private[mongodb] object MongoTransferKindSeam {
   final case class GroupLimit(prefixParts: Int, rows: Int, bytes: Long) {
     require(prefixParts > 0 && rows > 0 && rows <= ponygirls.mongodb.MongoStore.UnitDocuments && bytes > 0 && bytes <= Bounds.Production.bytes)
   }
+  final case class FirstCopy(documents: Long, indexEntries: Long, bsonBytes: Long, initialize: WriteUnit => Unit)
   final case class NativeRow(document: BsonDocument, identities: Vector[(String, String)]) { override def toString = "NativeRow(<redacted>)" }
   /** Peak product work, including any sibling stage rows consumed by that step. By default the control
     * charges all of the focus's blocks on deletion. A streaming codec may name fields it consumes one

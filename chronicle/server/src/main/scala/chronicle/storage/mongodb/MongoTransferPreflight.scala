@@ -9,7 +9,7 @@ import ponygirls.mongodb.{MongoLimits, MongoStore}
 
 /** A bounded parent walk plus the actual block walk. Pack for a later source page with DIFFERENT cuts:
   * ordered rows use a sliding wire window; unordered account streams conservatively keep the top costs. */
-private[mongodb] final class MongoTransferPreflight(r: Reservation, input: ExportView, family: Kind => MongoTransferKindSeam, limits: MongoLimits, bounds: Bounds) {
+private[mongodb] final class MongoTransferPreflight(r: Reservation, input: ExportView, family: Kind => MongoTransferKindSeam, limits: MongoLimits, bounds: Bounds, first: Vector[MongoTransferKindSeam.FirstCopy] = Vector.empty) {
   import MongoTransferStage.*
   import MongoTransferJournal.*
   private val binding = r.binding
@@ -45,7 +45,7 @@ private[mongodb] final class MongoTransferPreflight(r: Reservation, input: Expor
     // BSON null and an empty string have different sizes (length + terminator). Charge each occurrence.
     val copying = Progress(Sequence(0), Phase.Copy(Kind.User,None))
     val copyOverhead = size(document(state.copy(progress = copying))) + size(marker(r,copying,copying,binding,nativeHead)) + 1024L + 3 * (copyCursorBytes + 5)
-    copyPeak.foreach((n,k) => limited(n + copyOverhead <= bounds.bytes,k))
+    copyPeak.foreach((n,k) => limited(n + copyOverhead + first.iterator.map(_.bsonBytes).sum <= bounds.bytes,k))
     if (announced.nonEmpty) throw TransferFailure(Refusal.InvalidBytes,Some(Kind.ValueBlock))
     (certificates.toMap, maxDocs, maxKeys)
   }
@@ -120,7 +120,8 @@ private[mongodb] final class MongoTransferPreflight(r: Reservation, input: Expor
       recent.append(copy)
       while (recent.size > bounds.records || recent.iterator.map(_.wire).sum > bounds.bytes) recent.removeHead()
       if (kind.accountKind.nonEmpty) accountPeaks = (accountPeaks :+ copy.bytes).sorted(using Ordering.Long.reverse).take(bounds.records)
-      limited(recent.iterator.map(_.docs).sum + 3 <= limits.unitDocuments && recent.iterator.map(_.keys).sum + 3 <= limits.unitIndexEntries,k)
+      limited(recent.iterator.map(_.docs).sum + 3 + first.iterator.map(_.documents).sum <= limits.unitDocuments &&
+        recent.iterator.map(_.keys).sum + 3 + first.iterator.map(_.indexEntries).sum <= limits.unitIndexEntries,k)
       val sizePage = if (kind.accountKind.nonEmpty) accountPeaks.sum else recent.iterator.map(_.bytes).sum
       if (copyPeak.isEmpty || sizePage > copyPeak.get._1) copyPeak = Some(sizePage -> k)
       certificates.update(kind, certificates.getOrElse(kind, EmptyCertificate).add(row))
