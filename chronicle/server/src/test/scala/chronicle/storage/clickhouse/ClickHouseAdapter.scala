@@ -38,8 +38,8 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
   }
 
   private[clickhouse] def withFilesystem(config: Config)(run: ClickHouseStore => Unit): Unit =
-    ClickHouseFilesystemAdapter.withDisk { (fixture, path) =>
-      scala.util.Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    ClickHouseFilesystemAdapter.withDisk { (fixture, root) =>
+      scala.util.Using.resource(ClickHouseFilesystemAdapter.diskSelection(root)) { selection =>
         val storage = ClickHouseFilesystemAdapter.open(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)
         run(new ClickHouseStore(config, storage, () =>
           ClickHouseFilesystemAdapter.unopened(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)))

@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.{IngestRequest, RawFile}
-import chronicle.storage.files.{BoundedBlocks, ByteFailure, Candidate, Cursor, DiskImmutableBytes, FileLayout, ImmutableBytes, ObjectId, ObservedImmutableBytes, RootBinding, WriterGeneration, WriterToken}
+import chronicle.storage.files.{BoundedBlocks, ByteFailure, Candidate, Cursor, FileLayout, ImmutableBytes, ObjectId, ObservedImmutableBytes, RootBinding, WriterGeneration, WriterToken}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.UUID
@@ -49,27 +49,29 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     def left(name: String): Unit = after(name)
   }
 
-  test("only the reserved archive and directory can resume adoption; an empty manifest and a SHA tail survive reopening") { withDisk { (fixture, path) =>
-    val initial = Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+  test("only the reserved archive and directory can resume adoption; an empty manifest and a SHA tail survive reopening") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
+    val initial = Using.resource(diskSelection(diskRoot)) { selection =>
       val storage = unopened(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)
       storage.start(declared(), _ => ())
       assert(!Files.exists(path.resolve(FileLayout.Marker)))
       val root = storage.reading(archiveRoot).get.binding
-      withDirectory { other => Using.resource(ClickHouseFilePlacement.disk(other)) { mismatched =>
+      withDirectory { otherRoot => Using.resource(diskSelection(otherRoot)) { mismatched =>
+        val other = otherRoot.path
         val next = unopened(fixture.engine(), fixture.limits, config, mismatched, UnitSeam.none)
         intercept[ByteFailure.Binding](next.start(declared(), _ => ()))
         assert(!Files.exists(other.resolve(FileLayout.Marker)))
       }}
       root
     }
-    val (first, empty, original, emptyInput) = Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    val (first, empty, original, emptyInput) = Using.resource(diskSelection(diskRoot)) { selection =>
       val storage = make(fixture, selection)
       assertEquals(byteStore(storage).binding, initial)
       val original = input(raw("tail 😀 before reopening"))
       val emptyInput = input(file("empty.jsonl", Nil))
       (storage.ingest("a", original), storage.ingest("a", emptyInput), original, emptyInput)
     }
-    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    Using.resource(diskSelection(diskRoot)) { selection =>
       val storage = make(fixture, selection)
       val before = original.files.head.content
       assert(before.getBytes(UTF_8).length % 64 != 0)
@@ -79,7 +81,7 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
       assertEquals(contents(storage, first.sessionId, 1), original.files)
       assertEquals(contents(storage, first.sessionId, 2), appended.files)
       assertEquals(contents(storage, empty.sessionId, 1), emptyInput.files)
-      ClickHouseFixture { other => Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      ClickHouseFixture { other => Using.resource(diskSelection(diskRoot)) { selection =>
         intercept[ByteFailure.Binding](make(other, selection))
       }}
       assertEquals(contents(storage, first.sessionId, 1), original.files)
@@ -98,12 +100,13 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }
   }}
 
-  test("a populated unmarked native archive is not adopted, even with no raw bytes in its manifest") { withDisk { (fixture, path) =>
+  test("a populated unmarked native archive is not adopted, even with no raw bytes in its manifest") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
     val native = started(fixture)
     val snapshot = input(file("empty.jsonl", Nil))
     val saved = native.ingest("a", snapshot)
     val before = slots(fixture)
-    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    Using.resource(diskSelection(diskRoot)) { selection =>
       val storage = unopened(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)
       intercept[ByteFailure.Binding](storage.start(declared(), _ => ()))
       assert(!Files.exists(path.resolve(FileLayout.Marker)))
@@ -148,8 +151,9 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }
   }}
 
-  test("a missing, truncated or substituted physical file cannot answer a pin") { withDisk { (fixture, path) =>
-    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+  test("a missing, truncated or substituted physical file cannot answer a pin") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
+    Using.resource(diskSelection(diskRoot)) { selection =>
       val storage = make(fixture, selection)
       val req = input(raw("original content"))
       val saved = storage.ingest("a", req)
@@ -256,10 +260,11 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }
   }}
 
-  test("committed claim, unlink and acknowledgement resume separately on disk and keep a neighboring source") { withDisk { (fixture, path) =>
+  test("committed claim, unlink and acknowledgement resume separately on disk and keep a neighboring source") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
     val afterClaim = stop
     val beforeAck = stop
-    val (source, id, neighbor, other) = Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    val (source, id, neighbor, other) = Using.resource(diskSelection(diskRoot)) { selection =>
       val fault = seam((_, _) => (), name => if (name == ClickHouseFileRecovery.ClaimUnit) throw afterClaim)
       val storage = make(fixture, selection, fault)
       val source = storage.ingest("a", input(raw("purged"))).sessionId
@@ -271,14 +276,14 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
       assert(Files.exists(bytePath(path, bySource(source))))
       (source, bySource(source), neighbor, bySource(neighbor))
     }
-    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    Using.resource(diskSelection(diskRoot)) { selection =>
       val fault = seam((name, _) => if (name == ClickHouseFileRecovery.AckUnit) throw beforeAck, _ => ())
       val storage = make(fixture, selection, fault)
       assertEquals(intercept[IllegalStateException](storage.maintenance.deletePurged.unsafeRunSync()), beforeAck)
       assert(!Files.exists(bytePath(path, id)))
       assert(state(fixture).contains(PurgeQ.name -> PurgeQ.key(source)))
     }
-    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    Using.resource(diskSelection(diskRoot)) { selection =>
       val storage = make(fixture, selection)
       storage.maintenance.deletePurged.unsafeRunSync()
       assertEquals(entries(storage).find(_.id == id).map(_.disposition), Some(Disposition.Erased))
@@ -328,9 +333,10 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     assertEquals(ClickHouseFileRecovery.OrphanAge, 7.days)
   }
 
-  test("orphan acknowledgement resumes after reopening a shard whose bytes have already been unlinked") { withDisk { (fixture, path) =>
+  test("orphan acknowledgement resumes after reopening a shard whose bytes have already been unlinked") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
     val stopped = stop
-    val id = Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    val id = Using.resource(diskSelection(diskRoot)) { selection =>
       val faults = seam((name, _) => if (name == ClickHouseFileRecovery.AckUnit) throw stopped, _ => ())
       val storage = make(fixture, selection, faults)
       val placement = byteStore(storage)
@@ -343,7 +349,7 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
       assertEquals(entries(storage).head.disposition, Disposition.OrphanClaim)
       pending
     }
-    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    Using.resource(diskSelection(diskRoot)) { selection =>
       val storage = make(fixture, selection)
       assertEquals(new ClickHouseFileRecovery(storage, byteStore(storage)).scan(id.shard, None), Some(Option.empty[Cursor]))
       assertEquals(entries(storage).head.disposition, Disposition.Erased)
@@ -405,12 +411,13 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }
   }
 
-  test("orphan aging erases never-submitted temp/final and definitely failed files, but preserves an unknown block's late bytes") { withDisk { (fixture, path) =>
+  test("orphan aging erases never-submitted temp/final and definitely failed files, but preserves an unknown block's late bytes") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
     val req = input(raw("unknown publication 🔒"))
     val held = new HeldNaming(fixture, req, 6)
     val aborted = stop
     val (failed, uncertain, temp, orphan) = Engines.narrow(fixture.db, held.units, held.dropped, held.window).use { engine => IO.blocking {
-      Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      Using.resource(diskSelection(diskRoot)) { selection =>
         val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
         val bad = input(raw("never got to submit"))
         assertEquals(intercept[IllegalStateException](storage.ingest("a", bad, bad, _ => throw aborted)), aborted)
@@ -430,7 +437,7 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
       }
     }}.unsafeRunSync()
     Engines.narrow(fixture.db, held.units, fixture.db.wire(), held.window).use { engine => IO.blocking {
-      Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      Using.resource(diskSelection(diskRoot)) { selection =>
         val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
         val placement = byteStore(storage)
         val recovery = new ClickHouseFileRecovery(storage, placement)
@@ -459,7 +466,8 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }}.unsafeRunSync()
   }}
 
-  test("a late confirmed append to a purged source is rediscovered and erased after the original queue has drained") { withDisk { (fixture, path) =>
+  test("a late confirmed append to a purged source is rediscovered and erased after the original queue has drained") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
     val initial = input(raw("first version"))
     val next = initial.files.head.content + "{}\n"
     val append = again(initial, 1).copy(files = List(RawFile("raw.jsonl", Wire.hash(next), next)), digest = Wire.hash(next))
@@ -468,7 +476,7 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     var cut = false
     val faults = seam((_, _) => (), name => if (cut && name == ClickHouseFileRecovery.ClaimUnit) throw afterClaim)
     val (source, id) = Engines.narrow(fixture.db, held.units, held.dropped, held.window).use { engine => IO.blocking {
-      Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      Using.resource(diskSelection(diskRoot)) { selection =>
         val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
         val source = storage.ingest("a", initial).sessionId
         assertEquals(failure(storage.ingest("a", append))._1, Some(StorageFailureClass.OutcomeUnknown))
@@ -476,7 +484,7 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
       }
     }}.unsafeRunSync()
     Engines.narrow(fixture.db, held.units, fixture.db.wire(), held.window).use { engine => IO.blocking {
-      Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      Using.resource(diskSelection(diskRoot)) { selection =>
         val storage = open(engine, fixture.limits, config, selection, faults)
         val placement = byteStore(storage)
         val collector = new ClickHouseFileRecovery(storage, placement)
@@ -610,8 +618,8 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }
   }}
 
-  test("an unopened native handle cannot stage or publish into a filesystem archive") { withDisk { (fixture, path) =>
-    Using.resource(ClickHouseFilePlacement.disk(path))(selection => make(fixture, selection))
+  test("an unopened native handle cannot stage or publish into a filesystem archive") { withDisk { (fixture, diskRoot) =>
+    Using.resource(diskSelection(diskRoot))(selection => make(fixture, selection))
     val native = fixture.storage()
     val req = input(raw("new native source"))
     val before = (state(fixture), stages(fixture), count(fixture, ChronicleTables.Raw.name))
@@ -619,10 +627,10 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     assertEquals((state(fixture), stages(fixture), count(fixture, ChronicleTables.Raw.name)), before)
   }}
 
-  test("a filesystem adoption after native staging wins against native publication") { withDisk { (fixture, path) =>
+  test("a filesystem adoption after native staging wins against native publication") { withDisk { (fixture, diskRoot) =>
     val native = started(fixture)
     val req = input(raw("native work staged before the binding"))
-    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    Using.resource(diskSelection(diskRoot)) { selection =>
       intercept[ByteFailure.Binding](native.ingest("a", req, req, _ => {
         // Remove the native authority to model an empty archive available for adoption. With any native
         // authority still present, first adoption must itself refuse. Keep the already prepared native stage.
@@ -659,9 +667,10 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }
   }}
 
-  test("first adoption refuses a populated archive whose layout row is missing") { withDisk { (fixture, path) =>
+  test("first adoption refuses a populated archive whose layout row is missing") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
     val native = started(fixture)
-    def refused(): Unit = Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    def refused(): Unit = Using.resource(diskSelection(diskRoot)) { selection =>
       val before = state(fixture)
       val fs = unopened(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)
       intercept[ByteFailure.Binding](fs.start(declared(), _ => ()))
@@ -689,7 +698,8 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }
   }}
 
-  test("the production whole-ingest ceiling keeps one disk object and a bounded seek, not staged raw payload") { withDisk { (fixture, path) =>
+  test("the production whole-ingest ceiling keeps one disk object and a bounded seek, not staged raw payload") { withDisk { (fixture, diskRoot) =>
+    val path = diskRoot.path
     val size = RawFiles.MaxIngestBytes.toInt
     val of = config.copy(maxFileBytes = size.toLong + 1, maxBodyBytes = size + EpochWriter.segmentBytes)
     val captured = new AtomicReference[(RecordingWire, AnsweredWire)]()
@@ -699,10 +709,10 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
       captured.set(requests -> answers)
       answers
     }
-    val binding = Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+    val binding = Using.resource(diskSelection(diskRoot)) { selection =>
       byteStore(open(engine, fixture.limits, of, selection, UnitSeam.none)).binding
     }
-    Using.resource(DiskImmutableBytes.openExclusive(path, binding)) { disk =>
+    Using.resource(diskRoot.openExclusive(binding)) { disk =>
       val bytes = new ObservedImmutableBytes(disk, (_, _, _) => fail("the measured disk chooses its own object ID"),
         (_, _, _, _, _) => fail("the ClickHouse placement does not reserve object IDs"))
       Using.resource(ClickHouseFilePlacement.withBytes(binding, bytes)) { selection =>
