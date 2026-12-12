@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
+import cats.syntax.all.*
 import chronicle.storage.transfer.{ExportView, Refusal}
 import chronicle.storage.transfer.Manifest.*
 import java.util.UUID
@@ -47,12 +48,13 @@ private[mongodb] object MongoTransferPublicationImportFrozen {
     }
   }
 
-  def walk(view: ExportView, kind: Kind, bounds: Bounds)(consume: Record => Unit): IO[Unit] = {
+  def walk(view: ExportView, kind: Kind, bounds: Bounds)(consume: Record => Unit): IO[Unit] =
+    walkIO(view, kind, bounds)(r => IO(consume(r)))
+
+  def walkIO(view: ExportView, kind: Kind, bounds: Bounds)(consume: Record => IO[Unit]): IO[Unit] = {
     def loop(after: Option[Cursor]): IO[Unit] = view.page(kind, after).flatMap { page =>
-      IO {
-        page.check(kind, after, view.witness.snapshot, bounds)
-        page.records.foreach(consume)
-      } *> page.next.fold(IO.unit)(at => IO.defer(loop(Some(at))))
+      IO(page.check(kind, after, view.witness.snapshot, bounds)) *> page.records.traverse_(consume) *>
+        page.next.fold(IO.unit)(at => IO.defer(loop(Some(at))))
     }
     loop(None)
   }
@@ -81,6 +83,10 @@ private[mongodb] object MongoTransferPublicationImportFrozen {
     def readback(r: Record, address: Key, locationBytes: Long): Unit = {
       directory += encodeKey(address).size + locationBytes
       need(directory <= MongoTransferPublicationCoreOrder.DirectoryBytes, r, Refusal.Limit)
+    }
+    def rememberBlocks(row: Record): Unit = if (hasBlocks(row)) {
+      allocate(row, 32L + encodeKey(key(row)).size)
+      blocked += key(row)
     }
     walk(view, Kind.Source, bounds) {
       case r: Record.Source => r.published.filter(_ => !r.tombstone).foreach { id =>
@@ -123,7 +129,7 @@ private[mongodb] object MongoTransferPublicationImportFrozen {
     } *> walk(view, Kind.Passage, bounds) {
       case r: Record.Passage =>
         readback(r, key(r), 40L)
-        if (hasBlocks(r)) blocked += key(r)
+        rememberBlocks(r)
       case other => fail(other, Refusal.InvalidRecord)
     } *> walk(view, Kind.Span, bounds) {
       case r: Record.Span =>
@@ -139,13 +145,16 @@ private[mongodb] object MongoTransferPublicationImportFrozen {
           priorContext = Some(r.origin)
         }
       case other => fail(other, Refusal.InvalidRecord)
+    } *> walk(view, Kind.Piece, bounds) {
+      case r: Record.Piece => rememberBlocks(r)
+      case other => fail(other, Refusal.InvalidRecord)
     } *> walk(view, Kind.Revision, bounds) {
       case r: Record.Revision =>
         if (wanted(r.id)) {
           allocate(r, 48L + priorRevision.iterator.map(encodeKey(_).size).sum)
           revisions(r.id) = priorRevision
-          if (hasBlocks(r)) blocked += key(r)
         }
+        rememberBlocks(r)
         priorRevision = Some(key(r))
       case other => fail(other, Refusal.InvalidRecord)
     } *> IO.defer {

@@ -14,15 +14,15 @@ private[mongodb] object MongoTransferPublicationImportCoverage {
   import scala.math.Ordering.Implicits.*
 
   private final case class At(k: Key, passage: Int, span: Long, contextRun: Int, context: Long)
-  private val CursorBytes = 32 + 4 + 8 + 4 + 8
+  val ContinuationBytes = 32 + 4 + 8 + 4 + 8
   private def token(at: At): Bytes = {
     val Vector(Part.Id(source), Part.Id(id)) = at.k.parts: @unchecked
-    ByteBuffer.allocate(CursorBytes).putLong(source.getMostSignificantBits).putLong(source.getLeastSignificantBits)
+    ByteBuffer.allocate(ContinuationBytes).putLong(source.getMostSignificantBits).putLong(source.getLeastSignificantBits)
       .putLong(id.getMostSignificantBits).putLong(id.getLeastSignificantBits).putInt(at.passage).putLong(at.span)
       .putInt(at.contextRun).putLong(at.context).array().toVector
   }
   private def position(bytes: Bytes): At = {
-    MongoTransferPublicationCore.ensure(bytes.size == CursorBytes, Refusal.InvalidCursor, Kind.Generation)
+    MongoTransferPublicationCore.ensure(bytes.size == ContinuationBytes, Refusal.InvalidCursor, Kind.Generation)
     val in = ByteBuffer.wrap(bytes.toArray)
     val source = new UUID(in.getLong(), in.getLong()); val id = new UUID(in.getLong(), in.getLong())
     val at = At(Key(Kind.Generation, Vector(Part.Id(source), Part.Id(id))), in.getInt(), in.getLong(), in.getInt(), in.getLong())

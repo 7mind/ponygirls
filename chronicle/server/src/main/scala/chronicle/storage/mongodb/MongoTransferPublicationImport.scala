@@ -14,22 +14,35 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
   import MongoTransferPublicationImportValues.*
   import MongoTransferPublicationImportCore as Core
   import MongoTransferPublicationImportTags as Tags
+  import MongoTransferPublicationImportPieces as PiecesImport
   import MongoTransferPublicationImportFrozen.Intervals
 
   val family = FamilyOrder.Publication
-  val kinds: Set[Kind] = Set(Kind.Generation, Kind.Interval, Kind.Passage, Kind.Span, Kind.Context, Kind.PublicationTag, Kind.LineageTag)
-  val collections: Vector[Collection] = Vector(GenerationDocs.collection, PassageDocs.collection, SpanDocs.collection, Published.collection, TagCounts.counts.collection)
+  // 40 (flat staging) has no native inverse; 50 is not wire-eligible without it. Leave both
+  // out of dispatch so the control refuses their nonempty summaries before opening any records.
+  val kinds: Set[Kind] = Set(Kind.Generation, Kind.Interval, Kind.Passage, Kind.Span, Kind.Context, Kind.PublicationTag, Kind.LineageTag, Kind.Piece, Kind.PieceLink)
+  val collections: Vector[Collection] = Vector(GenerationDocs.collection, PassageDocs.collection, SpanDocs.collection, Published.collection,
+    TagCounts.counts.collection, PieceDocs.collection, SearchDocs.words, SearchDocs.vectors)
   override val groups = Map(Kind.Interval -> GroupLimit(2, MongoTransferPublicationCoreOrder.IntervalGroup, bounds.bytes),
     Kind.LineageTag -> GroupLimit(1, MongoTransferPublicationTags.GroupRows, bounds.bytes))
   private val NativeInverse: Bytes = Vector(0.toByte)
 
-  def stage(row: Record): NativeRow = NativeRow(MongoTransferPublicationImportRows.stage(row), Vector.empty)
-  def restore(kind: Kind, native: BsonDocument): Record = MongoTransferPublicationImportRows.restore(kind, native)
+  def stage(row: Record): NativeRow = {
+    val document = row.kind match {
+      case Kind.Piece | Kind.PieceLink => MongoTransferPublicationImportPieceRows.stage(row)
+      case _ => MongoTransferPublicationImportRows.stage(row)
+    }
+    NativeRow(document, Vector.empty)
+  }
+  def restore(kind: Kind, native: BsonDocument): Record = kind match {
+    case Kind.Piece | Kind.PieceLink => MongoTransferPublicationImportPieceRows.restore(kind, native)
+    case _ => MongoTransferPublicationImportRows.restore(kind, native)
+  }
   private def stageBytes(row: Record): Long = ContentRows.size(MongoTransferStage.envelope(Shape, row, stage(row)))
 
   // Cache only a completed sparse census, not a cursor/read unit. Identity of the source handle ties it
   // to a single frozen walk; a new view gets a new census even when the freeze witness is the same.
-  private final case class Frozen(core: Intervals, tags: Tags.Census)
+  private final case class Frozen(core: Intervals, tags: Tags.Census, pieces: PiecesImport.Frozen)
   private var frozen = Option.empty[(java.lang.ref.WeakReference[ExportView], Frozen)]
   private def directory(source: ExportView): IO[Frozen] = IO.defer {
     synchronized(frozen.collect { case (ref, data) if ref.get() eq source => data }) match {
@@ -37,7 +50,8 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
       case None => (for {
         core <- MongoTransferPublicationImportFrozen.intervals(source, bounds, stageBytes)
         tags <- Tags.census(source, bounds, stageBytes, core.materialize(source, _, bounds))
-      } yield Frozen(core, tags)).flatTap { data => IO {
+        pieces <- PiecesImport.census(source, bounds, core)
+      } yield Frozen(core, tags, pieces)).flatTap { data => IO {
         synchronized { frozen = Some(new java.lang.ref.WeakReference(source) -> data) }
       } }
     }
@@ -45,7 +59,9 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
   private def measured(row: Record, collection: Collection, doc: BsonDocument): Cost = {
     val bytes = ContentRows.size(doc)
     need(bytes + encode(row).size <= bounds.bytes, row, Refusal.Limit)
-    Cost(1L, collection.entries.toLong, bytes, bytes)
+    val position = if (row.kind == Kind.Generation) MongoTransferPublicationImportCoverage.ContinuationBytes
+      else if (hasBlocks(row)) NativeInverse.size else 0
+    Cost(1L, collection.entries.toLong, bytes, bytes, continuationBytes = position)
   }
   private val NoProduct = Cost(0L, 0L, 0L, 0L)
   def cost(row: Record, input: FrozenRecord): IO[Cost] = IO.defer {
@@ -79,9 +95,10 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
       // index during promotion. Keys.number is fixed width, so it does not affect the native charge.
       case r: Record.Span => IO(measured(r, SpanDocs.collection, Core.span(r, 0)))
       case r: Record.Context => IO(measured(r, SpanDocs.collection, Core.context(r)))
+      case r: Record.Piece => directory(input.source).flatMap(_.pieces.cost(r, input, bounds))
+      case _: Record.PieceLink => directory(input.source).as(NoProduct)
       case r: Record.PublicationTag => directory(input.source).as(NoProduct)
       case r: Record.LineageTag => directory(input.source).as(Tags.cost(r, bounds))
-      case r: Record.TagDelta => IO(MongoTransferPublicationTags.checkSourceDelta(r))
       case r => IO(fail(r, Refusal.UnrepresentableStaging))
     }
   }.adaptError(located(row))
@@ -128,6 +145,12 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
         case r: Record.Context =>
           own(view, r, r.origin, chronicle.GenerationRows.Kind.Context, (0, r.position))
           Core.context(r); ()
+        case r: Record.Piece =>
+          // Frozen cost verified the native codec with the bound registered space. The stage must
+          // independently close its physical origin and positional link, not guess either from payload.
+          own(view, r, r.id.origin, chronicle.GenerationRows.Kind.Piece, (0, r.id.ordinal.toLong))
+          PiecesImport.link(view, r).foreach(l => need(l.position == r.id.ordinal, r, Refusal.MissingLink))
+        case r: Record.PieceLink => PiecesImport.validateLink(view, r)
         case r: Record.PublicationTag =>
           need(TagCounts.valid(r.tag), r, Refusal.InvalidRecord)
           val gen = view.get(Link.Generation(r.generation)).collect { case g: Record.Generation => g }
@@ -172,6 +195,11 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
       case r: Record.Passage => PassageDocs.collection.in(unit).insert(Core.passage(r, staged(r, view)))
       case r: Record.Span => SpanDocs.collection.in(unit).insert(Core.span(r, promotedPassage(unit, r)))
       case r: Record.Context => SpanDocs.collection.in(unit).insert(Core.context(r))
+      case r: Record.Piece =>
+        val data = json(r, staged(r, view)(ValueField.Payload))
+        val plan = MongoTransferPublicationPieces.checkedWrite(unit, r, data, PiecesImport.link(view, r))
+        PieceWrite.insert(unit, Vector(plan))
+      case _: Record.PieceLink => () // The piece already owns its positional link.
       case _: Record.PublicationTag => () // The own-origin inverse was checked by preflight.
       case r: Record.LineageTag => Tags.write(unit, r, bounds)
       case r => fail(r, Refusal.UnrepresentableStaging)
@@ -182,7 +210,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
   // `validateClosure` precedes a scan; prepare the existing witnessed product order in its successive
   // short snapshots. The order contains only locators and is never persisted in the target or in a receipt.
   private var product = Option.empty[ProductSweep]
-  private enum ReadPhase { case CoreOrder, CoreCoverage, TagsOrder, TagsCoverage, Done }
+  private enum ReadPhase { case CoreOrder, CoreCoverage, TagsOrder, TagsCoverage, PiecesCoverage, Done }
   private final class ProductSweep(val at: ExportWitness.Target) {
     val order = new MongoTransferPublicationCoreOrder(at)
     val tagOrder = new MongoTransferPublicationTagsOrder(at, MongoTransferPublicationTagsOrder.DirectoryBytes)
@@ -222,6 +250,10 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
         continue()
       case TagsCoverage => sweep.tags.get.checkProducts(unit, at, previous, limits) match {
         case Some(next) => continue(next)
+        case None => sweep.phase = PiecesCoverage; continue()
+      }
+      case PiecesCoverage => MongoTransferPublicationPieces.checkProducts(unit, at, previous, limits) match {
+        case Some(next) => continue(next)
         case None => sweep.phase = Done; None
       }
       case Done => MongoTransferPublicationCore.refuse(Refusal.InvalidCursor, Kind.Generation)
@@ -231,8 +263,10 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
     case Kind.PublicationTag | Kind.LineageTag =>
       val tags = synchronized(product.filter(_.at == at).flatMap(_.tags)).getOrElse(MongoTransferPublicationCore.refuse(Refusal.NotReady, kind))
       tags.page(unit, at, kind, after, limits)
+    case Kind.Piece | Kind.PieceLink => MongoTransferPublicationPieces.page(unit, at, kind, after, limits)
     case _ => reader(at, kind).page(unit, at, kind, after, limits)
   }
   def productBlock(unit: ReadUnit, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes =
-    reader(at, obligation.parent.kind).block(unit, at, obligation.parent, obligation.field, offset).bytes
+    if (obligation.parent.kind == Kind.Piece) MongoTransferPublicationPieces.productBlock(unit, at, obligation, offset)
+    else reader(at, obligation.parent.kind).block(unit, at, obligation.parent, obligation.field, offset).bytes
 }

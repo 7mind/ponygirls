@@ -3,8 +3,8 @@ package chronicle.storage.mongodb
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{ArchiveDeclaration, DomainError, IndexProfileCatalog, PublicationFixtures, Uploads, Wire}
-import chronicle.api.{Message, PassageFormat, PassageInfo, PassagePoint, PassageSourceSpan}
+import chronicle.{ArchiveDeclaration, ClaimScope, DomainError, IndexProfileCatalog, PublicationFixtures, SearchWords, Uploads, Wire}
+import chronicle.api.{Chunk, Message, PassageFormat, PassageInfo, PassagePoint, PassageSourceSpan, Span}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.{Fixtures as F}
@@ -23,14 +23,16 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
   private val passId = F.id(430)
   private val transcript = List(PublicationFixtures.message("body", 0, "two bytes"), PublicationFixtures.context(1))
   private val request = PublicationFixtures.request(transcript).copy(files = Nil)
-  private val passage = PassageInfo(passId, 0, "final", List("final tag"), PassagePoint("body", 0, 0), PassagePoint("body", 0, 2), 2L, 1L, 0L)
+  private val passage = PassageInfo(passId, 0, "final", List("final tag"), PassagePoint("body", 0, 0), PassagePoint("body", 0, 2), 2L, 1L, 1L)
+  private val chunk = Chunk(F.id(432), session, "two", "final", List("piece-only", "final tag"), List(Span("body", 0, 2)), 0.0)
   private val window = SpanBytes("body", 0, 0, 2)
   private val suffix = SpanBytes(transcript(1).id, 1, 0, 4)
   private val end = Position(chronicle.GenerationRows.openMajor, chronicle.GenerationRows.openEnd)
 
   private def fixture(liveFlat: Boolean): F.Seed = {
     val base = MongoTransferRegistryImportFixtures.basic(config)
-    val profile = MongoTransferRegistryImportFixtures.profile(config).profile
+    val registered = MongoTransferRegistryImportFixtures.profile(config)
+    val profile = registered.profile
     val revision = RevisionId(session, 1)
     val origin = ArchiveOrigin.Legacy(revision)
     val owner = config.users.head.id
@@ -38,8 +40,8 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
     val source = Record.Source(session, owner, Uploads.sourceKey(request.source), 1, Some(child), tombstone = false)
     def generation(id: UUID, l: Option[Lineage], retired: Boolean, passages: Long = 1L): Record.Generation =
       Record.Generation(GenerationId(session, id), 1, profile, Some(PassageFormat.ContextAwareProblems.toString), passages, retired, None, l)
-    val live = Vector(generation(root, Some(Lineage(root, 0, None, None, None, 0L)), retired = false),
-      generation(child, Some(Lineage(root, 1, Some(root), Some(5), None, 0L)), retired = false))
+    val live = Vector(generation(root, Some(Lineage(root, 0, None, None, None, 1L)), retired = false),
+      generation(child, Some(Lineage(root, 1, Some(root), Some(5), None, 1L)), retired = false))
     val old = generation(flat, None, retired = !liveFlat, passages = 0L).copy(format = None)
     val rebuilt = generation(retiredLineage, Some(Lineage(retiredLineage, 0, None, None, None, 7L)), retired = true, passages = 3L)
     def member(lane: SegmentKind, since: Int, by: UUID, lo: Position, held: UUID, until: Option[Int], hi: Position) =
@@ -48,12 +50,19 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
       member(lane, 0, root, Position(0, 0), root, Option.when(lane == SegmentKind.Context)(1), end)
     } ++ Vector(member(SegmentKind.Context, 1, root, Position(0, 0), root, None, Position(0, 1)),
       member(SegmentKind.Context, 1, child, Position(0, 1), child, None, end))
+    val width = registered.embedding.dimensions
+    def bits(a: Float, b: Float): VectorBits = VectorBits.Present(width, Vector.tabulate(width)(i => java.lang.Float.floatToRawIntBits(if (i == 0) a else b)))
+    val words = SearchWords.of(SearchWords.document(chunk)).groupMapReduce(identity)(_ => 1L)(_ + _).iterator.map((word, count) => CountedWord(word, count)).toVector
+    val postings = PostingEvidence.fromWords(owner, session, IndexSubject.Publication(root), chunk.id.toString, words)
+    val piece = Record.Piece(PieceId(root, 0, chunk.id), Value.SemanticJson(Wire.encode(Chunk.codecJson, chunk)),
+      bits(-0.0f, 0.125f), Some(LegacySearch(None, bits(0.5f, 0.25f), postings)))
     base.copy(records = base.records ++ Vector(source, Record.Revision(revision, F.id(431), origin, Some(request.digest), envelope, None, transcript.size, 0),
       Record.Origin(origin, session, None, transcript.size, 0)) ++
       transcript.map(m => Record.Message(origin, m.recordIndex, m.id, Value.SemanticJson(Wire.encode(Message.codecJson, m)))) ++
       live ++ Vector(old, rebuilt) ++ intervals ++ Vector(Record.Passage(root, 0, passId, Value.Opaque(utf8("first summary λ")),
         Value.SemanticJson(Wire.encode(PassageInfo.codecJson, passage)), 1L), Record.Span(root, passId, 0L, window),
-        Record.Context(root, 0L, window), Record.Context(child, 1L, suffix), Record.PublicationTag(root, "final tag")))
+        Record.Context(root, 0L, window), Record.Context(child, 1L, suffix), piece, Record.PieceLink(root, chunk.id, 0, 0)) ++
+      chunk.tags.flatMap(tag => Vector(Record.PublicationTag(root, tag), Record.LineageTag(root, tag, 1L))))
   }
   private def open(db: TestDatabase, seed: F.Seed) = MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), Wide,
     Vector(new MongoTransferRegistryImport(Wide), new MongoTransferPublicationImportFixture, new MongoTransferPublicationImport(Wide)))
@@ -95,7 +104,7 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
         _ <- open(db, seed).use(_.exporting(Wide) { view => for {
           observed <- ExportView.scan(view, Wide)
           _ <- IO(manifest.requireSame(observed))
-          kinds = Vector(Kind.Generation, Kind.Interval, Kind.Passage, Kind.Span, Kind.Context, Kind.PublicationTag, Kind.LineageTag)
+          kinds = Vector(Kind.Generation, Kind.Interval, Kind.Passage, Kind.Span, Kind.Context, Kind.Piece, Kind.PieceLink, Kind.PublicationTag, Kind.LineageTag)
           read <- kinds.traverse(pages(view, _))
           _ <- IO(assertEquals(frames(read.flatten), frames(seed.records.filter(r => kinds.contains(r.kind)))))
         } yield () })
@@ -104,7 +113,31 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
             val viewed = PublicationPorts.forView(unit, session, child, 1, None)
             assertEquals(Generations.passages(unit, viewed, 0, 1, None), Vector(passage))
             assertEquals(Generations.spans(unit, viewed, passage, 0, 1, None), Vector(PassageSourceSpan(window.messageId, window.position, window.start, window.end)))
-            assertEquals(Published.get(unit, session).map(s => (s.generation, s.lineage, s.version)), Some((child, root, 1)))
+            val (_, total, pieces) = Generations.chunkPage(unit, viewed, 0, 1, None)
+            assertEquals((total, pieces()), (1, List(chunk)))
+            assertEquals(Published.get(unit, session).map(s => (s.generation, s.lineage, s.version, s.generated)), Some((child, root, 1, chunk.tags.sorted.toVector)))
+            assertEquals(TagCounts.counts.under(unit, root, 3).toMap, chunk.tags.map(_ -> 1L).toMap)
+          }
+          val active = config.copy(users = config.users.map(_.copy(enabled = true)))
+          val catalogue = IndexProfileCatalog.current(active)
+          val storage = new MongoStorage(db.store(), active, catalogue, Limits.production, UnitSeam.none)
+          storage.start(ArchiveDeclaration.of(active, catalogue), _ => ())
+          val owner = active.users.head.id
+          val replacement = PublicationFixtures.request(List(PublicationFixtures.message("m0", 0, "replacement text")), Some(request.source), 1)
+          val receipt = storage.ingest(owner, replacement)
+          val claim = storage.claim(storage.knownProfiles, ClaimScope.Owner(owner), 300).get
+          assertEquals((claim.sessionId, claim.revision), (session, receipt.revision))
+          assertEquals(storage.publicationParent(claim), None)
+          val outline = Outline.root(session, 1, 1, 1, "replacement")
+          assert(storage.publishProblems(claim, new OutlinedRows(outline, claim.runId, active.embedding.dimensions,
+            active.indexing.metadataHorizonWindows, None, None)))
+          storage.retire(claim)
+          db.store().read { unit =>
+            val pinned = PublicationPorts.forView(unit, session, child, 1, None)
+            assertEquals(Generations.passages(unit, pinned, 0, 1, None), Vector(passage))
+            val published = Published.get(unit, session).get
+            assertNotEquals(published.generation, child)
+            assertEquals((published.revision, published.generated.toList), (receipt.revision, outline.tagCounts.keys.toList.sorted))
           }
         }
       } yield ()
@@ -119,6 +152,22 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
       standing <- t.standing()
       _ <- IO {
         assertEquals((e.kind, e.range), (Some(Kind.PublicationTag), Some(rangeOf(Key(Kind.PublicationTag, Vector(Part.Id(root)))))))
+        assert(standing.isInstanceOf[TargetStanding.Empty])
+      }
+    } yield () } }.unsafeRunSync()
+  }
+
+  database.test("legacy posting evidence not produced by the carried piece refuses before reserve") { db =>
+    val base = fixture(liveFlat = false)
+    val piece = base.records.collectFirst { case p: Record.Piece => p }.get
+    val legacy = piece.legacySearch.get
+    val changed = piece.copy(legacySearch = Some(legacy.copy(postings = legacy.postings.copy(digest = F.hash))))
+    val seed = base.copy(records = base.records.map { case _: Record.Piece => changed; case r => r })
+    F.memory(seed, F.Options()).use { pair => open(db, seed).use { t => for {
+      e <- refused(run(pair.source, t, seed, Wide, _ => IO.unit), Refusal.InvalidPosting)
+      standing <- t.standing()
+      _ <- IO {
+        assertEquals((e.kind, e.range), (Some(Kind.Piece), Some(rangeOf(key(piece)))))
         assert(standing.isInstanceOf[TargetStanding.Empty])
       }
     } yield () } }.unsafeRunSync()
