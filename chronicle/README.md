@@ -2457,21 +2457,23 @@ budgets, tightened by the runtime. Capacity refuses the whole answer as `UnitToo
 `standing-bson`); expiry is distinct (`DeadlineExceeded`). There is no separate readable-owner cap.
 
 On an owned replica with one dominant owner, overlapping groups, tombstones, historical jobs and mixed standing,
-all broad reads answered at 500 and 1,500 heads. At 1,500, absent/late rebuilding took 86/100 ms versus 16 ms for
-an early witness. At **2,048 scaled work credits**, the same read paths measured the following fit/first refusal
-(heads here count source rows, including tombstones; timings are under the profiler, with one-minute load 80–82):
+all broad reads answered at 500 and 1,500 heads. At 1,500, absent/late rebuilding took 100/87 ms versus 13 ms for
+an early witness. At **16,384 work credits**, the reads measured these fits and first refusals (heads here count
+source rows, including tombstones; timings are under the profiler, with one-minute load 84–92):
 
 | Read | Heads fit / refuse | Projected BSON fit / refuse | Time fit / refuse |
 |---|---:|---:|---:|
-| Dominant owner's visible | 860 / 861 | 503,138 / 503,916 B | 59 / 66 ms |
-| Shared reader, overlapping groups | 788 / 789 | 473,984 / 474,762 B | 79 / 55 ms |
-| Archive | 952 / 953 | 547,744 / 547,940 B | 75 / 78 ms |
-| Rebuilding without a pending witness | 952 / 953 | 539,164 / 539,360 B | 36 / 57 ms |
+| Dominant owner's visible | 7,581 / 7,582 | 4,306,474 / 4,307,253 B | 360 / 856 ms |
+| Shared reader, overlapping groups | 7,510 / 7,511 | 4,278,036 / 4,278,564 B | 333 / 314 ms |
+| Archive | 7,675 / 7,676 | 4,411,920 / 4,412,264 B | 293 / 317 ms |
+| Rebuilding without a pending witness | 7,675 / 7,676 | 4,342,848 / 4,343,192 B | 284 / 252 ms |
 
-At the production BSON limit, 32 KiB producer identifiers in the same mix gave an archive fit at 286 heads
-(8,357,304 B, 41 ms) and first refusal at 287 (8,388,660 B, 29 ms). A point denial with 102 planted memberships
-completed at 208 scaled credits (11,664 B, 4 ms); 207 refused whole. Physical index-key counts include seek
-work beyond the returned rows; `MongoStandingMeasurement` prints keys, documents, calls, getMore and load.
+Rebuilding still answered `true` at 7,676 heads with an early witness, after 285 credits and 72,965 B (8 ms).
+At the production BSON limit, 32 KiB producer identifiers gave an archive fit at 286 heads (8,357,304 B, 27 ms)
+and first refusal at 287 (8,388,660 B, 33 ms). A point denial with 102 planted memberships completed at 208
+scaled credits (11,664 B, 4.8 ms); 207 refused whole. None of these refusals was a timeout. Physical index-key
+counts include seek work beyond the returned rows; `MongoStandingMeasurement` prints keys, documents,
+calls, getMore and load. A smaller run with `--scaled` measures the same work boundaries at 2,048 credits.
 These are fixture bounds, not a head limit or capacity promise. For an archive of 24,506 heads with about 23,700
 under one eligible owner, even the source rows alone exceed the production work cap. Broad visible/archive and
 an exhaustion scan for rebuilding therefore refuse whole, not with partial counts; point status, a smaller admitted
