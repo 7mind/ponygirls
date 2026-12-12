@@ -10,6 +10,12 @@ import java.util.UUID
 import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical}
 
 final class ClickHouseTransferWorkCohortsTest extends ClickHouseTransferFixture {
+  // Completed measurements of the suite's largest case ("the default entrance imports and independently rereads a
+  // bounded product census, including late pages"), seconds: 262.64 and 299.578 in the unit's own runs; it timed
+  // out at the inherited 5 minutes in the six-group ClickHouse lane at a host load of 60 to 90, and took 326.481
+  // with this bound at a load of 82 to 72. About three times the largest completed time: 15 minutes (owner
+  // decisions Q600 and Q604; set by the coordinator, not by the unit).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(15, java.util.concurrent.TimeUnit.MINUTES)
   import ClickHouseTransferWorkCohorts.*
   private val base = profile.preferred
   private val owner = "owner"
