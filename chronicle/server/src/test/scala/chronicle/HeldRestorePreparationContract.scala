@@ -209,6 +209,19 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     val p=new HeldRestoreWriter(real); assertEquals(p.advance(Cursor.Preparing(before.cursor),1),Outcome.Stale); assertEquals(p.open(h.id),Outcome.Absent)
     assertEquals(f.readIndex((i,_) => i.incarnation(h.id.toString)),recreated); before.stage.foreach(t => assertEquals(intercept[RetrievalError](f.readIndex((i,_) => i.stageStatus(t.stage))).code,"stale-claim"))
   })}
+  test("substituting NULL, non-slot, dense or a same-width vector in the offered leaf cannot advance either checkpoint") { fixture({ (f,h,_,l) =>
+    val r=at(h.id,l,Phase.Append); def status=f.readIndex((i,_) => i.stageStatus(r.stage.get.stage)); val before=status
+    val substitutes=List[RestorePiece => RestorePiece](_.copy(ordinal=HeldOrdinal.Legacy(None)),_.copy(ordinal=HeldOrdinal.Legacy(Some(37))),
+      _.copy(ordinal=HeldOrdinal.Dense),_.copy(components=Some(List(-1d,0d,0d))))
+    for(change <- substitutes) {
+      val altered=captured(l) { (name,args) => if(name=="restorePart") {
+        val offered=args(1).asInstanceOf[RestorePart.Chunks]; assertEquals(offered.pieces.head.ordinal,HeldOrdinal.Legacy(Some(0)))
+        args(1)=offered.copy(pieces=offered.pieces.updated(0,change(offered.pieces.head)))
+      }}
+      assertEquals(intercept[DomainError](new HeldRestoreWriter(altered).advance(Cursor.Preparing(r.cursor),3)).code,"conflict")
+      assertEquals(status,before); assertEquals(saved(l,h.id),Some(r))
+    }
+  })}
   test("handoff probes reject substitutions, expire with the joint borrow and recheck changed standing") { fixture({ (f,h,_,l) =>
     val p=new HeldRestoreWriter(l); val done=drive(p,p.open(h.id),3)(_ => false).asInstanceOf[Outcome.Prepared]
     val fresh=done.row.effective; val t=fresh.target; val held=fresh.held
