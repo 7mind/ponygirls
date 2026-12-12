@@ -538,7 +538,16 @@ private[mongodb] object MongoTransfer {
   object Seam { val none: Seam = new Seam {} }
   private val DuplicateKey = 11000
 
-  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none, families: Vector[MongoTransferKindSeam] = Vector.empty): Resource[IO, MongoTransfer] =
+  private val installed: Vector[Bounds => MongoTransferKindSeam] = Vector(
+  )
+
+  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
+    open(endpoint, limits, config, bounds, seam, installed.map(_(bounds)))
+
+  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, families: Vector[MongoTransferKindSeam]): Resource[IO, MongoTransfer] =
+    open(endpoint, limits, config, bounds, Seam.none, families)
+
+  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam, families: Vector[MongoTransferKindSeam]): Resource[IO, MongoTransfer] =
     MongoStore.resource(endpoint, limits, "chronicle-transfer").evalMap { store => IO.blocking {
       // A genesis is the only initialization prior to admission; no account, adoption, layout or product row.
       val inventory = new MongoTransferInventory(store, endpoint)
