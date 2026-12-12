@@ -120,7 +120,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
   }
   private def result(r: Row): Outcome = if(r.phase==Phase.Sealed) Prepared(r,r.stage.get) else More(Cursor.Preparing(r.cursor))
   private def current(s: Scope,r: Row): Unit = {
-    identityOf(r); check(s.journal.current.contains(r)); exactStatus(s,r)
+    identityOf(r); check(r.receipt.isEmpty && s.journal.current.contains(r)); exactStatus(s,r)
     val t=r.effective.target
     check(s.journal.anchor(t.incarnation,t.version)==r.stage.map(_.stage).orElse(t.replaces))
   }

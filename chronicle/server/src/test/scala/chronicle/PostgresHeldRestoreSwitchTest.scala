@@ -29,7 +29,7 @@ final class PostgresHeldRestoreSwitchTest extends HeldRestoreSwitchContract(Post
     val db=p.a.asInstanceOf[PostgresArchive].db
     db.transaction { c =>
       assertEquals(Sql.exec(c,"UPDATE ch_held_restore_preparation SET checkpoint=checkpoint-'receipt' WHERE session_id=? AND attempt=?",p.id,p.h.row.cursor.attempt),1)
-      Sql.exec(c,"ALTER TABLE ch_held_restore_preparation ADD CONSTRAINT switch_receipt_fault CHECK (checkpoint->'receipt' IS NULL OR checkpoint->'receipt'='null'::jsonb)")
+      Sql.exec(c,"ALTER TABLE ch_held_restore_preparation ADD CONSTRAINT switch_receipt_fault CHECK (checkpoint->'receipt' IS NULL OR checkpoint->'receipt'='null'::jsonb) NOT VALID")
     }
     try {
       assertEquals(new HeldRestoreWriter(p.l.preparation).open(p.id),p.h)

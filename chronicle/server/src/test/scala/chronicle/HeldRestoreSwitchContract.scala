@@ -174,6 +174,11 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     assertEquals(p.row,p.h.row); assertEquals(p.head,None); assertEquals(p.read(_.index.stageStatus(p.h.token.stage)),StageStatus(p.h.row.appended,p.h.row.verification,None))
     p.switch.install(p.h)
   }}
+  test("replay needs the published identity and installed token, not a surviving source proof") { plant(SpaceForm.Piece,2,false) { p =>
+    val receipt=p.switch.install(p.h)
+    p.l.preparation.unit(p.id,true)(_.source.erase()); assertEquals(p.read(_.source.checkpoint()),None)
+    assertEquals(readonly(p).install(p.h),receipt); assertEquals(p.head,Some(receipt.head))
+  }}
   test("receipt alone over the original life and sealed token is neither committed nor a clean retry") { plant(SpaceForm.Piece,2,false) { p =>
     val failure=unknown; var written=Option.empty[Row]
     val broken=new Forward(p.l) {
@@ -186,6 +191,7 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     val r=written.get.receipt.get; assertEquals(p.row.receipt,Some(r)); assertEquals(p.head,None)
     assertEquals(p.read(_.index.incarnation(p.id.toString)),r.life); assertEquals(p.read(_.index.stageStatus(p.h.token.stage)).installed,None)
     assertEquals(intercept[DomainError](readonly(p).install(p.h)).code,"stale-publication")
+    assertEquals(intercept[DomainError](new HeldRestoreWriter(p.l.preparation).open(p.id)).code,"conflict")
   }}
   test("an unavailable fresh observation is secondary to the original lost reply") { plant(SpaceForm.Piece,2,false) { p =>
     val failure=StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("disconnected")); val secondary=unknown; var committed=false
@@ -221,8 +227,16 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
       val error=intercept[StorageFailure](contest(p.f,p.a,trace,c)); assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
       assertEquals(p.head,held.map(_.head)); assert(held.nonEmpty); assertEquals(p.f.archive.session(Owner,p.id).view.generationId,Some(p.h.row.seal.binding.source.generation))
       assertEquals(p.f.transitionJob(c.jobId).state,chronicle.api.JobState.Running)
+      assert(p.a.publishProblems(c,rows(c,2,direction)))
+    } else {
+      val overtaken=new Forward(p.l) {
+        override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
+          assert(p.a.publishProblems(c,rows(c,2,direction))); real.write(id)(work)
+        }
+      }
+      assertEquals(intercept[DomainError](new HeldRestoreSwitch(overtaken).install(p.h)).code,"stale-publication")
     }
-    assert(p.a.publishProblems(c,rows(c,2,direction))); val point=p.head.get
+    val point=p.head.get
     val candidate=p.f.archive.session(Owner,p.id).view.generationId.get
     val latest=p.read(_.ordinary(PiecesPreparationJournal.Key(p.id,candidate)).last)
     assertEquals(latest.receipt,Some(PiecesPreparationJournal.Receipt.Installed(point.pin))); assertEquals(p.f.transitionJob(c.jobId).state,chronicle.api.JobState.Complete)

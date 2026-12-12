@@ -47,9 +47,13 @@ private[chronicle] object HeldRestoreSwitch {
 /** An uninstalled handoff or a replay of that very handoff; neither is serving authority. */
 private[chronicle] final class HeldRestoreSwitch(lane: HeldRestoreSwitch.Lane) {
   import HeldRestoreSwitch.*
+  private def authenticate(stored: Row,h: Prepared): Unit = {
+    if(stored.cursor.attempt!=h.row.cursor.attempt) PublicationPieces.stale()
+    check(stored.copy(receipt=None)==h.row && stored.stage.contains(h.token))
+  }
   private def replay(v: Read,h: Prepared,r: Row): Receipt = {
     val receipt=r.receipt.get; val t=h.token.stage; val b=h.row.seal.binding
-    check(r.copy(receipt=None)==h.row && r.stage.contains(h.token) && receipt==r.installed(t.incarnation,receipt.head))
+    authenticate(r,h); check(receipt==r.installed(t.incarnation,receipt.head))
     val current=v.source.subject() match {
       case Subject.Ready(now,_,_) => now.copy(fence=b.fence)==b
       case Subject.SameSpace => v.sameSpaceIdentity(b)
@@ -69,7 +73,8 @@ private[chronicle] final class HeldRestoreSwitch(lane: HeldRestoreSwitch.Lane) {
       var before=Option.empty[Witness]; var intended=Option.empty[(Witness,Receipt)]; var transaction=Option.empty[String]
       try {
         val written=lane.write(id) { (s,xid) =>
-          if(s.journal.current.exists(_.receipt.nonEmpty)) None // a peer installed between the read and admission
+          val stored=s.journal.current.getOrElse(PublicationPieces.stale()); authenticate(stored,h)
+          if(stored.receipt.nonEmpty) None // a peer installed between the read and admission
           else Some(new HeldRestoreWriter(lane.preparation).withPrepared(s,h) { (proof,authority) =>
             val prior=inspect(s.index,s.source,s.journal,s.ordinary,h)
             if(!prior.prepared(h)) PublicationPieces.stale()
