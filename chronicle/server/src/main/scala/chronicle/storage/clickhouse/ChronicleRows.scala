@@ -97,6 +97,11 @@ private[clickhouse] object TargetRow extends RowCodec[(String, OwnerTarget)] {
     val body = fields(kind, row.body)
     text(kind, row.key) -> OwnerTarget(body.text(kind, "profile"), body.whole(kind, "epoch"))
   }
+  def checked(held: Row): (String, OwnerTarget) = {
+    val target = value(held)
+    if (target._2.epoch < 0 || !Keys.fits(target._1) || !Keys.fits(target._2.profile) || row(target) != held) broken(kind)
+    target
+  }
 }
 
 /** A registered embedding space ([[ChronicleKinds.Space]]): its descriptor as it was registered. A registered space
@@ -104,6 +109,15 @@ private[clickhouse] object TargetRow extends RowCodec[(String, OwnerTarget)] {
 private[clickhouse] object SpaceRow {
   val kind: Kind = ChronicleKinds.Space
   def row(profile: IndexProfile): Row = Row(kind.name, kind.key(profile.embedding.id), profile.embedding.json.noSpaces, Columns.empty)
+  def row(space: chronicle.EmbeddingSpaceDescriptor): Row = Row(kind.name, kind.key(space.id), space.json.noSpaces, Columns.empty)
+  def checked(held: Row): chronicle.EmbeddingSpaceDescriptor = {
+    val id = Stored.text(kind, held.key)
+    val descriptor = parse(held.body).getOrElse(Stored.broken(kind))
+    val space = try ponygirls.retrieval.EmbeddingSpace.verified(id, descriptor)
+      catch { case _: ponygirls.retrieval.RetrievalError => Stored.broken(kind) }
+    if (row(space) != held) Stored.broken(kind)
+    space
+  }
   def same(row: Row, profile: IndexProfile): Boolean = parse(row.body).getOrElse(Stored.broken(kind)) == profile.embedding.json
   /** The vector table is shared by spaces of the same dimension, even across deployments. */
   def dimensions(row: Row): Int = parse(row.body).toOption.flatMap(_.asArray) match {
@@ -128,6 +142,13 @@ private[clickhouse] object ProfileRow {
   val kind: Kind = ChronicleKinds.Profile
   def row(profile: IndexProfile): Row = Row(kind.name, kind.key(profile.profile), Json.obj("space" -> Json.fromString(profile.embedding.id),
     "policy" -> Json.fromString(profile.policy.toString), "descriptor" -> profile.descriptor).noSpaces, Columns.empty)
+  def row(profile: StoredProfile): Row = Row(kind.name, kind.key(profile.profile), Json.obj("space" -> Json.fromString(profile.space),
+    "policy" -> Json.fromString(profile.policy), "descriptor" -> profile.descriptor).noSpaces, Columns.empty)
+  def checked(held: Row): StoredProfile = {
+    val profile = value(held)
+    if (!Keys.fits(profile.profile) || !Keys.fits(profile.space) || row(profile) != held) broken(kind)
+    profile
+  }
   def same(row: Row, profile: IndexProfile): Boolean = {
     val body = fields(kind, row.body)
     body.text(kind, "space") == profile.embedding.id && body.text(kind, "policy") == profile.policy.toString && body.json(kind, "descriptor") == profile.descriptor
