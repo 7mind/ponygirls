@@ -235,7 +235,7 @@ object ChronicleKinds {
     "the committed batches of PassageStorage", "A3")
   /** A generation: staged from the last part of its passages on (`s1` staged), with its counts and its cut, and
     * published by its switch (`s1` published), which a later switch replaces without changing the row. */
-  val Gen: Kind = kind("gen", List(Id("source"), Id("generation")), "revision, profile, format, lineage, version, run, job, parent, counts, cut, retired", "s1 state, s2 run",
+  val Gen: Kind = kind("gen", List(Id("source"), Id("generation")), "revision, profile, format, lineage, version, run, job, parent, counts, cut, retired; optional publishing and retiring tickets", "s1 state, s2 run",
     "ch_generations, ch_generation_lineage", "A3")
   /** A range of an origin's rows that the versions `since` to below `until` of a lineage hold, as PostgreSQL's
     * segments: written by a switch, and closed (`n2`) by the switch of the version that holds other rows there. */
@@ -291,17 +291,20 @@ object ChronicleKinds {
   val Retire: Kind = kind("retire", List(Id("source"), Text("what"), Id("generation or lineage")), "the lineage", "", "the three retirement queues, and the rows of an abandoned staged generation", "A3")
 
   // Rebuilds and collectors.
-  val Reindex: Kind = kind("reindex", List(Text("owner"), Id("request")), "target profile, selection hash, result", "", "ch_reindex_requests", "A5")
-  // NOT REVIEWED AS A LAYOUT (A0's review; the design's section 11): PostgreSQL keys a member by (owner, request, source);
-  // without the owner one owner's request prefix lists another owner's members under an equal client-chosen request id.
-  // A5 puts the owner into the key or states what its unit does instead.
-  val Cohort: Kind = kind("cohort", List(Id("request"), Id("source")), "revision, job, run, target epoch, generations", "", "ch_reindex_members", "A5")
+  val Reindex: Kind = kind("reindex", List(Text("owner"), Id("request")), "family, profile, selection hash, accepted total, invalidations, creation stamp, purged counts", "", "ch_reindex_requests", "A5")
+  val ReindexLatest: Kind = kind("reindexlatest", List(Text("owner")), "creation stamp and request id", "", "latest ch_reindex_requests of each owner", "A5")
+  val CohortMember: Kind = kind("cohortmember", List(Text("owner"), Id("request"), Id("source")), "revision, profile, target epoch, job, run, prior generation, completion and retirement witnesses", "", "ch_reindex_members", "A5")
+  val CohortRun: Kind = kind("cohortrun", List(Text("owner"), Id("job"), Id("run")), "request and source of the member", "", "ch_reindex_members by run", "A5")
+  val CohortSource: Kind = kind("cohortsource", List(Text("owner"), Id("source"), Text("profile digest"), Text("19 ASCII epoch digits"), Id("request")), "none (member identity in the key)", "", "ch_reindex_members by source and target", "A5")
+  val PinRetirement: Kind = kind("pinretirement", List(Id("source"), Id("prior generation")), "publishing root and its ticket", "", "conditional pin retirement", "A5")
+  val RetirementGuard: Kind = kind("retirementguard", List(Id("source")), "publishing root, ticket and claim, staging and obligation digests", "", "current retirement prepare by source", "A5")
+  val RetirementTicket: Kind = kind("retirementticket", List(Id("source"), Id("ticket")), "prepare binding", "", "retirement cleanup by source and ticket", "A5")
   val Collector: Kind = kind("collector", List(Text("owner"), Text("collector id")), "the report, received at", "n1 sequence", "ch_collector_progress", "A4a")
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
   val All: Vector[Kind] = Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src, Tombstone, PurgeQ,
     SrcBy, Receipt, Rev, Seg, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, LVer, Pub,
-    PubTag, LTag, GCount, Producer, Retire, Reindex, Cohort, Collector, Layout, AccountFence)
+    PubTag, LTag, GCount, Producer, Retire, Reindex, ReindexLatest, CohortMember, CohortRun, CohortSource, PinRetirement, RetirementGuard, RetirementTicket, Collector, Layout, AccountFence)
 
   val AccountFenceKey: String = AccountFence.key("account")
   val LayoutKey: String = Layout.key("chronicle")

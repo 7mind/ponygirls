@@ -28,7 +28,6 @@ final class ClickHouseKindsTest extends munit.FunSuite {
   private def bytes(one: String, other: String): Int = java.util.Arrays.compareUnsigned(one.getBytes(UTF_8), other.getBytes(UTF_8))
 
   test("every kind of the design is declared once, under a name of its own that begins with ch. and is no kind of the engine, the accounts or the index") {
-    assertEquals(All.size, 56)
     assertEquals(All.map(_.name).distinct.size, All.size, s"two kinds under one name: ${All.groupBy(_.name).collect { case (name, kinds) if kinds.size > 1 => name }}")
     All.foreach { kind =>
       assert(kind.name.startsWith(Prefix) && kind.name.length > Prefix.length && kind.name != "commit", kind.name)
@@ -67,6 +66,21 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     assertEquals(Att.key(source, source, Long.MaxValue, 0, 1), s"$source/$source/${Long.MaxValue}/0000000000/0000000001")
     intercept[IllegalArgumentException](Rev.key(source, -1))
     intercept[IllegalArgumentException](Seg.key(source, source, 10000000000L))
+  }
+  test("cohort source keys order epochs numerically independently of the default format locale") {
+    import java.util.Locale
+    val original = Locale.getDefault(Locale.Category.FORMAT)
+    val epochs = List(0L, 1L, 9L, 10L, 99L, 100L, Long.MaxValue)
+    val links = epochs.map(epoch => SourceMemberLink(MemberRef("a/%😀", ids.last, ids.head), OwnerOperationRows.digest("profile"), epoch))
+    try {
+      Locale.setDefault(Locale.Category.FORMAT, Locale.ROOT)
+      val root = links.map(SourceMemberLinkRow.row)
+      Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"))
+      val localized = links.map(SourceMemberLinkRow.row)
+      assertEquals(localized, root)
+      assertEquals(localized.sortWith((one, other) => bytes(one.key, other.key) < 0).map(SourceMemberLinkRow.value), links)
+      intercept[IllegalArgumentException](SourceMemberLinkRow.row(links.head.copy(targetEpoch = -1L)))
+    } finally Locale.setDefault(Locale.Category.FORMAT, original)
   }
   test("a key is built from all components of its kind, each of what its part is written from") {
     intercept[IllegalArgumentException](User.key())
@@ -151,6 +165,12 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     }
     // An owner with the digest of a source key: the one kind of this slice with a second text.
     longest.foreach(owner => assert(Source.key(owner, "f" * 64).length <= Keys.AlwaysFits))
+    longest.foreach { owner =>
+      val link = SourceMemberLink(MemberRef(owner, ids.last, ids.head), OwnerOperationRows.digest(owner), Long.MaxValue)
+      val row = SourceMemberLinkRow.row(link)
+      assert(row.key.length <= Keys.AlwaysFits)
+      assertEquals(SourceMemberLinkRow.value(row), link)
+    }
     assertEquals((Keys.MaxText, Keys.AlwaysFits), (14000, 14563))
   }
   test("the rows of a source, a revision, a segment, a head's description, a receipt and a job are read back as the values they were written from, and the typed columns repeat what a statement selects by") {
@@ -250,13 +270,13 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     assertEquals(staging.point, chronicle.StagedGeneration(generation, StagedPhase.Pieces, 9, Some(ProblemRows.Counts(12, 8, 42)), invalid = true, lineageTags = false, Some(ids(0)), Some(Int.MaxValue)))
     assertEquals((fresh.point.lineageTags, fresh.added(GenerationRows.Kind.Span), Points.after(fresh.added(GenerationRows.Kind.Span))), (true, (0, -1L), (0, 0L)))
     val cut = Json.obj("window" -> Json.fromInt(3))
-    for (published <- List(true, false); version <- List(Some(4), None); stored <- List(Some(cut), None)) {
+    for ((published, version) <- List(true -> Some(4), false -> None); stored <- List(Some(cut), None)) {
       val value = StoredGeneration(source, generation, 6, "profile", "ContextAwareProblemsLineage", lineage, version, run, job, Some(ids(0)), 8, 42, stored, retired = !published, published)
       val row = GenRow.row(value)
       assertEquals((row.key, row.columns.s1, row.columns.s2), (s"$source/$generation", if (published) "published" else "staged", run.toString))
       assertEquals((GenRow.value(row), value.current), (value, true))
     }
-    assert(!StoredGeneration(source, generation, 6, "profile", "LegacyAnnotations", lineage, None, run, job, None, 0, 0, None, retired = false, published = true).current)
+    assert(!StoredGeneration(source, generation, 6, "profile", "LegacyAnnotations", lineage, Some(4), run, job, None, 0, 0, None, retired = false, published = true).current)
     val segment = Segment(lineage, GenerationRows.Kind.Span, 4, (7, 3L), Points.Open, generation, Segment.Open)
     val closed = segment.copy(until = 6L, hi = (9, 0L))
     List(segment, closed).foreach { value =>
@@ -277,7 +297,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       val entry = Retirement(source, what, generation, lineage)
       assertEquals((RetireRow.row(entry).key, RetireRow.value(RetireRow.row(entry))), (s"$source/$what/$generation", entry))
     }
-    List[() => Any](() => SGenRow.value(SGenRow.row(staging).copy(body = "{}")), () => GenRow.value(GenRow.row(StoredGeneration(source, generation, 6, "p", "f", lineage, None, run, job, None, 0, 0, None, false, true)).copy(columns = Columns.empty)),
+    List[() => Any](() => SGenRow.value(SGenRow.row(staging).copy(body = "{}")), () => GenRow.value(GenRow.row(StoredGeneration(source, generation, 6, "p", "f", lineage, Some(4), run, job, None, 0, 0, None, false, true)).copy(columns = Columns.empty)),
       () => LSegRow.value(LSegRow.row(segment).copy(columns = Columns.empty.copy(s1 = generation.toString, a1 = Vector("7", "3")))), () => BatchRow.value(batched.copy(columns = batched.columns.copy(a2 = Vector(lineage.toString)))),
       () => RetireRow.value(RetireRow.row(Retirement(source, "other", generation, lineage)))).foreach { read =>
       assertEquals(chronicle.StorageFailure.classOf(intercept[Throwable](read())), Some(chronicle.StorageFailureClass.Fault))

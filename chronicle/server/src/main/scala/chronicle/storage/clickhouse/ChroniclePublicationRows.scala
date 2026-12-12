@@ -93,7 +93,10 @@ private[clickhouse] object SGenRow extends RowCodec[StoredStaging] {
   * so for the views that name it when a later switch replaces it. `version`: its version of its lineage, from its
   * switch on. `cut`: where its lineage's next version continues, as `ProblemRows.Cut.json` wrote it. */
 private[clickhouse] final case class StoredGeneration(source: UUID, id: UUID, revision: Int, profile: String, format: String, lineage: UUID, version: Option[Int], run: UUID, job: UUID,
-  parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean) {
+  parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID] = None, retiredBy: Option[UUID] = None) {
+  // A retired publishing root still activates its dependent markers until they are all materialized or folded.
+  def activates(witness: TicketWitness): Boolean = published && id == witness.root && version.contains(0) && lineage == id && parent.isEmpty && publishedBy.contains(witness.ticket)
+
   /** In a format that this release's readers answer. */
   def current: Boolean = GenerationRows.formats.contains(format)
 }
@@ -106,7 +109,10 @@ private[clickhouse] object GenRow extends RowCodec[StoredGeneration] {
   def row(value: StoredGeneration): Row = Row(kind.name, key(value.source, value.id), Json.obj("revision" -> Json.fromInt(value.revision), "profile" -> Json.fromString(value.profile),
     "format" -> Json.fromString(value.format), "lineage" -> Json.fromString(value.lineage.toString), "version" -> value.version.fold(Json.Null)(Json.fromInt),
     "run" -> Json.fromString(value.run.toString), "job" -> Json.fromString(value.job.toString), "parent" -> maybe(value.parent.map(_.toString)),
-    "passages" -> Json.fromInt(value.passages), "pieces" -> Json.fromInt(value.pieces), "cut" -> value.cut.getOrElse(Json.Null), "retired" -> Json.fromBoolean(value.retired)).noSpaces,
+    "passages" -> Json.fromInt(value.passages), "pieces" -> Json.fromInt(value.pieces), "cut" -> value.cut.getOrElse(Json.Null), "retired" -> Json.fromBoolean(value.retired)).mapObject { fields =>
+      val publishing = value.publishedBy.fold(fields)(ticket => fields.add("publishedBy", Json.fromString(ticket.toString)))
+      value.retiredBy.fold(publishing)(ticket => publishing.add("retiredBy", Json.fromString(ticket.toString)))
+    }.noSpaces,
     Columns.empty.copy(s1 = if (value.published) Published else Staged, s2 = value.run.toString))
   def value(row: Row): StoredGeneration = {
     val key = parts(kind, row.key)
@@ -115,7 +121,7 @@ private[clickhouse] object GenRow extends RowCodec[StoredGeneration] {
     StoredGeneration(id(kind, key(0)), id(kind, key(1)), body.number(kind, "revision"), body.text(kind, "profile"), body.text(kind, "format"), body.id(kind, "lineage"),
       body.maybeWhole(kind, "version").map(version => if (version.isValidInt) version.toInt else broken(kind)), body.id(kind, "run"), body.id(kind, "job"),
       body.maybeText(kind, "parent").map(id(kind, _)), body.number(kind, "passages"), body.number(kind, "pieces"), body("cut").filterNot(_.isNull), body.flag(kind, "retired"),
-      row.columns.s1 == Published)
+      row.columns.s1 == Published, body.maybeText(kind, "publishedBy").map(id(kind, _)), body.maybeText(kind, "retiredBy").map(id(kind, _)))
   }
 }
 
