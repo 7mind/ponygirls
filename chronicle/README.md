@@ -4306,3 +4306,17 @@ bytes, not staged bytes or storage-engine allocation. Chunk payload and vector w
 
 A piece that does not fit is refused whole before reservation when this family is installed. There is no
 configuration that enables a larger native document or changes the wire block grid.
+
+The owned-replica order test planted 100,000 pieces of 3,323 BSON bytes each, with reversed chunk UUIDs.
+A link seek examined 108,774 / 100,001 / 100,000 keys and documents at the early / late / end cursors:
+1,135 / 685 / 547 ms in that run. Each ordered projection returned 3,600,000 BSON bytes in total, streamed
+into a heap bounded by the requested page and one lookahead. The early read charged 4,163,049 bytes,
+including the bounded discovery window. On the same plant, kind 46 examined 4 / 4 / 1 keys and 2 / 3 / 1
+documents. The final document was the end cursor's identity check, not an emitted row.
+
+The measured limit is 100,000 pieces in an emitting origin and a gap of 8,771 examined unlinked pieces.
+The cross-origin gap and the trailing gap took 111 and 78 ms and examined 8,775 and 8,772 keys/documents,
+including their cursor and lookahead work. The crossing charged 8,326,034 bytes against the 8 MiB native
+budget. The later importer's preflight must check the actual frozen origin and gap census and refuse either
+limit plus one before reservation, with `Limit`, kind and manifest range. Smaller output pages do not raise
+these limits. Preserve the frozen source and select a supported archive or target; nothing is trimmed.
