@@ -41,6 +41,10 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
 
   private def step(view: WriteView): Boolean = first(view, PurgeQ, "", "body" -> "body")(row => row.text("key") -> row.text("body")).exists { (marker, owner) =>
     val source = Stored.id(PurgeQ, marker)
+    RetirementCleanup.purgeStep(view, owner, source) || eraseRemaining(view, marker, owner, source)
+  }
+
+  private def eraseRemaining(view: WriteView, marker: String, owner: String, source: UUID): Boolean = {
     val erased = eraseSource(view, owner, source) ||
       first(view, Gen, Gen.prefix(source), "lineage" -> "JSONExtractString(body, 'lineage')")(row => row.text("key") -> row.text("lineage")).exists { (key, lineage) =>
         eraseGeneration(view, Stored.id(Gen, lineage), Stored.id(Gen, Stored.parts(Gen, key)(1))) || delete(view, Gen, key)

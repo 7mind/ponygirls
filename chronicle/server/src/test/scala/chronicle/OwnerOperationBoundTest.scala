@@ -9,6 +9,8 @@ final case class OwnerOperationSizes(rebuild: Int,switch: Int,bulkRetry: Int,mas
 final case class BoundedOwnerStore(seed: ContractStore,limited: ContractStore,checkpoints: IndexCheckpoints)
 trait OwnerOperationBound {
   def sizes: OwnerOperationSizes
+  /** Some stores need a larger unit to isolate the retirement bound from acceptance and publication. */
+  def forRetirement: OwnerOperationBound = this
   /** The ports of the same archive with normal limits for setup and scaled limits for the operations under test. */
   def store(initial: Config,deployed: Config)(run: BoundedOwnerStore => Unit): Unit
 }
@@ -213,7 +215,8 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
     }
 
     on(StorePart.Accounts,StorePart.OwnerRebuild)("an oversized retirement refuses the whole mixed rebuild cohort; at the retirement bound the rebuild publishes and retires its pins") {
-      bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
+      val retirement=bound.forRetirement
+      retirement.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
         def published(owner: String,count: Int): (IngestReceipt,List[ContentView]) = {
           val row=added(seed,owner,1).head
           val pins=(0 until count).toList.map { n =>
@@ -229,7 +232,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
           val plan=auth.previewOwnerReindex(owner)
           ClientEnvelope(UUID.randomUUID(),Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))
         }
-        val (large,largePins)=published("a",bound.sizes.retirement+1)
+        val (large,largePins)=published("a",retirement.sizes.retirement+1)
         val (smallSource,smallPins)=published("a",1)
         val cohort=List(large -> largePins,smallSource -> smallPins)
         def observed = (snapshot(s,"a",cohort.map(_._1)),cohort.map { (row,pins) =>
@@ -253,7 +256,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
         refuses(s.archive.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
         assertEquals(observed,start)
 
-        val (within,old)=published("b",bound.sizes.retirement)
+        val (within,old)=published("b",retirement.sizes.retirement)
         val (other,b)=signed(s,"b")
         assert(other.mutate(b,confirmed(other,b)).isInstanceOf[Result.OwnerReindexed])
         val rebuilding=claimed(seed,"b")
@@ -264,7 +267,8 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
     }
 
     on(StorePart.Accounts,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("an oversized retirement refuses the whole mixed mass retry; at the retirement bound the mass retry is applied, and its renewed job publishes and retires its pins") {
-      bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
+      val retirement=bound.forRetirement
+      retirement.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
         /** A source of the owner that has published `count` times, each time by a run of its own, with the pins of
           * its publications; its job then failed as the kind that a mass retry renews. */
         def renewable(owner: String,count: Int): (IngestReceipt,List[ContentView]) = {
@@ -283,7 +287,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
           val plan=auth.previewMassRetry(owner)
           ClientEnvelope(UUID.randomUUID(),Operation.ApplyMassRetry(plan.targetProfile,plan.selectionHash,true))
         }
-        val (large,largePins)=renewable("a",bound.sizes.retirement+1)
+        val (large,largePins)=renewable("a",retirement.sizes.retirement+1)
         val (smallSource,smallPins)=renewable("a",1)
         val cohort=List(large -> largePins,smallSource -> smallPins)
         def observed = (snapshot(s,"a",cohort.map(_._1)),cohort.map { (row,pins) =>
@@ -307,7 +311,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
         refuses(s.archive.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
         assertEquals(observed,start)
 
-        val (within,old)=renewable("b",bound.sizes.retirement)
+        val (within,old)=renewable("b",retirement.sizes.retirement)
         val (other,b)=signed(s,"b")
         val applying=confirmed(other,b)
         assert(other.mutate(b,applying).isInstanceOf[Result.MassRetried])

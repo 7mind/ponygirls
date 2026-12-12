@@ -16,14 +16,14 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
     * both orders, the operations of a claim, the failure records and holds, the annotation ledger and the accepted
     * work of a run (slice A2); publications, the generations a read selects, retirement and the maintenance over
     * them (slice A3); Find within a session and the context of a message (slice A4a); the search index with
-    * what it keeps of a published generation (slice A4b-1); accounts, sharing, the built owner mutations and bulk retry (A5).
-    * Not yet: the archive index (A4b-2), owner rebuild, owner profile switch, the unchanged-epoch cohort,
-    * uploads (A6), the removal of the embedding parts of ended runs (StorePart.PartRetirement) and what a
+    * what it keeps of a published generation (slice A4b-1); accounts, sharing, owner rebuild, same-space profile
+    * switch, bulk retry and the unchanged-epoch cohort of mass retry (A5).
+    * Not yet: the archive index (A4b-2), uploads (A6), the removal of the embedding parts of ended runs (StorePart.PartRetirement) and what a
     * store does where a second embedding space of an annotation identity is registered (StorePart.SecondSpace,
     * slice A3-4: this storage refuses the read of a window's decision there). And in no slice: the stored form of
     * a space's vectors (StorePart.StoredForm): this storage keeps a vector for each piece, and the specification of
     * the forms builds nothing here (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24). */
-  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search, StorePart.Accounts, StorePart.BulkRetry, StorePart.Raw)
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search, StorePart.Accounts, StorePart.BulkRetry, StorePart.Raw, StorePart.OwnerRebuild, StorePart.OwnerProfileSwitch, StorePart.UnchangedEpochCohort)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
   def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = ClickHouseFixture { fixture =>
@@ -55,19 +55,31 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
       Some(ClickHouseAccountHooks.waiting(engine)), Some(declared => started(open(fixture, declared, faults, settings))))
   }
 
+  private def boundedOwnerStore(rows: Int, initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = ClickHouseFixture { fixture =>
+    val faults = new StoreFaults
+    val seed = started(open(fixture, initial, faults, identity))
+    if (initial != deployed) started(open(fixture, deployed, faults, identity))
+    val limited = open(fixture, deployed, faults, settings => settings.copy(units = settings.units.copy(rows = rows)))
+    run(BoundedOwnerStore(seed, limited, seed.storage))
+  }
+
+  private[clickhouse] val retirementUnitRows = 32
+
   override val ownerOperationBound: Option[OwnerOperationBound] = Some(new OwnerOperationBound {
     private val rows = 18
-    // The row capacity is shared by the three Accounts cases and the BulkRetry case.
-    private val bulkFixedVersions = 3 // header, account fence, receipt
-    private val bulkVersionsPerJob = 4
-    val sizes = OwnerOperationSizes(rebuild = 0, switch = 0, bulkRetry = (rows - bulkFixedVersions) / bulkVersionsPerJob, massRetry = 0, sessionRevocation = 5,
+    private val receiptVersions = 3 // header, account fence, receipt
+    private val jobVersions = 4 // three jobs projections, one queue row
+    val sizes = OwnerOperationSizes(rebuild = 1, switch = (rows - receiptVersions - 1) / jobVersions,
+      bulkRetry = (rows - receiptVersions) / jobVersions, massRetry = 1, sessionRevocation = 5,
       groupMembers = 2, retryWindows = 11, retirement = 0)
-    def store(initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = ClickHouseFixture { fixture =>
-      val faults = new StoreFaults
-      val seed = started(open(fixture, initial, faults, identity))
-      if (initial != deployed) started(open(fixture, deployed, faults, identity))
-      val limited = open(fixture, deployed, faults, settings => settings.copy(units = settings.units.copy(rows = rows)))
-      run(BoundedOwnerStore(seed, limited, seed.storage))
+    def store(initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = boundedOwnerStore(rows, initial, deployed)(run)
+
+    override val forRetirement: OwnerOperationBound = new OwnerOperationBound {
+      private val rows = retirementUnitRows
+      private val prepareVersions = 4 // header, guard, ticket, one member
+      val sizes = OwnerOperationSizes(rebuild = 0, switch = 0, bulkRetry = 0, massRetry = 0, sessionRevocation = 0,
+        groupMembers = 0, retryWindows = 0, retirement = rows - prepareVersions)
+      def store(initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = boundedOwnerStore(rows, initial, deployed)(run)
     }
   })
 

@@ -240,6 +240,30 @@ Search. Every job that an apply queues has its annotation retry epoch advanced, 
 
 Compatibility. The two operations and their types are additions to `1.9.0`, and one existing operation's reply gains a variant: `Receipt` under a mass retry's request id answers the stored `Result.MassRetried`, which a client built before this addition cannot interpret (the CLI of that time has no such result in its schema and ends with its error `invalid`, exit status 2). A stored `conflict` under such an id is an ordinary `Result.Error`, as under any other: that client reports it as the server's refusal. Such a client meets either only for a request id that a newer client made. `chronicle rpc`/`call` of this tree sends both operations with a human session and accepts `MassRetried` by its request id and, on the apply's own answer, its target profile (`cli/README.md`); no command uses them.
 
+### ClickHouse owner operations: whole-unit limits
+
+The ClickHouse adapter (not selectable for serving) accepts a rebuild, mass retry or same-space switch in one unit.
+An oversized matching apply refuses whole (`UnitTooLarge`), leaving no job, target or cohort change, receipt or
+stage. Handler preflight includes the account fence where joined; the engine also charges the actual receipt
+and any other final changes of the enclosing callback. A preview need not fit an apply. Timeout, admission,
+statement and uncertain commit failures are separate from size and are not stale-selection receipts.
+
+Production caps are 1,048,448 row versions, 268,402,943 measured bytes, and 536,870,848 bytes per escaped JSON line
+(excluding slot digits); the conservative draft ceiling includes space for escaped header metadata. Bytes bind
+before rows; measure 512 per version including the header and deletes, UTF-8 fields and 16 bytes per array item.
+Including actual companions in the normal browser apply (header, account fence and receipt), rebuild costs
+`5 + 7N + K + 4E + P + [latest changes]` for *N* heads, *K* new job keys, *E* ended non-replacements and *P* partial
+deletes. Mass retry costs `3 + 4N + 3U + [U > 0] + [latest changes]` for *N* jobs and *U* renewals; switch costs
+`4 + 4N + P` for *N* ended jobs and *P* partial deletes. Omit unwritten companions for direct calls. There is no
+fixed maximum number of heads or jobs; see the ClickHouse fixtures in the README for measured edges.
+
+Retirement preparation is reserved per source in the acceptance snapshot, at `3 + G + D` versions for *G*
+earlier pins and *D* distinct member updates when a ticket is needed. The executing engine checks again before
+changing staging. The root switch has its own output bound and activates only its validated ticket. Authorization
+and pin identity precede the retirement judgment; activated retirement wins before format and indexing refusal.
+Purge hides admission at mark and folds each member in five versions before deleting the generation witnesses.
+This preserves the request's total and completed count without retaining its erased source members.
+
 ## Immutable content views (final v1 freeze)
 `ContentView{revision:i32,generationId:UUID|null}` identifies immutable source content and optionally its immutable annotation generation. `SessionInfo.view` identifies the content supplying its metadata; `SessionInfo.revision` remains the current archive HEAD, and `indexedRevision` remains the current published source revision, so indexing lag stays explicit.
 

@@ -110,7 +110,8 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     cost("the maintenance's retire, nothing to retire", List("opening read", "statement: a page of rows", floor) ++ ticketScan)(storage.maintenance.retire.unsafeRunSync())
     // The reads of the generation, each with the read's last step (an opening read alone while the head did not move).
     val session = claim.sessionId
-    val viewed = reads ++ List("key of ch.gen", "statement: extent of a revision", floor)
+    val pinned = reads ++ List("key of ch.gen", "key of ch.pinretirement")
+    val viewed = pinned ++ List("statement: extent of a revision", floor)
     cost("pageChunks, a page of the published generation", viewed ++ List("statement: chunks", floor, "opening read"))(assertEquals(storage.pageChunks("a", session, 0, 100, None).chunks.size, 12))
     cost("pageChunks, admitted", viewed ++ List("statement: costs of chunks", floor, "statement: chunks", floor, "opening read")) {
       assertEquals(storage.pageChunks("a", session, 0, 100, None, ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = () })).total, 12)
@@ -118,7 +119,7 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     cost("passages, a page", viewed ++ List("statement: passages", floor, "opening read"))(assertEquals(storage.passages("a", session, 0, 100, None).total, 3L))
     val passage = storage.passages("a", session, 0, 100, None).passages.head.id
     cost("passageSpans, a page", viewed ++ List("statement: a passage by its id", floor, "statement: spans of a passage", floor, "opening read"))(assertEquals(storage.passageSpans("a", session, passage, 0, 100, None).total, 1L))
-    cost("readSession of the default view, a generation published", reads ++ List("key of ch.gen", "key of ch.rev", "statement: chunks", floor, "opening read"))(assertEquals(storage.readSession("a", session, None).chunks.size, 12))
+    cost("readSession of the default view, a generation published", pinned ++ List("key of ch.rev", "statement: chunks", floor, "opening read"))(assertEquals(storage.readSession("a", session, None).chunks.size, 12))
     cost("publicationParent, a root without a cut published", reads ++ List("key of ch.gen"))(assertEquals(storage.publicationParent(claim), None))
     // What a job reads of its source's publication where the published generation is of the claim's own revision:
     // the generation's row by its key, and no revision's extent. The Complete job is queued again under another run,

@@ -67,7 +67,7 @@ private[clickhouse] object Reads {
     Check(chosen.revision > 0, "invalid", "content revision must be positive")
     chosen -> chosen.generationId.map { id =>
       val generation = view.get(Gen.name, GenRow.key(source.id, id)).map(GenRow.value).filter(stored => stored.published && stored.revision == chosen.revision).getOrElse(noView)
-      Check(!generation.retired, "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
+      Check(!CohortRetirement.retired(view, generation), "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
       Check(generation.current, "unavailable", "indexed content view is not in the current passage format")
       Check(allowed, "indexed-view-disabled", "indexing is off for this session")
       generation

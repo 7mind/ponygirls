@@ -383,7 +383,17 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private[clickhouse] def indexingPolicy: ponygirls.auth.IndexingPolicy = config.indexingPolicy
   private[clickhouse] val accountUnits = new ClickHouseAccountUnits(this, Clock.systemUTC(), () => catalog.preferred.profile)
   def accounts: chronicle.AccountUnits = accountUnits
+  private[clickhouse] val rebuilds = new ClickHouseOwnerReindex(catalog, indexingPolicy, CohortRetirement)
   val mutations: chronicle.OwnerMutations = new ClickHouseOwnerMutations(this, catalog)
+  val reindex: chronicle.OwnerReindex = new chronicle.OwnerReindex {
+    import chronicle.{OwnerReindexOutcome, OwnerReindexPreview}
+    import chronicle.api.ReindexStatusResult
+    def preview(owner: String): OwnerReindexPreview = reading(rebuilds.plan(_, owner))
+    def apply(owner: String, request: UUID, profile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome =
+      writing(rebuilds.apply(_, owner, request, profile, selectionHash, confirm))
+    def completed(owner: String): Boolean = reading(rebuilds.completed(_, owner))
+    def status(owner: String, request: UUID): ReindexStatusResult = reading(rebuilds.status(_, owner, request))
+  }
   def authorization(auth: chronicle.Auth): chronicle.RunAuthorization = new ClickHouseRunAuthorization(this, (unit, identity) => auth.currentBrowser(unit, identity))
   private[clickhouse] def rawStore(windowBytes: Int): chronicle.RawStore = new RawFiles.Store(this, config.maxRawReadBytes, windowBytes)
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)

@@ -15,6 +15,7 @@ trait ClickHouseAccountHooks { self: ClickHouseStore =>
 
   def accounts: AccountUnits = storage.accounts
   def mutations: OwnerMutations = storage.mutations
+  def reindex: OwnerReindex = storage.reindex
   def auth(declared: Config): Auth = auth(declared, new JobBudget(JobLimits.production, accountClock))
   def auth(declared: Config, jobs: JobBudget): Auth = Auth.over(accounts, mutations, declared, jobs, accountClock)
 

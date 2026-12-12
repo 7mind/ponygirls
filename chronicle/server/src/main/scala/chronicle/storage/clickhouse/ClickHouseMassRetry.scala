@@ -64,7 +64,11 @@ private[clickhouse] final class ClickHouseMassRetry(catalog: IndexProfileCatalog
     summarize(OwnerSelection.failed(view, owner, current.profile), owner, current, indexingEpoch(view, owner))
   }
 
-  def apply(view: WriteView, owner: String, request: UUID, profile: String, selectionHash: String, confirm: Boolean): MassRetryResult = {
+  def apply(view: WriteView, owner: String, request: UUID, profile: String, selectionHash: String, confirm: Boolean): MassRetryResult =
+    applyWithCompanions(view, owner, request, profile, selectionHash, confirm, Iterator.empty)
+
+  private[clickhouse] def applyWithCompanions(view: WriteView, owner: String, request: UUID, profile: String, selectionHash: String,
+      confirm: Boolean, companions: Iterator[OwnerOperationChange]): MassRetryResult = {
     val current = target(view, owner)
     RetryFailedJobs.text(owner)
     RetryFailedJobs.text(profile)
@@ -113,7 +117,7 @@ private[clickhouse] final class ClickHouseMassRetry(catalog: IndexProfileCatalog
     val limits = view.unitLimits
     val draft = changes.map { row => data += row; OwnerOperationChange.Put(row) }
     val latestChange = latest.iterator.map(candidate => OwnerOperationChange.Put(LatestRequestRow.row(owner -> candidate)))
-    OwnerOperationBudget.requireFits(limits, latestChange ++ draft)
+    OwnerOperationBudget.requireFits(limits, companions ++ latestChange ++ draft)
     if (cohort.nonEmpty) retirement.reserve(view, limits, members.result().iterator)
 
     // Latest's pointer and its request land together; no job, member or other mass change preceded either check.
