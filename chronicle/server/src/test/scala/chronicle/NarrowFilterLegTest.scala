@@ -9,13 +9,21 @@ import ponygirls.retrieval.CandidatePolicy
 import scala.concurrent.duration.*
 import scala.util.Try
 
-/** The two statements by which the Archive completes a term's leg whose pass through the vector index came back
-  * short (PostgresArchiveIndex: the count of the leg's visible set, and the page statement with the leg ranked
-  * exactly), as a list request sends them and a search that is not answered by clauses: they ask for the search
-  * rows of the admitted sessions, session by session, and for no other session's (unit NF of the campaign
-  * "embedding models", its requirements NF.R1 to NF.R22 as far as they are the Archive's). A session is admitted
-  * when it is a row of the page's `corpus` whose owner's indexing is on and that passes the expression's required
-  * fields.
+/** The two statements by which the Archive ranks a term's leg exactly (PostgresArchiveIndex: the count of the
+  * leg's visible set, and the page statement with the leg ranked exactly), as a list request sends them and a
+  * search that is not answered by clauses: they ask for the search rows of the admitted sessions, session by
+  * session, and for no other session's (unit NF of the campaign "embedding models", its requirements NF.R1 to
+  * NF.R22 as far as they are the Archive's). A session is admitted when it is a row of the page's `corpus` whose
+  * owner's indexing is on and that passes the expression's required fields.
+  *
+  * When a read sends them (unit LC of that campaign, the list counts first). A request without a required field
+  * sends its page with the legs through the vector index first, then the count, up to a bound, where a leg came
+  * back short, and the page once more with that leg exact where the set is within the exact bound. A request
+  * under a required field sends the count first, and no pass through the index before it: the same rows, counted
+  * behind the gate of the retrieval of pieces, up to a limit that the statement chooses by the pieces that the
+  * publications of the admitted sessions recorded; a set within the exact bound of that limit is ranked exactly
+  * in the page statement, which is sent once, and a larger one goes through the index, with the count up to a
+  * bound sent again only before a completion (unit MF).
   *
   * No builder of the count is open to a suite, so a case takes both statements as a read sent them, with their
   * bound values, from a pool that records ([[SentStatements]]), and executes or explains them again.
@@ -335,13 +343,24 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     }
     Reached(kind,index,condition,loops(scan),returned(scan),removed(scan),nodes.filter(node => str(node,"CTE Name")=="corpus").map(node => (loops(node),returned(node))),nodes.map(str(_,"Relation Name")).filter(ofSession).distinct)
   }
-  /** The nodes of a count's plan outside the plan of `corpus`, and the nodes of a page statement's plan that stand
-    * in the plan of the first term's leg. In either plan `corpus` is one sub-plan, executed once. */
+  /** The nodes of a count's plan outside the plan of `corpus` and, of a count behind the gate, outside the plan of
+    * `gate` ([[gateNodes]] has those), and the nodes of a page statement's plan that stand in the plan of the first
+    * term's leg. In either plan `corpus` is one sub-plan, executed once. */
   private def legNodes(executed: String,page: Boolean,label: String): List[Json] = {
     val placed=RankedSearches.placed(executed)
     assertEquals(placed.map(_._2).filter(node => str(node,"Subplan Name")=="CTE corpus").map(loops),List(1L),s"$label: corpus is one sub-plan, executed once\n$executed")
-    placed.collect { case (relation,node) if (if(page) relation=="a0" else relation!="corpus") => node }
+    placed.collect { case (relation,node) if (if(page) relation=="a0" else relation!="corpus" && relation!="gate") => node }
   }
+  /** The nodes of the plan of a count behind the gate that stand in the plan of its relation `gate`, which is one
+    * sub-plan, executed once; and how often the statement outside it reads the gate's one row. */
+  private def gateNodes(executed: String,label: String): (List[Json],List[Long]) = {
+    val placed=RankedSearches.placed(executed)
+    assertEquals(placed.map(_._2).filter(node => str(node,"Subplan Name")=="CTE gate").map(loops),List(1L),s"$label: gate is one sub-plan, executed once\n$executed")
+    (placed.collect { case ("gate",node) => node },placed.collect { case (relation,node) if relation!="gate" && str(node,"CTE Name")=="gate" => loops(node) })
+  }
+  /** The nodes from `from` down to `to`, both included; none where `to` is not below `from` (PieceRetrievalTest's
+    * `path`). */
+  private def path(from: Json,to: Json): List[Json] = if(from==to) List(from) else inputs(from).map(path(_,to)).find(_.nonEmpty).fold(List.empty[Json])(from :: _)
 
   // ---- A fixture a suite, a case a check ----
 
@@ -532,7 +551,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   }
 
   cases("the archive of a size",planted)(
-    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone; nothing of a session is read outside corpus; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reads a passing row's reference and its vector by their keys and the count reads neither; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,made) =>
+    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone; nothing of a session is read outside corpus by the count's rows and by the leg; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reads a passing row's reference and its vector by their keys and the count reads neither; under a required field the count stands first and behind the gate (unit LC), which is made once and reads, of each admitted session, the published generation's row, the space of its profile and the recorded number, and no search row, while the count's limit is computed once and stands above the scan of the search rows; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,made) =>
       val failures=List.newBuilder[String]
       var shown=Set.empty[String]
       /** Holds `holds`, or records what the plan showed; the first plan of each statement that fails a check is
@@ -547,29 +566,38 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       // sessions of `main`, and of the head without a published generation.
       val others=3L*archive.extraRows
       // Each request with its budget, the admitted sessions, their pieces, and their rows that are no pieces. What a
-      // read sends after its count, and so which plans the case holds, follows the size of the visible set against
-      // the budget's exact bound (SemanticLeg.complete): the product's 125,000 pieces, and in one request the 20,000
-      // of before unit MF (the medium filter), under which the reader's whole set is above the bound:
+      // read sends, and so which plans the case holds, follows the size of the visible set against the budget's
+      // exact bound (SemanticLeg.complete, SemanticLeg.counted): the product's 125,000 pieces, and in two requests a
+      // bound under which the set is above it. A request without a required field sends its first pass, which ends
+      // after one batch here, then the count up to a bound, then the leg once more. A request under a required field
+      // (unit LC) sends the count first, behind the gate, and then its page: with the leg exact where the set is
+      // within the bound; through the index, and once more under the second pass's settings, where it is above.
       //
       //   request                                    sessions  pieces  the case holds the plan of
       //   no restriction (reader a)                        96  28,800  the count and the exact leg
       //   no restriction, an exact bound of 20,000         96  28,800  the count alone: it stops at its cap of 20,001,
       //                                                                and the read sends the leg through the index
       //                                                                again, no exact leg
-      //   a wide project (main)                            60  18,000  the count and the exact leg
-      //   a rare project                                   30   9,000  the count and the exact leg
-      //   a narrow project                                  3     900  the count and the exact leg
-      //   a tag of the metadata                             3     900  the count and the exact leg
-      //   a generated tag                                   4   1,200  the count and the exact leg
+      //   a wide project (main)                            60  18,000  the count behind the gate and the exact leg
+      //   a wide project, an exact bound of 10,000         60  18,000  the count behind the gate alone: it stops at
+      //                                                                its limit of 10,001, and the read sends the
+      //                                                                leg through the index, no exact leg
+      //   a rare project                                   30   9,000  the count behind the gate and the exact leg
+      //   a narrow project                                  3     900  the count behind the gate and the exact leg
+      //   a tag of the metadata                             3     900  the count behind the gate and the exact leg
+      //   a generated tag                                   4   1,200  the count behind the gate and the exact leg
       //   a reader of few sessions (reader c)              10   3,000  the count and the exact leg
-      //   the default mode (narrow)                         3     900  the count and the exact leg
+      //   the default mode (narrow)                         3     900  the count behind the gate and the exact leg
       //
-      // In the first three the corpus admits one session more, the reader's head without a published generation, which
-      // has rows and no piece.
+      // In the first four the corpus admits one session more, the reader's head without a published generation, which
+      // has rows and no piece. Each published generation has the number of its pieces recorded (`planted`), and under
+      // every field here they sum to less than the product's gate: the gate reads every admitted session, and the
+      // count is taken to the limit of the exact bound.
       val requests=List[(String,SemanticLegBudget,Request,Long,Long,Long)](
         ("no restriction",oneBatch,Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
         ("no restriction, an exact bound of 20,000",oneBatch.copy(exactScanChunks=20000),Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
         ("a wide project",oneBatch,Request("a","mode:semantic project:main needle",east,false),made.main.size+unpublished,made.main.size.toLong*each,others),
+        ("a wide project, an exact bound of 10,000",oneBatch.copy(exactScanChunks=10000),Request("a","mode:semantic project:main needle",east,false),made.main.size+unpublished,made.main.size.toLong*each,others),
         ("a rare project",oneBatch,Request("a","mode:semantic project:rare needle",east,false),made.rare.size.toLong,made.rare.size.toLong*each,0L),
         ("a narrow project",oneBatch,Request("a","mode:semantic project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
         ("a tag of the metadata",oneBatch,Request("a",s"mode:semantic tag:$metaTag needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
@@ -584,17 +612,38 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           val (counts,pages)=sentBy(sent)
           // A set within the exact bound is ranked exactly; one above it is read through the index again.
           val whole=pieces<cap
-          assertEquals((counts.size,pages.size,pages.map(page => throughIndex(page.sql))),(1,2,List(true,!whole)),s"$name: the first pass, the count, and the leg once more")
+          val filtered=request.parsed.candidateFilter!=ArchiveExpression.True
+          if(filtered) assertEquals((counts.map(count => isGated(count.sql)),pages.map(page => throughIndex(page.sql))),(List(true),if(whole) List(false) else List(true,true)),
+            s"$name: the count behind the gate, and the page once with the leg exact, or through the index and once more where the set is above the bound")
+          else assertEquals((counts.map(count => isGated(count.sql)),pages.map(page => throughIndex(page.sql))),(List(false),List(true,!whole)),s"$name: the first pass, the count, and the leg once more")
           val lists=request.parsed.mode!=SearchMode.Semantic
           for((generic,memory) <- kinds) {
             val label=s"$name, ${if(generic) "generic" else "planned with its values"}, begun under $memory"
-            // The count.
+            // The count: its rows, of the count up to a bound and of the count behind the gate alike.
             val counting=plan(s,counts.head,lists,generic,memory)
-            val count=reached(legNodes(counting,page=false,label),label,counting)
+            val outside=legNodes(counting,page=false,label)
+            val count=reached(outside,label,counting)
             check(count.bySession && count.ofSessions.isEmpty,"the count",s"the count, $label: ${count.described}",counting)
             if(whole) check((count.loops,count.returned,count.removed<=failing,count.sessions)==(sessions,pieces,true,List((1L,sessions))),"the count",
               s"the count, $label: $sessions admitted sessions of $pieces pieces and $failing other rows: ${count.described}",counting)
             else check(count.loops<sessions && count.returned<=cap+each && count.sessions.map(_._1)==List(1L),"the count",s"the count, $label: it ends at its cap of $cap, before the last of $sessions admitted sessions: ${count.described}",counting)
+            // The gate of a count that stands first (unit LC), as PieceRetrievalTest holds the gate of the retrieval's
+            // count: made once; one scan of the admitted sessions, executed once, which returns them all (their
+            // recorded pieces are within the gate); of each the published generation's row, and of each that has one
+            // the space of its profile and the recorded number; no search row. Outside it the gate's one row is read
+            // twice, each once, and the limit that it gives stands above the scan of the search rows, computed once.
+            if(filtered) {
+              val (ofGate,read)=gateNodes(counting,label)
+              def reads(relation: String): List[Long] = ofGate.filter(node => str(node,"Relation Name")==relation).map(loops)
+              val published=pieces/each
+              val admitted=ofGate.filter(node => str(node,"CTE Name")=="corpus").map(node => (loops(node),returned(node)))
+              check((admitted,reads("ch_generations"),reads("ch_index_profiles"),reads("ch_generation_lineage"),reads("ch_search_chunks"),read)==(List((1L,sessions)),List(sessions),List(published),List(published),Nil,List(1L,1L)),"the gate",
+                s"the gate, $label: of $sessions admitted sessions, $published of them published: its scans of corpus (loops, rows) $admitted, its reads of ch_generations ${reads("ch_generations")}, of ch_index_profiles ${reads("ch_index_profiles")}, of ch_generation_lineage ${reads("ch_generation_lineage")}, of ch_search_chunks ${reads("ch_search_chunks")}; the reads of its row outside it $read",counting)
+              val rows=outside.filter(node => str(node,"Relation Name")=="ch_search_chunks")
+              val limits=outside.filter(node => str(node,"Node Type")=="Limit" && rows.exists(scan => path(node,scan).nonEmpty)).map(loops)
+              check(limits==List(1L),"the gate",s"the gate, $label: one limit above the scan of the search rows, executed once: $limits",counting)
+              check(ofGate.map(str(_,"Relation Name")).filter(ofSession).distinct==List("ch_generations"),"the gate",s"the gate, $label: of the relations of a session it reads the published generations alone: ${ofGate.map(str(_,"Relation Name")).filter(ofSession).distinct}",counting)
+            }
             // The exact leg, in its page statement.
             if(whole) {
               val ranking=plan(s,pages.last,lists,generic,memory)
@@ -697,11 +746,20 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           val parsed=ArchiveExpression.parse(expression)
           val (_,sent)=d.executed(Try(Request("a",expression,east,false).send(d.index)))
           val (counts,pages)=sentBy(sent)
-          assertEquals((counts.size,pages.headOption.map(page => throughIndex(page.sql))),(1,Some(true)),s"$expression: a list request sends its first pass and the count")
+          // Without a required field a list request sends its first pass and then the count; under one (unit LC)
+          // the count behind the gate, and then its page with every leg exact.
+          val filtered=parsed.candidateFilter!=ArchiveExpression.True
+          assertEquals((counts.map(count => isGated(count.sql)),pages.headOption.map(page => throughIndex(page.sql))),(List(filtered),Some(!filtered)),
+            s"$expression: a list request sends its first pass and the count, or under a required field the count behind the gate and its page with the legs exact")
           val vectors=parsed.textOperands.zipWithIndex.map((text,index) => ArchiveVector(text,if(index==0) east else second))
           val page=s.archiveIndex.statement("a",listed(expression),parsed,vectors,None,Some(form),parsed.terms.indices.map(_ -> LegPass.Exact).toMap)
+          // The text of the required fields, from the page statement whose legs go through the index, which a
+          // request under a required field does not send.
+          val indexed=s.archiveIndex.statement("a",listed(expression),parsed,vectors,None,Some(form))
           val (_,searching)=d.executed(Try(Request("a",expression,east,true).send(d.index)))
-          Texts(expression,parsed,restrictionsOf(pages.head.sql),statement(counts.head),Statement(page.text,page.args),sentBy(searching)._2.drop(1).lastOption.filterNot(page => throughIndex(page.sql)).map(statement))
+          // A search's page with its legs exact: the last page statement that it sent, the only one under a
+          // required field.
+          Texts(expression,parsed,restrictionsOf(indexed.text),statement(counts.head),Statement(page.text,page.args),sentBy(searching)._2.lastOption.filterNot(page => throughIndex(page.sql)).map(statement))
         }
       }
       /** For `reader`, each expression's count and the rows of its legs, by the statements of before, after the
@@ -714,8 +772,19 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           SemanticLeg.configure(c,SemanticLegBudget.production)
           def number(count: Statement): Long = Sql.one(c,count.sql,count.args*)(_.getLong(1)).get
           val count=t.count.of(reader)
-          val visible=number(countedBefore(count,form,dimensions,t.restrictions))
-          assertEquals(number(count),visible,s"$label: the count")
+          // A count behind the gate says which of its two limits, its last two values, it applied: the count of
+          // before is taken up to that one.
+          val visible=if(isGated(count.sql)) {
+            val (now,few)=Sql.one(c,count.sql,count.args*)(r => (r.getLong(1),r.getBoolean(2))).get
+            val limit=(if(few) count.args.init.last else count.args.last) match { case value: Int => value; case other => fail(s"$label: a limit of the count that is no integer: $other") }
+            val before=number(countedBeforeGate(count,form,dimensions,t.restrictions,limit))
+            assertEquals(now,before,s"$label: the count behind the gate")
+            before
+          } else {
+            val before=number(countedBefore(count,form,dimensions,t.restrictions))
+            assertEquals(number(count),before,s"$label: the count")
+            before
+          }
           val page=t.listed.of(reader); val before=rankedBefore(page,terms,form,dimensions,t.restrictions)
           val legs=legRows(c,before,terms)
           assertEquals(legRows(c,page,terms),legs,s"$label: the legs of the list's page")
@@ -734,8 +803,9 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       // Every owner enabled and indexed. What the comparison compared, by the statements of before.
       val on=List("a","b","c").map(reader => reader -> compared(reader,"every owner enabled and indexed")).toMap
       val own=Set(f.plain,f.rare,f.again,f.grown,f.rewritten,f.branched,f.tagged,f.lost)
-      // A search's page statement was compared wherever a leg has a piece to rank.
-      assertEquals(texts.filter(_.searched.isEmpty).map(_.expression),List("project:absent needle"))
+      // A search's page statement was compared for every expression: under a field that admits nothing the search
+      // sends its page too, with the leg exact over no piece, where before unit LC it sent its first pass alone.
+      assertEquals(texts.filter(_.searched.isEmpty).map(_.expression),Nil)
       // The pieces of the published generations, the held ones among them, and no other row; the nearer rows of
       // another space's profile take no place.
       assertEquals(sessions(on("a"),any),own++Set(f.shared,f.sharedRare))
@@ -778,7 +848,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       } finally s.enable("a")
       assertEquals(sessions(compared("a","every owner enabled and indexed again"),any),own++Set(f.shared,f.sharedRare))
     },
-    "NF.R2, NF.R6, NF.R11, NF.R12 (the specification's cases c10 and c11, lines p10 to p12): through the port a term's leg that the first pass left short sends the count and then the page once more with the leg exact, behind five settings of the scan and with nothing else of a leg, a search each pass as its three statements and the count in no relation; a set of at most the exact bound is answered by its exact ranking, rows of another space's profile that lie nearer take no place and are not counted, and a restriction that admits nothing sends the count and no second pass; in the form text a piece that is counted and not ranked refuses the read, in the form piece a row of other dimensions is neither and the read answers; the leg of a negated term is completed alike, and decides the rows; for the list and for a search, in the order of a column and by relevance" -> { (s,f) =>
+    "NF.R2, NF.R6, NF.R11, NF.R12 (the specification's cases c10 and c11, lines p10 to p12), on the route of unit LC: through the port a term's leg under a required field is counted first, behind the gate, and then ranked exactly in its page, which is sent once, behind five settings of the scan, the lock statement where the request's first term has a word query, and with nothing else of a leg, a search its page as its three statements and the count in no relation; a set of at most the exact bound is answered by its exact ranking, rows of another space's profile that lie nearer take no place and are not counted, and a restriction that admits nothing sends the count and the page with the leg exact over no piece; in the form text a piece that is counted and not ranked refuses the read, in the form piece a row of other dimensions is neither and the read answers; the leg of a negated term is ranked alike, and decides the rows; for the list and for a search, in the order of a column and by relevance" -> { (s,f) =>
       val form=stored(s)
       val rare=Set(f.rare,f.sharedRare,f.plain)
       door(s,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50)) { d =>
@@ -794,28 +864,29 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           val route=if(search) "a search in a column's order" else "the list"
           // By meaning, and in the default mode for a word that no piece and no head holds: the leg alone selects.
           // `waiting`, of the project and nearer than every piece of it, has rows of another space's profile alone.
-          for(expression <- List("mode:semantic project:rare needle","project:rare absent"))
-            assertEquals(asked(Request("a",expression,east,search)),(Right((rare,3L)),shortLeg(search,again=true),rarePieces.toLong),s"$route: $expression")
-          assertEquals(asked(Request("a","mode:semantic project:absent needle",east,search)),(Right((Set.empty[UUID],0L)),shortLeg(search,again=false),0L),route)
+          // In the default mode the term has a word query, and the read sends the lock statement before its count.
+          for((expression,locked) <- List("mode:semantic project:rare needle" -> false,"project:rare absent" -> true))
+            assertEquals(asked(Request("a",expression,east,search)),(Right((rare,3L)),countedFirst(search,locked),rarePieces.toLong),s"$route: $expression")
+          assertEquals(asked(Request("a","mode:semantic project:absent needle",east,search)),(Right((Set.empty[UUID],0L)),countedFirst(search,locked=false),0L),route)
           // The session whose piece lost its reference (the form text), or holds a vector of other dimensions (piece).
           val lost=asked(Request("a","mode:semantic project:lost needle",east,search))
           form match {
-            case _: StoredVector.Text => assertEquals(lost,(Left(("unavailable",SemanticLeg.incompleteDetail)),shortLeg(search,again=true),lostPieces.toLong),route)
-            case StoredVector.Piece => assertEquals(lost,(Right((Set(f.lost),1L)),shortLeg(search,again=true),lostPieces-1L),route)
+            case _: StoredVector.Text => assertEquals(lost,(Left(("unavailable",SemanticLeg.incompleteDetail)),countedFirst(search,locked=false),lostPieces.toLong),route)
+            case StoredVector.Piece => assertEquals(lost,(Right((Set(f.lost),1L)),countedFirst(search,locked=false),lostPieces-1L),route)
           }
           // A negated term: its window holds every piece of the project's three sessions, which it then leaves out.
-          assertEquals(asked(Request("a","project:rare NOT absent",east,search)),(Right((Set(f.waiting),1L)),shortLeg(search,again=true),rarePieces.toLong),route)
+          assertEquals(asked(Request("a","project:rare NOT absent",east,search)),(Right((Set(f.waiting),1L)),countedFirst(search,locked=true),rarePieces.toLong),route)
         }
         // The same by relevance, the request that Search sends: one with a negated term alone is not answered by clauses.
         val negated=Request("a","project:rare NOT absent",east,true)
         val (found,sent)=d.executed(negated.searched(d.index,true))
-        assertEquals((found.page.rows.map(_.head.id),found.page.total,sequence(sent)),(List(f.waiting),1L,shortLeg(search=true,again=true)))
+        assertEquals((found.page.rows.map(_.head.id),found.page.total,sequence(sent)),(List(f.waiting),1L,countedFirst(search=true,locked=true)))
         // A search's evidence of a row that the exact leg selected: the session's two nearest pieces, in that order.
         val shown=Request("a","mode:semantic project:rare needle",east,true).searched(d.index,false)
         assertEquals(shown.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(place => (place.kind,place.span.messageId))).toMap,rare.map(_ -> List((ArchiveMatchKind.Semantic,"m0"),(ArchiveMatchKind.Semantic,"m1"))).toMap)
       }
     },
-    "unit MF (the medium filter), C1: through the port a term's leg that is still short after its second pass is counted once more and then ranked exactly, where the request was refused: the first pass, the count, the page once more under the second pass's two settings, the count once more and the page with the leg exact, a search each pass as its three statements; the answer is the one of the same request whose first count already sends the exact leg; for the list and for a search in a column's order" -> { (s,f) =>
+    "unit MF (the medium filter), C1, on the route of unit LC: through the port a term's leg that is still short after its second pass is counted once more and then ranked exactly, where the request was refused: the count behind the gate, which stands first under a required field, the first pass, the page once more under the second pass's two settings, the count once more and the page with the leg exact, a search each pass as its three statements; the answer is the one of the same request whose first count already sends the exact leg; for the list and for a search in a column's order" -> { (s,f) =>
       val rare=Set(f.rare,f.sharedRare,f.plain)
       // Both passes end after one batch of the scan, which holds rows of sessions that are not admitted alone, and the
       // exact bound is one below the project's pieces; `within` has an exact bound of the project's pieces.
@@ -829,15 +900,15 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         door(s,starved) { d =>
           val (answer,sent)=d.executed(Try(request.send(d.index)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other })
           val counts=sentBy(sent)._1.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get))
-          val passes=if(search) List("drop","kept index","rows","count","set","set","drop","kept index","rows","count","drop","kept exact","rows") else List("index","count","set","set","index","count","exact")
-          assertEquals((answer,sequence(sent),counts),(Right(expected),List.fill(5)("set")++passes,List.fill(2)(rarePieces.toLong)),route)
+          assertEquals((answer,sequence(sent),counts),(Right(expected),countedAndWalked(search),List.fill(2)(rarePieces.toLong)),route)
         }
       }
     },
     "NF.R13 (the specification's case c14, lines 4 and 5): a count, and an exact pass, that is cancelled fails the read once: the statement is executed once, nothing of the read is prepared or executed after it, and the list fails with the store's failure of a deadline, SQLSTATE 57014, a search with its own deadline" -> { (s,f) =>
-      val isCount=(sql: String) => sql.startsWith(corpus) && sql.contains(counted)
+      // The request is under a required field: its count is the one behind the gate, and stands first (unit LC).
+      val aCount=(sql: String) => isGated(sql)
       val isExact=(sql: String) => sql.stripPrefix(kept).startsWith(corpus) && sql.contains(leg(0)) && !throughIndex(sql)
-      for(search <- List(false,true); (name,armed) <- List("the count" -> isCount,"the exact pass" -> isExact)) {
+      for(search <- List(false,true); (name,armed) <- List("the count" -> aCount,"the exact pass" -> isExact)) {
         val label=s"${if(search) "a search in a column's order" else "the list"}, $name"
         val connections=new Cancelling(armed)
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),connections)
@@ -854,8 +925,9 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           }
           assertEquals(events.count((kind,sql) => kind=="executed" && armed(sql)),1,s"$label: executed once")
           assertEquals(events.lastOption.map((kind,sql) => (kind,armed(sql))),Some(("executed",true)),s"$label: nothing is prepared or executed after the cancelled statement: ${events.map((kind,sql) => s"$kind ${sql.take(60)}").mkString("; ")}")
-          // What preceded it is the read as it goes where nothing is cancelled: the first pass, and before an exact pass the count.
-          assertEquals(events.collect { case ("executed",sql) if sql.stripPrefix(kept).startsWith(corpus) => if(isCount(sql)) "count" else if(throughIndex(sql)) "index" else "exact" },if(armed eq isCount) List("index","count") else List("index","count","exact"),label)
+          // What preceded it is the read as it goes where nothing is cancelled: before an exact pass the count, and
+          // no pass through the index.
+          assertEquals(events.collect { case ("executed",sql) if sql.stripPrefix(kept).startsWith(corpus) => if(aCount(sql)) "count" else if(throughIndex(sql)) "index" else "exact" },if(armed eq aCount) List("count") else List("count","exact"),label)
         } finally db.close()
       }
     },
@@ -946,8 +1018,8 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * of the ids alone is the reverse of the order of session, place and id. And `nearer`, a session of the same
     * reader in another project, with more pieces than a window holds, each nearer to `east` than the tied ones.
     * Each piece has a text of its own: in the form text the vector index then has an entry for each, as in the form
-    * piece, and a first pass that ends with its first batch reaches few of the tied ones. Of one text they would be
-    * one entry, and a pass that reached it would fill its window with that entry's pieces and send no count. */
+    * piece. The case's request is under the project, a required field: it counts first and ranks the 1,600 exactly,
+    * and sends no pass through the index (unit LC). */
   private def ties(s: PostgresStore): (List[UUID],Map[UUID,List[UUID]]) = {
     def publication(project: String,chunks: UUID => List[IndexedChunk]): UUID = {
       val session=s.postgres.ingest("a",snapshot(project,project,List(s"a head of $project"))).sessionId
@@ -989,10 +1061,11 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         Sql.rows(c,s"$relations SELECT id,distance FROM a0 ORDER BY distance,session_id,ordinal,id",page.args.take(relations.count(_=='?'))*)(r => (r.getObject(1,classOf[UUID]),r.getDouble(2)))
       }
       assertEquals((held.map(_._1),held.map(_._2).distinct.size),(expected,1))
-      // Through the port, under a budget whose exact bound holds the 1,600: the first pass, the count, the exact leg.
+      // Through the port, under a budget whose exact bound holds the 1,600: the count behind the gate, and the page
+      // with the leg exact.
       door(s,SemanticLegBudget(1,2000,10000,64,5000,SemanticLegBudget.gatePieces,2000,2000)) { d =>
         val (found,sent)=d.executed(request.send(d.index))
-        assertEquals((found.rows.map(_.head.id).toSet,found.total,sequence(sent)),(heads.take(3).toSet,3L,shortLeg(search=false,again=true)))
+        assertEquals((found.rows.map(_.head.id).toSet,found.total,sequence(sent)),(heads.take(3).toSet,3L,countedFirst(search=false,locked=false)))
       }
     }
   )
