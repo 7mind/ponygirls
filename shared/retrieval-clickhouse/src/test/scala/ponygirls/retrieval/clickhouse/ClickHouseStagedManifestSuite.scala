@@ -197,4 +197,186 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
     } })
   }
 
+
+  for (shape <- Vector("predecessor", "queue", "checkpoint")) store.test(s"Manifest backlog refuses the $shape layout without binding or mutation") { db =>
+    val staged = new ClickHouseRetrieval("backlog", None, 1, None, RetrievalLayout.Manifest)
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
+      import ponygirls.clickhouse.{Columns, Row}
+      val store = staged.units(engine)
+      val ns = staged.statements.prefix
+      val marker = Names.Rule -> staged.namespaceKey
+      val (kind, key) = shape match {
+        case "predecessor" => marker
+        case "queue" => ManifestRows.Queue -> (ns + ManifestWire.number(0L))
+        case "checkpoint" => ManifestRows.Checkpoint -> ns
+      }
+      engine.write { w =>
+        val old = LexicalRule.id.specSha256 + ":manifest"
+        w.put(Row(kind, key, if (shape == "predecessor") old else "", Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
+      }.unsafeRunSync()
+      def contents = engine.read(r => (r.head, r.get(marker._1, marker._2), r.get(kind, key))).unsafeRunSync()
+      val before = contents
+      assertEquals(intercept[RetrievalError](store.read(_.collectionBacklog).unsafeRunSync()).code, "config")
+      assertEquals(intercept[RetrievalError](store.unit(_.createIncarnation(source, Incarnation.Initial)(true)).unsafeRunSync()).code, "config")
+      var caught = false
+      assertEquals(intercept[RetrievalError] {
+        engine.write { w => ClickHouseRetrieval.joint(w) { joint =>
+          val u = joint.view(staged)
+          u.setAdmissionEnabled(reader, true)
+          assertEquals(intercept[RetrievalError](u.collectionBacklog).code, "config")
+          caught = true
+        } }.unsafeRunSync()
+      }.code, "config")
+      assert(caught)
+      assertEquals(contents, before)
+    } })
+  }
+
+  store.test("Manifest backlog sees joint queue inserts and deletes without changing a pinned read") { db =>
+    val staged = new ClickHouseRetrieval("backlog", None, 1, None, RetrievalLayout.Manifest)
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
+      def unit[A](f: (RetrievalUnit, java.time.Instant) => A): A = engine.write { w =>
+        ClickHouseRetrieval.joint(w)(joint => f(joint.view(staged), java.time.Instant.ofEpochMilli(w.stamp)))
+      }.unsafeRunSync()
+      def read[A](f: RetrievalReads => A): A = staged.units(engine).read(f).unsafeRunSync()
+      val idle = CollectionBacklog(0L, None, None)
+      val other = "another-source"
+      val (first, second) = unit { (u, _) =>
+        u.createIncarnation(source, Incarnation.Initial)(true) -> u.createIncarnation(other, Incarnation.Initial)(true)
+      }
+      val before = unit { (u, at) =>
+        u.purgeManifest(source, first)
+        val backlog = CollectionBacklog(1L, Some(at), Some(at))
+        assertEquals(u.collectionBacklog, backlog)
+        backlog
+      }
+      def drain(u: RetrievalUnit, pending: CollectionBacklog): Unit = {
+        var cursor = u.collectionCheckpoint
+        Iterator.range(0, 16).takeWhile(_ => u.collectionBacklog.items > 0L).foreach { _ =>
+          val step = u.collectManifest(cursor)
+          assert(step.progressed)
+          val remaining = u.collectionBacklog
+          assert(remaining == idle || remaining == pending)
+          assertEquals(u.collectManifest(cursor), step)
+          assertEquals(u.collectionBacklog, remaining)
+          cursor = step.next
+        }
+        assertEquals(u.collectionBacklog, idle)
+      }
+      read { pinned =>
+        assertEquals(pinned.collectionBacklog, before)
+        unit((u, _) => drain(u, before))
+        unit { (u, at) =>
+          u.purgeManifest(other, second)
+          val pending = CollectionBacklog(1L, Some(at), Some(at))
+          assertEquals(u.collectionBacklog, pending)
+          drain(u, pending)
+        }
+        assertEquals(pinned.collectionBacklog, before)
+      }
+      assertEquals(read(_.collectionBacklog), idle)
+    } })
+  }
+
+  store.test("Manifest backlog gives replaced metadata and a writer last-unpin fresh origins") { db =>
+    val staged = new ClickHouseRetrieval("backlog", None, 1, None, RetrievalLayout.Manifest)
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
+      def unit[A](f: (RetrievalUnit, java.time.Instant) => A): A = engine.write { w =>
+        ClickHouseRetrieval.joint(w)(joint => f(joint.view(staged), java.time.Instant.ofEpochMilli(w.stamp)))
+      }.unsafeRunSync()
+      def read[A](f: RetrievalReads => A): A = staged.units(engine).read(f).unsafeRunSync()
+      val empty = StageProgress.Empty
+      val idle = CollectionBacklog(0L, None, None)
+      val life = unit((u, _) => u.createIncarnation(source, Incarnation.Initial)(true))
+      val offered = ManifestDescription(Vector.empty, Set.empty, eligible = true, archived = false, None)
+      def prepare(version: String, expected: Option[ManifestHead], parent: Option[ManifestPin]): StageToken = unit { (u, _) =>
+        val d = u.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install(version, expected, Set.empty), version, offered, 0))
+        u.beginStage(StageSpec(source, life, version, expected, authority, LexicalRule.id, ManifestMode.WordsOnly, 0, d,
+          Set.empty, None, parent, empty.digest, None))(Some(authority))
+      }
+      def seal(u: RetrievalUnit, token: StageToken): Unit = assert(u.sealStage(token, empty, 0)(Some(authority)).sealedVersion)
+      def publish(token: StageToken): ManifestHead = unit { (u, _) =>
+        seal(u, token)
+        u.installStage(token)(Some(authority))
+        u.manifestHead(source).get
+      }
+      def drain(): Unit = {
+        Iterator.range(0, 16).takeWhile(_ => read(_.collectionBacklog).items > 0L).foreach { _ =>
+          assert(unit((u, _) => u.collectManifest(u.collectionCheckpoint)).progressed)
+        }
+        assertEquals(read(_.collectionBacklog), idle)
+      }
+      val parent = publish(prepare("parent", None, None))
+      val child = prepare("child", Some(parent), Some(parent.pin))
+      val winner = publish(prepare("winner", Some(parent), None))
+      assertEquals(read(_.collectionBacklog).items, 1L) // the pinned parent is not queued yet
+      val retiredAt = read(_.collectionBacklog).oldest.get
+      // Leave no other retirement that could determine the minimum instead of the metadata check.
+      drain()
+      assert(!ClickHouseManifestFixture.storeTime(engine).isBefore(retiredAt))
+      val edited = unit { (u, at) =>
+        u.describeManifest(source, winner, offered.copy(audience = Set("reader")))
+        assertEquals(u.collectionBacklog, CollectionBacklog(1L, Some(at), None))
+        at
+      }
+      assert(edited.isAfter(retiredAt))
+      drain()
+      val refresh = unit { (u, _) =>
+        val current = u.manifestHead(source).get
+        u.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Refresh(current), "refresh", offered, 0))
+      }
+      assert(!ClickHouseManifestFixture.storeTime(engine).isBefore(edited))
+      val applied = unit { (u, at) =>
+        val head = u.applyDescription(refresh)
+        assertEquals(u.collectionBacklog, CollectionBacklog(1L, Some(at), None))
+        assertEquals(u.applyDescription(refresh), head)
+        assertEquals(u.collectionBacklog, CollectionBacklog(1L, Some(at), None))
+        at
+      }
+      assert(applied.isAfter(edited))
+      drain()
+      assert(!ClickHouseManifestFixture.storeTime(engine).isBefore(applied))
+      val unpinned = unit { (u, at) =>
+        seal(u, child)
+        assertEquals(u.collectionBacklog, CollectionBacklog(1L, Some(at), None))
+        at
+      }
+      assert(unpinned.isAfter(applied))
+      assertEquals(read(_.collectionBacklog), CollectionBacklog(1L, Some(unpinned), None))
+      drain()
+    } })
+  }
+
+  store.test("Manifest backlog distinguishes epoch zero from a malformed origin") { db =>
+    val staged = new ClickHouseRetrieval("backlog", None, 1, None, RetrievalLayout.Manifest)
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
+      import ponygirls.clickhouse.{Columns, Row}
+      val store = staged.units(engine)
+      val ns = staged.statements.prefix
+      store.unit(_.createIncarnation(source, Incarnation.Initial)(true)).unsafeRunSync()
+      def seed(suffix: String, columns: Columns): Unit = engine.write(w =>
+        w.put(Row(ManifestRows.Queue, ns + suffix, "", columns))).unsafeRunSync()
+      seed("valid", Columns.empty.copy(t1 = 0L, n2 = QueueOrigin.Purge))
+      def backlog = store.read(_.collectionBacklog).unsafeRunSync()
+      val epoch = Some(java.time.Instant.EPOCH)
+      assertEquals(backlog, CollectionBacklog(1L, epoch, epoch))
+      seed("broken", Columns.empty)
+      intercept[IllegalStateException](backlog)
+
+      def admitted = store.read(_.admissionAccounts(None, 1)).unsafeRunSync()
+      val before = admitted
+      var caught = false
+      intercept[IllegalStateException] {
+        engine.write { w => ClickHouseRetrieval.joint(w) { joint =>
+          val u = joint.view(staged)
+          u.setAdmissionEnabled(reader, true)
+          assertEquals(u.admissionAccounts(None, 1).rows, Vector(reader))
+          intercept[IllegalStateException](u.collectionBacklog)
+          caught = true
+        } }.unsafeRunSync()
+      }
+      assert(caught)
+      assertEquals(admitted, before)
+    } })
+  }
 }
