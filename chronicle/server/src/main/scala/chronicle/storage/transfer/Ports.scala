@@ -345,7 +345,10 @@ private[chronicle] trait StoreImport extends StoreExport {
   def commit(unit: ImportUnit): IO[JournalEntry]
   /** One bounded validation, link or fill unit at the supplied position. Bound reads and selection as well as
     * writes; journal validation progress and charge its work. No product rows are linked before the staged closure
-    * passes. Regenerate projections without embedding, forged consent or new omissions. Replay yields the stored entry. */
+    * passes. Under the matching root's exclusive authority, hash extents without persisting any filesystem payload:
+    * checkpoint a non-final SHA-256 digest only at its 64-byte compression-block boundaries. If the bound cannot fit
+    * the next boundary or the final tail, refuse `Limit` without advancing. Regenerate projections without embedding,
+    * forged consent or new omissions. Replay yields the stored entry. */
   def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry]
   /** Permanently record a negative reservation even on Empty or matching Verified. The caller must first win
     * beginCancel; only retirement closes cancellation. Verify/complete cannot serve a disabled reservation. */

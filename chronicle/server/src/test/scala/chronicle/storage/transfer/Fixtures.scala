@@ -332,10 +332,13 @@ private[chronicle] object Fixtures {
     def emptyNonfinalPages: IO[Int]
     /** Logical product rows already promoted, not staged rows, account writes or journal markers. */
     def linkedRecords: IO[Int]
+    /** If the opaque position is validating an extent, observe its byte offset and uncompressed bytes persisted. */
+    def extentCheckpoint(progress: Progress): Option[(Long, Int)]
   }
 
   def memory(seed: Seed, options: Options): Resource[IO, Pair] = Resource.eval(accounts.map(a => new InMemory(seed, options, a)))
 
+  private val Extent = 2.toByte
   private val namespaces = Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace)
   private def admissionRows(row: Record): Vector[Record] = row match {
     case u: Record.User if u.enabled => namespaces.map(Record.AdmissionAccount(_, u.id))
@@ -413,6 +416,16 @@ private[chronicle] object Fixtures {
     def interrupt(point: FailurePoint): IO[Unit] = unit { fault = Some(point) }
     def emptyNonfinalPages: IO[Int] = unit(emptyPages)
     def linkedRecords: IO[Int] = unit(product.size)
+    def extentCheckpoint(progress: Progress): Option[(Long, Int)] = progress.phase match {
+      case Phase.Link(Some(at)) if at.headOption.contains(Extent) =>
+        val n = at.lift(1).fold(0)(_ & 255)
+        if (n == 0) Some(0L -> 0)
+        else {
+          val state = at.slice(2, 2 + n).toArray
+          Some(ResumableSha256.resume(state).length -> (n - ResumableSha256().state.length))
+        }
+      case _ => None
+    }
     def foreign: IO[Unit] = unit { foreignObject = true } // does not mutate the runtime head
     def ordinaryWrite: IO[Unit] = unit {
       demand(completeReceipt.nonEmpty, Refusal.NotReady)
@@ -803,7 +816,10 @@ private[chronicle] object Fixtures {
                 row match { case j: Record.Job => options.precision.check(j); case _ => () }
                 val k = key(row)
                 demand(!certified.contains(k), Refusal.Duplicate, Some(kind))
-                certified += k -> frame(row)
+                val evidence = frame(row)
+                if (postingInput(row).nonEmpty)
+                  demand(postingBytes(Stored(row, evidence.length)) <= Bounds.Production.bytes, Refusal.Limit, Some(kind), Some(rangeOf(k)))
+                certified += k -> evidence
               }
               page
             }
@@ -896,7 +912,6 @@ private[chronicle] object Fixtures {
 
       // Link's bytes are importer-owned. Distinct durable continuations keep validation and promotion separate.
       private val Proof = 1.toByte
-      private val Extent = 2.toByte
       private val Promote = 3.toByte
       private def cursor(snapshot: Digest, key: Key): Bytes = {
         // Account comparison order is local to this checker, not an export cursor. Its fingerprint key is a
@@ -945,10 +960,15 @@ private[chronicle] object Fixtures {
           val state = if (n == 0) ResumableSha256() else ResumableSha256.resume(after.slice(1, 1 + n).toArray)
           (k, extents(k), state)
         }
-        val count = math.min(math.min(e.length - hash.length, bounds.bytes), BlockBytes).toInt
+        val remaining = e.length - hash.length
+        val available = math.min(math.min(remaining, bounds.bytes), BlockBytes).toInt
+        // The serialized SHA state contains its pending input. A partial extent may commit only compressed blocks;
+        // a final short tail can use the digest immediately, without keeping any state in the continuation.
+        val count = if (available.toLong == remaining) available else available & ~63
+        demand(count > 0, Refusal.Limit, Some(e.kind), Some(rangeOf(k)))
         val start = e.objectOffset + hash.length
         val data = objectBytes.getOrElse(e.objectId, throw TransferFailure(Refusal.InvalidBytes, Some(e.kind)))
-        demand(count > 0 && start <= data.size.toLong - count, Refusal.InvalidBytes, Some(e.kind))
+        demand(start <= data.size.toLong - count, Refusal.InvalidBytes, Some(e.kind))
         val chunk = data.slice(start.toInt, (start + count).toInt)
         hash.update(chunk.toArray)
         val next = if (hash.length == e.length) {
@@ -994,7 +1014,9 @@ private[chronicle] object Fixtures {
             val plan = previous.phase match {
               case Phase.Link(None) => prove(Vector.empty, snapshot, bounds)
               case Phase.Link(Some(at)) if at.head == Proof => prove(at.tail, snapshot, bounds)
-              case Phase.Link(Some(at)) if at.head == Extent => proveExtent(at.tail, snapshot, bounds)
+              case Phase.Link(Some(at)) if at.head == Extent =>
+                authorizedRoot(r.frozen.request)
+                proveExtent(at.tail, snapshot, bounds)
               case Phase.Link(Some(at)) if at.head == Promote => link(at.tail, snapshot, bounds)
               case Phase.Fill(after) =>
                 val (page, more, bytes) = bounded(beyond(postingsToBuild, after.getOrElse(Vector.empty), snapshot), bounds)(postingBytes)

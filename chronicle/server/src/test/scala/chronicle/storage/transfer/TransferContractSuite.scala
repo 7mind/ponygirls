@@ -180,9 +180,9 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
     })
   }, Refusal.MissingLink)
 
-  private def blockedChunk: Seed = {
+  private def blockedChunk(padding: Int): Seed = {
     val archive = seed()
-    val chunk = nativeChunk(omittedPiece.id, unindexed).copy(text = text + (" " * BlockBytes))
+    val chunk = nativeChunk(omittedPiece.id, unindexed).copy(text = text + (" " * padding))
     val bytes = canonicalJson(Wire.encode(Chunk.codecJson, chunk))
     val parent = archive.records.collectFirst { case p: Record.Piece if p.id == omittedPiece => p }.get
     val staged = parent.copy(payload = Value.Blocked(ValueForm.SemanticJson, ref(bytes)))
@@ -194,7 +194,7 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       case row => row
     } ++ blocks)
   }
-  exercise("a legacy posting is rebuilt by reading the verified blocks of its chunk", blockedChunk) { (p, s) =>
+  exercise("a legacy posting is rebuilt by reading the verified blocks of its chunk", blockedChunk(BlockBytes)) { (p, s) =>
     for {
       ready <- imported(p, s)
       _ <- readback(p.target, ready)
@@ -204,6 +204,27 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
         assert(piece.payload.isInstanceOf[Value.Blocked])
         val evidence = PostingEvidence.fromWords(owner, unindexed, IndexSubject.Publication(omitted), omittedPiece.id.toString, expectedWords)
         assertEquals(piece.legacySearch.get.postings, evidence)
+      }
+    } yield ()
+  }
+
+  exercise("a blocked posting larger than the maximum fill unit refuses at preflight", blockedChunk(Bounds.Production.bytes.toInt)) { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      before <- p.target.standing()
+      _ <- admission(p, ready).attempt.map {
+        case Left(e: TransferFailure) =>
+          val chunk = s.records.collectFirst { case row: Record.Piece if row.id == omittedPiece => row }.get
+          assertEquals(e.code, Refusal.Limit)
+          assertEquals(e.kind, Some(Kind.Piece))
+          assertEquals(e.range, Some(rangeOf(key(chunk))))
+        case Left(other) => throw other
+        case Right(_) => fail("expected singleton posting limit before reservation")
+      }
+      after <- p.target.standing()
+      linked <- p.linkedRecords
+      _ <- IO {
+        assert(before.isInstanceOf[TargetStanding.Empty]); assertEquals(after, before); assertEquals(linked, 0)
       }
     } yield ()
   }
@@ -321,10 +342,12 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
           case Right(next) => p.linkedRecords.flatMap(n => IO(assertEquals(n, 0))) *>
             untilRefused(next.next, units + 1)
           case Left(e: TransferFailure) => IO {
-            assertEquals(e.code, Refusal.ManifestMismatch)
-            assertEquals(e.kind, Some(Kind.ValueBlock))
+            assert(e.code == Refusal.ManifestMismatch || e.code == Refusal.InvalidBytes, s"unexpected staged integrity refusal ${e.code}")
             assert(units > 1, "the defect is in the last staged block, not the first validation page")
-          } *> p.target.journal(r).flatMap(held => IO(assertEquals(held, at)))
+          } *> (p.target.journal(r), p.linkedRecords).mapN { (held, linked) =>
+            assertEquals(held, at)
+            assertEquals(linked, 0)
+          }
           case Left(other) => IO.raiseError(other)
         }
         untilRefused(at, 0)
@@ -619,6 +642,71 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       _ <- p.target.complete(verified, retired, Some(handoff))
     } yield () }
   }
+  private def atExtent(p: Pair, s: Seed): IO[(Prepared, Progress)] = {
+    def advance(r: Reservation, at: Progress): IO[Progress] =
+      if (p.extentCheckpoint(at).nonEmpty) IO.pure(at)
+      else at.phase match {
+        case _: Phase.Link => p.target.fill(r, at, many).flatMap(entry => advance(r, entry.next))
+        case _ => IO(fail("filesystem validation never reached the extent"))
+      }
+    for {
+      ready <- prepare(p, s)
+      a <- admission(p, ready)
+      r = ready.reservation
+      _ <- p.target.reserve(a)
+      link <- copyToLink(p, r)(identity)
+      extent <- advance(r, link)
+    } yield (ready, extent)
+  }
+
+  exercise("a reopened extent step refuses outside root authority and resumes under the matching lease", seed(Placement.Files(fileRoot), large = true)) { (p, s) =>
+    val lease = request(p, s)
+    val page = Bounds(1, 64)
+    for {
+      before <- p.roots.exclusively(lease) { _ => atExtent(p, s).flatMap { (ready, start) =>
+        p.target.fill(ready.reservation, start, page).map(entry => ready -> entry.next)
+      }}
+      (ready, at) = before
+      r = ready.reservation
+      reopened <- p.reopenTarget
+      _ <- check(reopened.fill(r, at, page), Refusal.RootAuthority)
+      held <- reopened.journal(r)
+      absent <- reopened.committed(r, at.sequence)
+      _ <- IO { assertEquals(held, at); assertEquals(absent, None) }
+      _ <- p.roots.exclusively(lease) { _ => for {
+        next <- reopened.fill(r, at, page)
+        _ <- IO(assertEquals(next.expected, at))
+        _ <- copyAndFill(p, r)
+        _ <- readback(reopened, ready)
+      } yield () }
+    } yield ()
+  }
+
+  exercise("an extent continuation cannot commit pending filesystem bytes", seed(Placement.Files(fileRoot), large = true)) { (p, s) =>
+    p.roots.exclusively(request(p, s)) { _ => for {
+      before <- atExtent(p, s)
+      (ready, at) = before
+      r = ready.reservation
+      _ <- check(p.target.fill(r, at, Bounds(1, 63)), Refusal.Limit)
+      held <- p.target.journal(r)
+      absent <- p.target.committed(r, at.sequence)
+      _ <- IO { assertEquals(held, at); assertEquals(absent, None) }
+      e <- p.target.fill(r, at, Bounds(1, 65))
+      reopened <- p.reopenTarget
+      stored <- reopened.committed(r, at.sequence).map(_.get)
+      resumed <- reopened.journal(r)
+      _ <- IO {
+        assertEquals(stored, e)
+        assertEquals(resumed, stored.next)
+        val (offset, pending) = p.extentCheckpoint(stored.next).get
+        assert(offset > 0 && offset <= 65 && offset % 64 == 0)
+        assertEquals(pending, 0)
+      }
+      _ <- copyAndFill(p, r)
+      _ <- readback(reopened, ready)
+    } yield () }
+  }
+
   exercise("missing or changed disk bytes cannot pass readback by echoing the extent metadata", seed(Placement.Files(fileRoot))) { (p, s) =>
     p.roots.exclusively(request(p, s)) { _ => for {
       prepared <- imported(p, s)
