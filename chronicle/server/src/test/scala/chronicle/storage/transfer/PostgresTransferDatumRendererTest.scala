@@ -45,30 +45,30 @@ final class PostgresTransferDatumRendererTest extends munit.FunSuite {
     Vector(deep,wide,decimal,exponent).foreach(s => refuses(Refusal.Limit)(proof(s)))
     refuses(Refusal.InvalidRecord)(proof("[1,"))
   }
-  test("a blocked proof refuses a value whose first full window cannot be charged") {
-    def datum(n: Int): String = "\"" + "x"*(n-2) + "\""
-    var low = 2; var high = 16*BlockBytes
+  private def firstWindowRefusal(from: Int,to: Int)(datum: Int => String): Int = {
+    var low = from; var high = to
     while (high-low > 1) {
       val mid = low+(high-low)/2
       try { chronicle.PostgresTransferFrozenBudget.preflight(kind,datum(mid),true); low = mid }
       catch { case e: TransferFailure if e.code == Refusal.Limit => high = mid }
     }
-    val source = datum(high)
-    assert(high > BlockBytes)
-    val ref = ValueRef(high,Fixtures.hash) // allocation refusal must precede whole-identity verification
+    high
+  }
+
+  test("a blocked proof refuses a value whose first full window cannot be charged") {
+    def datum(n: Int): String = "\"" + "x"*(n-2) + "\""
+    val refused = firstWindowRefusal(2,16*BlockBytes)(datum)
+    val source = datum(refused)
+    assert(refused > BlockBytes)
+    val ref = ValueRef(refused,Fixtures.hash) // allocation refusal must precede whole-identity verification
     refuses(Refusal.Limit)(window(source,ref,0))
     refuses(Refusal.Limit)(proof(source))
   }
 
   test("an inline value retains admission when its lexical charge would not leave room for a block") {
     def datum(zeros: Int): String = "1." + "0"*zeros
-    var low = 1; var high = 4096
-    while (high-low > 1) {
-      val mid = low+(high-low)/2
-      try { chronicle.PostgresTransferFrozenBudget.preflight(kind,datum(mid),true); low = mid }
-      catch { case e: TransferFailure if e.code == Refusal.Limit => high = mid }
-    }
+    val refused = firstWindowRefusal(1,4096)(datum)
     val bytes = utf8("1")
-    assertEquals(proof(datum(high)).ref,ValueRef(bytes.size,Digest.hash(bytes)))
+    assertEquals(proof(datum(refused)).ref,ValueRef(bytes.size,Digest.hash(bytes)))
   }
 }
