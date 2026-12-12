@@ -68,7 +68,7 @@ object PostgresTransferWitnessMeasurement {
     }.maxOption.getOrElse(0L)
   }
 
-  // Sum phase counters over identical calls. Force events are selected by actual path, not
+  // Sum phase counters over identical calls. Directory-relative channels need not report an absolute path: attribute force events by stack, not
   // inferred from a directory commit. Wall timings exclude JFR, JDBC wrappers and samplers.
   private class Meter(label: String,base: Path,trace: Option[Trace]) {
     def apply[A](phase: String,n: Int = 1,records: Int = 0,framed: Long = 0)(body: => A): A = {
@@ -82,7 +82,7 @@ object PostgresTransferWitnessMeasurement {
       val sampler = trace.map(t => Thread.ofPlatform().daemon().start(() => while (!stop.get()) { sample(t); Thread.sleep(20) }))
       val recording = trace.map { _ =>
         require(FlightRecorder.getFlightRecorder.getEventTypes.asScala.exists(_.getName == "jdk.FileForce"))
-        val r = new Recording; r.enable("jdk.FileForce").withoutThreshold().withoutStackTrace(); r.start(); r
+        val r = new Recording; r.enable("jdk.FileForce").withoutThreshold().withStackTrace(); r.start(); r
       }
       val beginLoad = load; val cpu0 = cpu.getProcessCpuTime; val start = System.nanoTime()
       try {
@@ -92,10 +92,15 @@ object PostgresTransferWitnessMeasurement {
         val profile = trace.zip(before).map { (t,b) =>
           val r = recording.get; r.stop()
           val tmp = Files.createTempFile(base.getParent,"force-",".jfr")
-          val count = try {
-            r.dump(tmp); RecordingFile.readAllEvents(tmp).asScala.count(e => Option(e.getString("path")).exists(p => Path.of(p).startsWith(base)))
+          val (count,all) = try {
+            r.dump(tmp)
+            val events = RecordingFile.readAllEvents(tmp).asScala.filter(_.getEventType.getName == "jdk.FileForce")
+            events.count(e => Option(e.getStackTrace).exists(_.getFrames.asScala.exists { frame =>
+              val owner = frame.getMethod.getType.getName
+              owner.startsWith("chronicle.PostgresTransferBlockDirectory") || owner.startsWith("chronicle.PostgresTransferOrderDirectory")
+            })) -> events.size
           } finally Files.delete(tmp)
-          s"exec=${t.executes.get-b._1} commits=${t.commits.get-b._2} units=${t.units.get-b._3} fenceSql=${t.fenceSql.get-b._4} dirForces=$count peakHeapB=${heap.get} maxBackendRssKiB=${rss.get}"
+          s"exec=${t.executes.get-b._1} commits=${t.commits.get-b._2} units=${t.units.get-b._3} fenceSql=${t.fenceSql.get-b._4} dirForces=$count allForces=$all peakHeapB=${heap.get} maxBackendRssKiB=${rss.get}"
         }.getOrElse("untraced")
         println(f"$label $phase n=$n rowsEach=$records bytesEach=$framed msEach=${ms/n}%.3f rowsSec=${records*n*1000/ms}%.2f framedMBs=${framed*n/ms/1000}%.4f cpuMs=$cpuMs%.2f load=$beginLoad->$endLoad $profile")
         last
