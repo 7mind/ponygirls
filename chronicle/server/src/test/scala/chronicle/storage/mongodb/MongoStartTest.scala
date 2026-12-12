@@ -498,9 +498,6 @@ final class MongoStartTest extends munit.FunSuite {
     }
     val storage = fixture.storage(fixture.store(), config, Limits.production, seam)
     assertEquals(started(storage, base), filled)
-    val install = LifecyclePorts.Install
-    assertEquals(told.asScala.toList, List(s"$install asked on the caller's thread", s"$install run on the caller's thread", s"$install left on the caller's thread"))
-    told.clear()
     def cut(body: => Any): (StorageFailureClass, Option[String]) = { val failure = intercept[StorageFailure](body); (failure.failureClass, failure.state) }
     assertEquals(cut(storage.within(Deadline.now - 1.milli, "try")(Users.enable(_, "b", false))), (StorageFailureClass.Unavailable, Some("deadline")))
     assertEquals((told.asScala.toList, enabled(storage)("b")), (Nil, true), "overdue before it began")
@@ -533,9 +530,7 @@ final class MongoStartTest extends munit.FunSuite {
     }
     val storage = fixture.storage(fixture.store(), config, Limits.production, seam)
     assertEquals(started(storage, base), filled)
-    val install = LifecyclePorts.Install
-    assertEquals(events.toList, List(s"$install opened wrote=false", s"$install worked wrote=true", s"$install left"))
-    events.clear()
+    assertEquals(events.toList, Nil, "a start's unit has no name")
     assertEquals(storage.unit("disable") { unit => Users.enable(unit, "b", false); "answered" }, "answered")
     assertEquals(storage.unit("disable") { unit => Users.enable(unit, "b", false); "as asked" }, "as asked")
     assertEquals(events.toList, List("disable opened wrote=false", "disable worked wrote=true", "disable left", "disable opened wrote=false", "disable worked wrote=false", "disable left"))

@@ -55,9 +55,9 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * @param limits the bounds that the storage's units keep; [[Limits.production]] in a process that serves. What a unit
   *   may write by them is no more than a unit of `store` may write by its own limits: other limits are refused here,
   *   `IllegalArgumentException` ([[Limits]])
-  * @param seam a case's place around the named units ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
+  * @param seam a case's place around the units it exercises ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
 final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam) extends StorageUnits
-  with LifecyclePorts with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
+  with LifecyclePorts(seam) with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
   require(limits.unit.documents <= store.limits.unitDocuments, s"a unit of this storage may write ${limits.unit.documents} documents, and a unit of its store ${store.limits.unitDocuments}")
   require(limits.unit.indexEntries <= store.limits.unitIndexEntries,
     s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")

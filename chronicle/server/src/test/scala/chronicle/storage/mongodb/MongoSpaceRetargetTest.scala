@@ -34,6 +34,12 @@ final class MongoSpaceRetargetTest extends munit.FunSuite {
       (old.keySet ++ current.keySet).count(id => old.get(id) != current.get(id))
     }.sum
 
+  private trait InstallSeam extends UnitSeam {
+    def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = work
+    def left(name: String): Unit = ()
+    def part(part: StagedPart): Unit = ()
+  }
+
   private def process(fixture: MongoFixture, config: Config, bounds: UnitBounds, seam: UnitSeam): MongoStorage = {
     val runtime = ServerSuite.Limits.copy(unitDocuments = bounds.documents, unitIndexEntries = bounds.indexEntries)
     fixture.storage(fixture.db.store(runtime), config, Limits.production.copy(unit = bounds), seam)
@@ -298,13 +304,12 @@ final class MongoSpaceRetargetTest extends munit.FunSuite {
     val before = state(fixture, old)
     var began = 0L
     var elapsed = 0L
-    val measure = new UnitSeam {
-      def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = unit => {
-        if (name == LifecyclePorts.Install) began = System.nanoTime()
+    val measure = new InstallSeam {
+      override def archiveInstallation[A](work: WriteUnit => A): WriteUnit => A = unit => {
+        began = System.nanoTime()
         work(unit)
       }
-      def left(name: String): Unit = if (name == LifecyclePorts.Install) elapsed = (System.nanoTime() - began).nanos.toMillis
-      def part(part: StagedPart): Unit = ()
+      override def archiveInstalled(): Unit = elapsed = (System.nanoTime() - began).nanos.toMillis
     }
     val storage = process(fixture, next, UnitBounds.production, measure)
     storage.start(declaration(next), _ => ())
@@ -326,17 +331,13 @@ final class MongoSpaceRetargetTest extends munit.FunSuite {
     val next = EmbeddingSpaceCases.space(first, "deadline-space")
     val bound = 1.second
     var reached = false
-    val seam = new UnitSeam {
-      def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = unit => {
+    val seam = new InstallSeam {
+      override def archiveInstallation[A](work: WriteUnit => A): WriteUnit => A = unit => {
         val result = work(unit)
-        if (name == LifecyclePorts.Install) {
-          reached = true
-          Thread.sleep(bound.toMillis)
-        }
+        reached = true
+        Thread.sleep(bound.toMillis)
         result
       }
-      def left(name: String): Unit = ()
-      def part(part: StagedPart): Unit = ()
     }
     val storage = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = bound)), next, Limits.production, seam)
     val before = state(fixture, old)
@@ -359,18 +360,17 @@ final class MongoSpaceRetargetTest extends munit.FunSuite {
     val winner = fixture.storage(second)
     final class Refused extends RuntimeException
     val lost = StorageFailure(StorageFailureClass.OutcomeUnknown, None, new IllegalStateException("lost install reply"))
-    val seam = new UnitSeam {
-      def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = unit => {
-        if (name == LifecyclePorts.Install && compete) {
+    val seam = new InstallSeam {
+      override def archiveInstallation[A](work: WriteUnit => A): WriteUnit => A = unit => {
+        if (compete) {
           val _ = unit.head
           winner.start(declaration(second), _ => ())
         }
         val result = work(unit)
-        if (name == LifecyclePorts.Install && refuse) throw new Refused
+        if (refuse) throw new Refused
         result
       }
-      def left(name: String): Unit = if (name == LifecyclePorts.Install && lose) throw lost
-      def part(part: StagedPart): Unit = ()
+      override def archiveInstalled(): Unit = if (lose) throw lost
     }
     val storage = process(fixture, third, UnitBounds.production, seam)
     val before = state(fixture, old)

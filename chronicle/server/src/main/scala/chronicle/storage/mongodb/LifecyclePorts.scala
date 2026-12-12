@@ -11,7 +11,7 @@ import scala.collection.mutable
 /** Archive startup, the imperative account counts, and the archive epochs. Claim order renewal belongs to [[JobPorts]].
   *
   * Account installation is atomic; the independent queue repair resumes in batches. */
-private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs with StorageUnits { this: JobPorts =>
+private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLifecycle with AccessEpochs with StorageUnits { this: JobPorts =>
   // AccessEpochs. Each reading is a unit that only reads: it waits for no unit that writes.
   def security(): Long = reading(Epochs.security)
   def indexing(): Long = reading(Epochs.indexing)
@@ -19,16 +19,16 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
   def activeImperativeAccounts(): Int = reading(view => MongoAccounts.reading(view, Clock.systemUTC(), ChronicleAccounts.rules)(_.activeImperativeUsers()))
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = reading(MongoAccountLifecycle.imperativeAccountsSealedByAnotherKey(_, keyId))
 
-  /** Prepare the catalogue, install and retarget in one unit, then repair the queue. The installation has a name
-    * for fault tests; the serving process's seam runs it as the same ordinary writer. Layout preparation is
-    * idempotent. Queue repair only writes missing values and ends obsolete jobs with their cleanup cursor; an
-    * interrupted start runs the scan again and leaves repaired jobs alone. */
+  /** Prepare the catalogue, install and retarget in one ordinary, unnamed writer, then repair the queue. Layout
+    * preparation is idempotent. Queue repair only writes missing values and ends obsolete jobs with their cleanup
+    * cursor; an interrupted start runs the scan again and leaves repaired jobs alone. */
   def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
     direct(_.prepare())
     reading(unit => Layout.held(unit).foreach(Layout.admit))
     direct(Catalogue.ensure)
     prepareAccounts()
-    val (at, changed) = unit(LifecyclePorts.Install)(install(_, declaration))
+    val (at, changed) = writing(installation.archiveInstallation(install(_, declaration)))
+    installation.archiveInstalled()
     report(ArchiveLifecycle.startFillLine(startJobs(at)))
     changed.foreach(record => report(record.line))
   }
@@ -112,7 +112,6 @@ private[mongodb] object LifecyclePorts {
   /** The collections of the start and the epochs. */
   val collections: Vector[Collection] = Vector(Layout.collection, Epochs.collection, Users.collection, Targets.collection, Registry.profiles, Registry.spaces,
     ContinuedRuns.collection, SpaceChanges.collection)
-  val Install = "installArchive"
   /** The collections of the documents that laying a store out writes: the layout's and the two counters. */
   private val laying: Vector[Collection] = Vector(Layout.collection, Epochs.collection, Epochs.collection)
   /** The state of the store's refusal of a login that another user holds. */
