@@ -129,7 +129,7 @@ private[clickhouse] object ClickHouseTransferPublicationTagsParents {
       val staged = insert(r)
       val name = staged.map(batch(_, SizedStage))
       val cost = ClickHouseTransferArchiveProducts.charge(key(r), plan(r) ++ name, staged.map(_._3).toVector,
-        StorageLimits.of(config), Bounds.Production.bytes).seam(0, Set.empty)
+        StorageLimits.of(config), Bounds.Production.bytes).seam(0, Set.empty, 0)
       cost.copy(inserts = cost.inserts.zip(name).map { (insert, row) =>
         insert.copy(collectorReferenceBytes = utf8(s"${row.kind}:${row.key}").size)
       })
