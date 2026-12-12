@@ -3,6 +3,7 @@ package chronicle
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch,TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreference,IndexingService}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
@@ -52,6 +53,179 @@ abstract class SearchUnitsContract extends munit.FunSuite {
     def pauseBeforeFence[A](work: Reader[A])(pause: () => Unit): A
   }
   protected def fixture(run: JointStore => Unit): Unit
+
+  private final case class HeldSource(header: HeldPublication,chunk: InputChunk,components: List[Double])
+  private final case class HeldCopy(source: HeldSource,binding: RestoreSpec,part: RestorePart) {
+    def progress: StageProgress = StageProgress(source.header.chunkCount,source.header.contentDigest)
+    def proof: HeldProof = _ == HeldAccess.Import(binding)
+  }
+
+  private def heldStage(pieces: RetrievalUnit,id: String,version: String,mode: ManifestMode,progress: StageProgress): StageSpec = {
+    val life=pieces.createIncarnation(id,pieces.incarnation(id))(true)
+    val owners=Set(owner)
+    val header=ManifestDescription(Vector.empty,Set(s"o:$owner"),true,false,None)
+    val description=pieces.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,None,owners),
+      UUID.randomUUID().toString,header,0))
+    StageSpec(id,life,version,None,authority,LexicalRule.id,mode,progress.next,description,owners,Some(owner),None,progress.digest,None)
+  }
+
+  private def checkHeld(view: RetrievalReads,expected: HeldPublication,source: HeldSource): PublishedVectors = {
+    val page=view.publishedVectors(expected.source,expected.pin,0,1,ReadDeadline.StoreDefault)(_ == HeldAccess.Export(expected))
+    assertEquals(page.held,expected)
+    def bits(v: List[Double]): List[Long] = v.map(java.lang.Double.doubleToRawLongBits)
+    assertEquals(page.pieces.map(p => (p.slot,p.chunkId,p.ordinal,p.legacyOrdinal,bits(p.components))),
+      Vector((0,source.chunk.id,HeldOrdinal.Dense,Some(0),bits(source.components))))
+    page
+  }
+
+  private def heldCopy(f: JointStore): HeldCopy = {
+    val mode: ManifestMode.Vectors=ManifestMode.Vectors(f.profile,ManifestVectorForm.Float32)
+    val chunk=InputChunk("held-piece",word,ChunkProvenance("text",None,None,None))
+    val components=List.tabulate(f.profile.space.dimensions)(i => if(i==0) 0.75 else -0.5)
+    val progress=StageProgress.append(StageProgress.Empty,chunk,Some(components))
+    val source=f.write { (_,_,pieces,_) =>
+      val stage=heldStage(pieces,f.session.indexId,"ordinary",mode,progress)
+      val token=pieces.beginStage(stage)(Some(authority))
+      pieces.stagePart(token,StagePart.Chunks(0,Vector(chunk),Vector(Some(components))))(Some(authority))
+      StageSeals.finish(pieces,token,progress)(Some(authority))
+      val pin=pieces.installStage(token)(Some(authority))
+      HeldSource(HeldPublication(SessionProjection.piecesNamespace,stage.source,stage.incarnation,pin,Set(owner),Some(owner),
+        LexicalRule.id,mode,progress.next,progress.digest),chunk,components)
+    }
+    val page=f.read((_,_,pieces,_) => checkHeld(pieces,source.header,source))
+    val target=f.write((_,_,pieces,_) => heldStage(pieces,UUID.randomUUID().toString,"restored",mode,progress))
+    HeldCopy(source,RestoreSpec(target,page.held,"fixture-export"),
+      RestorePart.Chunks(0,page.pieces.map(p => RestorePiece(chunk,p.ordinal,Some(p.components)))))
+  }
+
+  private def prepareRestore(pieces: RetrievalUnit,copy: HeldCopy): RestoreToken = {
+    val token=pieces.beginRestore(copy.binding)(Some(authority),copy.proof)
+    val progress=pieces.restorePart(token,copy.part)(Some(authority),copy.proof)
+    assertEquals(progress,copy.progress)
+    assertEquals(pieces.sealRestore(token,progress,0)(Some(authority),copy.proof),SealProgress(copy.progress.next,true))
+    token
+  }
+
+  private final class RestoreHookRefusal extends RuntimeException
+
+  private def restoreRollsBack[E <: Throwable : scala.reflect.ClassTag](f: JointStore)
+      (attempt: (RetrievalUnit,HeldCopy,RestoreToken) => E): E = {
+    val copy=heldCopy(f)
+    val token=f.write((_,_,pieces,_) => prepareRestore(pieces,copy))
+    val target=copy.binding.target.source
+    val snapshot: Reader[(State,Option[ManifestHead],StageStatus)] = (rows,account,pieces,heads) =>
+      (inspect(f)(rows,account,pieces,heads),pieces.manifestHead(target),pieces.stageStatus(token.stage))
+    val before=f.read(snapshot)
+    assertEquals(before._2,None)
+    assertEquals(before._3.installed,None)
+    var caught=Option.empty[E]
+    val refused=intercept[E] {
+      f.write { (rows,account,pieces,_) =>
+        rows.switchRevision()
+        assertEquals(rows.revision,f.session.previous)
+        assert(account.updated(disabled,account.credential(disabled).get,false))
+        assert(!account.enabled(disabled))
+        caught=Some(attempt(pieces,copy,token))
+      }
+    }
+    assert(caught.exists(_ eq refused))
+    assertEquals(f.read(snapshot),before)
+    refused
+  }
+
+  /** Memory and PostgreSQL register the held-maintenance cases today; the MongoDB and ClickHouse legs register them with their own search units. */
+  protected final def registerHeldMaintenance(withHook: ((String,String) => Unit,JointStore => Unit) => Unit): Unit = {
+    test("joined held restore preserves the exact publication") { fixture { f =>
+      val copy=heldCopy(f)
+      val target=copy.binding.target
+      val source=copy.source.header
+      val refused=intercept[RetrievalError] {
+        f.read((_,_,pieces,_) => pieces.publishedVectors(source.source,source.pin,0,1,ReadDeadline.StoreDefault)(copy.proof))
+      }
+      assertEquals(refused.code,"stale-claim")
+      val restored=f.write { (_,_,pieces,_) =>
+        val token=prepareRestore(pieces,copy)
+        val pin=pieces.restore(token)(Some(authority),copy.proof)
+        assertEquals(pin,ManifestPin(target.version,token.stage.id))
+        assertEquals(pieces.manifestHead(target.source).map(_.pin),Some(pin))
+        copy.source.header.copy(source=target.source,incarnation=target.incarnation,pin=pin)
+      }
+      f.readFromAnotherHandle { (_,_,pieces,_) =>
+        assertEquals(pieces.manifestHead(target.source).map(_.pin),Some(restored.pin))
+        checkHeld(pieces,restored,copy.source)
+      }
+    }}
+
+    test("held maintenance refuses foreign-thread and retained views") { fixture { f =>
+      val copy=heldCopy(f)
+      val token=f.write((_,_,pieces,_) => prepareRestore(pieces,copy))
+      val header=copy.source.header
+      val authorityCalls=new AtomicInteger
+      val proofCalls=new AtomicInteger
+      def observedAuthority: Option[ManifestAuthority] = { authorityCalls.incrementAndGet(); Some(authority) }
+      val observedProof: HeldProof = access => {
+        proofCalls.incrementAndGet()
+        access==HeldAccess.Export(header) || copy.proof.verify(access)
+      }
+      def rejectRead(view: RetrievalReads): Unit = {
+        intercept[IllegalStateException](view.publishedVectors(header.source,header.pin,0,1,ReadDeadline.StoreDefault)(observedProof))
+      }
+      def foreign(refuse: => Unit): Unit = {
+        val (_,result)=UploadHooks.started("held-maintenance-foreign-view")(refuse)
+        UploadHooks.outcome(result)
+      }
+      val readAgain=f.read { (_,_,pieces,_) =>
+        foreign(rejectRead(pieces))
+        checkHeld(pieces,header,copy.source)
+        () => rejectRead(pieces)
+      }
+      readAgain()
+      val writeAgain=f.write { (_,_,pieces,_) =>
+        def reject(): Unit = {
+          rejectRead(pieces)
+          intercept[IllegalStateException](pieces.beginRestore(copy.binding)(observedAuthority,observedProof))
+          intercept[IllegalStateException](pieces.restorePart(token,copy.part)(observedAuthority,observedProof))
+          intercept[IllegalStateException](pieces.sealRestore(token,copy.progress,0)(observedAuthority,observedProof))
+          intercept[IllegalStateException](pieces.restore(token)(observedAuthority,observedProof))
+        }
+        foreign(reject())
+        checkHeld(pieces,header,copy.source)
+        assertEquals(pieces.sealRestore(token,copy.progress,0)(Some(authority),copy.proof),SealProgress(copy.progress.next,true))
+        () => reject()
+      }
+      writeAgain()
+      assertEquals((authorityCalls.get(),proofCalls.get()),(0,0))
+      f.read { (_,_,pieces,_) =>
+        assertEquals(pieces.manifestHead(copy.binding.target.source),None)
+        assertEquals(pieces.stageStatus(token.stage).installed,None)
+      }
+    }}
+
+    test("caught false held proof rolls back the joined unit") { fixture { f =>
+      val refused=restoreRollsBack(f) { (pieces,_,token) =>
+        intercept[RetrievalError](pieces.restore(token)(Some(authority),_ => false))
+      }
+      assertEquals(refused.code,"stale-claim")
+    }}
+
+    test("caught post-restore hook refusal rolls back the joined unit") {
+      var afterRestore: () => Unit = () => ()
+      withHook((namespace,operation) => {
+        if(namespace==SessionProjection.piecesNamespace && operation=="restore") afterRestore()
+      }, f => {
+        restoreRollsBack(f) { (pieces,copy,token) =>
+          val target=copy.binding.target
+          val pin=ManifestPin(target.version,token.stage.id)
+          afterRestore=() => {
+            assertEquals(pieces.manifestHead(target.source).map(_.pin),Some(pin))
+            assertEquals(pieces.stageStatus(token.stage).installed,Some(pin))
+            throw new RestoreHookRefusal
+          }
+          intercept[RestoreHookRefusal](pieces.restore(token)(Some(authority),copy.proof))
+        }
+      })
+    }
+  }
 
   protected def await(latch: CountDownLatch): Unit =
     Check(latch.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS),"test","joint unit did not reach the barrier")
