@@ -97,7 +97,7 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
       val actual = lockedHeap(s)
       check(actual.identity == at.heap.identity && at.block >= 0 && at.block < at.heap.horizonBlocks && at.slot > 0 && at.slot <= 0xffff,kind,Refusal.SourceChanged)
       val record = found(s,Query(s"SELECT $intervalColumns FROM ONLY ${s.table(intervals)} WHERE ctid=?::tid",Seq(s"(${at.block},${at.slot})")),kind,Refusal.ManifestMismatch)(interval)
-      check(key(record) == k && order.intervalRetained(s,record),kind,Refusal.ManifestMismatch)
+      check(key(record) == k && order.intervalRetained(s,record,budget.charge),kind,Refusal.ManifestMismatch)
       Candidate(record,Vector.empty)
     } else {
       val id = firstId(entry.locator,kind)

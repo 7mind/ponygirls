@@ -15,9 +15,9 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
   import PostgresFrozenTransferPublicationOrder.*
 
   def partition(s: ReadSession, frozen: Frozen, kind: Kind): Partition = {
-    // All publications depend on at most one physical relation. The lazy observation is under the lock
-    // and is shared only within this checked read, including EOF and each dereference.
-    lazy val heap = lockedHeap(s)
+    // Each partition depends on at most one physical relation. Share the locked observation within
+    // this checked read only, including EOF and each dereference.
+    lazy val heap = lockedHeap(s,kind)
     index.partition(frozen,kind,relation => Option.when(heap.identity.relation == relation)(heap.identity))
   }
 
@@ -45,7 +45,7 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     else {
       requirePoints(s,kind)
       val step = kind match {
-        case Kind.Generation => generationCensus(s,before)
+        case Kind.Generation => generationCensus(s,before,p.dependencies)
         case Kind.Piece => pieceCensus(s,before)
         case _ => inventory(s,kind,before,p.dependencies,compare=true)
       }
@@ -217,7 +217,7 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
       }
       requireRead(candidates.size <= Bounds.Production.records,Refusal.Limit,kind)
       val entries = candidates.collect {
-        case (row,loc) if (if (compare) intervalObligation(s,row) else intervalRetained(s,row)) => single(kind,fixedParts(key(row)),loc)
+        case (row,loc) if (if (compare) intervalObligation(s,row) else intervalRetained(s,row,_ => ())) => single(kind,fixedParts(key(row)),loc)
       }
       val through = Frontier.At(mode,Address(Vector(Coordinate.Number(nextBlock+(if (compare) -1 else 1))),None),None,Some(heap))
       Step(before,through,entries,Vector.empty,Set(heap))
@@ -248,46 +248,100 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     Step(before,through,entries,Vector.empty,Set.empty)
   }
 
-  /** Head pointers and current jobs are independent roots. The remaining generation rows are historical
-    * selectable pins or retired identities; enumerate them without using the preparation classifier. */
-  private def generationCensus(s: ReadSession, before: Frontier): Step = {
+  /** Heads and queued jobs are roots. For versioned history the child cut supplies its parent;
+    * a terminal cut of a replaced lineage supplies its own pin. Flat history has no such root. */
+  private def generationCensus(s: ReadSession, before: Frontier, deps: Set[Heap]): Step = {
     val kind = Kind.Generation
     val sources = s.table("ch_sources"); val gens = s.table(generations); val staged = s.table(stages)
     val arm = before match {
       case Frontier.Start => Heads
       case Frontier.At(mode,_,None,None) if mode >= Heads && mode <= History => mode
+      case Frontier.At(FlatHistory,_,None,_) => return flatGenerationCensus(s,before,deps)
       case _ => throw TransferFailure(Refusal.JournalDivergence,Some(kind))
     }
-    val relation = arm match { case Heads => "ch_sources"; case Jobs => "ch_jobs"; case _ => generations }
-    val base = walk(s,relation,Vector("id"),before,arm,kind,Ask)(r => ids(uuid(r,1)))
+    val relation = arm match { case Heads => "ch_sources"; case Jobs => "ch_jobs"; case _ => lineageRows }
+    val column = if (arm == History) "generation" else "id"
+    val base = walk(s,relation,Vector(column),before,arm,kind,Ask)(r => ids(uuid(r,1)))
     val entries = base.flatMap { anchor =>
       val id = firstId(anchor,kind)
       arm match {
         case Heads =>
           val head = found(s,Query(s"SELECT published FROM ONLY $sources WHERE id=?",Seq(id)),kind)(r => Option(uuid(r,1)))
-          head.map { current =>
+          head.toVector.map { current =>
             val valid = one(s,Query(s"""SELECT NOT retired AND session_id=? AND
               NOT EXISTS (SELECT 1 FROM ONLY $staged WHERE generation=g.id) FROM ONLY $gens g WHERE id=?""",Seq(id,current)))(_.getBoolean(1))
             requireRead(valid.contains(true),Refusal.ManifestMismatch,kind)
             single(kind,Vector(Part.Id(id),Part.Id(current)),ids(current))
           }
-        case Jobs => jobStage(s,anchor).flatMap { selected =>
+        case Jobs => jobStage(s,anchor).toVector.flatMap { selected =>
           val g = firstId(selected,kind)
           val (session,flat,version,head) = found(s,Query(s"""SELECT g.session_id,g.lineage IS NULL AND NOT g.retired,g.lineage_version IS NOT NULL,s.published=g.id
             FROM ONLY $gens g JOIN ONLY $sources s ON s.id=g.session_id WHERE g.id=?""",Seq(g)),kind)(r => (uuid(r,1),r.getBoolean(2),r.getBoolean(3),r.getBoolean(4)))
           requireRead(!version && !head,Refusal.UnrepresentableStaging,kind)
-          Option.when(flat)(single(kind,Vector(Part.Id(session),Part.Id(g)),selected))
+          Option.when(flat)(single(kind,Vector(Part.Id(session),Part.Id(g)),selected)).toVector
         }
-        case _ =>
-          one(s,Query(s"""SELECT g.session_id FROM ONLY $gens g JOIN ONLY $sources s ON s.id=g.session_id
-            WHERE g.id=? AND s.published IS DISTINCT FROM g.id AND NOT EXISTS (SELECT 1 FROM ONLY $staged WHERE generation=g.id)""",Seq(id)))(uuid(_,1))
-            .map(session => single(kind,Vector(Part.Id(session),Part.Id(id)),anchor))
+        case _ => historicalCut(s,id)
       }
     }
     val through = base.lastOption.map(at(arm,_)).getOrElse {
-      if (arm == History) Frontier.End else at(arm+1,Address(Vector.empty,None))
+      at(if (arm == History) FlatHistory else arm+1,Address(Vector.empty,None))
     }
     Step(before,through,entries,Vector.empty,Set.empty)
+  }
+
+  private def historicalCut(s: ReadSession,id: UUID): Vector[Entry] = {
+    val k = Kind.Generation; val g = s.table(generations); val cuts = s.table(lineageRows)
+    val st = s.table(stages); val sources = s.table("ch_sources")
+    val (session,lineage,version,parent,isHead,unstaged) = found(s,Query(s"""SELECT v.session_id,v.lineage,v.lineage_version,c.parent,
+      src.published=v.id,NOT EXISTS (SELECT 1 FROM ONLY $st WHERE generation=v.id)
+      FROM ONLY $cuts c JOIN ONLY $g v ON v.id=c.generation JOIN ONLY $sources src ON src.id=v.session_id
+      WHERE c.generation=?""",Seq(id)),k,Refusal.ManifestMismatch) { r =>
+      (uuid(r,1),Option(uuid(r,2)),int(r,3),Option(uuid(r,4)),r.getBoolean(5),r.getBoolean(6))
+    }
+    version.toVector.flatMap { v =>
+      val root = lineage.getOrElse(throw TransferFailure(Refusal.ManifestMismatch,Some(k)))
+      requireRead(unstaged && (if (v == 0) root == id && parent.isEmpty else parent.nonEmpty),Refusal.ManifestMismatch,k)
+      val previous = parent.flatMap { idFromCut =>
+        val (valid,head) = found(s,Query(s"""SELECT p.session_id=? AND p.lineage=? AND p.lineage_version=?
+          AND NOT EXISTS (SELECT 1 FROM ONLY $st WHERE generation=p.id),src.published=p.id
+          FROM ONLY $g p JOIN ONLY $cuts c ON c.generation=p.id JOIN ONLY $sources src ON src.id=p.session_id WHERE p.id=?""",
+          Seq(session,root,v-1,idFromCut)),k,Refusal.ManifestMismatch)(r => r.getBoolean(1) -> r.getBoolean(2))
+        requireRead(valid,Refusal.ManifestMismatch,k)
+        Option.when(!head)(single(k,Vector(Part.Id(session),Part.Id(idFromCut)),ids(idFromCut)))
+      }
+      val next = if (v == Int.MaxValue) None else one(s,Query(s"""SELECT c.parent=? AND v.session_id=?
+        FROM ONLY $g v LEFT JOIN ONLY $cuts c ON c.generation=v.id WHERE v.lineage=? AND v.lineage_version=?""",
+        Seq(id,session,root,v+1)))(_.getBoolean(1))
+      requireRead(next.forall(identity),Refusal.ManifestMismatch,k)
+      previous.toVector ++ Option.when(next.isEmpty && !isHead)(single(k,Vector(Part.Id(session),Part.Id(id)),ids(id)))
+    }
+  }
+
+  /** A replaced flat publication can outlive its retirement receipt and has no lineage cut. Use the same
+    * bounded heap walk as intervals: independent of the preparation ID index and predicate, not of the heap. */
+  private def flatGenerationCensus(s: ReadSession,before: Frontier,deps: Set[Heap]): Step = {
+    val k = Kind.Generation
+    val current = lockedHeap(s,k)
+    val heap = deps.headOption.getOrElse(current)
+    requireRead(deps.size <= 1 && heap.identity == current.identity,Refusal.SourceChanged,k)
+    val block = before match {
+      case Frontier.At(FlatHistory,Address(Vector(),None),None,None) => 0L
+      case Frontier.At(FlatHistory,Address(Vector(Coordinate.Number(n)),None),None,Some(h)) if h == heap => n
+      case _ => throw TransferFailure(Refusal.JournalDivergence,Some(k))
+    }
+    if (block >= heap.horizonBlocks) Step(before,Frontier.End,Vector.empty,Vector.empty,Set(heap))
+    else {
+      enableSeeks(s)
+      val candidates = rows(s,flatHeapBlock(s,block))(r => uuid(r,1) -> uuid(r,2))
+      requireRead(candidates.size <= Bounds.Production.records,Refusal.Limit,k)
+      val entries = candidates.flatMap { (id,session) =>
+        val stageExists = one(s,Query(s"SELECT 1 FROM ONLY ${s.table(stages)} WHERE generation=?",Seq(id)))(_ => true).nonEmpty
+        val isHead = found(s,Query(s"SELECT published=? FROM ONLY ${s.table("ch_sources")} WHERE id=?",Seq(id,session)),k,Refusal.ManifestMismatch)(_.getBoolean(1))
+        Option.when(!stageExists && !isHead)(single(k,Vector(Part.Id(session),Part.Id(id)),ids(id)))
+      }
+      val through = Frontier.At(FlatHistory,Address(Vector(Coordinate.Number(block+1)),None),None,Some(heap))
+      Step(before,through,entries,Vector.empty,Set(heap))
+    }
   }
 
   /** A physical census obtains the locator, not eligibility. A real pinned version at the lower cut owns
@@ -310,16 +364,16 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     }
   }
 
-  def intervalRetained(s: ReadSession,row: Record.Interval): Boolean = {
+  def intervalRetained(s: ReadSession,row: Record.Interval,admitMeta: Long => Unit): Boolean = {
     val k = Kind.Interval
-    val root = generation(s,row.lineage,k)
-    val origin = if (row.lineage == row.origin) root else generation(s,row.origin,k)
+    val root = generation(s,row.lineage,k,admitMeta)
+    val origin = if (row.lineage == row.origin) root else generation(s,row.origin,k,admitMeta)
     if (row.since.isEmpty || root.retired) false // unpublished ranges; or a whole lineage retired by a rebuild
     else {
       requireRead(!origin.retired && origin.session == root.session && origin.lineage.contains(root.id) &&
         origin.version.exists(_ <= row.since.get) && root.lineage.contains(root.id) && root.version.nonEmpty,Refusal.InvalidInterval,k)
       row.stagedBy.foreach { id =>
-        val staged = generation(s,id,k)
+        val staged = generation(s,id,k,admitMeta)
         requireRead(!staged.retired && staged.session == root.session && staged.lineage.contains(root.id) &&
           staged.version.exists(_ <= row.since.get),Refusal.InvalidInterval,k)
       }
@@ -338,6 +392,7 @@ private[chronicle] object PostgresFrozenTransferPublicationOrder {
   private val Jobs = 3
   private val History = 4
   private val FlatPieces = 5
+  private val FlatHistory = 6
   private val Ask = 24
   def enableSeeks(s: ReadSession): Unit = {
     Sql.exec(s.connection,"SET LOCAL enable_seqscan=off")
@@ -380,6 +435,8 @@ private[chronicle] object PostgresFrozenTransferPublicationOrder {
     case Span.Parent(Identity.Fixed(k,parts),_) if kind == k && e == parentEntry(kind,e.locator) => Key(k,parts)
     case _ => throw TransferFailure(Refusal.ManifestMismatch,Some(kind))
   }
+  def flatHeapBlock(s: ReadSession,b: Long): Query = Query(s"""SELECT id,session_id FROM ONLY ${s.table(generations)}
+    WHERE ctid >= ?::tid AND ctid < ?::tid AND lineage_version IS NULL LIMIT ?""",Seq(s"($b,0)",s"(${b+1},0)",Bounds.Production.records+1))
   def heapBlock(s: ReadSession,b: Long): Query = Query(s"""SELECT $intervalColumns,
     split_part(trim(both '()' FROM ctid::text),',',2)::integer FROM ONLY ${s.table(intervals)}
     WHERE ctid >= ?::tid AND ctid < ?::tid LIMIT ?""",Seq(s"($b,0)",s"(${b+1},0)",Bounds.Production.records+1))

@@ -190,10 +190,10 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
     }
   }
 
-  /** Lock before observing the physical file, and keep it through the caller's range scan/dereference. Only
-    * this relation can contribute a physical dependency to the publication partitions. */
-  def lockedHeap(s: ReadSession): Heap = {
-    val table = s.table(intervals)
+  /** Lock before observing the physical file, and keep it through the caller's range scan/dereference. */
+  def lockedHeap(s: ReadSession,kind: Kind = Kind.Interval): Heap = {
+    val relation = if (kind == Kind.Generation) generations else intervals
+    val table = s.table(relation)
     Sql.exec(s.connection,s"LOCK TABLE ONLY $table IN ACCESS SHARE MODE")
     found(s,Query("""SELECT t.oid::bigint, CASE WHEN t.reltablespace=0 THEN d.dattablespace ELSE t.reltablespace END::bigint,
       pg_catalog.pg_relation_filenode(t.oid)::bigint,
@@ -203,7 +203,7 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
       JOIN pg_catalog.pg_am am ON am.oid=t.relam
       WHERE n.nspname=? AND t.relname=? AND t.relkind='r' AND t.relpersistence='p' AND am.amname='heap'
         AND NOT t.relrowsecurity AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhrelid=t.oid OR inhparent=t.oid)
-        AND pg_catalog.pg_relation_filenode(t.oid) IS NOT NULL""",Seq(s.schema,intervals)),Kind.Interval,Refusal.SourceLayout) { r =>
+        AND pg_catalog.pg_relation_filenode(t.oid) IS NOT NULL""",Seq(s.schema,relation)),kind,Refusal.SourceLayout) { r =>
       Heap(HeapFile(r.getLong(1),r.getLong(2),r.getLong(3)),r.getLong(4))
     }
   }
