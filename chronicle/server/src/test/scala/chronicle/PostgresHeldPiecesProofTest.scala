@@ -45,11 +45,9 @@ final class PostgresHeldPiecesProofTest extends HeldPiecesProofContract(Postgres
       Sql.exec(c,"UPDATE ch_generations SET lineage=NULL,lineage_version=NULL WHERE id=?",h.generation)
     }
     val ordinals=ties(a,h.generation); val s=proof(p,h.id,1); assertEquals(s.binding.source.lineage,None)
-    p.withSeal(s) { read =>
-      val pieces=(0 until 4).flatMap(read.pieces(_,1)).toVector
-      assertEquals(pieces.map(_.chunk.id),h.chunks.map(_.id.toString)); assertEquals(pieces.map(_.ordinal),ordinals.map(ponygirls.retrieval.HeldOrdinal.Legacy(_)))
-      assert(read.attributes(None,32).contains(SessionProjection.Keys.publishedTag.pair("tag1")))
-    }
+    val pieces=(0 until 4).flatMap(at => p.withSeal(s)(_.pieces(at,1))).toVector
+    assertEquals(pieces.map(_.chunk.id),h.chunks.map(_.id.toString)); assertEquals(pieces.map(_.ordinal),ordinals.map(ponygirls.retrieval.HeldOrdinal.Legacy(_)))
+    assert(p.withSeal(s)(_.attributes(None,32)).contains(SessionProjection.Keys.publishedTag.pair("tag1")))
   }}
   test("deleting the flat root's last slot cannot make a shorter apparently complete publication") { scenario(3,SpaceForm.Piece) { (_,h,a,p) =>
     db(a).transaction { c =>

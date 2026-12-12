@@ -41,7 +41,8 @@ private[chronicle] object HeldPiecesProof {
     case Proven(seal: Seal)
   }
   /** A borrow is valid only on its callback thread and until return. Import validation re-reads the sealed
-    * checkpoint and live fence when invoked. Export is not supported. Pages are immutable values; never
+    * checkpoint and live fence when invoked. Export is not supported. A borrow can materialize one page, then the caller must
+    * release it before reading another; live proof probes do not spend a page. Pages are immutable values; never
     * retain a database cursor or an executable proof to use in another transaction. */
   trait Reading extends HeldProof {
     def pieces(first: Int,rows: Int): Vector[RestorePiece]
@@ -83,7 +84,7 @@ private[chronicle] final class HeldPiecesProducer(store: HeldPiecesWork.Store) e
         k==StorageFailureClass.OutcomeUnknown || k==StorageFailureClass.Unavailable) =>
       val (source,before,after,answer)=transition.get
       val observed=try store.unit(session,false)(v => (v.subject(),v.checkpoint())) catch {
-        case NonFatal(read) => f.addSuppressed(read); throw f
+        case NonFatal(read) => if(read ne f) f.addSuppressed(read); throw f
       }
       if(observed==(source,after)) answer
       else if(observed==(source,before)) throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,f)
@@ -137,6 +138,8 @@ private[chronicle] final class HeldPiecesProducer(store: HeldPiecesWork.Store) e
     import ponygirls.retrieval.*
     val thread=Thread.currentThread(); var open=true
     def scope(): Unit = if(Thread.currentThread()!=thread || !open) throw new IllegalStateException("expired proof borrow")
+    var served=false
+    def onePage(): Unit = { scope(); Check(!served,"invalid","release the held borrow between pages"); served=true }
     def current(): Option[Subject.Ready] = { scope(); v.subject() match {
       case s @ Subject.Ready(b,meta,layout) if b==expected.binding && v.checkpoint().exists(r => r.done && r.omission.isEmpty &&
         r.basis==fingerprint(b,meta)+layout && seal(b,r)==expected) => Some(s)
@@ -148,11 +151,11 @@ private[chronicle] final class HeldPiecesProducer(store: HeldPiecesWork.Store) e
       work(new HeldPiecesProof.Reading {
         def verify(access: HeldAccess): Boolean = { scope(); expected.binding.fence.incarnation.live && access==HeldAccess.Import(expected.request) && current().nonEmpty }
         def pieces(first: Int,rows: Int): Vector[RestorePiece] = {
-          val b=requireCurrent().binding; Check(first>=0 && first<=b.count,"invalid","invalid proof offset")
+          onePage(); val b=requireCurrent().binding; Check(first>=0 && first<=b.count,"invalid","invalid proof offset")
           val page=v.pieces(b,first,bound(rows)); requireCurrent(); page
         }
         def attributes(after: Option[ProjectionAttribute],rows: Int): Vector[ProjectionAttribute] = {
-          val s=requireCurrent(); val n=bound(rows); val key=SessionProjection.Keys.publishedTag.key
+          onePage(); val s=requireCurrent(); val n=bound(rows); val key=SessionProjection.Keys.publishedTag.key
           val tags=after match {
             case Some(p) if p.key.value>key.value => Vector.empty
             case _ => v.afterTag(s.binding,after.filter(_.key==key).map(_.value.value),n)

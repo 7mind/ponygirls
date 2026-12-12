@@ -70,13 +70,17 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
         assertEquals(s.request.held.vectors.form,if(form==SpaceForm.Piece) ManifestVectorForm.Float32 else ManifestVectorForm.Float16)
         assertEquals(s.request.held.owners,Set(Owner)); assertEquals(s.request.held.admissionOwner,Some(Owner))
         assertEquals(s.request.held.chunkCount,want.size); assertEquals(s.request.held.contentDigest,content.digest)
-        p.withSeal(s) { read =>
-          assertEquals((0 until want.size by n).toVector.flatMap(at => read.pieces(at,n)),want)
-          val pairs=Iterator.unfold(Option.empty[ProjectionAttribute])(after => {
-            val page=read.attributes(after,n); page.lastOption.map(last => (page,Some(last)))
-          }).flatten.toVector
-          assertEquals(pairs,attributes)
+        assertEquals((0 until want.size by n).toVector.flatMap(at => p.withSeal(s)(_.pieces(at,n))),want)
+        val pairs=Iterator.unfold(Option.empty[ProjectionAttribute])(after => {
+          val page=p.withSeal(s)(_.attributes(after,n)); page.lastOption.map(last => (page,Some(last)))
+        }).flatten.toVector
+        assertEquals(pairs,attributes)
+        def digest(value: String): String = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+        val committed=attributes.foldLeft(digest("chronicle-held-pairs-v1")) { (before,pair) =>
+          import io.circe.Json
+          digest(Json.arr(Json.fromString(before),Json.fromString(pair.key.value),Json.fromString(pair.value.value)).noSpaces)
         }
+        assertEquals(s.pairs,Pairs(attributes.size,committed))
       }
       assertEquals(state(f,h),before); assertEquals(f.transitionJob(h.job.jobId),job)
     }
@@ -148,7 +152,7 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
     val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
     val child=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,6,Vector.empty,Vector.empty))))
     val a=f.startTransitionProfile(next)._1; val p=new HeldPiecesProducer(store(a)); val s=proof(p,line.session,2)
-    val actual=p.withSeal(s)(v => Vector(0,2,4).flatMap(v.pieces(_,2)))
+    val actual=Vector(0,2,4).flatMap(at => p.withSeal(s)(_.pieces(at,2)))
     assertEquals(actual.map(_.chunk.id),(0 until 6).map(i => ProblemPassages.pieceId(if(i<3) root.runId else child.runId,i.toLong).toString).toVector)
     assertEquals(actual.map(_.ordinal),(0 until 6).map(i => HeldOrdinal.Legacy(Some(i))).toVector)
   }}
@@ -175,6 +179,25 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
     val substituted=fresh.request.copy(target=t.copy(replaces=Some(StageToken(t.description.namespace,t.source,t.incarnation,t.version,UUID.randomUUID().toString))))
     p.withSeal(fresh) { read => assert(read.verify(HeldAccess.Import(fresh.request))); assert(!read.verify(HeldAccess.Import(substituted))) }
     stale(p.withSeal(fresh.copy(request=substituted))(_ => ()))
+  }}
+  test("a payload scan must release its borrow between pages") { scenario(3,SpaceForm.Piece) { (_,h,_,p) =>
+    val s=proof(p,h.id,1)
+    p.withSeal(s) { read =>
+      assertEquals(read.pieces(0,1).map(_.chunk.id),Vector(h.chunks.head.id.toString))
+      assertEquals(intercept[DomainError](read.pieces(1,1)).code,"invalid")
+    }
+    assertEquals(p.withSeal(s)(_.pieces(1,1)).map(_.chunk.id),Vector(h.chunks(1).id.toString))
+  }}
+  test("an unavailable fresh observation cannot hide the original unknown acknowledgement") { scenario(2,SpaceForm.Piece) { (_,h,a,p) =>
+    val real=store(a); val unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("connection remains unavailable"))
+    val broken=new HeldPiecesProducer(new HeldPiecesWork.Store {
+      def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A = {
+        if(writing) real.unit(id,true)(action)
+        throw unknown
+      }
+    })
+    assert(intercept[StorageFailure](broken.open(h.id)) eq unknown)
+    assertEquals(proof(p,h.id,1).binding.source.generation,h.generation)
   }}
   test("the import probe checks authority at invocation, not only at scope entry") { scenario(1,SpaceForm.Piece) { (f,h,_,p) =>
     create(f,h.id); val s=proof(p,h.id,1); val target=s.binding.fence.target.get

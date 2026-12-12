@@ -457,7 +457,7 @@ value, in canonical distinct pair order. A lost acknowledgement is resolved only
 prior or proposed record **and** the live observation; a mixed result stays unknown. Stable invalid source
 evidence ends that attempt with a named omission; a busy or unavailable store does not. A different
 publication or fence can be proved from the beginning. An unused row can remain after a tombstone; a
-fresh borrow will not validate it, and reopening an absent or same-space source reclaims it. A sealed borrow is local to the callback and thread. It checks the
+fresh borrow will not validate it, and reopening an absent or same-space source reclaims it. A sealed borrow is local to the callback and thread and serves at most one page. It checks the
 seal against the live generation, owner, target, preference epoch, index life and complete expected head
 (including metadata) on use. A target created after the seal invalidates it, even at the same epoch with
 no head. The future restore writer must create under its own authority **before** its proof or prove again.
@@ -475,7 +475,8 @@ in physical block ranges; the open-interval index alone cannot establish absence
 lineages. A physical rewrite invalidates the locator. Each payload page addresses at most 128 slots; a 1 MiB
 working budget on JSON size plus component/framing allowance cuts a shorter prefix, with one large item on its
 own. This is not a new publication count limit. Memory holds the archive lock for one unit, uses the realized
-version's slots, and keeps an immutable set of seen IDs until seal or omission. Memory has no independently
+version's slots, and keeps an immutable set of seen IDs until seal or omission. Its predecessor-version lookups may
+scan version headers, but do not copy the archive or materialize other publications. Memory has no independently
 nullable tie column or flat pre-lineage writer. The stores' internal proof is not portable transfer authority.
 
 The held-proof migration creates only its checkpoint relation, once under the file-derived lifecycle marker.
