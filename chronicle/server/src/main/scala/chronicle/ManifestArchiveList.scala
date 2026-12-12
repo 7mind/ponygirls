@@ -19,14 +19,22 @@ private[chronicle] object ManifestArchiveList {
   }
 
   def execute(joined: Joined,prepared: Prepared,vectors: List[ArchiveVector],budget: ReadBudget): ArchiveResult = {
+    val selected=selection(prepared.page,prepared.calls,vectors)
+    joined.joined(prepared.reader,prepared.page,budget)(snapshot => selected(snapshot).page)
+  }
+
+  /** For the Statements route of cards: keep its preflight page and use its already-open snapshot. */
+  def selection(page: Page,vectors: List[ArchiveVector]): Snapshot => Selection =
+    selection(page,ManifestArchiveRules.calls(page),vectors)
+
+  private def selection(page: Page,calls: Calls,vectors: List[ArchiveVector]): Snapshot => Selection = {
     val supplied=vectors.iterator.map(v => v.operand -> v.values).toMap
-    val raw=prepared.embeddings.map(text => text -> supplied.getOrElse(text,
+    val raw=page.embeddings.map(text => text -> supplied.getOrElse(text,
       throw DomainError("unavailable","query embedding unavailable")))
-    joined.joined(prepared.reader,prepared.page,budget) { snapshot =>
+    snapshot => {
       val fields=snapshot.fields
-      if(prepared.page.parsed.terms.isEmpty) fields.browse()
+      if(page.parsed.terms.isEmpty) Selection(fields.browse(),Map.empty)
       else {
-        val calls=prepared.calls
         val windows=snapshot.windows
         val compared=windows.fold(Map.empty[String,List[Double]]) { capable =>
           val (form,dimensions)=capable.standing
@@ -46,7 +54,7 @@ private[chronicle] object ManifestArchiveList {
           val capable=windows.getOrElse(throw DomainError("internal","missing archive semantic standing"))
           capable.rank(window,ids.get(window.fields),compared(window.text)).refs.iterator.map(Candidate(window.index,_))
         }.toVector
-        fields.finishList(Facts(words,candidates)).page
+        fields.finishList(Facts(words,candidates))
       }
     }
   }
