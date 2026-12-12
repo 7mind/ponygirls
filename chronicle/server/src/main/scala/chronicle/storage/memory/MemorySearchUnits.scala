@@ -99,6 +99,11 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       }
     }
 
+  private[memory] def heldProofUnit[A](session: java.util.UUID)(work: (RetrievalReads,MemoryHeldPiecesJournal) => A): A =
+    archive.committed { scopedRows { (joint,scope) =>
+      work(scope.reads(joint.view(pieces)),new MemoryHeldPiecesJournal(joint,state.heldProof,session))
+    }}
+
   private[memory] def readCandidate[A](work: (PublicationPieces,RetrievalReads,
     PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = archive.committed {
     scopedRows { (joint,scope) =>
@@ -171,6 +176,7 @@ private[chronicle] object MemorySearchUnits {
     import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
     private[MemorySearchUnits] val rows=new MemoryRetrieval.Rows
     private[MemorySearchUnits] val preparation=rows.cell(MemoryPiecesPreparation.State.empty)
+    private[MemorySearchUnits] val heldProof=rows.cell(Map.empty[java.util.UUID,(HeldPiecesWork.Row,Set[java.util.UUID])])
     // Derived from the archive's preferences under its lock, at entry and on preference writes. Enablement
     // and groups are admission facts, not inputs to Manifest's consent check.
     private[MemorySearchUnits] val policy=rows.cell(ManifestPolicy(OwnerPolicy(false,0L),Map.empty))
