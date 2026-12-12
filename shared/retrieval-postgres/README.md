@@ -676,6 +676,12 @@ exhausted the 30 s allowance and refused `unavailable/deadline-exceeded`. Neithe
 The thresholds select routes, not a latency guarantee or a plan speedup. Neither the timing nor the synthetic
 overlap establishes production ANN recall.
 
+Completeness is checked before exclusions and grouping, not by comparing final page lengths. In the 125,000-slot
+cell restricted to 5,000 IDs, the old ANN and budgeted exact routes both filled their 1,000-slot legs in one
+repeatable snapshot, but grouped into 907 and 901 sources respectively (worktree evidence:
+`.local/evidence-plans/measure-large.WCPYst/125000_5000/run.log`). A deep page follows the exact window on the exact
+route; its length is not tied to ANN's groups. That deep page was not separately measured.
+
 ### Operating the Manifest vector index
 
 The entries graph avoids indexing a large group of byte-identical stored vectors as separate HNSW nodes. For

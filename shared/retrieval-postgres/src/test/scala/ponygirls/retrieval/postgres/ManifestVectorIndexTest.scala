@@ -321,13 +321,20 @@ class ManifestVectorIndexTest extends munit.FunSuite {
       assertEquals(phases,Vector("exact"))
       assertEquals(read(approx,restricted,short=false),expected)
       assertEquals(phases,Vector("count","index","ann","finish"))
+      val deep=restricted.copy(page=RankPage.Page(1,2))
+      val exactPage=read(exact,deep)
+      assertEquals(exactPage,expected.copy(refs=List(words)))
       for((handle,expectedPhases) <- List(selective -> selectivePhases,rescue -> rescuePhases)) {
         assertEquals(read(handle,restricted),expected)
         assertEquals(phases,expectedPhases)
         assertEquals(read(handle,restricted.copy(page=RankPage.Page(0,1))),expected.copy(refs=List(first,second)))
         assertEquals(phases,expectedPhases)
+        assertEquals(read(handle,deep),exactPage)
+        assertEquals(phases,expectedPhases)
       }
       assertEquals(intercept[RetrievalError](read(approx,restricted)).reason,Some(UnavailableReason.Incomplete))
+      assertEquals(phases,rescuePhases.dropRight(1))
+      assertEquals(intercept[RetrievalError](read(approx,deep)).reason,Some(UnavailableReason.Incomplete))
       assertEquals(phases,rescuePhases.dropRight(1))
       for(cancelWider <- List(false,true)) {
         phases=Vector.empty
@@ -380,6 +387,8 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         assertEquals(phases,expectedPhases)
         val includingMissing=restricted.copy(restriction=Some(RankRestriction.of(restricted.restriction.get.values+"outside")))
         assertEquals(intercept[RetrievalError](read(handle,includingMissing)).reason,Some(UnavailableReason.Incomplete))
+        assertEquals(phases,expectedPhases)
+        assertEquals(intercept[RetrievalError](read(handle,includingMissing.copy(page=deep.page))).reason,Some(UnavailableReason.Incomplete))
         assertEquals(phases,expectedPhases)
       }
       drop(c)
