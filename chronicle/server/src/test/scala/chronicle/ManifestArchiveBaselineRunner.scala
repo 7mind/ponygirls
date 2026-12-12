@@ -52,18 +52,26 @@ private[chronicle] object ManifestArchiveBaselineRunner {
   private def array(values: Iterable[Json]): Json = Json.fromValues(values)
   private def emit(json: Json): Unit = println(s"archive-baseline ${json.noSpaces}")
 
+  enum Door { case Legacy, Shared }
   final case class Observation(answer: Answer,lookups: List[String],charges: List[Long])
+  final case class Step(label: String,surface: Surface,query: ArchiveQuery,reader: String,deployment: String,observation: Observation)
 
-  final class Driver(caseName: String,backend: Backend,corpus: Corpus,request: Request) {
+  final class Driver(caseName: String,backend: Backend,corpus: Corpus,makeRequest: Backend => Request,side: Door,observe: Step => Unit) {
+    private val request = makeRequest(backend)
+    def under(store: Backend): Driver = new Driver(caseName,store,corpus,makeRequest,side,observe)
     private var order = 0
     private val maximumRequests = 160
+    private val occurrences = scala.collection.mutable.Map.empty[(String,Surface),Int]
     private def header(label: String): List[(String,Json)] = List("case" -> text(caseName),"step" -> text(label),
-      "backend" -> text(backend.name),"vectorForm" -> text(backend.form.toString))
+      "backend" -> text(backend.name),"door" -> text(side.toString),"deployment" -> text(backend.config.profile),
+      "vectorForm" -> text(backend.form.toString))
 
     def apply(label: String,surface: Surface,q: ArchiveQuery,reader: String="a",vectors: Vectors=defaultVectors,
         admission: ReadAdmission=ReadAdmission.unlimited): Observation = {
       order += 1
       require(order<=maximumRequests,"unbounded archive fixture walk")
+      val occurrence = occurrences.getOrElse((label,surface),0)+1
+      occurrences((label,surface)) = occurrence
       val looked = List.newBuilder[String]
       val attempts = List.newBuilder[Long]
       val charged = List.newBuilder[Long]
@@ -71,8 +79,9 @@ private[chronicle] object ManifestArchiveBaselineRunner {
       val budget = if(surface==Surface.Table) ReadBudget.unrestricted else ReadBudget.admitted(new ReadAdmission {
         def consume(size: Long): Unit = { attempts += size; admission.consume(size); charged += size; () }
       })
-      val (answer,traffic) = backend.traffic.measured(request(surface,reader,q,budget,lookup))(_.toOption.map(_.page.rows.map(_.head.id).toSet))
+      val (answer,traffic) = backend.traffic.measured(side==Door.Shared)(request(surface,reader,q,budget,lookup))(_.toOption.map(_.page.rows.map(_.head.id).toSet))
       val used = looked.result(); val charges = charged.result()
+      // A diagnostic of the expression after execution, not a preplanner for either door.
       val route = Try(ArchiveExpression.parse(q.expression)).toOption.map { parsed =>
         if(surface==Surface.Table) "list"
         else ArchiveClauses.route(q,parsed) match {
@@ -94,11 +103,14 @@ private[chronicle] object ManifestArchiveBaselineRunner {
           "evidence" -> array(result.evidence.map(e => Json.obj("id" -> text(e.sessionId.toString),
             "places" -> array(e.matches.map(Wire.encode(ArchiveSourceMatch.codecJson,_)))))))
       })
-      emit(Json.fromFields(header(label)++List("request" -> number(order),"surface" -> text(surface.toString),
+      emit(Json.fromFields(header(label)++List("request" -> number(order),"occurrence" -> number(occurrence),"surface" -> text(surface.toString),
         "expression" -> string(q.expression),"sort" -> text(q.sort.toString),"direction" -> text(q.direction.toString),
-        "limit" -> number(q.limit),"reader" -> text(reader),"route" -> route.fold(Json.Null)(text),"replay" -> cursor(q.cursor),
+        "limit" -> number(q.limit),"preferRelevance" -> Json.fromBoolean(q.preferRelevance),"reader" -> text(reader),
+        "routeByExpression" -> route.fold(Json.Null)(text),"replay" -> cursor(q.cursor),
         "vectorsRequested" -> array(used.map(string)),"admissionAttempts" -> array(attempts.result().map(number)),"admitted" -> array(charges.map(number)),"answer" -> body,"traffic" -> traffic)))
-      Observation(answer,used,charges)
+      val observation = Observation(answer,used,charges)
+      observe(Step(label,surface,q,reader,backend.config.profile,observation))
+      observation
     }
 
     def fixture(): Unit = emit(Json.fromFields(header("fixture") :+ ("roles" -> array(corpus.all.map { p =>
