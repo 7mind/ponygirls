@@ -1685,7 +1685,9 @@ its last directory entry; acknowledgement clears the ticket and keeps the ID fen
 sufficient. A never-reserved ID or an ID proven not submitted may be claimed. A naming block that the engine or the writers' queue
 refused (`lease-ended`, an admission refusal, a conflict, a deadline or a layout or availability failure: the engine
 documents that nothing of such a unit exists) settles its IDs as `Failed`, which age out; a failure after the commit
-(a caller's hook) does not settle anything. A `Pending` row in `ch.fileobject`
+(a caller's hook) does not settle anything. Where the settling unit itself is refused (the same queue is still full,
+the server still unavailable), the IDs stay `Pending` although the refusal was definite, exactly as after an
+interruption between reserving and settling. A `Pending` row in `ch.fileobject`
 quarantines the ID even after seven days: check its key and `owner.length` to identify the object and its bytes.
 This can retain one prepared object per unresolved file delta. If such a block lands late on an already purged
 source, its name is confirmed: the scan puts the source's queue marker back (`ch.purgeq`, body the owner from the
