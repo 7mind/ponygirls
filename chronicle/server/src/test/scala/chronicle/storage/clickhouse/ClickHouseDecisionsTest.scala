@@ -418,6 +418,9 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     val generation = generationOf(old, first.sessionId, id)
     old.writing { view =>
       view.delete(ChronicleKinds.LVer.name, ChronicleKinds.LVer.key(generation.lineage, 0))
+      Points.kinds.foreach(lane => view.delete(ChronicleKinds.LSeg.name, LSegRow.key(Segment(id, lane, 0, (0, 0L), Points.Open, id, Segment.Open))))
+      val source = SrcRow.value(view.get(SrcRow.kind.name, SrcRow.kind.key(first.sessionId)).get)
+      view.put(SrcRow.row(source.copy(published = Some(PublishedGeneration.Flat(id, generation.revision)))))
       view.put(GenRow.row(generation.copy(version = None)))
       val checkpointKey = CkptRow.key(published.jobId, published.runId, IndexingStage.Annotation, 5, 0)
       val checkpoint = view.get(CkptRow.kind.name, checkpointKey).map(CkptRow.value).get
