@@ -17,7 +17,7 @@ import ponygirls.retrieval.lexical.LexicalRule
 /** Checked logical source data exercises the default importer, not PostgreSQL sealing or cutover. */
 final class PostgresToMongoStoreImportTest extends ServerSuite {
   import MongoTransferPublicationImportInput.*
-  import MongoTransferRegistryImportFixtures.{pages, refused, timed, until}
+  import MongoTransferRegistryImportFixtures.{frames, pages, refused, timed, until}
   import Pair.Wide
 
   private val owner = config.users.head.id
@@ -163,8 +163,12 @@ final class PostgresToMongoStoreImportTest extends ServerSuite {
             _ <- Pair.fill(t, r, Wide, partial)
           } yield () }
           verified <- reopen.use { t =>
-            t.exporting(Wide)(_.fileWindow(file, 0L, utf8(currentRequest.files.head.content).size))
-              .map(bytes => assertEquals(bytes, utf8(currentRequest.files.head.content))) *> Pair.verify(t, slice, Pair.Single)
+            t.exporting(Pair.Single) { view => for {
+              read <- ReadbackWitness.scan(slice.manifest, view, Pair.Single)
+              _ <- Kind.values.toVector.traverse_(kind => pages(view, kind).map(rows => assertEquals(frames(rows), frames(slice.rows(kind)))))
+              raw <- view.fileWindow(file, 0L, utf8(currentRequest.files.head.content).size)
+              _ <- IO(assertEquals(raw, utf8(currentRequest.files.head.content)))
+            } yield read }.flatMap(t.verifyAt(r, _))
           }
           retired <- pair.source.retire(r, verified)
           _ <- reopen.use(_.complete(verified, retired, None))

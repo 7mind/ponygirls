@@ -90,6 +90,7 @@ final class MongoTransferWorkImportTest extends ServerSuite {
             ready <- until(committed, pair.source, slice.reservation, Wide, midway)(_ => false)
             finalHandle <- reopen
             _ <- finalHandle.journal(slice.reservation).map(p => assertEquals(p, ready))
+            _ <- finalHandle.exporting(Single)(_.validateClosure)
             verified <- Pair.verify(finalHandle, slice, Single)
             _ <- IO {
               assertEquals(db.rows(stage), Vector.empty)

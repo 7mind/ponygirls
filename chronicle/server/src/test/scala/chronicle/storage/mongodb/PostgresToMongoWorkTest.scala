@@ -86,6 +86,7 @@ final class PostgresToMongoWorkTest extends ServerSuite {
             slice = Pair.Slice(source, manifest, Reservation(read.frozen, manifest.root), small)
             staged <- Pair.copy(target, slice, Wide)
             _ <- Pair.fill(target, slice.reservation, Wide, staged)
+            _ <- target.exporting(Single)(_.validateClosure)
             _ <- Pair.verify(target, slice, Single)
           } yield () }.unsafeRunSync()
         }
