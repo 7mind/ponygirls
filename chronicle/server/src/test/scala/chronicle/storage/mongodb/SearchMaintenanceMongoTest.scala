@@ -1,0 +1,5 @@
+package chronicle.storage.mongodb
+
+import chronicle.SearchMaintenanceContract
+
+final class SearchMaintenanceMongoTest extends SearchMaintenanceContract(ManifestArchiveMongoDoorAdapter)
