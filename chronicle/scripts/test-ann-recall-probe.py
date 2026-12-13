@@ -672,7 +672,7 @@ def checked():
         refused(f'{EMPTY}, who has no session: the run is refused, the owners having no vector in the space yet', run, DATA / 'empty.json', 'ABORTED', 'no vector in the embedding space yet')
         check(f'{EMPTY}: refused before any scan', not any(DISTANCE in text or BLOCK_RANGE in text for text in statements), f'{len(statements)} statements')
         run, statements, result = measure(log, 'pass-bound', READER, 'on', '--queries-from', str(DATA / 'baseline.json'), '--exact-seconds', '0.001')
-        refused('a bound of the exact pass below its projection ends the run after the first block range, with the projection', run, DATA / 'pass-bound.json',
+        refused('an --exact-seconds below the projection that follows the first block range ends the run there, with the projection', run, DATA / 'pass-bound.json',
                 'ABORTED', 'exact pass', 'range 1 of 16')
         check('after the first block range nothing more of the vector table is read', len([text for text in statements if BLOCK_RANGE in text]) == 1,
               f'{len([text for text in statements if BLOCK_RANGE in text])} statements of a block range')

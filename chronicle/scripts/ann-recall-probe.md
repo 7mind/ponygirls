@@ -18,8 +18,12 @@ product's searches do, so the ANN legs and the exact scan see one snapshot. The 
 - Every statement inside the transaction runs with `statement_timeout` = min(`--statement-seconds` (default 300), the
   budget left). None starts once the budget is gone.
 - `idle_in_transaction_session_timeout` (`--idle-seconds`, default 60) is set as a backstop against a stalled client.
-- `lock_timeout` (`--lock-seconds`, 5) is set.
+- `lock_timeout` (`--lock-seconds`, 5) is set: a statement that waits for a lock for longer ends the run, as the other
+  limits do.
 - On PostgreSQL ≥ 17, `transaction_timeout` = the budget is set as well.
+- Each of the four is sent in whole milliseconds, and PostgreSQL reads 0 as no limit: a value below 0.001 of
+  `--max-seconds`, `--statement-seconds`, `--lock-seconds` or `--idle-seconds` is refused before anything is sent
+  (exit 1).
 - The values in force are recorded in the output (`limits`).
 
 **Budgets.** It aborts with nothing reported (exit 2, `ABORTED …`, rolled back, no file written) when any of these is
@@ -30,13 +34,19 @@ exceeded:
 - more than `--max-short` legs (default 5) return fewer than 100 rows (each would need its own exact scan);
 - in a `text` space: the seconds projected for the exact pass's read of the vector table, after its first block range,
   are above the budget left, or above `--exact-seconds` where that is given ("Exact scan" below);
-- a timeout fires. Where it fires in a leg or in a block range of a `text` space, the message says how far the run
-  was.
+- a limit ends a statement or the transaction: the statement's, the wait for a lock, the transaction's, the idle one.
+  Where it does so in a leg or in a block range of a `text` space, the message says how far the run was.
 
 In a `text` space a reader whose owners have no vector in the space yet is refused the same way, before any scan
 ("Stored form" below).
 
-**Vacuum.** The snapshot holds back vacuum for at most `--max-seconds`.
+**Vacuum.** On PostgreSQL 17 and later the snapshot holds back vacuum for at most `--max-seconds`: the transaction
+has that limit of its own (`transaction_timeout`), and the server ends it there whatever the client does. Below 17,
+and under `--no-transaction-timeout`, the transaction has no limit of its own. What bounds it there: no statement
+starts once the budget is gone, and none runs past it; and after the last statement the transaction stays open while
+the client computes the result (the credits, the bootstrap, the turnover), for at most `--idle-seconds` more, where
+the server ends the session. So there the snapshot is held for the budget at most and, after the last statement, for
+`--idle-seconds` at most beyond it.
 
 **Connection.** It uses libpq's environment (`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, a `.pgpass` or `PGSERVICE`) or
 `--dsn`. It never reads or prints a credential. A read-only role that can read the `ch_*` tables suffices; for a `text`
@@ -47,6 +57,36 @@ bound parameters).
 line) has counts, seconds, the settings, the reader's id and the ids of the profile and of the embedding space: no id
 of a session, of a piece or of another account, no text and no vector. An error of the database that the probe does
 not expect is printed as PostgreSQL words it.
+
+**What the database's own log can hold.** PostgreSQL logs the text of a statement that fails or that a limit cancels
+(`log_min_error_statement`, `error` by default), and the text of other statements where it is told to: all of them
+(`log_statement`), those that take long (`log_min_duration_statement`), or a sample (`log_min_duration_sample` with
+`log_statement_sample_rate`, `log_transaction_sample_rate`).
+- **In a `text` space no statement of the probe has a vector, or an id of a piece, of a session or of another account,
+  in its text.** A query's vector, the batch of the queries' vectors and of their bounds that the exact pass sends with
+  each block range, and the ids of the pieces whose cohort and content the diagnostics read are bound parameters
+  (`psql`'s `\bind`), as the service's driver sends a search's vector. A statement's text has the reader's id, the
+  space's id and the names of its two tables and of its index, which are made of it, the dimensions, and numbers of
+  blocks and of rows.
+- The values of the parameters are another matter, and the deployment's. With one of the settings above,
+  PostgreSQL logs a statement's parameters beside its text unless `log_parameter_max_length` is 0 (it is -1 by default:
+  in full). **A deployment that logs statements with their parameters records the probe's query vectors as it records
+  those of the service's searches**, which arrive the same way. For a statement that fails or is cancelled, the
+  parameters are logged where `log_parameter_max_length_on_error` is not 0; in a `text` space the probe sets it to 0
+  for its transaction, whatever the role's default, so a failed statement of the probe is logged without them.
+- **In a `piece` space the probe's statements hold their query vectors, and the diagnostics' the pieces' ids, in their
+  text**, as they did before the probe knew the form `text`: where a statement of such a run fails or is cancelled, or
+  where statements are logged, the log has them.
+
+The settings to read before a run, as the role of the run:
+
+```
+PGSERVICE=chronicle-ro psql -XAtc "SELECT name, setting FROM pg_settings WHERE name IN ('log_statement',
+    'log_min_duration_statement', 'log_min_duration_sample', 'log_statement_sample_rate', 'log_transaction_sample_rate',
+    'log_parameter_max_length', 'log_parameter_max_length_on_error', 'log_min_error_statement') ORDER BY name"
+```
+
+A module that logs statements itself (`auto_explain`, `pgaudit`) has settings of its own, which this does not show.
 
 ## What it measures
 **Stored form.** The probe measures one embedding space: the space of the profile that the reader's owner target
@@ -67,12 +107,26 @@ names no form, and every space of it is of the form `piece`.
 A result names its form (`form`). A result that was written before the forms names none and is of the form `piece`.
 
 **During a change of the embedding model** two spaces hold pieces that the reader may see. The probe measures the one
-space, as its leg would search it at that moment: the target's, which is the new one, or the one that `--space` names
-(a left space of the form `piece` by the statements of that form). In a `text` space it counts the reader's admitted
-sessions by the embedding space of their published generation, says on the screen how many are published under another
-space (`m of n admitted sessions are published under another embedding space: this leg does not search them`), and
-records the two counts (`admittedSessions`). It refuses nothing for them: such a run measures an index that is still
-being filled, and a later run of the same queries finds more visible pieces ("Growth" below). Where the owners whose
+space: the target's, which is the new one, or the one that `--space` names (a left space of the form `piece` by the
+statements of that form). It sends the leg's statement over that space as the space is at that moment.
+
+**That is not always what a search returns at that moment.** A search by meaning asks what the index shows the
+reader of the change (`IndexProfiles.semantic`) before it sets the scan's settings and before it sends a leg. While
+one of the sessions that the index shows the reader waits to be embedded again as it stands, the service refuses
+that reader's search by meaning (`embedding-change`) and sends no leg at all. Such a session is published under another
+embedding space, its owner's target is the deployment's profile, the job of its head revision under that profile is
+queued or running, what is published is of that revision, and no retry has taken the job since it was queued. The
+probe has no such condition: in that state it measures the leg's statement, which the service will send again once
+no session waits so, over an index that is still being filled, and not what a search returns then. A later run of
+the same queries finds more visible pieces ("Growth" below).
+
+In a `text` space the probe counts the reader's admitted sessions by the embedding space of their published
+generation, says on the screen how many are published under another space (`m of n admitted sessions are published
+under another embedding space: this leg does not search them`), and records the two counts (`admittedSessions`).
+**That count is not the service's count of pending sessions.** It has every admitted session that is published
+under another space. The service counts as pending only those that wait as above, and searches beside the others (a
+session whose job has failed or was retried, or whose head is newer than what is published); the probe reads no
+job. The probe refuses nothing for either. Where the owners whose
 sessions the reader may search have no vector in the space yet, there is nothing to measure, and the probe says so
 and ends before any scan: `ABORTED (rolled back, nothing measured): the owners whose sessions <reader> may search have
 no vector in the embedding space yet …`, exit status 2.
@@ -84,7 +138,10 @@ embedding model.
 - In a `text` space: of the reader's visible texts, each text once. A visible text is a text of an owner to which at
   least one visible piece refers; the N with the smallest `md5(seed || ':' || owner || ':' || key)` are taken. A text
   is not drawn once for each piece that holds it: an entry of the index is a text; a text of m pieces drawn m times
-  would be m equal queries; and for a query on a text of k or more pieces recall@k is 1 by that text's own pieces.
+  would be m equal queries; and for a query on a text of k or more pieces recall@k is 1 by that text's own pieces
+  wherever the leg returns them. It does not always: a leg can leave the query's own text out (in strict order an
+  entry that the walk finds after a farther one is left out, and a walk can end before it reaches the entry), and
+  the pieces that it did not return are not credited.
   So the values of the two forms are not one measure: a `piece` run asks with a random visible piece, a `text` run
   with a random visible text.
 - The baseline **saves the vectors** (with their source row ids, in a `text` space with each text's owner and key,
@@ -192,21 +249,32 @@ lookups a piece, which is why the service ranks exactly only a set of a bounded 
   distance, because the leg's pieces are visible ones. Then it reads the kept texts' visible pieces through the
   references' index, by the leg's own predicate: of each text its first 100 in the order of equal distances (a text's
   pieces have one distance).
-- **The read is cut into 16 block ranges of the table, each a statement of its own**, so that no statement is the whole
-  pass, and each runs under min(`--statement-seconds`, the budget left).
+- **The read is cut into up to 16 block ranges of the table, each a statement of its own**, so that no statement is
+  the whole pass, and each runs under min(`--statement-seconds`, the budget left). There are 16 where the table has
+  16 blocks or more, and as many as it has blocks where it has fewer (one for an empty table). The pass is for the
+  queries whose leg returned 100 pieces or more: where every leg is shorter there is no pass, and no range is read.
 - **After the first range, and before the rest is read, the screen has one line**: the table's size, the texts of the
-  reader's owners, the distances a text, the range's seconds, the seconds projected for the other fifteen and the
+  reader's owners, the distances a text, the range's seconds, the seconds projected for the other ranges and the
   budget left. Where the projection is above the budget left, the probe ends there: `ABORTED …`, exit 2, no file,
-  and nothing more of the table is read. `--exact-seconds S` is a bound of the pass's own: the probe ends the same way
-  where the first range and the projection together are above S (default: the budget left alone). The projection
-  takes each of the other ranges for as long as the first. Where the texts of the reader's owners are not spread
-  evenly over the table it is too small or too large; the statement limit and the budget bound the pass all the same.
+  and nothing more of the table is read. The projection takes each of the other ranges for as long as the first.
+  Where the texts of the reader's owners are not spread evenly over the table, or the first range was in the cache
+  and the others are not, it is too small or too large.
+- **`--exact-seconds S` is a limit for that projection, and for nothing else** (default: the budget left alone): the
+  probe ends the same way where the first range's seconds and those projected for the others are together above S.
+  It ends no pass that goes on for longer than was projected: after the projection, a range is ended by the
+  statement limit or by the budget, and by nothing of S. A table of one range has no projection, and S does nothing
+  there.
 - A leg shorter than 100 pieces gets an exact ranking from the sessions' side: every visible piece's distance, by the
-  vector that its reference names, sorted by the database. It reads every visible piece once, with two lookups each,
-  and there are at most `--max-short` of them.
+  vector that its reference names, sorted by the database. It is one join, of the visible pieces with their
+  references and with the vectors that those name, and its plan is the planner's, not the probe's. It reads the
+  search rows of every admitted session, and for the join at most the space's reference table and its vector table
+  whole (the planner may instead fetch a reference and a vector by their keys for each visible piece, as it did on
+  the check's archive); it computes one distance a visible piece and sorts them all. What bounds it whatever the
+  plan is the statement limit and the budget, as for every statement. There are at most `--max-short` such rankings
+  in a run.
 - `--verify-exact N` holds the two equal for the first N queries: the read of the vector table against the ranking
-  from the sessions' side, which follows each piece's own reference whatever its owner (development; N readings of
-  every visible piece).
+  from the sessions' side, which follows each piece's own reference whatever its owner (development; N more such
+  rankings).
 
 **recall@k** (k = 10, 100):
 - The leg's candidates are taken in the product's order: the product reranks them by original-vector distance, then
@@ -221,9 +289,22 @@ lookups a piece, which is why the service ranks exactly only a set of a bounded 
   the check of the leg's text, above, and by nothing in a measurement.
 
 **Limits.**
-- It measures the first pass only. From L5 on, a short first pass triggers the product's second pass; the probe reports
-  the number of short legs. A leg in strict order can give fewer pieces than the reader has even where its walk
-  reaches the whole index: an entry that the walk finds after a farther one is left out.
+- It measures the first pass only. What the service does after a first pass is not measured, and the condition for
+  it is not the probe's: **two conditions are called short, and they are not one.**
+  - The probe's: a leg that returned fewer than 100 rows (the largest k). Its 100th distance does not exist to bound
+    the exact scan, so its exact list comes from a scan of its own. The probe reports the number of such legs
+    (`shortLegs`; `short legs` on the screen) and ends where they are more than `--max-short`.
+  - The service's, from L5 on (`SemanticLeg`): a first pass that returned fewer pieces than min(1,000, the reader's
+    visible pieces). The service then counts the visible pieces, up to a bound, and runs the leg again: an exact
+    ranking where they are few enough, else a second pass through the index under a larger budget, and after a
+    second pass that is short again an exact ranking up to a larger bound. A search whose leg is short in the last
+    of these is refused; it is never answered from a partial window.
+
+  A leg of 300 pieces for a reader with 1,100 visible ones is completed by the service and is not short for the
+  probe. A result has what tells the service's condition: the fewest and the most rows of a leg (`legRows`) and the
+  visible pieces (`visibleRows`).
+- A leg in strict order can give fewer pieces than the reader has even where its walk reaches the whole index: an
+  entry that the walk finds after a farther one is left out.
 - A query vector is a stored row, so that row itself is normally found by both lists; in a `text` space a query is a
   text's vector, and every visible piece of that text is at the distance 0.
 
@@ -257,6 +338,8 @@ On a space of the form `text` (the form is detected; the default of an owner's i
 ```
 # First, once for the deployed release: the check of the probe's leg against that release's native server
 # (chronicle/scripts/test-ann-recall-probe.sh; its header has the invocation). It needs no access to the deployment.
+# And before a run: what the database logs of a statement and of its parameters, as the role of the run (the
+# command under "What the database's own log can hold").
 
 # Baseline: once no session of the reader waits to be embedded again (the screen says how many are published under
 # another embedding space). Saves the query vectors: keep the file private.
@@ -284,16 +367,26 @@ table: ≈ N × rows × 0.5 µs of CPU, plus one read of the table and its TOAST
 - N legs, each the product's first pass.
 - One count of the reader's visible pieces: a read of the search rows of the reader's sessions, the leg's predicate
   and one lookup of the reference on each.
-- One count of the texts of the reader's owners, and for a baseline one read of their keys, to draw the queries: both
-  through the vector table's key where the planner can; no vector is read for them but the N drawn.
+- One count of the texts of the reader's owners, through the vector table's key where the planner can.
+- For a baseline, the draw of the queries: a read of the owners' keys, in the draw's order, and a check of the first
+  1,000 of them (4 N where that is more) for a visible piece; no vector is read but the N drawn. **Where fewer than N
+  of those texts are visible, the read is made again**, eight times as far each time, until N are found or every
+  text of the owners was checked: where many of the owners' texts are held by no visible piece (texts of sessions
+  that are purged, not published, or of another profile), that is several reads of all the owners' keys, at most
+  five for a million texts; and where the owners have fewer than N visible texts in all, the last read checks every
+  text of theirs before the run ends with nothing measured.
 - **The exact pass: one sequential read of the space's vector table, whose size the screen names (about 0.6 kB a text
-  at 256 dimensions), and N distances a text**, on one backend; then the pieces of the texts that it kept.
-- For a leg shorter than 100 pieces, and for each query of `--verify-exact`, a read of every visible piece.
+  at 256 dimensions), and N distances a text**, on one backend; then the pieces of the texts that it kept. It is cut
+  into up to 16 statements, and there is none where every leg is short ("Exact scan" above).
+- For a leg shorter than 100 pieces, and for each query of `--verify-exact`, one ranking from the sessions' side: a
+  join whose plan is the planner's, which reads at most the search rows of every admitted session and the space's
+  reference table and vector table ("Exact scan" above).
 
 The pass is linear in the texts and in N. **It is for a quiet hour.** The first block range's line says what the rest
 will take before it is read; a trial (`--trial --queries 20`) reads the table once as well, with a tenth of the
-distances, and prints the same line. If the budget aborts, rerun with a larger `--max-seconds` in a quiet hour rather
-than fewer queries.
+distances, and prints the same line. A trial of a reader whose legs are short has no pass and prints no such line:
+each of its queries is ranked from the sessions' side, and it ends where more than `--max-short` legs are short. If
+the budget aborts, rerun with a larger `--max-seconds` in a quiet hour rather than fewer queries.
 
 Measured on scratch, and of that cluster alone (2026-12-13: the archive of the on-demand check, about 135,000 pieces;
 PostgreSQL 18.7 and pgvector 0.8.7 on the development host beside other work, two runs of the check at a 1-minute load

@@ -495,7 +495,8 @@ def measure_text(args, session, server, baseline, profile, space, described, sta
                 rest, budget = seconds[0] * (count - 1), session.deadline - time.monotonic()
                 print(f"ann-recall-probe: exact pass: range 1 of {count} of the vector table ({size / 2 ** 20:,.0f} MB, {texts:,} texts of the reader's owners, {len(bounded)} distances a text) "
                       f"took {seconds[0]:.2f} s; about {rest:.1f} s for the other {count - 1}; {budget:.0f} s of the budget left", file=sys.stderr, flush=True)
-                # What is left for the other ranges: the budget, and no more than a bound of the pass's own leaves.
+                # What the projection is held to: the budget left, and where --exact-seconds is given no more than that
+                # leaves after the first range. Neither ends a range that goes on for longer than was projected.
                 left = budget if args.exact_seconds is None else min(budget, max(0.0, args.exact_seconds - seconds[0]))
                 if rest > left:
                     own = f'; --exact-seconds {args.exact_seconds:g} for the whole pass' if args.exact_seconds is not None else ''
@@ -876,8 +877,10 @@ def main():
     m.add_argument('--max-table-rows', type=int, default=20_000_000, help='abort before any scan when ch_search_chunks is estimated larger')
     m.add_argument('--max-exact-rows', type=int, default=2_000_000, help='abort when the exact pass returns more rows')
     m.add_argument('--exact-seconds', type=float,
-                   help='schema text: a bound of the exact pass\'s read of the vector table, beside the budget (default: the budget left alone). The pass ends after '
-                        'its first block range where the seconds projected for the other ranges are more than is left for them')
+                   help='schema text: a limit for the projection that follows the first block range of the exact pass\'s read of the vector table, beside the budget '
+                        '(default: the budget left alone). The pass ends after that range where its seconds and those projected for the other ranges are together more '
+                        'than this. It ends no pass that goes on for longer than was projected (the statement limit and the budget do), and a table of one range '
+                        'has no projection')
     m.add_argument('--max-short', type=int, default=5, help='abort when more legs return fewer than 100 rows (each costs an exact scan)')
     m.add_argument('--verify-exact', type=int, default=0, help='cross-check the single exact pass against plain exact scans of the first N queries')
     m.add_argument('--dsn', help='a libpq connection string or service (default: the PG* environment)')
