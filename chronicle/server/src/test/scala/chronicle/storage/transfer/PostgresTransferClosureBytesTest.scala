@@ -30,6 +30,9 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
   private val CapCase = "a file with one tail more than the cap refuses with the limit, and exactly the cap passes"
   private val GenerationCase = "an erased object whose generation the owner never had refuses"
   private val ChainDuplicateCase = "two published tails with segments under one owner and generation refuse"
+  private val HistoryCase = "an empty tail that reuses a generation which named an object of another tail refuses"
+  private val HistoryFirstCase = "the same reuse refuses when the reusing tail is read before the tail whose object names the generation"
+  private val HistoryLastCase = "the same reuse refuses when the reusing tail is read after the tail whose object names the generation"
   private val ExtentsCase = "extents are hashed from the held root independently of the readers; a changed object, a wrong root and lost authority refuse"
 
   // Q619: the limit of a case of this unit that plants real data and measured above 10 s at a host load of about 60-70
@@ -564,6 +567,30 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
       db.transaction(c => assertEquals(Sql.exec(c,"""UPDATE ch_file_tails b SET scope=a.scope,owner_id=a.owner_id,generation=a.generation FROM ch_file_tails a
         WHERE b.tail=(SELECT tail FROM ch_file_segments WHERE source=? ORDER BY start_offset DESC LIMIT 1)
           AND a.tail=(SELECT tail FROM ch_file_segments WHERE source=? ORDER BY start_offset LIMIT 1)""",session,session),1))))
+
+  /** The second review's sequence, with the reusing tail's id as asked: the retired tail takes a fresh generation, and a
+    * new empty published tail at its base takes the generation its erased object still names. `newTail` is the SQL
+    * text of the id; the tails are read in the order of their ids. */
+  private def reuseObjectGeneration(newTail: String, ids: Seq[UUID])(db: Database, session: UUID): Unit = db.transaction { c =>
+    Sql.exec(c,"""WITH fresh AS (INSERT INTO ch_file_generations(source,scope,owner_id,file_index,generation,shard)
+      SELECT t.source,t.scope,t.owner_id,t.file_index,gen_random_uuid(),g.shard FROM ch_file_tails t
+      JOIN ch_file_generations g USING(source,scope,owner_id,file_index,generation) WHERE t.state='retired'
+      RETURNING generation)
+      UPDATE ch_file_tails SET generation=(SELECT generation FROM fresh) WHERE state='retired'""")
+    Sql.exec(c,s"""INSERT INTO ch_file_tails(tail,source,epoch,file_index,scope,owner_id,generation,base,frontier,clean,state)
+      SELECT $newTail,t.source,t.epoch,t.file_index,t.scope,t.owner_id,o.generation,t.base,t.base,t.base,'published'
+      FROM ch_file_tails t JOIN ch_file_objects o USING(tail) WHERE t.state='retired' AND o.erased""",ids*)
+    ()
+  }
+  private val FirstId = UUID.fromString("00000000-0000-0000-0000-000000000000")
+  private val LastId = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
+
+  Vector(
+    (HistoryCase,reuseObjectGeneration("gen_random_uuid()",Nil) _),
+    (HistoryFirstCase,reuseObjectGeneration("?",Seq(FirstId)) _),
+    (HistoryLastCase,reuseObjectGeneration("?",Seq(LastId)) _)).foreach { (name,plant) =>
+    test(name) { withCensus(RevisionLayoutPolicy.production)(appended(abortFirst=true))(plant)(refusedAt(Kind.FileExtent)) }
+  }
 
   LeftoverRefusals.foreach { (name,layout,build,plant) =>
     test(name) { withCensus(layout)(build)(plant)(refusedAt(Kind.FileExtent)) }
