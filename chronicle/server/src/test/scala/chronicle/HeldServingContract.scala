@@ -164,8 +164,6 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
       }
       // Table validates the selected publication locator without fetching its body. The
       // posting-only fault below must reach this same validation, not just hide the row.
-      // Content observation cannot see a database-side transformation that removes the
-      // sentinel (e.g. a digest, length, or a slice that omits it).
       val beforeTable=validated()
       val (soundTable,tableReads)=bodyReads(table)
       assertEquals(soundTable.rows.map(_.matchedView),List(Some(t.view)))

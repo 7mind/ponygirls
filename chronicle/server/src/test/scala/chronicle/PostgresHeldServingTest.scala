@@ -1,11 +1,13 @@
 package chronicle
 
+import chronicle.api.Chunk
 import java.io.{ByteArrayInputStream,InputStream,Reader,StringReader,StringWriter}
 import java.lang.reflect.{InvocationTargetException,Proxy}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.sql.{CallableStatement,Connection,DatabaseMetaData,PreparedStatement,ResultSet,Statement}
+import java.sql.{CallableStatement,Connection,DatabaseMetaData,ParameterMetaData,PreparedStatement,ResultSet,ResultSetMetaData,Statement}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import org.postgresql.core.BaseConnection
 import ponygirls.runtime.JdbcConnectionFactory
 import scala.util.Using
 
@@ -20,13 +22,21 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
   def tiedMessages=List("n1","n0")
   def aggregateFence(t: Plant,change: () => Unit)=(t.door,ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit=change() }))
   def observeBodies[A](t: Plant,chunk: UUID)(work: (ManifestArchiveInterfaces.Joined,() => Int,() => Int) => A): A = {
-    // Add the marker only to the physical chunk *after* installation. It is not in the
-    // raw text, the shared index, or the receipt, so reading those cannot count as delivery.
-    val sentinel=s"rr-body-${UUID.randomUUID()}"
+    // Mark the legacy bodies after installation, not the raw source, shared index or receipt.
+    val sentinel=s" rr-body-${UUID.randomUUID()}"
     val pg=t.active.asInstanceOf[PostgresArchive]
     pg.db.transaction { c =>
-      assertEquals(Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{summary}',to_jsonb(?::text)) WHERE id=? AND generation=?",
-        sentinel,chunk,t.view.generationId.get),1)
+      val generation=t.view.generationId.get
+      val bodies=Sql.rows(c,"SELECT value FROM ch_chunks WHERE generation=?",generation)(r=>Wire.decode(Chunk.codecJson,Sql.json(r,"value")))
+      assert(bodies.exists(_.id==chunk))
+      for(body <- bodies) {
+        assertEquals(body.spans.size,1)
+        // Keep UUID locators intact and preserve the lexical witness's byte offsets.
+        val marked=body.copy(text=body.text+sentinel,summary=body.summary+sentinel,tags=body.tags.map(_+sentinel),
+          spans=body.spans.map(s=>s.copy(messageId=s.messageId+sentinel,end=s.end+sentinel.getBytes(UTF_8).length)))
+        assertEquals(Sql.exec(c,"UPDATE ch_chunks SET value=?::jsonb WHERE id=? AND generation=?",
+          Wire.encode(Chunk.codecJson,marked).noSpaces,body.id,generation),1)
+      }
     }
     val probe=new BodyProbe(t.deployed.jdbcUrl,sentinel)
     Using.resource(Database.withFactory(t.deployed,pg.db.profiles,probe)) { db =>
@@ -36,6 +46,9 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
     }
   }
 
+  // Detects stored body text handed out by a JDBC getter of a statement on the fixture's
+  // connection, with only transaction state passed through the runtime's BaseConnection unwrap.
+  // It cannot see PostgreSQL digests, lengths or slices omitting the sentinel, or other connections.
   private final class BodyProbe(ownedUrl: String,sentinel: String) extends JdbcConnectionFactory {
     val delivered=new AtomicInteger()
     val binds=new AtomicInteger()
@@ -72,17 +85,33 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
       case statement: PreparedStatement => wrap(classOf[PreparedStatement],statement)
       case statement: Statement => wrap(classOf[Statement],statement)
       case metadata: DatabaseMetaData => wrap(classOf[DatabaseMetaData],metadata)
+      case metadata: ResultSetMetaData => wrap(classOf[ResultSetMetaData],metadata)
+      case metadata: ParameterMetaData => wrap(classOf[ParameterMetaData],metadata)
       case connection: Connection => wrap(classOf[Connection],connection)
       case other => other
     }
 
+    private def stateOnly(connection: Connection): BaseConnection = {
+      val driver=connection.unwrap(classOf[BaseConnection])
+      classOf[BaseConnection].cast(Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[BaseConnection]),(_,method,_) => {
+        if(method.getName=="getTransactionState") driver.getTransactionState
+        else throw new UnsupportedOperationException(s"body probe transaction-state wrapper refuses ${method.getName}")
+      }))
+    }
+
     private def wrap[A <: AnyRef](face: Class[A],actual: A): A =
       face.cast(Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](face),(_,method,args) => {
-        val result=try method.invoke(actual,Option(args).getOrElse(Array.empty[AnyRef])*)
-          catch { case e: InvocationTargetException => throw e.getCause }
-        val getter=face==classOf[ResultSet] && method.getName.startsWith("get") && method.getParameterCount>0
-        // Preserve the driver's concrete type for runtime transaction-state checks.
-        if(method.getName=="unwrap") result else watch(if(getter) inspect(result) else result)
+        def stateRequest=face==classOf[Connection] && args(0)==classOf[BaseConnection]
+        method.getName match {
+          case "isWrapperFor" => Boolean.box(stateRequest)
+          case "unwrap" if stateRequest => stateOnly(actual.asInstanceOf[Connection])
+          case "unwrap" => throw new UnsupportedOperationException(s"body probe refuses ${face.getSimpleName}.unwrap")
+          case _ =>
+            val result=try method.invoke(actual,Option(args).getOrElse(Array.empty[AnyRef])*)
+              catch { case e: InvocationTargetException => throw e.getCause }
+            val getter=face==classOf[ResultSet] && method.getName.startsWith("get") && method.getParameterCount>0
+            watch(if(getter) inspect(result) else result)
+        }
       }))
   }
   def damage(archive: SessionArchive,id: java.util.UUID,wrong: Boolean): Unit = archive.asInstanceOf[PostgresArchive].db.transaction { c =>
