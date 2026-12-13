@@ -17,9 +17,9 @@ private[chronicle] final class PostgresManifestArchiveHydration(c: Connection,ar
   private val lives=scala.collection.mutable.Map.empty[(ValueCorpus,UUID),Incarnation]
   private def lifetime(corpus: ValueCorpus,source: UUID): Incarnation = lives.getOrElseUpdate(corpus -> source,
     guard.statement(port(corpus).incarnation(source.toString)))
-  private val manifests=scala.collection.mutable.Map.empty[(ValueCorpus,UUID),Option[ManifestPin]]
-  private def installed(corpus: ValueCorpus,source: UUID): Option[ManifestPin] = manifests.getOrElseUpdate(corpus -> source,
-    guard.statement(port(corpus).manifestHead(source.toString)).map(_.pin))
+  private val manifests=scala.collection.mutable.Map.empty[(ValueCorpus,UUID),Option[ManifestHead]]
+  private def installed(corpus: ValueCorpus,source: UUID): Option[ManifestHead] = manifests.getOrElseUpdate(corpus -> source,
+    guard.statement(port(corpus).manifestHead(source.toString)))
 
   def address(corpus: ValueCorpus,session: UUID,version: String,publication: Option[String],slot: Int,id: String): Address = {
     guard.check()
@@ -42,17 +42,28 @@ private[chronicle] final class PostgresManifestArchiveHydration(c: Connection,ar
     val source=headQuery(archive,reader,a.session,a.slot)
     val revision=guard.statement(Sql.one(c,source.sql,source.args*)(_.getInt(1))).getOrElse(mismatch())
     val proven=Address(ValueCorpus.Heads,a.session,revision.toString,None,lifetime(ValueCorpus.Heads,a.session),a.slot,a.slot.toString)
-    ManifestArchiveRules.bind(a,Authority(proven,ContentView(revision,None),installed(ValueCorpus.Heads,a.session),None,None,true))
+    ManifestArchiveRules.bind(a,Authority(proven,ContentView(revision,None),installed(ValueCorpus.Heads,a.session).map(_.pin),None,None,true))
+  }
+  private val authenticated=scala.collection.mutable.Map.empty[UUID,ManifestPublicationAuthority.Installed]
+  def confirm(id: UUID,version: String,pin: Option[String]): ManifestPublicationAuthority.Installed = {
+    val life=lifetime(ValueCorpus.Publications,id); val head=installed(ValueCorpus.Publications,id).getOrElse(mismatch())
+    if(!life.live || version!=head.pin.version || !pin.contains(head.pin.id)) mismatch()
+    authenticated.getOrElseUpdate(id,{
+      val q=pinQuery(archive,reader,id,version,head.pin.id,life.epoch)
+      guard.statement(Sql.one(c,q.sql,q.args*)(r=>ManifestPublicationAuthority.Installed(
+        ContentView(r.getInt("revision"),Some(r.getObject("id",classOf[UUID]))),r.getInt("piece_count")))).getOrElse(
+          guard.statement(PostgresManifestPublicationAuthority.restored(c,archive,reader,id,life,head,pieces)))
+    })
   }
   private def currentPieces(addresses: Vector[Address]): Map[Address,(Bound,Located)] = {
     val first=addresses.head
-    val life=lifetime(ValueCorpus.Publications,first.session)
-    val current=installed(ValueCorpus.Publications,first.session).getOrElse(mismatch())
-    if(!life.live || addresses.exists(a=>a.corpus!=ValueCorpus.Publications || a.session!=first.session ||
-      a.incarnation!=life || a.slot<0 || a.version!=current.version || !a.publication.contains(current.id))) mismatch()
-    val authority=pinQuery(archive,reader,first.session,current.version,current.id,life.epoch)
+    val binding=confirm(first.session,first.version,first.publication)
+    val life=lifetime(ValueCorpus.Publications,first.session); val head=installed(ValueCorpus.Publications,first.session).getOrElse(mismatch())
+    val current=head.pin
+    if(addresses.exists(a=>a.corpus!=ValueCorpus.Publications || a.session!=first.session || a.incarnation!=life || a.slot<0 ||
+      a.slot>=binding.count || a.version!=current.version || !a.publication.contains(current.id))) mismatch()
     val wanted=addresses.groupBy(_.slot)
-    val query=slotQuery(authority,wanted.keysIterator.toVector.sorted,receipt=true)
+    val query=slotQuery(binding.view.generationId.get,wanted.keysIterator.toVector.sorted)
     val found=guard.statement(Sql.rows(c,query.sql,query.args*) { r =>
       val id=r.getObject("id",classOf[UUID])
       val slot=r.getInt("slot")
@@ -60,8 +71,8 @@ private[chronicle] final class PostgresManifestArchiveHydration(c: Connection,ar
       val located=Located(id,r.getObject("origin",classOf[UUID]),
         Option(r.getObject("tie_ordinal",classOf[java.lang.Integer])).map(_.intValue),r.getBoolean("retired"))
       val view=ContentView(r.getInt("revision"),Some(r.getObject("serving_id",classOf[UUID])))
-      val receipt=ManifestPin(r.getString("version"),r.getString("installed_pin"))
-      slot -> (located,view,receipt)
+      if(view!=binding.view) mismatch()
+      slot -> (located,view,current)
     }).toMap
     addresses.iterator.map { a =>
       val (slot,view,receipt)=found.getOrElse(a.slot,mismatch())

@@ -69,11 +69,17 @@ private[memory] final class ManifestArchiveFields(archive: MemoryArchive,reader:
     unique.iterator.map(a=>a->hydrate.bind(a)).toMap
   }
 
+  private def confirm(facts: Facts): Unit = {
+    val words=facts.words.iterator.filter(_.corpus==ValueCorpus.Publications).map(w=>(w.source,w.version,w.publication))
+    val cut=facts.candidates.iterator.map(_.ref).map(r=>(r.source,r.version,r.publication))
+    (words++cut).toSet.foreach((id,v,p)=>hydrate.confirm(uuid(id),v,p))
+  }
+
   def browse(): ArchiveResult = {
     check(); if(parsed.expression.containsText) mismatch()
     list(Facts(Vector.empty,Vector.empty)).page
   }
-  def finishList(facts: Facts): Selection = { check(); list(facts) }
+  def finishList(facts: Facts): Selection = { check(); confirm(facts); list(facts) }
   private def list(facts: Facts): Selection = {
     if(page.route!=ClauseRoute.Statements) mismatch()
     val words=facts.words.groupBy(_.source); val cut=facts.candidates.groupBy(_.ref.source)
@@ -127,6 +133,7 @@ private[memory] final class ManifestArchiveFields(archive: MemoryArchive,reader:
   }
   def finishClauses(facts: Facts): Selection = {
     check()
+    confirm(facts)
     val clauses=page.route match { case ClauseRoute.Clauses(cs) => cs; case _ => mismatch() }
     val words=facts.words.groupBy(_.source); val candidates=facts.candidates.groupBy(_.ref.source)
     val heads=rows(Some(words.keySet++candidates.keySet)).flatMap { entry =>

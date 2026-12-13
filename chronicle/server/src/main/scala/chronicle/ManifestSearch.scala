@@ -69,11 +69,11 @@ private[chronicle] abstract class ManifestSearch(within: FiniteDuration,clock: C
       val total=TagSearchPolicy.count(ranked.total)
       val refs=ranked.refs.map { ref =>
         val session=uuid(ref.source)
-        val generation=uuid(ref.version.takeWhile(_!='.'))
         val chunk=uuid(ref.chunkId)
-        val pin=state.pieces.manifestHead(ref.source).map(_.pin).filter(p => p.version==ref.version && ref.publication.forall(_==p.id))
+        val head=state.pieces.manifestHead(ref.source).filter(h => h.pin.version==ref.version && ref.publication.forall(_==h.pin.id) &&
+          (mode==RetrievalMode.Lexical || ref.publication.nonEmpty))
           .getOrElse(mismatch())
-        state.bind(reader,session,generation,chunk,ref.ordinal,pin,ref.score)
+        state.bind(reader,session,chunk,ref.ordinal,head,ref.score)
       }
       budget.admit(if(refs.isEmpty) referenceBytes(total,None) else ReadSources.sum(refs.map(ref => referenceBytes(total,Some(ref)))))
       refs.foreach(state.checkView(reader,_))
@@ -119,7 +119,7 @@ private[chronicle] object ManifestSearch {
     def semantic(reader: String): (StoredVector,Int)
     def progress(reader: String): EmbeddingProgress
     def requireCurrent(reader: String): Unit
-    def bind(reader: String,session: UUID,generation: UUID,chunk: UUID,slot: Int,pin: ManifestPin,score: Double): Ref
+    def bind(reader: String,session: UUID,chunk: UUID,slot: Int,head: ManifestHead,score: Double): Ref
     def checkView(reader: String,ref: Ref): Unit
     def payloadBytes(reader: String,refs: List[Ref]): Long
     def fetch(reader: String,refs: List[Ref]): List[SearchHit]

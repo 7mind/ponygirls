@@ -30,8 +30,14 @@ private[chronicle] final class PostgresManifestArchiveFields(c: Connection,archi
     guard.check()
     read(sql.browse(position),false,false,empty,Nil).page
   }
+  private def confirm(facts: Facts): Unit = {
+    val words=facts.words.iterator.filter(_.corpus==ValueCorpus.Publications).map(w=>(w.source,w.version,w.publication))
+    val cut=facts.candidates.iterator.map(_.ref).map(r=>(r.source,r.version,r.publication))
+    (words++cut).toSet.foreach((id,v,p)=>hydration.confirm(uuid(id),v,p))
+  }
   def finishList(facts: Facts): Selection = {
     guard.check()
+    confirm(facts)
     read(sql.list(facts,position,true),ArchiveExpression.relevanceOrdered(query,page.parsed),false,facts,Nil)
   }
   def finishClauses(facts: Facts): Selection = {
@@ -40,6 +46,7 @@ private[chronicle] final class PostgresManifestArchiveFields(c: Connection,archi
       case ClauseRoute.Clauses(clauses) => clauses
       case _ => throw DomainError("internal","not an Archive clause page")
     }
+    confirm(facts)
     read(sql.clauses(facts,clauses,page.cursor),true,true,facts,clauses)
   }
 
