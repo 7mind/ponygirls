@@ -43,7 +43,11 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
     case Kind.Piece | Kind.PieceLink => MongoTransferPublicationImportPieceRows.restore(kind, native)
     case _ => MongoTransferPublicationImportRows.restore(kind, native)
   }
-  private def stageBytes(row: Record): Long = ContentRows.size(MongoTransferStage.envelope(Shape, row, stage(row)))
+  private lazy val archiveStages = new MongoTransferArchiveImport(bounds)
+  private def stageBytes(row: Record): Long = {
+    val native = if (row.kind == Kind.Source) archiveStages.stage(row) else stage(row)
+    ContentRows.size(MongoTransferStage.envelope(Shape, row, native))
+  }
 
   // Cache only a completed sparse census, not a cursor/read unit. Identity of the source handle ties it
   // to a single frozen walk; a new view gets a new census even when the freeze witness is the same.
