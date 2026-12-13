@@ -8,7 +8,7 @@ import java.lang.management.ManagementFactory
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import org.bson.BsonDocument
 import ponygirls.auth.{IndexingChoice, IndexingService}
-import ponygirls.mongodb.{CutProxy, Doc, MongoEndpoint, MongoStore, Query, ServerSuite}
+import ponygirls.mongodb.{CutProxy, Doc, MongoEndpoint, MongoInventory, MongoStore, Query, ServerSuite}
 import ponygirls.retrieval.{ManifestSource, RetrievalError}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
 import scala.jdk.CollectionConverters.*
@@ -184,6 +184,27 @@ final class MongoSearchRestartTest extends munit.FunSuite {
         val partial = state(fixture)
         assertEquals(code(entry.start(planned, _ => ())), "bare-layout-required")
         assertEquals(state(fixture), partial)
+      }
+    }
+  }
+
+  test("a partial unique login index refuses joined startup without making or repairing anything") {
+    timed("partial bare index") { fixture =>
+      val runtime = fixture.store()
+      bare(fixture, runtime)
+      val listed = MongoInventory.read(fixture.db.endpoint, ServerSuite.Limits).objects.flatMap(_.indexes)
+      println(s"Owned MongoDB bare listIndexes fields (${listed.size} indexes): ${listed.map(_.keySet().asScala.toVector.sorted.mkString(",")).distinct.sorted.mkString("; ")}")
+      Using.resource(MongoClients.create(fixture.db.server.uri)) { client =>
+        val users = client.getDatabase(fixture.db.name).getCollection(Users.collection.name)
+        users.dropIndex("login")
+        users.createIndex(Doc("login" -> Doc.int(1)), new com.mongodb.client.model.IndexOptions().name("login").unique(true)
+          .partialFilterExpression(Doc("notAChronicleField" -> Doc("$exists" -> org.bson.BsonBoolean.TRUE))))
+        def listedIndexes = users.listIndexes(classOf[BsonDocument]).asScala.toSet
+        val before = state(fixture) -> listedIndexes
+        Using.resource(startup(fixture.db.endpoint)) { entry =>
+          assertEquals(code(entry.start(declared(entry), _ => ())), "bare-layout-required")
+        }
+        assertEquals(state(fixture) -> listedIndexes, before)
       }
     }
   }
