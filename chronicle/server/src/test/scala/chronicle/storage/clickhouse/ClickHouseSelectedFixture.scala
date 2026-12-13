@@ -1,0 +1,116 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.{IO, Resource}
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.api.*
+import chronicle.plugins.{ClickHouseStore as Plugin, StoreLaunch}
+import distage.{DIKey, Module, ModuleDef}
+import io.circe.Json
+import java.nio.file.{Files, Path}
+import java.util.UUID
+import org.http4s.{Header, Method, Request, Status, Uri}
+import org.http4s.client.Client
+import org.typelevel.ci.CIString
+import ponygirls.clickhouse.{ClickHouseEngine, Endpoint, EngineConfig}
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+
+private[clickhouse] final class ClickHouseSelectedFixture(val selected: ClickHouseSelectedStore, val auth: Auth,
+    val archive: SessionArchive, val reads: SessionReads, val worker: WorkerArchive, val search: SearchIndex,
+    val archiveIndex: ArchiveIndex, val authorization: RunAuthorization) {
+  // Use native hooks only for test mutations the authorization contract places beside its resolved ports.
+  def authorizationFixture: (ClickHouseStore, Auth, SessionArchive, RunAuthorization) = {
+    val native = selected.native
+    (new ClickHouseStore(ClickHouseFixture.config, native, () => native), auth, archive, authorization)
+  }
+  def publishEmpty(owner: String): Boolean = {
+    val work = worker.archive
+    val claim = work.claim(work.knownProfiles, ClaimScope.Owner(owner), 300).get
+    work.publishProblems(claim, ProblemsPublication.rows(TestPublications.from(claim, Nil)))
+  }
+}
+
+private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
+  type Running = DarkStoreProcess.Running[ClickHouseSelectedFixture]
+  private val module: Module = Plugin ++ new ModuleDef { make[ClickHouseSelectedFixture] }
+  private val watch = EmbeddingIdentity.Watch.production
+  private val Verify = StoreLaunch.Command("search-verify", List("pieces"))
+  val Origin = "http://127.0.0.1"
+
+  def settings(config: Config): Config = config.copy(listenPort = 0, allowedOrigin = Origin, jdbcUrl = "jdbc:poison:unused")
+
+  def directory[A](use: Path => A): A = {
+    val dir = Files.createTempDirectory(Path.of(".local").toAbsolutePath, "sel3-owned-")
+    try use(dir) finally Using.resource(Files.walk(dir))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
+  }
+
+  def file[A](config: Config, endpoint: Endpoint, disk: Option[Path])(use: String => A): A = directory { dir =>
+    val section = Json.obj("url" -> Json.fromString(endpoint.uri.toString), "database" -> Json.fromString(endpoint.database),
+      "user" -> Json.fromString(endpoint.user))
+    val secret = endpoint.passwordFile.fold(section)(path => section.mapObject(_.add("passwordFile", Json.fromString(path.toString))))
+    val shared = Json.obj("index" -> Json.fromString("shared"), "indexDeadlineMs" -> Json.fromLong(ArchiveSearchPolicy.statementDeadlineMillis))
+    val input = IdentityCases.json(config, IdentityCases.declared(config)).mapObject { fields =>
+      val selected = fields.add("storage", Json.fromString("clickhouse")).add("clickhouse", secret).add("search", shared)
+      disk.fold(selected)(root => selected.add("files", Json.fromString("filesystem")).add("data_dir", Json.fromString(root.toString)))
+    }
+    val path = Files.writeString(dir.resolve("chronicle.json"), input.noSpaces)
+    use(path.toString)
+  }
+
+  /** Only physical tables: start must still initialize both search rules, layout, directory, targets and queue. */
+  def prepare(config: Config, endpoint: Endpoint): Unit = {
+    val settings = EngineConfig.production(endpoint)
+    ClickHouseEngine.resource(settings).use { engine =>
+      val catalog = IndexProfileCatalog.current(config)
+      val archive = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, StorageLimits.of(settings), UnitSeam.none, None, () => ())
+      engine.createTables(ChronicleTables.all(catalog.profiles.map(_.embedding.dimensions)) ++ archive.searchUnits.get.tables)
+    }.unsafeRunSync()
+  }
+
+  def serve(path: String, inspect: Set[DIKey] => IO[Unit]): Resource[IO, Running] =
+    DarkStoreProcess.serve[ClickHouseSelectedFixture](path, module, workersEnabled = false, watch, inspect)
+
+  def serve(path: String): Resource[IO, Running] = serve(path, _ => IO.unit)
+
+  def verify(path: String, print: String => Unit): IO[Boolean] = DarkStoreProcess.command(path, module, Verify, watch, print)
+
+  def withRunning(config: Config)(use: Running => IO[Unit]): Unit = ClickHouseFixture { fixture =>
+    val deployed = settings(config)
+    prepare(deployed, fixture.db.endpoint)
+    file(deployed, fixture.db.endpoint, None)(path => serve(path).use(use).unsafeRunSync())
+  }
+
+  final class Listener(running: Running, client: Client[IO]) {
+    def request(method: Method, path: String, body: Option[Json], fields: (String, String)*): IO[(Status, String, String)] = {
+      val uri = Uri.unsafeFromString(s"http://127.0.0.1:${running.address.getPort}$path")
+      val headers = List("Origin" -> Origin, "Host" -> "127.0.0.1", "Content-Type" -> "application/json") ++ fields
+      val request = Request[IO](method, uri)
+      client.run(body.fold(request)(json => request.withEntity(json.noSpaces)).putHeaders(headers.map { (key, value) =>
+        Header.Raw(CIString(key), value)
+      }*)).use { response =>
+        response.as[String].map(text => (response.status, text,
+          response.headers.get(CIString("Set-Cookie")).fold("")(_.head.value.takeWhile(_ != ';'))))
+      }
+    }
+
+    def login(): IO[String] = request(Method.POST, "/api/login", Some(Wire.encode(LoginRequest.codecJson, LoginRequest("a", "synthetic"))))
+      .map { (status, body, cookie) => assertEquals(status, Status.Ok, body); assert(cookie.nonEmpty); cookie }
+
+    def token(cookie: String): IO[String] = IO.blocking {
+      val auth = running.root.auth
+      val result = auth.mutate(auth.browser(cookie.drop(cookie.indexOf('=') + 1)), ClientEnvelope(UUID.randomUUID(),
+        Operation.MintToken("fixture ingest and read", List(Scope.Ingest, Scope.Read))))
+      result match {
+        case Result.Token(token) => token.secret.get
+        case other => fail(s"unexpected token response ${other.getClass.getName}")
+      }
+    }
+
+    def post(path: String, body: Option[Json], token: String): IO[Json] = request(Method.POST, path, body, "Authorization" -> s"Bearer $token")
+      .map { (status, content, _) => assertEquals(status, Status.Ok, content); Wire.parse(content) }
+
+    def raw(receipt: IngestReceipt, cookie: String): IO[String] = request(Method.GET, s"/api/raw/${receipt.sessionId}/${receipt.revision}/0", None, "Cookie" -> cookie)
+      .map { (status, body, _) => assertEquals(status, Status.Ok, body); body }
+  }
+}

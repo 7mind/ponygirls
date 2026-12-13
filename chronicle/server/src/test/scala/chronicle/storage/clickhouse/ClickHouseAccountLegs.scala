@@ -1,7 +1,6 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.IO
-import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.LoginRequest
 import java.util.UUID
@@ -14,15 +13,14 @@ final class OwnerOperationBoundClickHouseTest extends OwnerOperationBoundContrac
 final class RebuildRetirementClickHouseTest extends RebuildRetirementContract(ClickHouseAdapter)
 
 final class ClickHouseRunAuthorizationTest extends RunAuthorizationContract {
-  def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = ClickHouseAdapter.withStore(Fixtures.config()) { store =>
-    val auth = store.auth(store.config)
+  def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = ClickHouseSelectedFixture.withRunning(Fixtures.config()) { running =>
+    val (store, auth, archive, runs) = running.root.authorizationFixture
     val original = Fixtures.snapshot()
-    val source = store.archive.ingest("a", original)
-    assert(store.archive.publish(store.archive.claim(store.catalog.knownProfiles, ClaimScope.Owner("a"), 300).get, Nil))
+    val source = archive.ingest("a", original)
+    assert(running.root.publishEmpty("a"))
     store.share("a", "b")
-    val runs = store.storage.authorization(auth)
     val reader = auth.browser(Fixtures.signIn(auth, LoginRequest("b", "synthetic"))._2)
-    assertEquals(store.archive.session("b", source.sessionId).ownerId, "a")
+    assertEquals(running.root.reads.session("b", source.sessionId).ownerId, "a")
     f(new RunAuthorizationFixture {
       def authorization: RunAuthorization = runs
       def identity: Identity = reader
@@ -33,9 +31,9 @@ final class ClickHouseRunAuthorizationTest extends RunAuthorizationContract {
       def disableReader(): IO[Unit] = IO.blocking(store.disable("b"))
       def purgeSource(): IO[Unit] = IO.blocking(store.purge(source.sessionId))
       def updateSource(): IO[Unit] = IO.blocking {
-        store.archive.ingest("a", original.copy(requestId = UUID.randomUUID(), expectedRevision = 1, metadata = original.metadata.copy(title = "new synthetic head")))
+        archive.ingest("a", original.copy(requestId = UUID.randomUUID(), expectedRevision = 1, metadata = original.metadata.copy(title = "new synthetic head")))
         ()
       }
-    }).unsafeRunSync()
+    })
   }
 }
