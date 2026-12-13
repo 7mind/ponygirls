@@ -121,8 +121,15 @@ private[mongodb] object MongoHeldSwitchFixture extends munit.Assertions {
   /** The next revision of the session, claimed by the deployment that serves `storage`. */
   def successor(storage: MongoStorage, first: Claim, size: Int, previous: Int): Claim = {
     val _ = storage.ingest(Owner, request(size, Some(first.snapshot.source), previous))
-    storage.claim(Set(newer.profile), ClaimScope.Owner(Owner), 300).getOrElse(fail("no claim for the successor"))
+    val next = storage.claim(Set(newer.profile), ClaimScope.Owner(Owner), 300).getOrElse(fail("no claim for the successor"))
+    assertEquals(next.revision, previous + 1)
+    next
   }
+  /** The ordinary publication of a successor; a refusal is told with its detail, then passed on as it is. */
+  def publish(storage: MongoStorage, claim: Claim, vectors: ProblemRows): Boolean =
+    try storage.publishProblems(claim, vectors) catch {
+      case e: DomainError => println(s"held switch publication of revision ${claim.revision} refused: ${e.code}: ${e.detail}"); throw e
+    }
   def pointer(storage: MongoStorage, id: UUID): UUID = storage.session(Owner, id).view.generationId.get
 
   /** The row of the held journal, rewritten natively: `change` sees what the journal stores and replaces it. */
