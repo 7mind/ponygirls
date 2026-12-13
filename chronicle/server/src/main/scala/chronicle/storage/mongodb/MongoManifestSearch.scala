@@ -6,7 +6,7 @@ import io.circe.Json
 import java.time.Clock
 import java.util.UUID
 import ponygirls.mongodb.{Query, ReadUnit, Stored}
-import ponygirls.retrieval.{ManifestHead, RetrievalReads}
+import ponygirls.retrieval.{ManifestHead, RetrievalError, RetrievalReads, UnavailableReason}
 import scala.concurrent.duration.FiniteDuration
 
 /** Dark pieces-only door. The authoritative archive joins the index at the snapshot that ranked the hits. */
@@ -14,6 +14,7 @@ private[mongodb] final class MongoManifestSearch(storage: MongoStorage, prepare:
     within: FiniteDuration, clock: Clock, beforeFence: () => Unit, fetched: String => Unit) extends ManifestSearch(within, clock) {
   import ManifestSearch.*
   import PiecesPreparationJournal.{Key, Receipt, State}
+  import MongoRestoredPublicationRead.{Installation, Witness, stored}
 
   protected def joined[A](budget: ReadBudget)(work: Snapshot => A): A = {
     val bound = Reads.bound(storage, budget)
@@ -30,7 +31,7 @@ private[mongodb] final class MongoManifestSearch(storage: MongoStorage, prepare:
       budget: ReadBudget, bound: Option[FiniteDuration]) extends Snapshot {
     private val standing = storage.embeddingStanding.on(native)
     private val journal = MongoPiecesJournal.read(native)
-    private final case class Selected(source: StoredSource, indexing: Indexing, address: String)
+    private final case class Selected(source: StoredSource, indexing: Indexing, address: String, installation: Installation)
     private val selected = scala.collection.mutable.Map.empty[Ref, Selected]
 
     override def values[A](read: RetrievalReads => List[A]): List[A] = {
@@ -58,7 +59,13 @@ private[mongodb] final class MongoManifestSearch(storage: MongoStorage, prepare:
       (StoredVector.Piece, profile.embedding.dimensions)
     }
 
-    def bind(reader: String, session: UUID, chunk: UUID, slot: Int, head: ManifestHead, score: Double): Ref = {
+    private def beginWitness(): () => Unit = {
+      val opened = System.nanoTime()
+      val nanos = bound.getOrElse(within).toNanos
+      () => if (System.nanoTime() - opened >= nanos) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+    }
+
+    def bind(reader: String, session: UUID, chunk: UUID, slot: Int, head: ManifestHead, score: Double): Ref = stored {
       val pin = head.pin
       val source = Sources.readable(unit, reader, session, bound).getOrElse(mismatch())
       val indexing = storage.ownerIndexing(unit, source.owner, bound)
@@ -69,26 +76,40 @@ private[mongodb] final class MongoManifestSearch(storage: MongoStorage, prepare:
       val gen = try Generations.forView(unit, session, generation, view.revision, bound) catch {
         case error: DomainError if error.code == "not-found" => mismatch()
       }
-      val revision = MongoPublicationPieces.binding(unit, session, gen.revision).getOrElse(mismatch())
       val life = pieces.incarnation(session.toString)
-      val receipt = journal.latest(Key(session, generation)).filter(a => a.state == State.Sealed && a.binding.owner == source.owner &&
-        a.binding.revision == gen.revision && a.binding.revisionBinding == revision && a.binding.profile == gen.profile &&
-        a.binding.count == gen.pieces && a.binding.indexed.exists(_.incarnation == life) && life.live && a.receipt.contains(Receipt.Installed(pin)))
-      if (receipt.isEmpty || slot < 0 || slot >= gen.pieces) mismatch()
-      val members = Runs.ordinals(gen.holds.piece, slot, slot.toLong + 1L)
-      val address = members match {
-        case Vector(member) => PieceDocs.key(member.origin, slot)
-        case _ => mismatch()
+      val key = Key(session, generation)
+      if (!life.live || slot < 0 || slot >= gen.pieces) mismatch()
+      val boundPiece = MongoRestoredPublicationRead.ordinary(key, journal.latest(key), life, head) match {
+        case Some(a) =>
+          val revision = MongoPublicationPieces.binding(unit, session, gen.revision).getOrElse(mismatch())
+          if (a.state != State.Sealed || a.binding.owner != source.owner || a.binding.revision != gen.revision ||
+            a.binding.revisionBinding != revision || a.binding.profile != gen.profile || a.binding.count != gen.pieces ||
+            !a.binding.indexed.exists(_.incarnation == life) || !a.version.contains(pin.version) || !a.receipt.contains(Receipt.Installed(pin))) mismatch()
+          val address = Runs.ordinals(gen.holds.piece, slot, slot.toLong + 1L) match {
+            case Vector(member) => PieceDocs.key(member.origin, slot)
+            case _ => mismatch()
+          }
+          Selected(source, indexing, address, Installation.Ordinary)
+        case None =>
+          val installed = MongoRestoredPublicationRead.authenticate(unit, source, gen, life, head, pieces, () => bound, () => beginWitness())
+          if (installed.view != view) mismatch()
+          val address = MongoRestoredPublicationRead.locate(gen, slot, id => GenerationDocs.get(unit, id, bound).getOrElse(mismatch()))
+          val witness = Witness(source.owner, session, address, chunk)
+          // ManifestSearch charges references after bind, so neither the legacy posting nor the actual piece id
+          // can be deferred to the later checkView callback for a restored selection.
+          if (!SearchStatements.memberIds(Vector(address.key)).in(unit, bound).get(address.key).contains(chunk)) mismatch()
+          val _ = MongoRestoredPublicationRead.postings(unit, Vector(witness), () => bound)
+          Selected(source, indexing, address.key, Installation.Restored)
       }
       val ref = Ref(session, view, chunk, slot, score)
-      selected(ref) = Selected(source, indexing, address)
+      selected(ref) = boundPiece
       ref
     }
 
     def checkView(reader: String, ref: Ref): Unit = {
       val held = selected(ref)
       budget.admit(Reads.viewCharge(held.source, held.indexing))
-      if (!SearchStatements.memberIds(Vector(held.address)).in(unit, bound).get(held.address).contains(ref.chunk)) mismatch()
+      if (held.installation == Installation.Ordinary && !SearchStatements.memberIds(Vector(held.address)).in(unit, bound).get(held.address).contains(ref.chunk)) mismatch()
     }
 
     def payloadBytes(reader: String, refs: List[Ref]): Long = if (bound.isEmpty) 0L else {
