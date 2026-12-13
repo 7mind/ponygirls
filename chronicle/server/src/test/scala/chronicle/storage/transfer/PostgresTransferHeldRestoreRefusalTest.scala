@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.{Admission as _, Fixtures as _, *}
 import java.nio.file.{Files, Path}
 import java.util.UUID
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import HeldRestorePreparation.Outcome
@@ -13,6 +14,18 @@ import PiecesPreparationContract.{Owner, request as input, rows}
 import PostgresTransferFenceFixture.{current, owned, uuid}
 
 final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
+  private val CompletedRestore = "a completed held restore refuses source preparation before sealing or target admission"
+  // Q619: 6.940 s at suite load 15.07/21.42, 9.584 s at 32.13/49.84, and 11.214 s at 43.34/47.13.
+  // Three times 11.214 s rounded up to 15 s gives 45 s for this case only.
+  private val completedTimeout = 45.seconds
+  private var running = Option.empty[String]
+  override def munitTimeout: Duration = if (running.contains(CompletedRestore)) completedTimeout else super.munitTimeout
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("the held restore case limit",test => test.withBody { () =>
+      running = Some(test.name)
+      try test.body() finally running = None
+    })
+
   private val bounds = Bounds.Production
   private val direction = List(3d,4d,0d)
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
@@ -89,7 +102,7 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
     def reserve(admission: Admission): IO[TargetStanding] = IO { reservations += 1 } *> real.reserve(admission)
   }
 
-  test("a completed held restore refuses source preparation before sealing or target admission") {
+  test(CompletedRestore) {
     earlierSpace { (archive,config,id,_) =>
       val receipt = install(new PostgresHeldRestoreSwitch(archive.db),id)
       val key = installKey(receipt)
@@ -266,9 +279,12 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
       Using.resource(Database.withFactory(config,archive.db.profiles,factory)) { db =>
         val (refusal,statements) = trace.traceSql(intercept[TransferFailure](preparedInstallations(new PostgresArchive(db,config),config)))
         assertEquals(refusal,TransferFailure(Refusal.Limit,Some(Kind.IndexInstallation)))
-        // On refusal only the stored-size probe may have reached the checkpoint, not a detoasting probe.
+        // Preparation can return the preceding head as a prefix and then meet the bad row again.
+        // Every encounter must stop at stored-size metadata, without sending a detoasting probe.
         val probes = statements.filter(s => s.contains("ch_held_restore_preparation") && s.contains("FROM anchor"))
-        assertEquals(probes.size,1)
+        val sizing = probes.filter(_.contains("pg_column_compression(checkpoint)"))
+        assert(sizing.nonEmpty)
+        assertEquals(probes.size,sizing.size)
       }
     }
   }
