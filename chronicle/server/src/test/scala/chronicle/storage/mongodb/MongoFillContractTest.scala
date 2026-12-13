@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.*
 import java.util.UUID
-import ponygirls.mongodb.Doc
+import ponygirls.mongodb.{Doc, ReadUnit}
 import ponygirls.retrieval.{ManifestVectorForm, RetrievalUnit}
 
 /** The neutral fill contract uses the ordinary publication fixture, with native arrangements specific to fill. */
@@ -22,11 +22,25 @@ private[chronicle] object MongoFillContractFixture extends PiecesPreparationCont
 
   private final class FillCase(base: MongoPiecesFixture.Case, catalog: IndexProfileCatalog) extends Fixture {
     export base.{fill as _, fillFrom as _, withFill as _, readWithFault as _, addFillTail as _, overlapFillOrigins as _,
-      verifyJoined as _, verifyPlantHead as _, verifyDescriptionRequest as _, startTransitionProfile as _, *}
+      verifyJoined as _, verifyPlantHead as _, verifyDescriptionRequest as _, startTransitionProfile as _, heldIndex as _, read as _, *}
     override def verifyJoined[A](work: (PiecesPreparationJournal.Journal, RetrievalUnit) => A): A = base.verifyJoined(work)
     override def verifyPlantHead(heads: RetrievalUnit, owner: String, id: UUID, revision: Int, request: chronicle.api.IngestRequest): Unit =
       base.verifyPlantHead(heads, owner, id, revision, request)
     override def verifyDescriptionRequest(attempt: PiecesPreparationJournal.Attempt): String = base.verifyDescriptionRequest(attempt)
+
+    // The inherited-view case reads both sides of the comparison under heldIndex. Borrow the product reader
+    // from that same native unit rather than opening a nested snapshot, which MongoDB's runtime refuses.
+    private val heldUnit = new ThreadLocal[ReadUnit]
+    def heldIndex[A](work: RetrievalUnit => A): A = archive.writing { unit =>
+      archive.searchUnits.get.jointOn(unit, MongoSearchUnits.Switches(pieces = 1, heads = 0)) { (_, pieces, _) =>
+        heldUnit.set(unit)
+        try work(pieces) finally heldUnit.remove()
+      }
+    }
+    def read[A](work: PublicationPieces => A): A = Option(heldUnit.get()) match {
+      case Some(unit) => work(archive.joinedPublication.get._1.reader(unit))
+      case None => base.read(work)
+    }
 
     private val catalogs = scala.collection.mutable.Map[SessionArchive, IndexProfileCatalog](archive -> catalog)
     def startTransitionProfile(next: Config): (SessionArchive, Auth) = {
