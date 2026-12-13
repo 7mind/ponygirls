@@ -132,6 +132,8 @@ final class PostgresTransferExportTest extends munit.FunSuite {
       memory(f,base) { (src,pair,req,archiveId) =>
         val frozen = run(src.freeze(req))
         val narrow = run(src.exporting(one)(ExportView.scan(_,one)))
+        val reopenedWithoutProof = source(f,current(f.db),base)
+        refuses(Refusal.NotReady)(reopenedWithoutProof.exporting(one)(_.page(Kind.User,None)))
         val middle = utf8(last.files.head.content)
         val file = run(src.exporting(wide) { v => for {
           r <- rows(v,Kind.Revision,None)
@@ -142,7 +144,7 @@ final class PostgresTransferExportTest extends munit.FunSuite {
           cuts.collectFirst { case c: Record.RevisionFile if c.revision == RevisionId(receipt.sessionId,2) => c.origin }.get
         }})
         val split = utf8(first.files.head.content).length
-        val opened = run(src.exporting(one)(IO.pure))
+        val opened = run(src.exporting(one)(v => v.page(Kind.User,None).as(v)))
         refuses(Refusal.SourceChanged)(opened.page(Kind.File,None))
         refuses(Refusal.SourceChanged)(opened.fileWindow(file,0L,1))
         val a = run(src.exporting(one)(_.fileWindow(file,0L,split)))
