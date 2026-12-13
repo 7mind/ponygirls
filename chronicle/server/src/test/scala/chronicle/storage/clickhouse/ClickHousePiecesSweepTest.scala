@@ -3,6 +3,7 @@ package chronicle.storage.clickhouse
 import chronicle.*
 import chronicle.PiecesPreparationJournal.*
 import chronicle.PublicationFixtures.{dense, request}
+import chronicle.api.JobState
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
