@@ -514,7 +514,7 @@ semantic and a hybrid find and retrieve through the storage as `Main` opens it: 
 Beside them it records the same reads over the adaptive scan above its bound, which send that path's count, its four
 settings and its page over the vector index's expression.
 
-The scan this replaces, the adaptive one (`SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)`), counted the
+The scan this replaces, the adaptive one (`SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)`), counted the
 chunks in the query's scope before every page and answered a scope above 20 000 published chunks from the HNSW
 index. In this layout every chunk has an entry of its own in that index, and a group of more than about 320 chunks
 with one vector can end a scan of it early: a page then came back short, or full and not the nearest, without an

@@ -653,7 +653,7 @@ started through `Main.resources`: none is of the approximate path. Beside them i
 adaptive scan above its bound, which sends that path's count, its four settings and its page over the vector
 index's expression.
 
-The scan this replaces, the adaptive one (`SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)`), counted the
+The scan this replaces, the adaptive one (`SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)`), counted the
 chunks in the query's scope before every query and answered a scope above 20 000 published chunks from the HNSW
 index. In this layout every chunk (an artifact's name, each path of its manifest, each tag, its host name, its
 project path) has an entry of its own in that index, and a group of more than about 320 chunks with one vector can
