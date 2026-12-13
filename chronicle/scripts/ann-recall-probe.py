@@ -571,6 +571,9 @@ def report_text(args, result, baseline):
 def measure(args):
     if not re.fullmatch(r'[A-Za-z0-9_.@-]{1,128}', args.reader):
         sys.exit('--reader: an account id ([A-Za-z0-9_.@-])')
+    for option in ('max_seconds', 'statement_seconds', 'lock_seconds', 'idle_seconds'):
+        if not getattr(args, option) * 1000 >= 1:
+            sys.exit(f"--{option.replace('_', '-')} {getattr(args, option):g}: at least 0.001, since a limit is sent to PostgreSQL in whole milliseconds and 0 is no limit there")
     baseline = None
     if args.queries_from:
         baseline = json.load(open(args.queries_from))
