@@ -175,10 +175,15 @@ private[mongodb] object PieceDocs {
       Record.PieceLink(id.origin, id.id, id.ordinal, passage)
     }
   def independent(stored: Stored): Boolean = stored.document.containsKey(Archive)
-  def archive(stored: Stored, borrowed: => Option[Array[Float]]): Option[Array[Float]] =
+  private def archiveWith(stored: Stored, borrowed: => Option[Array[Float]])(decode: => Array[Float]): Option[Array[Float]] =
     if (!independent(stored)) borrowed
     else if (stored.document.get(Archive).isNull) None
-    else Some(readVector(stored, Archive))
+    else Some(decode)
+  def archive(stored: Stored, borrowed: => Option[Array[Float]]): Option[Array[Float]] =
+    archiveWith(stored, borrowed)(readVector(stored, Archive))
+  /** The projection classifies the exact stored Float32 bits, before the legacy serving validator. */
+  def projectionVector(stored: Stored, borrowed: => Option[Array[Float]]): Option[Array[Float]] =
+    archiveWith(stored, borrowed)(stored.vector(Archive))
 
   def readVector(stored: Stored, field: String): Array[Float] = {
     val values = try stored.vector(field) catch { case scala.util.control.NonFatal(_) => throw ponygirls.mongodb.MongoFailure.stored(stored.collection, field) }
