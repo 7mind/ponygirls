@@ -85,14 +85,14 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     }
   }
 
-  test("what a claim and the operations of a claimed job cost: a poll that finds no job is a unit that only reads, of four statements, and sends no block; a claim that takes a job is that read with the job's rows and its revision's, and one unit; every operation of a claim reads its authority in one statement and writes one block; a value is staged before its unit") { ClickHouseFixture { fixture =>
+  test("what a claim and the operations of a claimed job cost: a poll that finds no job is a unit that only reads and sends no block; a claim that takes a job is that read with the job's rows and its revision's, and one unit; every operation of a claim reads its authority in one statement and writes one block; a value is staged before its unit") { ClickHouseFixture { fixture =>
     val (storage, wire) = recorded(fixture)
     val view = store(storage)
     var statements = 0
     /** `work` sends exactly `expected`; its units wrote `blocks` blocks, the last of them of `rows` row versions. */
     def cost(what: String, expected: List[String], blocks: Int = 0, rows: Int = 0)(work: => Unit): Unit = {
       val at = load; val before = slots(fixture)
-      val (sentNow, milliseconds) = timed(sent(wire)(work))
+      val (sentNow, milliseconds) = timed(sent(wire)(work).map(QueueGuardTrace.name))
       println(s"chronicle-clickhouse cost: $what: ${sentNow.size}: ${sentNow.mkString(", ")}${if (blocks > 0) s"; $blocks block${if (blocks > 1) "s" else ""}, $rows row versions in the last" else ""}")
       println(s"chronicle-clickhouse time: $what: $milliseconds ms (one run; load $at)")
       assertEquals(sentNow, expected, what)
@@ -100,10 +100,11 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
       if (blocks > 0) assertEquals(rowsOf(fixture, slots(fixture)), rows.toLong, s"$what: the row versions of its block")
       statements += sentNow.size
     }
-    val poll = reads ++ candidates
-    cost("claim, a poll of all owners that finds no job", poll)(assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None))
-    cost("claimInLane, a lane's poll that finds no job", poll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle))
-    cost("claim, a poll of one owner that finds no job", poll)(assertEquals(owned(storage), None))
+    val emptyPoll = reads ++ QueueGuardTrace.Empty ++ candidates
+    val poll = reads ++ QueueGuardTrace.WithHeads ++ candidates
+    cost("claim, a poll of all owners that finds no job", emptyPoll)(assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None))
+    cost("claimInLane, a lane's poll that finds no job", emptyPoll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle))
+    cost("claim, a poll of one owner that finds no job", emptyPoll)(assertEquals(owned(storage), None))
     val request = Fixtures.snapshot(); val receipt = storage.ingest("a", request)
     var claim: Claim = null
     val taking = poll ++ List("several reads", "key of ch.rev") ++ poll ++ List("several reads", "block", "read-back")
@@ -163,7 +164,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     claim = owned(storage).get
     val head = storage.ingest("a", again(request, 1))
     view.advance(301.seconds)
-    val superseding = poll ++ List("several reads", "key of ch.rev") ++ reads ++ List("statement: claim repairs", floor, "several reads", "statement: claim windows", floor, "block", "read-back") ++ poll ++ List("several reads", "block", "read-back")
+    val superseding = poll ++ List("several reads", "key of ch.rev") ++ reads ++ QueueGuardTrace.WithHeads ++ List("statement: claim repairs", floor, "several reads", "statement: claim windows", floor, "block", "read-back") ++ poll ++ List("several reads", "block", "read-back")
     cost("claim, an older revision's job ended superseded and the head's job taken", superseding, blocks = 2, rows = 4) { claim = owned(storage).get }
     assertEquals((claim.jobId, jobOf(storage, receipt.jobId).error, view.chainMarkers(receipt.jobId)), (head.jobId, Some(Jobs.supersededRevision), Nil))
     // The head's run takes the first run's accepted decision of window 1 by reference: a read, and a unit that decides again.

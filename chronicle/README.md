@@ -2152,6 +2152,46 @@ The claim summary served a directory of 6,142 rows / 4,003,329 bytes, and then o
 examined rows / 7,802,900 bytes in 117 ms at that load. The native threshold case independently crosses
 the data-byte limit by one byte and verifies that the page selection never runs on refusal.
 
+**Exact JobQ live-source preflight.** Claims census the unfinished index for their eligible owner/profile
+pairs; claim-order Activity and start/reseed census the whole unfinished index. They price a distinct raw
+owner/source census before any queue count, seek, selection or repair. Both the census and exact `SrcBy`
+probes read the same snapshot, including the writer's overlay. Counts, ranks and claim rules use only the
+resulting live keys and their head revisions; a claim writer prepares them again at its own head. Purged
+keys may cost a probe but cannot count, block, win or be repaired. The guard does not follow erasure progress.
+
+The census accepts at most 10,000 distinct raw keys; wider identities can hit its answer or request envelope
+sooner. A statement may examine up to 65,536 rows and 32 MiB with a 64 MiB memory guard; these are physical
+read guards, not counts of live sources. The guard bounds each census/probe answer to 4 MiB (or the
+engine's smaller answer limit) and accepts at most 640 KiB of URL-encoded live proofs. After the census
+there is one probe per group of up to 128 full keys (at most 79), or a refusal if a group does not fit
+its request or answer budget. Each successful native read has its own engine floor check.
+Exceeding the preflight envelope refuses `read-budget` whole. An engine error or expired snapshot does not
+answer an empty queue. Physical granules and retained versions still cost reads even for one exact key.
+
+On an owned server, the 10,000-key single-owner claim took the last due job: census plus 79 probes on
+both reader and writer, 5.950 s and 4.390 s to selection against the 60 s unit bound. The preflights
+examined 2,588,197 rows / 257,090,691 bytes in total, at most 32,662 rows and 10,723,436 bytes per
+statement. The complete call took 11.231 s (one-minute load 84.73 to 79.38; run launched at 65.33).
+At 10,001 keys, one census examined 24,578 rows / 7,294,470 bytes and returned one refusal marker;
+the call refused `read-budget` in 151 ms at load 79.38, before a probe, selection, repair or write.
+
+With one unfinished job, adding 12,000 and then 24,000 completed heads for an unrelated owner left
+both complete Activity answers unchanged. Each read still made one exact `SrcBy` probe for the same key;
+no queue projection needed an archive-wide `SrcBy` table. Observed rows / bytes examined:
+
+| Added live heads | Summary census + probe | Page census + probe | Summary projection | Page projection |
+|---|---|---|---|---|
+| 0 | 68 / 12,318 | 30 / 11,508 | 134 / 20,372 | 346 / 58,034 |
+| 12,000 | 27,192 / 4,280,803 | 16,386 / 5,851,389 | 29,461 / 11,641,973 | 86,805 / 25,960,663 |
+| 24,000 | 32,770 / 7,583,031 | 16,386 / 6,635,959 | 42,469 / 11,664,533 | 148,965 / 24,637,038 |
+
+The sampled read latencies were 384–488 ms for the summary and 481–591 ms for the page (load
+119.44–135.20 at the samples' ends). These are not timing guarantees or an archive-size bound: sparse
+index granules and other projections, such as the page's revision lookup, still cost reads.
+
+Neither this change nor the measurements make ClickHouse selectable. PostgreSQL stays in production; a
+hardening review of the importers is required before any production transfer.
+
 *Historical figures from before H10a.1 follow.*
 
 **An Activity page by the jobs of its owner** (`ActivityMeasurement`, run by hand on the suites' owned server: an
