@@ -83,6 +83,12 @@ private[chronicle] object HeldOmissionReconcile {
     case Settled(key: Key,reason: Reason,predecessor: Option[UUID],receipt: Receipt.NotIndexed)
     case StalePublication, ConflictingPoint
   }
+  /** For a store without held restorations: no installation can exist, and a predecessor head without a journal
+    * receipt is the internal inconsistency it was before held restorations existed; no index call is made. */
+  def absent: Reader = new Reader(new HeldRestoreJournal.Reader {
+    def current: Option[HeldRestoreJournal.Row] = None
+    def anchor(life: Incarnation,version: String): Option[StageToken] = None
+  },() => None,() => throw DomainError("internal","pieces predecessor has no journal binding for the current pin"))
   trait Lane { def settle(key: Key): Outcome }
 
   /** A committed detach already advanced the life. An old pin in the *record* is evidence of

@@ -22,7 +22,7 @@ private[mongodb] final class MongoPiecesSwitch(storage: ClaimUnits, search: Mong
             val basis = PublicationPieces.Basis(source.published.map(_.generation), Some(MongoPublicationPieces.stageIdentity(call)))
             SearchNative.writing(unit, scope) { native =>
               hooks.install(() => scope.mutate {
-                switching.install(claim, key, basis, generation.pieces, prepared, MongoPiecesJournal.write(native), pieces) {
+                switching.install(claim, key, basis, generation.pieces, prepared, MongoPiecesJournal.write(native), pieces, chronicle.HeldOmissionReconcile.absent) {
                   MongoPiecesPreparation.live(storage, unit, claim, call)
                 }
               })
@@ -30,7 +30,7 @@ private[mongodb] final class MongoPiecesSwitch(storage: ClaimUnits, search: Mong
           }, () => hooks.beforeComplete(unit))
       }
     }
-  } { (key, attempt) =>
+  } { (key, attempt, _) =>
     // A snapshot can still show the old state while an unacknowledged commit is finishing. Observe through
     // a majority-committed fence, after the runtime has attempted to settle the prior writer session.
     storage.writing { unit =>
