@@ -639,6 +639,52 @@ an artifact projects it and queues its indexing job in the same unit of work of 
 store (`MetadataTxn.put`; on PostgreSQL the same transaction); model calls happen only
 in explicit query/index worker paths, outside units of work.
 
+**The semantic leg is the exact scan, whatever the index holds.** On PostgreSQL `PostgresSearch.retrieval` constructs
+the index with `SemanticScan.Exact` of `shared/retrieval-postgres`, as Blabber's storage does. The ranked page of a
+semantic or hybrid query is one statement of the index. Its semantic leg computes the distance of every published
+chunk in the query's scope, keeps each artifact's nearest chunk and takes the nearest 1 000 artifacts; a hybrid page
+also takes up to 1 000 chunks that match the query's words and fuses the two legs. After the page the service reads
+each hit once more before it delivers it, a statement of the index for each (`RetrievalReads.visible`, in
+`Search.query`), to check that the reader may still see that publication. No count goes before the page, and no
+statement of this service reads the HNSW index, which the library still creates with the index's profile and keeps
+at every publication. So the semantic leg ranks exactly at every size, and what a page costs grows with the chunks
+in its scope. `EmbeddingIdentityPostgresSuite` records the statements of a semantic and a hybrid search of a service
+started through `Main.resources`: none is of the approximate path. Beside them it records the same question of the
+adaptive scan above its bound, which sends that path's count, its four settings and its page over the vector
+index's expression.
+
+The scan this replaces, the adaptive one (`SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)`), counted the
+chunks in the query's scope before every query and answered a scope above 20 000 published chunks from the HNSW
+index. In this layout every chunk (an artifact's name, each path of its manifest, each tag, its host name, its
+project path) has an entry of its own in that index, and a group of more than about 320 chunks with one vector can
+end a scan of it early: an answer then came back short, or full and not the nearest, without an error (measured on
+the same index in `haystack/server/README.md`, "The unified search on PostgreSQL"). The exact scan is the owner's
+decision of 2026-12-12 and an interim setting: it holds until the shared library's one-vector index covers this
+layout (one stored vector and one entry of the vector index for each distinct text of an owner, as Chronicle's text
+vectors have them: `chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies
+search across the services extends to Haystack, Manure and Blabber.
+
+**What a page costs** was measured on 2026-12-12 in two synthetic runs on the shared index; the conditions, the
+tables and what was not measured are in `haystack/server/README.md`, "The unified search on PostgreSQL", "What a
+page costs". The runs were of the page statement as it stood at the commits named there; the statement has been
+rewritten since (the same exact semantic leg, with another order among equal distances; another word leg, another
+rerank and read of the payload, and a check of the index's lexical rule), and nothing here was measured on the
+rewritten statement. A figure is the time of the index's page statement in its transaction and not a request's latency,
+and none is this service's own cost: 43 844 is the number of published chunks its index held that day (read by a
+count statement), and the runs have that many chunks. In the synthetic run at 256 dimensions, the dimension of the
+model that both services are deployed with since 8 December 2026 (the embedding-models campaign's record of the
+rollout; not measured by this unit), a semantic page took 326 ms and a hybrid page 329 ms at 43 844 chunks (the
+medians of twelve calls each, a semantic and a hybrid call in turn, at a load of 46 to 48). In the synthetic run at
+768 dimensions at the same chunk count: 790 and 563 ms (five calls each, all semantic ones first, at a load of 65
+to 75), and at 100 000 chunks 1 253 and 1 641 ms (a load of 48 to 62). Hybrid is what a client's text search asks
+for where the server offers it and nothing selects the catalogue (`../docs/query.md`, "Mode selection"). Neither
+run isolates the cost of the word leg. Over the measured points the cost is roughly proportional to the chunks in
+scope. The statement's bound of 30 s (`statementTimeoutMs`, and the role's own setting) was not approached: by the
+costs a chunk at 100 000 chunks in the run at 768 dimensions a page would take 30 s at about two million chunks in
+scope, an extrapolation over about twenty times the largest size timed and no measurement. The runs' sources have
+four chunks; an artifact has a chunk for its name, for each path of its manifest and for each tag, so one with a
+long manifest counts for many.
+
 **Two kinds of identity.** The block says in one of two ways what the embedding service serves, and one never stands
 in for the other. The seven members `model`, `revision`, `dimensions`, `sendDimensions`, `queryPrefix`,
 `documentPrefix` and `normalization` are the embedding space: with the corpus policy they are the profile of the index,
@@ -1170,7 +1216,7 @@ In memory, for tests only (`src/test`): `MemoryStore` is the data of one deploym
 `MemoryMetadata(store, root, config)` implements `Metadata` and `SearchStore` over it, projecting into
 `MemoryRetrieval` in the same serialized step, with the store's `MemoryManifestLedger` as the ledger of manifests; `MemoryRootBinding` and `MemoryRootMigration` implement the two root
 ports over the same store, which also knows its clients. Their Scaladoc lists where they cannot equal PostgreSQL: one
-unit of work at a time, matching by whole words and its scores, always the exact semantic scan, a schema that is one
+unit of work at a time, matching by whole words and its scores, a schema that is one
 flag, every client visible. The accounts are not written by hand: the store holds the account library's in-memory
 rows (`MemoryAccountRows`, which refuse what the shared tables refuse) and gives each unit `StoreAuthTxn` over them,
 the implementation PostgreSQL has. Where the ports leave a store a choice, a case tells the store what to do

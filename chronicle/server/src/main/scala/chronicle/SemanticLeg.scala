@@ -23,7 +23,7 @@ final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,sec
 }
 object SemanticLegBudget {
   /** The pieces up to which a visible set is ranked exactly and not walked (owner decision Q556 of 2026-12-09).
-    * Chronicle's own: Haystack and Manure choose their scan by the shared `PostgresCandidatePolicy.exactScanChunks`. Under a
+    * Chronicle's own: Haystack and Manure name `SemanticScan.Exact`, rank exactly at every size and read no bound. Under a
     * filter a walk needs about 1,000 times the archive's pieces over the filter's to fill a window with an evenly
     * spread text, and the second pass cannot complete what the filter left short. Measured on production that day,
     * read-only, with the product's statements: under a project of 99,905 pieces the walk refused two texts of four

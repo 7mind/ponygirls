@@ -320,17 +320,19 @@ returns twice is taken once.
   under its filters alone. Records the context then drops take places among
   them, so a nearest set can hold fewer than
   100 records although more would qualify.
-- **The approximate scan.** On PostgreSQL the window is the exact nearest 1 000
-  while at most 20 000 published chunks are in the query's scope. Above that
-  the index's approximate scan (HNSW) chooses it, and it can miss records.
-  Where many published chunks share one vector (each tag that the corpus
-  policy projects is a chunk of its own, and equal texts have equal vectors),
-  a nearest set can then come back short, or full and not the nearest, and
-  nothing in the answer says so. Both were measured, with synthetic vectors.
-  An earlier figure, 45 hits in one run over 20 000 records, was a property of
-  that measurement's four-dimensional vectors. The figures are in
-  `../server/README.md`, "The unified search on PostgreSQL". The index on
-  ClickHouse has no approximate scan.
+- **The exact scan.** On PostgreSQL the window is the exact nearest 1 000,
+  whatever the query's scope holds: the index ranks every published chunk in
+  the scope for each page it is asked for, and reads no approximate index. A
+  search by meaning therefore takes longer the more is published in its
+  scope; what a page costs at a size is measured in `../server/README.md`,
+  "The unified search on PostgreSQL", "What a page costs".
+  Until 2026-12-12 a scope above 20 000 published chunks was answered by the
+  index's approximate scan (HNSW), which can miss records: where many
+  published chunks share one vector (each tag that the corpus policy projects
+  is a chunk of its own, and equal texts have equal vectors), a nearest set
+  could come back short, or full and not the nearest, and nothing in the
+  answer said so. That scan is no longer selected; what was measured of it
+  is in the same section. The index on ClickHouse has no approximate scan.
 - **`pending`.** The answer's `pending` is the largest `pending` the index
   reports for the query's search texts (records without a usable current
   publication under the active profile, as for `retrieve`); 0 when no nearest

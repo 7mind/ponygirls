@@ -6,10 +6,13 @@ import cats.syntax.all.*
 import java.nio.file.Files
 import manure.{api => wire}
 import munit.FunSuite
+import ponygirls.auth.IndexingService
 import ponygirls.retrieval.*
+import ponygirls.retrieval.postgres.{PostgresRetrieval,SemanticScan}
 import ponygirls.runtime.JdbcDatabase
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 /** The embedding identity of the started service, on either store: `Main.resources`' start on PostgreSQL (the
   * production graph, with the interval of the binding's watch and the sink of the lines given by the case), the same
@@ -730,3 +733,82 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
       }
     yield () } }
   }}
+
+  /** A JDBC driver ahead of PostgreSQL's that keeps the text of every statement a connection prepares
+    * (`AccountHttpPostgresSuite` has one that keeps the commits as well). */
+  private final class Recorder extends java.sql.Driver:
+    private val postgres = new org.postgresql.Driver
+    val statements = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    def connect(url: String,info: java.util.Properties): java.sql.Connection = Option(postgres.connect(url,info)).map { opened =>
+      classOf[java.sql.Connection].cast(java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[java.sql.Connection]),(_,method,args) => {
+        if method.getName == "prepareStatement" then statements.add(args(0).toString)
+        try method.invoke(opened,(if args == null then Array.empty[AnyRef] else args)*) catch case failure: java.lang.reflect.InvocationTargetException => throw failure.getCause
+      }))
+    }.orNull
+    def acceptsURL(url: String): Boolean = postgres.acceptsURL(url)
+    def getPropertyInfo(url: String,info: java.util.Properties): Array[java.sql.DriverPropertyInfo] = postgres.getPropertyInfo(url,info)
+    def getMajorVersion: Int = postgres.getMajorVersion
+    def getMinorVersion: Int = postgres.getMinorVersion
+    def jdbcCompliant: Boolean = postgres.jdbcCompliant
+    def getParentLogger: java.util.logging.Logger = postgres.getParentLogger
+  /** `body` with the recorder ahead of the registered PostgreSQL driver: a pool opened meanwhile opens its
+    * connections through it. */
+  private def recording(body: Recorder => Unit): Unit =
+    val recorder = new Recorder
+    val registered = java.sql.DriverManager.getDrivers.asScala.toVector.filter(_.isInstanceOf[org.postgresql.Driver])
+    registered.foreach(java.sql.DriverManager.deregisterDriver)
+    java.sql.DriverManager.registerDriver(recorder)
+    registered.foreach(java.sql.DriverManager.registerDriver)
+    try body(recorder) finally java.sql.DriverManager.deregisterDriver(recorder)
+  /** What the shared index sends on its approximate path and never on its exact scan, each statement by its kind, in
+    * the order sent: the bounded count of the chunks in the query's scope, by which the adaptive scan chooses its
+    * path; a parameter of pgvector's HNSW scan; a statement that holds the expression the vector index is built on,
+    * without which PostgreSQL can serve nothing from that index. */
+  private def approximate(statements: Vector[String]): Vector[String] = statements.flatMap { sql =>
+    if sql.contains(") bounded") then Some("count") else if sql.contains("hnsw.") then Some("setting") else if sql.contains("l2_normalize(") then Some("index") else None
+  }
+
+  // PostgreSQL only: the statements a search sends are recorded. Beside them the control: the question the service
+  // asks its index, asked of the shared index's adaptive scan at bound 0, which with one chunk in scope is above its
+  // bound and takes the approximate path: the count, the four settings of the scan, the page ordered by the vector
+  // index's expression. It shows that the kinds told apart here are those of the approximate path as the library
+  // sends it, so that the service's sending is compared with one it must differ from. Nothing of what the second
+  // read returned is asserted.
+  // The two sendings are also compared in what they send through the index's chunks, which is every statement that
+  // names their table (the index's rule gate names it in each statement of the index, the read of a hit too):
+  // beside its path the control sends what the service sends beside its one ranked page, statement for statement,
+  // each taken once. The control is therefore the index's part of `Search.query` in one unit of work: the page,
+  // then the read of each hit; the hits are those of an exact read of the same question through the service's own
+  // constructor, made before the recording.
+  test("a semantic and a hybrid search of the started service read the index's chunks by one ranked page each: no count chooses a scan, and no setting and no statement is of the vector index") { recording { recorder => scene { sc =>
+    val served = manifest("v1",3)
+    val walked = Vector("count","setting","setting","setting","setting","index")
+    /** `read`, with the statements prepared from its beginning to its end. */
+    def sent[A](read: IO[A]): IO[(A,Vector[String])] = IO(recorder.statements.clear()) *> read.map(_ -> recorder.statements.asScala.toVector)
+    ControlledEmbedding.serving(served).use { service => sc.start(sc.reported(service),idle).use { s => for
+      ids <- List("one","two").traverse(sc.upload(s,_)).map(_.map(_.id).toSet)
+      _ <- sc.drain(s).map(assertEquals(_,2))
+      found <- List(wire.SearchMode.Semantic,wire.SearchMode.Hybrid).traverse(mode => sent(sc.search(s,mode)))
+      adaptive = new PostgresRetrieval(PostgresSearch.Namespace,Some(SearchProjection.profile(served)),IndexingService.Manure,sc.config.indexingPolicy,SemanticScan.Adaptive(0))
+      now <- IO.realTimeInstant
+      // The query of `Search.query` for the reader's search, and the one vector the controlled service gives every text.
+      asked = (mode: RetrievalMode) => RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),keyword,mode,Vector.empty,false,0,20,EpochSeconds.fromInstant(now))
+      vector = Some(List(1.0,0.0,0.0))
+      exact = PostgresSearch.retrieval(sc.config.indexingPolicy,Some(SearchProjection.profile(served)))
+      overTheIndex <- List(RetrievalMode.Semantic,RetrievalMode.Hybrid).traverse(mode => sql(sc)(c => exact.reads(c).search(asked(mode),vector).hits).flatMap(hits =>
+        sent(sql(sc) { c => val view = adaptive.reads(c); (view.search(asked(mode),vector),hits.map(view.visible(asked(mode),_))) })))
+      _ <- IO {
+        /** Those of `statements` that name the table of the index's chunks. */
+        def chunks(statements: Vector[String]): Vector[String] = statements.filter(_.contains("pony_retrieval_chunks"))
+        overTheIndex.foreach((_,statements) => assertEquals(approximate(statements),walked,"the control: the adaptive scan above its bound"))
+        found.zip(overTheIndex).foreach { case ((page,statements),(_,control)) =>
+          expect(page,ids,Some(served.id),0L)
+          assertEquals(approximate(statements),Vector.empty,"the statements of the index's approximate path")
+          val beside = chunks(control).filter(sql => approximate(Vector(sql)).isEmpty)
+          val (shared,own) = chunks(statements).partition(beside.contains)
+          assertEquals(own.size,1,"the statements through the index's chunks that the control does not send beside its path: a read by meaning sends one ranked page")
+          assertEquals(shared.toSet,beside.toSet,"the statements through the index's chunks beside the ranked page: those the control sends beside its path")
+        }
+      }
+    yield () } }
+  }}}

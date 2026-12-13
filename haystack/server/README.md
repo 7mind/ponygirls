@@ -482,10 +482,10 @@ reads is pinned by case X2, in which PostgreSQL refuses a statement of the find 
 the keys and contributions of the nearest sets and a cursor's position are bound values of closed templates. Its
 statements:
 
-- for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statements on the
-  same connection (`PostgresRetrieval.reads(c)`: a bounded count that decides between the exact and the approximate
-  scan, then the semantic page, before which the approximate scan sets its four `hnsw` settings for the
-  transaction), and at most one statement that says of the page's records whether the
+- for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statement on the
+  same connection (`PostgresRetrieval.reads(c)`: the semantic page, ranked by the exact scan; no count goes before
+  it and no setting of the vector index, "The semantic leg is the exact scan" below), and at most one statement
+  that says of the page's records whether the
   store holds the revision of each hit and whether the record's current revision passes the search text's context;
 - one statement for the page. The nearest sets are joined to the items as bound arrays; a search text is true by
   its words, by its join or by either; everything else of the query is compiled as `PostgresSearch` compiles it for
@@ -500,6 +500,119 @@ of the index. **How many pages** a nearest set takes is as on ClickHouse ("The u
 the index filters the whole context itself, otherwise until 100 records pass or the ranking of at most 1 000 records
 ends.
 
+**The semantic leg is the exact scan, whatever the scope holds.** `PostgresStorage.apply` constructs the index with
+`SemanticScan.Exact` of `shared/retrieval-postgres`, as Blabber's storage does. A page of the index is one
+statement. Its semantic leg computes the distance of every published chunk in the query's scope, keeps each record's
+nearest chunk and takes the nearest 1 000 records. A find reads semantic pages alone; the page of a hybrid
+`retrieve` also takes up to 1 000 chunks that match its words and fuses the two legs, and after its page a
+`retrieve` reads each hit once more, a statement of the index for each (`RetrievalReads.visible`, in
+`HaystackRetrieval.search`), to check that it may still be delivered. No count goes before a page, and no statement
+of this storage reads the HNSW index, which the library still creates with the index's profile and keeps at every
+publication. So the window that a nearest set is read from is the exact nearest 1 000 records at every size, and
+what a page costs grows with the chunks in its scope. `PostgresFindTest`, case X3, records the statements of a
+semantic and a hybrid find and retrieve through the storage as `Main` opens it: none is of the approximate path.
+Beside them it records the same reads over the adaptive scan above its bound, which send that path's count, its four
+settings and its page over the vector index's expression.
+
+The scan this replaces, the adaptive one (`SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)`), counted the
+chunks in the query's scope before every page and answered a scope above 20 000 published chunks from the HNSW
+index. In this layout every chunk has an entry of its own in that index, and a group of more than about 320 chunks
+with one vector can end a scan of it early: a page then came back short, or full and not the nearest, without an
+error ("Above the exact scan's bound" below). The exact scan is the owner's decision of 2026-12-12 and an interim
+setting: it holds until the shared library's one-vector index covers this layout (one stored vector and one entry
+of the vector index for each distinct text of an owner, as Chronicle's text vectors have them:
+`chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies search across the
+services extends to Haystack, Manure and Blabber.
+
+**What a page costs.** Measured on 2026-12-12 in two synthetic runs of a harness that is not committed (unit XS).
+The runs were of the page statement as it stood at the commits named here; the statement has been rewritten since
+(the same exact semantic leg, with another order among equal distances; another word leg, another rerank and read
+of the payload, and a check of the index's lexical rule), and nothing here was measured on the rewritten statement.
+A figure here is the time of the index's page statement in its transaction, and it is not a request's latency: the
+query's embedding, the read of each hit after a page, the service's other statements (a find's around its pages)
+and HTTP are not in it. Timed is the library's own `search` in a unit of work of the services' engine
+(`JdbcDatabase.transaction`: a pooled connection, reset when it is borrowed, with the pool's statement timeout of
+30 s), over the index as `PostgresStorage.apply` constructs it, filled by the library's own `put`, `claim`,
+`accept` and `publish`, with a `VACUUM (ANALYZE)` of the index's tables after each fill; a page of 100 hits with
+every source in scope. An owned PostgreSQL 18.7 with pgvector 0.8.7 and `initdb`'s settings (128 MB of shared
+buffers, at most two parallel workers a gather, JIT on) under a role with the deployment's two settings, `work_mem`
+4 MB and a statement timeout of 30 s; synthetic sources of four chunks (a title, a description, two tags) whose
+vectors are random directions and a function of the text. The sizes 6 564 and 43 844 are the numbers of published
+chunks that the deployed indexes of Haystack and of Manure held that day, read by two count statements: they make
+the runs' chunk counts those of the deployed indexes and nothing more, and no figure here is a deployed service's
+own cost. Whole milliseconds (a half rounds up) of the counted calls after one call of each page that is not
+counted, each call with a text and so a vector of its own. *The semantic page* is the exact semantic leg with the
+page's rerank and its `pending` count, which is what a find reads; *the hybrid page*, as a hybrid `retrieve` reads
+it, adds the word leg, here for a word that one source in 200 holds. The host is shared (128 processors); its
+1-minute load is beside each row as it was at the row's calls.
+
+*At 256 dimensions*, the dimension of the model that both services are deployed with since 8 December 2026 (the
+embedding-models campaign's record of the rollout; not measured and not read by this unit). Twelve calls a size
+and page, a semantic and a hybrid call in turn (commit `4f599b744`; a load of 49 when the run began):
+
+| Published chunks in scope | Sources | Semantic page: the twelve calls | Median | Hybrid page: the twelve calls | Median | Load |
+|---|---|---|---|---|---|---|
+| 6 564 | 1 641 | 60, 61, 61, 61, 60, 60, 63, 63, 62, 61, 61, 62 | 61 | 64, 75, 66, 61, 62, 62, 64, 64, 64, 63, 63, 64 | 64 | 42 |
+| 43 844 | 10 961 | 331, 327, 328, 331, 329, 315, 317, 313, 325, 323, 325, 375 | 326 | 330, 328, 329, 319, 352, 329, 319, 336, 325, 326, 322, 331 | 329 | 46 to 48 |
+
+*At 768 dimensions.* Five calls a size and page, all semantic calls of a size before its hybrid ones, the semantic
+ones within three minutes of the size's fill (commit `581713df5`; the host was not calm: a load of 83 when the run
+began and 62 when it ended):
+
+| Published chunks in scope | Sources | Semantic page: the five calls | Median | Hybrid page: the five calls | Median | Load |
+|---|---|---|---|---|---|---|
+| 6 564 | 1 641 | 84, 97, 92, 81, 80 | 84 | 85, 85, 90, 86, 86 | 86 | 63 |
+| 43 844 | 10 961 | 615, 1 527, 790, 884, 634 | 790 | 931, 585, 563, 559, 544 | 563 | 65 to 75 |
+| 100 000 | 25 000 | 1 271, 1 211, 1 199, 1 253, 1 416 | 1 253 | 1 409, 2 310, 1 641, 1 379, 1 773 | 1 641 | 48 to 62 |
+
+- **At the sizes of 12 December**, in the synthetic run at 256 dimensions, the dimension of the model that both
+  services are deployed with (the campaign's record of the rollout, as said), a semantic page took 61 ms and a
+  hybrid page 64 ms at 6 564 chunks, the size of Haystack's index, and 326 and 329 ms at 43 844, the size of
+  Manure's (the medians; a load of 42 and of 46 to 48). In the synthetic run at 768 dimensions at the same chunk
+  counts: 84 and 86 ms, and 790 and 563 ms (a load of 63 and of 65 to 75).
+- **Where a vector is stored.** At 256 dimensions a stored vector has 1 032 bytes and stays in its row: at 43 844
+  chunks the chunks' table held 61 MB in its own rows and 0 bytes in its out-of-line (TOAST) relation (9 424 kB
+  and 0 bytes at 6 564 chunks). At 768 dimensions a vector has 3 080 bytes and is stored out of line: at 43 844
+  chunks the scan of the table's own rows read 15 MB of the 188 MB that the table had without its indexes, and
+  each chunk's vector was fetched from the rest for its distance.
+- **Over the measured points the cost is roughly proportional to the chunks in scope**: at 768 dimensions 12.5 to
+  18.0 µs a chunk for the semantic page and 12.8 to 16.4 for the hybrid one (the medians of the three sizes); at
+  256 dimensions 9.2 and 9.7 µs a chunk at 6 564 chunks, 7.4 and 7.5 at 43 844. In the instrumented plans
+  of the semantic page (`EXPLAIN (ANALYZE, BUFFERS)`, once a size after the timed calls) the pass over the scope's
+  chunks takes most of the time: for each chunk a look at its publication and one at its audience, and its
+  distance. At 768 dimensions it is 622 of 750 ms at 43 844 chunks and 1 229 of 1 463 ms at 100 000; at 256
+  dimensions 296 of 402 ms at 43 844. From 43 844 chunks on, the sort that keeps each record's nearest chunk
+  no longer fits `work_mem` and is written to disk (3 264 kB there and 7 440 kB at 100 000 chunks in the run at 768
+  dimensions; 3 264 kB at 43 844 chunks in the run at 256).
+- **Both pages' medians are given, and neither run isolates the cost of the word leg.** The two pages are asked
+  other texts with other vectors. In the run at 768 dimensions all semantic calls of a size came before its hybrid
+  ones while the host's load moved; in the run at 256 dimensions the two were timed in turn.
+- **The 30 s were not approached.** At 768 dimensions the largest size timed, 100 000 chunks, took 1 253 and
+  1 641 ms; by those two costs a chunk a page would take 30 s at about two million chunks in scope (2 400 000 and
+  1 800 000): an extrapolation over about twenty times the largest size timed, on this host and with the data in
+  memory, and no measurement. The run at 256 dimensions stops at 43 844 chunks and gives no such figure. A
+  statement that reaches the bound is ended (`statementTimeoutMs`); the REST request is then answered
+  `503 unavailable`, and an MCP tool reports `unavailable` as its result.
+- **A find** reads one such page for each search text, and up to ten for a text whose context the index cannot
+  filter, 80 at most: the bound is each statement's, and a find takes its pages' times together with those of its
+  own statements.
+- *Not measured:* a whole request (the query's embedding, the read of each hit after a page, the service's other
+  statements, a find's statements around its pages, HTTP); a hybrid page for a common word; at 768 dimensions
+  200 000 chunks, which that run was to time and did not reach before the host was needed again (on the loaded
+  host the fill to 100 000 chunks took 21 minutes, most of them with one connection publishing: a fault of the
+  harness's fill, on which no timed call depends), and a calm host; at 256 dimensions any size above 43 844; a
+  model's vectors; the deployed services, of which nothing but the two counts was read; concurrent requests; a
+  server with other settings or with less memory than the data.
+- Raw output, the instrumented plans and the harness: `.local/embedding-models-20261205/evidence/XS/author/measure/`
+  of the main checkout (`run-4` at 768 dimensions, `run-5` at 256), outside git.
+
+*What follows, to the end of this section, was measured under the adaptive scan*, the setting this storage selected
+until 2026-12-12: a bounded count before every semantic page, and above 20 000 published chunks in a query's scope
+the approximate scan of the HNSW index. It stays as that setting's measured history. Its exact pages (a scope within
+that bound) rank as every page does now, without the count before it; the rest of the page statement has been
+rewritten since these runs. Its approximate pages, and what such pages return, describe a path this storage no
+longer takes.
+
 **Measured** twice on 2026-12-05, by harnesses that are not committed: through the port (`storage.items.find` and
 `search`, so without HTTP and without the query embedding), an owned PostgreSQL 18.7 with pgvector 0.8.7 and
 `initdb`'s settings on this shared host of 128 processors, synthetic records of three types in equal shares, one in
@@ -512,8 +625,9 @@ word of three records in ten.
   scenarios and vectors run again on commit `cff132175` under a load of 31 to 43 gave medians 7 to 23 % lower but
   for one.
 - *768 dimensions* (commit `cff132175`; load 32 to 40 at 1 000 records, and 19 to 100 at 20 000, where a burst of
-  other work fell into the rounds): the median and, in brackets, the 90th percentile. It is the dimension of the
-  deployed embedding profile (`docs/drafts/20261205-0030-embedding-models.md`, section 2.1). The same records and
+  other work fell into the rounds): the median and, in brackets, the 90th percentile. It was the dimension of the
+  deployed embedding profile when this was measured, on 2026-12-05; since 8 December 2026 the deployed profile's
+  vectors have 256 dimensions (the embedding-models campaign's record of the rollout). The same records and
   scenarios. A chunk's vector is a random unit vector that is a function of its text, as a model's is: every title
   and description has a vector of its own, and each of the two tags has one vector on all its records (5 000 each
   at 20 000 records). A search text's vector is that function of the text. Published by one worker, a record at a
@@ -584,7 +698,8 @@ What the figures show:
   adapter's (`shared/retrieval-postgres`); nothing was changed at that commit. Since unit RC1 the adapter binds a
   vector so that the server's parameter is a `vector`: the server still takes the generic plan, and it no longer
   costs more ("Measured again after two corrections" below).
-- **Above the exact scan's bound the index answers approximately, and what it then returns depends on the vectors.**
+- *Of the adaptive scan, which this storage no longer selects: the measured history of the approximate path.*
+  **Above the exact scan's bound the index answers approximately, and what it then returns depends on the vectors.**
   A query whose scope holds more than 20 000 published chunks (`PostgresCandidatePolicy.exactScanChunks`) is answered by a
   scan of the index's HNSW graph, which is asked for 4 000 rows. Established on 2026-12-05 (nothing of the index was
   changed; `shared/retrieval-postgres/README.md`, "Worker and queries", names the mechanism):
@@ -649,8 +764,8 @@ What the figures show:
     Whether the order in which the rows reach the graph takes part is not established: the first of these stores
     published by 32 workers at once gave 4 000 rows of 4 000 for the tag's text, where one worker's gave 991. That is
     one store of each kind, and two builds of the same rows can differ, so the order is not shown to be the cause.
-    A server has one worker. `../docs/query.md` §7.4 states the short set and the full one that is not the nearest
-    as limits of a nearest set.
+    A server has one worker. `../docs/query.md` §7.4 stated the short set and the full one that is not the nearest
+    as limits of a nearest set while this scan was selected.
 
 **The query set of the ClickHouse measurement** ("The unified search" below) on PostgreSQL, the same day, commit and
 server: the same items, five chunks each (title, description, three tags), vectors of 768 dimensions made as above,
