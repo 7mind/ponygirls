@@ -345,13 +345,15 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
         val placement = Placement.Files(b); val fence = current(f.db,stored.copy(placement=placement)); val asked = request(placement)
         // A deferred trigger puts the server inside COMMIT (not merely paused client-side before sending it).
         val key = uuid().getLeastSignificantBits
+        val entered = ~key
         f.db.transaction { c =>
           Sql.exec(c,s"""CREATE FUNCTION delay_commit() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN
-            PERFORM pg_advisory_xact_lock($key); RETURN NEW; END $$$$""")
+            PERFORM pg_advisory_xact_lock($entered);
+            WHILE NOT pg_try_advisory_xact_lock($key) LOOP PERFORM pg_sleep(0.005); END LOOP;
+            RETURN NEW; END $$$$""")
           Sql.exec(c,"CREATE CONSTRAINT TRIGGER delay_commit AFTER INSERT ON ch_file_objects DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION delay_commit()")
         }
         Using.resources(f.connection(),f.connection()) { (blocker,writer) =>
-          val pid = Sql.one(writer,"SELECT pg_backend_pid()")(_.getInt(1)).get
           Sql.exec(blocker,"SELECT pg_advisory_lock(?)",key)
           writer.setAutoCommit(false)
           val pending = Using.resource(root.open(b)) { _ =>
@@ -359,7 +361,9 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
               reservation_scope,reservation_owner,reservation_file) VALUES(uuid_send(gen_random_uuid()),?,decode(?,'hex'),?,'Epoch',?,0)""",
               uuid(),java.util.HexFormat.of().formatHex(b.encode),uuid(),uuid())
             val commit = new java.util.concurrent.FutureTask[Unit](() => writer.commit()); Thread.ofPlatform().daemon().start(commit)
-            def waiting = Sql.one(blocker,"SELECT pg_backend_pid()=ANY(pg_blocking_pids(?))",pid)(_.getBoolean(1)).get
+            // The marker is held exclusively by the deferred trigger. Wait on a test condition there,
+            // not a heavyweight lock: a lock wait would itself abort this writer at the fixture lock deadline.
+            def waiting = Sql.one(blocker,"SELECT NOT pg_try_advisory_xact_lock(?)",entered)(_.getBoolean(1)).get
             val until = System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
             var stopped = waiting
             while (!stopped && !commit.isDone && System.nanoTime()<until) stopped=waiting
