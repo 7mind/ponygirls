@@ -10,6 +10,7 @@ import ponygirls.retrieval.Incarnation
 
 final class ClickHouseHeldSuccessionTest extends munit.FunSuite with ClickHouseContentFixtures {
   import ClickHouseHeldInstallFixture.*
+  override val munitTimeout = ClickHouseAdapter.LegBound
 
   private def check(name: String)(run: ClickHouseFixture => Unit): Unit = test(name) {
     val before = load
