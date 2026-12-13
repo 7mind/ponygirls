@@ -32,7 +32,7 @@ private[chronicle] final class MemorySearchVerify(archive: MemoryArchive) extend
     }
   }
   def heldLane: HeldSearchVerify.Lane = new HeldSearchVerify.Lane {
-    def read[A](step: HeldSearchVerify.Step)(work: HeldSearchVerify.Reading => A): A = archive.committed {
+    def read[A](step: HeldSearchVerify.Step)(work: HeldSearchVerify.Reading => A): A = archive.admitHeldProof {
       archive.publicationSearchUnits.readForHeldVerify { (pieces,history,checkpoints,restores) =>
         val proof=new MemoryHeldPiecesProof(archive)
         work(new HeldSearchVerify.Reading {
