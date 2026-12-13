@@ -392,6 +392,29 @@ abstract class TransferContract extends munit.FunSuite {
     }.unsafeToFuture()
   }
 
+  test("a fractional service fence cannot authorize copying or retirement") {
+    (TransferPostgres.source,target).tupled.use { case ((db,storage),to) =>
+      val source = new PostgresTransfer(db)
+      for {
+        world <- World.create(storage.chat,limits)
+        _ <- world.attach(Alice, "pi:alice", "main")
+        _ <- world.post(Alice, "pi:alice", "keep this message", requestId = Replay)
+        history <- serviceHistory(db)
+        before <- to.transfer.importState
+        _ <- db.transaction { c =>
+          Sql.update(c,"ALTER TABLE ponygirls_runtime_migrations ALTER COLUMN version TYPE numeric")
+          Sql.update(c,"UPDATE ponygirls_runtime_migrations SET version=version+0.5 WHERE namespace=? AND version=?",Namespace,history.last._1)
+        }
+        rejected <- migration(source,to,_ => IO.unit).attempt
+        after <- to.transfer.importState
+        retired <- db.transaction(c => Sql.rows(c,"SELECT to_regclass('blabber_store_retirement') IS NOT NULL")(_.getBoolean(1)).head)
+        _ = assertEquals(rejected,Left(TransferRefused.SourceLayout))
+        _ = assertEquals(after,before)
+        _ = assert(!retired)
+      } yield ()
+    }.unsafeToFuture()
+  }
+
   test("an unsupported held-layout retrieval ledger prevents export") {
     TransferPostgres.opened(Some(Historical.unsupportedHeldStore)).use { (db, _) =>
       records(new PostgresTransfer(db)).attempt.map(refused => assertEquals(refused, Left(TransferRefused.SourceLayout)))
