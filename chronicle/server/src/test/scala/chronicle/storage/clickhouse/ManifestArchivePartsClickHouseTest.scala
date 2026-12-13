@@ -140,6 +140,20 @@ final class ManifestArchivePartsClickHouseTest extends munit.FunSuite with Click
     w.withoutBodies(refuses("projection")(w.read("a", q.copy(cursor = Some(later)))((f, _) => f.finishList(facts))))
   }}
 
+  test("contradictory cards clauses return an empty ranked page only for an enabled reader") { check("empty clauses") { w =>
+    w.raw("a", "copper", "west")
+    val q = query("copper AND NOT copper", relevance = true)
+    def read(): Selection = w.read("a", q, Surface.Cards)((f, _) => f.finishClauses(Facts(Vector.empty, Vector.empty)))
+    w.withoutBodies {
+      val answer = read()
+      assertEquals((ids(answer), answer.page.total, answer.page.nextCursor, answer.places), (Nil, 0L, None, Map.empty[UUID, List[Place]]))
+      assertEquals(answer.page.textScope, ArchiveTextScope.BoundedCandidateSets)
+      assert(answer.page.relevanceOrdered)
+      store(w.store).disable("a")
+      refuses("unauthorized")(read())
+    }
+  }}
+
   test("clauses qualify their own head flags, keep the exact flat tie and bind a losing duplicate before dropping it") { check("clauses") { w =>
     val piece = w.raw("a", "published", "east")
     val pub = w.publish(w.claim("a"), 1)
@@ -162,6 +176,21 @@ final class ManifestArchivePartsClickHouseTest extends munit.FunSuite with Click
       val earlier = ArchivePaging.relevanceCursor(q, "a", ManifestArchiveRules.clauseRanking,
         ponygirls.retrieval.lexical.ScoreCodec.binary64(Math.nextDown(flat)), None, new UUID(0L, 0L))
       assertEquals(ids(read(q.copy(cursor = Some(earlier)), facts)), Nil)
+    }
+    w.store.writing { view =>
+      val g = CohortRetirement.generation(view, piece, pub.attempt.key.candidate).get
+      PublishedRows.relabel(view, "a", g.copy(retired = true))
+    }
+    w.withoutBodies {
+      val raw = w.read("a", query("project:east"))((f, _) => f.browse())
+      assertEquals(raw.rows.map(_.publishedView), List(None))
+      val both = q.copy(limit = 2, cursor = None)
+      refuses("indexed-view-retired")(w.read("a", both, Surface.Cards) { (f, h) =>
+        val place = f.finishClauses(facts).places(piece).head
+        ManifestArchiveRules.places(place, h.piece(place.ref), 2)
+      })
+      val damaged = losing.copy(ref = losing.ref.copy(ordinal = 7))
+      refuses("projection")(read(both, facts.copy(candidates = Vector(primary, damaged))))
     }
   }}
 
