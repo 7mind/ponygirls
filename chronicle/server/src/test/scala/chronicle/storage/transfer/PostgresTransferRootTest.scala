@@ -320,25 +320,45 @@ final class PostgresTransferRootTest extends munit.FunSuite {
 
   test("the exclusive read borrow expires even at EOF and cannot stage or erase") {
     installed { (f,root,b,fence) =>
-      val token = WriterToken(OwnerIdentity(uuid(),OwnerScope.Writer,uuid()),WriterGeneration(uuid()),Shard(19))
+      val prefix = LogicalView(uuid(),uuid(),0,0)
+      val owner = ExtentOwner(OwnerIdentity(prefix.source,OwnerScope.Epoch,prefix.epoch),0)
+      val token = WriterToken(owner.identity,WriterGeneration(uuid()),Shard(19))
+      val next = token.copy(generation=WriterGeneration(uuid()))
       val raw = Array[Byte](5,2,7)
-      val obj = run(serving(root,b,f.db).use(disk => IO.blocking(disk.withStaging(token)(disk.put(token,BoundedBlocks(raw.length,None,Iterator(raw)))))))
-      val asked = request(Manifest.Placement.Files(b)); run(fence.freeze(asked))
+      run(serving(root,b,f.db).use(disk => IO.blocking {
+        val place = new PostgresFilePlacement(b,disk)
+        Using.resource(new Database(f.config,f.db.profiles)) { pool =>
+          place.staging(token,new PostgresFilePlacement.Gate(pool)) { f.db.transaction { c =>
+            place.reserve(c,owner,token,prefix)
+            place.name(c,owner,0,place.prepare(token,BoundedBlocks(raw.length,None,Iterator(raw))))
+          }}
+        }
+        // Taking over a tail keeps the already accepted object's original generation.
+        f.db.transaction { c => place.takeOver(c,owner,token,next); place.publish(c,owner,next,raw.length) }
+      }))
+      val obj = ObjectId.fromHex(f.db.transaction(c => Sql.one(c,"SELECT encode(object_id,'hex') FROM ch_file_objects")(_.getString(1)).get))
+      val asked = request(Manifest.Placement.Files(b))
+      val name = DiskByteFixture.finalPath(root.path,obj)
+      val temp = name.resolveSibling(FileLayout.temporaryName(obj))
+      Files.createLink(temp,name)
+      authority(inspecting(f,root,b,fence,asked)(fence.freeze(asked)))
+      assert(Files.isSameFile(temp,name)); Files.delete(temp)
+      run(inspecting(f,root,b,fence,asked)(fence.freeze(asked)))
       val head = NativeHead(asked.successor,0,Vector(0.toByte))
       val empty = TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1))))
       val roots = run(port(root.location,b,f.db,IO.pure(empty)))
       val leaked = run(roots.exclusively(asked) { _ => roots.borrowing { held => IO.blocking {
         val bytes = held.root.bytes
-        assertEquals(bytes.read(obj.id,0,raw.length).toVector,raw.toVector)
-        assertEquals(bytes.read(obj.id,raw.length,0).length,0)
+        assertEquals(bytes.read(obj,0,raw.length).toVector,raw.toVector)
+        assertEquals(bytes.read(obj,raw.length,0).length,0)
         assertEquals(intercept[TransferFailure](bytes.withStaging(token)(())).code,Refusal.RootAuthority)
-        assertEquals(intercept[TransferFailure](bytes.erase(obj.id)).code,Refusal.RootAuthority)
+        assertEquals(intercept[TransferFailure](bytes.erase(obj)).code,Refusal.RootAuthority)
         held
       }}})
       authority(leaked.requireUnchanged)
-      authority(IO.blocking(leaked.root.bytes.read(obj.id,0,1)))
-      authority(IO.blocking(leaked.root.bytes.read(obj.id,raw.length,0)))
-      assertEquals(Files.readAllBytes(DiskByteFixture.finalPath(root.path,obj.id)).toVector,raw.toVector)
+      authority(IO.blocking(leaked.root.bytes.read(obj,0,1)))
+      authority(IO.blocking(leaked.root.bytes.read(obj,raw.length,0)))
+      assertEquals(Files.readAllBytes(DiskByteFixture.finalPath(root.path,obj)).toVector,raw.toVector)
     }
   }
 
