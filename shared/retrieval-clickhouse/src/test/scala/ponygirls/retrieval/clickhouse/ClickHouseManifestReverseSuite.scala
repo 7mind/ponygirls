@@ -19,7 +19,7 @@ private object ReverseFixture {
   final class Keys(index: ClickHouseRetrieval, view: ReadView) extends ManifestState(index, view) {
     def sourceKey(source: String): String = key(source)
     def range(t: StageToken, first: Int): String = rangeKey(t, first)
-    def stage(t: StageToken): String = stageKey(t)
+    def stageAddress(t: StageToken): String = stageKey(t)
     def description(t: DescriptionToken): String = descriptionKey(t)
     def version(t: StageToken): String = versionKey(t.source, t.incarnation, t.version)
   }
@@ -259,7 +259,7 @@ final class ClickHouseManifestReverseSuite extends ServerSuite {
       local.raw(_.put(original))
       local.install(source, life, "replacement", Vector.empty)
       assertEquals(recover, None)
-      def oldStage = local.read(view => view.get(Stage, new Keys(main, view).stage(token)))
+      def oldStage = local.read(view => view.get(Stage, new Keys(main, view).stageAddress(token)))
       assert(oldStage.nonEmpty)
       val checkpoint = local.read(main.reads(_).collectionCheckpoint)
       val collection = Iterator.iterate(local.write(_.collectManifest(checkpoint)))(step => local.write(_.collectManifest(step.next)))
