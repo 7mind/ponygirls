@@ -1002,3 +1002,20 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     }
   }
 }
+
+object StagedManifest {
+  enum Append {
+    case Ordinary(token: StageToken, part: StagePart)
+    case Restore(token: RestoreToken, part: RestorePart, proof: HeldProof)
+  }
+  final case class AppendInsert(table: StagedTable, namespace: String, source: String, rows: Vector[StagedRow])
+  final case class AcknowledgedAppend(table: StagedTable, namespace: String, source: String, id: String)
+  final class AppendPlan private[StagedManifest](val inserts: Vector[AppendInsert], val progress: StageProgress)
+
+  def planAppend(index: ClickHouseRetrieval, view: ReadView, limits: UnitLimits,
+    append: Append)(observed: => Option[ManifestAuthority]): AppendPlan = ???
+
+  def installAcknowledgedAppend(index: ClickHouseRetrieval, view: WriteView,
+    append: Append, plan: AppendPlan, acknowledged: Vector[AcknowledgedAppend])
+    (observed: => Option[ManifestAuthority]): StageProgress = ???
+}
