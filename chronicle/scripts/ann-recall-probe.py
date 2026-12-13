@@ -123,6 +123,12 @@ def argument(value):
     return "'" + str(value).replace('\\', '\\\\').replace("'", "''") + "'"
 
 
+def array(items):
+    """`items` as the text of a PostgreSQL array, the value of one parameter: each in double quotes, where a quote and a
+    backslash are escaped."""
+    return '{' + ','.join('"' + str(item).replace('\\', '\\\\').replace('"', '\\"') + '"' for item in items) + '}'
+
+
 class Aborted(Exception):
     """A budget was reached: the transaction is rolled back and nothing is reported as a measurement."""
 
@@ -353,16 +359,17 @@ class TextSpace:
                 f"ORDER BY place LIMIT {taken}) t WHERE EXISTS(SELECT 1 FROM {self.pieces} r JOIN ch_search_chunks ch ON ch.id=r.chunk WHERE r.owner=t.owner AND r.text_key=t.text_key "
                 f"AND {self.piece}) ORDER BY t.place LIMIT {wanted}) d JOIN {self.vectors} stored ON stored.owner=d.owner AND stored.text_key=d.text_key ORDER BY d.place")
 
-    def block_range(self, queries, low, high, most, top):
+    def block_range(self, low, high, most, top):
         """One block range of the exact pass: the blocks from `low` to before `high` (none: to the table's end) of the
-        vector table, read once and in their order. `queries`: rows (i, the query's vector, its bound). `near` is, for
+        vector table, read once and in their order. `q` is the pass's queries, rows (i, the query's vector, its bound),
+        of three arrays that are bound to the statement (`$5`, `$6` and `$7`: no vector is part of its text). `near` is, for
         each text of `owners` in the range and each query, the pair within the query's bound (x is the outer side and
         the lateral subquery is not pulled up, so each text is read once and each distance computed once); `held` each
         such text's visible pieces through the references' index, its first `top` in the order of equal distances (a
         text's pieces have one distance). One row (-1, the pairs of `near`), and a row for each pair and piece:
         (i, the piece, the distance, its session, its ordinal). `most`: the pairs and the rows are cut one past it."""
         upper = '' if high is None else f" AND v.ctid<'({high},0)'::tid"
-        return (f"WITH {self.admitted},q(i,v,bound) AS MATERIALIZED(VALUES {queries}),"
+        return (f"WITH {self.admitted},q(i,v,bound) AS MATERIALIZED(SELECT * FROM unnest($5::int[],$6::{self.type}[],$7::float8[])),"
                 f"near AS MATERIALIZED(SELECT y.i,x.owner,x.text_key,y.d FROM (SELECT v.owner,v.text_key,v.embedding AS e FROM {self.vectors} v WHERE v.ctid>='({low},0)'::tid{upper} "
                 f"AND v.owner=ANY(ARRAY({self.owners})) OFFSET 0) x CROSS JOIN LATERAL(SELECT z.i,z.d FROM (SELECT q.i,x.e <=> q.v AS d,q.bound FROM q OFFSET 0) z WHERE z.d<=z.bound) y LIMIT {most + 1}),"
                 "texts AS MATERIALIZED(SELECT DISTINCT n.owner,n.text_key FROM near n),"
@@ -396,6 +403,9 @@ def measure_text(args, session, server, baseline, profile, space, described, sta
     text, top = TextSpace(space, dims, args.indexing_default), max(KS)
     reader = [args.reader] * 3
     bound = reader + [space]
+    # A statement of this form has its values as parameters, and PostgreSQL logs the text of a statement that fails or
+    # is cancelled: without the values of its parameters, whatever the role's default says (PostgreSQL's own is this 0).
+    session.run('SET LOCAL log_parameter_max_length_on_error = 0')
     # Before any scan: the space's vector index, the size of its vector table, and whether the reader's owners have a
     # vector in it at all.
     index = text.index
@@ -459,7 +469,9 @@ def measure_text(args, session, server, baseline, profile, space, described, sta
     before = int(session.run(counter)[0][1])
     passed = dict(tableBytes=size, texts=texts, ranges=0, seconds=0.0)
     if bounded:
-        values = ','.join(f"({i},{literal(queries[i][1])}::{text.type},{legs[i][top - 1][1]!r}::float8)" for i in bounded)
+        # The pass's queries: each one's number, its vector and its bound (its leg's 100th distance), as three arrays
+        # that are bound to every block range's statement, as a leg's vector is to the leg.
+        batch = [array(bounded), array(queries[i][1] for i in bounded), array(repr(legs[i][top - 1][1]) for i in bounded)]
         blocks = size // block
         count = max(1, min(EXACT_RANGES, blocks))
         edges = [blocks * k // count for k in range(count)]
@@ -467,7 +479,7 @@ def measure_text(args, session, server, baseline, profile, space, described, sta
         for number, low in enumerate(edges, 1):
             clock = time.monotonic()
             try:
-                rows = session.run(text.block_range(values, low, edges[number] if number < count else None, args.max_exact_rows, top), bound)
+                rows = session.run(text.block_range(low, edges[number] if number < count else None, args.max_exact_rows, top), bound + batch)
             except Aborted as reason:
                 read = f'; the {number - 1} read took {sum(seconds):.1f} s, so about {sum(seconds) / (number - 1) * (count - number + 1):.0f} s more were needed' if seconds else ''
                 raise Aborted(f'{reason}; the exact pass was at block range {number} of {count} of the vector table{read}') from None
@@ -507,17 +519,16 @@ def measure_text(args, session, server, baseline, profile, space, described, sta
         if [(r[0], float(r[1])) for r in plain_exact(queries[i][1])] != exact[i]:
             raise RuntimeError(f'the exact pass differs from an exact ranking of the sessions\' pieces for query {i}')
     # Diagnostics (not the rule), as of the other schemas: each neighbour's cohort; the content of a neighbour is the
-    # stored vector that its reference names.
+    # stored vector that its reference names. The pieces' ids are bound, each list as one array.
     needed = sorted({row for rows in exact.values() for row, _ in rows} | {row for found in legs for row, _ in found[:top]})
-    ids = literal('{' + ','.join(needed) + '}')
     cohort = {r[0]: 'lineage' if r[2] and int(r[2]) >= 1 else 'root' for r in session.run(
-        f"SELECT ch.id, ch.session_id, g.lineage_version FROM ch_search_chunks ch LEFT JOIN ch_generations g ON g.id=ch.generation WHERE ch.id = ANY({ids}::uuid[])")}
-    exact_ids = literal('{' + ','.join(sorted({row for rows in exact.values() for row, _ in rows})) + '}')
-    content = dict(session.run(f"SELECT r.chunk, md5(v.embedding::text) FROM {text.pieces} r JOIN {text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk = ANY({exact_ids}::uuid[])"))
+        "SELECT ch.id, ch.session_id, g.lineage_version FROM ch_search_chunks ch LEFT JOIN ch_generations g ON g.id=ch.generation WHERE ch.id = ANY($1::uuid[])", [array(needed)])}
+    content = dict(session.run(f"SELECT r.chunk, md5(v.embedding::text) FROM {text.pieces} r JOIN {text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk = ANY($1::uuid[])",
+                               [array(sorted({row for rows in exact.values() for row, _ in rows}))]))
     still_visible = set()
     if baseline is not None:
-        old = literal('{' + ','.join(sorted({n[0] for rows in baseline['exactNeighbours'] for n in rows})) + '}')
-        still_visible = {r[0] for r in session.run(f"WITH {text.admitted} SELECT ch.id FROM {text.visible(f' AND ch.id = ANY({old}::uuid[])')}", bound)}
+        old = array(sorted({n[0] for rows in baseline['exactNeighbours'] for n in rows}))
+        still_visible = {r[0] for r in session.run(f"WITH {text.admitted} SELECT ch.id FROM {text.visible(' AND ch.id = ANY($5::uuid[])')}", bound + [old])}
     per_k, diagnostics = scored(legs, exact, cohort, args.seed)
     if baseline is not None:
         diagnostics['turnover'] = turnover(baseline['exactNeighbours'], [[(row, content[row], d) for row, d in exact[i]] for i in range(len(queries))], still_visible)
