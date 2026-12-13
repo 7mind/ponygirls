@@ -76,7 +76,9 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
       val after=snapshot(s)
       assertEquals(after.rows(Entries).size-old.rows(Entries).size,identities.size)
       assert(old.rows(Entries).subsetOf(after.rows(Entries)))
-      assertEquals(after.rows.updated(chunks,after.rows(chunks).map(beforeColumns))--Set(Entries,ledger),old.rows--Set(Entries,ledger))
+      val fence=DirectAnnMutation.FenceTable
+      assertEquals(after.rows.get(fence),Some(Set.empty[Json]))
+      assertEquals(after.rows.updated(chunks,after.rows(chunks).map(beforeColumns))--Set(Entries,ledger,fence),old.rows--Set(Entries,ledger))
       s.upgrade(); assertEquals(snapshot(s),after)
       val ns=key(Mixed.namespace); val other=got.find(_._1._1==key(Mixed.other)).get._2
       fails("23502")(s.tx(c => exec(c,s"UPDATE $chunks SET $EntryId=NULL WHERE namespace=?",ns)))
@@ -255,7 +257,9 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
       def convert()={
         val prior=snapshot(s); val old=s.tx(check); reject(); s.upgrade(); reject(); val state=s.tx(check)
         assertEquals((state._2,state._3,state._4),(old._2,old._3,old._4)); if(!linksFirst) assertEquals(state._1,old._1)
-        val after=snapshot(s); assertEquals(after.rows.updated(chunks,after.rows(chunks).map(beforeColumns))--Set(Entries,ledger),prior.rows--Set(Entries,ledger))
+        val after=snapshot(s); val fence=DirectAnnMutation.FenceTable
+        assertEquals(after.rows.get(fence),Some(Set.empty[Json]))
+        assertEquals(after.rows.updated(chunks,after.rows(chunks).map(beforeColumns))--Set(Entries,ledger,fence),prior.rows--Set(Entries,ledger))
       }
       if(linksFirst) { convert(); rebuild() } else { rebuild(); convert() }
       val state=s.tx(check)
