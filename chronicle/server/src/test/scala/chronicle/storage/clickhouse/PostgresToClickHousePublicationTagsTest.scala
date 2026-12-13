@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{ClaimScope, LargeJobs, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, ReadBudget, Sql}
+import chronicle.{ClaimScope, LargeJobs, PassageStorage, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, PublicationRules, ReadBudget, Sql, StagedPhase}
 import chronicle.api.{PassageFormat, SearchFilter}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -222,7 +222,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
     } }
   }
 
-  test("a real prepared frozen flat-stage delta, including zero, is not applied history") {
+  test("a frozen queued flat stage and its zero and signed tag deltas each refuse before reservation") {
     postgres { config => started(config) { db =>
       val pg = new PostgresArchive(db, config)
       val queued = pg.ingest("a", chronicle.Fixtures.snapshot())
@@ -236,13 +236,23 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
         Sql.exec(c, "INSERT INTO ch_lineage_tag_deltas(generation,tag,delta) VALUES (?,'a-zero',0),(?,'b-negative',-2)", gen, gen)
       }
       pg.fail(claim, "fixture stopped the worker")
+      val resume = db.transaction { c =>
+        val stored = Sql.one(c, "SELECT resume FROM ch_staged_generations WHERE generation=?", gen)(Sql.json(_, "resume")).get
+        val stage = PassageStorage.staged(c, queued.jobId, claim.runId).get
+        assertEquals((stage.generation, stage.phase, stage.step), (gen, StagedPhase.Pieces, 2))
+        assertEquals((stage.parent, stage.horizon, stage.lineageTags), (None, None, false))
+        // ChroniclePublication.start calls the same predicate even when the new claim has this run id.
+        assert(!PublicationRules.continues(stage, None, config.indexing.metadataHorizonWindows))
+        stored
+      }
       val input = inputs(config, db); val binding = input.binding
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
         val open = ClickHouseTransfer.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, Wide)
         val fence = new PostgresTransferFence(db, binding)
-        val kinds = Authority.toSet ++ registry + Logical.TagDelta
+        val applicable = Logical.values.iterator.filterNot(k => k.family == Family.Search && k != Logical.ValueBlock).toVector.sortBy(_.id)
+        val deltas = Authority.toSet ++ registry + Logical.TagDelta
         open.use { t => (for {
           root <- folder
           before <- Resource.eval(pristine(t))
@@ -250,14 +260,39 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
           read <- PostgresTransferPreparation.open(fence, frozen, root, db.profiles, config.indexingPolicy.defaultEnabled, None)
         } yield (before, read)).use { (before, read) => for {
           _ <- read.prepareForSeal(Wide, Single)
-          slice <- captured(prepared(read, kinds), kinds.toVector.sortBy(_.id), read.frozen)
+          whole <- captured(prepared(read, applicable.toSet), applicable, read.frozen)
+          _ <- IO {
+            assertEquals(whole.rows(Logical.Job).collect { case j: Record.Job => (j.job, j.run, j.state) },
+              Vector((claim.jobId, claim.runId, JobState.Queued)))
+            assertEquals(whole.rows(Logical.Generation), Vector(Record.Generation(GenerationId(claim.sessionId, gen),
+              claim.revision, claim.profile, Some(PassageFormat.ContextAwareProblems), 0L, false, Some(claim.runId), None)))
+            val stage = Record.StagedGeneration(gen, Run(claim.jobId, claim.runId), PublicationPhase.Pieces, Value.SemanticJson(resume))
+            assertEquals(whole.rows(Logical.StagedGeneration), Vector(stage))
+            assertEquals(whole.rows(Logical.TagDelta), Vector(Record.TagDelta(gen, "a-zero", 0L), Record.TagDelta(gen, "b-negative", -2L)))
+          }
+          diskBefore <- IO(disk(f))
+          stageRefusal <- attempt(t, whole)
+          stageAfter <- pristine(t)
+          stageStanding <- t.standing(Some(whole.reservation.id))
+          diskAfterStage <- IO(disk(f))
+          slice <- captured(prepared(read, deltas), deltas.toVector.sortBy(_.id), read.frozen)
           e <- attempt(t, slice)
           after <- pristine(t)
+          deltaStanding <- t.standing(Some(slice.reservation.id))
+          diskAfter <- IO(disk(f))
           _ <- IO {
             val zero = Record.TagDelta(gen, "a-zero", 0L)
-            assertEquals(slice.rows(Logical.TagDelta), Vector(zero, Record.TagDelta(gen, "b-negative", -2L)))
+            val stageKey = key(whole.rows(Logical.StagedGeneration).head)
+            assertEquals(stageRefusal, TransferFailure(Refusal.InvalidRecord, Some(Logical.StagedGeneration), Some(rangeOf(stageKey))))
+            assertEquals(slice.rows(Logical.TagDelta), whole.rows(Logical.TagDelta))
             assertEquals((e.code, e.kind, e.range), (Refusal.UnrepresentableStaging, Some(Logical.TagDelta), Some(rangeOf(key(zero)))))
+            assertEquals(stageAfter, before)
             assertEquals(after, before)
+            assertEquals(stageStanding, TargetStanding.Empty(before))
+            assertEquals(deltaStanding, TargetStanding.Empty(before))
+            assertEquals(diskAfterStage, diskBefore)
+            assertEquals(diskAfter, diskBefore)
+            println(s"unchanged inventory and $diskBefore active bytes: $stageRefusal; $e")
           }
         } yield () } }.unsafeRunSync()
       }
