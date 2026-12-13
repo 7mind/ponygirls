@@ -332,6 +332,26 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
+  transferTest("a fractional service fence cannot authorize copying or retirement") { source =>
+    (source,target).tupled.use { case ((config,token,_),to) =>
+      for
+        _ <- seed(config,token)
+        before <- targetState(config,to)
+        _ <- JdbcDatabase.resource(config.database).use(_.transaction { c =>
+          Jdbc.exec(c,"ALTER TABLE ponygirls_runtime_migrations ALTER COLUMN version TYPE numeric")
+          Jdbc.exec(c,"""UPDATE ponygirls_runtime_migrations SET version=version+0.5 WHERE namespace='manure'
+            AND version=(SELECT max(version) FROM ponygirls_runtime_migrations WHERE namespace='manure')""")
+        })
+        rejected <- run(config,to,_ => IO.unit).attempt
+        after <- targetState(config,to)
+        (_,retired) <- sourceOwnership(config)
+        _ = assertEquals(code(rejected),TransferFailure.SourceLayout.code)
+        _ = assertEquals(after,before)
+        _ = assertEquals(retired,None)
+      yield ()
+    }.unsafeToFuture()
+  }
+
   transferTest("every step resumes; the verified head completes once, and the same files, credentials and metadata still work") { source =>
     (source,target).tupled.use { case ((config,token,_),to) =>
       val targetConfig = config.copy(store=to.settings)
