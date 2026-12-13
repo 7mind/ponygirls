@@ -4,7 +4,8 @@ import cats.effect.{IO, Resource}
 import chronicle.{PostgresLifecycle, TransferCommandBindings}
 import chronicle.storage.transfer.*
 import ponygirls.mongodb.{MongoEndpoint, MongoFailure, MongoInventory, MongoLimits}
-import scala.concurrent.duration.FiniteDuration
+import ponygirls.runtime.DatabaseWait
+import scala.concurrent.duration.*
 
 /** Use the default installed families. No import operation is exposed to the command. */
 private[chronicle] object MongoCommandEndpoint {
@@ -12,8 +13,28 @@ private[chronicle] object MongoCommandEndpoint {
 
   private val NamespaceNotFound = 26
 
+  /** Only the read-only readiness observation can retry, and only on a transient primary failure. */
   private[chronicle] def awaitInventory[A](waitFor: FiniteDuration, limits: MongoLimits)(read: MongoLimits => IO[A]): IO[A] =
-    read(limits).timeout(waitFor)
+    IO.monotonic.flatMap { start =>
+      val deadline = start + waitFor
+      def expired: IO[A] = IO.raiseError(TransferFailure(Refusal.Interrupted))
+      def poll: IO[A] = IO.monotonic.flatMap { now =>
+        val remaining = deadline - now
+        if (remaining < DatabaseWait.minimumAttempt) IO.sleep(remaining.max(Duration.Zero)) *> expired
+        else {
+          val budgets = limits.copy(connect = limits.connect.min(remaining), selection = limits.selection.min(remaining))
+          read(budgets).timeoutTo(remaining, expired).attempt.flatMap {
+            case Right(value) => IO.monotonic.flatMap(at => if (at <= deadline) IO.pure(value) else expired)
+            case Left(e: MongoFailure) if e.kind == MongoFailure.Kind.Unavailable =>
+              IO.monotonic.flatMap { after =>
+                IO.sleep(DatabaseWait.interval.min((deadline - after).max(Duration.Zero))) *> poll
+              }
+            case Left(error) => IO.raiseError(error)
+          }
+        }
+      }
+      poll
+    }
 
   def inspect(endpoint: MongoEndpoint, waitFor: FiniteDuration, request: NativeRequest): Resource[IO, ObservedTarget] = {
     val limits = MongoLimits.production
