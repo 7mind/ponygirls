@@ -178,6 +178,109 @@ final class MongoHeldFillWalkTest extends munit.FunSuite {
     }}
   }
 
+  // The held entrance enables and relabels nothing: consent is enforced where a publication is served, and the walk
+  // restores under the consent epoch it read. The test reads the owner's preference document raw, beside the epoch.
+  test("with the owner's indexing off the walk restores the earlier-space publication and changes no consent fact") {
+    MongoHeldSwitchFixture.planted("held fill indexing off") { (c, _) =>
+      c.preference(IndexingChoice.Disable)
+      val documents = ponygirls.auth.mongodb.MongoAccounts.preferenceDocuments(ponygirls.auth.IndexingService.Chronicle, MongoHeldFixture.newer.indexingPolicy)
+      def consent: (Indexing, Option[BsonDocument]) = (
+        c.storage.reading(unit => c.storage.ownerIndexing(unit, PiecesPreparationContract.Owner, None)),
+        Using.resource(MongoClients.create(c.location.uri)) { client =>
+          Option(client.getDatabase(c.location.database).getCollection(documents.collection, classOf[BsonDocument])
+            .find(Filters.eq("_id", documents.prefix + documents.key(PiecesPreparationContract.Owner))).first())
+        })
+      val before = consent
+      assert(!before._1.allowed)
+      assert(before._2.nonEmpty)
+      val restore = MongoHeldSwitchFixture.lane(c)
+      val lane = new MongoHeldFillWalk(c.storage, catalog, c.resolved, header(c, restore, restore.read(c.id, None)(_.source.subject())))
+      assertEquals(seen(c, restore).point.head, None)
+      assertEquals(scan(lane), Vector(c.id -> Result.Installed))
+      val installed = seen(c, restore)
+      assert(installed.point.head.nonEmpty)
+      assertEquals(installed.restore.flatMap(_.receipt).map(_.head), installed.point.head)
+      assertEquals(consent, before)
+    }
+  }
+
+  // The ordinary route fills the session's CURRENT publication under its own authority. The walk reports a clean
+  // result only after its own confirming header read, so a refused second read surfaces as the refusal.
+  for (allowed <- Vector(false, true)) test(
+      s"a same-space publication that moves after the header read is filled as the current one and ${if (allowed) "reported after the confirming read saw it" else "not reported when the confirming read is refused"}") {
+    MongoHeldFillFixture.timed(s"moved same-space ${if (allowed) "confirmed" else "refused"}") { MongoFixture { db =>
+      import PiecesPreparationContract.{Owner, claim, request, rows}
+      val config = MongoHeldFixture.config
+      val old = new MongoPiecesFixture.Case(db, config, IndexProfileCatalog.current(config))
+      val id = old.archive.ingest(Owner, request(2, None, 0)).sessionId
+      val claimed = claim(old, config)
+      assert(old.withoutPreparation(old.archive.publishProblems(claimed, rows(claimed, 1, MongoHeldFixture.vector))))
+      MongoHeldFillFixture.joined(db, config) { (startup, kept) =>
+        val storage = startup.storage
+        val search = storage.searchUnits.get
+        val scriptInput = script(() => search.readForVerify { (unit, native, pieces, _) =>
+          val source = Sources.get(unit, id).map(MongoHeldFillWalk.walked)
+          val published = MongoHeldOmissionReconcile.publication(unit, id).get
+          val indexing = storage.ownerIndexing(unit, Owner, None)
+          val fence = HeldPiecesProof.Fence(true, Targets.get(unit, Owner), ChronicleIndexing.Eligibility(indexing.allowed, indexing.epoch),
+            config.profile, pieces.incarnation(id.toString), pieces.manifestHead(id.toString))
+          val binding = HeldPiecesProof.Binding(published.source, published.profile, published.form,
+            ponygirls.retrieval.lexical.LexicalRule.id, published.count, fence)
+          val history = MongoPiecesJournal.read(native).history(PiecesPreparationJournal.Key(id, published.source.generation))
+          Map(id -> Header(source, HeldPiecesWork.Subject.Ready(binding, Vector.empty, "same-space script"), None, None, None, history))
+        })
+        def published = storage.reading(unit => Sources.get(unit, id).flatMap(_.published).get.generation)
+        def installedAt(generation: UUID) = search.readForVerify { (_, native, pieces, _) =>
+          (PiecesSwitch.point(pieces, id.toString).head, MongoPiecesJournal.read(native).latest(PiecesPreparationJournal.Key(id, generation)).flatMap(_.receipt))
+        }
+        val initial = published
+        // Header reads the walk's reader delivered, as the publication generation each one read.
+        val observed = Vector.newBuilder[Option[UUID]]
+        var delivered = 0
+        val moving = new MongoHeldReading {
+          def open(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved): HeldSearchVerify.Lane =
+            new HeldSearchVerify.Lane {
+              private val underlying = scriptInput.open(storage, catalog, resolution)
+              def read[A](step: HeldSearchVerify.Step)(work: HeldSearchVerify.Reading => A): A = {
+                if (delivered == 1 && !allowed) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+                val answer = underlying.read(step) { reading =>
+                  observed += reading.source(id).flatMap(_.published)
+                  work(reading)
+                }
+                delivered += 1
+                if (delivered == 1) {
+                  val _ = old.archive.ingest(Owner, request(3, Some(claimed.snapshot.source), 1))
+                  val successor = claim(old, config)
+                  // Plain requirements: this runs inside the walk's IO, while the caller may hold munit's assertion lock.
+                  require(successor.revision == 2)
+                  require(old.withoutPreparation(old.archive.publishProblems(successor, rows(successor, 1, MongoHeldFixture.vector))))
+                }
+                answer
+              }
+            }
+        }
+        val reported = Vector.newBuilder[(UUID, Result)]
+        val run = HeldFillWalk.run(new MongoHeldFillWalk(storage, startup.catalog, kept, moving), 1, 128, 0)((i, r) => { reported += i -> r; () })
+        if (allowed) { val clean = run.unsafeRunSync(); assert(clean) }
+        else assertEquals(intercept[RetrievalError](run.unsafeRunSync()).reason, Some(UnavailableReason.CapacityExceeded))
+        val current = published
+        assertNotEquals(current, initial)
+        // Whatever the walk reported, the installation is of the publication that was current when the route ran.
+        val (head, receipt) = installedAt(current)
+        assert(head.nonEmpty)
+        assertEquals(receipt, head.map(h => PiecesPreparationJournal.Receipt.Installed(h.pin)))
+        assertEquals(installedAt(initial)._2, None)
+        if (allowed) {
+          assertEquals(reported.result(), Vector(id -> Result.Installed))
+          assertEquals(observed.result(), Vector(Some(initial), Some(current)))
+        } else {
+          assertEquals(reported.result(), Vector.empty)
+          assertEquals(observed.result(), Vector(Some(initial)))
+        }
+      }
+    }}
+  }
+
   test("settling an ordinary omission reads the actual receipt and leaves both namespaces unchanged") {
     MongoHeldFixture.timed("settled ordinary omission", size = 3, omission = true) { c =>
       val restore = MongoHeldSwitchFixture.lane(c)
