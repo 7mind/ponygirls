@@ -209,7 +209,8 @@ private[clickhouse] object ClickHouseTransferSearchPiecesPolicy {
 
   private val parents = Vector(Logical.User, Logical.Epochs, Logical.Preference, Logical.OwnerTarget, Logical.Profile, Logical.Space,
     Logical.Source, Logical.Revision, Logical.Job, Logical.Generation, Logical.Interval, Logical.Piece, Logical.LineageTag, Logical.PublicationTag)
-  def census(source: ExportView, manifest: SealedManifest, bounds: Bounds)(observe: StageView => Unit): IO[Map[Key, Record]] = IO.defer {
+  def census(source: ExportView, manifest: SealedManifest, bounds: Bounds,
+    dispatch: Option[ClickHouseTransferSearchDispatch.Census])(observe: StageView => Unit): IO[Map[Key, Record]] = IO.defer {
     val selected = scala.collection.mutable.LinkedHashMap.empty[Key, Record]
     var bytes = 0L
     def collect(kind: Logical, keep: Record => Boolean): IO[Unit] = {
@@ -224,8 +225,10 @@ private[clickhouse] object ClickHouseTransferSearchPiecesPolicy {
             if (kinds(kind)) admissible(r)
             kept += 1
             if (kinds(kind) || Set(Logical.Source, Logical.Preference)(kind)) need(kept <= Population, k, Refusal.Limit)
-            bytes += encode(r).size.toLong + Measure.HeaderBytes
+            val size = encode(r).size.toLong + Measure.HeaderBytes
+            bytes += size
             need(bytes <= bounds.bytes / 2L && selected.size < Population * 8, k, Refusal.Limit)
+            dispatch.foreach(_.charge(k, size))
             need(selected.put(k, r).isEmpty, k, Refusal.Duplicate)
           }
         }
@@ -233,8 +236,8 @@ private[clickhouse] object ClickHouseTransferSearchPiecesPolicy {
       } *> page.next.fold(IO.unit)(next => IO.defer(read(Some(next)))) }
       read(None)
     }
-    val allRows = parents ++ kinds.toVector.sortBy(_.id)
-    allRows.traverse_(kind => collect(kind, _ => true)) *> collect(Logical.ValueBlock, {
+    parents.traverse_(kind => collect(kind, _ => true)) *>
+      kinds.toVector.sortBy(_.id).traverse_(kind => collect(kind, r => dispatch.forall(_.keeps(r)))) *> collect(Logical.ValueBlock, {
       case row: Record.ValueBlock => selected.contains(row.parent)
       case _ => false
     }) *> source.requireUnchanged *> IO {

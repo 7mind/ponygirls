@@ -46,8 +46,13 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       val format = if (ClickHouseTransferParts.tagBytes(f) == 0) "" else ":parts"
       s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}$format"
     }.mkString("/")))
-    val defaults = families.flatMap(ClickHouseTransferParts.partsOf).collect { case p: ClickHouseTransferSearchPieces => p.indexingDefault }
-    if (defaults.isEmpty) legacy.hex else Digest.hash(utf8("chronicle-transfer-pieces-indexing-default-v1:") ++ legacy.bytes ++ utf8(defaults.mkString(","))).hex
+    val parts = families.flatMap(ClickHouseTransferParts.partsOf)
+    val defaults = parts.collect { case p: ClickHouseTransferSearchPieces => p.indexingDefault }
+    val piecesBinding = if (defaults.isEmpty) legacy
+      else Digest.hash(utf8("chronicle-transfer-pieces-indexing-default-v1:") ++ legacy.bytes ++ utf8(defaults.mkString(",")))
+    val dispatch = parts.collect { case p: ClickHouseTransferSearchDispatch => p.indexingDefault }
+    if (dispatch.isEmpty) piecesBinding.hex
+    else Digest.hash(utf8(s"${ClickHouseTransferSearchDispatch.Format}:") ++ piecesBinding.bytes ++ utf8(dispatch.mkString(","))).hex
   }
   private def runRow(r: Reservation, retained: Vector[Int]): Row = {
     val widths = retained.map(_.toString)
