@@ -21,24 +21,26 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(SearchUnits.profile(deployed)), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest),
     new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest))
 
-  def read: IO[Snapshot] = {
-    Resource.fromAutoCloseable(IO(HttpWire(endpoint, settings.connectTimeout, settings.maxAnswerBytes))).use { wire =>
+  def read: IO[Snapshot] = for {
+    id <- physicalIdentity
+    runtimeTables <- engine.laidOut
+    _ <- IO.raiseUnless(runtimeTables.control && runtimeTables.incarnation)(Refused(Reason.Unprepared))
+    found <- engine.read(inventory(_, TargetId(id, endpoint.database, Backend.ClickHouse)))
+    // The owning engine's definition cache is for a stable schema. A same-name replacement before admission
+    // must not inherit that cache entry. Borrow a fresh verifier, with no writer registration or new data unit.
+    _ <- ClickHouseEngine.resource(settings).use(_.verifyCollectionTables(found.staged))
+  } yield found
+
+  private def physicalIdentity: IO[UUID] =
+    Resource.make(IO.blocking(HttpWire(endpoint, settings.connectTimeout, settings.maxAnswerBytes)))(wire => IO.blocking(wire.close())).use { wire =>
       val client = new ClickHouseClient(wire, endpoint.database, settings.statements, () => UUID.randomUUID().toString)
       val physical = new RuntimeInventory(client, endpoint.database, settings.units)
-      for {
-        id <- IO.blocking {
-          catalogAccess(client, endpoint.database)
-          physical.requireUnfilteredControl()
-          try physical.identity() catch { case _: IllegalArgumentException => refuse(Reason.Catalogue) }
-        }
-        runtimeTables <- engine.laidOut
-        _ <- IO.raiseUnless(runtimeTables.control && runtimeTables.incarnation)(Refused(Reason.Unprepared))
-        found <- engine.read(inventory(_, TargetId(id, endpoint.database, Backend.ClickHouse)))
-        // Unlike this verifier's cache, the snapshot checks existence on every turn, including pre-created widths.
-        _ <- engine.verifyCollectionTables(found.staged)
-      } yield found
+      IO.blocking {
+        catalogAccess(client, endpoint.database)
+        physical.requireUnfilteredControl()
+        try physical.identity() catch { case _: IllegalArgumentException => refuse(Reason.Catalogue) }
+      }
     }
-  }
 
   private def inventory(view: ReadView, target: TargetId): Snapshot = {
     import ChronicleKinds.{Epoch, FileRoot, IndexingKey, Layout, LayoutKey, LayoutVersion, Profile, SecurityKey, Space}

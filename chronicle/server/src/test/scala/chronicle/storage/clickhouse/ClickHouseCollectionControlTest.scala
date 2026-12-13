@@ -195,7 +195,8 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
       runs <- Ref.of[IO, Int](0)
       reports <- Ref.of[IO, Int](0)
       owner = new Owner(inventory(fixture, engine, Placement.Store), capability(snapshot =>
-        runs.update(_ + 1) *> entered.complete(()) *> resolve.get *> resolved.update(_ + 1) *> IO.pure(simulated(snapshot, false, Nil))))
+        // Self-cancel while masked so the cancellation is pending before the simulated reply can return.
+        runs.update(_ + 1) *> IO.canceled *> entered.complete(()) *> resolve.get *> resolved.update(_ + 1) *> IO.pure(simulated(snapshot, false, Nil))))
       scope = serving(Some(owner), clock.delay, _ => reports.update(_ + 1))
       // Always release the simulated work before closing the resource, even if an assertion fails.
       _ <- scope.allocated.flatMap { case (_, stop) =>
@@ -211,7 +212,7 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
           _ <- resolve.complete(()) *> cancel.joinWithNever
           _ <- resolved.get.flatMap(n => IO(assertEquals(n, 1)))
           _ <- runs.get.flatMap(n => IO(assertEquals(n, 1)))
-          _ <- reports.get.flatMap(n => IO(assert(n <= 1)))
+          _ <- reports.get.flatMap(n => IO(assertEquals(n, 0)))
         } yield ()).guarantee(resolve.complete(()).void *> stop)
       }
     } yield ()).unsafeRunSync()

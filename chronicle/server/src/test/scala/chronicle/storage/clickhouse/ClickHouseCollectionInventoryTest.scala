@@ -126,26 +126,37 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     assertEquals(head(fixture) -> floor(fixture), before)
   }}
 
-  test("a privilege-hidden earlier width refuses the inventory and the non-deleting schedule names the missing grant") { ClickHouseFixture { fixture =>
+  test("a replaced table with the same name is not a verified collection target") { ClickHouseFixture { fixture =>
+    val engine = fixture.engine()
+    prepare(fixture, engine)
+    val read = inventory(fixture, engine, Placement.Store).read
+    assert(read.unsafeRunSync().staged.contains(ChronicleTables.Messages))
+    val before = head(fixture) -> floor(fixture)
+    fixture.db.command(s"DROP TABLE ${ChronicleTables.Messages.name} SYNC")
+    fixture.db.command(s"CREATE TABLE ${ChronicleTables.Messages.name} (not_a_stage UInt8) ENGINE = Memory")
+    assertEquals(intercept[ClickHouseFailure](read.unsafeRunSync()).kind, ClickHouseFailure.Kind.Layout)
+    assertEquals(head(fixture) -> floor(fixture), before)
+  }}
+
+  test("a hidden earlier width refuses the inventory and the non-deleting schedule names the missing access") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
     prepare(fixture, engine)
     engine.createTables(List(olderChronicle)).unsafeRunSync()
     val db = fixture.db
     val user = "inventory_test_" + UUID.randomUUID().toString.replace("-", "")
+    val policy = s"mask_$user"
     db.command(s"CREATE USER $user IDENTIFIED WITH no_password")
     try {
-      val visible = "control" :: "incarnation" :: ChronicleTables.all(List(profile.space.dimensions)).map(_.name)
-      val grants = visible.map(t => s"SELECT ON ${db.name}.$t") ++ List("SELECT ON system.tables", "SELECT ON system.detached_tables",
-        "SELECT ON system.row_policies", "SHOW ROW POLICIES ON *.*")
-      db.command(s"GRANT ${grants.mkString(", ")} TO $user")
+      val visibility = s"SHOW TABLES ON ${db.name}.*"
+      val policies = "SHOW ROW POLICIES ON *.*"
+      val partial = List(s"SELECT ON ${db.name}.control", s"SHOW TABLES ON ${db.name}.incarnation", "SELECT ON system.tables",
+        "SELECT ON system.detached_tables", "SELECT ON system.row_policies")
+      db.command(s"GRANT ${partial.mkString(", ")} TO $user")
       val settings = Engines.config(db, Engines.Units).copy(endpoint = db.endpoint.copy(user = user, passwordFile = None))
       val before = head(fixture) -> floor(fixture)
-      val denied = ClickHouseEngine.resource(settings).use { restricted =>
-        for {
-          visible <- restricted.read(ChronicleCollectionTables.in(_, List(profile.space.dimensions)))
-          _ <- IO(assert(!visible.contains(olderChronicle)))
-          inventory = new ClickHouseCollectionInventory(restricted, settings, catalog, Placement.Store)
-          refused <- inventory.read.attempt
+      ClickHouseEngine.resource(settings).use { restricted =>
+        val inventory = new ClickHouseCollectionInventory(restricted, settings, catalog, Placement.Store)
+        def scheduled: IO[String] = for {
           first <- Ref.of[IO, Boolean](true)
           report <- Deferred[IO, String]
           guard = new ClickHouseCollectionControl.GuardedPass {
@@ -153,14 +164,31 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
           }
           line <- ClickHouseCollectionControl.serving(Some(new ClickHouseCollectionControl.Owner(inventory, guard)),
             _ => first.getAndSet(false).flatMap(open => if (open) IO.unit else IO.never), message => report.complete(message).void).use(_ => report.get)
-          _ <- IO {
-            assert(line.contains("code=collection-not-permitted "))
-            assert(line.contains(s"SHOW TABLES ON ${db.name}.*"))
-            assert(!line.contains(db.endpoint.uri.toString))
+        } yield line
+        def diagnostic(line: String, missing: List[String]): Unit = {
+          assert(line.contains("code=collection-not-permitted "))
+          assert(line.contains(missing.mkString(", ")))
+          assert(!line.contains(db.endpoint.uri.toString))
+        }
+        val hide = cats.effect.Resource.make(IO.blocking {
+          db.command(s"GRANT $visibility, $policies TO $user")
+          db.command(s"CREATE ROW POLICY $policy ON system.tables FOR SELECT USING name != '${olderChronicle.name}' TO $user")
+        })(_ => IO.blocking(db.command(s"DROP ROW POLICY $policy ON system.tables")))
+        for {
+          denied <- inventory.read.attempt
+          _ <- IO(assertEquals(denied.swap.toOption.get.asInstanceOf[MissingPrivileges].missing, List(visibility, policies)))
+          line <- scheduled
+          _ <- IO(diagnostic(line, List(visibility, policies)))
+          _ <- hide.use { _ =>
+            for {
+              visible <- restricted.read(ChronicleCollectionTables.in(_, List(profile.space.dimensions)))
+              _ <- IO(assert(!visible.contains(olderChronicle)))
+              filtered <- scheduled
+              _ <- IO(diagnostic(filtered, List("unfiltered SELECT ON system.tables")))
+            } yield ()
           }
-        } yield refused.swap.toOption.get.asInstanceOf[MissingPrivileges]
+        } yield ()
       }.unsafeRunSync()
-      assertEquals(denied.missing, List(s"SHOW TABLES ON ${db.name}.*"))
       assertEquals(head(fixture) -> floor(fixture), before)
     } finally db.command(s"DROP USER $user")
   }}
@@ -169,7 +197,7 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     import ClickHouseTransferRows.{given, *}
     val engine = fixture.engine()
     prepare(fixture, engine)
-    val r = reservation(fixture)
+    val r = CollectionCases.reservation(fixture)
     engine.createTables(List(AuthorityTable, FamilyTable)).unsafeRunSync()
     // Synthetic durable transfer standing, not a transfer delivery or settlement test.
     engine.write { view =>
