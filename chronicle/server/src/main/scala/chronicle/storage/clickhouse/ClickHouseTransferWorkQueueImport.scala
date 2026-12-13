@@ -253,7 +253,8 @@ private[clickhouse] object ClickHouseTransferWorkQueueImport {
   private given Codec[JobState] = Codec.from(io.circe.Decoder.decodeString.emap(s => JobState.values.find(_.toString == s).toRight("job state")),
     io.circe.Encoder.encodeString.contramap(_.toString))
   private val jobs = Codec.forProduct18("job", "revision", "profile", "run", "state", "attempts", "fence", "hold", "error",
-    "failureStage", "completed", "total", "retryEpoch", "failures", "transientRange", "indexingEpoch", "wait", "bulk")(Record.Job.apply)(r =>
+    "failureStage", "completed", "total", "retryEpoch", "failures", "transientRange", "indexingEpoch", "wait", "bulk")(
+    new Record.Job(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _))(r =>
     (r.job, r.revision, r.profile, r.run, r.state, r.attempts, r.fence, r.holdUntil, r.error, r.failureStage, r.completedWindows,
       r.totalWindows, r.retryEpoch, r.transientFailures, r.transientRange, r.indexingEpoch, r.waitingSince, r.bulk))
 
@@ -262,6 +263,6 @@ private[clickhouse] object ClickHouseTransferWorkQueueImport {
     // The enclosing plan checked the form (and measured its canonical bytes) before framing.
     case _ => throw TransferFailure(Refusal.InvalidRecord, Some(Logical.Collector))
   })
-  private val collectors = Codec.forProduct5("owner", "collector", "sequence", "report", "receivedAt")(Record.Collector.apply)(r =>
+  private val collectors = Codec.forProduct5("owner", "collector", "sequence", "report", "receivedAt")(new Record.Collector(_, _, _, _, _))(r =>
     (r.owner, r.collector, r.sequence, r.report, r.receivedAt))
 }
