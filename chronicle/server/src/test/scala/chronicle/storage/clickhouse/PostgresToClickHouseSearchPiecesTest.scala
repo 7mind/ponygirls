@@ -17,6 +17,11 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixture {
+  // A PROVISIONAL limit of this new ClickHouse pair (owner decision Q600: a newly registered case gets its limit from
+  // its first measurements): under the leg's 300 seconds the pair reached the joined append and seal and was cut at
+  // 322.022 s (host load 37.9 to 59.0); an earlier run failed in its fixture after 214.685 s. No run has completed yet.
+  // Fifteen minutes until one has; then about three times the completed time. Set by the coordinator, not by the unit.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(15, java.util.concurrent.TimeUnit.MINUTES)
   import ClickHouseTransferSearchPiecesRows.namespace
   private val bounds = Pair.Wide
   private val search = ClickHouseTransferSearchPiecesRows.kinds
