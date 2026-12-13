@@ -1,5 +1,12 @@
 # Agent instructions
 
+## Harness updates
+
+When updating a harness, check each affected provider’s official model catalog or release notes for new models.
+For each new model, verify the maximum context window against the provider’s official specifications and update
+the context expander in the same change if it does not already apply that maximum. Cite the source and verify
+the effective limit. If no official maximum is available, report the gap rather than guessing from related models.
+
 ## Validation
 
 A task that changes Chronicle, Haystack, Manure, Blabber or `shared/` is complete when the verify target of every

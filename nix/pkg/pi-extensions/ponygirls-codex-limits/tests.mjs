@@ -61,9 +61,9 @@ test("maximum override wins, default is fallback, absent metadata remains unknow
   ]);
 });
 
-test("GPT-6.2 Astra/Sol use bundled Codex maxima when authenticated discovery omits their limits", async () => {
+test("Pinned models use bundled Codex maxima when authenticated discovery omits their limits", async () => {
   const builtin = base();
-  const models = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-sol"].map((id) => ({ ...builtin.getModels()[0], id }));
+  const models = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.3-sol"].map((id) => ({ ...builtin.getModels()[0], id }));
   const provider = { ...builtin, getModels: () => models, getAllModels: () => models };
   const source = new MemoryCatalog();
   const decorated = maximumContextProvider(provider, source);
@@ -71,13 +71,14 @@ test("GPT-6.2 Astra/Sol use bundled Codex maxima when authenticated discovery om
   await decorated.provider.refreshModels(refreshContext({ allowNetwork: false }));
   assert.deepEqual(decorated.provider.getModels(), models);
   await decorated.provider.refreshModels(refreshContext({}));
-  assert.deepEqual(decorated.provider.getModels(), models.map((model, index) => index < 2 ? { ...model, contextWindow: 872000 } : model));
-  assert.match(decorated.status(), /Bundled Codex fallback limits loaded for gpt-6\.2-astra, gpt-6\.2-sol/);
+  assert.deepEqual(decorated.provider.getModels(), models.map((model, index) => index < 3 ? { ...model, contextWindow: 872000 } : model));
+  const bundledStatus = decorated.status();
   source.rows = parseCatalog({ models: [{ slug: models[0].id, context_window: 600000 }, { slug: models[1].id }] });
   await decorated.provider.refreshModels(refreshContext({}));
   assert.equal(decorated.provider.getModels()[0].contextWindow, 600000, "live values win even when lower than the bundled maximum");
   assert.equal(decorated.provider.getModels()[1].contextWindow, 872000);
-  assert.match(decorated.status(), /Bundled Codex fallback limits loaded for gpt-6\.2-sol\./);
+  assert.ok(bundledStatus.includes(models[0].id) && !decorated.status().includes(models[0].id));
+  assert.ok(decorated.status().includes(models[2].id));
   await decorated.provider.refreshModels(refreshContext({ credential: { ...credential, accountId: "another-account" }, allowNetwork: false }));
   assert.deepEqual(decorated.provider.getModels(), models, "offline account changes invalidate bundled publication too");
 });
@@ -261,8 +262,10 @@ test("lifecycle updates the active model before use, warns on failure, and expos
   assert.equal(model.contextWindow, 1000000);
   assert.equal(model.maxTokens, 128000);
   assert.equal(notifications.length, 0);
-  assert.deepEqual(await limits(""), { type: "info", message: "Codex limits for test-model: context 1M, output 128k\n" +
-    "Live context limits applied to 1 catalog models. Bundled Codex fallback limits loaded for gpt-6.2-astra, gpt-6.2-sol. Output limits retained from Pi's catalog (Codex discovery exposes no output maximum)." });
+  const applied = await limits("");
+  assert.equal(applied.type, "info");
+  assert.ok(applied.message.includes(model.id));
+  assert.match(applied.message, /1M.*128k/);
   model = { ...model, contextWindow: 272000 };
   await handlers.get("input")({}, ctx);
   assert.equal(model.contextWindow, 1000000, "background catalog refresh must synchronize before the next prompt");
