@@ -348,7 +348,10 @@ verdict.
   when a candidate tied at the cutoff fills it; ties are matched cohort by cohort. A tie filling a slot of the other
   cohort is reported as *ambiguous*, and ties beyond the cutoff slots as *unassigned*. A cohort's credits never exceed its
   slots.
-- **Exact top-k turnover against the baseline** (after runs only). The same query vectors are used.
+- **Exact top-k turnover against the baseline that the run reused** (after runs only). The same query vectors are
+  used. The after run computes it against the exact neighbours in the file that `--queries-from` named, and `compare`
+  repeats it as the after file has it: it is not computed against the baseline file that `compare` is given, which
+  `compare` holds to the after run by its query vectors alone ("Refusals" above).
   - Neighbours are matched by the stored row's id, then by the stored vector's content hash with multiplicity. A piece
     stored again under a new id is the same neighbour; distinct pieces at an equal distance stay distinct. In a `text`
     space a piece's stored vector is the one that its reference names, so the pieces of one text have one hash, and

@@ -784,14 +784,14 @@ def turnover(before, after, still_visible):
 
 def print_diagnostics(result):
     """The diagnostics of a result (not the rule): recall by neighbour cohort, and the exact top-k turnover against the
-    baseline (an after run)."""
+    baseline that the run reused (an after run: the file that --queries-from named, whatever file a comparison is given)."""
     for k in KS:
         c = result['diagnostics']['cohorts'][str(k)]
         line = (f"  diagnostic @{k}: recall by cohort root {c['root'][0]}/{c['root'][1]}, lineage versions {c['lineage'][0]}/{c['lineage'][1]}, "
                 f"ambiguous tie credits {c['ambiguous']}, unassigned ties {c['unassigned']}")
         t = result['diagnostics'].get('turnover', {}).get(str(k))
         if t:
-            line += (f"; exact top-{k} turnover against the baseline {t['entrants']}/{t['of']} (new rows {t['new']}, promoted {t['promoted']}, unknown {t['unknown']}; "
+            line += (f"; exact top-{k} turnover against the baseline that the run reused {t['entrants']}/{t['of']} (new rows {t['new']}, promoted {t['promoted']}, unknown {t['unknown']}; "
                      f"exits displaced {t['displaced']}, gone {t['gone']})")
         print(line)
 
