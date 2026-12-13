@@ -212,12 +212,13 @@ final class PostgresToClickHousePublicationJoinTest extends munit.FunSuite {
     Pair.postgres { config => Pair.started(config) { db =>
       val source = UUID.randomUUID(); val id = UUID.randomUUID()
       val request = PublicationFixtures.request(List(Context))
-      val tag = Record.PublicationTag(id, "only in the old tail")
+      val tail = "only in the old tail"
+      val tag = Record.PublicationTag(id, tail)
       db.transaction { c =>
         archive(c, new PostgresArchive(db, config), source, request, FirstRevision)
         generation(c, db, source, id, 0, lineage = false)
         // The historical flattening can retain membership no longer present in its own payload.
-        Sql.exec(c, "INSERT INTO ch_generation_tags VALUES(?,?)", id, tag.tag)
+        Sql.exec(c, "INSERT INTO ch_generation_tags VALUES(?,?)", id, tail)
       }
       val input = Pair.inputs(config, db)
       val b = input.binding
