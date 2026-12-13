@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, ChronicleIndexing, IndexProfileCatalog, PiecesFill, PiecesPreparation, PiecesSwitch, PublicationPieces, SearchUnits, StorageFailure, StorageFailureClass}
+import chronicle.{Check, ChronicleIndexing, GenerationRows, IndexProfileCatalog, PiecesFill, PiecesPreparation, PiecesSwitch, PublicationPieces, SearchUnits, StorageFailure, StorageFailureClass}
 import chronicle.PiecesPreparationJournal.*
 import java.util.UUID
 import ponygirls.clickhouse.{ClickHouseFailure, ReadView}
@@ -36,13 +36,13 @@ private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage,
 
   def unit[A](work: PiecesFill.Scope => A): A = {
     rollback.remove()
-    writing(Checkpoint, (journal, _) => journal)(work)
+    writing(Checkpoint, (_, journal, _) => journal)(work)
   }
 
   def finish[A](work: PiecesFill.Scope => A): A = {
     rollback.remove()
     val receiptAttempt = new java.util.concurrent.atomic.AtomicReference[RefusedFinish]
-    try writing(Finish, (journal, publication) => new Journal {
+    try writing(Finish, (view, journal, publication) => new Journal {
       def history(key: Key): Vector[Attempt] = journal.history(key)
       def latest(key: Key): Option[Attempt] = journal.latest(key)
       def openCount(key: Key): Int = journal.openCount(key)
@@ -51,6 +51,9 @@ private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage,
       override def beforeNewFill(key: Key): Unit = journal.beforeNewFill(key)
       def record(attempt: Attempt, replaced: Option[Attempt]): Unit = journal.record(attempt, replaced)
       def switched(attempt: Attempt, receipt: Receipt): Unit = {
+        // The index puts are still buffered. Recheck the native directory on this writer before either
+        // the pin or the receipt can land: a late overlap need not change the generation descriptor.
+        requireDense(view, publication.getOrElse(PublicationPieces.stale()))
         receiptAttempt.set(RefusedFinish(attempt, receipt, publication))
         journal.switched(attempt, receipt)
       }
@@ -61,17 +64,47 @@ private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage,
     }
   }
 
-  private def writing[A](name: String, journal: (Journal, Option[PiecesFill.Publication]) => Journal)(work: PiecesFill.Scope => A): A = storage.unit(name) { raw =>
+  private def writing[A](name: String, journal: (ReadView, Journal, Option[PiecesFill.Publication]) => Journal)
+      (work: PiecesFill.Scope => A): A = storage.unit(name) { raw =>
     units.writeJoinedOn(raw) { (view, index) =>
       val publication = live(view)
       ClickHousePublicationPieces.read(view, storage) { reader =>
         // Every checkpoint and receipt names its changes in this writer's block. The engine's follows_head
         // check guards the authority just read, including for a receipt that changes no index rows.
-        val scope = PiecesPreparation.Scope(reader, index, profile, catalog, journal(ClickHousePiecesJournal.write(view), publication),
+        val scope = PiecesPreparation.Scope(reader, index, profile, catalog, journal(view, ClickHousePiecesJournal.write(view), publication),
           () => publication.exists(p => p.current && p.target.nonEmpty && p.indexing.enabled && PiecesPreparation.matchesSpace(catalog, profile, p.profile)))
         work(PiecesFill.Scope(scope, publication))
       }
     }
+  }
+
+  private def requireDense(view: ReadView, publication: PiecesFill.Publication): Unit = {
+    import ClickHousePublicationPiecesRows.{Work, density, intervals, pastEnd}
+    val generation = CohortRetirement.generation(view, session, publication.generation).getOrElse(Stored.broken(Gen))
+    val count = generation.pieces.toLong
+    val pageSize = PiecesPreparation.WorkingRows
+    try {
+      pastEnd(view, new Work, Generations.Held.version(publication.owner, generation, GenerationRows.Kind.Piece), generation.pieces)
+      var end = 0L
+      var after = Option.empty[Long]
+      var more = true
+      while (more) {
+        val (page, lookahead) = intervals(view, new Work, generation, after, pageSize + 1).splitAt(pageSize)
+        page.iterator.zipWithIndex.foreach { (interval, i) =>
+          val segment = interval.fill
+          density(segment.from == end)
+          segment.until match {
+            case Some(next) => density(next > end && next <= count); end = next
+            case None => density(i == page.size - 1 && lookahead.isEmpty && end <= count); end = count
+          }
+        }
+        // The next page seeks by exclusive upper bound. Inspect the lookahead before an equal upper bound
+        // can fall behind that seek, hiding an overlap on the other side of a page boundary.
+        more = lookahead.nonEmpty
+        density(if (more) lookahead.head.fill.from == end else end == count)
+        after = Some(end)
+      }
+    } catch { case _: PublicationPieces.NotDense => PublicationPieces.stale() }
   }
 
   private def live(view: ReadView): Option[PiecesFill.Publication] = for {
