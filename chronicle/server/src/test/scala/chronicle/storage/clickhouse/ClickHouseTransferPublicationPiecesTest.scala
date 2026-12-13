@@ -9,6 +9,121 @@ import java.util.UUID
 import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical}
 
 final class ClickHouseTransferPublicationPiecesTest extends ClickHouseTransferFixture {
+  private def retained(id: GenerationId, pieces: Long, retired: Boolean = false): Record.Generation =
+    Record.Generation(id, 1, profile.preferred.profile, None, 0L, retired, None,
+      Some(Lineage(id.id, 0, None, None, None, pieces)))
+
+  // FrozenMemory's closure checker does not resolve alternate Generation links. Keep the fixture
+  // frozen and have target admission judge the missing coverage, not that fixture checker.
+  private def atTarget(src: FrozenMemory): ExportView = new ExportView {
+    export src.{witness, requireUnchanged, fileWindow, page}
+    def validateClosure: IO[Unit] = src.requireUnchanged
+  }
+
+  test("the default entrance refuses a retained lineage declaring pieces at both child streams' EOF") { ClickHouseFixture { f =>
+    val cfg = Engines.config(f.db, Engines.Units)
+    val physical = new Physical(f.db.direct, f.db.name, cfg.units)
+    val target = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
+    val session = UUID.randomUUID()
+    val origin = UUID.randomUUID()
+    val g = retained(GenerationId(session, origin), 1L)
+    val revision = RevisionId(session, g.revision)
+    val legacy = ArchiveOrigin.Legacy(revision)
+    val ask = chronicle.PublicationFixtures.request(Nil).copy(files = Nil)
+    val base = profile.preferred
+    val registry = Vector(Record.Space(base.embedding.id, base.embedding.dimensions, Value.SemanticJson(base.embedding.json)),
+      Record.Profile(base.profile, base.embedding.id, base.policy.toString, Value.SemanticJson(base.descriptor))) ++
+      deployment.users.toVector.map(u => Record.OwnerTarget(u.id, base.profile, 7L))
+    val intervals = SegmentKind.values.toVector.map(lane =>
+      Record.Interval(origin, lane, Some(0), Some(origin), Position(0, 0L), origin, None, Position(Points.Open._1, Points.Open._2)))
+    val rows = authority ++ registry ++ intervals ++ Vector(
+      Record.Source(session, "owner", chronicle.Uploads.sourceKey(ask.source), g.revision, None, false),
+      Record.Revision(revision, UUID.randomUUID(), legacy, Some(ask.digest),
+        Value.SemanticJson(Wire.parse(chronicle.EpochWriter.envelope(ask))), None, 0, 0),
+      Record.Origin(legacy, session, None, 0, 0))
+    val open = ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches)
+    run(open.use { importer => IO.blocking {
+      val before = run(importer.standing())
+      before match {
+        case TargetStanding.Empty(inv) => inv.requireEmpty()
+        case other => fail(s"expected pristine target, got $other")
+      }
+      def preflight(pin: Record.Generation): Either[Throwable, Admission] = {
+        val src = new FrozenMemory(target, rows :+ pin)
+        val view = atTarget(src)
+        val manifest = run(ExportView.scan(view, batches))
+        run(importer.preflight(Reservation(src.frozen, manifest.root), manifest, view).attempt)
+      }
+      // Same complete manifest apart from the generation's count; a genuinely empty lineage is admissible.
+      preflight(g.copy(lineage = g.lineage.map(_.copy(pieces = 0L)))).fold(e => throw e, _ => ())
+      val result = preflight(g)
+      assertEquals(run(importer.standing()), before)
+      result match {
+        case Left(e: TransferFailure) =>
+          assertEquals((e.code, e.kind, e.range), (Refusal.InvalidDensity, Some(Logical.Generation), Some(rangeOf(key(g)))))
+        case Left(e) => throw e
+        case Right(_) => fail("the default entrance issued an admission with both child streams empty and a nonzero piece count")
+      }
+    } })
+  }}
+
+  private def restored(gens: Vector[Record.Generation]): ClickHouseTransferKindSeam.StageView = new ClickHouseTransferKindSeam.StageView {
+    private val frames = gens.map(g => key(g) -> ClickHouseTransferPublicationCoreImportRows.stage(g).document)
+    val binding: Digest = digest
+    val bounds: Bounds = batches
+    def next(kind: Logical, prefix: Vector[Part], after: Option[Key]): Option[Record] = {
+      assertEquals(prefix, Vector.empty[Part])
+      kind match {
+        case Logical.Generation => frames.find((k, _) => after.forall(keyOrder.lt(_, k))).map((_, frame) =>
+          ClickHouseTransferPublicationCoreImportRows.restore(kind, frame))
+        case Logical.Piece | Logical.PieceLink => None
+        case other => fail(s"empty piece coverage read $other")
+      }
+    }
+    def get(link: Link): Option[Record] = fail(s"empty piece coverage looked up $link")
+    def group(kind: Logical, prefix: Vector[Part]): Vector[Record] = fail(s"empty piece coverage grouped $kind")
+    def block(parent: Key, field: ValueField, offset: Long): Record.ValueBlock = fail(s"empty piece coverage fetched $field")
+  }
+
+  test("restored coverage refuses the contradiction when both children are absent") { ClickHouseFixture { f =>
+    val part = new ClickHouseTransferPublicationPieces(deployment, Engines.config(f.db, Engines.Units), batches)
+    val g = retained(GenerationId(UUID.randomUUID(), UUID.randomUUID()), 1L)
+    val denied = refused(Refusal.InvalidDensity, Some(Logical.Generation))(part.coverage(restored(Vector(g)), None))
+    assertEquals(denied.range, Some(rangeOf(key(g))))
+  }}
+
+  test("the empty piece census reaches EOF at its parent limit and refuses the next generation") { ClickHouseFixture { f =>
+    val cfg = Engines.config(f.db, Engines.Units)
+    val physical = new Physical(f.db.direct, f.db.name, cfg.units)
+    val target = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
+    val one = Bounds(1, batches.bytes)
+    val part = new ClickHouseTransferPublicationPieces(deployment, cfg, one)
+    val cap = ClickHouseTransferPublicationPiecesProof.ParentRows
+    val session = new UUID(0L, 1L)
+    val zero = retained(GenerationId(session, new UUID(0L, 0L)), 0L)
+    val flat = retained(GenerationId(session, new UUID(0L, 1L)), 0L).copy(lineage = None)
+    val pins = Vector(zero, flat) ++ Vector.tabulate(cap - 2)(n =>
+      retained(GenerationId(session, new UUID(0L, n.toLong + 2L)), 1L, retired = true))
+    val overflow = retained(GenerationId(new UUID(0x2000000000000000L, 1L), UUID.randomUUID()), 1L, retired = true)
+    def admit(rows: Vector[Record.Generation]): Unit = {
+      val view = atTarget(new FrozenMemory(target, rows, one))
+      val manifest = run(ExportView.scan(view, one))
+      run(part.admitFrozen(view, manifest))
+      ()
+    }
+    val frozenStart = System.nanoTime()
+    admit(pins)
+    val frozenTime = (System.nanoTime() - frozenStart) / 1e9
+    val stage = restored(pins)
+    val restoredStart = System.nanoTime()
+    assertEquals(part.coverage(stage, None), None)
+    val restoredTime = (System.nanoTime() - restoredStart) / 1e9
+    val denied = refused(Refusal.Limit, Some(Logical.Generation))(admit(pins :+ overflow))
+    assertEquals(denied.range, Some(rangeOf(key(overflow))))
+    val bytes = pins.iterator.map(g => encode(g).size.toLong + encodeKey(key(g)).size).sum
+    println(f"empty piece census: ${pins.size}%d generations, $bytes%d canonical frame and locator bytes, frozen $frozenTime%.3f s; restored callback $restoredTime%.3f s")
+  }}
+
   test("the default entrance refuses the over-cap piece before reservation even with one-record pages") { ClickHouseFixture { f =>
     val cfg = Engines.config(f.db, Engines.Units)
     val physical = new Physical(f.db.direct, f.db.name, cfg.units)
