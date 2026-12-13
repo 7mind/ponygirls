@@ -549,6 +549,8 @@ private[chronicle] object Fixtures {
     }
 
     val source: StoreRetirement = new StoreRetirement {
+      def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
+      def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.raiseError(TransferFailure(Refusal.NotReady))
       def standing: IO[SourceStanding] = unit(pg)
       def freeze(request: FreezeRequest): IO[Frozen] = unit {
         demand(request.placement == seed.header.placement, Refusal.Placement)
@@ -833,6 +835,7 @@ private[chronicle] object Fixtures {
     }
 
     private final class Importer extends StoreImport {
+      def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
       private def inspecting(freeze: Option[FreezeId]): TargetStanding = {
         val disabled = freeze.flatMap(negatives.get).orElse(targetReservation.flatMap(r => negatives.get(r.id)))
         (disabled, completeReceipt, verified, targetReservation) match {

@@ -90,7 +90,7 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
       val d = negatives.disable(f.db,other)
       assertEquals(negatives.standing(asked.id),TargetStanding.Disabled(d))
       val source = new StoreRetirement {
-        export fence.{freeze,standing,beginCancel,thaw,retire}
+        export fence.{freeze,standing,beginCancel,thaw,retire,terminalEvidence,finishPreparation}
         def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = IO.raiseError(new AssertionError("cancel exported source"))
       }
       val roots = new StoreRootTransfer {
@@ -104,7 +104,7 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
       run(Fixtures.memory(Fixtures.seed(),Fixtures.Options()).use { pair =>
         val unused = pair.target
         val target = new StoreImport {
-          export unused.{exporting,preflight,reserve,journal,committed,commit,fill,verifyAt,complete}
+          export unused.{exporting,preflight,reserve,journal,committed,commit,fill,verifyAt,complete,negativeDecision}
           def standing(id: Option[FreezeId]) = IO.blocking(negatives.standing(id.get))
           def disable(c: Cancelling) = IO.blocking(negatives.disable(f.db,c))
         }

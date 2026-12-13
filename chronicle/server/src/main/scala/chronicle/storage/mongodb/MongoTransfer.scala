@@ -376,6 +376,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }
   }
 
+  def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
   def disable(cancelling: Cancelling): IO[Disabled] = backend() {
     val f = cancelling.frozen
     check(f.request.successor == identity, Refusal.WrongReservation)

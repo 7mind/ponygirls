@@ -39,6 +39,8 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
 
   private def decision[A](work: (Connection, Schema, State) => A): IO[A] = IO.blocking(transact(work))
 
+  def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
+  def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.raiseError(TransferFailure(Refusal.NotReady))
   def standing: IO[SourceStanding] = decision((_,_,state) => state.standing)
 
   /** Observe both members from the same committed control row; separate reads are not a decision witness. */

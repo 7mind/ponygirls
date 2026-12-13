@@ -21,11 +21,16 @@ private[chronicle] object StoreMigration {
   enum Result {
     case Finished(receipt: Complete)
     case ActiveWithTargetDisabled
+    case Cancelled(receipt: ClosedCancellation)
+    case CleanupIncomplete(decision: TransferTerminal, failure: CleanupFailure)
     final override def toString: String = this match {
       case Finished(_) => "Finished"
       case ActiveWithTargetDisabled => "ActiveWithTargetDisabled"
+      case Cancelled(_) => "Cancelled"
+      case CleanupIncomplete(_, _) => "CleanupIncomplete"
     }
   }
+  final case class CleanupFailure(code: Refusal)
 }
 
 /** Offline orchestration only. The command must keep a never-reused freeze ID bound to these two endpoints. */

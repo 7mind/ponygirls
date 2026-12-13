@@ -729,6 +729,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       Transition(None,Digest.hash(utf8("authority-fill")),None)
     case _ => refuse(Refusal.NotImporting)
   }
+  def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
   def disable(cancelling: Cancelling): IO[Disabled] = for {
     id <- physicalTarget
     _ <- IO(check(cancelling.frozen.request.successor == id, Refusal.WrongReservation))

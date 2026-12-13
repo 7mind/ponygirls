@@ -12,6 +12,7 @@ private[chronicle] enum Refusal {
   case SourceBusy, SourceChanged, TargetChanged, TargetOccupied, WrongReservation, Disabled, NotImporting, NotReady
   case PrivateFileTail, RetiredFileRange, NamedErasePending, UnnamedErasePending
   case JournalGap, JournalDivergence, ManifestMismatch, WrongRetirement, RootAuthority, Interrupted
+  case MissingTerminalEvidence
 }
 private[chronicle] final case class TransferFailure(code: Refusal, kind: Option[Kind] = None, range: Option[Int] = None)
     extends RuntimeException(s"$code${kind.fold("")(k => s":$k")}${range.fold("")(r => s":range-$r")}")
@@ -143,7 +144,29 @@ private[chronicle] object ExportView {
   } yield sealedManifest
 }
 
+private[chronicle] final case class NegativeDecision(cancelling: Cancelling, disabled: Disabled)
+private[chronicle] final case class ClosedCancellation(negative: NegativeDecision, reclaim: Option[RootReclaim])
+private[chronicle] final case class SourceTerminalEvidence(standing: SourceStanding,
+  cancellation: Option[ClosedCancellation], handoff: Option[RootHandoff])
+
+private[chronicle] enum TransferTerminal {
+  case Completed(receipt: Complete)
+  case Cancelled(receipt: ClosedCancellation)
+  def frozen: Frozen = this match {
+    case Completed(c) => c.retirement.reservation.frozen
+    case Cancelled(c) => c.negative.cancelling.frozen
+  }
+  final override def toString: String = this match {
+    case Completed(_) => "Completed"
+    case Cancelled(_) => "Cancelled"
+  }
+}
+
 private[chronicle] trait StoreRetirement extends StoreExport {
+  /** Observe the control row and any keyed archived cancellation under the same decision exclusion. */
+  def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence]
+  /** Remove only private preparation scratch for an independently recovered terminal decision. */
+  def finishPreparation(decision: TransferTerminal): IO[Unit]
   def standing: IO[SourceStanding]
   /** Exactly the same request is retryable. Fence under the supported PG layout; never leave a writable freeze. */
   def freeze(request: FreezeRequest): IO[Frozen]
@@ -353,6 +376,8 @@ private[chronicle] trait StoreImport extends StoreExport {
   /** Permanently record a negative reservation even on Empty or matching Verified. The caller must first win
     * beginCancel; only retirement closes cancellation. Verify/complete cannot serve a disabled reservation. */
   def disable(cancelling: Cancelling): IO[Disabled]
+  /** Read the committed negative and the cancellation that actually won. Never create or replay a disable. */
+  def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]]
   /** CAS Ready at H to Verified; store both H and the head *this transition produces*. No import/fill after Verified.
     * A lost reply is recovered from the matching standing; an exact retry is read-only. */
   def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified]

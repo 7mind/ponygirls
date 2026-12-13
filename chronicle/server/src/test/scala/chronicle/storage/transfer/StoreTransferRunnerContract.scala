@@ -71,6 +71,7 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
   } *> rejects(s.p.ordinaryWrite, Refusal.NotReady)
 
   private class SourcePort(base: StoreRetirement) extends StoreRetirement {
+    export base.{terminalEvidence,finishPreparation}
     def standing: IO[SourceStanding] = base.standing
     def freeze(r: FreezeRequest): IO[Frozen] = base.freeze(r)
     def beginCancel(id: FreezeId): IO[Cancelling] = base.beginCancel(id)
@@ -79,6 +80,7 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
     def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(b)(work)
   }
   private class TargetPort(base: StoreImport) extends StoreImport {
+    export base.negativeDecision
     def standing(f: Option[FreezeId]): IO[TargetStanding] = base.standing(f)
     def preflight(r: Reservation, m: SealedManifest, view: ExportView): IO[Admission] = base.preflight(r, m, view)
     def reserve(a: Admission): IO[TargetStanding] = base.reserve(a)

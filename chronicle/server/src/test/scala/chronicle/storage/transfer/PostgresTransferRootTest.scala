@@ -417,13 +417,13 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       assertEquals(child(f,root,b,frozen,"serve"),0)
       val saved = t.observe.asInstanceOf[TargetStanding.Complete].witness
       val source = new StoreRetirement {
-        export fence.{freeze,standing,beginCancel,thaw,retire}
+        export fence.{freeze,standing,beginCancel,thaw,retire,terminalEvidence,finishPreparation}
         def exporting[A](bounds: Manifest.Bounds)(work: ExportView => IO[A]) = IO.raiseError(new AssertionError("terminal status exported source"))
       }
       run(Fixtures.memory(Fixtures.seed(),Fixtures.Options()).use { pair =>
         val unused = pair.target
         val target = new StoreImport {
-          export unused.{exporting,preflight,reserve,journal,committed,commit,fill,verifyAt,complete,disable}
+          export unused.{exporting,preflight,reserve,journal,committed,commit,fill,verifyAt,complete,disable,negativeDecision}
           def standing(id: Option[FreezeId]) = IO.blocking(t.observe)
         }
         new StoreMigration(source,target,None,b.archive,frozen.request,Manifest.Bounds.Production,IO.pure(false),_ => IO.unit).run.map { result =>
