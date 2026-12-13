@@ -17,6 +17,9 @@ import scala.util.control.NonFatal
   * posting words are carried, not recomputed: a component is compared with the donor row the product reuses
   * (a piece's search row) where one exists, otherwise only its width and its reference are proved.
   *
+  * A lineage root that a release before migration 028 published without activating it (no version, no stage, its four
+  * segment rows hidden and its own) holds its own rows, published or superseded, and is proved as a flat generation is.
+  *
   * It does NOT close the search index (heads, installations, admission): that is a later unit. A caller must not read
   * this check as covering search.
   *
@@ -82,7 +85,7 @@ private[chronicle] object PostgresTransferClosurePublication {
   /** `newest(q)` is the first piece ordinal that the stored passage headers' cumulative pieceCount gives passage q in the
     * newest version of a lineage, or in a flat generation (`flat`: the origin's own starts). None in a plan: a flat stage,
     * whose links are checked against their chunks only. */
-  private final case class Starts(newest: Vector[Long], flat: Boolean)
+  private final case class Starts(newest: Vector[Long], flat: Boolean, pieces: Long)
   private final case class Plan(session: UUID, profile: String, owner: String, space: Space, starts: Option[Starts], duties: Vector[Duty])
   /** The binding of one origin's pieces: its first passage and its own starts, or none where the origin has no passage row. */
   private final case class Bound(origin: UUID, first: Int, starts: Option[Vector[Long]])
@@ -123,6 +126,9 @@ private[chronicle] object PostgresTransferClosurePublication {
   private def rows[A](s: ReadSession, q: Query)(decode: java.sql.ResultSet => A): Vector[A] = Sql.rows(s.connection,q.sql,q.args*)(decode).toVector
   private def one[A](s: ReadSession, q: Query)(decode: java.sql.ResultSet => A): Option[A] = Sql.one(s.connection,q.sql,q.args*)(decode)
   private def array(values: Iterable[String]): String = values.mkString("{",",","}")
+  /** A stored whole number given as the text of its JSON value; anything else is the malformed stored value `code` names. */
+  private def whole(text: String, code: Refusal, kind: Kind): Long = text.toLongOption.getOrElse(fail(code,kind))
+  private def narrow(value: Long): Int = if (value >= Int.MinValue && value <= Int.MaxValue) value.toInt else fail(Refusal.InvalidInterval)
   /** A strict keyset predicate and its arguments; the first page has none (no sentinel key is excluded). */
   private def after(column: String, last: Option[UUID]): (String,Seq[Sql.Param]) =
     (last.fold("")(_ => s"WHERE $column>?"),last.toSeq)
@@ -212,8 +218,7 @@ private[chronicle] object PostgresTransferClosurePublication {
     val cut = "l.cut->'state'"
     val open = s"$cut->'open'->'passage'"
     val q = Query(s"""SELECT x.i,l.cut IS NOT NULL,$cut->>'nextPieceOrdinal',$cut->>'nextPassageOrdinal',$open->>'ordinal',$open->>'spanCount',
-        $open->>'pieceCount',l.cut->>'context',
-        (SELECT pg_catalog.array_agg(e.v::bigint ORDER BY e.n)::text FROM pg_catalog.jsonb_array_elements_text(l.cut->'firstPieces') WITH ORDINALITY AS e(v,n))
+        $open->>'pieceCount',l.cut->>'context',l.cut->'firstPieces'
       FROM pg_catalog.unnest(?::uuid[]) WITH ORDINALITY AS x(g,i)
       LEFT JOIN ONLY ${s.table(lineageRows)} l ON l.generation=x.g ORDER BY x.i""",Seq(array(ids.map(_.toString))))
     def long(r: java.sql.ResultSet, c: Int): Option[Long] = Option(r.getString(c)).map(v => try v.toLong catch { case NonFatal(_) => fail(Refusal.InvalidInterval) })
@@ -221,9 +226,13 @@ private[chronicle] object PostgresTransferClosurePublication {
       val i = r.getInt(1)
       val facts = Option.when(r.getBoolean(2)) {
         val ordinal = long(r,5)
-        val passage = ordinal.map(o => OpenPassage(Math.toIntExact(o),long(r,6).getOrElse(fail(Refusal.InvalidInterval)),long(r,7).getOrElse(fail(Refusal.InvalidInterval))))
-        val first = Option(r.getString(9)).map(_.stripPrefix("{").stripSuffix("}")).filter(_.nonEmpty).map(_.split(",").toVector.map(_.toLong)).getOrElse(Vector.empty)
-        CutFacts(long(r,3).getOrElse(fail(Refusal.InvalidInterval)),Math.toIntExact(long(r,4).getOrElse(fail(Refusal.InvalidInterval))),passage,
+        val passage = ordinal.map(o => OpenPassage(narrow(o),long(r,6).getOrElse(fail(Refusal.InvalidInterval)),long(r,7).getOrElse(fail(Refusal.InvalidInterval))))
+        // The list is a JSON array of whole numbers, or absent.
+        val first = Option(r.getString(9)).map { text =>
+          io.circe.parser.parse(text).toOption.flatMap(_.asArray).getOrElse(fail(Refusal.InvalidInterval))
+            .map(v => v.asNumber.flatMap(_.toLong).getOrElse(fail(Refusal.InvalidInterval)))
+        }.getOrElse(Vector.empty)
+        CutFacts(long(r,3).getOrElse(fail(Refusal.InvalidInterval)),narrow(long(r,4).getOrElse(fail(Refusal.InvalidInterval))),passage,
           long(r,8).getOrElse(fail(Refusal.InvalidInterval)),first)
       }
       i -> facts
@@ -292,6 +301,9 @@ private[chronicle] object PostgresTransferClosurePublication {
       need(all.forall(_.retired),Refusal.InvalidInterval)
       return None
     }
+    // A root that a release before migration 028 published: no version, no stage, its segment rows hidden and staged by itself.
+    // It holds its own rows, as a generation without a lineage does, and is proved by the same duties.
+    val unactivated = root.version.isEmpty && !root.staged
     val published = all.filter(_.version.nonEmpty)
     all.filter(_.version.isEmpty).foreach(v => need(v.staged || v.id == lineage,Refusal.UnrepresentableStaging))
     need(published.map(_.version.get) == published.indices.toVector,Refusal.InvalidInterval)
@@ -305,8 +317,15 @@ private[chronicle] object PostgresTransferClosurePublication {
     val segs = segments(s,lineage)
     val (visible,hidden) = segs.partition(_.since.nonEmpty)
     def record(r: Seg): Record.Interval = Record.Interval(lineage,segmentKinds(r.kind),r.since,r.by,Position(r.lo._1,r.lo._2),r.origin,r.until,Position(r.hi._1,r.hi._2))
-    hidden.foreach(r => need(r.by.exists(b => all.exists(g => g.id == b && g.staged)) && r.until.isEmpty,Refusal.InvalidInterval))
+    hidden.foreach(r => need(r.by.exists(b => all.exists(g => g.id == b && (g.staged || (unactivated && g.id == lineage)))) && r.until.isEmpty,Refusal.InvalidInterval))
     Manifest.validateIntervals(hidden.map(record))
+    if (unactivated) {
+      // Its own rows: one row of each kind, all of the root's own range. Nothing is visible, and no version follows.
+      need(hidden.filter(_.by.contains(lineage)).map(r => (r.kind,r.origin,r.lo,r.hi)).groupMapReduce(identity)(_ => 1)(_ + _) ==
+        (0 until 4).map(k => (k,lineage,Start,Open) -> 1).toMap,Refusal.InvalidInterval)
+      need(published.isEmpty && visible.isEmpty,Refusal.InvalidInterval)
+      return Some(flatPlan(s,sourceGeneration(s,lineage,Kind.Piece),Retention.Published,tally))
+    }
     need(m >= 0 || visible.isEmpty,Refusal.InvalidInterval)
     visible.foreach { r =>
       val since = r.since.get
@@ -373,7 +392,7 @@ private[chronicle] object PostgresTransferClosurePublication {
     val headers = active(Passage).sortBy(_.lo).map(r => (r.origin,r.lo._2,if (r.hi == Open) last.passages else r.hi._2))
     val (newest,_) = passageStarts(s,headers,last.passages,Some(last.pieces))
     tally.held(newest.size)
-    Some(Plan(root.session,root.profile,owner,space,Some(Starts(newest,false)),duties.sortBy(d => (d.origin.toString,d.kind,d.lo))))
+    Some(Plan(root.session,root.profile,owner,space,Some(Starts(newest,false,last.pieces)),duties.sortBy(d => (d.origin.toString,d.kind,d.lo))))
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -415,13 +434,15 @@ private[chronicle] object PostgresTransferClosurePublication {
       need(lo == next && hi >= lo,Refusal.InvalidDensity,kind)
       var a = lo
       while (a < hi) {
-        val page = rows(s,Query(s"""SELECT ordinal,(value->>'pieceCount')::bigint,(value->>'pieceCount') IS NULL FROM ONLY ${s.table(passages)}
-          WHERE generation=? AND ordinal>=? AND ordinal<? ORDER BY ordinal LIMIT ?""",Seq(origin,a,hi,PassagePage)))(r => (r.getLong(1),r.getLong(2),r.getBoolean(3)))
+        val page = rows(s,Query(s"""SELECT ordinal,value->>'pieceCount' FROM ONLY ${s.table(passages)}
+          WHERE generation=? AND ordinal>=? AND ordinal<? ORDER BY ordinal LIMIT ?""",Seq(origin,a,hi,PassagePage)))(r => (r.getLong(1),r.getString(2)))
         // No passage row at all where the stored headers say passages exist is a missing link; a hole is a density fault.
         need(page.nonEmpty || a > lo,Refusal.MissingLink,kind)
         need(page.nonEmpty && page.map(_._1) == (a until a+page.size).toVector,Refusal.InvalidDensity,kind)
-        page.foreach { (_,count,missing) =>
-          need(!missing && count >= 0,Refusal.InvalidRecord,kind)
+        page.foreach { (_,text) =>
+          need(text != null,Refusal.InvalidRecord,kind)
+          val count = whole(text,Refusal.InvalidRecord,kind)
+          need(count >= 0,Refusal.InvalidRecord,kind)
           starts += total
           total += count
         }
@@ -436,24 +457,28 @@ private[chronicle] object PostgresTransferClosurePublication {
   /** The starts of one origin's own passages. Its first passage q0 starts where the (never rewritten) passages before it
     * end in the newest version; its later passages follow by the origin's own stored headers. Older versions' passages
     * after a rewrite differ from the newest version's, so the newest version's starts cannot judge them. */
-  private def originStarts(s: ReadSession, origin: UUID, newest: Vector[Long]): Option[(Int,Vector[Long])] = {
+  private def originStarts(s: ReadSession, origin: UUID, newest: Vector[Long], pieces: Long): Option[(Int,Vector[Long])] = {
     val kind = Kind.PieceLink
     // An origin with no passage row of its own (an all-Context root, a version that only grew Context spans) has no
     // start to read, and no link of it can be bound.
     val firstRow = one(s,Query(s"SELECT min(ordinal) FROM ONLY ${s.table(passages)} WHERE generation=?",Seq(origin)))(r => Option(r.getObject(1)).map(_ => r.getInt(1))).flatten
     if (firstRow.isEmpty) return None
     val first = firstRow.get
-    need(first >= 0 && first < newest.size,Refusal.MissingLink,kind)
+    // The passages before the origin's first are never rewritten, so the newest version holds them all: where it has exactly
+    // that many, the origin's pieces start at its total (a version that re-annotated the origin's passages as Context).
+    need(first >= 0 && first <= newest.size,Refusal.MissingLink,kind)
     val starts = Vector.newBuilder[Long]
-    var total = newest(first)
+    var total = if (first == newest.size) pieces else newest(first)
     var a = first.toLong
     var more = true
     while (more) {
-      val page = rows(s,Query(s"""SELECT ordinal,coalesce((value->>'pieceCount')::bigint,0),(value->>'pieceCount') IS NULL FROM ONLY ${s.table(passages)}
-        WHERE generation=? AND ordinal>=? ORDER BY ordinal LIMIT ?""",Seq(origin,a,PassagePage)))(r => (r.getLong(1),r.getLong(2),r.getBoolean(3)))
+      val page = rows(s,Query(s"""SELECT ordinal,value->>'pieceCount' FROM ONLY ${s.table(passages)}
+        WHERE generation=? AND ordinal>=? ORDER BY ordinal LIMIT ?""",Seq(origin,a,PassagePage)))(r => (r.getLong(1),r.getString(2)))
       need(page.map(_._1) == (a until a+page.size).toVector,Refusal.InvalidDensity,Kind.Passage)
-      page.foreach { (_,count,missing) =>
-        need(!missing && count >= 0,Refusal.InvalidRecord,Kind.Passage)
+      page.foreach { (_,text) =>
+        need(text != null,Refusal.InvalidRecord,Kind.Passage)
+        val count = whole(text,Refusal.InvalidRecord,Kind.Passage)
+        need(count >= 0,Refusal.InvalidRecord,Kind.Passage)
         starts += total
         total += count
       }
@@ -477,7 +502,7 @@ private[chronicle] object PostgresTransferClosurePublication {
       val (starts,pieces) = passageStarts(s,Vector((g.id,0L,g.count)),g.count,None)
       tally.held(starts.size)
       val held = head.contains(g.id)
-      Plan(g.session,g.profile,owner,space,Some(Starts(starts,true)),Vector(
+      Plan(g.session,g.profile,owner,space,Some(Starts(starts,true,pieces)),Vector(
         Duty(Piece,g.id,g.revision,Start,Open,Some(pieces),held,false,false),
         Duty(Passage,g.id,g.revision,Start,Open,Some(g.count),held,false,false),
         Duty(Span,g.id,g.revision,Start,Open,Some(g.count),held,false,false),
@@ -505,8 +530,8 @@ private[chronicle] object PostgresTransferClosurePublication {
   // Payload: actual dense ordinals, links, vectors and posting identities
 
   private def binding(s: ReadSession, plan: Plan, origin: UUID, tally: Tally): Bound = plan.starts match {
-    case Some(Starts(newest,true)) => tally.held(newest.size); Bound(origin,0,Some(newest))
-    case Some(Starts(newest,false)) => originStarts(s,origin,newest) match {
+    case Some(Starts(newest,true,_)) => tally.held(newest.size); Bound(origin,0,Some(newest))
+    case Some(Starts(newest,false,pieces)) => originStarts(s,origin,newest,pieces) match {
       case Some((first,own)) => tally.held(newest.size+own.size); Bound(origin,first,Some(own))
       case None => Bound(origin,0,None)
     }
@@ -660,7 +685,7 @@ private[chronicle] object PostgresTransferClosurePublication {
       FROM pg_catalog.generate_series(${head(a.toInt)}::int,${head((b-1).toInt)}::int) AS w(o)
       CROSS JOIN LATERAL (SELECT count(*)::int AS n FROM (SELECT 1 FROM ONLY ${s.table(links)} WHERE generation=${head(d.origin)} AND piece_ordinal=w.o LIMIT 2) t) nl
       LEFT JOIN LATERAL (SELECT chunk_id,passage_ordinal FROM ONLY ${s.table(links)} WHERE generation=${head(d.origin)} AND piece_ordinal=w.o LIMIT 1) l ON true
-      LEFT JOIN LATERAL (SELECT (value->>'pieceCount')::bigint AS count FROM ONLY ${s.table(passages)} WHERE generation=${head(d.origin)} AND ordinal=l.passage_ordinal LIMIT 1) pp ON true
+      LEFT JOIN LATERAL (SELECT value->>'pieceCount' AS count FROM ONLY ${s.table(passages)} WHERE generation=${head(d.origin)} AND ordinal=l.passage_ordinal LIMIT 1) pp ON true
       CROSS JOIN LATERAL (SELECT count(*)::int AS n FROM (SELECT 1 FROM ONLY ${s.table(chunks)} WHERE generation=${head(d.origin)} AND $pick LIMIT 2) t) nc
       LEFT JOIN LATERAL (SELECT id,generation,ordinal,value,embedding,
           (pg_catalog.jsonb_typeof(value->'text')='string' AND pg_catalog.jsonb_typeof(value->'summary')='string' AND pg_catalog.jsonb_typeof(value->'tags')='array'
@@ -682,7 +707,7 @@ private[chronicle] object PostgresTransferClosurePublication {
       val legacy = Option(uuid(r,12)).map(_ => (r.getBoolean(13),optInt(r,14),optInt(r,15),Option(r.getObject(16)).map(_ => r.getBoolean(16))))
       val words = Option(uuid(r,17)).map(_ => (r.getBoolean(18),Option(r.getObject(19)).map(_ => r.getBoolean(19))))
       val ref = Option(uuid(r,20)).map(_ => (r.getBoolean(21),r.getString(22),optInt(r,23)))
-      val headerCount = Option(r.getObject(24)).map(_ => r.getLong(24))
+      val headerCount = Option(r.getString(24))
       (r.getInt(1),r.getInt(2),Option(uuid(r,3)),optInt(r,4),r.getInt(5),Option(chunk),uuid(r,7),optInt(r,8),r.getBoolean(9),r.getString(10),inline,legacy,words,ref,headerCount)
     }
     need(got.map(_._1) == (a until b).map(_.toInt).toVector,Refusal.SourceChanged,kind)
@@ -696,7 +721,8 @@ private[chronicle] object PostgresTransferClosurePublication {
         // has no passage names none.
         val origin = bound.getOrElse(fail(Refusal.MissingLink,Kind.PieceLink))
         val (first,starts) = (origin.first,origin.starts.getOrElse(fail(Refusal.MissingLink,Kind.PieceLink)))
-        need(linkPassage.exists(q => q >= first && q-first < starts.size && starts(q-first) <= o && headerCount.exists(c => o < starts(q-first)+c)),Refusal.MissingLink,Kind.PieceLink)
+        val count = headerCount.map(whole(_,Refusal.InvalidRecord,Kind.Passage))
+        need(linkPassage.exists(q => q >= first && q-first < starts.size && starts(q-first) <= o && count.exists(c => o < starts(q-first)+c)),Refusal.MissingLink,Kind.PieceLink)
       }
       need(shaped && key != null,Refusal.InvalidRecord,kind)
       need(inline.forall(_ == width),Refusal.InvalidRecord,kind)
@@ -726,15 +752,15 @@ private[chronicle] object PostgresTransferClosurePublication {
   private[chronicle] def searchPageQuery(s: ReadSession, last: Option[UUID]): Query = {
     val (where,args) = after("s.id",last)
     Query(s"""SELECT s.id,c.id,c.generation,c.ordinal,s.generation,s.ordinal,
-        (g.session_id=s.session_id AND g.revision=s.revision AND g.profile=s.profile),g.retired,g.lineage IS NOT NULL,
+        (g.session_id=s.session_id AND g.revision=s.revision AND g.profile=s.profile),g.retired,g.lineage_version IS NOT NULL,
         EXISTS (SELECT 1 FROM ONLY ${s.table(stages)} st WHERE st.generation=s.generation),
-        g.lineage IS NULL OR EXISTS (SELECT 1 FROM ONLY ${s.table(intervals)} m WHERE m.origin=s.generation AND m.lineage=g.lineage AND m.kind='piece'
+        g.lineage IS NULL OR (g.lineage_version IS NULL AND g.lineage=g.id) OR EXISTS (SELECT 1 FROM ONLY ${s.table(intervals)} m WHERE m.origin=s.generation AND m.lineage=g.lineage AND m.kind='piece'
           AND m.since IS NOT NULL AND c.ordinal>=m.lo AND c.ordinal<m.hi),
         EXISTS (SELECT 1 FROM ONLY ${s.table(retirements)} t WHERE t.origin=s.generation AND c.ordinal>=t.piece_lo AND c.ordinal<t.piece_hi),
         EXISTS (SELECT 1 FROM ONLY ${s.table(searchWords)} w WHERE w.id=s.id)
       FROM ONLY ${s.table(searchChunks)} s
       LEFT JOIN LATERAL (SELECT id,generation,ordinal FROM ONLY ${s.table(chunks)} WHERE id=s.id LIMIT 1) c ON true
-      LEFT JOIN LATERAL (SELECT session_id,revision,profile,retired,lineage FROM ONLY ${s.table(generations)} WHERE id=s.generation LIMIT 1) g ON true
+      LEFT JOIN LATERAL (SELECT id,session_id,revision,profile,retired,lineage,lineage_version FROM ONLY ${s.table(generations)} WHERE id=s.generation LIMIT 1) g ON true
       $where ORDER BY s.id LIMIT ?""",args :+ SearchPage)
   }
 
