@@ -10,14 +10,14 @@ import scala.collection.mutable
 /** A bounded fold of control facts, not an index read. LIMIT caps the reply, not the physical scan:
   * even a point miss can read whole granules. Each statement reserves one physical scan allowance
   * before it runs; the request count, keys, census rows and reply bytes are cumulative. */
-private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: IndexingPolicy) {
+private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: IndexingPolicy, replyBytes: Long = ClickHouseStandingRows.ReplyBytes) {
   import ChronicleKinds.*
   import ClickHouseStandingRows.*
   import Stored.*
 
   private var statements = MaxStatements
   private var work = MaxWork
-  private var bytes = ReplyBytes
+  private var bytes = replyBytes
   private var heads = MaxHeads
   private val spaces = mutable.Map.empty[String, Option[String]]
   private val verified = mutable.Set.empty[String]
@@ -189,7 +189,8 @@ private[clickhouse] object ClickHouseStandingRows {
   private val PhysicalRows = 131072L
   private val PhysicalBytes = 32L * 1024 * 1024
   private val PhysicalMemory = 64L * 1024 * 1024
-  private val ReplyBytes = 16L * 1024 * 1024
+  /** The cumulative reply allowance of one view's reads. A seam of the constructor so that a case reaches its edge with a small census. */
+  val ReplyBytes = 16L * 1024 * 1024
   private val FrameBytes = 256L // JSON field names, quotes and numbers, plus a newline per row.
   private val ParameterOverhead = 96L
   private val RequestBatchBytes = RequestLimits.server.lineBytes / 4L

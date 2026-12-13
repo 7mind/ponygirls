@@ -5,14 +5,15 @@ import java.util.UUID
 import ponygirls.clickhouse.{ReadView, SnapshotTable}
 
 /** Dark assembly over the authoritative archive. Neither construction nor reads bind a search door. */
-private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseStorage, deployment: IndexProfile) extends EmbeddingStanding {
+private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseStorage, deployment: IndexProfile,
+    replyBytes: Long = ClickHouseStandingRows.ReplyBytes) extends EmbeddingStanding {
   import ClickHouseEmbeddingStanding.*
   import EmbeddingStanding.*
 
   /** Borrow the caller's single snapshot. Consume within its callback; the caller owns the fresh indexing
     * fence before delivering a visible result and does not reopen a view in order to count. */
   def on(view: ReadView): EmbeddingStanding = new EmbeddingStanding {
-    private def rows = new ClickHouseStandingRows(view, storage.indexingPolicy)
+    private def rows = new ClickHouseStandingRows(view, storage.indexingPolicy, replyBytes)
 
     def visible(reader: String): Visible = {
       val native = rows
