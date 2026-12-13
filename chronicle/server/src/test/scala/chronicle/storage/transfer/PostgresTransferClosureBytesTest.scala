@@ -27,6 +27,9 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
   private val StoreCase = "a store's origin files are closed through blocks and independent windows; an empty file admits no block"
   private val EpochCase = "each historical prefix of a shared epoch is hashed on its own, whatever the last origin length proves"
   private val ShortCase = "a short historical prefix bound to the digest of the whole origin is refused after a correct origin pass"
+  private val CapCase = "a file with one tail more than the cap refuses with the limit, and exactly the cap passes"
+  private val GenerationCase = "an erased object whose generation the owner never had refuses"
+  private val ChainDuplicateCase = "two published tails with segments under one owner and generation refuse"
   private val ExtentsCase = "extents are hashed from the held root independently of the readers; a changed object, a wrong root and lost authority refuse"
 
   // Q619: the limit of a case of this unit that plants real data and measured above 10 s at a host load of about 60-70
@@ -40,10 +43,15 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
   //   epoch     9.6 11.7 10.7 10.5  7.1  4.7 -> 3 x 11.702 =  35.1 ->  45 s
   //   short     9.2 10.5 10.4 10.7  6.9  4.6 -> 3 x 10.659 =  32.0 ->  45 s
   //   piece                              13.4  9.8 -> 3 x 13.414 =  40.2 ->  45 s
+  // The three cases of the tail census that measured above 10 s (host load 37-47, beside other runs; the others of the
+  // census measured 8.0 to 9.4 s in the same run and keep munit's limit); seconds of the runs of the final tree, 10.025
+  // 10.14 11.057 in the first and the largest, so 3 x 10.14 = 30.4 and 3 x 11.057 = 33.2, each rounded up to 45 s:
+  //   generation 10.0  chain duplicate 10.1  cap 11.1 -> 45 s each
   // The corrupt-snapshot case measured below 10 s (9.4 9.0 9.9 9.1 6.6 4.8) and keeps munit's own limit.
   private val limits: Map[String,FiniteDuration] = Map(
     BlockedCase -> 105.seconds, StreamedCase -> 240.seconds, StoreCase -> 75.seconds, EpochCase -> 45.seconds,
-    ShortCase -> 45.seconds, ExtentsCase -> 105.seconds, PieceCase -> 45.seconds)
+    ShortCase -> 45.seconds, ExtentsCase -> 105.seconds, PieceCase -> 45.seconds,
+    CapCase -> 45.seconds, GenerationCase -> 45.seconds, ChainDuplicateCase -> 45.seconds)
   private var running = Option.empty[String]
   override def munitTimeout: Duration = running.flatMap(limits.get).getOrElse(super.munitTimeout)
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
@@ -526,6 +534,41 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
       ((db,session) => db.transaction { c => val end = lengthOf(c,session)
         plantObject(c,plantTail(c,session,"published",end,end,end,segment=false),end,erased=false) }))
 
+  // Leftover tails: the bases and the identities that no writer could have left, planted on the two fixtures that hold
+  // the two leftover states.
+  private val LeftoverRefusals: Vector[(String,RevisionLayoutPolicy,Writers => UUID,(Database,UUID) => Unit)] = Vector(
+    ("an empty published tail whose base the file never reached refuses",RevisionLayoutPolicy.Legacy,legacy,(db,session) =>
+      db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_file_tails SET base=1,frontier=1,clean=1 WHERE source=? AND file_index=0 AND state='published'",session),1))),
+    ("a retired tail that starts inside a published segment refuses",RevisionLayoutPolicy.production,appended(abortFirst=false),(db,session) =>
+      db.transaction { c => val end = firstEnd(c,session) - 1; plantTail(c,session,"retired",end,end,end,segment=false); () }),
+    ("a retired tail that a segment of another file names refuses",RevisionLayoutPolicy.production,appended(abortFirst=true),(db,session) =>
+      db.transaction { c =>
+        assertEquals(Sql.exec(c,"""INSERT INTO ch_file_epochs(source,epoch,file_index) SELECT source,epoch,file_index+1 FROM ch_file_tails
+          WHERE source=? AND state='retired'""",session),1)
+        assertEquals(Sql.exec(c,"""INSERT INTO ch_file_segments(source,epoch,file_index,start_offset,end_offset,tail)
+          SELECT source,epoch,file_index+1,base,frontier,tail FROM ch_file_tails WHERE source=? AND state='retired'""",session),1)
+      }),
+    (GenerationCase,RevisionLayoutPolicy.production,appended(abortFirst=true),(db,session) =>
+      db.transaction(c => assertEquals(Sql.exec(c,"""UPDATE ch_file_objects SET generation=gen_random_uuid()
+        WHERE erased AND tail IN (SELECT tail FROM ch_file_tails WHERE source=?)""",session),1))),
+    ("an erased object whose id carries another shard than its generation's refuses",RevisionLayoutPolicy.production,appended(abortFirst=true),(db,session) =>
+      db.transaction(c => assertEquals(Sql.exec(c,"""UPDATE ch_file_objects SET object_id=set_byte(object_id,0,(get_byte(object_id,0)+1)%256)
+        WHERE erased AND tail IN (SELECT tail FROM ch_file_tails WHERE source=?)""",session),1))),
+    ("a second empty published tail under the generation of the first refuses",RevisionLayoutPolicy.Legacy,legacy,(db,session) =>
+      db.transaction(c => assertEquals(Sql.exec(c,"""INSERT INTO ch_file_tails(tail,source,epoch,file_index,scope,owner_id,generation,base,frontier,clean,state)
+        SELECT gen_random_uuid(),source,epoch,file_index,scope,owner_id,generation,base,frontier,clean,state FROM ch_file_tails
+        WHERE source=? AND file_index=0 AND state='published'""",session),1))),
+    // chain against chain: both tails keep their segments and objects; only the second tail's owner and generation are
+    // copied from the first, which no constraint of the schema forbids (the unique slot index covers private tails)
+    (ChainDuplicateCase,RevisionLayoutPolicy.production,appended(abortFirst=false),(db,session) =>
+      db.transaction(c => assertEquals(Sql.exec(c,"""UPDATE ch_file_tails b SET scope=a.scope,owner_id=a.owner_id,generation=a.generation FROM ch_file_tails a
+        WHERE b.tail=(SELECT tail FROM ch_file_segments WHERE source=? ORDER BY start_offset DESC LIMIT 1)
+          AND a.tail=(SELECT tail FROM ch_file_segments WHERE source=? ORDER BY start_offset LIMIT 1)""",session,session),1))))
+
+  LeftoverRefusals.foreach { (name,layout,build,plant) =>
+    test(name) { withCensus(layout)(build)(plant)(refusedAt(Kind.FileExtent)) }
+  }
+
   CensusRefusals.foreach { (name,plant) =>
     test(name) {
       withCensus(RevisionLayoutPolicy.production)(appended(abortFirst=false))(plant)(refusedAt(Kind.FileExtent))
@@ -574,24 +617,40 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
     }
   }
 
+  test(CapCase) {
+    withCensus(RevisionLayoutPolicy.production)(appended(abortFirst=false))(nothing) { c =>
+      val source = PostgresTransferClosureBytes.source(c.prepared)
+      def checked(cap: Int) = PostgresTransferClosureBytes.checkWith(c.fence,c.frozen,source,Some(c.borrow),wide,cap).attempt
+      val tails = storedCount(c.db,"SELECT count(*) FROM ch_file_tails WHERE source=?",c.session).toInt
+      assertEquals(tails,2)
+      // exactly the cap is admitted; one over it refuses with the limit, before anything else is decided
+      checked(tails).flatMap { allowed =>
+        assertEquals(allowed.map(_.peakFileTails),Right(tails))
+        checked(tails - 1).map { over =>
+          assertEquals(over.left.toOption.collect { case e: TransferFailure => (e.code,e.kind) },Some((Refusal.Limit,Some(Kind.FileExtent))))
+        }
+      }
+    }
+  }
+
   test(CancelCase) {
     withCensus(RevisionLayoutPolicy.production)(appended(abortFirst=false))(nothing) { c =>
+      import chronicle.storage.files.ObservedImmutableBytes.Operation.Read
       val seen = DiskByteFixture.observed(c.bytes)
-      def reads: Int = seen.operations.count(_.isInstanceOf[chronicle.storage.files.ObservedImmutableBytes.Operation.Read])
-      val readsAtCancel = new AtomicInteger(-1)
+      def readIds: Vector[ObjectId] = seen.operations.collect { case Read(id,_,_) => id }
+      val extents = c.db.transaction(db => Sql.rows(db,"""SELECT o.object_id FROM ch_file_segments s JOIN ch_file_objects o ON o.tail=s.tail
+        WHERE s.source=? ORDER BY o.start_offset""",c.session)(r => ObjectId.fromBytes(r.getBytes(1))).toVector)
+      assertEquals(extents.size,2)
+      // the first extent is read and hashed whole; the cancellation commits as the second extent's read is recorded
       seen.before = {
-        case _: chronicle.storage.files.ObservedImmutableBytes.Operation.Read if readsAtCancel.get < 0 =>
-          readsAtCancel.set(reads)
-          run(c.fence.beginCancel(c.frozen.request.id))
-          ()
+        case Read(id,_,_) if id == extents(1) => run(c.fence.beginCancel(c.frozen.request.id)); ()
         case _ => ()
       }
       val borrow = PostgresTransferPreparation.RootBorrow(RootBytes(c.root,seen),IO.blocking { seen.candidates(Shard(0),None,1); () })
       PostgresTransferClosureBytes.check(c.fence,c.frozen,c.prepared,Some(borrow),wide).attempt.map { result =>
         assertEquals(result.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.SourceChanged))
-        // the hook runs as the first disk read is recorded and before it is performed: that read followed the committed
-        // cancellation, and the next unit stopped the proof before any later extent was read
-        assertEquals((readsAtCancel.get,reads),(1,1))
+        // the second read followed the committed cancellation, and nothing was read after it
+        assertEquals(readIds,extents)
       }
     }
   }
