@@ -11,6 +11,7 @@ private[mongodb] final class ManifestArchiveMongoHydration(unit: ReadUnit, state
     authority: ManifestArchiveMongoAuthority, heads: RetrievalReads,
     budget: ReadBudget, fetched: UUID => Unit) extends Hydration {
   import ManifestArchiveMongoStatements.mismatch
+  import MongoRestoredPublicationRead.{Installation, Locator, Witness, stored}
 
   private final case class Selected(bound: Bound, location: String, publication: ManifestArchiveMongoAuthority.Publication)
   private val boundHeads = scala.collection.mutable.Map.empty[Address, Bound]
@@ -33,42 +34,57 @@ private[mongodb] final class ManifestArchiveMongoHydration(unit: ReadUnit, state
     val observed = Address(ValueCorpus.Heads, source.id, source.head.toString, None, life, address.slot, address.slot.toString)
     ManifestArchiveRules.bind(address, Authority(observed, ContentView(source.head, None), current, None, None, true))
   })
-  private final case class Location(address: Address, key: String, publication: ManifestArchiveMongoAuthority.Publication)
+  private final case class Location(address: Address, physical: Locator, publication: ManifestArchiveMongoAuthority.Publication) {
+    def key: String = physical.key
+  }
   private def location(address: Address): Location = {
     val a = authority.publication(address.session)
     val g = a.generation
     val pin = a.head.pin
     if (address.slot < 0 || address.slot >= g.pieces || address.incarnation != a.life || address.version != pin.version ||
       !address.publication.contains(pin.id)) mismatch()
-    val run = Runs.ordinals(g.holds.piece, address.slot.toLong, address.slot.toLong + 1L) match {
-      case Vector(one) => one
-      case _ => mismatch()
+    def origin(id: UUID): StoredGeneration = origins.getOrElseUpdate(id,
+      GenerationDocs.get(unit, id, statements.within).getOrElse(mismatch()))
+    val at = a.installation match {
+      case Installation.Restored => MongoRestoredPublicationRead.locate(g, address.slot, origin)
+      case Installation.Ordinary =>
+        val run = Runs.ordinals(g.holds.piece, address.slot.toLong, address.slot.toLong + 1L) match {
+          case Vector(one) => one
+          case _ => mismatch()
+        }
+        val ordinal = Math.toIntExact(run.lo._2)
+        val writer = if (run.origin == g.id) g else origin(run.origin)
+        if (!writer.published || writer.source != g.source || writer.lineageId != g.lineageId ||
+          !writer.version.exists(n => g.version.exists(_ >= n)) || !PieceDocs.physicalOwns(writer, ordinal)) mismatch()
+        Locator(writer.id, ordinal)
     }
-    val ordinal = Math.toIntExact(run.lo._2)
-    val origin = if (run.origin == g.id) g else origins.getOrElseUpdate(run.origin,
-      GenerationDocs.get(unit, run.origin, statements.within).getOrElse(mismatch()))
-    if (!origin.published || origin.source != g.source || origin.lineageId != g.lineageId ||
-      !origin.version.exists(n => g.version.exists(_ >= n)) || !PieceDocs.physicalOwns(origin, ordinal)) mismatch()
-    Location(address, PieceDocs.key(origin.id, ordinal), a)
+    Location(address, at, a)
   }
   private def preparePieces(addresses: Vector[Address]): Unit = {
     val fresh = addresses.distinct.filterNot(boundPieces.contains)
-    fresh.grouped(ManifestArchiveMongoStatements.Batch).foreach { batch =>
+    fresh.grouped(ManifestArchiveMongoStatements.Batch).foreach { batch => stored {
       val locations = batch.map(location)
       val ids = SearchStatements.memberIds(locations.map(_.key).distinct).in(unit, statements.within)
+      def witness(at: Location): Witness = Witness(at.publication.source.owner, at.address.session, at.physical, ids.getOrElse(at.key, mismatch()))
+      val restored = locations.filter(_.publication.installation == Installation.Restored).map(witness)
+      val ties = MongoRestoredPublicationRead.postings(unit, restored, () => statements.within)
       val proven = locations.map { at =>
         val a = at.publication
         val g = a.generation
         val pin = a.head.pin
         val chunk = ids.getOrElse(at.key, mismatch())
-        val ordinal = PublicationRows.ordinal(PieceDocs.collection, at.key, 2)
+        val ordinal = at.physical.slot
         val observed = Address(ValueCorpus.Publications, a.source.id, pin.version, Some(pin.id), a.life, ordinal, chunk.toString)
         val view = ContentView(g.revision, Some(g.id))
-        val bound = ManifestArchiveRules.bind(at.address, Authority(observed, view, Some(pin), Some(pin), Some(ordinal), true))
+        val tie = a.installation match {
+          case Installation.Restored => ties(witness(at))
+          case Installation.Ordinary => Some(ordinal)
+        }
+        val bound = ManifestArchiveRules.bind(at.address, Authority(observed, view, Some(pin), Some(pin), tie, true))
         at.address -> Selected(bound, at.key, a)
       }
       boundPieces ++= proven
-    }
+    }}
   }
   def bindAll(addresses: Vector[Address]): Map[Address, Bound] = {
     statements.check()
