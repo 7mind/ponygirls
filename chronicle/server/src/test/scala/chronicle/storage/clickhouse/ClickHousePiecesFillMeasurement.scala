@@ -87,34 +87,33 @@ object ClickHousePiecesFillMeasurement {
     val w = new World(f, f.over(_ => meter), new UnitGate)
     val rows = ClickHousePublicationPiecesRows.MaxPageRows
     val (probe, _) = w.root(rows)
-    val largest = w.storage.reading { view => ClickHousePublicationPieces.read(view, w.storage) { reader =>
+    // One snapshot of its own for each probe: the reader's budget is per read, not per snapshot.
+    def takes(n: Int): Boolean = w.storage.reading { view => ClickHousePublicationPieces.read(view, w.storage) { reader =>
       val plan = reader.plan(PublicationPieces.Target.Fill(probe.session, probe.candidate))
-      def takes(n: Int): Boolean = try { reader.pieces(plan, 0, n, PublicationPieces.Selection.Whole); true } catch {
-        case e: DomainError if e.code == "read-budget" => false
-      }
-      var (low, high) = (1, rows)
-      while (low + 1 < high) { val middle = (low + high) / 2; if (takes(middle)) low = middle else high = middle }
-      low
+      try { reader.pieces(plan, 0, n, PublicationPieces.Selection.Whole); true } catch { case e: DomainError if e.code == "read-budget" => false }
     }}
+    var (low, high) = (1, rows)
+    while (low + 1 < high) { val middle = (low + high) / 2; if (takes(middle)) low = middle else high = middle }
+    val largest = low
     println(s"one whole read: the reader takes $largest of $rows planted slots")
     def finishOf(label: String, key: Key, size: Int): Unit = {
       meter.drain()
-      var finish = Vector.empty[Sample]
+      var during = Vector.empty[Sample]
       var millis = 0.0
       var started = 0L
       val lane = new Borrow(w.lane(key)) {
         override def finish[A](work: PiecesFill.Scope => A): A = {
           meter.drain()
           started = System.nanoTime()
-          try super.finish(work) finally { millis = (System.nanoTime() - started) / 1e6; finish = meter.drain() }
+          try super.finish(work) finally { millis = (System.nanoTime() - started) / 1e6; during = meter.drain() }
         }
       }
       val begun = System.nanoTime()
       val before = loadAverage
       val outcome = try Right(PiecesFill.run(key.session, lane, Limit)) catch { case e: DomainError => Left(e.code) }
       val total = (System.nanoTime() - begun) / 1e6
-      val scans = finish.filter(s => s.rows > 0)
-      println(f"$label: $size%d slots, outcome $outcome, ${finish.size}%d statements in the finish (${scans.size}%d scans), " +
+      val scans = during.filter(s => s.rows > 0)
+      println(f"$label: $size%d slots, outcome $outcome, ${during.size}%d statements in the finish (${scans.size}%d scans), " +
         s"heaviest ${scans.maxByOption(_.bytes).fold(0L)(_.rows)} physical rows, ${scans.maxByOption(_.bytes).fold(0L)(_.bytes)} read bytes, " +
         s"${scans.maxByOption(_.reply).fold(0)(_.reply)} reply bytes; total ${scans.map(_.rows).sum} rows/${scans.map(_.bytes).sum} bytes; " +
         f"finish $millis%.0f ms, whole fill $total%.0f ms, load $before%s to $loadAverage%s")
