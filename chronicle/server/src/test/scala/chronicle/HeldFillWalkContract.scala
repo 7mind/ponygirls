@@ -12,6 +12,8 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
   protected def lane(a: SessionArchive): HeldFillWalk.Lane
   protected val config=PiecesCarryFixture.config
   protected val next=config.copy(embedding=config.embedding.copy(revision="walk-other-space"))
+  protected def fixture(work: ArchiveFixture => Unit): Unit=backend.use(config,SpaceForm.Piece)(work)
+  protected def dropPosting(a: SessionArchive,id: UUID): Unit
   protected def publish(f: ArchiveFixture,n: Int,ordinary: Boolean=false): (UUID,Claim) = {
     val id=f.archive.ingest(Owner,request(n,None,0)).sessionId; val c=claim(f,config)
     def finish=f.archive.publishProblems(c,rows(c,2,List(3d,4d,0d)))
@@ -29,7 +31,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     clean -> out.toList
   }
   for(n <- List(0,4)) test(s"restores $n earlier-space pieces and replays both kinds of receipt without changing either publication") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,c)=publish(f,n); val (ordinary,other)=publish(f,2,true)
       val pending=f.archive.ingest(Owner,request(3,Some(c.snapshot.source),1))
       val a=f.startTransitionProfile(next)._1; val l=lane(a)
@@ -45,7 +47,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   for(stop <- List("proof","description","append","seal")) test(s"reopens the durable $stop checkpoint without a process cursor") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,_)=publish(f,4); val a=f.startTransitionProfile(next)._1; val l=lane(a)
       val writer=new HeldRestoreWriter(l.switch.preparation)
       var out=writer.open(id)
@@ -66,7 +68,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   test("an ordinary omission settles without installation; an unreadable pointer stays incomplete while other sources finish") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,_)=publish(f,3); assertEquals(f.fill(id,0),PiecesFill.Outcome.NotIndexed(PiecesPreparationJournal.Reason.Count))
       val g=f.archive.session(Owner,id).view.generationId.get
       val (other,_)=publish(f,1); val a=f.startTransitionProfile(next)._1; val l=lane(a)
@@ -77,12 +79,12 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   test("an installed ordinary generation in a different life does not authorize an unrelated head") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,_)=publish(f,1,true); val source=id.toString
       val prior=f.readIndex((i,_) => i.manifestHead(source).get.pin)
       f.verifyWrite { (i,_) =>
         PiecesPurge.detach(i,source)
-        val projection=SourceProjection(source,prior.version,List(InputChunk("foreign","other",ChunkProvenance("piece",None,None,None))),Vector.empty,Set.empty,true,false,None,Set(Owner),Some(Owner))
+        val projection=SourceProjection(source,prior.version,List(InputChunk("foreign","other",ChunkProvenance("piece",None,None,None))),Vector(SessionProjection.Keys.publishedTag.pair("other")),Set.empty,true,false,None,Set(Owner),Some(Owner))
         HeadDualWrite.install(i,projection,UUID.randomUUID().toString)
       }
       val before=f.readIndex((i,_) => PiecesSwitch.point(i,source))
@@ -91,7 +93,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   test("bounded turns yield durable progress and let the next id proceed") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val ids=List(publish(f,3)._1,publish(f,2)._1); val a=f.startTransitionProfile(next)._1
       val l=lane(a); assertEquals(scan(l,steps=1,revisits=0),ids.map(_->Result.MoreWork).toMap)
       assert(ids.forall(id => f.readIndex((i,_) => i.incarnation(id.toString).live)))
@@ -99,7 +101,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   test("an installed stage whose receipt was erased is not current and is not retired") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,_)=publish(f,2); val l=lane(f.startTransitionProfile(next)._1)
       assertEquals(scan(l)(id),Result.Installed)
       val before=l.switch.preparation.unit(id,false) { s => val r=s.journal.current.get; s.journal.save(r.copy(receipt=None)); r }
@@ -111,21 +113,21 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   test("a purge after an interrupted proof and an unpublished source leave nothing to install") {
-    backend.use(config,SpaceForm.Piece) { f =>
-      val (id,_)=publish(f,2); val l=lane(f.startTransitionProfile(next)._1)
+    fixture { f =>
+      val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val l=lane(a)
       val writer=new HeldRestoreWriter(l.switch.preparation)
       var out=writer.open(id); var left=8
       while(l.switch.read(id,None)(_.source.checkpoint().isEmpty) && left>0) {
         out=writer.advance(out.asInstanceOf[HeldRestorePreparation.Outcome.More].cursor,1); left-=1
       }
       assert(l.switch.read(id,None)(_.source.checkpoint().nonEmpty)); f.purgeFilled(id)
-      val unpublished=f.archive.ingest(Owner,request(0,None,0)).sessionId
+      val unpublished=a.ingest(Owner,request(0,None,0)).sessionId
       assertEquals(scan(l),Map(id->Result.NoPublication,unpublished->Result.NoPublication)); assert(verify(l)._1)
       l.switch.read(id,None) { s => assertEquals(s.source.checkpoint(),None); assert(!s.index.incarnation(id.toString).live) }
     }
   }
   test("raw clearing only the published pointer leaves a same-life orphan untouched until a real successor publishes") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val endpoints=List(publish(f,3),publish(f,2)).sortBy(_._1.toString)
       val (id,c)=endpoints.head; val later=endpoints.last._1
       f.archive.ingest(Owner,request(2,Some(c.snapshot.source),1))
@@ -147,7 +149,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   test("a stable unreadable earlier-space header records a held omission for the verifier") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,_)=publish(f,2); f.retireFilled(f.archive.session(Owner,id).view.generationId.get)
       val l=lane(f.startTransitionProfile(next)._1)
       assertEquals(scan(l)(id),Result.HeldOmission(HeldPiecesProof.Reason.Form))
@@ -156,7 +158,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   test("a caller can release a directory page, reopen by key, and rediscover the unfinished prefix on its next pass") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val ids=List(publish(f,3)._1,publish(f,2)._1).sortBy(_.toString)
       val a=f.startTransitionProfile(next)._1; val reports=ListBuffer.empty[(UUID,Result)]
       def record(id: UUID,r: Result): Unit={reports+=id->r; ()}
@@ -167,6 +169,15 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       assertEquals(scan(lane(a)),Map(ids.head->Result.Installed,ids.last->Result.RestoredCurrent))
     }
   }
+  test("an ended ordinary life cannot veto the new held proof's durable posting omission") {
+    fixture { f =>
+      val (id,_)=publish(f,2,true); val piece=f.legacy(id,PiecesPreparationContract.Marker).head._2
+      f.verifyWrite((index,_) => PiecesPurge.detach(index,id.toString))
+      val a=f.startTransitionProfile(next)._1; val l=lane(a); dropPosting(a,piece)
+      assertEquals(scan(l)(id),Result.HeldOmission(HeldPiecesProof.Reason.Posting))
+      l.switch.read(id,None)(s => assertEquals(s.source.checkpoint().flatMap(_.omission),Some(HeldPiecesProof.Reason.Posting)))
+    }
+  }
   private class Forward(val base: HeldFillWalk.Lane) extends HeldFillWalk.Lane {
     export base.{reading,seek,reconciliation,detach}
     def ordinary(id: UUID)=base.ordinary(id)
@@ -174,7 +185,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     def cleanup(id: UUID,seen: HeldFillWalk.Seen): Unit=base.cleanup(id,seen)
   }
   test("a successor committed while retirement is queued keeps its own installed token") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,c)=publish(f,3); f.archive.ingest(Owner,request(2,Some(c.snapshot.source),1))
       val a=f.startTransitionProfile(next)._1; val real=lane(a)
       val old=HeldSearchVerifyContract.prepare(real.switch,id,8).asInstanceOf[HeldRestorePreparation.Outcome.Prepared]
@@ -196,7 +207,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   test("failed rollback is not deferred; clean busy turns cannot starve the next source") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val ids=List(publish(f,1)._1,publish(f,2)._1).sortBy(_.toString); val l=lane(f.archive)
       val cause=new RuntimeException("busy guard"); val failure=StorageFailure(StorageFailureClass.ConflictWithWriter,None,cause)
       var attempts=0
@@ -211,7 +222,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   for(reply <- List("committed","rolled back","mixed")) test(s"a $reply switch with a lost reply is resolved only by independently matching both sides") {
-    backend.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val real=lane(a)
       val failure=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost switch reply"))
       var writes=0

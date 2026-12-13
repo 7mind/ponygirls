@@ -2,11 +2,20 @@ package chronicle
 
 final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPiecesPreparationFixture) {
   def lane(a: SessionArchive): HeldFillWalk.Lane=new PostgresHeldFillWalk(a.asInstanceOf[PostgresArchive].db)
+  // These two journals intentionally have no source FK. A reset of just the product sources
+  // leaves previous cases' discoveries behind; isolate the whole inventory on the owned DB.
+  override def fixture(work: PiecesPreparationContract.Fixture => Unit): Unit=super.fixture { f =>
+    val db=f.archive.asInstanceOf[PostgresArchive].db
+    def reset(): Unit=db.transaction(c => { Sql.exec(c,"TRUNCATE ch_held_pieces_proof, ch_held_restore_preparation"); () })
+    reset(); try work(f) finally reset()
+  }
+  def dropPosting(a: SessionArchive,id: java.util.UUID): Unit=a.asInstanceOf[PostgresArchive].db.transaction(c =>
+    assertEquals(Sql.exec(c,"DELETE FROM ch_search_chunks WHERE id=?",id),1))
   def rawClearPointer(a: SessionArchive,id: java.util.UUID): Unit=a.asInstanceOf[PostgresArchive].db.transaction { c =>
     assertEquals(Sql.exec(c,"UPDATE ch_sources SET published=NULL WHERE id=? AND published IS NOT NULL",id),1)
   }
   test("an orphan proof-only key beyond the source directory is revisited after restart") {
-    PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val l=lane(a)
       val writer=new HeldRestoreWriter(l.switch.preparation)
       var out=writer.open(id); var left=8
@@ -22,7 +31,7 @@ final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPieces
     }
   }
   test("an exclusive restore seek skips a deep history in one session prefix") {
-    PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
+    fixture { f =>
       val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val l=lane(a)
       val h=HeldSearchVerifyContract.prepare(l.switch,id,8).asInstanceOf[HeldRestorePreparation.Outcome.Prepared]
       val tail=java.util.UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
