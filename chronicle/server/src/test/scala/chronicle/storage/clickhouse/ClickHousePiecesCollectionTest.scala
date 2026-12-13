@@ -141,11 +141,15 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
       assertEquals(ClickHousePiecesJournal.read(view).latest(published.key).flatMap(_.receipt), Some(published.receipt))
     }
   }
-  private def task(fixture: ClickHouseFixture, namespace: Namespace): Option[Task] =
+  private def encodedKey(text: String): String = java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(text.getBytes(UTF_8))
+
+  private def tasks(fixture: ClickHouseFixture, namespace: Namespace): Vector[Task] =
     fixture.db.rows(s"SELECT key, argMax(body, seq) AS next, argMax(n1, seq) AS phase, argMax(s1, seq) AS target_kind, " +
       s"argMax(s2, seq) AS target, argMax(t1, seq) AS origin FROM control WHERE kind = '$queueKind' " +
-      s"AND startsWith(key, '${namespace.label}/') GROUP BY key HAVING argMax(deleted, seq) = 0 ORDER BY key LIMIT 1")
-      .headOption.map(r => Task(r.text("key"), r.text("next"), r.whole("phase"), r.text("target_kind"), r.text("target"), Instant.ofEpochMilli(r.whole("origin") / 1000L)))
+      s"AND startsWith(key, '${encodedKey(namespace.label)}/') GROUP BY key HAVING argMax(deleted, seq) = 0 ORDER BY key")
+      .map(r => Task(r.text("key"), r.text("next"), r.whole("phase"), r.text("target_kind"), r.text("target"), Instant.ofEpochMilli(r.whole("origin") / 1000L)))
+
+  private def task(fixture: ClickHouseFixture, namespace: Namespace): Option[Task] = tasks(fixture, namespace).headOption
 
   private def liveKeys(fixture: ClickHouseFixture, kind: String, prefix: String): Vector[String] = {
     // The test only passes a key read from a real queue row (namespace/encoded ids/ordinal), never general text.
@@ -154,7 +158,7 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
       "HAVING argMax(deleted, seq) = 0 ORDER BY key").map(_.text("key"))
   }
   private def origins(fixture: ClickHouseFixture, pin: ManifestPin): Set[(String, String)] = {
-    val encoded = java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(pin.id.getBytes(UTF_8))
+    val encoded = encodedKey(pin.id)
     fixture.db.rows(s"SELECT argMax(s1, seq) AS chunks, argMax(s2, seq) AS vectors FROM control WHERE kind = '$rangeKind' " +
       s"AND splitByChar('/', key)[-2] = '$encoded' GROUP BY key HAVING argMax(deleted, seq) = 0")
       .map(row => row.text("chunks") -> row.text("vectors")).toSet
@@ -170,9 +174,9 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
     val w = new World(fixture, fixture.engine())
     val line = identity()
     val root = w.claim(line, 0, 3)
-    def replay(claim: Claim, parent: Option[PublicationParent], size: Int, cut: Vector[Int], first: Int): ProblemRows = new ProblemRows {
-      private val content = new PiecesCarryFixture.Rows(claim, parent, size, cut, Vector(first until size), PiecesCarryFixture.OrdinaryVector, PiecesCarryFixture.Horizon, faithful = true)
-      def parent: Option[PublicationParent] = content.parent
+    def replay(claim: Claim, predecessor: Option[PublicationParent], size: Int, cut: Vector[Int], first: Int): ProblemRows = new ProblemRows {
+      private val content = new PiecesCarryFixture.Rows(claim, predecessor, size, cut, Vector(first until size), PiecesCarryFixture.OrdinaryVector, PiecesCarryFixture.Horizon, faithful = true)
+      def parent: Option[PublicationParent] = predecessor
       def passages(from: Int)(write: (Int, ProblemRows.Passages) => Unit): ProblemRows.Replayed = content.passages(from)((_, part) => write(0, part))
       def pieces(from: Int, stored: ProblemRows.Stored)(write: (Int, Vector[ProblemRows.Piece]) => Unit): Unit = content.pieces(from, stored)(write)
     }
@@ -189,7 +193,9 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
     hidden(w.archive, victim)
     assertEquals(task(fixture, Pieces), Some(ordinary))
     val before = queues(w.archive)
-    val (leftOrigin, rightOrigin) = (before._1.backlog.oldestPurge.get, before._2.backlog.oldestPurge.get)
+    def purgeOrigin(ns: Namespace): Instant = tasks(fixture, ns).find(_.targetKind == "detach").get.origin
+    val (leftOrigin, rightOrigin) = (purgeOrigin(Pieces), purgeOrigin(Heads))
+    assertEquals(before._1.backlog.oldestPurge -> before._2.backlog.oldestPurge, Some(leftOrigin) -> Some(rightOrigin))
     assertEquals(leftOrigin, rightOrigin)
     val report = new Report
     val at = leftOrigin.plusSeconds(173)
@@ -206,8 +212,12 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
       "the older ordinary task ran ahead of the purge")
     for ((ns, observed) <- List(Pieces -> after._1.backlog, Heads -> after._2.backlog)) {
       val fields = report.fields(ns)
-      assertEquals(fields("backlogItems").toLong, observed.items)
-      assertEquals(fields("oldestSeconds").toLong, java.time.Duration.between(observed.oldest.get, at).getSeconds)
+      val stored = tasks(fixture, ns)
+      val oldest = stored.map(_.origin).minBy(_.toEpochMilli)
+      assertEquals(observed.items, stored.size.toLong)
+      assertEquals(observed.oldest, Some(oldest))
+      assertEquals(fields("backlogItems").toLong, stored.size.toLong)
+      assertEquals(fields("oldestSeconds").toLong, java.time.Duration.between(oldest, at).getSeconds)
       assertEquals(fields("oldestPurgeSeconds").toLong, 173L)
     }
     val id = victim.key.session.toString
@@ -254,6 +264,7 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
     lane.run(quiet, wall).unsafeRunSync()
     val end = queues(reopened)
     assertEquals(end._1.backlog -> end._2.backlog, idle -> idle)
+    lane.run(one, quiet, wall).unsafeRunSync()
     assertEquals(queues(reopened), end)
     assertEquals(image(reopened, survivor, 4), live)
     assertEquals(reopened.mutations.receipt(owner, request.requestId), receipt)
@@ -282,7 +293,10 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
     val victim = w.fresh(pieces)
     w.purge(victim.key.session)
     val pending = w.beforeRangeDeletion()
-    while (liveKeys(fixture, rangeKind, pending.target + "/").nonEmpty) w.runOne()
+    val ranges = liveKeys(fixture, rangeKind, pending.target + "/")
+    assert(ranges.nonEmpty)
+    ranges.foreach(_ => w.runOne())
+    assert(liveKeys(fixture, rangeKind, pending.target + "/").isEmpty)
     val ids = liveKeys(fixture, pieceIdKind, pending.target + "/")
     assertEquals(ids.size, pieces)
     val before = queues(w.archive)
