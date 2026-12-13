@@ -15,7 +15,9 @@ private[mongodb] object ManifestArchiveMongoStatements {
   // Includes the large internal restriction case. Not a limit on the number of owners a reader may share with.
   val HeadLimit = 1024
   val Batch = 32
-  private val ProjectionBytes = 256 * 1024
+  // A full description carries the escaped JSON envelope as a BSON string. The maximum-width
+  // ingest case measures 482,039 bytes; round up to leave room for timestamps and revision digits.
+  val ProjectionBytes = 471 * 1024
   final case class Head(id: UUID, owner: String, revision: Int)
   private final case class Named(head: Head, published: Option[PublishedGeneration])
   final case class Shape(metadata: Set[String], source: Set[String], time: Boolean, count: Boolean, tags: Boolean, job: Boolean)

@@ -192,6 +192,18 @@ final class ManifestArchiveMongoDoorTest extends munit.FunSuite with ClauseSearc
       val shared = intercept[DomainError](ArchiveSearchPolicy.budget(ReadBudget.unrestricted)
         .admit(ArchiveSearchPolicy.maximumSourceBytes + 1))
       assertEquals(intercept[DomainError](searched(s.archiveIndex, q)), shared)
+
+      // Arrange a revision stored before the ingest field limit; only the native description is widened.
+      val beyond = ManifestArchiveMongoStatements.ProjectionBytes + 1L
+      storage.writing { unit =>
+        val revisions = Revisions.collection.in(unit)
+        val stored = Revisions.revision(revisions.first(Query(Filters.eq("_id", key))).get)
+        val snapshot = Revisions.request(stored.envelope)
+        val extra = "x" * Math.toIntExact(beyond - projectedBytes)
+        val oversized = snapshot.copy(metadata = snapshot.metadata.copy(title = snapshot.metadata.title + extra))
+        revisions.put(Revisions.document(stored.copy(envelope = Revisions.envelope(oversized))))
+      }
+      assertEquals(intercept[DomainError](listed(s.archiveIndex, q)).code, "read-budget")
     }
   }
 
