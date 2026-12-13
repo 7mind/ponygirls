@@ -65,6 +65,8 @@ private[clickhouse] object CollectionCases {
 }
 
 final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
+  override val munitTimeout = ClickHouseAdapter.LegBound
+
   import CollectionCases.*
   import ClickHouseCollectionInventory.{Reason, Refused, MissingPrivileges}
 
