@@ -720,7 +720,7 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     unlinked(f,key)
   }}
 
-  test("the gate's standing read holds the control layout until its row is read, and its transaction ends before the callback") { fixture { lab =>
+  test("the gate's standing read holds the control layout from its lock to its row read, and its transaction ends before the callback") { fixture { lab =>
     val f=lab.f
     // Another session asking for the exclusive lock a layout change needs; it must never wait.
     def exclusive(): Option[String] = f.connection { c =>
@@ -731,7 +731,9 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     }
     f.controlledGate { (gate,stops) =>
       var between=Option.empty[Option[String]]; var inside=Option.empty[Option[String]]
-      stops.afterSql("SELECT singleton,archive,phase,witness") { _ => between=Some(exclusive()) }
+      // The layout check's catalog statement has returned and the row read is not sent yet: a catalog read locks nothing
+      // of the described table, so only the explicit LOCK TABLE protects the layout here (the row read takes its own).
+      stops.afterSql("SELECT t.relkind::text") { _ => between=Some(exclusive()) }
       assertEquals(gate.tryUnnamedReclaim(shard,f.root) { inside=Some(exclusive()); 1 },Some(1))
       assertEquals(between,Some(Some("55P03")))
       assertEquals(inside,Some(None))
