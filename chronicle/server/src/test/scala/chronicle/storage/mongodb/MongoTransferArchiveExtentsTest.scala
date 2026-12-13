@@ -126,6 +126,29 @@ final class MongoTransferArchiveExtentsTest extends munit.FunSuite with MongoCon
     assertEquals(s.product.raw(owner, first.sessionId, 1).files.head.content, base.raw)
   }}
 
+  test("a later revision's descriptor substituted into an authorized earlier revision exposes no byte beyond its cut") { using { s =>
+    val source = identity()
+    val base = ArchiveStateFixtures.question
+    val one = pi("a1", "u1", "assistant", "appended after the authorized revision", 2)
+    val first = s.product.archive.ingest(owner, request(source, 0, base))
+    val prefixObject = s.named.last
+    val uploads = s.product.uploads(config, UploadPolicy.production)
+    val attempt = uploads.open(owner, declaration(source, 1, base ++ one, Some(base))).uploadId
+    send(uploads, owner, attempt, part(0, one))
+    val last = uploads.commit(owner, attempt)
+    val portable = UUID.randomUUID()
+    val before = s.cut(first, Some(portable))
+    val latest = s.cut(last, Some(portable))
+    val authorized = Vector(extent(s, before, 0, prefixObject, 0, base.raw.getBytes(UTF_8).toVector))
+    assertEquals(s.read(s.plan(Vector(before, latest))).records.size, 2)
+    s.db.write { w =>
+      val rows = Revisions.collection.in(w)
+      def get(id: RevisionId) = Revisions.revision(rows.get(Revisions.key(id.session, id.revision)).get)
+      rows.put(Revisions.document(get(before.id).copy(files = get(latest.id).files)))
+    }
+    assertEquals(s.read(s.plan(Vector(before))).records, authorized)
+  }}
+
   test("continuations and empty EOF reads require the witnessed archive and a live matching root borrow") { using { s =>
     val ready = revision(identity(), 0, Nil)
     val second = file("second.jsonl", List(header))
@@ -200,6 +223,30 @@ final class MongoTransferArchiveExtentsTest extends munit.FunSuite with MongoCon
     }
     refusal(Refusal.InvalidDensity)(s.plan(Vector(cut)))
     assertEquals(s.reads, Vector.empty)
+  }}
+
+  test("published tail swaps cannot attach identical bytes to the other file ordinal") { using { s =>
+    val fs = List(file("a.jsonl", List(header)), file("b.jsonl", List(header)))
+    val req = revision(identity(), 0, Nil).copy(files = fs, digest = Wire.hash(fs.map(_.content).mkString))
+    val cut = s.cut(s.product.archive.ingest(owner, req))
+    val expected = s.read(s.plan(Vector(cut))).records
+    s.db.write { w =>
+      val segments = MongoExtentRows.Segments.in(w)
+      val tails = MongoExtentRows.Tails.in(w)
+      val rows = (0 to 1).map { i =>
+        val k = MongoExtentRows.file(MongoFilePlacement.view(ContentEpoch(cut.id.session, cut.id.revision), i, 0L))
+        segments.get(MongoExtentRows.segmentKey(k, 0L)).get
+      }
+      val ids = rows.map(_.getString("tail").getValue)
+      val stored = ids.map(id => tails.get(id).get)
+      for (i <- 0 to 1) {
+        stored(i).put("file", Doc.int(1 - i))
+        tails.put(stored(i))
+        rows(i).put("tail", Doc.text(ids(1 - i)))
+        segments.put(rows(i))
+      }
+    }
+    assertEquals(s.read(s.plan(Vector(cut))).records, expected)
   }}
 
   test("one bounded multi-block verification completes; a one-byte larger object refuses the whole page") { using { s =>
