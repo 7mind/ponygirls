@@ -1,11 +1,12 @@
 package chronicle.storage.clickhouse
 
+import cats.effect.IO
 import chronicle.storage.files.{ByteFailure, DiskImmutableBytes, ObjectId, RootBinding, Sha256}
 import chronicle.storage.transfer.{Backend, ExportWitness, NativeHead, Refusal, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import java.security.MessageDigest
 import java.util.UUID
-import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Columns, Parameter, ReadView, Row, RuntimeInventory, SnapshotQuery, SnapshotTable, WriteView}
+import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseEngine, ClickHouseFailure, Columns, Parameter, ReadView, Row, RuntimeInventory, SnapshotQuery, SnapshotTable}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 private[clickhouse] object ClickHouseTransferFileExtentsRead {
@@ -195,22 +196,23 @@ private[clickhouse] object ClickHouseTransferFileExtentsRead {
   }
 }
 
-/** An unregistered per-file view, not a transfer entrance. The caller supplies raw read-only snapshots and
-  * the native observer from the same database/engine, plus an already-bound disk reader. No snapshot,
-  * cursor handle, product name or writer authority is held by this adapter between calls. */
-private[clickhouse] final class ClickHouseTransferFileExtentsRead(native: RuntimeInventory,
+/** An unregistered per-file view, not a transfer entrance. The caller pairs an engine with the native
+  * observer for its database, plus an already-bound reader. Obtain the raw snapshot through engine.read:
+  * the runtime's implementation of a read view also implements WriteView, so its type cannot rule out
+  * an uncommitted overlay. No snapshot or writer authority is held by this adapter between calls. */
+private[clickhouse] final class ClickHouseTransferFileExtentsRead(engine: ClickHouseEngine, native: RuntimeInventory,
     reader: ClickHouseTransferFileExtentsRead.BoundReader) {
   import ClickHouseTransferFileExtentsRead.*
   import ClickHouseTransferArchiveValues.{check, digest, refuse}
 
   private def confirm(v: ReadView, at: ExportWitness.Target, k: Key): Unit = {
-    check(k, !v.isInstanceOf[WriteView] && v.head == at.head.generation, Refusal.TargetChanged)
+    check(k, v.head == at.head.generation, Refusal.TargetChanged)
     try reader.requireUnchanged() catch { case _: ByteFailure => refuse(k, Refusal.RootAuthority) }
     val target = TargetId(native.identity(), native.database, Backend.ClickHouse)
     val current = native.current().map(h => NativeHead(target, h.sequence, utf8(h.id)))
     check(k, at.reservation.target == target && current.contains(at.head), Refusal.TargetChanged)
   }
-  private def inspecting[A](v: ReadView, at: ExportWitness.Target, cut: Cut)(run: Inventory => A): A = {
+  private def inspecting[A](at: ExportWitness.Target, cut: Cut)(run: Inventory => A): IO[A] = engine.read { v =>
     val k = focus(cut)
     val root = at.reservation.placement match {
       case Placement.Files(binding) => binding
@@ -226,7 +228,7 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(native: Runtim
   }
 
   /** Metadata-only admission for a future importer; the prefix census is complete but it certifies no bytes. */
-  def census(v: ReadView, at: ExportWitness.Target, cut: Cut): Census = inspecting(v, at, cut)(_.census)
+  def census(at: ExportWitness.Target, cut: Cut): IO[Census] = inspecting(at, cut)(_.census)
 
   private def slice(k: Key, extent: Extent, p: ClickHouseFileRows.SliceProof): Array[Byte] = bytes(k) {
     val actual = reader.read(extent.id, p.from - extent.owner.start, p.length.toInt)
@@ -247,7 +249,7 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(native: Runtim
   /** Stream the cut in proof-sized chunks and authenticate the file digest too, including on EOF. Per call
     * disk payload is capped by MaxFileBytes plus at most MaxKeys one-byte excess-length probes. A small page
     * or cursor does not lower the cost of checking the complement or the bytes before it. */
-  def page(v: ReadView, at: ExportWitness.Target, cut: Cut, after: Option[Cursor], bounds: Bounds): Page = inspecting(v, at, cut) { inv =>
+  def page(at: ExportWitness.Target, cut: Cut, after: Option[Cursor], bounds: Bounds): IO[Page] = inspecting(at, cut) { inv =>
     val k = focus(cut)
     val snapshot = cursorIdentity(at, cut)
     val start = after.fold(0) { cursor =>
@@ -289,7 +291,7 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(native: Runtim
     result
   }
 
-  def fileWindow(v: ReadView, at: ExportWitness.Target, cut: Cut, offset: Long, length: Int): Bytes = inspecting(v, at, cut) { inv =>
+  def fileWindow(at: ExportWitness.Target, cut: Cut, offset: Long, length: Int): IO[Bytes] = inspecting(at, cut) { inv =>
     val k = focus(cut)
     check(k, offset >= 0L && offset <= inv.file.bytes && length >= 0 && length <= BlockBytes && length <= inv.file.bytes - offset,
       Refusal.InvalidBytes)

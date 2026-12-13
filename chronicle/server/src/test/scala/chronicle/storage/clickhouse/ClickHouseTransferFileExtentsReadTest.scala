@@ -108,15 +108,15 @@ final class ClickHouseTransferFileExtentsReadTest extends munit.FunSuite with Cl
     val engine = fixture.over(_ => meter)
     Using.resource(directory.openExclusive(binding)) { disk =>
       val observed = new Observed(disk)
-      val reader = new ClickHouseTransferFileExtentsRead(db, observed)
+      val reader = new ClickHouseTransferFileExtentsRead(engine, db, observed)
       val at = witness(db, binding)
-      def read[A](work: ponygirls.clickhouse.ReadView => A): A = engine.read(work).unsafeRunSync()
+      def read[A](work: cats.effect.IO[A]): A = work.unsafeRunSync()
       val named = objects.take(2).map(_.id)
-      assertEquals(read(reader.census(_, at, grown)), Census(2, 3, size.toLong))
+      assertEquals(read(reader.census(at, grown)), Census(2, 3, size.toLong))
       assert(observed.reads.isEmpty)
       val before = (meter.queries, meter.rows, meter.bytes, System.nanoTime())
-      val first = read(reader.page(_, at, grown, None, one))
-      val second = read(reader.page(_, at, grown, first.next, one))
+      val first = read(reader.page(at, grown, None, one))
+      val second = read(reader.page(at, grown, first.next, one))
       val expected = Vector(
         Record.FileExtent(grown.file, 0L, named(0), 0L, start.toLong, Digest.hash(utf8(base)), binding),
         Record.FileExtent(grown.file, start.toLong, named(1), 0L, (size - start).toLong, Digest.hash(utf8(delta)), binding))
@@ -129,28 +129,28 @@ final class ClickHouseTransferFileExtentsReadTest extends munit.FunSuite with Cl
 
       observed.reads = Vector.empty
       val lower = bucket - 5L
-      assertEquals(read(reader.fileWindow(_, at, grown, lower, 11)), utf8(files).slice(lower.toInt, lower.toInt + 11))
+      assertEquals(read(reader.fileWindow(at, grown, lower, 11)), utf8(files).slice(lower.toInt, lower.toInt + 11))
       // The proof AFTER the bucket boundary starts inside the second object, not at logical file offset bucket.
       assertEquals(observed.reads.collect { case (id, offset, length) if length > 1 => (id, offset, length.toLong) },
         Vector((named(1), 0L, bucket - start), (named(1), bucket - start, bucket)))
-      assertEquals(read(reader.page(_, at, original, None, one)), Page(expected.take(1), None))
-      refused(Refusal.InvalidBytes)(read(reader.fileWindow(_, at, original, start.toLong, 1)))
-      refused(Refusal.InvalidCursor)(read(reader.page(_, at, original, first.next, one)))
-      assertEquals(read(reader.page(_, at, empty, None, one)), Page(Vector.empty, None))
-      assertEquals(read(reader.fileWindow(_, at, empty, 0L, 0)), Vector.empty[Byte])
+      assertEquals(read(reader.page(at, original, None, one)), Page(expected.take(1), None))
+      refused(Refusal.InvalidBytes)(read(reader.fileWindow(at, original, start.toLong, 1)))
+      refused(Refusal.InvalidCursor)(read(reader.page(at, original, first.next, one)))
+      assertEquals(read(reader.page(at, empty, None, one)), Page(Vector.empty, None))
+      assertEquals(read(reader.fileWindow(at, empty, 0L, 0)), Vector.empty[Byte])
 
       observed.reads = Vector.empty
-      refused(Refusal.Limit)(read(reader.page(_, at, over, None, one)))
-      refused(Refusal.TargetChanged)(read(reader.page(_, stale, empty, None, one)))
+      refused(Refusal.Limit)(read(reader.page(at, over, None, one)))
+      refused(Refusal.TargetChanged)(read(reader.page(stale, empty, None, one)))
       val foreignCommit = at.copy(head = at.head.copy(token = utf8("another commit at that slot")))
-      refused(Refusal.TargetChanged)(read(reader.page(_, foreignCommit, empty, None, one)))
+      refused(Refusal.TargetChanged)(read(reader.page(foreignCommit, empty, None, one)))
       assert(observed.reads.isEmpty)
       withDirectory { different =>
         val foreign = different.reserve(binding.archive).copy(nonce = binding.nonce)
         different.adopt(foreign)
         Using.resource(different.openExclusive(foreign)) { other =>
-          val wrong = new ClickHouseTransferFileExtentsRead(db, borrowing(other))
-          refused(Refusal.RootAuthority)(read(wrong.page(_, at, empty, None, one)))
+          val wrong = new ClickHouseTransferFileExtentsRead(engine, db, borrowing(other))
+          refused(Refusal.RootAuthority)(read(wrong.page(at, empty, None, one)))
         }
       }
     }
@@ -163,7 +163,7 @@ final class ClickHouseTransferFileExtentsReadTest extends munit.FunSuite with Cl
       val observed = new Observed(disk)
       val db = new RuntimeInventory(fixture.db.direct, fixture.db.name, Engines.Units)
       val engine = fixture.engine()
-      val reader = new ClickHouseTransferFileExtentsRead(db, observed)
+      val reader = new ClickHouseTransferFileExtentsRead(engine, db, observed)
       val source = identity()
       val base = UploadFixtures.Content(List("\"public object\""), Nil)
       val delta = UploadFixtures.Content(List("\"private object\""), Nil)
@@ -176,8 +176,8 @@ final class ClickHouseTransferFileExtentsReadTest extends munit.FunSuite with Cl
       val public = all.find(_.disposition == Disposition.Named).get
       assert(all.exists(e => e.disposition == Disposition.UploadNamed && e.upload.exists(_.id == live)))
       val current = witness(db, observed.binding)
-      def page(at: ExportWitness.Target): Page = engine.read(reader.page(_, at, retained, None, one)).unsafeRunSync()
-      def window(at: ExportWitness.Target, count: Int): Bytes = engine.read(reader.fileWindow(_, at, retained, 0L, count)).unsafeRunSync()
+      def page(at: ExportWitness.Target): Page = reader.page(at, retained, None, one).unsafeRunSync()
+      def window(at: ExportWitness.Target, count: Int): Bytes = reader.fileWindow(at, retained, 0L, count).unsafeRunSync()
       assertEquals(page(current).records, Vector(Record.FileExtent(retained.file, 0L, public.id, 0L,
         utf8(base.raw).size.toLong, Digest.hash(utf8(base.raw)), observed.binding)))
 
