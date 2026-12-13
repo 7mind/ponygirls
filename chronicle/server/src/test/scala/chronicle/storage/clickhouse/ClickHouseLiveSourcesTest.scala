@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.{ClaimScope, DomainError, Fixtures, Jobs}
 import chronicle.api.JobState
-import ponygirls.clickhouse.{SnapshotQuery, SnapshotTable, WireRequest}
+import ponygirls.clickhouse.{SnapshotQuery, SnapshotTable, Wire, WireAnswer, WireRequest}
 import scala.concurrent.duration.*
 
 private[clickhouse] object QueueGuardTrace {
@@ -60,7 +60,25 @@ final class ClickHouseLiveSourcesTest extends munit.FunSuite with ClickHouseCont
 
   test("the measured queue census fits at 10,000 source keys and refuses one over before candidate selection or repair") { ClickHouseFixture { fixture =>
     var wire: ActivityReadWire = null
-    val engine = fixture.over(inner => { wire = new ActivityReadWire(inner); wire })
+    val preflightTimes = Vector.newBuilder[Long]
+    val engine = fixture.over { inner =>
+      wire = new ActivityReadWire(new Wire {
+        private var censusing = 0L
+        def send(request: WireRequest): WireAnswer = {
+          val name = QueueGuardTrace.name(ActivityReadWire.named(request))
+          if (name == QueueGuardTrace.Census) censusing = System.nanoTime()
+          if (name == "statement: candidates" && censusing != 0L) {
+            preflightTimes += (System.nanoTime() - censusing) / 1000000L
+            censusing = 0L
+          }
+          val answer = inner.send(request)
+          if (answer.status != 200 && Set(QueueGuardTrace.Census, QueueGuardTrace.Heads)(name))
+            println(s"chronicle-clickhouse queue preflight: $name refused with exception code ${answer.exceptionCode}; physical summary ${answer.summary}")
+          answer
+        }
+      })
+      wire
+    }
     val storage = started(fixture, engine)
     val profiles = storage.knownProfiles
     val request = Fixtures.snapshot().copy(messages = Nil, files = Nil)
@@ -83,6 +101,7 @@ final class ClickHouseLiveSourcesTest extends munit.FunSuite with ClickHouseCont
     ClaimPopulation.plant(storage, request, (1 to size).map(job).toVector)
     val (taken, fit) = measure("fit")(claim())
     assertEquals(taken.map(_.jobId), Some(job(size).id))
+    println(s"chronicle-clickhouse queue census to candidate selection (reader, writer): ${preflightTimes.result().mkString(" / ")} ms")
     assertEquals(fit.filter(line => QueueGuardTrace.name(line.name) == QueueGuardTrace.Census).map(_.answers), List(size.toLong, size.toLong))
     assertEquals(fit.filter(line => QueueGuardTrace.name(line.name) == QueueGuardTrace.Heads).map(_.answers).sum, 2L * size)
     val spent = job(size + 1).copy(state = JobState.Running, attempts = Jobs.attemptLimit, until = Some(now - 1L))

@@ -22,8 +22,6 @@ private[clickhouse] object LiveSources {
   private val ScanBytes = 32L * 1024 * 1024
   private val ScanMemory = 64L * 1024 * 1024
   private val ReplyBytes = 4L * 1024 * 1024
-  private val MaxProbes = 64
-  private val PrefixTables = 4
   private val SourceIdBytes = 36 // A canonical UUID, including its dashes.
   private val FieldBytes = 96L // A parameter's wire name and separators, besides its value.
   private val ReplyRowBytes = 128L // JSONEachRow fields, framing and numeric fields, besides the keys' text.
@@ -73,32 +71,20 @@ private[clickhouse] object LiveSources {
   }
 
   private def probe(view: ReadView, keys: Vector[String], within: Option[FiniteDuration]): Vector[(String, Long)] = {
-    val batches = Vector.newBuilder[List[String]]
     val reply = view.maxAnswerBytes.min(ReplyBytes)
-    var current = List.empty[String]
-    var count = 0
-    var requestBytes = 0L
-    var answerBytes = 0L
-    def emit(): Unit = {
-      batches += current.reverse
-      current = Nil; count = 0; requestBytes = 0L; answerBytes = 0L
-    }
-    keys.sorted.foreach { key =>
-      val request = field(wireSize(key))
-      val answer = ReplyRowBytes + ReadLimits.AnswerShare.toLong * key.getBytes(UTF_8).length
+    val batches = keys.sorted.grouped(SnapshotTable.MaxPrefixes).map { batch =>
+      val request = batch.iterator.map(key => field(wireSize(key))).sum
+      val answer = batch.iterator.map(key => ReplyRowBytes + ReadLimits.AnswerShare.toLong * key.getBytes(UTF_8).length).sum
       if (request > ProbeBytes || answer > reply) budget()
-      if (count == PrefixTables * SnapshotTable.MaxPrefixes || requestBytes + request > ProbeBytes || answerBytes + answer > reply) emit()
-      current = key :: current; count += 1; requestBytes += request; answerBytes += answer
-    }
-    if (current.nonEmpty) emit()
-    val planned = batches.result()
-    if (planned.size > MaxProbes) budget()
-    planned.flatMap { keys =>
-      val tables = keys.grouped(SnapshotTable.MaxPrefixes).zipWithIndex.map((batch, index) => SnapshotTable.under(s"queue_probe_$index", SrcBy.name, batch)).toList
-      // A prefix is already a full, canonical key. The length check excludes any extension of it, so there is at
-      // most one reply per prefix. SnapshotTable expands to primary-key conditions, not a filter after the scan.
-      val select = tables.map(t => s"SELECT key, n1 FROM ${t.name} WHERE length(key) = position(key, '/') + $SourceIdBytes").mkString(" UNION ALL ")
-      bounded(view, SnapshotQuery(s"SELECT /* JobQ heads */ key, n1 FROM ($select)", tables, Nil, within))(row => row.text("key") -> row.whole("n1"))
+      batch.toList
+    }.toVector
+    // One table per statement: a UNION of tables can revisit the same granules in one physical budget.
+    // All probes use the census's view; each engine select rechecks the retained floor for that snapshot.
+    batches.flatMap { batch =>
+      val table = SnapshotTable.under("queue_probe", SrcBy.name, batch)
+      // Each prefix is already a full, canonical key. The length check excludes any extension of it.
+      val text = s"SELECT /* JobQ heads */ key, n1 FROM ${table.name} WHERE length(key) = position(key, '/') + $SourceIdBytes"
+      bounded(view, SnapshotQuery(text, List(table), Nil, within))(row => row.text("key") -> row.whole("n1"))
     }
   }
 
