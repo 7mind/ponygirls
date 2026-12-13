@@ -74,6 +74,17 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     assertEquals(l.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString))),(before,Some(receipt.head)))
     assertEquals(f.archive.session(Owner,id).view.generationId,Some(receipt.binding.source.generation)); assertEquals(f.transitionJob(c.jobId).state,JobState.Running)
   }}
+  test("a held receipt for the published predecessor cannot certify a moved, now headless life") { plant { (f,a,c,h) =>
+    val id=c.sessionId; val l=lane(a); val r=new HeldRestoreSwitch(l).install(h)
+    val moved=f.verifyWrite { (i,_) =>
+      i.purgeManifest(id.toString,r.life)
+      val next=i.createIncarnation(id.toString,i.incarnation(id.toString))(true)
+      i.beginDescription(DescriptionSpec(id.toString,next,DescriptionTarget.Install("independent",None,Set(Owner)),"new-life",ManifestDescription(Vector.empty,Set.empty,true,false,None),1))
+    }
+    val err=intercept[StorageFailure](omitted(f,a,c)); assertEquals(err.failureClass,StorageFailureClass.ConflictWithWriter)
+    assertEquals(f.transitionJob(c.jobId).state,JobState.Running); assertEquals(f.archive.session(Owner,id).view.generationId,Some(r.binding.source.generation))
+    f.verifyWrite((i,_) => assertEquals(i.appendDescription(moved,0,Vector(SessionProjection.Keys.publishedTag.pair("new"))),1))
+  }}
   test("an ordinary omission winning before installation leaves the earlier handoff stale") { plant { (f,a,c,h) =>
     assert(omitted(f,a,c)); val l=lane(a)
     assertEquals(intercept[DomainError](new HeldRestoreSwitch(l).install(h)).code,"stale-publication")
