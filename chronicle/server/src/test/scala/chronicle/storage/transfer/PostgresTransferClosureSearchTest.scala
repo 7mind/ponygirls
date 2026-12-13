@@ -1,0 +1,344 @@
+package chronicle.storage.transfer
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import java.nio.file.{Files, Path}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+import Manifest.*
+import PostgresTransferFenceFixture.*
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.Base64
+import ponygirls.retrieval.postgres.ManifestTransferSearch as Library
+
+final class PostgresTransferClosureSearchTest extends munit.FunSuite {
+  private val ExtraSlot = "an installed part cannot retain an extra slot beyond its declared end"
+  private val HeldAndOmitted = "a held publication and an actual terminal omission close with their unchanged HEADS admission"
+  private val Collected = "a proper carried slice remains closed after its retired predecessor is collected"
+  private val WrongOffset = "a carried append cannot substitute another logical offset while its donor survives"
+  private val StandaloneLife = "a pieces life can carry without creating an installation or omission"
+  private val MissingDonor = "an unsealed child still requires its predecessor's retained mapping"
+  // Q619, seconds. First closure suite load 66.16 (admission), 81.20..68.48 (wrapper); limit probe
+  // 68.72..77.30. ExtraSlot reproduction 13.891 at 65.84 admission / 78.11 start.
+  //              first suite   limit probe    ceiling (3x largest completed, rounded up to 15 s)
+  // ExtraSlot        13.276       13.667*      45 s    (* deliberate 1ms timeout)
+  // HeldAndOmitted   13.270       18.101       60 s
+  // StandaloneLife    9.069       10.249       45 s
+  // WrongOffset      22.349       18.610       75 s
+  // MissingDonor     20.598**     22.387       75 s    (** fixture's FK-trigger failure)
+  // Collected timed out at 31.038 on the first suite, completed at 24.460 on the probe and
+  // at 35.209 outside munit with the same case at load 65.44..64.03 -> 120 s.
+  private val limits: Map[String,FiniteDuration] = Map(ExtraSlot -> 45.seconds,HeldAndOmitted -> 60.seconds,
+    StandaloneLife -> 45.seconds,Collected -> 120.seconds,WrongOffset -> 75.seconds,MissingDonor -> 75.seconds)
+  private var running = Option.empty[String]
+  override def munitTimeout: Duration = running.flatMap(limits.get).getOrElse(super.munitTimeout)
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("bound of the running closure case",t => t.withBody { () => running = Some(t.name); try t.body() finally running = None })
+
+  private val one = Bounds(1,Bounds.Production.bytes)
+  private def run[A](io: IO[A]): A = io.unsafeRunSync()
+  private def withBase[A](use: Path => A): A = {
+    val path = Files.createTempDirectory("chronicle-closure-search")
+    try use(path) finally Using.resource(Files.walk(path))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
+  }
+  private def opened(f: PostgresTransferFenceFixture.Fixture, fence: PostgresTransferFence, frozen: Frozen, base: Path) =
+    PostgresTransferPreparation.open(fence,frozen,base,f.db.profiles,f.config.indexingPolicy.defaultEnabled,None)
+
+  test(ExtraSlot) {
+    owned { f =>
+      f.db.initialize()
+      val (published,_) = PublicationPiecesContract.publishOne(new PostgresArchive(f.db,f.config),f.config,List(0.125,-0.5,0.875))
+      val planted = f.db.transaction(c => Sql.exec(c,"""INSERT INTO pony_retrieval_mf_pieces
+        (namespace,part,slot,chunk_id,body,provenance,embedding,offered,segments,terms,frequencies,lex_keys,
+         plain_starts,plain_places,parts_starts,parts_places,legacy_tie,tie_ordinal,ann_entry_id)
+        SELECT p.namespace,p.part,o.count,p.chunk_id,p.body,p.provenance,p.embedding,p.offered,p.segments,p.terms,p.frequencies,p.lex_keys,
+         p.plain_starts,p.plain_places,p.parts_starts,p.parts_places,p.legacy_tie,p.tie_ordinal,p.ann_entry_id
+        FROM pony_retrieval_mf_heads h JOIN pony_retrieval_mf_ranges r ON (r.namespace,r.token)=(h.namespace,h.token)
+          JOIN pony_retrieval_mf_parts o ON (o.namespace,o.part)=(r.namespace,r.part)
+          JOIN pony_retrieval_mf_pieces p ON (p.namespace,p.part,p.slot)=(r.namespace,r.part,r.part_first)
+        WHERE h.raw_source=pg_catalog.convert_to(?,'UTF8') AND h.chunk_count=1 AND r.first=0 AND p.embedding IS NOT NULL""",
+        published.session.toString))
+      assertEquals(planted,1)
+      refuse(Refusal.InvalidDensity)(closure(f))
+    }
+  }
+
+  private val components = List(0.125,-0.5,0.875)
+  private def encoded(s: String): String = Base64.getUrlEncoder.withoutPadding().encodeToString(s.getBytes(UTF_8))
+  private def refuse(code: Refusal)(body: => Unit): Unit = assertEquals(intercept[TransferFailure](body).code,code)
+  private def closure(f: PostgresTransferFenceFixture.Fixture): Unit = published(f) { (fence,frozen,p) =>
+    run(PostgresTransferClosureSearch.check(fence,frozen,p,None,one,f.db.profiles,f.config.indexingPolicy.defaultEnabled))
+  }
+  private def published(f: PostgresTransferFenceFixture.Fixture)(use: (PostgresTransferFence,Frozen,PostgresTransferPreparation) => Unit): Unit = {
+    val fence = current(f.db)
+    val frozen = run(fence.freeze(request()))
+    withBase { base =>
+      run(opened(f,fence,frozen,base).use(_.prepareForSeal(one,one)))
+      f.reopened { reopened =>
+        run(opened(f,reopened,frozen,base).use(p => IO.blocking(use(reopened,frozen,p))))
+      }
+    }
+  }
+  private def publication(f: PostgresTransferFenceFixture.Fixture): PublicationPieces.Target.Published = {
+    val (target,_) = PublicationPiecesContract.publishOne(new PostgresArchive(f.db,f.config),f.config,components)
+    target
+  }
+
+  test("an installed final verification frontier refuses a surplus native position") {
+    owned { f =>
+      f.db.initialize()
+      val p = publication(f)
+      assertEquals(f.db.transaction(c => Sql.exec(c,s"""INSERT INTO ${Library.Verified}
+        SELECT namespace,token,chunk_count,? FROM ${Library.Heads} WHERE raw_source=pg_catalog.convert_to(?,'UTF8')
+          AND namespace=?""",encoded(uuid().toString),p.session.toString,encoded(SessionProjection.piecesNamespace))),1)
+      refuse(Refusal.InvalidDensity)(closure(f))
+    }
+  }
+
+  test("an orphan description pair cannot certify a final prefix") {
+    owned { f =>
+      f.db.initialize()
+      val p = publication(f)
+      assertEquals(f.db.transaction(c => Sql.exec(c,s"""INSERT INTO ${Library.Pairs}
+        SELECT p.namespace,?,p.ordinal,p.key,p.value FROM ${Library.Pairs} p JOIN ${Library.Heads} h
+          ON (h.namespace,h.root)=(p.namespace,p.root) WHERE h.raw_source=pg_catalog.convert_to(?,'UTF8')
+          AND h.namespace=? AND p.ordinal=0""","ffffffff-ffff-ffff-ffff-ffffffffffff",p.session.toString,encoded(SessionProjection.headsNamespace))),1)
+      refuse(Refusal.MissingLink)(closure(f))
+    }
+  }
+
+  test("an unreferenced part cannot stand in for retired collection residue") {
+    owned { f =>
+      f.db.initialize()
+      val p = publication(f)
+      assertEquals(f.db.transaction(c => Sql.exec(c,s"""INSERT INTO ${Library.Parts}
+        SELECT o.namespace,?,o.count,o.digest FROM ${Library.Parts} o JOIN ${Library.Ranges} r ON (r.namespace,r.part)=(o.namespace,o.part)
+        JOIN ${Library.Heads} h ON (h.namespace,h.token)=(r.namespace,r.token) WHERE h.raw_source=pg_catalog.convert_to(?,'UTF8')
+          AND h.namespace=? AND r.first=0""",uuid().toString,p.session.toString,encoded(SessionProjection.piecesNamespace))),1)
+      refuse(Refusal.MissingLink)(closure(f))
+    }
+  }
+
+  test("the part budget refuses before certifying a corpus outside it") {
+    owned { f =>
+      f.db.initialize()
+      publication(f); publication(f)
+      published(f) { (fence,frozen,p) =>
+        refuse(Refusal.Limit) {
+          run(PostgresTransferClosureSearch.runWithPartLimit(fence,frozen,p,None,one,f.db.profiles,f.config.indexingPolicy.defaultEnabled,1))
+        }
+      }
+    }
+  }
+
+  test("reopening a preparation cannot certify admission after its heap is rewritten") {
+    owned { f =>
+      f.db.initialize()
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      withBase { base =>
+        run(opened(f,fence,frozen,base).use(_.prepareForSeal(one,one)))
+        Using.resource(f.connection())(c => Sql.exec(c,s"VACUUM FULL ${Library.Accounts}"))
+        f.reopened { reopened =>
+          refuse(Refusal.SourceChanged) {
+            run(opened(f,reopened,frozen,base).use(p =>
+              PostgresTransferClosureSearch.check(reopened,frozen,p,None,one,f.db.profiles,f.config.indexingPolicy.defaultEnabled)))
+          }
+        }
+      }
+    }
+  }
+
+  test(HeldAndOmitted) {
+    owned { f =>
+      import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
+      f.db.initialize()
+      publication(f)
+      val small = new PostgresArchive(f.db,f.config) { override protected def piecesCountLimit: Int = 0 }
+      PublicationPiecesContract.publishOne(small,f.config,components)
+      f.db.transaction(c => IndexingPreferenceSql.store(c,IndexingService.Chronicle,f.config.indexingPolicy).setChoice("a",IndexingChoice.Disable))
+      closure(f)
+    }
+  }
+
+  test(StandaloneLife) {
+    owned { f =>
+      f.db.initialize()
+      val archive = new PostgresArchive(f.db,f.config) {
+        override protected def piecesPreparationLane(l: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = PiecesFillFixture.noPreparation(l)
+        override protected def installPreparedPieces(work: => Unit): Unit = ()
+      }
+      val (source,_) = PublicationPiecesContract.publishOne(archive,f.config,components)
+      val life = f.db.searchUnits.writeJoined { (_,_,p,_) =>
+        val raw = source.session.toString
+        assert(p.manifestHead(raw).isEmpty)
+        p.createIncarnation(raw,p.incarnation(raw))(true)
+      }
+      published(f) { (fence,frozen,p) =>
+        checked(f,fence,frozen,p)
+        def locate(after: Option[Cursor]): Record.IndexExpectation = {
+          val page = run(p.page(Kind.IndexExpectation,after,one))
+          page.records.collectFirst { case e: Record.IndexExpectation if e.session == source.session && e.namespace == SessionProjection.piecesNamespace => e }
+            .getOrElse(locate(Some(page.next.get)))
+        }
+        val e = locate(None)
+        assertEquals((e.incarnation,e.live,e.installation),(life.epoch,life.live,None))
+        assert(run(p.page(Kind.IndexOmission,None,one)).records.isEmpty)
+      }
+    }
+  }
+
+  // Fault injection as the fixture's table owner, restoring the frozen trigger in the same transaction.
+  // The published preparation is deliberately not rebuilt from the replacement.
+  private def replace(f: PostgresTransferFenceFixture.Fixture,table: String)(plant: java.sql.Connection => Int): Unit = f.db.transaction { c =>
+    Sql.exec(c,s"ALTER TABLE ONLY $table DISABLE TRIGGER ch_transfer_frozen")
+    assertEquals(plant(c),1)
+    Sql.exec(c,s"ALTER TABLE ONLY $table ENABLE ALWAYS TRIGGER ch_transfer_frozen")
+    ()
+  }
+  private def checked(f: PostgresTransferFenceFixture.Fixture,fence: PostgresTransferFence,frozen: Frozen,p: PostgresTransferPreparation): Unit =
+    run(PostgresTransferClosureSearch.check(fence,frozen,p,None,one,f.db.profiles,f.config.indexingPolicy.defaultEnabled))
+
+  test("changing only one stored publication pair after preparation cannot preserve the closure") {
+    owned { f =>
+      f.db.initialize()
+      val source = publication(f).session
+      published(f) { (fence,frozen,p) =>
+        replace(f,Library.Pairs)(c => Sql.exec(c,s"""UPDATE ${Library.Pairs} p SET value=pg_catalog.convert_to(?,'UTF8')
+          FROM ${Library.Heads} h WHERE (p.namespace,p.root)=(h.namespace,h.root) AND p.ordinal=0
+            AND h.raw_source=pg_catalog.convert_to(?,'UTF8') AND h.namespace=?""",
+          "fixture substitution",source.toString,encoded(SessionProjection.piecesNamespace)))
+        refuse(Refusal.ManifestMismatch)(checked(f,fence,frozen,p))
+      }
+    }
+  }
+
+  test("a foreign account cannot discharge one namespace's same-count admission") {
+    owned { f =>
+      f.db.initialize()
+      published(f) { (fence,frozen,p) =>
+        replace(f,Library.Accounts)(c => Sql.exec(c,s"""UPDATE ${Library.Accounts} SET account=pg_catalog.convert_to(?,'UTF8')
+          WHERE namespace=? AND account=pg_catalog.convert_to(?,'UTF8')""",
+          "not a directory account",encoded(SessionProjection.headsNamespace),"a"))
+        refuse(Refusal.MissingLink)(checked(f,fence,frozen,p))
+      }
+    }
+  }
+
+  private def openScratch(f: PostgresTransferFenceFixture.Fixture,session: java.util.UUID): ponygirls.retrieval.StageToken =
+    f.db.searchUnits.writeJoined { (_,_,p,_) =>
+      import ponygirls.retrieval.*
+      val raw = session.toString
+      val current = p.manifestRecords(None,8).find(_.source == raw).get
+      val version = s"${uuid()}.${StageProgress.Empty.digest}"
+      val authority = ManifestAuthority("fixture unfinished child",None)
+      val owners = Set("a")
+      val d = p.beginDescription(DescriptionSpec(raw,current.incarnation,DescriptionTarget.Install(version,Some(current.head),owners),
+        uuid().toString,ManifestDescription(Vector.empty,Set.empty,true,false,None),0))
+      p.beginStage(StageSpec(raw,current.incarnation,version,Some(current.head),authority,ponygirls.retrieval.lexical.LexicalRule.id,
+        current.mode,0,d,owners,Some("a"),Some(current.head.pin),StageProgress.Empty.digest,None))(Some(authority))
+    }
+
+  test("a stage cannot keep a description by naming an unassigned draft") {
+    owned { f =>
+      f.db.initialize()
+      val s = openScratch(f,publication(f).session)
+      published(f) { (fence,frozen,p) =>
+        replace(f,Library.Descriptions)(c => Sql.exec(c,s"UPDATE ${Library.Descriptions} SET assigned=NULL WHERE assigned=?",s.id))
+        refuse(Refusal.MissingLink)(checked(f,fence,frozen,p))
+      }
+    }
+  }
+
+  private final case class Carry(source: java.util.UUID,donor: String,child: String)
+  private def carry(f: PostgresTransferFenceFixture.Fixture, pinDonor: Boolean): Carry = {
+    val settings = f.config.copy(indexing=f.config.indexing.copy(incrementalPublication=true,metadataHorizonWindows=PiecesCarryFixture.Horizon))
+    val trace = new PiecesCarryFixture.Trace(1)
+    val archive = new PostgresArchive(f.db,settings) {
+      override protected def piecesPreparationLane(l: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = trace.lane(l)
+    }
+    val root = PublicationFixtures.request(PublicationFixtures.dense(24))
+    val session = archive.ingest("a",root).sessionId
+    def claim(): Claim = archive.claim(Set(settings.profile),ClaimScope.Owner("a"),300).get
+    def token: String = f.db.searchUnits.readForFill((_,p,_) => p.manifestHead(session.toString).get.pin.id)
+    val first = claim()
+    val vector = PiecesCarryFixture.OrdinaryVector
+    val horizon = PiecesCarryFixture.Horizon
+    assert(archive.publishProblems(first,new PiecesCarryFixture.Rows(first,None,24,Vector(0,4,8,12,16,20),Vector(0 until 24),vector,horizon,true)))
+    val donor = token
+    if (pinDonor) openScratch(f,session)
+    archive.ingest("a",PublicationFixtures.request(PublicationFixtures.dense(30),Some(root.source),1))
+    val next = claim()
+    val parent = archive.publicationParent(next).get
+    assert(archive.publishProblems(next,new PiecesCarryFixture.Rows(next,Some(parent),30,Vector(0,18,27),Vector(4 until 8,12 until 16,20 until 30),vector,horizon,true)))
+    val child = token
+    val proper = f.db.transaction(c => Sql.one(c,s"""SELECT true FROM ${Library.Ranges} r JOIN ${Library.Parts} p
+      ON (r.namespace,r.part)=(p.namespace,p.part) WHERE r.token=? AND r.carry_digest IS NOT NULL AND r.count<p.count LIMIT 1""",
+      child)(_.getBoolean(1)))
+    assert(proper.contains(true),"the fixture did not retain a proper carried slice")
+    Carry(session,donor,child)
+  }
+  private def collectPieces(f: PostgresTransferFenceFixture.Fixture): Unit = {
+    var done = false
+    var steps = 0
+    while (!done) {
+      done = f.db.searchUnits.writeJoined { (_,_,p,_) => !p.collectManifest(p.collectionCheckpoint).progressed }
+      steps += 1
+      assert(steps < 128,"fixture collection did not drain")
+    }
+  }
+
+  test(Collected) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=false)
+      collectPieces(f)
+      f.db.transaction { c =>
+        assertEquals(Sql.one(c,s"SELECT true FROM ${Library.Stages} WHERE token=?",state.donor)(_.getBoolean(1)),None)
+        assert(Sql.one(c,s"SELECT installed FROM ${Library.Versions} WHERE latest=?",state.donor)(_.getBoolean(1)).contains(true))
+      }
+      published(f) { (fence,frozen,p) =>
+        checked(f,fence,frozen,p)
+        replace(f,Library.Pieces)(c => Sql.exec(c,s"""UPDATE ${Library.Pieces} x SET slot=chosen.count
+          FROM (SELECT r.namespace,r.part,r.part_first,o.count FROM ${Library.Ranges} r JOIN ${Library.Parts} o
+            ON (r.namespace,r.part)=(o.namespace,o.part) WHERE r.token=? AND r.carry_digest IS NOT NULL AND r.count<o.count
+            ORDER BY r.first LIMIT 1) chosen WHERE (x.namespace,x.part,x.slot)=(chosen.namespace,chosen.part,chosen.part_first)""",state.child))
+        refuse(Refusal.InvalidDensity)(checked(f,fence,frozen,p))
+      }
+    }
+  }
+
+  test(WrongOffset) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=false)
+      assertEquals(f.db.transaction(c => Sql.exec(c,"""UPDATE pony_retrieval_mf_carried_appends
+        SET parent_first=parent_first+1 WHERE (namespace,token,first)=(SELECT namespace,token,first
+          FROM pony_retrieval_mf_carried_appends WHERE token=? ORDER BY first LIMIT 1)""",state.child)),1)
+      refuse(Refusal.ManifestMismatch)(closure(f))
+    }
+  }
+
+  test(MissingDonor) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=true)
+      published(f) { (fence,frozen,p) =>
+        // Leave the physical slice alive through the installed child and leave the parent's
+        // retained range suffix dense. Only the unfinished child's pin requires all of the prefix.
+        f.db.transaction { c =>
+          val dependent = "pony_retrieval_mf_carried_appends" // the range delete fires ON DELETE CASCADE
+          val changed = List(Library.Ranges,dependent,Library.Verified)
+          changed.foreach(t => Sql.exec(c,s"ALTER TABLE ONLY $t DISABLE TRIGGER ch_transfer_frozen"))
+          val removed = Sql.one(c,s"SELECT count FROM ${Library.Ranges} WHERE token=? AND first=0",state.donor)(_.getInt(1)).get
+          assertEquals(Sql.exec(c,s"DELETE FROM ${Library.Ranges} WHERE token=? AND first=0",state.donor),1)
+          assertEquals(Sql.exec(c,s"DELETE FROM ${Library.Verified} WHERE token=? AND ordinal>=0 AND ordinal<?",state.donor,removed),removed)
+          changed.reverse.foreach(t => Sql.exec(c,s"ALTER TABLE ONLY $t ENABLE ALWAYS TRIGGER ch_transfer_frozen"))
+        }
+        refuse(Refusal.MissingLink)(checked(f,fence,frozen,p))
+      }
+    }
+  }
+}

@@ -236,6 +236,33 @@ object ManifestTransferReverse {
       page(ns,Ranges,position(Token,First),after,limit,RangeFacts,None)(range)
     def rangesForToken(ns: String, token: String, after: Option[Cursor[Int]], limit: Int): Vector[Range[Int]] =
       page(ns,Ranges,number(First),after,limit,RangeFacts,Some(Token -> token))(range)
+    /** A bounded backward seek to the stored range covering `ordinal`, including its own commitment.
+      * A predecessor that ends before the address is not a match. The full census, not this read,
+      * rules out overlaps and gaps. */
+    def rangeAt(ns: String, token: String, ordinal: Int): Option[Range[Int]] = {
+      check(ordinal >= 0)
+      val table = qualify(Ranges)
+      val scope = Scope(table,key(ns),Some(token))
+      val projection = First +: RangeFacts
+      logicalLayout(Ranges,table,Vector(Namespace,Token,First),(Vector(Namespace,Token) ++ projection).distinct)
+      tune()
+      val tail = s"FROM ONLY $table WHERE namespace=? AND token=? AND first<=? ORDER BY first DESC LIMIT ?"
+      val args = List[Value](scope.namespace,token,ordinal,1)
+      val variable = projection.filter(_.variable).map(f => s"coalesce(pg_catalog.octet_length(${f.name})::bigint,0)*$ValueExpansion")
+      val size = (RowFramingBytes.toString +: variable).mkString("+")
+      charge.allocate(RowFramingBytes)
+      val lengths = rowsAt(s"SELECT $size $tail",args,1)(_.getLong(1))
+      lengths.foreach(charge.allocate)
+      val found = rowsAt(s"SELECT ${projection.map(_.name).mkString(",")} $tail",args,1) { r =>
+        range(new Cursor(r.getInt("first"),scope),r)
+      }
+      check(found.size == lengths.size)
+      found.headOption.filter { row =>
+        check(row.at.key >= 0 && row.count > 0 && row.partFirst >= 0)
+        ordinal.toLong < row.at.key.toLong+row.count
+      }
+    }
+
     def carriedAppends(ns: String, after: Option[Cursor[PositionKey]], limit: Int): Vector[CarriedAppend] =
       page(ns,CarriedAppends,position(Token,First),after,limit,Vector(Count,int("parent_first"),EndDigest),None) { (at,r) =>
         CarriedAppend(at,r.getInt("count"),r.getInt("parent_first"),r.getString("end_digest"))

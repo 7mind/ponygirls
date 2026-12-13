@@ -365,6 +365,39 @@ final class ManifestTransferReverseTest extends munit.FunSuite {
     }
   }
 
+  test("an exact donor address reads the stored slice, not its preceding prefix or another namespace") {
+    fixture { f =>
+      val p = setup(f)
+      val token = UUID.randomUUID().toString
+      val count = 384
+      val slice = 3
+      val grid = 4
+      val offset = 1
+      val commitment = RetrievalChecks.hash("the donor slice's stored commitment")
+      f.write {
+        val ns = key(Primary)
+        assertEquals(exec(f.c,s"UPDATE $Parts SET count=? WHERE namespace=? AND part=?",offset+slice,ns,p.originalPart),1)
+        assertEquals(exec(f.c,s"""INSERT INTO $Ranges
+          SELECT ?,?,i*?, ?,?,?,?,? FROM generate_series(0,?) AS i""",
+          ns,token,grid,slice,p.originalPart,offset,One.digest,commitment,count-1),count)
+      }
+      f.read {
+        List("early" -> 0,"middle" -> ((count/2)*grid+1),"late" -> ((count-1)*grid+slice-1)).foreach { (label,ordinal) =>
+          val (result,plan) = measured(f,s"address/$label",LogicalStatement)(_.rangeAt(Primary,token,ordinal))
+          val row = result.get
+          assertEquals((row.at.key,row.part,row.partFirst,row.count,row.endDigest,row.carryDigest),
+            (ordinal/grid*grid,p.originalPart,offset,slice,One.digest,Some(commitment)))
+          assertEquals(plan.size,2)
+          assert(plan.forall(p => Set("Index Scan","Index Only Scan")(p.kind) && p.visits == 1L))
+        }
+        val r = f.reader()
+        assertEquals(r.rangeAt(Primary,token,slice),None)
+        assertEquals(r.rangeAt(Primary,token,count*grid),None)
+        assertEquals(r.rangeAt(Foreign,token,0),None)
+      }
+    }
+  }
+
   test("layout, malformed encoding and a late byte refusal never turn into short pages") {
     fixture { f =>
       val p = setup(f)
