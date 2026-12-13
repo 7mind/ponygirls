@@ -37,10 +37,16 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
   private def parents(request: IngestRequest): Vector[Record] = {
     val id = RevisionId(sid, 1)
     val origin = ArchiveOrigin.Legacy(id)
+    val files = request.files.zipWithIndex.flatMap { (file, i) =>
+      val fid = FileId(origin, i)
+      val bytes = utf8(file.content)
+      val ref = ValueRef(bytes.size, Digest.hash(bytes))
+      Vector(Record.File(fid, ref), Record.FileBlock(fid, 0L, bytes), Record.RevisionFile(id, i, fid, file.path, ref))
+    }
     Vector(Record.Source(sid, "owner", Uploads.sourceKey(request.source), id.revision, None, false),
       new Record.Revision(id, UUID.randomUUID(), origin, Some(request.digest),
-        Value.SemanticJson(Wire.parse(EpochWriter.envelope(request))), None, 0, 0),
-      Record.Origin(origin, sid, None, 0, 0))
+        Value.SemanticJson(Wire.parse(EpochWriter.envelope(request))), None, 0, request.files.size),
+      Record.Origin(origin, sid, None, 0, 0)) ++ files
   }
   private def assertAt(code: Refusal, k: Key)(work: => Any): Unit =
     assertEquals(refused(code, Some(k.kind))(work).range, Some(rangeOf(k)))
