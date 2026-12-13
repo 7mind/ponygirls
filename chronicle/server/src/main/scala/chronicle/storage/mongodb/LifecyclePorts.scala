@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccessEpochs, AccountAdmission, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingSpaceChange, OwnerTarget,
+import chronicle.{AccessEpochs, AccountAdmission, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingResolution, EmbeddingSpaceChange, OwnerTarget,
   PostgresLifecycle, StorageFailure, StorageFailureClass}
 import java.time.{Clock, Instant}
 import ponygirls.auth.{AccountFailure, ManagedToken}
@@ -34,6 +34,33 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
         writing(installation.archiveInstallation(unit => admission.installing(unit)(install(unit, declaration))))
       }
     }
+    finishStart(at, changed, report)
+  }
+
+  /** Dark startup only, used by MongoSearchStartup on the same runtime as retrieval preparation. Keep the
+    * reservation check ahead of any DDL, and check it again in the fenced writer that can become authoritative. */
+  private[mongodb] def startJoined(resolution: EmbeddingResolution, prepareRetrieval: () => Unit,
+      report: String => Unit): MongoSearchStartup.Witness = {
+    val admission = searchAdmission.getOrElse(throw DomainError("config", "joined MongoDB search is not attached"))
+    val declaration = ArchiveDeclaration.of(deployment, executable)
+    reading { unit =>
+      MongoTransferJournal.guard(unit)
+      Layout.held(unit).foreach(Layout.admit)
+    }
+    direct(_.prepare())
+    direct(Catalogue.ensureJoined)
+    prepareAccounts()
+    direct(_ => prepareRetrieval())
+    val ((at, changed), witness) = writing(installation.archiveInstallation { unit =>
+      MongoSearchStartup.installing(unit, resolution, executable.preferred) {
+        AccountAdmission.boundary(admission.installing(unit)(install(unit, declaration)))
+      }
+    })
+    finishStart(at, changed, report)
+    witness
+  }
+
+  private def finishStart(at: Instant, changed: Option[EmbeddingSpaceChange.Record], report: String => Unit): Unit = {
     installation.archiveInstalled()
     report(ArchiveLifecycle.startFillLine(startJobs(at)))
     changed.foreach(record => report(record.line))

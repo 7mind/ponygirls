@@ -27,6 +27,13 @@ private[mongodb] object Catalogue {
   /** Makes the collections and the indexes that are missing. Several statements, not atomic: what a failed call made
     * stays, and the next call uses it. */
   def ensure(direct: Direct): Unit = all.foreach(collection => direct.ensure(collection.name, collection.indexes))
+
+  /** Dark joined startup also owns the preparation journal; bare startup does not create it. */
+  def ensureJoined(direct: Direct): Unit = {
+    ensure(direct)
+    val journal = MongoPiecesJournalDocs.collection
+    direct.ensure(journal.name, journal.indexes)
+  }
 }
 
 /** The layout of the store: one document that holds the number of the release's layout, written by the start that
