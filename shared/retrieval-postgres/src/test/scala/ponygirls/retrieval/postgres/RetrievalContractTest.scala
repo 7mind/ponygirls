@@ -125,12 +125,14 @@ class PostgresRetrievalContractTest extends RetrievalContractTest with OnPostgre
       assertEquals(List(index,controlled).map(_.outstanding(counted,List(named))),List.fill(2)(Outstanding(Set(id),Set.empty)))
       index.backfillPublishedOwners(counted,id)(_ => Set("owner"))
       assertEquals(sent.get,0)
-      // The counter counts: an id the index does not hold is a statement of remove, and two of outstanding where
-      // the index is account-controlled (the source's row, and whether it has a publication to attribute).
+      // The counter counts: an id the index does not hold is two statements of remove (the namespace's Direct fence,
+      // which every mutation takes first since the one-vector registration, then the removal), and two of outstanding
+      // where the index is account-controlled (the source's row, and whether it has a publication to attribute).
       index.remove(counted,"absent")
-      assertEquals(sent.get,1)
+      val removal=sent.get
+      assertEquals(removal,2)
       assertEquals(controlled.outstanding(counted,List(source("absent","alpha",Set("reader")).copy(owners=Set("owner")))),Outstanding(Set("absent"),Set.empty))
-      assertEquals(sent.get,3)
+      assertEquals(sent.get-removal,2)
     }
   }
 
