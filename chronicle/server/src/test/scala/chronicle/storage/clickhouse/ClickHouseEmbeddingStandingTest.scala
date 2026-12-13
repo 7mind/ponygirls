@@ -52,6 +52,20 @@ final class ClickHouseEmbeddingStandingTest extends EmbeddingStandingContract(Cl
     })
   }
 
+  test("status does not distinguish an absent head from a private head when sharing exceeds the read budget") { ClickHouseFixture { fixture =>
+    import ArchiveStateFixtures.{question, revision, source}
+    val config = Fixtures.config()
+    val setup = fixture.storage(fixture.engine(), config)
+    setup.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val kept = setup.ingest("b", revision(source(), 0, question))
+    (1 to 60).foreach(n => setup.mutations.mutate("a")(_.created(UUID.randomUUID(), s"Private group $n")))
+
+    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 24 * 1024))
+    val standing = port(fixture.storage(engine, config, limits), config)
+    assertEquals(intercept[DomainError](standing.status("a", UUID.randomUUID())).code, "not-found")
+    assertEquals(intercept[DomainError](standing.status("a", kept.sessionId)).code, "not-found")
+  }}
+
   private case class Observation(rows: Long, bytes: Long, reply: Long)
   private final class Meter(inner: NativeWire) extends NativeWire {
     private var seen = Vector.empty[Observation]
