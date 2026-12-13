@@ -12,9 +12,9 @@ private[mongodb] object MongoTransferPublicationImportFrozen {
   import MongoTransferPublicationImportValues.*
 
   final case class Version(generation: UUID, source: UUID, lineage: UUID, number: Int, retired: Boolean, parent: Option[UUID])
-  final case class SourceHead(id: UUID, owner: String)
+  final case class SourceHead(id: UUID, owner: String, stageBytes: Long)
   final case class Intervals(byParent: Map[UUID, Vector[Record.Interval]], stageBytes: Map[UUID, Long],
-    heads: Map[UUID, SourceHead], revisions: Map[RevisionId, Option[Key]], firstBlock: Map[(Key, ValueField), Option[Key]]) {
+    heads: Map[UUID, SourceHead], pointers: Map[UUID, PublishedGeneration], revisions: Map[RevisionId, Option[Key]], firstBlock: Map[(Key, ValueField), Option[Key]]) {
     def materialize(input: ExportView, row: Record, bounds: Bounds): IO[Resolved] = {
       val windows = new MongoTransferKindSeam.FrozenRecord {
         val source: ExportView = input
@@ -68,6 +68,7 @@ private[mongodb] object MongoTransferPublicationImportFrozen {
     var priorSpan = Option.empty[(UUID, UUID)]
     var priorContext = Option.empty[UUID]
     val heads = mutable.HashMap.empty[UUID, SourceHead]
+    val pointers = mutable.HashMap.empty[UUID, PublishedGeneration]
     val wanted = mutable.HashSet.empty[RevisionId]
     val revisions = mutable.HashMap.empty[RevisionId, Option[Key]]
     val blocked = mutable.HashSet.empty[Key]
@@ -91,13 +92,16 @@ private[mongodb] object MongoTransferPublicationImportFrozen {
     walk(view, Kind.Source, bounds) {
       case r: Record.Source => r.published.filter(_ => !r.tombstone).foreach { id =>
         allocate(r, 48L + utf8(r.owner).size)
-        heads(r.session) = SourceHead(id, r.owner)
+        heads(r.session) = SourceHead(id, r.owner, stageBytes(r))
       }
       case other => fail(other, Refusal.InvalidRecord)
     } *> walk(view, Kind.Generation, bounds) {
       case r: Record.Generation =>
-        if (heads.get(r.id.session).exists(_.id == r.id.id)) {
+        val pointed = heads.get(r.id.session).exists(_.id == r.id.id)
+        need(r.retired || r.lineage.nonEmpty || pointed, r, Refusal.UnrepresentableStaging)
+        if (pointed) {
           need(!r.retired, r, Refusal.InvalidRecord)
+          pointers(r.id.session) = MongoTransferPublicationImportScope.pointer(r)
           wanted += RevisionId(r.id.session, r.revision)
         }
         val bson = encodeKey(key(r)).size + 48L
@@ -182,7 +186,7 @@ private[mongodb] object MongoTransferPublicationImportFrozen {
         directory += 40L * own
         MongoTransferPublicationCore.ensure(directory <= MongoTransferPublicationCoreOrder.DirectoryBytes, Refusal.Limit, Kind.Generation, Some(k))
       }
-      Intervals(grouped, bytesByParent.toMap, heads.toMap, revisions.toMap, firstBlock.toMap)
+      Intervals(grouped, bytesByParent.toMap, heads.toMap, pointers.toMap, revisions.toMap, firstBlock.toMap)
     }
   }
 }

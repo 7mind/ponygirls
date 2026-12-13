@@ -1,7 +1,6 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
-import cats.syntax.all.*
 import chronicle.storage.transfer.{ExportView, Refusal}
 import chronicle.storage.transfer.Manifest.*
 import java.util.UUID
@@ -19,15 +18,19 @@ private[mongodb] object MongoTransferPublicationImportTags {
     def root: Boolean = r.lineage.exists(l => l.version == 0 && l.id == r.id.id)
     def derivesPieces: Boolean = r.lineage.forall(_.parent.isEmpty)
   }
-  final case class Census(counts: Map[UUID, Vector[Record.LineageTag]], countStageBytes: Map[UUID, Long]) {
-    def scopeTags(r: Record.Generation): Vector[String] = r.lineage.toVector.flatMap(l => counts.getOrElse(l.id, Vector.empty)).map(_.tag)
+  final case class Census(counts: Map[UUID, Vector[Record.LineageTag]], flat: Map[UUID, Vector[String]], stageReads: Map[UUID, Long]) {
+    def scopeTags(r: Record.Generation): Vector[String] = r.lineage match {
+      case Some(l) => counts.getOrElse(l.id, Vector.empty).map(_.tag)
+      case None => flat.getOrElse(r.id.id, Vector.empty)
+    }
+    def scopeStageBytes(r: Record.Generation): Long = stageReads.getOrElse(r.lineage.fold(r.id.id)(_.id), 0L)
   }
   def census(source: ExportView, bounds: Bounds, stageBytes: Record => Long,
     read: Record => IO[Resolved]): IO[Census] = IO.defer {
     val parents = mutable.HashMap.empty[UUID, Parent]
     val expected = mutable.HashMap.empty[UUID, mutable.HashMap[String, Boolean]]
     val counts = mutable.HashMap.empty[UUID, mutable.ArrayBuffer[Record.LineageTag]]
-    val countStageBytes = mutable.HashMap.empty[UUID, Long]
+    val stageReads = mutable.HashMap.empty[UUID, Long]
     var bytes = 0L
     def charge(kind: Kind, id: UUID, n: Long): Unit =
       bytes = MongoTransferPublicationTagsOrder.admitDirectory(bytes, n, MongoTransferPublicationTagsOrder.DirectoryBytes, kind, id)
@@ -46,12 +49,10 @@ private[mongodb] object MongoTransferPublicationImportTags {
       need(p.live, row, Refusal.InvalidRecord)
       p
     }
-    def payload(kind: Kind)(one: Record => IO[Unit]): IO[Unit] = {
-      def loop(after: Option[Cursor]): IO[Unit] = source.page(kind, after).flatMap { page =>
-        IO(page.check(kind, after, source.witness.snapshot, bounds)) *> page.records.traverse_(one) *>
-          page.next.fold(IO.unit)(at => IO.defer(loop(Some(at))))
-      }
-      loop(None)
+    def stageRead(row: Record, id: UUID): Unit = {
+      val bytes = stageReads.getOrElse(id, 0L) + stageBytes(row)
+      need(bytes <= bounds.bytes, row, Refusal.Limit)
+      stageReads(id) = bytes
     }
     walk(source, Kind.Generation, bounds) {
       case r: Record.Generation =>
@@ -60,12 +61,13 @@ private[mongodb] object MongoTransferPublicationImportTags {
       case r => fail(r, Refusal.InvalidRecord)
     } *> walk(source, Kind.PublicationTag, bounds) {
       case r: Record.PublicationTag =>
-        parent(r.generation, r)
+        val p = parent(r.generation, r)
         need(TagCounts.valid(r.tag), r, Refusal.InvalidRecord)
         val group = expected.getOrElseUpdate(r.generation, mutable.HashMap.empty)
         need(group.put(r.tag, false).isEmpty, r, Refusal.Duplicate)
         need(group.size <= MongoTransferPublicationTags.GroupRows, r, Refusal.Limit)
         charge(r.kind, r.generation, MongoTransferPublicationTagsOrder.keyBytes(r.tag))
+        if (p.r.lineage.isEmpty) stageRead(r, r.generation)
       case r => fail(r, Refusal.InvalidRecord)
     } *> walk(source, Kind.LineageTag, bounds) {
       case r: Record.LineageTag =>
@@ -75,16 +77,16 @@ private[mongodb] object MongoTransferPublicationImportTags {
         group += r
         need(group.size <= MongoTransferPublicationTags.GroupRows, r, Refusal.Limit)
         charge(r.kind, r.lineage, MongoTransferPublicationTagsOrder.keyBytes(r.tag))
-        val bytes = countStageBytes.getOrElse(r.lineage, 0L) + stageBytes(r)
-        need(bytes <= bounds.bytes, r, Refusal.Limit)
-        countStageBytes(r.lineage) = bytes
+        stageRead(r, r.lineage)
       case r => fail(r, Refusal.InvalidRecord)
-    } *> payload(Kind.Passage) {
+    } *> MongoTransferPublicationImportFrozen.walkIO(source, Kind.Passage, bounds) {
+      case r: Record.Passage if parent(r.origin, r).r.lineage.isEmpty => IO.unit
       case r: Record.Passage => read(r).map(data => derive(r.origin, r, PassageDocs.checked(MongoTransferPublicationImportCore.passage(r, data)).info.tags))
       case r => IO(fail(r, Refusal.InvalidRecord))
-    } *> payload(Kind.Piece) {
+    } *> MongoTransferPublicationImportFrozen.walkIO(source, Kind.Piece, bounds) {
       case r: Record.Piece =>
-        if (!parent(r.id.origin, r).derivesPieces) IO.unit
+        val p = parent(r.id.origin, r)
+        if (p.r.lineage.isEmpty || !p.derivesPieces) IO.unit
         else read(r).map { data =>
           val chunk = chronicle.api.Chunk.codecJson.decode(chronicle.Wire.ctx, json(r, data(ValueField.Payload))).toOption
             .getOrElse(fail(r, Refusal.InvalidRecord))
@@ -96,13 +98,16 @@ private[mongodb] object MongoTransferPublicationImportTags {
         val id = p.r.id.id
         MongoTransferPublicationTags.check(expected.get(id).forall(_.valuesIterator.forall(identity)), Refusal.ManifestMismatch, Kind.PublicationTag, id)
       }
-      Census(counts.iterator.map((id, group) => id -> group.toVector).toMap, countStageBytes.toMap)
+      val flat = expected.iterator.collect { case (id, group) if parents(id).r.lineage.isEmpty => id -> group.keysIterator.toVector }.toMap
+      Census(counts.iterator.map((id, group) => id -> group.toVector).toMap, flat, stageReads.toMap)
     }
   }
 
-  def scopeTags(view: StageView, row: Record.Generation): Vector[String] = row.lineage.toVector.flatMap { l =>
-    view.group(Kind.LineageTag, Vector(Part.Id(l.id))).map {
+  def scopeTags(view: StageView, row: Record.Generation): Vector[String] = {
+    val (kind, id) = row.lineage.fold(Kind.PublicationTag -> row.id.id)(l => Kind.LineageTag -> l.id)
+    view.group(kind, Vector(Part.Id(id))).map {
       case r: Record.LineageTag => r.tag
+      case r: Record.PublicationTag => r.tag
       case other => fail(other, Refusal.InvalidRecord)
     }
   }

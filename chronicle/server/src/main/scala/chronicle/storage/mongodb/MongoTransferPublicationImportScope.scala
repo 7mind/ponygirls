@@ -3,14 +3,21 @@ package chronicle.storage.mongodb
 import chronicle.{SearchPolicy, api}
 import chronicle.storage.transfer.Refusal
 import chronicle.storage.transfer.Manifest.*
-import java.util.UUID
 import org.bson.BsonDocument
 
 private[mongodb] object MongoTransferPublicationImportScope {
   import MongoTransferPublicationImportValues.*
 
+  def pointer(r: Record.Generation): PublishedGeneration = r.lineage.fold[PublishedGeneration](
+    PublishedGeneration.Flat(r.id.id, r.revision))(l => PublishedGeneration.Lineage(r.id.id, r.revision, l.id, l.version))
+
+  def apply(row: Record.Generation, document: BsonDocument, owner: String, revision: DescribedRevision,
+    tags: Iterable[String]): PublishedScope =
+    if (row.lineage.isEmpty) Published.ofFlat(owner, document, revision, fail(row, Refusal.ManifestMismatch), PublicationLimits.production)
+    else versioned(row, document, owner, revision.request, tags)
+
   /** The live scope points at a specific revision even while the source's content head advances. */
-  def versioned(row: Record.Generation, document: BsonDocument, owner: String, request: api.IngestRequest,
+  private def versioned(row: Record.Generation, document: BsonDocument, owner: String, request: api.IngestRequest,
     tags: Iterable[String]): PublishedScope = {
     val gen = GenerationDocs.generation(document)
     need(!gen.retired && gen.version.nonEmpty, row, Refusal.InvalidRecord)
