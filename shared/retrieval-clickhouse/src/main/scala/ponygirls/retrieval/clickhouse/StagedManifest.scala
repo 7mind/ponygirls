@@ -231,9 +231,10 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
     // ClickHouse can evaluate a key predicate before the snapshot CTE's kind and prefix filters.
     val encoded = "substring(key, {skip:UInt64})"
     val decoded = s"tryBase64URLDecode($encoded)"
-    // Exactly what the rows below refuse: empty or undecodable, too wide, not UTF-8, not canonical, or a body of another source.
+    // The statement decides by the KEY alone, with total functions, what its bytes refuse: empty or undecodable, too wide, not UTF-8,
+    // not canonical. Such a head has no position and every page returns it. The body is never read here: the rows below validate it.
     val malformed = s"($decoded = '' OR length($decoded) > ${RetrievalChecks.MaxSourceIdBytes} OR NOT isValidUTF8($decoded) OR " +
-      s"replaceAll(base64URLEncode($decoded), '=', '') != $encoded OR JSONExtractString(body, 'source') != $decoded)"
+      s"replaceAll(base64URLEncode($decoded), '=', '') != $encoded)"
     val filter = after.fold("")(_ => s"WHERE $malformed OR $decoded > {after:String}")
     val params = List("skip" -> Parameter.Whole(bytes(ns).toLong + 1L), "limit" -> Parameter.Whole(limit.toLong)) ++ after.toList.map("after" -> Parameter.Text(_))
     // Do not turn a malformed key in this namespace into an invisible row below the seek.
