@@ -11,8 +11,11 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
   protected val next=config.copy(embedding=config.embedding.copy(revision="omission-space-b"))
   private val direction=List(3d,4d,0d)
   protected def lane(a: SessionArchive): HeldRestoreSwitch.Lane
+  protected def reconciliation(a: SessionArchive): HeldOmissionReconcile.Lane
+  protected def lose(f: PublicationFixture,a: SessionArchive,c: Claim,commit: Boolean,failure: StorageFailure)(ended: () => Unit): Boolean
   protected def omitted(f: PublicationFixture,a: SessionArchive,c: Claim): Boolean
   protected def plant(work: (PublicationFixture,SessionArchive,Claim,HeldRestorePreparation.Outcome.Prepared) => Unit): Unit=backend.use(config,SpaceForm.Piece) { f =>
+    f.verifyWrite((_,heads) => heads.setAdmissionEnabled(Owner,true))
     val source=request(1,None,0); val id=f.archive.ingest(Owner,source).sessionId; val older=claim(f,config)
     assert(f.withoutPreparation(f.archive.publishProblems(older,rows(older,1,direction))))
     f.archive.ingest(Owner,request(1,Some(source.source),1))
@@ -35,9 +38,14 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
       assertEquals(pieces.manifestHead(id.toString),None); assert(heads.manifestHead(id.toString).nonEmpty)
       val q=RetrievalQuery(SourceAdmission.Reader(Owner),"finding",RetrievalMode.Lexical,Vector.empty,false,0,10,EpochSeconds.fromInstant(MemoryStore.start),None,Some(SourceIds.of(Set(id.toString))))
       assertEquals(pieces.search(q,None).total,0L)
+      assertEquals(heads.search(q.copy(text="project",filters=Vector(SessionProjection.Keys.project.equal(c.snapshot.metadata.project.get))),None).hits.map(_.id),List(id.toString))
     }
+    val settlement=reconciliation(a); val recorded=f.readTransition((j,_,_,_) => j.latest(key).get)
+    val settled=HeldOmissionReconcile.Outcome.Settled(key,Reason.Count,recorded.binding.pointer,recorded.receipt.get.asInstanceOf[Receipt.NotIndexed])
+    assertEquals(settlement.settle(key),settled); assertEquals(settlement.settle(key),settled)
     a.ingest(Owner,request(1,Some(c.snapshot.source),c.revision)); val fresh=a.claim(Set(next.profile),ClaimScope.Owner(Owner),300).get
     assert(a.publishProblems(fresh,rows(fresh,1,direction)))
+    assertEquals(settlement.settle(key),HeldOmissionReconcile.Outcome.StalePublication)
     val last=Key(id,f.archive.session(Owner,id).view.generationId.get)
     f.readTransition((j,i,_,_) => assertEquals(j.latest(last).get.receipt,i.manifestHead(id.toString).map(h => Receipt.Installed(h.pin))))
   }}
@@ -69,4 +77,56 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
       assertEquals(i.manifestHead(c.sessionId.toString),None)
     }
   }}
+  for(commit <- List(false,true)) test(s"omission reply lost, committed=$commit: observe outside the write") { plant { (f,a,c,h) =>
+    val id=c.sessionId; val l=lane(a); val installed=new HeldRestoreSwitch(l).install(h)
+    val before=l.read(id,None)(_.journal.current); val job=f.transitionJob(c.jobId); val pointer=f.archive.session(Owner,id).view
+    var reached=0
+    val original=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost ordinary switch reply"))
+    def publish=lose(f,a,c,commit,original)(() => reached+=1)
+    if(commit) {
+      assert(publish); val key=Key(id,f.archive.session(Owner,id).view.generationId.get)
+      assertEquals(f.transitionJob(c.jobId).state,JobState.Complete)
+      assertEquals(l.read(id,None)(_.index.manifestHead(id.toString)),None)
+      val result=reconciliation(a).settle(key).asInstanceOf[HeldOmissionReconcile.Outcome.Settled]
+      assertEquals(result.receipt.detached,Some(Detached(installed.life,Some(installed.head.pin))))
+    } else {
+      val error=intercept[StorageFailure](publish); assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter); assert(error.origin eq original)
+      assertEquals(f.transitionJob(c.jobId),job); assertEquals(f.archive.session(Owner,id).view,pointer)
+      assertEquals(l.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString))),(before,Some(installed.head)))
+      val staged=Key(id,f.staged(c)); assertEquals(f.readTransition((j,_,_,_) => j.latest(staged).get.receipt),None)
+    }
+    assertEquals(reached,1)
+  }}
+  test("a changed held receipt before fresh observation does not confirm the omission") { plant { (f,a,c,h) =>
+    val l=lane(a); new HeldRestoreSwitch(l).install(h); var reached=false
+    val original=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost ordinary switch reply"))
+    val failure=intercept[StorageFailure](lose(f,a,c,true,original)(() => {
+      reached=true; l.preparation.unit(c.sessionId,false)(_.journal.save(h.row))
+    }))
+    assert(reached); assertEquals(failure.failureClass,StorageFailureClass.OutcomeUnknown); assert(failure eq original)
+    assertEquals(f.transitionJob(c.jobId).state,JobState.Complete)
+  }}
+  test("a historical profile omission settles twice without disturbing another draft in its remaining life") {
+    val (catalog,old)=PiecesPreparationContract.alternate(config)
+    backend.withAlternate(config,catalog) { f =>
+      f.retarget(old.profile,1); val id=f.archive.ingest(Owner,request(1,None,0)).sessionId; val raw=id.toString
+      val draft=f.verifyWrite { (i,_) =>
+        val life=i.createIncarnation(raw,i.incarnation(raw))(true)
+        i.beginDescription(DescriptionSpec(raw,life,DescriptionTarget.Install("other",None,Set(Owner)),"other",ManifestDescription(Vector.empty,Set.empty,true,false,None),1))
+      }
+      val c=f.archive.claim(Set(old.profile),ClaimScope.Owner(Owner),300).get
+      assert(f.archive.publishProblems(c,rows(c,1,direction)))
+      val key=Key(id,f.archive.session(Owner,id).view.generationId.get)
+      assertEquals(new HeldRestoreWriter(lane(f.archive).preparation).open(id),HeldRestorePreparation.Outcome.Reconcile(key))
+      val before=f.readTransition((j,_,_,_) => j.latest(key)); val settle=reconciliation(f.archive)
+      val r: Receipt.NotIndexed=Receipt.NotIndexed(None,draft.incarnation)
+      val settled=HeldOmissionReconcile.Outcome.Settled(key,Reason.Profile,None,r)
+      assertEquals(settle.settle(key),settled); assertEquals(settle.settle(key),settled)
+      f.verifyWrite { (i,_) =>
+        assertEquals(i.appendDescription(draft,0,Vector(SessionProjection.Keys.publishedTag.pair("other"))),1)
+        i.purgeManifest(raw,draft.incarnation)
+      }
+      assertEquals(settle.settle(key),HeldOmissionReconcile.Outcome.ConflictingPoint); assertEquals(f.readTransition((j,_,_,_) => j.latest(key)),before)
+    }
+  }
 }
