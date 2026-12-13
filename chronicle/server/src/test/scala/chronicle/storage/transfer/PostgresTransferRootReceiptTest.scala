@@ -14,15 +14,41 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def refuses(code: Refusal)(io: IO[?]): Unit = assertEquals(intercept[TransferFailure](run(io)).code,code)
 
-  private def bound(testBody: (PostgresTransferFenceFixture.Fixture, RootBinding, PostgresTransferFence) => Unit): Unit = owned { f =>
+  private def bound(testBody: (PostgresTransferFenceFixture.Fixture, RootBinding, PostgresTransferFence) => Unit): Unit =
+    withDisk((f,b,fence,_) => testBody(f,b,fence))
+
+  private def withDisk(testBody: (PostgresTransferFenceFixture.Fixture, RootBinding, PostgresTransferFence, DiskImmutableBytes) => Unit): Unit = owned { f =>
     f.db.initialize()
     val archive = run(current(f.db).standing).asInstanceOf[SourceStanding.Active].archive
     DiskByteFixture.unbound { root =>
       val b = root.reserve(archive)
       root.adopt(b)
-      Using.resource(root.openExclusive(b)) { _ => testBody(f,b,current(f.db,stored.copy(placement=Placement.Files(b)))) }
+      Using.resource(root.openExclusive(b)) { disk => testBody(f,b,current(f.db,stored.copy(placement=Placement.Files(b))),disk) }
     }
   }
+
+  private def withPublished(testBody: (PostgresTransferFenceFixture.Fixture, RootBinding, PostgresTransferFence, () => Unit) => Unit): Unit =
+    withDisk { (f,b,fence,disk) =>
+      val place = new PostgresFilePlacement(b,disk)
+      val prefix = LogicalView(uuid(),uuid(),0,0)
+      val owner = ExtentOwner(OwnerIdentity(prefix.source,OwnerScope.Epoch,prefix.epoch),0)
+      val token = WriterToken(owner.identity,WriterGeneration(uuid()),Shard(1))
+      val payload = Array[Byte](10,42,99)
+      Using.resource(new Database(f.config,f.db.profiles)) { sessions =>
+        place.staging(token,new PostgresFilePlacement.Gate(sessions)) { f.db.transaction { c =>
+          place.reserve(c,owner,token,prefix)
+          place.name(c,owner,0,place.prepare(token,BoundedBlocks(payload.length,None,Iterator(payload))))
+          place.publish(c,owner,token,payload.length)
+        }}
+      }
+      def saved = f.db.transaction(c => Sql.rows(c,"SELECT encode(object_id,'hex'),to_jsonb(o)::text FROM ch_file_objects o")(r => r.getString(1) -> r.getString(2)))
+      val prior = saved; assertEquals(prior.size,1)
+      val id = ObjectId.fromHex(prior.head._1)
+      testBody(f,b,fence,() => {
+        assertEquals(saved,prior); assertEquals(disk.read(id,0,payload.length).toList,payload.toList)
+        assertEquals(disk.candidates(id.shard,None,16).entries,Vector(Candidate.Final(id)))
+      })
+    }
 
   /** Independent target transaction, including Empty: D alone intentionally does not carry the C in its row. */
   private final class NegativeTable(f: PostgresTransferFenceFixture.Fixture, val target: TargetId) {
@@ -193,19 +219,26 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
 
   for (cut <- Cut.values) {
     test(s"$cut: freeze, cancel, disable, reclaim and thaw survive independent reopen") {
-      bound { (f,b,normal) =>
+      withPublished { (f,b,normal,survived) =>
         val placement = Placement.Files(b)
         def fence(db: Database) = current(db,stored.copy(placement=placement))
         val asked = request(placement)
         val negatives = new NegativeTable(f,asked.successor)
         val active = SourceStanding.Active(b.archive)
         val commits = cut == Cut.LostReply
-        def interruptedFence[A](decision: PostgresTransferFence => IO[A]): Either[StorageFailure,A] =
-          interrupted(f,cut)(db => run(decision(fence(db))))
+        def interruptedFence[A](decision: PostgresTransferFence => IO[A]): Either[StorageFailure,A] = {
+          val result = interrupted(f,cut)(db => run(decision(fence(db))))
+          survived(); result
+        }
         def blocked(): Unit = Using.resource(f.connection()) { c =>
           assertEquals(intercept[SQLException](Sql.exec(c,"DELETE FROM ch_model_minutes WHERE false")).getSQLState,PostgresTransferFence.GuardState)
         }
-        def firstWrite(): Unit = f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_model_minutes WHERE false"))
+        def firstWrite(): Unit = {
+          val group = uuid()
+          val written = f.db.transaction(c => Sql.one(c,"""INSERT INTO ch_groups(id,owner,name)
+            SELECT ?::uuid,id,'after thaw' FROM ch_users ORDER BY id LIMIT 1 RETURNING id""",group)(_.getObject(1,classOf[UUID])))
+          assertEquals(written,Some(group))
+        }
         assert(interruptedFence(_.freeze(asked)).isLeft)
         if (commits) blocked() else { assertEquals(run(normal.standing),active); firstWrite() }
         val frozen = run(normal.freeze(asked))
@@ -216,6 +249,7 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
         blocked()
         assert(negatives.standing(asked.id).isInstanceOf[TargetStanding.Empty])
         assert(interrupted(f,cut)(negatives.disable(_,cancel)).isLeft)
+        survived()
         val observed = negatives.standing(asked.id)
         val disabled = negatives.disable(f.db,cancel)
         if (commits) assertEquals(observed,TargetStanding.Disabled(disabled)) else assert(observed.isInstanceOf[TargetStanding.Empty])
@@ -240,12 +274,13 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
     }
 
     test(s"$cut: a retired source replays only the intent for its exact reservation and heads") {
-      bound { (f,b,normal) =>
+      withPublished { (f,b,normal,survived) =>
         val placement = Placement.Files(b)
         val r = Reservation(run(normal.freeze(request(placement))),digest("sealed"))
         val retired = run(normal.retire(r,proof(r)))
         refuses(Refusal.SourceChanged)(normal.beginCancel(r.id))
         val claim = interrupted(f,cut)(db => run(current(db,stored.copy(placement=placement)).recordHandoff(b,retired)))
+        survived()
         val prior = run(normal.rootStanding)
         val copied = run(normal.recordHandoff(b,retired))
         if (cut == Cut.LostReply) {
@@ -263,6 +298,29 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
       }
     }
   }
+  test("retirement holding the decision locks excludes beginCancel before its CAS and after commit") {
+    withPublished { (f,b,fence,survived) =>
+      val placement = Placement.Files(b)
+      val r = Reservation(run(fence.freeze(request(placement))),digest("sealed"))
+      var contended = false
+      val retired = observing(f) { (_,sql) =>
+        if (sql.startsWith("UPDATE ONLY")) {
+          refuses(Refusal.SourceBusy)(fence.beginCancel(r.id)); contended=true
+        }
+        sql
+      }(db => run(current(db,stored.copy(placement=placement)).retire(r,proof(r))))
+      assert(contended)
+      refuses(Refusal.SourceChanged)(fence.beginCancel(r.id))
+      assertEquals(run(fence.rootStanding),(SourceStanding.Retired(retired),None))
+      val intent = run(fence.recordHandoff(b,retired))
+      val raw = f.db.transaction(c => Sql.one(c,"SELECT root_receipt::text FROM ch_transfer_control")(_.getString(1)).get)
+      f.db.transaction(c => Sql.exec(c,"UPDATE ch_transfer_control SET root_receipt=jsonb_set(root_receipt,'{handoff,transition}',to_jsonb(gen_random_uuid()))"))
+      refuses(Refusal.SourceLayout)(fence.rootStanding)
+      f.db.transaction(c => Sql.exec(c,"UPDATE ch_transfer_control SET root_receipt=?::jsonb",raw))
+      assertEquals(run(fence.recordHandoff(b,retired)),intent); survived()
+    }
+  }
+
   test("receipt tag, phase, complete nested witnesses and canonical representation must agree on every read") {
     bound { (f,b,fence) =>
       val frozen = run(fence.freeze(request(Placement.Files(b))))
