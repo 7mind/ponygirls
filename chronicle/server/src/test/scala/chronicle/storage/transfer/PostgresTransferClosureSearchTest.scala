@@ -22,7 +22,8 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   private val StandaloneLife = "a pieces life can carry without creating an installation or omission"
   private val MissingDonor = "an unsealed child still requires its predecessor's retained mapping"
   private val Ended = "r3: a receipted carried append of a retired child is refused once the detached chain removed its donor's registry row"
-  private val Purged = "r3: a carried append right after a purge, before the collector's first turn, closes, and still closes once the Manifest collection is drained"
+  private val Purged = "r3: a carried append right after a purge, before the collector's first turn, closes"
+  private val Drained = "r3: a source whose Manifest collection was drained after a purge closes"
   private val Surviving = "r3: a retired child of an ended epoch cannot name a nonexistent donor to evade its donor's surviving mapping"
   private val Foreign = "r3: a child cannot declare another installed predecessor whose stage was collected"
   private val Pruned = "r3: a replaced child whose preparation row was pruned keeps its receipted carried append"
@@ -53,7 +54,7 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   private val limits: Map[String,FiniteDuration] = Map(ExtraSlot -> 45.seconds,HeldAndOmitted -> 60.seconds,
     StandaloneLife -> 45.seconds,Collected -> 120.seconds,WrongOffset -> 75.seconds,MissingDonor -> 75.seconds,
     ForgedDonor -> 60.seconds,SubSlice -> 60.seconds,ThreeInstalls -> 90.seconds,EightInstallations -> 1515.seconds,
-    Ended -> 45.seconds,Purged -> 75.seconds,Surviving -> 75.seconds,Foreign -> 75.seconds,Pruned -> 75.seconds)
+    Ended -> 45.seconds,Purged -> 75.seconds,Drained -> 75.seconds,Surviving -> 75.seconds,Foreign -> 75.seconds,Pruned -> 75.seconds)
   // Round 2 (Q619), seconds, from three complete suite runs of 13 December: closure unfixed (load 18..26), fixed (load 17..26),
   // and the final commit (load 55 at start, 32..40 during the run; the other cases of that run were not slower than before):
   //   ForgedDonor 16.076 / 9.939 / 16.061   SubSlice 15.494 / 10.357 / 14.921   ThreeInstalls 19.424 / 18.544 / 25.836
@@ -435,8 +436,17 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
       // The state is not refused: the donor's registry row is still stored and installed (DetachedVersions has not run).
       assertEquals(count(f,s"SELECT count(*) FROM ${Library.Versions} WHERE namespace=? AND latest=? AND installed",piecesKey,state.donor),1)
       closure(f)
-      // What the drained state does: the collector retires the child and removes its ranges with their receipts.
+    }
+  }
+
+  // The same source after the collector ran to its end: no donor row and no receipt of the child remain. The closure
+  // freezes the source, which ends its collection, so the drained state is a source of its own, not a second call.
+  test(Drained) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=false,collectFirst=true,detach=true)
       drainManifest(f)
+      assertEquals(count(f,s"SELECT count(*) FROM ${Library.Versions} WHERE namespace=? AND latest=?",piecesKey,state.donor),0)
       assertEquals(count(f,"SELECT count(*) FROM pony_retrieval_mf_carried_appends WHERE token=?",state.child),0)
       closure(f)
     }
