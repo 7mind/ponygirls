@@ -49,12 +49,8 @@ private[mongodb] final class MongoSearchVerify(storage: MongoStorage, catalog: I
     val journal = MongoPiecesJournal.read(native)
     work(new Reading {
       val publication: PublicationPieces = preparation.reader(unit)
-      def sources(after: Option[UUID]): List[SearchFill.Source] = {
-        val seek = after.fold(Filters.empty())(id => Filters.gt("_id", id.toString))
-        Sources.collection.in(unit).all(Query(seek).sorted(ContentRows.ascending).hinted(ContentRows.ascending)
-          .limited(SearchVerify.SourcePage)).iterator.map(Sources.source).map(toSource).toList
-      }
-      def source(id: UUID): Option[SearchFill.Source] = Sources.get(unit, id).map(toSource)
+      def sources(after: Option[UUID]): List[SearchFill.Source] = MongoSearchVerify.sources(unit, after)
+      def source(id: UUID): Option[SearchFill.Source] = MongoSearchVerify.source(unit, id)
       def headDiffers(row: SearchFill.Source): Boolean = SearchFill.differs(row, pieces, heads)
       def expected(row: SearchFill.Source): PiecesFill.Expectation = {
         val live = MongoPublishedPiecesAuthority.read(storage, unit, row.id)
@@ -89,6 +85,13 @@ private[mongodb] object MongoSearchVerify {
   // Match AdmissionRead's whole _id suffix in simple collation. A prefix is not a tuple component:
   // '-' can sort before the separator '/', and therefore before the shorter account's edge.
   private def edgeKey(edge: AdmissionEdge): String = s"${accountKey(edge.account)}/${accountKey(edge.group)}"
+
+  def sources(unit: ReadUnit, after: Option[UUID]): List[SearchFill.Source] = {
+    val seek = after.fold(Filters.empty())(id => Filters.gt("_id", id.toString))
+    Sources.collection.in(unit).all(Query(seek).sorted(ContentRows.ascending).hinted(ContentRows.ascending)
+      .limited(SearchVerify.SourcePage)).iterator.map(Sources.source).map(toSource).toList
+  }
+  def source(unit: ReadUnit, id: UUID): Option[SearchFill.Source] = Sources.get(unit, id).map(toSource)
 
   private def toSource(row: StoredSource): SearchFill.Source =
     SearchFill.Source(row.id, row.owner, row.key, row.head, row.tombstone, row.published.map(_.generation))

@@ -37,16 +37,26 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
   def joined[A](unit: ReadUnit, id: UUID, index: RetrievalReads, writing: Option[WriteUnit], scope: SearchUnitsViews.Scope)(work: View => A): A = {
     val witness = MongoSearchStartup.reopenOn(unit, resolution, catalog)
     val journal = new MongoHeldPiecesJournal.Rows(unit, id)
-    scoped(new ReadingUnit(unit, id, index, witness, journal, writing, scope), writing.nonEmpty)(work)
+    scoped(new ReadingUnit(unit, id, index, witness, journal, writing.map(_ -> scope), verifying = false), writing.nonEmpty)(work)
   }
 
+  /** The verifier already confirmed the kept occurrence on this snapshot. No writer reservation or proof producer. */
+  def joinedVerifyView[A](unit: ReadUnit, id: UUID, index: RetrievalReads, witness: MongoSearchStartup.Witness)(work: View => A): A =
+    scoped(new ReadingUnit(unit, id, index, witness, new MongoHeldPiecesJournal.Rows(unit, id), None, verifying = true), false)(work)
+
   private final class ReadingUnit(unit: ReadUnit, id: UUID, index: RetrievalReads, deployment: MongoSearchStartup.Witness,
-      journal: MongoHeldPiecesJournal.Rows, writer: Option[WriteUnit], scope: SearchUnitsViews.Scope) extends View {
-    private var before = journal.get()
+      journal: MongoHeldPiecesJournal.Rows, writer: Option[(WriteUnit, SearchUnitsViews.Scope)], verifying: Boolean) extends View {
+    private var before = if (verifying) None else journal.get()
     private var payload = Option.empty[(Binding, String, Vector[RestorePiece])]
     def checkpoint(): Option[Row] = journal.get()
-    def erase(): Unit = scope.mutate { journal.erase(writer.get, before.get); before = None }
-    def save(next: Row): Unit = scope.mutate { journal.save(writer.get, before, next); before = Some(next) }
+    def erase(): Unit = {
+      val (write, scope) = writer.get
+      scope.mutate { journal.erase(write, before.get); before = None }
+    }
+    def save(next: Row): Unit = {
+      val (write, scope) = writer.get
+      scope.mutate { journal.save(write, before, next); before = Some(next) }
+    }
 
     private def authority(): Either[Subject, Bound] = Sources.get(unit, id).filterNot(_.tombstone).flatMap(s => s.published.map(s -> _)) match {
       case None => Left(Subject.Absent)
@@ -65,13 +75,13 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
           val space = need(Registry.spaces.in(unit).get(registered.space), Reason.Profile)
           val descriptor = Wire.parse(Stored(Registry.spaces.name, space).text(Registry.Descriptor))
           val original = profile(registered.profile, registered.space, descriptor, registered.policy, registered.descriptor)
-          if (original.embedding.id == deployed.embedding.id) Left(Subject.SameSpace)
+          if (!verifying && original.embedding.id == deployed.embedding.id) Left(Subject.SameSpace)
           else {
             val birth = need(MongoPublicationPieces.binding(unit, id, 1), Reason.Revision)
             val revision = need(MongoPublicationPieces.binding(unit, id, ptr.revision), Reason.Revision)
             val description = need(Content.description(unit, id, ptr.revision, None), Reason.Revision)
             val published = need(Published.get(unit, id), Reason.Coverage)
-            requireFact(published.owner == source.owner && published.generation == g.id && published.lineage == g.lineage &&
+            requireFact(published.source == id && published.owner == source.owner && published.generation == g.id && published.lineage == g.lineage &&
               published.profile == g.profile && published.revision == g.revision && published.version == g.version.getOrElse(0) &&
               published.current && !published.retired, Reason.Identity)
             val metadata = description.request.metadata
@@ -103,9 +113,14 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
         payload = Some((at.binding, at.layout, read))
         read
     }
-    def subject(): Subject = authority().fold(identity, at => {
+    def subject(): Subject = authority().fold({
+      // A publication beyond the physical evidence budget is unproved, not a bad installed header.
+      case Subject.Bad(_, Reason.Count) if verifying && index.manifestHead(id.toString).nonEmpty =>
+        throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+      case other => other
+    }, at => {
       try {
-        checkpoint().filter(r => r.omission.isEmpty && r.cursor.phase == HeldPiecesJournal.Phase.Seal &&
+        if (!verifying) checkpoint().filter(r => r.omission.isEmpty && r.cursor.phase == HeldPiecesJournal.Phase.Seal &&
           r.basis == fingerprint(at.binding, at.fixed) + at.layout).foreach { r =>
           val pieces = evidence(at)
           // On sealing a still-open proof, compare the fold to the same snapshot as the reverse inventory.
