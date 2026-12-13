@@ -18,6 +18,8 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
   protected def subject(id: String, life: Incarnation): String = s"${key(id)}/${number(life.epoch)}/"
   protected def stageKey(t: StageToken): String = subject(t.source, t.incarnation) + indexed(t.id)
   protected def descriptionKey(t: DescriptionToken): String = subject(t.source, t.incarnation) + indexed(t.request)
+  /** The key of a logical version's row, from the coordinates a reader has after a restart. */
+  protected def versionKey(source: String, life: Incarnation, version: String): String = subject(source, life) + indexed(version)
   protected def rangeKey(t: StageToken, first: Int): String = s"${stageKey(t)}/${digit(first)}"
   protected def idPrefix(t: StageToken): String = stageKey(t) + "/"
   protected def idKey(t: StageToken, id: String): String = idPrefix(t) + indexed(id)
@@ -472,7 +474,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
   private def binding(s: StageSpec, held: Option[HeldPublication]): Json = Json.obj((Vector("mode" -> s.mode.asJson,
     "rule" -> Json.fromString(s.rule.specSha256), "count" -> s.chunkCount.asJson, "digest" -> s.contentDigest.asJson,
     "owners" -> s.owners.toVector.sorted.asJson, "owner" -> s.admissionOwner.asJson) ++ held.map(h => "held" -> h.asJson))*)
-  private def versionKey(s: StageSpec): String = subject(s.source, s.incarnation) + indexed(s.version)
+  private def versionKey(s: StageSpec): String = versionKey(s.source, s.incarnation, s.version)
   def begin(s: StageSpec, observed: => Option[ManifestAuthority]): StageToken = beginAttempt(s, observed, None)
   def beginRestore(restore: RestoreSpec, observed: => Option[ManifestAuthority], proof: HeldProof): RestoreToken = {
     val held = restore.held
