@@ -2,7 +2,7 @@ package chronicle
 
 import chronicle.api.*
 import java.util.UUID
-import ponygirls.retrieval.postgres.PostgresCandidatePolicy
+import ponygirls.retrieval.postgres.{CandidateSql,PostgresCandidatePolicy}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -38,10 +38,26 @@ final class TextVectorSearchTest extends munit.FunSuite {
     * sent, with its runs of white space as one space. */
   private def vectorStatements(sent: List[String]): List[String] = sent.map(PieceStatements.text).distinct.filter(ofVectors)
   /** Whether a statement is one of those: [[vectorStatements]]' test of one statement. */
-  private def ofVectors(statement: String): Boolean = List("<=>","vector_dims","hnsw.","ch_embedding_spaces","ch.embedding","::vector","halfvec","ch_text_").exists(statement.contains)
-  /** How the count of an Archive operand's visible set is told among the statements of a list request: no builder
-    * of it is open to a suite. */
-  private val operandCount=") SELECT count(*) FROM (SELECT 1 FROM corpus c "
+  private def ofVectors(statement: String): Boolean = List("<=>","vector_dims",scanSettings,registry,"ch.embedding","::vector","halfvec","ch_text_").exists(statement.contains)
+  /** Two of the names by which a statement is one of those, and by which a case tells a statement that no builder of
+    * the product names: a statement that reads the registry's table is a read of the registry however it is worded,
+    * and a setting in pgvector's namespace is a setting of the scan. Neither is a wording of the product's.
+    *
+    * `registry`: the table of the registry of the embedding spaces. The PostgreSQL adapter has no value of this
+    * name that a suite can take: its statements write it (IndexProfiles, StoredVector), and
+    * PostgresLifecycle.requireKnownVectorForms holds it in a local value. (ChronicleKinds.Space.replaces holds the
+    * same word, as the ClickHouse design's note of what the kind is in PostgreSQL: a description, where other kinds
+    * have prose.)
+    *
+    * `scanSettings`: pgvector's namespace of the settings of its HNSW index's scan (`hnsw.ef_search`,
+    * `hnsw.max_scan_tuples`, …): the extension's name, not the product's. */
+  private val registry="ch_embedding_spaces"
+  private val scanSettings="hnsw."
+  /** The kind of a statement that a request sent and that no builder of the product names: it is told by
+    * exclusion, whatever its text, and a case says where the request sends such a statement, and how many. The
+    * count of an Archive operand's visible set is one: the product builds it and sends it in one
+    * (PostgresArchiveIndex.visibleCount), and no builder of it is open to a suite. */
+  private val unnamed="a statement that no builder names"
 
   /** A store whose configured space is of the form `text`, with the space. */
   private def text(run: (PostgresStore,StoredVector.Text) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),SpaceForm.Text) { store =>
@@ -127,7 +143,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     entries
   }
 
-  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning reads the registry of the spaces and sets the index's scan before its first leg; a search whose walk of the vector index came back short sends the walk, the count and the exact ranking, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact ranking and no walk; under a scope the scope's ranking alone; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
+  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning reads the registry of the spaces and sets the index's scan before its first leg; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place between the list's two page statements and its number, one") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
     (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
@@ -145,85 +161,110 @@ final class TextVectorSearchTest extends munit.FunSuite {
       val filtered=SearchFilter(Some("main"),None,Some("2000-01-01T00:00:00Z"),None,List("t"))
       def asked(text: String,mode: SearchMode,filter: SearchFilter): SearchQuery = SearchQuery(text,mode,filter,20,0)
       val scope=SessionScope(visible,Nil)
-      // A statement's kind is found by what the product's builders give for the search that sent it, with every
+      // A statement's kind is told by what the product's own builders give for the search that sent it, with every
       // run of white space as one space: the whole text, or for a statement that a door ends with a final select
-      // of its own the text up to that select. A setting of the index's scan is told by pgvector's prefix of its
-      // settings, a read of the registry of the spaces by the registry's table, and the count of an operand's
-      // visible set by [[operandCount]]. A statement of [[ofVectors]] that is none of a search's kinds is named
-      // by its whole text, so that no comparison passes over it.
+      // of its own the text up to that select. No wording of a statement is written here, so a statement written
+      // otherwise with the same meaning keeps its kind. A statement of [[ofVectors]] that no builder names is told
+      // by the name that brought it among them: a read of the registry of the spaces by the registry's table, a
+      // setting of the index's scan by pgvector's name of its settings (the settings that the product holds as a
+      // list are told by the list). What is none of these is [[unnamed]], whatever its text: the expectations
+      // below say where a request sends such a statement, and how many.
       val vectors=PostgresAdapter.stored(store.db,store.config)
       val module=new PieceRetrieval(store.config,budget,LexicalRanking.production)
       type Kind=(String => Boolean,String)
       def is(built: String): String => Boolean = { val whole=PieceStatements.text(built); _==whole }
       def begins(built: String): String => Boolean = { val head=PieceStatements.text(built); _.startsWith(head) }
-      /** The kinds of what `read` sent of the statements of [[ofVectors]], in the order sent; the settings of the
-        * scan that follow one another are one entry, and so are the reads of the registry. */
-      def kinds(known: List[Kind])(read: => Any): List[String] = {
+      val settings: List[Kind]=CandidateSql.configureStatements.map(setting => is(setting) -> "scan")
+      /** What `read` sent of the statements of [[ofVectors]], in the order sent, each with its kind; the settings
+        * of the scan that follow one another are one entry, and so are the reads of the registry. */
+      def sent(known: List[Kind])(read: => Any): List[(String,String)] = {
         recorded.taken()
         val _=read
         val all=recorded.taken().map(PieceStatements.text).filter(ofVectors).map { statement =>
-          if(statement.startsWith("SET LOCAL hnsw.")) "scan" else if(statement.contains("ch_embedding_spaces")) "space"
-          else known.collectFirst { case (told,kind) if told(statement) => kind }.getOrElse(s"another statement: $statement")
+          (known++settings).collectFirst { case (told,kind) if told(statement) => kind }
+            .getOrElse(if(statement.contains(registry)) "space" else if(statement.contains(scanSettings)) "scan" else unnamed) -> statement
         }
-        all.foldLeft(List.empty[String])((kept,kind) => if(Set("scan","space")(kind) && kept.headOption.contains(kind)) kept else kind::kept).reverse
+        all.foldLeft(List.empty[(String,String)])((kept,one) => if(Set("scan","space")(one._1) && kept.headOption.exists(_._1==one._1)) kept else one::kept).reverse
+      }
+      /** Holds the kinds of what `read` sent, in their order. A failure shows the beginning of each statement
+        * beside its kind: the texts are no part of what is compared. */
+      def holds(clue: String,known: List[Kind],kinds: List[String])(read: => Any): Unit = {
+        val trace=sent(known)(read)
+        val shown=trace.map((kind,statement) => s"\n  $kind: ${statement.take(240)}").mkString
+        assertEquals(trace.map(_._1),kinds,s"$clue; what was sent, a statement a line:$shown")
       }
       /** What the retrieval of pieces sends for `built` and `text`: the count, and the statement of each way, told
         * by `finished` of what the retrieval builds for the way. */
       def retrieved(built: Admission,text: PieceText,finished: SearchStatement => String => Boolean): List[Kind] =
         (is(module.count(built,vectors).sql) -> "count") :: VectorWay.values.toList.filter(way => way!=VectorWay.Scope || built.scope.isDefined).map(way => finished(module.candidates(built,text,vectors,way)) -> way.toString)
-      /** The agents' search of `q`, under the case's scope or under none: the door gives the retrieval the
-        * reader's admission and the typed text (in hybrid mode a text that is not empty has the agents' word
-        * query), and ends each statement as a page. */
+      /** The agents' search of `q`, under the case's scope or under none, by the door's own builders: the count of
+        * the admission that the door gives the retrieval, and the door's statement of each pass of the leg, through
+        * the index and exact, ended as a page. The door builds the query of a hybrid search's words itself: none is
+        * written here. Its exact pass ranks the pieces of the admitted sessions, and under a scope those of the
+        * scope's sessions.
+        *
+        * After them, for a search without words, what the retrieval builds for the same admission in each of its
+        * ways: a statement that is none of the door's passes and one of these is named by its way, so that a read
+        * which took another way than the door's pass shows which. (A search with words has no such names: the
+        * query of its words is the door's to build.) */
       def ofSearch(q: SearchQuery,scoped: Boolean): List[Kind] = {
-        val words=Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List[Sql.Param](WordRule.websearch(q.query))))
-        retrieved(search.admitted("a",q.filter,Option.when(scoped)(visible.map(_.toString).sorted.mkString("{",",","}"))),PieceText(q.mode,east,words,WordReach.Embedded,Nil),plan => is(search.pageStatement(plan,q).sql))
+        val within=Option.when(scoped)(visible.map(_.toString).sorted.mkString("{",",","}"))
+        val admission=search.admitted("a",q.filter,within)
+        val passes=LegPass.values.toList.map(pass => is(search.pageStatement(search.statement("a",q,Some(east),Some(vectors),pass,within),q).sql) -> pass.toString)
+        val ways=if(q.mode==SearchMode.Hybrid && q.query.nonEmpty) Nil
+          else retrieved(admission,PieceText(q.mode,east,None,WordReach.Embedded,Nil),plan => is(search.pageStatement(plan,q).sql)).tail.map((told,way) => told -> s"the retrieval's way $way, and no pass of the door's")
+        (is(module.count(admission,vectors).sql) -> "count") :: passes ++ ways
       }
       def found(result: SearchResult,total: Int): Unit = assertEquals(result.total,total)
+      // What a read by meaning sends before its first leg: the reads of the registry, then the scan's settings.
+      val first=List("space","scan")
       // A walk that came back short, then the count and the exact ranking.
-      val short=List("space","scan","Index","count","Sessions")
+      val short=List("Index","count","Exact")
       val (byMeaning,worded,wordless)=(asked("",SearchMode.Semantic,none),asked("needle",SearchMode.Hybrid,none),asked("",SearchMode.Hybrid,none))
-      assertEquals(kinds(ofSearch(byMeaning,false))(found(search.search("a",byMeaning,Some(east)),2)),short,"by meaning")
+      holds("by meaning",ofSearch(byMeaning,false),first++short)(found(search.search("a",byMeaning,Some(east)),2))
       val under=asked("",SearchMode.Semantic,filtered)
-      assertEquals(kinds(ofSearch(under,false))(found(search.search("a",under,Some(east)),0)),List("space","scan","count","Sessions"),"by meaning, under a filter")
-      assertEquals(kinds(ofSearch(byMeaning,true))(found(search.search("a",byMeaning,scope,Some(east),ReadBudget.unrestricted),2)),List("space","scan","Scope"),"by meaning, under a scope")
-      assertEquals(kinds(ofSearch(worded,false))(found(search.search("a",worded,Some(east)),2)),short,"hybrid, a text")
-      assertEquals(kinds(ofSearch(wordless,false))(found(search.search("a",wordless,Some(east)),2)),short,"hybrid, no text")
-      assertEquals(kinds(ofSearch(worded,false))(found(many.search("a",worded,Some(east)),2)),short,"hybrid, a text, under the ranking that withholds the forms through the index of a list's place")
-      assertEquals(kinds(ofSearch(worded,true))(found(search.search("a",worded,scope,Some(east),ReadBudget.unrestricted),2)),List("space","scan","Scope"),"hybrid, a text, under a scope")
+      holds("by meaning, under a filter",ofSearch(under,false),first++List("count","Exact"))(found(search.search("a",under,Some(east)),0))
+      holds("by meaning, under a scope",ofSearch(byMeaning,true),first++List("Exact"))(found(search.search("a",byMeaning,scope,Some(east),ReadBudget.unrestricted),2))
+      holds("hybrid, a text",ofSearch(worded,false),first++short)(found(search.search("a",worded,Some(east)),2))
+      holds("hybrid, no text",ofSearch(wordless,false),first++short)(found(search.search("a",wordless,Some(east)),2))
+      holds("hybrid, a text, under the ranking that withholds the forms through the index of a list's place",ofSearch(worded,false),first++short)(found(many.search("a",worded,Some(east)),2))
+      holds("hybrid, a text, under a scope",ofSearch(worded,true),first++List("Exact"))(found(search.search("a",worded,scope,Some(east),ReadBudget.unrestricted),2))
       // The lexical search of the empty text: one statement, and nothing of a space or of a scan.
       val empty=asked("",SearchMode.Lexical,none)
-      assertEquals(kinds(List(is(search.pageStatement(search.statement("a",empty,None,None,LegPass.Index,None),empty).sql) -> "lexical"))(found(search.search("a",empty,None),2)),List("lexical"),"lexical, the empty text")
+      holds("lexical, the empty text",List(is(search.pageStatement(search.statement("a",empty,None,None,LegPass.Index,None),empty).sql) -> "lexical"),List("lexical"))(found(search.search("a",empty,None),2))
       // The statement of before, the oracle of the suites: one statement.
       def before(q: SearchQuery): List[Kind] = {
         val meant=q.mode!=SearchMode.Lexical
         List(is(search.pageStatement(search.legacyStatement("a",q,Option.when(meant)(east),Option.when(meant)(vectors)),q).sql) -> "before")
       }
-      assertEquals(kinds(before(byMeaning))(found(search.searchLegacy("a",byMeaning,Some(east)),2)),List("space","scan","before"),"the statement of before, by meaning")
-      assertEquals(kinds(before(worded))(found(search.searchLegacy("a",worded,Some(east)),2)),List("space","scan","before"),"the statement of before, hybrid")
+      holds("the statement of before, by meaning",before(byMeaning),first++List("before"))(found(search.searchLegacy("a",byMeaning,Some(east)),2))
+      holds("the statement of before, hybrid",before(worded),first++List("before"))(found(search.searchLegacy("a",worded,Some(east)),2))
       val word=asked("needle",SearchMode.Lexical,none)
-      assertEquals(kinds(before(word))(found(search.searchLegacy("a",word,None),2)),List("before"),"the statement of before, lexical")
+      holds("the statement of before, lexical",before(word),List("before"))(found(search.searchLegacy("a",word,None),2))
       // The Archive's list: its page statement with the operand's leg through the index, the count of the
-      // operand's visible set, and the page statement once more with the operand ranked exactly.
+      // operand's visible set, and the page statement once more with the operand ranked exactly. The product's
+      // builder of a list's statement names the two page statements. The count has no builder
+      // (PostgresArchiveIndex.visibleCount builds it and sends it in one): it is the one statement of the request
+      // that no builder names, between the two page statements.
       def operands(expression: String,limit: Int): (ArchiveQuery,ParsedArchiveExpression,List[ArchiveVector]) = {
         val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true); val parsed=ArchiveExpression.parse(query.expression)
         (query,parsed,parsed.textOperands.map(ArchiveVector(_,east)))
       }
       def ofOperand(query: ArchiveQuery,parsed: ParsedArchiveExpression,texts: List[ArchiveVector]): List[Kind] = List(
         is(index.statement("a",query,parsed,texts,None,Some(vectors),Map.empty[Int,LegPass]).text) -> "operand through the index",
-        is(index.statement("a",query,parsed,texts,None,Some(vectors),Map(0 -> LegPass.Exact)).text) -> "operand exactly",
-        ((statement: String) => statement.contains(operandCount)) -> "operand's count")
-      val listed=List("space","scan","operand through the index","operand's count","operand exactly")
+        is(index.statement("a",query,parsed,texts,None,Some(vectors),Map(0 -> LegPass.Exact)).text) -> "operand exactly")
+      val listed=first++List("operand through the index",unnamed,"operand exactly")
       def list(expression: String): Unit = {
         val (query,parsed,texts)=operands(expression,100)
-        assertEquals(kinds(ofOperand(query,parsed,texts))(assertEquals(index.browse("a",query,parsed,texts).rows.size,2)),listed,s"the list of `$expression`")
+        holds(s"the list of `$expression`",ofOperand(query,parsed,texts),listed)(assertEquals(index.browse("a",query,parsed,texts).rows.size,2))
       }
       list("mode:semantic needle")
       // The Archive's search by meaning: answered by clauses, its one clause by the retrieval of pieces over the
-      // web's admission, each statement ended by the web's final select.
+      // web's admission, each statement ended by the web's final select. The kinds are the retrieval's ways.
       val (query,parsed,_)=operands("mode:semantic needle",ArchiveSearchPolicy.maximumPageSize)
       val clause=ArchiveClauses.route(query,parsed) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"`${query.expression}`: not one clause: $other") }
       val ofClause=retrieved(index.admitted("a",clause.filter),PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,Nil),plan => begins(plan.sql))
-      assertEquals(kinds(ofClause)(assertEquals(index.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted).page.rows.size,2)),short,"a search that is answered by clauses")
+      holds("a search that is answered by clauses",ofClause,first++List("Index","count","Sessions"))(assertEquals(index.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted).page.rows.size,2))
       // A hybrid operand under a restriction.
       list("project:main needle")
     }
@@ -239,15 +280,23 @@ final class TextVectorSearchTest extends munit.FunSuite {
     Using.resource(Database.withFactory(store.config,IndexProfileCatalog.current(store.config),recorded)) { db =>
       val index=new PostgresArchiveIndex(db,new PostgresArchive(db,store.config),store.config,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50))
       val query=ArchiveQuery("mode:semantic needle",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
+      val texts=parsed.textOperands.map(ArchiveVector(_,east))
       recorded.taken()
-      assertEquals(index.browse("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,east))).rows.size,2)
+      assertEquals(index.browse("a",query,parsed,texts).rows.size,2)
+      // What the request sent from the first of its statements that a builder names to the last, every statement
+      // of it. The product's builder of a list's statement names the two page statements: with the operand's leg
+      // through the space's index, and with the leg exact. The count of the leg's visible set has no builder
+      // (PostgresArchiveIndex.visibleCount builds it and sends it in one): it is told by exclusion, the one
+      // statement that no builder names, between the two, whatever its text.
+      def page(passes: Map[Int,LegPass]): String = PieceStatements.text(index.statement("a",query,parsed,texts,None,Some(space),passes).text)
+      val (through,exactly)=(page(Map.empty),page(Map(0 -> LegPass.Exact)))
+      assertNotEquals(through,exactly,"the page statement with the operand's leg exact is another than the one with the leg through the index")
+      val sent=recorded.taken().map(PieceStatements.text).map(statement => (if(statement==through) "operand through the index" else if(statement==exactly) "operand exactly" else unnamed) -> statement)
+      val named=sent.indices.filter(place => sent(place)._1!=unnamed)
+      val shown=sent.map((kind,statement) => s"\n  $kind: ${statement.take(240)}").mkString
+      assertEquals(named.headOption.toList.flatMap(from => sent.slice(from,named.last+1).map(_._1)),List("operand through the index",unnamed,"operand exactly"),
+        s"the pass through the space's index, the count, and the page once more; what was sent, a statement a line:$shown")
     }
-    // What the request sent of its operand, in order: the page statements, which have the relation of the operand's
-    // leg, and the count of the leg's visible set.
-    val leg=",a0 AS MATERIALIZED("
-    val sent=recorded.taken().map(PieceStatements.text).filter(statement => statement.contains(leg) || statement.contains(") SELECT count(*) FROM (SELECT 1 FROM corpus c "))
-    assertEquals(sent.map(statement => (statement.contains(leg),statement.contains(s"${space.vectors} v CROSS JOIN LATERAL("))),List((true,true),(false,false),(true,false)),
-      s"the pass through the space's index, the count, and the page once more:\n${sent.mkString("\n")}")
   }}
 
   test("N2, SV.R10: the rows of a leg through the index are of the sessions that the reader's search reaches and of no other: more pieces than a window holds of another owner, nearer to the query and one of them of the reader's own text, leave the reader's one piece the leg's one row; a filter and a scope each leave out a session of the reader's own with that text") { text { (store,space) =>
