@@ -61,8 +61,12 @@ private[mongodb] class ManifestArchiveMongoDoorAdapter(historicalPublications: B
     def searchRows: SearchRows = if (historicalPublications) MongoMaintenancePlant.searchRows(archive) else base.searchRows
 
     def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit =
-      if (historicalPublications) MongoMaintenancePlant.flat(archive, claim, chunks)
-      else {
+      if (historicalPublications) {
+        val generation = MongoMaintenancePlant.flat(archive, claim, chunks)
+        val outcome = publication.fill(claim.sessionId, RetrievalUnit.MaxManifestPieces)
+        MongoMaintenancePlant.assertEquals(outcome, PiecesFill.Outcome.Installed, "jobless fill of the flat predecessor")
+        MongoMaintenancePlant.searchable(archive, search, claim, generation)
+      } else {
         // Preserve the native publication, filling unchecked spans through the real jobless lane and leaving zero-piece decision fixtures unfilled.
         base.storePublication(claim, chunks)
         if (chunks.nonEmpty)
@@ -73,7 +77,7 @@ private[mongodb] class ManifestArchiveMongoDoorAdapter(historicalPublications: B
 }
 
 private[mongodb] object ManifestArchiveMongoDoorAdapter extends ManifestArchiveMongoDoorAdapter(historicalPublications = false) {
-  // Only maintenance asks to rebuild a historical flat publication rather than fill an ordinary root.
+  // Only maintenance asks to fill and rebuild a historical flat publication rather than an ordinary root.
   val maintenance: StoreAdapter = new ManifestArchiveMongoDoorAdapter(historicalPublications = true)
 
   def door(storage: MongoStorage, config: Config, profile: IndexProfile): ArchiveIndex =

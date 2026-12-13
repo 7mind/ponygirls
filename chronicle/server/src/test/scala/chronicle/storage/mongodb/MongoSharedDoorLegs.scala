@@ -27,7 +27,7 @@ private[mongodb] trait MongoSharedDoorMeasurements extends munit.FunSuite {
   }
 }
 
-private[mongodb] object MongoMaintenancePlant {
+private[mongodb] object MongoMaintenancePlant extends munit.Assertions {
   /** Unlike a user's redundant choice, this historical write explicitly advances the owner epoch while consent stays off. */
   def indexing(storage: MongoStorage, config: Config, owner: String, allowed: Boolean, epoch: Long): Unit =
     storage.writing { unit =>
@@ -44,7 +44,7 @@ private[mongodb] object MongoMaintenancePlant {
     }
 
   /** A flat compatibility publication never had a lineage. Its tags live on the generation rather than in lineage counts. */
-  def flat(storage: MongoStorage, claim: Claim, chunks: List[IndexedChunk]): Unit = {
+  def flat(storage: MongoStorage, claim: Claim, chunks: List[IndexedChunk]): UUID = {
     val id = UUID.randomUUID()
     val held = Runs.root(id)
     val generation = StoredGeneration(id, claim.sessionId, claim.profile, PassageFormat.ContextAwareProblems.toString,
@@ -68,11 +68,20 @@ private[mongodb] object MongoMaintenancePlant {
       Sources.publish(unit, source.id, Some(pointer))
       JobDocs.put(unit, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))
     }
+    id
+  }
+
+  def searchable(storage: MongoStorage, search: SearchIndex, claim: Claim, generation: UUID): Unit = {
     storage.reading { unit =>
-      val kept = GenerationDocs.get(unit, id, None)
-      Check(kept.exists(g => g.flat && g.lineageId.isEmpty) && Sources.get(unit, claim.sessionId).flatMap(_.published).contains(pointer),
-        "test", "the planted publication is not flat")
+      val kept = GenerationDocs.get(unit, generation, None)
+      assert(kept.exists(g => g.flat && g.lineageId.isEmpty), "the filled generation must still be flat")
+      assertEquals(Sources.get(unit, claim.sessionId).flatMap(_.published), Some(PublishedGeneration.Flat(generation, claim.revision)))
     }
+    val query = SearchQuery("planted", SearchMode.Lexical, SearchFilter(None, None, None, None, Nil), 10, 0)
+    val result = search.search(claim.owner, query, None)
+    val found = result.hits.map(hit => hit.session.id -> hit.session.view)
+    val expected = List(claim.sessionId -> ContentView(claim.revision, Some(generation)))
+    assertEquals((result.total, found), (1, expected), "shared lexical search before rebuild")
   }
 
   def searchRows(storage: MongoStorage): SearchRows = storage.reading { unit =>
