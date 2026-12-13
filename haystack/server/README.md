@@ -1913,14 +1913,14 @@ which read no row it did not write.
 
 **With which build.** This tool can finish a transfer of an otherwise supported pre-fence or fenced source. A source
 retired under an older unsupported service or account layout cannot resume with this tool; it can still be taken back
-as described below. An incompatible target layout still requires the build that began the transfer. A build of another age is never sent in a circle: each line below names what works with this
-binary, or the build to use. "Completed" is a run that ended; "killed" one that ended between `retire` and
+as described below. An incompatible target layout still requires the build that began the transfer. Each line below
+names what works with this binary, or the build to use. "Completed" is a run that ended; "killed" one that ended between `retire` and
 `complete`, so that neither store starts. Every line is `haystack failure stage=… code=…`, exit 1, and changes
 nothing, unless it says "goes back".
 
 | This build, compared with the one that ran `migrate-store` | State | `migrate` (and `serve`) on PostgreSQL | `migrate-store` | `revert-store` |
 |---|---|---|---|---|
-| later by a PostgreSQL migration or the account tables' version | completed | `stage=migrate code=config`, "the store was migrated to … and retired: start the server on that store, or go back with revert-store" | `stage=target code=target-complete`, "the target holds a completed migration: nothing was done" | goes back; `migrate` then brings PostgreSQL's layout up |
+| later than the source's supported PostgreSQL service or account layouts | completed | `stage=migrate code=config`, "the store was migrated to … and retired: start the server on that store, or go back with revert-store" | `stage=target code=target-complete`, "the target holds a completed migration: nothing was done" | goes back; `migrate` then brings PostgreSQL's layout up |
 | | killed | the same line (the target's own start then says that it is in the middle of a migration) | `stage=source code=source-retired`, "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it: finish the migration with the build that began it, or go back with revert-store" | goes back, as above |
 | later by the ClickHouse layout number alone | completed | the same line | `target-complete` | goes back: the target is left by this build's mark (`4/retired`) |
 | | killed | the same line; the ClickHouse store's own start prints `unknown database migration` for this build (its layout row is the earlier build's, `2/importing`): `revert-store`, or the build that began the run, is the way | `stage=target code=target-other-build`, "the target holds a migration under the layout of another build of this server: this binary does not go on with it; finish the migration with the build that began it, or go back with revert-store", before any copy | goes back, as above |
