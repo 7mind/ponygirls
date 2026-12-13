@@ -266,6 +266,16 @@ final class PostgresTransferRootTest extends munit.FunSuite {
         actual.copy(completionEvent=c.head.copy(token=Vector(0.toByte))),actual.copy(standing=TargetStanding.Complete(c.copy(handoff=Some(h.copy(transition=uuid()))))))) {
         authority(open(IO.pure(wrong)).use(_ => IO.blocking(t.write())))
       }
+      // Change each bound field consistently throughout the offered proof: checking just the UUID
+      // or comparing the retirement to the other members of the same proof is insufficient.
+      val alteredReservation = r.reservation.copy(root=PostgresTransferFenceFixture.digest("other seal"))
+      for (v <- Vector(r.verified.copy(reservation=alteredReservation),
+        r.verified.copy(readHead=r.verified.readHead.copy(token=Vector(17.toByte))),
+        r.verified.copy(verifiedHead=r.verified.verifiedHead.copy(token=Vector(18.toByte))))) {
+        val different = r.copy(reservation=v.reservation,verified=v)
+        val changed = c.copy(verified=v,retirement=different,handoff=Some(RootAuthority.handoff(b,different)))
+        authority(open(IO.pure(actual.copy(standing=TargetStanding.Complete(changed)))).use(_ => IO.blocking(t.write())))
+      }
       def neither(): Unit = {
         authority(open(local).use(_ => IO.blocking(t.write())))
         authority(serving(root,b,f.db).use(_ => IO.unit))
@@ -403,6 +413,71 @@ final class PostgresTransferRootTest extends munit.FunSuite {
         assertEquals(run(fence.standing),SourceStanding.Frozen(future.get(5,TimeUnit.SECONDS)))
         authority(serving(root,b,f.db).use(_ => IO.unit))
       }
+    }
+  }
+
+  test("a stamped offline retry requires the exact PG intent and the committed target Verified") {
+    retired { (f,root,b,fence,t,r) =>
+      val asked = r.reservation.frozen.request
+      val h = RootAuthority.handoff(b,r)
+      val stamp = root.path.resolve(".handoff-v1-"+RootAuthority.handoffDigest(b,r).hex)
+      val marker = root.path.resolve(FileLayout.Marker)
+      Files.createLink(stamp,marker)
+      authority(handoff(root,b,fence,t,r))
+      assertEquals(run(fence.rootStanding),(SourceStanding.Retired(r),None))
+      assert(Files.isSameFile(stamp,marker))
+      Files.delete(stamp)
+      run(fence.recordHandoff(b,r))
+      Files.copy(marker,stamp,java.nio.file.StandardCopyOption.COPY_ATTRIBUTES)
+      authority(handoff(root,b,fence,t,r)); assert(!Files.isSameFile(stamp,marker))
+      Files.delete(stamp)
+      // A detached Verified with only the post-Verified head substituted does not grant disk authority.
+      val wrong = r.verified.copy(verifiedHead=r.verified.verifiedHead.copy(token=Vector(77.toByte)))
+      authority(port(root.location,b,f.db,IO.pure(TargetStanding.Verified(wrong))).flatMap(_.exclusively(asked)(_.handoff(r))))
+      assert(!Files.exists(stamp,LinkOption.NOFOLLOW_LINKS)); assertEquals(run(fence.rootStanding),(SourceStanding.Retired(r),Some(RootReceipt.Handoff(h))))
+    }
+  }
+  test("an unchanged archive UUID does not admit a different reservation or a copied directory") {
+    installed { (f,root,b,_) =>
+      val other = b.copy(nonce=uuid())
+      authority(serving(root,other,f.db).use(_ => IO.unit))
+      DiskByteFixture.unbound { copy =>
+        for (name <- List(FileLayout.Marker,FileLayout.ServiceLock)) Files.copy(root.path.resolve(name),copy.path.resolve(name),java.nio.file.StandardCopyOption.COPY_ATTRIBUTES)
+        Files.createDirectory(copy.path.resolve(FileLayout.Objects),PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+        authority(serving(copy,b,f.db).use(_ => IO.unit))
+      }
+      run(serving(root,b,f.db).use(_ => IO.unit))
+    }
+  }
+  test("cancellation replays the winning disable before returning to unstamped Active") {
+    installed { (f,root,b,fence) =>
+      val asked = request(Manifest.Placement.Files(b)); run(fence.freeze(asked)); val cancel = run(fence.beginCancel(asked.id))
+      val d = negative(cancel); val neg = s"${quote(f.outside)}.negative"
+      f.db.transaction { c =>
+        Sql.exec(c,s"CREATE TABLE $neg(id uuid PRIMARY KEY,cancel uuid NOT NULL,disable uuid NOT NULL)")
+        Sql.exec(c,s"INSERT INTO $neg VALUES(?,?,?)",asked.id.value,uuid(),d.transition)
+      }
+      val peer = new PostgresTransferRoot.Target {
+        def standing(id: FreezeId): IO[TargetStanding] = IO.blocking(f.db.transaction(c => Sql.one(c,s"SELECT disable FROM $neg WHERE id=?",id.value)(r =>
+          TargetStanding.Disabled(Disabled(id,asked.successor,r.getObject(1,classOf[java.util.UUID])))).get))
+        def disable(winner: Cancelling): IO[Disabled] = IO.blocking(f.db.transaction { c =>
+          val got = Sql.one(c,s"SELECT cancel,disable FROM $neg WHERE id=?",winner.frozen.request.id.value)(r =>
+            (r.getObject(1,classOf[java.util.UUID]),r.getObject(2,classOf[java.util.UUID]))).get
+          demand(got._1 == winner.transition,Refusal.Disabled); Disabled(winner.frozen.request.id,asked.successor,got._2)
+        })
+      }
+      val port = run(PostgresTransferRoot.offline(root.location,b,f.db,stored.copy(placement=asked.placement),peer))
+      val reclaim = port.exclusively(asked)(_.reclaim(cancel,d))
+      def entries = Using.resource(Files.list(root.path))(s => s.toArray.toSet)
+      val original = entries
+      assertEquals(intercept[TransferFailure](run(reclaim)).code,Refusal.Disabled)
+      assertEquals(run(fence.rootStanding),(SourceStanding.Cancelling(cancel),None))
+      f.db.transaction(c => Sql.exec(c,s"UPDATE $neg SET cancel=?",cancel.transition))
+      val proof = run(reclaim); assertEquals(run(reclaim),proof); assertEquals(entries,original)
+      authority(serving(root,b,f.db).use(_ => IO.unit))
+      run(port.exclusively(asked)(v => v.reclaim(cancel,d).flatMap(q => fence.thaw(cancel,d,Some(q)))))
+      run(serving(root,b,f.db).use(_ => IO.blocking(f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_model_minutes WHERE false")))))
+      assertEquals(entries,original)
     }
   }
 }
