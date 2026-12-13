@@ -205,7 +205,7 @@ private[chronicle] object PostgresTransferClosureSearch {
       w.lib.address(ns,token,n)
     }
 
-    private def bindStage(w: Read,reverse: Reverse.Reader,ns: String,row: Reverse.Stage): Unit = {
+    private def bindStage(w: Read,reverse: Reverse.Reader,ns: String,row: Reverse.Stage): Boolean = {
       val p = stage(w,ns,row.at.key)
       val s = p.spec
       val source = w.need(w.source(row.source))
@@ -249,6 +249,11 @@ private[chronicle] object PostgresTransferClosureSearch {
       w.check(d.forall(x => x.source == source.id && x.epoch == row.epoch) &&
         (d.nonEmpty || row.retired && !isHead),Refusal.MissingLink)
       if (isHead) { evidence.atHead(w,ns,h.get); () }
+      val refreshed = isHead && h.exists(_.root != p.root)
+      w.check(d.forall(!_.retired) || row.retired || row.epoch < current.epoch || refreshed,Refusal.MissingLink)
+      val ownsActiveRoot = d.exists(!_.retired)
+      w.check(!ownsActiveRoot || !row.retired,Refusal.MissingLink)
+      ownsActiveRoot
     }
 
     private def bindVersion(w: Read,ns: String,row: Reverse.Version): Boolean = {
@@ -315,16 +320,20 @@ private[chronicle] object PostgresTransferClosureSearch {
       }
     }
 
-    private def stageCuts(ns: String): IO[(Long,Long)] = {
+    private final case class StageTotals(verified: Long,latest: Long,assigned: Long)
+    private def stageCuts(ns: String): IO[StageTotals] = {
       val kind = Kind.IndexInstallation
       val stages = new Stream[String,Reverse.Stage](kind,_.stages(ns,_,_),_.at)
-      def loop(total: Long,latest: Long): IO[(Long,Long)] = stages.next.flatMap {
-        case None => IO.pure(total -> latest)
+      def loop(total: StageTotals): IO[StageTotals] = stages.next.flatMap {
+        case None => IO.pure(total)
         case Some(p) =>
-          unit(kind)((w,r) => bindStage(w,r,ns,p)) *> cuts(ns,p,p.retired).flatMap(n =>
-            loop(countAdd(total,n),countAdd(latest,if (p.retired) 0L else 1L)))
+          unit(kind)((w,r) => bindStage(w,r,ns,p)).flatMap { ownsActiveRoot =>
+            // An unretired description that the stage names requires the converse assignment edge.
+            cuts(ns,p,p.retired).flatMap(n => loop(StageTotals(countAdd(total.verified,n),
+              countAdd(total.latest,if (p.retired) 0L else 1L),countAdd(total.assigned,if (ownsActiveRoot) 1L else 0L))))
+          }
       }
-      loop(0L,0L)
+      loop(StageTotals(0L,0L,0L))
     }
 
     private def ranges(ns: String,parts: Parts): IO[Unit] = {
@@ -459,7 +468,7 @@ private[chronicle] object PostgresTransferClosureSearch {
       loop(None)
     }
 
-    private def descriptions(ns: String): IO[Unit] = {
+    private def descriptions(ns: String,assigned: Long): IO[Unit] = {
       val kind = Kind.IndexInstallation
       val d = new Stream[String,Reverse.Description](kind,_.descriptions(ns,_,_),_.at)
       val pages = new Stream[Reverse.PositionKey,Reverse.PairPage](kind,_.pairPages(ns,_,_),_.at)
@@ -478,8 +487,10 @@ private[chronicle] object PostgresTransferClosureSearch {
           pages.next *> take(row.at.key,first,end.toInt,last).flatMap(x => page(row,Some(end.toInt),x))
         case _ => IO(check(previous.fold(row.retired || row.appended == 0)(_ == row.appended),Refusal.InvalidDensity,kind))
       }
-      def loop: IO[Unit] = d.next.flatMap {
-        case None => (pages.next,pairs.next).mapN((p,a) => check(p.isEmpty && a.isEmpty,Refusal.MissingLink,kind))
+      def loop(bound: Long): IO[Unit] = d.next.flatMap {
+        case None => (pages.next,pairs.next).mapN { (p,a) =>
+          check(p.isEmpty && a.isEmpty && bound == assigned,Refusal.MissingLink,kind)
+        }
         case Some(row) => unit(kind) { (w,_) =>
           val src = w.need(w.source(row.source))
           val actualLife = life(w,ns,src.id)
@@ -495,9 +506,14 @@ private[chronicle] object PostgresTransferClosureSearch {
             val stage = w.lib.stage(ns,token)
             w.check(stage.fold(row.retired)(p => p.root == row.at.key && p.spec.source == row.source.toString && p.spec.incarnation.epoch == row.epoch),Refusal.MissingLink)
           }
-        } *> page(row,None,None) *> IO.defer(loop)
+          if (!row.retired && row.assigned.nonEmpty) 1L else 0L
+        }.flatMap { n =>
+          // Each counted root points to one actual stage that names that same root. No stage can
+          // satisfy a second root. Equality thus proves inclusion in the other direction as well.
+          page(row,None,None) *> IO.defer(loop(countAdd(bound,n)))
+        }
       }
-      loop
+      loop(0L)
     }
 
     private val RegistryProfiles = "ch_index_profiles"
@@ -727,12 +743,12 @@ private[chronicle] object PostgresTransferClosureSearch {
         _ <- ranges(ns,ledger)
         _ <- partsAndPieces(ns,ledger)
         v <- stageCuts(ns)
-        _ <- verification(ns,v._1)
+        _ <- verification(ns,v.verified)
         _ <- carried(ns)
-        _ <- descriptions(ns)
+        _ <- descriptions(ns,v.assigned)
         _ <- publishedPairs(ns)
         latest <- fold(Kind.IndexInstallation,seek,_.at,0L)((w,n,row) => countAdd(n,if (bindVersion(w,ns,row)) 1L else 0L))
-        _ <- IO(check(latest == v._2,Refusal.MissingLink,Kind.IndexInstallation))
+        _ <- IO(check(latest == v.latest,Refusal.MissingLink,Kind.IndexInstallation))
         found <- headsAndLives(ns)
       } yield found
     }

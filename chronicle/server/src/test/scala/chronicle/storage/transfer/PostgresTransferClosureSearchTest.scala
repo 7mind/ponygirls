@@ -227,6 +227,31 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
     }
   }
 
+  private def openScratch(f: PostgresTransferFenceFixture.Fixture,session: java.util.UUID): ponygirls.retrieval.StageToken =
+    f.db.searchUnits.writeJoined { (_,_,p,_) =>
+      import ponygirls.retrieval.*
+      val raw = session.toString
+      val current = p.manifestRecords(None,8).find(_.source == raw).get
+      val version = s"${uuid()}.${StageProgress.Empty.digest}"
+      val authority = ManifestAuthority("fixture unfinished child",None)
+      val owners = Set("a")
+      val d = p.beginDescription(DescriptionSpec(raw,current.incarnation,DescriptionTarget.Install(version,Some(current.head),owners),
+        uuid().toString,ManifestDescription(Vector.empty,Set.empty,true,false,None),0))
+      p.beginStage(StageSpec(raw,current.incarnation,version,Some(current.head),authority,ponygirls.retrieval.lexical.LexicalRule.id,
+        current.mode,0,d,owners,Some("a"),Some(current.head.pin),StageProgress.Empty.digest,None))(Some(authority))
+    }
+
+  test("a stage cannot keep a description by naming an unassigned draft") {
+    owned { f =>
+      f.db.initialize()
+      val s = openScratch(f,publication(f).session)
+      published(f) { (fence,frozen,p) =>
+        replace(f,Library.Descriptions)(c => Sql.exec(c,s"UPDATE ${Library.Descriptions} SET assigned=NULL WHERE assigned=?",s.id))
+        refuse(Refusal.MissingLink)(checked(f,fence,frozen,p))
+      }
+    }
+  }
+
   private final case class Carry(source: java.util.UUID,donor: String,child: String)
   private def carry(f: PostgresTransferFenceFixture.Fixture, pinDonor: Boolean): Carry = {
     val settings = f.config.copy(indexing=f.config.indexing.copy(incrementalPublication=true,metadataHorizonWindows=PiecesCarryFixture.Horizon))
@@ -243,18 +268,7 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
     val horizon = PiecesCarryFixture.Horizon
     assert(archive.publishProblems(first,new PiecesCarryFixture.Rows(first,None,24,Vector(0,4,8,12,16,20),Vector(0 until 24),vector,horizon,true)))
     val donor = token
-    if (pinDonor) f.db.searchUnits.writeJoined { (_,_,p,_) =>
-      import ponygirls.retrieval.*
-      val raw = session.toString
-      val current = p.manifestRecords(None,8).find(_.source == raw).get
-      val version = s"${uuid()}.${StageProgress.Empty.digest}"
-      val authority = ManifestAuthority("fixture unfinished child",None)
-      val owners = Set("a")
-      val d = p.beginDescription(DescriptionSpec(raw,current.incarnation,DescriptionTarget.Install(version,Some(current.head),owners),
-        uuid().toString,ManifestDescription(Vector.empty,Set.empty,true,false,None),0))
-      p.beginStage(StageSpec(raw,current.incarnation,version,Some(current.head),authority,ponygirls.retrieval.lexical.LexicalRule.id,
-        current.mode,0,d,owners,Some("a"),Some(current.head.pin),StageProgress.Empty.digest,None))(Some(authority))
-    }
+    if (pinDonor) openScratch(f,session)
     archive.ingest("a",PublicationFixtures.request(PublicationFixtures.dense(30),Some(root.source),1))
     val next = claim()
     val parent = archive.publicationParent(next).get
