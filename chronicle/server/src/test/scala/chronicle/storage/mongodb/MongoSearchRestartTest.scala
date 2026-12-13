@@ -79,12 +79,13 @@ final class MongoSearchRestartTest extends munit.FunSuite {
         assertEquals(runtime.read(_.head), bareHead + 1L)
         assertEquals(runtime.read(ledger.current), Some(installed.adoption))
         val coldLayouts = fixture.db.rows(MongoRetrieval.Layouts).toSet
+        assertEquals(coldLayouts.size, 3, "layout and both rules are installed before first use")
         val received = first.storage.ingest(Owner, input)
         val claim = first.storage.claim(Set(settings.profile), ClaimScope.Owner(Owner), 300).get
         assertEquals(claim.jobId, received.jobId)
         assert(first.storage.publishProblems(claim, rows(claim, 1, List(1.0, 0.0, 0.0))))
-        assertEquals((fixture.db.rows(MongoRetrieval.Layouts).toSet -- coldLayouts).size, 2,
-          "real ingest and publication, not startup, bound the two namespaces")
+        assertEquals(fixture.db.rows(MongoRetrieval.Layouts).toSet, coldLayouts,
+          "ingest and publication reuse the installed rules")
         val published = first.storage.session(Owner, received.sessionId).view.generationId.get
         val preference = first.storage.accounts.write(_.accounts.indexing(IndexingService.Chronicle, settings.indexingPolicy)
           .setChoice(Owner, IndexingChoice.Disable))
