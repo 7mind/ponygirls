@@ -360,7 +360,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     assertEquals(store.search.search("c",semantic,Some(east)).hits.map(_.session.id),List(foreign))
   }}
 
-  test("SV.R10: the predicate stands before the limit: an entry's pieces that the reader's filter leaves out take no place of its pieces that the filter admits: of one text of an owner in two sessions of two projects, as many pieces in each as a window holds, a filter by the project of the session that is later in the order of ties leaves the leg that session's pieces, all of them and in that order") { text { (store,space) =>
+  test("SV.R10: the predicate stands before the limit: an entry's pieces that the reader's filter leaves out take no place of its pieces that the filter admits: of one text of an owner in two sessions of two projects, as many pieces in each as a window holds, a filter by the project of the session that is later in the order of ties leaves the leg that session's pieces, all of them: by meaning alone in that order, and in hybrid mode, where the leg's rows are a join's and have no order of their own, as a set") { text { (store,space) =>
     val each=SearchPolicy.candidatesPerLeg
     // Two sessions of owner a in two projects, each with a window's number of pieces of the one text: one entry of
     // the space's index, of twice as many pieces as the leg's limit.
@@ -383,7 +383,13 @@ final class TextVectorSearchTest extends munit.FunSuite {
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
       val held=window(store,"a",meaning(mode,none.copy(project=Some(projects(later)))),east,None)
       assertEquals(held.size,each,s"$mode: the leg's rows are as many as the filter admits of the entry's pieces, up to the limit")
-      assertEquals(held,admitted,s"$mode: every row is of the session that the filter admits, in the order of ties, and none of the other")
+      // By meaning alone the relation that holds the leg's rows is the nearest statement itself, which orders
+      // them: they are all at one distance here, so they come in the order of ties. In hybrid mode that relation
+      // is the nearest statement joined to the words (`ann` of PieceRetrieval.candidates), and a join gives its
+      // rows in no order of its own: the rule is which pieces take the window's places. Its rows are compared as
+      // a set, which with their number says that each piece of the admitted session is there once.
+      if(mode==SearchMode.Semantic) assertEquals(held,admitted,s"$mode: every row is of the session that the filter admits, in the order of ties, and none of the other")
+      else assertEquals(held.toSet,admitted.toSet,s"$mode: the rows are the pieces of the session that the filter admits, each of them, and none of the other")
     }
     val found=store.search.search("a",meaning(SearchMode.Semantic,none.copy(project=Some(projects(later)))),Some(east))
     assertEquals((found.hits.map(_.session.id),found.total),(List(later),1))
