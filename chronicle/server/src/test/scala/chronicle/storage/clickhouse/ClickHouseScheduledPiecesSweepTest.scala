@@ -314,7 +314,15 @@ final class ClickHouseScheduledPiecesSweepTest extends munit.FunSuite {
       val after = queues(store)
       assertEquals(latest(store, ended.key), Some(ended))
       assertEquals(readPieces(store)(_.stageStatus(ended.stage.get)), stage)
-      assertEquals(refusedWire.commits.size, commits + 2)
+      val tick = refusedWire.commits.drop(commits).map(r => ponygirls.clickhouse.Sent.of(r).asInstanceOf[ponygirls.clickhouse.Sent.Commit].rows.tail.map { row =>
+        (row.hcursor.get[String]("kind").toOption.get, row.hcursor.get[String]("key").toOption.get) })
+      val (collectors, notices) = tick.partition(_.exists(_._1 == "retrieval.stage-checkpoint"))
+      val journal = ClickHousePiecesJournalRows
+      val settlement = journal.lookup(ended) + journal.key(ended.key, ended.number)
+      val subject = namespaceKey(Namespace.Pieces) + encodedKey(ended.key.session.toString) + "/"
+      assertEquals(collectors.size -> collectors.flatten.collect { case ("retrieval.stage-checkpoint", key) => key }.sorted, Namespace.values.length -> Namespace.values.map(namespaceKey).sorted.toList)
+      assert(!tick.flatten.exists((kind, key) => key.startsWith(subject) || ((kind == journal.kind.name || kind == journal.seek.name) && settlement(key))))
+      assert(notices.forall(b => b.forall((kind, _) => kind == journal.kind.name || kind == journal.seek.name) && b.exists((kind, key) => kind == journal.seek.name && key == ClickHousePiecesSweepNotices.Subject.Source(UUID.fromString(key.takeWhile(_ != '/'))).key)))
       assertEquals(after._1._1 -> after._2._1, (before._1._1 + 1L) -> (before._2._1 + 1L))
       println(s"ClickHouse joined upkeep refused at ${narrow.rows} rows, ${elapsed}ms: $before -> $after")
     }

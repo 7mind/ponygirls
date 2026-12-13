@@ -35,9 +35,9 @@ private[clickhouse] final class ClickHousePiecesSweep(storage: ClickHouseStorage
       }
     }
     try {
+      phase(openPass())
       phase(notices.receiptPass())
       phase(notices.anchorPass())
-      phase(openPass())
       failure.foreach(throw _)
     } finally running.set(false)
   } else logger.info("pieces sweep: busy=1")

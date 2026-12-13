@@ -167,7 +167,8 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     val b = w.claim(w.request(2, Some(first.source), a.revision, "next"))
     assert(w.storage.publishProblems(b, work(w, b)))
     val notice = ClickHousePiecesSweepNotices.Subject.Candidate(old)
-    val joined = joinedOn(w, engine, UnitSeam.none, f.limits)
+    val seam = new UnitGate
+    val joined = joinedOn(w, engine, seam, f.limits)
     def make() = new ClickHousePiecesSweep(joined, joined.searchUnits.get, 1, ClickHouseSweepFixture.silent)
     val sweep = make()
     sweep.pass()
@@ -176,7 +177,10 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     val pin = w.seen(old).point
     val late = ClickHouseSweepFixture.pendingFill(old, 1)
     ClickHouseSweepFixture.seed(joined, late)
-    sweep.pass()
+    val refusal = chronicle.DomainError("conflict", "fixture parks pruning after the open turn")
+    seam.before = name => if (name == ClickHousePiecesSweepNotices.ReceiptUnit) throw refusal
+    try assertEquals(intercept[chronicle.DomainError](sweep.pass()).code, refusal.code)
+    finally seam.before = _ => ()
     assertEquals(w.seen(old).history, Vector(late.retired(false)))
     assert(noticeRow(w.storage, notice).nonEmpty)
     make().pass()
@@ -374,5 +378,31 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     replace(waiting, otherRev)
     (1 to 2).foreach { _ => move(first); sweep.pass() }
     assertEquals(w.seen(detached.key).history, Vector(detached.retired(false)))
+  }
+
+  check("a persistently oversized open settlement does not starve a waiting notice") { f =>
+    val engine = f.engine()
+    val w = new World(f, engine, new UnitGate)
+    val wide = joinedOn(w, engine, UnitSeam.none, f.limits)
+    val ended = ClickHouseSweepFixture.sealedFill(wide, Key(UUID.randomUUID(), UUID.randomUUID()))
+    val first = w.request(1, None, 0, "first")
+    val a = w.claim(first)
+    assert(w.storage.publishProblems(a, work(w, a)))
+    val key = w.key(a.sessionId)
+    assertEquals(w.fill(key), PiecesFill.Outcome.Installed)
+    val b = w.claim(w.request(2, Some(first.source), a.revision, "next"))
+    assert(w.storage.publishProblems(b, work(w, b)))
+    val notice = ClickHousePiecesSweepNotices.Subject.Candidate(key)
+    assert(noticeRow(w.storage, notice).nonEmpty)
+    val pruneRows = 3 // header, receipt deletion, and notice frontier; the open settlement cannot fit
+    val cap = Engines.Units.copy(rows = pruneRows)
+    val narrow = joinedOn(w, f.engine(cap), UnitSeam.none, StorageLimits.of(Engines.config(f.db, cap)))
+    val sweep = new ClickHousePiecesSweep(narrow, narrow.searchUnits.get, 1, ClickHouseSweepFixture.silent)
+    (1 to 3).foreach { _ =>
+      assertEquals(StorageFailure.classOf(intercept[RuntimeException](sweep.pass())), Some(StorageFailureClass.UnitTooLarge))
+      assertEquals(w.seen(ended.key).history, Vector(ended))
+      assertEquals(w.seen(key).history, Vector.empty)
+      assertEquals(noticeRow(w.storage, notice), None)
+    }
   }
 }
