@@ -36,7 +36,7 @@ private[mongodb] final class MongoPiecesSwitch(storage: ClaimUnits, search: Mong
           }, () => hooks.beforeComplete(unit))
       }
     }
-  } { (key, attempt, _) =>
+  } { (key, attempt, _, _) =>
     // A snapshot can still show the old state while an unacknowledged commit is finishing. Observe through
     // a majority-committed fence, after the runtime has attempted to settle the prior writer session.
     storage.writing { unit =>
@@ -49,7 +49,7 @@ private[mongodb] final class MongoPiecesSwitch(storage: ClaimUnits, search: Mong
           val observation = PiecesSwitch.observation(key, attempt, journal, job, pointer, pieces)
           unit.admit(1, MongoAccountUnits.exclusion.entries)
           MongoAccountUnits.touchExclusion(unit)
-          observation
+          PiecesSwitch.Observed(observation, PiecesSwitch.RollbackEvidence.ExcludesPendingWriter)
         }
       }
     }
