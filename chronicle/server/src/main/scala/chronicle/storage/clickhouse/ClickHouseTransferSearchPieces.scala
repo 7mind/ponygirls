@@ -45,9 +45,13 @@ private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: Arch
   def stage(row: Record): NativeRow = ClickHouseTransferSearchPiecesRows.stage(row)
   def restore(kind: Logical, value: Json): Record = ClickHouseTransferSearchPiecesRows.restore(kind, value)
   def cost(row: Record, input: FrozenRecord): IO[Cost] = IO.delay(refuse(key(row), Refusal.NotImporting))
-  def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] = IO.defer {
+  def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] =
+    admitNamespace(source, manifest, None)
+
+  private[clickhouse] def admitNamespace(source: ExportView, manifest: SealedManifest,
+    dispatch: Option[ClickHouseTransferSearchDispatch.Census]): IO[ClickHouseTransfer.FrozenPlan] = IO.defer {
     val prices = scala.collection.mutable.Map.empty[Key, Cost]
-    ClickHouseTransferSearchPiecesPolicy.census(source, manifest, bounds) { view =>
+    ClickHouseTransferSearchPiecesPolicy.census(source, manifest, bounds, dispatch) { view =>
       all(view, Logical.Source, Vector.empty, First).foreach(r => policy.complete(view, r.asInstanceOf[Record.Source]))
       val lives = all(view, Logical.IndexExpectation, prefix, First).count {
         case e: Record.IndexExpectation => Incarnation(e.incarnation, e.live) != Incarnation.Initial
@@ -62,7 +66,7 @@ private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: Arch
           case i: Record.IndexInstallation =>
             val g = exact(view, generation(i.id.session, candidate(i.id, at)), at).asInstanceOf[Record.Generation]
             val slots = policy.slots(view, i)
-            val read = (slots :+ i).iterator.map(r => ClickHouseTransferStage.prepare(r, view.binding, _ => this).frameBytes).sum
+            val read = (slots :+ i).iterator.map(r => ClickHouseTransferStage.prepare(r, view.binding, _ => dispatch.fold[ClickHouseTransferKindSeam](this)(_.seam)).frameBytes).sum
             need(read <= bounds.bytes / 3, at, Refusal.Limit)
             promotion.price(view, i, policy.mode(view, i), seeded(i, g.id.id, g.profile, g.lineage.flatMap(_.parent)), slots)
           case o: Record.IndexOmission => priceOmission(Omissions.attempt(o))

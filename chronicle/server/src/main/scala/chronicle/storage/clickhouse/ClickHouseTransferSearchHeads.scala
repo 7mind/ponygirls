@@ -78,7 +78,11 @@ private[clickhouse] final class ClickHouseTransferSearchHeads(config: EngineConf
 
   /** The census is charged before retaining a scratch candidate. It is local to preflight and discarded
     * after deriving the exact frame proofs and per-step capacity. No payload is kept as reopen authority. */
-  def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] = IO.defer {
+  def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] =
+    admitNamespace(source, manifest, None)
+
+  private[clickhouse] def admitNamespace(source: ExportView, manifest: SealedManifest,
+    dispatch: Option[ClickHouseTransferSearchDispatch.Census]): IO[ClickHouseTransfer.FrozenPlan] = IO.defer {
     val evidence = mutable.LinkedHashMap.empty[Key, Record]
     val charged = mutable.Map.empty[Key, (Digest, Cost)]
     var room = runBounds.bytes
@@ -88,10 +92,16 @@ private[clickhouse] final class ClickHouseTransferSearchHeads(config: EngineConf
     val lifeRoom = ReadLimits.of(config.maxAnswerBytes).answerBytes.min(ClickHouseManifestReverse.MaxPageBytes)
     need(focus(Logical.IndexExpectation), lifeRoom > 0L, Refusal.Limit)
     def scan(kind: Logical)(each: Record => IO[Unit]): IO[Unit] = {
+      val summary = dispatch.map(_ => new KindAccumulator(kind))
       def at(after: Option[Cursor]): IO[Unit] = IO.defer {
         source.page(kind, after).flatMap { page =>
-          IO(page.check(kind, after, source.witness.snapshot, runBounds)) *> page.records.traverse_(each) *>
-            page.next.fold(IO.unit)(next => at(Some(next)))
+          IO {
+            page.check(kind, after, source.witness.snapshot, runBounds)
+            summary.foreach { acc =>
+              page.records.foreach(acc.add)
+              if (page.next.isEmpty) need(Key(kind, Vector.empty), acc.finish() == manifest.kinds(kind.ordinal), Refusal.ManifestMismatch)
+            }
+          } *> page.records.traverse_(each) *> page.next.fold(IO.unit)(next => at(Some(next)))
         }
       }
       at(None)
@@ -101,9 +111,11 @@ private[clickhouse] final class ClickHouseTransferSearchHeads(config: EngineConf
       val k = key(row)
       val wire = encode(row).size.toLong
       need(k, wire <= (room - ScratchRoom) / CensusCopies, Refusal.Limit)
+      val size = wire * CensusCopies + ScratchRoom
+      dispatch.foreach(_.charge(k, size))
       admissible(row)
       need(k, evidence.put(k, row).isEmpty, Refusal.Duplicate)
-      room -= wire * CensusCopies + ScratchRoom
+      room -= size
     }
     def prove(s: Record.Source): IO[Unit] = IO.defer {
       import ClickHouseTransferRows.pack
@@ -117,6 +129,7 @@ private[clickhouse] final class ClickHouseTransferSearchHeads(config: EngineConf
         need(key(row), work <= runBounds.bytes, Refusal.Limit)
       }
       def parent(r: Record): Unit = priceRead(r, ClickHouseTransferArchiveImportFrames.stage(r))
+      def search(r: Record): Unit = priceRead(r, dispatch.fold(stage(r))(_.seam.stage(r)))
       parent(s)
       val k = expectationKey(s.session)
       sources += 1
@@ -135,7 +148,7 @@ private[clickhouse] final class ClickHouseTransferSearchHeads(config: EngineConf
             lifeBytes += LifeRowCharge
             need(k, lives <= ClickHouseManifestReverse.MaxPageRows && lifeBytes <= lifeRoom, Refusal.Limit)
           }
-          priceRead(r, stage(r))
+          search(r)
           save(r, products.cost(r))
         }
         named.foreach { id =>
@@ -144,19 +157,21 @@ private[clickhouse] final class ClickHouseTransferSearchHeads(config: EngineConf
           val (req, p) = projection.getOrElse(refuse(at, Refusal.MissingLink))
           need(at, installation.incarnation == life.epoch, Refusal.MissingLink)
           proveInstallation(installation, p)
-          priceRead(installation, stage(installation))
+          search(installation)
           p.chunks.zipWithIndex.foreach { (chunk, slot) =>
             val k = slotKey(id, slot, chunk.id)
             val row = evidence.remove(k).getOrElse(refuse(k, Refusal.InvalidDensity)).asInstanceOf[Record.IndexPiece]
             provePiece(row, installation, p)
-            priceRead(row, stage(row))
+            search(row)
             save(row, noCost)
           }
           save(installation, products.cost(installation, p, req, runBounds))
         }
       }
     }
-    kinds.toVector.sortBy(_.id).traverse_(k => scan(k)(r => IO(retain(r)))) *> scan(Logical.Source) {
+    kinds.toVector.sortBy(_.id).traverse_(k => scan(k)(r => IO {
+      if (dispatch.forall(_.keeps(r))) retain(r)
+    })) *> scan(Logical.Source) {
       case s: Record.Source => prove(s)
       case r => IO(refuse(key(r), Refusal.InvalidRecord))
     } *> IO {
