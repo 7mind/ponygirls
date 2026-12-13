@@ -172,7 +172,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
       if(before.nonEmpty) after=Some(observe(s,id) -> out)
       out
     } catch {
-      case e: DomainError if e.code=="stale-publication" => Stale
+      case e: DomainError if e.code=="stale-publication" && e.getSuppressed.isEmpty => Stale
       case NonFatal(e) if before.nonEmpty && StorageFailure.classOf(e).exists(k => k==StorageFailureClass.OutcomeUnknown || k==StorageFailureClass.Unavailable) =>
         var compared=false
         var nextPage=Option.empty[Row]
