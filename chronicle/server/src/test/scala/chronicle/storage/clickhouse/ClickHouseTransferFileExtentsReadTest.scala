@@ -86,7 +86,10 @@ final class ClickHouseTransferFileExtentsReadTest extends munit.FunSuite with Cl
     val base = "\"base 😀\"\n"
     val start = utf8(base).size
     val size = MaxFileBytes.toInt
-    val delta = "\"" + ("x" * (size - start - 3)) + "\"\n"
+    val bucket = RawFiles.BucketBytes
+    val marker = "0123456789ABCDEF"
+    val leading = bucket.toInt - start - 1 - 7
+    val delta = "\"" + ("x" * leading) + marker + ("y" * (size - start - 3 - leading - marker.length)) + "\"\n"
     val files = base + delta
     val (binding, stale, empty, original, grown, over, objects) = Using.resource(diskSelection(directory)) { selection =>
       val storage = open(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)
@@ -125,7 +128,6 @@ final class ClickHouseTransferFileExtentsReadTest extends munit.FunSuite with Cl
         s"${observed.reads.map(_._3.toLong).sum} requested disk bytes including $probes one-byte end probes, ${(System.nanoTime() - before._4) / 1000000} ms")
 
       observed.reads = Vector.empty
-      val bucket = RawFiles.BucketBytes
       val lower = bucket - 5L
       assertEquals(read(reader.fileWindow(_, at, grown, lower, 11)), utf8(files).slice(lower.toInt, lower.toInt + 11))
       // The proof AFTER the bucket boundary starts inside the second object, not at logical file offset bucket.
