@@ -138,7 +138,9 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       }
       val ordinary=IO {
         attempts+=1
-        f.traceCarry(trace)(f.archive.publishProblems(child,offered))
+        if(attempts==1) {
+          throw ProductCall.failed[RuntimeException](run => f.traceCarry(trace)(run()))(f.archive.publishProblems(child,offered))(assert(fillDone))
+        } else f.traceCarry(trace)(f.archive.publishProblems(child,offered))
       }.handleErrorWith { failure => IO {
         assertEquals(StorageFailure.classOf(failure),Some(StorageFailureClass.ConflictWithWriter))
         assertEquals(f.job(child.jobId),JobState.Running)
@@ -256,7 +258,8 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
         assert(f.archive.publishProblems(child,rows(child,2,OrdinaryVector)))
         switched=Some((key(f,filled.session),head(f,filled.session).get))
       }
-      assertEquals(f.withFill(hooks)(f.fill(filled.session,Limit)),Stale)
+      val outcome=ProductCall.returned[Outcome](run => f.withFill(hooks)(run()))(f.fill(filled.session,Limit))(assert(switched.nonEmpty))
+      assertEquals(outcome,Stale)
       val (keyAfter,normal)=switched.get
       assertEquals(key(f,filled.session),keyAfter)
       assertEquals(head(f,filled.session),Some(normal))
@@ -288,7 +291,8 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val lines=ListBuffer.empty[String]
       var paced=0
       val fault=StorageFailure(StorageFailureClass.Fault,None,DomainError("test","walk piece failure"))
-      if(failing) hooks.beforeIndex=Some(_ => if(visits.last==ordered(1)) throw fault)
+      var events=0
+      if(failing) hooks.beforeIndex=Some(_ => if(visits.last==ordered(1)) { events+=1; throw fault })
       val lane=new SearchFillWalk.Lane {
         def preflight(): Unit = verify.preflight()
         def heads(after: Option[UUID],limit: Int): List[(SearchFill.Source,Boolean)] = verify.read { at =>
@@ -312,7 +316,7 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
         key -> value.toLong
       }.toMap
       if(failing) {
-        val observed=intercept[StorageFailure](f.withFill(hooks)(run()))
+        val observed=ProductCall.failed[StorageFailure](call => f.withFill(hooks)(call()))(run())(assertEquals(events,1))
         assert(observed eq fault)
         assert(switched)
         assertEquals(visits.toList,ordered.take(2))
@@ -371,10 +375,16 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     fixture { f =>
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
-      hooks.committed=() => if(head(f,filled.session).nonEmpty)
+      var events=0
+      hooks.committed=() => if(head(f,filled.session).nonEmpty) {
+        events+=1
         throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("commit answer lost"))
-      assertEquals(f.withFill(hooks)(f.fill(filled.session,Limit)),Installed)
-      assertEquals(hooks.observations,1)
+      }
+      val outcome=ProductCall.returned[Outcome](run => f.withFill(hooks)(run()))(f.fill(filled.session,Limit)) {
+        assertEquals(events,1)
+        assertEquals(hooks.observations,1)
+      }
+      assertEquals(outcome,Installed)
       assertEquals(unchanged(f,filled)(f.fill(filled.session,Limit)),AlreadyInstalled)
     }
   }
@@ -384,18 +394,9 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
       val supplied=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("install answer lost before commit"))
-      var fromFill=Option.empty[StorageFailure]
-      val propagated=intercept[StorageFailure] {
-        f.abortFillBeforeSubmit(hooks,supplied) {
-          val failed=intercept[StorageFailure](f.fill(filled.session,Limit))
-          fromFill=Some(failed); throw failed
-        }
-      }
-      val failed=fromFill.getOrElse(fail("the fixture did not run the failing fill"))
+      val failed=ProductCall.failed[StorageFailure](run => f.abortFillBeforeSubmit(hooks,supplied)(run()))(f.fill(filled.session,Limit))(assertEquals(hooks.observations,1))
       assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
       assert(failed.origin eq supplied)
-      assert(propagated eq failed)
-      assertEquals(hooks.observations,1)
       assertEquals(head(f,filled.session),None)
       val sealedFill=history(f,filled).last
       assertEquals(sealedFill.state,State.Sealed)
@@ -410,8 +411,10 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
       val stopped=new RuntimeException("stop between refusal and receipt")
-      hooks.committed=() => throw stopped
-      assert(intercept[RuntimeException](f.withFill(hooks)(f.fill(filled.session,0))) eq stopped)
+      var events=0
+      hooks.committed=() => { events+=1; throw stopped }
+      val failed=ProductCall.failed[RuntimeException](run => f.withFill(hooks)(run()))(f.fill(filled.session,0))(assertEquals(events,1))
+      assert(failed eq stopped)
       val omitted=history(f,filled).last
       assertEquals(omitted.reason,Some(Reason.Count))
       assertEquals(omitted.receipt,None)
@@ -431,8 +434,13 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     fixture { f =>
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
-      hooks.beforeIndex=Some(name => if(name=="createIncarnation") throw RetrievalError("conflict","unexplained fill write refusal"))
-      val failure=unchanged(f,filled)(intercept[StorageFailure](f.withFill(hooks)(f.fill(filled.session,Limit))))
+      var events=0
+      val injected=RetrievalError("conflict","unexplained fill write refusal")
+      hooks.beforeIndex=Some(name => if(name=="createIncarnation") { events+=1; throw injected })
+      val failure=unchanged(f,filled) {
+        ProductCall.failed[StorageFailure](run => f.withFill(hooks)(run()))(f.fill(filled.session,Limit))(assertEquals(events,1))
+      }
+      assert(failure.origin eq injected)
       assertEquals(failure.failureClass,StorageFailureClass.Fault)
     }
   }
@@ -505,13 +513,14 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val hooks=new PiecesFillFixture.Hooks
       val limit=if(reason==Reason.Count) 0 else Limit
       hooks.refuseLeaf=reason==Reason.Piece
-      val result=f.withFill(hooks) {
+      val result=ProductCall.returned[Outcome](run => f.withFill(hooks)(run())) {
         if(reason==Reason.Vector) {
           var answer=Option.empty[Outcome]
-          f.readWithFault(PiecesPreparationContract.ReaderFault.NonFinite) { answer=Some(f.fill(filled.session,limit)); true }
-          answer.get
+          val returned=f.readWithFault(PiecesPreparationContract.ReaderFault.NonFinite) { answer=Some(f.fill(filled.session,limit)); true }
+          assert(returned)
+          answer.getOrElse(fail("the fixture did not run the fill with non-finite vectors"))
         } else f.fill(filled.session,limit)
-      }
+      }(())
       assertEquals(result,NotIndexed(reason))
       assertEquals(head(f,filled.session),None)
       assert(f.readIndex((_,heads) => heads.manifestHead(filled.session.toString).nonEmpty))
@@ -622,8 +631,11 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val id=f.archive.ingest(Owner,request(1,None,0)).sessionId
       val c=claim(f,config)
       val trace=new Trace(PiecesCarry.WorkingSlots)
-      trace.beforeDescription=() => throw RetrievalError("conflict","synthetic description conflict at the unchanged point")
-      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(c,rows(c,2,OrdinaryVector))))
+      var events=0
+      val injected=RetrievalError("conflict","synthetic description conflict at the unchanged point")
+      trace.beforeDescription=() => { events+=1; throw injected }
+      val error=ProductCall.failed[StorageFailure](run => f.traceCarry(trace)(run()))(f.archive.publishProblems(c,rows(c,2,OrdinaryVector)))(assertEquals(events,1))
+      assert(error.origin eq injected)
       assertEquals(error.failureClass,StorageFailureClass.Fault)
       assertEquals(head(f,id),None)
     }
@@ -634,8 +646,10 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val (filled,original)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
       val interrupted=new RuntimeException("pause after seal")
-      hooks.committed=() => if(history(f,filled).lastOption.exists(_.state==State.Sealed)) throw interrupted
-      assert(intercept[RuntimeException](f.withFill(hooks)(f.fill(filled.session,Limit))) eq interrupted)
+      var events=0
+      hooks.committed=() => if(history(f,filled).lastOption.exists(_.state==State.Sealed)) { events+=1; throw interrupted }
+      val failed=ProductCall.failed[RuntimeException](run => f.withFill(hooks)(run()))(f.fill(filled.session,Limit))(assertEquals(events,1))
+      assert(failed eq interrupted)
       val sealedFill=history(f,filled).last
       assert(sealedFill.stage.nonEmpty && sealedFill.receipt.isEmpty)
       unchanged(f,filled) {
