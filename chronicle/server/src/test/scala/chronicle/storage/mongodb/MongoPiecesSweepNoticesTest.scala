@@ -243,6 +243,39 @@ final class MongoPiecesSweepNoticesTest extends munit.FunSuite {
     }
   }
 
+  test("a receipt refusal cannot take the anchor walk's turn even when both notices fit the pass budget") {
+    timed("independent anchor turn") { database =>
+      val f = new MongoPiecesUpkeepFixture(database, config)
+      val ordered = Vector.fill(2)(publishAndReplace(f)).sortBy(_.key.session.toString)
+      val first = ordered.head
+      val second = ordered.last
+      f.restart()
+      val setup = new MongoPiecesSweep(f.archive, 1)
+      val busy = StorageFailure(StorageFailureClass.ConflictWithWriter, None, new IllegalStateException("notice writer busy"))
+      def busyOn(unit: String): Unit = {
+        f.beforeCommit = (name, _) => if (name == unit) throw busy
+        try setup.pass(f.log.logger) finally f.beforeCommit = (_, _) => ()
+      }
+      busyOn(MongoPiecesSweepNotices.PruneUnit)
+      assertEquals(f.latest(first.key), Some(first))
+      assertEquals(f.latest(second.key), Some(second))
+      busyOn(MongoPiecesSweepNotices.AnchorUnit)
+      assertEquals(f.latest(first.key), Some(first))
+      assertEquals(f.latest(second.key), None)
+      assertEquals(notices(database).size, 2)
+
+      val entries = MongoPiecesJournalDocs.collection.entries + MongoPiecesSweepNotices.collection.entries
+      f.restart(UnitBounds(1, entries))
+      val sweep = new MongoPiecesSweep(f.archive, 2)
+      (1 to 4).foreach { _ =>
+        val error = intercept[Throwable](sweep.pass(f.log.logger))
+        assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.UnitTooLarge))
+      }
+      assertEquals(noticeIds(database), Set(first.key.session.toString + "/" + first.key.candidate.toString))
+      assertEquals(f.latest(first.key), Some(first))
+    }
+  }
+
   test("overlapping purge and switch notices do not strand a marker behind the purge frontier") {
     timed("overlapping purge notices") { database =>
       val f = new MongoPiecesUpkeepFixture(database, config)
