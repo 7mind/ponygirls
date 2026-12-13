@@ -49,7 +49,7 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
   }
 
   private def overCap(view: ExportView, intervals: Vector[Record]): ExportView = {
-    val source = intervals.collectFirst { case i: Record.Interval if i.segment == SegmentKind.Context => i }.get
+    val source = intervals.collect { case i: Record.Interval if i.segment == SegmentKind.Context => i }.maxBy(_.hi)
     val count = ClickHouseTransferPublicationCoreImport.CoreRows + 1
     val split = Vector.tabulate(count) { n =>
       source.copy(lo = Position(0, n.toLong), hi = if (n + 1 == count) source.hi else Position(0, n.toLong + 1))
@@ -67,6 +67,25 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
   }
 
   test("a frozen publication points to its assigned revision, not the later source head") {
+    paired(split = false) { (db, held) =>
+      val flatId = UUID.randomUUID()
+      db.transaction(c => Sql.exec(c, """INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count)
+        SELECT ?,session_id,revision,profile,'ContextAwareProblems',0 FROM ch_generations WHERE id=?""", flatId, held))
+      Some(flatId)
+    }
+  }
+
+  test("the joined importer preserves an adjacent equal-origin Context boundary") {
+    paired(split = true) { (db, held) =>
+      db.transaction(c => Sql.exec(c, """WITH r AS (DELETE FROM ch_lineage_segments WHERE lineage=? AND kind='context' AND since=0 RETURNING *)
+        INSERT INTO ch_lineage_segments(lineage,origin,kind,since,until,lo_major,lo,hi_major,hi,staged_by)
+        SELECT lineage,origin,kind,since,until,lo_major,lo,0,1,staged_by FROM r UNION ALL
+        SELECT lineage,origin,kind,since,until,0,1,hi_major,hi,staged_by FROM r""", held))
+      None
+    }
+  }
+
+  private def paired(split: Boolean)(plant: (Database, UUID) => Option[UUID]): Unit = {
     println(s"publication core pair start load=$load")
     Pair.postgres { initial =>
       val cfg = initial.copy(indexing = initial.indexing.copy(incrementalPublication = true))
@@ -82,6 +101,7 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
         pg.ingest("a", two.copy(metadata = two.metadata.copy(project = Some("new head project"), tags = List("head tag"))))
         // This fixture's job parent uses the base tree's millisecond codec. Only the owned database is changed.
         db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
+        val flat = plant(db, old.generationId.get)
         val input = Pair.inputs(cfg, db)
         val binding = input.binding
         ClickHouseFixture { fixture =>
@@ -114,6 +134,16 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
                 val g = rows(Logical.Generation).collectFirst { case g: Record.Generation if s.published.contains(g.id.id) => g }.get
                 assertEquals(g.revision, old.revision)
                 assert(g.revision < s.revision)
+                flat.foreach { id =>
+                  val pin = rows(Logical.Generation).collectFirst { case p: Record.Generation if p.id.id == id => p }.get
+                  assertEquals((pin.revision, pin.format, pin.run, pin.lineage),
+                    (old.revision, Some(chronicle.api.PassageFormat.ContextAwareProblems.toString), None, None))
+                }
+                if (split) {
+                  val lane = rows(Logical.Interval).collect { case i: Record.Interval if i.lineage == g.id.id && i.segment == SegmentKind.Context => i }
+                  val boundary = Position(0, 1L)
+                  assertEquals(lane.map(i => i.lo -> i.hi), Vector(Position(0, 0L) -> boundary, boundary -> Position(Points.Open._1, Points.Open._2)))
+                }
               }
               dark <- open.use(_.preflight(r, manifest, view)).attempt
               _ <- IO(dark match {
@@ -187,6 +217,12 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
                 val live = serving.session("a", id).view
                 assert(live.generationId.exists(g => !old.generationId.contains(g)))
                 assertEquals(pinned, Vector(c))
+                flat.foreach { id =>
+                  val pin = chronicle.api.ContentView(old.revision, Some(id))
+                  val actual = serving.pageChunks("a", first.sessionId, 0, 1, Some(pin), ReadBudget.unrestricted)
+                  assertEquals(actual.view, pin)
+                  assertEquals(actual.chunks, Nil)
+                }
               }
             } yield () }
           }.unsafeRunSync()
