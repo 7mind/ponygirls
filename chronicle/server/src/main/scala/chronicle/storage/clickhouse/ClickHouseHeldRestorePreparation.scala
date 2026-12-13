@@ -18,8 +18,11 @@ private[clickhouse] final class ClickHouseHeldRestorePreparation(storage: ClickH
 
   private val proof = new ClickHouseHeldPiecesProof(storage, units, deployed)
   private val writer = new HeldRestoreWriter(this)
-  def open(session: UUID): Outcome = expose(writer.open(session))
-  def advance(cursor: Cursor, rows: Int): Outcome = expose(writer.advance(cursor, rows))
+  private def prepare(work: => Outcome): Outcome = try expose(work) catch {
+    case e: DomainError if e.code == "stale-publication" && e.getSuppressed.isEmpty => Outcome.Stale
+  }
+  def open(session: UUID): Outcome = prepare(writer.open(session))
+  def advance(cursor: Cursor, rows: Int): Outcome = prepare(writer.advance(cursor, rows))
 
   /** The successor already owns these views. The returned proof and authority thunk both expire
     * on return, even if the successor's native views remain alive. The successor owns settlement. */
@@ -74,8 +77,11 @@ private[clickhouse] final class ClickHouseHeldRestorePreparation(storage: ClickH
       // entry; steps of this writer affect only its two journals and the pieces port. Read the latter
       // from the overlay so the authorized creation can see its own new, empty life.
       val sameHead = units.readSnapshot { (now, _, _, _) => now.head == openingHead }
-      if (!sameHead) Subject.Absent
-      else if (successor) ClickHouseHeldPiecesInventory(view, index, id, storage, deployed).subject
+      if (!sameHead) {
+        // A successor's boolean proof must deny on a moved head. An open/advance reports
+        // staleness instead: movement is not evidence that the source is missing.
+        if (successor) Subject.Absent else PublicationPieces.stale()
+      } else if (successor) ClickHouseHeldPiecesInventory(view, index, id, storage, deployed).subject
       else initial.subject match {
         case Subject.Ready(b, fixed, layout) =>
           Subject.Ready(b.copy(fence = b.fence.copy(incarnation = index.incarnation(sid), expected = index.manifestHead(sid))), fixed, layout)
@@ -123,18 +129,22 @@ private[clickhouse] final class ClickHouseHeldRestorePreparation(storage: ClickH
     val key = PiecesPreparationJournal.Key(id, subject.binding.source.generation)
     val ordinary = ClickHousePiecesJournal.read(view).history(key)
     val entry = if (restoreNamed) ClickHouseHeldRestoreJournal.readEntry(view, id) else None
-    val restore = entry.map { raw =>
+    val restore = entry.flatMap { raw =>
       val row = ClickHouseHeldRestoreRows.current(id, raw)
-      val target = row.effective.target
-      val anchor = ClickHouseHeldRestoreJournal.read(view, id).anchor(target.incarnation, target.version)
-      val status = row.stage.map { t =>
-        if (!row.ended) PortStatus.Present(index.stageStatus(t.stage))
-        else if (!settling) PortStatus.Retired
-        else try PortStatus.Present(index.stageStatus(t.stage)) catch {
-          case e: RetrievalError if e.code == "stale-claim" => PortStatus.Retired
+      // The port has no read of an unassigned description's life or committed frontier.
+      // Its journal nonce alone cannot settle a lost page reply. Do not replay a mutation to check.
+      Option.when(row.description.isEmpty || row.stage.nonEmpty) {
+        val target = row.effective.target
+        val anchor = ClickHouseHeldRestoreJournal.read(view, id).anchor(target.incarnation, target.version)
+        val status = row.stage.map { t =>
+          if (!row.ended) PortStatus.Present(index.stageStatus(t.stage))
+          else if (!settling) PortStatus.Retired
+          else try PortStatus.Present(index.stageStatus(t.stage)) catch {
+            case e: RetrievalError if e.code == "stale-claim" => PortStatus.Retired
+          }
         }
+        RestoreWitness(raw, anchor, status)
       }
-      RestoreWitness(raw, anchor, status)
     }
     Witness(subject, held, ordinary, restore)
   }
