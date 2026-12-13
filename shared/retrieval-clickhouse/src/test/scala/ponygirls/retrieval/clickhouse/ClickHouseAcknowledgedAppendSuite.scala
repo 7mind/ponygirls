@@ -221,10 +221,14 @@ final class ClickHouseAcknowledgedAppendSuite extends ServerSuite with SentState
         case List(StagedValue.Wholes(bits)) => r.copy(values = List(StagedValue.Wholes(bits.updated(0, bits.head + 1L))))
         case _ => fail("expected vector components")
       } }
+      s.intent(other)
       other.insert(changed)
       val reread = s.read(s.actual(_, vector, other.id))
       assertEquals(reread, changed)
       assertNotEquals(reread, vector.rows)
+      val beforePublication = s.read(_.head)
+      intercept[AssertionError](s.applyPlan(offer, plan, batch.updated(1, other)))
+      assertEquals(s.read(_.head), beforePublication)
       s.empty(offer)
       assertEquals(s.applyPlan(offer, plan, batch), offer.expected)
       val range = s.ranges(offer).head
