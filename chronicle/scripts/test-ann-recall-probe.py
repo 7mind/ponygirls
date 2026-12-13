@@ -26,7 +26,8 @@ DIMENSIONS = 256
 WORK_MEM = '64MB'            # the service role's, as the team deployment's
 # The accounts. READER reads its own sessions and those of the members of its group; of them MEMBER's are found,
 # DISABLED is no enabled user and UNINDEXED has turned its indexing off. STRANGER and ALONE share no group with it.
-# ALONE has one session of 60 pieces: every leg of it is short. EMPTY has no session.
+# ALONE has one session of 60 pieces: every leg of it is short (a leg in strict order gives no more than exist, and
+# may give fewer: an entry that the walk finds after a farther one is left out). EMPTY has no session.
 READER, MEMBER, STRANGER, DISABLED, UNINDEXED, ALONE, EMPTY = 'rp-alice', 'rp-bob', 'rp-carol', 'rp-dave', 'rp-erin', 'rp-zoe', 'rp-yan'
 ACCOUNTS = (READER, MEMBER, STRANGER, DISABLED, UNINDEXED, ALONE, EMPTY)
 # The role of the service, and the read-only role that the probe connects as; the cluster logs every statement of both.
@@ -41,8 +42,8 @@ EXECUTION = re.compile(r'(?:statement|execute (?!fetch from )[^:]+): (.*)', re.S
 # (PieceRetrieval.candidates), and the relation through which the probe takes the service's text (the fusion's
 # `ranked`, which has each candidate's distance).
 RETRIEVAL_INDEX, LEG_RELATION, LAST_RELATION = 'ch.session_id IN (SELECT a.id FROM admitted a)', 'ann', 'ranked'
-# A setting of the index scan, as the service and the probe send one.
-SCAN_SETTING = re.compile(r'SET LOCAL hnsw\.(\w+) = (\w+)')
+# A setting of the index scan, as the service's driver and the probe's psql send one.
+SCAN_SETTING = re.compile(r'SET LOCAL hnsw\.(\w+) = (\w+);?')
 # What a statement that reads a block range of a table has, and what one that computes a distance has.
 BLOCK_RANGE, DISTANCE = '.ctid', '<=>'
 # A word of every planted text, which nothing that the probe prints may hold.
@@ -456,6 +457,7 @@ def measure(log, name, reader, indexing, *more):
     out.unlink(missing_ok=True)
     arguments = ['measure', '--reader', reader, '--work-mem', WORK_MEM, '--out', str(out)] + (['--indexing-default', indexing] if indexing else []) + list(more)
     run, statements = probe(log, *arguments, reader=reader)
+    (DATA / f'{name}.screen').write_text(run.stdout + run.stderr)
     return run, statements, json.loads(out.read_text()) if out.exists() else None
 
 
@@ -602,8 +604,8 @@ def checked():
         run, statements, alone = measure(log, 'alone', ALONE, 'on', '--trial', '--queries', '20', '--max-short', '20')
         check(f'{label}: a trial of 20 queries is measured', run.returncode == 0 and alone is not None, f'status {run.returncode}: {run.stderr.strip()[-400:]!r}')
         held_to_ranking(label, alone, ALONE, 'on')
-        check(f'{label}: every leg has the 60 pieces and is counted short, and no block range is read for them',
-              alone is not None and alone['legRows'] == [60, 60] and alone['shortLegs'] == 20 and not any(BLOCK_RANGE in text for text in statements),
+        check(f'{label}: every leg has at most the 60 pieces and is counted short, and no block range is read for them',
+              alone is not None and 1 <= alone['legRows'][0] <= alone['legRows'][1] <= 60 and alone['shortLegs'] == 20 and not any(BLOCK_RANGE in text for text in statements),
               alone and f'rows {alone["legRows"]}, short {alone["shortLegs"]}')
         run, statements, result = measure(log, 'alone-default', ALONE, 'on', '--trial', '--queries', '20')
         refused(f'{label}: more short legs than --max-short ends the run with nothing measured', run, DATA / 'alone-default.json', 'ABORTED', '--max-short')
