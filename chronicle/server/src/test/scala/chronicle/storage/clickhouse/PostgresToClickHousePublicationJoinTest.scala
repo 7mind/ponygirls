@@ -17,7 +17,10 @@ import scala.util.Using
 import ponygirls.clickhouse.Engines
 
 final class PostgresToClickHousePublicationJoinTest extends munit.FunSuite {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // A limit of this suite's own, from its first measurements (owner decision Q600): the flat pin with 38 records
+  // completed in 186.628 s at a host load of 66 to 123, the blocked cut with 29 records in 125.307 s at 65 to 85,
+  // the exceptional tag in 10.699 s. About three times the largest; the leg's five minutes left a margin of 1.6.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(10, java.util.concurrent.TimeUnit.MINUTES)
   private val Owner = "a"
   private val FirstRevision = 1
   private val HeadRevision = FirstRevision + 1
