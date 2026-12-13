@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.{ArchiveDeclaration, Config, DomainError, EmbeddingResolution, Fixtures, IndexProfileCatalog, SearchPolicy, SessionProjection}
 import java.lang.management.ManagementFactory
+import java.nio.file.Path
 import ponygirls.mongodb.{Doc, ServerSuite}
 import ponygirls.retrieval.RetrievalLayout
 import ponygirls.retrieval.mongodb.{MongoManifestNamespaceBinding, MongoRetrieval, RetrievalLimits}
@@ -11,7 +12,7 @@ import ponygirls.retrieval.mongodb.{MongoManifestNamespaceBinding, MongoRetrieva
 final class MongoSearchReadyTest extends munit.FunSuite {
   private val config = Fixtures.config()
   private def settings(f: MongoFixture, configured: Config = config): MongoSearchReady.Settings =
-    MongoSearchReady.Settings(f.db.endpoint, configured, ServerSuite.Limits, Limits.production)
+    MongoSearchReady.Settings(f.db.endpoint, configured, ServerSuite.Limits, Limits.production, MongoSearchReady.Placement.Native)
   private def resolution(settings: MongoSearchReady.Settings): MongoSearchStartup.Resolved = {
     val saved = MongoSearchReady.saved(settings.endpoint, settings.runtime).unsafeRunSync()
     saved.resolve(EmbeddingResolution.declared(settings.config, saved.adoption))
@@ -69,6 +70,22 @@ final class MongoSearchReadyTest extends munit.FunSuite {
       val failure = MongoSearchReady.reopen(target, keep).use(_ => IO(fail("exposed a ready archive"))).attempt.unsafeRunSync()
       assertEquals(failure.left.toOption.collect { case error: DomainError => error.code }, Some("migration-required"))
       assertEquals(image(f), before)
+    }
+  }
+
+  test("selecting filesystem placement refuses both ready entrances before reservation or writes") {
+    timed("unsupported filesystem placement") { f =>
+      bare(f)
+      val target = settings(f).copy(placement = MongoSearchReady.Placement.Disk(Path.of("unused-file-root")))
+      val planned = resolution(target)
+      val before = f.collections -> image(f)
+      val started = MongoSearchReady.start(target, planned, _ => fail("reported ready"))
+      val reopened = MongoSearchReady.reopen(target, planned)
+      List(started, reopened).foreach { entrance =>
+        val refused = intercept[DomainError](entrance.use(_ => IO(fail("exposed a ready archive"))).unsafeRunSync())
+        assertEquals(refused.code, "file-placement")
+        assertEquals((f.collections, image(f)), before)
+      }
     }
   }
 }

@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.{Check, Config, DomainError, EmbeddingLedger, EmbeddingResolution, IndexProfile, IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection, Wire}
-import ponygirls.mongodb.{Doc, MongoEndpoint, MongoInventory, MongoLimits, MongoStore, ReadUnit, WriteUnit}
+import ponygirls.mongodb.{Doc, MongoEndpoint, MongoInventory, MongoLimits, MongoStore, Query, ReadUnit, WriteUnit}
 import ponygirls.retrieval.{AdoptedManifest, Adoption, RetrievalError, RetrievalLayout}
 import ponygirls.retrieval.mongodb.{MongoManifestHistory, MongoManifestLedger, MongoManifestNamespaceBinding, MongoRetrieval, RetrievalLimits}
 import scala.annotation.tailrec
@@ -104,6 +104,12 @@ private[chronicle] object MongoSearchStartup {
     next(None).map(bracket(_, 0L))
   }
 
+  private[mongodb] def requireNativePlacement(unit: ReadUnit): Unit = {
+    val identity = Query.all.projected(ContentRows.only("_id"))
+    Check(!MongoExternalFileRows.collections.exists(_.in(unit).first(identity).nonEmpty),
+      "file-placement", "MongoDB native search readiness cannot open filesystem archive data")
+  }
+
   private def checkProfile(resolution: EmbeddingResolution, profile: IndexProfile): Unit =
     Check(resolution.manifest.space == profile.embedding, "config", "the resolved embedding identity does not match the preferred profile")
 
@@ -132,6 +138,7 @@ private[chronicle] object MongoSearchStartup {
   def installing[A](unit: WriteUnit, resolved: Resolved, profile: IndexProfile)(install: => A): (A, Witness) = {
     MongoTransferJournal.guard(unit)
     Layout.require(unit)
+    requireNativePlacement(unit)
     val resolution = resolved.choice
     checkProfile(resolution, profile)
     val saved = latest(unit)
@@ -169,6 +176,7 @@ private[chronicle] object MongoSearchStartup {
     val profile = catalog.preferred
     MongoTransferJournal.guard(unit)
     Layout.require(unit)
+    requireNativePlacement(unit)
     compatible(MongoManifestNamespaceBinding.requireBound(unit, layouts(profile)))
     checkProfile(resolved.choice, profile)
     val entry = resolved.entry.filter(_ => keeps(resolved.choice)).filter(latest(unit).contains)
