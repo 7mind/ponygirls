@@ -142,7 +142,9 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
       f.verifyOwners.mutate(who) { u => u.created(group,"rollback control"); u.invited(invitation,group,Owner) }
       f.verifyOwners.mutate(Owner)(_.accepted(invitation,group))
       val control=request(1,None,0)
-      val id=active.ingest(who,control.copy(metadata=control.metadata.copy(title="Z ordinary"))).sessionId
+      // No start time: on the legacy in-memory Table every semantic window member scores alike and equal times fall to the
+      // random session id, so the control is given none and sorts after the restored session on every reader.
+      val id=active.ingest(who,control.copy(metadata=control.metadata.copy(title="Z ordinary",startedAt=None))).sessionId
       val c=active.claim(Set(a.profile),ClaimScope.Owner(who),300).get
       assertEquals(c.sessionId,id)
       assert(active.publishProblems(c,rows(c,2,List(1d,0d,0d))))
