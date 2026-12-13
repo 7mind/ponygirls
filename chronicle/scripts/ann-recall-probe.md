@@ -168,6 +168,19 @@ embedding model.
   run on another space, whose vectors are no queries of this one. `--queries-from` refuses a baseline of another form
   or another space and names both.
 
+**Which search of the service the leg is.** The service has two implementations of its session search, the one that
+`search_sessions` answers from, and a process serves one of them, chosen by its configuration when it starts:
+`search.index`, which is `legacy` where the configuration has no such key, or `shared`. **The probe's leg, in either
+stored form, is the statement of `legacy`** (`PostgresSearch`): the search that ranks through the vector index of the
+embedding space, which is the index that this probe reads. Under `search.index: "shared"` a search sends no such
+statement: it reads the shared pieces index (`PostgresManifestSearch`), exactly or, where `search.indexScan` is
+`approximate`, through a vector index of that index's own. **A deployment configured `search.index: "shared"` is not
+measured by this probe**: what the probe reports there is the recall of a leg that the deployment's searches do not
+send. The probe reads the database and not the service's configuration, so it cannot tell which of the two a
+deployment serves, and it refuses nothing for it. **Before a run, read the deployment's configuration**: the `search`
+object of the server's configuration file (no `search.index` in it: `legacy`). A server that starts under `shared`
+also says so in its log: `search index=shared indexDeadlineMs=…`.
+
 **ANN leg, in a `piece` space.** For each query, the product's first semantic pass (`LegPass.Index`), mirrored from
 `Search.statement`:
 - the per-row authorization inside the ordered index scan (`OFFSET 0`), with `Database.visible` for the reader;
@@ -200,16 +213,17 @@ the leg may find. The deployed value is the service's configuration: `defaultEna
 server's `indexingPolicy.defaultEnabled`; the NixOS module's option `indexing.defaultEnabled`), and `on` where the
 configuration states none. A `piece` run reads no such option.
 
-**The leg of a `text` space is a copy of the service's statement, of one commit.** The script names the commit
-(`SERVICE_COMMIT`), every result of the schema names it (`legOf`), and the screen shows it, so that an operator sees
-which release's leg was measured. The on-demand check `chronicle/scripts/test-ann-recall-probe.sh` holds the copy to
-what a native server sends: on an owned cluster it reads, from the cluster's log, the statement that the server sent
-for a search by meaning and the statements that the probe sent, and fails unless each of the probe's legs is the
-server's statement to the character through `ranked` and names no table after it, under the server's settings of the
-index scan. **Between runs of that check nothing notices that the two have come apart.** Before the probe is used on
-a deployment, run the check with the native server of the release that is deployed there. Where it fails at the
-leg, the service's statement has changed since `SERVICE_COMMIT`: the probe is corrected first, and measures nothing
-of that deployment until the check holds.
+**The leg of a `text` space is a copy of the service's statement under `search.index: legacy`, of one commit.** The
+script names the commit (`SERVICE_COMMIT`), every result of the schema names it (`legOf`), and the screen shows it,
+so that an operator sees which release's leg was measured. The on-demand check
+`chronicle/scripts/test-ann-recall-probe.sh` holds the copy to what a native server sends under that setting (the
+check's server is given no `search.index`): on an owned cluster it reads, from the cluster's log, the statement that
+the server sent for a search by meaning and the statements that the probe sent, and fails unless each of the probe's
+legs is the server's statement to the character through `ranked` and names no table after it, under the server's
+settings of the index scan. **Between runs of that check nothing notices that the two have come apart.** Before the
+probe is used on a deployment, run the check with the native server of the release that is deployed there. Where it
+fails at the leg, the service's statement has changed since `SERVICE_COMMIT`: the probe is corrected first, and
+measures nothing of that deployment until the check holds.
 
 **GUCs** (`CandidateSql.configureStatements` and the first pass's scan budget):
 - `hnsw.iterative_scan = strict_order`;
@@ -333,7 +347,9 @@ of an owner's indexing that it was told (`indexingDefault`), the admitted sessio
 
 ## How to run it
 Run it from a host with read-only database access to the Chronicle database. Use the account whose sessions are searched
-(production: the owner of the sessions), and the same seed every time.
+(production: the owner of the sessions), and the same seed every time. First read the deployment's `search.index`:
+where it is `shared`, this probe does not measure the deployment's search ("Which search of the service the leg is"
+above).
 
 ```
 # Baseline: before the L5 deployment (the pre-L5 schema is detected). Saves the query vectors: keep the file private.
