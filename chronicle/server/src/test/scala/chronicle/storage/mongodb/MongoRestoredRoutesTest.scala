@@ -93,7 +93,7 @@ final class MongoRestoredRoutesTest extends munit.FunSuite with ClauseSearchFixt
       assertEquals(taken.sessionId, control)
       val nearer = List(0d, 0d, 1d)
       assert(back.storage.publishProblems(taken, rows(taken, 2, nearer)))
-      val clause = card("mode:semantic observation OR finding", limit = 1)
+      val clause = card("mode:semantic (observation OR finding)", limit = 1)
       def offPage = searched(back.archive, clause, Owner, Map("observation" -> nearer, "finding" -> nearer))
       val healthy = offPage
       assertEquals((healthy.page.rows.map(_.head.id), healthy.page.total, healthy.page.nextCursor.nonEmpty), (List(control), 2L, true))
