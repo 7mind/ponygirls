@@ -6,6 +6,7 @@ import chronicle.PiecesPreparationJournal.*
 import chronicle.api.JobState
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Engines, Fault, FaultProxy, UnitLimits, Wire, WireAnswer, WireLost, WireRequest, WriteView}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
@@ -241,22 +242,29 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     private val first = new CompletableFuture[(Wire, WireRequest)]()
     private val discard = new CountDownLatch(1)
     private val tokens = new ConcurrentLinkedQueue[String]()
+    private val differentBlock = new AtomicBoolean(false)
     @volatile private var hold = false
     def arm(): Unit = hold = true
     private def token(request: WireRequest): String = request.query.toMap.apply("insert_deduplication_token")
     def wrap(wire: Wire): Wire = new Wire {
       def send(request: WireRequest): WireAnswer = if (hold && ClickHouseFixture.named(request) == "block") {
         tokens.add(token(request))
-        first.complete(wire -> request)
+        // The token names a slot; a different switch against the same head still uses that token.
+        if (!first.complete(wire -> request) && !java.util.Arrays.equals(first.join()._2.body, request.body))
+          differentBlock.set(true)
         discard.await(request.within.toNanos, TimeUnit.NANOSECONDS)
         throw WireLost(WireLost.Reason.Deadline)
       } else wire.send(request)
     }
     private def original = first.get(UploadHooks.patience.toSeconds, TimeUnit.SECONDS)
     def awaitOriginal(): Unit = { original; () }
+    def assertOnlyOriginalBlock(): Unit = {
+      assertEquals(tokens.asScala.toSet, Set(token(original._2)))
+      assert(!differentBlock.get(), "held requests included a different block, not just retransmissions")
+    }
     def release(): WireAnswer = {
       val (wire, request) = original
-      assertEquals(tokens.asScala.toSet, Set(token(request)))
+      assertOnlyOriginalBlock()
       wire.send(request)
     }
     def abandon(): Unit = discard.countDown()
@@ -338,16 +346,17 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   private def history(on: ClickHouseSearchUnits, key: Key): Vector[Attempt] =
     on.readSnapshot((view, _, _, _) => ClickHousePiecesJournal.read(view).history(key))
 
-  private def installed(on: ClickHouseSearchUnits, claim: Claim, key: Key): Receipt = {
+  private def installed(on: ClickHouseSearchUnits, claim: Claim, key: Key): Seen = {
     val after = seen(on, claim, key.candidate)
     val pin = after.pin.getOrElse(fail("the committed generation must have a pin"))
     val receipt = Receipt.Installed(pin)
     assertEquals((after.job, after.pointer, after.staged, after.receipt), (JobState.Complete, Some(key.candidate), false, Some(receipt)))
     assertEquals(history(on, key).flatMap(_.receipt), Vector(receipt))
-    receipt
+    after
   }
 
   test("a held switch block can land after an unknown outcome; a fresh snapshot after it lands confirms the exact receipt") {
+    val requests = new SwitchRequests
     measured("late switch landing") { fixture =>
       // The writer's reply is bounded by Short, but the table was opened with the longer server bound.
       val w = world(fixture)
@@ -356,7 +365,6 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       val attempt = prepared(w, claim, 1, omit = false)
       val before = seen(w.other, claim, attempt.key.candidate)
       val slotsBefore = slots(fixture)
-      val requests = new SwitchRequests
       val (entry, gate) = heldSwitch(fixture, requests)
       arming(gate)(requests.arm())
       val (_, pending) = UploadHooks.started("late-switch")(tried(entry.complete(claim, rows, attempt)))
@@ -367,12 +375,16 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
         assertEquals(slots(fixture), slotsBefore)
         val answer = requests.release()
         assertEquals((answer.status, answer.exceptionCode), (200, None))
-        val receipt = installed(w.other, claim, attempt.key)
-        assertEquals(history(w.other, attempt.key), Vector(attempt.copy(receipt = Some(receipt))))
-        // Abandon all other attempts. They carry the same token; once the successor is visible,
+        val after = installed(w.other, claim, attempt.key)
+        assertEquals(after.pin.map(_.version), attempt.version)
+        assertEquals(after.life, attempt.binding.indexed.get.incarnation)
+        assertEquals(history(w.other, attempt.key), Vector(attempt.copy(receipt = after.receipt)))
+        // Abandon all other attempts. They carry the same block and token; once the successor is visible,
         // the server also rejects a later evaluation against the old predecessor head.
       } finally requests.abandon()
     }
+    // Check once the writer has closed, including any requests held after release.
+    requests.assertOnlyOriginalBlock()
   }
 
   test("runtime registration loss proves the switch absent: conflict on the unchanged tuple, then one install") {
@@ -401,8 +413,8 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       assertEquals(slots(fixture), slotsBefore)
       w.switchOpened = _ => ()
       assert(w.switching.complete(claim, rows, attempt))
-      val receipt = installed(w.other, claim, attempt.key)
-      assertEquals(history(w.other, attempt.key), Vector(attempt.copy(receipt = Some(receipt))))
+      val receipt = installed(w.other, claim, attempt.key).receipt
+      assertEquals(history(w.other, attempt.key), Vector(attempt.copy(receipt = receipt)))
       assertEquals(slots(fixture), slotsBefore + 1)
     }
   }
@@ -475,7 +487,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
         val next = reclaimed.head
         assert(next.fence > claim.fence)
         val generation = w.pointer(next).getOrElse(fail("the reclaimed job did not publish"))
-        val receipt = installed(w.other, next, Key(next.sessionId, generation))
+        val receipt = installed(w.other, next, Key(next.sessionId, generation)).receipt
         assert(!worker(reopened).once.unsafeRunSync())
         assertEquals(reclaimed, Vector(next))
         // The original request now has neither its lease nor its predecessor head. Let this engine settle
@@ -484,7 +496,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
         requests.resume()
         assert(UploadHooks.outcome(pending))
         assertEquals(failureOpened.getCount, 0L)
-        assertEquals(installed(w.other, next, Key(next.sessionId, generation)), receipt)
+        assertEquals(installed(w.other, next, Key(next.sessionId, generation)).receipt, receipt)
         if (generation != key.candidate) assert(history(w.other, key).forall(_.receipt.isEmpty))
       } finally requests.resume()
     }
