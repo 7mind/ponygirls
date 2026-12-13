@@ -136,6 +136,65 @@ final class ManifestArchiveMongoDoorTest extends munit.FunSuite with ClauseSearc
     }
   }
 
+  test("a disabled reader's Archive table and statement cards have no admitted heads") {
+    ManifestArchiveMongoDoorAdapter.store(Fixtures.config()) { s =>
+      val source = head("bearing", List("copper latch"))
+      val id = publish(s, "a", source, _ => east, _ => List("generated"))
+      s.share("a", "b")
+      val fixture = new ManifestArchiveMongoFixture(s)
+      val index = ManifestArchiveMongoMeasurement.door(fixture)
+      val fields = card("tag:generated").copy(sort = ArchiveSort.Tags)
+      val words = card("mode:lexical copper")
+      assertEquals(listed(s.archiveIndex, fields, "b").rows.map(_.head.id), List(id))
+      assertEquals(searched(s.archiveIndex, words, "b").page.rows.map(_.head.id), List(id))
+
+      s.disable("b")
+      for (q <- List(fields, words)) {
+        val table = listed(index, q, "b")
+        val cards = searched(index, q, "b")
+        assertEquals((table.rows, table.total, table.nextCursor), (Nil, 0L, None))
+        assertEquals(cards, ArchiveSearchResult(table, Nil))
+      }
+      assertEquals(fixture.projection, (0, 0L))
+      assertEquals(fixture.observations, Vector.empty)
+      assertEquals(fixture.fetchedPieces, Vector.empty)
+      assertEquals(s.archiveIndex.producerSessions("b", source.source.producerSessionId, ReadBudget.unrestricted), Nil)
+      assertEquals(intercept[DomainError](searched(index, card("mode:semantic copper"), "b")).code, "unauthorized")
+    }
+  }
+
+  test("a head with maximum-width metadata lists in the table but is refused by the cards source budget") {
+    ManifestArchiveMongoDoorAdapter.store(Fixtures.config()) { s =>
+      import com.mongodb.client.model.Filters
+      import ponygirls.mongodb.Query
+      val storage = s.archive.asInstanceOf[MongoStorage]
+      val base = head("heavy", List("needle heavy"), time = Some("2026-01-01T00:00:00.123456789Z"))
+      val fieldBytes = 8192
+      val nul = "\u0000" * fieldBytes
+      val control = "\u0001" // Worst-case JSON escaping without NUL in structured fields.
+      val identity = control * 256
+      val request = base.copy(
+        source = SourceIdentity(identity, identity, SourceFormat.Historian, identity, Some(identity)),
+        metadata = base.metadata.copy(title = nul, producer = nul, project = Some(nul), gitBranch = Some(nul),
+          gitCommit = Some(nul), gitRemote = Some(nul), model = Some(nul), workdir = Some(control * fieldBytes),
+          tags = List.fill(32)(control * 128), endedAt = Some("+1000000000-12-31T23:59:59.123456789Z")))
+      val result = storage.ingest("a", request)
+      val key = Revisions.key(result.sessionId, result.revision)
+      val projectedBytes = storage.reading { unit =>
+        val row = Revisions.collection.in(unit).first(Query(Filters.eq("_id", key))
+          .projected(ContentRows.only("envelope", "last", "messages"))).get
+        ContentRows.size(row)
+      }
+      println(s"MongoDB Archive maximum-width head: $projectedBytes projected BSON bytes")
+      val q = card("")
+      val table = listed(s.archiveIndex, q)
+      assertEquals((table.rows.map(_.head.id), table.total), (List(result.sessionId), 1L))
+      val shared = intercept[DomainError](ArchiveSearchPolicy.budget(ReadBudget.unrestricted)
+        .admit(ArchiveSearchPolicy.maximumSourceBytes + 1))
+      assertEquals(intercept[DomainError](searched(s.archiveIndex, q)), shared)
+    }
+  }
+
   test("retiring the still-named publication keeps semantic standing but refuses its witness") {
     ManifestArchiveMongoDoorAdapter.store(Fixtures.config()) { s =>
       val storage = s.archive.asInstanceOf[MongoStorage]
