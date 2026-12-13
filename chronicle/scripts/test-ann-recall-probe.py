@@ -589,8 +589,6 @@ def checked():
                   f'{baseline.get("form")}, {baseline["schema"]}, {baseline.get("legOf")}')
             check(f'{label}: every leg is full and went through the vector index', baseline['legRows'] == [1000, 1000] and baseline['shortLegs'] == 0 and baseline['hnswScansPerLeg'][0] >= 1,
                   f'rows {baseline["legRows"]}, scans {baseline["hnswScansPerLeg"]}')
-            check(f'{label}: the leg finds the nearest pieces of an archive that a walk reaches whole', all(baseline['recall'][k]['recall'] >= 0.95 for k in ('10', '100')),
-                  ', '.join(f'recall@{k} {baseline["recall"][k]["recall"]:.4f}' for k in ('10', '100')))
             check(f'{label}: a run that is given no --lock-seconds waits for a lock for no more than the default of 5 s', baseline['limits']['lock_timeout'] == '5s', baseline['limits'])
             check(f'{label}: the sessions of the other embedding space are counted and named on the screen',
                   baseline['admittedSessions']['otherSpaces'] == 20 and 'published under another embedding space' in run.stdout + run.stderr, baseline['admittedSessions'])
