@@ -39,7 +39,11 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
 
   private def decision[A](work: (Connection, Schema, State) => A): IO[A] = IO.blocking(transact(work))
 
-  def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
+  def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = decision { (c,schema,state) =>
+    val closed = schema.closed(c,id).map(r => ClosedCancellation(NegativeDecision(r.cancelling,r.disabled),r.root))
+    val handoff = state.receipt.collect { case RootReceipt.Handoff(h) => h }
+    SourceTerminalEvidence(state.standing,closed,handoff)
+  }
   def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.raiseError(TransferFailure(Refusal.NotReady))
   def standing: IO[SourceStanding] = decision((_,_,state) => state.standing)
 

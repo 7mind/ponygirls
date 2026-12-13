@@ -20,12 +20,10 @@ private[chronicle] object StoreMigration {
   }
   enum Result {
     case Finished(receipt: Complete)
-    case ActiveWithTargetDisabled
     case Cancelled(receipt: ClosedCancellation)
     case CleanupIncomplete(decision: TransferTerminal, failure: CleanupFailure)
     final override def toString: String = this match {
       case Finished(_) => "Finished"
-      case ActiveWithTargetDisabled => "ActiveWithTargetDisabled"
       case Cancelled(_) => "Cancelled"
       case CleanupIncomplete(_, _) => "CleanupIncomplete"
     }
@@ -110,21 +108,53 @@ private[chronicle] final class StoreMigration(source: StoreRetirement, target: S
     case Placement.Files(binding) => proof.exists(p => p.root == binding && p.retirement == r)
   }, Refusal.RootAuthority)
   private def finished(r: Retirement, c: Complete): IO[Result] = for {
+    evidence <- source.terminalEvidence(request.id)
     _ <- IO {
       checkRetired(r)
+      demand(evidence.standing == SourceStanding.Retired(r) && evidence.cancellation.isEmpty, Refusal.WrongRetirement)
       demand(c.retirement == r && c.verified == r.verified, Refusal.WrongRetirement)
+      // c.head is the event head read from durable target state, not the current serving head.
       demand(c.head.target == r.reservation.target && c.head != r.verified.readHead && c.head != r.verified.verifiedHead,
         Refusal.TargetChanged)
       checkHandoff(r, c.handoff)
+      demand(evidence.handoff == c.handoff, Refusal.RootAuthority)
     }
-    _ <- report(Notice.CutoverComplete)
-  } yield Result.Finished(c)
+    out <- finish(TransferTerminal.Completed(c))
+  } yield out
 
-  private def cancelled: IO[Result] = report(Notice.SourceActiveTargetDisabled).as(Result.ActiveWithTargetDisabled)
+  private def cancelled(d: Disabled, issued: Option[ClosedCancellation]): IO[Result] = for {
+    _ <- IO(checkDisabled(d))
+    evidence <- source.terminalEvidence(request.id)
+    _ <- check(evidence.standing == active, Refusal.SourceChanged)
+    saved <- evidence.cancellation.fold(refuse[ClosedCancellation](Refusal.MissingTerminalEvidence))(IO.pure)
+    winner <- target.negativeDecision(request.id)
+    _ <- IO {
+      val n = saved.negative
+      checkFrozen(n.cancelling.frozen)
+      demand(winner.nonEmpty, Refusal.MissingTerminalEvidence)
+      demand(winner.contains(n) && n.disabled == d && issued.forall(_ == saved), Refusal.Disabled)
+      demand(evidence.handoff.isEmpty && (request.placement match {
+        case Placement.Store => saved.reclaim.isEmpty
+        case Placement.Files(binding) => saved.reclaim.exists(q => q.root == binding && q.cancelling == n.cancelling && q.disabled == d)
+      }), Refusal.RootAuthority)
+    }
+    out <- finish(TransferTerminal.Cancelled(saved))
+  } yield out
+
+  private def finish(decision: TransferTerminal): IO[Result] = IO.defer(source.finishPreparation(decision)).attempt.flatMap {
+    case Right(_) => decision match {
+      case TransferTerminal.Completed(c) => report(Notice.CutoverComplete).as(Result.Finished(c))
+      case TransferTerminal.Cancelled(c) => report(Notice.SourceActiveTargetDisabled).as(Result.Cancelled(c))
+    }
+    case Left(e: TransferFailure) => IO.pure(Result.CleanupIncomplete(decision, CleanupFailure(e.code)))
+    case Left(NonFatal(_)) => IO.pure(Result.CleanupIncomplete(decision, CleanupFailure(Refusal.Interrupted)))
+    case Left(fatal) => IO.raiseError(fatal)
+  }
+
   private def terminal(states: Standing, cancelling: Boolean): Option[IO[Result]] = states match {
     case (SourceStanding.Retired(r), TargetStanding.Complete(c)) if !cancelling => Some(finished(r, c))
     case (s: SourceStanding.Active, TargetStanding.Disabled(d)) =>
-      Some(check(s == active, Refusal.SourceChanged) *> IO(checkDisabled(d)) *> cancelled)
+      Some(check(s == active, Refusal.SourceChanged) *> cancelled(d, None))
     case _ => None
   }
 
@@ -389,9 +419,7 @@ private[chronicle] final class StoreMigration(source: StoreRetirement, target: S
       _ <- expectTarget(TargetStanding.Disabled(d), Refusal.Disabled)
       claim <- source.thaw(c, d, reclaimed)
       _ <- check(claim == active, Refusal.SourceChanged)
-      _ <- expectSource(active)
-      _ <- expectTarget(TargetStanding.Disabled(d), Refusal.Disabled)
-      result <- cancelled
+      result <- cancelled(d, Some(ClosedCancellation(NegativeDecision(c,d),reclaimed)))
     } yield result
   }
 }

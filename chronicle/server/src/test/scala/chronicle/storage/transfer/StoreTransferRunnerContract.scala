@@ -54,10 +54,16 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
     }
   }
   private def cancelled(s: Session, result: Result): IO[Unit] = (s.source.standing, s.standing).mapN { (source, target) =>
-    assertEquals(result, Result.ActiveWithTargetDisabled)
+    val saved = result match {
+      case Result.Cancelled(c) => c
+      case _ => fail("expected a recovered cancellation")
+    }
     assertEquals(source, s.active)
+    assertEquals(saved.negative.cancelling.frozen.request, s.request)
     target match {
-      case TargetStanding.Disabled(d) => assertEquals(d.id, s.request.id); assertEquals(d.target, s.p.targetId)
+      case TargetStanding.Disabled(d) =>
+        assertEquals(d.id, s.request.id); assertEquals(d.target, s.p.targetId)
+        assertEquals(saved.negative.disabled, d)
       case _ => fail("target was not durably disabled")
     }
   }

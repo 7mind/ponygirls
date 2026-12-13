@@ -414,9 +414,9 @@ private[chronicle] object Fixtures {
       case None => unit(work(pg == expected))
       case Some(read) => unit(needed).ifM(read.map(_ == expected),IO.pure(false)).flatMap(matches => unit(work(matches)))
     }
-    private var thawed = Option.empty[Cancelling]
+    private var thawed = Map.empty[FreezeId,ClosedCancellation]
     private var targetReservation = Option.empty[Reservation]
-    private var negatives = Map.empty[FreezeId, Disabled]
+    private var negatives = Map.empty[FreezeId, NegativeDecision]
     private var verified = Option.empty[Verified]
     private var completeReceipt = Option.empty[Complete]
     private var progress = Progress.Initial
@@ -532,7 +532,7 @@ private[chronicle] object Fixtures {
           def requireUnchanged: IO[Unit] = unit(authorizedRoot(request))
           def reclaim(c: Cancelling, d: Disabled): IO[RootReclaim] = unit {
             authorizedRoot(request)
-            demand(pg == SourceStanding.Cancelling(c) && c.frozen.request == request && negatives.get(request.id).contains(d), Refusal.RootAuthority)
+            demand(pg == SourceStanding.Cancelling(c) && c.frozen.request == request && negatives.get(request.id).contains(NegativeDecision(c,d)), Refusal.RootAuthority)
             reclaimReceipts.getOrElse((c, d), {
               val proof = RootReclaim(root, c, d, token()); reclaimReceipts += ((c, d) -> proof); proof
             })
@@ -549,14 +549,14 @@ private[chronicle] object Fixtures {
     }
 
     val source: StoreRetirement = new StoreRetirement {
-      def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
-      def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.raiseError(TransferFailure(Refusal.NotReady))
+      def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = unit(SourceTerminalEvidence(pg,thawed.get(id),handoffReceipt))
+      def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.unit // this source has no preparation directory
       def standing: IO[SourceStanding] = unit(pg)
       def freeze(request: FreezeRequest): IO[Frozen] = unit {
         demand(request.placement == seed.header.placement, Refusal.Placement)
         authorizedRoot(request)
         pg match {
-          case SourceStanding.Active(_) if !thawed.exists(_.frozen.request.id == request.id) =>
+          case SourceStanding.Active(_) if !thawed.contains(request.id) =>
             val frozen = Frozen(request, seed.header.copy(freeze = request.id.value)); pg = SourceStanding.Frozen(frozen); frozen
           case SourceStanding.Frozen(found) if found.request == request => found
           case _ => throw TransferFailure(Refusal.SourceChanged)
@@ -570,15 +570,18 @@ private[chronicle] object Fixtures {
       }}
       def thaw(c: Cancelling, disabled: Disabled, reclaim: Option[RootReclaim]): IO[SourceStanding] = unit {
         val request = c.frozen.request
-        demand(disabled.id == request.id && disabled.target == request.successor && negatives.get(request.id).contains(disabled), Refusal.Disabled)
-        if (!thawed.contains(c)) {
+        val completed = ClosedCancellation(NegativeDecision(c,disabled),reclaim)
+        demand(disabled.id == request.id && disabled.target == request.successor && negatives.get(request.id).exists(_.disabled == disabled), Refusal.Disabled)
+        if (thawed.contains(request.id))
+          demand(thawed.get(request.id).contains(completed) && pg == SourceStanding.Active(seed.header.archive), Refusal.SourceChanged)
+        else {
           demand(pg == SourceStanding.Cancelling(c), Refusal.SourceChanged)
           authorizedRoot(request)
           demand(request.placement match {
             case Placement.Store => reclaim.isEmpty
             case Placement.Files(root) => reclaim.exists(p => p.root == root && p.cancelling == c && p.disabled == disabled && reclaimReceipts.get((c, disabled)).contains(p))
           }, Refusal.RootAuthority)
-          pg = SourceStanding.Active(seed.header.archive); thawed = Some(c)
+          pg = SourceStanding.Active(seed.header.archive); thawed += request.id -> completed
         }
         pg
       }
@@ -835,9 +838,9 @@ private[chronicle] object Fixtures {
     }
 
     private final class Importer extends StoreImport {
-      def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
+      def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = unit(negatives.get(id))
       private def inspecting(freeze: Option[FreezeId]): TargetStanding = {
-        val disabled = freeze.flatMap(negatives.get).orElse(targetReservation.flatMap(r => negatives.get(r.id)))
+        val disabled = freeze.flatMap(negatives.get).orElse(targetReservation.flatMap(r => negatives.get(r.id))).map(_.disabled)
         (disabled, completeReceipt, verified, targetReservation) match {
           case (Some(d), _, _, _) => TargetStanding.Disabled(d)
           case (_, Some(c), _, _) => TargetStanding.Complete(c)
@@ -1090,14 +1093,15 @@ private[chronicle] object Fixtures {
       def disable(c: Cancelling): IO[Disabled] = atSource(SourceStanding.Cancelling(c),!negatives.contains(c.frozen.request.id)) { matches =>
         val request = c.frozen.request
         demand(request.successor == targetId, Refusal.WrongReservation)
-        negatives.getOrElse(request.id, {
-          demand(matches && completeReceipt.isEmpty &&
-            targetReservation.forall(_.frozen == c.frozen), Refusal.WrongReservation)
-          val d = Disabled(request.id, targetId, token())
-          negatives += request.id -> d
-          if (targetReservation.exists(_.id == request.id)) head = advanced
-          d
-        })
+        negatives.get(request.id) match {
+          case Some(saved) => demand(saved.cancelling == c, Refusal.WrongReservation); saved.disabled
+          case None =>
+            demand(matches && completeReceipt.isEmpty && targetReservation.forall(_.frozen == c.frozen), Refusal.WrongReservation)
+            val d = Disabled(request.id, targetId, token())
+            negatives += request.id -> NegativeDecision(c,d)
+            if (targetReservation.exists(_.id == request.id)) head = advanced
+            d
+        }
       }
       def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = unit[ExportWitness.Target] {
         val r = targetReservation.getOrElse(throw TransferFailure(Refusal.NotImporting))

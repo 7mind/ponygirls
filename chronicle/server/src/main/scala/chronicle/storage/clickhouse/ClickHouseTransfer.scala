@@ -729,7 +729,16 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       Transition(None,Digest.hash(utf8("authority-fill")),None)
     case _ => refuse(Refusal.NotImporting)
   }
-  def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = IO.raiseError(TransferFailure(Refusal.MissingTerminalEvidence))
+  def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = for {
+    endpoint <- physicalTarget
+    laid <- boundary(engine.laidOut, None)
+    // One point read: kind Negative, exact key id.value.toString, not a scan of all negatives.
+    saved <- if (laid.control && laid.incarnation) read { view => negative(view, id).map { n =>
+      check(n.cancelling.frozen.request.id == id && n.receipt.id == id &&
+        n.cancelling.frozen.request.successor == endpoint && n.receipt.target == endpoint, Refusal.Disabled)
+      NegativeDecision(n.cancelling,n.receipt)
+    }} else IO.pure(None)
+  } yield saved
   def disable(cancelling: Cancelling): IO[Disabled] = for {
     id <- physicalTarget
     _ <- IO(check(cancelling.frozen.request.successor == id, Refusal.WrongReservation))
