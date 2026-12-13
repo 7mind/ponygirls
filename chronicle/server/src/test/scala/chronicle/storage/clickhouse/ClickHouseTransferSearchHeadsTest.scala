@@ -145,16 +145,20 @@ final class ClickHouseTransferSearchHeadsTest extends ClickHouseTransferFixture 
       assertNotEquals(at.phase, Phase.Ready)
       at = run(t.fill(r, at, batches)).next
     }
+    val checkEngine = f.engine()
+    val checker = new ClickHouseTransfer(checkEngine, physical, cfg, deployment, Placement.Store, digest, digest, digest, batches,
+      Vector(new ClickHouseTransferArchiveImport(physical, cfg, batches), new ClickHouseTransferSearchHeads(cfg, batches, false)))
+    assertEquals(run(checker.journal(r)), at)
     val headBefore = head(f)
     armed.set(true)
     refused(Refusal.InvalidBytes)(run(t.fill(r, at, batches)))
     assert(substituted.get())
-    val checker = new ClickHouseTransfer(f.engine(), physical, cfg, deployment, Placement.Store, digest, digest, digest, batches,
-      Vector(new ClickHouseTransferArchiveImport(physical, cfg, batches), new ClickHouseTransferSearchHeads(cfg, batches, false)))
     assertEquals(run(checker.journal(r)), at)
     assertEquals(run(checker.committed(r, at.sequence)), None)
     assertEquals(f.db.rows("SELECT count() AS n FROM control WHERE kind='retrieval.stage-range'").head.whole("n"), 0L)
-    assertEquals(head(f), headBefore)
+    // The attempt's own intent is persisted before its INSERT; nothing else of the control moved and no head is named.
+    assert(f.db.rows(s"SELECT DISTINCT kind FROM control WHERE seq > $headBefore").map(_.text("kind")).toSet.subsetOf(Set(ClickHouseTransferRows.Intent)))
+    assertEquals(run(checkEngine.read(v => heads.adapter.reads(v).manifestHead(id.session.toString))), None)
     val spent = f.db.rows(s"SELECT DISTINCT stage FROM $table").map(_.text("stage")).toSet
     assertEquals(spent.size, 1)
 
