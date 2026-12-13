@@ -1,0 +1,180 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.storage.transfer.{Backend, FreezeId, FreezeRequest, Frozen, NativeHead, Reservation, TargetId}
+import chronicle.storage.transfer.Manifest.{Digest, Header, Placement, utf8}
+import java.time.Instant
+import java.util.UUID
+import ponygirls.clickhouse.*
+import ponygirls.retrieval.*
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+import ponygirls.retrieval.lexical.LexicalRule
+
+private[clickhouse] object CollectionCases {
+  val config: Config = ClickHouseFixture.config
+  val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
+  val profile: RetrievalProfile = SearchUnits.profile(catalog.preferred)
+  val alternate: RetrievalProfile = profile.copy(space = profile.space.copy(dimensions = profile.space.dimensions + 1))
+  val olderChronicle: StagedTable = ChronicleTables.vectors(alternate.space.dimensions)
+  val ruleKind = "retrieval.lex-rule"
+
+  def binding(namespace: String, profile: Option[RetrievalProfile]): ClickHouseRetrieval =
+    new ClickHouseRetrieval(namespace, profile, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
+
+  val pieces: ClickHouseRetrieval = binding(SessionProjection.piecesNamespace, Some(profile))
+  val heads: ClickHouseRetrieval = binding(SessionProjection.headsNamespace, None)
+  val olderManifest: StagedTable = binding(SessionProjection.piecesNamespace, Some(alternate)).tables.find(t => !pieces.tables.contains(t)).get
+
+  def inventory(fixture: ClickHouseFixture, engine: ClickHouseEngine, placement: Placement): ClickHouseCollectionInventory =
+    new ClickHouseCollectionInventory(engine, Engines.config(fixture.db, Engines.Units), catalog, placement)
+
+  def ordinary(fixture: ClickHouseFixture, engine: ClickHouseEngine): ClickHouseStorage = {
+    val storage = fixture.storage(engine, config)
+    storage.start(ArchiveDeclaration.of(config, catalog), _ => ())
+    storage
+  }
+  def prepare(fixture: ClickHouseFixture, engine: ClickHouseEngine): ClickHouseStorage = {
+    val storage = ordinary(fixture, engine)
+    engine.createTables(pieces.tables ++ heads.tables).unsafeRunSync()
+    engine.write { view =>
+      pieces.migrate(view, None)
+      heads.migrate(view, None)
+      ()
+    }.unsafeRunSync()
+    storage
+  }
+
+  def head(fixture: ClickHouseFixture): Long = fixture.db.rows("SELECT max(seq) AS h FROM control").head.whole("h")
+  def floor(fixture: ClickHouseFixture): Vector[(Long, Long, String)] =
+    fixture.db.rows("SELECT seq, n1, s2 FROM control WHERE kind = 'engine.floor' ORDER BY seq").map(r => (r.whole("seq"), r.whole("n1"), r.text("s2")))
+  def messages(fixture: ClickHouseFixture): Vector[(String, String)] =
+    fixture.db.rows(s"SELECT stage, value FROM ${ChronicleTables.Messages.name} ORDER BY stage, ordinal").map(r => r.text("stage") -> r.text("value"))
+
+  def reservation(fixture: ClickHouseFixture): Reservation = {
+    val id = FreezeId(UUID.randomUUID())
+    val uuid = fixture.db.rows("SELECT toString(uuid) AS id FROM system.databases WHERE name = currentDatabase()").head.text("id")
+    val target = TargetId(UUID.fromString(uuid), fixture.db.name, Backend.ClickHouse)
+    val digest = Digest.hash(utf8("owned fixture"))
+    val header = Header(PostgresLifecycle.searchFillSchema._2, UUID.randomUUID(), id.value, Instant.EPOCH, Placement.Store,
+      digest, digest, digest, digest)
+    Reservation(Frozen(FreezeRequest(id, target, Placement.Store), header), digest)
+  }
+}
+
+final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
+  import CollectionCases.*
+  import ClickHouseCollectionInventory.{Reason, Refused, MissingPrivileges}
+
+  private def hold(engine: ClickHouseEngine): Vector[PublishedVector] = {
+    val source = UUID.randomUUID().toString
+    val owners = Set("a")
+    val authority = Some(ManifestAuthority("held-test", Some("run")))
+    val metadata = ManifestDescription(Vector.empty, owners, eligible = true, archived = false, None)
+    val chunk = InputChunk("leaf", "held bytes", ChunkProvenance("metadata", Some("/description"), None, None))
+    val piece = RestorePiece(chunk, HeldOrdinal.Legacy(None), Some(List(1.0, 0.0, 0.0)))
+    val progress = HeldProgress.append(StageProgress.Empty, piece)
+    val origin = HeldPublication("legacy", source, Incarnation(0L, true), ManifestPin("exported", "immutable-pin"), owners, None,
+      LexicalRule.id, ManifestMode.Vectors(profile, ManifestVectorForm.Float32), progress.next, progress.digest)
+    val store = pieces.units(engine)
+    (for {
+      _ <- store.unit(_.createIncarnation(source, Incarnation.Initial)(true))
+      request <- store.unit { unit =>
+        val life = unit.incarnation(source)
+        val draft = unit.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install("held", None, owners), "held", metadata, 0))
+        RestoreSpec(StageSpec(source, life, "held", None, authority.get, LexicalRule.id, ManifestMode.WordsOnly, progress.next, draft,
+          owners, None, None, progress.digest, None), origin, "owned-export")
+      }
+      proof: HeldProof = _ == HeldAccess.Import(request)
+      token <- store.unit(_.beginRestore(request)(authority, proof))
+      _ <- store.unit(_.restorePart(token, RestorePart.Chunks(0, Vector(piece)))(authority, proof))
+      _ <- store.unit(_.sealRestore(token, progress, 0)(authority, proof))
+      pin <- store.unit(_.restore(token)(authority, proof))
+      held = origin.copy(namespace = pieces.namespace, incarnation = token.stage.incarnation, pin = pin)
+      answer <- store.read(_.publishedVectors(source, pin, 0, 1, ReadDeadline.StoreDefault)(_ == HeldAccess.Export(held)))
+    } yield answer.pieces).unsafeRunSync()
+  }
+
+  test("read-only inventory includes named Chronicle and held Manifest payloads and earlier widths") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val storage = prepare(fixture, engine)
+    storage.ingest("a", Fixtures.snapshot())
+    assertEquals(hold(engine).map(_.components), Vector(List(1.0, 0.0, 0.0)))
+    engine.createTables(List(olderChronicle, olderManifest)).unsafeRunSync()
+    val heldTable = heads.tables.find(_.name.endsWith("held_vectors")).get
+    def observed() = (head(fixture), floor(fixture), messages(fixture),
+      fixture.db.rows(s"SELECT stage, embedding FROM ${heldTable.name}").map(r => r.text("stage") -> r.wholes("embedding")))
+    val before = observed()
+    assert(before._3.nonEmpty && before._4.nonEmpty)
+    val sent = wire.requests.size
+    val found = inventory(fixture, engine, Placement.Store).read.unsafeRunSync()
+    val expected = ChronicleTables.all(List(profile.space.dimensions, alternate.space.dimensions)) ++ pieces.tables ++ heads.tables :+ olderManifest
+    assertEquals(found.staged.toSet, expected.toSet)
+    assertEquals(found.head, before._1)
+    assertEquals(observed(), before)
+    assert(!wire.requests.drop(sent).map(ClickHouseFixture.text).exists(sql =>
+      List("ALTER TABLE ", "INSERT INTO ", "CREATE TABLE ", "DROP TABLE ").exists(sql.startsWith)))
+  }}
+
+  test("an absent required table is not a whole inventory") { ClickHouseFixture { fixture =>
+    val engine = fixture.engine()
+    prepare(fixture, engine)
+    val before = head(fixture) -> floor(fixture)
+    fixture.db.command(s"DROP TABLE ${ChronicleTables.Messages.name} SYNC")
+    assertEquals(intercept[Refused](inventory(fixture, engine, Placement.Store).read.unsafeRunSync()).reason, Reason.Catalogue)
+    assertEquals(head(fixture) -> floor(fixture), before)
+  }}
+
+  test("a privilege-hidden earlier width cannot be mistaken for an empty catalogue entry") { ClickHouseFixture { fixture =>
+    val engine = fixture.engine()
+    prepare(fixture, engine)
+    engine.createTables(List(olderChronicle)).unsafeRunSync()
+    val db = fixture.db
+    val user = "inventory_test_" + UUID.randomUUID().toString.replace("-", "")
+    db.command(s"CREATE USER $user IDENTIFIED WITH no_password")
+    try {
+      val visible = "control" :: "incarnation" :: ChronicleTables.all(List(profile.space.dimensions)).map(_.name)
+      val grants = visible.map(t => s"SELECT ON ${db.name}.$t") ++ List("SELECT ON system.tables", "SELECT ON system.detached_tables",
+        "SELECT ON system.row_policies", "SHOW ROW POLICIES ON *.*")
+      db.command(s"GRANT ${grants.mkString(", ")} TO $user")
+      val settings = Engines.config(db, Engines.Units).copy(endpoint = db.endpoint.copy(user = user, passwordFile = None))
+      val before = head(fixture) -> floor(fixture)
+      val denied = ClickHouseEngine.resource(settings).use { restricted =>
+        for {
+          visible <- restricted.read(ChronicleCollectionTables.in(_, List(profile.space.dimensions)))
+          _ <- IO(assert(!visible.contains(olderChronicle)))
+          refused <- new ClickHouseCollectionInventory(restricted, settings, catalog, Placement.Store).read.attempt
+        } yield refused.swap.toOption.get.asInstanceOf[MissingPrivileges]
+      }.unsafeRunSync()
+      assertEquals(denied.missing, List(s"SHOW TABLES ON ${db.name}.*"))
+      assertEquals(head(fixture) -> floor(fixture), before)
+    } finally db.command(s"DROP USER $user")
+  }}
+
+  test("completed imported standing adds both named transfer tables; either one missing refuses") { ClickHouseFixture { fixture =>
+    import ClickHouseTransferRows.{given, *}
+    val engine = fixture.engine()
+    prepare(fixture, engine)
+    val r = reservation(fixture)
+    engine.createTables(List(AuthorityTable, FamilyTable)).unsafeRunSync()
+    // Synthetic durable transfer standing, not a transfer delivery or settlement test.
+    engine.write { view =>
+      view.put(Row(State, RunKey, "owned transfer fixture", Columns.empty))
+      view.put(verifiedRow(NativeHead(r.target, view.head, utf8(UUID.randomUUID().toString))))
+    }.unsafeRunSync()
+    engine.write { view =>
+      view.put(ClickHouseTransferRows.state(r, serving = true))
+      view.put(data(CompleteEvent, Archive, CompleteAt(UUID.randomUUID(), None)))
+    }.unsafeRunSync()
+    val read = inventory(fixture, engine, Placement.Store).read
+    val before = head(fixture) -> floor(fixture)
+    val found = read.unsafeRunSync()
+    assertEquals(found.target, r.target)
+    assertEquals(found.imported, Some(r.id))
+    assertEquals(found.staged.filter(t => t == AuthorityTable || t == FamilyTable), List(AuthorityTable, FamilyTable))
+    fixture.db.command(s"DROP TABLE ${FamilyTable.name} SYNC")
+    assertEquals(intercept[Refused](read.unsafeRunSync()).reason, Reason.Catalogue)
+    assertEquals(head(fixture) -> floor(fixture), before)
+  }}
+}
