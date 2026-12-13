@@ -28,7 +28,7 @@ private[mongodb] final class MongoPiecesSwitch(storage: ClaimUnits, search: Mong
                 MongoPiecesSweepNotices.enqueue(native, PruneKey(source.id, Some(old.generation)))
               }
               hooks.install(() => scope.mutate {
-                switching.install(claim, key, basis, generation.pieces, prepared, MongoPiecesJournal.write(native), pieces, chronicle.HeldOmissionReconcile.absent) {
+                switching.install(claim, key, basis, generation.pieces, prepared, MongoPiecesJournal.write(native), pieces, MongoHeldOmissionReconcile.reader(unit, claim.sessionId)) {
                   MongoPiecesPreparation.live(storage, unit, claim, call)
                 }
               })
