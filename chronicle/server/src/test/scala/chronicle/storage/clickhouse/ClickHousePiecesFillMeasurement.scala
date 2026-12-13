@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.PiecesFill
+import chronicle.{GenerationRows, PiecesFill}
 import java.util.concurrent.ConcurrentLinkedQueue
 import ponygirls.clickhouse.{Wire, WireAnswer, WireRequest}
 import scala.jdk.CollectionConverters.*
@@ -64,7 +64,9 @@ object ClickHousePiecesFillMeasurement {
     val block = commits.head.request.body
     val versions = new String(block, java.nio.charset.StandardCharsets.UTF_8).linesIterator.size
     require(versions == FinishRows)
-    println(s"legacy prefix: owner=$Owner / source=${key.session} / recorded stage per active (lineage=${shape.lineageRoot}, piece origin, batch)")
+    val piece = GenerationRows.Kind.Piece.sql
+    val directory = Seq(ChronicleKinds.Batch, ChronicleKinds.LSeg).map(kind => s"${kind.name}:${kind.prefix(shape.lineageRoot, piece)}")
+    println(s"physical prefixes: ${directory.mkString(", ")}; staged key ($Owner, ${key.session}, recorded stage, ordinal window)")
     report("native piece payload incl. membership proof", payload)
     report("native piece vector bits", vectors)
     println(f"$EnvelopePieces%d slots: total $totalMillis%.2f ms; finish $finishMillis%.2f ms, $versions%d control versions (with header), ${block.length}%d request bytes, load $load%s")

@@ -217,7 +217,10 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     val seal = stopAtSeal(w, key)
     val (storage, gate, proxy) = troubled(w)
     val (parked, release) = (new CountDownLatch(1), new CountDownLatch(1))
-    gate.before = name => if (name == ClickHousePiecesFill.Finish) proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
+    gate.before = name => if (name == ClickHousePiecesFill.Finish) {
+      // Park the deadline-limited request and the first repeat, whose statement may outlive that deadline.
+      (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
+    }
     val before = w.seen(key)
     val (_, result) = UploadHooks.started("published-fill-in-flight")(failure(w.fill(key, storage))._1)
     try {
@@ -237,7 +240,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     val (held, parked, release) = (new Held, new CountDownLatch(1), new CountDownLatch(1))
     gate.before = name => if (name == ClickHousePiecesFill.Finish) {
       proxy.arm(FaultProxy.commit, Fault.Hold(held))
-      proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
+      (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
     }
     val before = w.seen(key)
     val (_, result) = UploadHooks.started("published-fill-late-block")(failure(w.fill(key, storage))._1)
@@ -388,7 +391,8 @@ private[clickhouse] object ClickHousePiecesFillFixtures {
       val manifest = index.manifestRecords(None, 1).head
       require(manifest.chunkCount == EnvelopePieces)
       val attrs = SessionProjection.publishedAttributes(SessionProjection.Publication(key.candidate, shape.child.revision, None, shape.metadata, List(s"r${shape.root.revision}", s"r${shape.child.revision}")))
-      require(manifest.description.attributes == attrs.sorted(using ProjectionAttribute.ordering))
+      require(manifest.description.attributes == attrs.sorted(using ProjectionAttribute.ordering),
+        s"published attributes differ: ${manifest.description.attributes} != $attrs")
       val proof = new HeldProof {
         def verify(access: HeldAccess): Boolean = access match {
           case HeldAccess.Export(h) => h.pin == pin && h.incarnation == seen.point.life && h.contentDigest == manifest.digest
@@ -406,8 +410,9 @@ private[clickhouse] object ClickHousePiecesFillFixtures {
         val (claim, want) = if (slot < Carried) (shape.root, RootVector) else (shape.child, ChildVector)
         val id = ProblemPassages.pieceId(claim.runId, slot.toLong).toString
         def bits(values: List[Double]) = values.map(v => java.lang.Float.floatToRawIntBits(v.toFloat))
-        require(piece.ordinal == slot && piece.chunkId == id && piece.hasVector)
-        require(vector.slot == slot && vector.legacyOrdinal.contains(slot) && vector.chunkId == id && bits(vector.components) == bits(want))
+        require(piece.ordinal == slot && piece.chunkId == id && piece.hasVector, s"piece $slot does not match $id: $piece")
+        require(vector.slot == slot && vector.legacyOrdinal.contains(slot) && vector.chunkId == id && bits(vector.components) == bits(want),
+          s"vector $slot does not match $id and its Float32 bits: $vector")
       }
     }
   }
