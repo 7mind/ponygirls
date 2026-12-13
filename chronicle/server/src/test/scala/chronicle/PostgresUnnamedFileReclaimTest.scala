@@ -764,8 +764,9 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
               if(method.getName=="abort") aborts.incrementAndGet()
               try {
                 val result=method.invoke(actual,args*)
-                // The server rolled back; only its reply is lost, and the connection stays open.
-                if(method.getName=="rollback" && args.isEmpty && lost.getAndSet(0)==1) throw new SQLException("reply lost","08006")
+                // The server rolled back; only its reply is lost, and the connection stays open. No connection-error SQLSTATE:
+                // the pool's classifier must not discard it, the gate itself must.
+                if(method.getName=="rollback" && args.isEmpty && lost.getAndSet(0)==1) throw new SQLException("reply lost")
                 result
               } catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
             }
