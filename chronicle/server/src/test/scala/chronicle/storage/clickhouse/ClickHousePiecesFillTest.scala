@@ -256,6 +256,17 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     assertEquals(w.seen(key).point.head, None)
   }
 
+  check("a target one slot over the reader's page is refused whole at the finish, with no pin or receipt and the seal kept") { f =>
+    val w = world(f)
+    val (key, _) = w.root(ClickHousePublicationPiecesRows.MaxPageRows)
+    val seal = stopAtSeal(w, key)
+    val before = w.seen(key)
+    val prefix = slots(f)
+    assertEquals(intercept[DomainError](w.fill(key)).code, "read-budget")
+    assertEquals((slots(f), w.seen(key)), (prefix, before))
+    assertEquals(sealedAttempt(w, key), seal)
+  }
+
   check("a registered but unexecutable profile and a claimed preparation are not jobless authority") { f =>
     val w = world(f)
     val stopped = new IllegalStateException("fixture paused legacy switch")
