@@ -90,7 +90,9 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
       val d = negatives.disable(f.db,other)
       assertEquals(negatives.standing(asked.id),TargetStanding.Disabled(d))
       val source = new StoreRetirement {
-        export fence.{freeze,standing,beginCancel,thaw,retire,terminalEvidence,finishPreparation}
+        export fence.{freeze,standing,beginCancel,thaw,retire,terminalEvidence}
+        // This source has no preparation directory: nothing to clean.
+        def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.unit
         def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = IO.raiseError(new AssertionError("cancel exported source"))
       }
       val roots = new StoreRootTransfer {

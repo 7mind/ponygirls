@@ -222,7 +222,11 @@ final class PostgresTransferExportTest extends munit.FunSuite {
           refuses(Refusal.WrongRetirement)(noScratch.retire(v.reservation,v.copy(readHead=v.readHead.copy(token=Vector.empty))))
           refuses(Refusal.WrongRetirement)(noScratch.retire(v.reservation,v.copy(verifiedHead=v.verifiedHead.copy(token=Vector.empty))))
           refuses(Refusal.SourceChanged)(again.beginCancel(req.id))
-          assertEquals(run(runner(noScratch,importer,archiveId,req,_ => IO.unit).run),Result.Finished(c))
+          // Unavailable scratch neither invalidates nor reverses the retirement: the known outcome, and a cleanup failure
+          // the command can retry.
+          assertEquals(run(runner(noScratch,importer,archiveId,req,_ => IO.unit).run),
+            Result.CleanupIncomplete(TransferTerminal.Completed(c),StoreMigration.CleanupFailure(Refusal.SourceLayout)))
+          assertEquals(run(noScratch.standing),SourceStanding.Retired(c.retirement))
         }}
       }
     }}

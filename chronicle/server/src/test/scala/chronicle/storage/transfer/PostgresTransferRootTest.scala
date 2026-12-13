@@ -417,7 +417,9 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       assertEquals(child(f,root,b,frozen,"serve"),0)
       val saved = t.observe.asInstanceOf[TargetStanding.Complete].witness
       val source = new StoreRetirement {
-        export fence.{freeze,standing,beginCancel,thaw,retire,terminalEvidence,finishPreparation}
+        export fence.{freeze,standing,beginCancel,thaw,retire,terminalEvidence}
+        // This source has no preparation directory: nothing to clean.
+        def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.unit
         def exporting[A](bounds: Manifest.Bounds)(work: ExportView => IO[A]) = IO.raiseError(new AssertionError("terminal status exported source"))
       }
       run(Fixtures.memory(Fixtures.seed(),Fixtures.Options()).use { pair =>

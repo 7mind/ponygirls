@@ -44,7 +44,6 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
     val handoff = state.receipt.collect { case RootReceipt.Handoff(h) => h }
     SourceTerminalEvidence(state.standing,closed,handoff)
   }
-  def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.raiseError(TransferFailure(Refusal.NotReady))
   def standing: IO[SourceStanding] = decision((_,_,state) => state.standing)
 
   /** Observe both members from the same committed control row; separate reads are not a decision witness. */

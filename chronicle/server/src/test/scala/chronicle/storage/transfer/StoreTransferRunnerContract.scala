@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import java.util.UUID
 import Fixtures.*
 import Manifest.*
-import StoreMigration.{Notice, Result, Step}
+import StoreMigration.{CleanupFailure, Notice, Result, Step}
 
 /** Each leg supplies independent endpoints and durable fault observations, not a mock of the runner. */
 private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunSuite {
@@ -77,7 +77,8 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
   } *> rejects(s.p.ordinaryWrite, Refusal.NotReady)
 
   private class SourcePort(base: StoreRetirement) extends StoreRetirement {
-    export base.{terminalEvidence,finishPreparation}
+    def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = base.terminalEvidence(id)
+    def finishPreparation(d: TransferTerminal): IO[Unit] = base.finishPreparation(d)
     def standing: IO[SourceStanding] = base.standing
     def freeze(r: FreezeRequest): IO[Frozen] = base.freeze(r)
     def beginCancel(id: FreezeId): IO[Cancelling] = base.beginCancel(id)
@@ -86,7 +87,7 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
     def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(b)(work)
   }
   private class TargetPort(base: StoreImport) extends StoreImport {
-    export base.negativeDecision
+    def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
     def standing(f: Option[FreezeId]): IO[TargetStanding] = base.standing(f)
     def preflight(r: Reservation, m: SealedManifest, view: ExportView): IO[Admission] = base.preflight(r, m, view)
     def reserve(a: Admission): IO[TargetStanding] = base.reserve(a)
@@ -287,6 +288,121 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
         inspectComplete(s, _.copy(head = old)).flatMap(r => rejects(r.run, Refusal.TargetChanged))
       }
       _ <- completed(s, result)
+    } yield ()
+  }
+
+  exercise("reopened Complete cannot name another handoff or none", seed(files)) { s =>
+    for {
+      result <- s.run
+      c <- completed(s, result)
+      _ <- Vector(c.handoff.map(h => h.copy(transition = UUID.randomUUID())), None).traverse_ { h =>
+        inspectComplete(s, _.copy(handoff = h)).flatMap(r => rejects(r.run, Refusal.RootAuthority))
+      }
+      _ <- completed(s, result)
+    } yield ()
+  }
+
+  /** Records every cleanup request; the replies are scripted. */
+  private final class Cleaning(base: StoreRetirement, replies: Vector[IO[Unit]]) extends SourcePort(base) {
+    val seen = new java.util.concurrent.atomic.AtomicReference(Vector.empty[TransferTerminal])
+    override def finishPreparation(d: TransferTerminal): IO[Unit] = IO(seen.getAndUpdate(_ :+ d).size).flatMap(n =>
+      replies.lift(n).getOrElse(IO.unit))
+  }
+  private def sourceOnly(base: StoreRetirement): StoreRetirement = new SourcePort(base) {
+    override def freeze(r: FreezeRequest): IO[Frozen] = unexpected
+    override def beginCancel(id: FreezeId): IO[Cancelling] = unexpected
+    override def thaw(c: Cancelling, d: Disabled, root: Option[RootReclaim]): IO[SourceStanding] = unexpected
+    override def retire(r: Reservation, v: Verified): IO[Retirement] = unexpected
+  }
+  private def unreachable(base: StoreImport): StoreImport = new TargetPort(base) {
+    override def standing(f: Option[FreezeId]): IO[TargetStanding] = interrupted
+    override def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = interrupted
+    override def disable(c: Cancelling): IO[Disabled] = interrupted
+    override def complete(v: Verified, r: Retirement, root: Option[RootHandoff]): IO[Complete] = interrupted
+  }
+  private val broken = Vector(IO.raiseError[Unit](TransferFailure(Refusal.SourceLayout)),
+    IO.raiseError[Unit](new RuntimeException("native detail that no command may see")))
+
+  for (backward <- Vector(false, true)) exercise(
+      s"a failed scratch cleanup after ${if (backward) "a cancellation" else "a completion"} returns the known decision; a replay retries it",
+      seed(files)) { s =>
+    val cleaning = new Cleaning(s.source, broken)
+    def attempt(roots: StoreRootTransfer): IO[Result] =
+      s.runner(onSource = cleaning, onRoots = roots).flatMap(r => if (backward) r.cancel else r.run)
+    for {
+      _ <- if (backward) s.prepareFrozen.void else IO.unit
+      first <- attempt(s.p.roots)
+      // a terminal replay reads committed evidence only: no root, no export
+      second <- attempt(noRoots)
+      third <- attempt(noRoots)
+      seen = cleaning.seen.get()
+      _ <- IO {
+        val sanitized = Vector(CleanupFailure(Refusal.SourceLayout), CleanupFailure(Refusal.Interrupted))
+        val decisions = Vector(first, second).zip(sanitized).map {
+          case (Result.CleanupIncomplete(d, failure), expected) => assertEquals(failure, expected); d
+          case _ => fail("expected the known decision with its cleanup failure")
+        }
+        assertEquals(seen.size, 3)
+        assertEquals(seen.distinct.size, 1)
+        assertEquals(decisions.distinct, seen.distinct)
+        (third, seen.head) match {
+          case (Result.Finished(c), TransferTerminal.Completed(d)) => assertEquals(c, d)
+          case (Result.Cancelled(c), TransferTerminal.Cancelled(d)) => assertEquals(c, d)
+          case other => fail(s"unexpected replay answer $other")
+        }
+      }
+      _ <- (s.source.standing, s.standing).mapN { (source, target) =>
+        if (backward) { assertEquals(source, s.active); assert(target.isInstanceOf[TargetStanding.Disabled]) }
+        else { assert(source.isInstanceOf[SourceStanding.Retired]); assert(target.isInstanceOf[TargetStanding.Complete]) }
+      }
+    } yield ()
+  }
+
+  exercise("no cleanup before the decision is recovered: a stopped completion cleans nothing, its replay cleans once", seed(files)) { s =>
+    val cleaning = new Cleaning(s.source, Vector.empty)
+    for {
+      stopped <- s.runner(onSource = cleaning, onTarget = t => new TargetPort(t) {
+        override def complete(v: Verified, r: Retirement, root: Option[RootHandoff]): IO[Complete] = interrupted
+      })
+      _ <- rejects(stopped.run, Refusal.Interrupted)
+      _ <- rejects(s.runner(onSource = cleaning, onTarget = unreachable).flatMap(_.run), Refusal.Interrupted)
+      _ <- IO(assertEquals(cleaning.seen.get(), Vector.empty))
+      done <- s.runner(onSource = cleaning).flatMap(_.run)
+      c <- completed(s, done)
+      _ <- IO(assertEquals(cleaning.seen.get(), Vector(TransferTerminal.Completed(c))))
+    } yield ()
+  }
+
+  exercise("an unreachable target after a stop before Disable commits leaves the source fenced: absence proves no rollback", seed(files)) { s =>
+    for {
+      _ <- s.prepareFrozen
+      stopped <- new Crash(s, Disable, FailurePoint.BeforeCommit).runner
+      _ <- rejects(stopped.cancel, Refusal.Interrupted)
+      silent <- s.runner(onSource = sourceOnly(s.source), onTarget = unreachable, onRoots = noRoots)
+      _ <- rejects(silent.cancel, Refusal.Interrupted)
+      _ <- rejects(silent.run, Refusal.Interrupted)
+      fenced <- s.source.standing
+      _ <- IO(assert(fenced.isInstanceOf[SourceStanding.Cancelling]))
+      _ <- rejects(s.p.ordinaryWrite, Refusal.NotReady)
+      again <- s.runner()
+      done <- again.cancel
+      _ <- cancelled(s, done)
+    } yield ()
+  }
+
+  exercise("an unreachable target after a stop before Complete commits leaves the source retired: forward only", seed(files)) { s =>
+    for {
+      stopped <- new Crash(s, MutationStep.Complete, FailurePoint.BeforeCommit).runner
+      _ <- rejects(stopped.run, Refusal.Interrupted)
+      silent <- s.runner(onSource = sourceOnly(s.source), onTarget = unreachable, onRoots = noRoots)
+      _ <- rejects(silent.run, Refusal.Interrupted)
+      _ <- rejects(silent.cancel, Refusal.Interrupted)
+      held <- s.source.standing
+      _ <- IO(assert(held.isInstanceOf[SourceStanding.Retired]))
+      again <- s.runner()
+      _ <- rejects(again.cancel, Refusal.WrongRetirement)
+      done <- again.run
+      _ <- completed(s, done)
     } yield ()
   }
 

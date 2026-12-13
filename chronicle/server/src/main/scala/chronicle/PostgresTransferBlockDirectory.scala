@@ -229,6 +229,33 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
 
   def open(base: Path, frozen: Frozen, kinds: Set[Kind]): Directory = acquire(base,frozen,kinds)
 
+  /** Finish removing this transfer's preparation scratch after its terminal decision was recovered from committed
+    * evidence of both sides (the caller's job: nothing here proves a decision).
+    *
+    * Why no proof of the original lock inode is needed. A terminal decision is final: the source's fence and both
+    * targets refuse every further committing step of this freeze, whichever lock inode a runner of this transfer
+    * holds. Removing derived scratch under such a runner can make its next step fail, never succeed wrongly. What is
+    * removed is decided by the coverage's authentication alone (its stamp, the snapshot of THIS frozen witness and
+    * the registered kinds); never an unauthenticated file, never another freeze's, never the lock. The flock on the
+    * lock file currently named serializes cleaners as far as it can; two cleaners that both run are harmless because
+    * every removal is idempotent (an absent file is not an error and widens nothing). A runner that still holds a
+    * REPLACED lock's old inode honours no lock and can leave derived scratch behind; it can commit no logical step,
+    * and every replay of a terminal transfer cleans again.
+    *
+    * Terminal-only: a lock-only (or empty) directory is already clean and is not populated; the lock is never
+    * unlinked. The caller holds no fence lock: the fence is not read here at all. */
+  def finish(base: Path, decision: TransferTerminal, kinds: Set[Kind], cut: String => Unit = _ => ()): Unit = {
+    val standing = decision match {
+      case TransferTerminal.Completed(c) => SourceStanding.Retired(c.retirement) -> TargetStanding.Complete(c)
+      case TransferTerminal.Cancelled(c) =>
+        SourceStanding.Active(c.negative.cancelling.frozen.header.archive) -> TargetStanding.Disabled(c.negative.disabled)
+    }
+    hold(base,decision.frozen,kinds,terminalOnly=true).foreach { handle =>
+      handle.terminalCut = cut
+      try handle.cleanup(standing._1,standing._2) finally handle.close()
+    }
+  }
+
   /** Composition uses a single handle. The namespace accessor takes no second lock and must not outlive it. */
   def openTogether(base: Path, frozen: Frozen, kinds: Set[Kind], cut: String => Unit = _ => ()): (Directory,() => Storage) =
     together(base,frozen,kinds,cut)((d,storage) => (d,storage))
@@ -242,7 +269,12 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     try attach(handle,() => handle.orderStorage()) catch { case e: Throwable => handle.close(); throw e }
   }
 
-  private def acquire(base: Path, frozen: Frozen, kinds: Set[Kind]): Owned = disk {
+  private def acquire(base: Path, frozen: Frozen, kinds: Set[Kind]): Owned =
+    hold(base,frozen,kinds,terminalOnly=false).getOrElse(throw TransferFailure(Refusal.SourceLayout))
+
+  /** The directory lock is only ever tried (a held lock is SourceBusy at once). `terminalOnly` never creates the
+    * lock or the coverage: a directory without coverage holds nothing to clean (None). */
+  private def hold(base: Path, frozen: Frozen, kinds: Set[Kind], terminalOnly: Boolean): Option[Owned] = disk {
     val at = base.toAbsolutePath
     check(at.normalize() == at && at != at.getRoot && kinds.nonEmpty && kinds.forall(k => k != Kind.ValueBlock && k.accountKind.isEmpty),Refusal.SourceLayout)
     // Walk by directory descriptors without following links and without testing ownership of ancestors.
@@ -254,6 +286,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     claimed.synchronized { check(claimed.add(identity),Refusal.SourceBusy) }
     var file: FileChannel = null
     var anchor: Dir = null
+    var handedOff = false
     try {
       anchor = secure(at)
       val stamped = anchor.getFileAttributeView(classOf[PosixFileAttributeView]).readAttributes()
@@ -268,17 +301,26 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       file = try existing() catch { case _: NoSuchFileException =>
         val empty = Using.resource(anchor.newDirectoryStream(Self,NoFollow))(d => !d.iterator().hasNext)
         if (!empty) existing()
+        else if (terminalOnly) null
         else try channel(anchor,leaf,New,Read,Write) catch { case _: FileAlreadyExistsException => existing() }
       }
-      check(file.tryLock() != null,Refusal.SourceBusy)
-      check(baseIdentity(at,uid) == identity && file.size() == 0,Refusal.SourceLayout)
-      sync(anchor)
-      new Owned(at,anchor,uid,identity,file,frozen,kinds.toVector.sortBy(_.id))
-    } catch { case e: Throwable =>
+      if (file == null) None
+      else {
+        check(file.tryLock() != null,Refusal.SourceBusy)
+        check(baseIdentity(at,uid) == identity && file.size() == 0,Refusal.SourceLayout)
+        sync(anchor)
+        val listed = Using.resource(anchor.newDirectoryStream(Self,NoFollow))(d => d.iterator().asScala.map(_.getFileName.toString).take(2).toSet)
+        if (terminalOnly && listed == Set(LockFile)) None
+        else {
+          val result = new Owned(at,anchor,uid,identity,file,frozen,kinds.toVector.sortBy(_.id),terminalOnly)
+          handedOff = true
+          Some(result)
+        }
+      }
+    } finally if (!handedOff) {
       try if (file != null) file.close() finally {
         try if (anchor != null) anchor.close() finally claimed.synchronized { claimed.remove(identity) }
       }
-      throw e
     }
   }
 
@@ -320,7 +362,8 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     }
     def exists(name: String): Boolean = in { dir => present(checked(dir,name)).isDefined }
     private def unlink(dir: Dir,name: String): Unit = {
-      dir.deleteFile(leaf(name)); monitor.terminalCut("unlinked:" + name); sync(dir); monitor.terminalCut("unlink-synced:" + name)
+      // A file already gone (an interrupted or concurrent cleaner) is the state this removal wants.
+      val _ = present(dir.deleteFile(leaf(name))); monitor.terminalCut("unlinked:" + name); sync(dir); monitor.terminalCut("unlink-synced:" + name)
     }
     /** Only callers that recognize this leaf as a reserved unfinished creation may use this. */
     def removeEmpty(name: String): Boolean = removeEmptyAfter(name)(())
@@ -358,6 +401,13 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       }
     }
     def removeStamped(name: String,expected: String): Unit = removeFile(name,expected,false)
+    /** Terminal cleanup only: an authenticated file is removed, an absent one is not an error. */
+    def removeIfPresent(name: String,expected: String): Unit = in { dir =>
+      if (present(checked(dir,name)).nonEmpty) {
+        Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,expected,false))
+        unlink(dir,name)
+      }
+    }
     private[PostgresTransferBlockDirectory] def removeOrderArtifact(name: String): Unit =
       if (!PostgresTransferOrderDirectory.reserved(name) || !removeEmpty(name)) removeFile(name,name,true)
     private def removeFile(name: String,expected: String,allowPending: Boolean): Unit = in { dir =>
@@ -389,13 +439,13 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   }
 
   final class Owned private[PostgresTransferBlockDirectory] (base: Path, anchor: Dir, uid: Long, physical: Physical, lock: FileChannel, val frozen: Frozen,
-    kinds: Vector[Kind]) extends Directory {
+    kinds: Vector[Kind], terminalOnly: Boolean) extends Directory {
     private val snapshot = ExportWitness.Source(frozen).snapshot
     private var closed = false
     private var failed = false
     var terminalCut: String => Unit = _ => ()
     private val lockIdentity = fileKey(base.resolve(LockFile))
-    private val files = new Storage(base,uid,() => anchor.newDirectoryStream(Self,NoFollow),() => state.identity,"blocks",() => (),this)
+    private val files: Storage = new Storage(base,uid,() => anchor.newDirectoryStream(Self,NoFollow),() => state.identity,"blocks",() => (),this)
     private def exists(name: String): Boolean = files.exists(name)
     private def opened[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = files.checkedFile(name,flags*)(use)
     private def create(name: String)(use: FileChannel => Unit): Unit = Using.resource(channel(anchor,Path.of(name),Read,Write,New))(use)
@@ -478,7 +528,13 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private def writeState(c: FileChannel,bytes: Array[Byte],seal: Digest,force: Boolean): Unit = {
       put(c,DigestBytes,bytes); terminalCut("coverage-data"); put(c,DigestBytes+bytes.length.toLong,seal.bytes.toArray); terminalCut("coverage-seal"); if(force) c.force(true)
     }
-    private val boot = initial()
+    // A terminal-only handle never creates coverage: an empty leftover is removed, then the directory is refused once
+    // and found clean by the next replay.
+    private val boot = if (terminalOnly) {
+      files.removeEmptyAfter(StateFile) { check(names() == Set(LockFile,StateFile),Refusal.SourceLayout) }
+      check(exists(StateFile),Refusal.SourceLayout)
+      stateRead()
+    } else initial()
     private var state = boot._1
     private var committed = boot._2
     private def checkCoverage(): Unit = {
@@ -490,7 +546,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     }
     private def pendingStamp: String = pendingName(state.pending)
     private def checkPending(): Unit = if (exists(pendingStamp) && !files.removeEmpty(pendingStamp)) files.openStamped(pendingStamp,StateFile,Read)(_ => ())
-    private def tidyPending(): Unit = if (exists(pendingStamp)) files.removeStamped(pendingStamp,StateFile)
+    private def tidyPending(): Unit = if (exists(pendingStamp)) files.removeIfPresent(pendingStamp,StateFile)
     private def commit(next: State)(payload: => Unit): Unit = {
       try {
         checkCoverage()
@@ -576,7 +632,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       def removeFiles(t: Tail): Unit = names.foreach { name =>
         if (exists(name)) {
           check(!state.published || t.count != 0,Refusal.SourceLayout)
-          files.removeStamped(name,name)
+          files.removeIfPresent(name,name)
         }
       }
       def tidy(t: Tail): Unit = {
@@ -877,7 +933,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       check(terminal,Refusal.WrongRetirement)
       if (!state.terminal) {
         // Terminal authority permits authentication and deletion, not serving or dereferencing a heap.
-        if (!ready && (state.ranges.nonEmpty || exists(RangeFile))) checkedRanges { while(prepareStep()==DirectoryState.Checking) () }
+        if (!ready && (terminalOnly || state.ranges.nonEmpty || exists(RangeFile))) checkedRanges { while(prepareStep()==DirectoryState.Checking) () }
         active(); check(ready,Refusal.NotReady); checkCoverage()
         commit(change(state.spans,state.published,true))(())
       }
@@ -895,8 +951,9 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         }
         kinds.foreach { k => fields(k).removeFiles(span(k).fields); pages(k).removeFiles(span(k).pages) }
         tidyPending()
-        files.removeStamped(StateFile,StateFile)
-      } else check(names() == Set(LockFile),Refusal.SourceLayout)
+        files.removeIfPresent(StateFile,StateFile)
+      }
+      check(names() == Set(LockFile),Refusal.SourceLayout)
     }}
     def close(): Unit = synchronized {
       if (!closed) {

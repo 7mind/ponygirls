@@ -9,7 +9,7 @@ import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
-private object BlockDirectoryFixture {
+private[transfer] object BlockDirectoryFixture {
   val kinds = Set(Kind.Profile)
   val header = Fixtures.header(Placement.Store)
   val frozen = Frozen(FreezeRequest(FreezeId(header.freeze),TargetId(Fixtures.id(80),"directory-fixture",Backend.MongoDB),header.placement),header)

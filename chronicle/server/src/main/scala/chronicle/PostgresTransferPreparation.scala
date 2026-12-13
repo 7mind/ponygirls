@@ -10,7 +10,7 @@ import PostgresTransferBlockSeam.*
 import PostgresTransferFence.ReadSession
 import PostgresTransferOrderSeam.{CombinedDirectory, Factory, Frontier, HeapFile, Index, Partition}
 import java.nio.file.Path
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.collection.mutable
 
 /** Private lifetime for the two indexes and the bounded reads they support. No seal or export port.
@@ -247,6 +247,30 @@ private[chronicle] object PostgresTransferPreparation {
     defaultIndexing: Boolean, root: Option[RootBorrow]): Resource[IO,PostgresTransferPreparation] =
     openWith(fence,frozen,base,catalog,defaultIndexing,root,PostgresTransferOrderDirectory)
 
+  /** Acquisition inside the fence's read exclusion (rulings B and C).
+    *
+    * The directory's acquisition (its lock and, for a fresh directory, the initial coverage write) runs INSIDE the
+    * same `readFrozen` transaction that checked the freeze is still Frozen, so a runner that is slow here cannot create
+    * coverage for a freeze that became terminal and was cleaned meanwhile: the exclusive decisions wait for it.
+    * The Readers' construction, the recovery steps and every later long step stay outside.
+    *
+    * Bounds. The transaction keeps the fence's existing read bound (`transaction_timeout`, ReadWaitMillis) and its lock
+    * wait (LockWaitMillis). A directory step that fails ends the transaction with its own typed failure and closes
+    * the handle; one that outlives the transaction's bound makes the commit fail typed (SourceBusy) and the handle is
+    * closed before the failure leaves: no open transaction and no held lock remain. The coverage is created by one
+    * atomic, stamped replacement (`initial`), so an interrupted creation leaves nothing a later open accepts as
+    * half-made (an empty leftover is removed, anything else is refused).
+    *
+    * Lock discipline: a waiting graph, not an acquisition order.
+    *  1. This acquisition holds the SHARED fence read and takes the directory's lock only non-blocking: a held lock is
+    *     the existing typed refusal SourceBusy at once (`hold`: `tryLock`, and the process-wide `claimed` set).
+    *  2. A holder of the directory's lock makes only SHARED, bounded fence reads (`readFrozen`; its `LockWaitMillis`
+    *     and `ReadWaitMillis`); it never waits for an exclusive fence lock. The exclusive entrances are `transact`
+    *     (PostgresTransferFence), none of which is called from a directory step.
+    *  3. The fence's decisions (the exclusive side) hold no directory lock and wait at most `LockWaitMillis`
+    *     (typed SourceBusy on expiry); terminal cleanup runs after them, outside any fence transaction.
+    *  4. Terminal cleanup (`finish`) takes the directory's lock only after its evidence-read transaction (the runner's
+    *     `terminalEvidence`) has ended, and holds no fence lock while it holds the directory's. */
   private[chronicle] def openWith(fence: PostgresTransferFence, frozen: Frozen, base: Path, catalog: IndexProfileCatalog,
     defaultIndexing: Boolean, root: Option[RootBorrow], factory: Factory): Resource[IO,PostgresTransferPreparation] = {
     val rootCheck = (frozen.header.placement,root) match {
@@ -254,23 +278,40 @@ private[chronicle] object PostgresTransferPreparation {
       case (Placement.Files(binding),Some(held)) if held.root.binding == binding => held.requireUnchanged
       case _ => IO.raiseError(TransferFailure(Refusal.RootAuthority))
     }
-    val volume = Resource.make(IO.blocking(assemble(fence,frozen,base,catalog,defaultIndexing,root.map(_.root),factory))) {
-      case (_,d) => IO.blocking(d.close())
-    }
-    Resource.eval(rootCheck *> fence.readFrozen(frozen)(_ => ())) *> volume.map { (readers,d) =>
+    val volume = Resource.make(rootCheck *> IO.defer {
+      val (readers,acquire) = assemble(fence,frozen,base,catalog,defaultIndexing,root.map(_.root),factory)
+      val held = new AtomicReference[Option[CombinedDirectory]](None)
+      fence.readFrozen(frozen) { _ =>
+        val d = acquire(); held.set(Some(d)); d
+      }.map(readers -> _).handleErrorWith { e =>
+        IO.blocking(held.get.foreach(_.close())) *> IO.raiseError(e)
+      }
+    }) { case (_,d) => IO.blocking(d.close()) }
+    volume.map { (readers,d) =>
       new PostgresTransferPreparation(fence,readers,d,rootCheck)
     }.evalTap(_.recover)
   }
 
+  /** Terminal cleanup entrance of a recovered decision; see `PostgresTransferBlockDirectory.finish`. It reads no fence
+    * state, rebuilds no index and opens no archive bytes. */
+  private[chronicle] def finish(fence: PostgresTransferFence, decision: TransferTerminal, base: Path,
+    catalog: IndexProfileCatalog, defaultIndexing: Boolean): IO[Unit] = IO.blocking {
+    val kinds = new Readers(fence,decision.frozen,new Index {
+      def partition(observed: Frozen, kind: Kind, locked: Long => Option[HeapFile]): PostgresTransferOrderSeam.Partition =
+        throw TransferFailure(Refusal.NotReady)
+    },catalog,defaultIndexing,None).blockKinds
+    PostgresTransferBlockDirectory.finish(base,decision,kinds)
+  }
+
   private def assemble(fence: PostgresTransferFence, frozen: Frozen, base: Path, catalog: IndexProfileCatalog,
-    defaultIndexing: Boolean, root: Option[RootBytes], factory: Factory): (Readers,CombinedDirectory) = {
+    defaultIndexing: Boolean, root: Option[RootBytes], factory: Factory): (Readers,() => CombinedDirectory) = {
     // Reader declarations register the indexes before any reader can borrow a partition.
     lazy val d: CombinedDirectory = factory.open(base,frozen,readers.blockKinds,readers.orders.keySet)
     lazy val readers: Readers = new Readers(fence,frozen,new Index {
       def partition(observed: Frozen, kind: Kind, locked: Long => Option[HeapFile]): PostgresTransferOrderSeam.Partition =
         d.order.partition(observed,kind,locked)
     },catalog,defaultIndexing,root)
-    readers -> d
+    readers -> (() => d)
   }
 
   private enum Route {

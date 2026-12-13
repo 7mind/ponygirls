@@ -78,7 +78,9 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
   // The runner owns freeze and sequencing. The fixture supplies only the real preparation entrance, not a seal.
   private def sourceFor(fence: PostgresTransferFence,archive: PostgresArchive,config: Config,base: Path): StoreRetirement =
     new StoreRetirement {
-      export fence.{standing,freeze,beginCancel,thaw,retire,terminalEvidence,finishPreparation}
+      export fence.{standing,freeze,beginCancel,thaw,retire,terminalEvidence}
+      // This source has no preparation directory: nothing to clean.
+      def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.unit
       def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = fence.standing.flatMap {
         case SourceStanding.Frozen(frozen) => work(new ExportView {
           val witness: ExportWitness = ExportWitness.Source(frozen)

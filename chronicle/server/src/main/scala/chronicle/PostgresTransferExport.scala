@@ -18,7 +18,10 @@ private[chronicle] final class PostgresTransferExport(fence: PostgresTransferFen
   // restart the runner seals again, including when it resumes directly from Verified.
   private val copyable = new AtomicReference[Option[Frozen]](None)
   private def refuse[A](code: Refusal): IO[A] = IO.raiseError(TransferFailure(code))
-  export fence.{terminalEvidence,finishPreparation}
+  def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = fence.terminalEvidence(id)
+  /** Only after the runner recovered the decision from both sides' committed evidence (its evidence read has ended). */
+  def finishPreparation(decision: TransferTerminal): IO[Unit] =
+    PostgresTransferPreparation.finish(fence,decision,directory,catalog,defaultIndexing)
   def standing: IO[SourceStanding] = fence.standing
   def freeze(request: FreezeRequest): IO[Frozen] = fence.freeze(request)
   def beginCancel(id: FreezeId): IO[Cancelling] = fence.beginCancel(id)
