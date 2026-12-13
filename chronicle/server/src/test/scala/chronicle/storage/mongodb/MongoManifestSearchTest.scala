@@ -39,6 +39,9 @@ private[mongodb] object MongoManifestSearchFixture extends ManifestSearchAdapter
   override def form(config: Config): SpaceForm = SpaceForm.Piece
   override def store(config: Config)(run: ContractStore => Unit): Unit = MongoFixture(fixture => run(new Dark(fixture, config)))
   private def dark(s: ContractStore): Dark = s.asInstanceOf[Dark]
+  def storage(s: ContractStore): MongoStorage = dark(s).archive
+  def readPieces[A](s: ContractStore)(work: ponygirls.retrieval.RetrievalReads => A): A =
+    storage(s).joinedPublication.get._1.read((_, _, pieces) => work(pieces))
   def index(s: ContractStore, within: FiniteDuration): SearchIndex = dark(s).index(within)
   def units(s: ContractStore): SearchUnits = dark(s).archive.searchUnits.get
   def probeWithin(s: ContractStore, within: FiniteDuration)(run: (SearchIndex, () => List[String]) => Unit): Unit = {
