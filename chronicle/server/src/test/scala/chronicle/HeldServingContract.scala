@@ -112,6 +112,40 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
     assertEquals(seen(disabled,control),ordinaryOnly)
     assertEquals(seen(start(true),member),both)
   }}
+  test("disabling the publication owner removes held and ordinary aggregates while the member stays enabled") { plant(false,SpaceForm.Piece) { t =>
+    val member="b"
+    val group=UUID.randomUUID(); val invitation=UUID.randomUUID()
+    t.f.verifyOwners.mutate(Owner) { u => u.created(group,"held and ordinary"); u.invited(invitation,group,member) }
+    t.f.verifyOwners.mutate(member)(_.accepted(invitation,group))
+    val ordinary=t.active.ingest(Owner,request(1,None,0)).sessionId
+    def next(): Claim = t.active.claim(Set(t.deployed.profile),ClaimScope.Owner(Owner),300).get
+    val first=next()
+    val c=if(first.sessionId==ordinary) first else {
+      assertEquals(first.sessionId,t.p.row.cursor.session)
+      next()
+    }
+    assertEquals(c.sessionId,ordinary)
+    assert(t.active.publishProblems(c,rows(c,1,List(0d,0d,1d))))
+    val both=totals(t.door,member,2)
+    assertEquals(both._1,2)
+    assertEquals(both._2.projects.map(_.count),List(2))
+    assertEquals(both._3,List(Facet("tag0",2)))
+    val ordinaryView=t.active.asInstanceOf[SessionReads].session(Owner,ordinary).view
+    def views(door: SearchIndex): Set[ContentView] =
+      door.search(member,q.copy(limit=2,offset=0),SessionScope.none,None,ReadBudget.unrestricted).hits.map(_.session.view).toSet
+    assertEquals(views(t.door),Set(t.view,ordinaryView))
+    def start(enabled: Boolean): SearchIndex = {
+      val declared=t.deployed.copy(users=t.deployed.users.map(u => if(u.id==Owner) u.copy(enabled=enabled) else u))
+      val active=t.f.startTransitionProfile(declared)._1
+      readers(t.f,active,declared)._1
+    }
+    val disabled=start(false)
+    assertEquals(totals(disabled,member,2),(0,FacetsResult(Nil,Nil,Nil),List.empty[Facet]))
+    assertEquals(views(disabled),Set.empty[ContentView])
+    val enabled=start(true)
+    assertEquals(totals(enabled,member,2),both)
+    assertEquals(views(enabled),Set(t.view,ordinaryView))
+  }}
   test("corrupt state: a lost receipt refuses the hit; unbound aggregate shapes retain the index counts") { restored { t =>
     val own=totals(t.door,Owner); assertEquals(own._1,1)
     removeReceipt(t.l,t.p)

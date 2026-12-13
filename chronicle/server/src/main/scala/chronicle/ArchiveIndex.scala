@@ -38,6 +38,14 @@ object ArchiveRanking {
   * [[browse]] and of a [[sourceSearch]] that is not answered by clauses ([[ArchiveClauses.route]]); what a search by
   * clauses selects, counts and shows is said at [[sourceSearch]]. Whatever its backend:
   *
+  * On PostgreSQL and memory `search.index` selects the reader at startup. The literal HEAD fragment
+  * rule, its matched views and literal evidence below describe the legacy reader. On the shared reader
+  * Lexical searches stemmed words in published pieces (text, summary and tags) and head metadata:
+  * no within-word substrings; punctuation-only and stop-only operands select nothing. Unpublished
+  * titles can match; unpublished message text, changes ahead of publication and context-only message
+  * text do not match by their content. Piece matches name the published view, metadata alone the head.
+  * List and clause relevance cursors name their respective ranking rules. Find remains literal.
+  *
   *  - '''One state.''' The universe, the page, its count and its evidence come from one state of the store. A read fails
   *    `unavailable`, "indexing policy changed during read; retry the request", when an owner's indexing was switched off
   *    or on between the state it read and its return.

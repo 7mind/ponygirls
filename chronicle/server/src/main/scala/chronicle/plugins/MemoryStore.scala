@@ -24,7 +24,10 @@ private[chronicle] object MemoryStore extends ModuleDef {
     new MemoryManifestSearch(store,settings.within,clock)
   }.tagged(SearchDoor.Shared)
   make[SearchIndex].using[MemoryManifestSearch].tagged(SearchDoor.Shared)
-  make[ArchiveIndex].from((store: MemoryStorage) => store.archiveIndex)
+  make[ArchiveIndex].from((store: MemoryStorage) => store.archiveIndex).tagged(SearchDoor.Legacy)
+  make[ArchiveIndex].from { (store: MemoryStorage,settings: SearchDoor.SharedIndex,clock: Clock) =>
+    new ManifestArchiveDoor(ManifestArchiveRanks.memory(store,settings,clock),store.archiveIndex.producerSessions)
+  }.tagged(SearchDoor.Shared)
   make[AccessEpochs].from((store: MemoryStorage) => store.epochs)
   make[Auth].from((store: MemoryStorage) => store.auth)
   make[RunAuthorization].from((store: MemoryStorage) => store.runAuthorization)

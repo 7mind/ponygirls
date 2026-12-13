@@ -23,7 +23,12 @@ final class Application(archive: SessionReads,rawArchive: RawStore,searchIndex: 
       case Operation.Whoami() | Operation.Search(_) | Operation.ScopedSearch(_,_) | Operation.ScopedFacets(_,_) => read(ReadAccess.current(i),e.operation)
       case Operation.Archive(q) =>
         i.requireScope(Scope.Read)
-        archivePlan(uid,q).flatMap { (parsed,values) => IO.blocking(Result.Archive(archiveIndex.browse(uid,q,parsed,values))) }
+        archiveIndex match {
+          case door: ManifestArchiveDoor =>
+            val plan=door.planBrowse(uid,q)
+            plan.embed(embedder.query).flatMap(values => IO.blocking(Result.Archive(plan.execute(uid,values))))
+          case _ => archivePlan(uid,q).flatMap { (parsed,values) => IO.blocking(Result.Archive(archiveIndex.browse(uid,q,parsed,values))) }
+        }
       case request: Operation.ArchiveSearch =>
         contextReadAccess(i,IO.blocking(auth.currentBrowser(i))).flatMap(access => read(access,request))
       case Operation.ExpressionHints(q) => i.requireScope(Scope.Read); IO.blocking(Result.ExpressionHints(hints.hints(uid,q)))
@@ -94,8 +99,16 @@ final class Application(archive: SessionReads,rawArchive: RawStore,searchIndex: 
       case Operation.ScopedFacets(f,scope) => facets(access,f,named(scope))
       case Operation.ArchiveSearch(q) =>
         ArchiveSearchPolicy.page(q.limit)
-        access.identity.flatMap(i => searchPlan(i.user.id,q)).flatMap { (parsed,values) =>
-          access.blocking(i => Result.ArchiveSearch(archiveIndex.sourceSearch(i.user.id,q,parsed,values,budget)))
+        archiveIndex match {
+          case door: ManifestArchiveDoor =>
+            access.identity.flatMap { i =>
+              val plan=door.planSearch(i.user.id,q,budget)
+              plan.embed(embedder.query).flatMap(values => access.blocking(current => Result.ArchiveSearch(plan.execute(current.user.id,values))))
+            }
+          case _ =>
+            access.identity.flatMap(i => searchPlan(i.user.id,q)).flatMap { (parsed,values) =>
+              access.blocking(i => Result.ArchiveSearch(archiveIndex.sourceSearch(i.user.id,q,parsed,values,budget)))
+            }
         }
       case Operation.GetSession(id,view) => access.blocking(i => Result.Session(archive.readSession(i.user.id,id,view,budget)))
       case Operation.GetChunks(id,offset,limit,view) => access.blocking(i => Result.Chunks(archive.pageChunks(i.user.id,id,offset,limit,view,budget)))
