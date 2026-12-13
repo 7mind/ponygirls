@@ -168,9 +168,11 @@ def cluster():
          f"ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET statement_timeout='30s'; ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET lock_timeout='35s';"
          f"ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET idle_in_transaction_session_timeout='60s'; ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET work_mem='{WORK_MEM}';"
          f"ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET log_statement='all'; ALTER ROLE {PROBE_ROLE} IN DATABASE chronicle SET log_statement='all';"
-         # The read-only role has a default that a deployment's role may have and that the probe may not rest on: a
-         # float8 is given in 15 significant digits, which do not read back as the same number.
-         f"ALTER ROLE {PROBE_ROLE} IN DATABASE chronicle SET extra_float_digits=0;")
+         # The read-only role has two defaults that a deployment's role may have and that the probe may not rest on: a
+         # float8 is given in 15 significant digits, which do not read back as the same number; and a statement that
+         # fails is logged with the values of its parameters.
+         f"ALTER ROLE {PROBE_ROLE} IN DATABASE chronicle SET extra_float_digits=0;"
+         f"ALTER ROLE {PROBE_ROLE} IN DATABASE chronicle SET log_parameter_max_length_on_error=-1;")
     assert psql("SELECT current_setting('extra_float_digits'), (0.1::float8+0.2::float8)::text", user=PROBE_ROLE) == [['0', '0.3']], 'the read-only role\'s float8 output'
     return log
 
@@ -260,9 +262,10 @@ class ServerLog:
     """The server log of the step's cluster, read forward: the statements of the two logged roles. A backend writes the
     line of a statement itself, before it runs the statement. A read ends the run where the log cannot be what was
     written: a line is neither a line of the prefix nor the continuation of one, or a backend's lines are not numbered
-    one after another (lines were lost). A line that has no end yet is left for the next read."""
+    one after another (lines were lost). A line that has no end yet is left for the next read. `lines`: every line
+    that was read, of whatever kind: [backend, role, level, text]."""
     def __init__(self, path):
-        self.path, self.offset, self.numbers, self.last = path, 0, {}, None
+        self.path, self.offset, self.numbers, self.last, self.lines = path, 0, {}, None, []
 
     def read(self, where):
         """The statements sent since the last read, in the log's order: (backend, role, text)."""
@@ -279,8 +282,9 @@ class ServerLog:
             backend, number = int(found[1]), int(found[2])
             assert number in (1, self.numbers.get(backend, 0) + 1), f'{where}: {self.path}: line {number} of the backend {backend} follows its line {self.numbers.get(backend)}: lines were lost'
             self.numbers[backend] = number
-            self.last = [backend, found[3], found[4] == 'LOG', found[5]]; records.append(self.last)
-        return [(backend, role, EXECUTION.fullmatch(text)[1]) for backend, role, logged, text in records if logged and EXECUTION.fullmatch(text)]
+            self.last = [backend, found[3], found[4], found[5]]; records.append(self.last)
+        self.lines += records
+        return [(backend, role, EXECUTION.fullmatch(text)[1]) for backend, role, level, text in records if level == 'LOG' and EXECUTION.fullmatch(text)]
 
 
 def relations(statement):
@@ -693,6 +697,18 @@ def checked():
                                        ('another account', any(account in text for account in ACCOUNTS if account != reader)),
                                        ('a text\'s key', any(key in text for key in keys))) if found]
         check(f'nothing that {len(printed)} runs of the probe printed holds a UUID, a vector, a word or a key of a text, or an account other than its reader', printed and not telling, telling[:5])
+
+        # ---- what the cluster's log holds of the runs: every statement of the probe's role as it was sent, without
+        # the values of its parameters, and of a statement that failed its text again; the role's default would add
+        # that statement's parameters.
+        log.read('after the runs')
+        mine = [(level, text) for _, role, level, text in log.lines if role == PROBE_ROLE]
+        telling = sorted({what for _, text in mine for what, found in (('a UUID', identifier.search(text)), ('a vector', vector.search(text))) if found})
+        check(f'no line of the {len(mine)} that the cluster\'s log has of the probe\'s runs holds a vector or a UUID: no statement has one in its text', mine and not telling, telling)
+        failed = [text for level, text in mine if level == 'STATEMENT' and '$1' in text]
+        valued = [text[:100] for level, text in mine if level in ('CONTEXT', 'DETAIL') and re.search(r'\$\d+ = ', text)]
+        check('a statement of the probe that failed with parameters bound to it is in the log without their values, under a role whose default is to log them',
+              failed and not valued, f'{len(failed)} such statements; {valued[:2]}')
     finally:
         stop_cluster()
     failed = [label for label, ok in checks if not ok]

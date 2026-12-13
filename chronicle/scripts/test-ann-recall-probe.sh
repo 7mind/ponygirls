@@ -46,7 +46,12 @@
 #                   and does not end before the second has passed; the default of 5 s is asserted apart, of a run
 #                   that names none); an account without a vector in the space is refused before any scan;
 #   what is shown   nothing that a run printed holds a UUID, a vector, a word or a key of a planted text, or an
-#                   account other than its reader.
+#                   account other than its reader;
+#   what is logged  the cluster logs every statement of the probe's role, without the values of its parameters: no
+#                   line that it has of the runs holds a vector or a UUID, so no statement has one in its text; and
+#                   a statement that failed with parameters bound to it (the one that waited for the lock) is there
+#                   without their values, although the role's default is to log them
+#                   (log_parameter_max_length_on_error -1).
 # An assertion prints `ok - …` or `not ok - …`; the check ends with a line of JSON, its counts, and fails if one failed.
 # A run on 2026-12-13 (the native server of 74a2d5a33; beside other work on the host, at a 1-minute load of about 20):
 # both steps in 155 s, the directory 1.4 GiB at their end. From the repository root:
