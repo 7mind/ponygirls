@@ -60,6 +60,29 @@ private[chronicle] object PostgresSearchVerify {
     SearchFill.Source(id,r.getString(1),r.getString(2),r.getInt(3),r.getBoolean(4),PostgresPublicationPieces.uuid(r,5))
   }
 
+  private def verifiedJournal(c: java.sql.Connection,id: UUID,index: RetrievalReads): HeldRestoreJournal.Reader = {
+    val journal=new PostgresHeldRestoreJournal(c,id,() => { index.layout; () })
+    new HeldRestoreJournal.Reader {
+      def current: Option[HeldRestoreJournal.Row] = {
+        val row=journal.current
+        val physical=Sql.one(c,"""SELECT attempt,epoch,version,stage_id FROM ch_held_restore_preparation
+          WHERE session_id=? ORDER BY ordinal DESC LIMIT 1""",id) { r =>
+          (r.getObject(1,classOf[UUID]),r.getLong(2),r.getString(3),Option(r.getString(4)))
+        }
+        val expected=row.map { r =>
+          if(r.cursor.session!=id) throw new HeldSearchVerify.InconsistentJournal
+          val target=r.effective.target
+          (r.cursor.attempt,target.incarnation.epoch,target.version,r.stage.map(_.stage.id))
+        }
+        if(physical!=expected) throw new HeldSearchVerify.InconsistentJournal
+        row
+      }
+      // The verifier only seeks the current row's token, checked above in this repeatable read.
+      // The unique (session_id, epoch, version) live-anchor key rules out a different winning row.
+      def anchor(life: ponygirls.retrieval.Incarnation,version: String): Option[ponygirls.retrieval.StageToken] = journal.anchor(life,version)
+    }
+  }
+
   def held(db: Database): HeldSearchVerify.Lane = new HeldSearchVerify.Lane {
     def read[A](step: HeldSearchVerify.Step)(work: HeldSearchVerify.Reading => A): A = db.searchUnits.readForFill { (c,pieces,_) =>
       val publication=new PostgresPublicationPieces(c)
@@ -74,7 +97,7 @@ private[chronicle] object PostgresSearchVerify {
         def publicationOf(row: SearchFill.Source): Option[PiecesFill.Publication] =
           new PostgresPiecesFill(db,row.id).entrance(c,publication,pieces).publication
         def borrow[A](id: UUID)(use: (HeldPiecesWork.View,HeldRestoreJournal.Reader) => A): A =
-          proof.joinedVerifyView(c,id,pieces)(use(_,new PostgresHeldRestoreJournal(c,id,() => { pieces.layout; () })))
+          proof.joinedVerifyView(c,id,pieces)(use(_,verifiedJournal(c,id,pieces)))
       })
     }
   }

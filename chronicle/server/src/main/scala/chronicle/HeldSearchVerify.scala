@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.IO
 import cats.syntax.all.*
 import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import ponygirls.retrieval.*
 import scala.util.control.NonFatal
@@ -19,12 +20,12 @@ private[chronicle] object HeldSearchVerify {
     case Port(code: String,reason: Option[UnavailableReason])
     case Store(kind: StorageFailureClass)
     case Domain(code: String)
-    case Unknown
+    case NonAdvancingSeek, Unknown
   }
-  /** HeldInstalled certifies both inventories, the declared logical prefix [0,N), and reverse legacy
-    * admission. Ranges stored beyond an installation's declared count are not enumerated. */
+  /** HeldResolvedPrefix certifies what the port resolves at slots [0,N) and reverse legacy admission.
+    * It does not certify that the stored ranges partition that prefix (no overlap or surplus). */
   enum Result {
-    case OrdinaryInstalled, HeldInstalled, NoPublication
+    case OrdinaryInstalled, HeldResolvedPrefix, NoPublication
     case OrdinaryOmission(reason: PiecesPreparationJournal.Reason)
     case HeldOmission(reason: HeldPiecesProof.Reason)
     case Missing, Unexpected, Orphan, StaleInstallation, CheckpointMoved
@@ -34,6 +35,9 @@ private[chronicle] object HeldSearchVerify {
     case Unproved(step: Step,failure: Failure)
   }
   final case class Finding(address: Address,result: Result)
+
+  private[chronicle] final class InconsistentJournal extends RuntimeException(null,null,false,false)
+  private final class NonAdvancing extends RuntimeException(null,null,false,false)
 
   trait Lane {
     def read[A](step: Step)(work: Reading => A): A
@@ -94,6 +98,8 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
 
   private def read[A](step: Step,address: Address)(work: Reading => A): IO[Either[Finding,A]] =
     IO.blocking(lane.read(step)(work)).map(Right(_)).recover {
+      case _: InconsistentJournal => Left(Finding(address,InconsistentReceipt))
+      case _: NonAdvancing => Left(Finding(address,Unproved(step,Failure.NonAdvancingSeek)))
       case e: Invalid => Left(Finding(address,Legacy(e.reason)))
       case e: DomainError if e.code=="stale-publication" => Left(Finding(address,Moved))
       case e: RetrievalError if step==Step.Content && e.reason.contains(UnavailableReason.Incomplete) =>
@@ -103,8 +109,10 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
       case NonFatal(e) => Left(Finding(address,Unproved(step,failure(e))))
     }
 
-  private def withPoint[A](at: Reading,id: UUID)(work: (Point,Option[HeldPiecesWork.View]) => A): A = {
-    val source=id.toString; val row=at.source(id); val life=at.index.incarnation(source); val head=at.index.manifestHead(source)
+  private def withPoint[A](at: Reading,id: UUID,seen: Option[SearchFill.Source] = None)(work: (Point,Option[HeldPiecesWork.View]) => A): A = {
+    val source=id.toString; val row=at.source(id)
+    if(seen.exists(s => !row.contains(s))) PublicationPieces.stale()
+    val life=at.index.incarnation(source); val head=at.index.manifestHead(source)
     val generation=row.filterNot(_.tombstone).flatMap(_.published)
     generation match {
       case None => work(Point(row,life,head,Subject.Absent,None,None,None,None,None),None)
@@ -130,7 +138,17 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
   private def heldMatches(index: RetrievalReads,p: Point,r: HeldRestoreJournal.Row): Boolean = {
     val b=r.seal.binding; val target=r.effective.target; val receipt=r.receipt.get; val token=receipt.token.stage
     val current=p.ready.exists(s => s.binding.copy(fence=b.fence)==b)
-    current && p.ordinary.isEmpty && r.phase==HeldRestoreJournal.Phase.Sealed &&
+    val noOrdinaryConflict=p.ordinary.forall { a =>
+      matchesOrdinary(p,a) && a.state==State.Sealed && a.receipt.exists {
+        case OrdinaryReceipt.Installed(pin) => a.binding.indexed.exists { old =>
+          val life=old.incarnation
+          life.live && life.epoch<p.life.epoch && a.version.contains(pin.version) &&
+            a.stage.contains(StageToken(namespace,a.key.session.toString,life,pin.version,pin.id))
+        }
+        case _ => false
+      }
+    }
+    current && noOrdinaryConflict && r.phase==HeldRestoreJournal.Phase.Sealed &&
       r.cursor.session==b.source.session && r.cursor.attempt==r.seal.attempt && r.stage.contains(receipt.token) &&
       receipt==r.installed(p.life,receipt.head) && r.verification.exists(_.sealedVersion) && p.life.live &&
       target.incarnation==p.life && p.head.contains(receipt.head) && p.anchor.contains(token) && r.description.contains(target.description) &&
@@ -147,7 +165,7 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
       case Some(r) =>
         if(p.head.isEmpty) Missing
         else if(p.ready.exists(s => s.binding.source!=r.seal.binding.source)) StaleInstallation
-        else if(heldMatches(index,p,r)) HeldInstalled else InconsistentReceipt
+        else if(heldMatches(index,p,r)) HeldResolvedPrefix else InconsistentReceipt
       case None => p.ordinary match {
         case Some(a) => a.receipt.get match {
           case OrdinaryReceipt.NotIndexed(_,remaining) =>
@@ -181,14 +199,16 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
     }
   }
 
-  private def forward(id: UUID): IO[Either[Finding,Look]] = read(Step.Header,Address.Publication(id.toString,None,None)) { at =>
-    withPoint(at,id)((point,_) => Look(point,classify(at.index,point)))
+  private def forward(seen: SearchFill.Source): IO[Either[Finding,Look]] = read(Step.Header,Address.Publication(seen.id.toString,None,None)) { at =>
+    withPoint(at,seen.id,Some(seen))((point,_) => Look(point,classify(at.index,point)))
   }
 
   private def inverse(after: Option[String]): IO[(Option[String],Either[Finding,Option[Inverse]])] = IO.defer {
     var known=Option.empty[String]
     read(Step.ManifestSeek,Address.Manifest(after)) { at =>
       at.index.manifestRecords(after,1).headOption.map { record =>
+        if(after.exists(k => java.util.Arrays.compareUnsigned(k.getBytes(UTF_8),record.source.getBytes(UTF_8))>=0))
+          throw new NonAdvancing
         known=Some(record.source)
         val look=uuid(record.source).fold(Look(Point(None,record.incarnation,Some(record.head),Subject.Absent,None,None,None,None,None),Orphan)) { id =>
           withPoint(at,id)((point,_) => Look(point,classify(at.index,point)))
@@ -213,8 +233,8 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
 
   private def header(in: Inverse): Result = {
     val r=in.record; val p=in.look.point
-    val digest=if(in.look.result==HeldInstalled) p.restore.get.appended else p.ordinary.get.appended
-    val form=if(in.look.result==HeldInstalled) p.ready.map(_.binding.form) else p.ordinary.get.binding.indexed.map(_.form)
+    val digest=if(in.look.result==HeldResolvedPrefix) p.restore.get.appended else p.ordinary.get.appended
+    val form=if(in.look.result==HeldResolvedPrefix) p.ready.map(_.binding.form) else p.ordinary.get.binding.indexed.map(_.form)
     val expected=p.ready.map(s => ManifestMode.Vectors(SearchUnits.profile(s.binding.profile),s.binding.form))
     if(!p.head.contains(r.head) || r.incarnation!=p.life || r.owners!=Set(p.row.get.owner) || !r.admissionOwner.contains(p.row.get.owner) ||
         r.chunkCount!=digest.next || p.count.exists(_!=r.chunkCount) || r.digest!=digest.digest || !expected.contains(r.mode) ||
@@ -310,30 +330,30 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
     var clean=true
     var wanted=EmptyInventory; var checked=EmptyInventory
     def emit(finding: Finding): IO[Unit] = IO {
-      finding.result match { case HeldInstalled | OrdinaryInstalled | NoPublication => (); case _ => clean=false }
+      finding.result match { case HeldResolvedPrefix | OrdinaryInstalled | NoPublication => (); case _ => clean=false }
       report(finding)
     }
-    def source(id: UUID): IO[Unit] = forward(id).flatMap {
+    def source(seen: SearchFill.Source): IO[Unit] = forward(seen).flatMap {
       case Left(finding) => emit(finding)
       case Right(look) => look.result match {
         // The inverse walk reports success only after testing the actual installed record.
-        case HeldInstalled | OrdinaryInstalled => IO { wanted=wanted.append(look) }
+        case HeldResolvedPrefix | OrdinaryInstalled => IO { wanted=wanted.append(look) }
         case NoPublication => IO.unit
-        case _ => beforeSecondLook *> forward(id).flatMap {
+        case _ => beforeSecondLook *> forward(seen).flatMap {
           case Left(problem) => emit(problem)
-          case Right(second) => emit(Finding(address(id.toString,look.point),if(second==look) look.result else Moved))
+          case Right(second) => emit(Finding(address(seen.id.toString,look.point),if(second==look) look.result else Moved))
         }
       }
     }
-    def sources(after: Option[UUID]): IO[Unit] = read(Step.SourceSeek,Address.Sources(after))(_.sources(after).map(_.id)).flatMap {
+    def sources(after: Option[UUID]): IO[Unit] = read(Step.SourceSeek,Address.Sources(after))(_.sources(after)).flatMap {
       case Left(problem) => emit(problem)
-      case Right(ids) => ids.traverse_(source) *> ids.lastOption.fold(IO.unit)(id => IO.defer(sources(Some(id))))
+      case Right(rows) => rows.traverse_(source) *> rows.lastOption.fold(IO.unit)(row => IO.defer(sources(Some(row.id))))
     }
     def scan(in: Inverse): IO[Option[Finding]] = {
       val where=address(in.record.source,in.look.point)
       in.look.result match {
-        case HeldInstalled | OrdinaryInstalled => header(in) match {
-          case HeldInstalled => verifyHeld(in)
+        case HeldResolvedPrefix | OrdinaryInstalled => header(in) match {
+          case HeldResolvedPrefix => verifyHeld(in)
           case OrdinaryInstalled => attributes(in,None,0,HeldPiecesWork.EmptyPairs).map(_.left.toOption)
           case bad => IO.pure(Some(Finding(where,bad)))
         }
@@ -347,22 +367,20 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
       case (_,Right(Some(in))) =>
         val where=address(in.record.source,in.look.point)
         val check=scan(in).flatMap {
-          case Some(problem @ Finding(_,Unproved(_,_))) => emit(problem)
-          case Some(problem @ Finding(_,Moved)) => emit(problem)
+          case Some(problem @ Finding(_,Unproved(_,_))) => emit(problem).as(true)
+          case Some(problem @ Finding(_,Moved)) => emit(problem).as(true)
           case first => beforeSecondLook *> inverse(after).flatMap {
-            case (_,Left(problem)) => emit(problem)
-            case (_,Right(Some(next))) if in==next => first match {
-              case None => IO { checked=checked.append(next.look) } *> emit(Finding(where,in.look.result))
-              case Some(suspect) => scan(next).flatMap {
-                case Some(problem @ Finding(_,Unproved(_,_))) => emit(problem)
-                case Some(stable) if stable==suspect => emit(stable)
-                case _ => emit(Finding(where,Moved))
-              }
-            }
-            case (_,Right(_)) => emit(Finding(where,Moved))
+            case (key,Left(problem)) => emit(problem).as(key.nonEmpty)
+            case (_,Right(Some(next))) if in==next => scan(next).flatMap {
+              case None if first.isEmpty => IO { checked=checked.append(next.look) } *> emit(Finding(where,in.look.result))
+              case Some(problem @ Finding(_,Unproved(_,_))) => emit(problem)
+              case Some(stable) if first.contains(stable) => emit(stable)
+              case other => emit(Finding(other.fold(where)(_.address),Moved))
+            }.as(true)
+            case (_,Right(_)) => emit(Finding(where,Moved)).as(true)
           }
         }
-        check *> IO.defer(records(Some(in.record.source)))
+        check.flatMap(advance => if(advance) IO.defer(records(Some(in.record.source))) else IO.unit)
     }
     sources(None) *> records(None) *> IO.defer {
       if(clean && wanted!=checked) emit(Finding(Address.Inventories(wanted.count,checked.count),Moved))

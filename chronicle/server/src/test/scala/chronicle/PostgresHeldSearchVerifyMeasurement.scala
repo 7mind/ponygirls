@@ -169,7 +169,7 @@ private[chronicle] object HeldSearchVerifyMeasure {
     println(s"verify $count x $Dimensions start load=${load.getSystemLoadAverage}")
     val started=System.nanoTime(); var observed=false
     require(new HeldSearchVerify(lane,IO.unit,Width).run { finding =>
-      require(finding==Finding(Address.Publication(id.toString,None,Some(count)),Result.HeldInstalled),finding.result.toString)
+      require(finding==Finding(Address.Publication(id.toString,None,Some(count)),Result.HeldResolvedPrefix),finding.result.toString)
       observed=true
     }.unsafeRunSync() && observed)
     val elapsed=System.nanoTime()-started

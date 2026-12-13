@@ -56,18 +56,18 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
     (clean,found.toList)
   }
   protected def only(a: SessionArchive,id: UUID,count: Int,result: Result): Unit =
-    assertEquals(run(a),(result==HeldInstalled || result==OrdinaryInstalled,List(Finding(Address.Publication(id.toString,None,Some(count)),result))))
+    assertEquals(run(a),(result==HeldResolvedPrefix || result==OrdinaryInstalled,List(Finding(Address.Publication(id.toString,None,Some(count)),result))))
 
   for((form,n) <- List(SpaceForm.Piece -> 0,SpaceForm.Piece -> 4,SpaceForm.Text -> 4)) test(s"restores $form/$n under another space and verifies across live policy and deployment changes") {
     plant(form,n,true) { p =>
       p.install()
       val before=p.unchanged
-      only(p.a,p.id,n,HeldInstalled)
+      only(p.a,p.id,n,HeldResolvedPrefix)
       assertEquals(p.unchanged,before)
       p.f.indexing(true)
-      only(p.a,p.id,n,HeldInstalled)
+      only(p.a,p.id,n,HeldResolvedPrefix)
       val a=p.f.startTransitionProfile(config)._1
-      only(a,p.id,n,HeldInstalled)
+      only(a,p.id,n,HeldResolvedPrefix)
     }
   }
 
@@ -77,7 +77,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
       val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
       val child=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,6,Vector.empty,Vector.empty))))
       val a=f.startTransitionProfile(next)._1; val l=switchLane(a); val receipt=new HeldRestoreSwitch(l).install(prepared(l,line.session))
-      only(a,line.session,6,HeldInstalled)
+      only(a,line.session,6,HeldResolvedPrefix)
       changeIndex(a,receipt,"component")
       assertEquals(run(a)._2,List(Finding(Address.Publication(line.session.toString,Some(0),Some(6)),IndexContent)))
     }
@@ -209,7 +209,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
       val a=f.startTransitionProfile(next)._1; val l=switchLane(a)
       val held=new HeldRestoreSwitch(l).install(prepared(l,id))
       assert(held.life.epoch>ordinary._1.epoch); assertNotEquals(held.head.pin,ordinary._2)
-      only(a,id,4,HeldInstalled)
+      only(a,id,4,HeldResolvedPrefix)
     }
   }
 
@@ -262,7 +262,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
         def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = { p.lane.write(id)(work); throw failure }
       }
       new HeldRestoreSwitch(lost).install(p.h)
-      only(p.a,p.id,4,HeldInstalled)
+      only(p.a,p.id,4,HeldResolvedPrefix)
     }
   }
 

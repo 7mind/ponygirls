@@ -74,7 +74,7 @@ final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(Postgr
         }
       })
       assert(!clean); assertEquals(observed.size,2)
-      assert(observed.exists { case Finding(Address.Manifest(Some(id)),Unproved(Step.ManifestSeek,_)) => id==p.id.toString; case _ => false })
+      assert(observed.exists { case Finding(Address.Manifest(Some(id)),Unproved(Step.ManifestSeek,HeldSearchVerify.Failure.NonAdvancingSeek)) => id==p.id.toString; case _ => false })
     }
   }
 
@@ -91,7 +91,7 @@ final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(Postgr
         assertEquals(count,Some(if(admitted) 6 else 5))
       }
       val a=f.startTransitionProfile(next)._1; val l=switchLane(a); new HeldRestoreSwitch(l).install(prepared(l,line.session))
-      if(admitted) only(a,line.session,6,HeldSearchVerify.Result.HeldInstalled)
+      if(admitted) only(a,line.session,6,HeldSearchVerify.Result.HeldResolvedPrefix)
       else assertEquals(run(a)._2.map(_.result),List(HeldSearchVerify.Result.Legacy(HeldPiecesProof.Reason.Posting)))
     }
   }
