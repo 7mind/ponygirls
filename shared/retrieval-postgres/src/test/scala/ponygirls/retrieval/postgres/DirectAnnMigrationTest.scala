@@ -128,6 +128,60 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
     }
   }
 
+  List(false,true).foreach { retired => test(s"SQL certifies only canonical writer identities (retired=$retired)") {
+    withPredecessor { s =>
+      val p=Mixed.profile.copy(space=EmbeddingSpace("alpha","immutable",768,false,"query: ","doc: ","cosine"))
+      val source=Mixed.publications.head
+      s.plant(List(source.copy(binding=p,projection=source.projection.copy(chunks=source.projection.chunks.take(1)),
+        vectors=List(1d :: List.fill(p.space.dimensions-1)(0d)))))
+      def writerText(space: EmbeddingSpace): String = if(!retired) space.json.noSpaces else
+        Json.arr((Vector(Json.fromString("embedding-space-v1"),Json.fromString("b"*64))++space.json.asArray.get.tail)*).noSpaces
+      val canonical=writerText(p.space); val slash=92.toChar.toString
+      val variants=List("canonical" -> canonical,"leading space" -> (" "+canonical),
+        "space after comma" -> canonical.replaceFirst(",",", "),"trailing newline" -> (canonical+"\n"),
+        "unnecessary escape" -> canonical.replace("alpha",slash+"u0061lpha"),
+        "decimal dimension" -> canonical.replace(",768,",",768.0,"),"exponent dimension" -> canonical.replace(",768,",",7.68e2,"))
+        .map((label,text) => (label,canonical,text))
+      val strings=List("quote" -> "\"","backslash" -> slash,"backspace" -> "\b","form feed" -> "\f","newline" -> "\n",
+        "return" -> "\r","tab" -> "\t","unit separator" -> 31.toChar.toString,"delete" -> 127.toChar.toString,
+        "C1" -> 143.toChar.toString,"letter" -> "é","astral" -> "🐴","line separator" -> 0x2028.toChar.toString,
+        "NUL / literal escape / adjacent sentinels" -> (0.toChar.toString+slash+"u0000"+1.toChar+2.toChar+slash+0.toChar))
+        .map { (label,value) => val text=writerText(p.space.copy(queryPrefix=value)); (label,text,text) }
+      val del=writerText(p.space.copy(queryPrefix=127.toChar.toString))
+      val rows=variants++strings:+(("literal DEL",del,del.replace(slash+"u007f",127.toChar.toString)))
+      s.tx { c =>
+        def stored()=one(c,"""SELECT p.descriptor,p.space,p.id,s.published FROM pony_retrieval_sources s
+          JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
+          JOIN pony_retrieval_profiles p ON p.namespace=g.namespace AND p.id=g.profile AND p.space=g.space
+          WHERE s.namespace=? AND s.id=?""",key(Mixed.namespace),key(source.projection.id))(r =>
+          (r.getString(1),r.getString(2),r.getString(3),r.getString(4))).get
+        def library(text: String,id: String): Boolean = {
+          val doc=io.circe.parser.parse(text).fold(throw _,identity)
+          try { EmbeddingSpace.verified(id,doc); true } catch { case e: RetrievalError if e.code=="unavailable" => false }
+        }
+        rows.foreach { (label,printed,text) =>
+          val branch=c.setSavepoint()
+          try {
+            rekey(c,p,p.id,text)
+            val before=stored(); val verified=library(before._1,before._2)
+            val attempt=c.setSavepoint()
+            val accepted=try { DirectAnnMigration(c); true } catch {
+              case e: SQLException if e.getSQLState=="23514" => c.rollback(attempt); false
+            }
+            assertEquals(accepted,text==printed,label)
+            val after=stored(); assertEquals(after,before,label)
+            if(retired) {
+              assert(!verified,label); assert(!library(after._1,after._2),label)
+            } else assert(!accepted || verified,label)
+            if(accepted) assertEquals(one(c,s"""SELECT count(*) FROM $chunks ch JOIN $Entries e ON e.namespace=ch.namespace AND e.id=ch.$EntryId
+              WHERE ch.generation=? AND e.space=? AND e.profile=? AND vector_send(e.embedding)=vector_send(ch.embedding)""",
+              before._4,before._2,before._3)(_.getLong(1)),Some(1L),label)
+          } finally { c.rollback(branch); c.releaseSavepoint(branch) }
+        }
+      }
+    }
+  }}
+
   test("matching foreign checks on chunks and heads cannot authorize a lexical-backlog conversion") {
     DirectAnnFixture.withLexicalBacklog { s =>
       s.tx { c => List(chunks,"pony_retrieval_head_chunks").foreach { t =>

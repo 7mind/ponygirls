@@ -18,6 +18,24 @@ private[postgres] object DirectAnnMigration {
       ELSE substring(to_json(ch)::text FROM 2 FOR length(to_json(ch)::text)-2) END,'' ORDER BY ord),'')
       FROM string_to_table(convert_from(p.policy,'UTF8'),NULL) WITH ORDINALITY AS chars(ch,ord))||'"]','UTF8')),'hex')"""
 
+  // PG text cannot hold NUL. For JSON decoding only, shield escaped backslashes first (so a
+  // literal backslash followed by u0000 is not a NUL); encode SOH as SOH/SOH and NUL as SOH/STX.
+  // The resulting strings are reversible and never used as identities themselves.
+  private val descriptorDocSql="""replace(replace(replace(p.descriptor,repeat(chr(92),2),chr(92)||'u005c'),
+    chr(92)||'u0001',repeat(chr(92)||'u0001',2)),chr(92)||'u0000',chr(92)||'u0001'||chr(92)||'u0002')::json"""
+
+  // Circe's compact UTF-8 string print, one decoded codepoint per token except the two protected
+  // pairs above. No locale-dependent character classes or PostgreSQL JSON pretty-printing.
+  private val descriptorStringSql="""(SELECT '"'||coalesce(string_agg(CASE ch COLLATE "C"
+    WHEN chr(1)||chr(2) THEN chr(92)||'u0000' WHEN chr(1)||chr(1) THEN chr(92)||'u0001'
+    WHEN '"' THEN chr(92)||'"' WHEN chr(92) THEN repeat(chr(92),2)
+    WHEN chr(8) THEN chr(92)||'b' WHEN chr(9) THEN chr(92)||'t' WHEN chr(10) THEN chr(92)||'n'
+    WHEN chr(12) THEN chr(92)||'f' WHEN chr(13) THEN chr(92)||'r'
+    ELSE CASE WHEN ascii(ch)<32 OR ascii(ch) BETWEEN 127 AND 159 THEN chr(92)||'u'||lpad(to_hex(ascii(ch)),4,'0')
+      ELSE ch END END,'' ORDER BY seq),'')||'"' FROM (SELECT token[1] AS ch,seq FROM
+      regexp_matches((elem #>> '{}') COLLATE "C",chr(1)||'['||chr(1)||chr(2)||']|[^'||chr(1)||']','g')
+      WITH ORDINALITY chars(token,seq)) decoded)"""
+
   // Fingerprints of pg_get_expr(conbin,conrelid,false) for the actual lexical-v6.sql chunks CHECK
   // on the pinned server, with quote_all_identifiers off and on. These recognize the predicate;
   // neither a sibling table nor a reconstructed SQL string supplies the definition we reinstall.
@@ -57,30 +75,40 @@ END $$$$;
 ALTER TABLE pony_retrieval_chunks ADD COLUMN $EntryId bigint;
 DO $$$$ BEGIN
   IF EXISTS (WITH bindings AS MATERIALIZED (
-    SELECT p.*,replace(p.descriptor,'\\u0000','\\u0001')::json AS doc FROM pony_retrieval_profiles p
+    SELECT p.*,$descriptorDocSql AS doc FROM pony_retrieval_profiles p
     WHERE (p.namespace,p.id) IN (SELECT ch.namespace,ch.profile FROM pony_retrieval_chunks ch)
   ), layouts AS (
     SELECT b.*,CASE WHEN json_typeof(doc)='array' THEN CASE
-      WHEN json_array_length(doc)=8 AND doc->>0='embedding-space-v2' THEN 1
-      WHEN json_array_length(doc)=9 AND doc->>0='embedding-space-v1' AND json_typeof(doc->1)='string'
+      WHEN json_array_length(doc)=8 AND (doc->>0) COLLATE "C"='embedding-space-v2' THEN 1
+      WHEN json_array_length(doc)=9 AND (doc->>0) COLLATE "C"='embedding-space-v1' AND json_typeof(doc->1)='string'
         AND (doc->>1) COLLATE "C" ~ '^[0-9a-f]{64}$$' THEN 2 END END AS model_pos
     FROM bindings b
-  ), checked AS MATERIALIZED (
-    SELECT p.namespace,p.id,p.space,p.policy,
+  ), typed AS MATERIALIZED (
+    SELECT p.*,
       CASE WHEN json_typeof(doc->(model_pos+2))='number' THEN (doc->>(model_pos+2))::numeric END AS dims
-    FROM layouts p WHERE p.space=encode(sha256(convert_to(p.descriptor,'UTF8')),'hex')
-      AND json_typeof(doc->model_pos)='string' AND doc->>model_pos<>''
-      AND json_typeof(doc->(model_pos+1))='string' AND doc->>(model_pos+1)<>''
+    FROM layouts p WHERE model_pos IS NOT NULL AND json_typeof(doc->model_pos)='string' AND length(doc->>model_pos)>0
+      AND json_typeof(doc->(model_pos+1))='string' AND length(doc->>(model_pos+1))>0
       AND json_typeof(doc->(model_pos+3))='boolean'
       AND json_typeof(doc->(model_pos+4))='string' AND json_typeof(doc->(model_pos+5))='string'
-      AND doc->>(model_pos+6)='cosine'
+      AND (doc->>(model_pos+6)) COLLATE "C"='cosine'
+  ), rebuilt AS MATERIALIZED (
+    SELECT p.*,(SELECT '['||string_agg(CASE json_typeof(elem)
+      WHEN 'string' THEN $descriptorStringSql WHEN 'number' THEN trunc(p.dims)::text
+      WHEN 'boolean' THEN (elem::text)::boolean::text END,',' ORDER BY pos)||']'
+      FROM json_array_elements(p.doc) WITH ORDINALITY a(elem,pos)) AS canonical
+    FROM typed p WHERE p.dims BETWEEN 1 AND ${ponygirls.retrieval.Vectors.maxDimensions} AND trunc(p.dims)=p.dims
+  ), checked AS MATERIALIZED (
+    SELECT namespace,id,space,policy,dims FROM rebuilt WHERE convert_to(descriptor,'UTF8')=convert_to(canonical,'UTF8')
+      AND space COLLATE "C"=encode(sha256(convert_to(canonical,'UTF8')),'hex')
   ) SELECT FROM pony_retrieval_chunks ch WHERE NOT EXISTS (
     SELECT FROM pony_retrieval_generations g JOIN pony_retrieval_sources s ON s.namespace=g.namespace AND s.id=g.source_id
     JOIN checked p ON p.namespace=g.namespace AND p.id=g.profile AND p.space=g.space AND p.policy=g.policy
     WHERE g.namespace=ch.namespace AND g.id=ch.generation AND g.source_id=ch.source_id AND g.profile=ch.profile
-      AND p.dims BETWEEN 1 AND ${ponygirls.retrieval.Vectors.maxDimensions} AND p.dims=vector_dims(ch.embedding))) THEN
+      AND p.dims=vector_dims(ch.embedding))) THEN
     RAISE EXCEPTION 'Direct physical chunk does not match stored generation and profile' USING ERRCODE='23514';
   END IF;
+EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range OR untranslatable_character OR character_not_in_repertoire THEN
+  RAISE EXCEPTION 'invalid stored Direct descriptor encoding or width' USING ERRCODE='23514';
 END $$$$;
 ${DirectAnnContracts.insertion(stored).sql};
 DO $$$$ DECLARE
