@@ -12,7 +12,7 @@ import java.net.{InetAddress,ServerSocket,URI}
 import java.net.http.{HttpClient,HttpRequest,HttpResponse}
 import java.time.{Clock,Duration,Instant}
 import java.util.concurrent.atomic.AtomicInteger
-import ponygirls.retrieval.{AdoptedManifest,EmbeddingManifest,ManifestSource}
+import ponygirls.retrieval.{AdoptedManifest,ManifestSource}
 import ponygirls.runtime.StartFailure.unstage
 import ponygirls.storage.Store
 
@@ -25,8 +25,8 @@ final class StoreLaunchTest extends munit.FunSuite {
   private val exact = Json.obj("index" -> Json.fromString("shared"),"indexDeadlineMs" -> Json.fromInt(250))
   private val config = Fixtures.config().copy(listenPort=0,allowedOrigin="http://127.0.0.1")
   private val strict = StoreLaunch.Command("fixture-read",List("operand"))
-  private val currentManifest = EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None)
-  private val savedManifest = AdoptedManifest(currentManifest,ManifestSource.Declared,Instant.EPOCH)
+  private val currentManifest = IdentityCases.manifest(config)
+  private val savedManifest = AdoptedManifest(currentManifest,ManifestSource.Reported,Instant.EPOCH)
 
   private def native(settings: Config,embedding: Json,choice: Store.AxisChoiceDef,section: Json): Json =
     json(settings,embedding).mapObject { fields =>
@@ -136,7 +136,8 @@ final class StoreLaunchTest extends munit.FunSuite {
         assertEquals(stub.manifestCalls.get,0)
         assertEquals(fixture.reads.get,0)
         val report=List.newBuilder[String]
-        assert(DarkStoreProcess.command(path,fixture.module,strict,watch,text => { report += text; () }).unsafeRunSync())
+        val completed=DarkStoreProcess.command(path,fixture.module,strict,watch,text => { report += text; () }).unsafeRunSync()
+        assert(completed)
         assertEquals(report.result(),strict.arguments)
         assertEquals((fixture.reads.get,stub.manifestCalls.get,fixture.strictOpens.get,fixture.starts.get),(1,1,1,0))
         assertEquals((fixture.probes.get,fixture.owners.get),(0,0))
@@ -150,10 +151,11 @@ final class StoreLaunchTest extends munit.FunSuite {
       stub.serve(currentManifest)
       val fixture=new Fixture(Store.Mongo)
       val unopened=new AtomicInteger(0)
+      val intervening=savedManifest.copy(manifest=IdentityCases.manifest(IdentityCases.revised(cfg,"intervening")))
       stub.beforeManifest = _ => {
         assertEquals(fixture.probes.get,0)
         // B then an equal adoption A. Only the occurrence, not any field of A, has changed by the time we open.
-        fixture.ledger.set(2 -> None)
+        fixture.ledger.set(2 -> Some(intervening))
         fixture.ledger.set(3 -> Some(savedManifest))
       }
       written(mongoFile(cfg,reported(cfg,stub.manifestUrl))) { path =>
@@ -208,14 +210,14 @@ final class StoreLaunchTest extends munit.FunSuite {
       (for {
         waiting <- Deferred[IO,Unit]
         _ <- IO { fixture.onWait=waiting.complete(()).void *> IO.never }
-        _ <- start(noInspect).use(_ => IO.never).background.use(_ => waiting.get)
+        _ <- IO.race(start(noInspect).use(_ => IO.never[Unit]),waiting.get).void
         _ <- IO { fixture.onWait=IO.unit; assertEquals(fixture.probes.get,0) }
         planning <- Deferred[IO,Unit]
-        _ <- start(_ => planning.complete(()).void *> IO.never).use(_ => IO.never).background.use(_ => planning.get)
+        _ <- IO.race(start(_ => planning.complete(()).void *> IO.never).use(_ => IO.never[Unit]),planning.get).void
         _ <- IO { assertEquals(fixture.owners.get,0); assertEquals(fixture.starts.get,0) }
         opening <- Deferred[IO,Unit]
         _ <- IO { fixture.onOpen=opening.complete(()).void *> IO.never }
-        _ <- start(noInspect).use(_ => IO.never).background.use(_ => opening.get)
+        _ <- IO.race(start(noInspect).use(_ => IO.never[Unit]),opening.get).void
         _ <- IO { fixture.onOpen=IO.unit; assertEquals(fixture.owners.get,0); assertEquals(fixture.starts.get,0) }
         _ <- occupied.use { socket => IO.blocking {
           val at=config.copy(listenPort=socket.getLocalPort)
@@ -277,6 +279,7 @@ final class StoreLaunchTest extends munit.FunSuite {
         val (ordinal,saved)=ledger.get
         new StoreLaunch.Observation(saved,resolution => {
           assertEquals(resolution.saved,saved)
+          assert(resolution.decision.verified)
           new StoreLaunch.Open((selected,identity) => {
             assert(identity.resolution eq resolution)
             assertEquals(selected.nativeStore,Some(settings))
