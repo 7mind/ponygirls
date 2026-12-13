@@ -321,7 +321,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
             assertEquals(whole.rows(Logical.Job).collect { case j: Record.Job => (j.job, j.run, j.state) },
               Vector((claim.jobId, claim.runId, JobState.Queued)))
             assertEquals(whole.rows(Logical.Generation), Vector(Record.Generation(GenerationId(claim.sessionId, gen),
-              claim.revision, claim.profile, Some(PassageFormat.ContextAwareProblems), 0L, false, Some(claim.runId), None)))
+              claim.revision, claim.profile, Some(PassageFormat.ContextAwareProblems.toString), 0L, false, Some(claim.runId), None)))
             val stage = Record.StagedGeneration(gen, Run(claim.jobId, claim.runId), PublicationPhase.Pieces, Value.SemanticJson(resume))
             assertEquals(whole.rows(Logical.StagedGeneration), Vector(stage))
             assertEquals(whole.rows(Logical.TagDelta), Vector(Record.TagDelta(gen, "a-zero", 0L), Record.TagDelta(gen, "b-negative", -2L)))
