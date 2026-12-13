@@ -116,16 +116,18 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadProof {
       // of rows. Compare the ownership function at every boundary, including the Context lane.
       def checkCarry(p: Pin, segment: SegmentKind, ranges: Vector[Record.Interval]): Unit = {
         val k = Key(Logical.Interval, Vector(Part.Id(p.lineage), Part.Num(segment.ordinal)))
-        val own = ranges.last
-        check(k, own.origin == p.id && ranges.init.forall(_.origin != p.id), Refusal.InvalidInterval)
+        // Equal-origin boundary splits do not change ownership. Keep every interval and use the
+        // first own boundary when checking the carried prefix against the parent.
+        val firstOwn = ranges.indexWhere(_.origin == p.id)
+        check(k, firstOwn >= 0 && ranges.iterator.drop(firstOwn).forall(_.origin == p.id), Refusal.InvalidInterval)
         p.parent match {
-          case None => check(k, p.version.contains(0) && ranges.size == 1, Refusal.InvalidInterval)
+          case None => check(k, p.version.contains(0) && firstOwn == 0, Refusal.InvalidInterval)
           case Some(id) =>
             val parent = generation(id, k)
             check(k, parent.lineage == p.lineage && parent.session == p.session && parent.revision <= p.revision &&
               parent.version.exists(v => p.version.contains(v + 1)), Refusal.InvalidInterval)
             val earlier = active(parent, segment)
-            val points = (earlier ++ ranges).iterator.map(_.lo).filter(_ < own.lo).toSet
+            val points = (earlier ++ ranges).iterator.map(_.lo).filter(_ < ranges(firstOwn).lo).toSet
             points.foreach { pt =>
               def ownerOf(rs: Vector[Record.Interval]) = rs.find(r => r.lo <= pt && pt < r.hi).map(_.origin)
               check(k, ownerOf(earlier) == ownerOf(ranges), Refusal.InvalidInterval)

@@ -3157,6 +3157,29 @@ Measured once on an owned store: 10,000 intervals of one group fit at 7,147,807 
 bytes. A pointed retired pin refuses the frozen preflight as `ManifestMismatch` at kind 41: finish the
 replacement before freezing. A hardening review of the importers is required before any production transfer.
 
+**Dark importer extension.** The default Store entrance now registers kinds 41 and 42 as one Publication
+part. It installs generations, live lineage versions and exact interval endpoints (including exclusive
+version ends and adjacent equal-origin boundaries), without consuming other families' frames. The source
+pointer, scope and metadata tags name the generation's own revision, not the source's later head. Tags
+supplies counted tags and Pieces must supply named runs. Verification re-reads native generations, versions,
+interval groups and cut windows at the checked target head, including reverse coverage on empty streams.
+
+Historical flat pins retain their optional format and run without inventing a lineage. A pin without a
+stored format answers `unavailable` on both stores. The joined entrance still refuses a live flat pointer,
+a flat stage/open resume, and blocked cuts (Tags' frozen census). Blocked-cut readback is checked in isolation;
+job and piece-bearing transfers require those import parts, not the test-only job parent.
+A hardening review of the importers must precede any production transfer.
+
+The offline core admits at most 32 generation-plus-interval records; an over-cap small-page stream requires
+`Limit` at kind 42 before reservation. The owned 32-row isolated run installed and read back a 1,051,309-byte
+cut in two windows (1.02 s install, 10.62 s readback, 79,250 active bytes). Other guards bound the dependency census
+(256 records, 6 MiB charged), the native directory (128 locators), a flat pin's pieces (64), and the work of a
+native scan (32,768 physical rows / 8 MiB); these are guards, not independent measured capacities.
+The owned five-core-row PostgreSQL pair recorded 0.063 / 0.121 / 0.182 / 0.151 core rows/s across copy,
+validation, promotion and independent readback (including the other parts' work), with a sampled peak of
+131,396 coexisting scratch and product bytes. Both coexist until collection after Complete. No production
+sizing is inferred from this run.
+
 ## Storage on MongoDB
 
 `chronicle.storage.mongodb` (main sources of the server) is Chronicle's storage in one database of a MongoDB replica

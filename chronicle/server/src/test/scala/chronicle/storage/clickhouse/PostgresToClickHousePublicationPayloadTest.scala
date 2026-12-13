@@ -37,7 +37,7 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
   val Cap = Shape(long(93, 16), long(95, 16), ClickHouseTransferPublicationPayloadProof.CensusRows)
   private val payloadKinds = ClickHouseTransferPublicationPayloadRows.lanes.map(_._1)
   private val kinds = Authority ++ Vector(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget,
-    Logical.Source, Logical.Revision, Logical.Origin, Logical.Generation, Logical.Interval) ++ payloadKinds :+ Logical.ValueBlock
+    Logical.Source, Logical.Revision, Logical.Origin, Logical.Job, Logical.Generation, Logical.Interval) ++ payloadKinds :+ Logical.ValueBlock
   private def directory: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-payload-pair"))) { p =>
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
   }
@@ -128,7 +128,7 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
         val receipt = pg.ingest("a", create)
         assert(worker.once.unsafeRunSync())
         val historical = pg.session("a", receipt.sessionId).view
-        val update = pg.ingest("a", request(second, Some(create.source), 1))
+        pg.ingest("a", request(second, Some(create.source), 1))
         assert(worker.once.unsafeRunSync())
         val head = pg.session("a", receipt.sessionId).view
         assertNotEquals(head.generationId, historical.generationId)
@@ -139,13 +139,13 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
           val cs = messages.zipWithIndex.collect { case (m, n) if m.id.startsWith("c") => PassageSourceSpan(m.id, n, 0, m.text.getBytes(UTF_8).length) }
           (view, ps, ss, cs)
         }
+        db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
         val source = inputs(config, db)
         val binding = source.binding
-        val jobs = Map(RevisionId(receipt.sessionId, historical.revision) -> receipt.jobId, RevisionId(receipt.sessionId, head.revision) -> update.jobId)
         ClickHouseFixture { f =>
           val cfg = Engines.config(f.db, Engines.Units)
           val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
-          val extensions = Vector(new ClickHouseTransferRegistryImport(source.declaration, cfg, Wide)) ++ ClickHouseTransferPublicationPayloadParents(cfg, Wide, jobs)
+          val extensions = Vector(new ClickHouseTransferRegistryImport(source.declaration, cfg, Wide)) ++ ClickHouseTransferPublicationPayloadParents(cfg, Wide)
           def opened(engine: ponygirls.clickhouse.ClickHouseEngine): StoreImport = new ClickHouseTransfer(engine, physical, cfg, source.declaration,
             binding.placement, binding.accountKeyIdentity, binding.adoption, binding.policy, Wide, extensions)
           val fence = new PostgresTransferFence(db, binding)
@@ -271,21 +271,21 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
   def smallAnswer(): Unit = postgres { config =>
     started(config) { db =>
       val pg = new PostgresArchive(db, config)
-      val receipt = pg.ingest("a", request(List(context(0))))
+      pg.ingest("a", request(List(context(0))))
       assert(ModelFixtures.worker(pg, new Scripted, new Vectors, config, new WorkerLog().logger).once.unsafeRunSync())
+      db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
       val source = inputs(config, db)
       val binding = source.binding
       val fence = new PostgresTransferFence(db, binding)
-      val included = Authority ++ Vector(Logical.Source, Logical.Revision, Logical.Origin, Logical.Generation, Logical.Interval,
+      val included = Authority ++ Vector(Logical.Source, Logical.Revision, Logical.Origin, Logical.Job, Logical.Generation, Logical.Interval,
         Logical.Passage, Logical.Span, Logical.Context)
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units).copy(maxAnswerBytes = 120L * 1024L)
         val native = new Physical(f.db.direct, f.db.name, Engines.Units)
-        val jobs = Map(RevisionId(receipt.sessionId, 1) -> receipt.jobId)
         val fixture = for {
           engine <- ponygirls.clickhouse.ClickHouseEngine.resource(cfg)
           target = new ClickHouseTransfer(engine, native, cfg, source.declaration, binding.placement, binding.accountKeyIdentity,
-            binding.adoption, binding.policy, Wide, ClickHouseTransferPublicationPayloadParents(cfg, Wide, jobs))
+            binding.adoption, binding.policy, Wide, ClickHouseTransferPublicationPayloadParents(cfg, Wide))
           tmp <- directory
           empty <- Resource.eval(pristine(target))
           frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
