@@ -110,13 +110,20 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
         mutex.lock.surround(IO(live.set(false))) *> local.set(prior)).use(_ => IO.defer(work(view)))
     }
     ensure(request.placement == Placement.Files(selected)) *> observed.flatMap { (_,stamp) =>
-      Resource.fromAutoCloseable(physical(location.offline(selected,stamp))).use(use)
+      Resource.fromAutoCloseable(physical(location.offline(new OfflineOpening(selected,stamp)))).use(use)
     }
   }
 }
 
 private[chronicle] object PostgresTransferRoot {
+  // Only the role checker can construct either opening. In particular a caller with a path,
+  // binding and digest cannot use Location to open an unchecked writable stamped root.
+  final class OfflineOpening private[PostgresTransferRoot](val binding: RootBinding,val allowed: Option[Sha256])
+  final class ServingOpening private[PostgresTransferRoot](val binding: RootBinding,val required: Option[Sha256],val admit: IO[Unit])
+
   trait Target {
+    /** A local committed read, ordered after earlier pending decisions; Verified attests the
+      * still-fenced post-Verified head. No bootstrap, export borrow or root acquisition here. */
     def standing(id: FreezeId): IO[TargetStanding]
     def disable(c: Cancelling): IO[Disabled]
   }
@@ -134,9 +141,15 @@ private[chronicle] object PostgresTransferRoot {
 
   def source(location: Location, selected: RootBinding, db: Database, bindings: PostgresTransferFence.Bindings): Resource[IO,DiskImmutableBytes] = {
     val fence = new PostgresTransferFence(db,bindings)
-    Resource.eval(ensure(bindings.placement == Placement.Files(selected))) *> Resource.fromAutoCloseable(physical(location.serving(selected,None))).evalTap(_ => fence.rootStanding.flatMap(s =>
-      ensure(s == ((SourceStanding.Active(selected.archive),None)))))
+    val admit = fence.rootStanding.flatMap(s => ensure(s == ((SourceStanding.Active(selected.archive),None))))
+    Resource.eval(ensure(bindings.placement == Placement.Files(selected))) *> serving(location,new ServingOpening(selected,None,admit))
   }
+
+  private def serving(location: Location,role: ServingOpening): Resource[IO,DiskImmutableBytes] =
+    location.serving(role).handleErrorWith {
+      case _: ByteFailure.Binding => Resource.eval(denied)
+      case e => Resource.eval(IO.raiseError(e))
+    }
 
   /** All fields come from the successor locally: identity of the actual endpoint, independently
     * imported placement, current transfer row, native commit of the completion event (NOT today's head). */
@@ -151,7 +164,7 @@ private[chronicle] object PostgresTransferRoot {
       obs -> digest(selected,r)
     }
     Resource.eval(read).flatMap { before =>
-      Resource.fromAutoCloseable(physical(location.serving(selected,Some(before._2)))).evalTap(_ => read.flatMap(after => ensure(before == after)))
+      serving(location,new ServingOpening(selected,Some(before._2),read.flatMap(after => ensure(before == after))))
     }
   }
 

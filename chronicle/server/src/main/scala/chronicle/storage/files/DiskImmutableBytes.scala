@@ -1,5 +1,7 @@
 package chronicle.storage.files
 
+import chronicle.storage.transfer.PostgresTransferRoot.{OfflineOpening, ServingOpening}
+import cats.effect.{IO, Resource}
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.{FileChannel, FileLock}
@@ -389,11 +391,17 @@ private[chronicle] object DiskImmutableBytes {
   // The checked opener consumes the database witnesses. The path-only byte backend has no
   // authority to decide whether a stamp should be present, or whether the archive may write.
   final class Location private[files](opened: () => ByteFileRoot) {
-    def offline(binding: RootBinding, allowed: Option[Sha256]): Offline = new Offline(acquire(binding,false,check(binding,allowed))(opened()))
-    def serving(binding: RootBinding, allowed: Option[Sha256]): DiskImmutableBytes = acquire(binding,true,root => {
-      if (root.checkTransfer(binding,allowed) != allowed.nonEmpty) throw ByteFailure.Binding("missing hand-off link")
-    })(opened())
-    private def check(binding: RootBinding,allowed: Option[Sha256])(root: ByteFileRoot): Unit = { root.checkTransfer(binding,allowed); () }
+    def offline(role: OfflineOpening): Offline = new Offline(acquire(role.binding,false,root => {
+      root.checkTransfer(role.binding,role.allowed); ()
+    })(opened()))
+    def serving(role: ServingOpening): Resource[IO,DiskImmutableBytes] = {
+      def check(root: ByteFileRoot): Unit = {
+        if (root.checkTransfer(role.binding,role.required) != role.required.nonEmpty) throw ByteFailure.Binding("missing hand-off link")
+      }
+      Resource.fromAutoCloseable(IO.blocking(acquire(role.binding,true,check)(opened()))).evalTap { disk =>
+        role.admit.flatMap(_ => IO.blocking(disk.usingRoot("confirm serving authority")(check(disk.root))))
+      }
+    }
   }
   def location(path: Path): Location = new Location(() => ByteFileRoot.open(path, ByteDiskIo))
   private[files] def locationFrom(base: Path,path: Path,io: ByteDiskIo): Location = new Location(() => ByteFileRoot.openFrom(base,path,io))
