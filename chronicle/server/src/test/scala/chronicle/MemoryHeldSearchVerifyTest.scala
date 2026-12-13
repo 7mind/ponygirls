@@ -35,7 +35,8 @@ final class MemoryHeldSearchVerifyTest extends HeldSearchVerifyContract(MemoryPi
   def changeIndex(a: SessionArchive,receipt: HeldRestoreJournal.Receipt,damage: String): Unit = archive(a).locked {
     val units=archive(a).publicationSearchUnits
     def field(obj: AnyRef,name: String): java.lang.reflect.Field = {
-      val f=obj.getClass.getDeclaredField(name); f.setAccessible(true); f
+      // The compiler may give a private member a qualified name (it does once an inner class reads it).
+      val f=obj.getClass.getDeclaredFields.find(f => f.getName==name || f.getName.endsWith("$$"+name)).getOrElse(throw new NoSuchFieldException(name)); f.setAccessible(true); f
     }
     def get(p: Product,name: String): Any = p.productElement(p.productElementNames.indexOf(name))
     def copy(p: Product,change: (String,Any)*): Product = {
