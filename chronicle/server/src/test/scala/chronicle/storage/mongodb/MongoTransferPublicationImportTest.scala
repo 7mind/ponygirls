@@ -283,22 +283,33 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
 
   database.test("flat generation and scope over a shared unit budget refuse together before reserve") { db =>
     timed("flat combined budget") {
-      val bounds = Bounds(256, 32 * 1024)
-      // Many small keys fit the staged tag group. Metadata belongs only to the scope; together the
-      // scope and generation (with its separate generated tags) exceed the promotion budget.
-      val tags = Vector.tabulate(8)(n => s"$n-" + "x" * 500)
+      // Small individual keys and a nontrivial scope isolate the joined charge: neither document
+      // is oversized on its own and the revision doesn't dominate the write budget.
+      val tags = Vector.tabulate(8)(n => s"$n-" + "x" * 800)
       val metadata = List.tabulate(32)(n => s"$n-" + "m" * 120)
       val snapshot = request.copy(metadata = request.metadata.copy(tags = metadata, project = Some("p" * 7300), gitBranch = Some("b" * 7300)))
       val seed = pointed(tags, blockedSummary = false, snapshot = snapshot)
       val gen = seed.records.collectFirst { case r: Record.Generation => r }.get
-      F.memory(seed, F.Options()).use { pair =>
-        open(db, seed, bounds).use { t => for {
-          before <- TransferPairSupport.pristine(t)
-          e <- refused(run(pair.source, t, seed, bounds, _ => IO.unit), Refusal.Limit)
-          _ <- IO(assertEquals((e.kind, e.range), (Some(Kind.Generation), Some(rangeOf(key(gen))))))
-          _ <- open(db, seed, bounds).use(TransferPairSupport.pristine).map(after => assertEquals(after, before))
-        } yield () }
-      }.unsafeRunSync()
+      F.memory(seed, F.Options()).use { pair => for {
+        seal <- open(db, seed).use(t => MongoTransferProtocolTest.prepare(pair.source, t, seed))
+        (r, manifest) = seal
+        bounds <- pair.source.exporting(Wide) { view =>
+          val publication = new MongoTransferPublicationImport(Wide)
+          val focus = new MongoTransferKindSeam.FrozenRecord {
+            def source: ExportView = view
+            def block(field: ValueField, offset: Long): IO[Record.ValueBlock] = IO.raiseError(new AssertionError("inline fixture"))
+          }
+          publication.cost(gen, focus).map { cost =>
+            val bytes = cost.bsonBytes + ContentRows.size(MongoTransferStage.envelope(r.binding, gen, publication.stage(gen)))
+            println(s"flat combined preflight charge: ${cost.bsonBytes} product BSON bytes, $bytes with the staged focus")
+            Bounds(Wide.records, bytes - 1L)
+          }
+        }
+        before <- open(db, seed, bounds).use(TransferPairSupport.pristine)
+        e <- open(db, seed, bounds).use(t => refused(pair.source.exporting(bounds)(t.preflight(r, manifest, _)), Refusal.Limit))
+        _ <- IO(assertEquals((e.kind, e.range), (Some(Kind.Generation), Some(rangeOf(key(gen))))))
+        _ <- open(db, seed, bounds).use(TransferPairSupport.pristine).map(after => assertEquals(after, before))
+      } yield () }.unsafeRunSync()
     }
   }
 
