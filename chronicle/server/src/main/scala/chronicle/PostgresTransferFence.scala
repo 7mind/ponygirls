@@ -356,6 +356,8 @@ private[chronicle] object PostgresTransferFence {
       controlRow(c,upgrade)
     }
     private def controlRow(c: Connection,upgrade: Boolean): State = {
+      // The lock below exists only inside a transaction. Without one the server refuses it with an error nobody can place.
+      Check(!c.getAutoCommit,"internal","the transfer standing is read inside a transaction")
       // A catalog read does not lock the described table. Keep its layout stable through the row
       // SELECT: in particular, a nullable text substituted for jsonb must not pass as SQL NULL.
       try Sql.exec(c,s"LOCK TABLE ONLY ${table(Control)} IN ACCESS SHARE MODE") catch {

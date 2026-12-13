@@ -4,7 +4,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.storage.files.*
 import chronicle.storage.files.DiskByteFixture.ReclaimStep
 import chronicle.storage.files.ObservedImmutableBytes.Operation
-import chronicle.storage.transfer.{Backend,Disabled,FreezeId,FreezeRequest,Manifest,NativeHead,Refusal,Reservation,RootReclaim,TargetId,TransferFailure,Verified}
+import chronicle.storage.transfer.{Backend,Disabled,FreezeId,FreezeRequest,Manifest,NativeHead,Refusal,Reservation,SourceStanding,TargetId,TransferFailure,Verified}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files,Path}
 import java.nio.file.attribute.PosixFilePermissions
@@ -545,14 +545,33 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     f.connection(new Write(f).reserveEmpty(_,empty))
     lab.closeRoot()
     def exclusive[A](work: => A): A = Using.resource(lab.disk.openExclusive(f.root))(_ => work)
+    // A freeze refuses while any unnamed row is unfinished (ruling R1 of the root authority), so no pending row
+    // exists when Frozen begins, and none can be planted after it: ch_transfer_frozen is an ENABLE ALWAYS
+    // statement trigger on every table, which this case does not disable.
+    def refused(): Unit = {
+      assertEquals(intercept[TransferFailure](exclusive(transfer.freeze(ask(f.root)).unsafeRunSync())).code,Refusal.UnnamedErasePending)
+      assertEquals(transfer.standing.unsafeRunSync(),SourceStanding.Active(f.root.archive))
+    }
+    refused()
+    assertEquals(state(f,key),Some(ticket))
+    assertEquals(state(f,empty),Some(Reserved))
+    assertEquals(f.names(key),(true,false))
+    val seen=lab.reopened { (selected,_) =>
+      val next=armed(f.db,selected,f.gate); mature(f,empty,next)
+      val observed=state(f,empty).get; sweep(next); observed
+    }
+    unlinked(f,key); unlinked(f,empty)
+    // Acknowledgement sets erased and nothing else: the ticket and the observation stamp stay as they were.
+    assertEquals(state(f,key),Some(ticket.copy(erased=true)))
+    assertEquals(state(f,empty).map(s => (s.stamp,s.erased)),Some((seen.stamp,true)))
+    assert(state(f,empty).exists(_.ticket.nonEmpty))
+    val settled=List(key,empty).map(state(f,_))
     def blocked(): Unit = lab.reopened { (selected,bytes) =>
       // Earlier, unchanged upkeep is itself refused by frozen write triggers. Exercise the
       // appended pass independently to prove it is also inert when reopened in this standing.
       selected.unnamedReclaim(f.db.maintenance,f.gate).pass.unsafeRunSync()
       assertEquals(bytes.operations,Vector.empty[Operation])
-      assertEquals(state(f,empty),Some(Reserved))
-      assertEquals(state(f,key),Some(ticket))
-      assertEquals(f.names(key),(true,false))
+      assertEquals(List(key,empty).map(state(f,_)),settled)
     }
     val request=ask(f.root)
     exclusive(transfer.freeze(request).unsafeRunSync())
@@ -560,17 +579,21 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     val cancelling=exclusive(transfer.beginCancel(request.id).unsafeRunSync())
     blocked()
     val disabled=Disabled(request.id,request.successor,uuid())
-    exclusive(transfer.thaw(cancelling,disabled,Some(RootReclaim(f.root,cancelling,disabled,uuid()))).unsafeRunSync())
+    val reclaim=transfer.recordReclaim(f.root,cancelling,disabled).unsafeRunSync()
+    exclusive(transfer.thaw(cancelling,disabled,Some(reclaim)).unsafeRunSync())
     val second=id(3)
     val otherTicket=lab.reopened { (selected,bytes) =>
       val next=armed(f.db,selected,f.gate)
-      sweep(next)
       val reopened=new FileIntegration(f.config,f.schema,f.db,f.gate,f.root,f.diskPath,bytes)
       abandon(reopened,second); mature(reopened,second,next)
       pending(reopened,second,next)
     }
-    unlinked(f,key)
-    assertEquals(state(f,key),Some(ticket.copy(erased=true)))
+    refused()
+    assertEquals(state(f,second),Some(otherTicket))
+    lab.reopened { (selected,_) => sweep(armed(f.db,selected,f.gate)) }
+    unlinked(f,second)
+    val finished=state(f,second)
+    assertEquals(finished,Some(otherTicket.copy(erased=true)))
     val frozen=exclusive(transfer.freeze(ask(f.root)).unsafeRunSync())
     val reservation=Reservation(frozen,digest("read-back root"))
     val verified=Verified(reservation,NativeHead(reservation.target,1,Vector(1.toByte)),NativeHead(reservation.target,2,Vector(2.toByte)))
@@ -580,8 +603,8 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
       selected.unnamedReclaim(f.db.maintenance,f.gate).pass.unsafeRunSync()
       assertEquals(bytes.operations,Vector.empty[Operation])
       assertEquals(state(f,empty),observed)
-      assertEquals(state(f,second),Some(otherTicket))
-      assertEquals(f.names(second),(true,false))
+      assertEquals(state(f,second),finished)
+      unlinked(f,second)
     }
   }}
 
@@ -695,5 +718,73 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     }}
     assert(state(f,key).exists(s => s.erased && s.ticket.nonEmpty))
     unlinked(f,key)
+  }}
+
+  test("the gate's standing read holds the control layout from its lock to its row read, and its transaction ends before the callback") { fixture { lab =>
+    val f=lab.f
+    // Another session asking for the exclusive lock a layout change needs; it must never wait.
+    def exclusive(): Option[String] = f.connection { c =>
+      c.setAutoCommit(false)
+      try { Sql.exec(c,"LOCK TABLE ONLY ch_transfer_control IN ACCESS EXCLUSIVE MODE NOWAIT"); None }
+      catch { case e: SQLException => Some(e.getSQLState) }
+      finally c.rollback()
+    }
+    f.controlledGate { (gate,stops) =>
+      var between=Option.empty[Option[String]]; var inside=Option.empty[Option[String]]
+      // The layout check's catalog statement has returned and the row read is not sent yet: a catalog read locks nothing
+      // of the described table, so only the explicit LOCK TABLE protects the layout here (the row read takes its own).
+      stops.afterSql("SELECT t.relkind::text") { _ => between=Some(exclusive()) }
+      assertEquals(gate.tryUnnamedReclaim(shard,f.root) { inside=Some(exclusive()); 1 },Some(1))
+      assertEquals(between,Some(Some("55P03")))
+      assertEquals(inside,Some(None))
+      f.connection(c => Sql.exec(c,"ALTER TABLE ch_transfer_control ALTER COLUMN root_receipt TYPE text USING root_receipt::text"))
+      var ran=false
+      assertEquals(intercept[TransferFailure](gate.tryUnnamedReclaim(shard,f.root) { ran=true }).code,Refusal.SourceLayout)
+      assert(!ran)
+      f.connection(c => Sql.exec(c,"ALTER TABLE ch_transfer_control ALTER COLUMN root_receipt TYPE jsonb USING root_receipt::jsonb"))
+      assertEquals(gate.tryUnnamedReclaim(shard,f.root)(2),Some(2))
+    }
+  }}
+
+  test("the standing is not read on a connection outside a transaction") { fixture { lab =>
+    val f=lab.f
+    f.connection(c => assertEquals(intercept[DomainError](PostgresTransferFence.unnamedReclaimActive(c,f.root)).code,"internal"))
+  }}
+
+  test("a lost rollback reply of the standing read aborts the session; a rollback that is answered does not") { fixture { lab =>
+    val f=lab.f
+    f.peer(_ => ()) // the fixtures' ownership check of the database URL, before a connection of our own
+    val url=s"${f.config.jdbcUrl}?currentSchema=${f.schema},public"
+    val lost=new AtomicInteger(1); val aborts=new AtomicInteger()
+    Using.resource(Database.withFactory(f.config,f.db.profiles,new ponygirls.runtime.JdbcConnectionFactory {
+      def open(ignored: String,properties: java.util.Properties): Connection = {
+        val actual=java.sql.DriverManager.getConnection(url,properties)
+        java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[Connection]),
+          new java.lang.reflect.InvocationHandler {
+            def invoke(self: AnyRef,method: java.lang.reflect.Method,raw: Array[AnyRef]): AnyRef = {
+              val args=Option(raw).getOrElse(Array.empty[AnyRef])
+              if(method.getName=="abort") aborts.incrementAndGet()
+              try {
+                val result=method.invoke(actual,args*)
+                // The server rolled back; only its reply is lost, and the connection stays open. No connection-error SQLSTATE:
+                // the pool's classifier must not discard it, the gate itself must.
+                if(method.getName=="rollback" && args.isEmpty && lost.getAndSet(0)==1) throw new SQLException("reply lost")
+                result
+              } catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+            }
+          }).asInstanceOf[Connection]
+      }
+    })) { sessions =>
+      val gate=new PostgresFilePlacement.Gate(sessions)
+      f.connection(c => Sql.exec(c,"ALTER TABLE ch_transfer_control ALTER COLUMN root_receipt TYPE text USING root_receipt::text"))
+      var ran=false
+      def refused(): Unit = assertEquals(intercept[TransferFailure](gate.tryUnnamedReclaim(shard,f.root) { ran=true }).code,Refusal.SourceLayout)
+      // The caller gets the refusal itself, whether or not the rollback's reply was lost; only the lost reply aborts.
+      refused()
+      assertEquals(aborts.get(),1)
+      refused()
+      assertEquals(aborts.get(),1)
+      assert(!ran)
+    }
   }}
 }
