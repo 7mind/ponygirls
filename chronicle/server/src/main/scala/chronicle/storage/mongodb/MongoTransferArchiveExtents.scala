@@ -269,14 +269,15 @@ private[mongodb] object MongoTransferArchiveExtents {
             (o.generation != t.generation || o.id.shard == t.shard), Refusal.MissingLink)
           ok(o.start == start && o.end <= t.end, Refusal.InvalidDensity)
           val e = o.extent
-          val record = Record.FileExtent(slot.id, e.offset, e.objectId, e.objectOffset, e.length, Digest.parse(o.sha256.hex), at.root)
+          val record: Record.FileExtent =
+            Record.FileExtent(slot.id, e.offset, e.objectId, e.objectOffset, e.length, Digest.parse(o.sha256.hex), at.root)
           val frame = encode(record).size.toLong
           ok(frame <= bounds.bytes && o.length <= budget.byteWork, Refusal.Limit)
           if (frame > remaining || o.length > budget.byteWork - physical) stopped = true
           else {
             fence(r, at, t, o.generation, meter)
             verify(borrow, o, sha)
-            slot.cuts.get(o.end).foreach(expected => ok(Digest(sha.digest().toVector) == expected, Refusal.InvalidBytes))
+            slot.cuts.get(o.end).foreach(expected => ok(Digest(sha.digest.toVector) == expected, Refusal.InvalidBytes))
             if (o.end == t.end) ok(nextObject(r, t, Some(o.start), meter).isEmpty, Refusal.InvalidDensity)
             val last = key(record)
             ok(progress.forall(p => keyOrder.lt(p.last, last)), Refusal.InvalidCursor)
