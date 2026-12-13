@@ -31,7 +31,28 @@ private[clickhouse] trait ClickHousePiecesPurgeContractFixture extends PiecesPur
     private def engine = active.get._1
     private def storage = active.get._2
     private def search = storage.searchUnits.get
-    val hooks = new Hooks
+    private val pendingHook = new ThreadLocal[Hooks]
+    private val publishingHook = new ThreadLocal[Hooks]
+
+    // The contract calls Store.hooks immediately before Hooks.at on the operation's caller.
+    // Hand that hook to the next operation on that thread; ordinary calls don't request one.
+    def hooks: Hooks = {
+      val point = new Hooks
+      pendingHook.set(point)
+      point
+    }
+    private def takeHook(): Option[Hooks] = {
+      val pending = Option(pendingHook.get())
+      pendingHook.remove()
+      pending
+    }
+    private def withPublicationHook[A](work: => A): A = takeHook() match {
+      case None => work
+      case Some(point) =>
+        publishingHook.set(point)
+        try work finally publishingHook.remove()
+    }
+
     private val smallLimit = ThreadLocal.withInitial(() => false)
     private val naming = new AtomicReference[Naming]()
     private val enteringOwnerUnit = new AtomicReference[Thread]()
@@ -40,8 +61,8 @@ private[clickhouse] trait ClickHousePiecesPurgeContractFixture extends PiecesPur
     private val seam = new UnitSeam {
       def unit[A](name: String, work: WriteView => A): WriteView => A = work
       def left(name: String): Unit = name match {
-        case ClickHousePiecesPreparation.Checkpoint => hooks.reached(Stop.Sealed)
-        case Units.PublishSwitch => hooks.reached(Stop.Switched)
+        case ClickHousePiecesPreparation.Checkpoint => Option(publishingHook.get()).foreach(_.reached(Stop.Sealed))
+        case Units.PublishSwitch => Option(publishingHook.get()).foreach(_.reached(Stop.Switched))
         case _ => ()
       }
     }
@@ -81,7 +102,7 @@ private[clickhouse] trait ClickHousePiecesPurgeContractFixture extends PiecesPur
             budget: ReadBudget): SessionMessageSearchResult = current.searchSessionMessages(reader, id, view, literal, cursor, limit, budget)
         override def ingest(owner: String, request: IngestRequest): IngestReceipt =
           onNaming(Stop.HeadWrite)(current.ingest(owner, request))
-        override def publishProblems(claim: Claim, rows: ProblemRows): Boolean =
+        override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = withPublicationHook {
           if (!smallLimit.get()) current.publishWithPieces(claim, rows)
           else {
             val units = current.searchUnits.get
@@ -98,6 +119,7 @@ private[clickhouse] trait ClickHousePiecesPurgeContractFixture extends PiecesPur
               prepared
             }
           }
+        }
       }
     }
 
@@ -154,7 +176,11 @@ private[clickhouse] trait ClickHousePiecesPurgeContractFixture extends PiecesPur
       point.reached.countDown()
       try await(point.release) finally point.holding = false
     }
-    private def onNaming[A](stop: Stop)(work: => A): A = {
+    private def onNaming[A](stop: Stop)(work: => A): A = takeHook() match {
+      case None => work
+      case Some(hook) => bridgeNaming(stop, hook)(work)
+    }
+    private def bridgeNaming[A](stop: Stop, hook: Hooks)(work: => A): A = {
       val point = new Naming(Thread.currentThread(), stop)
       require(naming.compareAndSet(null, point))
       try {
@@ -169,7 +195,7 @@ private[clickhouse] trait ClickHousePiecesPurgeContractFixture extends PiecesPur
           }
         }) { _ =>
           await(point.reached)
-          if (point.holding) hooks.reached(stop)
+          if (point.holding) hook.reached(stop)
         }
         UploadHooks.outcome(operation)
       } finally naming.compareAndSet(point, null)
