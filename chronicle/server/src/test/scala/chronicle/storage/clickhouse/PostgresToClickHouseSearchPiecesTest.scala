@@ -9,8 +9,9 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.{TransferPairSupport as Pair}
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingChoice, IndexingPreferenceSql, IndexingService}
-import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, Fault, FaultProxy, RuntimeInventory as Physical}
+import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, Fault, FaultProxy, RuntimeInventory as Physical, Wire, WireAnswer, WireRequest}
 import ponygirls.retrieval.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -23,7 +24,8 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
   }
   private def entrance(f: ClickHouseFixture, cfg: EngineConfig, in: Pair.Inputs, indexing: Boolean): Resource[IO, ClickHouseTransfer] =
-    ClickHouseEngine.resource(cfg).map { e =>
+    ClickHouseEngine.resource(cfg).map(bound(f, cfg, in, indexing, _))
+  private def bound(f: ClickHouseFixture, cfg: EngineConfig, in: Pair.Inputs, indexing: Boolean, e: ClickHouseEngine): ClickHouseTransfer = {
       val p = new Physical(f.db.direct, f.db.name, cfg.units); val d = in.declaration; val b = in.binding
       new ClickHouseTransfer(e, p, cfg, d, b.placement, b.accountKeyIdentity, b.adoption, b.policy, bounds, Vector(
         new ClickHouseTransferRegistryImport(d, cfg, bounds), new ClickHouseTransferSpaceChanges(cfg, bounds),
@@ -128,7 +130,25 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
             case Left(e) => throw e
             case Right(_) => fail("the modified product yielded a witness")
           }
-          val switch = (c: ponygirls.clickhouse.WireCall) => FaultProxy.commit(c) && c.text.contains(ClickHousePiecesJournalRows.kind.name) && c.text.contains(heldId.toString)
+          def lostSwitch(landed: Boolean, p: Progress): IO[Unit] = IO.blocking {
+            val sent = new AtomicInteger(0)
+            val engine = f.over(wire => new Wire {
+              def send(req: WireRequest): WireAnswer = {
+                val body = new String(req.body, java.nio.charset.StandardCharsets.UTF_8)
+                if (ClickHouseFixture.text(req).startsWith("INSERT INTO control ") &&
+                  body.contains(ClickHousePiecesJournalRows.kind.name) && body.contains(heldId.toString)) {
+                  sent.incrementAndGet()
+                  if (landed) wire.send(req)
+                  // Unlike a one-shot DropRequest, this seam does not let the runtime resend the
+                  // same deduplication token and turn an unsent block into a proved success.
+                  throw new java.io.IOException("synthetic loss of the pieces switch reply")
+                }
+                wire.send(req)
+              }
+            })
+            refused(Refusal.Interrupted)(run(bound(f, cfg, in, false, engine).fill(r, p, bounds)))
+            assertEquals(sent.get(), 1)
+          }
           for {
             _ <- IO {
               assertEquals(install.state, InstallationState.Held)
@@ -168,25 +188,15 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
                 }
                 seal <- reopened.fill(r, append.next, bounds)
                 _ <- IO(println(s"joined append ${append.evidence.asInstanceOf[CommitEvidence.ClickHouse].cost}; seal ${seal.evidence.asInstanceOf[CommitEvidence.ClickHouse].cost}"))
-                _ <- fault.use { proxy => routed(proxy).use { writer =>
-                  IO(proxy.arm(switch, Fault.DropRequest)) *> writer.fill(r, seal.next, bounds).attempt.map {
-                    case Left(e: TransferFailure) => assertEquals(e.code, Refusal.Interrupted); assertEquals(proxy.unused, 0)
-                    case _ => fail("the unsent switch was reported committed")
-                  } *> noReceipt(reopened, r, seal.next)
-                }}
-                settled <- fault.use { proxy => routed(proxy).use { writer =>
-                  IO(proxy.arm(switch, Fault.DropAnswer(() => ()))) *> writer.fill(r, seal.next, bounds).attempt.flatMap { reply =>
-                    reopened.committed(r, seal.next.sequence).map(_.get).map { exact =>
-                      reply match {
-                        case Right(e) => assertEquals(e, exact)
-                        case Left(e: TransferFailure) => assertEquals(e.code, Refusal.Interrupted)
-                        case Left(e) => throw e
-                      }
-                      assertEquals(proxy.unused, 0)
-                      exact.next
-                    }
-                  }
-                }}
+                _ <- lostSwitch(landed = false, seal.next)
+                _ <- noReceipt(reopened, r, seal.next)
+                _ <- lostSwitch(landed = true, seal.next)
+                settled <- reopened.committed(r, seal.next.sequence).map { reply =>
+                  val exact = reply.get
+                  assertEquals(exact.expected, seal.next)
+                  assertEquals(exact.reservation, r)
+                  exact.next
+                }
                 _ <- progressTo(_.phase == Phase.Ready, reopened, r, settled)
                 chunkStage = new String(receipts.head.stage.toArray, java.nio.charset.StandardCharsets.UTF_8)
                 _ <- IO(require(ClickHouseTransferSources.stageName(chunkStage)))
