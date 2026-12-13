@@ -455,8 +455,15 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
   test("specified: the statement that counts a semantic leg's visible set builds no tag list for an expression without tag: and builds the corpus's for one with; every statement of a read that sends the corpus has the read's one form; a search that is answered by clauses sends no such count, and names a tag table in its statement of rows and, where its clauses' fields read the tags, in the statements that read the fields") { recorded { (s,r) =>
     val stored=corpus(s)
     def counted(view: View,q: ArchiveQuery): (List[Sent],List[Sent]) = { val sent=pages(r,view,"a",q,1)._2; (counts(sent),sent) }
-    /** The relation `corpus` of a count's statement, whole. */
-    def corpusOf(statement: Sent): String = statement.sql.substring(0,statement.sql.indexOf(") "+visibleCount)+1)
+    /** The relation `corpus` of a count's statement, whole: of the count up to a bound, in which the statement's
+      * select follows the relation, and of the count behind the gate, which a read under a required field sends
+      * since unit LC of the campaign of the embedding models (the list counts first; the expression joined to NOT
+      * tag: is under one) and in which the relation `gate` follows it. */
+    def corpusOf(statement: Sent): String = {
+      val ends=List(") "+visibleCount,"),gate AS MATERIALIZED(").map(statement.sql.indexOf(_)).filter(_>=0)
+      assertEquals(ends.size,1,s"a count's statement, up to a bound or behind the gate: ${statement.sql}")
+      statement.sql.substring(0,ends.head+1)
+    }
     for(view <- views; expression <- List("needle","mode:semantic needle","copper bridge OR amber","needle project:alpha"); relevance <- either; q=query(expression,relevance=relevance); if byClauses(view,q)) {
       // A search that is answered by clauses counts no visible set of a corpus: a clause counts its admitted sessions'
       // pieces. Of all it sends, the statement of its page's rows alone names a tag table. Where its clauses' fields
@@ -517,25 +524,33 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     * six inputs with a semantic operand send the count of the operand's visible set, which since unit NF of the
     * campaign of the embedding models asks for the search rows of the admitted sessions, session by session
     * (PostgresArchiveIndex.visibleRows): their digests, of both forms, are of that unit's tree, and each is the
-    * digest that stood here before it once the count's rows are written as they were. */
+    * digest that stood here before it once the count's rows are written as they were.
+    *
+    * Nine inputs stand here since unit LC of that campaign, where twelve stood, and the numbers above are of the
+    * twelve: the three with a text that is not lexical under a required field are in [[countedFirst]]. */
   private val today=List[((String,ArchiveSort,Boolean),(String,String))](
     ("tag:common",ArchiveSort.LastTimestamp,false) -> ("f37ddef9b69f4c1990a9329fed076c43b5ed658ce8755b1b327857a8420d6bd8","f37ddef9b69f4c1990a9329fed076c43b5ed658ce8755b1b327857a8420d6bd8"),
     ("NOT tag:common",ArchiveSort.LastTimestamp,false) -> ("61ae4feaa950fc56443b5f2e8cf66ca0b2827e0bdb55ae9a53339be70d1b8fee","61ae4feaa950fc56443b5f2e8cf66ca0b2827e0bdb55ae9a53339be70d1b8fee"),
     ("(needle OR tag:common)",ArchiveSort.LastTimestamp,true) -> ("1b58d21b24b401c24b92194b968a3a82776d365aa611f9260338223d510f56aa","77c7962ef41d5634a4f7ae145a3f2ab6820fec24d8cad23b34e21f9f18a995fd"),
-    ("needle tag:common",ArchiveSort.LastTimestamp,true) -> ("bfa3e6116a897b7d7f59e0e79eee091006dd61ba1d340b4f164dca00790c0404","eb7dbaa4b8538cdfb51d65f7eb8ea02abe3ae08887c8a33eb39fc4289948f5eb"),
-    ("mode:semantic needle tag:common",ArchiveSort.LastTimestamp,true) -> ("7c91a7c76778b3fa2c44136f7ccb3fb11de093bed313078097217405f00c381f","38510947cc13ca303a04677f6b024990e6c8631b8847c7ee5f002d35060f9b3f"),
     ("mode:lexical needle tag:common",ArchiveSort.LastTimestamp,true) -> ("8656594d4b849baf5ce30dcd98bbd65add42fdd6670ad8edfcf75ebd29373943","8656594d4b849baf5ce30dcd98bbd65add42fdd6670ad8edfcf75ebd29373943"),
-    ("needle AND NOT tag:common",ArchiveSort.Title,false) -> ("5e85c0259b2c9549978baef11ca57dc588c96c3e11286165d41ee15075d52f43","2a3e6fe47d87e6b1a35612e033493f9a6d9a03a1ec70f3ca7ecafbf0f7b5b6a9"),
     ("",ArchiveSort.Tags,false) -> ("71a120e47ae61f1d32b8bc7d2e5219ada765da6c91f72158b82d2240eff5c858","71a120e47ae61f1d32b8bc7d2e5219ada765da6c91f72158b82d2240eff5c858"),
     ("project:alpha",ArchiveSort.Tags,true) -> ("15734b1c5114479db75a894f591b6ebd3bd0fc9ea1a1a44b245d844cbab69990","15734b1c5114479db75a894f591b6ebd3bd0fc9ea1a1a44b245d844cbab69990"),
     ("needle",ArchiveSort.Tags,false) -> ("4ab9f4e065a4b0f4af7ab4ea5b5778555d1757a3901670e3b80922230020a00d","10a9c361723e2eb494fc84773e12a394d4c19ae5f65ea8fb5493e048cccc5f54"),
     ("needle",ArchiveSort.Tags,true) -> ("3c0f234684040b67aa65c7e5f1c266e060b2869cc5e98074a7e8b2b50903f9b9","fd562cee8e325c1d81a25089585e8089c100b1bc69d2937e75c161ce7436d3a6"),
     ("mode:lexical needle",ArchiveSort.Tags,true) -> ("5e1d6e48eb05a23d07dda6653261ec2a0c4b4add852164fd90109e4404437da5","5e1d6e48eb05a23d07dda6653261ec2a0c4b4add852164fd90109e4404437da5"))
+  /** The inputs with a text that is not lexical under a required field, which had a digest among [[today]]'s until
+    * unit LC of the campaign of the embedding models (the list counts first). Their list, and their search where
+    * it is not answered by clauses, now counts first, behind the gate, and sends its page once with the legs exact,
+    * where it sent the page through the index first: other statements in another order than the digests held. By
+    * the coordinator's ruling on the unit no digest is taken again. What the case executes of these inputs
+    * stands: each statement that sends the corpus builds the tag lists there, and the rows carry their tags; and
+    * NarrowFilterLegTest's cases of unit LC execute the route, under `tag:` too. */
+  private val countedFirst=List[(String,ArchiveSort,Boolean)](("needle tag:common",ArchiveSort.LastTimestamp,true),("mode:semantic needle tag:common",ArchiveSort.LastTimestamp,true),("needle AND NOT tag:common",ArchiveSort.Title,false))
   private def before(digests: (String,String)): String = form match { case SpaceForm.Piece => digests._1; case SpaceForm.Text => digests._2 }
-  test("specified: an expression with tag: anywhere and the order by Tags send the statements of before the unit, byte for byte, which build the tag lists in the corpus; no statement reads c.tags of a corpus without them") { recorded { (s,r) =>
+  test("specified: the nine pinned inputs, with tag: in the expression or under the order by Tags, send the statements of before the unit, byte for byte, which build the tag lists in the corpus; the three inputs with a text that is not lexical under a required field count first since unit LC and have no pinned statement: they are executed, and every statement of theirs that sends the corpus builds the tag lists there; no statement reads c.tags of a corpus without them") { recorded { (s,r) =>
     val stored=corpus(s)
     def twoPages(q: ArchiveQuery,read: List[View]): (List[List[Answer]],List[Sent]) = r.sent(read.map(view => walk(r,view,"a",q,2)))
-    val digests=today.map { case ((expression,sort,relevance),_) =>
+    val digests=(today.map(_._1)++countedFirst).map { case (expression,sort,relevance) =>
       val q=query(expression,sort,SortDirection.Asc,relevance,1); val what=described(Listed,"a",q)+", and searched"
       // The statements of before are the list's, and a search's where it is not answered by clauses.
       val read=views.filterNot(byClauses(_,q))
@@ -555,7 +570,9 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(rows.map(row => row.head.id -> row.tags),rows.map(row => row.head.id -> stored.shown(row.head.id)),s"$what: the tags of the rows")
       (expression,sort,relevance) -> Wire.hash(sent.map(_.sql).mkString("\u0001"))
     }
-    assertEquals(digests.map(_._2),today.map((_,pinned) => before(pinned)),digests.map { case ((expression,sort,relevance),digest) => s"$form: (${Json.fromString(expression).noSpaces},ArchiveSort.$sort,$relevance) -> \"$digest\"," }.mkString("\n","\n","\n"))
+    // The digests of the inputs that have one: those of `today`, which stand first; the inputs that count first have none.
+    val held=digests.take(today.size)
+    assertEquals(held.map(_._2),today.map((_,pinned) => before(pinned)),held.map { case ((expression,sort,relevance),digest) => s"$form: (${Json.fromString(expression).noSpaces},ArchiveSort.$sort,$relevance) -> \"$digest\"," }.mkString("\n","\n","\n"))
     // What tag: selects is decided by the whole lists, as before: the sessions that hold the tag, also one whose row
     // does not show it (zebra is the last of the hundred tags of its session), and the rest under NOT.
     val everyone=Set("a","b","c")
@@ -613,6 +630,20 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
         // in each form, and a short walk sends it once more (.local/embedding-models-20261205/evidence/PT/REPORT-PT.md).
         assert(statements.nonEmpty && taggedStatements.nonEmpty,what)
         if(vectors(ArchiveExpression.parse(q.expression)).isEmpty) assertEquals(statements.size,taggedStatements.size,what)
+        // How often each read executes its page statement, held for each read on its own and by no second
+        // execution of a statement: the plan of a first pass follows the statistics of the space's vector table,
+        // which an automatic ANALYZE changes while the case runs, so a first page statement that is executed again
+        // need not walk as it did (unit PT's report; ruling 1 of the port of unit LC onto main, with its control).
+        // The read without the field: with a leg once, or twice where its first pass came back short of the set
+        // that its count found (SemanticLeg.complete); without a leg once.
+        val leg=vectors(ArchiveExpression.parse(q.expression)).nonEmpty
+        assert(statements.size==1 || (leg && statements.size==2),s"$what: ${statements.size} executions of the page statement without the field, ${if(leg) "with a leg: one or two" else "without a leg: one"}")
+        // The expression joined to NOT tag: is under a required field. With a leg its read counts the legs' set
+        // first (unit LC of the campaign of the embedding models: the list counts first); on this fixture the
+        // count finds the set within the bound of its limit, and the read executes its page statement once, with
+        // the legs exact: it sends no first pass, so this number rests on no plan. Without a leg it sends its
+        // page once, as the read without the field does.
+        assertEquals(taggedStatements.size,1,s"$what: the executions of the page statement under the field")
         // Every execution of the page statement, the second of a leg that the first left short too.
         assertEquals(taggedStatements.map(probes(s,_)),taggedStatements.map(_ => visible.toLong),s"$what: built in the corpus, a tag list for every visible session")
         assertEquals(statements.map(probes(s,_)),statements.map(_ => limit+1L),s"$what: built for the page, a tag list for each of its rows and the lookahead")

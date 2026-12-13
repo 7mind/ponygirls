@@ -101,28 +101,42 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
   /** The gate's number of a count that follows a walk: below every sum of recorded pieces, so that the gate ends
     * with the first admitted session that it reads, and chooses between two limits that are one. */
   private val belowEverySum = -1
-  /** The admitted pieces, counted up to a limit that the statement chooses by the pieces that the publications of
-    * the admitted sessions recorded: up to `within` where they sum to at most `gate`, up to `above` where they sum
-    * to more. A session's number is the one that the publication of its published generation recorded
-    * (`ch_generation_lineage.pieces`, since migration 028: [[PassageStorage.writeLineage]]), read by that
-    * generation's key, where the generation's profile is of the deployed embedding space, the test that the count
-    * makes of a row; none where it is of another space, whose pieces the count does not count; and none where no
-    * number was recorded (a generation without a lineage, as a release before the migration published it). The
-    * gate reads no search row. The numbers are added session by session, in the order in which `admitted` gives
-    * its rows, and the gate ends with the session that takes the sum past `gate`: no number is negative, so the
-    * sum of all is then above it too, and the gate asks `admitted` for no further row.
+  /** The gate, and the count behind it: what the statement of a count holds after its relations. One text for its
+    * two senders: the retrieval's count of an admission ([[counted]]), and the count that an Archive list request
+    * under its required fields sends before its legs ([[PostgresArchiveIndex]], which gives its own sessions and
+    * its own rows). `sessions`: the admitted sessions, as a relation's name or a select in parentheses whose rows
+    * hold `published`, a session's published generation. `rows`: the pieces that are counted, as the source of a
+    * select.
+    *
+    * The pieces are counted up to a limit that the statement chooses by the pieces that the publications of the
+    * admitted sessions recorded: up to the limit within the gate where they sum to at most the gate's pieces, up
+    * to the limit above it where they sum to more. A session's number is the one that the publication of its
+    * published generation recorded (`ch_generation_lineage.pieces`, since migration 028:
+    * [[PassageStorage.writeLineage]]), read by that generation's key, where the generation's profile is of the
+    * deployed embedding space, the test that the count makes of a row; none where it is of another space, whose
+    * pieces the count does not count; and none where no number was recorded (a generation without a lineage, as a
+    * release before the migration published it) or the session has no published generation. The gate reads no
+    * search row. The numbers are added session by session, in the order in which `sessions` gives its rows, and
+    * the gate ends with the session that takes the sum past the gate's pieces: no number is negative, so the sum
+    * of all is then above them too, and the gate asks `sessions` for no further row.
     *
     * One row: the count, and whether the recorded pieces were within the gate, which says which limit applied: a
-    * count that stopped at `above` and a set of as many pieces counted up to `within` are one number. The sum is
-    * an estimate and chooses the limit, never the route: nothing holds a recorded number equal to the search rows,
-    * so a set is ranked exactly only where the count itself found it within the bound of its limit. `admitted` is
-    * one relation, made as far as its two readers ask for rows; the gate reads it once, and the limit is computed
-    * once a statement, not for a row.
+    * count that stopped at the limit above the gate and a set of as many pieces counted up to the limit within it
+    * are one number. The sum is an estimate and chooses the limit, never the route: nothing holds a recorded
+    * number equal to the search rows, so a set is ranked exactly only where the count itself found it within the
+    * bound of its limit. The gate is made once, and the limit is computed once a statement, not for a row.
+    * Arguments, in the text's order: the space, by which the gate tests a publication's profile; those of
+    * `sessions`; the gate's pieces; those of `rows`; the limit within the gate and the limit above it. */
+  private[chronicle] def gated(sessions: String,rows: String): String =
+    s"gate AS MATERIALIZED(SELECT NOT EXISTS(SELECT 1 FROM (SELECT sum((SELECT CASE WHEN ${profile("pg")} THEN coalesce((SELECT l.pieces FROM ch_generation_lineage l WHERE l.generation=pg.id),0) ELSE 0 END FROM ch_generations pg WHERE pg.id=t.published)) OVER (ROWS UNBOUNDED PRECEDING) AS held FROM $sessions t) summed WHERE summed.held>?::bigint LIMIT 1) AS few) "+
+      s"SELECT (SELECT count(*) FROM (SELECT 1 FROM $rows LIMIT (SELECT CASE WHEN g.few THEN ?::bigint ELSE ?::bigint END FROM gate g)) visible),(SELECT g.few FROM gate g)"
+  /** The admitted pieces of an admission, counted behind the gate ([[gated]]): up to `within` where the pieces
+    * that the publications of the admitted sessions recorded sum to at most `gate`, up to `above` where they sum
+    * to more. `admitted` is one relation, made as far as its two readers, the gate and the count, ask for rows;
+    * the gate reads it once.
     * Arguments: the admission's, the space, the gate's pieces, the space, the two limits. */
   private def counted(admission: Admission,stored: StoredVector,gate: Int,within: Int,above: Int): SearchStatement =
-    SearchStatement(s"WITH ${admission.relation.sql},gate AS MATERIALIZED(SELECT NOT EXISTS(SELECT 1 FROM (SELECT sum((SELECT CASE WHEN ${profile("pg")} THEN coalesce((SELECT l.pieces FROM ch_generation_lineage l WHERE l.generation=pg.id),0) ELSE 0 END FROM ch_generations pg WHERE pg.id=t.published)) OVER (ROWS UNBOUNDED PRECEDING) AS held FROM admitted t) summed WHERE summed.held>?::bigint LIMIT 1) AS few) "+
-      s"SELECT (SELECT count(*) FROM (SELECT 1 FROM ${pieces(stored)} LIMIT (SELECT CASE WHEN g.few THEN ?::bigint ELSE ?::bigint END FROM gate g)) visible),(SELECT g.few FROM gate g)",
-      admission.relation.args++List[Sql.Param](space,gate,space,within,above))
+    SearchStatement(s"WITH ${admission.relation.sql},${gated("admitted",pieces(stored))}",admission.relation.args++List[Sql.Param](space,gate,space,within,above))
   /** The count that precedes a walk, which every read under a filter sends: up to [[SemanticLeg.visibleCap]] of
     * the budget's `exactScanChunks` where the pieces that the publications of the filter's sessions recorded sum
     * to at most its `gatePieces`, and of its `gatedScanChunks` where they sum to more ([[SemanticLegBudget]] has
@@ -306,7 +320,7 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     if(admission.scope.isDefined) SemanticLeg.scoped(execute(VectorWay.Scope))
     else if(admission.filtered) {
       val (size,few)=sized(count(admission,stored))
-      SemanticLeg.counted(c,budget,size,if(few) budget.exactScanChunks else budget.gatedScanChunks)(visible)(pass => execute(way(pass)))(annRows)
+      SemanticLeg.counted(c,budget,List(()),size,if(few) budget.exactScanChunks else budget.gatedScanChunks,SemanticLeg.incompleteDetail)(visible)(passes => execute(way(passes.getOrElse((),LegPass.Index))))(rows => Map(() -> annRows(rows)))
     }
     else SemanticLeg.complete(c,budget,List(()))(passes => execute(way(passes.getOrElse((),LegPass.Index))))(rows => Map(() -> annRows(rows)))((_,cap) => visible(cap))
   }
