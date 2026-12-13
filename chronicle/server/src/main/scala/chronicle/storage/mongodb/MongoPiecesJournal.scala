@@ -48,6 +48,33 @@ private[mongodb] object MongoPiecesJournal {
   }
   def read(unit: SearchNative.Reading): Reading = new Reading(unit.in(collection.name))
 
+
+  /** Transfer is a terminal observation, not an ordinary claiming or preparation transition. It can name
+    * a retained ordinal without inserting fake predecessor attempts. The caller has proved archive binding. */
+  def adopt(unit: ponygirls.mongodb.WriteUnit, a: Attempt, index: ponygirls.retrieval.RetrievalReads): Unit = {
+    val rows = collection.in(unit)
+    val key = a.key.session.toString
+    val proof = a.receipt.exists {
+      case Receipt.NotIndexed(_, remaining) => a.state == State.NotIndexable && a.reason.nonEmpty &&
+        a.stage.isEmpty && a.description.isEmpty && index.manifestHead(key).isEmpty && index.incarnation(key) == remaining
+      case Receipt.Installed(pin) => a.state == State.Sealed && a.reason.isEmpty && a.stage.exists { token =>
+        index.manifestHead(key).exists(_.pin == pin) && index.incarnation(key) == token.incarnation &&
+          index.stageStatus(token) == ponygirls.retrieval.StageStatus(a.appended, Some(ponygirls.retrieval.SealProgress(a.checked, true)), Some(pin))
+      }
+    }
+    Check(proof && a.number > 0 && rows.first(Query(Keys.under(Keys.id(a.key.session), Keys.id(a.key.candidate)))).isEmpty,
+      "internal", "imported terminal pieces receipt does not match product state")
+    val doc = document(a)
+    if (ContentRows.size(doc) > MongoStore.DocumentBytes) tooLarge()
+    unit.admit(1L, collection.entries.toLong)
+    rows.insert(doc)
+  }
+
+  /** Seek all preparation receipts, including ones whose archive parent did not survive. */
+  def next(unit: ponygirls.mongodb.ReadUnit, after: Option[(Key, Int)]): Option[Attempt] =
+    collection.in(unit).first(Query(after.fold(Filters.empty())((key, n) => Filters.gt("_id", id(key, n))))
+      .sorted(ContentRows.ascending)).map(attempt)
+
   def write(unit: SearchNative.Writing): Journal = {
     val rows = unit.in(collection.name)
     new Reader(rows) with Journal {

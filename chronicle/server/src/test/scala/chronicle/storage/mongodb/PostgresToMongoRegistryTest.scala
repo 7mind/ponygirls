@@ -60,7 +60,7 @@ final class PostgresToMongoRegistryTest extends ServerSuite {
         val source = inputs(base, db)
         val binding = source.binding
         val deployment = MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), binding.deployment,
-          binding.accountKeyIdentity, binding.adoption, binding.policy, source.declaration.users, source.keyId)
+          binding.accountKeyIdentity, binding.adoption, binding.policy, source.declaration.users, source.keyId, base.indexingPolicy.defaultEnabled, source.declaration.profiles)
         val open = MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, deployment, Wide)
         val kinds = Authority ++ Kind.values.filter(_.family == Family.Registry)
         val copied = open.use { target => for {
