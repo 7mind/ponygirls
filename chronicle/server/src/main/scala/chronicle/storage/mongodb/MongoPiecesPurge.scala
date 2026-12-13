@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.{AccountAdmission, PiecesPurge}
+import chronicle.PiecesSweep.PruneKey
 import java.util.UUID
 import ponygirls.mongodb.WriteUnit
 
@@ -26,6 +27,11 @@ private[mongodb] final class MongoPiecesPurge {
       val ids = sources.distinct.map(_.toString)
       Switches(ids.count(pieces.incarnation(_).live), ids.count(heads.incarnation(_).live))
     }
-    search.jointOn(unit, switches)((_, pieces, heads) => pending.flush(pieces -> heads))
+    search.jointOn(unit, switches) { (scope, pieces, heads) =>
+      pending.flush(pieces -> heads)
+      SearchNative.writing(unit, scope) { native =>
+        sources.distinct.foreach(source => MongoPiecesSweepNotices.enqueue(native, PruneKey(source, None)))
+      }
+    }
   }
 }

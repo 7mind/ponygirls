@@ -6,11 +6,10 @@ import com.mongodb.client.model.Filters
 import ponygirls.mongodb.{Doc, Query, ReadUnit}
 import ponygirls.retrieval.StageToken
 
-/** Open-row maintenance uses the preparation journal's keys, codec and debit rules. It does not prune receipts
-  * or detached replacement anchors: those need their own notice walk. */
+/** Both sweep lanes use the preparation journal's keys, codec and debit rules. */
 private[mongodb] object MongoPiecesSweepJournal {
   import MongoPiecesJournalDocs.*
-  import PiecesSweep.{Position, Selected}
+  import PiecesSweep.{Position, PruneKey, Selected}
 
   private def ordered(p: Position): String = id(p.key, p.number)
   private def candidate(k: Key) = Keys.under(Keys.id(k.session), Keys.id(k.candidate))
@@ -42,17 +41,32 @@ private[mongodb] object MongoPiecesSweepJournal {
       rows.first(query).exists(_.getString("_id").getValue == id(a.key, a.number))
     }
 
-    def settle(a: Attempt, keepLatest: Boolean, keepStage: Boolean): Unit = unit.journalMutation {
-      if (keepLatest || keepStage) {
+    private def membership(key: PruneKey) = key.candidate.fold(Keys.under(Keys.id(key.session)))(id =>
+      Keys.under(Keys.id(key.session), Keys.id(id)))
+
+    def next(key: PruneKey, after: Option[String]): Option[Attempt] = {
+      val range = after.fold(membership(key))(id => Filters.and(membership(key), Filters.gt("_id", id)))
+      rows.first(Query(range).hinted(ContentRows.ascending).sorted(ContentRows.ascending)).map(attempt)
+    }
+
+    def hasOpen(key: PruneKey): Boolean = {
+      val query = Query(Filters.and(Filters.eq(Open, true), membership(key))).hinted(ByOpen.keys).projected(ContentRows.keyAlone)
+      rows.first(query).nonEmpty
+    }
+
+    def remove(a: Attempt): Unit = unit.journalMutation {
+      unit.admit(1L, collection.entries.toLong)
+      Check(rows.delete(id(a.key, a.number)), "internal", "swept pieces preparation disappeared")
+    }
+
+    def settle(a: Attempt, keepLatest: Boolean, keepStage: Boolean): Unit = {
+      if (keepLatest || keepStage) unit.journalMutation {
         val old = document(a)
         val retired = document(a.retired(keepStage))
         val changedKeys = Vector(Open, Visible, Replacement).count(field => old.get(field) != retired.get(field))
         unit.admit(1L, collection.entries.toLong + changedKeys)
         rows.put(retired)
-      } else {
-        unit.admit(1L, collection.entries.toLong)
-        Check(rows.delete(id(a.key, a.number)), "internal", "swept pieces preparation disappeared")
-      }
+      } else remove(a)
     }
   }
 }
