@@ -335,7 +335,7 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     Sql.exec(c,"DELETE FROM ch_lineage_tags WHERE lineage=?",root); ()
   }
   /** The unactivated root of one source, as the published head or after a later revision replaced it, and `check` on it. */
-  private def unactivated(superseded: Boolean)(check: (Fixture,History) => Unit): Unit = owned { f =>
+  private def unactivated(superseded: Boolean)(check: (PostgresTransferFenceFixture.Fixture,History) => Unit): Unit = owned { f =>
     f.db.initialize()
     val pg = new PostgresArchive(f.db,f.config)
     val h = history(f.db,f.config,pg,1)
