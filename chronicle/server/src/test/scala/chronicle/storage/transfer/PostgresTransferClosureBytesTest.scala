@@ -387,6 +387,58 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
     }
   }
 
+  private def withExtentCensus(plant: (Database,UUID,Long) => Unit)
+    (use: (PostgresTransferFence,Frozen,PostgresTransferPreparation,PostgresTransferPreparation.RootBorrow) => IO[Unit]): Unit =
+    owned { f =>
+      f.db.initialize()
+      val archiveId = run(current(f.db).standing) match { case SourceStanding.Active(archive) => archive; case _ => fail("source not active") }
+      DiskByteFixture.unbound { disk =>
+        val root = disk.reserve().copy(archive=archiveId)
+        disk.adopt(root)
+        val src = source()
+        val first = header(1)
+        val last = first ++ Content(List("\"append-€\""),Nil)
+        val session = Using.resource(disk.open(root)) { bytes =>
+          Using.resource(new Database(f.config,f.db.profiles)) { sessions =>
+            val gate = new PostgresFilePlacement.Gate(sessions)
+            val ext = new PostgresFileWrites.External(root,bytes)
+            val product = ext.archive(f.db,f.config,RevisionLayoutPolicy.production,RawStream.Policy.production,logstage.IzLogger(),gate)
+            val uploads = ext.uploads(f.db,f.config,UploadPolicy.production,gate)
+            val committed = product.ingest("a",request(src,0,first))
+            val opened = uploads.open("a",declaration(src,1,last,Some(first)))
+            send(uploads,"a",opened.uploadId,part(0,Content(last.lines.drop(first.lines.size),Nil)))
+            uploads.commit("a",opened.uploadId)
+            committed.sessionId
+          }
+        }
+        plant(f.db,session,utf8(last.raw).size.toLong)
+        val placement = Placement.Files(root)
+        val fence = current(f.db,stored.copy(placement=placement))
+        val frozen = run(fence.freeze(freezeRequest(placement)))
+        Using.resource(disk.openExclusive(root)) { bytes =>
+          val borrow = PostgresTransferPreparation.RootBorrow(RootBytes(root,bytes),IO.blocking { bytes.candidates(Shard(0),None,1); () })
+          withBase { base =>
+            publish(f.db,f.config,fence,frozen,base,Some(borrow))
+            proven(f.db,f.config,fence,frozen,base,Some(borrow))(p => use(fence,frozen,p,borrow))
+          }
+        }
+      }
+    }
+
+  test("a named object beyond the last published tail refuses even though the preparation emits no extent for it") {
+    withExtentCensus { (db,session,length) => db.transaction { c =>
+      assertEquals(Sql.exec(c,"""INSERT INTO ch_file_objects(object_id,tail,generation,start_offset,length,sha256,proof,seal)
+        SELECT set_byte(uuid_send(gen_random_uuid()),0,get_byte(o.object_id,0)),o.tail,o.generation,?,o.length,o.sha256,o.proof,o.seal
+        FROM ch_file_segments s JOIN ch_file_objects o USING(tail) WHERE s.source=? AND s.end_offset=?
+        ORDER BY o.start_offset DESC LIMIT 1""",length,session,length),1)
+    }} { (fence,frozen,prepared,borrow) =>
+      PostgresTransferClosureBytes.check(fence,frozen,prepared,Some(borrow),wide).attempt.map { result =>
+        assertEquals(result.left.toOption.collect { case e: TransferFailure => (e.code,e.kind) },
+          Some((Refusal.ManifestMismatch,Some(Kind.FileExtent))))
+      }
+    }
+  }
+
   test(ExtentsCase) {
     owned { f =>
       f.db.initialize()
