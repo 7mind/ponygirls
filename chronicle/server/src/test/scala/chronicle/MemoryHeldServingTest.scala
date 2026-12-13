@@ -11,7 +11,7 @@ final class MemoryHeldServingTest extends HeldServingContract(MemoryPiecesPrepar
       RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
     (new MemoryManifestSearch(store,ManifestSearchAdapter.contractDeadline,clock) { override protected def beforeFence(): Unit=change() },ReadBudget.unrestricted)
   }
-  def observeBodies[A](t: Plant)(work: (ManifestArchiveInterfaces.Joined,() => Int,() => Int) => A): A = {
+  def observeBodies[A](t: Plant,chunk: java.util.UUID)(work: (ManifestArchiveInterfaces.Joined,() => Int,() => Int) => A): A = {
     import ManifestArchiveInterfaces.*
     var bodies=0; var validated=0
     val joined=new ManifestArchiveJoined(t.active.asInstanceOf[MemoryArchive].publicationSearchUnits,

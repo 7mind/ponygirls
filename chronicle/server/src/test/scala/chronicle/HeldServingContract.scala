@@ -14,7 +14,7 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
   protected def tiedMessages: List[String]
   protected def seed(archive: SessionArchive,generation: java.util.UUID): Unit = ()
   protected def damage(archive: SessionArchive,id: UUID,wrong: Boolean): Unit
-  protected def observeBodies[A](t: Plant)(work: (Joined,() => Int,() => Int) => A): A
+  protected def observeBodies[A](t: Plant,chunk: UUID)(work: (Joined,() => Int,() => Int) => A): A
   protected def claimCarried(archive: SessionArchive,id: UUID,child: UUID): Unit
   protected val config=PiecesCarryFixture.config
   protected final case class Plant(f: PiecesPreparationContract.Fixture,active: SessionArchive,deployed: Config,door: SearchIndex,joined: Joined,l: HeldRestoreSwitch.Lane,p: Outcome.Prepared) {
@@ -153,27 +153,34 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
   }}
   for(wrong <- List(false,true)) test(s"damaged posting (misattributed=$wrong) refuses a restored witness on all doors") { restored { t =>
     val chunk=hit(t.door).hits.head.chunks.head
-    observeBodies(t) { (joined,delivered,validated) =>
+    observeBodies(t,chunk.id) { (joined,delivered,validated) =>
       val archive=new ManifestArchiveDoor(joined,(_,_,_) => fail("no producer lookup"))
       def table=archive.planBrowse(Owner,word).execute(Owner,Nil)
       def cards=archive.planSearch(Owner,word,ReadBudget.unrestricted).execute(Owner,Nil)
-      def bodyReads[A](expected: Int)(request: => A): A = {
+      def bodyReads[A](request: => A): (A,Int) = {
         val before=delivered()
         val result=request
-        assertEquals(delivered()-before,expected)
-        result
+        (result,delivered()-before)
       }
       // Table validates the selected publication locator without fetching its body. The
       // posting-only fault below must reach this same validation, not just hide the row.
+      // Content observation cannot see a database-side transformation that removes the
+      // sentinel (e.g. a digest, length, or a slice that omits it).
       val beforeTable=validated()
-      assertEquals(bodyReads(0)(table).rows.map(_.matchedView),List(Some(t.view)))
+      val (soundTable,tableReads)=bodyReads(table)
+      assertEquals(soundTable.rows.map(_.matchedView),List(Some(t.view)))
       assert(validated()>beforeTable)
-      assertEquals(bodyReads(1)(cards).evidence.flatMap(_.matches.map(_.view)),List(t.view))
+      val (soundCards,cardReads)=bodyReads(cards)
+      assertEquals(soundCards.evidence.flatMap(_.matches.map(_.view)),List(t.view))
       damage(t.f.archive,chunk.id,wrong)
       val noMaterialization=ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit=fail("unbound MCP reference admitted") })
       assertEquals(intercept[DomainError](t.door.search(Owner,q.copy(offset=0),SessionScope.none,None,noMaterialization)).code,"projection")
-      assertEquals(bodyReads(0)(intercept[DomainError](table)).code,"projection")
-      assertEquals(bodyReads(0)(intercept[DomainError](cards)).code,"projection")
+      val (refusedTable,damagedTableReads)=bodyReads(intercept[DomainError](table))
+      val (refusedCards,damagedCardReads)=bodyReads(intercept[DomainError](cards))
+      assertEquals(refusedTable.code,"projection")
+      assertEquals(refusedCards.code,"projection")
+      assertEquals((damagedTableReads,damagedCardReads),(0,0),"damaged Table and Cards body reads")
+      assertEquals((tableReads,cardReads),(0,1),"sound Table and Cards body reads")
     }
   }}
   for(form <- List(SpaceForm.Text,SpaceForm.Piece)) test(s"returning to A admits A's original $form vector; equal width under B did not") { plant(true,form) { t =>

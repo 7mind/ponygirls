@@ -1,5 +1,14 @@
 package chronicle
 
+import java.io.{ByteArrayInputStream,InputStream,Reader,StringReader,StringWriter}
+import java.lang.reflect.{InvocationTargetException,Proxy}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.sql.{CallableStatement,Connection,DatabaseMetaData,PreparedStatement,ResultSet,Statement}
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import ponygirls.runtime.JdbcConnectionFactory
+import scala.util.Using
+
 final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPreparationFixture) {
   def readers(f: PiecesPreparationContract.Fixture,archive: SessionArchive,config: Config) = {
     val pg=archive.asInstanceOf[PostgresArchive]; val settings=SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,SearchDoor.Scan.Exact)
@@ -10,37 +19,71 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
   }
   def tiedMessages=List("n1","n0")
   def aggregateFence(t: Plant,change: () => Unit)=(t.door,ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit=change() }))
-  def observeBodies[A](t: Plant)(work: (ManifestArchiveInterfaces.Joined,() => Int,() => Int) => A): A = {
-    val source=new SourceProbe
-    java.sql.DriverManager.registerDriver(source)
-    try {
-      val traced=t.deployed.copy(jdbcUrl=source.url(t.deployed.jdbcUrl))
-      scala.util.Using.resource(Fixtures.database(traced,IndexProfileCatalog.current(t.deployed))) { db =>
-        val settings=SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,SearchDoor.Scan.Exact)
-        val joined=ManifestArchiveRanks.postgres(new PostgresArchive(db,t.deployed),t.deployed.indexingPolicy,settings,ManifestSearchAdapter.clock)
-        def bodies(): Int = {
-          val events=source.observations
-          val projections=events.collect {
-            case SourceEvent.Query(sql,columns) if sql.contains("FROM ch_chunks") || sql.contains("JOIN ch_chunks") =>
-              sql -> columns
-          }.toMap
-          // Resolve JDBC's one-based positional getters against the actual result projection.
-          // A bind query can touch ch_chunks without returning any body column.
-          events.count {
-            case SourceEvent.Payload(sql,column) => projections.get(sql).exists { columns =>
-              val label=column.toIntOption.fold[Option[String]](Some(column))(position=>columns.lift(position-1))
-              label.exists(_.equalsIgnoreCase("value")) && columns.exists(_.equalsIgnoreCase("value"))
-            }
-            case _ => false
-          }
-        }
-        def bound()=source.observations.count {
-          case SourceEvent.Query(_,columns) => columns.contains("posting_id") && columns.contains("tie_ordinal")
-          case _ => false
-        }
-        work(joined,()=>bodies(),()=>bound())
-      }
-    } finally java.sql.DriverManager.deregisterDriver(source)
+  def observeBodies[A](t: Plant,chunk: UUID)(work: (ManifestArchiveInterfaces.Joined,() => Int,() => Int) => A): A = {
+    // Add the marker only to the physical chunk *after* installation. It is not in the
+    // raw text, the shared index, or the receipt, so reading those cannot count as delivery.
+    val sentinel=s"rr-body-${UUID.randomUUID()}"
+    val pg=t.active.asInstanceOf[PostgresArchive]
+    pg.db.transaction { c =>
+      assertEquals(Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{summary}',to_jsonb(?::text)) WHERE id=? AND generation=?",
+        sentinel,chunk,t.view.generationId.get),1)
+    }
+    val probe=new BodyProbe(t.deployed.jdbcUrl,sentinel)
+    Using.resource(Database.withFactory(t.deployed,pg.db.profiles,probe)) { db =>
+      val settings=SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,SearchDoor.Scan.Exact)
+      val joined=ManifestArchiveRanks.postgres(new PostgresArchive(db,t.deployed),t.deployed.indexingPolicy,settings,ManifestSearchAdapter.clock)
+      work(joined,()=>probe.delivered.get(),()=>probe.binds.get())
+    }
+  }
+
+  private final class BodyProbe(ownedUrl: String,sentinel: String) extends JdbcConnectionFactory {
+    val delivered=new AtomicInteger()
+    val binds=new AtomicInteger()
+
+    def open(url: String,properties: java.util.Properties): Connection = {
+      require(url==ownedUrl)
+      wrap(classOf[Connection],JdbcConnectionFactory.driverManager.open(url,properties))
+    }
+
+    private def count(text: String): Unit = if(text!=null && text.contains(sentinel)) { delivered.incrementAndGet(); () }
+    private def inspect(value: AnyRef): AnyRef = value match {
+      case null => null
+      // Replay the small fixture value to the caller if JDBC exposes it as a stream.
+      case input: InputStream =>
+        val bytes=Using.resource(input)(_.readAllBytes())
+        count(new String(bytes,UTF_8)); new ByteArrayInputStream(bytes)
+      case reader: Reader =>
+        val copy=new StringWriter()
+        Using.resource(reader)(_.transferTo(copy))
+        val text=copy.toString
+        count(text); new StringReader(text)
+      case bytes: Array[Byte] => count(new String(bytes,UTF_8)); bytes
+      case other => count(other.toString); other
+    }
+
+    private def watch(value: AnyRef): AnyRef = value match {
+      case rows: ResultSet =>
+        // Metadata is used only for the positive binding control, never to classify bodies.
+        val metadata=rows.getMetaData
+        val columns=(1 to metadata.getColumnCount).map(metadata.getColumnLabel).toSet
+        if(columns.contains("posting_id") && columns.contains("tie_ordinal")) binds.incrementAndGet()
+        wrap(classOf[ResultSet],rows)
+      case statement: CallableStatement => wrap(classOf[CallableStatement],statement)
+      case statement: PreparedStatement => wrap(classOf[PreparedStatement],statement)
+      case statement: Statement => wrap(classOf[Statement],statement)
+      case metadata: DatabaseMetaData => wrap(classOf[DatabaseMetaData],metadata)
+      case connection: Connection => wrap(classOf[Connection],connection)
+      case other => other
+    }
+
+    private def wrap[A <: AnyRef](face: Class[A],actual: A): A =
+      face.cast(Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](face),(_,method,args) => {
+        val result=try method.invoke(actual,Option(args).getOrElse(Array.empty[AnyRef])*)
+          catch { case e: InvocationTargetException => throw e.getCause }
+        val getter=face==classOf[ResultSet] && method.getName.startsWith("get") && method.getParameterCount>0
+        // Preserve the driver's concrete type for runtime transaction-state checks.
+        if(method.getName=="unwrap") result else watch(if(getter) inspect(result) else result)
+      }))
   }
   def damage(archive: SessionArchive,id: java.util.UUID,wrong: Boolean): Unit = archive.asInstanceOf[PostgresArchive].db.transaction { c =>
     val sql=if(wrong) "UPDATE ch_search_chunks SET revision=revision+1 WHERE id=?" else "DELETE FROM ch_search_chunks WHERE id=?"
