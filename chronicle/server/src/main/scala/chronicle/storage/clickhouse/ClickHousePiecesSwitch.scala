@@ -46,7 +46,7 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
         Check(landing.described.pieces == counts.pieces && landing.parent.forall(parent => landing.pointer.contains(parent.generation)),
           "internal", "the switch's generation does not agree with its staged counts and parent")
         switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, prepared,
-          ClickHousePiecesJournal.write(archive), pieces, chronicle.HeldOmissionReconcile.absent)(landing.live())
+          ClickHousePiecesJournal.write(archive), pieces, ClickHouseHeldOmissionReconcile.reader(archive, storage, claim.sessionId))(landing.live())
       }, prepared = prepared.nonEmpty))
     }((key, number, _, failure) => observe(claim)(key, number, failure))
 

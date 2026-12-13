@@ -4,13 +4,13 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CompletableFuture, CountDownLatch}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import ponygirls.auth.IndexingChoice
-import ponygirls.clickhouse.{Engines, Fault, FaultProxy, Held as HeldRequest, ManualPace, WriteView}
+import ponygirls.clickhouse.{Engines, ManualPace, Wire, WireAnswer, WireLost, WireRequest, WriteView}
 import ponygirls.retrieval.*
 import scala.concurrent.duration.*
-import scala.util.{Try, Using}
+import scala.util.Try
 
 final class ClickHouseHeldInstallTest extends munit.FunSuite with ClickHouseContentFixtures {
   import ClickHouseHeldInstallFixture.*
@@ -34,7 +34,9 @@ final class ClickHouseHeldInstallTest extends munit.FunSuite with ClickHouseCont
     val landed = state(f)
     val changed = (landed.keySet ++ before.keySet).filter(k => landed.get(k) != before.get(k))
     assert(changed.exists(_._1 == ChronicleKinds.HeldRestore.name))
-    assert(changed.forall { case (kind, key) => kind == ChronicleKinds.HeldRestore.name || key.startsWith(SessionProjection.piecesNamespace + "/") })
+    val piecesPrefix = java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(
+      SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8)) + "/"
+    assert(changed.forall { case (kind, key) => kind == ChronicleKinds.HeldRestore.name || key.startsWith(piecesPrefix) })
     assertEquals(slots(f), start + 1)
     e.storage.writing(_.delete(ChronicleKinds.HeldPieces.name, ChronicleKinds.HeldPieces.key(id)))
     val after = slots(f)
@@ -71,34 +73,45 @@ final class ClickHouseHeldInstallTest extends munit.FunSuite with ClickHouseCont
     val id = key.session; val h = e.seal(id); val t = h.token.stage
     val before = (e.row(id), e.status(t), e.point(id), slots(f))
     val limits = Engines.Units
-    Using.resource(new FaultProxy(f.db.server.uri)) { proxy =>
-      val pace = new ManualPace
-      Engines.over(f.db, limits, f.db.wire(proxy.uri), pace).use { engine => IO.blocking {
-        val storage = e.handle(engine)
-        val attempts = new AtomicInteger(0)
-        val units = new ClickHouseSearchUnits(storage, e.deployed, () => (), (_, op) => if (op == "restore") { attempts.incrementAndGet(); () })
-        val lane = new ClickHouseHeldRestoreSwitch(storage, units, e.deployed)
-        val held = new HeldRequest; val parked = new CountDownLatch(1); val release = new CountDownLatch(1)
-        proxy.arm(FaultProxy.commit, Fault.Hold(held))
-        (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
-        val start = pace.nanos()
-        val (_, result) = UploadHooks.started("held-install-late")(Try(new HeldRestoreSwitch(lane).install(h)).failed.get)
-        def await(latch: CountDownLatch): Unit = try Engines.await(latch) catch {
-          case e: AssertionError if result.isDone => e.addSuppressed(result.get()); throw e
+    val held = new CompletableFuture[(Wire, WireRequest)]()
+    val repeat = new CountDownLatch(1); val discard = new CountDownLatch(1)
+    val same = new AtomicBoolean(true)
+    val pace = new ManualPace
+    val wire = new Wire {
+      val real = f.db.wire()
+      def send(request: WireRequest): WireAnswer = if (ClickHouseFixture.named(request) != "block") real.send(request) else {
+        if (!held.complete(real -> request)) {
+          val first = held.join()._2
+          if (!java.util.Arrays.equals(request.body, first.body) ||
+              request.query.toMap.get("insert_deduplication_token") != first.query.toMap.get("insert_deduplication_token")) same.set(false)
+          repeat.countDown()
+          Engines.await(discard)
         }
-        try {
-          await(held.arrived); await(parked)
-          pace.advance(limits.duration - (pace.nanos() - start).nanos)
-          val answer = UploadHooks.outcome(result)
-          assertEquals((e.row(id), e.status(t), e.point(id), slots(f)), before)
-          held.release()
-          val landed = e.row(id).flatMap(_.receipt).getOrElse(fail("the released original block did not land"))
-          assertEquals(new HeldRestoreSwitch(e.lane(e.handle(f.engine()))).install(h), landed)
-          assertEquals(slots(f), before._4 + 1)
-          assertEquals(attempts.get(), 1)
-          assertEquals(StorageFailure.classOf(answer), Some(StorageFailureClass.OutcomeUnknown))
-        } finally { held.abandon(); release.countDown() }
-      }}.unsafeRunSync()
+        throw WireLost(WireLost.Reason.Deadline)
+      }
     }
+    Engines.over(f.db, limits, wire, pace).use { engine => IO.blocking {
+      val storage = e.handle(engine)
+      val attempts = new AtomicInteger(0)
+      val units = new ClickHouseSearchUnits(storage, e.deployed, () => (), (_, op) => if (op == "restore") { attempts.incrementAndGet(); () })
+      val lane = new ClickHouseHeldRestoreSwitch(storage, units, e.deployed)
+      val start = pace.nanos()
+      val (_, result) = UploadHooks.started("held-install-late")(Try(new HeldRestoreSwitch(lane).install(h)).failed.get)
+      try {
+        val (server, original) = UploadHooks.outcome(held)
+        Engines.await(repeat)
+        assert(!result.isDone)
+        pace.advance(limits.duration - (pace.nanos() - start).nanos)
+        val answer = UploadHooks.outcome(result)
+        assertEquals((e.row(id), e.status(t), e.point(id), slots(f)), before)
+        assertEquals(server.send(original).status, 200)
+        val landed = e.row(id).flatMap(_.receipt).getOrElse(fail("the released original block did not land"))
+        assertEquals(new HeldRestoreSwitch(e.lane(e.handle(f.engine()))).install(h), landed)
+        assertEquals(slots(f), before._4 + 1)
+        assertEquals(attempts.get(), 1)
+        assertEquals(StorageFailure.classOf(answer), Some(StorageFailureClass.OutcomeUnknown))
+      } finally discard.countDown()
+    }}.unsafeRunSync()
+    assert(same.get(), "the engine offered a second logical block, not a byte-for-byte repeat")
   }
 }

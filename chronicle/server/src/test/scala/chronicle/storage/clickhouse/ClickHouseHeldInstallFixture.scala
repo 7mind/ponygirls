@@ -50,6 +50,14 @@ private[clickhouse] object ClickHouseHeldInstallFixture {
       val c = w.claim(w.request(count, Some(root.source), previous.revision, title))
       c -> new SyntheticRows(c, 1, count, w.config.embedding.dimensions)
     }
+    def job(claim: Claim): chronicle.api.JobState = w.storage.reading { view =>
+      val kind = ChronicleKinds.Job
+      JobRows.value(kind, view.get(kind.name, kind.key(claim.jobId)).get.body).state
+    }
+    def candidate(claim: Claim): PiecesPreparationJournal.Key = w.storage.reading { view =>
+      val s = SGenRow.value(view.get(ChronicleKinds.SGen.name, SGenRow.key(claim.jobId, claim.runId)).get)
+      PiecesPreparationJournal.Key(claim.sessionId, s.generation)
+    }
     def ordinary(claim: Claim, rows: ProblemRows, limit: Int, on: ClickHouseStorage = w.storage): Boolean = {
       val units = w.search(on)
       val prep = new ClickHousePiecesPreparation(on, units, w.catalog)
