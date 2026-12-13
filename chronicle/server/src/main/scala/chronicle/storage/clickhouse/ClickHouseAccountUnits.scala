@@ -22,9 +22,17 @@ private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorag
     require(observer.compareAndSet(None, Some(hooks)), "an admission observer is already installed on this handle")
     try work finally observer.set(None)
   }
-  private[clickhouse] def afterAdmissionMutation(namespace: String, operation: String): Unit = operation match {
-    case "setAdmissionEnabled" | "setAdmissionMembership" => observer.get().foreach(_.afterMutation(namespace, operation))
-    case _ => ()
+  private val retrievalObserver = new AtomicReference[Option[(String, String) => Unit]](None)
+  private[clickhouse] def observingRetrievalMutations[A](after: (String, String) => Unit)(work: => A): A = {
+    require(retrievalObserver.compareAndSet(None, Some(after)), "a retrieval observer is already installed on this handle")
+    try work finally retrievalObserver.set(None)
+  }
+  private[clickhouse] def afterAdmissionMutation(namespace: String, operation: String): Unit = {
+    operation match {
+      case "setAdmissionEnabled" | "setAdmissionMembership" => observer.get().foreach(_.afterMutation(namespace, operation))
+      case _ => ()
+    }
+    retrievalObserver.get().foreach(_(namespace, operation))
   }
   def installingAdmission[A](view: WriteView, declared: Int)(install: WriteView => A): A =
     ClickHouseSearchAdmission.installing(view, search(), declared, observer.get())(install)
