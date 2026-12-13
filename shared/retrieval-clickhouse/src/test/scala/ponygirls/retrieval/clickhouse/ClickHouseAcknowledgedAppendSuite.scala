@@ -111,6 +111,20 @@ final class ClickHouseAcknowledgedAppendSuite extends ServerSuite with SentState
         assertEquals(db.rows(s"SELECT count() AS n FROM ${before.table.name} WHERE stage='${before.id}'").head.whole("n"), 1L)
       }
       assert(s.seal(offer).sealedVersion)
+      val child = s.unit { u =>
+        val t = offer.token
+        val parent = u.installStage(t)(authority)
+        val head = u.manifestHead(t.source)
+        val desc = u.beginDescription(DescriptionSpec(t.source, t.incarnation, DescriptionTarget.Install("child", head, owners), "carry", metadata, 0))
+        u.beginStage(StageSpec(t.source, t.incarnation, "child", head, authority.get, LexicalRule.id, mode, offer.expected.next, desc,
+          owners, Some("owner"), Some(parent), offer.expected.digest, None))(authority)
+      }
+      val carried = Offer(child, Append.Ordinary(child, StagePart.Carried(0, offer.expected.next, 0)), offer.expected)
+      val reuse = s.plan(carried)
+      assertEquals(reuse.inserts, Vector.empty)
+      assertEquals(s.applyPlan(carried, reuse, Vector.empty), carried.expected)
+      assertEquals(s.ranges(carried).map(r => (r.columns.s1, r.columns.s2)), Vector.fill(2)((row.columns.s1, row.columns.s2)))
+      assert(s.seal(carried).sealedVersion)
     }
   }
 
@@ -122,6 +136,13 @@ final class ClickHouseAcknowledgedAppendSuite extends ServerSuite with SentState
       val offer = s.begin("reopen", one.map(_.copy(ordinal = HeldOrdinal.Legacy(None))), restoring = true)
       val plan = s.plan(offer)
       val stages = s.stage(plan)
+      val unproved = offer.append match {
+        case Append.Restore(t, r, _) => Append.Restore(t, r, _ => false)
+        case _ => fail("expected restore chunks")
+      }
+      val ids = stages.map(s => AcknowledgedAppend(s.table, s.namespace, s.source, s.id))
+      assertEquals(intercept[RetrievalError](s.write(v => installAcknowledgedAppend(index, v, unproved, plan, ids)(authority))).code, "stale-claim")
+      s.empty(offer)
       armed.set(true)
       s.applyPlan(offer, plan, stages)
       assert(!armed.get())
@@ -207,6 +228,15 @@ final class ClickHouseAcknowledgedAppendSuite extends ServerSuite with SentState
       s.empty(offer)
       assertEquals(s.applyPlan(offer, plan, batch), offer.expected)
       val range = s.ranges(offer).head
+      // Price a second, equal-width source against the rows actually named in the first block.
+      val advanced = s.read(_.range(KeyRange(ManifestRows.Stage, index.statements.key(Names.base64(offer.token.source)) + "/", None, 1, reverse = false)).head)
+      val charged = ManifestWire.blockCharge(range) + ManifestWire.blockCharge(advanced) + ManifestWire.BlockRowOverhead
+      val twin = s.begin("mapTwin", one, restoring = false)
+      def at(bytes: Long): AppendPlan = s.read(v => planAppend(index, v, Engines.Units.copy(bytes = bytes), twin.append)(authority))
+      assertEquals(at(charged).progress, twin.expected)
+      assertEquals(intercept[RetrievalError](at(charged - 1L)).reason, Some(UnavailableReason.CapacityExceeded))
+      assertEquals(s.ranges(twin), Vector.empty)
+      assertEquals(s.progress(twin), StageProgress.Empty)
       s.write { view => view.put(range.copy(columns = range.columns.copy(s2 = view.record(other)))) }
       assertEquals(intercept[RetrievalError](s.seal(offer)).code, "incomplete-generation")
       assertEquals(s.read(v => index.reads(v).stageStatus(offer.token).verification), None)
@@ -251,7 +281,8 @@ final class ClickHouseAcknowledgedAppendSuite extends ServerSuite with SentState
       s.unit(_.installStage(offer.token)(authority))
       val switches = ManifestSwitchBudget.forUnit(Engines.Units)
       val switched = changedRows()
-      println(s"append: pieces=$n, payload INSERT bytes=$inserted, mandatory reread answer bytes=$replies; " +
+      val charged = plan.inserts.flatMap(p => p.rows.map(stagedBytes(_, p.namespace, p.source))).sum
+      println(s"append: pieces=$n, charged part bytes=$charged, payload INSERT bytes=$inserted, mandatory reread answer bytes=$replies; " +
         s"PageBytes=${ManifestWire.PageBytes}, escaped pair row=$pairBytes/${ManifestWire.ControlBytes}, block versions=${rows.size + 1}, " +
         s"charged bytes=${ManifestWire.BlockRowOverhead + rows.map(ManifestWire.blockCharge).sum}, actual block bytes=${commit.body.length}, one switch=${switched.size} rows/${switched.map(ManifestWire.blockCharge).sum} bytes, budget=$switches")
     }
