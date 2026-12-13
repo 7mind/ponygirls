@@ -17,7 +17,7 @@ final class ClickHouseAcknowledgedAppendSuite extends ServerSuite with SentState
   }
   private val authority = Some(ManifestAuthority("build", Some("run")))
   private val owners = Set("owner")
-  private val mode = ManifestMode.Vectors(profile, ManifestVectorForm.Float32)
+  private val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile, ManifestVectorForm.Float32)
   private val metadata = ManifestDescription(Vector.empty, Set.empty, eligible = true, archived = false, None)
   private val index = new ClickHouseRetrieval("append", Some(profile), 1, None, RetrievalLayout.Manifest)
   private val one = Vector(RestorePiece(InputChunk("c", "alpha", provenance), HeldOrdinal.Dense, Some(List(0.75, -0.0, 0.5))))
