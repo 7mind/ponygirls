@@ -153,9 +153,9 @@ private[chronicle] object SearchFill {
     Check(row.owner==walked.owner && row.key==walked.key,"internal","source identity changed")
     row
   }
-  private[chronicle] def detachWalked(db: Database,walked: Source): Unit = try db.searchUnits.writeJoined { (c,_,pieces,heads) =>
+  private[chronicle] def detachWalked(db: Database,walked: Source,point: PiecesSwitch.IndexPoint): Unit = try db.searchUnits.writeJoined { (c,_,pieces,heads) =>
     val row=lockWalked(c,walked)
-    if(row!=walked || !row.tombstone) PublicationPieces.stale()
+    if(row!=walked || !row.tombstone || PiecesSwitch.point(pieces,row.id.toString)!=point) PublicationPieces.stale()
     PiecesPurge.detach(pieces,row.id.toString); PiecesPurge.detach(heads,row.id.toString); ()
   } catch { case e if busy(e) => throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,e) }
 

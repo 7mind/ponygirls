@@ -14,8 +14,10 @@ private[chronicle] final class MemoryHeldFillWalk(archive: MemoryArchive) extend
   def cleanup(id: UUID,seen: HeldFillWalk.Seen): Unit = switch.preparation.unit(id,true) { s =>
     HeldFillWalk.retire(id,seen,archive.searchVerifySource(id),s)
   }
-  def detach(row: SearchFill.Source): Unit = archive.admitHeldProof {
+  def detach(row: SearchFill.Source,point: PiecesSwitch.IndexPoint): Unit = archive.admitHeldProof {
     if(!row.tombstone || !archive.searchVerifySource(row.id).contains(row)) PublicationPieces.stale()
-    archive.publicationSearchUnits.writeOwner(_.purge(row.id))
+    val units=archive.publicationSearchUnits
+    if(units.observePublicationJoined((pieces,_) => PiecesSwitch.point(pieces,row.id.toString))!=point) PublicationPieces.stale()
+    units.writeOwner(_.purge(row.id))
   }
 }

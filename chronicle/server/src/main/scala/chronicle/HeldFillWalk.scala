@@ -28,7 +28,7 @@ private[chronicle] object HeldFillWalk {
     def reconciliation: HeldOmissionReconcile.Lane
     def ordinary(id: UUID): PiecesFill.Outcome
     def cleanup(id: UUID,seen: Seen): Unit
-    def detach(row: SearchFill.Source): Unit
+    def detach(row: SearchFill.Source,point: PiecesSwitch.IndexPoint): Unit
   }
   final case class Seen(row: Option[SearchFill.Source],point: PiecesSwitch.IndexPoint,proof: Option[HeldPiecesWork.Row],restore: Option[HeldRestoreJournal.Row])
   private enum Action {
@@ -177,7 +177,7 @@ private[chronicle] object HeldFillWalk {
       case Action.End(Result.ConflictingPoint) => return Result.ConflictingPoint
       case _ => ()
     }
-    if(d.action==Action.Tombstone) { l.detach(d.seen.row.get); return Result.Detached }
+    if(d.action==Action.Tombstone) { l.detach(d.seen.row.get,d.seen.point); return Result.Detached }
     if(d.cleanup) l.cleanup(id,d.seen)
     d.action match {
       case Action.End(result) => result

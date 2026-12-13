@@ -8,7 +8,7 @@ private[chronicle] final class PostgresHeldFillWalk(db: Database) extends HeldFi
   val switch: PostgresHeldRestoreSwitch=new PostgresHeldRestoreSwitch(db)
   val reconciliation=new PostgresHeldOmissionReconcile(db)
   def ordinary(id: UUID): PiecesFill.Outcome=PiecesFill.run(id,new PostgresPiecesFill(db,id),RetrievalUnit.MaxManifestPieces)
-  def detach(row: SearchFill.Source): Unit=SearchFill.detachWalked(db,row)
+  def detach(row: SearchFill.Source,point: PiecesSwitch.IndexPoint): Unit=SearchFill.detachWalked(db,row,point)
 
   /** Each relation supplies at most limit keys. DISTINCT across an attempt history would
     * still read all of one source's rows: jump straight beyond each prior session prefix. */
