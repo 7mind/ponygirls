@@ -3,7 +3,7 @@ package chronicle
 import java.util.UUID
 import chronicle.api.JobState
 import ponygirls.retrieval.*
-import PiecesPreparationContract.{Backend,Fixture,Owner,claim,request,rows}
+import PiecesPreparationContract.{Backend,Fixture as PublicationFixture,Owner,claim,request,rows}
 import PiecesPreparationJournal.{Key,Detached,Reason,Receipt}
 
 private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends munit.FunSuite {
@@ -11,8 +11,8 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
   protected val next=config.copy(embedding=config.embedding.copy(revision="omission-space-b"))
   private val direction=List(3d,4d,0d)
   protected def lane(a: SessionArchive): HeldRestoreSwitch.Lane
-  protected def omitted(f: Fixture,a: SessionArchive,c: Claim): Boolean
-  protected def plant(work: (Fixture,SessionArchive,Claim,HeldRestorePreparation.Outcome.Prepared) => Unit): Unit=backend.use(config,SpaceForm.Piece) { f =>
+  protected def omitted(f: PublicationFixture,a: SessionArchive,c: Claim): Boolean
+  protected def plant(work: (PublicationFixture,SessionArchive,Claim,HeldRestorePreparation.Outcome.Prepared) => Unit): Unit=backend.use(config,SpaceForm.Piece) { f =>
     val source=request(1,None,0); val id=f.archive.ingest(Owner,source).sessionId; val older=claim(f,config)
     assert(f.withoutPreparation(f.archive.publishProblems(older,rows(older,1,direction))))
     f.archive.ingest(Owner,request(1,Some(source.source),1))
