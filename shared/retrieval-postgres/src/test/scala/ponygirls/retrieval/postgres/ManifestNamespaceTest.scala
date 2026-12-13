@@ -96,4 +96,41 @@ final class ManifestNamespaceTest extends munit.FunSuite {
     assertEquals(intercept[RetrievalError](tx(c => index.reads(c).manifestHead(source))).code,"config")
     assertEquals(snapshot(index.namespace),incompatible)
   }
+
+  private def install(c: Connection,index: PostgresRetrieval,id: UUID): ManifestPin = PostgresRetrieval.joint(c,List(index)) { joint =>
+    val u=joint.view(index); val authority=ManifestAuthority("seek-key-test",None); val version="v-"+id
+    val piece=InputChunk.withSegments("chunk-"+id,"retained text",ChunkProvenance("text",None,None,None),Vector("word"))
+    val progress=StageProgress.append(StageProgress.Empty,piece,None)
+    val live=u.createIncarnation(id.toString,u.incarnation(id.toString))(true)
+    val token=u.beginDescription(DescriptionSpec(id.toString,live,DescriptionTarget.Install(version,None,Set("owner")),
+      "metadata-"+version,ManifestDescription(Vector.empty,Set("label"),true,false,None),0))
+    u.appendDescription(token,0,Vector.empty)
+    val stage=u.beginStage(StageSpec(id.toString,live,version,None,authority,LexicalRule.id,ManifestMode.WordsOnly,progress.next,
+      token,Set("owner"),Some("owner"),None,progress.digest,None))(Some(authority))
+    u.stagePart(stage,StagePart.Chunks(0,Vector(piece),Vector(None)))(Some(authority))
+    u.sealStage(stage,progress,0)(Some(authority))
+    u.installStage(stage)(Some(authority))
+  }
+
+  test("manifestRecords refuses a stored seek key that disagrees with its source ID") {
+    val index=manifest(); bind(index)
+    val ids=List("2a000000-0000-0000-0000-000000000001","3a000000-0000-0000-0000-000000000001","4a000000-0000-0000-0000-000000000001")
+    tx(c => ids.foreach(id => install(c,index,UUID.fromString(id))))
+    assertEquals(tx(c => index.reads(c).manifestRecords(None,8).map(_.source)),ids)
+    assertEquals(tx(c => index.reads(c).manifestRecords(Some(ids.head),8).map(_.source)),ids.tail)
+    val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(index.namespace.getBytes("UTF-8"))
+    def refused(after: Option[String],limit: Int): Unit = {
+      val refusal=intercept[RetrievalError](tx(c => index.reads(c).manifestRecords(after,limit)))
+      assertEquals((refusal.code,refusal.reason),("unavailable",Some(UnavailableReason.Incomplete)))
+    }
+    def rebind(from: String,to: String): Unit = assertEquals(tx(c => exec(c,
+      "UPDATE pony_retrieval_mf_heads SET raw_source=convert_to(?,'UTF8') WHERE namespace=? AND raw_source=convert_to(?,'UTF8')",to,ns,from)),1)
+    // A raw write moves the middle head's seek key before the first one; its id still reads as the middle one.
+    rebind(ids(1),"!")
+    refused(None,1); refused(None,8)
+    // The same head moved behind the last one is refused by the page that reaches it, not skipped.
+    rebind("!","zzzz")
+    assertEquals(tx(c => index.reads(c).manifestRecords(None,1).map(_.source)),ids.take(1))
+    refused(Some(ids(2)),1); refused(Some(ids.head),8)
+  }
 }

@@ -78,6 +78,68 @@ final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(Postgr
     }
   }
 
+  test("a misbound stored seek key cannot hide an earlier orphan") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      val receipt=p.install()
+      val orphan=new UUID(0L,0L)
+      assert(orphan.toString.compareTo(p.id.toString)<0)
+      p.f.verifyWrite((pieces,_) => HeadDualWrite.install(pieces,PiecesPreparationContract.Owner,orphan,1,PiecesPreparationContract.request(1,None,0),None))
+      def orphaned(observed: List[Finding]) = observed.exists { f =>
+        f.result==HeldSearchVerify.Result.Orphan && (f.address match {
+          case Address.Publication(key,_,_) => key==orphan.toString
+          case _ => false
+        })
+      }
+      val (cleanBefore,before)=run(p.a)
+      assert(!cleanBefore); assert(orphaned(before))
+      val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      db(p.a).transaction { c =>
+        assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_heads SET raw_source=convert_to('!','UTF8') WHERE namespace=? AND token=?",
+          ns,receipt.token.stage.id),1)
+      }
+      val (clean,observed)=run(p.a)
+      assert(!clean)
+      assert(observed.exists(f => f.address==Address.Manifest(None) && (f.result match { case Unproved(Step.ManifestSeek,_) => true; case _ => false })),observed.toString)
+    }
+  }
+
+  private def storedRanges(p: Plant)(damage: (java.sql.Connection,String,String,Int) => Unit): (Boolean,List[Finding]) = {
+    val receipt=p.install()
+    val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    assertEquals(run(p.a)._1,true)
+    db(p.a).transaction(c => damage(c,ns,receipt.head.pin.id,receipt.content.next))
+    run(p.a)
+  }
+  private def partition(found: (Boolean,List[Finding])): Unit = {
+    assert(!found._1,found._2.toString)
+    assert(found._2.exists(f => f.result!=HeldSearchVerify.Result.HeldResolvedPrefix),found._2.toString)
+  }
+  test("overlapping stored ranges inside the declared prefix are reported") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      partition(storedRanges(p) { (c,ns,token,n) =>
+        assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
+          SELECT namespace,token,1,count-1,part,part_first+1,end_digest FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0 AND count>1""",ns,token),1)
+      })
+    }
+  }
+  test("a gap between stored ranges inside the declared prefix is reported") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      partition(storedRanges(p) { (c,ns,token,n) =>
+        assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
+          SELECT namespace,token,count-1,1,part,part_first+count-1,end_digest FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0 AND count>2""",ns,token),1)
+        assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_ranges SET count=1 WHERE namespace=? AND token=? AND first=0",ns,token),1)
+      })
+    }
+  }
+  test("a stored range beyond the declared count is reported") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      partition(storedRanges(p) { (c,ns,token,n) =>
+        assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
+          SELECT namespace,token,?,1,part,part_first,end_digest FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0""",n,ns,token),1)
+      })
+    }
+  }
+
   for(admitted <- List(true,false)) test(s"a carried posting is ${if(admitted) "admitted at its non-slot tie" else "not admitted at a NULL tie"}") {
     PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
       val line=new PiecesCarryFixture.Line(f,config,components,Vector(4,6),true)

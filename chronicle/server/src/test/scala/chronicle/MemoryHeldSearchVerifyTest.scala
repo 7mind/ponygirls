@@ -72,4 +72,28 @@ final class MemoryHeldSearchVerifyTest extends HeldSearchVerifyContract(MemoryPi
       rootField.set(rows,copy(root,"namespaces" -> namespaces.updated(ns,copy(old,"manifest" -> Some(changed)))))
     }
   }
+
+  test("a head enumeration that returns a key which does not advance is an unproved finding, not a loop") {
+    import java.lang.reflect.{InvocationTargetException,Proxy}
+    def proxy[T](face: Class[T],real: T)(over: (String,Array[AnyRef],() => AnyRef) => AnyRef): T = face.cast(Proxy.newProxyInstance(face.getClassLoader,Array[Class[?]](face),(_,m,a) => {
+      val args=Option(a).getOrElse(Array.empty[AnyRef])
+      over(m.getName,args,() => try m.invoke(real,args*) catch { case e: InvocationTargetException => throw e.getCause })
+    }))
+    plant(SpaceForm.Piece,4,false) { p =>
+      p.install()
+      var seen=List.empty[ManifestRecord]
+      val (clean,observed)=run(p.a,selected=real => new HeldSearchVerify.Lane {
+        def read[A](step: HeldSearchVerify.Step)(work: HeldSearchVerify.Reading => A): A = real.read(step) { at =>
+          work(proxy(classOf[HeldSearchVerify.Reading],at) { (name,_,call) =>
+            if(name!="index") call() else proxy(classOf[RetrievalReads],at.index) { (method,args,real) =>
+              if(method=="manifestRecords" && args(0).asInstanceOf[Option[String]].nonEmpty && seen.nonEmpty) seen
+              else { val made=real(); if(method=="manifestRecords") seen=made.asInstanceOf[List[ManifestRecord]]; made }
+            }
+          })
+        }
+      })
+      assert(!clean)
+      assert(observed.exists { case HeldSearchVerify.Finding(HeldSearchVerify.Address.Manifest(Some(id)),HeldSearchVerify.Result.Unproved(HeldSearchVerify.Step.ManifestSeek,HeldSearchVerify.Failure.NonAdvancingSeek)) => id==p.id.toString; case _ => false })
+    }
+  }
 }
