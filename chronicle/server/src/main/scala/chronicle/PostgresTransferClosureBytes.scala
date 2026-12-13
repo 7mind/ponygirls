@@ -21,13 +21,16 @@ import java.util.UUID
   * Under a Files placement it also closes the stored file-placement rows of every carried file in both directions: the
   * extents the cut derives are the only stored objects of the tails the chain visits, the chain's segments are the only
   * segment rows of the file, and every other tail of the file is one of the two states the product's writers leave at
-  * a frozen source (see `leftovers`). A row that none of these accounts for refuses; an end is proved only by an empty
+  * a frozen source (see `leftovers`), at a base the file's own chain reached. A row that none of these accounts for refuses; an end is proved only by an empty
   * seek, never by a count or by the published cut.
   *
   * Retained: the current page of each live stream (a stream drops its page before it asks for the next one, and the
   * tally measures the sum of the pages held at once, `peakHeldFrameBytes`), at most one page of census rows per live
-  * seek (`peakCensusRows`), the position inside one value, and in-memory digest states. Nothing is saved, no SQL
-  * connection spans a page, and no JDBC connection is borrowed while disk bytes are read.
+  * seek (`peakCensusRows`), the position inside one value, and in-memory digest states. One thing grows with the data:
+  * while a file's tails are walked, the set of their owner and generation keys, to refuse two tails that share one
+  * (no index serves that question). It holds at most `MaxTailsPerFile` keys, is dropped when the file's walk ends, and
+  * `peakFileTails` measures it; a file with more tails refuses with `Limit` before anything is reserved. Nothing is
+  * saved, no SQL connection spans a page, and no JDBC connection is borrowed while disk bytes are read.
   *
   * Cancellation: the proof reads the fence at the start and the end of each unit and nowhere between, so a disk read can
   * follow a cancellation that committed after the previous unit. No proof succeeds then: the next unit's frozen check
@@ -51,13 +54,14 @@ private[chronicle] object PostgresTransferClosureBytes {
   final case class Evidence(pages: Long, parents: Long, blockedFields: Long, blocks: Long, blockBytes: Long,
     files: Long, fileBytes: Long, fileBlocks: Long, prefixes: Long, prefixBytes: Long, extents: Long, extentBytes: Long,
     peakPageRecords: Int, peakPageFrameBytes: Long, peakWindowBytes: Int, peakDiskReadBytes: Int,
-    censusSegments: Long, censusTails: Long, censusObjects: Long, peakCensusRows: Int, peakHeldFrameBytes: Long)
+    censusSegments: Long, censusTails: Long, censusObjects: Long, peakCensusRows: Int, peakHeldFrameBytes: Long,
+    peakFileTails: Int)
 
   private[chronicle] final class Tally {
     var pages, parents, blockedFields, blocks, blockBytes, files, fileBytes, fileBlocks, prefixes, prefixBytes,
       extents, extentBytes, peakPageFrameBytes = 0L
     var censusSegments, censusTails, censusObjects, heldFrameBytes, peakHeldFrameBytes = 0L
-    var peakPageRecords, peakWindowBytes, peakDiskReadBytes, heldCensusRows, peakCensusRows = 0
+    var peakPageRecords, peakWindowBytes, peakDiskReadBytes, heldCensusRows, peakCensusRows, peakFileTails = 0
     /** A page arrives: its framed size is returned so that its stream can release exactly that much. */
     def page(p: Page): Long = {
       pages += 1
@@ -83,10 +87,11 @@ private[chronicle] object PostgresTransferClosureBytes {
       heldCensusRows += delta
       peakCensusRows = peakCensusRows.max(heldCensusRows)
     }
+    def fileTails(n: Int): Unit = peakFileTails = peakFileTails.max(n)
     def window(n: Int): Unit = peakWindowBytes = peakWindowBytes.max(n)
     def result: Evidence = Evidence(pages,parents,blockedFields,blocks,blockBytes,files,fileBytes,fileBlocks,prefixes,
       prefixBytes,extents,extentBytes,peakPageRecords,peakPageFrameBytes,peakWindowBytes,peakDiskReadBytes,
-      censusSegments,censusTails,censusObjects,peakCensusRows,peakHeldFrameBytes)
+      censusSegments,censusTails,censusObjects,peakCensusRows,peakHeldFrameBytes,peakFileTails)
   }
   private[chronicle] enum Census { case Segments, Tails, Objects }
 
@@ -133,13 +138,21 @@ private[chronicle] object PostgresTransferClosureBytes {
   def check(fence: PostgresTransferFence, frozen: Frozen, prepared: PostgresTransferPreparation, root: Option[RootBorrow],
     bounds: Bounds): IO[Evidence] =
     if (prepared.frozen != frozen) IO.raiseError(TransferFailure(Refusal.SourceChanged))
-    else checkWith(fence,frozen,source(prepared),root,bounds)
+    else checkWith(fence,frozen,source(prepared),root,bounds,MaxTailsPerFile)
 
+  /** The most tails one carried file may have. The closure holds one key for each while it walks them (see the class
+    * documentation); a file beyond it is refused with `Limit` before a target is reserved. Measured (13 December 2026,
+    * host load about 38): a key costs 138.5 bytes in a `HashSet`, so the bound holds about 140 MB; a file of 20,003
+    * tails (its other leftovers empty) took 289 s, 40,496 checked units, 7.1 ms a unit, so a file at the bound needs
+    * about two units for each tail, some two million, hours of wall time, and no more than a page of rows at once. */
+  val MaxTailsPerFile: Int = 1000000
+
+  /** `tailCap` is `MaxTailsPerFile` in production; a suite passes a small one to reach the refusal. */
   private[chronicle] def checkWith(fence: PostgresTransferFence, frozen: Frozen, source: Source, root: Option[RootBorrow],
-    bounds: Bounds): IO[Evidence] = {
+    bounds: Bounds, tailCap: Int = MaxTailsPerFile): IO[Evidence] = {
     val tally = new Tally
     val unchanged = PostgresTransferClosureRead.checked(fence,frozen,root)(_ => ()) *> source.requireUnchanged
-    unchanged *> blocked(source,bounds,tally) *> files(fence,frozen,source,root,bounds,tally) *> unchanged.map(_ => tally.result)
+    unchanged *> blocked(source,bounds,tally) *> files(fence,frozen,source,root,bounds,tally,tailCap) *> unchanged.map(_ => tally.result)
   }
 
   // 1. Every blocked field, in both directions, against the block stream of the same preparation. Parents are read
@@ -173,7 +186,7 @@ private[chronicle] object PostgresTransferClosureBytes {
 
   // 2 and 3. Origin files, revision prefixes and, for a Files placement, extents.
   private def files(fence: PostgresTransferFence, frozen: Frozen, source: Source, root: Option[RootBorrow], bounds: Bounds,
-    tally: Tally): IO[Unit] = {
+    tally: Tally, tailCap: Int): IO[Unit] = {
     val placement = frozen.header.placement
     val fileBlocks = new Stream(source,Kind.FileBlock,bounds,tally)
     val extents = new Stream(source,Kind.FileExtent,bounds,tally)
@@ -222,7 +235,7 @@ private[chronicle] object PostgresTransferClosureBytes {
       loop
     }
     val extentProof: Record.File => IO[Unit] = (placement,root) match {
-      case (_: Placement.Files, Some(borrow)) => extentsOf(fence,frozen,borrow,extents,tally)
+      case (_: Placement.Files, Some(borrow)) => extentsOf(fence,frozen,borrow,extents,tally,tailCap)
       case _ => _ => IO.unit
     }
     // Extents first: the root's own bytes decide before any reader's window can.
@@ -236,8 +249,12 @@ private[chronicle] object PostgresTransferClosureBytes {
   private final case class Segment(start: Long, end: Long, tail: UUID)
   private final case class Derived(extent: Record.FileExtent, segment: Segment)
   private final case class Holder(source: UUID, physical: UUID)
-  private final case class TailRow(tail: UUID, epoch: UUID, file: Int, state: String, base: Long, frontier: Long, clean: Long)
-  private final case class ObjectRow(id: ObjectId, start: Long, length: Long, sha: Digest, ticketed: Boolean, erased: Boolean)
+  private final case class TailRow(tail: UUID, epoch: UUID, file: Int, state: String, base: Long, frontier: Long, clean: Long,
+    key: Option[GenerationKey])
+  /** What `fresh` makes unique (with the source and file): no two tails of a file are written under one of these. */
+  private final case class GenerationKey(scope: Int, owner: UUID, generation: UUID)
+  /** `shard` is the shard recorded for the object's own generation in the inventory of its tail's owner and file, if any. */
+  private final case class ObjectRow(id: ObjectId, start: Long, length: Long, sha: Digest, ticketed: Boolean, erased: Boolean, shard: Option[Int])
 
   /** The rows one census unit reads: the page of the freeze's own obligation walk (`PostgresTransferRootObligations`).
     * A unit visits at most this many rows of one statement, whatever the file's length or its number of tails. */
@@ -265,17 +282,22 @@ private[chronicle] object PostgresTransferClosureBytes {
     * of the file's: a file's tails are picked out of the rows read, so a page is bounded whatever other files hold. */
   private[chronicle] def tailsQuery(c: UnitRead, source: UUID, after: Option[UUID]): Query = {
     val seek = if (after.isDefined) " AND tail>?" else ""
-    Query(s"""SELECT tail,epoch,file_index,state,base,frontier,clean FROM ONLY ${c.table(Tails)}
+    Query(s"""SELECT tail,epoch,file_index,state,base,frontier,clean,scope,owner_id,generation FROM ONLY ${c.table(Tails)}
       WHERE source=?$seek ORDER BY tail LIMIT ?""",Seq[Sql.Param](source) ++ after.toList :+ CensusRows)
   }
   /** The one segment that names a tail: the unique index of `ch_file_segments.tail`. */
   private[chronicle] def tailSegmentQuery(c: UnitRead, tail: UUID): Query =
     Query(s"SELECT source,epoch,file_index,start_offset,end_offset FROM ONLY ${c.table(Segments)} WHERE tail=?",Seq(tail))
   /** The object rows of one tail after a start: the unique index (tail, start_offset). The named columns are not null
-    * for every row of a tail (the migration's `ch_file_objects_form` and its column checks). */
+    * for every row of a tail (the migration's `ch_file_objects_form` and its column checks). The last column is the
+    * shard that the generation inventory (`ch_file_generations`, primary key) records for the OBJECT's generation under
+    * its tail's owner and file; it is null when no such generation exists. */
   private[chronicle] def objectsQuery(c: UnitRead, tail: UUID, after: Long): Query =
-    Query(s"""SELECT object_id,start_offset,length,sha256,ticket IS NOT NULL,erased FROM ONLY ${c.table(Objects)}
-      WHERE tail=? AND start_offset>? ORDER BY start_offset LIMIT ?""",Seq(tail,after,CensusRows))
+    Query(s"""SELECT o.object_id,o.start_offset,o.length,o.sha256,o.ticket IS NOT NULL,o.erased,
+        (SELECT g.shard FROM ONLY ${c.s.table("ch_file_generations")} g WHERE g.source=t.source AND g.scope=t.scope
+          AND g.owner_id=t.owner_id AND g.file_index=t.file_index AND g.generation=o.generation)
+      FROM ONLY ${c.table(Objects)} o JOIN ONLY ${c.table(Tails)} t ON t.tail=o.tail
+      WHERE o.tail=? AND o.start_offset>? ORDER BY o.start_offset LIMIT ?""",Seq(tail,after,CensusRows))
 
   private def layout(s: PostgresTransferFence.ReadSession): Unit =
     requireOrders(s,Vector(PostgresFrozenTransferArchive.Epochs,PostgresFrozenTransferArchive.Revisions,Segments,Tails,Objects))
@@ -359,7 +381,7 @@ private[chronicle] object PostgresTransferClosureBytes {
     }
   }
 
-  private def extentsOf(fence: PostgresTransferFence, frozen: Frozen, borrow: RootBorrow, extents: Stream, tally: Tally)
+  private def extentsOf(fence: PostgresTransferFence, frozen: Frozen, borrow: RootBorrow, extents: Stream, tally: Tally, tailCap: Int)
     (f: Record.File): IO[Unit] = {
     val length = f.length.length
     val binding = borrow.root.binding
@@ -391,7 +413,11 @@ private[chronicle] object PostgresTransferClosureBytes {
     }
     def objectsOf(tail: UUID) = new Seek[Long,ObjectRow](tally,Census.Objects,
       after => unit(c => rows(c,objectsQuery(c,tail,after.getOrElse(-1L)))(r =>
-        ObjectRow(ObjectId.fromBytes(r.getBytes(1)),r.getLong(2),r.getLong(3),c.digest(r,4),r.getBoolean(5),r.getBoolean(6)))),_.start)
+        {
+          val id = ObjectId.fromBytes(r.getBytes(1)); val start = r.getLong(2); val length = r.getLong(3); val sha = c.digest(r,4)
+          val ticketed = r.getBoolean(5); val erased = r.getBoolean(6); val shard = r.getInt(7)
+          ObjectRow(id,start,length,sha,ticketed,erased,Option.unless(r.wasNull())(shard))
+        })),_.start)
     // The stored rows beside the chain. `segments` is every segment row of the file in start order; the chain takes the
     // next one each time it enters a segment. `objects` is every object row of the tail the chain is in, in start order;
     // the chain takes the next one for each extent and the tail's seek must end where the segment ends.
@@ -435,7 +461,9 @@ private[chronicle] object PostgresTransferClosureBytes {
         val objects = objectsOf(t.tail)
         def from(at: Long): IO[Unit] = objects.next.flatMap {
           case None => if (at == t.frontier) IO.unit else mismatch(Kind.FileExtent)
-          case Some(o) if o.start == at && o.erased && o.ticketed && o.length > 0 && o.length <= t.frontier - at => from(at + o.length)
+          // The object was named under a generation of this owner and file, and its id carries that generation's shard.
+          case Some(o) if o.start == at && o.erased && o.ticketed && o.length > 0 && o.length <= t.frontier - at &&
+            o.shard.contains(o.id.shard.value) => from(at + o.length)
           case Some(_) => mismatch(Kind.FileExtent)
         }
         from(t.base)
@@ -448,20 +476,42 @@ private[chronicle] object PostgresTransferClosureBytes {
           start == t.base && end == t.frontier && t.clean == t.base => IO.unit
         case _ => mismatch(Kind.FileExtent)
       }
+      // No segment names a leftover, whatever file the segment is keyed by: the lookup is by tail.
+      def unnamed(t: TailRow): IO[Unit] = unit { c =>
+        requireIndex(c.s,"ch_file_segments",SegmentByTail)
+        c.one(tailSegmentQuery(c,t.tail))(_ => ())
+      }.flatMap(_.fold(IO.unit)(_ => mismatch(Kind.FileExtent)))
+      // A tail starts at the epoch's frontier when it is reserved, and a frontier only moves by publication: its base is
+      // zero or the end of a published segment of this file, and every segment of the file is on the chain by now.
+      def boundary(base: Long): IO[Unit] =
+        if (base == 0L) IO.unit
+        else unit(c => c.one(segmentQuery(c,h.source,h.physical,f.id.file,base - 1))(_.getLong(2))).flatMap {
+          case Some(end) if end == base => IO.unit
+          case _ => mismatch(Kind.FileExtent)
+        }
+      def leftover(t: TailRow)(objects: IO[Unit]): IO[Unit] = unnamed(t) *> boundary(t.base) *> objects
       def classify(t: TailRow): IO[Unit] = t.state match {
         case "published" if t.frontier > t.base => named(t)
-        case "published" if t.clean == t.base => objectsOf(t.tail).requireEnd
-        case "retired" if t.clean == t.frontier => erasedRun(t)
+        case "published" if t.clean == t.base => leftover(t)(objectsOf(t.tail).requireEnd)
+        case "retired" if t.clean == t.frontier => leftover(t)(erasedRun(t))
         case _ => mismatch(Kind.FileExtent)
       }
       val tails = new Seek[UUID,TailRow](tally,Census.Tails,
         after => unit { c =>
           requireIndex(c.s,"ch_file_tails",TailsBySource)
-          rows(c,tailsQuery(c,h.source,after))(r => TailRow(c.uuid(r,1),c.uuid(r,2),r.getInt(3),c.text(r,4),r.getLong(5),r.getLong(6),r.getLong(7)))
+          rows(c,tailsQuery(c,h.source,after))(r => TailRow(c.uuid(r,1),c.uuid(r,2),r.getInt(3),c.text(r,4),r.getLong(5),r.getLong(6),r.getLong(7),
+            try Some(GenerationKey(OwnerScope.valueOf(c.text(r,8)).ordinal,c.uuid(r,9),c.uuid(r,10))) catch { case _: IllegalArgumentException => None }))
         },_.tail)
+      // One key for each tail of this file, to refuse a second tail under a generation the first was written under.
+      val seen = new java.util.HashSet[GenerationKey]()
+      def admit(t: TailRow): IO[Unit] = t.key match {
+        case _ if seen.size >= tailCap => refuse(Refusal.Limit,Kind.FileExtent)
+        case Some(key) if seen.add(key) => IO(tally.fileTails(seen.size))
+        case _ => mismatch(Kind.FileExtent)
+      }
       def loop: IO[Unit] = tails.next.flatMap {
-        case None => IO.unit
-        case Some(t) if t.epoch == h.physical && t.file == f.id.file => classify(t) *> loop
+        case None => IO(seen.clear())
+        case Some(t) if t.epoch == h.physical && t.file == f.id.file => admit(t) *> classify(t) *> loop
         case Some(_) => loop
       }
       loop
