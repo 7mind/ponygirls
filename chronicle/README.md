@@ -989,6 +989,45 @@ of 3,020 rows / 1,800,515 bytes. The separately bounded 14-row functional pair t
 one row beyond the cap refused with the target still pristine. These are fixture measurements, not an outage
 estimate. PostgreSQL remains the production store; a hardening review is owed before any production transfer.
 
+**Publication pieces and links (46–47).** The offline part installs each authored piece and its unique link
+once; a carried version points to the same named batch through its intervals. The link's transfer position is
+the piece ordinal, not the native message position. Admission checks both passage and piece identities and
+binds the chunk's byte span to the message in its authoring revision. The current scope's existing metadata
+stays; only its runs come from the installed intervals and named batches. Verification hashes actual stored
+word multiplicities and reads the native Float32 bits as integers. Search is a smoke check, not an equality test.
+
+The part bounds the census at **six authored pieces total**, charging payload, vectors, locators and exact
+joint writes against a 4 MiB directory budget further restricted by the transfer and native answer bounds.
+Parent kinds are bounded at 128 records each; linked message and scope metadata values must be inline.
+Each physical query reads a bounded prefix or performs a separate bounded complement audit (65,536 read
+rows, 32 MiB read bytes, 64 MiB query memory). Smaller result pages do not raise these limits. Other parts'
+limits still apply. The piece's own windows are control-priced; this part prices the link's locator and name
+removals. The piece and link commit in the same acknowledging block after their product INSERTs. A lost reply
+leaves an unnamed stage, not a second result.
+
+Vectors are per piece, including expansions of PostgreSQL text vectors, without embedding again. The native
+serving path admits the coupled archive/legacy vector option with an ordinal rank. A different rank, divergent
+bits, an archive-only vector, or a vector of an explicitly retired pin refuses before reservation. A wrong width
+or missing passage binding also refuses; a valid retained width not declared for INSERT refuses `Deployment`.
+The frozen PostgreSQL reader excludes explicitly retired generations' children; ordinary retirement removes
+legacy search and the old archive vector together, not the pinned chunk. On ClickHouse the old pin likewise
+keeps its chunks but the vector stage name disappears at ordinary root retirement; no product reader can
+recover its bits then (owned reproduction `.local/pieces-inverse.2jDKiM/run.log`).
+
+The Store Archive part still refuses real published sources before reservation. The owned pair enters through
+explicit families with bounded test-only Source, Revision, Origin, Message, Generation and Interval parents;
+the default entrance is not yet a full publication transfer. No shared search evidence or serving activation is
+added. Scratch and products coexist until collection after Complete. A hardening review of the importers must
+precede any production transfer.
+
+The owned six-piece, six-link slice (75 records with its parents) completed in 280.79 s at start load
+69.03. Copy averaged 1.68 records/s and validation plus promotion 0.51 records/s. The sampled coexisting
+scratch and product peak was 184,581 bytes. It recovered a lost vector INSERT reply, rejected a substituted
+stored word of equal multiplicity and a flipped vector bit, verified a fresh readback, and served both pins
+after Complete. A seven-piece probe (1,911 wire bytes in one-record pages) refused `Limit` at the Piece range
+in 0.212 s, before reservation. These are fixture measurements, not an outage estimate. The proposed 32-piece
+run did not finish its payload promotion within the unchanged case bound under higher host load.
+
 **Work cohorts.** The same dark entrance admits rebuild and mass-retry request and member kinds (32–33).
 The owner-qualified request keeps the original replay binding and result independently of current progress.
 The request profile supplies the member projection; replay uses the receipt profile if different. Latest uses
