@@ -50,12 +50,13 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   // at 35.209 outside munit with the same case at load 65.44..64.03 -> 120 s.
   private val limits: Map[String,FiniteDuration] = Map(ExtraSlot -> 45.seconds,HeldAndOmitted -> 60.seconds,
     StandaloneLife -> 45.seconds,Collected -> 120.seconds,WrongOffset -> 75.seconds,MissingDonor -> 75.seconds,
-    ForgedDonor -> 60.seconds,SubSlice -> 60.seconds,ThreeInstalls -> 90.seconds,EightInstallations -> 1515.seconds)
+    ForgedDonor -> 60.seconds,SubSlice -> 60.seconds,ThreeInstalls -> 90.seconds,EightInstallations -> 1515.seconds,
+    Ended -> 45.seconds,Foreign -> 75.seconds,Pruned -> 75.seconds)
   // Round 2 (Q619), seconds, from three complete suite runs of 13 December: closure unfixed (load 18..26), fixed (load 17..26),
   // and the final commit (load 55 at start, 32..40 during the run; the other cases of that run were not slower than before):
   //   ForgedDonor 16.076 / 9.939 / 16.061   SubSlice 15.494 / 10.357 / 14.921   ThreeInstalls 19.424 / 18.544 / 25.836
   //   EightInstallations 386.156 (refused Limit after the closure ran) / 445.953 / 503.497; 60 s of it prepare the corpus
-  // Round 3: seconds of the unfixed run of 13 December (setup and closure; the cases fail or pass at their end): Ended 0.0 (below 10 s: default); Foreign 0.0 (below 10 s: default); Pruned 0.0 (below 10 s: default); Restore 0.0 (below 10 s: default).
+  // Round 3 (Q619), seconds: closure before the correction (load 13..23) / closure corrected (load 33..48): Ended 12.775 / 12.091; Foreign 21.437 / 16.925; Pruned 17.019 / 23.308; Restore 7.794 / 8.246.
   // Limits: three times the largest completed time, rounded up to 15 s. Every other new case finished below 10 s.
   // The first fixed attempt of EightInstallations timed out at its provisional 600 s limit (run of 07:34 UTC), which
   // shows the limit by case name is in force.
