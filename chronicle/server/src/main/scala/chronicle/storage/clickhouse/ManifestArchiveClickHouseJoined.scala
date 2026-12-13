@@ -5,7 +5,7 @@ import chronicle.ManifestArchiveInterfaces.*
 import java.time.Clock
 import java.util.UUID
 import ponygirls.clickhouse.{Found, KeyRange, ReadView, Record, Row, SnapshotQuery, StagedRow, StagedTable}
-import ponygirls.retrieval.*
+import ponygirls.retrieval.{EpochSeconds, MemberRef, MembersRequest, Ranked, RankRequest, ReadDeadline, RetrievalError, RetrievalReads, RetrievalScope, UnavailableReason, ValueCorpus}
 import scala.concurrent.duration.*
 
 private[clickhouse] object ManifestArchiveClickHouseJoined {
@@ -63,7 +63,7 @@ private[clickhouse] object ManifestArchiveClickHouseJoined {
         checked(raw.staged(table, namespace, source, stage, from, limit))
       def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = checked {
         val left = within.min(statement)
-        raw.select(query.copy(within = Some(query.within.fold(left)(_.min(left))))(decode)
+        raw.select(query.copy(within = Some(query.within.fold(left)(_.min(left)))))(decode)
       }
     }
   }
@@ -78,7 +78,7 @@ private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHo
   import ManifestArchiveClickHouseHydration.mismatch
 
   def this(storage: ClickHouseStorage, units: ClickHouseSearchUnits, deployed: IndexProfile, settings: SearchDoor.SharedIndex, clock: Clock) =
-    this(storage, units, deployed, settings, clock, () => System.nanoTime(), ManifestArchiveRanks.rank, Silent)
+    this(storage, units, deployed, settings, clock, () => System.nanoTime(), ManifestArchiveRanks.rank, ManifestArchiveClickHouseJoined.Silent)
 
   Check(settings.scan == SearchDoor.Scan.Exact && units.publicationProfile == SearchUnits.profile(deployed),
     "config", "the ClickHouse Archive needs joined exact Manifest reads for its deployed profile")
