@@ -43,6 +43,7 @@ private[mongodb] object MongoHeldFixture extends munit.Assertions {
   final class Case(endpoint: MongoEndpoint, val old: MongoPiecesFixture.Case, val startup: MongoSearchStartup, val resolved: MongoSearchStartup.Resolved,
       val seam: AfterCommit, val id: UUID, val key: UUID) {
     def storage: MongoStorage = startup.storage
+    def location: MongoEndpoint = endpoint
     def proof: HeldPiecesProof = new MongoHeldPiecesProof(storage, catalog, resolved).producer
     def preparation: MongoHeldRestorePreparation = new MongoHeldRestorePreparation(storage, catalog, resolved)
     def reopen[A](work: MongoHeldRestorePreparation => A): A =

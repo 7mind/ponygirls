@@ -44,6 +44,11 @@ private[mongodb] object MongoHeldOmissionReconcile {
         Some(SessionProjection.LineagePin(line, version)))
   }
 
+  private def declared(registered: StoredProfile, space: org.bson.BsonDocument): Option[IndexProfile] =
+    try Some(HeldPiecesWork.profile(registered.profile, registered.space, Wire.parse(Stored(Registry.spaces.name, space).text(Registry.Descriptor)),
+      registered.policy, registered.descriptor))
+    catch { case _: HeldPiecesWork.Invalid => None }
+
   /** Only what the source's pointer selects: its header, the revision bindings and the registered profile. No
     * journal is consulted, and no piece. */
   def publication(unit: ReadUnit, id: UUID): Option[Publication] = for {
@@ -56,8 +61,6 @@ private[mongodb] object MongoHeldOmissionReconcile {
     revision <- MongoPublicationPieces.binding(unit, id, pointer.revision)
     registered <- Registry.get(unit, g.profile)
     space <- Registry.spaces.in(unit).get(registered.space)
-    profile <- try Some(HeldPiecesWork.profile(registered.profile, registered.space,
-      Wire.parse(Stored(Registry.spaces.name, space).text(Registry.Descriptor)), registered.policy, registered.descriptor))
-    catch { case _: HeldPiecesWork.Invalid => None }
+    profile <- declared(registered, space)
   } yield Publication(HeldPiecesProof.Source(id, birth, source.owner, g.id, g.revision, revision, pin), profile, ManifestVectorForm.Float32, g.pieces)
 }
