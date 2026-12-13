@@ -139,7 +139,7 @@ refresh, profile-state, environment and namespace acceptance on Linux.
 | Package | What it is |
 |---|---|
 | `chronicle` (Linux) | Scala 3/distage/logstage **native** server: authenticated MCP search, durable session ingestion, LLM-guided source-backed chunks, PostgreSQL full-text + pgvector search, and a Baboon/WebSocket dashboard. Static users mint scoped agent tokens and share through groups. |
-| `chronicle-collector` | Opt-in TypeScript user daemon/CLI for Claude, Codex and Pi histories, including yolo profiles and subagents. Private durable spool, pre-upload redaction, exact retries and honest quiescent-snapshot evidence. |
+| `chronicle-collector` | Opt-in TypeScript user daemon/CLI for Claude, Codex, Pi, and Antigravity CLI histories. Automatic Antigravity discovery has a separate `collector.discoverAgy` opt-in. Private durable spool, pre-upload redaction, and exact retries. |
 | `chronicle-web` | Responsive TypeScript dashboard with transcript/source navigation, access management and visible heartbeat-based connection recovery. |
 
 Start with the [server README](chronicle/README.md) and

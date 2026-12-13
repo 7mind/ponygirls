@@ -17,7 +17,7 @@ import { DaemonLock, daemonLockHeld, droppedOnlyFor, readOnlySpool, spoolBusy, S
 import { collectorSummary, formatCollectorStatus, formatCollectorSummary, formatTombstones, literal, PauseNotices, type TombstoneReport } from './status.ts';
 
 const PROGRAM = 'chronicle-collector';
-const HELP = `${PROGRAM} — uploads local Claude, Codex and Pi session histories to Chronicle
+const HELP = `${PROGRAM} — uploads local agent session histories to Chronicle
 
 Usage: ${PROGRAM} [--config PATH] [COMMAND] [--json]
 

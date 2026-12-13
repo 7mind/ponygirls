@@ -9,6 +9,7 @@ package chronicle.api {
     case object Codex extends SourceFormat
     case object Pi extends SourceFormat
     case object Historian extends SourceFormat
+    case object AntigravityCli extends SourceFormat
     
     def parse(s: String): Option[SourceFormat] = {
       s match {
@@ -16,6 +17,7 @@ package chronicle.api {
         case "Codex" => Some(Codex)
         case "Pi" => Some(Pi)
         case "Historian" => Some(Historian)
+        case "AntigravityCli" => Some(AntigravityCli)
         case _ => None
       }
     }
@@ -24,7 +26,8 @@ package chronicle.api {
       Claude,
       Codex,
       Pi,
-      Historian
+      Historian,
+      AntigravityCli
     ) 
   }
   

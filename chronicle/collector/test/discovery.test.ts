@@ -41,6 +41,75 @@ test('BG dynamic native/Linux/Darwin yolo discovery includes all profiles and on
   } finally { rmSync(root, { recursive: true }); }
 });
 
+test('Antigravity CLI auto-discovery is separately opt-in, follows native/named switches, and accepts only canonical logs', () => {
+  const root = home();
+  try {
+    const id = 'a4de0000-0000-4000-8000-000000000001';
+    const other = 'a4de0000-0000-4000-8000-000000000002';
+    const native = join(root, '.gemini/antigravity-cli/brain');
+    const named = join(root, '.config/yolo/example/agy/home/.gemini/antigravity-cli/brain');
+    const logs = (base: string, conversation: string) => join(base, conversation, '.system_generated/logs');
+    const full = join(logs(native, id), 'transcript_full.jsonl');
+    const namedFallback = join(logs(named, id), 'transcript.jsonl');
+    for (const path of [full, join(logs(native, id), 'transcript.jsonl'), namedFallback,
+      join(logs(native, 'not-a-uuid'), 'transcript_full.jsonl'), join(native, id, 'artifact/transcript_full.jsonl'),
+      join(logs(native, id), 'chunks/transcript_full.jsonl'), join(native, 'history.jsonl')]) file(path, '{}\n');
+    for (let i = 0; i < 20; i++) file(join(native, id, 'artifact', `${i}.jsonl`), '{}\n');
+    const linked = join(logs(native, other), 'transcript_full.jsonl');
+    file(join(logs(native, other), 'transcript.jsonl'), '{}\n');
+    symlinkSync(full, linked);
+    const scan = (extra: Record<string, unknown>, platform: string) => {
+      const c = config(root, { maxFiles: 24, ...extra });
+      return scanRoots(discoverRoots(c, platform), c);
+    };
+    assert.deepEqual(scan({}, 'linux').files, []);
+    for (const platform of ['linux', 'darwin']) {
+      const both = scan({ discoverAgy: true }, platform);
+      assert.deepEqual(both.files.map(f => [f.root.id, f.root.origin.kind, f.path]), [['native', 'native', full], ['yolo:example', 'named-yolo', namedFallback]]);
+      assert.ok(both.diagnostics.some(d => d.code === 'symlink-rejected'));
+      assert.ok(!both.diagnostics.some(d => d.code === 'scan-entry-limit'));
+    }
+    const depthLimited = scan({ discoverAgy: true, maxDepth: 2 }, 'linux');
+    assert.deepEqual(depthLimited.files, []);
+    assert.ok(depthLimited.diagnostics.some(d => d.code === 'scan-depth-limit'));
+    assert.deepEqual(scan({ discoverAgy: true, discoverNative: false }, 'linux').files.map(f => f.path), [namedFallback]);
+    assert.deepEqual(scan({ discoverAgy: true, discoverYolo: false, exclusions: { paths: [full] } }, 'linux').files, []);
+    assert.deepEqual(scan({ discoverNative: false, discoverYolo: false, roots: [{ id: 'my-brain', format: 'agy', path: native }] }, 'linux').files.map(f => f.path), [full]);
+  } finally { rmSync(root, { recursive: true }); }
+});
+
+test('Antigravity CLI brain entries count toward the scan cap even if none look like conversations', () => {
+  const root = home();
+  try {
+    const brain = join(root, '.gemini/antigravity-cli/brain');
+    for (let i = 0; i < 20; i++) file(join(brain, `artifact-${i}`, 'ignored.jsonl'), '{}\n');
+    const c = config(root, { discoverAgy: true, discoverYolo: false, maxFiles: 3 });
+    const scan = scanRoots(discoverRoots(c, 'linux'), c);
+    assert.deepEqual(scan.files, []);
+    assert.equal(scan.visited, c.maxFiles + 1);
+    assert.ok(scan.diagnostics.some(d => d.code === 'scan-entry-limit'));
+  } finally { rmSync(root, { recursive: true }); }
+});
+
+test('Antigravity CLI uses the actual log names and does not fall back after an incomplete scan', () => {
+  const root = home();
+  try {
+    const brain = join(root, 'brain');
+    const logs = join(brain, 'bf58a77d-f547-4f4d-aa08-b39403cbb641', '.system_generated/logs');
+    const preferredAlias = join(logs, 'TRANSCRIPT_FULL.JSONL');
+    const fallback = join(logs, 'transcript.jsonl');
+    file(preferredAlias, '{}\n');
+    file(fallback, '{}\n');
+    const c = config(root, { discoverNative: false, discoverYolo: false, roots: [{ id: 'agy', format: 'agy', path: brain }],
+      exclusions: { paths: [preferredAlias] } });
+    const roots = discoverRoots(c, 'darwin');
+    assert.deepEqual(scanRoots(roots, c).files.map(f => f.path), [fallback]);
+    const bounded = scanRoots(roots, { ...c, maxFiles: 4 });
+    assert.ok(bounded.diagnostics.some(d => d.code === 'scan-entry-limit'));
+    assert.deepEqual(bounded.files, []);
+  } finally { rmSync(root, { recursive: true }); }
+});
+
 // Regression: unrelated harness worktrees exhausted the entry budget before canonical sessions.
 test('GoodCommunication Pi subagent discovery ignores unrelated trees before entry limits and diagnostics', () => {
   const root = home();

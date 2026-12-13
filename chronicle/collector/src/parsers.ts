@@ -3,6 +3,7 @@ import { basename } from 'node:path';
 import { CollectorError, object, string, timestamp, type Format, type Json, type JsonObject, type ParsedMessage, type ParsedMetadata, type ParsedRecord, type ParsedTranscript } from './domain.ts';
 import type { PrivacyPolicy } from './privacy.ts';
 import { requireScalar, wellFormed } from './unicode.ts';
+import { agyMessage, agyTranscriptId } from './agy.ts';
 
 const TITLE_PREVIEW_UTF16_UNITS = 160;
 function titlePreview(value: string): string {
@@ -46,6 +47,10 @@ function normalize(record: ParsedRecord, format: Format): ParsedMessage | null {
     } else if (r['type'] === 'custom_message') { role = 'custom'; content = text(r['content']); }
     else if (r['summary'] !== undefined) { role = 'summary'; content = text(r['summary']); }
     else return null;
+  } else if (format === 'agy') {
+    const step = agyMessage(r);
+    return step === null || step.content === '' ? null : { id: `record:${record.index}`, parentId: null, role: step.role, text: step.content,
+      timestamp: timestamp(r['created_at']), recordIndex: record.index };
   } else {
     if (!object(r['payload'])) return null;
     body = r['payload'];
@@ -95,6 +100,7 @@ export function parseJson(line: string): Json {
 export interface RecordLine { record: ParsedRecord; raw: string; redacted: boolean }
 export function recordOf(format: Format, parsed: Json, line: string, index: number, policy: PrivacyPolicy): RecordLine {
   if (!object(parsed)) throw new CollectorError('invalid-record');
+  if (format === 'agy' && (typeof parsed['step_index'] !== 'number' || !Number.isSafeInteger(parsed['step_index']) || parsed['step_index'] < 0 || typeof parsed['type'] !== 'string' || parsed['type'] === '')) throw new CollectorError('invalid-record');
   ensureDepth(parsed, 0);
   const cleaned = policy.redact(parsed);
   if (!object(cleaned.value)) throw new CollectorError('invalid-record');
@@ -164,6 +170,11 @@ export class TranscriptState {
   get snapshot(): TranscriptSnapshot { return structuredClone(this.value); }
   add(record: ParsedRecord): void {
     const value = record.value; const state = this.value;
+    if (this.format === 'agy') {
+      state.records++;
+      state.firstTimestamp ??= timestamp(value['created_at']);
+      return; // The step schema does not establish a model, workdir, or project.
+    }
     if (state.records++ === 0) {
       const version = value['version'];
       state.first = { piHeader: value['type'] === 'session', supportedVersion: version === 3 || version === 2 || version === 1 || version === undefined, id: string(value['id']), parentSession: string(value['parentSession']), cwd: string(value['cwd']), startedAt: timestamp(value['timestamp']) };
@@ -210,10 +221,10 @@ export class TranscriptState {
   /** The session identity, or the error that refuses the file. */
   identity(): TranscriptIdentity {
     const { first, claude, header } = this.value;
-    if (first === null) throw new CollectorError('missing-session-identity');
     let producerId: string | null = null; let subagentId: string | null = null; let parentId: string | null = null;
+    if (this.format === 'agy' && this.value.records > 0) producerId = agyTranscriptId(this.sourcePath);
     if (this.format === 'pi') {
-      if (!first.piHeader) throw new CollectorError('missing-session-identity');
+      if (first === null || !first.piHeader) throw new CollectorError('missing-session-identity');
       if (!first.supportedVersion) throw new CollectorError('unsupported-version');
       producerId = first.id; parentId = first.parentSession; subagentId = this.piSubagent;
     } else if (this.format === 'claude') {

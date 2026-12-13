@@ -382,6 +382,21 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(cards(s,"a",card(expression)).page.total,1L)
   }}
 
+  test("Antigravity CLI revisions share one source and the format filter separates it from another producer") { withStore { s =>
+    val initial=snapshot(List("common synthetic agy prompt"))
+    val agy=initial.copy(source=initial.source.copy(format=SourceFormat.AntigravityCli))
+    val first=s.archive.ingest("a",agy)
+    val other=s.archive.ingest("a",initial.copy(requestId=UUID.randomUUID()))
+    assertNotEquals(first.sessionId,other.sessionId)
+    val revised=snapshot(List("revised synthetic agy prompt")).copy(source=agy.source,expectedRevision=1)
+    val update=s.archive.ingest("a",revised)
+    assertEquals(update.sessionId,first.sessionId)
+    val found=cards(s,"a",card("mode:lexical format:antigravitycli revised"))
+    assertEquals(found.page.rows.map(row => (row.head.id,row.head.revision,row.head.source)),List((first.sessionId,2,agy.source)))
+    assertEquals(found.evidence.flatMap(_.matches).map(_.span.messageId),revised.messages.map(_.id))
+    assertEquals(browse(s,"a",query("format:pi",ArchiveSort.Title,SortDirection.Asc,None,10)).rows.map(_.head.id),List(other.sessionId))
+  }}
+
   private def format(s: ContractStore,reader: String): ArchiveResult = s.archiveIndex.browse(reader,ArchiveQuery("",ArchiveSort.Title,SortDirection.Asc,None,10,false),ArchiveExpression.parse(""),Nil)
   test("Blackbox GoodCommunication: published format survives queued running and failed same-revision replacement independently of job state") { withStore { s =>
     val archive=s.archive; val catalog=s.catalog

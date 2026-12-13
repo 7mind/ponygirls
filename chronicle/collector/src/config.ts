@@ -10,7 +10,7 @@ export interface Exclusions { roots: string[]; profiles: string[]; projects: str
 export type UploadProtocol = 'parts' | 'whole';
 export interface Config extends AdmissionPolicy {
   enabled: boolean; endpoint: string; tokenFile: string; stateDir: string; trustedHTTP: boolean; uploadProtocol: UploadProtocol;
-  homeDir: string; yoloDir: string; discoverNative: boolean; discoverYolo: boolean;
+  homeDir: string; yoloDir: string; discoverNative: boolean; discoverYolo: boolean; discoverAgy: boolean;
   roots: DiscoveryRoot[]; exclusions: Exclusions; redactions: Redactions;
   quietMs: number; pollMs: number; maxDepth: number; maxFiles: number; maxScanBytes: number;
   maxFileBytes: number; maxPayloadBytes: number; maxMessages: number; maxRecordBytes: number; partialLineQuarantineMs: number;
@@ -30,7 +30,7 @@ function absolute(value: unknown): string { if (typeof value !== 'string' || !is
 
 export function loadConfig(input: unknown): Config {
   if (!object(input)) return invalid();
-  keys(input, ['enabled', 'endpoint', 'tokenFile', 'stateDir', 'trustedHTTP', 'uploadProtocol', 'homeDir', 'yoloDir', 'discoverNative', 'discoverYolo', 'excludeDefaultProfile', 'excludedYoloProfiles', 'roots', 'exclusions', 'redactions', ...Object.keys(LIMITS)]);
+  keys(input, ['enabled', 'endpoint', 'tokenFile', 'stateDir', 'trustedHTTP', 'uploadProtocol', 'homeDir', 'yoloDir', 'discoverNative', 'discoverYolo', 'discoverAgy', 'excludeDefaultProfile', 'excludedYoloProfiles', 'roots', 'exclusions', 'redactions', ...Object.keys(LIMITS)]);
   const enabled = bool(input['enabled'] ?? false);
   const homeDir = absolute(input['homeDir'] ?? homedir());
   const endpoint = input['endpoint'] ?? '';
@@ -46,7 +46,7 @@ export function loadConfig(input: unknown): Config {
     for (const root of input['roots']) {
       if (!object(root)) return invalid();
       keys(root, ['id', 'format', 'path']);
-      if (typeof root['id'] !== 'string' || root['id'].length === 0 || !['pi', 'claude', 'codex'].includes(String(root['format']))) return invalid();
+      if (typeof root['id'] !== 'string' || root['id'].length === 0 || typeof root['format'] !== 'string' || !['pi', 'claude', 'codex', 'agy'].includes(root['format'])) return invalid();
       const format = root['format'] as Format;
       const key = `${root['id']}\0${format}`;
       if (seen.has(key)) return invalid();
@@ -78,5 +78,5 @@ export function loadConfig(input: unknown): Config {
   if (limits.maxRecordBytes < RECORD_BYTES_RANGE.min || limits.maxRecordBytes > RECORD_BYTES_RANGE.max) return invalid();
   const uploadProtocol = input['uploadProtocol'] ?? 'parts';
   if (uploadProtocol !== 'parts' && uploadProtocol !== 'whole') return invalid();
-  return { enabled, endpoint, tokenFile, stateDir, homeDir, excludeDefaultProfile: bool(input['excludeDefaultProfile'] === undefined ? false : input['excludeDefaultProfile']), excludedYoloProfiles, yoloDir: absolute(input['yoloDir'] ?? join(homeDir, '.config/yolo')), trustedHTTP: bool(input['trustedHTTP'] ?? false), uploadProtocol, discoverNative: bool(input['discoverNative'] ?? true), discoverYolo: bool(input['discoverYolo'] ?? true), roots, exclusions, redactions, ...limits };
+  return { enabled, endpoint, tokenFile, stateDir, homeDir, excludeDefaultProfile: bool(input['excludeDefaultProfile'] === undefined ? false : input['excludeDefaultProfile']), excludedYoloProfiles, yoloDir: absolute(input['yoloDir'] ?? join(homeDir, '.config/yolo')), trustedHTTP: bool(input['trustedHTTP'] ?? false), uploadProtocol, discoverNative: bool(input['discoverNative'] ?? true), discoverYolo: bool(input['discoverYolo'] ?? true), discoverAgy: bool(input['discoverAgy'] === undefined ? false : input['discoverAgy']), roots, exclusions, redactions, ...limits };
 }
