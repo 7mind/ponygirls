@@ -9,7 +9,7 @@ import ponygirls.clickhouse.{ClickHouseFailure, Fault, FaultProxy}
 import scala.concurrent.ExecutionContext
 import scala.util.Using
 
-final class ClickHouseStoreProcessFaultTest extends munit.FunSuite {
+final class ClickHouseStoreProcessFaultTest extends ClickHouseAdmissionLoad {
   import ClickHouseSelectedFixture.*
 
   test("the started binding stays pending until the engine fault and fails with the engine's fault code") {
@@ -35,8 +35,8 @@ final class ClickHouseStoreProcessFaultTest extends munit.FunSuite {
                 failure <- IO.blocking {
                   val head = store.native.reading(_.head)
                   // Change only the opening read's clock, not the owned server's clock or its committed log.
-                  proxy.arm(call => call.parameter("query").getOrElse(call.text).startsWith("SELECT ifNull((SELECT seq FROM control"),
-                    Fault.Invent(s"""{"head":$head,"stamp":0}""" + "\n"))
+                  // Keep ClickHouse's query-id header so the engine accepts this as the opening read's reply.
+                  proxy.arm(FaultProxy.headRead, Fault.Garble(s"""{"head":$head,"stamp":0}""" + "\n"))
                   intercept[ClickHouseFailure](store.epochs.security())
                 }
                 after <- result.get

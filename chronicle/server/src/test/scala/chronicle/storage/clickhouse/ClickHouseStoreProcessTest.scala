@@ -20,7 +20,7 @@ import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
 import ponygirls.runtime.StartFailure.unstage
 import scala.util.Using
 
-final class ClickHouseStoreProcessTest extends munit.FunSuite {
+final class ClickHouseStoreProcessTest extends ClickHouseAdmissionLoad {
   import ClickHouseSelectedFixture.*
 
   private def refused(io: IO[Any], stage: String)(check: Throwable => Unit): Unit = io.attempt.unsafeRunSync() match {
