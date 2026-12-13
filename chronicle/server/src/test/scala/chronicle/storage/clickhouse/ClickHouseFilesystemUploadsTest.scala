@@ -4,10 +4,10 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.{SourceIdentity, UploadPart, UploadPhase}
-import chronicle.storage.files.{ByteFailure, DiskByteFixture, FileLayout, ObjectId, ObservedImmutableBytes}
+import chronicle.storage.files.{ByteFailure, DiskByteFixture, FileLayout, ObjectId, ObservedImmutableBytes, Sha256}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.Files
-import java.nio.file.attribute.PosixFilePermissions
+import java.nio.file.{Files, Path}
+import java.nio.file.attribute.{BasicFileAttributes, PosixFilePermissions}
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -19,7 +19,7 @@ import scala.util.Using
 
 final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHouseContentFixtures {
   import ClickHouseFilesystemAdapter.*
-  import ClickHouseFileRows.{Entry, RootKey, Disposition, entry, observation}
+  import ClickHouseFileRows.{Entry, RootKey, Disposition, archiveRoot, entry, observation}
   import ChronicleKinds.{FileObject, FileRoot, Upload, UploadFileProof}
   import UploadFixtures.{Content as Data, declaration, part, pi, request, send}
   import Disposition.*
@@ -70,6 +70,112 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
     send(uploads, owner, upload, part(0, data))
     upload
   }
+
+  private def bindingRefused[A](work: => A): Either[ByteFailure.Binding, A] =
+    try Right(work) catch { case error: ByteFailure.Binding => Left(error) }
+
+  private def diskSnapshot(path: Path): Map[Path, (AnyRef, Option[Vector[Byte]])] = Using.resource(Files.walk(path)) { walk =>
+    walk.iterator().asScala.map { entry =>
+      val attrs = Files.readAttributes(entry, classOf[BasicFileAttributes])
+      path.relativize(entry) -> (attrs.fileKey(), Option.when(attrs.isRegularFile)(Files.readAllBytes(entry).toVector))
+    }.toMap
+  }
+
+  for (stamped <- List(false, true)) {
+    val ineligible = if (stamped) "a stamped root with the same binding" else "a foreign-marked root"
+    test(s"start refuses $ineligible without reserving it; the same archive can upload on a different root") {
+      withDisk { (fixture, root) =>
+        val bound = root.reserve()
+        root.adopt(bound)
+        if (stamped) root.publishHandoff(bound, Sha256.fromBytes(MessageDigest.getInstance("SHA-256").digest(bound.encode)))
+        val diskBefore = diskSnapshot(root.path)
+        val engine = fixture.engine()
+        engine.createTables(Nil).unsafeRunSync()
+        val selection = if (stamped) ClickHouseFilePlacement.diskWith(_ => bound, root.checkAdoptable, root.adopt, root.openExclusive)
+          else diskSelection(root)
+        val (refused, before, after) = Using.resource(selection) { chosen =>
+          val storage = unopened(engine, fixture.limits, config, chosen, UnitSeam.none)
+          def archive = storage.reading(view => view.head -> archiveRoot(view))
+          val before = archive
+          assert(before._2.isEmpty)
+          val start = bindingRefused(storage.start(declared(), _ => ()))
+          val after = archive
+          // A legacy start can appear to succeed, even though its recorded reservation cannot be adopted.
+          if (start.isRight) intercept[ByteFailure.Binding](chosen.activate(storage))
+          (start.isLeft, before, after)
+        }
+        assertEquals(diskSnapshot(root.path), diskBefore)
+        val data = lineOnly("\"eligible root upload 😀\"")
+        val readBack = withDirectory { other => Using.resource(diskSelection(other)) { chosen =>
+          bindingRefused {
+            val storage = open(engine, fixture.limits, config, chosen, UnitSeam.none)
+            val receipt = storage.uploadStore(policy).commit(owner, accept(storage, identity(), data))
+            storage.rawStore(64).raw(owner, receipt.sessionId, Some(receipt.revision)).files.head.content
+          }
+        }}
+        assertEquals((refused, after, readBack.isRight), (true, before, true))
+        assertEquals(readBack, Right(data.raw))
+      }
+    }
+  }
+
+  test("activation refuses a root replaced after exclusive open and releases the handle before returning") { withDisk { (fixture, root) =>
+    val parked = root.base.resolve("parked")
+    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.checkAdoptable, root.adopt, binding => {
+      val disk = root.openExclusive(binding)
+      try {
+        Files.move(root.path, parked)
+        Files.createDirectory(root.path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+        disk
+      } catch { case scala.util.control.NonFatal(error) =>
+        disk.close()
+        throw error
+      }
+    })
+    val engine = fixture.engine()
+    Using.resource(selection) { chosen =>
+      val storage = unopened(engine, fixture.limits, config, chosen, UnitSeam.none)
+      storage.start(declared(), _ => ())
+      val reserved = storage.reading(archiveRoot).get
+      assert(!reserved.ready)
+      val refused = try bindingRefused(chosen.activate(storage)).isLeft
+      finally if (Files.exists(parked)) {
+        Files.deleteIfExists(root.path)
+        Files.move(parked, root.path)
+      }
+      val unpublished = bindingRefused(chosen.placement).isLeft
+      assertEquals(storage.reading(archiveRoot), Some(reserved.copy(ready = true)))
+      val released = try { Using.resource(root.openExclusive(reserved.binding))(_ => ()); true }
+      catch { case _: ByteFailure.Busy => false }
+      assertEquals((refused, unpublished, released), (true, true, true))
+      Using.resource(diskSelection(root)) { restored =>
+        val next = open(engine, fixture.limits, config, restored, UnitSeam.none)
+        assertEquals(next.filePlacement.get.binding, reserved.binding)
+      }
+    }
+  }}
+
+  test("a matching root can pass eligibility yet refuse interrupted-adoption recovery") { withDisk { (fixture, root) =>
+    val bound = root.reserve()
+    root.adopt(bound)
+    // Leave the linked marker but damage the recovery contents of this reservation, not the ownership evidence.
+    val objects = root.path.resolve(FileLayout.Objects)
+    Files.delete(objects)
+    val before = diskSnapshot(root.path)
+    root.checkAdoptable(bound)
+    Using.resource(ClickHouseFilePlacement.diskWith(_ => bound, root.checkAdoptable, root.adopt, root.openExclusive)) { chosen =>
+      val storage = unopened(fixture.engine(), fixture.limits, config, chosen, UnitSeam.none)
+      storage.start(declared(), _ => ())
+      val reserved = storage.reading(archiveRoot).get
+      assertEquals(reserved.binding, bound)
+      assert(!reserved.ready)
+      val error = intercept[ByteFailure.Io](chosen.activate(storage))
+      assert(error.getCause.isInstanceOf[java.nio.file.NoSuchFileException])
+      intercept[ByteFailure.Binding](chosen.placement)
+      assertEquals(storage.reading(archiveRoot), Some(reserved))
+      assertEquals(diskSnapshot(root.path), before)
+    }
+  }}
 
   private def alongsideArchive[A](root: DiskByteFixture.Root, data: Data)(work: java.nio.file.Path => A): A = {
     val path = Files.createDirectory(root.base.resolve("another-root"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
@@ -143,7 +249,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
     val stop = new java.io.IOException("injected filesystem force refusal")
     val stopSettlement = new IllegalStateException("injected settlement refusal")
     val hooks = seam(name => if (name == ClickHouseUploadFiles.FailUnit && failSettlement) throw stopSettlement, _ => ())
-    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.adopt, binding => root.openWithStops(binding) { step =>
+    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.checkAdoptable, root.adopt, binding => root.openWithStops(binding) { step =>
       if (failForce && step == InstallStep.Write) {
         val pending = entries(active.get()).find(_.disposition == Pending).get
         assert(!Files.exists(DiskByteFixture.finalPath(root.path, pending.id)))
@@ -251,7 +357,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
     var lost = false
     val disconnected = new IllegalStateException("fixture lost the acknowledged part")
     val hook = seam(_ => (), name => if (name == ClickHouseUploads.PartUnit && lost) throw disconnected)
-    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.adopt, binding => root.openWithStops(binding) { step =>
+    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.checkAdoptable, root.adopt, binding => root.openWithStops(binding) { step =>
       if (step == InstallStep.RootForce && swap) {
         active.get().writing(_.put(ClickHouseFileRows.rootRow(ClickHouseFileRows.Root(binding, ready = false))))
       }
@@ -288,7 +394,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
     import DiskByteFixture.InstallStep
     val (installed, release) = (new CountDownLatch(1), new CountDownLatch(1))
     val hold = new AtomicBoolean(true)
-    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.adopt, binding => root.openWithStops(binding) { step =>
+    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.checkAdoptable, root.adopt, binding => root.openWithStops(binding) { step =>
       if (step == InstallStep.RootForce && hold.compareAndSet(true, false)) { installed.countDown(); Engines.await(release) }
     })
     Using.resource(selection) { chosen =>

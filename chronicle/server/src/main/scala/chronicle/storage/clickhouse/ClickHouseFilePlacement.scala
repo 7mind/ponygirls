@@ -40,27 +40,32 @@ private[clickhouse] object ClickHouseFilePlacement {
   final case class Prepared(binding: RootBinding, id: ObjectId, owner: Owner, proofs: Vector[SliceProof])
   final case class Whole(placement: ClickHouseFilePlacement, token: WriterToken, resume: StoredRevision => ResumableSha256)
 
+  private final case class Opened(bytes: ImmutableBytes, confirm: () => Unit, release: () => Unit)
+
   /** The root reservation is part of start's unit. Only the explicit dark resource opens or adopts the directory,
     * after that unit commits. Other starts do not replace the reservation or take ownership of an adopted root. */
-  final class Selection private[ClickHouseFilePlacement] (reserved: () => RootBinding, inspect: RootBinding => Unit,
-      open: Root => (ImmutableBytes, () => Unit)) extends AutoCloseable {
+  final class Selection private[ClickHouseFilePlacement] (reserved: () => RootBinding, checkAdoptable: RootBinding => Unit,
+      inspect: RootBinding => Unit, open: Root => Opened) extends AutoCloseable {
     private var active = Option.empty[(ClickHouseFilePlacement, () => Unit)]
     def start(view: WriteView, current: Option[Root], unprepared: Boolean): Unit = current match {
       case Some(value) => inspect(value.binding)
       case None =>
         if (!unprepared || view.hasAnyKind(Populated)) bindingFailure()
-        view.put(rootRow(Root(reserved(), ready = false)))
+        val binding = reserved()
+        checkAdoptable(binding)
+        view.put(rootRow(Root(binding, ready = false)))
     }
     def activate(storage: ClickHouseStorage): Unit = synchronized {
       if (active.nonEmpty) throw ByteFailure.Busy("ClickHouse file placement is already open")
       val current = storage.reading(view => archiveRoot(view).getOrElse(bindingFailure()))
       inspect(current.binding)
-      val (bytes, release) = open(current)
+      val Opened(bytes, confirm, release) = open(current)
       try {
         if (!current.ready) storage.writing { view =>
           if (!archiveRoot(view).contains(current)) bindingFailure()
           view.put(rootRow(current.copy(ready = true)))
         }
+        confirm()
         active = Some(new ClickHouseFilePlacement(current.binding, bytes) -> release)
       } catch { case NonFatal(error) =>
         try release() catch { case NonFatal(suppressed) if suppressed ne error => error.addSuppressed(suppressed) }
@@ -70,21 +75,21 @@ private[clickhouse] object ClickHouseFilePlacement {
     def placement: ClickHouseFilePlacement = synchronized { active.map(_._1).getOrElse(bindingFailure()) }
     def close(): Unit = synchronized { active.foreach(_._2()); active = None }
   }
-  def disk(path: Path): Selection = diskWith(DiskImmutableBytes.reserve(path, _),
+  def disk(path: Path): Selection = diskWith(DiskImmutableBytes.reserve(path, _), DiskImmutableBytes.checkAdoptable(path, _),
     DiskImmutableBytes.adopt(path, _), DiskImmutableBytes.openExclusive(path, _))
 
-  def diskWith(reserve: UUID => RootBinding, adopt: RootBinding => Unit,
+  def diskWith(reserve: UUID => RootBinding, checkAdoptable: RootBinding => Unit, adopt: RootBinding => Unit,
       openExclusive: RootBinding => DiskImmutableBytes): Selection = new Selection(
-    () => reserve(UUID.randomUUID()), binding => {
+    () => reserve(UUID.randomUUID()), checkAdoptable, binding => {
       val current = reserve(binding.archive)
       if (current.device != binding.device || current.inode != binding.inode) bindingFailure()
     }, current => {
       if (!current.ready) adopt(current.binding)
       val bytes = openExclusive(current.binding)
-      bytes -> (() => bytes.close())
+      Opened(bytes, () => bytes.confirmOrdinaryRoot(), () => bytes.close())
     })
-  def withBytes(binding: RootBinding, bytes: ImmutableBytes): Selection = new Selection(() => binding,
-    current => if (current != binding) bindingFailure(), _ => bytes -> (() => ()))
+  def withBytes(binding: RootBinding, bytes: ImmutableBytes): Selection = new Selection(() => binding, _ => (),
+    current => if (current != binding) bindingFailure(), _ => Opened(bytes, () => (), () => ()))
 
   private def cuts(from: Long, total: Long): Iterator[(Long, Long)] = new Iterator[(Long, Long)] {
     private var at = from

@@ -66,7 +66,9 @@ private[clickhouse] object ClickHouseFilesystemAdapter extends StoreAdapter {
     })
   }
   def diskSelection(root: DiskByteFixture.Root): ClickHouseFilePlacement.Selection =
-    ClickHouseDiskFixture.selection(root)(ClickHouseFilePlacement.diskWith)
+    ClickHouseDiskFixture.selection(root) { (reserve, adopt, open) =>
+      ClickHouseFilePlacement.diskWith(reserve, root.checkAdoptable, adopt, open)
+    }
   def withDirectory[A](work: DiskByteFixture.Root => A): A = DiskByteFixture.unbound { root =>
     // java.io.tmpdir may be relative, but the ancestry base must be absolute.
     work(DiskByteFixture.Root(root.base.toAbsolutePath, root.path.toAbsolutePath))
