@@ -13,10 +13,7 @@ private[chronicle] final class PostgresSearchVerify(db: Database,fill: SearchFil
     work(new Reading {
       val publication: PublicationPieces = new PostgresPublicationPieces(c)
       def sources(after: Option[UUID]): List[SearchFill.Source] = SearchFill.readSources(c,after)
-      def source(id: UUID): Option[SearchFill.Source] = Sql.one(c,
-        "SELECT owner,source_key,revision,tombstone,published FROM ch_sources WHERE id=?",id) { r =>
-        SearchFill.Source(id,r.getString(1),r.getString(2),r.getInt(3),r.getBoolean(4),PostgresPublicationPieces.uuid(r,5))
-      }
+      def source(id: UUID): Option[SearchFill.Source] = PostgresSearchVerify.source(c,id)
       def headDiffers(row: SearchFill.Source): Boolean = SearchFill.differs(row,pieces,heads)
       def expected(row: SearchFill.Source): PiecesFill.Expectation = {
         val entrance=new PostgresPiecesFill(db,row.id).entrance(c,publication,pieces)
@@ -54,5 +51,31 @@ private[chronicle] final class PostgresSearchVerify(db: Database,fill: SearchFil
     val sha=MessageDigest.getInstance("SHA-256")
     val byHash=java.util.Arrays.compareUnsigned(sha.digest(a),sha.digest(b))
     if(byHash==0) java.util.Arrays.compareUnsigned(a,b) else byHash
+  }
+}
+
+private[chronicle] object PostgresSearchVerify {
+  private def source(c: java.sql.Connection,id: UUID): Option[SearchFill.Source] = Sql.one(c,
+    "SELECT owner,source_key,revision,tombstone,published FROM ch_sources WHERE id=?",id) { r =>
+    SearchFill.Source(id,r.getString(1),r.getString(2),r.getInt(3),r.getBoolean(4),PostgresPublicationPieces.uuid(r,5))
+  }
+
+  def held(db: Database): HeldSearchVerify.Lane = new HeldSearchVerify.Lane {
+    def read[A](step: HeldSearchVerify.Step)(work: HeldSearchVerify.Reading => A): A = db.searchUnits.readForFill { (c,pieces,_) =>
+      val publication=new PostgresPublicationPieces(c)
+      publication.lockTables()
+      val history=new PostgresPiecesPreparation(c)
+      val proof=new PostgresHeldPiecesProof(db)
+      work(new HeldSearchVerify.Reading {
+        def index: RetrievalReads = pieces
+        def sources(after: Option[UUID]): List[SearchFill.Source] = SearchFill.readSources(c,after)
+        def source(id: UUID): Option[SearchFill.Source] = PostgresSearchVerify.source(c,id)
+        def ordinary(key: PiecesPreparationJournal.Key): Vector[PiecesPreparationJournal.Attempt] = history.history(key)
+        def publicationOf(row: SearchFill.Source): Option[PiecesFill.Publication] =
+          new PostgresPiecesFill(db,row.id).entrance(c,publication,pieces).publication
+        def borrow[A](id: UUID)(use: (HeldPiecesWork.View,HeldRestoreJournal.Reader) => A): A =
+          proof.joinedVerifyView(c,id,pieces)(use(_,new PostgresHeldRestoreJournal(c,id,() => { pieces.layout; () })))
+      })
+    }
   }
 }

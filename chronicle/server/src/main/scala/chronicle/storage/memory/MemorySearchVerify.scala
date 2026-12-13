@@ -31,6 +31,22 @@ private[chronicle] final class MemorySearchVerify(archive: MemoryArchive) extend
       })
     }
   }
+  def heldLane: HeldSearchVerify.Lane = new HeldSearchVerify.Lane {
+    def read[A](step: HeldSearchVerify.Step)(work: HeldSearchVerify.Reading => A): A = archive.committed {
+      archive.publicationSearchUnits.readForHeldVerify { (pieces,history,checkpoints,restores) =>
+        val proof=new MemoryHeldPiecesProof(archive)
+        work(new HeldSearchVerify.Reading {
+          def index: RetrievalReads = pieces
+          def sources(after: Option[UUID]): List[SearchFill.Source] = archive.searchVerifySources(after)
+          def source(id: UUID): Option[SearchFill.Source] = archive.searchVerifySource(id)
+          def ordinary(key: PiecesPreparationJournal.Key): Vector[PiecesPreparationJournal.Attempt] = history(key)
+          def publicationOf(row: SearchFill.Source): Option[PiecesFill.Publication] = archive.piecesFillPublication(row.id,row.owner)
+          def borrow[A](id: UUID)(use: (HeldPiecesWork.View,HeldRestoreJournal.Reader) => A): A =
+            proof.joinedVerifyView(id,pieces,checkpoints(id))(use(_,restores(id)))
+        })
+      }
+    }
+  }
 }
 
 private[memory] object MemorySearchVerify {

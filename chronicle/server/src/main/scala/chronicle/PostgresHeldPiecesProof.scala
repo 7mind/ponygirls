@@ -27,9 +27,12 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
   /** The preparation lane owns the Chronicle and proof locks and the retrieval unit already. */
   private[chronicle] def joinedRestoreView[A](c: Connection,id: UUID,index: RetrievalReads,journal: PostgresHeldPiecesJournal,writing: Boolean)(work: View => A): A =
     scoped(new ReadingUnit(c,id,index,journal,writing),writing)(work)
+  private[chronicle] def joinedVerifyView[A](c: Connection,id: UUID,index: RetrievalReads)(work: View => A): A =
+    scoped(new ReadingUnit(c,id,index,new PostgresHeldPiecesJournal(c,id),false,true),false)(work)
+
   /** Later callers take the Chronicle locks before obtaining retrieval guards. This view never asks for
     * a source row lock or invokes a retrieval mutation. The journal and all reads use the caller's connection. */
-  private final class ReadingUnit(c: Connection,id: UUID,index: RetrievalReads,journal: PostgresHeldPiecesJournal,writing: Boolean) extends View {
+  private final class ReadingUnit(c: Connection,id: UUID,index: RetrievalReads,journal: PostgresHeldPiecesJournal,writing: Boolean,verifying: Boolean = false) extends View {
     import PostgresPublicationPieces.{uuid,number}
     def checkpoint()=journal.get()
     def erase(): Unit = { require(writing); journal.erase() }
@@ -55,7 +58,7 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
         requireFact(uuid(r,3).nonEmpty,Reason.Lineage)
         requireFact(r.getString("space")!=null && r.getString("annotation")!=null,Reason.Profile)
         val registered=profile(r.getString(5),r.getString(11),Sql.json(r,"space"),r.getString(10),Sql.json(r,"annotation"))
-        if(registered.embedding.id==deployed.embedding.id) Subject.SameSpace else {
+        if(!verifying && registered.embedding.id==deployed.embedding.id) Subject.SameSpace else {
           requireFact(r.getBoolean(6),Reason.Form)
           val form=r.getString(14) match {
             case StoredVector.Piece.form => ManifestVectorForm.Float32
