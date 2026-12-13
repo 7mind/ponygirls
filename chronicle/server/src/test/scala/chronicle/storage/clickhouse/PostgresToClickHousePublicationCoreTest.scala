@@ -10,7 +10,7 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, Wire as _, *}
 import chronicle.storage.transfer.TransferPairSupport as Pair
 import java.nio.file.{Files, Path}
 import java.util.UUID
-import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical}
+import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical, Wire as NativeWire, WireAnswer, WireRequest}
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -19,14 +19,10 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
   // coordinator, not by a unit). Largest completed case, of 4 completed case runs kept: 206.6 s on 12 December 23:48 UTC, host load not recorded.
   // Three times that, rounded up to 15 s: 630 s (before: the leg bound of 5 minutes).
   override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(630, java.util.concurrent.TimeUnit.SECONDS)
-  private val kinds = Pair.Authority.toSet ++ Set(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget,
-    Logical.Job, Logical.Generation, Logical.Interval, Logical.Passage, Logical.Span, Logical.Context, Logical.ValueBlock) ++
-    ClickHouseTransferArchiveImport.kinds
-
   private def folder: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-core-pair"))) { p =>
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
   }
-  private def slice(read: PostgresTransferPreparation): StoreExport = new StoreExport {
+  private def slice(read: PostgresTransferPreparation, kinds: Set[Logical]): StoreExport = new StoreExport {
     def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = work(new ExportView {
       val witness = ExportWitness.Source(read.frozen)
       def requireUnchanged = read.requireUnchanged
@@ -36,10 +32,6 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
         if (kinds(kind)) read.page(kind, after, bounds) else IO.pure(Page(Vector.empty, None))
     })
   }
-
-  private def load: String = Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.takeWhile(_ != ' '))
-  private def bytes(f: ClickHouseFixture): Long =
-    f.db.rows("SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database=currentDatabase() AND active").head.whole("bytes")
 
   private def readKind(view: ExportView, kind: Logical): IO[Vector[Record]] = {
     def loop(after: Option[Cursor], acc: Vector[Record]): IO[Vector[Record]] = view.page(kind, after).flatMap { page =>
@@ -89,6 +81,7 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
   }
 
   private def paired(split: Boolean)(plant: (Database, UUID) => Option[UUID]): Unit = {
+    import JoinedTransferPairMeter.{activeBytes, load}
     println(s"publication core pair start load=$load")
     Pair.postgres { initial =>
       val cfg = initial.copy(indexing = initial.indexing.copy(incrementalPublication = true))
@@ -101,9 +94,8 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
         assert(worker.once.unsafeRunSync())
         val old = pg.session("a", first.sessionId).view
         val two = request(List(context(0), context(1)), Some(requestOne.source), 1)
-        pg.ingest("a", two.copy(metadata = two.metadata.copy(project = Some("new head project"), tags = List("head tag"))))
-        // This fixture's job parent uses the base tree's millisecond codec. Only the owned database is changed.
-        db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
+        val requestTwo = two.copy(metadata = two.metadata.copy(project = Some("new head project"), tags = List("head tag")))
+        val replacementReceipt = pg.ingest("a", requestTwo)
         val flat = plant(db, old.generationId.get)
         val input = Pair.inputs(cfg, db)
         val binding = input.binding
@@ -112,14 +104,18 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
           val physical = new Physical(fixture.db.direct, fixture.db.name, Engines.Units)
           val id = TargetId(physical.identity(), fixture.db.name, Backend.ClickHouse)
           val fence = new PostgresTransferFence(db, binding)
-          val extensions = ClickHouseTransferParts.compose(Vector(
-            new ClickHouseTransferWorkAccepted(config, Pair.Wide), new ClickHouseTransferWorkCohorts(input.declaration, config, Pair.Wide),
-            new ClickHouseTransferPublicationCoreImportParents("a", config), new ClickHouseTransferRegistryImport(input.declaration, config, Pair.Wide),
-            new ClickHouseTransferArchiveImport(physical, config, Pair.Wide), new ClickHouseTransferPublicationCoreImport(config, Pair.Wide),
-            new ClickHouseTransferPublicationTags(config, Pair.Wide), new ClickHouseTransferPublicationPayload(config, Pair.Wide)))
-          def opened(): StoreImport = new ClickHouseTransfer(fixture.engine(), physical, config, input.declaration, binding.placement,
+          val parts = Vector(
+            new ClickHouseTransferRegistryImport(input.declaration, config, Pair.Wide),
+            new ClickHouseTransferArchiveImport(physical, config, Pair.Wide), new ClickHouseTransferUploadsImport(config, Pair.Wide),
+            new ClickHouseTransferWorkQueueImport(input.declaration, config, Pair.Wide), new ClickHouseTransferWorkAccepted(config, Pair.Wide),
+            new ClickHouseTransferWorkCohorts(input.declaration, config, Pair.Wide), new ClickHouseTransferPublicationCoreImport(config, Pair.Wide),
+            new ClickHouseTransferPublicationTags(config, Pair.Wide), new ClickHouseTransferPublicationPayload(config, Pair.Wide))
+          val kinds = (Pair.Authority ++ parts.flatMap(_.kinds) :+ Logical.ValueBlock).toSet
+          val extensions = ClickHouseTransferParts.compose(parts)
+          val meter = new JoinedTransferPairMeter("publication core")
+          def opened(): StoreImport = new ClickHouseTransfer(fixture.over(meter.wrap), physical, config, input.declaration, binding.placement,
             binding.accountKeyIdentity, binding.adoption, binding.policy, Pair.Wide, extensions)
-          val withoutJobs = ClickHouseTransferParts.compose(extensions.flatMap(ClickHouseTransferParts.partsOf).filterNot(_.kinds(Logical.Job)))
+          val withoutJobs = ClickHouseTransferParts.compose(parts.filterNot(_.kinds(Logical.Job)))
           def noJobs(): StoreImport = new ClickHouseTransfer(fixture.engine(), physical, config, input.declaration, binding.placement,
             binding.accountKeyIdentity, binding.adoption, binding.policy, Pair.Wide, withoutJobs)
           val prep = for {
@@ -128,11 +124,13 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
             read <- PostgresTransferPreparation.open(fence, frozen, path, db.profiles, cfg.indexingPolicy.defaultEnabled, None)
           } yield read
           prep.use { read =>
-            read.prepareForSeal(Pair.Wide, Pair.Wide) *> slice(read).exporting(Pair.Wide) { view => for {
+            val source = slice(read, kinds)
+            read.prepareForSeal(Pair.Wide, Pair.Wide) *> source.exporting(Pair.Wide) { view => for {
               manifest <- ExportView.scan(view, Pair.Wide)
               rows <- kinds.toVector.traverse(k => readKind(view, k).map(k -> _)).map(_.toMap)
               r = Reservation(read.frozen, manifest.root)
-              data = Pair.Slice(slice(read), manifest, r, rows)
+              data = Pair.Slice(source, manifest, r, rows)
+              waiting = rows(Logical.Job).collectFirst { case j: Record.Job if j.job == replacementReceipt.jobId => j }.get
               _ <- IO {
                 val s = rows(Logical.Source).collectFirst { case s: Record.Source if s.session == first.sessionId => s }.get
                 val g = rows(Logical.Generation).collectFirst { case g: Record.Generation if s.published.contains(g.id.id) => g }.get
@@ -149,27 +147,32 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
                   assertEquals(lane.map(i => i.lo -> i.hi), Vector(Position(0, 0L) -> boundary, boundary -> Position(Points.Open._1, Points.Open._2)))
                 }
               }
+              empty <- Pair.pristine(opened())
               unsupported <- noJobs().preflight(r, manifest, view).attempt
               _ <- IO(unsupported match {
                 case Left(e: TransferFailure) => assertEquals((e.code, e.kind), (Refusal.InvalidRecord, Some(Logical.Job)))
-                case other => fail(s"expected kind 30 refusal, got $other")
+                case other => fail(s"expected missing Job arm refusal, got $other")
               })
-              empty <- Pair.pristine(opened())
+              _ <- Pair.pristine(opened()).map(assertEquals(_, empty))
               tooMany = overCap(view, rows(Logical.Interval))
               over <- ExportView.scan(tooMany, Pair.Wide)
+              beforeCap <- IO(System.nanoTime())
               cap <- opened().preflight(Reservation(read.frozen, over.root), over, tooMany).attempt
               _ <- IO(cap match {
                 case Left(e: TransferFailure) =>
                   val lane = rows(Logical.Interval).collectFirst { case i: Record.Interval if i.segment == SegmentKind.Context => i }.get
                   assertEquals((e.code, e.kind, e.range), (Refusal.Limit, Some(Logical.Interval), Some(rangeOf(key(lane)))))
-                case other => fail(s"expected kind 42 limit, got $other")
+                  val seconds = (System.nanoTime() - beforeCap) / 1e9
+                  println(f"publication core over-cap: ${ClickHouseTransferPublicationCoreImport.CoreRows + 1} intervals, ${e.code}/${e.kind}/${e.range}, $seconds%.3f s; load=$load")
+                case other => fail(s"expected Interval limit, got $other")
               })
               _ <- Pair.pristine(opened()).map(assertEquals(_, empty))
-              start <- IO(System.nanoTime())
+              _ <- IO(meter.begin())
               copied <- Pair.copy(opened(), data, Pair.Wide)
-              staged <- IO(System.nanoTime())
-              scratch <- IO(bytes(fixture))
+              _ <- IO(meter.finish(s"copy and admission through sequence ${copied.sequence.value}"))
+              scratch <- IO(activeBytes(fixture))
               // Reopen while a prefix of products is installed, not just after copying the frozen source.
+              _ <- IO(meter.begin())
               partial <- IO.defer {
                 val t = opened()
                 def loop(p: Progress): IO[Progress] = {
@@ -181,17 +184,17 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
                 }
                 loop(copied)
               }
-              validated <- IO(System.nanoTime())
+              _ <- IO(meter.finish(s"restored validation and first promotion through sequence ${partial.sequence.value}"))
+              _ <- IO(meter.begin())
               reopened = opened()
               _ <- reopened.journal(r).map(assertEquals(_, partial))
               _ <- Pair.fill(reopened, r, Pair.Wide, partial)
-              installed <- IO(System.nanoTime())
+              _ <- IO(meter.finish("promotion after reopen"))
+              _ <- IO(meter.begin())
               verified <- Pair.verify(opened(), data, Pair.Single)
               _ <- IO {
-                val end = System.nanoTime()
-                val n = rows(Logical.Generation).size + rows(Logical.Interval).size
-                val peak = bytes(fixture).max(scratch)
-                println(f"publication core pair: $n rows; copy ${n / ((staged - start) / 1e9)}%.3f rows/s; validation ${n / ((validated - staged) / 1e9)}%.3f rows/s; promotion ${n / ((installed - validated) / 1e9)}%.3f rows/s; readback ${n / ((end - installed) / 1e9)}%.3f rows/s; sampled active bytes $peak; load=$load")
+                meter.finish("native readback and Verified")
+                println(s"publication core pair sampled active bytes ${activeBytes(fixture).max(scratch)}")
               }
               retired <- fence.retire(r, verified)
               _ <- opened().complete(verified, retired, None)
@@ -207,6 +210,10 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
                   }
                 }
                 serving.reading { read =>
+                  val job = JobRows.value(JobRows.kind, read.get(JobRows.kind.name, JobRows.kind.key(waiting.job)).get.body)
+                  assertEquals((job.id, job.run, job.source, job.revision), (waiting.job, waiting.run, id, waiting.revision.revision))
+                  assert(waiting.waitingSince.nonEmpty)
+                  assertEquals(job.waitingSince.map(_.instant), waiting.waitingSince)
                   val held = GenRow.value(read.get(ChronicleKinds.Gen.name, GenRow.key(id, old.generationId.get)).get)
                   val row = SrcRow.value(read.get(ChronicleKinds.Src.name, SrcRow.kind.key(id)).get)
                   assertEquals(row.published, Some(held.pointer))
@@ -220,6 +227,11 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
                 assert(replacement.once.unsafeRunSync())
                 val live = serving.session("a", id).view
                 assert(live.generationId.exists(g => !old.generationId.contains(g)))
+                serving.reading { read =>
+                  val scope = PubRow.value(read.get(ChronicleKinds.Pub.name, PubRow.key("a", id)).get)
+                  val tags = PubTagRow.value(read.get(ChronicleKinds.PubTag.name, PubTagRow.key("a", id)).get)
+                  assertEquals((scope.revision, scope.project, tags.metadata), (live.revision, requestTwo.metadata.project, requestTwo.metadata.tags.toVector))
+                }
                 assertEquals(pinned, Vector(c))
                 flat.foreach { id =>
                   val pin = chronicle.api.ContentView(old.revision, Some(id))
@@ -234,4 +246,48 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
       }
     }
   }
+}
+
+/** Observe the joined wire in process: storage still uses the fixture's authenticated, bounded wire. */
+private[clickhouse] final class JoinedTransferPairMeter(label: String) {
+  import JoinedTransferPairMeter.load
+  private var from = 0L
+  private var calls = 0L
+  private var readRows = 0L
+  private var readBytes = 0L
+  private var peakReadBytes = 0L
+  private var peakReplyBytes = 0
+
+  def begin(): Unit = synchronized {
+    calls = 0L; readRows = 0L; readBytes = 0L; peakReadBytes = 0L; peakReplyBytes = 0
+    from = System.nanoTime()
+  }
+  def finish(step: String): Unit = synchronized {
+    val seconds = (System.nanoTime() - from) / 1e9
+    println(f"$label $step: $seconds%.3f s; $calls engine wire calls, read $readRows rows / $readBytes bytes, peak read $peakReadBytes bytes, peak reply $peakReplyBytes bytes; load=$load")
+  }
+  def wrap(inner: NativeWire): NativeWire = new NativeWire {
+    def send(request: WireRequest): WireAnswer = {
+      val answer = inner.send(request)
+      val summary = answer.summary.flatMap(io.circe.parser.parse(_).toOption).map(_.hcursor)
+      def counter(name: String): Long = summary.flatMap { h =>
+        h.get[Long](name).toOption.orElse(h.get[String](name).toOption.flatMap(_.toLongOption))
+      }.getOrElse(0L)
+      val bytes = counter("read_bytes")
+      JoinedTransferPairMeter.this.synchronized {
+        calls += 1
+        readRows += counter("read_rows")
+        readBytes += bytes
+        peakReadBytes = peakReadBytes.max(bytes)
+        peakReplyBytes = peakReplyBytes.max(answer.body.length)
+      }
+      answer
+    }
+  }
+}
+
+private[clickhouse] object JoinedTransferPairMeter {
+  def load: String = Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.takeWhile(_ != ' '))
+  def activeBytes(f: ClickHouseFixture): Long =
+    f.db.rows("SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database=currentDatabase() AND active").head.whole("bytes")
 }
