@@ -219,8 +219,9 @@ private[mongodb] object Retiring {
   * has done the units before. `deletePurged` removes what the purge left in bounded, resumable units ([[PurgedSources]]).
   * [[UploadSweep]] expires and cleans uploads. There is no candidate mask to prune (Find reads the folds that
   * the pieces of the messages hold) and no store tuning step; those steps
-  * succeed and change nothing. */
-private[mongodb] final class MongoMaintenance(retiring: Retiring, partRetiring: PartRetiring, purged: PurgedSources, ended: () => Boolean, uploads: UploadSweep) extends StorageMaintenance {
+  * succeed and change nothing. The joined store supplies its own index upkeep; unjoined storage has no manifest queues. */
+private[mongodb] final class MongoMaintenance(retiring: Retiring, partRetiring: PartRetiring, purged: PurgedSources,
+    ended: () => Boolean, uploads: UploadSweep, indexUpkeep: IO[Unit]) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
   def deletePurged: IO[Unit] = purged.complete()
   def sweepUploads: IO[Unit] = IO.blocking(uploads.run())
@@ -231,6 +232,5 @@ private[mongodb] final class MongoMaintenance(retiring: Retiring, partRetiring: 
     while (ended()) {}
     partRetiring.pass()
   }
-  // This store's Chronicle writes do not reach the shared retrieval index yet.
-  def collectIndex: IO[Unit] = IO.unit
+  def collectIndex: IO[Unit] = indexUpkeep
 }
