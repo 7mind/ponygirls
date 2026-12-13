@@ -100,6 +100,46 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
   broken("lookup digest exists but belongs to different wire bytes")(c => exec(c,s"""INSERT INTO $Entries(namespace,profile,space,digest,embedding)
     VALUES(?,?,?,sha256(vector_send('[1,0,0]'::vector)),'[0,1,0]'::vector)""",key(Mixed.namespace),Mixed.profile.id,Mixed.profile.space.id))
 
+  private val generations="pony_retrieval_generations"
+
+  // Damage a single witness after the actual link update. Earlier binding checks, the byte-equal
+  // join in the update, and the later NOT NULL / foreign key must not account for the refusal.
+  List(
+    "generation key" -> List(s"UPDATE $chunks SET generation='other-generation'"),
+    "generation namespace" -> List(s"UPDATE $chunks SET namespace='other-namespace'"),
+    "generation source" -> List(s"UPDATE $chunks SET source_id='other-source'"),
+    "generation profile" -> List(s"UPDATE $chunks SET profile='other-profile'"),
+    "entry key" -> List(s"UPDATE $chunks SET $EntryId=$EntryId+1"),
+    "entry namespace" -> List(s"UPDATE $Entries SET namespace='other-namespace'"),
+    "entry profile" -> List(s"UPDATE $Entries SET profile='other-profile'"),
+    "entry space" -> List(s"UPDATE $Entries SET space='other-space'"),
+    "entry digest" -> List(s"UPDATE $Entries SET digest=sha256(vector_send('[0,1,0]'::vector))"),
+    "entry wire bytes" -> List(s"UPDATE $Entries SET embedding='[1,-0,0]'::vector"),
+    "NULL entry key" -> List(s"UPDATE $chunks SET $EntryId=NULL"),
+    "NULL generation space" -> List(s"ALTER TABLE $generations ALTER COLUMN space DROP NOT NULL",s"UPDATE $generations SET space=NULL"),
+    "NULL chunk vector" -> List(s"ALTER TABLE $chunks ALTER COLUMN embedding DROP NOT NULL",s"UPDATE $chunks SET embedding=NULL"),
+    "NULL entry vector" -> List(s"ALTER TABLE $Entries ALTER COLUMN embedding DROP NOT NULL",s"UPDATE $Entries SET embedding=NULL")
+  ).foreach { (fault,damage) => test(s"post-link verification rejects $fault") {
+    withPredecessor { s =>
+      val source=Mixed.publications.head
+      s.plant(List(source.copy(projection=source.projection.copy(chunks=source.projection.chunks.take(1)),vectors=List(Mixed.vector))))
+      s.tx { c =>
+        val clean=c.setSavepoint()
+        try Using.resource(c.createStatement()) { sql =>
+          val statements=DirectAnnUpgradeMeasurement.conversionStatements
+          val verify=DirectAnnUpgradeMeasurement.verificationIndex(statements)
+          statements.take(verify).foreach(sql.execute(_))
+          sql.execute(statements(verify))
+          // Only the fault injection bypasses referential integrity, on this owned fixture transaction.
+          sql.execute("SET LOCAL session_replication_role=replica")
+          damage.foreach(sql.executeUpdate(_))
+          sql.execute("SET LOCAL session_replication_role=origin")
+          fails("23514")(sql.execute(statements(verify)))
+        } finally c.rollback(clean)
+      }
+    }
+  }}
+
   // Re-key the whole binding, not just the descriptor: a checksum or binding mismatch must not
   // account for the refusal. Both formats' shape checks apply to otherwise consistent publications.
   private def rekey(c: Connection,p: RetrievalProfile,oldId: String,descriptor: String): Unit = {
