@@ -30,7 +30,7 @@ object ClickHousePiecesFillMeasurement {
     val key = shape.key
     meter.drain()
     var finishMillis = 0.0
-    var finish = Vector.empty[Sample]
+    var finishSamples = Vector.empty[Sample]
     var pages = Vector.empty[Sample]
     val start = System.nanoTime()
     val lane = new Borrow(w.lane(key)) {
@@ -39,7 +39,7 @@ object ClickHousePiecesFillMeasurement {
         val at = System.nanoTime()
         val result = super.finish(work)
         finishMillis = (System.nanoTime() - at) / 1e6
-        finish = meter.drain()
+        finishSamples = meter.drain()
         result
       }
     }
@@ -60,7 +60,7 @@ object ClickHousePiecesFillMeasurement {
       println(s"$label: ${scans.size} statements, ordinal windows ${windows.mkString(",")}; heaviest statement ${heaviest.rows} physical rows, " +
         s"${heaviest.bytes} read bytes, ${heaviest.reply} reply bytes; total ${scans.map(_.rows).sum} rows/${scans.map(_.bytes).sum} bytes")
     }
-    val commits = finish.filter(s => ClickHouseFixture.named(s.request) == "block")
+    val commits = finishSamples.filter(s => ClickHouseFixture.named(s.request) == "block")
     require(commits.size == 1)
     val block = commits.head.request.body
     val versions = new String(block, java.nio.charset.StandardCharsets.UTF_8).linesIterator.size

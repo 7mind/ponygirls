@@ -5,12 +5,12 @@ import chronicle.*
 import chronicle.PiecesFill.{Hold, Outcome}
 import chronicle.PiecesFill.Outcome.*
 import chronicle.PiecesPreparationJournal.*
-import chronicle.api.Metadata
+import chronicle.api.{IngestRequest, Metadata}
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.auth.{IndexingChoice, IndexingService}
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Held}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Held as HeldRequest}
 import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 
@@ -237,7 +237,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     val (key, _) = w.root(1)
     val seal = stopAtSeal(w, key)
     val (storage, gate, proxy) = troubled(w)
-    val (held, parked, release) = (new Held, new CountDownLatch(1), new CountDownLatch(1))
+    val (held, parked, release) = (new HeldRequest, new CountDownLatch(1), new CountDownLatch(1))
     gate.before = name => if (name == ClickHousePiecesFill.Finish) {
       proxy.arm(FaultProxy.commit, Fault.Hold(held))
       (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
