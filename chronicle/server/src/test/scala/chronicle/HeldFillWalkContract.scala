@@ -10,14 +10,14 @@ import PiecesPreparationContract.{Fixture as ArchiveFixture,Owner,claim,request,
 private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
   import HeldFillWalk.Result
   protected def lane(a: SessionArchive): HeldFillWalk.Lane
-  private val config=PiecesCarryFixture.config
-  private val next=config.copy(embedding=config.embedding.copy(revision="walk-other-space"))
-  private def publish(f: ArchiveFixture,n: Int,ordinary: Boolean=false): (UUID,Claim) = {
+  protected val config=PiecesCarryFixture.config
+  protected val next=config.copy(embedding=config.embedding.copy(revision="walk-other-space"))
+  protected def publish(f: ArchiveFixture,n: Int,ordinary: Boolean=false): (UUID,Claim) = {
     val id=f.archive.ingest(Owner,request(n,None,0)).sessionId; val c=claim(f,config)
     def finish=f.archive.publishProblems(c,rows(c,2,List(3d,4d,0d)))
     assert(if(ordinary) finish else f.withoutPreparation(finish)); (id,c)
   }
-  private def scan(l: HeldFillWalk.Lane,steps: Int=128,revisits: Int=1): Map[UUID,Result] = {
+  protected def scan(l: HeldFillWalk.Lane,steps: Int=128,revisits: Int=1): Map[UUID,Result] = {
     val out=ListBuffer.empty[(UUID,Result)]
     HeldFillWalk.run(l,1,steps,revisits)((id,result) => {out+=id->result; ()}).unsafeRunSync()
     assertEquals(out.map(_._1).distinct.size,out.size); out.toMap
@@ -88,6 +88,32 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       val l=lane(a); assertEquals(scan(l,steps=1,revisits=0),ids.map(_->Result.MoreWork).toMap)
       assert(ids.forall(id => f.readIndex((i,_) => i.incarnation(id.toString).live)))
       assertEquals(scan(lane(a)),ids.map(_->Result.Installed).toMap); assert(verify(l)._1)
+    }
+  }
+  test("an installed stage whose receipt was erased is not current and is not retired") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,_)=publish(f,2); val l=lane(f.startTransitionProfile(next)._1)
+      assertEquals(scan(l)(id),Result.Installed)
+      val before=l.switch.preparation.unit(id,false) { s => val r=s.journal.current.get; s.journal.save(r.copy(receipt=None)); r }
+      assertEquals(scan(l)(id),Result.ConflictingPoint); assert(!verify(l)._1)
+      l.switch.read(id,None) { s =>
+        assertEquals(s.journal.current,Some(before.copy(receipt=None))); assertEquals(s.index.manifestHead(id.toString),before.receipt.map(_.head))
+        assertEquals(s.index.stageStatus(before.stage.get.stage).installed,before.receipt.map(_.head.pin))
+      }
+    }
+  }
+  test("a purge after an interrupted proof and an unpublished source leave nothing to install") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,_)=publish(f,2); val l=lane(f.startTransitionProfile(next)._1)
+      val writer=new HeldRestoreWriter(l.switch.preparation)
+      var out=writer.open(id); var left=8
+      while(l.switch.read(id,None)(_.source.checkpoint().isEmpty) && left>0) {
+        out=writer.advance(out.asInstanceOf[HeldRestorePreparation.Outcome.More].cursor,1); left-=1
+      }
+      assert(l.switch.read(id,None)(_.source.checkpoint().nonEmpty)); f.purgeFilled(id)
+      val unpublished=f.archive.ingest(Owner,request(0,None,0)).sessionId
+      assertEquals(scan(l),Map(id->Result.NoPublication,unpublished->Result.NoPublication)); assert(verify(l)._1)
+      l.switch.read(id,None) { s => assertEquals(s.source.checkpoint(),None); assert(!s.index.incarnation(id.toString).live) }
     }
   }
   private class Forward(val base: HeldFillWalk.Lane) extends HeldFillWalk.Lane {
