@@ -7,26 +7,32 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures.provenance
 import java.nio.file.{FileVisitResult,NoSuchFileException,SimpleFileVisitor}
 import java.nio.file.attribute.BasicFileAttributes
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 /** Reporting main, on a fresh isolated database for each cell. The fixture owner creates the dedicated
   * non-superuser role, database, empty schema and extension; it alone starts/stops the durable server.
   * plant ROWS GROUP; then cancel, restart the server, measure. For the no-graph control start a different
-  * fresh database with plant-no-graph ROWS GROUP and measure directly. Neither path drops an index. */
+  * fresh database with plant-no-graph ROWS GROUP and measure directly. Neither path drops an index.
+  * `plan` rehearses up to verification and rolls back; `bounded` runs the real conversion and commit.
+  * Each matrix cell can target a different owned database with `at URL ROLE` and the fixture role prefix. */
 object DirectAnnUpgradeMeasurement {
   import Jdbc.*
-  private val role="ov1_measure"
+  private val defaultRole="ov1_measure"
+  private case class Cell(url: String,role: String) {
+    def open(): Connection=DriverManager.getConnection(url,role,"")
+  }
   private val dims=768
   private val binding=RetrievalProfile(EmbeddingSpace("upgrade-measurement","immutable",dims,false,"","","cosine"),"fixture")
   private val namespace="measured"; private val ns=key(namespace)
   private val table="pony_retrieval_chunks"; private val graph=s"pony_retrieval_hnsw_d$dims"
-  private def open(): Connection=DriverManager.getConnection(PostgresBackend.url,role,"")
-  private def cell(c: Connection): Unit = {
+  private def checkCell(c: Connection,role: String): Unit = {
     require(one(c,"""SELECT current_user=? AND current_schema()=current_user AND current_database()=?
-      AND current_setting('fsync')='on' AND current_setting('synchronous_commit')='on' AND current_setting('full_page_writes')='on'""",role,role)(_.getBoolean(1)).get)
+      AND current_setting('fsync')='on' AND current_setting('synchronous_commit')='on' AND current_setting('full_page_writes')='on'
+      AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)""",role,role)(_.getBoolean(1)).get)
   }
   private def plant(c: Connection,n: Int,group: Int,chunkGraph: Boolean): Unit = {
-    require(n>0 && group>0 && group<=n/2)
+    require(n>0 && n<=100000 && group>0 && group<=n/2)
     require(one(c,"SELECT to_regclass('pony_retrieval_migrations') IS NULL")(_.getBoolean(1)).get)
     val before=Schema.migrations.takeWhile(_._2!=ManifestSchema.annDdl); Schema.migrate(c,before :+ Schema.migrations.find(_._2==ManifestSchema.annDdl).get)
     val idx=new PostgresRetrieval(namespace,Some(binding),CandidatePolicy.candidatesPerLeg,SemanticScan.Exact); idx.bindRule(c)
@@ -57,9 +63,12 @@ object DirectAnnUpgradeMeasurement {
     (SELECT count(*) FROM $table),(SELECT count(*) FROM ${ManifestAnn.Entries}),
     EXISTS(SELECT FROM pg_attribute WHERE attrelid='$table'::regclass AND attname='ann_entry_id'),coalesce(pg_relation_size(to_regclass('$graph')),0),
     pg_total_relation_size('$table'),pg_current_wal_insert_lsn()::text""")(r => (1 to 7).map(r.getString).mkString("/")).get
-  private def measure(c: Connection,cancel: Boolean,temp: Path): Unit = Using.resource(open()) { observer =>
+  private def load=Files.readString(Path.of("/proc/loadavg")).takeWhile(_!=' ')
+  private def measure(c: Connection,cell: Cell,cancel: Boolean,temp: Path): Unit = Using.resource(cell.open()) { observer =>
     val pid=one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get; c.commit()
     val startLSN=one(observer,"SELECT pg_current_wal_insert_lsn()::text")(_.getString(1)).get
+    println(s"upgrade pid=$pid load-start=$load statement-timeout=${one(c,"SHOW statement_timeout")(_.getString(1)).get}")
+    c.commit()
     println("before ledger/chunks/entries/link/graph-bytes/chunks-total/lsn="+held(observer))
     println(rows(observer,"SELECT name,setting,unit FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes','statement_timeout','lock_timeout','idle_in_transaction_session_timeout','transaction_timeout','work_mem','maintenance_work_mem','shared_buffers','max_parallel_workers_per_gather','wal_compression') ORDER BY name")(
       r => s"${r.getString(1)}=${r.getString(2)}${Option(r.getString(3)).getOrElse("")}").mkString(" "))
@@ -94,15 +103,52 @@ object DirectAnnUpgradeMeasurement {
       DirectAnnMigration(c); println(s"entrance-return-ms=$ms"); c.commit(); println(s"committed-ms=$ms")
     } catch { case e: SQLException => println(s"refusal=${e.getSQLState} at-ms=$ms"); c.rollback(); println(s"rollback-ms=$ms") }
     finally { done.set(true); watch.get(10,java.util.concurrent.TimeUnit.SECONDS) }
+    println(s"upgrade load-end=$load")
     println("after ledger/chunks/entries/link/graph-bytes/chunks-total/lsn="+held(observer))
     println("wal-bytes="+one(observer,"SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),?::pg_lsn)",startLSN)(_.getLong(1)).get)
   }
-  def main(args: Array[String]): Unit = Using.resource(open()) { c =>
-    c.setAutoCommit(false); cell(c); c.commit()
-    args.toList match {
-      case op::n::g::Nil if Set("plant","plant-no-graph")(op) => plant(c,n.toInt,g.toInt,op=="plant")
-      case op::dir::Nil if Set("cancel","measure")(op) => measure(c,op=="cancel",Path.of(dir))
-      case _ => throw new IllegalArgumentException("plant|plant-no-graph ROWS GROUP or cancel|measure OWNED_PGSQL_TMP")
+  private[postgres] def conversionStatements: List[String] =
+    org.postgresql.core.Parser.parseJdbcSql(DirectAnnMigration.step._2,true,false,true,false,true).asScala.toList.map(_.nativeSql)
+
+  private[postgres] def verificationIndex(statements: List[String]): Int = {
+    val next=statements.indexWhere(_.trim.startsWith(s"ALTER TABLE $table ALTER COLUMN ${ManifestAnn.EntryId} SET NOT NULL"))
+    require(next>0)
+    next-1
+  }
+
+  private def plan(c: Connection): Unit = {
+    val statements=conversionStatements
+    val verifyAt=verificationIndex(statements)
+    val verification=statements(verifyAt)
+    val expression="(?s).*?\\bIF (EXISTS \\(.*\\)) THEN.*".r
+    val expression(exists)=verification
+    exec(c,"SET statement_timeout = 0")
+    println(s"plan load-start=$load statement-timeout=${one(c,"SHOW statement_timeout")(_.getString(1)).get}")
+    try {
+      statements.take(verifyAt).foreach(sql => Using.resource(c.createStatement())(_.execute(sql)))
+      println(rows(c,s"EXPLAIN (ANALYZE, BUFFERS) SELECT $exists")(_.getString(1)).mkString("\n"))
+    } finally { c.rollback(); println(s"plan rollback load-end=$load") }
+  }
+
+  def main(args: Array[String]): Unit = {
+    val (cell,ops)=args.toList match {
+      case "at"::url::role::rest =>
+        require(role.matches(s"${defaultRole}_[a-z0-9]+") && url.matches(s"jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/$role"))
+        Cell(url,role) -> rest
+      case rest => Cell(PostgresBackend.url,defaultRole) -> rest
+    }
+    Using.resource(cell.open()) { c =>
+      c.setAutoCommit(false); checkCell(c,cell.role); c.commit()
+      ops match {
+        case op::n::g::Nil if Set("plant","plant-no-graph")(op) => plant(c,n.toInt,g.toInt,op=="plant")
+        case "plan"::n::g::Nil =>
+          plant(c,n.toInt,g.toInt,chunkGraph=false); plan(c)
+        case "bounded"::op::n::g::dir::Nil if Set("plant","plant-no-graph")(op) =>
+          require(one(c,"SHOW statement_timeout")(_.getString(1)).contains("30s"))
+          plant(c,n.toInt,g.toInt,op=="plant"); measure(c,cell,cancel=false,Path.of(dir))
+        case op::dir::Nil if Set("cancel","measure")(op) => measure(c,cell,op=="cancel",Path.of(dir))
+        case _ => throw new IllegalArgumentException("[at URL ROLE] plant|plant-no-graph ROWS GROUP; plan ROWS GROUP; bounded plant|plant-no-graph ROWS GROUP OWNED_PGSQL_TMP; cancel|measure OWNED_PGSQL_TMP")
+      }
     }
   }
 }
