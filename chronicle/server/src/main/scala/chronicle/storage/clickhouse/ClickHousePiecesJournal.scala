@@ -112,4 +112,36 @@ private[clickhouse] object ClickHousePiecesJournal {
       update(a.copy(receipt = Some(receipt)), Some(a), Vector.empty)
     }
   }
+
+  /** Adopt a terminal receipt in the same writer that established its life and Archive pointer.
+    * This is not a preparation: it does not allocate an attempt, native stage or replacement anchor. */
+  def adopt(view: ponygirls.clickhouse.WriteView, index: ponygirls.retrieval.clickhouse.ClickHouseRetrieval, a: Attempt): Unit = {
+    val source = a.key.session
+    val sid = source.toString
+    val b = a.binding
+    val archive = view.get(SrcRow.kind.name, SrcRow.kind.key(source)).map(SrcRow.value)
+    val rev = view.get(RevRow.kind.name, RevRow.key(source, b.revision)).map(RevRow.value)
+    val lookup = Rows.lookup(a)
+    val reads = index.reads(view)
+    val life = reads.incarnation(sid)
+    val head = reads.manifestHead(sid)
+    val settled = a.receipt.exists {
+      case Receipt.NotIndexed(detached, remaining) =>
+        a.state == State.NotIndexable && a.reason.nonEmpty && a.stage.isEmpty && a.description.isEmpty &&
+          head.isEmpty && life == remaining && detached.forall(d => d.incarnation.live && !life.live && d.incarnation.epoch == life.epoch - 1L)
+      case Receipt.Installed(pin) =>
+        a.state == State.Sealed && a.reason.isEmpty && life.live && head.exists(_.pin == pin) &&
+          a.binding.indexed.exists(_.incarnation == life) && a.stage.exists { token =>
+            token == StageToken(index.namespace, sid, life, pin.version, pin.id) &&
+              reads.stageStatus(token).installed.contains(pin)
+          } && a.description.contains(DescriptionToken(index.namespace, sid, life, a.request))
+    }
+    Check(index.namespace == SessionProjection.piecesNamespace && a.number > 0 && lookup.isEmpty && settled && read(view).latest(a.key).isEmpty &&
+      archive.exists(s => !s.tombstone && s.owner == b.owner && s.published.exists(p => p.generation == a.key.candidate && p.revision == b.revision)) &&
+      rev.exists(_.binding == b.revisionBinding), "internal", "imported pieces receipt does not match product state")
+    val row = Rows.row(a)
+    if (Measure.of(row) > ReadLimits.of(view.maxAnswerBytes).answerBytes) tooLarge()
+    view.put(row)
+  }
+
 }

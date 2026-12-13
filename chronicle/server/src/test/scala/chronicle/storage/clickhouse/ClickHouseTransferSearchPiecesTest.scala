@@ -1,0 +1,78 @@
+package chronicle.storage.clickhouse
+
+import chronicle.storage.transfer.Progress
+import ponygirls.clickhouse.Engines
+import ponygirls.retrieval.*
+import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, StagedManifest}
+import ponygirls.retrieval.lexical.LexicalRule
+
+final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture {
+  import ClickHouseTransferSearchPiecesRows.*
+  private def elapsed[A](name: String)(f: => A): A = {
+    val started = System.nanoTime()
+    def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+    val before = load
+    try f finally println(f"pieces $name%s: ${(System.nanoTime() - started) / 1e9}%.3f s; load $before%.2f -> $load%.2f")
+  }
+  test("the authority-only entrance persists its run identity") { elapsed("identity") { ClickHouseFixture { f =>
+    val t = target(f)
+    val frozen = new FrozenMemory(t.id, authority)
+    run(t.importer.reserve(frozen.admit(t.importer)))
+    val identity = run(t.engine.read(_.get(ClickHouseTransferRows.State, ClickHouseTransferRows.RunKey))).get.body
+    println(s"authority-only base run identity: $identity")
+    assertEquals(run(target(f).importer.journal(frozen.reservation)), Progress.Initial)
+  }}}
+
+  test("one complete restore seal page and a vector statement preserve raw bits and null legacy ties") { elapsed("measured page") { ClickHouseFixture { f =>
+    val (engine, wire) = f.answered()
+    val deployed = chronicle.SearchUnits.profile(profile.preferred)
+    val mode = ManifestMode.Vectors(deployed, ManifestVectorForm.Float32)
+    val index = new ClickHouseRetrieval(namespace, Some(deployed), 1, None, RetrievalLayout.Manifest)
+    run(engine.createTables(index.tables))
+    val source = java.util.UUID.randomUUID().toString
+    val life = Incarnation.Initial.copy(live = true)
+    val owners = Set("owner")
+    val auth = ManifestAuthority("checked-source", None)
+    val desc = DescriptionToken(namespace, source, life, "checked-description")
+    val values = List.tabulate(deployed.space.dimensions)(n => if (n == 0) -0.0 else 0.5)
+    val slots = Vector.tabulate(PieceLimit)(n => RestorePiece(InputChunk(s"piece-$n", s"seed finding $n", ChunkProvenance("piece", None, None, None)),
+      if (n % 2 == 0) HeldOrdinal.Legacy(None) else HeldOrdinal.Dense, Some(values)))
+    val progress = slots.foldLeft(StageProgress.Empty)(HeldProgress.append)
+    val spec = RestoreSpec(StageSpec(source, life, "version", None, auth, LexicalRule.id, mode, slots.size, desc,
+      owners, Some("owner"), None, progress.digest, None), HeldPublication(namespace, source, life, ManifestPin("export-version", "export-pin"),
+      owners, Some("owner"), LexicalRule.id, mode, slots.size, progress.digest), "checked-cut")
+    val proof: HeldProof = _ == HeldAccess.Import(spec)
+    val token = run(engine.write { w =>
+      val r = index.on(w)
+      r.createIncarnation(source, Incarnation.Initial)(true)
+      r.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install("version", None, owners), desc.request, Header, 0))
+      r.beginRestore(spec)(Some(auth), proof)
+    })
+    val append = StagedManifest.Append.Restore(token, RestorePart.Chunks(0, slots), proof)
+    val plan = run(engine.read(v => StagedManifest.planAppend(index, v, Engines.Units, append)(Some(auth))))
+    val stages = run(engine.staging(s => plan.inserts.map(p => s.open(p.table, p.namespace, p.source))))
+    plan.inserts.zip(stages).foreach((p, s) => s.insert(p.rows))
+    val reread = elapsed("two insert rereads") { run(engine.write { w =>
+      val read = plan.inserts.zip(stages).map { (p, s) =>
+        val actual = w.staged(p.table, p.namespace, p.source, s.id, 0L, p.rows.size + 1)
+        assertEquals(actual, p.rows)
+        StagedManifest.AcknowledgedAppend(p.table, p.namespace, p.source, w.record(s))
+      }
+      StagedManifest.installAcknowledgedAppend(index, w, append, plan, read)(Some(auth))
+    }) }
+    assertEquals(reread, progress)
+    val before = head(f)
+    val seal = elapsed("one seal page") { run(engine.write(w => index.on(w).sealRestore(token, progress, 0)(Some(auth), proof))) }
+    assertEquals(seal, SealProgress(slots.size, true))
+    val sealRows = f.db.rows(s"SELECT count() AS n FROM control WHERE seq > $before").head.whole("n")
+    println(s"pieces seal: $sealRows versions; ${wire.answers.map(_._2).max} peak answer bytes")
+    val pin = run(engine.write(w => ClickHouseRetrieval.joint(w)(j => j.view(index).restore(token)(Some(auth), proof))))
+    val held = spec.held.copy(pin = pin)
+    val exported = elapsed("one vector statement") { run(engine.read(v => index.reads(v)
+      .publishedVectors(source, pin, 0, slots.size, ReadDeadline.StoreDefault)(_ == HeldAccess.Export(held)))) }
+    assertEquals(exported.pieces.map(_.ordinal), slots.map(_.ordinal))
+    assertEquals(exported.pieces.map(_.components.map(java.lang.Double.doubleToRawLongBits)),
+      slots.map(_.components.get.map(java.lang.Double.doubleToRawLongBits)))
+    assertEquals(exported.pieces.map(_.chunkId), slots.map(_.chunk.id))
+  }}}
+}
