@@ -696,15 +696,23 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           })(publish(c))
         }
         case "mixed recovery" =>
-          val lost=intercept[StorageFailure] {
+          var fromPublish=Option.empty[(StorageFailure,Int)]
+          val propagated=intercept[StorageFailure] {
             f.atSwitch(SwitchStop.Committed)(() => {
               events+=1
               // A different committed operation changed the observed index state after the real switch.
               f.joined((_,index) => index.purgeManifest(id,index.incarnation(id)))
               throw unknown
-            })(publish(c))
+            }) {
+              val failed=intercept[StorageFailure](publish(c))
+              fromPublish=Some(failed -> events)
+              throw failed
+            }
           }
-          assert(lost eq unknown)
+          val (failed,reached)=fromPublish.getOrElse(fail("the fixture did not run the failing publication"))
+          assertEquals(reached,1)
+          assert(failed eq unknown)
+          assert(propagated eq failed)
           false
         case "lost rollback" =>
           var fromPublish=Option.empty[StorageFailure]
