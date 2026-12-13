@@ -40,13 +40,24 @@ private[chronicle] object HeldFillWalk {
   private def bound(a: Attempt,b: HeldPiecesProof.Binding): Boolean = {
     val s=b.source; val x=a.binding
     a.key==Key(s.session,s.generation) && s.owner==x.owner && s.revision==x.revision && s.revisionBinding==x.revisionBinding &&
-      x.profile==b.profile.profile && x.count==b.count && (x.origin!=Origin.PublishedFill || x.pointer.contains(s.generation))
+      x.profile==b.profile.profile && x.count==b.count && ((x.origin==Origin.PublishedFill)==x.pointer.contains(s.generation))
   }
   private def recorded(a: Attempt,b: HeldPiecesProof.Binding,pin: ManifestPin): Boolean = {
     val id=b.source.session.toString
     a.state==State.Sealed && bound(a,b) && a.version.contains(pin.version) && a.binding.indexed.exists(x =>
-      x.incarnation.live && x.form==b.form && a.appended==StageProgress(b.count,x.digest) &&
+      x.incarnation.live && x.form==b.form && a.reason.isEmpty && a.pairs==x.pairCount &&
+        a.description.contains(DescriptionToken(SessionProjection.piecesNamespace,id,x.incarnation,a.request)) && a.appended==StageProgress(b.count,x.digest) &&
         a.stage.contains(StageToken(SessionProjection.piecesNamespace,id,x.incarnation,pin.version,pin.id)))
+  }
+  // Reconstruct the fresh mapping rather than treating an editable target or a version prefix
+  // as the identity of this attempt. This authenticates neither page content nor an installation.
+  private def maps(id: UUID,r: HeldRestoreJournal.Row): Boolean = {
+    val seal=r.seal; val b=seal.binding
+    val at=HeldPiecesJournal.Cursor(id,r.cursor.attempt,0,HeldPiecesJournal.Phase.Seal)
+    val content=StageProgress(b.count,seal.request.held.contentDigest)
+    val evidence=HeldPiecesWork.Row(at,b.source.generation,"",0L,content,seal.pairs,"",0,true,None)
+    b.source.session==id && r.cursor.session==id && b.fence.incarnation.live && b.fence.expected.isEmpty &&
+      seal==HeldPiecesWork.seal(b,evidence) && r.effective==seal.request.copy(target=seal.request.target.copy(replaces=r.effective.target.replaces))
   }
   private def decision(l: Lane,id: UUID): Decision = l.reading.read(HeldSearchVerify.Step.Header) { at =>
     val row=at.source(id); val g=row.filterNot(_.tombstone).flatMap(_.published)
@@ -56,7 +67,7 @@ private[chronicle] object HeldFillWalk {
       val ready=s match {case Subject.Ready(b,_,_) => Some(b); case _ => None}
       val seen=Seen(row,pt,proof,restore)
       val pending=restore.filter(r => r.receipt.isEmpty && r.phase!=HeldRestoreJournal.Phase.ContentChanged)
-      val installed=restore.filter(r => r.receipt.nonEmpty && g.contains(r.seal.binding.source.generation))
+      val installed=restore.filter(r => r.receipt.exists(v => g.contains(v.binding.source.generation) || g.contains(r.seal.binding.source.generation)))
       // A receipt's pre-install proof is intentionally historical: its fence no longer matches
       // the live head. Never turn its obsolete fingerprint into a cleanup request.
       val obsoleteProof=proof.exists(p => !restore.exists(r => r.receipt.nonEmpty && r.cursor.attempt==p.cursor.attempt) && (s match {
@@ -80,7 +91,7 @@ private[chronicle] object HeldFillWalk {
                 case _ => false
               })
               val v=r.receipt.get
-              check(v.token.stage.id==v.head.pin.id && v.binding.fence.incarnation==pt.life)
+              check(maps(id,r) && v.token.stage.id==v.head.pin.id && v.binding.fence.incarnation==pt.life)
               ManifestPublicationAuthority.restored(ManifestPublicationAuthority.Live(b.source,b.profile,b.form,b.count),pt.life,pt.head.get,journal,at.index)
               Action.End(Result.RestoredCurrent)
             case (Some(_),_) => Action.End(Result.ConflictingPoint)
@@ -112,9 +123,7 @@ private[chronicle] object HeldFillWalk {
     }))
     staleRow.foreach { r =>
       val t=r.effective.target; val b=r.seal.binding
-      check(r.cursor.session==id && r.cursor.attempt==r.seal.attempt && b.source.session==id && b.fence.incarnation==t.incarnation &&
-        r.effective==r.seal.request.copy(target=r.seal.request.target.copy(replaces=t.replaces)) &&
-        t.source==id.toString && t.description==DescriptionToken(SessionProjection.piecesNamespace,id.toString,t.incarnation,s"held/${r.cursor.attempt}/${r.seal.pairs.digest}") &&
+      check(maps(id,r) && b.fence.incarnation==t.incarnation &&
         r.description.forall(_==t.description) && r.stage.forall(_ => r.description.nonEmpty))
       if(t.incarnation==seen.point.life) {
         // A missing/unpublished PG source has no preparation source lock. Only the tombstone
@@ -206,7 +215,7 @@ private[chronicle] object HeldFillWalk {
     require(pageSize>0 && pageSize<=128 && steps>0 && revisits>=0)
     def one(id: UUID,left: Int): IO[Result] = IO.interruptible(turn(l,id,steps)).recover {
       case _: HeldSearchVerify.InconsistentJournal => Result.ConflictingPoint
-      case e: DomainError if Set("projection","held-walk-conflict","conflict")(e.code) => Result.ConflictingPoint
+      case e: DomainError if e.getSuppressed.isEmpty && Set("projection","held-walk-conflict","conflict")(e.code) => Result.ConflictingPoint
       case e: RetrievalError if Set("conflict","stale-claim")(e.code) && e.getSuppressed.isEmpty => Result.ConflictingPoint
       case e: DomainError if e.code=="stale-publication" && e.getSuppressed.isEmpty => Result.Moved
       case e if SearchFillWalk.piecesBusy(e) => Result.Busy
