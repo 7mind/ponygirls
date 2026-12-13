@@ -19,12 +19,16 @@ object MongoManifestNamespaceBinding {
   /** Admits and inserts missing rules only for genuinely empty namespaces. All checks precede any insertion;
     * a compatible existing rule costs no write. The caller must let failures abort its joined writing unit. */
   def checkOrBind(unit: WriteUnit, indexes: Vector[MongoRetrieval]): Unit = {
-    val missing = indexes.filterNot(bound(unit, _)).distinctBy(_.namespace).map(index => StagedView.layoutRule(index.ns))
+    val missing = indexes.filterNot(bound(unit, _))
     if (missing.nonEmpty) {
-      val count = missing.size.toLong
-      UnitCounts.declare(unit, count, count, (0L, 0L))
+      val documents = missing.distinctBy(_.namespace).map(index => StagedView.layoutRule(index.ns))
+      val count = documents.size.toLong
+      val bytes = documents.iterator.map(document => Encoded.bytes(document).toLong).sum
+      val bound = missing.iterator.map(_.limits.unitBytes.toLong).min
+      if (bytes > bound - UnitCounts.bytes(unit)) StagedView.capacity()
+      UnitCounts.declare(unit, count, count, (0L, 0L), bytes, bound)
       val rows = unit.in(MongoRetrieval.Layouts)
-      missing.foreach(rows.insert)
+      documents.foreach(rows.insert)
     }
   }
 }
