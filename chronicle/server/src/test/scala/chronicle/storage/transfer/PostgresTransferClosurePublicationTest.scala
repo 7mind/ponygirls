@@ -327,6 +327,94 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     }
   }
 
+  /** The root that a release before migration 028 published: it switched without activating the root's segments, so the
+    * generation has no version and its segment rows stay hidden, staged by the root itself. */
+  private def unactivate(c: Connection, root: UUID): Unit = {
+    assertEquals(Sql.exec(c,"UPDATE ch_generations SET lineage_version=NULL WHERE id=? AND lineage=id",root),1)
+    assert(Sql.exec(c,"UPDATE ch_lineage_segments SET since=NULL WHERE lineage=?",root) > 0)
+    Sql.exec(c,"DELETE FROM ch_lineage_tags WHERE lineage=?",root); ()
+  }
+  /** The unactivated root of one source, as the published head or after a later revision replaced it, and `check` on it. */
+  private def unactivated(superseded: Boolean)(check: (Fixture,History) => Unit): Unit = owned { f =>
+    f.db.initialize()
+    val pg = new PostgresArchive(f.db,f.config)
+    val h = history(f.db,f.config,pg,1)
+    f.db.transaction(unactivate(_,h.lineage))
+    if (superseded) {
+      val worker = ModelFixtures.worker(pg,scripted,embed,f.config,logstage.IzLogger())
+      val contents = Vector.tabulate(76)(i => if (i%2 == 1) s"context $i" else s"the running $i")
+      pg.ingest("a",requestFor(contents :+ "the running replaced",PgFixtures.snapshot().source,1)); assert(run(worker.once))
+    }
+    val state = f.db.transaction(c => Sql.one(c,"""SELECT g.lineage_version IS NULL,g.retired,s.published=g.id FROM ch_generations g JOIN ch_sources s ON s.id=g.session_id
+      WHERE g.id=?""",h.lineage)(r => (r.getBoolean(1),r.getBoolean(2),r.getBoolean(3))))
+    assertEquals(state,Some((true,false,!superseded)))
+    check(f,h)
+  }
+
+  test("an unactivated lineage root that is the published head closes") {
+    unactivated(superseded = false)((f,_) => assertEquals(verdict(f.db),Right(()),observed))
+  }
+
+  test("an unactivated lineage root that a later revision superseded still closes") {
+    unactivated(superseded = true)((f,_) => assertEquals(verdict(f.db),Right(()),observed))
+  }
+
+  for (superseded <- Vector(false,true)) {
+    val state = if (superseded) "superseded" else "published"
+    for ((fault,code) <- Vector("a missing link" -> Refusal.MissingLink,"a missing last piece" -> Refusal.InvalidDensity))
+      test(s"an unactivated lineage root, $state, with $fault in its own payload is refused") {
+        unactivated(superseded) { (f,h) =>
+          f.db.transaction { c =>
+            if (code == Refusal.MissingLink) assertEquals(Sql.exec(c,"DELETE FROM ch_problem_pieces WHERE generation=? AND piece_ordinal=0",h.lineage),1)
+            else assertEquals(Sql.exec(c,"DELETE FROM ch_chunks WHERE id=(SELECT id FROM ch_chunks WHERE generation=? ORDER BY ordinal DESC LIMIT 1)",h.lineage),1)
+          }
+          assertEquals(verdict(f.db),Left(code),observed)
+        }
+      }
+  }
+
+  test("a newest version that re-annotated a one-passage root's window as all Context closes: the root's pieces start where the newest version's end") {
+    owned { f =>
+      f.db.initialize()
+      var everything = false
+      val annotator = new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO {
+          import ProblemPassages.*
+          Decision(window.fragments.zipWithIndex.map { (fragment,i) =>
+            val lo = Point(i,0); val hi = Point(i+1,0)
+            if (everything || fragment.text.startsWith("context ")) Part(lo,hi,false,"",Nil,Kind.Context)
+            else Part(lo,hi,false,summary,tags)
+          })
+        }
+      }
+      val pg = new PostgresArchive(f.db,f.config)
+      val worker = ModelFixtures.worker(pg,annotator,embed,f.config,logstage.IzLogger())
+      val source = PgFixtures.snapshot().source
+      pg.ingest("a",requestFor(Vector("the running 0"),source,0)); assert(run(worker.once))
+      everything = true
+      pg.ingest("a",requestFor(Vector("the running 0","the running 1"),source,1)); assert(run(worker.once))
+      val shape = f.db.transaction(c => Sql.rows(c,"""SELECT g.lineage_version,g.passage_count>0,l.pieces>0 FROM ch_generations g
+        JOIN ch_generation_lineage l ON l.generation=g.id ORDER BY g.lineage_version""")(r => (r.getInt(1),r.getBoolean(2),r.getBoolean(3))))
+      assertEquals(shape,List((0,true,true),(1,false,false)))
+      assertEquals(verdict(f.db),Right(()),observed)
+    }
+  }
+
+  test("a stored piece count of a passage that is not a whole number is a malformed record") {
+    refuses(Refusal.InvalidRecord,versions = 1) { (c,h) =>
+      assertEquals(Sql.exec(c,"""UPDATE ch_problem_passages SET value=jsonb_set(value,'{pieceCount}','"x"') WHERE generation=? AND ordinal=0""",h.lineage),1)
+    }
+  }
+
+  test("a stored first-piece list or next passage ordinal of a parent's cut that is not a whole number in range is an invalid interval") {
+    refuses(Refusal.InvalidInterval,versions = 2) { (c,h) =>
+      assertEquals(Sql.exec(c,"""UPDATE ch_generation_lineage SET cut=jsonb_set(cut,'{firstPieces}','["x"]') WHERE generation=?""",h.lineage),1)
+    }
+    refuses(Refusal.InvalidInterval,versions = 2) { (c,h) =>
+      assertEquals(Sql.exec(c,"""UPDATE ch_generation_lineage SET cut=jsonb_set(cut,'{state,nextPassageOrdinal}','99999999999') WHERE generation=?""",h.lineage),1)
+    }
+  }
+
   test("the lineage seek, the interval read and the search page are index range scans at early, late and final cuts") {
     owned { f =>
       f.db.initialize()
