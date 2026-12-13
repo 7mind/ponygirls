@@ -194,6 +194,68 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     assertEquals(w.seen(key).point.head, None)
   }
 
+  check("a finite published tail committed after sealing excludes the finish without changing the seal") { f =>
+    val w = world(f)
+    val (key, _) = w.root(2)
+    val piece = GenerationRows.Kind.Piece.sql
+    val segment = w.storage.reading { view =>
+      LSegRow.value(view.range(ChronicleKinds.LSeg.page(key.candidate, piece)(None, 2)).head)
+    }
+    val other = w.another(new UnitGate)
+    var sealedBefore = Option.empty[Attempt]
+    var prefix = Option.empty[Long]
+    w.gate.before = name => if (name == ClickHousePiecesFill.Finish) {
+      sealedBefore = Some(sealedAttempt(w, key))
+      other.writing(_.put(LSegRow.row(segment.copy(hi = (0, 2L)))))
+      other.reading { view => ClickHousePublicationPieces.read(view, other) { reader =>
+        intercept[PublicationPieces.NotDense](reader.plan(PublicationPieces.Target.Published(key.session, key.candidate)))
+      }}
+      prefix = Some(slots(f))
+    }
+    assertEquals(w.fill(key), Stale)
+    assertEquals(slots(f), prefix.get)
+    assertEquals(w.seen(key).history, Vector(sealedBefore.get))
+    assertEquals(w.seen(key).point.head, None)
+  }
+
+  check("a duplicate id across preparation pages committed after sealing excludes the finish without changing the seal") { f =>
+    val w = world(f)
+    val (key, _) = w.root(257)
+    val piece = GenerationRows.Kind.Piece
+    val (batch, members, previous) = w.storage.reading { view =>
+      val g = CohortRetirement.generation(view, key.session, key.candidate).get
+      val held = Generations.Held.version(Owner, g, piece)
+      val batch = view.range(ChronicleKinds.Batch.page(g.lineage, piece.sql, key.candidate)(None, 8))
+        .map(BatchRow.value).find(b => b.lo._2 <= 256L && 256L < b.hi._2).get
+      val vectors = ChronicleTables.vectors(w.config.embedding.dimensions)
+      (batch, Generations.members(view, held, vectors, batch.lo._2, batch.hi._2),
+        Generations.members(view, held, vectors, 255L, 256L).head.chunk.id)
+    }
+    val other = w.another(new UnitGate)
+    var sealedBefore = Option.empty[Attempt]
+    var prefix = Option.empty[Long]
+    w.gate.before = name => if (name == ClickHousePiecesFill.Finish) {
+      sealedBefore = Some(sealedAttempt(w, key))
+      val body = other.staging { st =>
+        val stage = st.open(ChronicleTables.Pieces, Owner, key.session.toString)
+        stage.insert(members.map { p =>
+          Generations.pieceRow(if (p.ordinal == 256) p.copy(chunk = p.chunk.copy(id = previous)) else p)
+        })
+        stage
+      }
+      other.writing(view => view.put(BatchRow.row(batch.copy(stage = view.record(body)))))
+      other.reading { view => ClickHousePublicationPieces.read(view, other) { reader =>
+        val plan = reader.plan(PublicationPieces.Target.Fill(key.session, key.candidate))
+        intercept[PublicationPieces.NotDense](reader.pieces(plan, 255, 2, PublicationPieces.Selection.Whole))
+      }}
+      prefix = Some(slots(f))
+    }
+    assertEquals(w.fill(key), Stale)
+    assertEquals(slots(f), prefix.get)
+    assertEquals(w.seen(key).history, Vector(sealedBefore.get))
+    assertEquals(w.seen(key).point.head, None)
+  }
+
   check("a registered but unexecutable profile and a claimed preparation are not jobless authority") { f =>
     val w = world(f)
     val stopped = new IllegalStateException("fixture paused legacy switch")
