@@ -1,0 +1,293 @@
+package chronicle
+
+import cats.effect.{IO, Resource}
+import chronicle.storage.clickhouse.{ClickHouseCommandEndpoint, ClickHouseTransfer}
+import chronicle.storage.mongodb.MongoCommandEndpoint
+import chronicle.storage.transfer.*
+import chronicle.storage.transfer.Manifest.*
+import io.circe.Json
+import java.nio.file.{Files, LinkOption, Path, SecureDirectoryStream}
+import java.nio.file.attribute.{PosixFileAttributes, PosixFilePermission}
+import java.sql.Connection
+import java.util.UUID
+import ponygirls.auth.TotpVault
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
+import ponygirls.runtime.DatabaseWait
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+import scala.util.control.NonFatal
+
+/** Checked observations only. This resource cannot freeze, reserve, run a transfer, or start a service. */
+private[chronicle] object TransferCommandBindings {
+  import TransferCommandConfig.{Invalid, Mode, Spec, Target}
+
+  final case class IndexingDefault(enabled: Boolean)
+  final class Authority private[TransferCommandBindings] (val declaration: ArchiveDeclaration, val keyId: Option[String],
+    val defaultIndexing: IndexingDefault, val adoption: AdoptedManifest) {
+    def bindings: PostgresTransferFence.Bindings = PostgresTransferFence.Bindings(Placement.Store,
+      ClickHouseTransfer.deploymentWitness(declaration), Digest.hash(canonicalJson(keyId.fold(Json.Null)(Json.fromString))),
+      Digest.hash(canonicalJson(Json.arr(Json.fromString("chronicle-transfer-adoption-v1"), adoption.manifest.json,
+        Json.fromString(adoption.source.toString), Json.fromString(adoption.adoptedAt.toString)))), policy(defaultIndexing, declaration.profiles))
+  }
+  final class NativeRequest(val authority: Authority, val archive: UUID, val freeze: FreezeId,
+    val frozen: Option[Frozen], val bounds: Bounds)
+  final class ObservedTarget(val identity: TargetId, val standing: TargetStanding)
+
+  final class Source private[TransferCommandBindings] (val archive: UUID, val observed: SourceStanding,
+    val authority: Authority, private val fence: PostgresTransferFence) {
+    /** D must call this after the freeze and before trusting observations used to open the resources. The
+      * comparison and the reads are under the fence's checked frozen read, not under a pre-freeze snapshot. */
+    def recheckFrozen(frozen: Frozen, request: FreezeRequest): IO[Unit] = IO {
+      check(frozen.request == request, Refusal.WrongReservation)
+      requireHeader(frozen.header, archive, request.id, authority.bindings)
+    } *> sanitized(fence.readFrozen(frozen) { session =>
+      isolate(session.connection, session.schema)
+      verifyStored(session.connection, session.table, authority)
+    })
+  }
+  final class Opened private[TransferCommandBindings] (val source: Source, val target: ObservedTarget,
+    val request: FreezeRequest, val scratch: Path, val mode: Mode) {
+    def recheckFrozen(frozen: Frozen): IO[Unit] = source.recheckFrozen(frozen, request)
+  }
+
+  private val LayoutStates = Set("42P01", "42703", "42804", "3F000")
+  private val Layout = PostgresLifecycle.searchFillSchema._2
+  private def check(ok: Boolean, code: Refusal): Unit = if (!ok) throw TransferFailure(code)
+  private[chronicle] def sanitized[A](io: IO[A]): IO[A] = io.adaptError {
+    case e: Invalid => e
+    case e: TransferFailure => TransferFailure(e.code, e.kind, e.range)
+    case e: StorageFailure if e.state.exists(LayoutStates) => TransferFailure(Refusal.SourceLayout)
+    case e: java.sql.SQLException if LayoutStates(e.getSQLState) => TransferFailure(Refusal.SourceLayout)
+    case e: StorageFailure if e.state.exists(Set("55P03", "57014", "40P01")) => TransferFailure(Refusal.SourceBusy)
+    case NonFatal(_) => TransferFailure(Refusal.Interrupted)
+  }
+
+  // The SQL exporter reads owner admission using this default; profile selection and descriptors give the
+  // same rows their meaning. Serving deadlines, transports and preference-edit permissions do not interpret rows.
+  private[chronicle] def policy(default: IndexingDefault, catalog: IndexProfileCatalog): Digest = {
+    val profiles = catalog.profiles.sortBy(_.profile).map { profile =>
+      Json.arr(Json.fromString(profile.profile), Json.fromString(profile.policy.toString), profile.embedding.json, profile.descriptor)
+    }
+    Digest.hash(canonicalJson(Json.arr(Json.fromString("chronicle-transfer-policy-v1"), Json.fromBoolean(default.enabled),
+      Json.fromString(catalog.preferred.profile), Json.arr(profiles*))))
+  }
+
+  private def configured[A](member: String)(read: => A): A = try read catch {
+    case NonFatal(_) => throw Invalid(member)
+  }
+  private[chronicle] def authority(config: Config, adopted: AdoptedManifest): Authority = {
+    val read = ArchiveDeclaration.of(config, IndexProfileCatalog.current(config))
+    val snapshot = new ArchiveDeclaration {
+      val profiles = read.profiles
+      val users = configured("users.passwordHashFile")(read.users)
+      val tokens = configured("staticTokens.tokenFile")(read.tokens)
+      val accountsEnabled = read.accountsEnabled
+    }
+    val key = config.accounts.filter(_.enabled).map(a => configured("accounts.keyFile") {
+      TotpVault.load(Path.of(a.keyFile.get), AccountsConfig.service).keyId
+    })
+    new Authority(snapshot, key, IndexingDefault(config.indexingPolicy.defaultEnabled), adopted)
+  }
+
+  private def requireHeader(header: Header, archive: UUID, id: FreezeId, expected: PostgresTransferFence.Bindings): Unit = {
+    check(header.sourceLayout == Layout, Refusal.SourceLayout)
+    check(header.archive == archive && header.freeze == id.value, Refusal.SourceChanged)
+    check(header.placement == Placement.Store, Refusal.Placement)
+    check(header.accountKeyIdentity == expected.accountKeyIdentity, Refusal.AccountKey)
+    check(header.deployment == expected.deployment && header.adoption == expected.adoption && header.policy == expected.policy, Refusal.Deployment)
+  }
+
+  def observedTarget(request: NativeRequest, observed: TargetId, backend: Backend, database: String, standing: TargetStanding): ObservedTarget = {
+    check(observed.backend == backend && observed.database == database && request.frozen.forall(_.request.successor == observed), Refusal.TargetChanged)
+    def reservation(r: Reservation): Unit = {
+      check(r.target == observed && r.id == request.freeze && request.frozen.forall(_ == r.frozen), Refusal.WrongReservation)
+      requireHeader(r.frozen.header, request.archive, request.freeze, request.authority.bindings)
+    }
+    standing match {
+      case TargetStanding.Empty(inventory) => check(inventory.head.target == observed, Refusal.TargetChanged); inventory.requireEmpty()
+      case TargetStanding.Occupied => throw TransferFailure(Refusal.TargetOccupied)
+      case TargetStanding.Reserved(r, _) => reservation(r)
+      case TargetStanding.Disabled(w) => check(w.target == observed && w.id == request.freeze, Refusal.WrongReservation)
+      case TargetStanding.Verified(w) => reservation(w.reservation)
+      case TargetStanding.Complete(w) => reservation(w.retirement.reservation); check(w.head.target == observed, Refusal.TargetChanged)
+    }
+    new ObservedTarget(observed, standing)
+  }
+
+  def resource(spec: Spec): Resource[IO, Opened] = (for {
+    scratch <- Resource.eval(IO.blocking(checkedScratch(spec.scratch)))
+    from <- source(spec)
+    frozen = frozenOf(from.observed)
+    native = new NativeRequest(from.authority, from.archive, spec.invocation.id, frozen, Bounds.Production)
+    to <- spec.target match {
+      case Target.Mongo(endpoint, wait) => MongoCommandEndpoint.inspect(endpoint, wait, native)
+      case Target.ClickHouse(endpoint, wait) => ClickHouseCommandEndpoint.inspect(
+        new ClickHouseCommandEndpoint.Request(endpoint, wait, native, from.authority.defaultIndexing))
+    }
+    _ <- Resource.eval(IO(checkPair(spec.invocation.mode, from.observed, to.standing)))
+  } yield new Opened(from, to, FreezeRequest(spec.invocation.id, to.identity, Placement.Store), scratch, spec.invocation.mode))
+    .adaptError { case e: Invalid => e; case e: TransferFailure => e; case NonFatal(_) => TransferFailure(Refusal.Interrupted) }
+
+  private def checkPair(mode: Mode, source: SourceStanding, target: TargetStanding): Unit = (mode, source, target) match {
+    case (Mode.Run, _: SourceStanding.Active, _: TargetStanding.Empty) => ()
+    case (Mode.Cancel, _: SourceStanding.Active, _: TargetStanding.Disabled) => ()
+    case (Mode.Resume, _: SourceStanding.Frozen, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified) => ()
+    case (Mode.Cancel, _: SourceStanding.Frozen, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified) => ()
+    case (Mode.Cancel, _: SourceStanding.Cancelling, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified | _: TargetStanding.Disabled) => ()
+    case (Mode.Resume, SourceStanding.Retired(r), TargetStanding.Verified(v)) if r.verified == v => ()
+    case (Mode.Resume, SourceStanding.Retired(r), TargetStanding.Complete(c)) if c.retirement == r && c.verified == r.verified => ()
+    case (_, _: SourceStanding.Retired, _) => throw TransferFailure(Refusal.WrongRetirement)
+    case _ => throw TransferFailure(Refusal.WrongReservation)
+  }
+
+  private def frozenOf(standing: SourceStanding): Option[Frozen] = standing match {
+    case _: SourceStanding.Active => None
+    case SourceStanding.Frozen(frozen) => Some(frozen)
+    case SourceStanding.Cancelling(cancelling) => Some(cancelling.frozen)
+    case SourceStanding.Retired(retired) => Some(retired.reservation.frozen)
+  }
+
+  private[chronicle] def source(spec: Spec): Resource[IO, Source] = (for {
+    saved <- Resource.eval(sanitized(bootstrap(spec)))
+    config <- Resource.eval(IO {
+      val manifest = spec.source.embedding match {
+        case EmbeddingBlock.Declared(embedding) =>
+          val declared = EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding), None)
+          check(declared.id == saved.manifest.id, Refusal.Deployment)
+          declared
+        case _: EmbeddingBlock.Reported =>
+          check(saved.source == ManifestSource.Reported, Refusal.Deployment)
+          saved.manifest
+      }
+      configured("embedding")(spec.source.resolved(manifest))
+    })
+    trusted <- Resource.eval(IO.blocking(authority(config, saved)))
+    db <- Resource.fromAutoCloseable(IO.blocking(new Database(config, trusted.declaration.profiles)))
+    fence = new PostgresTransferFence(db, trusted.bindings)
+    standing <- Resource.eval(sanitized(fence.standing))
+    _ <- Resource.eval(sanitized(IO.blocking(db.transaction { c =>
+      val table = checkedSession(c, spec.sourceArchive)
+      verifyStored(c, table, trusted)
+    })))
+    _ <- Resource.eval(sanitized(fence.standing.flatMap(s => IO(check(s == standing, Refusal.SourceChanged)))))
+    _ <- Resource.eval(IO {
+      val frozen = frozenOf(standing)
+      frozen.foreach { f =>
+        requireHeader(f.header, spec.sourceArchive, spec.invocation.id, trusted.bindings)
+        val backend = spec.target match {
+          case Target.Mongo(endpoint, _) => Backend.MongoDB -> endpoint.database
+          case Target.ClickHouse(endpoint, _) => Backend.ClickHouse -> endpoint.database
+        }
+        check((f.request.successor.backend, f.request.successor.database) == backend, Refusal.TargetChanged)
+      }
+      spec.invocation.mode match {
+        case Mode.Run => check(standing == SourceStanding.Active(spec.sourceArchive), Refusal.SourceChanged)
+        case Mode.Resume => check(frozen.nonEmpty, Refusal.SourceChanged)
+        case Mode.Cancel => check(!standing.isInstanceOf[SourceStanding.Retired], Refusal.WrongRetirement)
+      }
+    })
+    from = new Source(spec.sourceArchive, standing, trusted, fence)
+    _ <- Resource.eval(standing match {
+      case SourceStanding.Frozen(f) => from.recheckFrozen(f, f.request)
+      case _ => IO.unit
+    })
+  } yield from)
+
+  private def bootstrap(spec: Spec): IO[AdoptedManifest] = Resource.fromAutoCloseable(IO.interruptibleMany(
+    DatabaseWait.connection(spec.source.jdbcConfig, spec.source.databaseStartWait, _ => ()))).use { c => IO.blocking {
+    DatabaseWait.reset(c, spec.source.databaseLimits)
+    c.setAutoCommit(false)
+    checkedSession(c, spec.sourceArchive)
+    val adoption = saved(c)
+    c.commit()
+    adoption
+  } }
+
+  private def saved(c: Connection): AdoptedManifest = try EmbeddingLedger.saved(c).getOrElse(throw TransferFailure(Refusal.Deployment)) catch {
+    case _: DomainError | _: IllegalStateException => throw TransferFailure(Refusal.Deployment)
+  }
+
+  // No serving entrance or layout repair. Never resolve a table through a trailing schema on the search path.
+  private def checkedSession(c: Connection, archive: UUID): String => String = {
+    Sql.exec(c, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+    Sql.exec(c, PostgresTransferFence.StartLock)
+    val schema = Sql.one(c, "SELECT pg_catalog.current_schema()")(_.getString(1)).flatMap(Option(_))
+      .getOrElse(throw TransferFailure(Refusal.SourceLayout))
+    isolate(c, schema)
+    val table = (name: String) => s"${quote(schema)}.${quote(name)}"
+    val (_, layout, required) = PostgresLifecycle.searchFillSchema
+    val ledger = table("ch_schema_migrations")
+    val numbers = Sql.rows(c, s"SELECT version FROM ONLY $ledger WHERE version BETWEEN ? AND ?", required.min, layout)(_.getInt(1)).toSet
+    check(required.subsetOf(numbers) && Sql.one(c, s"SELECT max(version) FROM ONLY $ledger")(_.getInt(1)).contains(layout), Refusal.SourceLayout)
+    val controls = Sql.rows(c, s"SELECT archive FROM ONLY ${table("ch_transfer_control")} LIMIT 2")(_.getObject(1, classOf[UUID]))
+    check(controls.size == 1, Refusal.SourceLayout)
+    check(controls.head == archive, Refusal.SourceChanged)
+    table
+  }
+
+  private def quote(s: String): String = "\"" + s.replace("\"", "\"\"") + "\""
+  private def isolate(c: Connection, schema: String): Unit = {
+    // Implicit pg_catalog precedes name resolution without becoming current_schema() for EmbeddingLedger.
+    Sql.exec(c, "SELECT pg_catalog.set_config('search_path',?,true)", quote(schema) + ",pg_temp")
+    ()
+  }
+
+  private def verifyStored(c: Connection, table: String => String, trusted: Authority): Unit = {
+    def exists(query: String, args: Sql.Param*): Boolean = Sql.one(c, s"SELECT EXISTS($query)", args*)(_.getBoolean(1)).contains(true)
+    // These are the external placement's authority roots, including reservations without a live source.
+    val external = exists(s"SELECT 1 FROM ONLY ${table("ch_file_sources")} UNION ALL SELECT 1 FROM ONLY ${table("ch_file_objects")}")
+    check(!external, Refusal.Placement)
+    val users = table("ponygirls_imperative_users")
+    val wrongKey = trusted.keyId match {
+      case None => exists(s"SELECT 1 FROM ONLY $users")
+      case Some(key) => exists(s"SELECT 1 FROM ONLY $users WHERE totp_key_id IS DISTINCT FROM ?", key)
+    }
+    check(!wrongKey, Refusal.AccountKey)
+    check(saved(c) == trusted.adoption, Refusal.Deployment)
+    trusted.declaration.profiles.profiles.foreach { p =>
+      check(exists(s"""SELECT 1 FROM ONLY ${table("ch_index_profiles")} p JOIN ONLY ${table("ch_embedding_spaces")} s ON s.id=p.embedding_space
+        WHERE p.profile=? AND p.policy=? AND p.descriptor=?::jsonb AND s.id=? AND s.descriptor=?::jsonb""",
+        p.profile, p.policy.toString, p.descriptor.noSpaces, p.embedding.id, p.embedding.json.noSpaces), Refusal.Deployment)
+    }
+    val declared = table("ch_users")
+    trusted.declaration.users.foreach { u =>
+      check(exists(s"SELECT 1 FROM ONLY $declared WHERE id=? AND login=? AND enabled=? AND credential=?",
+        u.id, u.login, u.enabled, u.credential) && !exists(s"SELECT 1 FROM ONLY $users WHERE id=?", u.id), Refusal.Deployment)
+    }
+    // Removed declared users may be retained disabled, but an enabled unconfigured user must be imperative.
+    val ids = Json.arr(trusted.declaration.users.map(u => Json.fromString(u.id))*).noSpaces
+    check(!exists(s"SELECT 1 FROM ONLY $declared d WHERE d.enabled AND NOT (?::jsonb ?? d.id) AND NOT EXISTS(SELECT 1 FROM ONLY $users i WHERE i.id=d.id)", ids), Refusal.Deployment)
+    val tokens = table("ponygirls_account_tokens")
+    trusted.declaration.tokens.foreach { t =>
+      val scopes = Json.arr((t.scopes.map(s => Json.fromString(s.toString)) ++ Option.when(t.operateJobs)(Json.fromString(JobOperations.scope)))*).noSpaces
+      check(exists(s"""SELECT 1 FROM ONLY $tokens WHERE id=? AND managed AND NOT revoked AND owner=? AND name=? AND digest=?
+        AND to_jsonb(scopes) @> ?::jsonb AND to_jsonb(scopes) <@ ?::jsonb""", t.id.toString, t.owner, t.name, t.hash, scopes, scopes), Refusal.Deployment)
+    }
+    val tokenIds = Json.arr(trusted.declaration.tokens.map(t => Json.fromString(t.id.toString))*).noSpaces
+    check(!exists(s"SELECT 1 FROM ONLY $tokens WHERE managed AND NOT revoked AND NOT (?::jsonb ?? id)", tokenIds), Refusal.Deployment)
+  }
+
+  private[chronicle] def checkedScratch(path: Path): Path = configured("transfer.scratchDirectory") {
+    val proc = Path.of("/proc")
+    val privateDirectory = Set(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE)
+    val unsafeMounts = Set("tmpfs", "ramfs", "nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "9p", "ceph", "lustre", "glusterfs", "virtiofs")
+    def need(ok: Boolean): Unit = if (!ok) throw Invalid("transfer.scratchDirectory")
+    need(path.isAbsolute && path.normalize() == path && path != path.getRoot && Files.getFileStore(proc).`type`() == "proc")
+    val uid = Files.getAttribute(proc.resolve("self"), "unix:uid")
+    val owner = Files.getAttribute(path, "unix:uid", LinkOption.NOFOLLOW_LINKS)
+    val mount = Files.getFileStore(path).`type`().toLowerCase(java.util.Locale.ROOT)
+    need(owner == uid && !unsafeMounts(mount) && !mount.startsWith("fuse"))
+    def descend(dir: SecureDirectoryStream[Path], rest: List[Path]): Unit = rest match {
+      case segment :: tail => Using.resource(dir.newDirectoryStream(segment, LinkOption.NOFOLLOW_LINKS))(descend(_, tail))
+      case Nil =>
+        val here = dir.getFileAttributeView(classOf[java.nio.file.attribute.PosixFileAttributeView]).readAttributes()
+        val named = Files.readAttributes(path, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
+        need(here.isDirectory && here.permissions().asScala.toSet == privateDirectory && here.fileKey() != null && here.fileKey() == named.fileKey())
+    }
+    Using.resource(Files.newDirectoryStream(path.getRoot)) {
+      case dir: SecureDirectoryStream[Path] => descend(dir, path.iterator().asScala.toList)
+      case _ => need(false)
+    }
+    path
+  }
+}
