@@ -8,6 +8,11 @@ import ponygirls.clickhouse.Engines
 import ponygirls.retrieval.AdmissionEdge
 
 final class ClickHouseAccountAdmissionTest extends AccountAdmissionContract with ClickHouseAdmissionLoad {
+  // The limit of this leg (owner decisions Q600 and Q604; set by the coordinator, not by the unit): the unchanged
+  // contract case "delete drains the real member set, not the group display page; full and expired invites write
+  // nothing" completed in 81.40 s at a host load of 29 to 72 and was cut at the contract's own 90 seconds after
+  // 97.31 s at a load of 55 to 44. About three times the largest measured time is this store's leg bound.
+  override val munitTimeout = ClickHouseAdapter.LegBound
   test("admission intents inside a failed receipt are discarded before a different receipt commits") { fixture(Nil) { f =>
     val dropped = UUID.randomUUID()
     val kept = UUID.randomUUID()
