@@ -35,6 +35,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       val a=f.startTransitionProfile(next)._1; val l=lane(a)
       def legacy=(List(c.jobId,other.jobId,pending.jobId).map(f.transitionJob),f.archive.session(Owner,id),f.legacy(id,PiecesPreparationContract.Marker))
       val before=legacy
+      assertEquals(f.fillFrom(a,id,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Held(PiecesFill.Hold.EmbeddingSpace))
       assert(!verify(l)._1)
       assertEquals(scan(l),Map(id->Result.Installed,ordinary->Result.OrdinaryCurrent))
       val committed=l.switch.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString),v.source.checkpoint()))
@@ -78,8 +79,14 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
   test("an installed ordinary generation in a different life does not authorize an unrelated head") {
     backend.use(config,SpaceForm.Piece) { f =>
       val (id,_)=publish(f,1,true); val source=id.toString
-      f.verifyWrite { (i,_) => PiecesPurge.detach(i,source); HeadDualWrite.install(i,Owner,id,1,request(1,None,0),None) }
+      val prior=f.readIndex((i,_) => i.manifestHead(source).get.pin)
+      f.verifyWrite { (i,_) =>
+        PiecesPurge.detach(i,source)
+        val projection=SourceProjection(source,prior.version,List(InputChunk("foreign","other",ChunkProvenance("piece",None,None,None))),Vector.empty,Set.empty,true,false,None,Set(Owner),Some(Owner))
+        HeadDualWrite.install(i,projection,UUID.randomUUID().toString)
+      }
       val before=f.readIndex((i,_) => PiecesSwitch.point(i,source))
+      assertEquals(before.head.map(_.pin.version),Some(prior.version)); assertNotEquals(before.head.map(_.pin),Some(prior))
       assertEquals(scan(lane(f.archive))(id),Result.ConflictingPoint); assertEquals(f.readIndex((i,_) => PiecesSwitch.point(i,source)),before)
     }
   }
@@ -137,6 +144,27 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       // Ordinary publication installs its own head, not this held stage.
       assertEquals(l.switch.read(id,None)(_.index.stageStatus(h.token.stage).installed),None)
       assertEquals(scan(l)(id),Result.OrdinaryCurrent); assert(verify(l)._1)
+    }
+  }
+  test("a stable unreadable earlier-space header records a held omission for the verifier") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,_)=publish(f,2); f.retireFilled(f.archive.session(Owner,id).view.generationId.get)
+      val l=lane(f.startTransitionProfile(next)._1)
+      assertEquals(scan(l)(id),Result.HeldOmission(HeldPiecesProof.Reason.Form))
+      val (clean,findings)=verify(l); assert(!clean); assert(findings.contains(HeldSearchVerify.Result.HeldOmission(HeldPiecesProof.Reason.Form)))
+      assert(l.switch.read(id,None)(_.journal.current.isEmpty))
+    }
+  }
+  test("a caller can release a directory page, reopen by key, and rediscover the unfinished prefix on its next pass") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val ids=List(publish(f,3)._1,publish(f,2)._1).sortBy(_.toString)
+      val a=f.startTransitionProfile(next)._1; val reports=ListBuffer.empty[(UUID,Result)]
+      def record(id: UUID,r: Result): Unit={reports+=id->r; ()}
+      val first=HeldFillWalk.page(lane(a),None,HeldFillWalk.Limits(1,1,0))(record).unsafeRunSync()
+      assert(!first.complete); assertEquals(first.after,Some(ids.head))
+      val nextPage=HeldFillWalk.page(lane(a),first.after,HeldFillWalk.Limits(1,128,0))(record).unsafeRunSync()
+      assert(nextPage.complete); assertEquals(reports.toList,List(ids.head->Result.MoreWork,ids.last->Result.Installed))
+      assertEquals(scan(lane(a)),Map(ids.head->Result.Installed,ids.last->Result.RestoredCurrent))
     }
   }
   private class Forward(val base: HeldFillWalk.Lane) extends HeldFillWalk.Lane {

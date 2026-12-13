@@ -19,6 +19,7 @@ private[chronicle] object HeldFillWalk {
     case OrdinaryHold(why: PiecesFill.Hold)
     case UnfencedWork(source: UUID,reason: MissingAuthority)
     case Unreadable(key: Key)
+    case Rejected(at: HeldRestoreJournal.Cursor,why: HeldRestoreJournal.Refusal)
     case MoreWork, Busy, Moved, ConflictingPoint
   }
   trait Lane {
@@ -201,7 +202,7 @@ private[chronicle] object HeldFillWalk {
           case O.Omitted(_,g,why) => recordOmission(l,id,g,why)
           case O.Absent | O.Stale => Result.Moved
           case O.Occupied => Result.ConflictingPoint
-          case _: O.Rejected => Result.Moved
+          case O.Rejected(at,why) => Result.Rejected(at,why)
           case _: O.More => Result.MoreWork
         }
     }
@@ -225,25 +226,37 @@ private[chronicle] object HeldFillWalk {
       case _ => Result.Moved
     }
   }
-  def run(l: Lane,pageSize: Int,steps: Int,revisits: Int)(report: (UUID,Result) => Unit): IO[Boolean] = {
-    require(pageSize>0 && pageSize<=128 && steps>0 && revisits>=0)
-    def one(id: UUID,left: Int): IO[Result] = IO.interruptible(turn(l,id,steps)).recover {
+  final case class Limits(sources: Int,advances: Int,revisits: Int) {
+    require(sources>0 && sources<=128 && advances>0 && revisits>=0)
+  }
+  /** Materialized exclusive continuation only. Incomplete source turns are delivered to report;
+    * a new pass (including one after process loss) discovers those subjects from the journals. */
+  final case class Page(after: Option[UUID],complete: Boolean)
+  def page(l: Lane,after: Option[UUID],limits: Limits)(report: (UUID,Result) => Unit): IO[Page] = {
+    def one(id: UUID,left: Int): IO[Result] = IO.interruptible(turn(l,id,limits.advances)).recover {
       case _: HeldSearchVerify.InconsistentJournal => Result.ConflictingPoint
       case e: DomainError if e.getSuppressed.isEmpty && Set("projection","held-walk-conflict","conflict")(e.code) => Result.ConflictingPoint
       case e: RetrievalError if Set("conflict","stale-claim")(e.code) && e.getSuppressed.isEmpty => Result.ConflictingPoint
       case e: DomainError if e.code=="stale-publication" && e.getSuppressed.isEmpty => Result.Moved
       case e if SearchFillWalk.piecesBusy(e) => Result.Busy
     }.flatMap { r => if(left>0 && (r==Result.Moved || r==Result.Busy || r==Result.MoreWork || r.isInstanceOf[Result.Unreadable])) IO.defer(one(id,left-1)) else IO.pure(r) }
-    def page(after: Option[UUID],complete: Boolean): IO[Boolean] = IO.blocking(l.seek(after,pageSize)).flatMap { ids =>
+    IO.blocking(l.seek(after,limits.sources)).flatMap { ids =>
       val keys=after.toList++ids
-      if(ids.size>pageSize || keys.zip(keys.drop(1)).exists((x,y) => x.toString>=y.toString)) IO.raiseError(DomainError("non-advancing-seek","held fill directory did not advance"))
-      else ids.foldLeftM(complete) { (done,id) => one(id,revisits).flatMap { r => IO {
+      if(ids.size>limits.sources || keys.zip(keys.drop(1)).exists((x,y) => x.toString>=y.toString)) IO.raiseError(DomainError("non-advancing-seek","held fill directory did not advance"))
+      else ids.foldLeftM(true) { (done,id) => one(id,limits.revisits).flatMap { r => IO {
         report(id,r); done && (r match {
-          case Result.Busy | Result.Moved | Result.MoreWork | Result.ConflictingPoint | _: Result.Unreadable | _: Result.UnfencedWork => false
+          case Result.Busy | Result.Moved | Result.MoreWork | Result.ConflictingPoint | _: Result.Rejected | _: Result.Unreadable | _: Result.UnfencedWork => false
           case _ => true
         })
-      }}}.flatMap(ok => ids.lastOption.fold(IO.pure(ok))(k => IO.defer(page(Some(k),ok))))
+      }}}.map(ok => Page(Option.when(ids.size==limits.sources)(ids.last),ok))
     }
-    page(None,true)
+  }
+  def run(l: Lane,pageSize: Int,steps: Int,revisits: Int)(report: (UUID,Result) => Unit): IO[Boolean] = {
+    val limits=Limits(pageSize,steps,revisits)
+    def loop(after: Option[UUID],complete: Boolean): IO[Boolean] = page(l,after,limits)(report).flatMap { p =>
+      val ok=complete && p.complete
+      p.after.fold(IO.pure(ok))(k => IO.defer(loop(Some(k),ok)))
+    }
+    loop(None,true)
   }
 }
