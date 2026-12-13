@@ -1195,6 +1195,16 @@ neither revision nor head: one `producer` of 6,850 U+0001 characters fit at 131,
 refused at 131,086 bytes (8,192 ordinary bytes or double quotes fit); PostgreSQL and memory accept the same upload,
 and production's largest escaped field was not measured.
 
+Ordinary checkpoint reuse on ClickHouse folds 256-posting pages at a fixed head and repeats the selection before
+naming a reference. It prefers proved historical work of the selected lineage through that version (or of the
+selected flat) and the exact coordinates named by its root. Each selection admits at most 4,096 ranking rows in
+all: postings, root references for the stage, and intermediate version locators. A keyed page may read the
+remaining prefix and full granules; this is a logical work limit, not a physical read or latency guarantee. In
+an owned-server fixture, 259 postings, with the winning reference beyond page one, took 285 ms (load 78.66).
+A prefix of 4,099 postings refused `read-budget` in 434 ms (load 71.47), without naming any reference. The
+engine's unit, statement and answer limits still apply. ClickHouse remains unselectable, and a hardening review
+of the importers is required before any production transfer.
+
 - `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (56: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
   PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the
