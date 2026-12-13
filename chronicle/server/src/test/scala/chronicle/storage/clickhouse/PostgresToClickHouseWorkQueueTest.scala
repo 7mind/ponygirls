@@ -124,8 +124,14 @@ final class PostgresToClickHouseWorkQueueTest extends munit.FunSuite {
         val pgReports = new PostgresCollectorProgressStore(db)
         assertEquals(pgReports.update("a", a, receiptAt), CollectorProgressAck(a.sequence, true))
         assertEquals(pgReports.update("b", b, receiptAt.plusNanos(1000L)), CollectorProgressAck(b.sequence, true))
-        db.transaction(c => Sql.exec(c, "UPDATE ch_users SET enabled=false WHERE id=?", "b"))
-        val input = Pair.inputs(cfg, db)
+        val disabled = cfg.copy(users = cfg.users.map(u => if (u.id == "b") u.copy(enabled = false) else u))
+        db.transaction { c =>
+          Sql.exec(c, "UPDATE ch_users SET enabled=false WHERE id=?", "b")
+          // The frozen preparation reads search admission even for this Work slice. Keep both
+          // native namespaces consistent, just as PostgreSQL startup does on directory changes.
+          db.searchUnits.reconcileAdmission(c)
+        }
+        val input = Pair.inputs(disabled, db)
         val binding = input.binding
         ClickHouseFixture { f =>
           val config = Engines.config(f.db, Engines.Units)
@@ -185,7 +191,7 @@ final class PostgresToClickHouseWorkQueueTest extends munit.FunSuite {
               done <- open.use(_.complete(verified, retired, None))
               _ <- open.use(_.standing(Some(r.id))).map(s => assertEquals(s, TargetStanding.Complete(done)))
               _ <- IO {
-                val serving = f.storage(f.engine(), cfg)
+                val serving = f.storage(f.engine(), disabled)
                 val statuses = serving.statuses("a", 0, 10, ReadBudget.Unrestricted)
                 assertEquals(statuses.total, jobs.size)
                 assertEquals(statuses.jobs.map(j => (j.id, j.state.toString, j.attempts, j.error, j.completedWindows, j.totalWindows)).toSet,
