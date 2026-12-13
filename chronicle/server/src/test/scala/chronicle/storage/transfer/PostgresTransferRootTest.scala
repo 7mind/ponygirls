@@ -543,4 +543,30 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       authority(roots.exclusively(req)(_ => roots.borrowing(_.requireUnchanged)))
     }
   }
+
+  for (successorHoldsRoot <- List(false,true)) test(s"retired retry rechecks after stale Verified, serving=$successorHoldsRoot") {
+    retired { (f,root,b,fence,t,r) =>
+      val h = run(handoff(root,b,fence,t,r)); val asked = r.reservation.frozen.request
+      val captured = new java.util.concurrent.CountDownLatch(1); val proceed = new java.util.concurrent.CountDownLatch(1)
+      val once = new java.util.concurrent.atomic.AtomicBoolean(true)
+      val old = IO.blocking {
+        val read = t.observe
+        if (once.getAndSet(false)) { captured.countDown(); assert(proceed.await(5,TimeUnit.SECONDS)) }
+        read
+      }
+      val write = port(root.location,b,f.db,old).flatMap(_.exclusively(asked)(_.handoff(r)))
+      val pending = new java.util.concurrent.FutureTask[Either[Throwable,RootHandoff]](() => run(write.attempt))
+      Thread.ofPlatform().daemon().start(pending)
+      try {
+        assert(captured.await(5,TimeUnit.SECONDS)); t.complete(h)
+        def finish = IO.blocking { proceed.countDown(); pending.get(5,TimeUnit.SECONDS) }
+        if (successorHoldsRoot) {
+          run(PostgresTransferRoot.successor(root.location,b,t.local).use(_ => finish)).left.toOption match {
+            case Some(_: ByteFailure.Busy) => ()
+            case _ => fail("stale offline opener did not contend on the serving lock")
+          }
+        } else assertEquals(run(finish).left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.RootAuthority))
+      } finally proceed.countDown()
+    }
+  }
 }
