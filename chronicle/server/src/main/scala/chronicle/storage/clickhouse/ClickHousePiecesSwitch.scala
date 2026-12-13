@@ -46,7 +46,7 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
         switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, prepared,
           ClickHousePiecesJournal.write(archive), pieces, chronicle.HeldOmissionReconcile.absent)(landing.live())
       }, prepared = prepared.nonEmpty))
-    }((key, number, _) => observe(claim)(key, number))
+    }((key, number, _, _) => PiecesSwitch.Observed(observe(claim)(key, number), PiecesSwitch.RollbackEvidence.ExcludesPendingWriter))
 
   /** The fresh readback: the attempt `number` of `key`, the job when it is bound to the claim's coordinates, the
     * source's pointer, the index's life and head, in one snapshot. */

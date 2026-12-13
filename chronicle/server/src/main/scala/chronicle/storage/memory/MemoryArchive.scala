@@ -1231,12 +1231,12 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         val answer=seam.switchPublicationJoined(id)((pieces,journal,restore) => work(switching,pieces,journal,omission.reader(id,restore)))
         if(answer) afterPiecesSwitchUnit()
         answer
-      } { (key,attempt,held) =>
+      } { (key,attempt,held,_) =>
         def observe(pieces: ponygirls.retrieval.RetrievalReads,journal: PiecesPreparationJournal.Journal) = {
           val job=jobs.get(claim.jobId).filter(_.claim==claim).map(_.state)
           PiecesSwitch.switchObservation(key,attempt,journal,job,published(key.session).map(_.generation),pieces,held.nonEmpty)
         }
-        held.fold(seam.observePublicationJoined(observe)) { expected => admitHeldProof {
+        val seen=held.fold(seam.observePublicationJoined(observe)) { expected => admitHeldProof {
           seam.observeHeldRestore(id) { (pieces,journal,_,restore) =>
             val seen=observe(pieces,journal)
             omission.reader(id,restore).confirm(expected,seen,pieces) {
@@ -1245,6 +1245,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
             seen
           }
         }}
+        PiecesSwitch.Observed(seen,PiecesSwitch.RollbackEvidence.ExcludesPendingWriter)
       }
     }
     def installPieces(work: => Unit): Unit = installPreparedPieces(work)
