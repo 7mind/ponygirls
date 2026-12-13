@@ -57,6 +57,25 @@ private[clickhouse] final class ClickHouseHeldPiecesProof(storage: ClickHouseSto
   def withJoinedSeal[A](view: ClickHouseSearchUnits.ArchiveWrite, index: RetrievalReads, expected: Seal)(work: Reading => A): A =
     reading(view, index, expected.binding.source.session)(v => engine.borrow(v, expected)(work))
 
+  /** The restore lane owns the joined block and its independent live probe. It reads its own
+    * checkpoint writes, unlike the read-only seal borrow. Ending a restore has a separate guarded
+    * erase; proofWrite never enables ordinary proof writes during a restore turn. */
+  def withRestoreSource[A](view: ClickHouseSearchUnits.ArchiveWrite, index: RetrievalReads, session: UUID, proofWrite: Boolean)
+      (authority: (ClickHouseHeldPiecesInventory.Inventory, Long) => Subject, named: () => Unit)
+      (work: (View, Vector[String], () => Unit) => A): A = {
+    val inventory = current(view, index, session)
+    val before = Observation(view.head, inventory.subject, None)
+    val journal = new JournalView(session, inventory, before, () => before) {
+      override def subject(): Subject = authority(inventory, before.head)
+      override def checkpoint(): Option[Row] = raw(view, session).flatMap(ClickHouseHeldPiecesRows.checkpoint(session, _))
+      override def replace(checkpoint: Option[Row]): Unit = view.required {
+        view.put(ClickHouseHeldPiecesRows.entry(session, UUID.randomUUID(), checkpoint))
+        named()
+      }
+    }
+    scoped(journal, proofWrite)(v => work(v, inventory.tags, () => journal.erase()))
+  }
+
   private def reading[A](view: ReadView, index: RetrievalReads, session: UUID)(work: View => A): A = {
     val inventory = current(view, index, session)
     val before = Observation(view.head, inventory.subject, raw(view, session))
