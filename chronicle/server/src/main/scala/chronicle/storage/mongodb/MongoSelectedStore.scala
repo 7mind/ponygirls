@@ -64,7 +64,8 @@ private[chronicle] object MongoSelectedStore {
     new StoreLaunch.Serving(Resource.suspend(IO {
       val lines = ListBuffer.empty[String]
       MongoSearchReady.start(settings, resolved, line => { lines += line; () }).map { ready =>
-        new StoreLaunch.Started(new MongoSelectedStore(ready), lines.toList)
+        // MongoDB reports failures per operation; its runtime has no fatal process signal.
+        new StoreLaunch.Started(new MongoSelectedStore(ready), lines.toList, IO.never)
       }
     }))
 }
