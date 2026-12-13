@@ -1,7 +1,9 @@
 package chronicle.storage.mongodb
 
 import chronicle.*
+import java.util.UUID
 import ponygirls.auth.{IndexingChoice, IndexingService}
+import ponygirls.retrieval.RetrievalUnit
 
 /** Equip only the joined MongoDB fixture with the dark Archive door. */
 private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
@@ -9,21 +11,48 @@ private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
   override val lastPhase: Boolean = MongoAdapter.lastPhase
   override def form(config: Config): SpaceForm = SpaceForm.Piece
   def store(config: Config)(run: ContractStore => Unit): Unit =
-    MongoManifestSearchFixture.store(config)(base => run(equip(base)))
+    MongoFixture(db => run(new Equipped(db, config)))
   def unstarted(config: Config)(run: (ArchiveLifecycle, AccessEpochs) => Unit): Unit = MongoAdapter.unstarted(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MongoAdapter.activity(seed)(run)
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = MongoAdapter.hints(seed)(run)
 
-  private def equip(base: ContractStore): ContractStore = new ContractStore {
-    export base.{archiveIndex as _, under as _, share as _, revokeSharing as _, chooseIndexing as _, *}
-    val archiveIndex: ArchiveIndex = door(MongoManifestSearchFixture.storage(base), base.config, base.catalog.preferred)
-    def under(declared: Config): ContractStore = equip(base.under(declared))
+  private final class Equipped(db: MongoFixture, settings: Config) extends ContractStore {
+    private val catalogNow = IndexProfileCatalog.current(settings)
+    private val publication = new MongoPiecesFixture.Case(db, settings, catalogNow)
+    private val base = publication.legacyStore
+    export base.{archive as _, archiveIndex as _, opened as _, search as _, epochs as _, lifecycle as _, maintenance as _, mutations as _, accounts as _,
+      reindex as _, auth as _, purge as _, under as _, disable as _, enable as _, storePublication as _, share as _, revokeSharing as _, chooseIndexing as _, *}
+    def archive: MongoStorage = publication.archive
+    val archiveIndex: ArchiveIndex = door(archive, settings, catalogNow.preferred)
+    def under(declared: Config): ContractStore = new Equipped(db, declared)
+    def opened(): SessionArchive = publication.opened(config, catalog)
+    def search: SearchIndex = publication.shared
+    def epochs: AccessEpochs = archive
+    def maintenance: StorageMaintenance = archive.maintenance
+    def lifecycle: ArchiveLifecycle = archive
+    def mutations: OwnerMutations = archive.mutations
+    def accounts: AccountUnits = archive.accounts
+    def reindex: OwnerReindex = archive.reindex
+    def auth(declared: Config): Auth = auth(declared, new JobBudget(JobLimits.production, archive.accountClock))
+    def auth(declared: Config, jobs: JobBudget): Auth = Auth.over(accounts, mutations, declared, jobs, archive.accountClock)
+    def purge(id: UUID): Unit = MongoAccountHooks.purge(archive, id)
+    def disable(user: String): Unit = ManifestSearchAdapter.enable(this, user, false)
+    def enable(user: String): Unit = ManifestSearchAdapter.enable(this, user, true)
     def share(owner: String, reader: String): Unit = ManifestSearchAdapter.share(this, owner, reader)
     def revokeSharing(owner: String, reader: String): Unit = ManifestSearchAdapter.revoke(this, owner, reader)
     override def chooseIndexing(owner: String, on: Boolean): Unit = accounts.write { unit =>
       unit.accounts.indexing(IndexingService.Chronicle, config.indexingPolicy)
         .setChoice(owner, if (on) IndexingChoice.Enable else IndexingChoice.Disable)
       ()
+    }
+
+    def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = {
+      // This contract hook preserves even overlapping source spans (the clause window filler shares one span).
+      // Publish its existing native fixture rows and install them through the real jobless lane, not the normal
+      // annotation fixture which refuses such spans. The Archive authenticates every fetched piece as usual.
+      base.storePublication(claim, chunks)
+      Check(publication.fill(claim.sessionId, RetrievalUnit.MaxManifestPieces) == PiecesFill.Outcome.Installed,
+        "test", "the stored publication fixture did not fill")
     }
   }
 
