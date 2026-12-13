@@ -69,7 +69,7 @@ private[chronicle] object HeldFillWalk {
       val restore=journal.current; val proof=source.checkpoint(); val s=source.subject()
       val ready=s match {case Subject.Ready(b,_,_) => Some(b); case _ => None}
       val seen=Seen(row,pt,proof,restore)
-      val pending=restore.filter(r => r.receipt.isEmpty && r.phase!=HeldRestoreJournal.Phase.ContentChanged)
+      val pending=restore.filter(r => r.receipt.isEmpty && !r.ended)
       val installed=restore.filter(r => r.receipt.exists(v => g.contains(v.binding.source.generation) || g.contains(r.seal.binding.source.generation)))
       // A receipt's pre-install proof is intentionally historical: its fence no longer matches
       // the live head. Never turn its obsolete fingerprint into a cleanup request.
@@ -127,7 +127,7 @@ private[chronicle] object HeldFillWalk {
     if(live!=seen.row || PiecesSwitch.point(s.index,id.toString)!=seen.point || s.source.checkpoint()!=seen.proof || s.journal.current!=seen.restore)
       PublicationPieces.stale()
     val sub=s.source.subject()
-    val staleRow=seen.restore.filter(r => r.receipt.isEmpty && r.phase!=HeldRestoreJournal.Phase.ContentChanged && !(sub match {
+    val staleRow=seen.restore.filter(r => r.receipt.isEmpty && !r.ended && !(sub match {
       case Subject.Ready(b,_,_) => b==r.seal.binding
       case _ => false
     }))
@@ -135,6 +135,7 @@ private[chronicle] object HeldFillWalk {
       val t=r.effective.target; val b=r.seal.binding
       check(maps(id,r) && b.fence.incarnation==t.incarnation &&
         r.description.forall(_==t.description) && r.stage.forall(_ => r.description.nonEmpty))
+      r.stage.foreach(v => check(s.journal.anchor(t.incarnation,t.version).contains(v.stage)))
       if(t.incarnation==seen.point.life) {
         // A missing/unpublished PG source has no preparation source lock. Only the tombstone
         // authority can detach a live incarnation; do not retire anything under this observation.
@@ -143,12 +144,15 @@ private[chronicle] object HeldFillWalk {
           case Some(restore) =>
             val token=restore.stage
             check(token==StageToken(t.description.namespace,t.source,t.incarnation,t.version,token.id) &&
-              s.journal.anchor(t.incarnation,t.version).contains(token) && !seen.point.head.exists(_.pin==ManifestPin(t.version,token.id)))
+              !seen.point.head.exists(_.pin==ManifestPin(t.version,token.id)))
             // Port refuses installed or pinned stages under its own guard; collected is idempotent.
             s.index.abandonStage(token)
           case None => r.description.foreach(s.index.abandonDescription) // refuses an assigned description
         }
       }
+      // Same joined commit as the exact abandonment. Retain the full stage as the CAS
+      // anchor but never use a sealed header as evidence that retirement is still pending.
+      s.journal.save(r.copy(cursor=r.cursor.copy(sequence=Math.incrementExact(r.cursor.sequence)),phase=HeldRestoreJournal.Phase.Retired))
     }
     seen.proof.foreach { p =>
       val belongs=seen.restore.exists(r => r.cursor.attempt==p.cursor.attempt && r.receipt.nonEmpty)

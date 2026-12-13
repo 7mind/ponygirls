@@ -151,7 +151,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     }
     val proof=s.source.checkpoint()
     val status=row.flatMap(r => r.stage.flatMap { t =>
-      val current=r.phase!=Phase.ContentChanged && proof.exists(_.cursor.attempt==r.seal.attempt) && (sub match {
+      val current= !r.ended && proof.exists(_.cursor.attempt==r.seal.attempt) && (sub match {
         case Subject.Ready(b,_,_) => r.seal.binding==b
         case _ => false
       })
@@ -245,7 +245,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
             prior.foreach { old =>
               identityOf(old)
               old.stage.foreach(token => check(s.journal.anchor(token.stage.incarnation,token.stage.version).contains(token.stage)))
-              old.stage match {
+              if(!old.ended) old.stage match {
               case Some(token) => s.index.abandonStage(token.stage)
               case None => old.description.foreach(s.index.abandonDescription)
             }}
@@ -256,6 +256,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
         }
       }}
       case Cursor.Preparing(at) => guarded(at.session) { (s,mark) => s.journal.current match {
+        case Some(r) if r.phase==Phase.Retired => Stale
         case Some(r) if r.cursor==at && r.phase==Phase.ContentChanged => Rejected(at,HeldRestoreJournal.Refusal.ContentChanged)
         case Some(r) if r.cursor==at => borrow(s,r.seal)(read => step(s,r,read,mark))
         case _ => Stale
