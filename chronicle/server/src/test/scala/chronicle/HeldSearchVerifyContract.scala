@@ -27,7 +27,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
       case other => fail(s"preparation refused: ${other.getClass.getSimpleName}")
     }
 
-  protected final case class Plant(f: PublicationFixture,a: SessionArchive,id: UUID,job: Claim,lane: HeldRestoreSwitch.Lane,h: Outcome.Prepared,first: Option[UUID]) {
+  protected final case class Plant(f: PublicationFixture,a: SessionArchive,id: UUID,job: Claim,newerJob: UUID,lane: HeldRestoreSwitch.Lane,h: Outcome.Prepared,first: Option[UUID]) {
     def install(): HeldRestoreJournal.Receipt = new HeldRestoreSwitch(lane).install(h)
     def piece: UUID = first.get
     def unchanged: Any = {
@@ -35,7 +35,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
         v.index.incarnation(id.toString),v.index.collectionCheckpoint,v.index.stageStatus(h.token.stage)))
       val key=PiecesPreparationJournal.Key(id,h.row.seal.binding.source.generation)
       val joined=f.readTransition((j,i,heads,drafts) => (j.history(key),i.manifestRecords(None,8),heads.manifestRecords(None,8),heads.collectionCheckpoint,drafts))
-      (source,joined,f.archive.session(Owner,id),f.transitionJob(job.jobId),legacyState(a,key.candidate))
+      (source,joined,f.archive.session(Owner,id),f.transitionJob(job.jobId),f.transitionJob(newerJob),legacyState(a,key.candidate))
     }
   }
   protected def plant(form: SpaceForm,n: Int,off: Boolean)(work: Plant => Unit): Unit=backend.use(config,form) { f =>
@@ -47,7 +47,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
     val newer=f.archive.ingest(Owner,request(n+1,Some(c.snapshot.source),1))
     assertEquals(newer.sessionId,id)
     val a=f.startTransitionProfile(next)._1; if(off) f.indexing(false)
-    val l=switchLane(a); work(Plant(f,a,id,c,l,prepared(l,id),first))
+    val l=switchLane(a); work(Plant(f,a,id,c,newer.jobId,l,prepared(l,id),first))
   }
 
   protected def run(a: SessionArchive,pause: IO[Unit] = IO.unit,selected: HeldSearchVerify.Lane => HeldSearchVerify.Lane = identity): (Boolean,List[Finding]) = {
@@ -80,6 +80,18 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
       only(a,line.session,6,HeldInstalled)
       changeIndex(a,receipt,"component")
       assertEquals(run(a)._2,List(Finding(Address.Publication(line.session.toString,Some(0),Some(6)),IndexContent)))
+    }
+  }
+
+  test("both walks agree on more than one installed publication") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val ids=List(2,3).map { count =>
+        val id=f.archive.ingest(Owner,request(count,None,0)).sessionId
+        val c=claim(f,config); assert(f.archive.publishProblems(c,rows(c,2,components)))
+        Finding(Address.Publication(id.toString,None,Some(count)),OrdinaryInstalled)
+      }
+      val (clean,observed)=run(f.archive)
+      assert(clean); assertEquals(observed.toSet,ids.toSet)
     }
   }
 
@@ -148,6 +160,20 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
         assert(!clean); assertEquals(findings.map(_.result),List(wanted))
         assertEquals(p.unchanged,before)
       }
+    }
+  }
+
+  test("a publication that vanishes between inventories cannot be reported clean") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      p.install(); var purged=false
+      val observed=run(p.a,selected=real => new Lane {
+        def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = {
+          val result=real.read(step)(work)
+          if(step==Step.Header && !purged) { purged=true; p.f.purgeFilled(p.id) }
+          result
+        }
+      })
+      assert(purged); assert(!observed._1); assertEquals(observed._2.map(_.result),List(Moved))
     }
   }
 
