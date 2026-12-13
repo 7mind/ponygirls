@@ -21,7 +21,9 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   private val WrongOffset = "a carried append cannot substitute another logical offset while its donor survives"
   private val StandaloneLife = "a pieces life can carry without creating an installation or omission"
   private val MissingDonor = "an unsealed child still requires its predecessor's retained mapping"
-  private val Ended = "r3: a receipted carried append of a retired child closes after the detached chain removed its donor's registry row"
+  private val Ended = "r3: a receipted carried append of a retired child is refused once the detached chain removed its donor's registry row"
+  private val Purged = "r3: a carried append right after a purge whose donor's stage was collected is refused, and closes once the Manifest collection is drained"
+  private val Surviving = "r3: a retired child of an ended epoch cannot name a nonexistent donor to evade its donor's surviving mapping"
   private val Foreign = "r3: a child cannot declare another installed predecessor whose stage was collected"
   private val Pruned = "r3: a replaced child whose preparation row was pruned keeps its receipted carried append"
   private val Restore = "r3: a genuine uninstalled restore preparation is scratch"
@@ -51,7 +53,7 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   private val limits: Map[String,FiniteDuration] = Map(ExtraSlot -> 45.seconds,HeldAndOmitted -> 60.seconds,
     StandaloneLife -> 45.seconds,Collected -> 120.seconds,WrongOffset -> 75.seconds,MissingDonor -> 75.seconds,
     ForgedDonor -> 60.seconds,SubSlice -> 60.seconds,ThreeInstalls -> 90.seconds,EightInstallations -> 1515.seconds,
-    Ended -> 45.seconds,Foreign -> 75.seconds,Pruned -> 75.seconds)
+    Ended -> 45.seconds,Purged -> 75.seconds,Surviving -> 75.seconds,Foreign -> 75.seconds,Pruned -> 75.seconds)
   // Round 2 (Q619), seconds, from three complete suite runs of 13 December: closure unfixed (load 18..26), fixed (load 17..26),
   // and the final commit (load 55 at start, 32..40 during the run; the other cases of that run were not slower than before):
   //   ForgedDonor 16.076 / 9.939 / 16.061   SubSlice 15.494 / 10.357 / 14.921   ThreeInstalls 19.424 / 18.544 / 25.836
@@ -303,7 +305,7 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
     val parent = archive.publicationParent(next).get
     assert(archive.publishProblems(next,new PiecesCarryFixture.Rows(next,Some(parent),30,Vector(0,18,27),Vector(4 until 8,12 until 16,20 until 30),vector,horizon,true)))
     val child = token
-    if (collectFirst || detach) collectPieces(f)
+    if (collectFirst) collectPieces(f)
     var grand = ""
     if (third) {
       archive.ingest("a",PublicationFixtures.request(PublicationFixtures.dense(36),Some(root.source),2))
@@ -393,10 +395,20 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   private def count(f: PostgresTransferFenceFixture.Fixture,sql: String,args: Sql.Param*): Int =
     f.db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1))).get
 
+  // The collector's queue to its end; the bound is for a fixture that does not reach it.
+  private def drainManifest(f: PostgresTransferFenceFixture.Fixture): Unit = {
+    var steps = 0
+    while (f.db.searchUnits.writeJoined((_,_,p,_) => p.collectManifest(p.collectionCheckpoint).progressed)) {
+      steps += 1
+      assert(steps < 4096,"fixture collection did not drain")
+    }
+  }
+
+  // The stated limit: a carried append whose donor is no longer whole is refused in every epoch, an ended one included.
   test(Ended) {
     owned { f =>
       f.db.initialize()
-      val state = carry(f,pinDonor=false,detach=true)
+      val state = carry(f,pinDonor=false,collectFirst=true,detach=true)
       assertEquals(count(f,s"SELECT count(*) FROM ${Library.Heads} WHERE namespace=?",piecesKey),0)
       var steps = 0
       while (count(f,s"SELECT count(*) FROM ${Library.Versions} WHERE namespace=? AND latest=?",piecesKey,state.donor) > 0) {
@@ -406,7 +418,50 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
       }
       // The precondition: no registry row names the donor while the child still holds a carried append.
       assert(count(f,"SELECT count(*) FROM pony_retrieval_mf_carried_appends WHERE token=?",state.child) > 0,"the child's receipts were collected first")
+      refuse(Refusal.MissingLink)(closure(f))
+    }
+  }
+
+  // The reviewer's sequence R3-1: between the purge and the collector's first turn.
+  test(Purged) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=false,collectFirst=true,detach=true)
+      assertEquals(count(f,s"SELECT count(*) FROM ${Library.Stages} WHERE token=?",state.donor),0)
+      assertEquals(count(f,s"SELECT count(*) FROM ${Library.Stages} WHERE token=? AND NOT retired",state.child),1)
+      assert(count(f,"SELECT count(*) FROM pony_retrieval_mf_carried_appends WHERE token=?",state.child) > 0,"the child carries no append")
+      assertEquals(count(f,s"""SELECT count(*) FROM ${Library.Stages} s JOIN pony_retrieval_mf_lives l ON (l.namespace,l.source_id)=(s.namespace,s.source_id)
+        WHERE s.token=? AND s.epoch<l.epoch""",state.child),1)
+      refuse(Refusal.MissingLink)(closure(f))
+      // What the drained state does: the collector retires the child and removes its ranges with their receipts.
+      drainManifest(f)
+      assertEquals(count(f,"SELECT count(*) FROM pony_retrieval_mf_carried_appends WHERE token=?",state.child),0)
       closure(f)
+    }
+  }
+
+  // The reviewer's sequence R3-2: the ForgedDonor substitution on a retired child of an ended epoch whose donor survives.
+  test(Surviving) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=false,detach=true)
+      var steps = 0
+      while (count(f,s"SELECT count(*) FROM ${Library.Stages} WHERE token=? AND retired",state.child) == 0) {
+        f.db.searchUnits.writeJoined((_,_,p,_) => p.collectManifest(p.collectionCheckpoint))
+        steps += 1
+        assert(steps < 512,"fixture collection did not retire the child")
+      }
+      assertEquals(count(f,s"SELECT count(*) FROM ${Library.Stages} WHERE token=?",state.donor),1)
+      assertEquals(count(f,s"SELECT count(*) FROM ${Library.Versions} WHERE namespace=? AND latest=?",piecesKey,state.donor),1)
+      assert(count(f,s"""SELECT count(*) FROM ${Library.Ranges} r, (SELECT first,parent_first,count FROM pony_retrieval_mf_carried_appends
+        WHERE token=? ORDER BY first LIMIT 1) c WHERE r.token=? AND r.first<=c.parent_first AND c.parent_first<r.first+r.count""",
+        state.child,state.donor) > 0,"the donor's range of the child's first append is gone")
+      val fake = uuid().toString
+      update(f,s"""UPDATE ${Library.Stages} SET spec=pg_catalog.convert_to(jsonb_set(jsonb_set(pg_catalog.convert_from(spec,'UTF8')::jsonb,
+        '{3,0,1}',to_jsonb(?::text)),'{8,1}',to_jsonb(?::text))::text,'UTF8') WHERE token=?""",fake,fake,state.child)
+      update(f,"""UPDATE pony_retrieval_mf_carried_appends SET parent_first=parent_first+1 WHERE (namespace,token,first)=(SELECT namespace,token,first
+        FROM pony_retrieval_mf_carried_appends WHERE token=? ORDER BY first LIMIT 1)""",state.child)
+      refuse(Refusal.MissingLink)(closure(f))
     }
   }
 
