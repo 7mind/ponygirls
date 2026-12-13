@@ -15,10 +15,22 @@ private[transfer] object RootDiskFixture {
   import PostgresTransferFenceFixture.*
   // The committed test target is in the fixture’s second schema, outside the source fence. Its
   // event row retains both historical heads; ordinary writes advance only its separate live head.
-  final class Target(val f: PostgresTransferFenceFixture.Fixture, val frozen: Frozen) {
+  final class Target(val f: PostgresTransferFenceFixture.Fixture) {
     private val t = s"${quote(f.outside)}.successor"
-    private val id = frozen.request.successor
-    private def head(generation: Long, token: String): NativeHead = NativeHead(id,generation,HexFormat.of().parseHex(token).toVector)
+    private val identity = s"${quote(f.outside)}.endpoint"
+    private def head(id: TargetId,generation: Long, token: String): NativeHead = NativeHead(id,generation,HexFormat.of().parseHex(token).toVector)
+    // Installer input is independent of the reservation. The fixture's actual database name is
+    // observed from the owning connection, not copied from the caller's proposed TargetId.
+    def install(b: RootBinding): TargetId = {
+      f.db.transaction { c =>
+        Sql.exec(c,s"CREATE TABLE $identity(instance uuid NOT NULL, backend text NOT NULL, imported text NOT NULL)")
+        Sql.exec(c,s"INSERT INTO $identity VALUES(gen_random_uuid(),?,?)",Backend.MongoDB.toString,HexFormat.of().formatHex(b.encode))
+      }; installed._1
+    }
+    private def installed: (TargetId,RootBinding) = f.db.transaction(c => Sql.one(c,
+      s"SELECT instance,current_database(),backend,imported FROM $identity")(r =>
+        TargetId(r.getObject(1,classOf[java.util.UUID]),r.getString(2),Backend.valueOf(r.getString(3))) ->
+          RootBinding.decode(HexFormat.of().parseHex(r.getString(4)))).get)
     def verify(r: Reservation): Verified = f.db.transaction { c =>
       Sql.exec(c,"SET LOCAL synchronous_commit TO on")
       Sql.exec(c,s"""CREATE TABLE $t(binding text NOT NULL, seal text NOT NULL, read_gen bigint NOT NULL,
@@ -27,21 +39,34 @@ private[transfer] object RootDiskFixture {
       val v = proof(r)
       Sql.exec(c,s"INSERT INTO $t VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL,NULL)",r.binding.hex,r.root.hex,v.readHead.generation,
         HexFormat.of().formatHex(v.readHead.token.toArray),v.verifiedHead.generation,HexFormat.of().formatHex(v.verifiedHead.token.toArray),v.verifiedHead.generation)
+      val header = r.frozen.header; val b = r.placement.asInstanceOf[Manifest.Placement.Files].root
+      Sql.exec(c,s"""CREATE TABLE ${t}_import(instance uuid, db text, backend text, root text, freeze uuid, layout integer,
+        at text, deployment text, account text, adoption text, policy text)""")
+      Sql.exec(c,s"INSERT INTO ${t}_import VALUES(?,?,?,?,?,?,?,?,?,?,?)",r.target.instance,r.target.database,r.target.backend.toString,
+        HexFormat.of().formatHex(b.encode),r.id.value,header.sourceLayout,header.frozenAt.toString,header.deployment.hex,
+        header.accountKeyIdentity.hex,header.adoption.hex,header.policy.hex)
       v
     }
     def observe: TargetStanding = f.db.transaction { c =>
       // Do not mistake the old MVCC snapshot for standing if a previous client lost its
       // guards with a decision already in the server. Observe in a fresh statement after it.
       Sql.exec(c,s"LOCK TABLE $t IN SHARE MODE")
-      Sql.one(c,s"SELECT binding,seal,read_gen,read_token,verified_gen,verified_token,retired,handoff,complete_gen,complete_token FROM $t") { row =>
+      val frozen = Sql.one(c,s"SELECT instance,db,backend,root,freeze,layout,at,deployment,account,adoption,policy FROM ${t}_import") { row =>
+        val id = TargetId(row.getObject(1,classOf[java.util.UUID]),row.getString(2),Backend.valueOf(row.getString(3)))
+        val b = RootBinding.decode(HexFormat.of().parseHex(row.getString(4)))
+        val req = FreezeRequest(FreezeId(row.getObject(5,classOf[java.util.UUID])),id,Manifest.Placement.Files(b))
+        def hash(i: Int) = Manifest.Digest.parse(row.getString(i))
+        Frozen(req,Manifest.Header(row.getInt(6),b.archive,req.id.value,java.time.Instant.parse(row.getString(7)),req.placement,hash(8),hash(9),hash(10),hash(11)))
+      }.get
+      Sql.one(c,s"SELECT binding,seal,read_gen,read_token,verified_gen,verified_token,retired,handoff,complete_gen,complete_token,live_gen FROM $t") { row =>
         val r = Reservation(frozen,Manifest.Digest.parse(row.getString(2)))
         demand(row.getString(1) == r.binding.hex,Refusal.WrongReservation)
-        val v = Verified(r,head(row.getLong(3),row.getString(4)),head(row.getLong(5),row.getString(6)))
-        Option(row.getObject(7,classOf[java.util.UUID])).fold[TargetStanding](TargetStanding.Verified(v)) { transition =>
+        val v = Verified(r,head(r.target,row.getLong(3),row.getString(4)),head(r.target,row.getLong(5),row.getString(6)))
+        Option(row.getObject(7,classOf[java.util.UUID])).fold[TargetStanding]({ demand(row.getLong(11) == v.verifiedHead.generation,Refusal.TargetChanged); TargetStanding.Verified(v) }) { transition =>
           val retired = Retirement(r,v,transition)
           val b = r.placement.asInstanceOf[Manifest.Placement.Files].root
           val h = RootHandoff(b,retired,row.getObject(8,classOf[java.util.UUID]))
-          TargetStanding.Complete(Complete(v,retired,head(row.getLong(9),row.getString(10)),Some(h)))
+          TargetStanding.Complete(Complete(v,retired,head(r.target,row.getLong(9),row.getString(10)),Some(h)))
         }
       }.get
     }
@@ -54,7 +79,12 @@ private[transfer] object RootDiskFixture {
         r.transition,h.transition,r.reservation.binding.hex,v.readHead.generation,HexFormat.of().formatHex(v.readHead.token.toArray),
         v.verifiedHead.generation,HexFormat.of().formatHex(v.verifiedHead.token.toArray)) == 1,Refusal.TargetChanged)
     }
-    def completedAt: NativeHead = f.db.transaction(c => Sql.one(c,s"SELECT complete_gen,complete_token FROM $t WHERE retired IS NOT NULL")(r => head(r.getLong(1),r.getString(2))).get)
+    def local: IO[PostgresTransferRoot.Successor] = IO.blocking {
+      val (actual,b) = installed
+      val done = observe
+      val event = f.db.transaction(c => Sql.one(c,s"SELECT complete_gen,complete_token FROM $t WHERE retired IS NOT NULL")(r => head(actual,r.getLong(1),r.getString(2))).get)
+      PostgresTransferRoot.Successor(actual,b,done,event)
+    }
     def write(): Unit = f.db.transaction(c => demand(Sql.exec(c,s"UPDATE $t SET live_gen=live_gen+1 WHERE retired IS NOT NULL") == 1,Refusal.NotReady))
   }
 
@@ -75,20 +105,19 @@ object PostgresTransferRootChild {
   val Busy = 43
   val Denied = 44
   def main(args: Array[String]): Unit = {
-    val Array(suffix,base,path,binding,freeze,instance,layout,at,action) = args: @unchecked
+    val Array(suffix,base,path,binding,freeze,instance,targetDatabase,action) = args: @unchecked
     require(suffix.matches("[0-9a-f]{32}"))
     PostgresAdapter.required()
     val initial = chronicle.Fixtures.config()
     val schema = "fence_"+suffix; val dbName = "fence_db_"+suffix
     val config = initial.copy(jdbcUrl=initial.jdbcUrl.take(initial.jdbcUrl.lastIndexOf('/')+1)+dbName,databaseUser=schema)
     val root = DiskByteFixture.Root(Path.of(base),Path.of(path)); val b = RootBinding.decode(HexFormat.of().parseHex(binding))
-    val id = TargetId(java.util.UUID.fromString(instance),"synthetic",Backend.MongoDB)
+    val id = TargetId(java.util.UUID.fromString(instance),targetDatabase,Backend.MongoDB)
     val req = FreezeRequest(FreezeId(java.util.UUID.fromString(freeze)),id,Manifest.Placement.Files(b))
     val bindings = stored.copy(placement=req.placement)
-    val frozen = Frozen(req,bindings.header(layout.toInt,b.archive,req.id,java.time.Instant.parse(at)))
     try Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
       val f = new PostgresTransferFenceFixture.Fixture(config,schema,"Behind "+suffix,db)
-      val t = new Target(f,frozen)
+      val t = new Target(f)
       def stop(): Nothing = { Runtime.getRuntime.halt(Stopped); throw new AssertionError("child did not stop") }
       if (action == "probe-source") {
         PostgresTransferRoot.source(root.location,b,db,bindings).use(_ => IO.unit).unsafeRunSync()
@@ -98,7 +127,7 @@ object PostgresTransferRootChild {
         val state = if (action == "probe-active-offline") IO.pure(empty) else IO.blocking(t.observe)
         port(root.location,b,db,state).flatMap(_.exclusively(req)(_ => IO.unit)).unsafeRunSync()
       } else if (action == "serve" || action == "probe-successor") {
-        val local = IO.blocking(PostgresTransferRoot.Successor(id,b,t.observe,t.completedAt))
+        val local = t.local
         PostgresTransferRoot.successor(root.location,b,local).use(_ => if (action == "serve") IO.blocking(t.write()) else IO.unit).unsafeRunSync()
       } else {
         val fence = current(db,bindings)
@@ -152,8 +181,8 @@ final class PostgresTransferRootTest extends munit.FunSuite {
 
   test("a hand-off receipt survives reopen as a second name for the binding inode, not just a source intent") {
     installed { (f,root,b,fence) =>
-      val frozen = run(fence.freeze(request(Manifest.Placement.Files(b))))
-      val t = new Target(f,frozen)
+      val t = new Target(f)
+      val frozen = run(fence.freeze(FreezeRequest(FreezeId(uuid()),t.install(b),Manifest.Placement.Files(b))))
       val reservation = Reservation(frozen,digest("sealed"))
       val retired = run(fence.retire(reservation,t.verify(reservation)))
       val lock = root.path.resolve(FileLayout.ServiceLock)
@@ -217,8 +246,8 @@ final class PostgresTransferRootTest extends munit.FunSuite {
 
   private def retired(body: (PostgresTransferFenceFixture.Fixture,DiskByteFixture.Root,RootBinding,PostgresTransferFence,Target,Retirement) => Unit): Unit =
     installed { (f,root,b,fence) =>
-      val frozen = run(fence.freeze(request(Manifest.Placement.Files(b))))
-      val t = new Target(f,frozen)
+      val t = new Target(f)
+      val frozen = run(fence.freeze(FreezeRequest(FreezeId(uuid()),t.install(b),Manifest.Placement.Files(b))))
       val r = Reservation(frozen,digest("retained seal")); val retired = run(fence.retire(r,t.verify(r)))
       body(f,root,b,fence,t,retired)
     }
@@ -254,7 +283,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val h = run(handoff(root,b,fence,t,r))
       authority(open(IO(PostgresTransferRoot.Successor(req.successor,b,t.observe,r.verified.verifiedHead))).use(_ => IO.unit))
       t.complete(h) // reply lost, but its event is durable
-      val local = IO.blocking(PostgresTransferRoot.Successor(req.successor,b,t.observe,t.completedAt))
+      val local = t.local
       val actual = run(local); val c = actual.standing.asInstanceOf[TargetStanding.Complete].witness
       authority(port(root.location,b,f.db,IO.blocking(t.observe)).flatMap(_.exclusively(req)(_.handoff(r))))
       authority(serving(root,b,f.db).use(_ => IO.unit))
@@ -320,7 +349,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
     }
     val p = new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString,"-cp",cp,"chronicle.storage.transfer.PostgresTransferRootChild",
       f.schema.stripPrefix("fence_"),root.base.toString,root.path.toString,HexFormat.of().formatHex(b.encode),frozen.request.id.value.toString,
-      frozen.request.successor.instance.toString,frozen.header.sourceLayout.toString,frozen.header.frozenAt.toString,action).inheritIO().start()
+      frozen.request.successor.instance.toString,frozen.request.successor.database,action).inheritIO().start()
     try { assert(p.waitFor(15,TimeUnit.SECONDS)); p.exitValue() }
     finally if (p.isAlive) { p.destroyForcibly(); assert(p.waitFor(5,TimeUnit.SECONDS)) }
   }
@@ -379,7 +408,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       assertEquals(run(portIO.flatMap(_.exclusively(frozen.request)(v => v.handoff(r).flatMap(h => IO.blocking {
         t.complete(h); child(f,root,b,frozen,"probe-successor")
       })))),PostgresTransferRootChild.Busy)
-      val local = IO.blocking(PostgresTransferRoot.Successor(r.reservation.target,b,t.observe,t.completedAt))
+      val local = t.local
       assertEquals(run(PostgresTransferRoot.successor(root.location,b,local).use(_ => IO.blocking {
         val refused = child(f,root,b,frozen,"probe-retired-offline"); t.write(); refused
       })),PostgresTransferRootChild.Denied)
