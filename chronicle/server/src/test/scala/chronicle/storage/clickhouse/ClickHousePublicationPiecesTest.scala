@@ -123,6 +123,19 @@ final class ClickHousePublicationPiecesTest extends PublicationPiecesContract(Cl
     }
   }
 
+  test("the widest tag seek exhausts a small published lineage") {
+    ClickHouseFixture { f =>
+      val config = Fixtures.config()
+      val storage = start(f, config, UnitSeam.none)
+      val (g, _, _) = seeded(storage, config, 1, flat = false)
+      storage.reading { view => ClickHousePublicationPieces.read(view, storage) { reader =>
+        val plan = reader.plan(Target.Published(g.source, g.id))
+        assertEquals(reader.tags(plan, None, Int.MaxValue), TagPage(Vector("tag"), None))
+        assertEquals(reader.tags(plan, Some("tag"), Int.MaxValue), TagPage(Vector.empty, None))
+      }}
+    }
+  }
+
   test("an oversized tag reply refuses by type even under a small wire envelope") {
     ClickHouseFixture { f =>
       val config = Fixtures.config()
