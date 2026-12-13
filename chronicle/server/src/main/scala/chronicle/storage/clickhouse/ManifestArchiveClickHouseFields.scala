@@ -129,13 +129,22 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
       finish(facts, None, hydration, admission)
     }
     def finishClauses(facts: Facts): Selection = page.route match {
-      case ClauseRoute.Clauses(clauses) if clauses.nonEmpty => finish(facts, Some(clauses), hydration, admission)
+      case ClauseRoute.Clauses(Nil) =>
+        remaining(); view.head; access
+        if (facts.words.nonEmpty || facts.candidates.nonEmpty) projection()
+        Selection(result(Nil, 0L, None, ranked = true), Map.empty)
+      case ClauseRoute.Clauses(clauses) => finish(facts, Some(clauses), hydration, admission)
       case _ => projection()
     }
   }
 
   private def countCharge(admission: ReadBudget, total: Long): Unit =
     admission.admit(JsonUtf8Size(Json.obj("total" -> Json.fromLong(total))))
+
+  private def result(rows: List[ArchiveRow], total: Long, next: Option[String], ranked: Boolean): ArchiveResult = {
+    val scope = ManifestArchiveRules.countScope(page)
+    ArchiveResult(rows, total, next, scope, Option.when(scope == ArchiveTextScope.BoundedCandidateSets)(SearchPolicy.candidatesPerLeg), ranked)
+  }
 
   private final case class Pick(head: Head, score: Int, positiveHead: Boolean, positivePiece: Boolean, clauses: Set[Int])
 
@@ -193,9 +202,7 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     val after = found.flatMap(_._1)
     val keys = if (clauses.nonEmpty) after.take(query.limit) else after
     if (clauses.isEmpty) countCharge(admission, total)
-    val rows = if (keys.isEmpty) Nil else hydrate(keys.map(_.head), admission).zip(keys).map { (row, selected) =>
-      row.copy(matchedView = ManifestArchiveRules.matchedView(row, selected.positiveHead, selected.positivePiece))
-    }
+    val rows = if (keys.isEmpty) Nil else hydrate(keys.map(_.head), admission)
     val returned = rows.take(query.limit).zip(keys)
     val next = Option.when(after.size > returned.size) {
       val (last, key) = returned.last
@@ -205,7 +212,7 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
       else if (ranked) ManifestArchiveRules.listCursor(query, reader, scorebook.value(key.score), time, id)
       else ArchivePaging.cursor(query, reader, ArchiveRows.key(query.sort, last).map(_.text), id, last.head.revision)
     }
-    val places = returned.flatMap { (row, selected) =>
+    val witnessed = returned.map { (row, selected) =>
       val id = row.head.id
       val ws = words.getOrElse(id.toString, Vector.empty).filter(w => clauses.isEmpty || selected.clauses(w.index))
       val cs = pieces.getOrElse(id.toString, Vector.empty)
@@ -232,17 +239,22 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
           if (merged.score.compareTo(scorebook.value(selected.score)) != 0) projection()
           ManifestArchiveRules.clausePlaces(cs, merged, proven.map((p, b) => (p.clause, p.id) -> b).toMap)
       }
-      ManifestArchiveRules.checkPlaces(row, chosen)
-      Option.when(chosen.nonEmpty)(id -> chosen)
-    }.toMap
-    val scope = ManifestArchiveRules.countScope(page)
-    val result = ArchiveResult(returned.map(_._1), total, next, scope,
-      Option.when(scope == ArchiveTextScope.BoundedCandidateSets)(SearchPolicy.candidatesPerLeg), ranked)
-    if (page.surface == Surface.Cards) {
-      ArchiveSearchPolicy.result(ArchiveSearchResult(result, Nil))
-      hydration.reserveDelivery(returned.iterator.flatMap((row, _) => places.getOrElse(row.head.id, Nil).iterator.map(_.ref)))
+      // Browse hides retired publications. Cards nevertheless deliver the exact bound retirement
+      // through piece(), not a missing-view error or an inferred replacement view.
+      val named = if (page.surface == Surface.Cards && selected.positivePiece && row.publishedView.isEmpty)
+        chosen.headOption.flatMap(place => hydration.retiredView(place.ref)).fold(row)(view => row.copy(publishedView = Some(view)))
+      else row
+      val matched = named.copy(matchedView = ManifestArchiveRules.matchedView(named, selected.positiveHead, selected.positivePiece))
+      ManifestArchiveRules.checkPlaces(matched, chosen)
+      matched -> chosen
     }
-    Selection(result, places)
+    val places = witnessed.collect { case (row, chosen) if chosen.nonEmpty => row.head.id -> chosen }.toMap
+    val pageResult = result(witnessed.map(_._1), total, next, ranked)
+    if (page.surface == Surface.Cards) {
+      ArchiveSearchPolicy.result(ArchiveSearchResult(pageResult, Nil))
+      hydration.reserveDelivery(witnessed.iterator.flatMap(_._2.iterator.map(_.ref)))
+    }
+    Selection(pageResult, places)
   }
 
   private def hydrate(picked: Vector[Head], admission: ReadBudget): List[ArchiveRow] = {

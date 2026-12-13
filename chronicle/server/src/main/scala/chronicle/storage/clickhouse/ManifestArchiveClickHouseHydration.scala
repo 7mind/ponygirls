@@ -164,6 +164,16 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     check()
     if (a.corpus == ValueCorpus.Heads) bindHead(a) else locate(a).bound
   }
+  /** The row projection may hide a retired publication. Only an independently bound ref
+    * can name it for error delivery by piece(). */
+  def retiredView(ref: Bound): Option[ContentView] = {
+    check()
+    val a = ref.address
+    requireProof(a.corpus == ValueCorpus.Publications && locate(a).bound == ref)
+    val at = selected(a.session, a.version, a.publication)
+    Option.when(at.retired)(at.content)
+  }
+
   /** Reserve the native body envelope for the chosen places of the page, not for the
     * lookahead or discarded witnesses. Per-delivery caller admission still happens in piece. */
   def reserveDelivery(refs: Iterator[Bound]): Unit = {
