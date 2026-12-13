@@ -76,6 +76,28 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
       slots.map(_.components.get.map(java.lang.Double.doubleToRawLongBits)))
     assertEquals(exported.pieces.map(_.chunkId), slots.map(_.chunk.id))
   }}}
+  test("the target census reads the declared population of sources and journal attempts and refuses one more") { elapsed("census limit") { ClickHouseFixture { f =>
+    import chronicle.PiecesPreparationJournal as J
+    import chronicle.storage.transfer.Refusal
+    import java.util.UUID
+    val engine = f.engine()
+    val index = new ClickHouseRetrieval(namespace, Some(chronicle.SearchUnits.profile(profile.preferred)), 1, None, RetrievalLayout.Manifest)
+    run(engine.createTables(index.tables))
+    val read = new ClickHouseTransferSearchPiecesRead(deployment, new ClickHouseTransferSearchPiecesPolicy(deployment, true), index)
+    def source(n: Int) = SrcRow.row(StoredSource(UUID.randomUUID(), "owner", s"source-$n", 1, UUID.randomUUID(), None, false))
+    def attempt(n: Int) = ClickHousePiecesJournalRows.row(J.pending(J.Key(UUID.randomUUID(), UUID.randomUUID()), 1,
+      J.Binding(J.Origin.PublishedFill, "owner", 0L, 0L, "profile", 1, UUID.randomUUID(), None, 1, None)))
+    def put(rows: Vector[ponygirls.clickhouse.Row]): Unit = rows.grouped(64).foreach(g => run(engine.write(w => g.foreach(w.put))))
+    put(Vector.tabulate(Population)(source) ++ Vector.tabulate(Population)(attempt))
+    // The Src kind has no namespace key and the journal kind is read whole: the census asks for one row more than it admits.
+    val (expected, journals) = elapsed("census at the population") { run(engine.read(v => (read.expected(v, Map.empty), read.journals(v)))) }
+    assertEquals((expected.size, journals.size), (0, Population))
+    put(Vector(source(Population)))
+    refused(Refusal.Limit)(run(engine.read(v => read.expected(v, Map.empty))))
+    assertEquals(run(engine.read(v => read.journals(v))).size, Population)
+    put(Vector(attempt(Population)))
+    refused(Refusal.Limit)(run(engine.read(v => read.journals(v))))
+  }}}
   test("one slot beyond the indivisible restore is refused before reservation") { elapsed("over-limit preflight") { ClickHouseFixture { f =>
     import chronicle.storage.transfer.*
     import chronicle.storage.transfer.Manifest.*
