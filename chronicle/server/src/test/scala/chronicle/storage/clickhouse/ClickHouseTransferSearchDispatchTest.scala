@@ -1,13 +1,13 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{ArchiveProjection, SessionProjection, UploadFixtures, EpochWriter, Uploads, Wire}
-import chronicle.api.{ContentView, SessionInfo}
+import chronicle.api.{ContentView, IngestRequest, SessionInfo}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.ImportClosure.BlockObligation
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.Engines
+import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical}
 import ponygirls.retrieval.{Incarnation, RetrievalLayout}
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.retrieval.lexical.LexicalRule
@@ -30,7 +30,17 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
   }
   private def targetWithSearch(f: ClickHouseFixture): Target = {
     val cfg = Engines.config(f.db, Engines.Units)
-    new Target(f, f.engine(), Engines.Units, families = Vector(ClickHouseTransferSearchDispatch(deployment, false, cfg, batches)))
+    val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
+    new Target(f, f.engine(), Engines.Units, families = Vector(new ClickHouseTransferArchiveImport(physical, cfg, batches),
+      ClickHouseTransferSearchDispatch(deployment, false, cfg, batches)))
+  }
+  private def parents(request: IngestRequest): Vector[Record] = {
+    val id = RevisionId(sid, 1)
+    val origin = ArchiveOrigin.Legacy(id)
+    Vector(Record.Source(sid, "owner", Uploads.sourceKey(request.source), id.revision, None, false),
+      new Record.Revision(id, UUID.randomUUID(), origin, Some(request.digest),
+        Value.SemanticJson(Wire.parse(EpochWriter.envelope(request))), None, 0, 0),
+      Record.Origin(origin, sid, None, 0, 0))
   }
   private def assertAt(code: Refusal, k: Key)(work: => Any): Unit =
     assertEquals(refused(code, Some(k.kind))(work).range, Some(rangeOf(k)))
@@ -74,13 +84,10 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
       val t = targetWithSearch(f)
       val before = run(TransferPairSupport.pristine(t.importer))
       val request = UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1))
-      val id = RevisionId(sid, 1)
-      val src = Record.Source(sid, "owner", Uploads.sourceKey(request.source), id.revision, None, false)
-      val rev = new Record.Revision(id, UUID.randomUUID(), ArchiveOrigin.Legacy(id), Some(request.digest),
-        Value.SemanticJson(Wire.parse(EpochWriter.envelope(request))), None, 0, 0)
-      val absent = new FrozenMemory(t.id, authority ++ facts ++ Vector(src, rev))
+      val archive = parents(request)
+      val absent = new FrozenMemory(t.id, authority ++ facts ++ archive)
       assertAt(Refusal.MissingLink, key(h))(absent.admit(t.importer))
-      val sealedInput = new FrozenMemory(t.id, authority ++ facts ++ Vector(h, p))
+      val sealedInput = new FrozenMemory(t.id, authority ++ facts ++ archive ++ Vector(h, p))
       val shortened = new ExportView {
         export sealedInput.{witness, requireUnchanged, validateClosure, fileWindow}
         def page(kind: Logical, after: Option[Cursor]) = sealedInput.page(kind, after).map { pg =>
@@ -139,7 +146,7 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
       val i = Record.IndexInstallation(index(sid, 1), h.incarnation, None, None, Vector("owner"), Some("owner"),
         InstallationState.Installed, projection.chunks.size, Digest.parse(progress(projection).digest), description(projection), None, LexicalRule.id, None)
       assertEquals(projection.chunks.size, PartSlots + 1)
-      val input = new FrozenMemory(t.id, authority ++ facts :+ i)
+      val input = new FrozenMemory(t.id, authority ++ facts ++ parents(large) :+ i)
       val before = run(TransferPairSupport.pristine(t.importer))
       assertAt(Refusal.Limit, key(i))(input.admit(t.importer))
       assertEquals(run(TransferPairSupport.pristine(t.importer)), before)
