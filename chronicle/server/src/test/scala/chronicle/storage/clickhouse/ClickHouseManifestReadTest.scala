@@ -358,7 +358,7 @@ final class ClickHouseManifestReadTest extends munit.FunSuite with ClickHouseCon
             s"${row.whole("read_rows")} physical rows, ${row.whole("read_bytes")} bytes, ${row.whole("marks")} marks, " +
               s"${row.whole("query_duration_ms")} ms statement, server code ${row.whole("exception_code")}"
           }.headOption.getOrElse("no query log record")
-        }.fold(err => s"no physical sample (${err.getClass.getSimpleName})", identity)
+        }.fold(err => s"no physical sample (${err.getClass.getSimpleName})", result => result)
         println(s"ClickHouse pieces reader prefix $when: $sample")
       }
       history(1, fitting)
