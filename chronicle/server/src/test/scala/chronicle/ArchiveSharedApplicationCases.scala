@@ -9,6 +9,7 @@ import io.circe.Json
 import java.util.UUID
 import org.http4s.HttpApp
 import org.http4s.client.Client
+import ponygirls.retrieval.EmbeddingManifest
 import ponygirls.storage.Store
 import scala.collection.mutable.ListBuffer
 
