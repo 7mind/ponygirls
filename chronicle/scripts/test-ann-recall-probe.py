@@ -167,7 +167,11 @@ def cluster():
     psql("CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;"
          f"ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET statement_timeout='30s'; ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET lock_timeout='35s';"
          f"ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET idle_in_transaction_session_timeout='60s'; ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET work_mem='{WORK_MEM}';"
-         f"ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET log_statement='all'; ALTER ROLE {PROBE_ROLE} IN DATABASE chronicle SET log_statement='all';")
+         f"ALTER ROLE {SERVICE_ROLE} IN DATABASE chronicle SET log_statement='all'; ALTER ROLE {PROBE_ROLE} IN DATABASE chronicle SET log_statement='all';"
+         # The read-only role has a default that a deployment's role may have and that the probe may not rest on: a
+         # float8 is given in 15 significant digits, which do not read back as the same number.
+         f"ALTER ROLE {PROBE_ROLE} IN DATABASE chronicle SET extra_float_digits=0;")
+    assert psql("SELECT current_setting('extra_float_digits'), (0.1::float8+0.2::float8)::text", user=PROBE_ROLE) == [['0', '0.3']], 'the read-only role\'s float8 output'
     return log
 
 

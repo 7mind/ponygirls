@@ -28,7 +28,9 @@
 #                   check's own ranking over its own table of what it planted to be found: for the reader under both
 #                   defaults, and for an account whose every leg is short (the exact lists then come by the probe's
 #                   ranking of the sessions' pieces, and by the read of the vector table otherwise; the probe holds
-#                   the two equal for eight queries, --verify-exact);
+#                   the two equal for eight queries, --verify-exact); the read-only role that the probe connects as
+#                   is given a float8 in 15 significant digits by default (extra_float_digits 0), which do not read
+#                   back as the same number: the distances that the probe reads may not depend on it;
 #   the gate        an after run on the unchanged archive reuses the baseline's queries and gives its values, and the
 #                   comparison finds no defect; the comparison refuses a pair of two forms and names both, and a pair
 #                   under two defaults of an owner's indexing; a run refuses a baseline of another form or space, a
