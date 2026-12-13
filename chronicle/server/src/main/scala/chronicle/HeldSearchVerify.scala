@@ -23,7 +23,8 @@ private[chronicle] object HeldSearchVerify {
     case NonAdvancingSeek, Unknown
   }
   /** HeldResolvedPrefix certifies what the port resolves at slots [0,N) and reverse legacy admission.
-    * It does not certify that the stored ranges partition that prefix (no overlap or surplus). */
+    * The reverse inventory is what the port's head enumeration returns, in stored seek-key order.
+    * This does not certify the physical seek-key binding or that the stored ranges partition the prefix. */
   enum Result {
     case OrdinaryInstalled, HeldResolvedPrefix, NoPublication
     case OrdinaryOmission(reason: PiecesPreparationJournal.Reason)
