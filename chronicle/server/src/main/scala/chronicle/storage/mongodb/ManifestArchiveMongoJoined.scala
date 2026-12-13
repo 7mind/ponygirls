@@ -18,6 +18,7 @@ private[mongodb] object ManifestArchiveMongoJoined {
     def projected(statements: Int, bytes: Long): Unit = ()
   }
   object Silent extends Observer
+  private final case class ReadEpochs(security: Long, indexing: Long)
   private val active = new ThreadLocal[Boolean]
   private val ceiling = ArchiveSearchPolicy.statementDeadlineMillis.millis
 }
@@ -47,10 +48,15 @@ private[mongodb] final class ManifestArchiveMongoJoined(storage: MongoStorage, c
       def consume(bytes: Long): Unit = { charges += bytes; () }
     }))
     def outside(): FiniteDuration = bounded(deadline.leftNanos.nanos.min(ceiling))
+    def epochs(unit: ponygirls.mongodb.ReadUnit): ReadEpochs = {
+      outside()
+      val security = Epochs.security(unit)
+      ReadEpochs(security, Epochs.indexing(unit, Some(outside())))
+    }
     try {
       active.set(true)
-      val (answer, epoch) = try storage.reading { unit =>
-        val observed = Epochs.indexing(unit, Some(outside()))
+      val (answer, observed) = try storage.reading { unit =>
+        val sampledEpochs = epochs(unit)
         val sampled = EpochSeconds.fromInstant(clock.instant())
         val thread = Thread.currentThread()
         var open = true
@@ -114,7 +120,7 @@ private[mongodb] final class ManifestArchiveMongoJoined(storage: MongoStorage, c
             }
           })
           check()
-          result -> observed
+          result -> sampledEpochs
         }} finally open = false
       } finally active.remove()
       outside()
@@ -122,9 +128,12 @@ private[mongodb] final class ManifestArchiveMongoJoined(storage: MongoStorage, c
         val amounts = charges.result()
         (if (amounts.isEmpty) List(0L) else amounts).foreach { bytes => budget.admit(bytes); outside() }
       }
-      val current = storage.reading(unit => Epochs.indexing(unit, Some(outside())))
+      // Admission runs outside the snapshot and can itself commit a revocation. Read both counters
+      // together in a fresh snapshot; an ordinary publication switch advances neither counter.
+      val current = storage.reading(epochs)
       outside()
-      Check(current == epoch, "unavailable", AccessEpochs.indexingChanged)
+      Check(current.indexing == observed.indexing, "unavailable", AccessEpochs.indexingChanged)
+      Check(current.security == observed.security, "authorization-changed", "access changed during Archive read")
       answer
     } catch {
       case e: RetrievalError => e.reason match {

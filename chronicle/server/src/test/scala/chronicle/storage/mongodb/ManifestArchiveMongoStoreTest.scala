@@ -36,6 +36,31 @@ final class ManifestArchiveMongoStoreTest extends ManifestArchiveStoreContract {
     }
   }
 
+  test("revocation during caller admission withholds shared cards") {
+    ManifestArchiveMongoFixture(Fixtures.config()) { f =>
+      val (id, chunk) = published(f, "shared", "project")
+      val group = java.util.UUID.randomUUID()
+      val invite = java.util.UUID.randomUUID()
+      f.store.mutations.mutate("a") { u => u.created(group, "Readers"); u.invited(invite, group, "b") }
+      f.store.mutations.mutate("b")(_.accepted(invite, group))
+      val index = door(f)
+      val q = query("mode:lexical copper")
+      val visible = index.planSearch("b", q, ReadBudget.unrestricted).execute("b", Nil)
+      assertEquals(visible.page.rows.map(_.head.id), List(id))
+      assertEquals(f.fetchedPieces, Vector(chunk.id))
+      var revoked = false
+      val caller = ReadBudget.admitted(new ReadAdmission {
+        def consume(bytes: Long): Unit = if (!revoked) {
+          f.store.mutations.mutate("a")(_.removed(group, "b"))
+          revoked = true
+        }
+      })
+      val refused = intercept[DomainError](index.planSearch("b", q, caller).execute("b", Nil))
+      assertEquals(refused.code, "authorization-changed")
+      assert(revoked)
+    }
+  }
+
   test("one readable head beyond the envelope refuses the entire count and id restriction") {
     ManifestArchiveMongoFixture(Fixtures.config()) { f =>
       f.backgroundHeads(ManifestArchiveMongoStatements.HeadLimit)
