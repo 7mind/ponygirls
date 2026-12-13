@@ -342,6 +342,55 @@ final class ClickHouseHeldRestorePreparationTest extends munit.FunSuite with Cli
     }
   }
 
+  check("a peer opening another life does not make the publication disappear from open") { f =>
+    val w = world(f)
+    val (first, _) = w.root(1); val (peer, _) = w.root(1)
+    val e = new Earlier(f, w)
+    val moved = new AtomicBoolean(false)
+    val seam = new UnitSeam {
+      def left(name: String): Unit = ()
+      def unit[A](name: String, work: WriteView => A): WriteView => A = raw => {
+        if (moved.compareAndSet(false, true)) e.units.writeJoined { (_, _, ix, _) =>
+          val id = peer.session.toString
+          ix.createIncarnation(id, ix.incarnation(id))(true)
+        }
+        work(raw)
+      }
+    }
+    val worker = e.lane(e.handle(f.engine(), seam))
+    assertEquals(worker.open(first.session), Outcome.Stale)
+    assert(e.point(peer.session).life.live)
+    assert(e.reopen().open(first.session).isInstanceOf[Outcome.More])
+    assertEquals(e.proof(first.session), None)
+  }
+
+  check("a named page cannot settle a lost reply once its description is retired") { f =>
+    val w = world(f); val (key, _) = w.root(1); val id = key.session
+    val e = new Earlier(f, w); val before = at(e, id, Phase.Description)
+    val lost = StorageFailure(StorageFailureClass.OutcomeUnknown, None, new IllegalStateException("description reply lost"))
+    val submissions = new AtomicInteger(0)
+    val seam = new UnitSeam {
+      def unit[A](name: String, work: WriteView => A): WriteView => A = { submissions.incrementAndGet(); work }
+      def left(name: String): Unit = {
+        val token = e.row(id).get.description.get
+        e.units.writeJoined((_, _, ix, _) => ix.abandonDescription(token))
+        throw lost
+      }
+    }
+    val worker = e.lane(e.handle(f.engine(), seam)); val prefix = slots(f)
+    val seen = intercept[StorageFailure](worker.advance(Cursor.Preparing(before.cursor), 128))
+    assert(seen eq lost)
+    assertEquals(submissions.get(), 1)
+    assertEquals(slots(f), prefix + 2L)
+    val landed = e.row(id).get; val target = landed.effective.target; val token = landed.description.get
+    assert(landed.pairs.count > 0)
+    val spec = DescriptionSpec(target.source, target.incarnation, DescriptionTarget.Install(target.version, target.expected, target.owners),
+      token.request, ManifestDescription(Vector.empty, Set.empty, true, false, None), landed.seal.pairs.count)
+    val refused = intercept[RetrievalError](e.units.writeJoined((_, _, ix, _) => ix.beginDescription(spec)))
+    assertEquals(refused.code, "stale-claim")
+    assertEquals(e.row(id), Some(landed))
+  }
+
   check("missing, same-space, ordinary omission and an occupied life need no held checkpoint") { f =>
     val w = world(f)
     val (omitted, _) = w.root(1)
