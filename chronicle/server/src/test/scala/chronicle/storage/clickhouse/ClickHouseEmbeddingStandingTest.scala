@@ -1,0 +1,127 @@
+package chronicle.storage.clickhouse
+
+import chronicle.*
+import chronicle.api.{IngestReceipt, JobState}
+import java.lang.management.ManagementFactory
+import java.util.UUID
+import ponygirls.clickhouse.{Wire as NativeWire, WireAnswer, WireRequest}
+
+final class ClickHouseEmbeddingStandingTest extends EmbeddingStandingContract(ClickHouseAdapter) {
+  import ChronicleKinds.*
+  import EmbeddingStanding.Archive
+
+  private def load: Double = ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+
+  override def beforeEach(context: BeforeEach): Unit = {
+    super.beforeEach(context)
+    println(f"standing case start (load $load%.2f): ${context.test.name}")
+  }
+  override def afterEach(context: AfterEach): Unit = {
+    println(f"standing case end (load $load%.2f): ${context.test.name}")
+    super.afterEach(context)
+  }
+
+  private def port(storage: ClickHouseStorage, config: Config): ClickHouseEmbeddingStanding =
+    new ClickHouseEmbeddingStanding(storage, IndexProfileCatalog.current(config).preferred)
+
+  protected def standing(store: ContractStore): EmbeddingStanding = port(store.archive.asInstanceOf[ClickHouseStorage], store.config)
+
+  protected def unknownPublication(store: ContractStore, session: IngestReceipt, owner: String): Unit = {
+    val storage = store.archive.asInstanceOf[ClickHouseStorage]
+    val generation = storage.session(owner, session.sessionId).view.generationId.get
+    storage.writing { view =>
+      val old = GenRow.value(view.get(Gen.name, GenRow.key(session.sessionId, generation)).get)
+      view.put(GenRow.row(old.copy(profile = unknownProfile)))
+    }
+  }
+
+  protected def snapshotStore(run: SnapshotStore => Unit): Unit = ClickHouseAdapter.withStore(Fixtures.config()) { store =>
+    val reader = store.storage
+    val writer = store.another()
+    val assembly = port(reader, store.config)
+    run(new SnapshotStore {
+      def archive: SessionArchive = reader
+      def profile: String = store.config.profile
+      def mutations: OwnerMutations = writer.mutations
+      def standing: EmbeddingStanding = assembly
+      def during[A](read: EmbeddingStanding => A)(change: => Unit): A = reader.reading { view =>
+        val (_, committed) = UploadHooks.started("clickhouse-standing-group-change")(change)
+        UploadHooks.outcome(committed)
+        read(assembly.on(view))
+      }
+    })
+  }
+
+  private case class Observation(rows: Long, bytes: Long, reply: Long)
+  private final class Meter(inner: NativeWire) extends NativeWire {
+    private var seen = Vector.empty[Observation]
+    def send(request: WireRequest): WireAnswer = {
+      val answer = inner.send(request)
+      if (ClickHouseFixture.text(request).contains("FROM standing_rows")) {
+        val summary = answer.summary.flatMap(io.circe.parser.parse(_).toOption).get.hcursor
+        def count(name: String): Long = summary.get[String](name).toOption.get.toLong
+        val sampled = Observation(count("read_rows"), count("read_bytes"), answer.body.length.toLong)
+        synchronized { seen :+= sampled }
+      }
+      answer
+    }
+
+    def measure[A](phase: String)(read: => A): A = {
+      synchronized { seen = Vector.empty }
+      val start = System.nanoTime()
+      val before = load
+      try read finally {
+        val used = synchronized { seen }
+        val elapsed = (System.nanoTime() - start) / 1e9
+        println(f"standing $phase: $elapsed%.3fs; load $before%.2f -> $load%.2f; ${used.size} statements; " +
+          s"${used.map(_.rows).sum} physical rows, ${used.map(_.bytes).sum} read bytes, ${used.map(_.reply).sum} reply bytes; " +
+          s"peak ${used.map(_.rows).maxOption.getOrElse(0L)} rows/${used.map(_.bytes).maxOption.getOrElse(0L)} bytes")
+      }
+    }
+  }
+
+  test("the admitted archive counts the complete head census and refuses the first extra head without a partial answer") { ClickHouseFixture { fixture =>
+    val config = Fixtures.config()
+    val declaration = IndexProfileCatalog.current(config)
+    val earlier = IndexProfileCatalog.current(EmbeddingSpaceCases.space(config, "standing-measured-earlier-space")).preferred
+    val setup = fixture.storage(fixture.engine(), config)
+    setup.start(ArchiveDeclaration.of(config, declaration), _ => ())
+    setup.registerProfiles(List(earlier))
+    var meter = Option.empty[Meter]
+    val reader = fixture.storage(fixture.over { inner => val wrapped = new Meter(inner); meter = Some(wrapped); wrapped }, config)
+    val standing = port(reader, config)
+    val limit = ClickHouseStandingRows.MaxHeads
+    val owner = "a"
+    val revision = 1
+    val pieces = 3
+    val zero = new UUID(0L, 0L)
+    def plant(from: Int, until: Int): Unit = setup.writing { view =>
+      (from until until).foreach { i =>
+        val id = new UUID(0L, i.toLong)
+        val generation = new UUID(1L, i.toLong)
+        val jobId = new UUID(2L, i.toLong)
+        val carriedProfile = if (i % 2 == 0) declaration.preferred.profile else earlier.profile
+        val published = StoredGeneration(id, generation, revision, carriedProfile, GenerationRows.formats.head, generation,
+          Some(0), zero, jobId, None, 1, pieces, None, retired = false, published = true)
+        view.put(SrcRow.row(StoredSource(id, owner, Wire.hash(id.toString), revision, zero, Some(published.pointer), tombstone = false)))
+        view.put(SrcByRow.row(HeadDescription(owner, id, revision, 1, None, "")))
+        view.put(GenRow.row(published))
+        if (carriedProfile == earlier.profile) JobRows.queued(view, StoredJob(jobId, id, owner, revision, declaration.preferred.profile,
+          JobState.Queued, 0L, zero, 0, None, None, None, 0, None, 0L, 0L, Some(JobWait.fromMillis(view.stamp)), Some(true), 0,
+          retryEpoch = if (i % 4 == 1) 0L else 1L))
+      }
+    }
+    plant(0, limit)
+    val expected = EmbeddingProgress(limit / 2L, limit / 4L, limit / 4L)
+    val before = setup.reading(_.head)
+    assertEquals(meter.get.measure("fit")(standing.archive), Archive(expected,
+      EmbeddingProgress(expected.embedded * pieces, expected.pending * pieces, expected.waiting * pieces)))
+    assertEquals(setup.reading(_.head), before)
+
+    plant(limit, limit + 1)
+    val after = setup.reading(_.head)
+    val refused = meter.get.measure("one over")(intercept[StorageFailure](standing.archive))
+    assertEquals((refused.failureClass, refused.state), (StorageFailureClass.UnitTooLarge, Some("standing-heads")))
+    assertEquals(setup.reading(_.head), after)
+  }}
+}
