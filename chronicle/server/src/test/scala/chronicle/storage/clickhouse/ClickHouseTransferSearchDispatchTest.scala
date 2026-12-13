@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{ArchiveProjection, SessionProjection, UploadFixtures, EpochWriter, Uploads, Wire}
+import chronicle.api.{ContentView, SessionInfo}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.ImportClosure.BlockObligation
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -127,13 +128,14 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
 
   test("one head slot beyond the measured ordinary append refuses the whole composed entrance") {
     elapsed("over-limit preflight") { ClickHouseFixture { f =>
-      import ClickHouseTransferSearchHeadsRows.{PartSlots, description, index, progress, projected}
+      import ClickHouseTransferSearchHeadsRows.{PartSlots, description, index, progress}
       val t = targetWithSearch(f)
       val request = UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1))
       val base = request.copy(metadata = request.metadata.copy(tags = Nil))
       val slots = PartSlots + 1 - ArchiveProjection.metadataValues(base.metadata, base.source).size
       val large = base.copy(metadata = base.metadata.copy(tags = List.tabulate(slots)(n => s"indexed-tag-$n")))
-      val projection = projected(sid, 1, "owner", Uploads.sourceKey(large.source), large, None, key(h))
+      val info = SessionInfo(ContentView(1, None), sid, "owner", 1, None, large.metadata, large.source, large.completion, large.redacted)
+      val projection = SessionProjection.liveHead(info, ArchiveProjection.latest(large.metadata, Iterator.empty))
       val i = Record.IndexInstallation(index(sid, 1), h.incarnation, None, None, Vector("owner"), Some("owner"),
         InstallationState.Installed, projection.chunks.size, Digest.parse(progress(projection).digest), description(projection), None, LexicalRule.id, None)
       assertEquals(projection.chunks.size, PartSlots + 1)
