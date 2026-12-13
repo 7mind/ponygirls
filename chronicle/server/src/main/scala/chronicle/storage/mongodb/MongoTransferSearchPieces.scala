@@ -41,8 +41,7 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
   def cost(r: Record, input: FrozenRecord): IO[Cost] = IO.defer {
     val at = key(r)
     r match {
-      case e: Record.IndexExpectation => admissible(e); policy.frozen(input.source, e).as(
-        if (e.live && e.installation.isEmpty) Cost(2L, 2L, 2L * HeaderBytes, HeaderBytes) else NoProduct)
+      case e: Record.IndexExpectation => admissible(e); policy.frozen(input.source, e).as(NoProduct)
       case i: Record.IndexInstallation => IO {
         admissible(i)
         val p = pairs(i.description, at)
@@ -183,12 +182,8 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
   def promote(unit: WriteUnit, view: StageView, row: Record, more: Option[Bytes]): Promotion = located(key(row)) {
     val at = key(row)
     row match {
-      case e: Record.IndexExpectation =>
+      case _: Record.IndexExpectation =>
         need(more.isEmpty, at, Refusal.InvalidCursor)
-        val index = retrieval.on(unit)
-        val terminal = e.publication.flatMap(omit(view, e.session, _))
-        if (e.live && e.installation.isEmpty && terminal.isEmpty)
-          need(index.createIncarnation(e.session.toString, Incarnation.Initial)(true) == Incarnation(e.incarnation, true), at, Refusal.ManifestMismatch)
         Promotion(None, Vector.empty)
       case i: Record.IndexInstallation => MongoRetrieval.joint(unit, Vector(retrieval), Map(namespace -> 1)) { handles =>
         val index = handles.head

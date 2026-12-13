@@ -74,6 +74,8 @@ private[mongodb] final class MongoTransferSearchPiecesRead(pieces: MongoTransfer
       need(life.live && journal.receipt.contains(J.Receipt.Installed(head.pin)) && journal.version.contains(head.pin.version), at, Refusal.ManifestMismatch)
       index(sid, current.generation.id, head.pin.version)
     }
+    val omitted = c.flatMap(_.attempt).exists(_.receipt.exists(_.isInstanceOf[J.Receipt.NotIndexed]))
+    need(life == Incarnation.Initial || pin.nonEmpty || omitted, at, Refusal.ManifestMismatch)
     val p = c.fold(IndexPolicy.Absent)(_.policy)
     val d = c.filter(_ => hasDescription(p)).map(_.desc)
     val r: Record.IndexExpectation = Record.IndexExpectation(namespace, sid, life.epoch, life.live, Some(owner), c.map(_.generation.id), c.map(_.generation.profile), p, pin, d)

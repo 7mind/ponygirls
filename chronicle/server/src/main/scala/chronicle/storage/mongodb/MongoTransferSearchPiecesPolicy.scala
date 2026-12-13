@@ -30,7 +30,7 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
   private final case class Source(owner: String, published: Option[UUID])
   private final case class Publication(profile: String, current: Boolean, count: Long)
   private final case class Census(accounts: Map[String, Boolean], preferences: MemoryAccountStorage,
-    sources: Map[UUID, Source], publications: Map[GenerationId, Publication], reasons: Map[(UUID, UUID), Omission])
+    sources: Map[UUID, Source], publications: Map[GenerationId, Publication], installations: Set[IndexId], reasons: Map[(UUID, UUID), Omission])
   private var last = Option.empty[(java.lang.ref.WeakReference[ExportView], Census)]
   private def census(view: ExportView, at: Key): IO[Census] = IO.defer {
     synchronized(last.collect { case (ref, data) if ref.get() eq view => data }) match {
@@ -41,6 +41,7 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
         val prefs = new MemoryAccountStorage(Clock.systemUTC())
         val sources = scala.collection.mutable.Map.empty[UUID, Source]
         val publications = scala.collection.mutable.Map.empty[GenerationId, Publication]
+        val installed = scala.collection.mutable.Set.empty[IndexId]
         var held = 0L
         def charge(bytes: Long): Unit = {
           held += bytes
@@ -65,12 +66,18 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
               r.lineage.fold(0L)(_.pieces))
           case _: Record.Generation => ()
           case _ => fail(at, Refusal.InvalidRecord)
+        } *> walk(Kind.IndexInstallation) {
+          case r: Record.IndexInstallation if r.id.namespace == namespace =>
+            charge(128L + utf8(r.id.version).size)
+            need(installed.add(r.id), key(r), Refusal.Duplicate)
+          case _: Record.IndexInstallation => ()
+          case _ => fail(at, Refusal.InvalidRecord)
         } *> walk(Kind.IndexOmission) {
           case r: Record.IndexOmission =>
             charge(128L)
             need(reasons.put(r.session -> r.candidate, r.reason).isEmpty, key(r), Refusal.Duplicate)
           case _ => fail(at, Refusal.InvalidRecord)
-        }).map(_ => Census(users.toMap, prefs, sources.toMap, publications.toMap, reasons.toMap)).flatTap { data => IO {
+        }).map(_ => Census(users.toMap, prefs, sources.toMap, publications.toMap, installed.toSet, reasons.toMap)).flatTap { data => IO {
           synchronized { last = Some(new java.lang.ref.WeakReference(view) -> data) }
         }}
     }
@@ -80,18 +87,20 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
     census(source, at).map { data =>
       val s = data.sources.getOrElse(r.session, fail(at, Refusal.MissingLink))
       need(r.owner.contains(s.owner) && r.publication == s.published, at, Refusal.MissingLink)
+      val omission = s.published.flatMap(g => data.reasons.get(r.session -> g))
+      // A standalone life can belong to discarded PostgreSQL preparation. Neither the archive alone
+      // nor the expectation is authority to create it as a new target incarnation.
+      need(Incarnation(r.incarnation, r.live) == Incarnation.Initial || r.installation.exists(data.installations) || omission.nonEmpty,
+        at, Refusal.UnrepresentableStaging)
       s.published match {
-        case None =>
-          need(r.policy == IndexPolicy.Absent && r.installation.isEmpty && r.profile.isEmpty && r.description.isEmpty &&
-            r.incarnation == Initial && r.live, at, Refusal.UnrepresentableStaging)
+        case None => fail(at, Refusal.UnrepresentableStaging)
         case Some(g) =>
           val pub = data.publications.getOrElse(GenerationId(r.session, g), fail(at, Refusal.MissingLink))
           val allowed = data.preferences.preference(IndexingService.Chronicle, s.owner).enabled(consent)
           val derived = decision(pub.profile, pub.current, data.accounts.getOrElse(s.owner, fail(at, Refusal.MissingLink)), allowed,
-            pub.count, data.reasons.get(r.session -> g))
+            pub.count, omission)
           need(r.profile.contains(pub.profile) && r.policy == derived, at, Refusal.ManifestMismatch)
           need(r.description.nonEmpty == hasDescription(derived), at, Refusal.ManifestMismatch)
-          need(r.incarnation == Initial || data.reasons.contains(r.session -> g), at, Refusal.UnrepresentableStaging)
       }
     }
   }
