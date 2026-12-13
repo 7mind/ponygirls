@@ -96,11 +96,10 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     case SemanticScan.Adaptive(exactScanChunks) => RetrievalChecks(exactScanChunks>=0,"config","exact-scan threshold must not be negative")
     case SemanticScan.Exact => ()
   }
-  private def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
   RetrievalChecks.text(namespace,128)
   profile.foreach(_.validate())
-  private val ns=key(namespace)
-  private def transaction(c: Connection): Unit = RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
+  private[postgres] val ns=key(namespace)
+  private[postgres] def transaction(c: Connection): Unit = RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
   private val rule=ponygirls.retrieval.lexical.LexicalRule.id
   private[postgres] val isManifest = layout==RetrievalLayout.Manifest
   private val ruleName=if(isManifest) "manifest/"+rule.name else rule.name
@@ -115,13 +114,13 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     s"EXISTS(SELECT 1 FROM pony_retrieval_$t WHERE namespace=n.ns AND lex_build IS NULL)").mkString(" OR ")
   /** Same snapshot as the read, including the absent-source case. A writer keeps a compatible marker locked
     * through its last statement; a read needs no row lock (and may be in a read-only transaction). */
-  private def guard(lock: Boolean): RetrievalPlan = {
+  private[postgres] def guard(lock: Boolean): RetrievalPlan = {
     val hold=if(lock) " FOR SHARE" else ""
     RetrievalPlan(s"""SELECT CASE WHEN r.namespace IS NULL THEN NOT ($hasData)
       ELSE r.ready AND r.name=? AND r.revision=? AND r.spec_sha256=? AND NOT ($incomplete) END AS rule_ok,r.namespace IS NOT NULL AS rule_bound FROM (VALUES (?::text)) n(ns)
       LEFT JOIN LATERAL(SELECT * FROM pony_retrieval_lex_rules WHERE namespace=n.ns$hold) r ON true""",List(ruleName,rule.revision,rule.specSha256,ns))
   }
-  private def requireRule(ok: Boolean): Unit = RetrievalChecks(ok,"config",s"lexical rule missing or incompatible in namespace $namespace; rebuild the retrieval index")
+  private[postgres] def requireRule(ok: Boolean): Unit = RetrievalChecks(ok,"config",s"lexical rule missing or incompatible in namespace $namespace; rebuild the retrieval index")
   private def checkRule(c: Connection,lock: Boolean): Unit = {
     val g=guard(lock); requireRule(one(c,g.sql,g.args*)(_.getBoolean(1)).contains(true))
   }
@@ -146,17 +145,17 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   // A correlated LIMIT 0 never requests a row from its input (including an aggregate's input). The outer
   // left join still returns the failed identity, independent of how expensive the rejected read would be.
-  private val gatedLimit="LIMIT CASE WHEN gate.rule_ok THEN NULL::bigint ELSE 0::bigint END"
+  private[postgres] val gatedLimit="LIMIT CASE WHEN gate.rule_ok THEN NULL::bigint ELSE 0::bigint END"
   /** Append control fields after the operation's columns, so its JDBC reader is unchanged. Check the marker even
     * when the operation finds no row. Writers use this for their first locking read, before changing any data. */
-  private def checkedOne[A](c: Connection,lock: Boolean,sql: String,args: Value*)(read: ResultSet => A): Option[A] = {
+  private[postgres] def checkedOne[A](c: Connection,lock: Boolean,sql: String,args: Value*)(read: ResultSet => A): Option[A] = {
     val g=guard(lock)
     one(c,s"""WITH gate AS MATERIALIZED(${g.sql}) SELECT held.*,gate.rule_ok FROM gate LEFT JOIN LATERAL
       (SELECT q.*,true AS rule_found FROM ($sql) q $gatedLimit) held ON true""",(g.args++args)*) { r =>
       requireRule(r.getBoolean("rule_ok")); Option.when(r.getBoolean("rule_found"))(read(r))
     }.flatten
   }
-  private def allowed(owners: String): String = indexing.fold("true") { (service,policy) => IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,owners) }
+  private[postgres] def allowed(owners: String): String = indexing.fold("true") { (service,policy) => IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,owners) }
   private[postgres] def manifestRead(c: Connection): ManifestRead = {
     RetrievalChecks(isManifest,"config","operation requires Manifest layout")
     new ManifestRead(c,this,ns,allowed)
@@ -185,7 +184,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     }
   }
   private def provenance(p: ChunkProvenance): String = Json.arr(Json.fromString(p.field),p.pointer.fold(Json.Null)(Json.fromString),p.start.fold(Json.Null)(Json.fromInt),p.end.fold(Json.Null)(Json.fromInt)).noSpaces
-  private def readChunk(r: ResultSet): InputChunk = {
+  private[postgres] def readChunk(r: ResultSet): InputChunk = {
     val p=io.circe.parser.parse(new String(r.getBytes("provenance"),UTF_8)).toOption.get.asArray.get
     val fields=LexicalColumns.readSegments(r.getBytes("segments"))
     InputChunk.withSegments(unkey(r.getString("chunk_id")),new String(r.getBytes("body"),UTF_8),ChunkProvenance(p(0).asString.get,p(1).asString,p(2).asNumber.flatMap(_.toInt),p(3).asNumber.flatMap(_.toInt)),fields)
@@ -489,10 +488,10 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     exec(c,"UPDATE pony_retrieval_jobs SET state='Queued',lease_until=NULL,not_before=? WHERE namespace=? AND id=?",retryAt,ns,claim.jobId)
     retryAt
   }
-  private def legacy(query: RetrievalQuery): Boolean =
+  private[postgres] def legacy(query: RetrievalQuery): Boolean =
     query.admission.isInstanceOf[Principals] && query.among.isEmpty && query.filters.forall(_.isInstanceOf[AttributeFilter.Equal])
   /** The audience matches when it holds any of the query's principals. The query's `now` is within its bounds. */
-  private def authorization(query: RetrievalQuery): (String,List[Value]) = {
+  private[postgres] def authorization(query: RetrievalQuery): (String,List[Value]) = {
     EpochSeconds.check(query.now)
     val (principals,filters)=query.legacyScope
     RetrievalChecks(filters.size<=RetrievalUnit.MaxFilters,"invalid","too many retrieval filter leaves")
@@ -502,156 +501,12 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val arguments=filters.toList.flatMap { case AttributeFilter.Equal(k,v) => List[Value](k.value,bytes(v.value)) }
     ("s.namespace=? AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?) AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"+attributes,List[Value](ns,query.includeArchived,query.now.value,ScopeSql.principals(principals))++arguments)
   }
-  /** Decided per query, from a count bounded at threshold + 1. In controlled stores hidden data cannot force ANN:
-    * `counted` is the query's scope there. The count reads no vector (a vector is stored out of line, and a test of
-    * its dimensions fetches it for every row counted). */
-  private def exactScan(c: Connection,counted: String,countedArgs: List[Value]): Boolean = scan match {
-    case SemanticScan.Exact => true
-    case SemanticScan.Adaptive(exactScanChunks) =>
-      val (scope,args)=if(controlsIndexing) (counted,countedArgs) else ("ch.namespace=?",List[Value](ns))
-      checkedOne(c,false,s"SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks ch WHERE $scope LIMIT ?) bounded",(args:+(exactScanChunks.toLong+1))*)(_.getLong(1)).exists(_<=exactScanChunks)
-  }
-  private def validText(text: String): Unit = RetrievalChecks(!text.contains('\u0000'),"invalid","invalid retrieval query")
-  private def wordProgram(text: String): LexicalProgram = {
-    validText(text)
-    new LexicalProgram(ponygirls.retrieval.lexical.LexicalRule.compileWeb(text))
-  }
-  private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
-    transaction(c)
-    RetrievalChecks(query.text.length<=RetrievalUnit.MaxQueryLength && query.offset>=0 && query.limit>=1,"invalid","invalid retrieval query")
-    val semantic=query.mode!=RetrievalMode.Lexical
-    RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
-    val scoped=Option.when(isManifest || !legacy(query))(ScopeSql.sources(ns,query.scope,false,isManifest))
-    val withScope=scoped.fold("WITH ")(p => s"WITH scoped AS MATERIALIZED(${p.sql}),")
-    val sourceTable=if(scoped.isEmpty) "pony_retrieval_sources s" else "scoped s"
-    val chunkTable=if(isManifest) "pony_retrieval_mf_read_chunks" else "pony_retrieval_chunks"
-    val headTable=if(isManifest) chunkTable else "pony_retrieval_head_chunks"
-    val generations=if(isManifest) "pony_retrieval_mf_read_generations" else "pony_retrieval_generations"
-    val headHasParked=controlsIndexing && !isManifest
-    val rankTie=if(isManifest) "rank_ordinal NULLS LAST,rank_id" else "ordinal"
-    val tieFields=if(isManifest) ",rank_ordinal,rank_id" else ""
-    val tieProjection=if(isManifest) ",CASE WHEN ch.legacy_tie THEN ch.tie_ordinal ELSE ch.ordinal END AS rank_ordinal,"+
-      s"${ManifestEncoding.chunkTieKey("ch.chunk_id")} AS rank_id" else ""
-    val (scope,scopeArgs)=if(scoped.isEmpty) authorization(query) else ("true",Nil)
-    def scopedChunks(table: String,predicate: String): String =
-      s"scoped s CROSS JOIN LATERAL(SELECT * FROM $table lookup WHERE lookup.namespace=s.namespace AND $predicate OFFSET 0) ch"
-    val headScope=if(controlsIndexing) s"$scope AND ${allowed("s.owner_keys")}" else scope
-    val (sql,args,pending)=if(!semantic) {
-      val word=wordProgram(query.text)
-      def branch(table: String, parked: Boolean): RetrievalPlan = {
-        val isHead=if(!controlsIndexing) "true" else if(parked) "s.head_parked" else "NOT s.head_parked"
-        val from=if(scoped.isEmpty) s"$table ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id"
-          else scopedChunks(table,"lookup.source_id=s.id")
-        RetrievalPlan(s"""SELECT ch.source_id COLLATE "C" AS source_id,ch.ordinal,s.version,s.head_generation AS generation,
-          NULL::text AS profile,NULL::text AS space,$parked AS parked,${word.evaluation.sql} AS score$tieProjection
-          FROM $from
-          WHERE $headScope AND $isHead AND ${word.narrow.sql}""",word.evaluation.args++scopeArgs++word.narrow.args)
-      }
-      val branches=List(branch(headTable,false))++Option.when(headHasParked)(branch("pony_retrieval_parked_chunks",true))
-      (s"${withScope}scored AS MATERIALIZED(${branches.map(_.sql).mkString(" UNION ALL ")}),sessions AS(SELECT DISTINCT ON(source_id) * FROM scored WHERE score IS NOT NULL ORDER BY source_id,score DESC,$rankTie)",
-        branches.flatMap(_.args),RetrievalPlan("SELECT 0::bigint AS n",Nil))
-    } else {
-      val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
-      val v=VectorText(Vectors.sql(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)),p.space.dimensions))
-      validText(query.text)
-      // Declared partial readiness: in-scope sources whose current head has no publication under the active profile.
-      val pending=if(isManifest) RetrievalPlan("SELECT 0::bigint AS n",Nil) else RetrievalPlan(s"SELECT count(*) AS n FROM $sourceTable WHERE $headScope AND NOT EXISTS(SELECT 1 FROM $generations g WHERE g.namespace=s.namespace AND g.id=s.published AND g.version=s.version AND g.profile=? AND ${allowed("g.owner_keys")})",scopeArgs:+p.id)
-      // The indexed version's owners may differ from the current head's, even when it still serves pending replacement.
-      val publication=if(controlsIndexing) s" AND EXISTS(SELECT 1 FROM $generations pg WHERE pg.namespace=ch.namespace AND pg.id=ch.generation AND ${allowed("pg.owner_keys")})" else ""
-      // OFFSET 0 keeps live visibility/filter checks inside the ordered index scan before LIMIT.
-      val authorized=s"(SELECT true FROM pony_retrieval_sources s WHERE s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation AND $scope$publication OFFSET 0)"
-      val advancedAdmission=if(scoped.isEmpty) "" else " AND ch.source_id IN (SELECT id FROM scoped)"
-      val publishedChunks=scopedChunks(chunkTable,"lookup.generation=s.published AND lookup.source_id=s.id")
-      val base=s"ch.namespace=? AND vector_dims(ch.embedding)=${p.space.dimensions} AND ch.profile=? AND $authorized$advancedAdmission"
-      val storedBinding=if(isManifest) s" AND ch.space=? AND vector_dims(ch.embedding)=${p.space.dimensions}" else ""
-      val storedArgs=Option.when(isManifest)(p.space.id).toList
-      val baseArgs=List[Value](ns,p.id)++scopeArgs
-      // A chunk of the profile has the profile's dimensions (`accept` takes no other vector for a job of the profile,
-      // `publish` writes a job's accepted vectors under it): the count is `base` without the test that the partial
-      // HNSW index needs, as the exact scan is.
-      val exact=query.among.nonEmpty || (if(scoped.isEmpty) exactScan(c,s"ch.namespace=? AND ch.profile=? AND $authorized",baseArgs) else scan==SemanticScan.Exact)
-      val choice=(scoped,scan) match {
-        case (Some(_),SemanticScan.Adaptive(threshold)) if query.among.isEmpty =>
-          // The bounded count and both guarded paths share the page's scoped rows and snapshot. A separate count
-          // could use revoked membership to choose the capped ANN window for a now-small corpus.
-          Some(RetrievalPlan(s"scan_choice AS MATERIALIZED(SELECT count(*)<=? AS use_exact FROM (SELECT 1 FROM $publishedChunks WHERE ch.profile=?$publication LIMIT ?) bounded),",
-            List[Value](threshold.toLong,p.id,threshold.toLong+1)))
-        case _ => None
-      }
-      if(!exact) CandidateSql.configureStatements.foreach(exec(c,_))
-      // The window keeps each authorized source's best chunk. The exact scan orders every chunk by the reranking distance,
-      // which no index serves, over the authorization join: the window is the nearest sources. The HNSW scan keeps the
-      // distinct sources among its first candidatesPerLeg*annChunksPerCandidate chunks; sources with more near chunks than
-      // that can still fill the read.
-      val originalQuery="(SELECT v FROM wanted)"
-      def exactLeg(when: String): RetrievalPlan = {
-        val from=if(scoped.isEmpty) s"$chunkTable ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation" else publishedChunks
-        RetrievalPlan(s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal$tieProjection,ch.embedding <=> $originalQuery AS distance FROM $from WHERE ch.namespace=? AND ch.profile=? AND $scope$publication$when$storedBinding""",List[Value](ns,p.id)++scopeArgs++storedArgs)
-      }
-      def approximateLeg(when: String): RetrievalPlan = {
-        val fetched=candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate
-        RetrievalPlan(s"""SELECT id,source_id,ordinal$tieFields,embedding <=> $originalQuery AS distance FROM (
-          SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal$tieProjection,ch.embedding,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS approximate
-          FROM $chunkTable ch WHERE $base$when ORDER BY approximate FETCH FIRST $fetched ROWS WITH TIES) tied
-          ORDER BY approximate,source_id,$rankTie LIMIT $fetched""",v::baseArgs)
-      }
-      val vectorLeg=if(choice.nonEmpty) {
-        val nearest=exactLeg(" AND (SELECT use_exact FROM scan_choice)")
-        val approximate=approximateLeg(" AND (SELECT NOT use_exact FROM scan_choice)")
-        RetrievalPlan(s"${nearest.sql} UNION ALL (${approximate.sql})",nearest.args++approximate.args)
-      } else if(exact) exactLeg("") else approximateLeg("")
-      // Half precision chooses what is fetched, never which fetched chunk represents its source.
-      val ann=s"wanted AS MATERIALIZED(SELECT ?::vector AS v),ann_scan AS MATERIALIZED(${vectorLeg.sql}),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal$tieFields,distance FROM ann_scan ORDER BY source_id,distance,$rankTie),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,$rankTie LIMIT $candidatesPerLeg)"
-      val program=Option.when(query.mode==RetrievalMode.Hybrid)(wordProgram(query.text))
-      val evaluation=program.fold(RetrievalPlan("0::bigint",Nil))(_.evaluation)
-      val (legs,legArgs)=program.filter(_.positive) match {
-        case Some(word) =>
-          val (from,predicate)=if(scoped.isEmpty) ("pony_retrieval_chunks ch",base)
-            else (publishedChunks,s"ch.namespace=? AND ch.profile=?$publication$storedBinding")
-          val leg=s""",matched AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal$tieProjection,${evaluation.sql} AS credit
-            FROM $from WHERE $predicate AND ${word.narrow.sql}),
-            lexical AS(SELECT id FROM matched WHERE credit>0 ORDER BY credit DESC,source_id,$rankTie LIMIT $candidatesPerLeg),
-            candidates AS(SELECT id FROM ann UNION SELECT id FROM lexical)"""
-          (leg,evaluation.args++baseArgs++storedArgs++word.narrow.args)
-        case None => (",candidates AS(SELECT id FROM ann)",Nil)
-      }
-      val ranked=s""",ranked AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,g.version,ch.generation,ch.profile,g.space,
-        coalesce(${evaluation.sql},0) AS credit,ch.embedding <=> $originalQuery AS distance$tieProjection FROM candidates w
-        JOIN $chunkTable ch ON ch.namespace=? AND ch.id=w.id JOIN $generations g ON g.namespace=ch.namespace AND g.id=ch.generation)"""
-      val k=CandidatePolicy.reciprocalRankConstant
-      val scoring=if(query.mode==RetrievalMode.Semantic) ",scored AS(SELECT *,1::float8-distance AS score FROM ranked)" else
-        s""",numbered AS(SELECT *,row_number() OVER(ORDER BY credit DESC,source_id,$rankTie) AS lr,row_number() OVER(ORDER BY distance,source_id,$rankTie) AS vr FROM ranked),
-          scored AS(SELECT *,CASE WHEN credit>0 THEN 1::float8/($k+lr) ELSE 0::float8 END + 1::float8/($k+vr) AS score FROM numbered)"""
-      (s"$withScope${choice.fold("")(_.sql)}$ann$legs$ranked$scoring,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,$rankTie)",
-        choice.toList.flatMap(_.args)++List[Value](v)++vectorLeg.args++legArgs++evaluation.args++List[Value](ns),pending)
-    }
-    // One statement: the pending count shares the snapshot of the ranked page.
-    val payload="chunk_id,body,provenance,segments"
-    val fetch=if(semantic) s"SELECT $payload FROM $chunkTable WHERE namespace=? AND id=page.id" else {
-      val where="namespace=? AND source_id=page.source_id AND ordinal=page.ordinal"
-      s"SELECT $payload FROM $headTable WHERE $where AND NOT page.parked"+
-        (if(headHasParked) s" UNION ALL SELECT $payload FROM pony_retrieval_parked_chunks WHERE $where AND page.parked" else "")
-    }
-    val fetchArgs=if(!semantic && headHasParked) List(ns,ns) else List(ns)
-    val g=guard(false)
-    val page=sql+s""",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}),gate AS MATERIALIZED(${g.sql})
-      SELECT gate.rule_ok,answer.* FROM gate LEFT JOIN LATERAL(
-        SELECT counted.total,pending.n AS pending,page.*,ch.* FROM pending CROSS JOIN (SELECT count(*) AS total FROM result_entities) counted
-        LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true
-        LEFT JOIN LATERAL($fetch) ch ON true $gatedLimit) answer ON true ORDER BY answer.score DESC,answer.source_id"""
-    RetrievalPlan(page,scoped.toList.flatMap(_.args)++args++pending.args++g.args++List[Value](query.limit,query.offset)++fetchArgs)
-  }
+  private val ordinaryPage=new PostgresOrdinaryPage(this)
+  private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan =
+    ordinaryPage.plan(c,query,vector)
   /** A query's id prefixes (`RetrievalQuery.under`) are ignored: its statement is that of the query without them. */
-  def search(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = {
-    val compiled=plan(c,query,vector)
-    val semantic=query.mode!=RetrievalMode.Lexical
-    val result=rows(c,compiled.sql,compiled.args*) { r =>
-      requireRule(r.getBoolean("rule_ok"))
-      val hit=Option(r.getString("source_id")).map { id => RetrievalHit(unkey(id),unkey(r.getString("version")),r.getString("generation"),Option(r.getString("profile")),Option(r.getString("space")),readChunk(r),r.getDouble("score")) }
-      (r.getLong("total"),r.getLong("pending"),hit)
-    }
-    RetrievalPage(result.flatMap(_._3),result.head._1,if(semantic) CountScope.CandidateWindow else CountScope.ExactMatches,if(semantic) Some(rankingLimit(query.mode)) else None,result.head._2)
-  }
+  def search(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage =
+    ordinaryPage.search(c,query,vector)
   /** Current visibility. Controlled stores should use the hit overload for delivery of pinned content. */
   def visible(c: Connection,query: RetrievalQuery,id: String): Boolean = visibleSource(c,query,id,None)
   /** Delivery-time reauthorization on a fresh snapshot, including the pinned indexed version's own policy. */
