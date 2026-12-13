@@ -1,8 +1,9 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, Claim, DomainError, PiecesSwitch, ProblemRows, PublicationPieces, Wire}
+import chronicle.{Check, Claim, DomainError, PiecesSwitch, ProblemRows, PublicationPieces, StorageFailure, StorageFailureClass, Wire}
 import chronicle.PiecesPreparationJournal.{Attempt, Key}
 import java.util.UUID
+import ponygirls.clickhouse.ClickHouseFailure
 
 /** The dark completion entry of a prepared pieces index: a terminal preparation consumed inside the publication
   * switch's own unit, on ClickHouse. Nothing selects it; the ordinary `publishProblems` does not reach it.
@@ -22,8 +23,9 @@ import java.util.UUID
   *
   * An outcome that is not known (`OutcomeUnknown`, `Unavailable`) is resolved by one fresh read of the journal, the
   * job, the source's pointer and the index in a single snapshot ([[observe]]), never by a second write
-  * (`PiecesSwitch.run`): the exact committed tuple is success, the unchanged Running tuple is `ConflictWithWriter`
-  * (the engine refuses every block of the unit once its deadline has passed), anything else stays unknown. */
+  * (`PiecesSwitch.run`). The exact committed tuple is success. An unchanged Running tuple is a retryable conflict
+  * only when the runtime proved the control unit absent. After `OutcomeUnknown`, the caller's deadline does not
+  * fence a pending block; an unchanged snapshot leaves the original failure standing. */
 private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorage, units: ClickHouseSearchUnits) {
   import ChronicleKinds.*
 
@@ -46,16 +48,23 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
         switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, prepared,
           ClickHousePiecesJournal.write(archive), pieces, chronicle.HeldOmissionReconcile.absent)(landing.live())
       }, prepared = prepared.nonEmpty))
-    }((key, number, _) => observe(claim)(key, number))
+    }((key, number, _, failure) => observe(claim)(key, number, failure))
 
   /** The fresh readback: the attempt `number` of `key`, the job when it is bound to the claim's coordinates, the
     * source's pointer, the index's life and head, in one snapshot. */
-  private def observe(claim: Claim)(key: Key, number: Int): PiecesSwitch.Observation = units.readSnapshot { (view, _, pieces, _) =>
+  private def observe(claim: Claim)(key: Key, number: Int, failure: Throwable): PiecesSwitch.Observed = units.readSnapshot { (view, _, pieces, _) =>
     val found = Reads.all(view, Vector(Job.name -> Job.key(claim.jobId), Src.name -> Src.key(claim.sessionId)))
     val source = found.rows(1).map(SrcRow.value).filterNot(_.tombstone).getOrElse(throw DomainError("internal", "publication switch source disappeared"))
     val job = found.rows(0).map(row => JobRows.value(Job, row.body)).filter(ClickHousePiecesSwitch.bound(claim, _)).map(_.state)
-    PiecesSwitch.Observation(ClickHousePiecesJournal.read(view).history(key).find(_.number == number), job, source.published.map(_.generation),
+    val tuple = PiecesSwitch.Observation(ClickHousePiecesJournal.read(view).history(key).find(_.number == number), job, source.published.map(_.generation),
       PiecesSwitch.point(pieces, key.session.toString))
+    // The native failure proves absence; the Chronicle class alone is also used by other layers.
+    val evidence = failure match {
+      case StorageFailure(StorageFailureClass.Unavailable, _, ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, _)) =>
+        PiecesSwitch.RollbackEvidence.ExcludesPendingWriter
+      case _ => PiecesSwitch.RollbackEvidence.SnapshotOnly
+    }
+    PiecesSwitch.Observed(tuple, evidence)
   }
 }
 

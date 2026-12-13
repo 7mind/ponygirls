@@ -17,6 +17,12 @@ private[chronicle] object PiecesSwitch {
   final case class IndexPoint(life: Incarnation,head: Option[ManifestHead])
   def point(index: RetrievalReads,source: String): IndexPoint = IndexPoint(index.incarnation(source),index.manifestHead(source))
   final case class Observation(attempt: Option[Attempt],job: Option[JobState],pointer: Option[UUID],index: IndexPoint)
+  /** Whether this readback excludes any later publication by the failed writer. */
+  enum RollbackEvidence {
+    case ExcludesPendingWriter, SnapshotOnly
+  }
+  final case class Observed(tuple: Observation,evidence: RollbackEvidence)
+
   def observation(key: Key,attempt: Int,journal: Journal,job: Option[JobState],pointer: Option[UUID],index: RetrievalReads): Observation =
     Observation(journal.history(key).find(_.number==attempt),job,pointer,point(index,key.session.toString))
 
@@ -120,7 +126,7 @@ private[chronicle] object PiecesSwitch {
   }
 
   /** Recovery runs outside the rolled-back (or committed) scope and never calls its write callback again. */
-  def run(write: Switch => Boolean)(observe: (Key,Int,Option[HeldRestoreJournal.Row]) => Observation): Boolean = {
+  def run(write: Switch => Boolean)(observe: (Key,Int,Option[HeldRestoreJournal.Row],Throwable) => Observed): Boolean = {
     val switch=new Switch
     try write(switch) catch {
       case _: Refused => false
@@ -129,7 +135,7 @@ private[chronicle] object PiecesSwitch {
       case NonFatal(e) if switch.pending.nonEmpty && StorageFailure.classOf(e).exists(c =>
         c==StorageFailureClass.OutcomeUnknown || c==StorageFailureClass.Unavailable) =>
         val Pending(before,point)=switch.pending.get
-        val seen=try observe(before.key,before.number,switch.restored) catch { case NonFatal(read) => if(read ne e) e.addSuppressed(read); throw e }
+        val Observed(seen,evidence)=try observe(before.key,before.number,switch.restored,e) catch { case NonFatal(read) => if(read ne e) e.addSuppressed(read); throw e }
         val current=seen.attempt.filter(a => a.copy(receipt=None)==before).flatMap(_.receipt)
         val committed=current.exists {
           case Receipt.Installed(pin) => before.state==State.Sealed && before.version.contains(pin.version) &&
@@ -138,9 +144,9 @@ private[chronicle] object PiecesSwitch {
             seen.index==IndexPoint(receipt.remaining,None)
         }
         if(committed && switch.outcome.forall(current.contains) && seen.job.contains(JobState.Complete) && seen.pointer.contains(before.key.candidate)) true
-        else if(seen.attempt.contains(before) && seen.job.contains(JobState.Running) && seen.pointer==before.binding.basis.pointer && seen.index==point)
+        else if(evidence==RollbackEvidence.ExcludesPendingWriter && seen.attempt.contains(before) && seen.job.contains(JobState.Running) && seen.pointer==before.binding.basis.pointer && seen.index==point)
           throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,e)
-        else throw e // Mixed or already superseded: do not claim success or authorize another switch.
+        else throw e // Unproven rollback, mixed or superseded: do not authorize another switch.
     }
   }
 }

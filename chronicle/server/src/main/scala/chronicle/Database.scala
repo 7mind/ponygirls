@@ -1156,7 +1156,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
           true
       }
     }
-  } { (key,attempt,held) =>
+  } { (key,attempt,held,_) =>
     db.searchUnits.observePublicationSwitch { (c,pieces) =>
       if(held.nonEmpty) Sql.exec(c,"LOCK TABLE ch_chunks,ch_search_chunks IN ACCESS SHARE MODE NOWAIT")
       // A detached connection can have sent COMMIT. Don't mistake an old MVCC snapshot for rollback while that
@@ -1176,7 +1176,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
           authorized && ChronicleIndexing.read(c,db.indexingDefaultEnabled,claim.owner).admits(claim)
         }
       }
-      seen
+      PiecesSwitch.Observed(seen,PiecesSwitch.RollbackEvidence.ExcludesPendingWriter)
     }
   }
   /** Deletes the search rows of the generations a switch of the claim's source replaced (with every generation of a
