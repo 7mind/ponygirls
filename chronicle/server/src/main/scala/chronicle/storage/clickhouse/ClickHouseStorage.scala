@@ -312,11 +312,12 @@ private[clickhouse] trait StorageUnits {
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
 final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
-  seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: Option[() => Unit]) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
+  seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: Option[() => Unit],
+  upkeepSettings: => ClickHousePiecesUpkeep.Settings) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
   with PublicationPorts with SearchPorts {
   def this(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
     seam: UnitSeam = UnitSeam.none, files: Option[ClickHouseFilePlacement.Selection] = None) =
-    this(engine, config, catalog, runtime, limits, seam, files, None)
+    this(engine, config, catalog, runtime, limits, seam, files, None, ClickHousePiecesUpkeep.Settings.production)
 
   private[clickhouse] lazy val searchUnits: Option[ClickHouseSearchUnits] = afterHeadWrite.map(_ => new ClickHouseSearchUnits(this, catalog.preferred))
   /** Dark opt-in to candidate checkpointing and the joined completion. The port still publishes legacy rows only. */
@@ -416,8 +417,8 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     more
   }, files.map(selection => () => new ClickHouseFileRecovery(this, selection.placement)))
   lazy val maintenance: chronicle.StorageMaintenance = {
-    val sweep = searchUnits.map(units => new ClickHousePiecesSweep(this, units))
-    new ClickHouseMaintenance(retiring, purged, sweep.fold(IO.unit)(_.run), () => IO.unit)
+    val indexUpkeep = searchUnits.fold(IO.unit)(units => new ClickHousePiecesUpkeep(this, units, upkeepSettings).run)
+    new ClickHouseMaintenance(retiring, purged, indexUpkeep)
       .withUploadSweep(ClickHouseUploadMaintenance.sweep(this))
   }
 
@@ -900,7 +901,12 @@ object ClickHouseStorage {
   /** Dark construction only. The caller must bind the real Manifest layout before ingest. */
   private[clickhouse] def withHeadWrites(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
     seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: () => Unit): ClickHouseStorage =
-    new ClickHouseStorage(engine, config, catalog, runtime, limits, seam, files, Some(afterHeadWrite))
+    withHeadWrites(engine, config, catalog, runtime, limits, seam, files, afterHeadWrite, ClickHousePiecesUpkeep.Settings.production)
+
+  private[clickhouse] def withHeadWrites(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
+    seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: () => Unit,
+    upkeep: => ClickHousePiecesUpkeep.Settings): ClickHouseStorage =
+    new ClickHouseStorage(engine, config, catalog, runtime, limits, seam, files, Some(afterHeadWrite), upkeep)
 
   /** One slot horizon, or ten production epoch-maintenance intervals. Mutations can rewrite large parts, so do not
     * start a collection on each logical cleanup tick. */
