@@ -4,7 +4,7 @@ import chronicle.{Check, DomainError, IndexProfileCatalog, PiecesFill, Publicati
 import com.mongodb.client.model.Filters
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.{Base64, UUID}
-import ponygirls.mongodb.{MongoFailure, Query, ReadUnit, Stored}
+import ponygirls.mongodb.{MongoFailure, Query, Stored}
 import ponygirls.retrieval.{AdmissionEdge, RetrievalChecks, RetrievalError, RetrievalReads, RetrievalUnit, UnavailableReason}
 import scala.collection.mutable.PriorityQueue
 
@@ -102,7 +102,7 @@ private[mongodb] object MongoSearchVerify {
       limit: Int, key: A => String)(decode: Stored => Option[A]): Vector[A] = {
     require(limit > 0 && limit <= SearchVerify.AdmissionRows)
     val past = after.map(key)
-    val least = PriorityQueue.empty[(String, A)](Ordering.String.on(_._1))
+    val least = PriorityQueue.empty[(String, A)](using Ordering.String.on[(String, A)](_._1))
     val query = Query.all.projected(ContentRows.only(fields*)).hinted(ContentRows.ascending).limited(AdmissionCensusRows + 1)
     var seen = 0
     native.in(collection.name).foreach(query) { doc =>
