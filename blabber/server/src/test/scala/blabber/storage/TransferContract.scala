@@ -42,7 +42,11 @@ private[blabber] object TransferPostgres {
   }
   def section: Json = descriptor
   def source: Resource[IO, (JdbcDatabase, PostgresBlabberStorage)] = opened(None)
-  def opened(history: Option[java.sql.Connection => Unit]): Resource[IO, (JdbcDatabase, PostgresBlabberStorage)] = Resource.eval(IO.blocking(descriptor)).flatMap { section =>
+  def opened(history: Option[java.sql.Connection => Unit]): Resource[IO, (JdbcDatabase, PostgresBlabberStorage)] =
+    empty.evalTap { case (db, storage) =>
+      history.fold(storage.migrate)(install => PostgresBlabberStorage.schema(db) *> db.transaction(install))
+    }
+  def empty: Resource[IO, (JdbcDatabase, PostgresBlabberStorage)] = Resource.eval(IO.blocking(descriptor)).flatMap { section =>
     val c = section.hcursor
     val config = JdbcConfig(c.get[String]("jdbcUrl").toOption.get, c.get[String]("user").toOption.get,
       Path.of(c.get[String]("passwordFile").toOption.get), ponygirls.runtime.JdbcLimits(4, 8, 5.seconds, 5.seconds, 30.seconds, 5.seconds, 30.seconds, 40.seconds))
@@ -62,7 +66,7 @@ private[blabber] object TransferPostgres {
         Sql.update(c, s"DROP TABLE IF EXISTS ${(tables ++ qualified(RetrievalTables.tables)).mkString(",")}")
         Sql.update(c, s"DROP FUNCTION IF EXISTS $schema.blabber_refuse_retired_write(),${qualified(RetrievalTables.functions).mkString(",")}")
         ()
-      }).evalTap(_ => history.fold(storage.migrate)(install => PostgresBlabberStorage.schema(db) *> db.transaction(install))).as(db -> storage)
+      }).as(db -> storage)
     }
   }
 }
