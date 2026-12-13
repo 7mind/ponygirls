@@ -228,7 +228,7 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(native: Runtim
   /** Metadata-only admission for a future importer; the prefix census is complete but it certifies no bytes. */
   def census(v: ReadView, at: ExportWitness.Target, cut: Cut): Census = inspecting(v, at, cut)(_.census)
 
-  private def slice(k: Key, extent: Extent, p: SliceProof): Array[Byte] = bytes(k) {
+  private def slice(k: Key, extent: Extent, p: ClickHouseFileRows.SliceProof): Array[Byte] = bytes(k) {
     val actual = reader.read(extent.id, p.from - extent.owner.start, p.length.toInt)
     check(k, actual.length == p.length && Sha256.fromBytes(MessageDigest.getInstance("SHA-256").digest(actual)) == p.sha,
       Refusal.InvalidBytes)
