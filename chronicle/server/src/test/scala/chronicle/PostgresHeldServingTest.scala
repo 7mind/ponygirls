@@ -8,6 +8,8 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
   override def seed(archive: SessionArchive,generation: java.util.UUID): Unit = archive.asInstanceOf[PostgresArchive].db.transaction { c =>
     assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=CASE WHEN ordinal=0 THEN NULL ELSE 37 END WHERE generation=?",generation),2)
   }
+  def tiedMessages=List("n1","n0")
+  def aggregateFence(t: Plant,change: () => Unit)=(t.door,ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit=change() }))
   def damage(archive: SessionArchive,id: java.util.UUID,wrong: Boolean): Unit = archive.asInstanceOf[PostgresArchive].db.transaction { c =>
     val sql=if(wrong) "UPDATE ch_search_chunks SET revision=revision+1 WHERE id=?" else "DELETE FROM ch_search_chunks WHERE id=?"
     assertEquals(Sql.exec(c,sql,id),1)
@@ -18,5 +20,8 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
       java.util.UUID.randomUUID().toString,t.p.row.cursor.session,t.p.row.cursor.attempt)),1)
     assertEquals(intercept[DomainError](hit(t.door)).code,"projection")
   }}
+  def claimCarried(archive: SessionArchive,id: java.util.UUID,child: java.util.UUID): Unit = archive.asInstanceOf[PostgresArchive].db.transaction { c =>
+    assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET generation=?,revision=2 WHERE id=?",child,id),1)
+  }
   def lane(archive: SessionArchive)=new PostgresHeldRestoreSwitch(archive.asInstanceOf[PostgresArchive].db)
 }
