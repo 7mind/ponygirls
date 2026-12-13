@@ -168,7 +168,9 @@ private[manure] object PostgresTransfer:
     if !found.tables.subsetOf(found.guarded) then throw TransferFailure.SourceLayout
   private def verifyVersions(c: Connection,retired: Boolean): Unit =
     if !AccountExportSql.current(c) then throw TransferFailure.SourceLayout
-    val migrations = Jdbc.rows(c,s"SELECT version,name,checksum FROM $Ledger WHERE namespace='manure' ORDER BY version") { r =>
+    // Decode only an integer version: JDBC truncates a fractional numeric one, so it would read as a declared version.
+    val migrations = Jdbc.rows(c,s"""SELECT version,name,checksum FROM $Ledger WHERE namespace='manure'
+      AND pg_catalog.pg_typeof(version)='pg_catalog.int4'::pg_catalog.regtype ORDER BY version""") { r =>
       (r.getInt(1),r.getString(2),r.getString(3))
     }
     val retirementSuffix = Option.when(retired)((Sentinel,Guard,Guard)).toList
