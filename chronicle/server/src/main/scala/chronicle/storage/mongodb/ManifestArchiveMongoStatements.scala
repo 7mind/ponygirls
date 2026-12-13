@@ -67,11 +67,7 @@ private[mongodb] final class ManifestArchiveMongoStatements(storage: MongoStorag
   import ManifestArchiveMongoStatements.*
   def within: Option[FiniteDuration] = Some(left())
   def check(): Unit = { left(); () }
-  lazy val owners: Vector[String] = {
-    val answer = Users.readable(unit, reader, within)
-    Check(answer.nonEmpty, "unauthorized", "reader disabled")
-    answer
-  }
+  lazy val owners: Vector[String] = Users.readable(unit, reader, within)
   private lazy val allowed = owners.toSet
   private val policies = mutable.Map.empty[String, Indexing]
   private val targets = mutable.Map.empty[String, Option[OwnerTarget]]

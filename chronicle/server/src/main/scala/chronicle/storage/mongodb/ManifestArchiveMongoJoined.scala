@@ -91,16 +91,19 @@ private[mongodb] final class ManifestArchiveMongoJoined(storage: MongoStorage, c
             def bind(address: Address) = operation(hydrate.bind(address))
             def piece(ref: Bound) = operation(hydrate.piece(ref))
           }
-          statements.owners // Admission comes before any count, cut or user callback.
+          val admitted = statements.owners.nonEmpty // Admission comes before any count, cut or user callback.
           val result = work(new ReadUnit {
             def fields: Fields = { check(); fieldOps }
             def hydration: Hydration = { check(); hydrateOps }
             def now: EpochSeconds = { check(); sampled }
             def remaining: ReadDeadline = ReadDeadline.Within(left())
             def members[B](request: MembersRequest, initial: B)(append: (B, MemberRef) => B): B = operation {
-              val bounded = request.copy(deadline = remaining)
-              observer.retrieval(request.scope, bounded.deadline, None)
-              (if (request.corpus == ValueCorpus.Heads) heads else pieces).members(bounded, initial)(append)
+              if (!admitted) initial
+              else {
+                val bounded = request.copy(deadline = remaining)
+                observer.retrieval(request.scope, bounded.deadline, None)
+                (if (request.corpus == ValueCorpus.Heads) heads else pieces).members(bounded, initial)(append)
+              }
             }
             def rank(request: RankRequest, ids: Option[QualifyingIds], vector: List[Double]): Ranked = operation {
               val bounded = request.copy(deadline = remaining)
@@ -108,6 +111,7 @@ private[mongodb] final class ManifestArchiveMongoJoined(storage: MongoStorage, c
               dispatch(pieces, bounded, ids, vector)
             }
             def semantic(): (StoredVector, Int) = operation {
+              Check(admitted, "unauthorized", "reader disabled")
               if (statements.indexing(reader).allowed) {
                 val known = Targets.get(unit, reader, statements.within).flatMap(t => Registry.get(unit, t.profile, statements.within))
                   .exists(registered => IndexPolicy.values.exists(_.toString == registered.policy))
