@@ -1,7 +1,6 @@
 package chronicle.storage.mongodb
 
 import chronicle.{Check, Config, DomainError, EmbeddingLedger, EmbeddingResolution, IndexProfile, IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection, Wire}
-import chronicle.storage.files.RootBinding
 import ponygirls.mongodb.{Doc, MongoEndpoint, MongoInventory, MongoLimits, MongoStore, ReadUnit, WriteUnit}
 import ponygirls.retrieval.{AdoptedManifest, Adoption, RetrievalError, RetrievalLayout}
 import ponygirls.retrieval.mongodb.{MongoManifestHistory, MongoManifestLedger, MongoManifestNamespaceBinding, MongoRetrieval, RetrievalLimits}
@@ -12,28 +11,22 @@ import scala.util.control.NonFatal
   * catalog as the joined storage. Bare startup must already have laid out the database. The caller closes this
   * handle and resolves the identity before calling `start`. This is not a selector or a proof of process readiness. */
 private[chronicle] final class MongoSearchStartup private (store: MongoStore, endpoint: MongoEndpoint, config: Config,
-    limits: Limits, seam: UnitSeam, files: MongoFilePlacement) extends AutoCloseable {
+    limits: Limits, seam: UnitSeam) extends AutoCloseable {
   private[mongodb] val catalog = IndexProfileCatalog.current(config)
   val storage: MongoStorage = MongoStorage.withSearchUnits(store, config, catalog, limits, seam,
-    MongoSearchUnits.Hooks.none, files)
+    MongoSearchUnits.Hooks.none, MongoFilePlacement.Native)
 
   def saved(): MongoSearchStartup.Saved = MongoSearchStartup.saved(store)
 
   def start(resolution: MongoSearchStartup.Resolved, report: String => Unit): MongoSearchStartup.Witness =
-    storage.startJoined(resolution, () => {
-      val observed = MongoInventory.read(endpoint, store.limits)
-      Catalogue.requireBare(observed)
-      MongoFilePlacement.rootOf(files).foreach { binding =>
-        Catalogue.requireExternal(observed)
-        MongoFilePlacement.requireSelection(observed.runtime.flatMap(_.uuid).contains(binding.archive))
-      }
-    }, () => MongoRetrieval.prepareCollections(store), report)
+    storage.startJoined(resolution, () => Catalogue.requireBare(MongoInventory.read(endpoint, store.limits)),
+      () => MongoRetrieval.prepareCollections(store), report)
 
   def reopen(resolution: MongoSearchStartup.Resolved): MongoSearchStartup.Witness =
     storage.reading(confirm(_, resolution))
 
   private[mongodb] def confirm(unit: ReadUnit, resolution: MongoSearchStartup.Resolved): MongoSearchStartup.Witness =
-    MongoSearchStartup.reopenOn(unit, resolution, catalog, MongoFilePlacement.rootOf(files))
+    MongoSearchStartup.reopenOn(unit, resolution, catalog)
 
   def close(): Unit = store.close()
 }
@@ -49,16 +42,12 @@ private[chronicle] object MongoSearchStartup {
   private[mongodb] def open(endpoint: MongoEndpoint, config: Config, runtime: MongoLimits, limits: Limits = Limits.production,
       seam: UnitSeam = UnitSeam.none): MongoSearchStartup = {
     val store = MongoStore.open(endpoint, runtime, "chronicle-search-startup")
-    try on(store, endpoint, config, limits, seam, MongoFilePlacement.Native) catch {
+    try new MongoSearchStartup(store, endpoint, config, limits, seam) catch {
       case NonFatal(error) =>
         try store.close() catch { case NonFatal(close) => error.addSuppressed(close) }
         throw error
     }
   }
-
-  private[mongodb] def on(store: MongoStore, endpoint: MongoEndpoint, config: Config, limits: Limits,
-      seam: UnitSeam, files: MongoFilePlacement): MongoSearchStartup =
-    new MongoSearchStartup(store, endpoint, config, limits, seam, files)
 
   private final case class Entry(ordinal: Long, adoption: AdoptedManifest)
 
@@ -77,13 +66,7 @@ private[chronicle] object MongoSearchStartup {
   // One receipt in the Chronicle layout collection, separate from the layout number and from the shared ledger.
   // An adoption by itself, or a historical registry row, is not evidence that joined installation committed.
   private val Receipt = "chronicle-search-installation"
-  private val FileRoot = "fileRoot"
   private val StartFirst = "run joined MongoDB search startup under this embedding identity first"
-
-  private[mongodb] def requireBareOn(unit: ReadUnit): Unit = {
-    MongoTransferJournal.guard(unit)
-    Check(Layout.held(unit).contains(Layout.Number.toString), BareLayoutRequired, StartBareFirst)
-  }
 
   /** Snapshot before asking the embedding identity provider. No collections are created, even on a fresh store. */
   def saved(store: MongoStore): Saved = store.read { unit =>
@@ -140,22 +123,15 @@ private[chronicle] object MongoSearchStartup {
       manifest(SessionProjection.headsNamespace, None))
   }
 
-  private def receipt(entry: Entry, profile: IndexProfile, root: Option[RootBinding]) = {
-    val row = Doc("_id" -> Doc.text(Receipt), "ordinal" -> Doc.long(entry.ordinal),
-      "manifest" -> Doc.text(Wire.hash(entry.adoption.manifest.json.noSpaces)), "at" -> Doc.instant(entry.adoption.adoptedAt),
-      "source" -> Doc.text(entry.adoption.source.toString), "profile" -> Doc.text(profile.profile))
-    root.fold(row)(binding => row.append(FileRoot, Doc.bytes(binding.encode)))
-  }
+  private def receipt(entry: Entry, profile: IndexProfile) = Doc("_id" -> Doc.text(Receipt), "ordinal" -> Doc.long(entry.ordinal),
+    "manifest" -> Doc.text(Wire.hash(entry.adoption.manifest.json.noSpaces)), "at" -> Doc.instant(entry.adoption.adoptedAt),
+    "source" -> Doc.text(entry.adoption.source.toString), "profile" -> Doc.text(profile.profile))
 
-  // A legacy receipt was written by the native-only entrance. In particular deleting the external binding
-  // row cannot turn a zero-session file archive into a native one.
-  private[mongodb] def installed(unit: ReadUnit, root: Option[RootBinding]): Boolean =
-    Layout.collection.in(unit).get(Receipt).exists { row =>
-      MongoFilePlacement.requireSelection(Option(row.get(FileRoot)) == root.map(binding => Doc.bytes(binding.encode)))
-      true
-    }
-
-  private def deciding(unit: ReadUnit, resolved: Resolved, profile: IndexProfile): Option[Entry] = {
+  /** The sole authoritative phase, after guarded idempotent collection preparation. Every change, including the
+    * retrieval layout, adoption and receipt, commits with the registry, owner targets and joined admission. */
+  def installing[A](unit: WriteUnit, resolved: Resolved, profile: IndexProfile)(install: => A): (A, Witness) = {
+    MongoTransferJournal.guard(unit)
+    Layout.require(unit)
     val resolution = resolved.choice
     checkProfile(resolution, profile)
     val saved = latest(unit)
@@ -165,28 +141,11 @@ private[chronicle] object MongoSearchStartup {
       case Adoption.Adopted(manifest, replaced) => replaced == resolution.saved.map(_.manifest) && !replaced.exists(_.id == manifest.id)
       case _ => false
     }), "config", "the embedding decision does not follow from the saved adoption")
-    saved
-  }
-
-  private[mongodb] def requireCurrentDecision(unit: ReadUnit, resolved: Resolved, profile: IndexProfile): Unit = {
-    deciding(unit, resolved, profile); ()
-  }
-
-  /** Every search change, including the rules, adoption and receipt, commits with the registry, owner targets
-    * and joined admission. The disk reservation, if selected, must already match this same archive. */
-  private[mongodb] def installing[A](unit: WriteUnit, resolved: Resolved, profile: IndexProfile,
-      root: Option[RootBinding])(install: => A): (A, Witness) = {
-    MongoTransferJournal.guard(unit)
-    Layout.require(unit)
-    MongoFilePlacement.requirePlacement(unit, root)
-    val _ = installed(unit, root)
-    val saved = deciding(unit, resolved, profile)
-    val resolution = resolved.choice
     compatible {
       MongoRetrieval.initialize(unit)
       MongoManifestNamespaceBinding.checkOrBind(unit, layouts(profile))
     }
-    val entry = resolution.decision match {
+    val entry = decision match {
       case Adoption.Adopted(manifest, _) =>
         val adopted = try ledger.on(unit).adopt(manifest, resolution.source, unit.now)
         catch { case error: RetrievalError => throw DomainError(error.code, error.detail) }
@@ -197,7 +156,7 @@ private[chronicle] object MongoSearchStartup {
     }
     val result = install
     val rows = Layout.collection.in(unit)
-    val expected = receipt(entry, profile, root)
+    val expected = receipt(entry, profile)
     if (!rows.get(Receipt).contains(expected)) {
       unit.admit(1L, Layout.collection.entries.toLong)
       rows.put(expected)
@@ -206,16 +165,15 @@ private[chronicle] object MongoSearchStartup {
   }
 
   /** Read-only handoff for a caller's own snapshot, not a lease for later work or an exhaustive health check. */
-  private[mongodb] def reopenOn(unit: ReadUnit, resolved: Resolved, catalog: IndexProfileCatalog, root: Option[RootBinding]): Witness = {
+  private def reopenOn(unit: ReadUnit, resolved: Resolved, catalog: IndexProfileCatalog): Witness = {
     val profile = catalog.preferred
     MongoTransferJournal.guard(unit)
     Layout.require(unit)
-    MongoFilePlacement.requirePlacement(unit, root)
     compatible(MongoManifestNamespaceBinding.requireBound(unit, layouts(profile)))
     checkProfile(resolved.choice, profile)
     val entry = resolved.entry.filter(_ => keeps(resolved.choice)).filter(latest(unit).contains)
       .getOrElse(throw DomainError("config", StartFirst))
-    Check(Layout.collection.in(unit).get(Receipt).contains(receipt(entry, profile, root)) &&
+    Check(Layout.collection.in(unit).get(Receipt).contains(receipt(entry, profile)) &&
       Registry.registering(unit, catalog.profiles).isEmpty, "config", StartFirst)
     Witness(entry.adoption, profile.profile, entry.ordinal)
   }

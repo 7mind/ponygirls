@@ -4,8 +4,6 @@ import chronicle.{DomainError, StorageFailure, StorageFailureClass}
 import chronicle.storage.files.{Candidate as _, *}
 import java.util.UUID
 import ponygirls.mongodb.{Doc, ReadUnit, Stored, WriteUnit}
-import ponygirls.mongodb.Query
-import ponygirls.retrieval.mongodb.MongoRetrieval
 import MongoExtentRows.*
 
 private[mongodb] sealed trait MongoFilePlacement {
@@ -76,37 +74,6 @@ private[mongodb] object MongoFilePlacement {
   def bindingRow(root: RootBinding): org.bson.BsonDocument = Doc("_id" -> Doc.text(BindingKey), "binding" -> Doc.bytes(root.encode))
   private def bound(r: ReadUnit): RootBinding = RootBinding.decode(Stored(bindingRows.name, bindingRows.in(r).get(BindingKey)
     .getOrElse(throw ByteFailure.Binding("Mongo file archive has no binding"))).bytes("binding"))
-
-  def binding(unit: ReadUnit): Option[RootBinding] = bindingRows.in(unit).get(BindingKey)
-    .map(row => RootBinding.decode(Stored(bindingRows.name, row).bytes("binding")))
-
-  def rootOf(placement: MongoFilePlacement): Option[RootBinding] = placement match {
-    case Native => None
-    case external: External => Some(external.root)
-  }
-
-  private lazy val NativeBytes = Vector(RawStrides.collection, UploadRows.bytes.collection)
-  private lazy val ExistingArchive = ContentPorts.collections ++ UploadRows.collections ++ PublicationPorts.collections ++
-    JobPorts.collections ++ MongoExternalFileRows.collections ++ Vector(MutationReceipts.collection, PurgedSources.queue,
-      MongoPiecesJournalDocs.collection, MongoPiecesSweepNotices.collection)
-  private def populated(unit: ReadUnit, collections: Vector[Collection]): Boolean =
-    collections.exists(_.in(unit).first(Query.all.projected(ContentRows.only("_id"))).nonEmpty)
-
-  def invalidSelection(): Nothing =
-    throw DomainError("file-placement", "the selected MongoDB file placement does not match the archive")
-
-  def requireSelection(valid: Boolean): Unit = if (!valid) invalidSelection()
-
-  def requirePlacement(unit: ReadUnit, root: Option[RootBinding]): Unit = {
-    requireSelection(binding(unit) == root)
-    if (root.isEmpty) requireSelection(!populated(unit, MongoExternalFileRows.collections))
-    else requireSelection(!populated(unit, NativeBytes :+ MongoTransferJournal.control))
-  }
-
-  def requireFreshDisk(unit: ReadUnit, reserved: Boolean): Unit = {
-    val archive = if (reserved) ExistingArchive.filterNot(_ == bindingRows) else ExistingArchive
-    requireSelection(!populated(unit, archive :+ MongoTransferJournal.control) && !MongoRetrieval.hasData(unit))
-  }
 
   def boundary[A](work: => A): A = try work catch {
     case busy: ByteFailure.Busy => throw StorageFailure(StorageFailureClass.ConflictWithWriter, Some(Ingest.OwnerState), busy)

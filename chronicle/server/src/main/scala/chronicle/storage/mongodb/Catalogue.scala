@@ -35,15 +35,6 @@ private[mongodb] object Catalogue {
   def ensureJoined(direct: Direct): Unit =
     Vector(MongoPiecesJournalDocs.collection, MongoPiecesSweepNotices.collection).foreach(c => direct.ensure(c.name, c.indexes))
 
-  def ensureExternal(direct: Direct): Unit =
-    MongoExternalFileRows.collections.foreach(c => direct.ensure(c.name, c.indexes))
-
-  def requireExternal(observed: MongoInventory.Database): Unit = {
-    val existing = observed.objects.filter(obj => obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation"))
-    val names = existing.map(_.name).toSet
-    Check(MongoExternalFileRows.collections.forall(c => names(c.name)), "migration-required", "MongoDB file extent catalogue is incomplete")
-  }
-
   /** Compare physical facts without ensuring anything. A layout row alone is not a complete bare catalogue. */
   def requireBare(observed: MongoInventory.Database): Unit = {
     def keys(document: BsonDocument) = document.entrySet().asScala.toVector
