@@ -10,6 +10,7 @@ private[chronicle] enum Refusal {
   case InvalidRecord, InvalidCursor, InvalidInterval, InvalidDensity, InvalidPosting, InvalidBytes, Duplicate, MissingLink
   case Limit, QueuePrecision, SourceLayout, LiveWork, UnrepresentableStaging, Placement, Deployment, AccountKey
   case SourceBusy, SourceChanged, TargetChanged, TargetOccupied, WrongReservation, Disabled, NotImporting, NotReady
+  case PrivateFileTail, RetiredFileRange, NamedErasePending, UnnamedErasePending
   case JournalGap, JournalDivergence, ManifestMismatch, WrongRetirement, RootAuthority, Interrupted
 }
 private[chronicle] final case class TransferFailure(code: Refusal, kind: Option[Kind] = None, range: Option[Int] = None)

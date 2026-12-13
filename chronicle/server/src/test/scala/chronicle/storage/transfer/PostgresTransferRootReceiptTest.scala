@@ -113,7 +113,7 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
       def saved = f.db.transaction(c => Sql.rows(c,"SELECT to_jsonb(o)::text FROM ch_file_objects o")(_.getString(1)))
       def veto(): Unit = {
         val prior = saved
-        val failure = intercept[TransferFailure](run(fence.freeze(asked)))
+        refuses(Refusal.UnnamedErasePending)(fence.freeze(asked))
         assertEquals(run(fence.standing),active)
         assertEquals(saved,prior)
         f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_model_minutes WHERE false"))
@@ -289,6 +289,178 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
       f.db.transaction(c => Sql.exec(c,"UPDATE ch_transfer_control SET root_receipt=?::jsonb",raw))
       refuses(Refusal.SourceLayout)(fence.rootStanding)
       assertEquals(intercept[DomainError](f.db.initialize()).code,"transfer-source-layout")
+    }
+  }
+  test("freeze never consumes private bytes, collectible tails or named tickets; readable prefixes stay readable") {
+    owned { f =>
+      f.db.initialize(); val active = run(current(f.db).standing).asInstanceOf[SourceStanding.Active]
+      DiskByteFixture.unbound { root =>
+        val b = root.reserve(active.archive); root.adopt(b)
+        val placement = Placement.Files(b); val fence = current(f.db,stored.copy(placement=placement)); val asked = request(placement)
+        Using.resource(root.openExclusive(b)) { disk =>
+          val token = WriterToken(OwnerIdentity(uuid(),OwnerScope.Epoch,uuid()),WriterGeneration(uuid()),Shard(1))
+          val data = Array[Byte](10,42,99)
+          val o = disk.withStaging(token)(disk.put(token,BoundedBlocks(data.length,None,Iterator(data))))
+          val s = token.owner.source; val epoch = token.owner.scopeId; val tail = uuid()
+          def update(sql: String,args: Sql.Param*): Unit = f.db.transaction(c => Sql.exec(c,sql,args*))
+          update("INSERT INTO ch_file_sources(source,binding) VALUES (?,decode(?,'hex'))",s,java.util.HexFormat.of().formatHex(b.encode))
+          update("INSERT INTO ch_file_epochs(source,epoch,file_index) VALUES (?,?,0)",s,epoch)
+          update("INSERT INTO ch_file_generations VALUES (?,'Epoch',?,0,?,?)",s,epoch,token.generation.value,token.shard.value)
+          update("INSERT INTO ch_file_tails VALUES (?,?,?,0,'Epoch',?,?,0,0,0,'private')",tail,s,epoch,epoch,token.generation.value)
+          def metadata = f.db.transaction(c => Vector("ch_file_sources","ch_file_tails","ch_file_objects").flatMap(t =>
+            Sql.rows(c,s"SELECT to_jsonb(o)::text FROM $t o")(_.getString(1))))
+          def veto(code: Refusal): Unit = {
+            val prior = metadata
+            refuses(code)(fence.freeze(asked)); assertEquals(run(fence.standing),active)
+            assertEquals(metadata,prior); assertEquals(disk.read(o.id,0,data.length).toList,data.toList)
+            f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_model_minutes WHERE false"))
+          }
+          veto(Refusal.PrivateFileTail) // even an empty, orphaned slot
+          update("UPDATE ch_file_tails SET frontier=?,state='retired'",o.length)
+          update("""INSERT INTO ch_file_objects(object_id,tail,generation,start_offset,length,sha256,proof,seal)
+            VALUES(decode(?,'hex'),?,?,0,?,decode(?,'hex'),decode(?,'hex'),decode(?,'hex'))""",
+            o.id.hex,tail,token.generation.value,o.length,o.sha256.hex,o.sha256.hex,digest("metadata").hex)
+          veto(Refusal.RetiredFileRange)
+          update("UPDATE ch_file_tails SET state='published'")
+          update("INSERT INTO ch_file_segments VALUES (?,?,0,0,?,?)",s,epoch,o.length,tail)
+          update("UPDATE ch_file_epochs SET published=true,frontier=?",o.length)
+          update("UPDATE ch_file_sources SET retired=true")
+          veto(Refusal.RetiredFileRange) // the tail itself never entered state 'retired'
+          update("UPDATE ch_file_sources SET retired=false")
+          update("UPDATE ch_file_objects SET ticket=gen_random_uuid()") // inconsistent named ticket still vetoes
+          veto(Refusal.NamedErasePending)
+          update("UPDATE ch_file_objects SET ticket=NULL")
+          val saved = metadata
+          val frozen = run(fence.freeze(asked)); assertEquals(run(fence.freeze(asked)),frozen)
+          assertEquals(metadata,saved); assertEquals(disk.read(o.id,0,data.length).toList,data.toList)
+        }
+      }
+    }
+  }
+  test("a server-side pending commit outlives the writer's root scope but not the freeze exclusion") {
+    owned { f =>
+      f.db.initialize(); val active = run(current(f.db).standing).asInstanceOf[SourceStanding.Active]
+      DiskByteFixture.unbound { root =>
+        val b = root.reserve(active.archive); root.adopt(b)
+        val placement = Placement.Files(b); val fence = current(f.db,stored.copy(placement=placement)); val asked = request(placement)
+        // A deferred trigger puts the server inside COMMIT (not merely paused client-side before sending it).
+        val key = uuid().getLeastSignificantBits
+        f.db.transaction { c =>
+          Sql.exec(c,s"""CREATE FUNCTION delay_commit() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN
+            PERFORM pg_advisory_xact_lock($key); RETURN NEW; END $$$$""")
+          Sql.exec(c,"CREATE CONSTRAINT TRIGGER delay_commit AFTER INSERT ON ch_file_objects DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION delay_commit()")
+        }
+        Using.resources(f.connection(),f.connection()) { (blocker,writer) =>
+          val pid = Sql.one(writer,"SELECT pg_backend_pid()")(_.getInt(1)).get
+          Sql.exec(blocker,"SELECT pg_advisory_lock(?)",key)
+          writer.setAutoCommit(false)
+          val pending = Using.resource(root.open(b)) { _ =>
+            Sql.exec(writer,"""INSERT INTO ch_file_objects(object_id,generation,reservation_binding,reservation_source,
+              reservation_scope,reservation_owner,reservation_file) VALUES(uuid_send(gen_random_uuid()),?,decode(?,'hex'),?,'Epoch',?,0)""",
+              uuid(),java.util.HexFormat.of().formatHex(b.encode),uuid(),uuid())
+            val commit = new java.util.concurrent.FutureTask[Unit](() => writer.commit()); Thread.ofPlatform().daemon().start(commit)
+            def waiting = Sql.one(blocker,"SELECT pg_backend_pid()=ANY(pg_blocking_pids(?))",pid)(_.getBoolean(1)).get
+            val until = System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            var stopped = waiting
+            while (!stopped && !commit.isDone && System.nanoTime()<until) stopped=waiting
+            assert(stopped,"server did not stop inside commit"); commit
+          }
+          Using.resource(root.openExclusive(b)) { _ =>
+            try {
+              refuses(Refusal.SourceBusy)(fence.freeze(asked)); assertEquals(run(fence.standing),active)
+            } finally Sql.exec(blocker,"SELECT pg_advisory_unlock(?)",key)
+            pending.get(5,java.util.concurrent.TimeUnit.SECONDS)
+            refuses(Refusal.UnnamedErasePending)(fence.freeze(asked)); assertEquals(run(fence.standing),active)
+          }
+        }
+      }
+    }
+  }
+  /** Inspect submission on this pool only. A fixture may delay one page inside its actual statement deadline. */
+  private def observing[A](f: PostgresTransferFenceFixture.Fixture)(inspect: (Connection,String) => String)(work: Database => A): A = {
+    val factory = new ponygirls.runtime.JdbcConnectionFactory {
+      def open(url: String, props: java.util.Properties): Connection = {
+        val c = java.sql.DriverManager.getConnection(url,props)
+        java.lang.reflect.Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,m,args) => {
+          if (m.getName == "prepareStatement") args(0) = inspect(c,args(0).toString)
+          try m.invoke(c,Option(args).getOrElse(Array.empty[Object])*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+        }).asInstanceOf[Connection]
+      }
+    }
+    Using.resource(Database.withFactory(f.config,f.db.profiles,factory))(work)
+  }
+
+  test("the locked walk reaches the last candidate among disjoint retired and unclean histories") {
+    bound { (f,b,normal) =>
+      val count = 16384
+      val hex = java.util.HexFormat.of().formatHex(b.encode)
+      f.db.transaction { c =>
+        Sql.exec(c,"""CREATE TEMP TABLE seed ON COMMIT DROP AS SELECT i,gen_random_uuid() AS source,gen_random_uuid() AS epoch,
+          gen_random_uuid() AS generation,gen_random_uuid() AS tail,i%2=0 AS retired FROM generate_series(1,?) i""",count)
+        for (start <- 1 to count by 512) {
+          val rows = s" FROM seed WHERE i BETWEEN $start AND ${start+511}"
+          Sql.exec(c,"INSERT INTO ch_file_sources SELECT source,decode(?,'hex'),retired"+rows,hex)
+          Sql.exec(c,"INSERT INTO ch_file_epochs SELECT source,epoch,0,1,true"+rows)
+          Sql.exec(c,"INSERT INTO ch_file_generations SELECT source,'Epoch',epoch,0,generation,0"+rows)
+          Sql.exec(c,"INSERT INTO ch_file_tails SELECT tail,source,epoch,0,'Epoch',epoch,generation,0,1,retired::integer,'published'"+rows)
+          Sql.exec(c,"INSERT INTO ch_file_segments SELECT source,epoch,0,0,1,tail"+rows)
+          Sql.exec(c,"""INSERT INTO ch_file_objects(object_id,tail,generation,start_offset,length,sha256,proof,seal,ticket,erased)
+            SELECT decode(md5(i::text),'hex'),tail,generation,0,1,decode(repeat('00',32),'hex'),
+              decode(repeat('00',CASE WHEN retired THEN 0 ELSE 32 END),'hex'),decode(repeat('00',32),'hex'),
+              CASE WHEN retired THEN gen_random_uuid() END,retired"""+rows)
+          Sql.exec(c,"""INSERT INTO ch_file_objects(object_id,generation,reservation_binding,reservation_source,
+            reservation_scope,reservation_owner,reservation_file,first_observed_at,ticket,erased)
+            SELECT decode(md5((-i)::text),'hex'),generation,decode(?,'hex'),source,'Epoch',epoch,0,now(),gen_random_uuid(),true"""+rows,hex)
+        }
+      }
+      val placement = Placement.Files(b); val asked = request(placement)
+      val o = s"${quote(f.schema)}.${quote("ch_file_objects")}"; val t = s"${quote(f.schema)}.${quote("ch_file_tails")}"
+      val src = s"${quote(f.schema)}.${quote("ch_file_sources")}"
+      import PostgresTransferRootObligations.{objects,tails}
+      val (lastObject,lastTail) = Using.resource(f.connection()) { c =>
+        Seq(o,t,src).foreach(table => Sql.exec(c,s"VACUUM ANALYZE $table"))
+        Sql.one(c,s"SELECT encode(object_id,'hex') FROM $o ORDER BY object_id DESC LIMIT 1")(_.getString(1)).get ->
+          Sql.one(c,s"SELECT tail FROM $t ORDER BY tail DESC LIMIT 1")(_.getObject(1,classOf[UUID])).get
+      }
+      val queries = Vector(objects(o,hex,None),objects(o,hex,Some(lastObject)),tails(t,src,hex,None),tails(t,src,hex,Some(lastTail)))
+      f.db.transaction { c =>
+        Sql.exec(c,"SET LOCAL enable_seqscan=off"); Sql.exec(c,"SET LOCAL enable_bitmapscan=off"); Sql.exec(c,"SET LOCAL enable_sort=off")
+        queries.foreach { q =>
+          val plan = Sql.rows(c,"EXPLAIN (ANALYZE,BUFFERS,COSTS OFF) "+q.sql,q.args*)(_.getString(1))
+          println(plan.mkString("\n"))
+          assert(!plan.exists(_.contains("Seq Scan")),plan.mkString("\n"))
+        }
+      }
+      val pageSql = queries.map(_.sql).toSet
+      // Only a delayed answer to the ACTUAL object page, not another operation timing out before the walk.
+      var cut = false
+      observing(f) { (c,sql) =>
+        if (!cut && pageSql(sql)) {
+          cut = true
+          Sql.exec(c,"SET LOCAL statement_timeout TO '50ms'")
+          s"WITH page AS MATERIALIZED ($sql) SELECT p.* FROM page p CROSS JOIN pg_catalog.pg_sleep(0.5)"
+        } else sql
+      } { db => refuses(Refusal.SourceBusy)(current(db,stored.copy(placement=placement)).freeze(asked)) }
+      assert(cut); assertEquals(run(normal.standing),SourceStanding.Active(b.archive))
+      f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_model_minutes WHERE false"))
+      // A late key is pending even with only nonmatching rows on every preceding page.
+      f.db.transaction(c => Sql.exec(c,"UPDATE ch_file_tails SET state='private' WHERE tail=?",lastTail))
+      refuses(Refusal.PrivateFileTail)(normal.freeze(asked))
+      f.db.transaction(c => Sql.exec(c,"UPDATE ch_file_tails SET state='published' WHERE tail=?",lastTail))
+      val submits = scala.collection.mutable.ArrayBuffer.empty[(String,Long)]
+      def trace[A](work: Database => A): A = observing(f) { (_,sql) => submits += sql -> System.nanoTime(); sql }(work)
+      val frozen = trace(db => run(current(db,stored.copy(placement=placement)).freeze(asked)))
+      val first = submits.indexWhere(_._1 == "SET LOCAL row_security TO off")
+      val last = submits.lastIndexWhere(entry => pageSql(entry._1))
+      assert(first >= 0 && last >= first && last+1 < submits.size)
+      val pages = submits.count(entry => pageSql(entry._1))
+      val ms = (submits(last+1)._2-submits(first)._2)/1000000.0
+      val walked = 3L*count
+      println(f"locked obligation check: $pages%d pages, ${last-first+1}%d statements, $walked%d driving rows, $count%d source point reads, $ms%.2f ms, ${ms*10000/walked}%.2f ms/10000 driving rows")
+      val c = run(normal.beginCancel(frozen.request.id)); val d = new NegativeTable(f,c.frozen.request.successor).disable(f.db,c)
+      val q = run(normal.recordReclaim(b,c,d)); run(normal.thaw(c,d,Some(q)))
+      submits.clear(); trace(db => run(current(db).freeze(request())))
+      assert(!submits.exists(entry => pageSql(entry._1)))
     }
   }
 }

@@ -128,6 +128,10 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
         val live = Sql.one(c,s"""SELECT EXISTS(SELECT 1 FROM ${qualified("ch_jobs")} WHERE state='Running')
           OR EXISTS(SELECT 1 FROM ${qualified("ch_uploads")} WHERE phase='Open')""")(_.getBoolean(1)).get
         check(!live,Refusal.LiveWork)
+        request.placement match {
+          case Placement.Files(binding) => PostgresTransferRootObligations.requireClear(schema.lockedSession(c,tables),binding)
+          case Placement.Store => ()
+        }
         val frozenAt = Sql.one(c,"SELECT pg_catalog.clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get
         val frozen = Frozen(request,bindings.header(layout,archive,request.id,frozenAt))
         tables.foreach { relation =>
@@ -480,6 +484,7 @@ private[chronicle] object PostgresTransferFence {
       check(all.size == content.size+2 && content.exists(_.name == Ledger),Refusal.SourceLayout)
       content
     }
+    def lockedSession(c: Connection,tables: List[Table]): ReadSession = new ReadSession(c,name,tables.map(_.name).toSet)
     def lockTables(c: Connection): List[Table] = {
       val before = tables(c)
       Sql.exec(c,s"LOCK TABLE ${before.map(t => s"ONLY ${table(t.name)}").mkString(",")} IN ACCESS EXCLUSIVE MODE")
