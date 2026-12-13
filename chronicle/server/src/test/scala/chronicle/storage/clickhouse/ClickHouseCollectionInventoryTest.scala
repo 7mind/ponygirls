@@ -257,6 +257,15 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
   }}
 
   private object TransferRun extends ClickHouseTransferFixtureData {
+    def completeAuthority(fixture: ClickHouseFixture, engine: ClickHouseEngine): Reservation = {
+      val target = new Target(fixture, engine, Engines.Units)
+      val source = new FrozenMemory(target.id, authority)
+      run(target.importer.reserve(source.admit(target.importer)))
+      val verified = verify(target.importer, source)
+      run(target.importer.complete(verified, retire(verified), None))
+      source.reservation
+    }
+
     def reserve(fixture: ClickHouseFixture, engine: ClickHouseEngine): (Reservation, EmbeddingSpaceDescriptor) = {
       import chronicle.storage.transfer.Manifest.{Record, Value}
       val current = profile.preferred
@@ -314,6 +323,19 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     val corrupt = control(fixture)
     assertEquals(intercept[Refused](read.unsafeRunSync()).reason, Reason.TransferStanding)
     assertEquals(control(fixture), corrupt)
+  }}
+
+  test("an authority-only transfer with no retained widths still has both transfer tables") { ClickHouseFixture { fixture =>
+    import ClickHouseTransferRows.{AuthorityTable, FamilyTable}
+    val engine = fixture.engine()
+    val r = TransferRun.completeAuthority(fixture, engine)
+    prepare(fixture, engine)
+    val before = head(fixture) -> control(fixture)
+    val found = inventory(fixture, engine, Placement.Store).read.unsafeRunSync()
+    assertEquals(found.target, r.target)
+    assertEquals(found.imported, Some(r.id))
+    assertEquals(found.staged.filter(t => t == AuthorityTable || t == FamilyTable), List(AuthorityTable, FamilyTable))
+    assertEquals(head(fixture) -> control(fixture), before)
   }}
 
   test("the importer's run identity body is not an input of the completed archive inventory") { ClickHouseFixture { fixture =>
