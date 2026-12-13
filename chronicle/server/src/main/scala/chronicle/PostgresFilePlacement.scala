@@ -50,7 +50,8 @@ private[chronicle] object PostgresFilePlacement {
         c.commit()
         active
       } catch { case error: Throwable =>
-        try c.rollback() catch { case NonFatal(rollback) => error.addSuppressed(rollback) }
+        // A rollback whose reply is lost aborts the session here, whatever the primary failure was.
+        try lockStatement(c)(c.rollback()) catch { case NonFatal(rollback) => error.addSuppressed(rollback) }
         throw error
       } finally if(!c.isClosed) c.setAutoCommit(true)
     }
