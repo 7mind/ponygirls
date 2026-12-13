@@ -17,7 +17,7 @@ final class MongoCommandEndpointTest extends ServerSuite {
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private val limits = MongoLimits.production
 
-  database.test("default opener creates only genesis and a resume cannot adopt a replacement incarnation") { db =>
+  database.test("genesis opens; a saved reservation with a foreign collection is not a checked reopen") { db =>
     val config = Product.config()
     val adoption = AdoptedManifest(EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding), None), ManifestSource.Declared, Instant.EPOCH)
     val trusted = authority(config, adoption)
@@ -36,18 +36,19 @@ final class MongoCommandEndpointTest extends ServerSuite {
     val deployment = MongoTransfer.Deployment(Set(header.sourceLayout), header.deployment, header.accountKeyIdentity,
       header.adoption, header.policy, trusted.declaration.users, trusted.keyId, trusted.defaultIndexing.enabled, trusted.declaration.profiles)
     val seed = Fixtures.Seed(header, Vector(Record.Epochs(1, 1)), Map.empty)
-    val reserved = run(Fixtures.memory(seed, Fixtures.Options()).use { pair =>
+    run(Fixtures.memory(seed, Fixtures.Options()).use { pair =>
       MongoTransfer.open(db.endpoint, limits, deployment, bounds).use { importer => for {
         _ <- pair.source.freeze(frozen.request)
         manifest <- pair.source.exporting(bounds)(ExportView.scan(_, bounds))
         admission <- pair.source.exporting(bounds)(importer.preflight(Reservation(frozen, manifest.root), manifest, _))
         standing <- importer.reserve(admission)
-      } yield standing }
+        _ <- IO(assert(standing.isInstanceOf[TargetStanding.Reserved]))
+      } yield () }
     })
+    assertEquals(intercept[TransferFailure](run(seen(resumed))).code, Refusal.NotReady)
+    db.create("unrelated", com.mongodb.client.model.Collation.builder().locale("simple").build())
     val before = MongoInventory.read(db.endpoint, limits)
-    val opened = run(seen(resumed))
-    assertEquals(opened.standing, reserved)
-    assertEquals(opened.identity, empty.identity)
+    assertEquals(intercept[TransferFailure](run(seen(resumed))).code, Refusal.NotReady)
     val after = MongoInventory.read(db.endpoint, limits)
     assertEquals(after.headRows, before.headRows)
     assertEquals(after.objects.map(_.name).sorted, before.objects.map(_.name).sorted)

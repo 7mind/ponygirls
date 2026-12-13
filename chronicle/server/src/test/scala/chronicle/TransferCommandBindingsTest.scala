@@ -122,13 +122,20 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
         frozen <- new PostgresTransferFence(f.db, before.authority.bindings).freeze(request)
         _ <- before.recheckFrozen(frozen, request)
         reopened <- read(spec(Json.fromFields(raw.asObject.get.toIterable.toList.reverse), id, "resume"))
-        _ <- IO(assertEquals(reopened.observed, SourceStanding.Frozen(frozen)))
+        _ <- IO(assert(reopened.observed == SourceStanding.Frozen(frozen)))
         _ <- IO {
           val disabled = put(raw, "indexing", Json.obj("defaultEnabled" -> Json.False))
           refusal(Refusal.Deployment)(read(spec(disabled, id, "resume")))
           val users = raw.hcursor.downField("users").focus.get.asArray.get
           val promoted = put(users.head, "admin", Json.True) +: users.tail
-          refusal(Refusal.Deployment)(read(spec(put(raw, "users", Json.arr(promoted*)), id, "resume")))
+          val roleChanged = put(raw, "users", Json.arr(promoted*))
+          refusal(Refusal.Deployment)(read(spec(roleChanged, id, "resume")))
+          val keyFile = Files.createFile(dir.resolve("totp-key"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+          try {
+            Files.writeString(keyFile, ponygirls.auth.Secrets.generate())
+            val withKey = put(roleChanged, "accounts", Json.obj("enabled" -> Json.True, "keyFile" -> Json.fromString(keyFile.toString)))
+            refusal(Refusal.AccountKey)(read(spec(withKey, id, "resume")))
+          } finally Files.delete(keyFile)
           val embedding = raw.hcursor.downField("embedding").focus.get
           refusal(Refusal.Deployment)(read(spec(put(raw, "embedding", put(embedding, "revision", Json.fromString("other"))), id, "resume")))
           refusal(Refusal.SourceChanged)(read(spec(raw, FreezeId(archive()), "resume")))

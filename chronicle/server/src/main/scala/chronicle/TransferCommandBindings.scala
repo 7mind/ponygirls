@@ -44,9 +44,17 @@ private[chronicle] object TransferCommandBindings {
       isolate(session.connection, session.schema)
       verifyStored(session.connection, session.table, authority)
     })
+
+    private[TransferCommandBindings] def reader(scratch: Path, bounds: Bounds): StoreExport = {
+      val source = new PostgresTransferExport(fence, scratch, authority.declaration.profiles,
+        authority.defaultIndexing.enabled, bounds, bounds, None)
+      new StoreExport {
+        def exporting[A](requested: Bounds)(work: ExportView => IO[A]): IO[A] = source.exporting(requested)(work)
+      }
+    }
   }
   final class Opened private[TransferCommandBindings] (val source: Source, val target: ObservedTarget,
-    val request: FreezeRequest, val scratch: Path, val mode: Mode) {
+    val request: FreezeRequest, val scratch: Path, val mode: Mode, val sourceReader: StoreExport) {
     def recheckFrozen(frozen: Frozen): IO[Unit] = source.recheckFrozen(frozen, request)
   }
 
@@ -125,7 +133,8 @@ private[chronicle] object TransferCommandBindings {
         new ClickHouseCommandEndpoint.Request(endpoint, wait, native, from.authority.defaultIndexing))
     }
     _ <- Resource.eval(IO(checkPair(spec.invocation.mode, from.observed, to.standing)))
-  } yield new Opened(from, to, FreezeRequest(spec.invocation.id, to.identity, Placement.Store), scratch, spec.invocation.mode))
+  } yield new Opened(from, to, FreezeRequest(spec.invocation.id, to.identity, Placement.Store), scratch, spec.invocation.mode,
+    from.reader(scratch, native.bounds)))
     .adaptError { case e: Invalid => e; case e: TransferFailure => e; case NonFatal(_) => TransferFailure(Refusal.Interrupted) }
 
   private def checkPair(mode: Mode, source: SourceStanding, target: TargetStanding): Unit = (mode, source, target) match {

@@ -40,10 +40,10 @@ private[chronicle] object MongoCommandEndpoint {
         _ <- IO {
           if (opened != id || identity(before).exists(_ != id)) throw TransferFailure(Refusal.TargetChanged)
         }
+        // `standing` has no reservation inventory proof; `journal` is not that proof either. Do not
+        // call reserve to obtain one: on a concurrent loss of the reservation it has a write path.
         _ <- standing match {
-          case TargetStanding.Reserved(r, progress) => importer.journal(r).flatMap { now => IO {
-            if (now != progress) throw TransferFailure(Refusal.TargetChanged)
-          } }
+          case _: TargetStanding.Reserved => IO.raiseError(TransferFailure(Refusal.NotReady))
           case _ => IO.unit
         }
       } yield seen))
