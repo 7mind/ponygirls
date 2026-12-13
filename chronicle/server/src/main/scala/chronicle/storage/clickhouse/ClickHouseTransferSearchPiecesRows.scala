@@ -197,22 +197,20 @@ private[clickhouse] object ClickHouseTransferSearchPiecesRows {
     Description.apply)(d => (d.eligible, d.archived, d.expiresAt, d.audience, d.pairCount, d.attributes, d.digest))
   private given Codec[IndexBinding] = Codec.forProduct10("revision", "binding", "target", "indexing", "previous", "run", "fence", "count", "digest", "checked")(
     IndexBinding.apply)(b => (b.revision, b.revisionBinding, b.targetEpoch, b.indexingEpoch, b.previous, b.resumed, b.fence, b.appended, b.appendedDigest, b.checked))
-  private val expectCodec = Codec.forProduct9("ns", "session", "epoch", "live", "owner", "publication", "profile", "policy", "install")(
-    (ns: String, s: UUID, e: Long, l: Boolean, o: Option[String], g: Option[UUID], p: Option[String], policy: IndexPolicy, i: Option[IndexId]) =>
-      Record.IndexExpectation(ns, s, e, l, o, g, p, policy, i, None))(e => (e.namespace, e.session, e.incarnation, e.live, e.owner, e.publication, e.profile, e.policy, e.installation))
-  private val installCodec = Codec.forProduct11("id", "epoch", "profile", "space", "owners", "owner", "state", "count", "digest", "description", "binding")(
-    (id: IndexId, e: Long, p: Option[String], s: Option[String], os: Vector[String], o: Option[String], st: InstallationState,
-      n: Int, d: Digest, desc: Description, b: Option[IndexBinding]) => Record.IndexInstallation(id, e, p, s, os, o, st, n, d, desc, b, LexicalRule.id, None))(
-    i => (i.id, i.incarnation, i.profile, i.space, i.owners, i.admissionOwner, i.state, i.pieceCount, i.projectionDigest, i.description, i.binding))
+  private val expectCodec = Codec.forProduct10("ns", "session", "epoch", "live", "owner", "publication", "profile", "policy", "install", "desc")(
+    new Record.IndexExpectation(_, _, _, _, _, _, _, _, _, _))(
+    e => (e.namespace, e.session, e.incarnation, e.live, e.owner, e.publication, e.profile, e.policy, e.installation, e.description))
+  private val installCodec = Codec.forProduct12("id", "epoch", "profile", "space", "owners", "owner", "state", "count", "digest", "description", "binding", "form")(
+    new Record.IndexInstallation(_, _, _, _, _, _, _, _, _, _, _, LexicalRule.id, _))(
+    i => (i.id, i.incarnation, i.profile, i.space, i.owners, i.admissionOwner, i.state, i.pieceCount, i.projectionDigest, i.description, i.binding, i.vectorForm))
   private val pieceCodec = Codec.forProduct10("install", "slot", "id", "piece", "rank", "legacy", "bits", "body", "segments", "postings")(
-    (i: IndexId, s: Int, id: String, p: Option[PieceId], r: Option[Int], l: Boolean, b: VectorBits, body: Value, seg: Value, post: PostingEvidence) =>
-      Record.IndexPiece(i, s, id, p, r, l, b, body, nativeProvenance, seg, post))(
+    new Record.IndexPiece(_, _, _, _, _, _, _, _, nativeProvenance, _, _))(
     p => (p.installation, p.slot, p.id, p.piece, p.rank, p.legacyTie, p.vector, p.body, p.segments, p.postings))
   def stage(row: Record): NativeRow = {
     admissible(row)
     val (doc, ids) = row match {
-      case r: Record.IndexExpectation => expectCodec(r).deepMerge(Json.obj("desc" -> summon[Encoder[Option[Description]]].apply(r.description))) -> Vector.empty
-      case r: Record.IndexInstallation => installCodec(r).deepMerge(Json.obj("form" -> summon[Encoder[Option[HeldVectorForm]]].apply(r.vectorForm))) ->
+      case r: Record.IndexExpectation => expectCodec(r) -> Vector.empty
+      case r: Record.IndexInstallation => installCodec(r) ->
         Vector(NativeIdentity("pieces-import-head", r.id.session.toString))
       case r: Record.IndexPiece => pieceCodec(r) -> Vector(NativeIdentity("pieces-import-slot", s"${ClickHouseTransferStage.id(installation(r.installation))}/${r.slot}"))
       case r: Record.IndexOmission => ClickHouseTransferSearchOmissions.stage(r) -> Vector(NativeIdentity("pieces-import-head", r.session.toString))
@@ -224,8 +222,8 @@ private[clickhouse] object ClickHouseTransferSearchPiecesRows {
     val k = Key(kind, prefix)
     def read[A](r: Decoder.Result[A]): A = r.getOrElse(refuse(k, Refusal.InvalidBytes))
     val row = kind match {
-      case Logical.IndexExpectation => read(expectCodec.decodeJson(native)).copy(description = read(native.hcursor.get[Option[Description]]("desc")))
-      case Logical.IndexInstallation => read(installCodec.decodeJson(native)).copy(vectorForm = read(native.hcursor.get[Option[HeldVectorForm]]("form")))
+      case Logical.IndexExpectation => read(expectCodec.decodeJson(native))
+      case Logical.IndexInstallation => read(installCodec.decodeJson(native))
       case Logical.IndexPiece => read(pieceCodec.decodeJson(native))
       case Logical.IndexOmission => ClickHouseTransferSearchOmissions.restore(native)
       case _ => refuse(k, Refusal.InvalidRecord)

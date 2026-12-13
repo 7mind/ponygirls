@@ -199,6 +199,17 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
                   val swap = "arrayMap((term,n) -> if(n=1,'substituted',term),terms,arrayEnumerate(terms))"
                   Resource.make(replace(swap))(_ => replace(row)).use(_ => refusedInverse(reopened))
                 }
+                _ <- {
+                  val engine = f.engine()
+                  val kind = chunkTable.named.head.kind
+                  val address = new String(receipts.head.collectorReference.toArray, java.nio.charset.StandardCharsets.UTF_8).stripPrefix(kind + ":")
+                  engine.read(_.get(kind, address).get).flatMap { row =>
+                    val (prefix, from) = address.splitAt(address.lastIndexOf('/') + 1)
+                    val suffix = String.format(java.util.Locale.ROOT, s"%0${from.length}d", java.lang.Integer.valueOf(install.pieceCount))
+                    val tail = row.copy(key = prefix + suffix, columns = row.columns.copy(n1 = install.pieceCount, n2 = 1L))
+                    Resource.make(engine.write(_.put(tail)))(_ => engine.write(_.delete(tail.kind, tail.key))).use(_ => refusedInverse(reopened))
+                  }
+                }
               } yield ()
             }
             v <- open(false).use(Pair.verify(_, slice, bounds))

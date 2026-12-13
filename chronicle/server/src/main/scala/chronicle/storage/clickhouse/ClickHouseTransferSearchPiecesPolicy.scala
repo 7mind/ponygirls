@@ -67,7 +67,7 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPolicy(declaration
     val p = exact(view, Key(Logical.Profile, Vector(Part.Text(g.profile))), at).asInstanceOf[Record.Profile]
     val s = exact(view, Key(Logical.Space, Vector(Part.Text(p.space))), at).asInstanceOf[Record.Space]
     val embedding = EmbeddingSpace.verified(s.id, json(view, s, ValueField.Descriptor, s.descriptor, at))
-    val m = ManifestMode.Vectors(RetrievalProfile(embedding, SessionProjection.retrievalPolicy), form(i.vectorForm.get))
+    val m: ManifestMode.Vectors = ManifestMode.Vectors(RetrievalProfile(embedding, SessionProjection.retrievalPolicy), form(i.vectorForm.get))
     need(i.profile.contains(m.profile.id) && i.space.contains(embedding.id) && s.width == embedding.dimensions, at, Refusal.ManifestMismatch)
     m
   }

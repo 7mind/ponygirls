@@ -115,7 +115,7 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
       a.description.contains(DescriptionToken(namespace, h.source, h.incarnation, a.request)) && i.expected.isEmpty && i.carryParent.isEmpty &&
       h.owners == Set(c.s.owner) && i.form == mode.form && i.pairCount == a.pairs && a.pairs == d.pairCount &&
       i.pairDigest == pairDigest(pairs(d, at)) && i.digest == h.digest && a.appended == expected && a.checked == h.chunkCount, at, Refusal.ManifestMismatch)
-    val row = Record.IndexInstallation(id, h.incarnation.epoch, Some(mode.profile.id), Some(mode.profile.space.id), h.owners.toVector,
+    val row = new Record.IndexInstallation(id, h.incarnation.epoch, Some(mode.profile.id), Some(mode.profile.space.id), h.owners.toVector,
       h.admissionOwner, installationState(c.decision), h.chunkCount, Digest.parse(h.digest), d, Some(IndexBinding(
         RevisionId(session, a.binding.revision), a.binding.revisionBinding, a.binding.targetEpoch, a.binding.indexingEpoch,
         None, run, fence, a.appended.next, Some(Digest.parse(a.appended.digest)), a.checked)), ponygirls.retrieval.lexical.LexicalRule.id, Some(form(i.form)))
