@@ -62,8 +62,17 @@ final class ClickHouseEmbeddingStandingTest extends EmbeddingStandingContract(Cl
 
     val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 24 * 1024))
     val standing = port(fixture.storage(engine, config, limits), config)
-    assertEquals(intercept[DomainError](standing.status("a", UUID.randomUUID())).code, "not-found")
-    assertEquals(intercept[DomainError](standing.status("a", kept.sessionId)).code, "not-found")
+    def answer(session: UUID): String = intercept[Throwable](standing.status("a", session)) match {
+      case refusal: StorageFailure => s"${refusal.failureClass}/${refusal.state}"
+      case error: DomainError => error.code
+      case other => throw other
+    }
+    val absent = answer(UUID.randomUUID())
+    assertEquals(answer(kept.sessionId), absent)
+    // The budget must bite: with a normal one both are the plain not-found.
+    assertNotEquals(absent, "not-found")
+    val roomy = port(setup, config)
+    assertEquals(intercept[DomainError](roomy.status("a", kept.sessionId)).code, "not-found")
   }}
 
   private case class Observation(rows: Long, bytes: Long, reply: Long)

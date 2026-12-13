@@ -47,9 +47,12 @@ private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseS
     def status(reader: String, session: UUID): ArchiveStatus = {
       val native = rows
       if (!Keys.fits(reader)) noSession()
-      val source = native.source(session).getOrElse(noSession())
-      val endpoints = Vector(reader, source.owner).distinct
-      if (native.enabled(endpoints).size != endpoints.size || (reader != source.owner && !native.shares(reader, source.owner))) noSession()
+      // An absent head and a head the reader may not read take the same reads in the same order up to the answer,
+      // so no result, refusal or type tells them apart: the owner is compared only after the census of peers.
+      val found = native.source(session)
+      if (native.enabled(Vector(reader)).isEmpty) noSession()
+      val peers = if (found.exists(_.owner == reader)) Vector.empty else native.enabled(native.peers(reader))
+      val source = found.filter(head => head.owner == reader || peers.contains(head.owner)).getOrElse(noSession())
       val job = native.targets(Vector(source.owner)).get(source.owner).flatMap(profile => native.jobs(Vector(source), profile).get(session))
       val preference = native.indexing(Vector(source.owner))(source.owner)
       effective(job.map(value => value.state -> value.indexingEpoch), preference.allowed, preference.epoch)
