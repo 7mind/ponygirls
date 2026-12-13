@@ -22,6 +22,16 @@ private[chronicle] object PostgresTransferClosureSearch {
     *  - an `installed` flag flipped to true on an abandoned, collected version of a real Chronicle generation: what
     *    survives cannot tell it from a replaced installation. The product reads a historical registry row only when
     *    the same version is begun again (`ManifestWrite.beginAttempt`), where it refuses with a conflict.
+    *  - the predecessor a child declares: it is compared with the one Chronicle recorded (`expected_version` and
+    *    `carry_parent_pin` of the preparation row that installed it) by VERSION only, and only while that row
+    *    survives; the evidence exposes no native token of Chronicle's pin, so the declared token is authenticated by
+    *    the registry row of that version alone. The journal row of a replaced publication is prunable at any time
+    *    (`PostgresPiecesSweep.seed`, `PostgresPiecesPreparation.removePrunable`) while the index still holds its
+    *    stage: then the child's own registry row (installed flag, same token) is the only stored fact that tells it
+    *    from abandoned scratch, and a child that declares another installed predecessor whose stage was collected is
+    *    not detected. The child's own ranges, parts and pieces are still proved in every case;
+    *  - the donor of a retired child of an ENDED epoch: the detached chain deletes registry rows apart from the
+    *    stage chain, so a receipted append can outlive its donor's registry row; it is collectable residue.
     * The part set is capped at `MaxParts` distinct parts a namespace; the second form takes a smaller cap. */
   def check(fence: PostgresTransferFence, frozen: Frozen, prepared: PostgresTransferPreparation, root: Option[RootBorrow],
     bounds: Bounds, catalog: IndexProfileCatalog, defaultIndexing: Boolean): IO[Unit] =
