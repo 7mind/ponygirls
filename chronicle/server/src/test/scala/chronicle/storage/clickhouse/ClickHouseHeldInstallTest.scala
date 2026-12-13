@@ -103,6 +103,9 @@ final class ClickHouseHeldInstallTest extends munit.FunSuite with ClickHouseCont
         Engines.await(repeat)
         assert(!result.isDone)
         pace.advance(limits.duration - (pace.nanos() - start).nanos)
+        // Finish the transport wait without delivering its bytes. The manual clock is now at
+        // the production deadline; every repeat still fails locally before it reaches the server.
+        discard.countDown()
         val answer = UploadHooks.outcome(result)
         assertEquals((e.row(id), e.status(t), e.point(id), slots(f)), before)
         assertEquals(server.send(original).status, 200)
@@ -114,5 +117,70 @@ final class ClickHouseHeldInstallTest extends munit.FunSuite with ClickHouseCont
       } finally discard.countDown()
     }}.unsafeRunSync()
     assert(same.get(), "the engine offered a second logical block, not a byte-for-byte repeat")
+  }
+
+  check("a committed install with a lost reply is confirmed once from a fresh snapshot") { f =>
+    val w = world(f); val (key, _) = w.root(1); val e = new Earlier(f, w)
+    val id = key.session; val h = e.seal(id)
+    val lost = StorageFailure(StorageFailureClass.OutcomeUnknown, None, new java.io.IOException("install reply lost"))
+    val invocations = new AtomicInteger(0)
+    val seam = new UnitSeam {
+      def unit[A](name: String, work: WriteView => A): WriteView => A = raw => {
+        if (name == ClickHouseHeldRestoreSwitch.Install) invocations.incrementAndGet()
+        work(raw)
+      }
+      def left(name: String): Unit = if (name == ClickHouseHeldRestoreSwitch.Install) throw lost
+    }
+    val before = slots(f)
+    val receipt = new HeldRestoreSwitch(e.lane(e.handle(f.engine(), seam))).install(h)
+    assertEquals(e.row(id).flatMap(_.receipt), Some(receipt))
+    assertEquals(e.point(id), PiecesSwitch.IndexPoint(receipt.life, Some(receipt.head)))
+    assertEquals(e.status(h.token.stage).installed, Some(receipt.head.pin))
+    assertEquals(slots(f), before + 1)
+    assertEquals(invocations.get(), 1)
+  }
+
+  check("replay refuses a substituted token, a metadata-only change and a recreated life without writing") { f =>
+    val w = world(f); val (key, _) = w.root(1); val e = new Earlier(f, w)
+    val id = key.session; val h = e.seal(id)
+    val lane = new HeldRestoreSwitch(e.lane()); val receipt = lane.install(h)
+    val substituted = h.copy(token = RestoreToken(h.token.stage.copy(id = UUID.randomUUID().toString)))
+    val before = slots(f)
+    assertEquals(intercept[DomainError](lane.install(substituted)).code, "conflict")
+    assertEquals(slots(f), before)
+
+    e.units.writeJoined { (_, _, ix, _) =>
+      val current = ix.manifestRecords(None, 1).head.description
+      ix.describeManifest(id.toString, receipt.head, current.copy(attributes = Vector.empty))
+    }
+    val refreshed = e.point(id)
+    assertEquals(refreshed.head.map(_.pin), Some(receipt.head.pin))
+    assertNotEquals(refreshed.head, Some(receipt.head))
+    val changed = slots(f)
+    assertEquals(intercept[DomainError](lane.install(h)).code, "stale-publication")
+    assertEquals(slots(f), changed)
+
+    e.units.writeJoined((_, _, ix, _) => ix.purgeManifest(id.toString, receipt.life))
+    e.units.writeJoined((_, _, ix, _) => ix.createIncarnation(id.toString, ix.incarnation(id.toString))(true))
+    val reopened = e.point(id); val after = slots(f)
+    assert(reopened.life.live && reopened.life != receipt.life)
+    assertEquals(reopened.head, None)
+    assertEquals(intercept[DomainError](lane.install(h)).code, "stale-publication")
+    assertEquals((e.point(id), slots(f)), (reopened, after))
+  }
+
+  check("an undersized commit block refuses a valid sealed install whole") { f =>
+    val w = world(f); val (key, _) = w.root(1); val e = new Earlier(f, w)
+    val id = key.session; val h = e.seal(id); val token = h.token.stage
+    val before = (e.point(id), e.status(token), e.row(id), slots(f))
+    // The head, installed-version marker and receipt need three control versions, plus the header.
+    val (engine, limits) = f.configured(c => c.copy(units = c.units.copy(rows = 3)))
+    val small = e.lane(f.storage(engine, e.config, limits))
+    val err = intercept[RuntimeException](new HeldRestoreSwitch(small).install(h))
+    assertEquals(StorageFailure.classOf(err), Some(StorageFailureClass.UnitTooLarge))
+    assertEquals((e.point(id), e.status(token), e.row(id), slots(f)), before)
+    val receipt = new HeldRestoreSwitch(e.lane()).install(h)
+    assertEquals(e.point(id).head, Some(receipt.head))
+    assertEquals(slots(f), before._4 + 1)
   }
 }
