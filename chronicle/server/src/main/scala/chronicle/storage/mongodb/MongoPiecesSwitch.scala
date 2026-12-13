@@ -22,14 +22,16 @@ private[mongodb] final class MongoPiecesSwitch(storage: ClaimUnits, search: Mong
             val key = Key(claim.sessionId, call.generation)
             val basis = PublicationPieces.Basis(source.published.map(_.generation), Some(MongoPublicationPieces.stageIdentity(call)))
             SearchNative.writing(unit, scope) { native =>
+              // Enlist before install can poison the scope. A caught refusal still reaches the final lease check
+              // and the enclosing scope aborts both the switch and its notice.
+              source.published.foreach { old =>
+                MongoPiecesSweepNotices.enqueue(native, PruneKey(source.id, Some(old.generation)))
+              }
               hooks.install(() => scope.mutate {
                 switching.install(claim, key, basis, generation.pieces, prepared, MongoPiecesJournal.write(native), pieces, chronicle.HeldOmissionReconcile.absent) {
                   MongoPiecesPreparation.live(storage, unit, claim, call)
                 }
               })
-              source.published.foreach { old =>
-                MongoPiecesSweepNotices.enqueue(native, PruneKey(source.id, Some(old.generation)))
-              }
             }
           }, () => hooks.beforeComplete(unit))
       }
