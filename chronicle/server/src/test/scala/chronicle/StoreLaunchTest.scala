@@ -263,27 +263,25 @@ final class StoreLaunchTest extends munit.FunSuite {
           fixture.faulted=fired.get.flatMap(IO.raiseError[Nothing]).onError { case _ => finishRead.complete(()).void }
         }
         _ <- DarkStoreProcess.serve[Roots](path,fixture.module,true,watch,_ => IO.unit).use { running =>
-          Resource.fromAutoCloseable(IO(HttpClient.newHttpClient())).use { client =>
-            val port=running.address.getPort
-            IO.blocking {
-              val reply=client.send(loginRequest(port),HttpResponse.BodyHandlers.discarding())
-              assertEquals(reply.statusCode(),200)
-              reply.headers().firstValue("Set-Cookie").orElseThrow().takeWhile(_!=';')
-            }.flatMap { cookie =>
-              // Use the configured Host with the ephemeral listener's actual TCP port.
-              Resource.fromAutoCloseable(IO(new Socket)).use { socket =>
-                val request=s"GET /api/raw/${UUID.randomUUID()} HTTP/1.1\r\nHost: ${URI.create(config.allowedOrigin).getAuthority}\r\nCookie: $cookie\r\nConnection: close\r\n\r\n"
-                val send=IO.blocking {
-                  socket.connect(running.address)
-                  socket.getOutputStream.write(request.getBytes(java.nio.charset.StandardCharsets.US_ASCII))
-                }
-                (send *> reading.get *> fired.complete(fatal) *> running.ended.flatMap {
-                  case Outcome.Errored(error) => IO(assert(error eq fatal))
-                  case other => IO(fail(s"expected a store failure, got $other"))
-                } *> closed(running.address) *> IO(released(fixture))).guarantee(finishRead.complete(()).void)
+          val signedIn=Resource.fromAutoCloseable(IO(HttpClient.newHttpClient())).use { client => IO.blocking {
+            val reply=client.send(loginRequest(running.address.getPort),HttpResponse.BodyHandlers.discarding())
+            assertEquals(reply.statusCode(),200)
+            reply.headers().firstValue("Set-Cookie").orElseThrow().takeWhile(_!=';')
+          }}
+          signedIn.flatMap { cookie =>
+            // Use the configured Host with the ephemeral listener's actual TCP port.
+            Resource.fromAutoCloseable(IO(new Socket)).use { socket =>
+              val request=s"GET /api/raw/${UUID.randomUUID()} HTTP/1.1\r\nHost: ${URI.create(config.allowedOrigin).getAuthority}\r\nCookie: $cookie\r\nConnection: close\r\n\r\n"
+              val send=IO.blocking {
+                socket.connect(running.address)
+                socket.getOutputStream.write(request.getBytes(java.nio.charset.StandardCharsets.US_ASCII))
               }
+              (send *> reading.get *> fired.complete(fatal) *> finishRead.get).guarantee(finishRead.complete(()).void)
             }
-          }
+          } *> running.ended.flatMap {
+            case Outcome.Errored(error) => IO(assert(error eq fatal))
+            case other => IO(fail(s"expected a store failure, got $other"))
+          } *> closed(running.address) *> IO(released(fixture))
         }
       } yield ())
     }
