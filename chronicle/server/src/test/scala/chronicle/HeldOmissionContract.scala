@@ -41,4 +41,32 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     val last=Key(id,f.archive.session(Owner,id).view.generationId.get)
     f.readTransition((j,i,_,_) => assertEquals(j.latest(last).get.receipt,i.manifestHead(id.toString).map(h => Receipt.Installed(h.pin))))
   }}
+  for(fault <- List("missing receipt","birth","life","metadata")) test(s"$fault cannot authorize withdrawal of restored pieces") { plant { (f,a,c,h) =>
+    val id=c.sessionId; val l=lane(a); val receipt=new HeldRestoreSwitch(l).install(h)
+    l.preparation.unit(id,false) { scope =>
+      val r=scope.journal.current.get
+      val altered=fault match {
+        case "missing receipt" => h.row
+        case "birth" =>
+          val b=r.seal.binding; val changed=r.copy(seal=r.seal.copy(binding=b.copy(source=b.source.copy(firstRevision=UUID.randomUUID()))))
+          changed.copy(receipt=Some(changed.installed(receipt.life,receipt.head)))
+        case "life" => r.copy(receipt=Some(r.installed(receipt.life.copy(epoch=receipt.life.epoch+1),receipt.head)))
+        case _ => r.copy(receipt=Some(r.installed(receipt.life,receipt.head.copy(metadataRevision=UUID.randomUUID().toString))))
+      }
+      scope.journal.save(altered)
+    }
+    val before=l.read(id,None)(_.journal.current)
+    val error=intercept[StorageFailure](omitted(f,a,c)); assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
+    assertEquals(l.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString))),(before,Some(receipt.head)))
+    assertEquals(f.archive.session(Owner,id).view.generationId,Some(receipt.binding.source.generation)); assertEquals(f.transitionJob(c.jobId).state,JobState.Running)
+  }}
+  test("an ordinary omission winning before installation leaves the earlier handoff stale") { plant { (f,a,c,h) =>
+    assert(omitted(f,a,c)); val l=lane(a)
+    assertEquals(intercept[DomainError](new HeldRestoreSwitch(l).install(h)).code,"stale-publication")
+    val key=Key(c.sessionId,f.archive.session(Owner,c.sessionId).view.generationId.get)
+    f.readTransition { (j,i,_,_) =>
+      assertEquals(j.latest(key).get.receipt,Some(Receipt.NotIndexed(None,h.token.stage.incarnation)))
+      assertEquals(i.manifestHead(c.sessionId.toString),None)
+    }
+  }}
 }
