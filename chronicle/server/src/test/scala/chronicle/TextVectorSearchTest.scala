@@ -143,7 +143,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     entries
   }
 
-  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning reads the registry of the spaces and sets the index's scan before its first leg; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place between the list's two page statements and its number, one") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
+  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning sends before its first leg two reads of the registry of the spaces and each setting of the index's scan once; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place between the list's two page statements and its number, one") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
     (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
@@ -175,16 +175,15 @@ final class TextVectorSearchTest extends munit.FunSuite {
       def is(built: String): String => Boolean = { val whole=PieceStatements.text(built); _==whole }
       def begins(built: String): String => Boolean = { val head=PieceStatements.text(built); _.startsWith(head) }
       val settings: List[Kind]=CandidateSql.configureStatements.map(setting => is(setting) -> "scan")
-      /** What `read` sent of the statements of [[ofVectors]], in the order sent, each with its kind; the settings
-        * of the scan that follow one another are one entry, and so are the reads of the registry. */
+      /** What `read` sent of the statements of [[ofVectors]], every one of them, in the order sent, each with its
+        * kind: a read of the registry and a setting of the scan are an entry each, as often as they are sent. */
       def sent(known: List[Kind])(read: => Any): List[(String,String)] = {
         recorded.taken()
         val _=read
-        val all=recorded.taken().map(PieceStatements.text).filter(ofVectors).map { statement =>
+        recorded.taken().map(PieceStatements.text).filter(ofVectors).map { statement =>
           (known++settings).collectFirst { case (told,kind) if told(statement) => kind }
             .getOrElse(if(statement.contains(registry)) "space" else if(statement.contains(scanSettings)) "scan" else unnamed) -> statement
         }
-        all.foldLeft(List.empty[(String,String)])((kept,one) => if(Set("scan","space")(one._1) && kept.headOption.exists(_._1==one._1)) kept else one::kept).reverse
       }
       /** Holds the kinds of what `read` sent, in their order. A failure shows the beginning of each statement
         * beside its kind: the texts are no part of what is compared. */
@@ -216,8 +215,18 @@ final class TextVectorSearchTest extends munit.FunSuite {
         (is(module.count(admission,vectors).sql) -> "count") :: passes ++ ways
       }
       def found(result: SearchResult,total: Int): Unit = assertEquals(result.total,total)
-      // What a read by meaning sends before its first leg: the reads of the registry, then the scan's settings.
-      val first=List("space","scan")
+      // What a read by meaning sends before its first leg, every statement of it, for a reader whose own indexing
+      // is on (IndexProfiles.semantic, then SemanticLeg.configure):
+      //  - two reads of the registry of the spaces. The first is of the reader's own target with the descriptor of
+      //    its space: the line `OwnerTargets.read(c,reader,false)` of IndexProfiles.semantic, which a reader whose
+      //    own indexing is on reaches. The second is of the configured space's row: the line
+      //    `StoredVector.ofDescribed(c,embedding.id,…)` of IndexProfiles.semantic, one read that verifies the
+      //    space's descriptor and gives the stored form of its vectors ("it sends no statement more for the
+      //    form", StoredVector.ofDescribed);
+      //  - the settings of the index's scan, each once: those that the product holds as a list
+      //    (CandidateSql.configureStatements, which SearchPolicy.configure sends), and after them one more, the
+      //    first pass's bound of the entries that the scan visits, SemanticLeg.configure's own statement.
+      val first=List.fill(2)("space")++List.fill(CandidateSql.configureStatements.size+1)("scan")
       // A walk that came back short, then the count and the exact ranking.
       val short=List("Index","count","Exact")
       val (byMeaning,worded,wordless)=(asked("",SearchMode.Semantic,none),asked("needle",SearchMode.Hybrid,none),asked("",SearchMode.Hybrid,none))
