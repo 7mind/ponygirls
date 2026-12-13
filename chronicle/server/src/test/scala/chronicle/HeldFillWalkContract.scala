@@ -48,18 +48,19 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
   }
   for(stop <- List("proof","description","append","seal")) test(s"reopens the durable $stop checkpoint without a process cursor") {
     fixture { f =>
-      val (id,_)=publish(f,4); val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      val n=if(stop=="append") 129 else 4
+      val (id,_)=publish(f,n); val a=f.startTransitionProfile(next)._1; val l=lane(a)
       val writer=new HeldRestoreWriter(l.switch.preparation)
       var out=writer.open(id)
       def reached=out match {
         case HeldRestorePreparation.Outcome.More(HeldRestorePreparation.Cursor.Proof(at)) => stop=="proof" && at.sequence>0
         case HeldRestorePreparation.Outcome.More(HeldRestorePreparation.Cursor.Preparing(_)) => l.switch.read(id,None)(v => v.journal.current.exists(r =>
-          stop=="description" && r.description.nonEmpty && r.stage.isEmpty || stop=="append" && r.stage.nonEmpty && r.appended.next>0))
+          stop=="description" && r.description.nonEmpty && r.stage.isEmpty || stop=="append" && r.stage.nonEmpty && r.appended.next>0 && r.appended.next<n))
         case _: HeldRestorePreparation.Outcome.Prepared => stop=="seal"
         case _ => false
       }
       var remaining=80
-      while(!reached && remaining>0) {out=writer.advance(out.asInstanceOf[HeldRestorePreparation.Outcome.More].cursor,2); remaining-=1}
+      while(!reached && remaining>0) {out=writer.advance(out.asInstanceOf[HeldRestorePreparation.Outcome.More].cursor,if(stop=="append") 128 else 2); remaining-=1}
       assert(reached)
       val attempt=l.switch.read(id,None)(_.source.checkpoint().get.cursor.attempt)
       assertEquals(scan(lane(a))(id),Result.Installed)
@@ -146,6 +147,8 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       // Ordinary publication installs its own head, not this held stage.
       assertEquals(l.switch.read(id,None)(_.index.stageStatus(h.token.stage).installed),None)
       assertEquals(scan(l)(id),Result.OrdinaryCurrent); assert(verify(l)._1)
+      assertEquals(intercept[RetrievalError](l.switch.read(id,None)(_.index.stageStatus(h.token.stage))).code,"stale-claim")
+      assertEquals(l.switch.read(id,None)(_.journal.anchor(h.token.stage.incarnation,h.token.stage.version)),Some(h.token.stage))
     }
   }
   test("a stable unreadable earlier-space header records a held omission for the verifier") {
