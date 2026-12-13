@@ -146,7 +146,11 @@ private[chronicle] object PostgresTransferClosureBytes {
   /** The most entries the generation map of one carried file may hold: its tails plus the distinct generations its
     * object rows name beyond those (a takeover leaves a tail and its earlier objects under two). The closure holds one
     * entry for each while it walks the file (see the class documentation); a file beyond it is refused with `Limit`
-    * before a target is reserved. */
+    * before a target is reserved. Measured (13 December 2026, every statement logged, host load 38-51): an entry costs
+    * 170.6 bytes in a `HashMap`, so the bound holds about 171 MB; a file of 20,001 tails (20,003 in its three-file
+    * source) took 487 s with the logging (about 300 s without), 40,602 checked units and 996,516 SQL statements, about
+    * 50 a tail, two units a tail. Extrapolated, a file at the bound needs about 50 million statements and hours. The pass holds
+    * no more than a page of rows beside the map. */
   val MaxTailsPerFile: Int = 1000000
 
   /** `tailCap` is `MaxTailsPerFile` in production; a suite passes a small one to reach the refusal. */
