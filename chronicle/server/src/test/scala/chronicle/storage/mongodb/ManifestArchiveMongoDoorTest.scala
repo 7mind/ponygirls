@@ -34,7 +34,7 @@ final class ManifestArchiveMongoDoorTest extends munit.FunSuite with ClauseSearc
       val other = publish(s, "a", head("hinge", List("copper bracket")), _ => east)
       val titleOnly = s.archive.ingest("a", head("sandstone", List("unpublished copperplate"))).sessionId
       val index = s.archiveIndex
-      val q = card("mode:lexical copper", limit = 1).copy(sort = ArchiveSort.Title, direction = SortDirection.Asc, relevance = false)
+      val q = card("mode:lexical copper", limit = 1).copy(sort = ArchiveSort.Title, direction = SortDirection.Asc, preferRelevance = false)
 
       def pages(expression: String): List[ArchiveResult] = {
         val asked = q.copy(expression = expression)
