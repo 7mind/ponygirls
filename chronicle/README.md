@@ -84,6 +84,9 @@ Three levels, each with one command from the repository root:
   CHRONICLE_TEST_JDBC="$url" PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT="$base" scripts/sbt.sh 'testOnly chronicle.SuiteName'
   ```
 
+  The clusters that `scripts/test-postgres.sh` starts for its groups of suites run with `autovacuum=off`; a cluster
+  with PostgreSQL's default settings analyzes and vacuums by itself, at moments no case controls.
+
 Individual checks are built with `nix build .#checks.x86_64-linux.<name>` (for example `chronicle-backend`,
 the fast subset, or `chronicle-protocol`); `nix build .#chronicle-native-dev` is compile-only and implies no
 test pass. Nix reuses a check only for identical inputs: dashboard-only changes reuse the backend and native
