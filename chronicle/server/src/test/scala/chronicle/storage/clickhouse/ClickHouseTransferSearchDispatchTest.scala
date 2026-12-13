@@ -57,7 +57,7 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
       val input = new FrozenMemory(t.id, authority)
       run(t.importer.reserve(input.admit(t.importer)))
       run(t.engine.read { unit =>
-        val at = ExportWitness.Target(input.reservation, NativeHead(t.id, unit.head, digest.bytes))
+        val at: ExportWitness.Target = ExportWitness.Target(input.reservation, NativeHead(t.id, unit.head, digest.bytes))
         val bytes = utf8("x")
         val ref = ValueRef(bytes.size, Digest.hash(bytes))
         Vector(key(h), key(p)).foreach { parent =>
