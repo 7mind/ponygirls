@@ -3,8 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.*
 import java.util.UUID
 import ponygirls.auth.{IndexingChoice, IndexingService}
-import ponygirls.auth.mongodb.MongoAccounts
-import ponygirls.mongodb.{Doc, Query}
+import ponygirls.mongodb.Query
 import ponygirls.retrieval.RetrievalUnit
 
 /** Equip only the joined MongoDB fixture with the dark Archive door. */
@@ -28,7 +27,7 @@ private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
     private val base = publication.legacyStore
     export base.{archive as _, archiveIndex as _, opened as _, search as _, epochs as _, lifecycle as _, maintenance as _, mutations as _, accounts as _,
       reindex as _, auth as _, purge as _, under as _, disable as _, enable as _, storePublication as _, share as _, revokeSharing as _,
-      chooseIndexing as _, indexing as _, form as _, *}
+      chooseIndexing as _, form as _, *}
     def form: SpaceForm = SpaceForm.Piece
     def archive: MongoStorage = publication.archive
     val archiveIndex: ArchiveIndex = door(archive, settings, catalogNow.preferred)
@@ -54,23 +53,12 @@ private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
       ()
     }
 
-    // A preference with a different epoch but the same effective choice cannot be made through setChoice.
-    // Plant it beside the charged read, including the two counters that a real preference change advances.
-    override def indexing(owner: String, allowed: Boolean, epoch: Long): Unit = archive.writing { unit =>
-      val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
-      val before = archive.ownerIndexing(unit, owner, None)
-      unit.in(preferences.collection).put(Doc("_id" -> Doc.text(preferences.prefix + preferences.key(owner)),
-        "choice" -> Doc.flag(allowed), "override" -> Doc.optional(Option.empty[Boolean])(Doc.flag), "epoch" -> Doc.long(epoch)))
-      if (before != archive.ownerIndexing(unit, owner, None)) Epochs.indexingChanged(unit)
-    }
-
     def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = {
-      // This contract hook preserves even overlapping source spans (the clause window filler shares one span).
-      // Publish its existing native fixture rows and install them through the real jobless lane, not the normal
-      // annotation fixture which refuses such spans. The Archive authenticates every fetched piece as usual.
+      // Preserve the native publication, filling unchecked spans through the real jobless lane and leaving zero-piece decision fixtures unfilled.
       base.storePublication(claim, chunks)
-      Check(publication.fill(claim.sessionId, RetrievalUnit.MaxManifestPieces) == PiecesFill.Outcome.Installed,
-        "test", "the stored publication fixture did not fill")
+      if (chunks.nonEmpty)
+        Check(publication.fill(claim.sessionId, RetrievalUnit.MaxManifestPieces) == PiecesFill.Outcome.Installed,
+          "test", "the stored publication fixture did not fill")
     }
   }
 
