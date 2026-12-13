@@ -319,6 +319,12 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     this(engine, config, catalog, runtime, limits, seam, files, None)
 
   private[clickhouse] lazy val searchUnits: Option[ClickHouseSearchUnits] = afterHeadWrite.map(_ => new ClickHouseSearchUnits(this, catalog.preferred))
+  /** Dark opt-in to candidate checkpointing and the joined completion. The port still publishes legacy rows only. */
+  private[clickhouse] def publishWithPieces(claim: Claim, rows: ProblemRows): Boolean = {
+    val units = searchUnits.getOrElse(throw DomainError("config", "pieces publication requires the Manifest binding"))
+    val preparation = new ClickHousePiecesPreparation(this, units, catalog)
+    new ClickHousePiecesSwitch(this, units).publish(claim, rows)(preparation.prepare(claim, _))
+  }
   private[clickhouse] def nameHead(view: WriteView, owner: String, revision: StoredRevision, last: Option[String]): Unit =
     searchUnits.zip(afterHeadWrite).foreach { (units, installed) => ClickHouseHeadWrite.install(units, view, owner, revision, last)(installed) }
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }

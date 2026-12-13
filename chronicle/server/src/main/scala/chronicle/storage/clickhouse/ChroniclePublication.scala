@@ -252,7 +252,7 @@ private[clickhouse] object Publication {
       ranges.foreach((from, until) => view.put(LSegRow.row(Segment(parent.lineage, kind, next, from, until, staging.generation, Segment.Open))))
     }
   }
-  private def whole(staging: StoredStaging): Boolean =
+  def whole(staging: StoredStaging): Boolean =
     staging.phase == StagedPhase.Pieces && !staging.invalid && staging.counts.exists(_.steps <= staging.step)
 
   /** The preparation is disposable until the switch writes publishedBy, and only the switch holding this
@@ -393,7 +393,13 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
   def publishProblems(claim: Claim, rows: ProblemRows): Boolean = publishWith(claim, rows, Publication.Ordinary)
 
   /** `publishProblems` whose accepted Complete also runs `consume` in the switch's unit, before the legacy writes. */
-  private[clickhouse] def publishWith(claim: Claim, rows: ProblemRows, consume: Publication.Consume): Boolean = try {
+  private[clickhouse] def publishWith(claim: Claim, rows: ProblemRows, consume: Publication.Consume): Boolean =
+    publishContinuing(claim, rows)((_, finish) => finish(consume))
+
+  /** With the legacy parts recorded, hand the caller a synchronous, switch-only continuation. Partial or refused
+    * work has no candidate to prepare but still goes to the same switch to classify the publication. */
+  private[clickhouse] def publishContinuing(claim: Claim, rows: ProblemRows)(
+    continue: (Option[StoredStaging], Publication.Consume => Boolean) => Boolean): Boolean = try {
     start(claim, rows.parent) match {
       case None => false
       case Some((staging, deleted, needsPrepare)) =>
@@ -415,12 +421,13 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
           val (found, read, ranges) = standing(view, claim, selected, target)
           Publication.prepare(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, read.lift(2).flatten, ranges.exists(_.nonEmpty))
         })
-        leased(false)(unit(Units.PublishSwitch) { view =>
-          val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
-          val (found, read, ranges) = standing(view, claim, selected ++ prior, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
-          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
-            ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size), consume)
-        })
+        continue(Option.when(Publication.whole(whole) && preparation != Publication.Preparation.Refused)(whole), consume =>
+          leased(false)(unit(Units.PublishSwitch) { view =>
+            val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
+            val (found, read, ranges) = standing(view, claim, selected ++ prior, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
+            Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
+              ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size), consume)
+          }))
     }
   } catch { case _: Publication.Stale => false }
 
