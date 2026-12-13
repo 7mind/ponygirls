@@ -20,7 +20,7 @@ private[mongodb] final class MongoSearchFillWalk(storage: MongoStorage, catalog:
     "search fill walk requires the joined assembly's executable catalog")
 
   private def prepared(unit: ReadUnit): Unit = {
-    MongoSearchStartup.reopenOn(unit, resolution, catalog.preferred)
+    MongoSearchStartup.reopenOn(unit, resolution, catalog)
     ()
   }
   def preflight(): Unit = storage.reading(prepared)

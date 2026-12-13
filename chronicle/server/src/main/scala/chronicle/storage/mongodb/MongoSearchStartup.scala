@@ -172,7 +172,7 @@ private[chronicle] object MongoSearchStartup {
   }
 
   /** Read-only handoff for a caller's own snapshot, not a lease for later work or an exhaustive health check. */
-  private def reopenOn(unit: ReadUnit, resolved: Resolved, catalog: IndexProfileCatalog): Witness = {
+  private[mongodb] def reopenOn(unit: ReadUnit, resolved: Resolved, catalog: IndexProfileCatalog): Witness = {
     val profile = catalog.preferred
     MongoTransferJournal.guard(unit)
     Layout.require(unit)

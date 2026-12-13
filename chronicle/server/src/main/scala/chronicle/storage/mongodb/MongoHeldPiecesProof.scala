@@ -35,7 +35,7 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
     joined(unit, expected.binding.source.session, index, None, scope)(v => new HeldPiecesProducer(this).borrow(v, expected)(work))
 
   def joined[A](unit: ReadUnit, id: UUID, index: RetrievalReads, writing: Option[WriteUnit], scope: SearchUnitsViews.Scope)(work: View => A): A = {
-    val witness = MongoSearchStartup.reopenOn(unit, resolution, deployed)
+    val witness = MongoSearchStartup.reopenOn(unit, resolution, catalog)
     val journal = new MongoHeldPiecesJournal.Rows(unit, id)
     scoped(new ReadingUnit(unit, id, index, witness, journal, writing, scope), writing.nonEmpty)(work)
   }
