@@ -552,4 +552,46 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
       }
     }
   }
+  test("a nullable seek key is not proof of exhaustion after a full page of finished IDs") {
+    bound { (f,b,fence) =>
+      val hex = java.util.HexFormat.of().formatHex(b.encode)
+      f.db.transaction { c =>
+        Sql.exec(c,"ALTER TABLE ch_file_objects DROP CONSTRAINT ch_file_objects_pkey")
+        Sql.exec(c,"ALTER TABLE ch_file_objects ALTER COLUMN object_id DROP NOT NULL")
+        Sql.exec(c,"CREATE UNIQUE INDEX damaged_order ON ch_file_objects(object_id)")
+        Sql.exec(c,"""INSERT INTO ch_file_objects(object_id,generation,reservation_binding,reservation_source,
+          reservation_scope,reservation_owner,reservation_file,first_observed_at,ticket,erased)
+          SELECT decode(md5(i::text),'hex'),gen_random_uuid(),decode(?,'hex'),gen_random_uuid(),
+            'Epoch',gen_random_uuid(),0,now(),gen_random_uuid(),true FROM generate_series(1,128) i""",hex)
+        Sql.exec(c,"""INSERT INTO ch_file_objects(object_id,generation,reservation_binding,reservation_source,
+          reservation_scope,reservation_owner,reservation_file) VALUES(NULL,?,decode(?,'hex'),?,'Epoch',?,0)""",uuid(),hex,uuid(),uuid())
+      }
+      refuses(Refusal.SourceLayout)(fence.freeze(request(Placement.Files(b))))
+      assertEquals(run(fence.rootStanding),(SourceStanding.Active(b.archive),None))
+      f.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_file_objects SET object_id=uuid_send(gen_random_uuid()) WHERE object_id IS NULL"),1))
+    }
+  }
+
+  test("the locked control relation must itself be a heap before consuming its receipt") {
+    bound { (f,b,fence) =>
+      val r = Reservation(run(fence.freeze(request(Placement.Files(b)))),digest("sealed"))
+      val retired = run(fence.retire(r,proof(r)))
+      val intent = run(fence.recordHandoff(b,retired))
+      val table = s"${quote(f.schema)}.${quote("ch_transfer_control")}"
+      var swapped = false
+      observing(f) { (_,sql) =>
+        if (!swapped && sql.startsWith(s"LOCK TABLE ONLY $table ")) {
+          f.db.transaction { c =>
+            Sql.exec(c,"ALTER TABLE ch_transfer_control RENAME TO saved_control")
+            Sql.exec(c,"CREATE VIEW ch_transfer_control AS SELECT * FROM saved_control")
+          }
+          swapped = true
+        }
+        sql
+      }(db => refuses(Refusal.SourceLayout)(current(db,stored.copy(placement=Placement.Files(b))).rootStanding))
+      assert(swapped)
+      f.db.transaction { c => Sql.exec(c,"DROP VIEW ch_transfer_control"); Sql.exec(c,"ALTER TABLE saved_control RENAME TO ch_transfer_control") }
+      assertEquals(run(fence.rootStanding),(SourceStanding.Retired(retired),Some(RootReceipt.Handoff(intent))))
+    }
+  }
 }
