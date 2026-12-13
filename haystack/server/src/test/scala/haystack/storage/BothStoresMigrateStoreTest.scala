@@ -546,6 +546,24 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
           state <- target.importState
           _ = assertEquals(state,held)
         } yield () }
+        duplicate = at.database.transaction { c =>
+          Sql.update(c,"ALTER TABLE schema_migrations DROP CONSTRAINT schema_migrations_pkey")
+          Sql.update(c,"INSERT INTO schema_migrations(version,applied_at) SELECT version,applied_at FROM schema_migrations WHERE version=?",row)
+        }
+        restoreUnique = at.database.transaction { c =>
+          Sql.update(c,"DELETE FROM schema_migrations WHERE ctid=(SELECT ctid FROM schema_migrations WHERE version=? ORDER BY ctid DESC LIMIT 1)",row)
+          Sql.update(c,"ALTER TABLE schema_migrations ADD PRIMARY KEY(version)")
+          ()
+        }
+        _ <- cats.effect.Resource.make(duplicate)(_ => restoreUnique).use { _ => for {
+          retiredAgain <- source.retire(retired.retirement.get).attempt
+          rejected <- move(_ => IO.unit).attempt
+          state <- target.importState
+          expected = Some(TransferRefused(TransferRefusal.SourceNotCurrent))
+          _ = assertEquals(rejected.left.toOption.map(StartFailure.unstage(_)._3),expected)
+          _ = assertEquals(retiredAgain.left.toOption,expected)
+          _ = assertEquals(state,held)
+        } yield () }
         completed <- move(_ => IO.unit)
         _ = assertEquals(retired.origin, origin)
         _ = assertEquals(retired.retirement, Some(Retirement.of(targetName, completed.content.text)))
