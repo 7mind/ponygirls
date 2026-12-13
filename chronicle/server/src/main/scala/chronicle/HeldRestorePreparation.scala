@@ -120,7 +120,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
   }
   private def result(r: Row): Outcome = if(r.phase==Phase.Sealed) Prepared(r,r.stage.get) else More(Cursor.Preparing(r.cursor))
   private def current(s: Scope,r: Row): Unit = {
-    identityOf(r); check(s.journal.current.contains(r)); exactStatus(s,r)
+    identityOf(r); check(r.receipt.isEmpty && s.journal.current.contains(r)); exactStatus(s,r)
     val t=r.effective.target
     check(s.journal.anchor(t.incarnation,t.version)==r.stage.map(_.stage).orElse(t.replaces))
   }
@@ -251,7 +251,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
             }}
             val replaces=s.journal.anchor(t.incarnation,t.version)
             val effective=seal.request.copy(target=t.copy(replaces=replaces))
-            val r=Row(HeldRestoreJournal.Cursor(seal.binding.source.session,seal.attempt,0),seal,effective,Phase.Description,None,HeldPiecesWork.EmptyPairs,None,None,StageProgress.Empty,None)
+            val r=Row(HeldRestoreJournal.Cursor(seal.binding.source.session,seal.attempt,0),seal,effective,Phase.Description,None,HeldPiecesWork.EmptyPairs,None,None,StageProgress.Empty,None,None)
             s.journal.save(r); if(!read.verify(HeldAccess.Import(seal.request))) PublicationPieces.stale(); result(r)
         }
       }}
@@ -290,7 +290,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     val r=h.row
     borrow(s,r.seal) { read =>
       current(s,r)
-      check(r.phase==Phase.Sealed && r.stage.contains(h.token) && r.verification.exists(_.sealedVersion) &&
+      check(r.receipt.isEmpty && r.phase==Phase.Sealed && r.stage.contains(h.token) && r.verification.exists(_.sealedVersion) &&
         r.appended==StageProgress(r.seal.binding.count,r.seal.request.held.contentDigest))
       val probe=mapping(s,r,read); work(probe,() => Option.when(probe.verify(HeldAccess.Import(r.effective)))(r.effective.target.authority))
     }
