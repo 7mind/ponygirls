@@ -1,0 +1,6 @@
+package chronicle
+
+final class ArchiveSharedIndexPostgresTest extends ArchiveIndexCommonContract(new ArchiveSharedAdapter(PostgresAdapter))
+final class ArchiveSharedIndexPostgresPieceTest extends ArchiveIndexCommonContract(new ArchiveSharedAdapter(new PostgresFormAdapter(SpaceForm.Piece)))
+final class ArchiveSharedClausePostgresTest extends ArchiveClauseSearchContract(new ArchiveSharedAdapter(PostgresAdapter),ArchiveSharedAdapter.flatScore)
+final class ArchiveSharedClausePostgresPieceTest extends ArchiveClauseSearchContract(new ArchiveSharedAdapter(new PostgresFormAdapter(SpaceForm.Piece)),ArchiveSharedAdapter.flatScore)
