@@ -17,6 +17,10 @@ import scala.concurrent.duration.*
 import ponygirls.retrieval.lexical.LexicalRule
 
 final class ClickHouseTransferSearchHeadsTest extends ClickHouseTransferFixture {
+  // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
+  // coordinator, not by the unit). Largest completed case (faults and inverse): 109.6 s on 13 December, host load 46 to 49; the substituted-stage case 84 s at load about 46.
+  // Three times that, rounded up to 15 s: 330 s (before: the leg bound of 5 minutes).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(330, java.util.concurrent.TimeUnit.SECONDS)
   import ClickHouseTransferSearchHeadsRows.*
   private val owner = "owner"
   private val id = RevisionId(UUID.randomUUID(), 1)

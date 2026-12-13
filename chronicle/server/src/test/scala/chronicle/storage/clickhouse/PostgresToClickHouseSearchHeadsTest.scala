@@ -17,7 +17,10 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 final class PostgresToClickHouseSearchHeadsTest extends munit.FunSuite {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
+  // coordinator, not by the unit). The one case completed in 203.7 s on 13 December, host load about 48.
+  // Three times that, rounded up to 15 s: 615 s (before: the leg bound of 5 minutes).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(615, java.util.concurrent.TimeUnit.SECONDS)
   private val owned = ClickHouseTransferSearchHeadsRows.kinds
   private val kinds = (Authority.toSet ++ ClickHouseTransferArchiveImport.kinds ++ owned).toVector.sortBy(_.id)
   private def stagingDirectory: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-ch-heads-pair"))) { p =>
