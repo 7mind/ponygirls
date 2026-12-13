@@ -1,0 +1,112 @@
+package chronicle.storage.clickhouse
+
+import chronicle.{SessionProjection, UploadFixtures, EpochWriter, Wire}
+import chronicle.storage.transfer.*
+import chronicle.storage.transfer.ImportClosure.BlockObligation
+import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
+import io.circe.Json
+import java.util.UUID
+import ponygirls.clickhouse.Engines
+import ponygirls.retrieval.{Incarnation, RetrievalLayout}
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+
+final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixture {
+  private val sid = UUID.randomUUID()
+  private val candidate = UUID.randomUUID()
+  private val heads = SessionProjection.headsNamespace
+  private val pieces = SessionProjection.piecesNamespace
+  private val h: Record.IndexExpectation = Record.IndexExpectation(heads, sid, Incarnation.Initial.epoch, true, Some("owner"),
+    None, None, IndexPolicy.Absent, None, None)
+  private val p: Record.IndexExpectation = Record.IndexExpectation(pieces, sid, Incarnation.Initial.epoch, false, Some("owner"),
+    Some(candidate), Some(profile.preferred.profile), IndexPolicy.Held(Hold.IndexingDisabled), None, None)
+  private val facts = Vector(heads, pieces).flatMap(ns => Vector(Record.AdmissionAccount(ns, "owner"),
+    Record.AdmissionMember(ns, "owner", group.toString), Record.AdmissionMember(ns, "reserved", group.toString)))
+  private def elapsed[A](label: String)(work: => A): A = {
+    def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+    val before = load; val start = System.nanoTime()
+    try work finally println(f"dispatch $label%s: ${(System.nanoTime() - start) / 1e9}%.3f s; load $before%.2f -> $load%.2f")
+  }
+  private def targetWithSearch(f: ClickHouseFixture): Target = {
+    val cfg = Engines.config(f.db, Engines.Units)
+    new Target(f, f.engine(), Engines.Units, families = Vector(ClickHouseTransferSearchDispatch(deployment, false, cfg, batches)))
+  }
+  private def assertAt(code: Refusal, k: Key)(work: => Any): Unit =
+    assertEquals(refused(code, Some(k.kind))(work).range, Some(rangeOf(k)))
+
+  test("typed scratch restores both arms of the same kind without a decoder fallback or borrowed value windows") {
+    elapsed("scratch") { ClickHouseFixture { f =>
+      val t = target(f)
+      val cfg = Engines.config(f.db, Engines.Units)
+      intercept[IllegalArgumentException] {
+        ClickHouseTransferParts.compose(Vector(new ClickHouseTransferSearchHeads(cfg, batches, false),
+          new ClickHouseTransferSearchPieces(deployment, false, cfg, batches)))
+      }
+      val part = new ClickHouseTransferSearchDispatch(deployment, false, cfg, batches)
+      Vector(h, p).foreach { r =>
+        val staged = part.stage(r)
+        assertEquals(encode(part.restore(r.kind, staged.document)), encode(r))
+        val crossed = if (r == h) pieces else heads
+        val swapped = staged.document.mapObject(_.add("namespace", Json.fromString(crossed)))
+        refused(if (r == h) Refusal.InvalidBytes else Refusal.InvalidRecord, Some(r.kind))(part.restore(r.kind, swapped))
+      }
+      assertAt(Refusal.InvalidRecord, key(h.copy(namespace = "unknown")))(part.stage(h.copy(namespace = "unknown")))
+      val id = IndexId(heads, sid, IndexSubject.Publication(candidate), candidate.toString)
+      assertAt(Refusal.InvalidRecord, key(h))(part.stage(h.copy(policy = IndexPolicy.Install, installation = Some(id))))
+      val input = new FrozenMemory(t.id, authority)
+      run(t.importer.reserve(input.admit(t.importer)))
+      run(t.engine.read { unit =>
+        val at = ExportWitness.Target(input.reservation, NativeHead(t.id, unit.head, digest.bytes))
+        val bytes = utf8("x")
+        val ref = ValueRef(bytes.size, Digest.hash(bytes))
+        Vector(key(h), key(p)).foreach { parent =>
+          assertAt(Refusal.UnrepresentableStaging, parent) {
+            part.productBlock(unit, at, BlockObligation(input.reservation.binding, parent, ValueField.Attributes, ValueForm.SemanticJson, ref), 0L)
+          }
+        }
+      })
+    }}
+  }
+
+  test("the frozen converse refuses all missing heads, a shortened seal, and one missing namespace membership") {
+    elapsed("frozen converse") { ClickHouseFixture { f =>
+      val t = targetWithSearch(f)
+      val before = run(TransferPairSupport.pristine(t.importer))
+      val request = UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1))
+      val id = RevisionId(sid, 1)
+      val src = Record.Source(sid, "owner", "recorded-source", id.revision, None, false)
+      val rev = new Record.Revision(id, UUID.randomUUID(), ArchiveOrigin.Legacy(id), Some(request.digest),
+        Value.SemanticJson(Wire.parse(EpochWriter.envelope(request))), None, 0, 0)
+      val absent = new FrozenMemory(t.id, authority ++ facts ++ Vector(src, rev))
+      assertAt(Refusal.MissingLink, key(h))(absent.admit(t.importer))
+      val sealedInput = new FrozenMemory(t.id, authority ++ facts ++ Vector(h, p))
+      val shortened = new ExportView {
+        export sealedInput.{witness, requireUnchanged, validateClosure, fileWindow}
+        def page(kind: Logical, after: Option[Cursor]) = sealedInput.page(kind, after).map { pg =>
+          if (kind == Logical.IndexExpectation) Page(pg.records.filterNot(_ == p), None) else pg
+        }
+      }
+      refused(Refusal.ManifestMismatch, Some(Logical.IndexExpectation)) {
+        run(t.importer.preflight(sealedInput.reservation, sealedInput.manifest, shortened))
+      }
+      val edge = Record.AdmissionMember(pieces, "reserved", group.toString)
+      val missing = new FrozenMemory(t.id, authority ++ facts.filterNot(_ == edge))
+      assertAt(Refusal.MissingLink, key(edge))(missing.admit(t.importer))
+      assertEquals(run(TransferPairSupport.pristine(t.importer)), before)
+    }}
+  }
+
+  test("an otherwise empty pieces arm still audits unexpected native lives") {
+    elapsed("empty arm") { ClickHouseFixture { f =>
+      val t = targetWithSearch(f)
+      val input = new FrozenMemory(t.id, authority ++ facts)
+      run(t.importer.reserve(input.admit(t.importer)))
+      val read = ready(t.importer, input)
+      run(t.importer.verifyAt(input.reservation, read))
+      val index = new ClickHouseRetrieval(pieces, None, 1, None, RetrievalLayout.Manifest)
+      run(t.engine.write(v => index.on(v).createIncarnation(sid.toString, Incarnation.Initial)(true)))
+      refused(Refusal.ManifestMismatch, Some(Logical.IndexExpectation)) {
+        run(t.importer.exporting(batches)(_.validateClosure))
+      }
+    }}
+  }
+}
