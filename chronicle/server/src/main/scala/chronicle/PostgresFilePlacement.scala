@@ -44,6 +44,7 @@ private[chronicle] object PostgresFilePlacement {
     // before the callback; the session's advisory locks outlive it. Any server error, a lost reply of the commit
     // or rollback included, aborts the session (lockStatement); autocommit returns on every path that keeps it.
     private def standing(c: Connection,root: RootBinding): Boolean = lockStatement(c) {
+      var aborted=false
       c.setAutoCommit(false)
       try {
         val active=PostgresTransferFence.unnamedReclaimActive(c,root)
@@ -51,9 +52,9 @@ private[chronicle] object PostgresFilePlacement {
         active
       } catch { case error: Throwable =>
         // A rollback whose reply is lost aborts the session here, whatever the primary failure was.
-        try lockStatement(c)(c.rollback()) catch { case NonFatal(rollback) => error.addSuppressed(rollback) }
+        try lockStatement(c)(c.rollback()) catch { case NonFatal(rollback) => aborted=true; error.addSuppressed(rollback) }
         throw error
-      } finally if(!c.isClosed) c.setAutoCommit(true)
+      } finally if(!aborted && !c.isClosed) c.setAutoCommit(true)
     }
     private def held[A](c: Connection,shard: Shard,unlock: String)(work: => A): A =
       Using.resource(new AutoCloseable {
