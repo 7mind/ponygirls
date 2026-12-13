@@ -21,16 +21,19 @@ import java.util.UUID
   * Under a Files placement it also closes the stored file-placement rows of every carried file in both directions: the
   * extents the cut derives are the only stored objects of the tails the chain visits, the chain's segments are the only
   * segment rows of the file, and every other tail of the file is one of the two states the product's writers leave at
-  * a frozen source (see `leftovers`), at a base the file's own chain reached. A row that none of these accounts for refuses; an end is proved only by an empty
-  * seek, never by a count or by the published cut.
+  * a frozen source (see `leftovers`), at a base the file's own chain reached. Within one file a generation belongs to
+  * one tail: as its current generation or as the generation one of its object rows names. A row that none of these
+  * accounts for refuses; an end is proved only by an empty seek, never by a count or by the published cut.
   *
   * Retained: the current page of each live stream (a stream drops its page before it asks for the next one, and the
   * tally measures the sum of the pages held at once, `peakHeldFrameBytes`), at most one page of census rows per live
   * seek (`peakCensusRows`), the position inside one value, and in-memory digest states. One thing grows with the data:
-  * while a file's tails are walked, the set of their owner and generation keys, to refuse two tails that share one
-  * (no index serves that question). It holds at most `MaxTailsPerFile` keys, is dropped when the file's walk ends, and
-  * `peakFileTails` measures it; a file with more tails refuses with `Limit` before anything is reserved. Nothing is
-  * saved, no SQL connection spans a page, and no JDBC connection is borrowed while disk bytes are read.
+  * for the file being walked, a map from each owner and generation that one of its tails holds or that one of its
+  * object rows names to that tail, to refuse a generation that two tails use (no index serves that question). It has
+  * at most `MaxTailsPerFile` entries (the file's tails plus the distinct generations its objects name beyond their
+  * tails' own), is dropped when the file's walk ends, and `peakFileGenerations` measures it; a file that needs more
+  * refuses with `Limit` before anything is reserved. Nothing is saved, no SQL connection spans a page, and no JDBC
+  * connection is borrowed while disk bytes are read.
   *
   * Cancellation: the proof reads the fence at the start and the end of each unit and nowhere between, so a disk read can
   * follow a cancellation that committed after the previous unit. No proof succeeds then: the next unit's frozen check
@@ -55,13 +58,13 @@ private[chronicle] object PostgresTransferClosureBytes {
     files: Long, fileBytes: Long, fileBlocks: Long, prefixes: Long, prefixBytes: Long, extents: Long, extentBytes: Long,
     peakPageRecords: Int, peakPageFrameBytes: Long, peakWindowBytes: Int, peakDiskReadBytes: Int,
     censusSegments: Long, censusTails: Long, censusObjects: Long, peakCensusRows: Int, peakHeldFrameBytes: Long,
-    peakFileTails: Int)
+    peakFileGenerations: Int)
 
   private[chronicle] final class Tally {
     var pages, parents, blockedFields, blocks, blockBytes, files, fileBytes, fileBlocks, prefixes, prefixBytes,
       extents, extentBytes, peakPageFrameBytes = 0L
     var censusSegments, censusTails, censusObjects, heldFrameBytes, peakHeldFrameBytes = 0L
-    var peakPageRecords, peakWindowBytes, peakDiskReadBytes, heldCensusRows, peakCensusRows, peakFileTails = 0
+    var peakPageRecords, peakWindowBytes, peakDiskReadBytes, heldCensusRows, peakCensusRows, peakFileGenerations = 0
     /** A page arrives: its framed size is returned so that its stream can release exactly that much. */
     def page(p: Page): Long = {
       pages += 1
@@ -87,11 +90,11 @@ private[chronicle] object PostgresTransferClosureBytes {
       heldCensusRows += delta
       peakCensusRows = peakCensusRows.max(heldCensusRows)
     }
-    def fileTails(n: Int): Unit = peakFileTails = peakFileTails.max(n)
+    def fileGenerations(n: Int): Unit = peakFileGenerations = peakFileGenerations.max(n)
     def window(n: Int): Unit = peakWindowBytes = peakWindowBytes.max(n)
     def result: Evidence = Evidence(pages,parents,blockedFields,blocks,blockBytes,files,fileBytes,fileBlocks,prefixes,
       prefixBytes,extents,extentBytes,peakPageRecords,peakPageFrameBytes,peakWindowBytes,peakDiskReadBytes,
-      censusSegments,censusTails,censusObjects,peakCensusRows,peakHeldFrameBytes,peakFileTails)
+      censusSegments,censusTails,censusObjects,peakCensusRows,peakHeldFrameBytes,peakFileGenerations)
   }
   private[chronicle] enum Census { case Segments, Tails, Objects }
 
@@ -140,11 +143,10 @@ private[chronicle] object PostgresTransferClosureBytes {
     if (prepared.frozen != frozen) IO.raiseError(TransferFailure(Refusal.SourceChanged))
     else checkWith(fence,frozen,source(prepared),root,bounds,MaxTailsPerFile)
 
-  /** The most tails one carried file may have. The closure holds one key for each while it walks them (see the class
-    * documentation); a file beyond it is refused with `Limit` before a target is reserved. Measured (13 December 2026,
-    * host load about 38): a key costs 138.5 bytes in a `HashSet`, so the bound holds about 140 MB; a file of 20,003
-    * tails (its other leftovers empty) took 289 s, 40,496 checked units, 7.1 ms a unit, so a file at the bound needs
-    * about two units for each tail, some two million, hours of wall time, and no more than a page of rows at once. */
+  /** The most entries the generation map of one carried file may hold: its tails plus the distinct generations its
+    * object rows name beyond those (a takeover leaves a tail and its earlier objects under two). The closure holds one
+    * entry for each while it walks the file (see the class documentation); a file beyond it is refused with `Limit`
+    * before a target is reserved. */
   val MaxTailsPerFile: Int = 1000000
 
   /** `tailCap` is `MaxTailsPerFile` in production; a suite passes a small one to reach the refusal. */
@@ -254,7 +256,8 @@ private[chronicle] object PostgresTransferClosureBytes {
   /** What `fresh` makes unique (with the source and file): no two tails of a file are written under one of these. */
   private final case class GenerationKey(scope: Int, owner: UUID, generation: UUID)
   /** `shard` is the shard recorded for the object's own generation in the inventory of its tail's owner and file, if any. */
-  private final case class ObjectRow(id: ObjectId, start: Long, length: Long, sha: Digest, ticketed: Boolean, erased: Boolean, shard: Option[Int])
+  private final case class ObjectRow(id: ObjectId, start: Long, length: Long, sha: Digest, ticketed: Boolean, erased: Boolean, shard: Option[Int],
+    key: GenerationKey)
 
   /** The rows one census unit reads: the page of the freeze's own obligation walk (`PostgresTransferRootObligations`).
     * A unit visits at most this many rows of one statement, whatever the file's length or its number of tails. */
@@ -291,11 +294,13 @@ private[chronicle] object PostgresTransferClosureBytes {
   /** The object rows of one tail after a start: the unique index (tail, start_offset). The named columns are not null
     * for every row of a tail (the migration's `ch_file_objects_form` and its column checks). The last column is the
     * shard that the generation inventory (`ch_file_generations`, primary key) records for the OBJECT's generation under
-    * its tail's owner and file; it is null when no such generation exists. */
+    * its tail's owner and file; it is null when no such generation exists. The three after it name that generation and
+    * the owner (scope and id) it was written under. */
   private[chronicle] def objectsQuery(c: UnitRead, tail: UUID, after: Long): Query =
     Query(s"""SELECT o.object_id,o.start_offset,o.length,o.sha256,o.ticket IS NOT NULL,o.erased,
         (SELECT g.shard FROM ONLY ${c.s.table("ch_file_generations")} g WHERE g.source=t.source AND g.scope=t.scope
-          AND g.owner_id=t.owner_id AND g.file_index=t.file_index AND g.generation=o.generation)
+          AND g.owner_id=t.owner_id AND g.file_index=t.file_index AND g.generation=o.generation),
+        o.generation,t.scope,t.owner_id
       FROM ONLY ${c.table(Objects)} o JOIN ONLY ${c.table(Tails)} t ON t.tail=o.tail
       WHERE o.tail=? AND o.start_offset>? ORDER BY o.start_offset LIMIT ?""",Seq(tail,after,CensusRows))
 
@@ -411,13 +416,24 @@ private[chronicle] object PostgresTransferClosureBytes {
         }
       from(0L)
     }
+    // The generations of this file, each with the one tail that holds it or has an object that names it.
+    val generations = new java.util.HashMap[GenerationKey,UUID]()
+    def claim(key: GenerationKey, tail: UUID): IO[Unit] = IO.defer {
+      val held = generations.putIfAbsent(key,tail)
+      if (held == null) {
+        if (generations.size > tailCap) refuse(Refusal.Limit,Kind.FileExtent) else IO(tally.fileGenerations(generations.size))
+      } else if (held == tail) IO.unit
+      else mismatch(Kind.FileExtent)
+    }
+    // Every object row of a tail that is read is claimed for that tail, in the order and at the time it is read.
     def objectsOf(tail: UUID) = new Seek[Long,ObjectRow](tally,Census.Objects,
       after => unit(c => rows(c,objectsQuery(c,tail,after.getOrElse(-1L)))(r =>
         {
           val id = ObjectId.fromBytes(r.getBytes(1)); val start = r.getLong(2); val length = r.getLong(3); val sha = c.digest(r,4)
-          val ticketed = r.getBoolean(5); val erased = r.getBoolean(6); val shard = r.getInt(7)
-          ObjectRow(id,start,length,sha,ticketed,erased,Option.unless(r.wasNull())(shard))
-        })),_.start)
+          val ticketed = r.getBoolean(5); val erased = r.getBoolean(6); val shard = r.getInt(7); val known = !r.wasNull()
+          val scope = try OwnerScope.valueOf(c.text(r,9)).ordinal catch { case _: IllegalArgumentException => c.fail(Refusal.ManifestMismatch) }
+          ObjectRow(id,start,length,sha,ticketed,erased,Option.when(known)(shard),GenerationKey(scope,c.uuid(r,10),c.uuid(r,8)))
+        })).flatTap(_.traverse_(o => claim(o.key,tail))),_.start)
     // The stored rows beside the chain. `segments` is every segment row of the file in start order; the chain takes the
     // next one each time it enters a segment. `objects` is every object row of the tail the chain is in, in start order;
     // the chain takes the next one for each extent and the tail's seek must end where the segment ends.
@@ -502,22 +518,16 @@ private[chronicle] object PostgresTransferClosureBytes {
           rows(c,tailsQuery(c,h.source,after))(r => TailRow(c.uuid(r,1),c.uuid(r,2),r.getInt(3),c.text(r,4),r.getLong(5),r.getLong(6),r.getLong(7),
             try Some(GenerationKey(OwnerScope.valueOf(c.text(r,8)).ordinal,c.uuid(r,9),c.uuid(r,10))) catch { case _: IllegalArgumentException => None }))
         },_.tail)
-      // One key for each tail of this file, to refuse a second tail under a generation the first was written under.
-      val seen = new java.util.HashSet[GenerationKey]()
-      def admit(t: TailRow): IO[Unit] = t.key match {
-        case _ if seen.size >= tailCap => refuse(Refusal.Limit,Kind.FileExtent)
-        case Some(key) if seen.add(key) => IO(tally.fileTails(seen.size))
-        case _ => mismatch(Kind.FileExtent)
-      }
+      def admit(t: TailRow): IO[Unit] = t.key.fold(mismatch(Kind.FileExtent))(claim(_,t.tail))
       def loop: IO[Unit] = tails.next.flatMap {
-        case None => IO(seen.clear())
+        case None => IO.unit
         case Some(t) if t.epoch == h.physical && t.file == f.id.file => admit(t) *> classify(t) *> loop
         case Some(_) => loop
       }
       loop
     }
     unit(c => holder(c,f.id)).flatMap {
-      case Some(h) => census(h) *> leftovers(h)
+      case Some(h) => census(h) *> leftovers(h) *> IO(generations.clear())
       case None if length == 0 => IO.unit
       case None => refuse(Refusal.Placement,Kind.FileExtent)
     }

@@ -27,7 +27,8 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
   private val StoreCase = "a store's origin files are closed through blocks and independent windows; an empty file admits no block"
   private val EpochCase = "each historical prefix of a shared epoch is hashed on its own, whatever the last origin length proves"
   private val ShortCase = "a short historical prefix bound to the digest of the whole origin is refused after a correct origin pass"
-  private val CapCase = "a file with one tail more than the cap refuses with the limit, and exactly the cap passes"
+  private val CapCase = "a file whose tails and named generations exceed the cap by one refuses with the limit, and exactly the cap passes"
+  private val TakeoverCase = "a tail that took a fresh generation after its first object was named is legitimate"
   private val GenerationCase = "an erased object whose generation the owner never had refuses"
   private val ChainDuplicateCase = "two published tails with segments under one owner and generation refuse"
   private val HistoryCase = "an empty tail that reuses a generation which named an object of another tail refuses"
@@ -467,6 +468,21 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
     committed.sessionId
   }
 
+  /** The same append staged in two parts: the second part's writer takes the tail over under a fresh generation, as the
+    * product's `takeOver` does, so the committed tail holds a generation that its first object does not name. */
+  private def appendedInParts(w: Writers): UUID = {
+    val src = source()
+    val first = header(1)
+    val one = "\"append-€\""; val two = "\"second append\""
+    val last = first ++ Content(List(one,two),Nil)
+    val committed = w.product.ingest("a",request(src,0,first))
+    val opened = w.uploads.open("a",declaration(src,1,last,Some(first)))
+    send(w.uploads,"a",opened.uploadId,part(0,Content(List(one),Nil)))
+    send(w.uploads,"a",opened.uploadId,part(1,Content(List(two),Nil)))
+    w.uploads.commit("a",opened.uploadId)
+    committed.sessionId
+  }
+
   /** Three files of one legacy revision: an empty one (a published tail that ended where it began) and two with bytes. */
   private def legacy(w: Writers): UUID = {
     val a = line("a-€"); val b = line("b")
@@ -644,16 +660,35 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
     }
   }
 
+  private def distinctGenerations(db: Database, session: UUID): Int = storedCount(db,"""SELECT count(*) FROM (
+    SELECT t.scope,t.owner_id,t.generation FROM ch_file_tails t WHERE t.source=?
+    UNION SELECT t.scope,t.owner_id,o.generation FROM ch_file_objects o JOIN ch_file_tails t ON t.tail=o.tail WHERE t.source=?) g""",session).toInt
+
+  // The takeover is the product's own (`takeOver` in the second part's unit); nothing is planted.
+  test(TakeoverCase) {
+    withCensus(RevisionLayoutPolicy.production)(appendedInParts)(nothing) { c =>
+      assertEquals(storedCount(c.db,"""SELECT count(*) FROM ch_file_tails t WHERE t.source=? AND EXISTS
+        (SELECT 1 FROM ch_file_objects o WHERE o.tail=t.tail AND o.generation<>t.generation)""",c.session),1L)
+      checkClosure(c).map { got =>
+        assertEquals(got.peakFileGenerations,distinctGenerations(c.db,c.session))
+        assertCensus(c,got)
+      }
+    }
+  }
+
+  // The cap counts the tails and the distinct generations their objects name beyond the tails' own: this file has two
+  // tails and three generations.
   test(CapCase) {
-    withCensus(RevisionLayoutPolicy.production)(appended(abortFirst=false))(nothing) { c =>
+    withCensus(RevisionLayoutPolicy.production)(appendedInParts)(nothing) { c =>
       val source = PostgresTransferClosureBytes.source(c.prepared)
       def checked(cap: Int) = PostgresTransferClosureBytes.checkWith(c.fence,c.frozen,source,Some(c.borrow),wide,cap).attempt
       val tails = storedCount(c.db,"SELECT count(*) FROM ch_file_tails WHERE source=?",c.session).toInt
-      assertEquals(tails,2)
+      val generations = distinctGenerations(c.db,c.session)
+      assert(generations > tails,s"the fixture must name more generations ($generations) than it has tails ($tails)")
       // exactly the cap is admitted; one over it refuses with the limit, before anything else is decided
-      checked(tails).flatMap { allowed =>
-        assertEquals(allowed.map(_.peakFileTails),Right(tails))
-        checked(tails - 1).map { over =>
+      checked(generations).flatMap { allowed =>
+        assertEquals(allowed.map(_.peakFileGenerations),Right(generations))
+        checked(generations - 1).map { over =>
           assertEquals(over.left.toOption.collect { case e: TransferFailure => (e.code,e.kind) },Some((Refusal.Limit,Some(Kind.FileExtent))))
         }
       }
