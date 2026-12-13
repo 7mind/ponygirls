@@ -1152,3 +1152,11 @@ maxima remained below half the production statement deadline.
 The preceding caller-only deadline wording is superseded: at statement success or failure,
 expiry of either the caller timer or the page's store timer gives `DeadlineExceeded`. A statement
 that fails before either timer expires keeps its original failure.
+
+The first probe now admits the possible discarded size summary before sending the statement,
+alongside the replay's reserved document and keys. The unchanged reserved scan ceilings are
+2,061 documents / 2,076 keys for a range page and 8,197 documents / 14,354 keys for a head page.
+On the ordinary fixture, the exact-fit head page reserves 2,097,152 BSON bytes; the projected
+BSON and sizing replies observed there account for 2,097,117 bytes, with the remaining 35 bytes
+reserved for a replay. One byte less than the reservation refuses the whole page. A first probe
+with room for fewer than both possible summaries is refused before it sends a statement.

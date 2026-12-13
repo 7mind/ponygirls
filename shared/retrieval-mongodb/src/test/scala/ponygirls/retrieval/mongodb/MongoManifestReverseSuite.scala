@@ -245,11 +245,12 @@ final class MongoManifestReverseSuite extends ServerSuite {
     }
     val earlier = Vector.tabulate(maximum)(i => smallInstall(f"a$i%04d"))
     val wide = Vector.tabulate(maximum)(i => smallInstall(f"b$i%04d"))
-    // Serialized independently: two layout documents, heads, three sets of anchors, and one summary per seek.
+    // Serialized independently: two layout documents, heads, three sets of anchors, one summary per seek,
+    // and one summary for a possible replay of the first probe.
     val summary = bsonBytes(Doc("_id" -> BsonNull.VALUE, "rows" -> Doc.int(0), "bytes" -> Doc.long(0L)))
     def physical(page: Vector[(BsonDocument, Vector[BsonDocument])]): Vector[BsonDocument] =
       page.flatMap((head, anchors) => head +: anchors)
-    val padding = WholeBytes - db.rows(Layouts).map(bsonBytes).sum - physical(wide).map(bsonBytes).sum - 6L * summary
+    val padding = WholeBytes - db.rows(Layouts).map(bsonBytes).sum - physical(wide).map(bsonBytes).sum - 7L * summary
     assert(padding > maximum)
     wide.zipWithIndex.foreach { case ((raw, _), i) =>
       val extra = padding / maximum + (if (i < padding % maximum) 1L else 0L)
@@ -287,8 +288,12 @@ final class MongoManifestReverseSuite extends ServerSuite {
         f.heads(Some(after), ask(maximum))
       }
       assertEquals(heads.map(_.installed.source), wide.map(_._1.getString("source").getValue))
+      println(s"mgr head BSON bytes reserved=$WholeBytes observedOrdinary=${WholeBytes - summary} replay=$summary")
       measure("heads with one byte too little", 7173, 12305, floorDocs = 7172) {
         refused(Capacity)(f.heads(Some(after), ask(maximum, WholeBytes - 1L)))
+      }
+      measure("initial probe with one byte too little for both summaries", 0, 0) {
+        refused(Capacity)(f.heads(Some(after), ask(maximum, 2L * summary - 1L)))
       }
       measure("heads with one over the byte limit", 0, 0) {
         refused(Capacity)(f.heads(Some(after), ask(maximum, WholeBytes + 1L)))

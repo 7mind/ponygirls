@@ -82,13 +82,14 @@ object MongoManifestReverse {
   private final class ScanBudget {
     private var documents = 0L
     private var keys = 0L
-    def reserve(limit: Int, stopKeys: Int): Unit = synchronized {
+    def reserve(limit: Int, stopKeys: Int)(reserveReplayBytes: => Unit): Unit = synchronized {
       // The first reverse statement is a single layout-marker probe. Snapshot selection can discard
       // its first reply and replay it at the committed floor, even if the collection already exists.
       val replay = if (documents == 0L) 1L else 0L
       val nextDocuments = documents + limit + replay
       val nextKeys = keys + limit + stopKeys + 2L * replay
       if (nextDocuments > MongoStore.UnitDocuments || nextKeys > MongoStore.UnitIndexEntries) capacity()
+      if (replay != 0L) reserveReplayBytes
       documents = nextDocuments
       keys = nextKeys
     }
@@ -119,7 +120,11 @@ object MongoManifestReverse {
       val rows = unit.in(collection)
       def read(stages: Vector[BsonDocument]): Vector[BsonDocument] = {
         val remaining = within()
-        scans.reserve(limit, stopKeys)
+        scans.reserve(limit, stopKeys) {
+          // Admit the discarded summary as well as the one that may reach the reader.
+          if (bytes < 2L * SizeReplyBytes) capacity()
+          charge(SizeReplyBytes)
+        }
         val result = try rows.aggregate(stages, remaining) catch {
           case NonFatal(error) => checkTime(); throw error
         }
