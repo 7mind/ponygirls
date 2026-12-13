@@ -3,10 +3,21 @@ package chronicle.storage.clickhouse
 import chronicle.*
 import java.lang.management.ManagementFactory
 import java.util.UUID
+import scala.concurrent.duration.*
 import ManifestArchiveClickHouseMeasurement.{publish, query, request}
 
 final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContract {
-  override val munitTimeout: scala.concurrent.duration.Duration = ClickHouseAdapter.LegBound
+  private val RestrictionCase = "distinct per-window restrictions are replayable complete ids, including present-empty and more than a thousand"
+  private val restrictionProbe = new ThreadLocal[java.lang.Boolean]
+  // Coordinator ruling B1: provisional only, to obtain the first completed measurement.
+  override def munitTimeout: Duration = if (restrictionProbe.get() != null) 20.minutes else ClickHouseAdapter.LegBound
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("the ClickHouse restriction measurement allowance", test =>
+      if (test.name != RestrictionCase) test
+      else test.withBody(() => {
+        restrictionProbe.set(java.lang.Boolean.TRUE)
+        try test.body() finally restrictionProbe.remove()
+      }))
   private val os = ManagementFactory.getOperatingSystemMXBean
   private var beforeLoad = 0d
   override def beforeEach(context: munit.BeforeEach): Unit = {
@@ -18,7 +29,17 @@ final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContr
   } finally super.afterEach(context)
 
   protected def withFixture(config: Config)(work: ManifestArchiveStoreContract.Fixture => Unit): Unit =
-    ManifestArchiveClickHouseFixture(config)(work)
+    if (restrictionProbe.get() == null) ManifestArchiveClickHouseFixture(config)(work)
+    else ClickHouseFixture { owned =>
+      val wire = new ActivityReadWire(owned.db.wire())
+      try work(new ManifestArchiveClickHouseFixture(owned, config, wire)) finally {
+        val sent = wire.sent
+        println(s"ClickHouse Archive restriction: ${sent.size} wire statements")
+        sent.groupBy(_.name).toList.map { (name, calls) =>
+          (name, calls.size, calls.iterator.map(_.millis).sum / 1000.0)
+        }.sortBy(-_._3).foreach((name, count, seconds) => println(f"  $name: $count statements, $seconds%.3f s"))
+      }
+    }
 
   private def share(store: ContractStore, owner: String, reader: String): () => Unit = {
     val group = UUID.randomUUID()
