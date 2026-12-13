@@ -123,6 +123,76 @@ final class ClickHousePublicationPiecesTest extends PublicationPiecesContract(Cl
     }
   }
 
+  private def tagLoad: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+
+  private def tagCase(name: String)(work: ClickHouseFixture => Unit): Unit = {
+    val before = tagLoad
+    try ClickHouseFixture(work) finally println(s"publication tag case $name: load $before -> $tagLoad")
+  }
+
+  private final class TagReader(f: ClickHouseFixture, config: Config) {
+    private val wire = new MeasuredWire(f.db.wire())
+    private val storage = f.storage(f.over(_ => wire), config)
+    def read[A](work: PublicationPieces => A): A = storage.reading(view => ClickHousePublicationPieces.read(view, storage)(work))
+    def measured[A](name: String)(work: => A): A = {
+      wire.clear()
+      val before = tagLoad
+      val started = System.nanoTime()
+      try work finally {
+        val elapsed = (System.nanoTime() - started) / 1000000.0
+        val sent = wire.sent
+        println(f"publication tag read $name%s: $elapsed%.1f ms at load $before%s -> $tagLoad%s, ${sent.size}%d statements, " +
+          s"${sent.map(_.readRows).sum} physical rows / ${sent.map(_.readBytes).sum} read bytes / ${sent.map(_.answered).sum} reply bytes")
+        println(sent.map(s => s"${s.name}: ${s.readRows}/${s.readBytes}/${s.answered} (HTTP ${s.status})").mkString("  ", "; ", ""))
+      }
+    }
+  }
+
+  test("the widest tag seek exhausts a small published lineage") {
+    tagCase("small exhausted page") { f =>
+      val config = Fixtures.config()
+      val storage = start(f, config, UnitSeam.none)
+      val (g, _, _) = seeded(storage, config, 1, flat = false)
+      val reader = new TagReader(f, config)
+      val plan = reader.read(_.plan(Target.Published(g.source, g.id)))
+      assertEquals(reader.measured("1 counter, exhausted")(reader.read(_.tags(plan, None, Int.MaxValue))), TagPage(Vector("tag"), None))
+      assertEquals(reader.read(_.tags(plan, Some("tag"), Int.MaxValue)), TagPage(Vector.empty, None))
+    }
+  }
+
+  test("a wide tag seek refuses an actual row overflow without shortening its page") {
+    tagCase("row overflow") { f =>
+      val config = Fixtures.config()
+      val storage = start(f, config, UnitSeam.none)
+      val (g, _, _) = seeded(storage, config, 1, flat = false)
+      val rowCap = ClickHousePublicationPiecesRows.MaxPageRows
+      val labels = Vector.tabulate(rowCap - 1)(i => f"counter-$i%05d")
+      def put(label: String) = TagCounts.row(ChronicleKinds.LTag, g.lineage, label, 1L)
+      storage.writing(v => labels.foreach(label => v.put(put(label))))
+      val reader = new TagReader(f, config)
+      val plan = reader.read(_.plan(Target.Published(g.source, g.id)))
+      def tags(limit: Int): TagPage = reader.read(_.tags(plan, None, limit))
+      assertEquals(reader.measured(s"$rowCap counters, exhausted")(tags(Int.MaxValue)), TagPage(labels :+ "tag", None))
+      storage.writing(_.put(put("overflow")))
+      val refused = intercept[DomainError](reader.measured(s"${rowCap + 1} counters, overflow")(tags(Int.MaxValue)))
+      assertEquals(refused.code, "read-budget")
+      assertEquals(tags(1), TagPage(Vector(labels.head), Some(labels.head)))
+    }
+  }
+
+  test("a wide tag seek still validates a malformed counter before its cursor") {
+    tagCase("malformed counter before cursor") { f =>
+      val config = Fixtures.config()
+      val storage = start(f, config, UnitSeam.none)
+      val (g, _, _) = seeded(storage, config, 1, flat = false)
+      storage.writing(_.put(TagCounts.row(ChronicleKinds.LTag, g.lineage, "earlier", 0L)))
+      storage.reading { view => ClickHousePublicationPieces.read(view, storage) { reader =>
+        val plan = reader.plan(Target.Published(g.source, g.id))
+        assertEquals(intercept[DomainError](reader.tags(plan, Some("tag"), Int.MaxValue)).code, "projection")
+      }}
+    }
+  }
+
   test("an oversized tag reply refuses by type even under a small wire envelope") {
     ClickHouseFixture { f =>
       val config = Fixtures.config()

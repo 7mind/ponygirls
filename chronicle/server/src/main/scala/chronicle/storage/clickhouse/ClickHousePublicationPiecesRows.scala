@@ -201,7 +201,8 @@ private[clickhouse] object ClickHousePublicationPiecesRows {
     * when the sum is zero, preserves the continuation through a page containing only removals. */
   def tags(view: ReadView, work: Work, lineage: Option[(UUID, Int)], delta: Option[(UUID, Int)], count: Int,
     after: Option[String], limit: Int): TagPage = {
-    val look = limit.toLong + 1L; pageSize(look)
+    // The extra row lets charged distinguish an oversized answer from an exhausted page at the ceiling.
+    val look = (limit.toLong + 1L).min(MaxPageRows.toLong + 1L)
     def cursor(tag: String): Unit = {
       Check(UTF_8.newEncoder().canEncode(tag), "invalid", "invalid publication tag cursor")
       // Each UTF-8 byte is at most two escaped bytes, and those at most three URI bytes each.
