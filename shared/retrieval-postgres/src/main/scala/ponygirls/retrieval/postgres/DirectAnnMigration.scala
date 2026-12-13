@@ -10,6 +10,18 @@ private[postgres] object DirectAnnMigration {
   private val stored=RetrievalPlan("""SELECT ch.namespace,ch.id AS ref_key,ch.profile,g.space,ch.embedding
     FROM pony_retrieval_chunks ch JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation""",Nil)
 
+  // Scalar lookups follow the two unique keys in order. With analyzed generations but no entry
+  // statistics yet, the flattened join can otherwise hash every generation × entry in one binding.
+  // Materialize only the narrow witnesses; the UPDATE still changes only byte-matched physical keys.
+  private[postgres] val linkUpdate=s"""WITH links AS MATERIALIZED (
+    SELECT ch.namespace,ch.id,(SELECT (
+      SELECT e.id FROM $Entries e WHERE e.namespace=ch.namespace AND e.profile=ch.profile AND e.space=g.space
+        AND e.digest=sha256(vector_send(ch.embedding)) AND vector_send(e.embedding)=vector_send(ch.embedding)
+    ) FROM pony_retrieval_generations g WHERE g.namespace=ch.namespace AND g.id=ch.generation) AS $EntryId
+    FROM pony_retrieval_chunks ch
+  ) UPDATE pony_retrieval_chunks ch SET $EntryId=v.$EntryId FROM links v
+    WHERE ch.namespace=v.namespace AND ch.id=v.id AND v.$EntryId IS NOT NULL"""
+
   // JSON strings in the JVM encoder escape ISO control characters, including DELETE and C1; PostgreSQL's
   // to_json leaves those last two ranges literal. Each remaining codepoint has PostgreSQL's JSON escaping.
   // Use ordinality so astral characters stay in place as one UTF-8 codepoint, not two UTF-16 units.
@@ -121,8 +133,7 @@ BEGIN
     IF held.convalidated THEN RAISE EXCEPTION 'unexpected validated lexical state' USING ERRCODE='PGD01'; END IF;
     EXECUTE format('ALTER TABLE pony_retrieval_chunks DROP CONSTRAINT %I',held.conname);
   END IF;
-  UPDATE pony_retrieval_chunks ch SET $EntryId=v.$EntryId FROM (${DirectAnnContracts.verified(stored).sql}) v
-    WHERE ch.namespace=v.namespace AND ch.id=v.ref_key;
+  $linkUpdate;
   IF outstanding THEN
     EXECUTE format('ALTER TABLE pony_retrieval_chunks ADD CONSTRAINT %I %s',held.conname,held.definition);
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE conrelid='pony_retrieval_chunks'::regclass

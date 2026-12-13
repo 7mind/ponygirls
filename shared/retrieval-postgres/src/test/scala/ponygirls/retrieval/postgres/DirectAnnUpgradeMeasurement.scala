@@ -154,10 +154,9 @@ object DirectAnnUpgradeMeasurement {
   }
   private def updatePlan(c: Connection,cell: Cell,temp: Path,analyze: List[String]): Unit = {
     val statements=conversionStatements
-    val at=statements.indexWhere(_.contains("UPDATE pony_retrieval_chunks ch SET"))
+    val sql=DirectAnnMigration.linkUpdate
+    val at=statements.indexWhere(_.contains(sql))
     require(at>0)
-    val update="(?s).*?\\b(UPDATE pony_retrieval_chunks ch SET [^;]+);.*".r
-    val sql=update.findFirstMatchIn(statements(at)).get.group(1)
     require(one(c,"SHOW statement_timeout")(_.getString(1)).contains("30s"))
     exec(c,"SET statement_timeout='12min'"); c.commit()
     observe(c,cell,cancel=false,temp,bounded=false) { ms =>
