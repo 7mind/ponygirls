@@ -49,8 +49,13 @@ chronicle.FailureRecordTest
 chronicle.IndexingReadPolicyDummyTest
 chronicle.JobHoldsDummyTest
 chronicle.JsonUtf8SizeTest
+chronicle.ManifestArchiveClausesTest
+chronicle.ManifestArchiveDoorTest
+chronicle.ManifestArchiveListTest
+chronicle.ManifestArchiveRulesTest
 chronicle.McpTestWireTest
 chronicle.MemoryEmbeddingStandingTest
+chronicle.MemoryHeldServingTest
 chronicle.MemoryImmutableBytesTest
 chronicle.DiskImmutableBytesTest
 chronicle.DiskImmutableBytesFaultTest
