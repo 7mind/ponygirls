@@ -17,6 +17,9 @@ import scala.util.control.NonFatal
   * posting words are carried, not recomputed: a component is compared with the donor row the product reuses
   * (a piece's search row) where one exists, otherwise only its width and its reference are proved.
   *
+  * A lineage root that a release before migration 028 published without activating it (no version, no stage, its four
+  * segment rows hidden and its own) holds its own rows, published or superseded, and is proved as a flat generation is.
+  *
   * It does NOT close the search index (heads, installations, admission): that is a later unit. A caller must not read
   * this check as covering search.
   *
@@ -298,6 +301,9 @@ private[chronicle] object PostgresTransferClosurePublication {
       need(all.forall(_.retired),Refusal.InvalidInterval)
       return None
     }
+    // A root that a release before migration 028 published: no version, no stage, its segment rows hidden and staged by itself.
+    // It holds its own rows, as a generation without a lineage does, and is proved by the same duties.
+    val unactivated = root.version.isEmpty && !root.staged
     val published = all.filter(_.version.nonEmpty)
     all.filter(_.version.isEmpty).foreach(v => need(v.staged || v.id == lineage,Refusal.UnrepresentableStaging))
     need(published.map(_.version.get) == published.indices.toVector,Refusal.InvalidInterval)
@@ -311,8 +317,15 @@ private[chronicle] object PostgresTransferClosurePublication {
     val segs = segments(s,lineage)
     val (visible,hidden) = segs.partition(_.since.nonEmpty)
     def record(r: Seg): Record.Interval = Record.Interval(lineage,segmentKinds(r.kind),r.since,r.by,Position(r.lo._1,r.lo._2),r.origin,r.until,Position(r.hi._1,r.hi._2))
-    hidden.foreach(r => need(r.by.exists(b => all.exists(g => g.id == b && g.staged)) && r.until.isEmpty,Refusal.InvalidInterval))
+    hidden.foreach(r => need(r.by.exists(b => all.exists(g => g.id == b && (g.staged || (unactivated && g.id == lineage)))) && r.until.isEmpty,Refusal.InvalidInterval))
     Manifest.validateIntervals(hidden.map(record))
+    if (unactivated) {
+      // Its own rows: one row of each kind, all of the root's own range. Nothing is visible, and no version follows.
+      need(hidden.filter(_.by.contains(lineage)).map(r => (r.kind,r.origin,r.lo,r.hi)).groupMapReduce(identity)(_ => 1)(_ + _) ==
+        (0 until 4).map(k => (k,lineage,Start,Open) -> 1).toMap,Refusal.InvalidInterval)
+      need(published.isEmpty && visible.isEmpty,Refusal.InvalidInterval)
+      return Some(flatPlan(s,sourceGeneration(s,lineage,Kind.Piece),Retention.Published,tally))
+    }
     need(m >= 0 || visible.isEmpty,Refusal.InvalidInterval)
     visible.foreach { r =>
       val since = r.since.get
@@ -739,15 +752,15 @@ private[chronicle] object PostgresTransferClosurePublication {
   private[chronicle] def searchPageQuery(s: ReadSession, last: Option[UUID]): Query = {
     val (where,args) = after("s.id",last)
     Query(s"""SELECT s.id,c.id,c.generation,c.ordinal,s.generation,s.ordinal,
-        (g.session_id=s.session_id AND g.revision=s.revision AND g.profile=s.profile),g.retired,g.lineage IS NOT NULL,
+        (g.session_id=s.session_id AND g.revision=s.revision AND g.profile=s.profile),g.retired,g.lineage_version IS NOT NULL,
         EXISTS (SELECT 1 FROM ONLY ${s.table(stages)} st WHERE st.generation=s.generation),
-        g.lineage IS NULL OR EXISTS (SELECT 1 FROM ONLY ${s.table(intervals)} m WHERE m.origin=s.generation AND m.lineage=g.lineage AND m.kind='piece'
+        g.lineage IS NULL OR (g.lineage_version IS NULL AND g.lineage=g.id) OR EXISTS (SELECT 1 FROM ONLY ${s.table(intervals)} m WHERE m.origin=s.generation AND m.lineage=g.lineage AND m.kind='piece'
           AND m.since IS NOT NULL AND c.ordinal>=m.lo AND c.ordinal<m.hi),
         EXISTS (SELECT 1 FROM ONLY ${s.table(retirements)} t WHERE t.origin=s.generation AND c.ordinal>=t.piece_lo AND c.ordinal<t.piece_hi),
         EXISTS (SELECT 1 FROM ONLY ${s.table(searchWords)} w WHERE w.id=s.id)
       FROM ONLY ${s.table(searchChunks)} s
       LEFT JOIN LATERAL (SELECT id,generation,ordinal FROM ONLY ${s.table(chunks)} WHERE id=s.id LIMIT 1) c ON true
-      LEFT JOIN LATERAL (SELECT session_id,revision,profile,retired,lineage FROM ONLY ${s.table(generations)} WHERE id=s.generation LIMIT 1) g ON true
+      LEFT JOIN LATERAL (SELECT id,session_id,revision,profile,retired,lineage,lineage_version FROM ONLY ${s.table(generations)} WHERE id=s.generation LIMIT 1) g ON true
       $where ORDER BY s.id LIMIT ?""",args :+ SearchPage)
   }
 
