@@ -407,11 +407,12 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
   }
 
   test("terminal stores preserve the committed receipt and the retained part of an aborted attempt") {
-    import UploadFixtures.{declaration,header,part,pi,send,source}
+    import UploadFixtures.{Content,declaration,header,part,pi,send,source}
     owned { f =>
       f.db.initialize()
       val uploads = new PostgresUploads(f.db,f.config,UploadPolicy.production)
-      val body = header(3) ++ pi("m","s","user","kept work",1)
+      val first = Content(header(3).lines.map(_.dropRight(1)+",\"uuid\":\"additional-parent-key\"}"),Nil)
+      val body = first ++ pi("m","s","user","kept work",1)
       val open = uploads.open("a",declaration(source(),0,body,None))
       val accepted = send(uploads,"a",open.uploadId,part(0,body))
       val receipt = uploads.commit("a",open.uploadId)
@@ -431,6 +432,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
         assertEquals(parts.map(p => p.upload -> p.sha256).toSet,Set(open.uploadId -> accepted.lastPartSha256.get,
           abandoned.uploadId -> accepted.lastPartSha256.get))
         PostgresTransferClosureLinks.check(fence,frozen,None,prepared,one).unsafeRunSync()
+        assert(records(prepared,Kind.RecordKey,one).size > committed.end.recordCount)
         for (missing <- Vector(Kind.Message,Kind.RecordKey)) {
           assert(records(prepared,missing,one).nonEmpty)
           refusal(Refusal.ManifestMismatch)(checkWith(fence,frozen,prepared,one) { (kind,_,page) =>
