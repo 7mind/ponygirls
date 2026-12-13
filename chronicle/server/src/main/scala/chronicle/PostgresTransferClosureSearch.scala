@@ -30,6 +30,10 @@ private[chronicle] object PostgresTransferClosureSearch {
   /** The production cap of distinct parts one namespace may hold in the closure's one retained set. Beyond it the
     * closure refuses `Limit` before it certifies anything. A measured limit, not a page: see `PartSetMeasurement`. */
   private[chronicle] val MaxParts = 2000000
+  // `PartSetMeasurement` at the cap (13 December, 32 GB heap): 132,506,920 bytes retained for 2,000,000 random ids and
+  // 132,343,880 for consecutive ids; the charge `Parts.chargeFor` reserves is 133,204,112 bytes. A first measurement
+  // retained 132,507,400 bytes, above the then charge of 132,453,008, so the allowance per page of 4096 parts for
+  // object and array headers went from 512 to 2048 bytes.
 
   /** The same entrance with the cap of the part set as a parameter (1 to `MaxParts`; a larger one is refused `Limit`).
     * `Manifest.Bounds` is shared and frozen, so the cap travels beside it, not inside it. */
@@ -467,6 +471,15 @@ private[chronicle] object PostgresTransferClosureSearch {
         w.check(first == a.next && r.carryDigest.nonEmpty && end <= a.end && a.end <= p.appended.next &&
           (end != a.end || r.endDigest == receipt.endDigest),Refusal.InvalidDensity)
         w.check(ns == pieces && donor.id != token && p.spec.expected.exists(_.pin == donor),Refusal.MissingLink)
+        val owner = UUID.fromString(p.spec.source)
+        // Chronicle's own record of this child's predecessor, where the preparation row that installed it survives.
+        // Only its version is exposed (the evidence drops the native token); the token is the registry's below.
+        val candidate = p.spec.version.takeWhile(_ != '.')
+        if (canonicalId(candidate)) evidence.latest(w,owner,UUID.fromString(candidate))
+          .filter(a => a.stage.contains(p.token) && a.installed.contains(p.token)).foreach { a =>
+            w.check(a.binding.indexed.exists(i => i.expected.exists(_.version == donor.version) && i.carryParent.exists(_.version == donor.version)),
+              Refusal.ManifestMismatch)
+          }
         val from = Math.toIntExact(receipt.parentFirst.toLong+first-receipt.at.key._2)
         val donorStage = w.lib.stage(ns,donor.id)
         val available = donorStage.flatMap { d =>
@@ -487,13 +500,24 @@ private[chronicle] object PostgresTransferClosureSearch {
             if (from == old.at.key && r.count == old.count)
               old.carryDigest.foreach(d => w.check(r.carryDigest.contains(d),Refusal.ManifestMismatch))
           case None =>
-            // The donor is history only if the registry still records, for the declared predecessor version of
-            // this source and epoch, exactly this donor as the installed stage. A pin that names any other
-            // token (even in both copies of the spec) leaves a surviving mapping unchecked and refuses.
-            val registry = reverse.versionAt(ns,UUID.fromString(p.spec.source),p.spec.incarnation.epoch,donor.version)
-            w.check(registry.exists(x => x.latest == donor.id && x.installed),Refusal.MissingLink)
-            w.check(p.sealedVersion && p.parent.isEmpty && !w.head(ns,UUID.fromString(p.spec.source)).exists(_.pin.id == donor.id) &&
-              wasInstalled(w,ns,p),Refusal.MissingLink)
+            w.check(p.sealedVersion && p.parent.isEmpty,Refusal.MissingLink)
+            if (p.spec.incarnation.epoch < life(w,ns,owner).epoch) {
+              // An ended epoch: its collector chains run apart. The detached chain (retire, descriptions, then one
+              // registry row a turn) never waits for the stage chain (one range a turn), so a retired child can keep
+              // a receipted append after its donor's registry row is gone. That is collectable residue; the child's
+              // own ranges, parts and pieces are proved as for every stage.
+              w.check(p.retired,Refusal.MissingLink)
+            } else {
+              // The donor is history only if the registry still records, for the declared predecessor version of
+              // this source and epoch, exactly this donor as the installed stage. A pin that names any other
+              // token (even in both copies of the spec) leaves a surviving mapping unchecked and refuses.
+              val registry = reverse.versionAt(ns,owner,p.spec.incarnation.epoch,donor.version)
+              w.check(registry.exists(x => x.latest == donor.id && x.installed),Refusal.MissingLink)
+              // The child itself was installed: serving head, Chronicle's receipt, or (the journal row of a
+              // replaced publication is prunable at any time) the registry's own installed flag for its token.
+              val own = reverse.versionAt(ns,owner,p.spec.incarnation.epoch,p.spec.version).exists(x => x.latest == p.token && x.installed)
+              w.check(!w.head(ns,owner).exists(_.pin.id == donor.id) && (own || wasInstalled(w,ns,p)),Refusal.MissingLink)
+            }
         }
         Option.when(end < a.end)(a.copy(next=end.toInt))
       }
