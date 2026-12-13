@@ -13,6 +13,7 @@ private[chronicle] object DiskByteFixture {
   enum ReclaimStep { case FinalUnlinked, TempUnlinked, ShardForce, ObjectsForce, RootForce, Forced }
 
   final case class Root(base: Path, path: Path) {
+    def location: DiskImmutableBytes.Location = DiskImmutableBytes.locationFrom(base,path,ByteDiskIo)
     def reserve(): RootBinding = DiskImmutableBytes.reserveFrom(base, path, UUID.randomUUID())
     def reserve(archive: UUID): RootBinding = DiskImmutableBytes.reserveFrom(base, path, archive)
     def adopt(binding: RootBinding): Unit = adopt(binding, ByteDiskIo)

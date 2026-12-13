@@ -343,6 +343,42 @@ private[files] final class ByteFileRoot private (
     expectMarker(binding)
     requireKnownEntries(names(), FixedFiles)
   }
+  // Only a transfer role supplies a stamp. A copied marker has identical bytes, but not the
+  // no-follow file key of the permanent marker. Do not open a possible alias of the lock.
+  private var transferKeys = Option.empty[(AnyRef,AnyRef)]
+  def checkTransfer(binding: RootBinding, allowed: Option[Sha256]): Boolean = {
+    expectPhysical(binding)
+    val service = path.resolve(FileLayout.ServiceLock)
+    if (!absent(Files.getAttribute(service, "unix:nlink", LinkOption.NOFOLLOW_LINKS)).contains(java.lang.Integer.valueOf(1)))
+      throw ByteFailure.Binding("expected an unaliased service lock")
+    val here = names()
+    val name = allowed.map(stampName)
+    if (!Set(FileLayout.ServiceLock, FileLayout.Marker, FileLayout.Objects).subsetOf(here))
+      throw ByteFailure.Binding("incomplete transfer root")
+    requireKnownEntries(here, FixedFiles ++ name)
+    val markerKey = regularKey(dir, FileLayout.Marker)
+    val keys = regularKey(dir,FileLayout.ServiceLock) -> markerKey
+    if (transferKeys.exists(_ != keys)) throw ByteFailure.Binding("transfer root entries replaced")
+    transferKeys = Some(keys)
+    val present = name.filter(here)
+    if (present.exists(regularKey(dir, _) != markerKey)) throw ByteFailure.Binding("different hand-off inode")
+    expectMarker(binding)
+    present.nonEmpty
+  }
+  private def stampName(digest: Sha256): String = ".handoff-v1-" + digest.hex
+  def publish(binding: RootBinding, digest: Sha256): Unit = {
+    val allowed = Some(digest)
+    if (!checkTransfer(binding,allowed)) {
+      disk.point(DiskPoint.BeforeInstall)
+      install(dot,dir,FileLayout.Marker,stampName(digest))
+      disk.point(DiskPoint.AfterInstall)
+    }
+    def confirmed(): Unit = if (!checkTransfer(binding,allowed)) throw ByteFailure.Binding("hand-off link missing")
+    confirmed()
+    Using.resource(readFile(dir,FileLayout.Marker))(disk.force(_,ForceTarget.Marker))
+    force(dot,dir,ForceTarget.Root)
+    confirmed()
+  }
   def adopt(binding: RootBinding): Unit = {
     checkAdoptable(binding)
     val reserved = reservation(binding)
