@@ -6,7 +6,7 @@ import scala.util.Random
 import ponygirls.retrieval.{Vectors as _,*}
 import ponygirls.retrieval.contract.ControlledFixtures
 
-/** Plant, queries and dark-page instrumentation shared with the measurement. The same Store can be
+/** Plant, queries and executed-page observations shared with the measurement. The same Store can be
   * read through search without changing the generation, insertion order, query or expected hit. */
 private[postgres] object DirectAnnReadFixture {
   import Jdbc.*
@@ -62,10 +62,12 @@ private[postgres] object DirectAnnReadFixture {
 
   def explain(c: Connection,plan: RetrievalPlan): String =
     one(c,"EXPLAIN (ANALYZE, BUFFERS, SETTINGS, FORMAT JSON) "+plan.sql,plan.args*)(_.getString(1)).get
-  def nodes(json: String): List[io.circe.HCursor] = {
+  def nodes(json: String): List[io.circe.HCursor] = nodes(json,Set.empty)
+  def nodes(json: String,excludeSubplans: Set[String]): List[io.circe.HCursor] = {
     def walk(n: io.circe.Json): List[io.circe.HCursor] = {
       val h=n.hcursor
-      h :: h.get[List[io.circe.Json]]("Plans").getOrElse(Nil).flatMap(walk)
+      if(h.get[String]("Subplan Name").exists(excludeSubplans)) Nil
+      else h :: h.get[List[io.circe.Json]]("Plans").getOrElse(Nil).flatMap(walk)
     }
     walk(io.circe.parser.parse(json).toOption.get.hcursor.downArray.get[io.circe.Json]("Plan").toOption.get)
   }
@@ -385,7 +387,12 @@ class DirectAnnReadTest extends munit.FunSuite {
         queries.zip(plans).foreach { (q,plan) =>
           val failure=intercept[RetrievalError](index.search(c,q,Some(target)))
           assertEquals(failure.code,"config"); assertEquals(failure.getCause,ManifestAnnIndex.NotReady(expected))
-          assert(!visits(c,plan).exists((name,loops) => loops>0 && Set(ManifestAnn.Entries,"pony_retrieval_chunks").contains(name)))
+          import DirectAnnReadFixture.*
+          // Unlike the isolated leg, the ordinary page must read the lexical marker and count chunks to choose ANN.
+          // Neither those probes nor readiness is ranked work; every other chunk access must remain unexecuted.
+          val json=explain(c,plan)
+          val outsideChoice=nodes(json,Set("CTE gate","CTE scan_choice"))
+          assert(!outsideChoice.exists(n => ran(n) && n.get[String]("Relation Name").exists(Set(ManifestAnn.Entries,"pony_retrieval_chunks"))),json)
         }
       }
       store.tx(c => exec(c,s"DROP INDEX $name")); refused(ManifestAnnIndex.State.Absent)
