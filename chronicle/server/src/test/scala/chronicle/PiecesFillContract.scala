@@ -84,6 +84,9 @@ private[chronicle] object PiecesFillFixture {
   }
 }
 
+final class MongoFillContractTest extends PiecesFillContract(storage.mongodb.MongoFillContractFixture)
+final class OpaqueSealCursorFillTest extends PiecesFillContract(storage.memory.OpaqueSealCursorFixture)
+
 abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
   import PiecesFill.{Hold,Outcome}
   import Outcome.*
@@ -154,7 +157,7 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     }
   }
 
-  for(form <- SpaceForm.values) test(s"$form: fill serves the exact published view by words and vectors, with normal admission") {
+  for(form <- backend.forms) test(s"$form: fill serves the exact published view by words and vectors, with normal admission") {
     backend.use(config,form) { f =>
       val (filled,original)=legacy(f,config,1,OrdinaryVector)
       val reference=f.archive.ingest(Owner,request(1,None,0)).sessionId
