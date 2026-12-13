@@ -46,7 +46,7 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
     ManifestRecord(unkey(r.getString("source_id")),Incarnation(r.getLong("epoch"),true),ManifestHead(pinOf(r),r.getString("root")),
       stage.mode,header,stage.owners,Option(r.getBytes("admission_owner")).map(x => new String(x,UTF_8)),r.getInt("chunk_count"),r.getString("digest"))
   }
-  private def selectedRecords(select: String,args: List[Value]): List[ManifestRecord] = read(RetrievalPlan(s"""WITH chosen AS MATERIALIZED($select)
+  private def selectedRecords(select: String,args: List[Value],seeked: Boolean = false): List[ManifestRecord] = read(RetrievalPlan(s"""WITH chosen AS MATERIALIZED($select)
     SELECT h.*,d.eligible,d.archived,d.expires_at,array_to_string(d.audience,',') AS labels,''=ANY(d.audience) AS empty_label,
     t.spec,attrs.pairs,attrs.actual,d.pair_count FROM chosen h
     LEFT JOIN pony_retrieval_mf_descriptions d ON d.namespace=h.namespace AND d.root=h.root
@@ -56,13 +56,16 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
     """,args)," ORDER BY page.raw_source") { r =>
     Option(r.getString("source_id")).map { _ =>
       if(r.getString("labels")==null || r.getBytes("spec")==null || r.getLong("actual")!=r.getLong("pair_count")) incomplete
+      // The seek reads order and continue by raw_source but report source_id: a caller that continues after the reported id
+      // would skip every head between the two positions. Refuse before the page exists rather than return the row.
+      if(seeked && !java.util.Arrays.equals(r.getBytes("raw_source"),bytes(unkey(r.getString("source_id"))))) incomplete
       decode(r)
     }
   }
   def records(after: Option[String],limit: Int): List[ManifestRecord] = {
     after.foreach(source); check(limit>0,"invalid","invalid manifest records limit"); capacity(limit<=PageRows)
     val seek=if(after.nonEmpty) " AND raw_source>?" else ""
-    selectedRecords(s"SELECT * FROM pony_retrieval_mf_heads WHERE namespace=?$seek ORDER BY raw_source LIMIT ?",List[Value](ns)++after.toList.map(bytes)++List(limit))
+    selectedRecords(s"SELECT * FROM pony_retrieval_mf_heads WHERE namespace=?$seek ORDER BY raw_source LIMIT ?",List[Value](ns)++after.toList.map(bytes)++List(limit),seeked=true)
   }
 
   /** A point resolver for delivery and maintenance; the predecessor seek does not scan the named manifest. */

@@ -73,8 +73,11 @@ final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(Postgr
           real.read(step)(work)
         }
       })
-      assert(!clean); assertEquals(observed.size,2)
-      assert(observed.exists { case Finding(Address.Manifest(Some(id)),Unproved(Step.ManifestSeek,HeldSearchVerify.Failure.NonAdvancingSeek)) => id==p.id.toString; case _ => false })
+      // The shared read now refuses the misbound head before any caller sees it: one unproved finding at the position the
+      // walk had reached, the port's typed refusal, and the installation is neither revisited nor skipped as clean.
+      assert(!clean); assertEquals(seeks,1)
+      assertEquals(observed,List(Finding(Address.Manifest(None),Unproved(Step.ManifestSeek,
+        HeldSearchVerify.Failure.Port("unavailable",Some(UnavailableReason.Incomplete))))))
     }
   }
 
