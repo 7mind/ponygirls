@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, Claim, DomainError, PiecesSwitch, ProblemRows, PublicationPieces, StorageFailure, StorageFailureClass, Wire}
+import chronicle.{Check, Claim, DomainError, HeldRestoreJournal, PiecesSwitch, ProblemRows, PublicationPieces, StorageFailure, StorageFailureClass, Wire}
+import chronicle.api.JobState
 import chronicle.PiecesPreparationJournal.{Attempt, Key}
 import java.util.UUID
 import ponygirls.clickhouse.ClickHouseFailure
@@ -48,16 +49,29 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
         switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, prepared,
           ClickHousePiecesJournal.write(archive), pieces, ClickHouseHeldOmissionReconcile.reader(archive, storage, claim.sessionId))(landing.live())
       }, prepared = prepared.nonEmpty))
-    }((key, number, _, failure) => observe(claim)(key, number, failure))
+    }((key, number, restored, failure) => observe(claim)(key, number, restored, failure))
 
   /** The fresh readback: the attempt `number` of `key`, the job when it is bound to the claim's coordinates, the
     * source's pointer, the index's life and head, in one snapshot. */
-  private def observe(claim: Claim)(key: Key, number: Int, failure: Throwable): PiecesSwitch.Observed = units.readSnapshot { (view, _, pieces, _) =>
+  private def observe(claim: Claim)(key: Key, number: Int, restored: Option[HeldRestoreJournal.Row], failure: Throwable): PiecesSwitch.Observed = units.readSnapshot { (view, _, pieces, _) =>
     val found = Reads.all(view, Vector(Job.name -> Job.key(claim.jobId), Src.name -> Src.key(claim.sessionId)))
     val source = found.rows(1).map(SrcRow.value).filterNot(_.tombstone).getOrElse(throw DomainError("internal", "publication switch source disappeared"))
+    val pointer = source.published.map(_.generation)
+    val journal = ClickHousePiecesJournal.read(view)
+    val attempt = if (restored.nonEmpty) journal.latest(key).filter(_.number == number) else journal.history(key).find(_.number == number)
+    val stagedKey = SGen.name -> SGenRow.key(claim.jobId, claim.runId)
+    lazy val stillValid = attempt.exists { a =>
+      val plan = new ClickHousePublicationPieces(view, storage.indexingPolicy, storage.knownProfiles).plan(PublicationPieces.candidate(claim))
+      plan.publication.generation == key.candidate && plan.count == a.binding.count && plan.basis == a.binding.basis
+    }
     val job = found.rows(0).map(row => JobRows.value(Job, row.body)).filter(ClickHousePiecesSwitch.bound(claim, _)).map(_.state)
-    val tuple = PiecesSwitch.Observation(ClickHousePiecesJournal.read(view).history(key).find(_.number == number), job, source.published.map(_.generation),
-      PiecesSwitch.point(pieces, key.session.toString))
+      .filter(state => restored.isEmpty || (state match {
+        case JobState.Running => stillValid
+        case JobState.Complete => view.get(stagedKey._1, stagedKey._2).isEmpty
+        case _ => false
+      }))
+    val tuple = PiecesSwitch.Observation(attempt, job, pointer, PiecesSwitch.point(pieces, key.session.toString))
+    restored.foreach(row => ClickHouseHeldOmissionReconcile.reader(view, storage, key.session).confirm(row, tuple, pieces)(stillValid))
     // The native failure proves absence; the Chronicle class alone is also used by other layers.
     val evidence = failure match {
       case StorageFailure(StorageFailureClass.Unavailable, _, ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, _)) =>
