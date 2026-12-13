@@ -275,9 +275,8 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     }
   }
 
-  test("completed imported standing adds both named transfer tables; either one missing refuses") { ClickHouseFixture { fixture =>
+  private def completedRegistry(fixture: ClickHouseFixture, engine: ClickHouseEngine): Reservation = {
     import ClickHouseTransferRows.{given, *}
-    val engine = fixture.engine()
     val (r, retained) = TransferRun.reserve(fixture, engine)
     // The real reservation wrote the run binding and seal. Model completion here, not source retirement.
     engine.write { view =>
@@ -290,6 +289,13 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     }.unsafeRunSync()
     prepare(fixture, engine)
     engine.createTables(List(olderManifest)).unsafeRunSync()
+    r
+  }
+
+  test("completed imported standing adds both named transfer tables; either one missing refuses") { ClickHouseFixture { fixture =>
+    import ClickHouseTransferRows.*
+    val engine = fixture.engine()
+    val r = completedRegistry(fixture, engine)
     val read = inventory(fixture, engine, Placement.Store).read
     val before = head(fixture) -> control(fixture)
     val found = read.unsafeRunSync()
@@ -308,5 +314,26 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     val corrupt = control(fixture)
     assertEquals(intercept[Refused](read.unsafeRunSync()).reason, Reason.TransferStanding)
     assertEquals(control(fixture), corrupt)
+  }}
+
+  test("the importer's run identity body is not an input of the completed archive inventory") { ClickHouseFixture { fixture =>
+    import ClickHouseTransferRows.{RunKey, State}
+    val engine = fixture.engine()
+    completedRegistry(fixture, engine)
+    val read = inventory(fixture, engine, Placement.Store).read
+    def coverage(snapshot: ClickHouseCollectionInventory.Snapshot) =
+      (snapshot.target, snapshot.head, snapshot.placement, snapshot.imported, snapshot.staged)
+    val before = read.unsafeRunSync()
+    assert(before.staged.contains(olderChronicle) && before.staged.contains(olderManifest))
+    def runRow = engine.read(_.get(State, RunKey).get).unsafeRunSync()
+    val original = runRow
+    val different = Digest.hash(utf8(original.body)).hex
+    assertNotEquals(different, original.body)
+    // An empty string is the native representation of an absent body in this non-nullable column.
+    Vector(different, "not-a-digest", "").foreach { body =>
+      fixture.db.command(s"ALTER TABLE control UPDATE body = '$body' WHERE kind = '$State' AND key = '$RunKey' SETTINGS mutations_sync = 2")
+      assertEquals(runRow, original.copy(body = body))
+      assertEquals(coverage(read.unsafeRunSync()), coverage(before))
+    }
   }}
 }
