@@ -152,13 +152,14 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
   for (damage <- Damage.values) test(s"$damage is not evidence of a completed held restore") {
     earlierSpace { (archive,config,id,_) =>
       val receipt = install(new PostgresHeldRestoreSwitch(archive.db),id)
-      val (edit,args): (String,List[Sql.Param]) = damage match {
+      val replacement: (String,List[Sql.Param]) = damage match {
         case Damage.MissingReceipt => ("checkpoint=checkpoint - 'receipt'",Nil)
         case Damage.NullReceipt => ("checkpoint=jsonb_set(checkpoint,'{receipt}','null'::jsonb)",Nil)
         case Damage.DifferentPin => ("checkpoint=jsonb_set(checkpoint,'{receipt,1,1}',to_jsonb(?::text))",List(uuid().toString))
         case Damage.DifferentRoot => ("checkpoint=jsonb_set(checkpoint,'{receipt,1,2}',to_jsonb(?::text))",List(uuid().toString))
         case Damage.DifferentPhysicalStage => ("stage_id=?",List(uuid().toString))
       }
+      val (edit,args) = replacement
       archive.db.transaction { c =>
         assertEquals(Sql.exec(c,s"UPDATE ch_held_restore_preparation SET $edit WHERE session_id=? AND attempt=?",
           (args ++ List(id,receipt.at.attempt))*),1)
@@ -213,7 +214,7 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
         def measure(older: Int): Unit = {
           Sql.exec(c,s"ANALYZE $table")
           val plan = Sql.one(c,s"EXPLAIN (ANALYZE,FORMAT JSON) ${restoreAnchor(table)} $RestoreSizing FROM anchor",
-            (point ++ point ++ Vector(version,receipt.head.pin.id))*)(r => Wire.parse(r.getString(1))).get
+            (point ++ point ++ Vector(version,receipt.head.pin.id))*)(r => chronicle.Wire.parse(r.getString(1))).get
           def nodes(j: io.circe.Json): Vector[io.circe.Json] =
             j +: j.hcursor.get[Vector[io.circe.Json]]("Plans").getOrElse(Vector.empty).flatMap(nodes)
           val visits = nodes(plan.asArray.get.head.hcursor.downField("Plan").focus.get)
