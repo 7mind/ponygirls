@@ -97,7 +97,11 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
       }
       reopened.writing(_.put(original))
       val flat = new Record.Generation(GenerationId(one.sessionId, generation), one.revision, pin.profile, None, 0, false, None, None)
-      checkRefused(Refusal.SourceLayout, wanted)(publication(wanted, flat, revisionOf(reopened, one.sessionId, one.revision)))
+      val own = revisionOf(reopened, one.sessionId, one.revision)
+      val head = revisionOf(reopened, one.sessionId, two.revision)
+      checkRefused(Refusal.MissingLink, wanted)(publication(wanted, flat, head))
+      checkRefused(Refusal.MissingLink, wanted)(publication(wanted, flat.copy(retired = true), own))
+      assertEquals(publication(wanted, flat, own).pointer: PublishedGeneration, PublishedGeneration.Flat(generation, one.revision))
     }
   }
 
