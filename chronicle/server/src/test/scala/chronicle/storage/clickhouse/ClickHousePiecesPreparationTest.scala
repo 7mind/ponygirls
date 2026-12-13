@@ -74,9 +74,17 @@ final class ClickHousePiecesPreparationTest extends munit.FunSuite with ClickHou
   private final case class Seen(pointer: Option[UUID], job: JobState, staged: Boolean, attempt: Option[Attempt], life: Incarnation,
     pieces: Option[ManifestHead], metadata: Option[ManifestHead])
 
-  private def rows(claim: Claim, parent: Option[PublicationParent], count: Int, cut: Vector[Int], start: Int,
-    vector: List[Double] = PiecesCarryFixture.OrdinaryVector): ProblemRows =
-    new PiecesCarryFixture.Rows(claim, parent, count, cut, Vector(start until count), vector, PiecesCarryFixture.Horizon, faithful = true)
+  private def rows(claim: Claim, predecessor: Option[PublicationParent], count: Int, cut: Vector[Int], start: Int,
+    vector: List[Double] = PiecesCarryFixture.OrdinaryVector): ProblemRows = new ProblemRows {
+    private val dense = new PiecesCarryFixture.Rows(claim, predecessor, count, cut, Vector(start until count), vector, PiecesCarryFixture.Horizon, faithful = true)
+    def parent: Option[PublicationParent] = predecessor
+    // The synthetic fixture closes its only passage before offering its span batches. In native input all of those
+    // notifications must belong to the same step as the closure, not to a later step of a closed passage.
+    def passages(from: Int)(write: (Int, ProblemRows.Passages) => Unit): ProblemRows.Replayed =
+      dense.passages(from)((_, part) => write(0, part))
+    def pieces(from: Int, stored: ProblemRows.Stored)(write: (Int, Vector[ProblemRows.Piece]) => Unit): Unit =
+      dense.pieces(from, stored)(write)
+  }
 
   /** A replacement which carries must actually name the same staged chunk and vector blocks, not rewrite equivalent payloads. */
   private def leaves(fixture: ClickHouseFixture, pin: ManifestPin): Vector[(Int, Int, String, String)] =
