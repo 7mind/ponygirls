@@ -7,6 +7,53 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.retrieval.*
 
+/** Judge the call inside the fixture, then also check that the fixture propagated its outcome. */
+private[chronicle] object ProductCall extends munit.Assertions {
+  def originates(error: Throwable, supplied: Throwable): Boolean = {
+    val visited=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap[Throwable,java.lang.Boolean]())
+    Iterator.iterate(error)(_.getCause).takeWhile(cause => cause!=null && visited.add(cause)).exists(_ eq supplied)
+  }
+
+  def switchRace(error: Throwable): Boolean = error match {
+    case failure: StorageFailure => failure.origin.isInstanceOf[PiecesSwitch.Raced]
+    case _ => false
+  }
+
+  def failed[E <: Throwable: scala.reflect.ClassTag](wrap: (() => Boolean) => Any)(work: => Any)(witness: => Unit): E = {
+    var observed=Option.empty[E]
+    var calls=0
+    val propagated=intercept[E] {
+      wrap(() => {
+        calls+=1
+        val error=intercept[E](work)
+        witness
+        observed=Some(error)
+        throw error
+      })
+    }
+    val error=observed.getOrElse(fail("the fixture did not run the failing product call"))
+    assertEquals(calls,1)
+    assert(propagated eq error)
+    error
+  }
+
+  def returned[A](wrap: (() => A) => A)(work: => A)(witness: => Unit): A = {
+    var observed=Option.empty[A]
+    var calls=0
+    val propagated=wrap(() => {
+      calls+=1
+      val answer=work
+      witness
+      observed=Some(answer)
+      answer
+    })
+    val answer=observed.getOrElse(fail("the fixture did not run the returning product call"))
+    assertEquals(calls,1)
+    assertEquals(propagated,answer)
+    answer
+  }
+}
+
 private[chronicle] object PiecesPreparationContract {
   import PiecesPreparationJournal.*
 
@@ -147,6 +194,12 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
   import PiecesPreparationJournal.*
   override val munitTimeout=2.minutes
 
+  private def lostPreparation[E <: Throwable: scala.reflect.ClassTag](f: PiecesPreparationContract.Fixture,supplied: E)(publish: => Boolean): Unit = {
+    var events=0
+    val failed=ProductCall.failed[E](run => f.afterCommit(() => { events+=1; throw supplied })(run()))(publish)(assertEquals(events,1))
+    assert(failed eq supplied)
+  }
+
   private def piecesQuery(id: UUID): RetrievalQuery = RetrievalQuery(SourceAdmission.Reader(Owner),"finding",RetrievalMode.Lexical,
     Vector.empty,false,0,10,EpochSeconds.fromInstant(MemoryStore.start),None,Some(SourceIds.of(Set(id.toString))))
   private final case class VisiblePieces(head: Option[ManifestHead],total: Long,hits: List[RetrievalHit])
@@ -264,8 +317,12 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val offered=rows(current,300,List(1.0,0.0,0.0))
       var key=Option.empty[Key]
       for((step,nth) <- List((Step.Record,1),(Step.Pairs,1),(Step.Begin,1),(Step.Leaf,2),(Step.Seal,2))) {
-        val error=intercept[StorageFailure](f.interrupted(step,nth)(f.archive.publishProblems(current,offered)))
+        val error=ProductCall.failed[StorageFailure](run => f.interrupted(step,nth)(run()))(f.archive.publishProblems(current,offered))(())
         assertEquals(error.failureClass,StorageFailureClass.DeadlineExceeded)
+        error.origin match {
+          case RetrievalError("unavailable",_,Some(UnavailableReason.DeadlineExceeded)) => ()
+          case _ => fail("the classified input was not the selected retrieval deadline")
+        }
         key=Some(Key(current.sessionId,f.staged(current)))
         assertEquals(f.job(current.jobId),JobState.Running)
         if(step==Step.Begin) {
@@ -287,10 +344,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       }
       val started=history(f,key.get).last.stage.get
       val lost=new RuntimeException("simulated lost preparation response")
-      val seen=intercept[RuntimeException] {
-        f.afterCommit(() => throw lost)(f.archive.publishProblems(current,offered))
-      }
-      assert(seen eq lost)
+      lostPreparation(f,lost)(f.archive.publishProblems(current,offered))
       assertEquals(history(f,key.get).last.stage,Some(started))
       var projected=Option.empty[Attempt]
       assert(f.afterCommit(() => if(history(f,key.get).last.state==State.Sealed)
@@ -310,7 +364,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val old=claim(f,config)
       val supplied=rows(old,2,List(1.0,0.0,0.0))
       val uncertain=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost preparation commit response"))
-      assert(intercept[StorageFailure](f.afterCommit(() => throw uncertain)(f.archive.publishProblems(old,supplied))) eq uncertain)
+      lostPreparation(f,uncertain)(f.archive.publishProblems(old,supplied))
       val key=Key(old.sessionId,f.staged(old))
       val token=history(f,key).last.stage.get
       f.expire(old)
@@ -336,7 +390,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val interrupted=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("interrupted preparation"))
       var previous=Option.empty[Attempt]
       for(number <- 1 to AttemptsPerCandidate+1) {
-        assert(intercept[StorageFailure](f.afterCommit(() => throw interrupted)(f.archive.publishProblems(current,supplied))) eq interrupted)
+        lostPreparation(f,interrupted)(f.archive.publishProblems(current,supplied))
         val key=Key(current.sessionId,f.staged(current))
         val now=history(f,key).last
         assertEquals(now.number,number)
@@ -391,7 +445,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
     backend.use(config,SpaceForm.Piece) { f =>
       val snapshot=f.archive.ingest(Owner,request(4,None,0))
       val current=claim(f,config)
-      assert(f.readWithFault(ReaderFault.NonFinite)(f.archive.publishProblems(current,rows(current,4,List(1.0,0.0,0.0)))))
+      assert(ProductCall.returned[Boolean](run => f.readWithFault(ReaderFault.NonFinite)(run()))(f.archive.publishProblems(current,rows(current,4,List(1.0,0.0,0.0))))(()))
       val view=f.archive.session(Owner,snapshot.sessionId).view
       val key=Key(snapshot.sessionId,view.generationId.get)
       val attempt=history(f,key).last
@@ -408,13 +462,15 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val source=f.archive.ingest(Owner,request(1,None,0))
       val current=claim(f,config)
       if(fault==ReaderFault.OverCount) {
-        val error=intercept[DomainError](f.readWithFault(fault)(f.archive.publishProblems(current,rows(current,1,List(1.0,0.0,0.0)))))
+        // Both the integrity check and a substituted reader error can surface DomainError("internal", …).
+        // readWithFault(fault)(work) exposes no reader callback to witness the returned count.
+        val error=ProductCall.failed[DomainError](run => f.readWithFault(fault)(run()))(f.archive.publishProblems(current,rows(current,1,List(1.0,0.0,0.0))))(())
         assertEquals(error.code,"internal")
         assertEquals(f.job(current.jobId),JobState.Running)
         assertEquals(f.archive.session(Owner,source.sessionId).view.generationId,None)
         f.readIndex((index,_) => checkUninstalled(index,source.sessionId))
       } else {
-        assert(f.readWithFault(fault)(f.archive.publishProblems(current,rows(current,1,List(1.0,0.0,0.0)))))
+        assert(ProductCall.returned[Boolean](run => f.readWithFault(fault)(run()))(f.archive.publishProblems(current,rows(current,1,List(1.0,0.0,0.0))))(()))
         val legacy=f.archive.pageChunks(Owner,source.sessionId,0,10,None)
         assertEquals(legacy.chunks.map(_.text),List(finding(0)))
         val key=Key(source.sessionId,legacy.view.generationId.get)
@@ -492,10 +548,10 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       assert(before._3.nonEmpty)
       val gap=if(reason==Reason.Profile) f.archive.claim(Set(earlier.profile),ClaimScope.Owner(Owner),300).get else claim(f,config)
       reason match {
-        case Reason.Count => assert(f.limitCount(0)(submit(gap)))
-        case Reason.Piece => assert(f.refuseSingleton(submit(gap)))
+        case Reason.Count => assert(ProductCall.returned[Boolean](run => f.limitCount(0)(run()))(submit(gap))(()))
+        case Reason.Piece => assert(ProductCall.returned[Boolean](run => f.refuseSingleton(run()))(submit(gap))(()))
         case Reason.Profile => assert(submit(gap))
-        case Reason.Vector => assert(f.readWithFault(ReaderFault.NonFinite)(submit(gap)))
+        case Reason.Vector => assert(ProductCall.returned[Boolean](run => f.readWithFault(ReaderFault.NonFinite)(run()))(submit(gap))(()))
       }
       val view=f.archive.session(Owner,first.sessionId).view
       val attempt=history(f,Key(first.sessionId,view.generationId.get)).last
@@ -533,7 +589,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val head=f.readIndex((_,heads) => heads.manifestHead(id.toString))
       var attempt=Option.empty[Attempt]
       var draft=Option.empty[DescriptionToken]
-      def prepare: Boolean = f.afterCommit(() => if(draft.isEmpty) {
+      val afterPrepare=() => if(draft.isEmpty) {
         val key=Key(id,f.staged(c))
         val terminal=history(f,key).last
         if(terminal.state==State.NotIndexable) {
@@ -546,8 +602,11 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
               DescriptionTarget.Install("successor",None,Set(Owner)),"successor-draft",ManifestDescription(Vector.empty,Set.empty,true,false,None),1)))
           }
         }
-      })(publish(c))
-      assert(if(reason==Reason.Piece) f.refuseSingleton(prepare) else f.limitCount(0)(prepare))
+      }
+      assert(ProductCall.returned[Boolean](run => {
+        def prepare=f.afterCommit(afterPrepare)(run())
+        if(reason==Reason.Piece) f.refuseSingleton(prepare) else f.limitCount(0)(prepare)
+      })(publish(c))(assert(draft.nonEmpty)))
       val held=attempt.get
       assertEquals(f.archive.session(Owner,id).view,ContentView(2,Some(held.key.candidate)))
       assertEquals(f.job(c.jobId),JobState.Complete)
@@ -576,7 +635,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         f.archive.session(Owner,id).view.generationId.get
       } else {
         val stop=new RuntimeException("stop after the first committed draft")
-        assert(intercept[RuntimeException](f.afterCommit(() => throw stop)(publish(older))) eq stop)
+        lostPreparation(f,stop)(publish(older))
         f.expire(older)
         f.staged(older)
       }
@@ -599,9 +658,12 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       assertEquals(gap.revision,2)
       var committed=0
       val lost=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost headless gap response"))
-      assert(f.limitCount(0) {
-        if(upgrade) f.atSwitch(SwitchStop.Committed)(() => { committed+=1; throw lost })(publish(gap)) else publish(gap)
-      })
+      // atSwitch can swallow the callback: an acknowledged commit has the same Boolean, receipt, job and pointer.
+      // Recovery reads through the product's own unit, not a fixture read exposed by atSwitch(stop)(action)(work).
+      val published=ProductCall.returned[Boolean](run => f.limitCount(0) {
+        if(upgrade) f.atSwitch(SwitchStop.Committed)(() => { committed+=1; throw lost })(run()) else run()
+      })(publish(gap))(if(upgrade) assertEquals(committed,1))
+      assert(published)
       if(upgrade) assertEquals(committed,1)
       val view=f.archive.session(Owner,id).view
       assertEquals(view.revision,2)
@@ -644,15 +706,19 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       f.archive.ingest(Owner,request(1,Some(source.source),1))
       val c=claim(f,config)
       val stop=new RuntimeException("stop after refusing the non-finite vector")
-      assert(intercept[RuntimeException] {
-        f.readWithFault(ReaderFault.NonFinite)(f.afterCommit(() => throw stop)(publish(c)))
-      } eq stop)
+      var events=0
+      val stopped=ProductCall.failed[RuntimeException](run => f.readWithFault(ReaderFault.NonFinite) {
+        f.afterCommit(() => { events+=1; throw stop })(run())
+      })(publish(c))(assertEquals(events,1))
+      assert(stopped eq stop)
       val key=Key(id,f.staged(c))
       val attempt=history(f,key).last
       assertEquals(attempt.reason,Some(Reason.Vector))
       val corrupt=attempt.copy(reason=Some(Reason.Count))
       f.joined((journal,_) => journal.record(corrupt,None))
-      val failure=intercept[DomainError](f.readWithFault(ReaderFault.NonFinite)(publish(c)))
+      // Both the integrity check and a substituted reader error can surface DomainError("internal", …).
+      // readWithFault(fault)(work) exposes no reader callback to witness the damaged vector.
+      val failure=ProductCall.failed[DomainError](run => f.readWithFault(ReaderFault.NonFinite)(run()))(publish(c))(())
       assertEquals(failure.code,"internal")
       assertEquals(f.archive.session(Owner,id).view,previous)
       assertEquals(f.job(c.jobId),JobState.Running)
@@ -682,51 +748,58 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("simulated lost switch response"))
       val disconnected=StorageFailure(StorageFailureClass.Unavailable,Some("08006"),new RuntimeException("simulated disconnect after commit"))
       var events=0
-      def failure(stop: SwitchStop,error: Throwable): StorageFailure = intercept[StorageFailure] {
-        f.atSwitch(stop)(() => { events+=1; throw error })(publish(c))
+      def failure(stop: SwitchStop,error: RetrievalError): StorageFailure = {
+        val failed=ProductCall.failed[StorageFailure](run => f.atSwitch(stop)(() => { events+=1; throw error })(run()))(publish(c))(assertEquals(events,1))
+        assert(ProductCall.originates(failed,error))
+        failed
       }
       var prepared=Option.empty[Attempt]
       assertEquals(fault match {
-        case "final lease" => f.expireAtCompletion(c)(publish(c))
-        case "lost commit" => f.atSwitch(SwitchStop.Committed)(() => { events+=1; throw disconnected }) {
+        case "final lease" => ProductCall.returned[Boolean](run => f.expireAtCompletion(c)(run()))(publish(c))(())
+        // atSwitch can swallow the callback: an acknowledged commit has the same Boolean, receipt, job and pointer.
+        // Recovery reads through the product's own unit, not a fixture read exposed by atSwitch(stop)(action)(work).
+        case "lost commit" => ProductCall.returned[Boolean](run => f.atSwitch(SwitchStop.Committed)(() => { events+=1; throw disconnected }) {
           f.afterCommit(() => {
             val key=Key(c.sessionId,f.staged(c))
             val at=history(f,key).last
             if(at.state==State.Sealed) prepared=Some(at)
-          })(publish(c))
-        }
+          })(run())
+        })(publish(c))(assertEquals(events,1))
         case "mixed recovery" =>
-          val lost=intercept[StorageFailure] {
+          var fromPublish=Option.empty[(StorageFailure,Int)]
+          val propagated=intercept[StorageFailure] {
             f.atSwitch(SwitchStop.Committed)(() => {
               events+=1
               // A different committed operation changed the observed index state after the real switch.
               f.joined((_,index) => index.purgeManifest(id,index.incarnation(id)))
               throw unknown
-            })(publish(c))
+            }) {
+              val failed=intercept[StorageFailure](publish(c))
+              fromPublish=Some(failed -> events)
+              throw failed
+            }
           }
-          assert(lost eq unknown)
+          val (failed,reached)=fromPublish.getOrElse(fail("the fixture did not run the failing publication"))
+          assertEquals(reached,1)
+          assert(failed eq unknown)
+          assert(propagated eq failed)
           false
         case "lost rollback" =>
-          var fromPublish=Option.empty[StorageFailure]
-          val propagated=intercept[StorageFailure] {
-            f.abortPublicationBeforeSubmit(unknown)(() => events+=1) {
-              val failed=intercept[StorageFailure](publish(c))
-              fromPublish=Some(failed); throw failed
-            }
-          }
-          val failed=fromPublish.getOrElse(fail("the fixture did not run the failing publication"))
+          val failed=ProductCall.failed[StorageFailure](run => f.abortPublicationBeforeSubmit(unknown)(() => events+=1)(run()))(publish(c))(assertEquals(events,1))
           assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
           assert(failed.origin eq unknown)
-          assert(propagated eq failed); false
+          false
         case "caught stale refusal" =>
           var continued=false
-          val refused=intercept[StorageFailure] {
-            f.catchInsideSwitch(() => continued=true) {
-              f.atSwitch(SwitchStop.Written)(() => { events+=1; throw RetrievalError("stale-claim","refusal after index mutation") })(publish(c))
-            }
+          val supplied=RetrievalError("stale-claim","refusal after index mutation")
+          val refused=ProductCall.failed[StorageFailure](run => f.catchInsideSwitch(() => continued=true) {
+            f.atSwitch(SwitchStop.Written)(() => { events+=1; throw supplied })(run())
+          })(publish(c)) {
+            assertEquals(events,1)
+            assert(continued,"the switch must reach final completion after catching the refusal inside its scope")
           }
-          assert(continued,"the switch must reach final completion after catching the refusal inside its scope")
           assertEquals(refused.failureClass,StorageFailureClass.Fault)
+          assert(ProductCall.originates(refused,supplied))
           false
         case _ =>
           assertEquals(failure(SwitchStop.Written,RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)).failureClass,StorageFailureClass.DeadlineExceeded); false
@@ -778,7 +851,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       var changedHead=Option.empty[ManifestHead]
       var jobAfterChange=Option.empty[JobState]
       var prepared=Option.empty[Attempt]
-      def publish=f.afterCommit(() => if(prepared.isEmpty) {
+      def duringPublish(run: () => Boolean): Boolean = f.afterCommit(() => if(prepared.isEmpty) {
         val key=Key(c.sessionId,f.staged(c))
         val at=history(f,key).last
         if(at.state==State.Sealed) {
@@ -798,9 +871,13 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           }
           jobAfterChange=Some(f.job(c.jobId))
         }
-      })(f.archive.publishProblems(c,rows(c,1,List(1.0,0.0,0.0))))
-      if(Set("W","incarnation","metadata")(change)) assertEquals(intercept[StorageFailure](publish).failureClass,StorageFailureClass.ConflictWithWriter)
-      else assert(!publish)
+      })(run())
+      def publish=f.archive.publishProblems(c,rows(c,1,List(1.0,0.0,0.0)))
+      if(Set("W","incarnation","metadata")(change)) {
+        val failed=ProductCall.failed[StorageFailure](duringPublish)(publish)(assert(jobAfterChange.nonEmpty))
+        assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+        assert(ProductCall.switchRace(failed))
+      } else assert(!ProductCall.returned[Boolean](duringPublish)(publish)(assert(jobAfterChange.nonEmpty)))
       val at=prepared.get
       assertEquals(history(f,at.key).last,at)
       assertEquals(f.archive.session(Owner,c.sessionId).view,previous)
@@ -851,12 +928,13 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         assertEquals(supplied.parent.map(_.generation),parent.generationId)
         var held=Option.empty[Attempt]
         if(replaceParent) {
-          assert(!f.afterCommit(() => if(held.isEmpty) {
+          val replaced=ProductCall.returned[Boolean](run => f.afterCommit(() => if(held.isEmpty) {
             held=history(f,Key(candidate.sessionId,f.staged(candidate))).lastOption
             f.archive.discardCheckpoints(candidate,IndexingStage.Embedding,0)
             val other=middle.get
             assert(f.competing.publishProblems(other,rows(other,1,List(1.0,0.0,0.0))))
-          })(f.archive.publishProblems(candidate,supplied)))
+          })(run()))(f.archive.publishProblems(candidate,supplied))(assert(held.nonEmpty))
+          assert(!replaced)
           assertEquals(f.job(candidate.jobId),JobState.Running)
           assert(f.abandoned(held.get.key))
           assertEquals(f.archive.session(Owner,first.sessionId).view.revision,2)
@@ -902,7 +980,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val supplied=rows(old,2,List(1.0,0.0,0.0))
       var earlier=Option.empty[Attempt]
       var newer=Option.empty[ContentView]
-      assert(!f.afterCommit(() => if(earlier.isEmpty) {
+      val published=ProductCall.returned[Boolean](run => f.afterCommit(() => if(earlier.isEmpty) {
         earlier=history(f,Key(old.sessionId,f.staged(old))).lastOption
         f.archive.discardCheckpoints(old,IndexingStage.Embedding,0)
         f.archive.ingest(Owner,request(2,Some(source.source),1))
@@ -910,7 +988,8 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         assertEquals(next.revision,2)
         assert(f.competing.publishProblems(next,rows(next,2,List(1.0,0.0,0.0))))
         newer=Some(f.archive.session(Owner,receipt.sessionId).view)
-      })(f.archive.publishProblems(old,supplied)))
+      })(run()))(f.archive.publishProblems(old,supplied))(assert(newer.nonEmpty))
+      assert(!published)
       assertEquals((f.job(old.jobId),f.verdict(old.jobId)),(JobState.Failed,Some(Jobs.supersededRevision)))
       assertEquals(f.archive.session(Owner,receipt.sessionId).view,newer.get)
       assertEquals(history(f,earlier.get.key),Vector(earlier.get))
@@ -924,7 +1003,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val current=claim(f,config)
       val offered=rows(current,2,List(1.0,0.0,0.0))
       var held=Option.empty[Attempt]
-      def interrupted=f.afterCommit(() => if(held.isEmpty) {
+      def duringPreparation(run: () => Boolean): Boolean = f.afterCommit(() => if(held.isEmpty) {
         held=history(f,Key(current.sessionId,f.staged(current))).lastOption
         change match {
           case "sweep" => f.sweep(current)
@@ -933,9 +1012,13 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           case "off/on" => f.indexing(false); f.indexing(true)
           case "W" => f.archive.discardCheckpoints(current,IndexingStage.Embedding,0)
         }
-      })(f.archive.publishProblems(current,offered))
-      if(change=="W") assertEquals(intercept[StorageFailure](interrupted).failureClass,StorageFailureClass.ConflictWithWriter)
-      else assert(!interrupted)
+      })(run())
+      def publish=f.archive.publishProblems(current,offered)
+      if(change=="W") {
+        val failed=ProductCall.failed[StorageFailure](duringPreparation)(publish)(assert(held.nonEmpty))
+        assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+        assert(ProductCall.switchRace(failed))
+      } else assert(!ProductCall.returned[Boolean](duringPreparation)(publish)(assert(held.nonEmpty)))
       val earlier=held.get
       assertEquals(earlier.state,State.Preparing)
       assertEquals(history(f,earlier.key),Vector(earlier))

@@ -177,15 +177,37 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   }}
   for(commit <- List(false,true)) test(s"lost switch reply commit=$commit: observe both sides outside the failed scope, never repeat the write") { plant(SpaceForm.Piece,2,false) { p =>
     val supplied=unknown
+    var completed=0
+    var injected=0
+    var observations=0
     val broken=if(commit) lostAfterCommit(p,supplied,() => ()) else new Forward(p.l) {
-      override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A =
-        abortSwitchBeforeSubmit(p.a,real,id)(work)(supplied)
+      override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
+        def step(s: HeldRestoreWork.Scope,xid: Option[String]): A = {
+          val answer=work(s,xid); completed+=1; answer
+        }
+        try abortSwitchBeforeSubmit(p.a,real,id)(step)(supplied)
+        catch { case e: StorageFailure =>
+          // The strict failure argument exposes propagation after the step, not when the fixture first uses it.
+          assertEquals(completed,1)
+          assert(e eq supplied)
+          injected+=1
+          throw e
+        }
+      }
+      override def read[A](id: UUID,ended: Option[String])(work: HeldRestoreSwitch.Read => A): A = real.read(id,ended) { at =>
+        val answer=work(at)
+        if(injected!=0) observations+=1
+        answer
+      }
     }
     val s=new HeldRestoreSwitch(broken)
     if(commit) { val receipt=s.install(p.h); assertEquals(p.head,Some(receipt.head)); assertEquals(readonly(p).install(p.h),receipt) }
     else {
       val retry=intercept[StorageFailure](s.install(p.h)); assertEquals(retry.failureClass,StorageFailureClass.ConflictWithWriter); assert(retry.origin eq supplied)
       assertEquals(p.row,p.h.row); assertEquals(p.head,None); assertEquals(p.read(_.index.stageStatus(p.h.token.stage)).installed,None); p.switch.install(p.h)
+      assertEquals(completed,1)
+      assertEquals(injected,1)
+      assertEquals(observations,1)
     }
   }}
   for(fault <- List("before receipt","in receipt","after receipt")) test(s"rollback $fault leaves the same port seal and no receipt") { plant(SpaceForm.Piece,2,false) { p =>
@@ -260,6 +282,7 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     if(heldFirst) {
       var held=Option.empty[Receipt]; trace.committed=() => if(trace.sealedVersion && held.isEmpty) held=Some(p.switch.install(p.h))
       val error=intercept[StorageFailure](contest(p.f,p.a,trace,c)); assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
+      assert(ProductCall.switchRace(error))
       assertEquals(p.head,held.map(_.head)); assert(held.nonEmpty); assertEquals(p.f.archive.session(Owner,p.id).view.generationId,Some(p.h.row.seal.binding.source.generation))
       assertEquals(p.f.transitionJob(c.jobId).state,chronicle.api.JobState.Running)
       assert(p.a.publishProblems(c,rows(c,2,direction)))
