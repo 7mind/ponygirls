@@ -4,8 +4,10 @@ import cats.effect.{IO, Resource}
 import chronicle.*
 import chronicle.plugins.StoreLaunch
 import java.time.Clock
+import java.util.UUID
 import ponygirls.mongodb.MongoLimits
 import scala.collection.mutable.ListBuffer
+import scala.util.Try
 
 /** The one joined archive acquired by the selected process. The module derives its ports from this handle only. */
 private[chronicle] final class MongoSelectedStore private (ready: MongoSearchReady) {
@@ -31,6 +33,38 @@ private[chronicle] object MongoSelectedStore {
     case _ => throw new NotBuilt("the selected MongoDB command", None)
   }
 
+  private val Redacted = "<noncanonical>"
+
+  /** One held finding as one line: its types, and a session address only where it is a canonical UUID. Stored text
+    * (a source, a cursor) that is not canonical, and every code that is not a plain token, is printed as a marker. */
+  private[mongodb] def render(finding: HeldSearchVerify.Finding): String = {
+    import HeldSearchVerify.{Address, Failure, Result}
+    def session(raw: String): String = Try(UUID.fromString(raw)).toOption.filter(_.toString == raw).fold(Redacted)(_.toString)
+    def token(raw: String): String = if (raw.matches("[a-z0-9][a-z0-9_-]{0,63}")) raw else Redacted
+    def option[A](value: Option[A])(show: A => String): String = value.fold("-")(show)
+    val where = finding.address match {
+      case Address.Sources(after) => s"sources after=${option(after)(_.toString)}"
+      case Address.Manifest(after) => s"manifest after=${option(after)(session)}"
+      case Address.Inventories(heads, installed) => s"inventories source=$heads installed=$installed"
+      case Address.Publication(id, slot, count) =>
+        s"publication session=${session(id)} slot=${option(slot)(_.toString)} count=${option(count)(_.toString)}"
+    }
+    def failure(value: Failure): String = value match {
+      case Failure.Port(code, reason) => s"Port(code=${token(code)} reason=${option(reason)(_.toString)})"
+      case Failure.Store(kind) => s"Store($kind)"
+      case Failure.Domain(code) => s"Domain(code=${token(code)})"
+      case other => other.toString
+    }
+    val result = finding.result match {
+      case Result.OrdinaryOmission(reason) => s"OrdinaryOmission($reason)"
+      case Result.HeldOmission(reason) => s"HeldOmission($reason)"
+      case Result.Legacy(reason) => s"Legacy($reason)"
+      case Result.Unproved(step, because) => s"Unproved(step=$step failure=${failure(because)})"
+      case other => other.toString
+    }
+    s"search-verify-held $result $where"
+  }
+
   def launch(selected: NativeStoreSettings): StoreLaunch = selected match {
     case NativeStoreSettings.Mongo(endpoint, startWait, placement) =>
       val runtime = MongoLimits.production
@@ -51,7 +85,7 @@ private[chronicle] object MongoSelectedStore {
               Resource.pure(verify match {
                 case Verification.Ordinary(pieces) =>
                   IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
-                case Verification.Held => commands.verifyHeld(finding => report(s"search-verify-held $finding"))
+                case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
               })
             })
         })
