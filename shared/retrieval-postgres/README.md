@@ -567,12 +567,12 @@ The graph-present cells began with an old chunk HNSW that the conversion dropped
 
 | Physical chunks | Old graph | Lock to commit (s) | Entire conversion (s) | Worst statement (s) | WAL / sampled peak temp (MiB) | Load start → end |
 |---:|:---|---:|---:|---:|---:|---:|
-| 6,564 | Absent | 1.118 | 1.129 | 0.402 | 20.1 / 20.4 | 33.95 → 33.95 |
-| 6,564 | Retired | 1.104 | 1.104 | 0.446 | 20.1 / 20.4 | 34.96 → 34.96 |
-| 43,844 | Absent | 7.553 | 7.554 | 2.598 | 134.0 / 143.6 | 30.26 → 29.92 |
-| 43,844 | Retired | 9.083 | 9.083 | 3.605 | 162.5 / 143.6 | 23.92 → 23.27 |
-| 50,000 | Absent | 9.586 | 9.586 | 3.792 | 152.0 / 163.8 | 27.11 → 27.02 |
-| 50,000 | Retired | 8.446 | 8.446 | 3.627 | 152.0 / 163.8 | 66.77 → 79.56 |
+| 6,564 | Absent | 1.801 | 1.806 | 0.769 | 20.1 / 20.4 | 49.71 → 49.71 |
+| 6,564 | Retired | 1.725 | 1.725 | 0.976 | 20.1 / 20.4 | 49.71 → 49.50 |
+| 43,844 | Absent | 14.132 | 14.140 | 6.334 | 133.8 / 143.6 | 47.17 → 46.47 |
+| 43,844 | Retired | 10.059 | 10.061 | 4.532 | 133.8 / 143.6 | 44.24 → 42.97 |
+| 50,000 | Absent | 8.676 | 8.676 | 3.824 | 152.0 / 163.8 | 39.67 → 37.33 |
+| 50,000 | Retired | 10.443 | 10.443 | 4.604 | 302.6 / 163.8 | 29.02 → 29.75 |
 
 The library timings exclude drain, service configuration and remaining startup, including any lexical rebuild.
 Size and load affect the work; these are neither a PostgreSQL size cap nor evidence that a different store fits
