@@ -6,8 +6,10 @@ import chronicle.api.*
 import java.lang.management.ManagementFactory
 import java.util.UUID
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
 
-final class ClickHouseManifestSearchContractTest extends SearchIndexContract(ClickHouseManifestSearchFixture) {
+abstract class ClickHouseManifestSearchCases(takes: String => Boolean) extends SearchIndexContract(ClickHouseManifestSearchFixture) {
+  override def munitTests() = super.munitTests().filter(test => takes(test.name))
   import ClickHouseManifestSearchFixture as Fixture
   import ManifestSearchAdapter.Piece
 
@@ -199,3 +201,50 @@ final class ClickHouseManifestSearchContractTest extends SearchIndexContract(Cli
     }
   }
 }
+
+/** Keep ClickHouse lane groups assignable by suite name. Only these cases get a different bound;
+  * the remainder owns every case not assigned here, including future additions to the contract. */
+private[clickhouse] object ClickHouseManifestSearchPartitions {
+  private def unplaced(kind: String, instant: String): String =
+    s"a stored start that the time rule does not place fails no read and is no start to a filter: its session passes no time bound and every filter without one, for a reader of another corpus, for its owner and for a reader it is shared with ($kind, $instant)"
+
+  val yearZero = unplaced("the year 0000", "0000-01-01T00:00:00Z")
+  val plusYear = unplaced("a year with a plus sign", "+10000-01-01T00:00:00Z")
+  val minusYear = unplaced("a year with a minus sign", "-0001-01-01T00:00:00Z")
+  val ahead = unplaced("an offset of 17 hours", "2026-01-01T00:00:00+17:00")
+  val behind = unplaced("an offset of 16 hours behind", "2026-01-01T00:00:00-16:00")
+  val second60 = unplaced("a second 60 with a fraction", "2026-02-03T23:59:60.5Z")
+  val lastInstant = unplaced("the last instant of the JVM", "+1000000000-12-31T23:59:59.999999999Z")
+  private val heavy = Set(yearZero, plusYear, minusYear, ahead, behind, second60, lastInstant)
+
+  private def starting(prefixes: String*)(name: String): Boolean = prefixes.exists(name.startsWith)
+  def corpus(name: String): Boolean = starting("the corpus is what is published", "authorization precedes", "a lexical search has no candidate bound",
+    "a reader that is no enabled user", "filters narrow the corpus", "a time filter places a start",
+    "a stored start that the time rule does not place and that is of no session", "a time bound that the time rule does not place")(name)
+  def scopes(name: String): Boolean = starting("a scope confines search", "a scope holds at most 100 ids", "a scope names no session",
+    "a producer's session id names the reader's own sessions", "under a scope a semantic leg is complete")(name)
+  def tags(name: String): Boolean = starting("tag catalog:", "facets list a field's 100 values")(name)
+  def paging(name: String): Boolean = starting("a lexical search counts exactly", "a publication without pieces", "a semantic or hybrid search finds and counts",
+    "a semantic leg is refused", "the owner's indexing choice gates the corpus")(name)
+  def remainder(name: String): Boolean = !(heavy(name) || corpus(name) || scopes(name) || tags(name) || paging(name))
+}
+
+abstract class ClickHouseManifestSearchUnplacedCase(name: String) extends ClickHouseManifestSearchCases(_ == name) {
+  // PROVISIONAL, for one completed measurement (coordinator ruling C/D, Q600).
+  // At merge the coordinator replaces this with 3× the largest completed time rounded up to 15 seconds.
+  override val munitTimeout: Duration = 20.minutes
+}
+
+import ClickHouseManifestSearchPartitions as Parts
+final class ClickHouseManifestSearchYearZeroTest extends ClickHouseManifestSearchUnplacedCase(Parts.yearZero)
+final class ClickHouseManifestSearchPlusYearTest extends ClickHouseManifestSearchUnplacedCase(Parts.plusYear)
+final class ClickHouseManifestSearchMinusYearTest extends ClickHouseManifestSearchUnplacedCase(Parts.minusYear)
+final class ClickHouseManifestSearchAheadTest extends ClickHouseManifestSearchUnplacedCase(Parts.ahead)
+final class ClickHouseManifestSearchBehindTest extends ClickHouseManifestSearchUnplacedCase(Parts.behind)
+final class ClickHouseManifestSearchSecond60Test extends ClickHouseManifestSearchUnplacedCase(Parts.second60)
+final class ClickHouseManifestSearchLastInstantTest extends ClickHouseManifestSearchUnplacedCase(Parts.lastInstant)
+final class ClickHouseManifestSearchCorpusTest extends ClickHouseManifestSearchCases(Parts.corpus)
+final class ClickHouseManifestSearchScopeTest extends ClickHouseManifestSearchCases(Parts.scopes)
+final class ClickHouseManifestSearchTagsTest extends ClickHouseManifestSearchCases(Parts.tags)
+final class ClickHouseManifestSearchPagingTest extends ClickHouseManifestSearchCases(Parts.paging)
+final class ClickHouseManifestSearchContractTest extends ClickHouseManifestSearchCases(Parts.remainder)
