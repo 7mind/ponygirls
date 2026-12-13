@@ -1,0 +1,5 @@
+package chronicle.storage.mongodb
+
+import chronicle.PiecesSweepContract
+
+final class MongoPiecesSweepContractTest extends PiecesSweepContract(MongoSweepContractFixture)
