@@ -276,6 +276,33 @@ final class MongoPiecesSweepNoticesTest extends munit.FunSuite {
     }
   }
 
+  test("receipt and anchor refusals give later notices and open attempts a turn before returning the first error") {
+    timed("independent open turn") { database =>
+      val f = new MongoPiecesUpkeepFixture(database, config)
+      val ordered = Vector.fill(2)(publishAndReplace(f)).sortBy(_.key.session.toString)
+      val first = ordered.head
+      val second = ordered.last
+      val claim = start(f)
+      val a = seal(f, claim)
+      f.archive.fail(claim, IndexingBudget.exceededCode, IndexingStage.Publication)
+      val receiptError = StorageFailure(StorageFailureClass.UnitTooLarge, None, new IllegalStateException("receipt refused"))
+      val anchorError = StorageFailure(StorageFailureClass.Fault, None, new IllegalStateException("anchor refused"))
+      val firstRow = MongoPiecesJournalDocs.id(first.key, first.number)
+      f.beforeCommit = (name, unit) => {
+        if (name == MongoPiecesSweepNotices.PruneUnit && MongoPiecesJournalDocs.collection.in(unit).get(firstRow).isEmpty)
+          throw receiptError
+        if (name == MongoPiecesSweepNotices.AnchorUnit) throw anchorError
+      }
+      val sweep = new MongoPiecesSweep(f.archive, 2)
+      val error = try intercept[StorageFailure](sweep.pass(f.log.logger)) finally f.beforeCommit = (_, _) => ()
+      assert(error eq receiptError)
+      assert(error.getSuppressed.contains(anchorError))
+      assertEquals(f.latest(first.key), Some(first))
+      assertEquals(f.latest(second.key), None)
+      assertEquals(f.latest(a.key), Some(a.retired(true)))
+    }
+  }
+
   test("overlapping purge and switch notices do not strand a marker behind the purge frontier") {
     timed("overlapping purge notices") { database =>
       val f = new MongoPiecesUpkeepFixture(database, config)

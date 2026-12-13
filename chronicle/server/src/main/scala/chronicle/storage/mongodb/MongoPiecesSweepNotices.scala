@@ -78,8 +78,10 @@ private[mongodb] object MongoPiecesSweepNotices {
     }
   }
 
-  private def seek(unit: ReadUnit, after: Option[PruneKey], through: Option[PruneKey], limit: Int): Vector[PruneKey] = {
-    val bounds = after.map(k => Filters.gt("_id", ordered(k))).toVector ++ through.map(k => Filters.lte("_id", ordered(k)))
+  private def seek(unit: ReadUnit, after: Option[PruneKey], through: Option[PruneKey], limit: Int,
+      excluded: Set[PruneKey]): Vector[PruneKey] = {
+    val bounds = after.map(k => Filters.gt("_id", ordered(k))).toVector ++ through.map(k => Filters.lte("_id", ordered(k))) ++
+      Option.when(excluded.nonEmpty)(Filters.nin("_id", excluded.toVector.map(ordered)*))
     val range = if (bounds.isEmpty) Filters.empty() else Filters.and(bounds*)
     collection.in(unit).all(Query(range).sorted(ContentRows.ascending).projected(ContentRows.keyAlone).limited(limit))
       .map(row => keyOf(Stored(collection.name, row).id))
@@ -111,19 +113,23 @@ private[mongodb] object MongoPiecesSweepNotices {
     private var receiptCursor = Option.empty[PruneKey]
     private var anchorCursor = Option.empty[PruneKey]
 
-    def pass(logger: IzLogger): Unit = {
-      walk(Phase.Receipt, receiptCursor, key => receiptCursor = Some(key), logger)
-      walk(Phase.Anchor, anchorCursor, key => anchorCursor = Some(key), logger)
-    }
+    def receiptPass(logger: IzLogger, refused: (PruneKey, Throwable) => Unit): Unit =
+      walk(Phase.Receipt, receiptCursor, key => receiptCursor = Some(key), Set.empty, logger, refused)
 
-    private def walk(phase: Phase, start: Option[PruneKey], advance: PruneKey => Unit, logger: IzLogger): Unit = {
+    // Do not change the same notice through the other frontier on its refusing pass. Exclude these bounded keys
+    // before applying the page limit so they cannot take another notice's turn in the anchor walk.
+    def anchorPass(logger: IzLogger, excluded: Set[PruneKey], refused: (PruneKey, Throwable) => Unit): Unit =
+      walk(Phase.Anchor, anchorCursor, key => anchorCursor = Some(key), excluded, logger, refused)
+
+    private def walk(phase: Phase, start: Option[PruneKey], advance: PruneKey => Unit, excluded: Set[PruneKey],
+        logger: IzLogger, refused: (PruneKey, Throwable) => Unit): Unit = {
       var remaining = budget
       var examined = 0
       var pruned = 0
       var acknowledged = 0
       var busy = 0
       def scan(after: Option[PruneKey], through: Option[PruneKey]): Boolean = {
-        val page = storage.reading(seek(_, after, through, remaining))
+        val page = storage.reading(seek(_, after, through, remaining, excluded))
         page.foreach { key =>
           // Scheduling advances even on refusal. Only the committing unit can move the notice's durable frontier.
           advance(key)
@@ -131,9 +137,10 @@ private[mongodb] object MongoPiecesSweepNotices {
           val result = try step(phase, key) catch {
             case error if MongoPiecesSweep.conflict(error) => idle.copy(busy = 1)
             case NonFatal(error) =>
+              refused(key, error)
               val line = s"pieces sweep: ${phase.unit} refused session=${key.session} candidate=${key.candidate}"
               logger.info(s"$line")
-              throw error
+              idle
           }
           examined += result.examined
           pruned += result.pruned

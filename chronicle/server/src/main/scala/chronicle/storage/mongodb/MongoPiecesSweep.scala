@@ -7,12 +7,13 @@ import chronicle.api.JobState
 import java.util.concurrent.atomic.AtomicBoolean
 import logstage.IzLogger
 import ponygirls.mongodb.ReadUnit
+import scala.util.control.NonFatal
 
 /** Independent bounded walks for obsolete journal records and open attempts. The open frontier is an in-process
   * hint: after a restart only committed journal state determines whether an attempt can be swept again. */
 private[mongodb] final class MongoPiecesSweep(storage: MongoStorage, budget: Int = PiecesSweep.attemptsPerPass) {
   import MongoPiecesSweep.*
-  import PiecesSweep.{PortRefused, Position, Result, Selected}
+  import PiecesSweep.{PortRefused, Position, PruneKey, Result, Selected}
 
   require(budget > 0 && budget <= PiecesSweep.attemptsPerPass)
   private val search = storage.searchUnits.getOrElse(throw new NotBuilt("pieces sweep without joined search", None))
@@ -46,14 +47,30 @@ private[mongodb] final class MongoPiecesSweep(storage: MongoStorage, budget: Int
       }
       !busy && page.size < remaining
     }
+    var failure = Option.empty[Throwable]
+    var failedNotices = Set.empty[PruneKey]
+    def record(error: Throwable): Unit = {
+      val cause = error match {
+        case refused: PortRefused =>
+          refused.getSuppressed.filterNot(_ eq refused.error).foreach(refused.error.addSuppressed)
+          refused.error
+        case other => other
+      }
+      failure match {
+        case None => failure = Some(cause)
+        case Some(first) => if (first ne cause) first.addSuppressed(cause)
+      }
+    }
+    def turn(walk: => Unit): Unit = try walk catch { case NonFatal(error) => record(error) }
+    def noticeRefused(key: PruneKey, error: Throwable): Unit = {
+      record(error)
+      failedNotices += key
+    }
     try {
-      notices.pass(logger)
-      if (scan(start, None) && start.nonEmpty) scan(None, start)
-      ()
-    } catch {
-      case refused: PortRefused =>
-        refused.getSuppressed.filterNot(_ eq refused.error).foreach(refused.error.addSuppressed)
-        throw refused.error
+      turn { notices.receiptPass(logger, noticeRefused) }
+      turn { notices.anchorPass(logger, failedNotices, noticeRefused) }
+      turn { if (scan(start, None) && start.nonEmpty) scan(None, start); () }
+      failure.foreach(throw _)
     } finally {
       try {
         if (settled > 0 || busy) {
