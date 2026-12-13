@@ -660,9 +660,9 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
     }
   }
 
-  private def distinctGenerations(db: Database, session: UUID): Int = storedCount(db,"""SELECT count(*) FROM (
-    SELECT t.scope,t.owner_id,t.generation FROM ch_file_tails t WHERE t.source=?
-    UNION SELECT t.scope,t.owner_id,o.generation FROM ch_file_objects o JOIN ch_file_tails t ON t.tail=o.tail WHERE t.source=?) g""",session).toInt
+  private def distinctGenerations(db: Database, session: UUID): Int = storedCount(db,"""WITH t AS (SELECT tail,scope,owner_id,generation FROM ch_file_tails WHERE source=?)
+    SELECT count(*) FROM (SELECT scope,owner_id,generation FROM t
+      UNION SELECT t.scope,t.owner_id,o.generation FROM ch_file_objects o JOIN t ON t.tail=o.tail) g""",session).toInt
 
   // The takeover is the product's own (`takeOver` in the second part's unit); nothing is planted.
   test(TakeoverCase) {
