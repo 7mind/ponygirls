@@ -5,7 +5,7 @@ import java.time.Clock
 import java.util.UUID
 import ponygirls.auth.IndexingService
 import ponygirls.auth.mongodb.MongoAccounts
-import ponygirls.retrieval.*
+import ponygirls.retrieval.{EpochSeconds, MemberRef, MembersRequest, Ranked, RankRequest, ReadDeadline, RetrievalError, RetrievalLayout, RetrievalProfile, RetrievalReads, RetrievalScope, UnavailableReason, ValueCorpus}
 import ponygirls.retrieval.mongodb.{MongoRetrieval, RetrievalLimits}
 import scala.concurrent.duration.*
 import ManifestArchiveInterfaces.*
