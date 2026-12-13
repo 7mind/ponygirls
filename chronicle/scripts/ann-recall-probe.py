@@ -577,7 +577,7 @@ def measure(args):
         if baseline.get('probeVersion') != PROBE_VERSION or not baseline.get('queryVectors'):
             sys.exit(f'--queries-from: not a baseline of probe version {PROBE_VERSION} with saved query vectors')
         if baseline['reader'] != args.reader:
-            sys.exit(f'--queries-from: the baseline measured reader {baseline["reader"]}, not {args.reader}')
+            sys.exit(f'--queries-from: the baseline is of another reader than {args.reader}')  # a refusal names no account but the reader given
         args.seed = baseline['seed']
     elif args.queries < GATE_MIN_QUERIES and not args.trial:
         sys.exit(f'--queries: at least {GATE_MIN_QUERIES} (smaller only with --trial)')
@@ -803,7 +803,9 @@ def incompatible(baseline, after):
             reasons.append(f'{name}: {run["queries"]} queries{" (a trial)" if run["trial"] else ""}; the gate needs at least {GATE_MIN_QUERIES}')
     if reasons:
         return reasons
-    for key in ('reader', 'profile', 'space', 'dimensions', 'index', 'annSettings', 'candidatesPerLeg', 'ks', 'seed', 'queries'):
+    if baseline['reader'] != after['reader']:
+        reasons.append('reader: the two runs are of different readers')  # a comparison is given no reader, and its refusal names none
+    for key in ('profile', 'space', 'dimensions', 'index', 'annSettings', 'candidatesPerLeg', 'ks', 'seed', 'queries'):
         if baseline[key] != after[key]:
             reasons.append(f'{key}: baseline {baseline[key]!r}, after {after[key]!r}')
     if baseline.get('indexingDefault') != after.get('indexingDefault'):
