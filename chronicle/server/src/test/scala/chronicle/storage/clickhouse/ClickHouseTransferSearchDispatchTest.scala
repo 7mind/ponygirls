@@ -152,7 +152,8 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
       val i = Record.IndexInstallation(index(sid, 1), h.incarnation, None, None, Vector("owner"), Some("owner"),
         InstallationState.Installed, projection.chunks.size, Digest.parse(progress(projection).digest), description(projection), None, LexicalRule.id, None)
       assertEquals(projection.chunks.size, PartSlots + 1)
-      val input = new FrozenMemory(t.id, authority ++ facts ++ parents(large) :+ i)
+      // Oversized search header only: Archive holds the small source so its independent metadata cap is not the refusal.
+      val input = new FrozenMemory(t.id, authority ++ facts ++ parents(base) :+ i)
       val before = run(TransferPairSupport.pristine(t.importer))
       assertAt(Refusal.Limit, key(i))(input.admit(t.importer))
       assertEquals(run(TransferPairSupport.pristine(t.importer)), before)
