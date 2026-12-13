@@ -4,7 +4,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.storage.files.*
 import chronicle.storage.files.DiskByteFixture.ReclaimStep
 import chronicle.storage.files.ObservedImmutableBytes.Operation
-import chronicle.storage.transfer.{Backend,Disabled,FreezeId,FreezeRequest,Manifest,NativeHead,Refusal,Reservation,RootReclaim,TargetId,TransferFailure,Verified}
+import chronicle.storage.transfer.{Backend,Disabled,FreezeId,FreezeRequest,Manifest,NativeHead,Refusal,Reservation,SourceStanding,TargetId,TransferFailure,Verified}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files,Path}
 import java.nio.file.attribute.PosixFilePermissions
@@ -545,14 +545,27 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     f.connection(new Write(f).reserveEmpty(_,empty))
     lab.closeRoot()
     def exclusive[A](work: => A): A = Using.resource(lab.disk.openExclusive(f.root))(_ => work)
+    // A freeze refuses while any unnamed row is unfinished (ruling R1 of the root authority), so no pending row
+    // exists when Frozen begins, and none can be planted after it: ch_transfer_frozen is an ENABLE ALWAYS
+    // statement trigger on every table, which this case does not disable.
+    def refused(): Unit = {
+      assertEquals(intercept[TransferFailure](exclusive(transfer.freeze(ask(f.root)).unsafeRunSync())).code,Refusal.UnnamedErasePending)
+      assertEquals(transfer.standing.unsafeRunSync(),SourceStanding.Active(f.root.archive))
+    }
+    refused()
+    assertEquals(state(f,key),Some(ticket))
+    assertEquals(state(f,empty),Some(Reserved))
+    assertEquals(f.names(key),(true,false))
+    lab.reopened { (selected,_) => val next=armed(f.db,selected,f.gate); mature(f,empty,next); sweep(next) }
+    unlinked(f,key); unlinked(f,empty)
+    val settled=List(key,empty).map(state(f,_))
+    assert(settled.forall(_.exists(_.erased)))
     def blocked(): Unit = lab.reopened { (selected,bytes) =>
       // Earlier, unchanged upkeep is itself refused by frozen write triggers. Exercise the
       // appended pass independently to prove it is also inert when reopened in this standing.
       selected.unnamedReclaim(f.db.maintenance,f.gate).pass.unsafeRunSync()
       assertEquals(bytes.operations,Vector.empty[Operation])
-      assertEquals(state(f,empty),Some(Reserved))
-      assertEquals(state(f,key),Some(ticket))
-      assertEquals(f.names(key),(true,false))
+      assertEquals(List(key,empty).map(state(f,_)),settled)
     }
     val request=ask(f.root)
     exclusive(transfer.freeze(request).unsafeRunSync())
@@ -560,17 +573,20 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     val cancelling=exclusive(transfer.beginCancel(request.id).unsafeRunSync())
     blocked()
     val disabled=Disabled(request.id,request.successor,uuid())
-    exclusive(transfer.thaw(cancelling,disabled,Some(RootReclaim(f.root,cancelling,disabled,uuid()))).unsafeRunSync())
+    val reclaim=transfer.recordReclaim(f.root,cancelling,disabled).unsafeRunSync()
+    exclusive(transfer.thaw(cancelling,disabled,Some(reclaim)).unsafeRunSync())
     val second=id(3)
     val otherTicket=lab.reopened { (selected,bytes) =>
       val next=armed(f.db,selected,f.gate)
-      sweep(next)
       val reopened=new FileIntegration(f.config,f.schema,f.db,f.gate,f.root,f.diskPath,bytes)
       abandon(reopened,second); mature(reopened,second,next)
       pending(reopened,second,next)
     }
-    unlinked(f,key)
-    assertEquals(state(f,key),Some(ticket.copy(erased=true)))
+    refused()
+    assertEquals(state(f,second),Some(otherTicket))
+    lab.reopened { (selected,_) => sweep(armed(f.db,selected,f.gate)) }
+    unlinked(f,second)
+    assert(state(f,second).exists(_.erased))
     val frozen=exclusive(transfer.freeze(ask(f.root)).unsafeRunSync())
     val reservation=Reservation(frozen,digest("read-back root"))
     val verified=Verified(reservation,NativeHead(reservation.target,1,Vector(1.toByte)),NativeHead(reservation.target,2,Vector(2.toByte)))
@@ -580,8 +596,8 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
       selected.unnamedReclaim(f.db.maintenance,f.gate).pass.unsafeRunSync()
       assertEquals(bytes.operations,Vector.empty[Operation])
       assertEquals(state(f,empty),observed)
-      assertEquals(state(f,second),Some(otherTicket))
-      assertEquals(f.names(second),(true,false))
+      assertEquals(state(f,second).map(_.erased),Some(true))
+      unlinked(f,second)
     }
   }}
 
