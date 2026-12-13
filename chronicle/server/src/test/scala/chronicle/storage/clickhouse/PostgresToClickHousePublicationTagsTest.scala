@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{ClaimScope, LargeJobs, PassageStorage, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, PublicationRules, ReadBudget, Sql, StagedPhase}
+import chronicle.{ClaimScope, LargeJobs, PassageStorage, PostgresArchive, PostgresSearch, PostgresTransferFence, PostgresTransferPreparation, PublicationRules, ReadBudget, Sql, StagedPhase}
 import chronicle.api.{PassageFormat, SearchFilter}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -12,16 +12,14 @@ import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
-import ponygirls.clickhouse.{Engines, Fault, FaultProxy}
+import ponygirls.clickhouse.{EngineConfig, Engines, Fault, FaultProxy}
 
 final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
   override val munitTimeout = ClickHouseAdapter.LegBound
   import ClickHouseTransferPublicationTagsScenario.*
-  import ClickHouseTransferPublicationTagsParents.{archiveKinds, publicationKinds}
-
-  private val registry = Set(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget)
+  private val registry = ClickHouseTransferRegistry.kinds
   private val tags = ClickHouseTransferPublicationTagsFacts.kinds
-  private val all = (Authority.toSet ++ registry ++ archiveKinds ++ publicationKinds ++ tags).toVector.sortBy(_.id)
+  private val all = Logical.values.iterator.filterNot(k => k.family == Family.Search && k != Logical.ValueBlock).toVector.sortBy(_.id)
   private def folder: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-tags-pair"))) { p =>
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
   }
@@ -49,16 +47,24 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       m <- ExportView.scan(view, Wide)
     } yield Slice(source, m, Reservation(frozen, m.root), rows)
   }
-  private def attempt(target: StoreImport, slice: Slice): IO[TransferFailure] = slice.source.exporting(Wide) { view =>
+  private def attempt(target: StoreImport, slice: Slice, bounds: Bounds = Wide): IO[TransferFailure] = slice.source.exporting(bounds) { view =>
     target.preflight(slice.reservation, slice.manifest, view).attempt.map {
       case Left(e: TransferFailure) => e
       case Left(e) => throw e
       case Right(_) => fail("the invalid frozen slice was admitted")
     }
   }
-  private def removeTags(read: PostgresTransferPreparation, kind: Logical): StoreExport = prepared(read, all.toSet - kind)
+  private def trimQueueTimes(db: chronicle.Database): Unit =
+    db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
   private def disk(f: ClickHouseFixture): Long = f.db.rows(
     "SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database = currentDatabase() AND active").head.whole("bytes")
+  private def charges(f: ClickHouseFixture): IO[String] = f.engine().read { view =>
+    import ClickHouseTransferRows.{given, *}
+    val priced = unpack[Map[String, Peak]](lookup(view, State, Capacity).body)
+    val step = priced.maxBy(_._2.bytes)
+    val read = priced.maxBy(_._2.readBytes)
+    s"frozen charges: ${step._1} ${step._2.bytes} bytes/step, ${read._1} ${read._2.readBytes} bytes/restored read"
+  }
 
   test("real frozen parents and tag facts survive first-count interruption, reopen and independent verification") {
     postgres { config => started(config) { db =>
@@ -67,45 +73,64 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       val old = written.root.generationId.get; val fresh = written.child.generationId.get
       val pgPin = pg.passages("a", written.session, 0, 10, Some(written.root)).passages
       val pieces = pg.pageChunks("a", written.session, 0, 20, Some(written.child)).chunks
+      val earlierPieces = pg.pageChunks("a", written.session, 0, 20, Some(written.root)).chunks
+      val overlap = pieces.map(_.id).toSet.intersect(earlierPieces.map(_.id).toSet)
+      assert(overlap.nonEmpty && overlap.size < pieces.size)
+      val oldMetadata = pg.readSession("a", written.session, Some(written.root)).session.metadata
+      val newMetadata = pg.readSession("a", written.session, Some(written.child)).session.metadata
+      assertNotEquals(oldMetadata, newMetadata)
+      val q = chronicle.TagSearchQuery("", SearchFilter(None, None, None, None, Nil), None, 100, chronicle.SessionScope.none)
+      val pgTags = new PostgresSearch(db, pg, config).tags("a", q, ReadBudget.unrestricted)
       val expectedCounts = pieces.flatMap(_.tags.distinct).groupMapReduce(identity)(_ => 1L)(_ + _)
       assert(pieces.exists(_.tags.contains(replacement)) && !expectedCounts.contains(earlier))
+      trimQueueTimes(db)
       val input = inputs(config, db); val binding = input.binding
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
-        val default = ClickHouseTransfer.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
+        def enter(of: EngineConfig) = ClickHouseTransfer.resource(of, input.declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, Wide)
         val fence = new PostgresTransferFence(db, binding)
         val setup = for {
           root <- folder
-          empty <- Resource.eval(default.use(pristine))
+          empty <- Resource.eval(enter(cfg).use(pristine))
           frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
           read <- PostgresTransferPreparation.open(fence, frozen, root, db.profiles, config.indexingPolicy.defaultEnabled, None)
         } yield read
         setup.use { read => for {
           _ <- read.prepareForSeal(Wide, Single)
           original <- captured(prepared(read, all.toSet), all, read.frozen)
-          parents = (archiveKinds ++ publicationKinds).toVector.flatMap(original.rows)
-          enter = (config: ponygirls.clickhouse.EngineConfig) =>
-            ClickHouseTransferPublicationTagsParents.entrance(f, config, input.declaration, binding, Wide, parents)
-          missing <- captured(removeTags(read, Logical.PublicationTag), all, read.frozen)
-          _ <- enter(cfg).use(t => attempt(t, missing).flatMap { e => IO {
-            assertEquals((e.code, e.kind), (Refusal.ManifestMismatch, Some(Logical.PublicationTag)))
-            assert(e.range.exists(r => Set(old, fresh).exists(id => rangeOf(Key(Logical.PublicationTag, Vector(Part.Id(id)))) == r)))
-          }} *> pristine(t).void)
+          missing <- captured(prepared(read, all.toSet - Logical.PublicationTag), all, read.frozen)
+          _ <- enter(cfg).use { t => for {
+            before <- pristine(t)
+            e <- attempt(t, missing)
+            after <- pristine(t)
+            _ <- IO {
+              assertEquals((e.code, e.kind), (Refusal.ManifestMismatch, Some(Logical.PublicationTag)))
+              assert(e.range.exists(r => Set(old, fresh).exists(id => rangeOf(Key(Logical.PublicationTag, Vector(Part.Id(id)))) == r)))
+              assertEquals(after, before)
+            }
+          } yield () }
           _ <- IO {
             val memberships = original.rows(Logical.PublicationTag).collect { case t: Record.PublicationTag => t.generation -> t.tag }.toSet
             assert(memberships(old -> passageOnly) && !memberships(fresh -> passageOnly) && !memberships(fresh -> replacement))
             assert(!memberships.exists(_._2 == metadataOnly))
             assertEquals(original.rows(Logical.LineageTag).collect { case t: Record.LineageTag => t.tag -> t.pieces }.toMap, expectedCounts)
+            assertEquals(original.rows(Logical.Piece).collect { case p: Record.Piece => p.id.origin -> p.id.id }.toSet,
+              original.rows(Logical.PieceLink).collect { case l: Record.PieceLink => l.origin -> l.id }.toSet)
+            assertEquals(original.rows(Logical.Job).collect { case j: Record.Job if j.state == JobState.Complete => j.revision.revision }.toSet,
+              Set(written.root.revision, written.child.revision))
           }
           started <- IO.monotonic
           staged <- enter(cfg).use(copy(_, original, Wide))
           afterCopy <- IO.monotonic
+          charge <- charges(f)
           afterFault <- Resource.fromAutoCloseable(IO(new FaultProxy(f.db.server.uri))).use { proxy =>
             val routed = cfg.copy(endpoint = cfg.endpoint.copy(uri = proxy.uri))
             enter(routed).use(target => IO.blocking {
-              proxy.arm(call => call.parameter("query").exists(_.startsWith("INSERT INTO control ")) &&
-                call.text.contains(s"\"kind\":\"${ChronicleKinds.LTag.name}\""), Fault.DropAnswer(() => ()))
+              def firstCount(call: ponygirls.clickhouse.WireCall): Boolean =
+                call.parameter("query").exists(_.startsWith("INSERT INTO control ")) &&
+                  call.text.contains(s"\"kind\":\"${ChronicleKinds.LTag.name}\"")
+              proxy.arm(firstCount, Fault.DropAnswer(() => ()))
               var at = staged
               while (proxy.unused != 0 && at.phase != Phase.Ready) {
                 target.fill(original.reservation, at, Wide).attempt.unsafeRunSync() match {
@@ -116,13 +141,25 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
                 }
               }
               assertEquals(proxy.unused, 0)
-              at
+              import ClickHouseTransferRows.{given, *}
+              val journal = proxy.calls.find(firstCount).get.text.linesIterator
+                .map(line => io.circe.parser.parse(line).toOption.get.hcursor)
+                .find(_.get[String]("kind").contains(Journal)).get
+              assertEquals(journal.get[String]("key").toOption, Some(slot(at.sequence)))
+              at -> unpack[Receipt](journal.get[String]("body").toOption.get)
             })
           }
           interrupted <- IO(disk(f))
+          (requested, sent) = afterFault
           _ <- enter(cfg).use { target => for {
-            saved <- target.committed(original.reservation, afterFault.sequence)
-            replay <- target.fill(original.reservation, afterFault, Wide)
+            saved <- target.committed(original.reservation, requested.sequence)
+            _ <- IO {
+              val entry = saved.getOrElse(fail("the first count had no committed receipt"))
+              val evidence = entry.evidence.asInstanceOf[CommitEvidence.ClickHouse]
+              assertEquals((entry.expected, entry.next, entry.digest, evidence.stages), (requested, sent.next, sent.digest, sent.stages))
+              println(s"tag recovery: sequence ${requested.sequence.value}, charged ${evidence.cost.chargedBytes} bytes")
+            }
+            replay <- target.fill(original.reservation, requested, Wide)
             _ <- IO(assertEquals(Some(replay), saved))
             _ <- fill(target, original.reservation, Wide, replay.next)
           } yield () }
@@ -140,6 +177,9 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
           } yield () }
           _ <- IO {
             val n = original.rows.valuesIterator.map(_.size).sum
+            val keys = original.rows(Logical.RecordKey).size
+            val raw = original.rows(Logical.File).collect { case f: Record.File => f.length.length }.sum
+            println(s"tags archive: $keys keyed rows, $raw raw bytes, ${original.rows(Logical.PieceLink).size} real piece links; $charge")
             val count = tags.iterator.map(original.rows(_).size).sum
             val stageSeconds = (afterCopy - started).toMillis / 1000.0
             val fillSeconds = (afterFill - afterCopy).toMillis / 1000.0
@@ -148,9 +188,12 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
         } yield () }.unsafeRunSync()
         val product = f.storage(f.engine(), config)
         assertEquals(product.passages("a", written.session, 0, 10, Some(written.root)).passages, pgPin)
-        val filter = SearchFilter(None, None, None, None, Nil)
-        val q = chronicle.TagSearchQuery("", filter, None, 100, chronicle.SessionScope.none)
-        assertEquals(product.tags("a", q, ReadBudget.unrestricted).map(_.value).toSet, expectedCounts.keySet + metadataOnly)
+        assertEquals(product.readSession("a", written.session, Some(written.root)).session.metadata, oldMetadata)
+        assertEquals(product.readSession("a", written.session, Some(written.child)).session.metadata, newMetadata)
+        assertEquals(product.pageChunks("a", written.session, 0, 20, Some(written.child)).chunks, pieces)
+        val found = product.tags("a", q, ReadBudget.unrestricted)
+        assertEquals(found.map(_.value).toSet, expectedCounts.keySet + metadataOnly)
+        assertEquals(found, pgTags)
         // A later ordinary fold is allowed to change these counts; transfer did not simulate the fold.
         val next = UUID.randomUUID()
         product.writing(v => TagCounts.change(v, next, List(List("after-cutover")), List(List(replacement))))
@@ -173,12 +216,13 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       val previous = written.inputs.metadata
       val description = previous.copy(title = field, project = Some(field), workdir = Some(field), gitRemote = Some(field),
         gitBranch = Some(field), gitCommit = Some(field), model = Some(field))
-      var messages = written.inputs.messages
+      // New descriptors do not need new keyed raw records. This keeps the Archive row limit from
+      // masking the narrow byte-budget obstruction even though each revision is independently written.
       for (i <- 0 until tailRevisions) {
-        messages = messages :+ chronicle.PublicationFixtures.context(messages.size)
-        val next = chronicle.PublicationFixtures.request(messages, Some(written.inputs.source), written.child.revision + i)
-        pg.ingest("a", next.copy(metadata = description))
+        pg.ingest("a", written.inputs.copy(requestId = UUID.randomUUID(), expectedRevision = written.child.revision + i,
+          metadata = description))
       }
+      trimQueueTimes(db)
       val limits = Bounds(4, 256L * 1024)
       val input = inputs(config, db); val binding = input.binding
       ClickHouseFixture { f =>
@@ -193,7 +237,20 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
           read <- PostgresTransferPreparation.open(fence, frozen, root, db.profiles, config.indexingPolicy.defaultEnabled, None)
         } yield read).use { read => for {
           _ <- read.prepareForSeal(Wide, Single)
-          slice <- captured(prepared(read, all.toSet), all, read.frozen)
+          joined <- captured(prepared(read, all.toSet), all, read.frozen)
+          _ <- default.use { t => for {
+            before <- pristine(t)
+            e <- attempt(t, joined, limits)
+            after <- pristine(t)
+            _ <- IO {
+              assertEquals((e.code, e.kind), (Refusal.Limit, Some(Logical.Revision)))
+              assertEquals(after, before)
+              println(s"real Archive at ${limits.bytes} bytes: ${e.code} / ${e.kind} / ${e.range}, inventory unchanged")
+            }
+          } yield () }
+          narrow = Authority.toSet ++ registry ++ ClickHouseTransferPublicationTagsParents.archiveKinds ++
+            ClickHouseTransferPublicationTagsParents.publicationKinds ++ tags
+          slice <- captured(prepared(read, narrow), narrow.toVector.sortBy(_.id), read.frozen)
           _ <- IO {
             val linked = slice.rows(Logical.Generation).collect { case g: Record.Generation => g.revision }.toSet
             assertEquals(linked, Set(written.root.revision, written.child.revision))
@@ -203,12 +260,16 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
                 case _ => fail("the unused revision envelope was not inline")
               }
             }
+            val frames = slice.rows(Logical.Revision).collect {
+              case r: Record.Revision if !linked(r.id.revision) => ClickHouseTransferPublicationTagsParents.frameBytes(r, slice.reservation.binding)
+            }
             assertEquals(unused.size, tailRevisions)
             assert(unused.forall(_ < limits.bytes) && unused.sum > limits.bytes)
-            println(s"tag coverage: ${unused.size} unworked revision envelopes total ${unused.sum} bytes against a ${limits.bytes}-byte unit")
+            assert(frames.forall(_ < limits.bytes) && frames.sum > limits.bytes)
+            println(s"tag coverage: ${unused.size} unworked envelopes ${unused.sum} bytes, restored frames ${frames.max} max / ${frames.sum} total, unit ${limits.bytes} bytes")
             assert(slice.rows(Logical.PublicationTag).nonEmpty && slice.rows(Logical.LineageTag).nonEmpty)
           }
-          parents = (archiveKinds ++ publicationKinds).toVector.flatMap(slice.rows)
+          parents = (ClickHouseTransferPublicationTagsParents.archiveKinds ++ ClickHouseTransferPublicationTagsParents.publicationKinds).toVector.flatMap(slice.rows)
           entrance = ClickHouseTransferPublicationTagsParents.entrance(f, cfg, input.declaration, binding, limits, parents)
           staged <- entrance.use(copy(_, slice, limits))
           _ <- entrance.use { t =>
@@ -251,7 +312,6 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
         val open = ClickHouseTransfer.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, Wide)
         val fence = new PostgresTransferFence(db, binding)
-        val applicable = Logical.values.iterator.filterNot(k => k.family == Family.Search && k != Logical.ValueBlock).toVector.sortBy(_.id)
         val deltas = Authority.toSet ++ registry + Logical.TagDelta
         open.use { t => (for {
           root <- folder
@@ -260,7 +320,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
           read <- PostgresTransferPreparation.open(fence, frozen, root, db.profiles, config.indexingPolicy.defaultEnabled, None)
         } yield (before, read)).use { (before, read) => for {
           _ <- read.prepareForSeal(Wide, Single)
-          whole <- captured(prepared(read, applicable.toSet), applicable, read.frozen)
+          whole <- captured(prepared(read, all.toSet), all, read.frozen)
           _ <- IO {
             assertEquals(whole.rows(Logical.Job).collect { case j: Record.Job => (j.job, j.run, j.state) },
               Vector((claim.jobId, claim.runId, JobState.Queued)))

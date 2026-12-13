@@ -10,9 +10,9 @@ import io.circe.Json
 import java.util.UUID
 import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, ReadView, Row, RuntimeInventory as Physical, StagedRow, StagedTable, StagedValue}
 
-/** Delete when the other archive/publication parts are joined. Only the parents of the tag slice are faked.
-  * The dictionary is a fixture codec for those frames; each named native parent is actually installed and read.
-  * In particular it cannot restore, price, promote or export a tag. */
+/** Only the narrow restored-coverage counterexample uses these substitute parents. The real Archive
+  * cannot admit that same history within the unit's byte bound. This fixture keeps the actual revision
+  * envelopes in its staged frames; it cannot restore, price, promote or export a tag. */
 private[clickhouse] object ClickHouseTransferPublicationTagsParents {
   import ClickHouseTransferKindSeam.*
   val archiveKinds = Set(Logical.Source, Logical.Revision, Logical.Origin)
@@ -24,6 +24,15 @@ private[clickhouse] object ClickHouseTransferPublicationTagsParents {
   }
   private def value(v: String): StagedValue = StagedValue.Text(v)
   private val SizedStage = RawFiles.StageWidthPlaceholder
+  private def token(r: Record): String = Digest.hash(encode(r)).hex
+  private def document(r: Record): Json = r match {
+    case rev: Record.Revision => Json.arr(Json.fromString(token(r)), semantic(rev.envelope))
+    case _ => Json.arr(Json.fromString(token(r)))
+  }
+  def frameBytes(r: Record.Revision, binding: Digest): Long = {
+    import ClickHouseTransferStage.{Frame, given}
+    utf8(ClickHouseTransferRows.pack(Frame(binding.hex, token(r), document(r)))).size.toLong
+  }
 
   def entrance(f: ClickHouseFixture, config: EngineConfig, declaration: ArchiveDeclaration, binding: chronicle.PostgresTransferFence.Bindings,
     bounds: Bounds, parents: Vector[Record]): Resource[IO, StoreImport] = ClickHouseEngine.resource(config).evalMap { engine => IO {
@@ -33,31 +42,8 @@ private[clickhouse] object ClickHouseTransferPublicationTagsParents {
     val pub = new Parents(FamilyOrder.Publication, publicationKinds, parents, config)
     val registry = new ClickHouseTransferRegistryImport(declaration, config, bounds)
     new ClickHouseTransfer(engine, native, config, declaration, binding.placement, binding.accountKeyIdentity,
-      binding.adoption, binding.policy, bounds, Vector(registry, archive, new Together(pub, tags)))
+      binding.adoption, binding.policy, bounds, Vector(registry, archive, pub, tags))
   } }
-
-  private final class Together(parent: Parents, tags: ClickHouseTransferPublicationTags) extends ClickHouseTransfer.FrozenAdmission {
-    val family = tags.family
-    val kinds = parent.kinds ++ tags.kinds
-    val tables = parent.tables ++ tags.tables
-    val groups = tags.groups
-    private def owns(k: Logical): ClickHouseTransferKindSeam = if (tags.kinds(k)) tags else parent
-    def admitFrozen(s: ExportView, m: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] = tags.admitFrozen(s, m).map { admitted =>
-      new ClickHouseTransfer.FrozenPlan {
-        def cost(r: Record, input: FrozenRecord): IO[Cost] = if (tags.kinds(r.kind)) admitted.cost(r, input) else parent.cost(r, input)
-        override def finish: IO[Unit] = admitted.finish
-      }
-    }
-    def stage(r: Record) = owns(r.kind).stage(r)
-    def restore(k: Logical, j: Json) = owns(k).restore(k, j)
-    def cost(r: Record, input: FrozenRecord) = owns(r.kind).cost(r, input)
-    def validate(s: StageView, r: Record, p: Option[Bytes]) = owns(r.kind).validate(s, r, p)
-    def coverage(s: StageView, p: Option[Bytes]) = tags.coverage(s, p)
-    def promote(v: ReadView, s: StageView, r: Record, p: Option[Bytes]) = owns(r.kind).promote(v, s, r, p)
-    def page(v: ReadView, at: ExportWitness.Target, k: Logical, a: Option[Cursor], b: Bounds) = owns(k).page(v, at, k, a, b)
-    def productBlock(v: ReadView, at: ExportWitness.Target, o: BlockObligation, n: Long) = owns(o.parent.kind).productBlock(v, at, o, n)
-    def checkProducts(v: ReadView, at: ExportWitness.Target, p: Option[Bytes], b: Bounds) = tags.checkProducts(v, at, p, b)
-  }
 
   private final class Parents(val family: FamilyOrder, val kinds: Set[Logical], parents: Vector[Record], config: EngineConfig) extends ClickHouseTransferKindSeam {
     val groups = Map.empty[Logical, GroupLimit]
@@ -67,7 +53,6 @@ private[clickhouse] object ClickHouseTransferPublicationTagsParents {
     private val gs = parents.collect { case r: Record.Generation => r.id.id -> r }.toMap
     private val ss = parents.collect { case r: Record.Source => r.session -> r }.toMap
     private val vs = parents.collect { case r: Record.Revision => r.id -> r }.toMap
-    private def token(r: Record): String = Digest.hash(encode(r)).hex
     private def epoch(o: ArchiveOrigin): UUID = o match { case ArchiveOrigin.Epoch(id) => id; case _ => bad(Logical.Origin) }
     private def plan(r: Record): Vector[Row] = r match {
       case s: Record.Source =>
@@ -117,10 +102,6 @@ private[clickhouse] object ClickHouseTransferPublicationTagsParents {
     private def batch(data: (UUID, GenerationRows.Kind, ProductInsert), name: String): Row = {
       val (origin, lane, items) = data; val ordinal = items.rows.head.ordinal
       BatchRow.row(StoredBatch(gs(origin).lineage.get.id, lane, origin, ordinal.toInt, name, "", (0, ordinal), (0, ordinal + 1L), 0, items.rows.size.toLong))
-    }
-    private def document(r: Record): Json = r match {
-      case rev: Record.Revision => Json.arr(Json.fromString(token(r)), semantic(rev.envelope))
-      case _ => Json.arr(Json.fromString(token(r)))
     }
     def stage(r: Record): NativeRow = NativeRow(document(r), Vector.empty)
     def restore(k: Logical, j: Json): Record = j.asArray.flatMap(_.headOption).flatMap(_.asString).flatMap(dictionary.get)

@@ -34,13 +34,15 @@ private[clickhouse] object ClickHouseTransferPublicationTagsScenario {
       })
     }
     val runtime = ModelFixtures.worker(apart, new Scripted, new Vectors, config, logstage.IzLogger())
-    val messages = passages(2) ++ (2 until 66).map(context) :+ message("k66-tail", 66, "a finding in the final window")
+    // Fill the same first window through JSON expansion, not a keyed row for every Context fragment.
+    val padding = "\u0001" * (11 * ProblemPassages.maximumFragmentBytes)
+    val messages = passages(2) ++ List(message("c2-padding", 2, padding), message("k3-tail", 3, "a finding in the final window"))
     val base = request(messages)
-    val first = archive.ingest("a", base.copy(metadata = base.metadata.copy(tags = List(metadataOnly))))
+    val first = archive.ingest("a", base.copy(metadata = base.metadata.copy(title = "historical metadata", tags = List(metadataOnly))))
     require(runtime.once.unsafeRunSync())
     val root = archive.session("a", first.sessionId).view
-    val childRequest = request(messages :+ message("n67-next", 67, "an appended finding"), Some(base.source), 1)
-    val inputs = childRequest.copy(metadata = childRequest.metadata.copy(tags = List(metadataOnly)))
+    val childRequest = request(messages :+ message("n4-next", 4, "an appended finding"), Some(base.source), 1)
+    val inputs = childRequest.copy(metadata = childRequest.metadata.copy(title = "current metadata", tags = List(metadataOnly)))
     archive.ingest("a", inputs)
     require(runtime.once.unsafeRunSync())
     Published(first.sessionId, root, archive.session("a", first.sessionId).view, inputs)
