@@ -288,9 +288,6 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
   test("legacy projection preserves compressed messages and independently rereads both blocked windows") {
     owned { f =>
       f.db.initialize()
-      // The large legacy projection triggers autoanalyze, whose relation lock conflicts with freeze.
-      // Isolate this export case from maintenance on its own disposable table; the real freeze is unchanged.
-      f.db.transaction(c => Sql.exec(c,"ALTER TABLE ONLY ch_archive_fragments SET (autovacuum_enabled=false)"))
       val archive = new PostgresArchive(f.db, f.config)
       val random = new java.util.Random(259102L)
       def noise(n: Int): String = new String(Array.fill(n)((33 + random.nextInt(90)).toChar))
