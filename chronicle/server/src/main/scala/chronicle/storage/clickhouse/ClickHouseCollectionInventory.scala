@@ -2,11 +2,11 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import chronicle.{IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection}
-import chronicle.storage.transfer.{Backend, FreezeId, TargetId}
-import chronicle.storage.transfer.Manifest.Placement
+import chronicle.storage.transfer.{Backend, FreezeId, Reservation, TargetId, TransferFailure}
+import chronicle.storage.transfer.Manifest.{Digest, Placement, utf8}
 import java.util.UUID
 import ponygirls.clickhouse.*
-import ponygirls.retrieval.{RetrievalError, RetrievalLayout}
+import ponygirls.retrieval.{RetrievalError, RetrievalLayout, Vectors}
 import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, ManifestCollectionTables}
 
 /** A read-only census, not an admission lease. The owner must hold the same database and placement, and exclude
@@ -17,36 +17,36 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
 
   private val endpoint = settings.endpoint
   private val deployed = catalog.preferred
-  private val bindings = List(
-    new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(SearchUnits.profile(deployed)), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest),
-    new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest))
+  private val servingProfile = SearchUnits.profile(deployed)
+  private def pieces(profile: ponygirls.retrieval.RetrievalProfile): ClickHouseRetrieval =
+    new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(profile), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
+  private val heads = new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
 
-  def read: IO[Snapshot] = for {
-    id <- physicalIdentity
-    runtimeTables <- engine.laidOut
-    _ <- IO.raiseUnless(runtimeTables.control && runtimeTables.incarnation)(Refused(Reason.Unprepared))
-    found <- engine.read(inventory(_, TargetId(id, endpoint.database, Backend.ClickHouse)))
-    // The owning engine's definition cache is for a stable schema. A same-name replacement before admission
-    // must not inherit that cache entry. Borrow a fresh verifier, with no writer registration or new data unit.
-    _ <- ClickHouseEngine.resource(settings).use(_.verifyCollectionTables(found.staged))
-  } yield found
-
-  private def physicalIdentity: IO[UUID] =
-    Resource.make(IO.blocking(HttpWire(endpoint, settings.connectTimeout, settings.maxAnswerBytes)))(wire => IO.blocking(wire.close())).use { wire =>
-      val client = new ClickHouseClient(wire, endpoint.database, settings.statements, () => UUID.randomUUID().toString)
-      val physical = new RuntimeInventory(client, endpoint.database, settings.units)
-      IO.blocking {
-        catalogAccess(client, endpoint.database)
+  def read: IO[Snapshot] = withPhysical { physical =>
+    for {
+      id <- IO.blocking {
         physical.requireUnfilteredControl()
         try physical.identity() catch { case _: IllegalArgumentException => refuse(Reason.Catalogue) }
       }
+      runtimeTables <- engine.laidOut
+      _ <- IO.raiseUnless(runtimeTables.control && runtimeTables.incarnation)(Refused(Reason.Unprepared))
+      found <- engine.read(inventory(_, TargetId(id, endpoint.database, Backend.ClickHouse), physical))
+      // Do not let a same-name replacement inherit the owning engine's definition cache.
+      _ <- ClickHouseEngine.resource(settings).use(_.verifyCollectionTables(found.staged))
+    } yield found
+  }
+
+  private def withPhysical[A](work: RuntimeInventory => IO[A]): IO[A] =
+    Resource.make(IO.blocking(HttpWire(endpoint, settings.connectTimeout, settings.maxAnswerBytes)))(wire => IO.blocking(wire.close())).use { wire =>
+      val client = new ClickHouseClient(wire, endpoint.database, settings.statements, () => UUID.randomUUID().toString)
+      IO.blocking(catalogAccess(client, endpoint.database)) *> work(new RuntimeInventory(client, endpoint.database, settings.units))
     }
 
-  private def inventory(view: ReadView, target: TargetId): Snapshot = {
+  private def inventory(view: ReadView, target: TargetId, physical: RuntimeInventory): Snapshot = {
     import ChronicleKinds.{Epoch, FileRoot, IndexingKey, Layout, LayoutKey, LayoutVersion, Profile, SecurityKey, Space}
     import ClickHouseTransferRows.{refuse as _, given, *}
     val state = view.getAll(Vector(State -> Archive, VerifiedEvent -> Archive, CompleteEvent -> Archive, State -> RunKey,
-      Layout.name -> LayoutKey, FileRoot.name -> ClickHouseFileRows.RootKey,
+      State -> SourceSeal, Layout.name -> LayoutKey, FileRoot.name -> ClickHouseFileRows.RootKey,
       Epoch.name -> SecurityKey, Epoch.name -> IndexingKey, Profile.name -> Profile.key(deployed.profile),
       Space.name -> Space.key(deployed.embedding.id)), Nil).rows
     val imported = state(0).map { row =>
@@ -55,29 +55,36 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
       val verified = readbackHead(state(1).getOrElse(refuse(Reason.TransferStanding)))
       val done = unpack[CompleteAt](state(2).getOrElse(refuse(Reason.TransferStanding)).body)
       if (row != ClickHouseTransferRows.state(saved, serving = true) || saved.target != target || verified.target != target ||
-          verified.generation <= 0L || verified.generation >= view.head || verified.token.isEmpty || !state(3).exists(_.body.nonEmpty) ||
+          verified.generation <= 0L || verified.generation >= view.head || verified.token.isEmpty ||
           negative(view, saved.id).nonEmpty || done.handoff.isDefined != (saved.placement != Placement.Store)) refuse(Reason.TransferStanding)
       if (saved.placement != placement) refuse(Reason.PlacementMismatch)
-      saved.id
+      val run = state(3).getOrElse(refuse(Reason.TransferStanding))
+      val seal = state(4).getOrElse(refuse(Reason.TransferStanding))
+      saved.id -> retainedWidths(view, physical, saved, run, seal)
     }
-    if (imported.isEmpty && state.slice(1, 4).exists(_.nonEmpty)) refuse(Reason.TransferStanding)
-    if (!state(4).contains(LayoutRow.row(LayoutVersion))) refuse(Reason.Unprepared)
-    val root = state(5).map(ClickHouseFileRows.root)
+    if (imported.isEmpty && state.slice(1, 5).exists(_.nonEmpty)) refuse(Reason.TransferStanding)
+    if (!state(5).contains(LayoutRow.row(LayoutVersion))) refuse(Reason.Unprepared)
+    val root = state(6).map(ClickHouseFileRows.root)
     val requestedRoot = placement match {
       case Placement.Store => None
       case Placement.Files(binding) => Some(ClickHouseFileRows.Root(binding, ready = true))
     }
-    if (root != requestedRoot) refuse(Reason.PlacementMismatch)
-    if (!state(6).exists(EpochRow.value(_) >= 0L) || !state(7).exists(EpochRow.value(_) >= 0L) ||
-        !state(8).exists(ProfileRow.same(_, deployed)) || !state(9).exists(SpaceRow.same(_, deployed))) refuse(Reason.Unprepared)
+    if (root != requestedRoot || (root.isEmpty && view.hasAnyKind(FilesystemStanding))) refuse(Reason.PlacementMismatch)
+    if (!state(7).exists(EpochRow.value(_) >= 0L) || !state(8).exists(EpochRow.value(_) >= 0L) ||
+        !state(9).exists(ProfileRow.same(_, deployed)) || !state(10).exists(SpaceRow.same(_, deployed))) refuse(Reason.Unprepared)
 
-    // Only the space registry and schema catalog are walked; no source, stage or payload census is needed.
-    val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows)))
-      .map(SpaceRow.checked(_).dimensions)
-    val ordinary = ChronicleCollectionTables.in(view, spaces)
-    val manifest = try ManifestCollectionTables.in(view, bindings) catch {
+    // No durable binding distinguishes which registered widths have never held non-held Manifest vectors.
+    // Use the immutable registry as a conservative obligation, not the physical catalog as proof of absence.
+    val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows))).map(SpaceRow.checked)
+    val widths = spaces.map(_.dimensions).toSet
+    if (imported.exists { case (_, retained) => !retained.forall(widths) }) refuse(Reason.TransferStanding)
+    val ordinary = ChronicleCollectionTables.in(view, widths.toList)
+    val manifest = try ManifestCollectionTables.in(view, List(pieces(servingProfile), heads)) catch {
       case error: RetrievalError if error.code == "config" => refuse(Reason.ManifestBinding)
     }
+    val manifestNames = manifest.iterator.map(_.name).toSet
+    if (!spaces.distinctBy(_.dimensions).iterator.flatMap(s => pieces(servingProfile.copy(space = s)).tables)
+        .forall(table => manifestNames(table.name))) throw ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
     val transfer = List(AuthorityTable, FamilyTable)
     val staged = ordinary ++ manifest ++ (if (imported.isDefined) transfer else Nil)
     val required = "control" :: "incarnation" :: staged.map(_.name)
@@ -85,7 +92,25 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     val observed = probed.grouped(ReadLimits.MaxKeys).flatMap(names => catalogNames(view, target, names)).toSet
     if (!required.forall(observed) || required.distinct != required) refuse(Reason.Catalogue)
     if (imported.isEmpty && transfer.exists(t => observed(t.name))) refuse(Reason.TransferStanding)
-    new Snapshot(target, view.head, view.stamp, placement, imported, staged)
+    new Snapshot(target, view.head, view.stamp, placement, imported.map(_._1), staged)
+  }
+
+  private def retainedWidths(view: ReadView, physical: RuntimeInventory, saved: Reservation, run: Row, seal: Row): Vector[Int] = {
+    try Digest.parse(run.body) catch { case _: TransferFailure => refuse(Reason.TransferStanding) }
+    val stored = run.columns.a1
+    if (stored.size > ClickHouseTransferRegistry.CensusRows) refuse(Reason.TransferStanding)
+    val widths = stored.map(text => text.toIntOption.filter(n => n > 0 && n <= Vectors.maxDimensions && n.toString == text)
+      .getOrElse(refuse(Reason.TransferStanding)))
+    val binding = Digest.hash(utf8(saved.binding.hex + ":" + stored.mkString(","))).hex
+    if (widths != widths.distinct.sorted || run.columns != Columns.empty.copy(s1 = binding, a1 = stored) ||
+        seal.columns.s1 != saved.binding.hex) refuse(Reason.TransferStanding)
+    // Validate the historical run identity by provenance, not by hashing today's deployment. The transfer
+    // reservation writes the run and its immutable authority seal in one block. The physical witnesses
+    // are both bounded by this view's head; the final catalog reads below also check this view's floor.
+    try {
+      if (physical.event(run.kind, run.key, view.head) != physical.event(seal.kind, seal.key, view.head)) refuse(Reason.TransferStanding)
+    } catch { case error: ClickHouseFailure if error.kind == ClickHouseFailure.Kind.Layout => refuse(Reason.TransferStanding) }
+    widths
   }
 
   private def catalogNames(view: ReadView, target: TargetId, names: List[String]): Vector[String] = {
@@ -121,6 +146,11 @@ private[chronicle] object ClickHouseCollectionInventory {
   final class Snapshot private[ClickHouseCollectionInventory] (val target: TargetId, val head: Long, val stampMillis: Long,
       val placement: Placement, val imported: Option[FreezeId], val staged: List[StagedTable])
 
+  private val FilesystemStanding = {
+    import ChronicleKinds.*
+    Set(FileRoot, FileObject, FileSpan, FileOwned, FileObserved, FileOrphan, UploadFileProof).map(_.name)
+  }
+
   private def refuse(reason: Reason): Nothing = throw Refused(reason)
 
   private def anchored(sql: String, parameters: List[(String, Parameter)]): SnapshotQuery = {
@@ -130,7 +160,8 @@ private[chronicle] object ClickHouseCollectionInventory {
   }
 
   private def catalogAccess(client: ClickHouseClient, database: String): Unit = {
-    val grants = List(s"SHOW TABLES ON $database.*", "SELECT ON system.tables", "SELECT ON system.detached_tables",
+    val grants = List(s"SHOW TABLES ON $database.*", s"SELECT ON $database.control", "SELECT ON system.tables",
+      "SELECT ON system.databases", "SELECT ON system.detached_tables",
       "SELECT ON system.row_policies", "SHOW ROW POLICIES ON *.*")
     def holds(grants: List[String]): Boolean = client.rows(Statement("CHECK GRANT " + grants.mkString(", "), Nil,
       List("default_format" -> "JSONEachRow"), Payload.Alone))(_.whole("result")) match {

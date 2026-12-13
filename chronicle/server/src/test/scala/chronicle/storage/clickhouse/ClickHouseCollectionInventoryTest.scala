@@ -18,7 +18,6 @@ private[clickhouse] object CollectionCases {
   val profile: RetrievalProfile = SearchUnits.profile(catalog.preferred)
   val alternate: RetrievalProfile = profile.copy(space = profile.space.copy(dimensions = profile.space.dimensions + 1))
   val olderChronicle: StagedTable = ChronicleTables.vectors(alternate.space.dimensions)
-  val ruleKind = "retrieval.lex-rule"
 
   def binding(namespace: String, profile: Option[RetrievalProfile]): ClickHouseRetrieval =
     new ClickHouseRetrieval(namespace, profile, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
@@ -47,8 +46,10 @@ private[clickhouse] object CollectionCases {
   }
 
   def head(fixture: ClickHouseFixture): Long = fixture.db.rows("SELECT max(seq) AS h FROM control").head.whole("h")
-  def floor(fixture: ClickHouseFixture): Vector[(Long, Long, String)] =
-    fixture.db.rows("SELECT seq, n1, s2 FROM control WHERE kind = 'engine.floor' ORDER BY seq").map(r => (r.whole("seq"), r.whole("n1"), r.text("s2")))
+  // Compare all control versions, including any runtime floor records, without guessing their private kind.
+  def control(fixture: ClickHouseFixture): Vector[String] = fixture.db.rows(
+    "SELECT toJSONString(tuple(seq, kind, key, deleted, body, n1, n2, s1, s2)) AS row FROM control ORDER BY seq, kind, key")
+    .map(_.text("row"))
   def messages(fixture: ClickHouseFixture): Vector[(String, String)] =
     fixture.db.rows(s"SELECT stage, value FROM ${ChronicleTables.Messages.name} ORDER BY stage, ordinal").map(r => r.text("stage") -> r.text("value"))
 
@@ -103,7 +104,7 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     assertEquals(hold(engine).map(_.components), Vector(List(1.0, 0.0, 0.0)))
     engine.createTables(List(olderChronicle, olderManifest)).unsafeRunSync()
     val heldTable = heads.tables.find(_.name.endsWith("held_vectors")).get
-    def observed() = (head(fixture), floor(fixture), messages(fixture),
+    def observed() = (head(fixture), control(fixture), messages(fixture),
       fixture.db.rows(s"SELECT stage, embedding FROM ${heldTable.name}").map(r => r.text("stage") -> r.wholes("embedding")))
     val before = observed()
     assert(before._3.nonEmpty && before._4.nonEmpty)
@@ -117,13 +118,51 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
       List("ALTER TABLE ", "INSERT INTO ", "CREATE TABLE ", "DROP TABLE ").exists(sql.startsWith)))
   }}
 
+  test("a dropped earlier Manifest vector table still named by a published range refuses inventory") { ClickHouseFixture { fixture =>
+    val engine = fixture.engine()
+    prepare(fixture, engine)
+    val source = UUID.randomUUID().toString
+    val owners = Set("a")
+    val authority = Some(ManifestAuthority("earlier-width", None))
+    val metadata = ManifestDescription(Vector.empty, owners, eligible = true, archived = false, None)
+    val chunk = InputChunk("leaf", "earlier vector", ChunkProvenance("metadata", Some("/description"), None, None))
+    val vector = List(1.0, 0.0, 0.0)
+    val progress = StageProgress.append(StageProgress.Empty, chunk, Some(vector))
+    val store = pieces.units(engine)
+    val pin = (for {
+      _ <- store.unit(_.createIncarnation(source, Incarnation.Initial)(true))
+      token <- store.unit { unit =>
+        val life = unit.incarnation(source)
+        val draft = unit.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install("earlier", None, owners), "earlier", metadata, 0))
+        unit.beginStage(StageSpec(source, life, "earlier", None, authority.get, LexicalRule.id,
+          ManifestMode.Vectors(profile, ManifestVectorForm.Float32), 1, draft, owners, None, None, progress.digest, None))(authority)
+      }
+      _ <- store.unit(_.stagePart(token, StagePart.Chunks(0, Vector(chunk), Vector(Some(vector))))(authority))
+      _ <- store.unit(_.sealStage(token, progress, 0)(authority))
+      pin <- store.unit(_.installStage(token)(authority))
+    } yield pin).unsafeRunSync()
+    val changed = config.copy(embedding = config.embedding.copy(dimensions = alternate.space.dimensions, revision = "next-width"))
+    val next = IndexProfileCatalog.current(changed)
+    fixture.storage(engine, changed).start(ArchiveDeclaration.of(changed, next), _ => ())
+    engine.createTables(binding(SessionProjection.piecesNamespace, Some(SearchUnits.profile(next.preferred))).tables).unsafeRunSync()
+    assertEquals(store.read(_.manifestHead(source).map(_.pin)).unsafeRunSync(), Some(pin))
+    val vectors = pieces.tables.filterNot(heads.tables.contains).head
+    assertEquals(fixture.db.rows(s"SELECT count() AS n FROM ${vectors.name}").head.whole("n"), 1L)
+    val read = new ClickHouseCollectionInventory(engine, Engines.config(fixture.db, Engines.Units), next, Placement.Store).read
+    assert(read.unsafeRunSync().staged.contains(vectors))
+    val before = control(fixture)
+    fixture.db.command(s"DROP TABLE ${vectors.name} SYNC")
+    assertEquals(intercept[ClickHouseFailure](read.unsafeRunSync()).kind, ClickHouseFailure.Kind.Unavailable)
+    assertEquals(control(fixture), before)
+  }}
+
   test("an absent required table is not a whole inventory") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
     prepare(fixture, engine)
-    val before = head(fixture) -> floor(fixture)
+    val before = head(fixture) -> control(fixture)
     fixture.db.command(s"DROP TABLE ${ChronicleTables.Messages.name} SYNC")
     assertEquals(intercept[Refused](inventory(fixture, engine, Placement.Store).read.unsafeRunSync()).reason, Reason.Catalogue)
-    assertEquals(head(fixture) -> floor(fixture), before)
+    assertEquals(head(fixture) -> control(fixture), before)
   }}
 
   test("a replaced table with the same name is not a verified collection target") { ClickHouseFixture { fixture =>
@@ -131,11 +170,11 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     prepare(fixture, engine)
     val read = inventory(fixture, engine, Placement.Store).read
     assert(read.unsafeRunSync().staged.contains(ChronicleTables.Messages))
-    val before = head(fixture) -> floor(fixture)
+    val before = head(fixture) -> control(fixture)
     fixture.db.command(s"DROP TABLE ${ChronicleTables.Messages.name} SYNC")
     fixture.db.command(s"CREATE TABLE ${ChronicleTables.Messages.name} (not_a_stage UInt8) ENGINE = Memory")
     assertEquals(intercept[ClickHouseFailure](read.unsafeRunSync()).kind, ClickHouseFailure.Kind.Layout)
-    assertEquals(head(fixture) -> floor(fixture), before)
+    assertEquals(head(fixture) -> control(fixture), before)
   }}
 
   test("a hidden earlier width refuses the inventory and the non-deleting schedule names the missing access") { ClickHouseFixture { fixture =>
@@ -150,10 +189,10 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
       val visibility = s"SHOW TABLES ON ${db.name}.*"
       val policies = "SHOW ROW POLICIES ON *.*"
       val partial = List(s"SELECT ON ${db.name}.control", s"SHOW TABLES ON ${db.name}.incarnation", "SELECT ON system.tables",
-        "SELECT ON system.detached_tables", "SELECT ON system.row_policies")
+        "SELECT ON system.databases", "SELECT ON system.detached_tables", "SELECT ON system.row_policies")
       db.command(s"GRANT ${partial.mkString(", ")} TO $user")
       val settings = Engines.config(db, Engines.Units).copy(endpoint = db.endpoint.copy(user = user, passwordFile = None))
-      val before = head(fixture) -> floor(fixture)
+      val before = head(fixture) -> control(fixture)
       ClickHouseEngine.resource(settings).use { restricted =>
         val inventory = new ClickHouseCollectionInventory(restricted, settings, catalog, Placement.Store)
         def scheduled: IO[String] = for {
@@ -179,6 +218,14 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
           _ <- IO(assertEquals(denied.swap.toOption.get.asInstanceOf[MissingPrivileges].missing, List(visibility, policies)))
           line <- scheduled
           _ <- IO(diagnostic(line, List(visibility, policies)))
+          _ <- IO.blocking {
+            db.command(s"GRANT $visibility, $policies TO $user")
+            // Some installations grant system reads implicitly, but reading the archive always needs this grant.
+            db.command(s"REVOKE SELECT ON ${db.name}.control FROM $user")
+          }
+          noControl <- scheduled
+          _ <- IO(diagnostic(noControl, List(s"SELECT ON ${db.name}.control")))
+          _ <- IO.blocking(db.command(s"GRANT SELECT ON ${db.name}.control TO $user"))
           _ <- hide.use { _ =>
             for {
               visible <- restricted.read(ChronicleCollectionTables.in(_, List(profile.space.dimensions)))
@@ -189,33 +236,61 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
           }
         } yield ()
       }.unsafeRunSync()
-      assertEquals(head(fixture) -> floor(fixture), before)
+      assertEquals(head(fixture) -> control(fixture), before)
     } finally db.command(s"DROP USER $user")
   }}
+
+  private object TransferRun extends ClickHouseTransferFixtureData {
+    def reserve(fixture: ClickHouseFixture, engine: ClickHouseEngine): (Reservation, EmbeddingSpaceDescriptor) = {
+      import chronicle.storage.transfer.Manifest.{Record, Value}
+      val current = profile.preferred
+      val retained = alternate.space.copy(revision = "historical transfer width")
+      val settings = Engines.config(fixture.db, Engines.Units)
+      val registry = new ClickHouseTransferRegistryImport(deployment, settings, batches)
+      val target = new Target(fixture, engine, Engines.Units, families = Vector(registry))
+      val rows = authority ++ Vector(
+        Record.Space(current.embedding.id, current.embedding.dimensions, Value.SemanticJson(current.embedding.json)),
+        Record.Space(retained.id, retained.dimensions, Value.SemanticJson(retained.json)),
+        Record.Profile(current.profile, current.embedding.id, current.policy.toString, Value.SemanticJson(current.descriptor))) ++
+        deployment.users.map(u => Record.OwnerTarget(u.id, current.profile, 0L))
+      val source = new FrozenMemory(target.id, rows)
+      run(target.importer.reserve(source.admit(target.importer)))
+      source.reservation -> retained
+    }
+  }
 
   test("completed imported standing adds both named transfer tables; either one missing refuses") { ClickHouseFixture { fixture =>
     import ClickHouseTransferRows.{given, *}
     val engine = fixture.engine()
-    prepare(fixture, engine)
-    val r = CollectionCases.reservation(fixture)
-    engine.createTables(List(AuthorityTable, FamilyTable)).unsafeRunSync()
-    // Synthetic durable transfer standing, not a transfer delivery or settlement test.
+    val (r, retained) = TransferRun.reserve(fixture, engine)
+    // The real reservation wrote the run binding and seal. Model completion here, not source retirement.
     engine.write { view =>
-      view.put(Row(State, RunKey, "owned transfer fixture", Columns.empty))
       view.put(verifiedRow(NativeHead(r.target, view.head, utf8(UUID.randomUUID().toString))))
     }.unsafeRunSync()
     engine.write { view =>
       view.put(ClickHouseTransferRows.state(r, serving = true))
       view.put(data(CompleteEvent, Archive, CompleteAt(UUID.randomUUID(), None)))
+      view.put(SpaceRow.row(retained))
     }.unsafeRunSync()
+    prepare(fixture, engine)
+    engine.createTables(List(olderManifest)).unsafeRunSync()
     val read = inventory(fixture, engine, Placement.Store).read
-    val before = head(fixture) -> floor(fixture)
+    val before = head(fixture) -> control(fixture)
     val found = read.unsafeRunSync()
     assertEquals(found.target, r.target)
     assertEquals(found.imported, Some(r.id))
     assertEquals(found.staged.filter(t => t == AuthorityTable || t == FamilyTable), List(AuthorityTable, FamilyTable))
     fixture.db.command(s"DROP TABLE ${FamilyTable.name} SYNC")
     assertEquals(intercept[Refused](read.unsafeRunSync()).reason, Reason.Catalogue)
-    assertEquals(head(fixture) -> floor(fixture), before)
+    assertEquals(head(fixture) -> control(fixture), before)
+    engine.createTables(List(FamilyTable)).unsafeRunSync()
+    // Append a corrupt retained-width fact without modifying the verifier's headers or completion evidence.
+    engine.write { view =>
+      val goodRun = view.get(State, RunKey).get
+      view.put(goodRun.copy(columns = goodRun.columns.copy(a1 = goodRun.columns.a1 :+ "not-a-width")))
+    }.unsafeRunSync()
+    val corrupt = control(fixture)
+    assertEquals(intercept[Refused](read.unsafeRunSync()).reason, Reason.TransferStanding)
+    assertEquals(control(fixture), corrupt)
   }}
 }
