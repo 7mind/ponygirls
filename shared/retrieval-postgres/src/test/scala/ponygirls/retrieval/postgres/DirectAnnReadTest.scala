@@ -357,19 +357,37 @@ class DirectAnnReadTest extends munit.FunSuite {
       store.plant(List(self.copy(projection=self.projection.copy(admissionOwner=Some("self"))),peer.copy(projection=peer.projection.copy(admissionOwner=Some("peer")))))
       store.upgrade(); provision(store,p)
       val index=store.reader(ns,p,SemanticScan.Adaptive(1))
+      // Probe the chunk prefix separately: a page would collapse all peer references to one source.
+      val n=key(ns)
+      val scoped=ScopeSql.sources(n,q.scope,false)
+      val wanted=DirectAnnReadFixture.vector(nearest)
+      val gate=DirectAnnScan.gate(p.space.dimensions,"NOT (SELECT use_exact FROM scan_choice)")
+      val leg=DirectAnnScan.leg(n,p,wanted,RetrievalPlan("SELECT * FROM scoped",Nil),_ => "true",4)
+      val prefix=RetrievalPlan(s"""WITH scoped AS MATERIALIZED(${scoped.sql}),wanted AS MATERIALIZED(SELECT ?::vector AS v),
+        admitted AS NOT MATERIALIZED(SELECT ch.* FROM scoped s JOIN pony_retrieval_chunks ch ON ch.namespace=s.namespace AND ch.source_id=s.id AND ch.generation=s.published WHERE ch.profile=?),
+        scan_choice AS MATERIALIZED(SELECT count(*)<=1 AS use_exact FROM (SELECT FROM admitted LIMIT 2) bounded),${gate.sql},
+        retained AS MATERIALIZED((${leg.sql}) UNION ALL SELECT id,source_id,ordinal,embedding <=> (SELECT v FROM wanted) AS distance FROM admitted WHERE (SELECT use_exact FROM scan_choice))
+        SELECT ann_gate.state AS ann_state,retained.source_id FROM ann_gate LEFT JOIN retained ON true ORDER BY distance,source_id,ordinal""",
+        scoped.args++List[Value](wanted,p.id)++gate.args++leg.args)
       store.tx { c =>
         for(a <- List("self","peer")) { index.setAdmissionEnabled(c,a,true); index.setAdmissionMembership(c,a,"group",true) }
       }
       store.tx { c =>
         val plan=index.plan(c,q,Some(nearest))
+        def ids(saved: RetrievalPlan): List[String] =
+          DirectAnnScan.read(c,p.space.dimensions,saved)(r => unkey(r.getString("source_id")))
+        assertEquals(ids(prefix),List("own","shared","shared","shared"))
         assertEquals(index.search(c,q,Some(nearest)).hits.map(_.id),List("own","shared"))
         store.tx { other =>
           index.setAdmissionMembership(other,"peer","group",false)
           // Invalid in the next snapshot; no DDL lock upgrade is needed while the first reader is open.
           exec(other,"UPDATE pg_index SET indisvalid=false WHERE indexrelid=to_regclass(?)",ManifestAnnIndex.name(p.space.dimensions))
         }
+        assertEquals(ids(prefix),List("own"))
+        assertEquals(ids(plan),List("own"))
         assertEquals(index.search(c,q,Some(nearest)).hits.map(_.id),List("own"))
-        assert(!visits(c,plan).exists((name,loops) => loops>0 && Set(ManifestAnn.Entries,"pg_index").contains(name)))
+        for(saved <- List(prefix,plan))
+          assert(!visits(c,saved).exists((name,loops) => loops>0 && Set(ManifestAnn.Entries,"pg_index").contains(name)))
       }
     }
   }
@@ -382,11 +400,23 @@ class DirectAnnReadTest extends munit.FunSuite {
       val target=Window.targets.head._2; val base=Window.answers.head.query
       val queries=List(base.copy(principals=Principals.one("nobody")),base.copy(offset=Window.publications.size))
       val plans=store.tx(c => queries.map(q => index.plan(c,q,Some(target))))
-      store.tx(c => queries.foreach(q => assertEquals(index.search(c,q,Some(target)).hits,Nil)))
-      def refused(expected: ManifestAnnIndex.State): Unit = store.tx { c =>
+      def savedHits(c: Connection,plan: RetrievalPlan): List[String] =
+        DirectAnnScan.read(c,d,plan)(r => Option(r.getString("source_id")).map(unkey)).flatten
+      def ready(): Unit = store.tx { c =>
         queries.zip(plans).foreach { (q,plan) =>
-          val failure=intercept[RetrievalError](index.search(c,q,Some(target)))
+          assertEquals(index.search(c,q,Some(target)).hits,Nil)
+          assertEquals(savedHits(c,plan),Nil)
+        }
+      }
+      ready()
+      def refused(expected: ManifestAnnIndex.State): Unit = store.tx { c =>
+        def check(run: => Any): Unit = {
+          val failure=intercept[RetrievalError](run)
           assertEquals(failure.code,"config"); assertEquals(failure.getCause,ManifestAnnIndex.NotReady(expected))
+        }
+        queries.zip(plans).foreach { (q,plan) =>
+          check(index.search(c,q,Some(target)))
+          check(savedHits(c,plan))
           import DirectAnnReadFixture.*
           // Unlike the isolated leg, the ordinary page must read the lexical marker and count chunks to choose ANN.
           // Neither those probes nor readiness is ranked work; every other chunk access must remain unexecuted.
@@ -405,7 +435,7 @@ class DirectAnnReadTest extends munit.FunSuite {
         store.tx(c => exec(c,"UPDATE pg_index SET indcheckxmin=true WHERE indexrelid=to_regclass(?)",name))
         refused(ManifestAnnIndex.State.Pending)
       }
-      store.tx(c => queries.foreach(q => assertEquals(index.search(c,q,Some(target)).hits,Nil)))
+      ready()
     }
   }
 
