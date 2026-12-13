@@ -31,6 +31,12 @@ chmod 600 "$base/password"
 # and the fixture superuser's SCRAM verifier uses one PBKDF2 iteration: suites open a connection per transaction
 # (IndexedSearchTest about 3,700 in its first case), and both costs otherwise sit on its 2-minute deadline.
 non_durable='-c fsync=off -c synchronous_commit=off -c full_page_writes=off'
+# The groups' clusters run without automatic maintenance (not a durability setting, hence its own name): autovacuum
+# analyzed and vacuumed at moments no case controls, changed a plan in the middle of a case and held a table lock past
+# a lock wait of 250 ms. A case whose verdict or intended route rests on statistics, on the visibility map or on a
+# vacuum therefore states that state itself, once the data it speaks of is complete (ANALYZE <table>,
+# VACUUM (ANALYZE) <table>); a table never analyzed is planned from its size and the default selectivities.
+no_automatic_maintenance='-c autovacuum=off'
 "$POSTGRES_HOME/bin/initdb" -D "$base/data" -U postgres -A scram-sha-256 --pwfile="$base/password" --no-locale --encoding=UTF8 >"$base/init.log"
 "$POSTGRES_HOME/bin/pg_ctl" -D "$base/data" -l "$base/template.log" -o "-c listen_addresses= -k $base -p ${ports[0]}" -w start >/dev/null
 PGPASSWORD=chronicle-test-password "$POSTGRES_HOME/bin/psql" -X -q -v ON_ERROR_STOP=1 -h "$base" -p "${ports[0]}" -U postgres -d postgres \
@@ -40,7 +46,7 @@ PGPASSWORD=chronicle-test-password "$POSTGRES_HOME/bin/psql" -X -q -v ON_ERROR_S
 urls=()
 for (( i = 0; i < groups; i++ )); do
   cp -a "$base/data" "$base/data$i"
-  "$POSTGRES_HOME/bin/pg_ctl" -D "$base/data$i" -l "$base/server$i.log" -o "-h 127.0.0.1 -p ${ports[i]} -k $base $non_durable" -w start >/dev/null
+  "$POSTGRES_HOME/bin/pg_ctl" -D "$base/data$i" -l "$base/server$i.log" -o "-h 127.0.0.1 -p ${ports[i]} -k $base $non_durable $no_automatic_maintenance" -w start >/dev/null
   urls+=("jdbc:postgresql://127.0.0.1:${ports[i]}/chronicle")
 done
 export CHRONICLE_TEST_GROUP_JDBC="${urls[*]}"

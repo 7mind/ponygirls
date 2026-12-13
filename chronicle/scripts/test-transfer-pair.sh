@@ -99,7 +99,9 @@ check_signal
 check_signal
 # Quote the private socket directory for the shell pg_ctl uses. Never continue to JDBC after a bind/start failure.
 socket_dir="'${base//\'/\'\\\'\'}'"
-"$POSTGRES_HOME/bin/pg_ctl" -D "$base/data" -l "$report/postgres.log" -o "-h 127.0.0.1 -p $port -k $socket_dir" -w start 9>&- >"$report/start.log" 2>&1
+# No automatic maintenance: an automatic ANALYZE or VACUUM holds its table lock past the 250 ms that a freeze of the
+# source waits (SourceBusy). What a case then has to state itself: the comment in test-postgres.sh.
+"$POSTGRES_HOME/bin/pg_ctl" -D "$base/data" -l "$report/postgres.log" -o "-h 127.0.0.1 -p $port -k $socket_dir -c autovacuum=off" -w start 9>&- >"$report/start.log" 2>&1
 check_signal
 export CHRONICLE_TEST_JDBC="jdbc:postgresql://127.0.0.1:$port/postgres"
 export PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT="$base" CHRONICLE_REQUIRE_POSTGRES=1
