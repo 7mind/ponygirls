@@ -18,9 +18,21 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
       scala.util.Using.resource(Fixtures.database(traced,IndexProfileCatalog.current(t.deployed))) { db =>
         val settings=SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,SearchDoor.Scan.Exact)
         val joined=ManifestArchiveRanks.postgres(new PostgresArchive(db,t.deployed),t.deployed.indexingPolicy,settings,ManifestSearchAdapter.clock)
-        def bodies()=source.observations.count {
-          case SourceEvent.Payload(sql,"value") => sql.contains("FROM ch_chunks") || sql.contains("JOIN ch_chunks")
-          case _ => false
+        def bodies(): Int = {
+          val events=source.observations
+          val projections=events.collect {
+            case SourceEvent.Query(sql,columns) if sql.contains("FROM ch_chunks") || sql.contains("JOIN ch_chunks") =>
+              sql -> columns
+          }.toMap
+          // Resolve JDBC's one-based positional getters against the actual result projection.
+          // A bind query can touch ch_chunks without returning any body column.
+          events.count {
+            case SourceEvent.Payload(sql,column) => projections.get(sql).exists { columns =>
+              val label=column.toIntOption.fold[Option[String]](Some(column))(position=>columns.lift(position-1))
+              label.exists(_.equalsIgnoreCase("value")) && columns.exists(_.equalsIgnoreCase("value"))
+            }
+            case _ => false
+          }
         }
         def bound()=source.observations.count {
           case SourceEvent.Query(_,columns) => columns.contains("posting_id") && columns.contains("tie_ordinal")
