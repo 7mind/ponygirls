@@ -1,5 +1,6 @@
 package chronicle.storage.mongodb
 
+import cats.effect.IO
 import chronicle.{Check, Claim, DomainError, IndexPolicy, PassageStorage, ProblemRows, PublicationParent, PublicationRules, ReadBudget, SessionArchive, SessionReads, StagedPhase, StorageMaintenance}
 import chronicle.api.{Chunk, ContentView, PassageFormat, PassageSpansResult, PassagesResult}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -31,8 +32,10 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   private[mongodb] def clearEnded(): Boolean
   private[mongodb] def purgedSources: PurgedSources
   private[mongodb] def joinedPublication: Option[(MongoPiecesPreparation, MongoPiecesSwitch)] = None
+  protected def indexUpkeep: IO[Unit]
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, partRetiring, purgedSources, () => clearEnded(), new UploadSweep(this))
+  lazy val maintenance: StorageMaintenance =
+    new MongoMaintenance(retiring, partRetiring, purgedSources, () => clearEnded(), new UploadSweep(this), indexUpkeep)
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the

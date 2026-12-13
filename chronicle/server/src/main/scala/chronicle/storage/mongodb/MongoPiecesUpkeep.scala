@@ -6,7 +6,7 @@ import java.time.Clock
 import java.util.concurrent.atomic.AtomicBoolean
 import logstage.IzLogger
 
-/** Dark entry point, not connected to legacy maintenance or any scheduler. Retain one per owning assembly. */
+/** The joined store's index maintenance step. Its owning assembly retains one instance; construction starts no work. */
 private[mongodb] final class MongoPiecesUpkeep(storage: MongoStorage, sweepBudget: Int = PiecesSweep.attemptsPerPass) {
   private val sweep = new MongoPiecesSweep(storage, sweepBudget)
   private val collection = storage.searchUnits.get.piecesCollection
