@@ -63,15 +63,16 @@ private[clickhouse] object ClickHouseTransferFileExtentsRead {
     val room = ((v.maxAnswerBytes - 256L) / ((limit + 1L) * 8L) - 128L).max(0L).min(MaxRowBytes)
     val args = List("room" -> Parameter.Whole(room)) ++ Option.when(points)(prefixes.zipWithIndex.map((p, i) => s"point$i" -> Parameter.Text(p))).toList.flatten
     val charge = "length(key)+length(body)+length(s1)+length(s2)+arraySum(arrayMap(x -> length(x)+8,a1))+arraySum(arrayMap(x -> length(x)+8,a2))"
+    // The snapshot CTE already projects t1 as integer microseconds, like the point decoder.
     val sql = s"SELECT if(ok,key,'') AS locator,if(ok,body,'') AS payload,if(ok,s1,'') AS first,if(ok,s2,'') AS second, " +
-      "n1,n2,toUnixTimestamp64Micro(t1) AS stamp,if(ok,a1,[]) AS a,if(ok,a2,[]) AS b,ok " +
+      "n1,n2,t1,if(ok,a1,[]) AS a,if(ok,a2,[]) AS b,ok " +
       s"FROM (SELECT *,toUInt8($charge <= {room:UInt64}) AS ok FROM extent_rows$where ORDER BY key LIMIT ${limit + 1}) " +
       s"SETTINGS max_threads=1,max_rows_to_read=$ScanRows,max_bytes_to_read=$ScanBytes,max_memory_usage=$ScanMemory,read_overflow_mode='throw'"
     val found = try {
       v.select(SnapshotQuery(sql, List(SnapshotTable.under("extent_rows", kind.name, prefixes)), args)) { row =>
         check(k, row.whole("ok") == 1, Refusal.Limit)
         Row(kind.name, row.text("locator"), row.text("payload"), Columns(row.text("first"), row.text("second"),
-          row.whole("n1"), row.whole("n2"), row.whole("stamp"), row.texts("a"), row.texts("b")))
+          row.whole("n1"), row.whole("n2"), row.whole("t1"), row.texts("a"), row.texts("b")))
       }
     } catch {
       case _: AnswerTooLarge => refuse(k, Refusal.Limit)
