@@ -104,7 +104,6 @@ final class ManifestNamespaceTest extends munit.FunSuite {
     val live=u.createIncarnation(id.toString,u.incarnation(id.toString))(true)
     val token=u.beginDescription(DescriptionSpec(id.toString,live,DescriptionTarget.Install(version,None,Set("owner")),
       "metadata-"+version,ManifestDescription(Vector.empty,Set("label"),true,false,None),0))
-    u.appendDescription(token,0,Vector.empty)
     val stage=u.beginStage(StageSpec(id.toString,live,version,None,authority,LexicalRule.id,ManifestMode.WordsOnly,progress.next,
       token,Set("owner"),Some("owner"),None,progress.digest,None))(Some(authority))
     u.stagePart(stage,StagePart.Chunks(0,Vector(piece),Vector(None)))(Some(authority))
