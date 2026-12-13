@@ -51,6 +51,9 @@ private[clickhouse] object Generations {
           s"WHERE s.n1 <= {version:Int64} AND s.n2 > {version:Int64} AND (toInt64(s.a1[1]), toInt64(s.a1[2])) < ({um:Int64}, {uo:Int64}) AND (toInt64(s.a1[3]), toInt64(s.a1[4])) > ({fm:Int64}, {fo:Int64}) AND $part"
       }
     }
+    /** A slot projection checks the batch/segment claims before relying on any staged-table matches. Uses the
+      * same snapshot tables and point/version parameters as query. */
+    def projectionEntries: String = entries
     private def point: String = if (kind == Kind.Span) "(toInt64(r.passage), toInt64(r.span))" else "(toInt64(0), toInt64(r.ordinal))"
     /** A statement over the staged rows at the points from `from` to below `until`, at most `count` of them:
       * `selected` of each row `r`, in the order `order`; `vectors`: of the vectors of the pieces. */

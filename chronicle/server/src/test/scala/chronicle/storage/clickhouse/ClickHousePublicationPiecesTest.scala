@@ -33,18 +33,7 @@ final class ClickHousePublicationPiecesTest extends PublicationPiecesContract(Cl
         assertEquals(reader.facts(plan), Facts(page.map(_.encodedBytes).max, 0, 1, 0))
         assertEquals(intercept[DomainError](reader.tags(plan, None, 1)).code, "projection")
       }}
-      // Without independent batch coverage, this second claim to slot 0 disappears behind the owner filter.
-      val rogue = storage.staging { st =>
-        val row = ProblemRows.Piece(0, 0, chunks.head, ProblemRows.Embedded.Accepted(List(1.0, 0.0, 0.0)),
-          ProblemPassages.SourceSpan(chunks.head.spans.head.messageId, 0, 0, chunks.head.text.length))
-        val content = st.open(ChronicleTables.Pieces, "foreign", g.source.toString); content.insert(List(Generations.pieceRow(row)))
-        val vectors = st.open(ChronicleTables.vectors(config.embedding.dimensions), "foreign", g.source.toString); vectors.insert(List(Generations.vectorRow(row)))
-        content -> vectors
-      }
-      val extra = storage.writing { v =>
-        val row = BatchRow.row(batch.copy(n = 1, stage = v.record(rogue._1), second = v.record(rogue._2), hi = (0, 1L), rows = 1L))
-        v.put(row); row
-      }
+      val extra = foreignOverlap(storage, config, batch, chunks.head)
       storage.reading { view => ClickHousePublicationPieces.read(view, storage) { reader =>
         val plan = reader.plan(Target.Verify(g.source, g.id))
         intercept[NotDense](reader.pieces(plan, 0, 1, Selection.Whole))
@@ -63,6 +52,20 @@ final class ClickHousePublicationPiecesTest extends PublicationPiecesContract(Cl
         intercept[NotDense](reader.pieces(plan, 0, 1, Selection.Whole))
         val fill = reader.plan(Target.Fill(g.source, g.id))
         intercept[NotDense](reader.fillSegments(fill, None, 1))
+      }}
+    }
+  }
+
+  test("a lineage Verify plan opens but an overlapping foreign batch invalidates the affected window") {
+    ClickHouseFixture { f =>
+      val config = Fixtures.config()
+      val storage = start(f, config, UnitSeam.none)
+      val (g, batch, chunks) = seeded(storage, config, 2, flat = false)
+      foreignOverlap(storage, config, batch, chunks.head)
+      storage.reading { view => ClickHousePublicationPieces.read(view, storage) { reader =>
+        val plan = reader.plan(Target.Verify(g.source, g.id))
+        intercept[NotDense](reader.pieces(plan, 0, 1, Selection.Whole))
+        assertEquals(reader.pieces(plan, 1, 1, Selection.Whole).map(_.value.chunk), chunks.drop(1))
       }}
     }
   }
@@ -113,6 +116,24 @@ final class ClickHousePublicationPiecesTest extends PublicationPiecesContract(Cl
         }
       })
       assert(outcome.get().get)
+    }
+  }
+
+  test("an oversized tag reply refuses by type even under a small wire envelope") {
+    ClickHouseFixture { f =>
+      val config = Fixtures.config()
+      val storage = start(f, config, UnitSeam.none)
+      val (g, _, _) = seeded(storage, config, 1, flat = false)
+      val offered = 2000
+      storage.writing { v =>
+        (0 until offered).foreach(i => v.put(TagCounts.row(ChronicleKinds.LTag, g.lineage, s"counter-$i", 1)))
+      }
+      val (engine, limits) = f.configured(_.copy(maxAnswerBytes = 16L * 1024))
+      val handle = f.storage(engine, config, limits)
+      handle.reading { view => ClickHousePublicationPieces.read(view, handle) { reader =>
+        val plan = reader.plan(Target.Published(g.source, g.id))
+        assertEquals(intercept[DomainError](reader.tags(plan, None, offered)).code, "read-budget")
+      }}
     }
   }
 
@@ -212,6 +233,21 @@ private object ClickHousePublicationPiecesFixture extends PublicationPiecesContr
         } catch { case e: RuntimeException if e eq rollback => answer.get }
       }
     })
+  }
+
+  /** The overlapping batch names real stages at a foreign namespace. The payload join alone would hide it. */
+  def foreignOverlap(storage: ClickHouseStorage, config: Config, batch: StoredBatch, chunk: Chunk): ponygirls.clickhouse.Row = {
+    val rogue = storage.staging { st =>
+      val row = ProblemRows.Piece(0, 0, chunk, ProblemRows.Embedded.Accepted(List(1.0, 0.0, 0.0)),
+        ProblemPassages.SourceSpan(chunk.spans.head.messageId, 0, 0, chunk.text.length))
+      val content = st.open(ChronicleTables.Pieces, "foreign", chunk.sessionId.toString); content.insert(List(Generations.pieceRow(row)))
+      val vectors = st.open(ChronicleTables.vectors(config.embedding.dimensions), "foreign", chunk.sessionId.toString); vectors.insert(List(Generations.vectorRow(row)))
+      content -> vectors
+    }
+    storage.writing { v =>
+      val row = BatchRow.row(batch.copy(n = 1, stage = v.record(rogue._1), second = v.record(rogue._2), hi = (0, 1L), rows = 1L))
+      v.put(row); row
+    }
   }
 
   def seeded(storage: ClickHouseStorage, config: Config, count: Int, flat: Boolean): (StoredGeneration, StoredBatch, Vector[Chunk]) = {

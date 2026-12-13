@@ -50,8 +50,10 @@ private[clickhouse] object ClickHousePublicationPiecesRows {
   // Price the entire answer before decoding any of it. Six bytes per String byte covers JSON escaping;
   // the caller includes fixed framing and the full representation of non-string arrays in weight.
   private def charged[A](view: ReadView, work: Work, q: SnapshotQuery, fields: String, order: String)(decode: Record => A): Vector[A] = {
+    // A refusal is one sentinel, not a page of blank rows that could itself exhaust the wire budget.
     val query = q.copy(text = s"SELECT $fields, total, ok FROM " +
-      s"(SELECT *, sum(weight) OVER () AS total, total <= {room:UInt64} AND count() OVER () <= $MaxPageRows AS ok FROM (${q.text})) ORDER BY $order",
+      s"(SELECT *, sum(weight) OVER () AS total, total <= {room:UInt64} AND count() OVER () <= $MaxPageRows AS ok, " +
+      s"row_number() OVER () AS reply_row FROM (${q.text})) WHERE ok OR reply_row = 1 ORDER BY $order",
       parameters = q.parameters :+ ("room" -> Parameter.Whole(work.room(view))))
     var paid = false
     select(view, work, query) { r =>
@@ -147,13 +149,28 @@ private[clickhouse] object ClickHousePublicationPiecesRows {
     } == Vector(true))
   }
 
+  /** Prove coverage in the directory, even if a stage named there won't match this owner/source. Each claim
+    * is clipped to its batch, its active segment, and the requested window on major zero. After sorting, every
+    * lower bound must equal the preceding upper bound (or the window start for the first claim). */
+  private def claimProof(held: Generations.Held): String = {
+    val clipped = "SELECT greatest({fo:Int64}, if(pm1 < 0,{fo:Int64},po1), if(sm1 < 0,{fo:Int64},so1)) AS lo, " +
+      "least({uo:Int64}, if(pm2 > 0,{uo:Int64},po2), if(sm2 > 0,{uo:Int64},so2)) AS hi " +
+      s"FROM (${held.projectionEntries}) WHERE pm1 <= 0 AND sm1 <= 0 AND pm2 >= 0 AND sm2 >= 0"
+    "SELECT toUInt8(countIf(lo != prior_end) = 0 AND max(hi) = {uo:Int64}) AS membership_ok FROM " +
+      "(SELECT lo,hi,lagInFrame(hi,1,{fo:Int64}) OVER (ORDER BY lo,hi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS prior_end " +
+      s"FROM ($clipped) WHERE lo < hi)"
+  }
+
   /** Keep duplicate evidence until the ordered density checks. A flat batch alone doesn't prove a historical
     * search row; a native published run names both stages and the logical ordinal used by legacy ranking. */
   def pieces(view: ReadView, work: Work, held: Generations.Held, width: Int, range: Range, staged: Boolean, runs: Vector[PieceRun]): Vector[Piece] = {
     val from = (0, range.first.toLong); val until = (0, range.end.toLong); val rows = range.count.toLong + 1L
     pageSize(rows)
     val q = held.query(s"$Names, r.value AS payload, $Frame+6*length(r.value) AS weight", from, until, rows, "slot")
-    val chunks = charged(view, work, q, s"$Header, if(ok,payload,'') AS ppayload", "slot") { r =>
+    val checked = q.copy(text = s"SELECT projected.*, admission.membership_ok AS membership_ok FROM (${q.text}) AS projected " +
+      s"CROSS JOIN (${claimProof(held)}) AS admission")
+    val chunks = charged(view, work, checked, s"$Header, membership_ok, if(ok,payload,'') AS ppayload", "slot") { r =>
+      density(r.whole("membership_ok") == 1L)
       val m = member(r, held); val chunk = decoded(Wire.decode(Chunk.codecJson, Wire.parse(r.text("ppayload"))))
       prove(chunk.sessionId == held.source)
       m -> chunk
