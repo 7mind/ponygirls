@@ -30,7 +30,30 @@ trait ClickHouseUnbuiltHooks { self: ClickHouseStore =>
   def archiveIndex: ArchiveIndex = later("ArchiveIndex", "A4b-2")
 
   // StoredForm (slice A4b-3).
-  def vectorWidths(session: UUID): Set[Int] = later("the widths of a session's vectors", "A4b-3")
+  def vectorWidths(session: UUID): Set[Int] = storage.reading { view =>
+    import ChronicleKinds.{Gen, Profile, Space, Src}
+    import ponygirls.retrieval.Vectors
+    val lanes = GenerationRows.Kind.Piece
+    val pageSize = 128
+    view.get(Src.name, Src.key(session)).map(SrcRow.value).filterNot(_.tombstone).fold(Set.empty[Int]) { source =>
+      def page(after: Option[String]) = view.range(Gen.page(session)(after, pageSize))
+      val generations = Iterator.iterate(page(None))(last =>
+        if (last.size < pageSize) Vector.empty else page(Some(last.last.key))).takeWhile(_.nonEmpty).flatten
+      generations.map(GenRow.value).filter(g => g.published && g.pieces > 0).flatMap { gen =>
+        val registered = view.get(Profile.name, Profile.key(gen.profile)).map(ProfileRow.checked).getOrElse(Stored.broken(Profile))
+        val table = view.get(Space.name, Space.key(registered.space)).map(SpaceRow.dimensions).map(ChronicleTables.vectors).getOrElse(Stored.broken(Space))
+        // The descriptor selects a physical table; it is not evidence that any vector is still reachable.
+        val held = Generations.Held.version(source.owner, gen, lanes)
+        val query = held.query("DISTINCT length(r.embedding) AS width", (0, 0L), (0, gen.pieces.toLong), Vectors.maxDimensions.toLong + 2L,
+          "width", vectors = Some(table))
+        view.select(query) { row =>
+          val width = row.whole("width")
+          Check(width > 0 && width <= Vectors.maxDimensions, "projection", "invalid stored vector width")
+          width.toInt
+        }
+      }.toSet
+    }
+  }
   /** This store has no stored form of a space's vectors (StorePart.StoredForm): a read of one is refused, as a
     * fault of a last phase is ([[failing]]). */
   def form: SpaceForm = throw DomainError("test", "an embedding space on this store has no stored form")
