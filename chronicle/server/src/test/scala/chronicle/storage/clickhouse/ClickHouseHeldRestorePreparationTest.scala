@@ -1,14 +1,16 @@
 package chronicle.storage.clickhouse
 
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.HeldRestorePreparation.{Cursor, Outcome}
 import chronicle.HeldRestoreJournal.{Phase, Row as RestoreRow}
 import java.lang.reflect.{InvocationTargetException, Proxy}
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import ponygirls.auth.IndexingChoice
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Held as HeldRequest, Row as NativeRow, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Held as HeldRequest, ManualPace, Row as NativeRow, WriteView}
 import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 import scala.util.Try
@@ -39,7 +41,7 @@ final class ClickHouseHeldRestorePreparationTest extends munit.FunSuite with Cli
     def anchor(id: UUID, t: StageToken): Option[StageToken] = storage.reading(v => ClickHouseHeldRestoreJournal.read(v, id).anchor(t.incarnation, t.version))
     def point(id: UUID): PiecesSwitch.IndexPoint = units.readSnapshot((_, _, ix, _) => PiecesSwitch.point(ix, id.toString))
     def status(t: StageToken): StageStatus = units.readSnapshot((_, _, ix, _) => ix.stageStatus(t))
-    def retarget(): Unit = storage.writing { view =>
+    def retarget(): Unit = w.storage.writing { view =>
       val key = ChronicleKinds.Target
       val (_, target) = TargetRow.checked(view.get(key.name, key.key(Owner)).get)
       view.put(TargetRow.row(Owner -> target.copy(epoch = target.epoch + 1)))
@@ -271,27 +273,45 @@ final class ClickHouseHeldRestorePreparationTest extends munit.FunSuite with Cli
     val w = world(f); val (key, _) = w.root(1); val id = key.session
     val e = new Earlier(f, w); val row = at(e, id, Phase.Append); val t = row.stage.get.stage
     val before = (e.row(id), e.status(t))
-    val (engine, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
-    val client = e.lane(e.handle(engine))
-    val held = new HeldRequest; val parked = new CountDownLatch(1); val release = new CountDownLatch(1)
-    proxy.arm(FaultProxy.commit, Fault.Hold(held))
-    (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
-    val (_, result) = UploadHooks.started("held-restore-late-naming")(Try(client.advance(Cursor.Preparing(row.cursor), 128)).failed.get)
-    try {
-      Engines.await(held.arrived); Engines.await(parked)
-      assertEquals(StorageFailure.classOf(result.get(60, TimeUnit.SECONDS)), Some(StorageFailureClass.OutcomeUnknown))
-      assertEquals((e.row(id), e.status(t)), before)
-      val head = slots(f)
-      held.release()
-      val reopened = e.reopen()
-      val landed = e.row(id).get
-      assertEquals(landed.cursor.sequence, row.cursor.sequence + 1)
-      assertEquals(landed.phase, Phase.Verify)
-      assertEquals(e.status(t), status(landed))
-      assertEquals(reopened.open(id), Outcome.More(Cursor.Preparing(landed.cursor)))
-      assertEquals(reopened.advance(Cursor.Preparing(row.cursor), 128), Outcome.Stale)
-      assertEquals(slots(f), head + 1)
-    } finally { held.abandon(); release.countDown() }
+    scala.util.Using.resource(new FaultProxy(f.db.server.uri)) { proxy =>
+      val clock = new ManualPace
+      val limits = Engines.Units.copy(duration = 2.seconds)
+      // Let the real payload and control requests run first; then expire the native caller's
+      // budget with the naming request held. Host load cannot spend that budget before the fault.
+      Engines.over(f.db, limits, f.db.wire(proxy.uri), clock).use { engine => IO.blocking {
+        val offers = new AtomicInteger(0)
+        val client = e.lane(e.handle(engine), (_, op) => if (op == "restorePart") { offers.incrementAndGet(); () })
+        val held = new HeldRequest; val parked = new CountDownLatch(1); val release = new CountDownLatch(1)
+        proxy.arm(FaultProxy.commit, Fault.Hold(held))
+        (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
+        val (_, result) = UploadHooks.started("held-restore-late-naming")(Try(client.advance(Cursor.Preparing(row.cursor), 128)).failed.get)
+        def expect(latch: CountDownLatch, name: String): Unit = try Engines.await(latch) catch {
+          case e: AssertionError if result.isDone =>
+            val failed = new AssertionError(s"$name did not arrive", e)
+            Try(result.get()).fold(failed.addSuppressed, failed.addSuppressed)
+            throw failed
+        }
+        try {
+          expect(held.arrived, "original submission")
+          assert(!result.isDone)
+          clock.advance(limits.duration)
+          expect(parked, "native repeat")
+          assertEquals(StorageFailure.classOf(result.get(60, TimeUnit.SECONDS)), Some(StorageFailureClass.OutcomeUnknown))
+          assertEquals((e.row(id), e.status(t)), before)
+          assertEquals(offers.get(), 1)
+          val head = slots(f)
+          held.release()
+          val reopened = e.reopen()
+          val landed = e.row(id).get
+          assertEquals(landed.cursor.sequence, row.cursor.sequence + 1)
+          assertEquals(landed.phase, Phase.Verify)
+          assertEquals(e.status(t), status(landed))
+          assertEquals(reopened.open(id), Outcome.More(Cursor.Preparing(landed.cursor)))
+          assertEquals(reopened.advance(Cursor.Preparing(row.cursor), 128), Outcome.Stale)
+          assertEquals(slots(f), head + 1)
+        } finally { held.abandon(); release.countDown() }
+      }}.unsafeRunSync()
+    }
   }
 
   check("a lost reply can answer an exact seal but not one whose authority moved before read-back") { f =>
