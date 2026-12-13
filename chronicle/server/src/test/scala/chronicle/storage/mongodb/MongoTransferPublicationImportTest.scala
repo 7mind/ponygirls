@@ -283,12 +283,12 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
 
   database.test("flat generation and scope over a shared unit budget refuse together before reserve") { db =>
     timed("flat combined budget") {
-      val bounds = Bounds(256, 96 * 1024)
+      val bounds = Bounds(256, 32 * 1024)
       // Many small keys fit the staged tag group. Metadata belongs only to the scope; together the
       // scope and generation (with its separate generated tags) exceed the promotion budget.
-      val tags = Vector.tabulate(8)(n => s"$n-" + "x" * 1200)
-      val metadata = List.tabulate(37)(n => s"$n-" + "m" * 1024)
-      val snapshot = request.copy(metadata = request.metadata.copy(tags = metadata))
+      val tags = Vector.tabulate(8)(n => s"$n-" + "x" * 500)
+      val metadata = List.tabulate(32)(n => s"$n-" + "m" * 120)
+      val snapshot = request.copy(metadata = request.metadata.copy(tags = metadata, project = Some("p" * 7300), gitBranch = Some("b" * 7300)))
       val seed = pointed(tags, blockedSummary = false, snapshot = snapshot)
       val gen = seed.records.collectFirst { case r: Record.Generation => r }.get
       F.memory(seed, F.Options()).use { pair =>
