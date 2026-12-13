@@ -51,22 +51,17 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assertEquals(row.phase,phase); row
   }
   private def unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
-  /** Apply the preparation step in its real scope. Deliver only the armed pre-submit failure to
-    * onAbort, after the scope has ended and before the writer can observe or retry it. */
+  /** Apply the step in its real scope and propagate the armed pre-submit failure after scope exit. */
   protected def abortPreparationBeforeSubmit[A](a: SessionArchive,real: HeldRestoreWork.Lane,id: UUID,proofWrite: Boolean)
-    (action: HeldRestoreWork.Scope => A)(simulated: => StorageFailure)(onAbort: StorageFailure => Nothing): Nothing = {
-    var injected=Option.empty[StorageFailure]
-    try real.unit[Nothing](id,proofWrite) { s =>
-      action(s); val error=simulated; injected=Some(error); throw error
-    } catch { case e: StorageFailure if injected.exists(_ eq e) => onAbort(e) }
-  }
+    (action: HeldRestoreWork.Scope => A)(simulated: => StorageFailure): Nothing =
+    real.unit[Nothing](id,proofWrite) { s => action(s); throw simulated }
   private def loseBeforeSubmit(a: SessionArchive,real: HeldRestoreWork.Lane): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
     var fault=true
     def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A =
       if(!fault) real.unit(id,writing)(action)
       else abortPreparationBeforeSubmit(a,real,id,writing) { s =>
         val answer=action(s); fault=false; answer
-      }(unknown)(e => throw e)
+      }(unknown)
   }
   private def loseAfterCommit(real: HeldRestoreWork.Lane,after: () => Unit=() => ()): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
     var fault=true
@@ -202,18 +197,26 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       case "different" => h.pairs.updated(0,SessionProjection.Keys.publishedBranch.pair("other"))
       case _ => h.pairs.take(1)
     }
-    val failed=unknown; var inject=true
+    val failed=unknown; var inject=true; var competed=false
     val fault=new HeldRestoreWork.Lane {
       def unit[A](id: UUID,writing: Boolean)(work: HeldRestoreWork.Scope => A): A = if(!inject) l.unit(id,writing)(work) else {
         inject=false
-        abortPreparationBeforeSubmit(a,l,id,writing)(work)(failed) { e =>
-          assertEquals(saved(l,id),Some(before))
-          f.verifyWrite { (i,_) =>
-            val token=i.beginDescription(DescriptionSpec(target.source,target.incarnation,DescriptionTarget.Install(target.version,target.expected,target.owners),
-              target.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),h.pairs.size))
-            assertEquals(token,target.description); assertEquals(i.appendDescription(token,0,offer),offer.size)
-          }; throw e
+        var written=false
+        val error=intercept[StorageFailure] {
+          abortPreparationBeforeSubmit(a,l,id,writing) { s =>
+            val answer=work(s); written=true; answer
+          }(failed)
         }
+        assert(written)
+        assert(error.failureClass==StorageFailureClass.OutcomeUnknown || error.failureClass==StorageFailureClass.Unavailable)
+        assertEquals(saved(l,id),Some(before))
+        f.verifyWrite { (i,_) =>
+          val token=i.beginDescription(DescriptionSpec(target.source,target.incarnation,DescriptionTarget.Install(target.version,target.expected,target.owners),
+            target.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),h.pairs.size))
+          assertEquals(token,target.description); assertEquals(i.appendDescription(token,0,offer),offer.size)
+        }
+        competed=true
+        throw error
       }
     }
     def resume()=new HeldRestoreWriter(fault).advance(Cursor.Preparing(before.cursor),1)
@@ -223,6 +226,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       assertEquals(intercept[RetrievalError](new HeldRestoreWriter(l).advance(Cursor.Preparing(before.cursor),1)).code,"conflict")
       assertEquals(saved(l,h.id),Some(before))
     }
+    assert(competed)
   })}
   /** Install a supported historical state, then lend a storage-only substitution and its undo. */
   protected def changeHeldLeaf(a: SessionArchive,id: UUID): () => (() => Unit)

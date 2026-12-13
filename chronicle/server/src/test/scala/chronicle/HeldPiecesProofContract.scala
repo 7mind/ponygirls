@@ -36,6 +36,35 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
     * has been sent. Recovery and subsequent reads use the original store. */
   protected def abortProofBeforeSubmit[A](a: SessionArchive,real: HeldPiecesWork.Store,id: UUID)(action: HeldPiecesWork.View => A)
     (simulated: => StorageFailure): Nothing = real.unit[Nothing](id,true) { v => action(v); throw simulated }
+
+  private final class AbortedProof(a: SessionArchive,real: HeldPiecesWork.Store,simulated: () => StorageFailure) extends HeldPiecesWork.Store {
+    private var writes=0
+    private var observations=0
+    private var injected=Option.empty[StorageFailure]
+
+    def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A =
+      if(writing) {
+        try abortProofBeforeSubmit(a,real,id) { v =>
+          val answer=action(v); writes+=1; answer
+        }(simulated())
+        catch { case e: StorageFailure if e.failureClass==StorageFailureClass.OutcomeUnknown || e.failureClass==StorageFailureClass.Unavailable =>
+          injected=Some(e); throw e
+        }
+      } else {
+        val answer=real.unit(id,false)(action)
+        if(injected.nonEmpty) observations+=1
+        answer
+      }
+
+    def assertRollback(work: => Any): Unit = {
+      writes=0; observations=0; injected=None
+      val retry=intercept[StorageFailure](work)
+      assertEquals(writes,1)
+      assertEquals(observations,1)
+      assertEquals(retry.failureClass,StorageFailureClass.ConflictWithWriter)
+      assert(injected.exists(retry.origin eq _))
+    }
+  }
   protected def ties(a: SessionArchive,generation: UUID): Vector[Option[Int]]
   protected val offered=List(0.6251234,-0.75,0.0)
   protected final case class Plant(id: UUID,generation: UUID,job: Claim,chunks: Vector[Chunk])
@@ -316,12 +345,9 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
     scenario(3,SpaceForm.Piece) { (f,h,a,p) =>
       val real=store(a); val original=p.open(h.id).asInstanceOf[More].cursor
       f.indexing(false); f.indexing(true)
-      val stopped=new HeldPiecesProducer(new HeldPiecesWork.Store {
-        def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A =
-          if(writing) abortProofBeforeSubmit(a,real,id)(action)(StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("aborted replacement")))
-          else real.unit(id,false)(action)
-      })
-      assertEquals(intercept[StorageFailure](stopped.open(h.id)).failureClass,StorageFailureClass.ConflictWithWriter)
+      val aborted=new AbortedProof(a,real,() => StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("aborted replacement")))
+      val stopped=new HeldPiecesProducer(aborted)
+      aborted.assertRollback(stopped.open(h.id))
       assertEquals(real.unit(h.id,false)(_.checkpoint().map(_.cursor)),Some(original))
       val replaced=p.open(h.id).asInstanceOf[More].cursor; assertEquals(p.advance(original,1),Stale)
       val lost=new HeldPiecesProducer(new HeldPiecesWork.Store {
@@ -380,17 +406,19 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   for(count <- List(0,3)) test(s"$count pieces: one checkpoint decides lost replies at every boundary without side effects") {
     scenario(count,SpaceForm.Piece) { (f,h,a,_) =>
       val real=store(a); var loss=ReplyLoss.BeforeSubmit
+      def lost(): StorageFailure=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("simulated lost acknowledgement"))
+      val aborted=new AbortedProof(a,real,() => lost())
       val fault=new HeldPiecesWork.Store {
-        def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A =
-          if(!writing) real.unit(id,false)(action)
-          else loss match {
-            case ReplyLoss.BeforeSubmit => abortProofBeforeSubmit(a,real,id)(action)(lost())
-            case ReplyLoss.AfterCommit => real.unit(id,true)(action); throw lost()
-          }
-        private def lost(): StorageFailure=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("simulated lost acknowledgement"))
+        def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A = loss match {
+          case ReplyLoss.BeforeSubmit => aborted.unit(id,writing)(action)
+          case ReplyLoss.AfterCommit =>
+            val answer=real.unit(id,writing)(action)
+            if(writing) throw lost()
+            answer
+        }
       }
       val p=new HeldPiecesProducer(fault); val snap=state(f,h); val job=f.transitionJob(h.job.jobId)
-      def rollback(work: => Any): Unit = { loss=ReplyLoss.BeforeSubmit; assertEquals(intercept[StorageFailure](work).failureClass,StorageFailureClass.ConflictWithWriter); assertEquals(state(f,h),snap) }
+      def rollback(work: => Any): Unit = { loss=ReplyLoss.BeforeSubmit; aborted.assertRollback(work); assertEquals(state(f,h),snap) }
       rollback(p.open(h.id)); loss=ReplyLoss.AfterCommit; var result=p.open(h.id); var steps=0
       while(result.isInstanceOf[More] && steps<100) {
         val c=result.asInstanceOf[More].cursor; val peer=new HeldPiecesProducer(real)

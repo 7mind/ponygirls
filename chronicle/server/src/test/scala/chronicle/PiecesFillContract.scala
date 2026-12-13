@@ -381,8 +381,16 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     fixture { f =>
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
-      val failed=intercept[StorageFailure](f.abortFillBeforeSubmit(hooks)(f.fill(filled.session,Limit)))
+      var fromFill=Option.empty[StorageFailure]
+      val propagated=intercept[StorageFailure] {
+        f.abortFillBeforeSubmit(hooks) {
+          val failed=intercept[StorageFailure](f.fill(filled.session,Limit))
+          fromFill=Some(failed); throw failed
+        }
+      }
+      val failed=fromFill.getOrElse(fail("the fixture did not run the failing fill"))
       assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+      assert(propagated eq failed)
       assertEquals(hooks.observations,1)
       assertEquals(head(f,filled.session),None)
       val sealedFill=history(f,filled).last

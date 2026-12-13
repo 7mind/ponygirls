@@ -707,8 +707,16 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           assert(lost eq unknown)
           false
         case "lost rollback" =>
-          val failed=intercept[StorageFailure](f.abortPublicationBeforeSubmit(unknown)(() => events+=1)(publish(c)))
-          assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter); false
+          var fromPublish=Option.empty[StorageFailure]
+          val propagated=intercept[StorageFailure] {
+            f.abortPublicationBeforeSubmit(unknown)(() => events+=1) {
+              val failed=intercept[StorageFailure](publish(c))
+              fromPublish=Some(failed); throw failed
+            }
+          }
+          val failed=fromPublish.getOrElse(fail("the fixture did not run the failing publication"))
+          assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+          assert(propagated eq failed); false
         case "caught stale refusal" =>
           var continued=false
           val refused=intercept[StorageFailure] {
