@@ -74,7 +74,7 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
       assert(archive.publish(claim,List(IndexedChunk(piece,vector))))
       (saved,archive.session(reader,saved).view,piece.id)
     }
-    val (first,pin,chunk)=published("Training A","sprinters running copper zinc")
+    val (first,pin,chunk)=published("Training A","sprinters running copper zinc the !!!")
     val (second,secondPin,_)=published("Training B","running copper zinc")
     val raw=archive.ingest(reader,source("unpublishedtitle","rawonly the !!!")).sessionId
     Corpus(first,second,raw,pin,secondPin,chunk)
@@ -151,6 +151,24 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
           refuse("unauthorized")(g.app.read(access,Operation.ArchiveSearch(ranked)).unsafeRunSync())
           provider.calls(List("copper zinc"))
 
+          def readLexical(access: ReadAccess): Result =
+            g.app.read(access,Operation.ArchiveSearch(q("mode:lexical runs"))).unsafeRunSync()
+          var charged=0L
+          val measure=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes })
+          assertEquals(readLexical(ReadAccess(IO.pure(identity),measure)),Result.ArchiveSearch(stemmed): Result)
+          assert(charged>0)
+          val short=ReadBudget.admitted(ReadAdmission.limited(charged-1).unsafeRunSync())
+          refuse("read-budget")(readLexical(ReadAccess(IO.pure(identity),short)))
+          reads=0
+          val ending=ReadAccess(IO {
+            reads+=1
+            if(reads==3) throw DomainError("unauthorized","fixture credential was revoked")
+            identity
+          },measure)
+          val before=charged
+          refuse("unauthorized")(readLexical(ending))
+          assertEquals(charged-before,before)
+
           val query=q("mode:lexical runs",limit=1,relevance=true)
           val first=table(g,identity,query)
           val cursor=first.nextCursor.getOrElse(fail("the first page must have a suffix"))
@@ -161,7 +179,13 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
           assertEquals(first.rows++last.rows,table(g,identity,query.copy(limit=10)).rows)
           assertEquals((ids(first)++ids(last)).toSet,both.toSet)
           assertEquals((first.total,last.total,last.nextCursor),(2L,2L,None))
+          assertEquals(cards(g,identity,query).page,first)
           assertEquals(cards(g,identity,suffix).page,last)
+          val columnLexical=query.copy(sort=ArchiveSort.MessageCount,preferRelevance=false)
+          val columnFirst=table(g,identity,columnLexical)
+          val columnNext=columnLexical.copy(cursor=Some(columnFirst.nextCursor.getOrElse(fail("missing column suffix"))))
+          val columnLast=cards(g,identity,columnNext).page
+          assertEquals(columnFirst.rows++columnLast.rows,table(g,identity,columnLexical.copy(limit=10)).rows)
           val otherRule=ArchivePaging.relevanceCursor(query,reader,ManifestArchiveRules.clauseRanking,"0",None,published)
           refuse("invalid")(table(g,identity,query.copy(cursor=Some(otherRule))))
           provider.calls(Nil)
