@@ -363,10 +363,15 @@ private[chronicle] object PostgresTransferFence {
       }
       val current = marked(c,PostgresLifecycle.rootReceiptVersion)
       check(upgrade || current,Refusal.SourceLayout)
-      val column = Sql.one(c,"""SELECT atttypid='pg_catalog.jsonb'::pg_catalog.regtype AND NOT attnotnull
-          AND NOT atthasdef AND attgenerated='' FROM pg_catalog.pg_attribute
-        WHERE attrelid=?::pg_catalog.regclass AND attname='root_receipt' AND attnum>0 AND NOT attisdropped""",
-        table(Control))(_.getBoolean(1))
+      // ACCESS SHARE can also lock a view installed while we were acquiring the lock. Check the
+      // locked relation itself, even when admitting a legacy heap without the receipt column.
+      val column = Sql.one(c,"""SELECT t.relkind::text,a.attnum IS NOT NULL,
+          a.atttypid='pg_catalog.jsonb'::pg_catalog.regtype AND NOT a.attnotnull AND NOT a.atthasdef AND a.attgenerated=''
+        FROM pg_catalog.pg_class t LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attname='root_receipt'
+          AND a.attnum>0 AND NOT a.attisdropped WHERE t.oid=?::pg_catalog.regclass""",table(Control)) { row =>
+        check(row.getString(1) == "r",Refusal.SourceLayout)
+        Option.when(row.getBoolean(2))(row.getBoolean(3))
+      }.getOrElse(throw TransferFailure(Refusal.SourceLayout))
       check(column.forall(identity) && (!current || column.nonEmpty),Refusal.SourceLayout)
       val receiptColumn = if (column.nonEmpty) ",root_receipt" else ""
       Sql.rows(c,s"SELECT singleton,archive,phase,witness$receiptColumn FROM ONLY ${table(Control)} LIMIT 2") { row =>
