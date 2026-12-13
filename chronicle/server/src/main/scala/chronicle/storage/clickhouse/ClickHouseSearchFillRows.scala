@@ -59,19 +59,40 @@ private[clickhouse] object ClickHouseSearchFillRows {
       "SELECT key,body,s1,n1,0 AS ended FROM source_scan WHERE key > {after:String} OR {after:String} = '' " +
       "UNION ALL SELECT key,body,s1,n1,1 AS ended FROM tomb_scan WHERE key > {after:String} OR {after:String} = '') " +
       "ORDER BY key LIMIT {size:UInt64}"
-    // Either materialize all the candidates or send one bounded sentinel, including for the extra row.
-    val query = SnapshotQuery("SELECT /* search-fill sources */ toUInt8(fits) AS admitted, " +
-      "if(fits,key,'') AS pkey, if(fits,body,'') AS pbody, if(fits,s1,'') AS ps1,n1,ended FROM " +
-      s"(SELECT *, sum($ReplyFrame+$EscapeRoom*(length(key)+length(body)+length(s1))) OVER () <= {reply:UInt64} AS fits, " +
-      s"row_number() OVER () AS place FROM ($ordered)) WHERE fits OR place = 1 ORDER BY pkey",
+    // One obligatory frame, even for zero candidates. A lost line is not EOF, and a frame missing
+    // any candidate (including the lookahead) cannot advance the cursor. Aggregate the bounded seek once.
+    val query = SnapshotQuery("SELECT /* search-fill sources */ expected,toUInt8(fits) AS admitted," +
+      "arrayMap(r -> r.1, page) AS keys,arrayMap(r -> r.2, page) AS bodies,arrayMap(r -> r.3, page) AS owners," +
+      "arrayMap(r -> r.4, page) AS revisions,arrayMap(r -> r.5, page) AS kinds FROM " +
+      s"(SELECT count() AS expected, $ReplyFrame+sum($ReplyFrame+$EscapeRoom*(length(key)+length(body)+length(s1))) <= {reply:UInt64} AS fits, " +
+      s"if(fits,arraySort(r -> r.1, groupArray((key,body,s1,n1,ended))),[]) AS page FROM ($ordered))",
       List(SnapshotTable("source_scan", Src.name, Src.prefix()), SnapshotTable("tomb_scan", Tombstone.name, Tombstone.prefix())),
       List("after" -> Parameter.Text(seek), "size" -> Parameter.Whole(limit.toLong + 1L), "reply" -> Parameter.Whole(view.maxAnswerBytes)))
-    val rows = select(view, query) { row =>
-      if (row.whole("admitted") == 0L) refuse()
-      val key = row.text("pkey")
-      val body = row.text("pbody")
-      if (row.whole("ended") == 1L) ended(Row(Tombstone.name, key, body, Columns.empty))
-      else live(Row(Src.name, key, body, Columns.empty.copy(s1 = row.text("ps1"), n1 = row.whole("n1"))))
+    def incomplete(): Nothing = throw DomainError("search-fill-unproved", "incomplete ClickHouse search-fill source page")
+    val frames = select(view, query) { row =>
+      val count = row.whole("expected")
+      if (count < 0L || count > limit.toLong + 1L) incomplete()
+      val keys = row.texts("keys")
+      val bodies = row.texts("bodies")
+      val owners = row.texts("owners")
+      val revisions = row.wholes("revisions")
+      val kinds = row.wholes("kinds")
+      val sizes = List(keys.size, bodies.size, owners.size, revisions.size, kinds.size)
+      row.whole("admitted") match {
+        case 0L if sizes.forall(_ == 0) => refuse()
+        case 1L if sizes.forall(_.toLong == count) => keys.indices.map { i =>
+          kinds(i) match {
+            case 0L => live(Row(Src.name, keys(i), bodies(i), Columns.empty.copy(s1 = owners(i), n1 = revisions(i))))
+            case 1L => ended(Row(Tombstone.name, keys(i), bodies(i), Columns.empty))
+            case _ => incomplete()
+          }
+        }.toVector
+        case _ => incomplete()
+      }
+    }
+    val rows = frames match {
+      case Vector(checked) => checked
+      case _ => incomplete()
     }
     rows.iterator.map(_.walked.id.toString).foldLeft(seek) { (prev, key) =>
       if (prev.compareTo(key) >= 0) Stored.broken(Tombstone)

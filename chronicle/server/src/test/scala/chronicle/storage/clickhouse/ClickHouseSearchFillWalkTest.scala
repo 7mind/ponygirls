@@ -3,12 +3,13 @@ package chronicle.storage.clickhouse
 import cats.effect.IO
 import chronicle.*
 import chronicle.SearchFillWalk.PieceDecision
+import io.circe.{Json, JsonObject}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.{Base64, UUID}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import ponygirls.auth.IndexingChoice
-import ponygirls.clickhouse.{Engines, Fault, FaultProxy, Held as HeldRequest}
+import ponygirls.clickhouse.{Engines, Fault, FaultProxy, Held as HeldRequest, Wire as NativeWire, WireAnswer, WireRequest}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
 import scala.collection.mutable.ArrayBuffer
@@ -154,6 +155,28 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
     assertEquals(failure.code, "search-fill-unproved")
     assertEquals(slots(f), before)
     assertEquals(readIndex(w, id)._2.head, None)
+  }
+
+  check("a counted frame with its lookahead cut short cannot authorize an otherwise full page") { (f, w) =>
+    val live = w.storage.ingest(Owner, w.request(1, None, 0, "first candidate")).sessionId
+    ended(w, List(new UUID(-1L, -1L)))
+    val engine = f.over(wire => new NativeWire {
+      def send(request: WireRequest): WireAnswer = {
+        val answer = wire.send(request)
+        if (answer.status == 200 && ClickHouseFixture.text(request).contains("/* search-fill sources */")) {
+          val full = Wire.parse(new String(answer.body, UTF_8)).asObject.get
+          val short = JsonObject.fromIterable(full.toIterable.map { (key, value) =>
+            key -> value.asArray.fold(value)(xs => Json.fromValues(xs.dropRight(1)))
+          })
+          answer.copy(body = (Json.fromJsonObject(short).noSpaces + "\n").getBytes(UTF_8))
+        } else answer
+      }
+    })
+    val before = slots(f)
+    val command = walk(w, on = Some(f.storage(engine, w.config)))
+    assertEquals(intercept[DomainError](command.heads(None, 1)).code, "search-fill-unproved")
+    assertEquals(slots(f), before)
+    assertEquals(readIndex(w, live)._2.head, None)
   }
 
   check("an inactive future piece version refuses after head repair and before any fill checkpoint") { (_, w) =>
