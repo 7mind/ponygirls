@@ -10,9 +10,29 @@ private[chronicle] object DiskByteFixture {
   private val privateDirectory = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
 
   enum InstallStep { case Write, Inode, BeforeLink, AfterLink, ShardForce, ObjectsForce, RootForce }
+  enum TransferStep { case BeforeLink, Linked, BeforeInodeForce, InodeForced, BeforeDirectoryForce, DirectoryForced }
   enum ReclaimStep { case FinalUnlinked, TempUnlinked, ShardForce, ObjectsForce, RootForce, Forced }
 
   final case class Root(base: Path, path: Path) {
+    def location: DiskImmutableBytes.Location = DiskImmutableBytes.locationFrom(base,path,ByteDiskIo)
+    // A file bind mount exposes an existing file key without increasing its link count.
+    // Use real no-follow keys and supply just that mount fact; no mount privilege is needed.
+    def inspectSingleLink(binding: RootBinding): Unit = Using.resource(ByteFileRoot.openFrom(base,path,new ByteDiskIo {
+      override def linkCount(path: Path): Int = 1
+    })) { root => root.checkTransfer(binding,None); () }
+    def locationAt(stop: TransferStep => Unit): DiskImmutableBytes.Location = DiskImmutableBytes.locationFrom(base,path,new ByteDiskIo {
+      import TransferStep.*
+      override def point(at: DiskPoint): Unit = at match {
+        case DiskPoint.BeforeInstall => stop(BeforeLink)
+        case DiskPoint.AfterInstall => stop(Linked)
+        case _ => ()
+      }
+      override def force(channel: java.nio.channels.FileChannel,target: ForceTarget): Unit = target match {
+        case ForceTarget.Marker => stop(BeforeInodeForce); super.force(channel,target); stop(InodeForced)
+        case ForceTarget.Root => stop(BeforeDirectoryForce); super.force(channel,target); stop(DirectoryForced)
+        case _ => super.force(channel,target)
+      }
+    })
     def reserve(): RootBinding = DiskImmutableBytes.reserveFrom(base, path, UUID.randomUUID())
     def reserve(archive: UUID): RootBinding = DiskImmutableBytes.reserveFrom(base, path, archive)
     def adopt(binding: RootBinding): Unit = adopt(binding, ByteDiskIo)

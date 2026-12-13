@@ -284,6 +284,11 @@ Cancellation leaves the source fenced until a matching durable target disable an
 reclaim. Retirement leaves the fence in place; recovery is forward-only. The fence does not defend against a
 superuser, a restore, or uncoordinated DDL (including modifying or disabling the guards by hand).
 
+Finish an in-flight Store transfer on the old release, or cancel and thaw before upgrading: the upgrade requires
+an Active source. Cancel before taking a logical dump. Frozen or Cancelling recovery requires a physical
+PostgreSQL restore preserving the guarded tables’ identities; there is no supported in-flight recovery after a
+logical restore changes them.
+
 The internal PostgreSQL reader supports legacy snapshot-only files up to **146,057,486 UTF-8 bytes per file**,
 based on the assembled page and window measurements below. This is not a limit on the containing snapshot,
 an epoch-store file, or filesystem extents. A checked file cut
@@ -443,7 +448,17 @@ observe or resume unnamed work. Known (named) retirement is unchanged.
 pair.** Restore offline from a verified quiescent pair; a matching root marker is not pairing evidence. Quarantine an
 unpaired root rather than running either cleanup path. No unreserved files are adopted. A private regular file replaced
 by the service user at a reserved name can be indistinguishable from the original; modifying the private root behind
-Chronicle is unsupported. Filesystem export still needs exclusive root handoff and a decision about pending tickets.
+Chronicle is unsupported.
+
+Transfer neither drains nor erases. Run the Active service’s ordinary upkeep on a verified pair until pending
+obligations finish, then freeze. Unnamed reclaim stays operator-armed and waits seven days from first database
+observation. Files transfer is not enabled.
+
+After Complete, restore only a verified current successor database/directory pair taken after hand-off. Verify it
+offline and reconcile subsequent writes and purges before exposure. Neither side admits a pre-hand-off directory
+beneath Complete. Restore that pair; without it recovery is unavailable. The stamp is a hard link checked by
+device and inode. Copying, or rsync without preserving links, does not carry it; even preserving links does not
+rebind the root. Storage without stable inodes or directory forcing is unsupported.
 
 ## Chronicle in-memory storage
 
