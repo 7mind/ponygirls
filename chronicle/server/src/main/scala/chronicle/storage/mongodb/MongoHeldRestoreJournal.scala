@@ -38,9 +38,13 @@ private[mongodb] object MongoHeldRestoreJournal {
       val target = next.effective.target
       val old = before.filter(_.cursor.attempt == next.cursor.attempt)
       Check(current == before && next.cursor.session == session && old.fold(next.phase == Phase.Description && next.cursor.sequence == 0L) { r =>
-        next.seal == r.seal && next.effective == r.effective && r.receipt.isEmpty &&
-          ((r.phase != Phase.Sealed && r.phase != Phase.ContentChanged && next.cursor.sequence == Math.incrementExact(r.cursor.sequence)) ||
-            (r.phase == Phase.Sealed && next.receipt.nonEmpty && next.copy(receipt = None) == r))
+        def advances = next.cursor.sequence == Math.incrementExact(r.cursor.sequence)
+        // Retirement shares the exact abandonment transaction, retaining the stage and its anchor.
+        // A terminal row is not a general-purpose journal update.
+        next.seal == r.seal && next.effective == r.effective && r.receipt.isEmpty && !r.ended &&
+          (if (next.phase == Phase.Retired) advances && next == r.copy(cursor = next.cursor, phase = Phase.Retired)
+           else if (r.phase == Phase.Sealed) next.receipt.nonEmpty && next.copy(receipt = None) == r
+           else advances && next.receipt.isEmpty)
       }, "conflict", "held restore checkpoint changed")
       val stage = next.stage.map(_.stage)
       val previous = old.flatMap(_.stage.map(_.stage)).orElse(target.replaces)
