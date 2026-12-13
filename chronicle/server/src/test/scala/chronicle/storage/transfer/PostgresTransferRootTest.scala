@@ -4,43 +4,18 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as _, *}
 import chronicle.storage.files.*
-import java.nio.file.{Files, LinkOption}
+import java.nio.file.{Files, LinkOption, Path}
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.HexFormat
 import DiskByteFixture.TransferStep
+import java.util.concurrent.TimeUnit
+import scala.util.Using
 
-final class PostgresTransferRootTest extends munit.FunSuite {
+private[transfer] object RootDiskFixture {
   import PostgresTransferFenceFixture.*
-
-  private def run[A](io: IO[A]): A = io.unsafeRunSync()
-  private def authority(io: IO[?]): Unit = assertEquals(intercept[TransferFailure](run(io)).code,Refusal.RootAuthority)
-
-  private def installed(body: (PostgresTransferFenceFixture.Fixture, DiskByteFixture.Root, RootBinding, PostgresTransferFence) => Unit): Unit = owned { f =>
-    f.db.initialize()
-    val archive = run(current(f.db).standing).asInstanceOf[SourceStanding.Active].archive
-    DiskByteFixture.unbound { root =>
-      val b = root.reserve(archive)
-      root.adopt(b)
-      body(f,root,b,current(f.db,stored.copy(placement=Manifest.Placement.Files(b))))
-    }
-  }
-
-  private def serving(root: DiskByteFixture.Root,b: RootBinding,db: Database): Resource[IO,DiskImmutableBytes] =
-    PostgresTransferRoot.source(root.location,b,db,stored.copy(placement=Manifest.Placement.Files(b)))
-
-  test("a frozen source cannot create its first staging lock on the still-unstamped directory") {
-    installed { (f,root,b,fence) =>
-      val frozen = run(fence.freeze(request(Manifest.Placement.Files(b))))
-      val token = WriterToken(OwnerIdentity(uuid(),OwnerScope.Writer,uuid()),WriterGeneration(uuid()),Shard(83))
-      authority(serving(root,b,f.db).use(disk => IO.blocking(disk.withStaging(token)(()))))
-      assert(!Files.exists(root.path.resolve(FileLayout.shardLock(token.shard))))
-      assertEquals(run(fence.rootStanding),(SourceStanding.Frozen(frozen),None))
-    }
-  }
-
   // The committed test target is in the fixture’s second schema, outside the source fence. Its
   // event row retains both historical heads; ordinary writes advance only its separate live head.
-  private final class Target(val f: PostgresTransferFenceFixture.Fixture, val frozen: Frozen) {
+  final class Target(val f: PostgresTransferFenceFixture.Fixture, val frozen: Frozen) {
     private val t = s"${quote(f.outside)}.successor"
     private val id = frozen.request.successor
     private def head(generation: Long, token: String): NativeHead = NativeHead(id,generation,HexFormat.of().parseHex(token).toVector)
@@ -87,8 +62,78 @@ final class PostgresTransferRootTest extends munit.FunSuite {
     def standing(id: FreezeId) = observe
     def disable(c: Cancelling) = IO.raiseError(new AssertionError("unexpected cancellation"))
   }
-  private def port(location: DiskImmutableBytes.Location,b: RootBinding,db: Database,t: IO[TargetStanding]) =
+  def port(location: DiskImmutableBytes.Location,b: RootBinding,db: Database,t: IO[TargetStanding]) =
     PostgresTransferRoot.offline(location,b,db,stored.copy(placement=Manifest.Placement.Files(b)),reader(t))
+}
+
+// A fresh JVM for each interrupted open and continuation. A halt models process loss,
+// not a filesystem losing dirty buffers on power failure.
+object PostgresTransferRootChild {
+  import PostgresTransferFenceFixture.*
+  import RootDiskFixture.*
+  val Stopped = 42
+  def main(args: Array[String]): Unit = {
+    val Array(suffix,base,path,binding,freeze,instance,layout,at,action) = args: @unchecked
+    require(suffix.matches("[0-9a-f]{32}"))
+    PostgresAdapter.required()
+    val initial = chronicle.Fixtures.config()
+    val schema = "fence_"+suffix; val dbName = "fence_db_"+suffix
+    val config = initial.copy(jdbcUrl=initial.jdbcUrl.take(initial.jdbcUrl.lastIndexOf('/')+1)+dbName,databaseUser=schema)
+    val root = DiskByteFixture.Root(Path.of(base),Path.of(path)); val b = RootBinding.decode(HexFormat.of().parseHex(binding))
+    val id = TargetId(java.util.UUID.fromString(instance),"synthetic",Backend.MongoDB)
+    val req = FreezeRequest(FreezeId(java.util.UUID.fromString(freeze)),id,Manifest.Placement.Files(b))
+    val bindings = stored.copy(placement=req.placement)
+    val frozen = Frozen(req,bindings.header(layout.toInt,b.archive,req.id,java.time.Instant.parse(at)))
+    Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
+      val f = new PostgresTransferFenceFixture.Fixture(config,schema,"Behind "+suffix,db)
+      val t = new Target(f,frozen)
+      def stop(): Nothing = { Runtime.getRuntime.halt(Stopped); throw new AssertionError("child did not stop") }
+      if (action == "serve") {
+        val local = IO.blocking(PostgresTransferRoot.Successor(id,b,t.observe,t.completedAt))
+        PostgresTransferRoot.successor(root.location,b,local).use(_ => IO.blocking(t.write())).unsafeRunSync()
+      } else {
+        val fence = current(db,bindings)
+        val retired = fence.standing.unsafeRunSync().asInstanceOf[SourceStanding.Retired].witness
+        val location = root.locationAt(point => if (point.toString == action) stop())
+        port(location,b,db,IO.blocking(t.observe)).flatMap(_.exclusively(req) { v => v.handoff(retired).flatMap { h => IO.blocking {
+          if (action == "receipt") stop()
+          if (action == "lost-complete") { t.complete(h); stop() }
+        }}}).unsafeRunSync()
+      }
+    }
+  }
+}
+
+final class PostgresTransferRootTest extends munit.FunSuite {
+  import RootDiskFixture.*
+  import PostgresTransferFenceFixture.*
+
+  private def run[A](io: IO[A]): A = io.unsafeRunSync()
+  private def authority(io: IO[?]): Unit = assertEquals(intercept[TransferFailure](run(io)).code,Refusal.RootAuthority)
+
+  private def installed(body: (PostgresTransferFenceFixture.Fixture, DiskByteFixture.Root, RootBinding, PostgresTransferFence) => Unit): Unit = owned { f =>
+    f.db.initialize()
+    val archive = run(current(f.db).standing).asInstanceOf[SourceStanding.Active].archive
+    DiskByteFixture.unbound { root =>
+      val b = root.reserve(archive)
+      root.adopt(b)
+      body(f,root,b,current(f.db,stored.copy(placement=Manifest.Placement.Files(b))))
+    }
+  }
+
+  private def serving(root: DiskByteFixture.Root,b: RootBinding,db: Database): Resource[IO,DiskImmutableBytes] =
+    PostgresTransferRoot.source(root.location,b,db,stored.copy(placement=Manifest.Placement.Files(b)))
+
+  test("a frozen source cannot create its first staging lock on the still-unstamped directory") {
+    installed { (f,root,b,fence) =>
+      val frozen = run(fence.freeze(request(Manifest.Placement.Files(b))))
+      val token = WriterToken(OwnerIdentity(uuid(),OwnerScope.Writer,uuid()),WriterGeneration(uuid()),Shard(83))
+      authority(serving(root,b,f.db).use(disk => IO.blocking(disk.withStaging(token)(()))))
+      assert(!Files.exists(root.path.resolve(FileLayout.shardLock(token.shard))))
+      assertEquals(run(fence.rootStanding),(SourceStanding.Frozen(frozen),None))
+    }
+  }
+
   private def handoff(root: DiskByteFixture.Root,b: RootBinding,fence: PostgresTransferFence,t: Target,r: Retirement): IO[RootHandoff] =
     port(root.location,b,t.f.db,IO.blocking(t.observe))
       .flatMap(_.exclusively(r.reservation.frozen.request)(_.handoff(r)))
@@ -119,7 +164,10 @@ final class PostgresTransferRootTest extends munit.FunSuite {
     fence: PostgresTransferFence,asked: FreezeRequest)(work: IO[A]): IO[A] = {
     val head = NativeHead(asked.successor,0,Vector(0.toByte))
     val empty = TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1))))
-    PostgresTransferRoot.offline(root.location,b,f.db,stored.copy(placement=Manifest.Placement.Files(b)),reader(IO.pure(empty)))
+    PostgresTransferRoot.offline(root.location,b,f.db,stored.copy(placement=Manifest.Placement.Files(b)),new PostgresTransferRoot.Target {
+        def standing(id: FreezeId) = IO.pure(empty)
+        def disable(c: Cancelling) = IO.raiseError(new AssertionError("unexpected cancellation"))
+      })
       .flatMap(_.exclusively(asked)(_ => work))
   }
 
@@ -240,6 +288,55 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       authority(IO.blocking(leaked.root.bytes.read(obj.id,0,1)))
       authority(IO.blocking(leaked.root.bytes.read(obj.id,raw.length,0)))
       assertEquals(Files.readAllBytes(DiskByteFixture.finalPath(root.path,obj.id)).toVector,raw.toVector)
+    }
+  }
+
+  private def child(f: PostgresTransferFenceFixture.Fixture,root: DiskByteFixture.Root,b: RootBinding,frozen: Frozen,action: String): Int = {
+    val cp = getClass.getClassLoader match {
+      case u: java.net.URLClassLoader => u.getURLs.map(url => Path.of(url.toURI).toString).mkString(java.io.File.pathSeparator)
+      case _ => System.getProperty("java.class.path")
+    }
+    val p = new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString,"-cp",cp,"chronicle.storage.transfer.PostgresTransferRootChild",
+      f.schema.stripPrefix("fence_"),root.base.toString,root.path.toString,HexFormat.of().formatHex(b.encode),frozen.request.id.value.toString,
+      frozen.request.successor.instance.toString,frozen.header.sourceLayout.toString,frozen.header.frozenAt.toString,action).inheritIO().start()
+    try { assert(p.waitFor(15,TimeUnit.SECONDS)); p.exitValue() }
+    finally if (p.isAlive) { p.destroyForcibly(); assert(p.waitFor(5,TimeUnit.SECONDS)) }
+  }
+  for (cut <- TransferStep.values.map(_.toString).toVector :+ "receipt") test(s"fresh process continues hand-off after $cut") {
+    retired { (f,root,b,fence,t,r) =>
+      val frozen = r.reservation.frozen
+      val stamp = root.path.resolve(".handoff-v1-"+RootAuthority.handoffDigest(b,r).hex)
+      val h = RootAuthority.handoff(b,r)
+      assertEquals(child(f,root,b,frozen,cut),PostgresTransferRootChild.Stopped)
+      assertEquals(run(fence.rootStanding),(SourceStanding.Retired(r),Some(RootReceipt.Handoff(h))))
+      assertEquals(t.observe,TargetStanding.Verified(r.verified))
+      assertEquals(Files.exists(stamp),cut != TransferStep.BeforeLink.toString)
+      assertEquals(child(f,root,b,frozen,"continue"),0)
+      assert(Files.isSameFile(stamp,root.path.resolve(FileLayout.Marker)))
+      assertEquals(t.observe,TargetStanding.Verified(r.verified))
+    }
+  }
+  test("an ambiguous completion is already finished without reopening the root or importing again") {
+    retired { (f,root,b,fence,t,r) =>
+      val frozen = r.reservation.frozen
+      assertEquals(child(f,root,b,frozen,"lost-complete"),PostgresTransferRootChild.Stopped)
+      assertEquals(child(f,root,b,frozen,"serve"),0)
+      val saved = t.observe.asInstanceOf[TargetStanding.Complete].witness
+      val source = new StoreRetirement {
+        export fence.{freeze,standing,beginCancel,thaw,retire}
+        def exporting[A](bounds: Manifest.Bounds)(work: ExportView => IO[A]) = IO.raiseError(new AssertionError("terminal status exported source"))
+      }
+      run(Fixtures.memory(Fixtures.seed(),Fixtures.Options()).use { pair =>
+        val unused = pair.target
+        val target = new StoreImport {
+          export unused.{exporting,preflight,reserve,journal,committed,commit,fill,verifyAt,complete,disable}
+          def standing(id: Option[FreezeId]) = IO.blocking(t.observe)
+        }
+        new StoreMigration(source,target,None,b.archive,frozen.request,Manifest.Bounds.Production,IO.pure(false),_ => IO.unit).run.map { result =>
+          assertEquals(result,StoreMigration.Result.Finished(saved))
+        }
+      })
+      assertEquals(t.observe,TargetStanding.Complete(saved))
     }
   }
 }
