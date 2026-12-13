@@ -18,7 +18,7 @@ private[chronicle] object TransferCommandTestInputs {
   def path: Path = Iterator.iterate(Path.of("").toAbsolutePath)(_.getParent).takeWhile(_ != null)
     .find(p => Files.isRegularFile(p.resolve("build.sbt"))).get.resolve(".local")
   def scratch[A](use: Path => A): A = {
-    val root = Files.createTempDirectory(path, "command-test-", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+    val root = Files.createTempDirectory(Files.createDirectories(path), "command-test-", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
     try use(root) finally Files.delete(root)
   }
   def put(value: Json, name: String, element: Json): Json = value.mapObject(_.add(name, element))
@@ -88,6 +88,52 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
       Files.writeString(file, two.noSpaces.dropRight(1) + ",\"storage\":\"mongodb\",\"storage\":\"clickhouse\"}")
       try intercept[Invalid](run(TransferCommandConfig.load(invocation(file.toString, "run", id))))
       finally Files.delete(file)
+    }
+  }
+
+  test("reject misspelled indexing policy before acquisition but accept provider extensions") {
+    val id = FreezeId(archive())
+    val raw = settings(PgFixtures.config(), archive(), path.resolve("absent"))
+    val annotation = raw.hcursor.downField("annotation").focus.get
+    val policy = annotation.hcursor.downField("requestPolicy").focus.get
+    val body = Json.obj("provider_specific" -> Json.obj("custom" -> Json.True))
+    val flexible = put(raw, "annotation", put(annotation, "requestPolicy", put(policy, "body", body)))
+    spec(flexible, id, "run")
+    intercept[Invalid](spec(put(flexible, "indexing", Json.obj("defaultEnabld" -> Json.False)), id, "run"))
+  }
+
+  test("a FIFO cannot deliver a transfer configuration") {
+    scratch { dir =>
+      val fifo = dir.resolve("config.pipe")
+      val input = dir.resolve("input.json")
+      val id = FreezeId(archive())
+      Files.writeString(input, settings(PgFixtures.config(), archive(), dir).noSpaces)
+      try {
+        assertEquals(new ProcessBuilder("mkfifo", fifo.toString).start().waitFor(), 0)
+        // If the reader opens the FIFO it receives valid JSON rather than a parse failure.
+        // Redirect in the child, rather than blocking ProcessBuilder's caller while opening the pipe.
+        val child = new ProcessBuilder("bash", "-c", "exec cat -- \"$1\" > \"$2\"", "fifo-writer", input.toString, fifo.toString).start()
+        try assertEquals(intercept[Invalid](run(TransferCommandConfig.load(invocation(fifo.toString, "run", id)))).member, "CONFIG.json")
+        finally { child.destroyForcibly(); child.waitFor() }
+      } finally { Files.deleteIfExists(fifo); Files.delete(input) }
+    }
+  }
+
+  test("reject scratch mode bits invisible to the POSIX permissions view") {
+    scratch { dir =>
+      Files.setAttribute(dir, "unix:mode", Integer.parseInt("2700", 8))
+      intercept[Invalid](checkedScratch(dir))
+    }
+  }
+
+  test("reject a scratch directory with a replaceable name") {
+    scratch { dir =>
+      val parent = Files.createDirectory(dir.resolve("shared"))
+      val leaf = Files.createDirectory(parent.resolve("scratch"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+      try {
+        Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("rwxrwxrwx"))
+        intercept[Invalid](checkedScratch(leaf))
+      } finally { Files.delete(leaf); Files.delete(parent) }
     }
   }
 
@@ -167,6 +213,73 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
           }
         } yield ()
       })
+    } }
+  }
+
+  test("an Active source will not lend another archive its cancellation or reuse a closed freeze id") {
+    PostgresTransferFenceFixture.owned { f => scratch { dir =>
+      f.db.initialize()
+      val SourceStanding.Active(archiveId) = run(new PostgresTransferFence(f.db, PostgresTransferFenceFixture.stored).standing): @unchecked
+      val id = FreezeId(archive())
+      val raw = settings(f.config, archiveId, dir)
+      val first = spec(raw, id, "run")
+      val req = FreezeRequest(id, TargetId(archive(), "fixture", Backend.MongoDB), Placement.Store)
+      run(source(first).use { opened =>
+        val fence = new PostgresTransferFence(f.db, opened.authority.bindings)
+        for {
+          _ <- fence.freeze(req)
+          c <- fence.beginCancel(id)
+          d = Disabled(id, req.successor, archive())
+          _ <- fence.thaw(c, d, None)
+        } yield ()
+      })
+      val used = run(read(first).attempt)
+      val unrelated = run(read(spec(raw, FreezeId(archive()), "cancel")).attempt)
+      assert(used.swap.exists { case e: TransferFailure => e.code == Refusal.SourceChanged; case _ => false })
+      assert(unrelated.swap.exists { case e: TransferFailure => e.code == Refusal.WrongReservation; case _ => false })
+    } }
+  }
+
+  test("offline source reader does not lend a view for another freeze request") {
+    PostgresTransferFenceFixture.owned { f => scratch { dir =>
+      f.db.initialize()
+      val SourceStanding.Active(archiveId) = run(new PostgresTransferFence(f.db, PostgresTransferFenceFixture.stored).standing): @unchecked
+      val first = FreezeRequest(FreezeId(archive()), TargetId(archive(), "fixture", Backend.MongoDB), Placement.Store)
+      val second = first.copy(id = FreezeId(archive()), successor = TargetId(archive(), "fixture", Backend.MongoDB))
+      run(source(spec(settings(f.config, archiveId, dir), first.id, "run")).use { opened =>
+        val reader = opened.reader(dir, Bounds.Production, first)
+        val fence = new PostgresTransferFence(f.db, opened.authority.bindings)
+        for {
+          _ <- fence.freeze(first)
+          c <- fence.beginCancel(first.id)
+          _ <- fence.thaw(c, Disabled(first.id, first.successor, archive()), None)
+          _ <- fence.freeze(second)
+          result <- reader.exporting(Bounds.Production)(v => IO.pure(v.witness)).attempt
+          _ <- IO(assert(result.swap.exists { case e: TransferFailure => e.code == Refusal.WrongReservation; case _ => false }))
+        } yield ()
+      })
+    } }
+  }
+
+  test("a fresh binding refuses a changed order of managed token scopes") {
+    PostgresTransferFenceFixture.owned { f => scratch { dir =>
+      val secret = Files.createFile(dir.resolve("managed"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+      try {
+        Files.writeString(secret, ponygirls.auth.Secrets.generate())
+        val tokenId = archive()
+        val owner = f.config.users.head.id
+        val token = StaticTokenConfig(tokenId, owner, "managed", List(chronicle.api.Scope.Read, chronicle.api.Scope.Raw), secret.toString)
+        val cfg = f.config.copy(staticTokens = List(token))
+        Using.resource(new Database(cfg, IndexProfileCatalog.current(cfg)))(_.initialize())
+        val SourceStanding.Active(archiveId) = run(new PostgresTransferFence(f.db, PostgresTransferFenceFixture.stored).standing): @unchecked
+        val raw = settings(cfg, archiveId, dir)
+        def withScopes(scopes: List[chronicle.api.Scope]): Json = put(raw, "staticTokens", Json.arr(Json.obj(
+          "id" -> Json.fromString(tokenId.toString), "name" -> Json.fromString(token.name), "userId" -> Json.fromString(owner),
+          "tokenFile" -> Json.fromString(secret.toString), "scopes" -> Json.arr(scopes.map(s => Json.fromString(s.toString))*))))
+        val id = FreezeId(archive())
+        run(read(spec(withScopes(token.scopes), id, "run")))
+        refusal(Refusal.Deployment)(read(spec(withScopes(token.scopes.reverse), id, "run")))
+      } finally Files.delete(secret)
     } }
   }
 
