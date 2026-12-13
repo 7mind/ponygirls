@@ -62,6 +62,17 @@ class PostgresSemanticWindowTest extends SemanticWindowTest with OnPostgres {
     val lost=ranked.collect { case (id,_,_,viaIndex) if !viaIndex.headOption.contains(id) => id }
     println(s"ANN-1 diagnostic: the HNSW index does not rank ${lost.size}/${targets.size} targets first")
   }
+  test("ordinary exact pages have the planted target, duplicate tie page and complete counts for every axis") {
+    import DirectAnnFixture.Window
+    DirectAnnFixture.withLinked { s =>
+      val index=s.reader(Window.namespace,Window.profile,SemanticScan.Exact)
+      Window.answers.foreach { a =>
+        val page=s.tx(c => index.search(c,a.query,Some(a.vector)))
+        assertEquals(page.hits.map(h => h.id -> h.chunk.id),a.hits)
+        assertEquals((page.total,page.pending,page.countScope,page.rankingLimit),(a.total,a.pending,CountScope.CandidateWindow,Some(a.limit)))
+      }
+    }
+  }
   test("ANN retrieval reranks returned chunks at original precision before either source cut") {
     val f=new PgFixture(Some(profile),1,0) // force the approximate branch; all three chunks fit the four-row fetch
     def leaning(y: Double)=List(1.0,y,0.0)

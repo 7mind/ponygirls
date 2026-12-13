@@ -1,17 +1,19 @@
 package blabber.storage
 
+import blabber.application.PostLimiter
 import blabber.domain.{Activity, ConfigFault}
 import blabber.retrieval.SearchIndex
-import blabber.support.{Fixtures, ManifestServer, PostgresAdapter, World}
+import blabber.support.{Fixtures, ManifestServer, PostgresAdapter, SearchSetup, World}
 import cats.effect.{IO, Ref, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import io.circe.Json
 import java.nio.file.{Files, Path}
+import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
-import ponygirls.retrieval.ManifestSource
-import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval, RetrievalTables}
+import ponygirls.retrieval.{ManifestSource,RetrievalUnit}
+import ponygirls.retrieval.postgres.{BlabberLegacyCutoverCorpus as Historical, PostgresManifestLedger, RetrievalTables}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcFailure}
 import scala.concurrent.duration.*
 
@@ -39,7 +41,8 @@ private[blabber] object TransferPostgres {
     json
   }
   def section: Json = descriptor
-  def source: Resource[IO, (JdbcDatabase, PostgresBlabberStorage)] = Resource.eval(IO.blocking(descriptor)).flatMap { section =>
+  def source: Resource[IO, (JdbcDatabase, PostgresBlabberStorage)] = opened(None)
+  def opened(history: Option[java.sql.Connection => Unit]): Resource[IO, (JdbcDatabase, PostgresBlabberStorage)] = Resource.eval(IO.blocking(descriptor)).flatMap { section =>
     val c = section.hcursor
     val config = JdbcConfig(c.get[String]("jdbcUrl").toOption.get, c.get[String]("user").toOption.get,
       Path.of(c.get[String]("passwordFile").toOption.get), ponygirls.runtime.JdbcLimits(4, 8, 5.seconds, 5.seconds, 30.seconds, 5.seconds, 30.seconds, 40.seconds))
@@ -59,7 +62,7 @@ private[blabber] object TransferPostgres {
         Sql.update(c, s"DROP TABLE IF EXISTS ${(tables ++ qualified(RetrievalTables.tables)).mkString(",")}")
         Sql.update(c, s"DROP FUNCTION IF EXISTS $schema.blabber_refuse_retired_write(),${qualified(RetrievalTables.functions).mkString(",")}")
         ()
-      }).evalTap(_ => storage.migrate).as(db -> storage)
+      }).evalTap(_ => history.fold(storage.migrate)(install => PostgresBlabberStorage.schema(db) *> db.transaction(install))).as(db -> storage)
     }
   }
 }
@@ -200,32 +203,47 @@ abstract class TransferContract extends munit.FunSuite {
     }.unsafeToFuture()
   }
 
-  private def removeAnn(c: java.sql.Connection): Unit = {
-    Sql.update(c, "ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN ann_entry_id")
-    Sql.update(c, "DROP TABLE pony_retrieval_mf_ann_entries")
-    Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", PostgresRetrieval.migrationVersions.last)
-    ()
-  }
-
-  test("the preceding retrieval schema exports, retires and resumes without an intervening serving start") {
-    def move(predecessor: Boolean): IO[(Long, Set[TransferRecord], Int)] =
-      (TransferPostgres.source, target).tupled.use { case ((db, storage), to) =>
+  private def checkHistoricalTransfer(historyName: String,install: java.sql.Connection => Unit): Unit = test(s"the $historyName retrieval schema exports, retires and resumes without an intervening serving start") {
+    def move(history: Option[java.sql.Connection => Unit],start: Instant): IO[(Long, Set[TransferRecord], Int)] =
+      (TransferPostgres.opened(history), target).tupled.use { case ((db, storage), to) =>
         val source = new PostgresTransfer(db)
         val ledger = db.transaction(c => Sql.rows(c, "SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2)))
+        val writer=PostgresBlabberStorage.index(Projection,Some(ManifestData.space),ponygirls.auth.IndexingPolicy.defaults)
+        val active=if(history.isEmpty) PostgresAdapter.storage(db,writer) else storage
+        val body="retained message"
         for {
-          world <- World.create(storage.chat, limits)
+          _ <- IO.whenA(history.isEmpty)(PostgresAdapter.registered(writer)(db))
+          world <- World.create(active.chat,active.background,limits,PostLimiter.Capacity,true,SearchSetup.lexical,start)
           _ <- world.attach(Alice, "pi:alice", "main")
-          _ <- world.post(Alice, "pi:alice", "retained message", requestId = Replay)
-          _ <- IO.whenA(predecessor)(db.transaction(removeAnn))
+          posted <- world.post(Alice, "pi:alice", body, requestId = Replay)
+          _ <- IO.whenA(history.isEmpty) {
+            for {
+              published <- active.index.get.unit { u =>
+                val work=u.claim(RetrievalUnit.MaxLeaseSeconds,start).get
+                assertEquals(work.sourceId,SearchSource.id(MainRoom,posted.seq))
+                assertEquals(work.chunks.map(_.text).mkString,body)
+                u.accept(work,0,List.fill(work.chunks.size)(List.fill(ManifestData.space.dimensions)(1.0)))
+                u.publish(work) -> work.chunks.indices.toVector
+              }
+              (pin,expected)=published
+              _ <- db.transaction(Historical.linkPublications)
+              linked <- db.transaction(c => Sql.rows(c,"""SELECT ch.ordinal FROM pony_retrieval_chunks ch
+                JOIN pony_retrieval_mf_ann_entries e ON e.namespace=ch.namespace AND e.id=ch.ann_entry_id
+                WHERE ch.generation=? AND ch.profile=e.profile AND e.space=? AND vector_send(e.embedding)=vector_send(ch.embedding)
+                ORDER BY ch.ordinal""",pin,ManifestData.space.id)(_.getInt(1)))
+              _ = assertEquals(linked,expected)
+            } yield ()
+          }
+          exported <- records(source)
           before <- ledger
           tables <- db.transaction(c => Sql.rows(c, """SELECT quote_ident(tablename) FROM pg_tables
             WHERE schemaname=current_schema() AND starts_with(tablename,'pony_retrieval_')""")(_.getString(1)))
-          _ <- IO.whenA(predecessor) {
+          _ <- IO.whenA(history.nonEmpty) {
             migration(source, to, step => IO.raiseWhen(step == Step.Retired)(Interrupted)).attempt.flatMap { stopped =>
               IO(assertEquals(stopped, Left(Interrupted)))
             } *> storage.migrate.attempt.map { restarted =>
-              assert(restarted.left.toOption.exists { case ConfigFault(text) => text.contains("retired"); case _ => false })
-            }
+              assert(restarted.left.toOption.exists(_.isInstanceOf[ConfigFault]))
+            } *> source.exporting(Bounds)(view => IO(assertEquals(view.source.flatMap(_.retirement).map(_.successor),Some(To))))
           }
           _ <- migration(source, to, _ => IO.unit)
           _ <- tables.traverse_ { table =>
@@ -236,22 +254,23 @@ abstract class TransferContract extends munit.FunSuite {
           after <- ledger
           _ = assertEquals(after, before)
           imported <- records(to.transfer)
-        } yield (imported._1, imported._2.toSet, imported._2.size)
+          _ = assertEquals((imported._1,imported._2.toSet,imported._2.size),(exported._1,exported._2.toSet,exported._2.size))
+        } yield (exported._1,exported._2.toSet,exported._2.size)
       }
     (for {
-      current <- move(false)
-      predecessor <- move(true)
-      _ = assertEquals(predecessor, current)
+      // A shared instant keeps the neutral records identical and the message live for publication.
+      start <- IO.realTimeInstant.map(_.truncatedTo(java.time.temporal.ChronoUnit.SECONDS))
+      current <- move(None,start)
+      predecessor <- move(Some(install),start)
+      _ = assertEquals(predecessor,current)
     } yield ()).unsafeToFuture()
   }
+  checkHistoricalTransfer("backlog", Historical.backlogStore)
+  checkHistoricalTransfer("manifest entries", Historical.manifestAnnStore)
 
-  test("a retrieval ledger two migrations behind prevents export") {
-    TransferPostgres.source.use { (db, _) =>
-      db.transaction { c =>
-        removeAnn(c)
-        Sql.update(c, "ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at, DROP COLUMN from_purge")
-        Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", PostgresRetrieval.migrationVersions.init.last)
-      } *> records(new PostgresTransfer(db)).attempt.map(refused => assertEquals(refused, Left(TransferRefused.SourceLayout)))
+  test("an unsupported held-layout retrieval ledger prevents export") {
+    TransferPostgres.opened(Some(Historical.unsupportedHeldStore)).use { (db, _) =>
+      records(new PostgresTransfer(db)).attempt.map(refused => assertEquals(refused, Left(TransferRefused.SourceLayout)))
     }.unsafeToFuture()
   }
 

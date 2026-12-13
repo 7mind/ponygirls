@@ -13,7 +13,7 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, OwnedServer, TestDatabase, UnitLimits}
-import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables}
+import ponygirls.retrieval.postgres.{HaystackLegacyCutoverCorpus as Historical, RetrievalTables}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, StartFailure}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -225,15 +225,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(answered.map(_._1), Vector(200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 409, 404, 400))
     val before = physical(at)
     assertEquals(before.map(_._2), Vector(6L, 10L, 13L, 1L, 7L, 2L, 1L, 1L, 0L, 0L, 0L))
-    // Reproduce a served v7 source: the staged layout added these relations and recorded its migrations, with no change to the v7 data.
-    at.database.transaction { c =>
-      val staged = RetrievalTables.tables.filter(_.startsWith("pony_retrieval_mf_")).toVector.sorted
-      Sql.update(c, s"DROP VIEW ${RetrievalTables.views.toVector.sorted.mkString(",")}")
-      Sql.update(c, s"DROP TABLE ${staged.mkString(",")}")
-      val firstStagedVersion = 8
-      assertEquals(Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version>=?", firstStagedVersion),
-        PostgresRetrieval.migrationVersions.count(_ >= firstStagedVersion))
-    }.unsafeRunSync()
+    at.database.transaction(Historical.scopedStore).unsafeRunSync()
     val notCurrent = failure("source", "source-not-current", "TransferRefused", "the source is not laid out as this binary reads it: run migrate on it with this binary first")
     assertEquals(command(at, "migrate-store", onPostgres), (1, List(notCurrent), ""))
     assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
@@ -491,14 +483,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
   private val TargetRetired = failure("target", "target-retired", "StoreMigrationRefused",
     "the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration")
 
-  private def removeAnn(c: java.sql.Connection): Unit = {
-    Sql.update(c, "ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN ann_entry_id")
-    Sql.update(c, "DROP TABLE pony_retrieval_mf_ann_entries")
-    Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", PostgresRetrieval.migrationVersions.last)
-    ()
-  }
-
-  stores.test("the preceding retrieval schema exports, retires and resumes without an intervening serving start") { at =>
+  private def checkHistoricalTransfer(history: String,install: java.sql.Connection => Unit): Unit = stores.test(s"the $history retrieval schema exports, retires and resumes without an intervening serving start") { at =>
     val onPostgres = configuration(at, "postgresql", None, freePort())
     val (source, _, _, _) = corpus(at, onPostgres)
     def move(to: TestDatabase, stop: StoreMigration.Step => IO[Unit]): IO[StoreMigration.Summary] =
@@ -512,7 +497,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       source.restore(mark).unsafeRunSync()
       copied.content
     }
-    at.database.transaction(removeAnn).unsafeRunSync()
+    at.database.transaction(install).unsafeRunSync()
     def ledger = at.database.transaction(c => Sql.rows(c, "SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2))).unsafeRunSync()
     val applied = ledger
     val before = physical(at)
@@ -521,15 +506,19 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(layout(at.clickhouse), HaystackKinds.ImportingLayout)
     val (exit, errors, _) = command(at, "serve", onPostgres)
     assertEquals(exit, 1)
-    assert(errors.exists(_.contains("retired")))
+    assertEquals(source.standing.unsafeRunSync().retirement.map(_.successor),Some(name(at.clickhouse)))
+    assert(errors.exists(_.split(" ").contains("code=config")))
     val resumed = move(at.clickhouse, _ => IO.unit).unsafeRunSync()
     assertEquals(resumed.content, current)
     assertEquals(layout(at.clickhouse), HaystackKinds.LayoutVersion.toString)
     onlyRetired(before, physical(at))
     assertEquals(ledger, applied)
   }
+  checkHistoricalTransfer("backlog", Historical.backlogStore)
+  checkHistoricalTransfer("manifest entries", Historical.manifestAnnStore)
+  checkHistoricalTransfer("linked Direct", Historical.linkPublications)
 
-  stores.test("the current ledger without the ANN table and a ledger two migrations behind both prevent export and retirement") { at =>
+  stores.test("the current ledger without the ANN table and an unsupported held-layout ledger both prevent export and retirement") { at =>
     val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
     val mark = Retirement.of(name(at.clickhouse), "fixture")
     def refused(): Unit = {
@@ -543,9 +532,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     refused()
     at.database.transaction { c =>
       Sql.update(c, "ALTER TABLE hidden_ann_entries RENAME TO pony_retrieval_mf_ann_entries")
-      removeAnn(c)
-      Sql.update(c, "ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at, DROP COLUMN from_purge")
-      Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", PostgresRetrieval.migrationVersions.init.last)
+      Historical.unsupportedHeldStore(c)
     }.unsafeRunSync()
     refused()
   }
