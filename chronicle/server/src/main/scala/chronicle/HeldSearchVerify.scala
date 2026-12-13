@@ -2,6 +2,7 @@ package chronicle
 
 import cats.effect.IO
 import cats.syntax.all.*
+import io.circe.Json
 import java.util.UUID
 import ponygirls.retrieval.*
 import scala.util.control.NonFatal
@@ -11,6 +12,7 @@ private[chronicle] object HeldSearchVerify {
   enum Address {
     case Sources(after: Option[UUID])
     case Manifest(after: Option[String])
+    case Inventories(sourceHeads: Long,installedHeads: Long)
     case Publication(id: String,slot: Option[Int],count: Option[Int])
   }
   enum Failure {
@@ -67,6 +69,17 @@ private[chronicle] object HeldSearchVerify {
   }
   private final case class Look(point: Point,result: Result)
   private final case class Inverse(record: ManifestRecord,look: Look)
+  // Positive point checks alone miss an install that disappears between the two walks. Both seek
+  // canonical UUIDs by their byte order. Keep an ordered commitment, not an inventory-sized set.
+  private final case class Inventory(count: Long,digest: String) {
+    def append(look: Look): Inventory = {
+      val p=look.point; val row=p.row.get; val head=p.head.get
+      val fields=Vector(digest,look.result.toString,row.id.toString,row.published.get.toString,p.life.epoch.toString,
+        head.pin.id,head.pin.version,head.metadataRevision)
+      Inventory(Math.incrementExact(count),Wire.hash(Json.arr(fields.map(Json.fromString)*).noSpaces))
+    }
+  }
+  private val EmptyInventory=Inventory(0L,Wire.hash("chronicle-held-verifier-inventory-v1"))
 }
 
 /** A dark maintenance walk. Joined reads never hold a transaction across page boundaries or report payloads. */
@@ -295,6 +308,7 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
 
   def run(report: Finding => Unit): IO[Boolean] = IO.defer {
     var clean=true
+    var wanted=EmptyInventory; var checked=EmptyInventory
     def emit(finding: Finding): IO[Unit] = IO {
       finding.result match { case HeldInstalled | OrdinaryInstalled | NoPublication => (); case _ => clean=false }
       report(finding)
@@ -303,7 +317,8 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
       case Left(finding) => emit(finding)
       case Right(look) => look.result match {
         // The inverse walk reports success only after testing the actual installed record.
-        case HeldInstalled | OrdinaryInstalled | NoPublication => IO.unit
+        case HeldInstalled | OrdinaryInstalled => IO { wanted=wanted.append(look) }
+        case NoPublication => IO.unit
         case _ => beforeSecondLook *> forward(id).flatMap {
           case Left(problem) => emit(problem)
           case Right(second) => emit(Finding(address(id.toString,look.point),if(second==look) look.result else Moved))
@@ -337,7 +352,7 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
           case first => beforeSecondLook *> inverse(after).flatMap {
             case (_,Left(problem)) => emit(problem)
             case (_,Right(Some(next))) if in==next => first match {
-              case None => emit(Finding(where,in.look.result))
+              case None => IO { checked=checked.append(next.look) } *> emit(Finding(where,in.look.result))
               case Some(suspect) => scan(next).flatMap {
                 case Some(problem @ Finding(_,Unproved(_,_))) => emit(problem)
                 case Some(stable) if stable==suspect => emit(stable)
@@ -349,6 +364,9 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
         }
         check *> IO.defer(records(Some(in.record.source)))
     }
-    sources(None) *> records(None) *> IO(clean)
+    sources(None) *> records(None) *> IO.defer {
+      if(clean && wanted!=checked) emit(Finding(Address.Inventories(wanted.count,checked.count),Moved))
+      else IO.unit
+    } *> IO(clean)
   }
 }
