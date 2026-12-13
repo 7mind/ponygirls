@@ -86,7 +86,8 @@ PGSERVICE=chronicle-ro psql -XAtc "SELECT name, setting FROM pg_settings WHERE n
     'log_parameter_max_length', 'log_parameter_max_length_on_error', 'log_min_error_statement') ORDER BY name"
 ```
 
-A module that logs statements itself (`auto_explain`, `pgaudit`) has settings of its own, which this does not show.
+A module that logs statements itself has settings of its own, which this does not show: `auto_explain` logs a
+statement's parameters in full unless its `auto_explain.log_parameter_max_length` says otherwise.
 
 ## What it measures
 **Stored form.** The probe measures one embedding space: the space of the profile that the reader's owner target
@@ -389,12 +390,14 @@ each of its queries is ranked from the sessions' side, and it ends where more th
 the budget aborts, rerun with a larger `--max-seconds` in a quiet hour rather than fewer queries.
 
 Measured on scratch, and of that cluster alone (2026-12-13: the archive of the on-demand check, about 135,000 pieces;
-PostgreSQL 18.7 and pgvector 0.8.7 on the development host beside other work, two runs of the check at a 1-minute load
-of about 40 and about 20; the vector table, 78 MB, in the buffer cache; the read-only role, `work_mem` 64 MB): the pass
-read 121,043 texts of 256 dimensions for 200 queries in 3.8 to 4.3 s, which is 0.16 to 0.18 µs a distance with the
-pieces of the texts that it kept; a baseline of 200 queries took 18 to 22 s in all (eight of its queries cross-checked)
-and an after run 14 to 17 s. No figure for a deployment is claimed: its texts, its cache and its load are its own, and
-no run of this probe has been made on a deployment's space of the form `text`.
+PostgreSQL 18.7 and pgvector 0.8.7 on the development host beside other work, at a 1-minute load of about 25; the
+vector table, 78 MB, in the buffer cache; the read-only role, `work_mem` 64 MB, its statements not logged; three
+baselines of 200 queries, none cross-checked): the pass read 121,043 texts of 256 dimensions in 3.6 to 3.7 s, which is
+0.15 µs a distance with the pieces of the texts that it kept, and a baseline took 9.5 to 10.1 s in all. The queries
+of the pass are bound to each block range's statement; with them in its text, as they were before, the same three
+baselines' passes took 3.8 to 4.0 s there, and a block range's plan was the same but for the scan that gives the
+queries. No figure for a deployment is claimed: its texts, its cache and its load are its own, and no run of this
+probe has been made on a deployment's space of the form `text`.
 
 ## The comparison rule (verbatim)
 **"a drop of the after-value below the baseline's 95 % interval at either k is a defect to fix"**
