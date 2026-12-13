@@ -212,7 +212,7 @@ AUTH_OVERRIDES=()
 print_usage() {
   cat <<'EOF'
 Usage:
-  yolo [FLAGS...] <claude|codex|pi|shell|cmd> [args...]
+  yolo [FLAGS...] <claude|codex|pi|agy|shell|cmd> [args...]
   yolo --list-profiles
   yolo --delete-profile NAME [--purge]
   yolo --copy-sessions AGENT:SRC:DST
@@ -683,13 +683,13 @@ if [[ $# -eq 0 ]]; then
   exit 2
 fi
 case "$1" in
-  claude|codex|pi|shell) ;;
+  claude|codex|pi|agy|shell) ;;
   cmd)
     if [[ $# -lt 2 ]]; then
       usage_error "cmd requires a program to run"
     fi
     ;;
-  *) usage_error "unknown command '$1' (expected claude, codex, pi, shell or cmd)" ;;
+  *) usage_error "unknown command '$1' (expected claude, codex, pi, agy, shell or cmd)" ;;
 esac
 
 # A declared profile (YOLO_PROFILE_CONFIG_JSON, keyed by profile name; the
@@ -1249,7 +1249,7 @@ SANDBOX_HOOKS_TMPFILE=""
 SANDBOX_HOOKS_PATH="/run/yolo-sandbox-prestart.sh"
 SELECTED_SANDBOX_HOOKS_JSON=""
 case "$SUBCMD" in
-  claude|codex|pi) SELECTED_SANDBOX_HOOKS_JSON="${YOLO_SANDBOX_HOOKS_JSON:-}" ;;
+  claude|codex|pi|agy) SELECTED_SANDBOX_HOOKS_JSON="${YOLO_SANDBOX_HOOKS_JSON:-}" ;;
   shell) SELECTED_SANDBOX_HOOKS_JSON="${YOLO_SHELL_HOOKS_JSON:-}" ;;
   cmd) SELECTED_SANDBOX_HOOKS_JSON="${YOLO_CMD_HOOKS_JSON:-}" ;;
 esac
@@ -1611,9 +1611,37 @@ add_pi_binds() {
   fi
 }
 
-# Bind every supported agent's config so that whichever tool is launched can
-# in turn drive any of the others (e.g. claude shelling out to codex/pi),
-# each scoped to the active $PROFILE.
+# Antigravity shares ~/.gemini with other Google applications. Grant CLI
+# state and customizations only for an agy launch, not for other subcommands.
+add_agy_binds() {
+  local gemini="$HOME/.gemini" xdg="$HOME/.config/antigravity"
+  if [[ -z "$PROFILE" ]]; then
+    (umask 077; mkdir -p "$gemini/antigravity-cli" "$gemini/config" "$xdg") || return 1
+    EXTRA_ARGS+=(--rw "$gemini/antigravity-cli" --rw "$gemini/config" --rw "$xdg"
+      --ro "$gemini/AGENTS.md" --ro "$gemini/GEMINI.md")
+    return
+  fi
+  local managed="${YOLO_AGY_MANAGED_ASSETS:-}" agent_dir base asset path
+  local assets=(AGENTS.md skills mcp_config.json)
+  agent_dir="$(profile_dir agy)"
+  base="$agent_dir/home"
+  for path in "${agent_dir%/*}" "$agent_dir" "$base" "$base/.gemini" "$base/.gemini/config" "$base/.config" "$base/.config/antigravity"; do
+    if [[ -L "$path" ]]; then
+      echo "Error: agy profile directory is a symlink: $path" >&2
+      return 1
+    fi
+  done
+  (umask 077; mkdir -p "$base/.gemini/config" "$base/.config/antigravity") || return 1
+  EXTRA_ARGS+=(--bind "$base/.gemini,$gemini" --bind "$base/.config/antigravity,$xdg")
+  for asset in "${assets[@]}"; do
+    [[ -n "$managed" && -e "$managed/$asset" ]] || continue
+    clear_reshare_leftovers "$base/.gemini/config" "$asset"
+    EXTRA_ARGS+=(--ro-bind "$managed/$asset,$gemini/config/$asset")
+  done
+}
+
+# Keep the established shared binds for the other three harnesses so they
+# can drive one another (e.g. claude shelling out to codex/pi).
 add_all_agent_binds() {
   add_claude_binds
   add_codex_binds
@@ -1687,7 +1715,7 @@ ensure_codex_config() {
 }
 
 # Host pre-start hooks. Run on the host (in $PWD), before the sandbox launches,
-# for agent subcommands only (claude/codex/pi; shell/cmd skip them). Configured
+# for agent subcommands only (shell/cmd skip them). Configured
 # via smind.hm.dev.llm.yolo.hooks.pre-start.host -> YOLO_PREHOOKS_JSON, a JSON
 # array of { command, tags, targets } objects; a hook is skipped if any of its tags is in
 # the --disable set or its targets exclude the selected subcommand.
@@ -1706,7 +1734,7 @@ run_prestart_hooks() {
 }
 
 case "$SUBCMD" in
-  claude|codex|pi) run_prestart_hooks ;;
+  claude|codex|pi|agy) run_prestart_hooks ;;
 esac
 
 # Credentials are composed after the host pre-start hooks, in both modes:
@@ -1852,6 +1880,15 @@ case "$SUBCMD" in
     [[ $COWBOY_RIDE -eq 0 ]] && _pi_prompt="$(compose_prompt pi)"
     [[ -n "$_pi_prompt" || $ANNOUNCE_MOUNTS -eq 1 ]] && pi_prompt_args+=(--append-system-prompt "$_pi_prompt")
     EXEC_CMD=(pi "${pi_prompt_args[@]}" "${CMD_ARGS[@]}")
+    ;;
+
+  agy)
+    add_agy_binds || exit 1
+    add_all_agent_binds
+    agy_env=("HOME=$HOME" "XDG_CONFIG_HOME=$HOME/.config")
+    # Set this after the sandbox hook and secret environment are loaded.
+    [[ -z "$PROFILE" ]] || agy_env+=(AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1)
+    EXEC_CMD=(env "${agy_env[@]}" agy "${CMD_ARGS[@]}")
     ;;
 
   shell)

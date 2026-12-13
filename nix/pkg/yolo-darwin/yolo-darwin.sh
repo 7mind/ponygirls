@@ -195,7 +195,7 @@ print_help() {
   cat <<'EOF'
 yolo — LLM tool launcher inside a macOS Seatbelt sandbox.
 
-Usage: yolo-darwin [FLAGS...] <claude|codex|pi|shell|cmd> [args...]
+Usage: yolo-darwin [FLAGS...] <claude|codex|pi|agy|shell|cmd> [args...]
        yolo-darwin --list-profiles
        yolo-darwin --delete-profile NAME [--purge]
        yolo-darwin --copy-sessions AGENT:SRC:DST
@@ -530,7 +530,7 @@ SUBCMD="$1"; shift
 CMD_ARGS=("$@")
 
 case "$SUBCMD" in
-  claude|codex|pi|shell) ;;
+  claude|codex|pi|agy|shell) ;;
   cmd)
     if [[ ${#CMD_ARGS[@]} -eq 0 ]]; then
       echo "Usage: yolo-darwin [flags...] cmd <program> [args...]" >&2
@@ -539,7 +539,7 @@ case "$SUBCMD" in
     ;;
   *)
     echo "Unknown tool: $SUBCMD" >&2
-    echo "Supported: claude, codex, pi, shell, cmd" >&2
+    echo "Supported: claude, codex, pi, agy, shell, cmd" >&2
     exit 1
     ;;
 esac
@@ -1205,6 +1205,32 @@ compose_credentials() {
   end_credential_section
 }
 
+prepare_agy_home() {
+  AGY_HOME="$HOME"
+  if [[ -n "$PROFILE" ]]; then
+    local managed="${YOLO_AGY_MANAGED_ASSETS:-}" agent_dir asset path
+    agent_dir="$(profile_dir agy)"
+    AGY_HOME="$agent_dir/home"
+    for path in "${agent_dir%/*}" "$agent_dir" "$AGY_HOME" "$AGY_HOME/.gemini" "$AGY_HOME/.gemini/config" "$AGY_HOME/.config" "$AGY_HOME/.config/antigravity"; do
+      if [[ -L "$path" ]]; then
+        echo "Error: agy profile directory is a symlink: $path" >&2
+        return 1
+      fi
+    done
+    (umask 077; mkdir -p "$AGY_HOME/.gemini/config" "$AGY_HOME/.config/antigravity") || return 1
+    for asset in AGENTS.md mcp_config.json skills; do
+      [[ -n "$managed" ]] || break
+      sync_profile_asset "$managed/$asset" "$AGY_HOME/.gemini/config/$asset" || return 1
+    done
+    CLI_PATH_GRANTS+=($'rw\t'"$AGY_HOME")
+  else
+    local gemini="$HOME/.gemini" xdg="$HOME/.config/antigravity"
+    (umask 077; mkdir -p "$gemini/antigravity-cli" "$gemini/config" "$xdg") || return 1
+    CLI_PATH_GRANTS+=($'rw\t'"$gemini/antigravity-cli" $'rw\t'"$gemini/config" $'rw\t'"$xdg")
+    BUILTIN_RO_PATHS+=("$gemini/AGENTS.md" "$gemini/GEMINI.md")
+  fi
+}
+
 yolo_exec_agent() {
   local subcmd="$1"; shift
   compose_credentials
@@ -1221,6 +1247,13 @@ yolo_exec_agent() {
     claude) agent_argv=(claude --permission-mode bypassPermissions --dangerously-skip-permissions --disallowed-tools AskUserQuestion) ;;
     codex)  agent_argv=(codex --dangerously-bypass-approvals-and-sandbox --search "${CODEX_LAUNCH_ARGS[@]}") ;;
     pi)     agent_argv=(pi) ;;
+    agy)
+      # Leave HOME real while Seatbelt is constructed, then redirect the
+      # CLI (not the sandbox launcher) and force profile-local Google OAuth.
+      local -a agy_env=("HOME=$AGY_HOME" "XDG_CONFIG_HOME=$AGY_HOME/.config")
+      [[ -z "$PROFILE" ]] || agy_env+=(AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1)
+      agent_argv=(/usr/bin/env "${agy_env[@]}" agy)
+      ;;
     shell)  agent_argv=("${SHELL:-/bin/sh}") ;;
     cmd)    agent_argv=() ;;
   esac
@@ -1241,7 +1274,7 @@ yolo_exec_agent() {
 
   local selected_sandbox_hooks_json=""
   case "$subcmd" in
-    claude|codex|pi) selected_sandbox_hooks_json="${YOLO_SANDBOX_HOOKS_JSON:-}" ;;
+    claude|codex|pi|agy) selected_sandbox_hooks_json="${YOLO_SANDBOX_HOOKS_JSON:-}" ;;
     shell) selected_sandbox_hooks_json="${YOLO_SHELL_HOOKS_JSON:-}" ;;
     cmd) selected_sandbox_hooks_json="${YOLO_CMD_HOOKS_JSON:-}" ;;
   esac
@@ -1332,9 +1365,10 @@ yolo_exec_agent() {
   return "$status"
 }
 
+if [[ "$SUBCMD" == agy ]]; then prepare_agy_home || exit 1; fi
 prepare_profile_assets
 case "$SUBCMD" in
-  claude|codex|pi) run_prestart_hooks ;;
+  claude|codex|pi|agy) run_prestart_hooks ;;
 esac
 
 case "$SUBCMD" in
@@ -1351,6 +1385,10 @@ case "$SUBCMD" in
 
   pi)
     yolo_exec_agent pi "${CMD_ARGS[@]}"
+    ;;
+
+  agy)
+    yolo_exec_agent agy "${CMD_ARGS[@]}"
     ;;
 
   shell)

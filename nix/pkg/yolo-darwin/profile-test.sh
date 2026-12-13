@@ -118,7 +118,7 @@ run_script --help
 assert_zero "--help exits zero" "$STATUS"
 run_script bogus
 assert_nonzero "unknown subcommand exits non-zero" "$STATUS"
-assert_contains "unknown subcommand lists supported tools" "$OUT" "claude, codex, pi, shell, cmd"
+assert_contains "unknown subcommand names the rejected tool" "$OUT" 'Unknown tool: bogus'
 run_script --profile .. cmd true
 assert_nonzero "invalid profile '..' exits non-zero" "$STATUS"
 assert_contains "invalid profile '..' reports charset error" "$OUT" "invalid profile name"
@@ -368,6 +368,42 @@ chmod +x \
   "$FAKE_BIN/prompt-sandbox" \
   "$FAKE_BIN/capture-sandbox" \
   "$FAKE_BIN/pi"
+
+# The launcher runs agy with its own HOME only after Seatbelt has been selected.
+AGY_MANAGED="$WORKDIR/agy-managed"
+AGY_RULE='fixture Antigravity rule'
+AGY_BACKING="$FAKE_HOME/.config/yolo/agy-fixture/agy/home"
+mkdir -p "$AGY_MANAGED" "$FAKE_HOME/.gemini/config"
+printf '%s\n' "$AGY_RULE" > "$AGY_MANAGED/AGENTS.md"
+printf '{}\n' > "$FAKE_HOME/.gemini/config/mcp_config.json"
+printf '%s\n' "#!$_bash_path" \
+  'printf "%s\n" "$HOME" "$XDG_CONFIG_HOME" "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-unset}" "$@"' \
+  > "$FAKE_BIN/agy"
+chmod +x "$FAKE_BIN/agy"
+run_agy() {
+  (cd "$PROJECT_DIR" && HOME="$FAKE_HOME" PATH="$FAKE_BIN:$PATH" \
+    YOLO_AGY_MANAGED_ASSETS="$AGY_MANAGED" YOLO_SANDBOX_EXEC="$FAKE_BIN/capture-sandbox" \
+    bash "$SCRIPT" --env "CAPTURE_PROFILE_FILE=$WORKDIR/agy-seatbelt" "$@" agy --model 'two words')
+}
+OUT="$(run_agy --profile agy-fixture --env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0)"
+assert_zero "named agy reaches the sandbox child" "$?"
+assert_eq "named agy gets its own HOME and file OAuth without changing argv" \
+  "$AGY_BACKING"$'\n'"$AGY_BACKING/.config"$'\n1\n--model\ntwo words' "$OUT"
+assert_eq "named agy receives the managed rule" "$AGY_RULE" "$(<"$AGY_BACKING/.gemini/config/AGENTS.md")"
+assert_nonzero "named agy does not import unmanaged native MCP settings" "$(test -e "$AGY_BACKING/.gemini/config/mcp_config.json"; echo $?)"
+assert_contains "named agy Seatbelt grants the selected home" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$AGY_BACKING\")"
+assert_contains "named agy Seatbelt masks the native Gemini tree" "$(<"$WORKDIR/agy-seatbelt")" '"HOME_DIR") "/.gemini"'
+OUT="$(run_agy)"
+assert_zero "default agy reaches the sandbox child" "$?"
+assert_eq "default agy keeps the real home and native credential selection" \
+  "$FAKE_HOME"$'\n'"$FAKE_HOME/.config"$'\nunset\n--model\ntwo words' "$OUT"
+assert_contains "default agy Seatbelt grants the CLI store" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$FAKE_HOME/.gemini/antigravity-cli\")"
+assert_not_contains "default agy Seatbelt does not grant all Gemini state" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$FAKE_HOME/.gemini\")"
+mkdir -p "$FAKE_HOME/.config/yolo/agy-link"
+ln -s "$AGY_BACKING" "$FAKE_HOME/.config/yolo/agy-link/agy"
+OUT="$(run_agy --profile agy-link 2>&1)"
+assert_nonzero "agy refuses a profile redirect" "$?"
+assert_not_contains "agy refuses a redirect before the child executes" "$OUT" 'two words'
 
 # ── custom system prompt ──
 PROMPT_JSON='[{"target":"claude","tags":[],"prompt":"claude only"},{"target":"*","tags":["gpu"],"prompt":"shared line"},{"target":"*","tags":["audio"],"prompt":"audio line"},{"target":"pi","tags":[],"prompt":"pi only"}]'
