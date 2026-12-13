@@ -99,6 +99,16 @@ private[clickhouse] object ClickHouseTransferFileExtentsRead {
     r -> (if (state.nonEmpty) ArchiveOrigin.Epoch(r.epoch) else ArchiveOrigin.Legacy(RevisionId(r.source, r.revision)))
   }
 
+  private def segment(k: Key, row: Row, latest: StoredRevision): StoredSegment = {
+    val seg = checked(k, Refusal.InvalidRecord)(SegRow.value(row))
+    val rawStage = ChronicleTables.SegmentTables.indexOf(ChronicleTables.Raw)
+    check(k, seg.source == latest.source && seg.epoch == latest.epoch && seg.number < latest.segments && SegRow.row(seg) == row &&
+      seg.stages(rawStage).isEmpty && seg.raw.map(_.file).distinct.size == seg.raw.size && seg.raw.forall { p =>
+        latest.files.lift(p.file).exists(f => p.offset >= 0L && p.offset <= f.bytes && p.bytes > 0L && p.bytes <= f.bytes - p.offset)
+      }, Refusal.InvalidDensity)
+    seg
+  }
+
   /** Joins the source-owned index, object points, the complete epoch's segment names and all buckets of the
     * selected file. The file prefix, unlike an enumerated list of occupied buckets, also sees extras after EOF.
     * Later native appends are checked against the latest retained cut of this epoch but never returned by an
@@ -124,7 +134,8 @@ private[clickhouse] object ClickHouseTransferFileExtentsRead {
     val file = r.files.lift(cut.file.file).getOrElse(refuse(k, Refusal.MissingLink))
     check(k, file.bytes >= 0, Refusal.InvalidDensity)
     check(k, file.bytes <= MaxFileBytes, Refusal.Limit)
-    val (latest, latestOrigin) = revs.reverseIterator.find(_._1.epoch == r.epoch).get
+    val epochs = revs.map { case cut @ (rev, _) => rev.epoch -> cut }.toMap
+    val (latest, latestOrigin) = epochs(r.epoch)
     val end = latest.files.lift(cut.file.file).getOrElse(refuse(k, Refusal.MissingLink))
     check(k, latestOrigin == origin && latest.segments >= r.segments && end.path == file.path && end.bytes >= file.bytes, Refusal.MissingLink)
 
@@ -138,30 +149,34 @@ private[clickhouse] object ClickHouseTransferFileExtentsRead {
       entry.id -> o
     }.toMap
     check(k, owners.keySet == indexed.toSet, Refusal.MissingLink)
-    val matching = owners.iterator.collect { case (id, o) if o.epoch == r.epoch && o.file == cut.file.file =>
-      (o.segment, o.start, o.length) -> (id, o)
-    }.toVector.groupMap(_._1)(_._2)
+    check(k, owners.valuesIterator.map(o => (o.epoch, o.segment, o.file)).toSet.size == owners.size, Refusal.InvalidDensity)
+    val (here, elsewhere) = owners.toVector.partition((_, o) => o.epoch == r.epoch && o.file == cut.file.file)
+    val matching = here.map { case pair @ (_, o) => (o.segment, o.start, o.length) -> pair }.toMap
+    // An owner prefix covers other files/epochs too. Do not ignore a posting unless it actually names
+    // a range in a retained segment there. Their file-proof censuses belong to their own cuts.
+    if (elsewhere.nonEmpty) {
+      val keys = elsewhere.map((_, o) => Seg.key(source, o.epoch, o.segment)).distinct.toList
+      val other = rows(v, k, Seg, keys, points = true).map(row => row.key -> row).toMap
+      elsewhere.foreach { (_, o) =>
+        val row = other.getOrElse(Seg.key(source, o.epoch, o.segment), refuse(k, Refusal.MissingLink))
+        val (retained, _) = epochs.getOrElse(o.epoch, refuse(k, Refusal.MissingLink))
+        check(k, segment(k, row, retained).raw.contains(RawRange(o.file, o.start, o.length)), Refusal.MissingLink)
+      }
+    }
 
     val segments = rows(v, k, Seg, List(Seg.prefix(source, r.epoch)))
     check(k, segments.size == latest.segments, Refusal.InvalidDensity)
-    val rawStage = ChronicleTables.SegmentTables.indexOf(ChronicleTables.Raw)
     var covered = 0L
     val named = segments.zipWithIndex.flatMap { (row, number) =>
-      val seg = checked(k, Refusal.InvalidRecord)(SegRow.value(row))
-      check(k, seg.source == source && seg.epoch == r.epoch && seg.number == number && SegRow.row(seg) == row &&
-        seg.stages(rawStage).isEmpty && seg.raw.map(_.file).distinct.size == seg.raw.size &&
-        seg.raw.forall(p => p.file >= 0 && p.file < latest.files.size && p.offset >= 0L && p.bytes > 0L && p.bytes <= Long.MaxValue - p.offset),
-        Refusal.InvalidDensity)
+      val seg = segment(k, row, latest)
+      check(k, seg.number == number, Refusal.InvalidDensity)
       seg.raw.find(_.file == cut.file.file).map { part =>
         check(k, part.offset == covered && part.bytes <= end.bytes - covered, Refusal.InvalidDensity)
         covered += part.bytes
-        matching.getOrElse((number, part.offset, part.bytes), Vector.empty) match {
-          case Vector(one) => one
-          case _ => refuse(extentKey(cut, part.offset), Refusal.MissingLink)
-        }
+        matching.getOrElse((number, part.offset, part.bytes), refuse(extentKey(cut, part.offset), Refusal.MissingLink))
       }
     }
-    check(k, covered == end.bytes && matching.valuesIterator.map(_.size).sum == named.size, Refusal.InvalidDensity)
+    check(k, covered == end.bytes && matching.size == named.size, Refusal.InvalidDensity)
     val selected = named.takeWhile(_._2.segment < r.segments)
     check(k, selected.lastOption.fold(0L)(_._2.end) == file.bytes, Refusal.InvalidDensity)
 
