@@ -717,8 +717,9 @@ def checked():
         # that statement's parameters.
         log.read('after the runs')
         mine = [(level, text) for _, role, level, text in log.lines if role == PROBE_ROLE]
-        telling = sorted({what for _, text in mine for what, found in (('a UUID', identifier.search(text)), ('a vector', vector.search(text))) if found})
-        check(f'no line of the {len(mine)} that the cluster\'s log has of the probe\'s runs holds a vector or a UUID: no statement has one in its text', mine and not telling, telling)
+        distance = re.compile(r'(?<![0-9.])[0-9]\.[0-9]{6,}')    # a number as PostgreSQL writes a distance: six decimal places or more
+        telling = sorted({what for _, text in mine for what, found in (('a UUID', identifier.search(text)), ('a vector', vector.search(text)), ('a distance', distance.search(text))) if found})
+        check(f'no line of the {len(mine)} that the cluster\'s log has of the probe\'s runs holds a vector, a distance or a UUID: no statement has one in its text', mine and not telling, telling)
         failed = [text for level, text in mine if level == 'STATEMENT' and '$1' in text]
         valued = [text[:100] for level, text in mine if level in ('CONTEXT', 'DETAIL') and re.search(r'\$\d+ = ', text)]
         check('a statement of the probe that failed with parameters bound to it is in the log without their values, under a role whose default is to log them',
