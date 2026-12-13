@@ -6,7 +6,7 @@ import chronicle.storage.transfer.Manifest.*
 import java.util.UUID
 import ponygirls.clickhouse.{EngineConfig, ReadView, WriteView}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, StagedManifest}
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestReverse, ClickHouseRetrieval, StagedManifest}
 
 private[clickhouse] final class ClickHouseTransferSearchPiecesPromotion(index: ClickHouseRetrieval, read: ClickHouseTransferSearchPiecesRead,
   config: EngineConfig) {
@@ -43,8 +43,9 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPromotion(index: C
       Some(if (i.pieceCount == 0) Seal else Append), Vector.empty)
   }
   def advance(v: ReadView, stage: StageView, i: Record.IndexInstallation, mode: ManifestMode.Vectors, a: J.Attempt,
-    token: RestoreToken, position: Bytes, slots: => Vector[Record.IndexPiece]): Promotion = {
-    val k = key(i); val s = offer(i, stage.binding, mode, a); val t = token.stage
+    open: ClickHouseManifestReverse.OpenStage, position: Bytes, slots: => Vector[Record.IndexPiece]): Promotion = {
+    val k = key(i); val s = offer(i, stage.binding, mode, a); val t = open.token
+    val token = RestoreToken(t)
     need(t.namespace == namespace && t.source == s.target.source && t.incarnation == s.target.incarnation && t.version == s.target.version,
       k, Refusal.ManifestMismatch)
     val status = index.reads(v).stageStatus(t)
@@ -73,6 +74,7 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPromotion(index: C
         Promotion(Vector.empty, (w, _) => ClickHouseRetrieval.joint(w) { j =>
           val r = j.view(index)
           val pin = r.restore(token)(auth, proof)
+          need(r.manifestHead(t.source).contains(ManifestHead(pin, open.descriptionRevision)), k, Refusal.ManifestMismatch)
           val settled = a.copy(description = Some(s.target.description), stage = Some(t), checked = i.pieceCount,
             receipt = Some(J.Receipt.Installed(pin)))
           ClickHousePiecesJournal.adopt(w, index, settled)

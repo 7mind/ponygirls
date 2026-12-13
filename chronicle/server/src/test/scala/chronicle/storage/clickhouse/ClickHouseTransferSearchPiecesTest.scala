@@ -19,7 +19,8 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
     val frozen = new FrozenMemory(t.id, authority)
     run(t.importer.reserve(frozen.admit(t.importer)))
     val identity = run(t.engine.read(_.get(ClickHouseTransferRows.State, ClickHouseTransferRows.RunKey))).get.body
-    println(s"authority-only base run identity: $identity")
+    // The identity from the unchanged f63b17126 formula for this authority-only entrance.
+    assertEquals(identity, "35537666010dadec1974415ac470250ab3986ce0d7b0c5a5410fb1beba49d1a5")
     assertEquals(run(target(f).importer.journal(frozen.reservation)), Progress.Initial)
   }}}
 
@@ -74,5 +75,29 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
     assertEquals(exported.pieces.map(_.components.map(java.lang.Double.doubleToRawLongBits)),
       slots.map(_.components.get.map(java.lang.Double.doubleToRawLongBits)))
     assertEquals(exported.pieces.map(_.chunkId), slots.map(_.chunk.id))
+  }}}
+  test("one slot beyond the indivisible restore is refused before reservation") { elapsed("over-limit preflight") { ClickHouseFixture { f =>
+    import chronicle.storage.transfer.*
+    import chronicle.storage.transfer.Manifest.*
+    val cfg = Engines.config(f.db, Engines.Units)
+    val t = new Target(f, f.engine(), Engines.Units, families = Vector(new ClickHouseTransferSearchPieces(deployment, true, cfg, batches)))
+    val id = java.util.UUID.randomUUID()
+    val g = java.util.UUID.randomUUID()
+    val p = chronicle.SearchUnits.profile(profile.preferred)
+    val d = Digest.hash(utf8("oversized restore fixture"))
+    val i = Record.IndexInstallation(index(id, g, s"$g.${d.hex}"), Incarnation.Initial.epoch, Some(p.id), Some(p.space.id),
+      Vector("owner"), Some("owner"), InstallationState.Installed, PieceLimit + 1, d, description(Header), None, LexicalRule.id,
+      Some(HeldVectorForm.Float32))
+    // Synthetic size boundary only: it is refused at the installation header before loading any parents or slots.
+    val frozen = new FrozenMemory(t.id, authority :+ i)
+    val view = new ExportView {
+      export frozen.{witness, requireUnchanged, fileWindow, page}
+      def validateClosure = requireUnchanged
+    }
+    val seal = run(ExportView.scan(view, batches))
+    val initial = run(TransferPairSupport.pristine(t.importer))
+    val error = refused(Refusal.Limit, Some(Kind.IndexInstallation))(run(t.importer.preflight(Reservation(frozen.frozen, seal.root), seal, view)))
+    assertEquals(error.range, Some(rangeOf(key(i))))
+    assertEquals(run(TransferPairSupport.pristine(t.importer)), initial)
   }}}
 }

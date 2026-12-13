@@ -41,10 +41,14 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private def tables(retained: Vector[Int]) = (ordinaryTables(retained) ++ families.flatMap(_.tables) ++ importTables).distinct
   require(tables(Vector.empty).map(_.name).distinct == tables(Vector.empty).map(_.name), "ambiguous import table")
   // Splitting a family changes its cursor format and hence its identity; never reopen an in-flight singleton as parts.
-  private val runIdentity = Digest.hash(utf8(s"${runBounds.records}:${runBounds.bytes}:" + families.map { f =>
-    val format = if (ClickHouseTransferParts.tagBytes(f) == 0) "" else ":parts"
-    s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}$format"
-  }.mkString("/"))).hex
+  private val runIdentity = {
+    val legacy = Digest.hash(utf8(s"${runBounds.records}:${runBounds.bytes}:" + families.map { f =>
+      val format = if (ClickHouseTransferParts.tagBytes(f) == 0) "" else ":parts"
+      s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}$format"
+    }.mkString("/")))
+    val defaults = families.flatMap(ClickHouseTransferParts.partsOf).collect { case p: ClickHouseTransferSearchPieces => p.indexingDefault }
+    if (defaults.isEmpty) legacy.hex else Digest.hash(utf8("chronicle-transfer-pieces-indexing-default-v1:") ++ legacy.bytes ++ utf8(defaults.mkString(","))).hex
+  }
   private def runRow(r: Reservation, retained: Vector[Int]): Row = {
     val widths = retained.map(_.toString)
     val binding = Digest.hash(utf8(r.binding.hex + ":" + widths.mkString(","))).hex
