@@ -84,15 +84,15 @@ final class ClickHouseEmbeddingStandingTest extends EmbeddingStandingContract(Cl
     assertEquals(intercept[DomainError](roomy.status("a", kept.sessionId)).code, "not-found")
   }}
 
-  test("status tells a reader without access the same of an existing private head and of an unused id at a read bound below a source row") { ClickHouseFixture { fixture =>
+  test("status tells a reader without access the same of an existing private head and of an unused id with an allowance below a source row") { ClickHouseFixture { fixture =>
     import ArchiveStateFixtures.{question, revision, source}
     val config = Fixtures.config()
     val setup = fixture.storage(fixture.engine(), config)
     setup.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
     val kept = setup.ingest("b", revision(source(), 0, question))
 
-    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 1024))
-    val standing = port(fixture.storage(engine, config, limits), config)
+    // The engine takes no answer bound below 4 096 bytes, so the allowance is the one that is set small.
+    val standing = port(setup, config, 1024)
     val absent = answer(standing, "a", UUID.randomUUID())
     assertEquals(answer(standing, "a", kept.sessionId), absent)
     // The bound must bite: with a normal one both are the plain not-found.
