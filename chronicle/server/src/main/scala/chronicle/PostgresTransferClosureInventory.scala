@@ -324,7 +324,7 @@ private[chronicle] object PostgresTransferClosureInventory {
     val table = s.table(SpaceTable)
     Sql.exec(s.connection,s"LOCK TABLE ONLY $table IN ACCESS SHARE MODE")
     requireOrders(s,Vector(spaceOrder))
-    check(Sql.one(s.connection,"""SELECT attnotnull=? AND atttypid='pg_catalog.text'::pg_catalog.regtype
+    check(Sql.one(s.connection,"""SELECT attnotnull AND atttypid='pg_catalog.text'::pg_catalog.regtype
       FROM pg_catalog.pg_attribute WHERE attrelid=?::pg_catalog.regclass AND attname='id' AND NOT attisdropped""",table)
       (_.getBoolean(1)).contains(true))
     val q = spaceRange(table,after,suffix)
