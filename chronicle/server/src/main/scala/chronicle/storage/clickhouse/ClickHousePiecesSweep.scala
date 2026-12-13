@@ -1,27 +1,51 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.IO
-import chronicle.{PiecesSweep, ProblemRows, StagedPhase, Wire}
+import chronicle.{PiecesSweep, ProblemRows, StagedPhase, StorageFailure, StorageFailureClass, Wire}
+import logstage.IzLogger
+import scala.util.control.NonFatal
 import chronicle.PiecesPreparationJournal.{Attempt, Origin}
 import chronicle.api.JobState
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.clickhouse.ReadView
 
-/** One retained walk in the process owning the dark store. The frontier is a hint, not a durable cursor:
-  * restart from the beginning and reach later live/ended keys only if the process survives enough passes. */
-private[clickhouse] final class ClickHousePiecesSweep(storage: ClickHouseStorage, units: ClickHouseSearchUnits) {
+/** One retained walk in the process owning the dark store. The outer positions only schedule work;
+  * a notice's inner positions advance in the same committed block as their journal changes. */
+private[clickhouse] final class ClickHousePiecesSweep(storage: ClickHouseStorage, units: ClickHouseSearchUnits, budget: Int, logger: IzLogger) {
   import ClickHousePiecesSweep.*
   import ClickHousePiecesSweepJournal.Pointer
 
+  def this(storage: ClickHouseStorage, units: ClickHouseSearchUnits) = this(storage, units, PiecesSweep.attemptsPerPass, IzLogger())
+
+  require(budget > 0 && budget <= PiecesSweep.attemptsPerPass)
   private val running = new AtomicBoolean
+  private val notices = new ClickHousePiecesSweepNotices.Lane(storage, units, budget, logger)
   private var frontier = Option.empty[Pointer]
 
   def run: IO[Unit] = IO.blocking(pass())
 
   def pass(): Unit = if (running.compareAndSet(false, true)) {
+    var failure = Option.empty[Throwable]
+    def phase(run: => Unit): Unit = try run catch {
+      case NonFatal(error) => failure match {
+        case None => failure = Some(error)
+        case Some(first) if first ne error => first.addSuppressed(error)
+        case _ => ()
+      }
+    }
+    try {
+      phase(openPass())
+      phase(notices.receiptPass())
+      phase(notices.anchorPass())
+      failure.foreach(throw _)
+    } finally running.set(false)
+  } else logger.info("pieces sweep: busy=1")
+
+  private def openPass(): Unit = {
     val initial = frontier
-    var remaining = PiecesSweep.attemptsPerPass
+    var remaining = budget
+    var examined, retired, removed, busy, refused = 0
     def scan(after: Option[Pointer], through: Option[Pointer]): Unit = if (remaining > 0) {
       val page = storage.reading(ClickHousePiecesSweepJournal.seek(_, after, through, remaining))
       page.foreach { p =>
@@ -29,24 +53,47 @@ private[clickhouse] final class ClickHousePiecesSweep(storage: ClickHouseStorage
         // is discovered again. A failed seek has no position and leaves the frontier unchanged.
         frontier = Some(p)
         remaining -= 1
-        examine(p)
+        try examine(p).foreach { result =>
+          examined += 1
+          result match {
+            case PiecesSweep.Result.Settled(true) => removed += 1
+            case PiecesSweep.Result.Settled(false) => retired += 1
+            case PiecesSweep.Result.Busy => busy += 1
+            case PiecesSweep.Result.Unchanged => ()
+          }
+        } catch {
+          case error if StorageFailure.classOf(error).contains(StorageFailureClass.ConflictWithWriter) => busy += 1
+          case error if StorageFailure.classOf(error).contains(StorageFailureClass.OutcomeUnknown) =>
+            val unknown = StorageFailureClass.OutcomeUnknown
+            logger.info(s"pieces sweep: $SettleUnit unresolved session=${p.session} class=$unknown")
+            throw error
+          case NonFatal(error) =>
+            refused += 1
+            val failure = StorageFailure.classOf(error).fold(error.getClass.getSimpleName)(_.toString)
+            logger.info(s"pieces sweep: $SettleUnit refused session=${p.session} class=$failure")
+            throw error
+        }
       }
     }
     try {
       scan(initial, None)
       if (initial.nonEmpty) scan(None, initial)
-    } finally running.set(false)
+    } finally if (retired > 0 || removed > 0 || busy > 0 || refused > 0) {
+      logger.info(s"pieces sweep: $SettleUnit examined=$examined retired=$retired removed=$removed busy=$busy refused=$refused")
+    }
   }
 
-  // An unknown outcome escapes as unknown. Do not retry on the strength of an unchanged snapshot:
-  // the old block may still land. Later passes discover work anew under the writer's guards.
-  private def examine(selected: Pointer): Unit = try {
+  // Unknown escapes as unknown. Do not retry on the strength of an unchanged snapshot.
+  private def examine(selected: Pointer): Option[PiecesSweep.Result] = try {
     storage.unit(SettleUnit) { raw =>
       units.writeJoinedOn(raw) { (view, pieces) => view.required {
         val journal = new ClickHousePiecesSweepJournal.Writing(view)
-        journal.open(selected).foreach { a =>
-          PiecesSweep.examine(a, journal.latest(a.key), pieces, continues(view, a), a.stage.exists(journal.isReplacement(a, _))) {
-            (last, anchor) => journal.settle(a, last, anchor)
+        journal.open(selected).map { a =>
+          lazy val source = view.get(ChronicleKinds.Src.name, ChronicleKinds.Src.key(a.key.session)).map(SrcRow.value)
+          PiecesSweep.examine(a, journal.latest(a.key), pieces, continues(view, a, source), a.stage.exists(journal.isReplacement(a, _))) {
+            (last, anchor) =>
+              journal.settle(a, last, anchor)
+              if (last) ClickHousePiecesSweepNotices.retired(view, a, source)
           }
         }
       } }
@@ -57,7 +104,7 @@ private[clickhouse] final class ClickHousePiecesSweep(storage: ClickHouseStorage
 }
 
 private[clickhouse] object ClickHousePiecesSweep {
-  import ChronicleKinds.{Gen, Job, LVer, SGen, Src}
+  import ChronicleKinds.{Gen, Job, LVer, SGen}
   import ClickHousePublicationPiecesRows.{Revision, Work, revision}
 
   val SettleUnit = "sweepPiecesAttempt"
@@ -65,10 +112,10 @@ private[clickhouse] object ClickHousePiecesSweep {
   /** Source, job, staging, generation, parent and lineage version are all exact native keys; revision reads
     * use the full revision key prefix and project only the immutable binding and parent-cut coordinates.
     * Compare terminal legacy evidence just as candidateState does, without a lease or Manifest-head test. */
-  private def continues(view: ReadView, a: Attempt): Boolean = {
+  private def continues(view: ReadView, a: Attempt, current: Option[StoredSource]): Boolean = {
     val b = a.binding
     val k = a.key
-    view.get(Src.name, Src.key(k.session)).map(SrcRow.value).exists { source =>
+    current.exists { source =>
       source.id == k.session && source.owner == b.owner && !source.tombstone && (b.origin match {
         case Origin.PublishedFill => source.published.exists(_.generation == k.candidate)
         case origin: Origin.Claimed =>

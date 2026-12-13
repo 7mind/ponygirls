@@ -9,7 +9,7 @@ import logstage.IzLogger
 /** Retained by the joined assembly. One permit covers the sweep, both namespace turns, and their readback. */
 private[clickhouse] final class ClickHousePiecesUpkeep(storage: ClickHouseStorage, units: ClickHouseSearchUnits,
     settings: ClickHousePiecesUpkeep.Settings) {
-  private val sweep = new ClickHousePiecesSweep(storage, units)
+  private val sweep = new ClickHousePiecesSweep(storage, units, PiecesSweep.attemptsPerPass, settings.logger)
   private val lane = new ClickHousePiecesCollection(storage)
   private val running = new AtomicBoolean(false)
 

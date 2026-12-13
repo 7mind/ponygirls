@@ -453,9 +453,14 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
         continue(Option.when(Publication.whole(whole) && preparation != Publication.Preparation.Refused)(whole), completion =>
           leased(false)(unit(Units.PublishSwitch) { view =>
             val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
-            val (found, read, ranges) = standing(view, claim, selected ++ prior, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
-            Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
-              ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size), completion)
+            val spans = (Vector(TagCounts.page(GCount, whole.generation)) ++ target) :+ ClickHousePiecesSweepNotices.historyProbe(claim.sessionId)
+            val (found, read, ranges) = standing(view, claim, selected ++ prior, spans)
+            val switched = Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
+              ranges.slice(1, spans.size - 1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size), completion)
+            if (switched && ranges.last.nonEmpty) found.source.flatMap(_.published).foreach { previous =>
+              ClickHousePiecesSweepNotices.replaced(view, chronicle.PiecesPreparationJournal.Key(claim.sessionId, previous.generation))
+            }
+            switched
           }))
     }
   } catch { case _: Publication.Stale => false }
