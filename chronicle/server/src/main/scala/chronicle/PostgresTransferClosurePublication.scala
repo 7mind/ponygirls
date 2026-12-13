@@ -226,7 +226,9 @@ private[chronicle] object PostgresTransferClosurePublication {
       val i = r.getInt(1)
       val facts = Option.when(r.getBoolean(2)) {
         val ordinal = long(r,5)
-        val passage = ordinal.map(o => OpenPassage(narrow(o),long(r,6).getOrElse(fail(Refusal.InvalidInterval)),long(r,7).getOrElse(fail(Refusal.InvalidInterval))))
+        // Parsed whether or not an open passage is named: a malformed value is refused wherever it is selected.
+        val spanCount = long(r,6); val pieceCount = long(r,7)
+        val passage = ordinal.map(o => OpenPassage(narrow(o),spanCount.getOrElse(fail(Refusal.InvalidInterval)),pieceCount.getOrElse(fail(Refusal.InvalidInterval))))
         // The list is a JSON array of whole numbers, or absent.
         val first = Option(r.getString(9)).map { text =>
           io.circe.parser.parse(text).toOption.flatMap(_.asArray).getOrElse(fail(Refusal.InvalidInterval))
@@ -716,12 +718,14 @@ private[chronicle] object PostgresTransferClosurePublication {
       need(nChunks == 1 && chunk.nonEmpty,Refusal.InvalidDensity,kind)
       need(gen == d.origin && ordinal.contains(o),Refusal.MissingLink,kind)
       need(nLinks == 1 && linkChunk == chunk,Refusal.MissingLink,Kind.PieceLink)
+      // The linked passage's stored count is parsed on every plan: a flat stage's passage headers are carried as stored,
+      // but a value that is not a whole number is a malformed record wherever the closure selects it.
+      val count = headerCount.map(whole(_,Refusal.InvalidRecord,Kind.Passage))
       plan.starts.foreach { _ =>
         // The link's passage is the one whose cumulative stored pieceCount range holds the piece. A link of an origin that
         // has no passage names none.
         val origin = bound.getOrElse(fail(Refusal.MissingLink,Kind.PieceLink))
         val (first,starts) = (origin.first,origin.starts.getOrElse(fail(Refusal.MissingLink,Kind.PieceLink)))
-        val count = headerCount.map(whole(_,Refusal.InvalidRecord,Kind.Passage))
         need(linkPassage.exists(q => q >= first && q-first < starts.size && starts(q-first) <= o && count.exists(c => o < starts(q-first)+c)),Refusal.MissingLink,Kind.PieceLink)
       }
       need(shaped && key != null,Refusal.InvalidRecord,kind)

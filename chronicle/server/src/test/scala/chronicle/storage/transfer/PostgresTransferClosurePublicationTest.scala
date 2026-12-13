@@ -415,6 +415,43 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     }
   }
 
+  /** A current flat stage, as a release before 028 left one: a generation without lineage or version, its stage row bound
+    * to its job's live run, the job queued, and the source not pointing at it. Built from a product history by raw writes. */
+  private def flatStage(c: Connection, h: History): Unit = {
+    Sql.exec(c,"UPDATE ch_generations SET lineage=NULL,lineage_version=NULL WHERE id=?",h.lineage)
+    Sql.exec(c,"DELETE FROM ch_lineage_segments WHERE lineage=?",h.lineage)
+    Sql.exec(c,"DELETE FROM ch_generation_lineage WHERE generation=?",h.lineage)
+    Sql.exec(c,"DELETE FROM ch_lineage_tags WHERE lineage=?",h.lineage)
+    assertEquals(Sql.exec(c,"UPDATE ch_sources SET published=NULL WHERE id=?",h.session),1)
+    val (job,run) = Sql.one(c,"SELECT id,run_id FROM ch_jobs WHERE session_id=?",h.session)(r => (r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID]))).get
+    assertEquals(Sql.exec(c,"UPDATE ch_jobs SET state='Queued' WHERE id=?",job),1)
+    assertEquals(Sql.exec(c,"UPDATE ch_generations SET run_id=? WHERE id=?",run,h.lineage),1)
+    Sql.exec(c,"INSERT INTO ch_staged_generations(generation,job_id,run_id,phase,resume) VALUES(?,?,?,'Passages','{\"step\":0}'::jsonb)",h.lineage,job,run); ()
+  }
+
+  test("a current flat stage closes, and one whose linked passage stores its piece count as text is a malformed record") {
+    owned { f =>
+      f.db.initialize()
+      val h = history(f.db,f.config,new PostgresArchive(f.db,f.config),1)
+      f.db.transaction(flatStage(_,h))
+      assertEquals(verdict(f.db),Right(()),observed)
+    }
+    refuses(Refusal.InvalidRecord,versions = 1) { (c,h) =>
+      flatStage(c,h)
+      assertEquals(Sql.exec(c,"""UPDATE ch_problem_passages SET value=jsonb_set(value,'{pieceCount}','"x"') WHERE generation=? AND ordinal=0""",h.lineage),1)
+    }
+  }
+
+  test("an unactivated lineage root whose search rows carry the NULL ordinals of a release before 028 closes: the flat ordinal rule applies") {
+    unactivated(superseded = false) { (f,h) =>
+      // That release wrote a root's search rows without the slot a lineage release stores: the existing flat case above
+      // ("the NULLs of an interrupted upgrade") and PostgresHeldPiecesProofTest (`ties`, the unactivated root's NULL ordinal)
+      // plant it the same way. A versioned rule would refuse every such row InvalidPosting.
+      assert(f.db.transaction(c => Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=NULL WHERE generation=?",h.lineage)) > 0)
+      assertEquals(verdict(f.db),Right(()),observed)
+    }
+  }
+
   test("the lineage seek, the interval read and the search page are index range scans at early, late and final cuts") {
     owned { f =>
       f.db.initialize()
