@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.{Claim, PiecesPreparationJournal, PiecesSwitch, PublicationParent, PublicationPieces}
+import chronicle.PiecesSweep.PruneKey
 import chronicle.api.JobState
 import ponygirls.mongodb.WriteUnit
 
@@ -26,6 +27,9 @@ private[mongodb] final class MongoPiecesSwitch(storage: ClaimUnits, search: Mong
                   MongoPiecesPreparation.live(storage, unit, claim, call)
                 }
               })
+              source.published.foreach { old =>
+                MongoPiecesSweepNotices.enqueue(native, PruneKey(source.id, Some(old.generation)))
+              }
             }
           }, () => hooks.beforeComplete(unit))
       }

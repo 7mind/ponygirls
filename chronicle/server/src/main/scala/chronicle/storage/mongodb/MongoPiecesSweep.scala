@@ -8,14 +8,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import logstage.IzLogger
 import ponygirls.mongodb.ReadUnit
 
-/** A bounded open-attempt walk. Its frontier is only an in-process hint: after a restart the ordered walk starts
-  * at the beginning, and only committed journal state determines whether an attempt can be swept again. */
+/** Independent bounded walks for obsolete journal records and open attempts. The open frontier is an in-process
+  * hint: after a restart only committed journal state determines whether an attempt can be swept again. */
 private[mongodb] final class MongoPiecesSweep(storage: MongoStorage, budget: Int = PiecesSweep.attemptsPerPass) {
   import MongoPiecesSweep.*
   import PiecesSweep.{PortRefused, Position, Result, Selected}
 
   require(budget > 0 && budget <= PiecesSweep.attemptsPerPass)
   private val search = storage.searchUnits.getOrElse(throw new NotBuilt("pieces sweep without joined search", None))
+  private val notices = new MongoPiecesSweepNotices.Lane(storage, search, budget)
   private val running = new AtomicBoolean
   private var cursor = Option.empty[Position]
 
@@ -46,6 +47,7 @@ private[mongodb] final class MongoPiecesSweep(storage: MongoStorage, budget: Int
       !busy && page.size < remaining
     }
     try {
+      notices.pass(logger)
       if (scan(start, None) && start.nonEmpty) scan(None, start)
       ()
     } catch {
@@ -68,7 +70,9 @@ private[mongodb] final class MongoPiecesSweep(storage: MongoStorage, budget: Int
         val journal = new MongoPiecesSweepJournal.Writing(native)
         journal.open(selected).fold[Result](Result.Unchanged) { a =>
           PiecesSweep.examine(a, journal.latest(a.key), pieces, continues(unit, a), a.stage.exists(journal.isReplacement(a, _))) {
-            (last, anchor) => journal.settle(a, last, anchor)
+            (last, anchor) =>
+              journal.settle(a, last, anchor)
+              if (last && !anchor) MongoPiecesSweepNotices.retired(unit, native, a)
           }
         }
       }
@@ -82,7 +86,7 @@ private[mongodb] final class MongoPiecesSweep(storage: MongoStorage, budget: Int
 private[mongodb] object MongoPiecesSweep {
   val SettleUnit = "sweepPiecesAttempt"
 
-  private def conflict(error: Throwable): Boolean = error.getSuppressed.isEmpty &&
+  def conflict(error: Throwable): Boolean = error.getSuppressed.isEmpty &&
     StorageFailure.classOf(error).contains(StorageFailureClass.ConflictWithWriter)
 
   private def continues(unit: ReadUnit, a: Attempt): Boolean = {

@@ -31,11 +31,9 @@ private[mongodb] object Catalogue {
     * stays, and the next call uses it. */
   def ensure(direct: Direct): Unit = all.foreach(collection => direct.ensure(collection.name, collection.indexes))
 
-  /** Dark joined startup also owns the preparation journal; bare startup does not create it. */
-  def ensureJoined(direct: Direct): Unit = {
-    val journal = MongoPiecesJournalDocs.collection
-    direct.ensure(journal.name, journal.indexes)
-  }
+  /** Dark joined startup owns the preparation journal and its notice queue; bare startup creates neither. */
+  def ensureJoined(direct: Direct): Unit =
+    Vector(MongoPiecesJournalDocs.collection, MongoPiecesSweepNotices.collection).foreach(c => direct.ensure(c.name, c.indexes))
 
   /** Compare physical facts without ensuring anything. A layout row alone is not a complete bare catalogue. */
   def requireBare(observed: MongoInventory.Database): Unit = {
