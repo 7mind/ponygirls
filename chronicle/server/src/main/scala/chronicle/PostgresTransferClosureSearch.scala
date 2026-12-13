@@ -30,13 +30,13 @@ private[chronicle] object PostgresTransferClosureSearch {
     *    stage: then the child's own registry row (installed flag, same token) is the only stored fact that tells it
     *    from abandoned scratch, and a child that declares another installed predecessor whose stage was collected is
     *    not detected. The child's own ranges, parts and pieces are still proved in every case;
-    *  - LIMIT, refused in every epoch: a carried append whose donor is no longer whole. A source whose stage carries
-    *    an append of a donor that its stage chain already collected (stage or range gone) is accepted only while the
-    *    donor's registry row still names exactly that donor and the child was installed. After a purge the cleanup
-    *    of the ended epoch runs apart (the Manifest collector retires stages and removes registry rows turn by turn),
-    *    so a frozen source in that window, or one whose donor row is gone or names another token, is refused
-    *    `MissingLink`; a transfer erases and drains nothing. Lift: let the source finish its Manifest collection
-    *    (its queue empty) before it is frozen, then freeze and transfer again.
+    *  - LIMIT, the same in every epoch (an ended one included): a carried append whose donor is no longer whole is
+    *    refused `MissingLink`. That is a source whose stored carried append names a donor whose stage is gone and
+    *    whose registry row is gone or names another token, or whose stage survives without the range that proves the
+    *    offset. A purge leaves exactly that state for a while: the Manifest collector then retires the stages and
+    *    deletes the registry rows turn by turn, so a retired child can keep its receipted appends after its donor's
+    *    row is deleted. A transfer erases and drains nothing; the source finishes its Manifest collection (its queue
+    *    empty) before it is frozen, and then the closure accepts it.
     * The part set is capped at `MaxParts` distinct parts a namespace; the second form takes a smaller cap. */
   def check(fence: PostgresTransferFence, frozen: Frozen, prepared: PostgresTransferPreparation, root: Option[RootBorrow],
     bounds: Bounds, catalog: IndexProfileCatalog, defaultIndexing: Boolean): IO[Unit] =

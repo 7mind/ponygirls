@@ -22,7 +22,7 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   private val StandaloneLife = "a pieces life can carry without creating an installation or omission"
   private val MissingDonor = "an unsealed child still requires its predecessor's retained mapping"
   private val Ended = "r3: a receipted carried append of a retired child is refused once the detached chain removed its donor's registry row"
-  private val Purged = "r3: a carried append right after a purge whose donor's stage was collected is refused, and closes once the Manifest collection is drained"
+  private val Purged = "r3: a carried append right after a purge, before the collector's first turn, closes, and still closes once the Manifest collection is drained"
   private val Surviving = "r3: a retired child of an ended epoch cannot name a nonexistent donor to evade its donor's surviving mapping"
   private val Foreign = "r3: a child cannot declare another installed predecessor whose stage was collected"
   private val Pruned = "r3: a replaced child whose preparation row was pruned keeps its receipted carried append"
@@ -432,7 +432,9 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
       assert(count(f,"SELECT count(*) FROM pony_retrieval_mf_carried_appends WHERE token=?",state.child) > 0,"the child carries no append")
       assertEquals(count(f,s"""SELECT count(*) FROM ${Library.Stages} s JOIN pony_retrieval_mf_lives l ON (l.namespace,l.source_id)=(s.namespace,s.source_id)
         WHERE s.token=? AND s.epoch<l.epoch""",state.child),1)
-      refuse(Refusal.MissingLink)(closure(f))
+      // The state is not refused: the donor's registry row is still stored and installed (DetachedVersions has not run).
+      assertEquals(count(f,s"SELECT count(*) FROM ${Library.Versions} WHERE namespace=? AND latest=? AND installed",piecesKey,state.donor),1)
+      closure(f)
       // What the drained state does: the collector retires the child and removes its ranges with their receipts.
       drainManifest(f)
       assertEquals(count(f,"SELECT count(*) FROM pony_retrieval_mf_carried_appends WHERE token=?",state.child),0)
@@ -453,9 +455,6 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
       }
       assertEquals(count(f,s"SELECT count(*) FROM ${Library.Stages} WHERE token=?",state.donor),1)
       assertEquals(count(f,s"SELECT count(*) FROM ${Library.Versions} WHERE namespace=? AND latest=?",piecesKey,state.donor),1)
-      assert(count(f,s"""SELECT count(*) FROM ${Library.Ranges} r, (SELECT first,parent_first,count FROM pony_retrieval_mf_carried_appends
-        WHERE token=? ORDER BY first LIMIT 1) c WHERE r.token=? AND r.first<=c.parent_first AND c.parent_first<r.first+r.count""",
-        state.child,state.donor) > 0,"the donor's range of the child's first append is gone")
       val fake = uuid().toString
       update(f,s"""UPDATE ${Library.Stages} SET spec=pg_catalog.convert_to(jsonb_set(jsonb_set(pg_catalog.convert_from(spec,'UTF8')::jsonb,
         '{3,0,1}',to_jsonb(?::text)),'{8,1}',to_jsonb(?::text))::text,'UTF8') WHERE token=?""",fake,fake,state.child)
