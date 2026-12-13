@@ -354,10 +354,12 @@ final class ClickHouseSearchVerifyTest extends munit.FunSuite with ClickHouseCon
       val reading = new ClickHouseSearchVerify(f.storage(engine, config), catalog)
       val inspected = w.ingest()
       val before = state(f)
+      val sent = wire.answers.size
       val start = System.nanoTime()
       val observed = run(reading, sample = false, IO.unit)
+      val answers = wire.answers.drop(sent)
       println(s"ordinary ClickHouse verify: ${prefix.size + tail.size} native edges, preflight + both namespaces: " +
-        s"${(System.nanoTime() - start) / 1000000L} ms; ${wire.answers.size} statements, peak ${wire.answers.map(_._2).max} reply bytes")
+        s"${(System.nanoTime() - start) / 1000000L} ms; ${answers.size} statements, peak ${answers.map(_._2).max} reply bytes")
       findings(observed)
       assertEquals(observed.count("examined"), 1L)
       assertEquals(reading.read(_.source(inspected).map(_.id)), Some(inspected))
