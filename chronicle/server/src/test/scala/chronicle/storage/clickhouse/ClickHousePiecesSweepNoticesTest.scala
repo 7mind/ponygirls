@@ -184,7 +184,7 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     assertEquals(w.seen(old).point, pin)
   }
 
-  check("a detached anchor needs a notice; pruning a returning claim preserves its latest ordinal") { f =>
+  check("pruning a detached returning claim preserves its latest ordinal") { f =>
     val engine = f.engine()
     val gate = new UnitGate
     val w = new World(f, engine, gate)
@@ -192,7 +192,10 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     val a = w.claim(first)
     assert(w.storage.publishProblems(a, work(w, a)))
     val old = w.key(a.sessionId)
+    assertEquals(w.fill(old), PiecesFill.Outcome.Installed)
     val switch = w.claim(w.request(2, Some(first.source), a.revision, "next"))
+    assert(w.storage.publishProblems(switch, work(w, switch)))
+    val predecessor = w.key(switch.sessionId)
     val returning = w.claim(w.request(3, Some(first.source), switch.revision, "returning"))
     val stagedKey = SGenRow.key(returning.jobId, returning.runId)
     def staging = w.storage.reading(v => SGenRow.value(v.get(ChronicleKinds.SGen.name, stagedKey).get))
@@ -205,15 +208,14 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     val joined = joinedOn(w, engine, UnitSeam.none, f.limits)
     def make() = new ClickHousePiecesSweep(joined, joined.searchUnits.get, 1, ClickHouseSweepFixture.silent)
     val anchor = ClickHouseSweepFixture.sealedAttempt(joined, key, 1,
-      i => claimed(returning, ClickHousePiecesSwitch.basis(Some(old.candidate), staged), 1, Some(i)), None)
-    w.storage.writing(_.put(SGenRow.row(staged.copy(invalidations = Math.incrementExact(staged.invalidations)))))
-    val sweep = make()
-    sweep.pass()
-    assertEquals(w.seen(key).history, Vector(anchor.retired(true)))
-    w.units.write((_, pieces, _) => pieces.purgeManifest(key.session.toString, anchor.stage.get.incarnation))
-    sweep.pass()
-    assertEquals(w.seen(key).history, Vector(anchor.retired(true)))
-    assert(w.storage.publishProblems(switch, work(w, switch)))
+      i => claimed(returning, ClickHousePiecesSwitch.basis(Some(predecessor.candidate), staged), 1, Some(i)), None)
+    val token = anchor.stage.get
+    // Park the same generation for a later attempt, with a retired but still named replacement.
+    w.units.writeJoined { (view, _, pieces, _) =>
+      pieces.abandonStage(token)
+      new ClickHousePiecesSweepJournal.Writing(view).settle(anchor, last = true, anchor = true)
+    }
+    w.units.write((_, pieces, _) => pieces.purgeManifest(key.session.toString, token.incarnation))
     val state = w.seen(key).point
     make().pass()
     assertEquals(w.seen(key).history, Vector(anchor.retired(false)))
@@ -364,9 +366,11 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     assertEquals(noticeRow(w.storage, harmless), None)
     assertEquals(w.seen(liveAnchor.key).history, Vector(liveAnchor.retired(true)))
 
+    move(other)
+    sweep.pass()
+    assertEquals(w.seen(detached.key).history, Vector(detached.retired(true)))
     replace(moving, rev + 1)
     assert(noticeRow(w.storage, ClickHousePiecesSweepNotices.Subject.Candidate(current)).nonEmpty)
-    move(other)
     replace(waiting, otherRev)
     (1 to 2).foreach { _ => move(first); sweep.pass() }
     assertEquals(w.seen(detached.key).history, Vector(detached.retired(false)))
