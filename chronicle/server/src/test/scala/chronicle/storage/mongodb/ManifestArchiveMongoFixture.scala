@@ -98,7 +98,17 @@ private[mongodb] final class ManifestArchiveMongoFixture(owned: ContractStore) e
     val stage = pieces.beginStage(StageSpec(record.source, record.incarnation, version, expected, authority, LexicalRule.id,
       record.mode, record.chunkCount, description, record.owners, record.admissionOwner, Some(record.head.pin), record.digest, None))(permit)
     val progress = pieces.stagePart(stage, StagePart.Carried(0, record.chunkCount, 0))(permit)
-    require(pieces.sealStage(stage, progress, 0)(permit).sealedVersion)
+    // A MongoDB seal step verifies a piece range OR an attribute page. Walk the returned cursor,
+    // advancing once per nonterminal verification; do not install a partially sealed stage.
+    var seal = SealProgress(0, false)
+    var remaining = record.chunkCount + record.description.attributes.size + 1
+    while (!seal.sealedVersion) {
+      require(remaining > 0)
+      val next = pieces.sealStage(stage, progress, seal.checked)(permit)
+      require(next.sealedVersion || next.checked > seal.checked)
+      seal = next
+      remaining -= 1
+    }
     pieces.installStage(stage)(permit)
     ()
   }
