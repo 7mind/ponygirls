@@ -767,13 +767,23 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     * store has no later phase: no earlier release wrote one. A second process that commits between this unit's opening
     * read and its block makes it fail `conflict-with-writer`; nothing of it exists then, and the start made again
     * reads what the other wrote. `report` gets the fill and latest space change once the unit has committed. */
-  def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
+  def start(declaration: ArchiveDeclaration, report: String => Unit): Unit =
+    startWith(declaration, report, None)
+
+  /** A start on already prepared physical tables. `confirm` only reads the given view and throws a typed refusal
+    * on mismatch. It runs in the deciding writer before any archive changes, and this entrance issues no DDL. */
+  private[clickhouse] def startConfirmed(declaration: ArchiveDeclaration, report: String => Unit)(confirm: ReadView => Unit): Unit =
+    startWith(declaration, report, Some(confirm))
+
+  private def startWith(declaration: ArchiveDeclaration, report: String => Unit, confirm: Option[ReadView => Unit]): Unit = {
     if (serving.get().isEmpty) run(engine.laidOut.flatMap { tables =>
       if (tables.control && tables.incarnation) engine.read(view => admitted(view.get(transferKey._1, transferKey._2))).void else IO.unit
     })
     val search = searchUnits
-    run(engine.createTables((ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions)) ++ search.toList.flatMap(_.tables)).distinct))
+    val tables = (ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions)) ++ search.toList.flatMap(_.tables)).distinct
+    run(if (confirm.isEmpty) engine.createTables(tables) else engine.verifyCollectionTables(tables))
     val (filled, changed) = writing { view =>
+      confirm.foreach(_(view))
       val profiles = declaration.profiles
       val prepared = prepare(view, profiles)
       lazy val targets = Users.rest(view, ChronicleKinds.Target, prepared.targets).map(TargetRow.value).toMap

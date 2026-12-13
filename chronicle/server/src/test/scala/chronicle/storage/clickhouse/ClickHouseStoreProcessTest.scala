@@ -21,7 +21,9 @@ final class ClickHouseStoreProcessTest extends munit.FunSuite {
       val before = engine.read(_.head).unsafeRunSync()
       val storage = fixture.storage(engine, config)
       val lines = scala.collection.mutable.ListBuffer.empty[String]
-      val refusal = intercept[DomainError](storage.start(declared, line => { lines += line; () }))
+      val refusal = intercept[DomainError](storage.startConfirmed(declared, line => { lines += line; () }) { view =>
+        Check(ledger.current(view) == saved, "conflict", "the manifest ledger changed after the probe")
+      })
       assertEquals(refusal.code, "conflict")
       assertEquals(lines.toList, Nil)
       engine.read { view =>
