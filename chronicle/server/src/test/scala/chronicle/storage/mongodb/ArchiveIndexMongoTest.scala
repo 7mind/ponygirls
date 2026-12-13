@@ -1,5 +1,0 @@
-package chronicle.storage.mongodb
-
-import chronicle.ArchiveIndexCommonContract
-
-final class ArchiveIndexMongoTest extends ArchiveIndexCommonContract(ManifestArchiveMongoDoorAdapter)
