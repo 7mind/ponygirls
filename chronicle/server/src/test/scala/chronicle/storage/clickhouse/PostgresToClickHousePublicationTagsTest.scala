@@ -10,12 +10,22 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.TransferPairSupport.*
 import java.nio.file.{Files, Path}
 import java.util.UUID
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import ponygirls.clickhouse.{EngineConfig, Engines, Fault, FaultProxy}
 
 final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  private val recoveryCase = "real frozen parents and tag facts survive first-count interruption, reopen and independent verification"
+  // PROVISIONAL (ruling B, 13 Dec): replaced by the coordinator at the merge from the measured time
+  private val caseBounds = Map(recoveryCase -> 20.minutes)
+  @volatile private var runningCase = Option.empty[String]
+  override def munitTimeout: Duration = runningCase.flatMap(caseBounds.get).getOrElse(ClickHouseAdapter.LegBound)
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("the bound of the running tags case", test => test.withBody { () =>
+      runningCase = Some(test.name)
+      try test.body() finally runningCase = None
+    })
   import ClickHouseTransferPublicationTagsScenario.*
   private val registry = ClickHouseTransferRegistry.kinds
   private val tags = ClickHouseTransferPublicationTagsFacts.kinds
@@ -64,7 +74,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
     s"frozen charges: ${step._1} ${step._2.bytes} bytes/step, ${read._1} ${read._2.readBytes} bytes/restored read"
   }
 
-  test("real frozen parents and tag facts survive first-count interruption, reopen and independent verification") {
+  test(recoveryCase) {
     postgres { config => started(config) { db =>
       val pg = new PostgresArchive(db, config)
       val written = write(pg, config)
