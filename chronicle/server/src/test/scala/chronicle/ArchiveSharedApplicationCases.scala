@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import chronicle.plugins.StoreModules
-import distage.*
+import distage.ModuleDef
 import io.circe.Json
 import java.util.UUID
 import org.http4s.HttpApp
