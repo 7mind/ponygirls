@@ -135,6 +135,20 @@ On demand, not part of full verification; run them when you change what they gua
   runs, through MCP and the browser protocol: complete windows or `unavailable`, never short:
   [`scripts/test-ann-budget.sh`](scripts/test-ann-budget.sh), whose header has the invocation; run it when the semantic
   legs, their budgets or their second pass change;
+- the recall probe ([`scripts/ann-recall-probe.md`](scripts/ann-recall-probe.md)) on an embedding space of the stored
+  form `text`: on an owned cluster, made as the check before this one makes one of that form, each leg that the probe
+  sends is held to the statement that the native server sends for a search by meaning under `search.index: legacy`,
+  the default, which the check's server has (both read from the cluster's log, under each value of the deployment's
+  `indexing.defaultEnabled`), and what the probe counts and finds exactly is held to the check's own ranking of what
+  it planted to be found: [`scripts/test-ann-recall-probe.sh`](scripts/test-ann-recall-probe.sh), whose header has the
+  invocation. The probe's leg of such a space is a copy of that statement, and between runs of this check nothing
+  notices that the two have come apart: run it when the semantic leg's statement, the stored forms or the probe
+  change, and, with the native server of the release that is deployed, before the probe is used on a deployment. A
+  deployment configured `search.index: "shared"` searches through the shared index, whose statements the probe does
+  not send: the probe does not measure it. The probe requires
+  `--indexing-default` for such a space, with no default: an operator reads the deployed value in the service's
+  configuration, `defaultEnabled` of its `indexing` object (the server's `indexingPolicy.defaultEnabled`; the NixOS
+  module's option `indexing.defaultEnabled`), which is on where the configuration states none;
 - the CUDA embedding runtime: [`docs/cuda-validation.md`](docs/cuda-validation.md) (`scripts/test-cuda.sh`);
 - two embedding runtimes on 303 public texts (each started twice through the launcher; the vectors between the starts
   and between the runtimes, and the ten nearest for the queries of the changed runtime against the documents of the
