@@ -19,7 +19,10 @@ private[clickhouse] object ClickHouseTransferSearchPiecesRows {
   // One indivisible append and one seal page per publication, not a serving corpus limit.
   val PieceLimit = Bounds.Production.records - 1
   val PairLimit = 256
-  val Population = 256
+  // The census of sources and of journal attempts is one engine unit and reads each source's incarnation (about 0.2 s
+  // a source on the test host). Measured: 256 of each took 56.4 s once and 60.8 s beside other checks, past the
+  // engine's 60 s unit bound (13 December); 64 leaves about four times that bound's room. A stated limit (Q599).
+  val Population = 64
   val First = Key(Logical.IndexExpectation, prefix)
   def refuse(k: Key, reason: Refusal): Nothing = throw TransferFailure(reason, Some(k.kind), Some(rangeOf(k)))
   def need(ok: Boolean, k: Key, reason: Refusal): Unit = if (!ok) refuse(k, reason)
