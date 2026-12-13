@@ -121,9 +121,14 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     val w = world(f)
     val (key, _) = w.root(2)
     import ChronicleKinds.{Batch, LSeg}
-    val (segment, batch) = w.storage.reading { view =>
-      (LSegRow.value(view.range(LSeg.page(key.candidate, GenerationRows.Kind.Piece.sql)(None, 2)).head),
-        BatchRow.value(view.range(Batch.page(key.candidate, GenerationRows.Kind.Piece.sql, key.candidate)(None, 2)).head))
+    val piece = GenerationRows.Kind.Piece
+    val vectors = ChronicleTables.vectors(w.config.embedding.dimensions)
+    val (segment, batch, held, last) = w.storage.reading { view =>
+      val g = CohortRetirement.generation(view, key.session, key.candidate).get
+      val held = Generations.Held.version(Owner, g, piece)
+      (LSegRow.value(view.range(LSeg.page(g.lineage, piece.sql)(None, 2)).head),
+        BatchRow.value(view.range(Batch.page(g.lineage, piece.sql, key.candidate)(None, 2)).head), held,
+        Generations.members(view, held, vectors, 1, 2).head)
     }
     val overlapping = LSegRow.row(segment.copy(lo = (0, 1L)))
     w.storage.writing(_.put(overlapping))
@@ -131,9 +136,18 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     assertEquals(w.fill(key), Held(Hold.StoredForm))
     assertEquals(w.seen(key), pristine)
     w.storage.writing(_.delete(overlapping.kind, overlapping.key))
-    val table = ChronicleTables.Pieces.name
-    f.db.command(s"INSERT INTO $table SELECT * REPLACE (toUInt64(2) AS ordinal) FROM $table WHERE stage='${batch.stage}' AND ordinal=1 SETTINGS insert_deduplicate=0")
-    w.storage.writing(_.put(BatchRow.row(batch.copy(hi = (0, 3L), rows = 3L))))
+    val extra = last.copy(ordinal = 2, chunk = last.chunk.copy(id = UUID.randomUUID()))
+    val (content, embedding) = w.storage.staging { st =>
+      val body = st.open(ChronicleTables.Pieces, Owner, key.session.toString)
+      val vector = st.open(vectors, Owner, key.session.toString)
+      body.insert(Vector(Generations.pieceRow(extra)))
+      vector.insert(Vector(Generations.vectorRow(extra)))
+      body -> vector
+    }
+    w.storage.writing { view =>
+      view.put(BatchRow.row(batch.copy(n = batch.n + 1, stage = view.record(content), second = view.record(embedding), lo = (0, 2L), hi = (0, 3L), rows = 1L)))
+    }
+    assertEquals(w.storage.reading(view => Generations.members(view, held, vectors, 2, 3).map(_.chunk)), Vector(extra.chunk))
     assertEquals(w.fill(key), Held(Hold.StoredForm))
     assertEquals(w.seen(key), pristine)
   }
