@@ -9,7 +9,13 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
 
 /** Whole, small native inventory. Every new unit reconstructs the commitment, including the prefix already
-  * consumed by the neutral engine. Neither a later reverse pass nor an unchanged generation UUID vouches for it. */
+  * consumed by the neutral engine. Neither a later reverse pass nor an unchanged generation UUID vouches for it.
+  *
+  * Incomplete evidence is named as the neutral contract names it: an acknowledged stage short of its rows in the
+  * body table is a missing `Posting` (the lexical posting is the body row), in the vector table a missing
+  * `Vector` (absent, moved to another stage or owned by another namespace). `Coverage` remains for what is
+  * neither: a stage holding MORE rows than acknowledged (an extra tail), and a gap, overlap or malformed
+  * interval or batch directory. */
 private[clickhouse] object ClickHouseHeldPiecesInventory {
   import ChronicleKinds.{Gen, LVer, Rev, Src, Pub, PubTag, LSeg, LTag, Batch, User, Target, Profile, Space}
   import ClickHouseHeldPiecesRows.*
@@ -191,7 +197,14 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
     // The full stage counts authenticate the acknowledgement (including copies below a recorded batch's lower bound).
     val bodyCounts = stagedCounts(view, binding.source.owner, g.source, binding.profile.embedding.dimensions, parts, vectors = false)
     val vectorCounts = stagedCounts(view, binding.source.owner, g.source, binding.profile.embedding.dimensions, parts, vectors = true)
-    requireFact(parts.forall(b => bodyCounts.get(b.stage).contains(b.rows) && vectorCounts.get(b.second).contains(b.rows)), Reason.Coverage)
+    // Same two keyed counts, no further read: a stage short of its acknowledged rows names its table's evidence.
+    def against(counts: Map[String, Long], stage: StoredBatch => String): Vector[Int] =
+      parts.map(b => java.lang.Long.compare(counts.getOrElse(stage(b), 0L), b.rows))
+    val body = against(bodyCounts, _.stage)
+    val vector = against(vectorCounts, _.second)
+    requireFact(!(body ++ vector).exists(_ > 0), Reason.Coverage)
+    requireFact(!body.exists(_ < 0), Reason.Posting)
+    requireFact(!vector.exists(_ < 0), Reason.Vector)
     val proof = commitment(segments.sortBy(LSegRow.key).map(s => commitment(Iterator(LSegRow.key(s), s.origin.toString, s.until.toString) ++ Points.column(s.lo, s.hi))) ++
       parts.sortBy(BatchRow.row(_).key).map { b =>
         val row = BatchRow.row(b)
