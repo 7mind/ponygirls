@@ -50,6 +50,7 @@ private[chronicle] object TransferCommandConfig {
     case _ => invalid("arguments")
   }
 
+  /** The configuration path and its directory are trusted operator input; concurrent replacement is outside the loader's defense. */
   def load(args: List[String]): IO[Spec] = IO.blocking {
     val invocation = arguments(args)
     val json = at("CONFIG.json") {

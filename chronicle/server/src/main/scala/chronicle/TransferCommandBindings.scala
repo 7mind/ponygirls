@@ -318,6 +318,9 @@ private[chronicle] object TransferCommandBindings {
   private val ScratchMember = "transfer.scratchDirectory"
   private val UnsafeMounts = Set("tmpfs", "ramfs", "nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "9p", "ceph", "lustre", "glusterfs", "virtiofs")
 
+  /** This checks ownership, exact mode bits, a symlink-free path, protected parents, the mount and effective write
+    * access at inspection time; the exporter's exclusive lock acquisition is authoritative, and failure there calls
+    * for cancelling the transfer rather than proceeding with unusable scratch. */
   private[chronicle] def checkedScratch(path: Path): Path = {
     if (!path.isAbsolute || path.normalize() != path || path == path.getRoot) throw Invalid(ScratchMember)
     checkedScratchWithin(path.getRoot, path)
@@ -359,6 +362,6 @@ private[chronicle] object TransferCommandBindings {
   private[chronicle] def checkScratchLeafAccess(leaf: Path): Unit = configured(ScratchMember) {
     val fs = Files.getFileStore(leaf)
     val mount = fs.`type`().toLowerCase(java.util.Locale.ROOT)
-    if (fs.isReadOnly || UnsafeMounts(mount) || mount.startsWith("fuse")) throw Invalid(ScratchMember)
+    if (fs.isReadOnly || UnsafeMounts(mount) || mount.startsWith("fuse") || !Files.isWritable(leaf)) throw Invalid(ScratchMember)
   }
 }
