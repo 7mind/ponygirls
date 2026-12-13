@@ -3,8 +3,8 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{ModelFixtures, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, PublicationFixtures, ReadBudget, SessionScope}
-import chronicle.api.{SearchFilter, SearchMode, SearchQuery}
+import chronicle.{DomainError, GenerationRows, ModelFixtures, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, PublicationFixtures, PublicationPieces, ReadBudget, SessionProjection, SessionScope, Wire}
+import chronicle.api.{Chunk, ContentView, SearchFilter, SearchMode, SearchQuery}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.TransferPairSupport.*
@@ -80,6 +80,103 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
     roundTrip(continuedPassage = true)
   }
 
+  private def projection(storage: ClickHouseStorage, session: UUID, root: ContentView, child: ContentView, source: Slice): Unit = {
+    import PublicationPieces.{Identity, Piece, RangeKind, Selection, Target, VectorBits as NativeBits}
+    import SessionProjection.{LineagePin, PieceLocation, PiecePin}
+    import scala.math.Ordering.Implicits.*
+
+    def one[A](rows: Vector[A], at: String): A = {
+      assertEquals(rows.size, 1, at)
+      rows.head
+    }
+    val head = one(source.rows(Logical.Source).collect { case s: Record.Source if s.session == session => s }, "source")
+    assertEquals(head.published, child.generationId)
+    def generation(id: UUID): Record.Generation = one(source.rows(Logical.Generation).collect {
+      case g: Record.Generation if g.id == GenerationId(session, id) => g
+    }, s"generation $id")
+    def identity(g: Record.Generation): Identity = Identity(g.id.id, g.revision, g.lineage.map(l => LineagePin(l.id, l.version)))
+    val current = generation(child.generationId.get)
+    val lineage = current.lineage.get
+    assertEquals(lineage.parent, root.generationId)
+    def origin(at: Position, l: Lineage, lane: SegmentKind): UUID = one(source.rows(Logical.Interval).collect {
+      case i: Record.Interval if i.lineage == l.id && i.segment == lane && i.since.exists(_ <= l.version) &&
+        i.until.forall(_ > l.version) && i.lo <= at && at < i.hi => i.origin
+    }, s"$lane at $at in version ${l.version}")
+
+    // pin() has already matched the sealed Piece and PieceLink streams, including their inverse, before Complete.
+    // Resolve slots from that same source seal, not from either ClickHouse projection or a target-side ordering.
+    val expected = Vector.tabulate(Math.toIntExact(lineage.pieces)) { slot =>
+      val author = origin(Position(0, slot.toLong), lineage, SegmentKind.Piece)
+      val p = one(source.rows(Logical.Piece).collect { case p: Record.Piece if p.id.origin == author && p.id.ordinal == slot => p }, s"piece $author/$slot")
+      val link = one(source.rows(Logical.PieceLink).collect { case l: Record.PieceLink if l.origin == author && l.id == p.id.id => l }, s"link ${p.id}")
+      assertEquals(link.position, p.id.ordinal)
+      val chunk = p.payload match {
+        case Value.SemanticJson(json) => Wire.decode(Chunk.codecJson, json)
+        case _ => fail(s"fixture piece ${p.id} must have an inline payload")
+      }
+      assertEquals((chunk.id, chunk.sessionId), (p.id.id, session))
+      val passage = one(source.rows(Logical.Passage).collect {
+        case p: Record.Passage if p.origin == author && p.position == link.passageOrdinal => p
+      }, s"passage for ${p.id}")
+      val excerpt = one(chunk.spans.toVector, s"source span of ${p.id}")
+      val authored = generation(author)
+      val span = one(source.rows(Logical.Span).collect {
+        case s: Record.Span if s.passage == passage.id && s.bytes.messageId == excerpt.messageId &&
+          s.bytes.start <= excerpt.start && excerpt.end <= s.bytes.end &&
+          origin(Position(passage.position, s.position), authored.lineage.get, SegmentKind.Span) == s.origin => s
+      }, s"passage span for ${p.id}")
+      val revision = one(source.rows(Logical.Revision).collect {
+        case r: Record.Revision if r.id == RevisionId(session, authored.revision) => r
+      }, s"authoring revision of ${p.id}")
+      val message = one(source.rows(Logical.Message).collect {
+        case m: Record.Message if m.origin == revision.origin && m.position < revision.messages && m.id == excerpt.messageId => m
+      }, s"authoring message of ${p.id}")
+      assertEquals(span.bytes.position, message.position)
+      val bits = p.vector match {
+        case VectorBits.Present(width, words) => assertEquals(words.size, width); NativeBits.Piece(words)
+        case VectorBits.Absent => NativeBits.Absent
+      }
+      val pin = PiecePin(PieceLocation(author, p.id.ordinal), p.legacySearch.flatMap(_.rank))
+      Piece(slot, p.id.id, SessionProjection.Piece(pin, chunk), bits) -> (link.passageOrdinal, message.position)
+    }
+    val pieces = expected.map(_._1)
+    val fresh = pieces.filter(_.value.pin.location.origin == current.id.id)
+    assert(fresh.nonEmpty && fresh.size < pieces.size)
+    assert(expected.exists((piece, link) => link._2 != piece.slot), "the link fixture must distinguish message position from piece position")
+
+    storage.reading { view => ClickHousePublicationPieces.read(view, storage) { reader =>
+      val plan = reader.plan(Target.Published(session, current.id.id))
+      assertEquals((plan.publication, plan.parent, plan.count), (identity(current), lineage.parent.map(id => identity(generation(id))), pieces.size))
+      assertEquals(plan.ranges.flatMap(r => (r.first until r.end).map(i => i -> (r.kind == RangeKind.Fresh))),
+        pieces.map(p => p.slot -> (p.value.pin.location.origin == current.id.id)))
+      def pages(size: Int, selection: Selection): Vector[Piece] =
+        pieces.indices.by(size).toVector.flatMap(i => reader.pieces(plan, i, size, selection))
+      assertEquals(pages(2, Selection.Whole), pieces)
+      assertEquals(pages(3, Selection.Whole), pieces)
+      assertEquals(pages(2, Selection.Fresh), fresh)
+      val expectedZero = pieces.count(_.vector match {
+        case NativeBits.Piece(words) => words.forall(word => (word & Int.MaxValue) == 0)
+        case _ => false
+      })
+      val facts = reader.facts(plan)
+      assertEquals((facts.absent, facts.zero), (pieces.count(_.vector == NativeBits.Absent), expectedZero))
+      assertEquals(intercept[DomainError](reader.plan(Target.Published(session, root.generationId.get))).code, "stale-publication")
+
+      // PublicationPieces does not expose the link column. Inspect its native encoding at the same head: it stores
+      // passage ordinal and message position, not the PieceLink's transfer position (the authored piece ordinal).
+      val held = Generations.Held(head.owner, session, lineage.id, GenerationRows.Kind.Piece, Some(lineage.version), None)
+      val links = held.query("r.ordinal AS slot, h.origin AS origin, JSONExtractString(r.value,'id') AS id, r.link AS relation",
+        (0, 0L), (0, lineage.pieces), lineage.pieces + 1L, "slot")
+      val guarded = links.copy(text = links.text + " SETTINGS max_threads=1, read_overflow_mode='throw', " +
+        s"max_rows_to_read=${ClickHousePublicationPiecesRows.ScanRows}, max_bytes_to_read=${32L * BlockBytes}, max_memory_usage=${64L * BlockBytes}")
+      val native = view.select(guarded)(r => (r.whole("slot"), r.text("origin"), r.text("id"), r.text("relation")))
+      assertEquals(native, expected.map { case (p, (passage, message)) =>
+        (p.slot.toLong, p.value.pin.location.origin.toString, p.id.toString, s"$passage $message")
+      })
+      // This pair has no real tags part, so an empty counter prefix cannot establish tag parity.
+    }}
+  }
+
   private def roundTrip(continuedPassage: Boolean): Unit = {
     postgres { config => started(config) { db =>
       import PublicationFixtures.*
@@ -120,7 +217,7 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
               case Right(_) => fail("the invalid frozen slice was admitted")
             }) *> pristine(target).map(after => assertEquals(after, before))
           }}
-        (for {
+        val sealedSource = (for {
           temp <- folder
           empty <- Resource.eval(default.use(pristine))
           frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
@@ -240,13 +337,14 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
             val fillSeconds = (fillTime - afterCopy).toMillis / 1000.0
             println(f"publication pieces pair: ${pieces.size}%d pieces, ${links.size}%d links, $copied%d data rows; copy ${copied / stageSeconds}%.2f rows/s, validate/promote ${copied / fillSeconds}%.2f rows/s; sampled active scratch+products ${stagedBytes.max(failedBytes).max(filledBytes)}%d bytes")
           }
-        } yield () }.unsafeRunSync()
+        } yield slice }.unsafeRunSync()
         val reopened = f.storage(f.engine(), later)
         assertEquals(reopened.pageChunks("a", id, 0, 100, Some(root)), beforeRoot)
         assertEquals(reopened.pageChunks("a", id, 0, 100, Some(child)), beforeChild)
         val search = SearchQuery("appended finding", SearchMode.Lexical, SearchFilter(None, None, None, None, Nil), 3, 0)
         val visible = reopened.search("a", search, SessionScope(List(id), Nil), None, ReadBudget.unrestricted)
         assertEquals(visible.hits.map(_.session.id), List(id))
+        projection(reopened, id, root, child, sealedSource)
       }
     }}
   }
