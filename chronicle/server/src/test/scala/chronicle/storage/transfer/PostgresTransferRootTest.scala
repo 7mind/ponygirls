@@ -347,7 +347,12 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val head = NativeHead(asked.successor,0,Vector(0.toByte))
       val empty = TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1))))
       val roots = run(port(root.location,b,f.db,IO.pure(empty)))
-      val leaked = run(roots.exclusively(asked) { _ => roots.borrowing { held => IO.blocking {
+      val leaked = run(roots.exclusively(asked) { _ =>
+        val first = roots.borrowing(IO.pure)
+        first.flatMap { returned => IO {
+          authority(returned.requireUnchanged)
+          authority(IO.blocking(returned.root.bytes.read(obj,raw.length,0)))
+        }} *> roots.borrowing { held => IO.blocking {
         val bytes = held.root.bytes
         assertEquals(bytes.read(obj,0,raw.length).toVector,raw.toVector)
         assertEquals(bytes.read(obj,raw.length,0).length,0)
