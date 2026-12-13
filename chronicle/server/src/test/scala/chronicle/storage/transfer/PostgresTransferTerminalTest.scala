@@ -4,7 +4,9 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as _, *}
 import chronicle.storage.files.DiskByteFixture
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
 import Manifest.*
 import PostgresTransferFenceFixture.*
 
@@ -40,5 +42,66 @@ final class PostgresTransferTerminalTest extends munit.FunSuite {
         } yield ()
       })
     }}
+  }
+
+  private def names(base: Path): Set[String] = Using.resource(Files.list(base))(_.iterator().asScala.map(_.getFileName.toString).toSet)
+
+  test("a stalled preparation opener cannot recreate coverage after thaw and cleanup") {
+    val before = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+    try owned { f => DiskByteFixture.fresh { base =>
+      import java.util.concurrent.{CompletableFuture, CountDownLatch, FutureTask, TimeUnit}
+      import PostgresTransferOrderSeam.{CombinedDirectory, Factory}
+      f.db.initialize()
+      val fence = current(f.db)
+      val active = run(fence.standing).asInstanceOf[SourceStanding.Active]
+      val data = Fixtures.Seed(Fixtures.header(Placement.Store).copy(archive=active.archive),Vector.empty,Map.empty)
+      run(Fixtures.observingSource(data,Fixtures.Options(),fence.standing).use { pair => IO.blocking {
+        val asked = request().copy(successor=pair.targetId)
+        val frozen = run(fence.freeze(asked))
+        val entered = new CompletableFuture[Set[Kind]]()
+        val release = new CountDownLatch(1)
+        val factory = new Factory {
+          def open(path: Path,witness: Frozen,blocks: Set[Kind],orders: Set[Kind]): CombinedDirectory = {
+            assert(entered.complete(blocks))
+            assert(release.await(5,TimeUnit.SECONDS))
+            PostgresTransferOrderDirectory.open(path,witness,blocks,orders)
+          }
+        }
+        val stalled = new FutureTask(() => run(PostgresTransferPreparation.openWith(fence,frozen,base,f.db.profiles,
+          f.config.indexingPolicy.defaultEnabled,None,factory).use(_ => IO.unit).attempt))
+        val worker = new Thread(stalled,"stalled-transfer-preparation")
+        worker.setDaemon(true)
+        worker.start()
+        try {
+          val kinds = entered.get(5,TimeUnit.SECONDS)
+          def close(c: Cancelling): Unit = {
+            val d = run(pair.target.disable(c))
+            assertEquals(run(fence.thaw(c,d,None)),active: SourceStanding)
+            Using.resource(PostgresTransferBlockDirectory.open(base,frozen,kinds))(_.cleanup(active,TargetStanding.Disabled(d)))
+            assertEquals(names(base),Set("lock"))
+          }
+          run(fence.beginCancel(asked.id).attempt) match {
+            case Right(c) =>
+              close(c)
+              release.countDown()
+              val failure = stalled.get(5,TimeUnit.SECONDS).left.toOption.collect { case e: TransferFailure => e.code }
+              assertEquals(failure,Some(Refusal.SourceChanged))
+            case Left(e: TransferFailure) if e.code == Refusal.SourceBusy =>
+              release.countDown()
+              assertEquals(stalled.get(5,TimeUnit.SECONDS),Right(()))
+              close(run(fence.beginCancel(asked.id)))
+              val late = PostgresTransferPreparation.openWith(fence,frozen,base,f.db.profiles,
+                f.config.indexingPolicy.defaultEnabled,None,factory)
+              assertEquals(intercept[TransferFailure](run(late.use(_ => IO.unit))).code,Refusal.SourceChanged)
+            case Left(e) => throw e
+          }
+          assertEquals(names(base),Set("lock"))
+        } finally {
+          release.countDown()
+          stalled.get(5,TimeUnit.SECONDS)
+          ()
+        }
+      }})
+    }} finally println(s"terminal PG opener case load $before -> ${Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')}")
   }
 }
