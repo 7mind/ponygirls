@@ -6,7 +6,7 @@ import scala.util.Random
 import ponygirls.retrieval.{Vectors as _,*}
 import ponygirls.retrieval.contract.ControlledFixtures
 
-/** Plant, queries and dark-page instrumentation shared with the measurement. The same Store can be
+/** Plant, queries and executed-page observations shared with the measurement. The same Store can be
   * read through search without changing the generation, insertion order, query or expected hit. */
 private[postgres] object DirectAnnReadFixture {
   import Jdbc.*
@@ -60,39 +60,23 @@ private[postgres] object DirectAnnReadFixture {
     }
   }
 
-  // Dark instrumentation only: keep the frozen page, lexical gate, pending and payload SQL and their real
-  // bindings from plan(). Replace just ann_scan, projecting the in-statement observation even on an empty
-  // page. This is deliberately not a member of the production adapter; replace with its route at integration.
-  def withEntry(old: RetrievalPlan,p: RetrievalProfile,q: RetrievalQuery,w: VectorText,fetch: Long): RetrievalPlan = {
-    val start=old.sql.indexOf(",ann_scan AS MATERIALIZED("); val stop=old.sql.indexOf("),ann_best AS(",start)
-    val guard=old.sql.lastIndexOf(",gate AS MATERIALIZED("); val select=old.sql.indexOf("SELECT gate.rule_ok,answer.*",guard)
-    require(start>0 && stop>start && guard>stop && select>guard,"expected the ordinary vector page")
-    // Hoist its lexical guard so an invalid marker need not even observe readiness. Keep its original binds.
-    val lexical=old.sql.substring(guard+1,select).trim
-    val beforeGuard=old.sql.take(guard).count(_=='?'); val afterGuard=old.sql.take(select).count(_=='?')
-    val g=DirectAnnScan.gate(p.space.dimensions,"(SELECT rule_ok FROM gate)")
-    val l=DirectAnnScan.leg(ns,p,w,ScopeSql.sources(ns,q.scope,false),_ => "true",fetch)
-    val suffix=old.sql.substring(select).replace("SELECT gate.rule_ok,answer.*","SELECT gate.rule_ok,ann_gate.state AS ann_state,answer.*")
-      .replace("FROM gate LEFT JOIN LATERAL","FROM gate CROSS JOIN ann_gate LEFT JOIN LATERAL")
-      .replace("CASE WHEN gate.rule_ok THEN NULL::bigint","CASE WHEN gate.rule_ok AND ann_gate.state='Ready' THEN NULL::bigint")
-    val between=old.sql.substring(stop,guard)
-    RetrievalPlan("WITH "+lexical+","+old.sql.take(start).stripPrefix("WITH ")+","+g.sql+",ann_scan AS MATERIALIZED("+l.sql+between+" "+suffix,
-      old.args.slice(beforeGuard,afterGuard)++old.args.take(old.sql.take(start).count(_=='?'))++g.args++l.args++
-        old.args.slice(beforeGuard-between.count(_=='?'),beforeGuard)++old.args.drop(afterGuard))
-  }
-  def page(c: Connection,p: RetrievalProfile,plan: RetrievalPlan): (List[RetrievalHit],Long,Long) = {
-    val found=DirectAnnScan.read(c,p.space.dimensions,plan) { r =>
-      RetrievalChecks(r.getBoolean("rule_ok"),"config","incompatible fixture rule")
-      val hit=Option(r.getString("source_id")).map(s => RetrievalHit(unkey(s),unkey(r.getString("version")),r.getString("generation"),
-        Option(r.getString("profile")),Option(r.getString("space")),ManifestEncoding.chunk(r),r.getDouble("score")))
-      (hit,r.getLong("total"),r.getLong("pending"))
+  def explain(c: Connection,plan: RetrievalPlan): String =
+    one(c,"EXPLAIN (ANALYZE, BUFFERS, SETTINGS, FORMAT JSON) "+plan.sql,plan.args*)(_.getString(1)).get
+  def nodes(json: String): List[io.circe.HCursor] = nodes(json,Set.empty)
+  def nodes(json: String,excludeSubplans: Set[String]): List[io.circe.HCursor] = {
+    def walk(n: io.circe.Json): List[io.circe.HCursor] = {
+      val h=n.hcursor
+      if(h.get[String]("Subplan Name").exists(excludeSubplans)) Nil
+      else h :: h.get[List[io.circe.Json]]("Plans").getOrElse(Nil).flatMap(walk)
     }
-    (found.flatMap(_._1),found.head._2,found.head._3)
+    walk(io.circe.parser.parse(json).toOption.get.hcursor.downArray.get[io.circe.Json]("Plan").toOption.get)
   }
-  def plans(c: Connection,p: RetrievalProfile,q: RetrievalQuery,query: List[Double],budget: Int): List[(String,RetrievalPlan)] = {
-    val exact=new PostgresRetrieval(namespace,Some(p),budget,SemanticScan.Exact).plan(c,q,Some(query))
-    val old=new PostgresRetrieval(namespace,Some(p),budget,SemanticScan.Adaptive(0)).plan(c,q,Some(query))
-    List("exact" -> exact,"old" -> old,"entry" -> withEntry(old,p,q,vector(query),budget.toLong*PostgresCandidatePolicy.annChunksPerCandidate))
+  def ran(n: io.circe.HCursor): Boolean = n.get[Int]("Actual Loops").exists(_>0)
+  def walked(json: String,dimensions: Int): Boolean =
+    nodes(json).exists(n => ran(n) && n.get[String]("Index Name").contains(ManifestAnnIndex.name(dimensions)))
+  def ensureReady(c: Connection,dimensions: Int): Unit = {
+    if(ManifestAnnIndex.state(c,dimensions)==ManifestAnnIndex.State.Absent) exec(c,ManifestAnnIndex.createSql(dimensions))
+    ManifestAnnIndex.requireReady(c,dimensions)
   }
   def randomVectors(d: Int): (List[Double],Vector[Chunk],Vector[Chunk]) = {
     val rng=new Random(873219L)
@@ -152,8 +136,8 @@ class DirectAnnReadTest extends munit.FunSuite {
       val broad=store.reader(namespace,p,SemanticScan.Adaptive(0))
       store.tx { c => asks.foreach { a =>
         val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",limit=a.limit)
-        val plan=withEntry(broad.plan(c,q,Some(a.v)),p,q,vector(a.v),productionFetch)
-        val exact=control.search(c,q,Some(a.v)); val (hits,total,pending)=page(c,p,plan)
+        val exact=control.search(c,q,Some(a.v)); val actual=broad.search(c,q,Some(a.v))
+        val (hits,total,pending)=(actual.hits,actual.total,actual.pending)
         if(a.id!="centre") assertEquals(hits.head.id,a.id)
         else if(g>0 && chunks.size<=productionFetch) assertEquals(hits.map(h => h.id -> h.chunk.id),(0 until 4).map(i => s"duplicate-$i" -> "chunk-0").toList)
         if(chunks.size<=productionFetch) { assertEquals(hits,exact.hits); assertEquals(total,exact.total) }
@@ -162,12 +146,31 @@ class DirectAnnReadTest extends munit.FunSuite {
       } }
       if(chunks.size>productionFetch) {
         val q=ControlledFixtures.query(RetrievalMode.Hybrid).copy(text="alpha")
-        val plan=store.tx(c => withEntry(broad.plan(c,q,Some(asks.head.v)),p,q,vector(asks.head.v),productionFetch))
         store.tx(c => exec(c,s"DROP INDEX ${ManifestAnnIndex.name(p.space.dimensions)}"))
         store.tx { c =>
-          val e=intercept[RetrievalError](DirectAnnScan.read(c,p.space.dimensions,plan)(_.getString("source_id")))
+          val e=intercept[RetrievalError](broad.search(c,q,Some(asks.head.v)))
           assertEquals(e.code,"config"); assertEquals(e.getCause,ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent))
         }
+      }
+    }
+  }
+
+  test("ordinary broad search walks the shared entry graph on the measured crowding corpus") {
+    import DirectAnnReadFixture.*
+    val p=profile(Window.dimensions); val (chunks,asks)=corpus(p,400,"forward")
+    DirectAnnFixture.withPredecessor { store =>
+      plant(store,p,chunks)
+      store.tx { c =>
+        val index=store.reader(namespace,p,SemanticScan.Adaptive(0))
+        val exact=store.reader(namespace,p,SemanticScan.Exact)
+        val target=asks.head
+        val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",limit=target.limit)
+        val result=index.search(c,q,Some(target.v))
+        val plan=index.plan(c,q,Some(target.v))
+        val json=explain(c,plan)
+        println(s"ordinary crowding page hits=${result.hits.map(_.id)} total=${result.total}\n${plan.sql}\n${plan.args.mkString("\n")}\n$json")
+        assert(walked(json,p.space.dimensions))
+        assertEquals(result.hits,exact.search(c,q,Some(target.v)).hits)
       }
     }
   }
@@ -179,6 +182,7 @@ class DirectAnnReadTest extends munit.FunSuite {
     val oldOwners=List("author","editor"); val headOwner="replacement-editor"
     val grant=(c: Connection,id: String,choice: IndexingChoice) => IndexingPreferenceSql.store(c,service,policy).setChoice(id,choice)
     val exact=new PostgresRetrieval(Mixed.namespace,Some(p),service,policy,SemanticScan.Exact)
+    val broad=new PostgresRetrieval(Mixed.namespace,Some(p),service,policy,SemanticScan.Adaptive(0))
     val leg=statement(Mixed.namespace,p,q,Mixed.vector,productionFetch,
       owners => IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,owners),"true")
     DirectAnnFixture.withLinked { store =>
@@ -194,12 +198,18 @@ class DirectAnnReadTest extends munit.FunSuite {
         exact.setAdmissionEnabled(c,"guest",true)
         for(g <- List("g1","g2"); who <- List("reader","guest")) exact.setAdmissionMembership(c,who,g,true)
         assertEquals(read(c,p,leg),Nil); assertEquals(exact.search(c,q,Some(Mixed.vector)).hits,Nil)
+        assertEquals(broad.search(c,q,Some(Mixed.vector)).hits,Nil)
         grant(c,oldOwners.last,IndexingChoice.Enable); grant(c,headOwner,IndexingChoice.Disable)
         val serving=Mixed.publications.head
         assertEquals(read(c,p,leg).map(h => (h.id,h.ordinal,h.pin)).sortBy(_._2),serving.vectors.indices.toList.map(i => (serving.projection.id,i,serving.pin)))
-        assertEquals(exact.search(c,q,Some(Mixed.vector)).hits.map(h => h.id -> h.generation),List(serving.projection.id -> serving.pin))
+        val oracle=exact.search(c,q,Some(Mixed.vector))
+        assertEquals(oracle.hits.map(h => h.id -> h.generation),List(serving.projection.id -> serving.pin))
+        assertEquals(broad.search(c,q,Some(Mixed.vector)),oracle)
+        grant(c,oldOwners.last,IndexingChoice.Disable)
+        assertEquals(broad.search(c,q,Some(Mixed.vector)).hits,Nil)
+        grant(c,oldOwners.last,IndexingChoice.Enable)
         exact.setAdmissionMembership(c,"guest","g1",false); exact.setAdmissionMembership(c,"guest","g2",false)
-        assertEquals(read(c,p,leg),Nil)
+        assertEquals(read(c,p,leg),Nil); assertEquals(broad.search(c,q,Some(Mixed.vector)).hits,Nil)
       }
     }
   }
@@ -231,9 +241,9 @@ class DirectAnnReadTest extends munit.FunSuite {
         val index=new PostgresRetrieval(ns,Some(p),slots,0)
         val exactWindow=new PostgresRetrieval(ns,Some(p),slots,SemanticScan.Exact)
         val pages=List(0,2).map { offset =>
-          val ask=q.copy(limit=2,offset=offset); val v=DirectAnnReadFixture.vector(nearest)
-          val st=DirectAnnReadFixture.withEntry(index.plan(c,ask,Some(nearest)),p,ask,v,pagedFetch)
-          val (hits,total,pending)=DirectAnnReadFixture.page(c,p,st)
+          val ask=q.copy(limit=2,offset=offset)
+          val actual=index.search(c,ask,Some(nearest))
+          val (hits,total,pending)=(actual.hits,actual.total,actual.pending)
           val control=exactWindow.search(c,ask,Some(nearest))
           assertEquals((hits,total,pending),(control.hits,control.total,control.pending))
           assertEquals(hits.map(h => java.lang.Double.doubleToRawLongBits(h.score)),control.hits.map(h => java.lang.Double.doubleToRawLongBits(h.score)))
@@ -267,9 +277,12 @@ class DirectAnnReadTest extends munit.FunSuite {
           val s=row.projection
           exact.describe(c,s.id,s.version,s.attributes,s.audience,s.eligible,s.archived,s.expiresAt)
         }
+        val broad=store.reader(ns,p,SemanticScan.Adaptive(0))
         def check(admitted: List[String],cuts: Long*): Unit = {
           val answers="n" :: admitted ::: List("z")
-          assertEquals(exact.search(c,q,Some(nearest)).hits.map(h => h.id -> h.chunk.id),answers.map(_ -> "chunk-0"))
+          val oracle=exact.search(c,q,Some(nearest))
+          assertEquals(oracle.hits.map(h => h.id -> h.chunk.id),answers.map(_ -> "chunk-0"))
+          assertEquals(broad.search(c,q,Some(nearest)),oracle)
           val prefix=List("n" -> 0)++admitted.flatMap(id => (0 until 100).map(i => id -> i))++List("z" -> 0)
           cuts.foreach { f =>
             val st=statement(ns,p,q,nearest,f,_ => "true","true")
@@ -295,12 +308,13 @@ class DirectAnnReadTest extends munit.FunSuite {
         assertEquals(exact.hits.map(h => h.id -> h.chunk.id),List("B" -> "chunk-0","A" -> "chunk-1"))
         val matches=read(c,p,statement(ns,p,q,wanted,4,_ => "true","true"))
         assertEquals(matches.map(h => h.id -> h.ordinal),List("B" -> 0,"A" -> 1,"A" -> 0))
+        assertEquals(store.reader(ns,p,SemanticScan.Adaptive(0)).search(c,q,Some(wanted)),exact)
       }
     }
   }
 
   test("Hybrid adds a word-only candidate and does not veto a vector hit with typed minus") {
-    import DirectAnnReadFixture.{namespace,page,vector,withEntry}
+    import DirectAnnReadFixture.namespace
     DirectAnnFixture.withPredecessor { store =>
       val p=Mixed.profile; val wanted=Mixed.vector
       def named(id: String,word: String,vs: List[List[Double]]) = {
@@ -315,60 +329,65 @@ class DirectAnnReadTest extends munit.FunSuite {
       store.tx { c =>
         val q=ControlledFixtures.query(RetrievalMode.Hybrid).copy(text="alpha -veto")
         val exact=new PostgresRetrieval(namespace,Some(p),1,SemanticScan.Exact).search(c,q,Some(wanted))
-        val st=new PostgresRetrieval(namespace,Some(p),1,0).plan(c,q,Some(wanted))
-        val (hits,total,pending)=page(c,p,withEntry(st,p,q,vector(wanted),PostgresCandidatePolicy.annChunksPerCandidate))
-        assertEquals(hits.map(_.id),List("word","vector")); assertEquals(hits,exact.hits)
-        assertEquals(total,2L); assertEquals(pending,1L); assertEquals(hits.head.generation,word.pin)
+        val broad=new PostgresRetrieval(namespace,Some(p),1,0)
+        val page=broad.search(c,q,Some(wanted))
+        assertEquals(page.hits.map(_.id),List("word","vector")); assertEquals(page.hits,exact.hits)
+        assertEquals(page.total,2L); assertEquals(page.pending,1L); assertEquals(page.hits.head.generation,word.pin)
+        val plan=broad.plan(c,q,Some(wanted))
+        exec(c,s"DROP INDEX ${ManifestAnnIndex.name(p.space.dimensions)}")
+        val absent=intercept[RetrievalError](broad.search(c,q,Some(wanted)))
+        assertEquals(absent.code,"config"); assertEquals(absent.getCause,ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent))
         exec(c,"UPDATE pony_retrieval_lex_rules SET ready=false WHERE namespace=?",key(namespace))
-        val guarded=withEntry(st,p,q,vector(wanted),PostgresCandidatePolicy.annChunksPerCandidate)
-        val failure=intercept[RetrievalError](page(c,p,guarded)); assertEquals(failure.code,"config")
+        val failure=intercept[RetrievalError](broad.search(c,q,Some(wanted))); assertEquals(failure.code,"config")
         assert(!failure.getCause.isInstanceOf[ManifestAnnIndex.NotReady])
-        assert(!visits(c,guarded).exists((name,loops) => loops>0 && Set(ManifestAnn.Entries,"pg_index").contains(name)))
+        assert(!visits(c,plan).exists((name,loops) => loops>0 && Set(ManifestAnn.Entries,"pg_index").contains(name)))
       }
     }
   }
 
-  private def visits(c: Connection,plan: RetrievalPlan): List[(String,Int)] = {
-    def walk(n: io.circe.Json): List[(String,Int)] = {
-      val h=n.hcursor
-      h.get[String]("Relation Name").toOption.map(_ -> h.get[Int]("Actual Loops").toOption.get).toList ++
-        h.get[List[io.circe.Json]]("Plans").getOrElse(Nil).flatMap(walk)
-    }
-    val json=one(c,"EXPLAIN (ANALYZE, FORMAT JSON) "+plan.sql,plan.args*)(_.getString(1)).get
-    walk(io.circe.parser.parse(json).toOption.get.hcursor.downArray.get[io.circe.Json]("Plan").toOption.get)
-  }
+  private def visits(c: Connection,plan: RetrievalPlan): List[(String,Int)] =
+    DirectAnnReadFixture.nodes(DirectAnnReadFixture.explain(c,plan)).flatMap(h =>
+      h.get[String]("Relation Name").toOption.map(_ -> h.get[Int]("Actual Loops").toOption.get))
 
   test("a revoked reader path changes the executing scoped choice without requiring a Ready index") {
     DirectAnnFixture.withPredecessor { store =>
-      val ns="choice"; val n=key(ns); val p=Mixed.profile; val nearest=List(1d,0d,0d)
+      val ns="choice"; val p=Mixed.profile; val nearest=List(1d,0d,0d)
       val q=ControlledFixtures.query(RetrievalMode.Semantic).withReader("self").copy(text="")
       val self=item(ns,p,"own",List(nearest)); val peer=item(ns,p,"shared",List.fill(4)(List(0d,1d,0d)))
       store.plant(List(self.copy(projection=self.projection.copy(admissionOwner=Some("self"))),peer.copy(projection=peer.projection.copy(admissionOwner=Some("peer")))))
       store.upgrade(); provision(store,p)
       val index=store.reader(ns,p,SemanticScan.Adaptive(1))
+      // Probe the chunk prefix separately: a page would collapse all peer references to one source.
+      val n=key(ns)
       val scoped=ScopeSql.sources(n,q.scope,false)
-      val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(nearest,p.space.dimensions))
+      val wanted=DirectAnnReadFixture.vector(nearest)
       val gate=DirectAnnScan.gate(p.space.dimensions,"NOT (SELECT use_exact FROM scan_choice)")
-      val l=DirectAnnScan.leg(n,p,wanted,RetrievalPlan("SELECT * FROM scoped",Nil),_ => "true",4)
-      val plan=RetrievalPlan(s"""WITH scoped AS MATERIALIZED(${scoped.sql}),wanted AS MATERIALIZED(SELECT ?::vector AS v),
+      val leg=DirectAnnScan.leg(n,p,wanted,RetrievalPlan("SELECT * FROM scoped",Nil),_ => "true",4)
+      val prefix=RetrievalPlan(s"""WITH scoped AS MATERIALIZED(${scoped.sql}),wanted AS MATERIALIZED(SELECT ?::vector AS v),
         admitted AS NOT MATERIALIZED(SELECT ch.* FROM scoped s JOIN pony_retrieval_chunks ch ON ch.namespace=s.namespace AND ch.source_id=s.id AND ch.generation=s.published WHERE ch.profile=?),
         scan_choice AS MATERIALIZED(SELECT count(*)<=1 AS use_exact FROM (SELECT FROM admitted LIMIT 2) bounded),${gate.sql},
-        retained AS MATERIALIZED((${l.sql}) UNION ALL SELECT id,source_id,ordinal,embedding <=> (SELECT v FROM wanted) AS distance FROM admitted WHERE (SELECT use_exact FROM scan_choice))
+        retained AS MATERIALIZED((${leg.sql}) UNION ALL SELECT id,source_id,ordinal,embedding <=> (SELECT v FROM wanted) AS distance FROM admitted WHERE (SELECT use_exact FROM scan_choice))
         SELECT ann_gate.state AS ann_state,retained.source_id FROM ann_gate LEFT JOIN retained ON true ORDER BY distance,source_id,ordinal""",
-        scoped.args++List[Value](wanted,p.id)++gate.args++l.args)
+        scoped.args++List[Value](wanted,p.id)++gate.args++leg.args)
       store.tx { c =>
         for(a <- List("self","peer")) { index.setAdmissionEnabled(c,a,true); index.setAdmissionMembership(c,a,"group",true) }
       }
       store.tx { c =>
-        def ids=DirectAnnScan.read(c,p.space.dimensions,plan)(r => unkey(r.getString("source_id")))
-        assertEquals(ids,List("own","shared","shared","shared"))
+        val plan=index.plan(c,q,Some(nearest))
+        def ids(saved: RetrievalPlan): List[String] =
+          DirectAnnScan.read(c,p.space.dimensions,saved)(r => unkey(r.getString("source_id")))
+        assertEquals(ids(prefix),List("own","shared","shared","shared"))
+        assertEquals(index.search(c,q,Some(nearest)).hits.map(_.id),List("own","shared"))
         store.tx { other =>
           index.setAdmissionMembership(other,"peer","group",false)
           // Invalid in the next snapshot; no DDL lock upgrade is needed while the first reader is open.
           exec(other,"UPDATE pg_index SET indisvalid=false WHERE indexrelid=to_regclass(?)",ManifestAnnIndex.name(p.space.dimensions))
         }
-        assertEquals(ids,List("own")); assertEquals(index.search(c,q,Some(nearest)).hits.map(_.id),List("own"))
-        assert(!visits(c,plan).exists((name,loops) => loops>0 && Set(ManifestAnn.Entries,"pg_index").contains(name)))
+        assertEquals(ids(prefix),List("own"))
+        assertEquals(ids(plan),List("own"))
+        assertEquals(index.search(c,q,Some(nearest)).hits.map(_.id),List("own"))
+        for(saved <- List(prefix,plan))
+          assert(!visits(c,saved).exists((name,loops) => loops>0 && Set(ManifestAnn.Entries,"pg_index").contains(name)))
       }
     }
   }
@@ -377,12 +396,34 @@ class DirectAnnReadTest extends munit.FunSuite {
     DirectAnnFixture.withLinked { store =>
       val p=Window.profile; val d=p.space.dimensions; val name=ManifestAnnIndex.name(d)
       provision(store,p)
-      val q=Window.answers.head.query.copy(principals=Principals.one("nobody"))
-      val plan=statement(Window.namespace,p,q,Window.targets.head._2,productionFetch,_ => "true","true")
+      val index=store.reader(Window.namespace,p,SemanticScan.Adaptive(0))
+      val target=Window.targets.head._2; val base=Window.answers.head.query
+      val queries=List(base.copy(principals=Principals.one("nobody")),base.copy(offset=Window.publications.size))
+      val plans=store.tx(c => queries.map(q => index.plan(c,q,Some(target))))
+      def savedHits(c: Connection,plan: RetrievalPlan): List[String] =
+        DirectAnnScan.read(c,d,plan)(r => Option(r.getString("source_id")).map(unkey)).flatten
+      def ready(): Unit = store.tx { c =>
+        queries.zip(plans).foreach { (q,plan) =>
+          assertEquals(index.search(c,q,Some(target)).hits,Nil)
+          assertEquals(savedHits(c,plan),Nil)
+        }
+      }
+      ready()
       def refused(expected: ManifestAnnIndex.State): Unit = store.tx { c =>
-        val failure=intercept[RetrievalError](read(c,p,plan))
-        assertEquals(failure.code,"config"); assertEquals(failure.getCause,ManifestAnnIndex.NotReady(expected))
-        assert(!visits(c,plan).exists((name,loops) => loops>0 && Set(ManifestAnn.Entries,"pony_retrieval_chunks").contains(name)))
+        def check(run: => Any): Unit = {
+          val failure=intercept[RetrievalError](run)
+          assertEquals(failure.code,"config"); assertEquals(failure.getCause,ManifestAnnIndex.NotReady(expected))
+        }
+        queries.zip(plans).foreach { (q,plan) =>
+          check(index.search(c,q,Some(target)))
+          check(savedHits(c,plan))
+          import DirectAnnReadFixture.*
+          // Unlike the isolated leg, the ordinary page must read the lexical marker and count chunks to choose ANN.
+          // Neither those probes nor readiness is ranked work; every other chunk access must remain unexecuted.
+          val json=explain(c,plan)
+          val outsideChoice=nodes(json,Set("CTE gate","CTE scan_choice"))
+          assert(!outsideChoice.exists(n => ran(n) && n.get[String]("Relation Name").exists(Set(ManifestAnn.Entries,"pony_retrieval_chunks"))),json)
+        }
       }
       store.tx(c => exec(c,s"DROP INDEX $name")); refused(ManifestAnnIndex.State.Absent)
       store.tx(c => exec(c,s"CREATE INDEX $name ON pony_retrieval_chunks(namespace)")); refused(ManifestAnnIndex.State.Foreign)
@@ -394,7 +435,50 @@ class DirectAnnReadTest extends munit.FunSuite {
         store.tx(c => exec(c,"UPDATE pg_index SET indcheckxmin=true WHERE indexrelid=to_regclass(?)",name))
         refused(ManifestAnnIndex.State.Pending)
       }
-      store.tx(c => assertEquals(read(c,p,plan),Nil))
+      ready()
     }
   }
+
+  test("registered publications replace their broad page pin and reauthorize delivery after consent and removal") {
+    DirectAnnFixture.withPredecessor { store =>
+      val seed=Mixed.publications.head; val p=seed.binding
+      val service=PostgresBackend.service
+      val policy=IndexingPolicy(defaultEnabled=true,allowOptIn=true,allowOptOut=true)
+      val index=new PostgresRetrieval(seed.namespace,Some(p),service,policy,SemanticScan.Adaptive(0))
+      val before=seed.projection.copy(owners=Set("author","editor"))
+      val after=before.copy(version="replacement",chunks=before.chunks.map(ch => ch.copy(text="replacement text")))
+      val q=ControlledFixtures.query(RetrievalMode.Semantic).withReader("reader").copy(text="")
+      store.tx { c => index.initialize(c); index.setAdmissionEnabled(c,"reader",true) }
+      provision(store,p)
+      def publish(projection: SourceProjection): String = store.tx { c =>
+        index.put(c,projection)
+        val claim=index.claim(c,RetrievalUnit.MaxLeaseSeconds,java.time.Instant.now()).get
+        index.accept(c,claim,0,seed.vectors)
+        index.publish(c,claim)
+      }
+      val first=publish(before)
+      def readPage(c: Connection)=index.search(c,q,Some(Mixed.vector))
+      val old=store.tx { c =>
+        val page=readPage(c); val h=page.hits.head
+        assertEquals((h.version,h.generation,h.chunk,page.total,page.pending),(before.version,first,before.chunks.head,1L,0L))
+        assert(index.visible(c,q,h)); h
+      }
+      val replacement=publish(after)
+      val current=store.tx { c =>
+        val h=readPage(c).hits.head
+        assertEquals((h.version,h.generation,h.chunk),(after.version,replacement,after.chunks.head))
+        assert(index.visible(c,q,h)); assert(!index.visible(c,q,old)); h
+      }
+      store.tx { c =>
+        val preferences=IndexingPreferenceSql.store(c,service,policy)
+        preferences.setChoice("editor",IndexingChoice.Disable)
+        assertEquals(readPage(c).hits,Nil); assert(!index.visible(c,q,current))
+        preferences.setChoice("editor",IndexingChoice.Enable)
+        assertEquals(readPage(c).hits,List(current))
+        index.remove(c,before.id)
+        assertEquals(readPage(c).hits,Nil); assert(!index.visible(c,q,current)); assert(!index.visible(c,q,old))
+      }
+    }
+  }
+
 }

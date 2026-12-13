@@ -20,8 +20,8 @@ class HeldStatementTest extends munit.FunSuite {
   import ControlledFixtures.*
   /** One more than the server plans with the values of a named statement before it may take a generic plan. */
   private val Executions = 6
-  private val Page = "WITH wanted AS MATERIALIZED("
-  private val Count = "WITH gate AS MATERIALIZED("
+  private val ExactPage = "WITH wanted AS MATERIALIZED("
+  private val AdaptivePage = "WITH gate AS MATERIALIZED("
   private val Insert = "INSERT INTO pony_retrieval_accepted"
   private val CastToVector = """\$(\d+)::vector""".r
   private final case class Held(text: String,parameters: Vector[String]) {
@@ -40,18 +40,20 @@ class HeldStatementTest extends munit.FunSuite {
     f.store.publishAll()
     f
   }
-  private def asked(f: PgFixture,mode: RetrievalMode)(read: Connection => Unit): Unit = f.tx { c =>
-    val pages=List.fill(Executions)(f.index.search(c,query(mode),Some(vector)))
+  private def asked(f: PgFixture,scan: SemanticScan,mode: RetrievalMode)(read: Connection => Unit): Unit = f.tx { c =>
+    val index=new PostgresRetrieval(f.index.namespace,f.profile,CandidatePolicy.candidatesPerLeg,scan)
+    val pages=List.fill(Executions)(index.search(c,query(mode),Some(vector)))
     assertEquals(pages.map(_.hits.map(_.id).toSet),List.fill(Executions)(Set("first","second")))
     read(c)
   }
 
-  for((scan,threshold) <- List("exact" -> PostgresCandidatePolicy.exactScanChunks,"approximate" -> 0); mode <- List(RetrievalMode.Semantic,RetrievalMode.Hybrid))
+  for((scan,policy) <- List("exact" -> SemanticScan.Exact,"approximate" -> SemanticScan.Adaptive(0)); mode <- List(RetrievalMode.Semantic,RetrievalMode.Hybrid))
     test(s"the query vector of a $mode page by the $scan scan is a parameter of type vector") {
-      val f=published(threshold)
-      asked(f,mode) { c =>
-        val page=held(c,Page)
-        assertEquals(page.text.contains("l2_normalize(ch.embedding)::halfvec"),scan=="approximate")
+      val f=published(PostgresCandidatePolicy.exactScanChunks)
+      if(scan=="approximate") f.tx(c => DirectAnnReadFixture.ensureReady(c,profile.space.dimensions))
+      asked(f,policy,mode) { c =>
+        val page=held(c,if(scan=="approximate") AdaptivePage else ExactPage)
+        assertEquals(page.text.contains("l2_normalize(e.embedding)::halfvec"),scan=="approximate")
         // Original-vector distances share a typed parameter. Only the halfvec retrieval order has another.
         assertEquals(page.vectors,if(scan=="approximate") List("vector","vector") else List("vector"))
       }
@@ -74,13 +76,14 @@ class HeldStatementTest extends munit.FunSuite {
     store.put(source("first","alpha",Set("reader")).copy(owners=Set("owner")))
     store.publishAll()
     PostgresBackend.tx { c =>
+      DirectAnnReadFixture.ensureReady(c,profile.space.dimensions)
       val pages=List.fill(Executions)(controlled.search(c,query(RetrievalMode.Semantic),Some(vector)))
       assertEquals(pages.map(_.hits.map(_.id)),List.fill(Executions)(List("first")))
-      val count=held(c,Count).text
+      val page=held(c,AdaptivePage).text
+      val count=page.substring(page.indexOf("scan_choice AS MATERIALIZED("),page.indexOf("ann_gate AS MATERIALIZED("))
       assert(count.contains("SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks"),count)
       assert(!count.contains("embedding"),count)
-      val page=held(c,Page).text
-      assert(page.contains(s"vector_dims(ch.embedding)=${profile.space.dimensions} AND") && page.contains("l2_normalize(ch.embedding)::halfvec"),page)
+      assert(page.contains(s"vector_dims(e.embedding) = ${profile.space.dimensions} AND") && page.contains("l2_normalize(e.embedding)::halfvec"),page)
     }
   }
 }
