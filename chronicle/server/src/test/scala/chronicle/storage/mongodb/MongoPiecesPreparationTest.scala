@@ -43,6 +43,7 @@ private[mongodb] object MongoPiecesFixture extends PiecesPreparationContract.Bac
     runtime.direct.prepare()
     MongoRetrieval.initialize(runtime)
     val journalCollection = MongoPiecesJournalDocs.collection
+    Catalogue.ensureJoined(runtime.direct)
     runtime.direct.ensure(journalCollection.name, journalCollection.indexes)
     private val seam = new UnitSeam {
       def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = faults.unit(name, work)

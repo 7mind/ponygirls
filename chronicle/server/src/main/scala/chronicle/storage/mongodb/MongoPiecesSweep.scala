@@ -49,9 +49,11 @@ private[mongodb] final class MongoPiecesSweep(storage: MongoStorage, budget: Int
     }
     var failure = Option.empty[Throwable]
     var failedNotices = Set.empty[PruneKey]
+    var refusedSession = Option.empty[java.util.UUID]
     def record(error: Throwable): Unit = {
       val cause = error match {
         case refused: PortRefused =>
+          refusedSession = Some(refused.session)
           refused.getSuppressed.filterNot(_ eq refused.error).foreach(refused.error.addSuppressed)
           refused.error
         case other => other
@@ -73,8 +75,9 @@ private[mongodb] final class MongoPiecesSweep(storage: MongoStorage, budget: Int
       failure.foreach(throw _)
     } finally {
       try {
-        if (settled > 0 || busy) {
-          val line = s"pieces sweep: examined=$examined retired=$settled removed=$removed busy=$busy"
+        if (settled > 0 || busy || refusedSession.nonEmpty) {
+          val refusal = refusedSession.fold("")(id => s" refusedSession=$id")
+          val line = s"pieces sweep: examined=$examined retired=$settled removed=$removed busy=$busy$refusal"
           logger.info(s"$line")
         }
       } finally running.set(false)
