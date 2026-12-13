@@ -9,7 +9,7 @@ import ponygirls.retrieval.{Incarnation, StageToken}
 private[mongodb] object MongoHeldRestoreJournal {
   val collection = Collection("ch_held_restore_preparation", Vector.empty)
 
-  private def currentKey(session: UUID) = Keys.of(Keys.id(session), Keys.text("current"))
+  private[mongodb] def currentKey(session: UUID): String = Keys.of(Keys.id(session), Keys.text("current"))
   private def anchorKey(session: UUID, life: Incarnation, version: String) = Keys.of(Keys.id(session), Keys.text("anchor"),
     Keys.text(s"${life.epoch}:${life.live}:${Wire.hash(version)}"))
 
