@@ -212,8 +212,19 @@ private[chronicle] object HeldFillWalk {
   private def recordOmission(l: Lane,id: UUID,g: UUID,why: HeldPiecesProof.Reason): Result = {
     val p=new HeldPiecesProducer(new HeldPiecesWork.Store {
       def unit[A](session: UUID,writing: Boolean)(work: HeldPiecesWork.View => A): A = l.switch.preparation.unit(session,writing) { s =>
-        if(!s.hasSourceLock || s.index.manifestHead(id.toString).nonEmpty || s.ordinary(Key(id,g)).exists(_.receipt.nonEmpty)) PublicationPieces.stale()
-        s.source.subject() match {
+        if(!s.hasSourceLock || s.index.manifestHead(id.toString).nonEmpty) PublicationPieces.stale()
+        val subject=s.source.subject()
+        val life=s.index.incarnation(id.toString)
+        // A proven installation in a fenced, earlier life is historical. It is not a
+        // current receipt and cannot invalidate this later proof's observed omission.
+        if(!s.ordinary(Key(id,g)).forall(a => a.receipt.forall {
+          case Receipt.Installed(pin) => subject match {
+            case Subject.Ready(b,_,_) => recorded(a,b,pin) && a.binding.indexed.exists(_.incarnation.epoch<life.epoch)
+            case _ => false
+          }
+          case _ => false
+        })) PublicationPieces.stale()
+        subject match {
           case Subject.Bad(`g`,`why`) => ()
           case Subject.Ready(b,_,_) if b.source.generation==g && s.source.checkpoint().exists(_.omission.contains(why)) => ()
           case _ => PublicationPieces.stale()
