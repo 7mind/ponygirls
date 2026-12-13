@@ -4181,8 +4181,9 @@ run" or "a run" without one of the two names is of an earlier run.
     answered by clauses) without a required field is as described here: it is walked first and counted after a
     short pass.
     Under a required field, in a mode that is not Lexical, the operands of the archive search are counted first,
-    as a filter of `search_sessions` is; this is of the PostgreSQL store, the one that a deployment serves from
-    (the Lexical mode ranks nothing by meaning and sends no count).
+    as a filter of `search_sessions` is; this is of the PostgreSQL storage, the default (a server on the
+    in-memory store, `storage: memory`, ranks every qualifying piece and counts nothing; the Lexical mode ranks
+    nothing by meaning and sends no count).
     A required field is a top-level conjunct of the expression that holds no text (`project:x text`,
     `NOT tag:y text`, `(project:x OR project:z) text`); a field inside a group that holds a text
     (`(project:x text) OR other`) is none, and the operands of such an expression are walked first. All operands of
