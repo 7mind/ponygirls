@@ -73,7 +73,9 @@ private[chronicle] abstract class ManifestSearch(within: FiniteDuration,clock: C
         val head=state.pieces.manifestHead(ref.source).filter(h => h.pin.version==ref.version && ref.publication.forall(_==h.pin.id) &&
           (mode==RetrievalMode.Lexical || ref.publication.nonEmpty))
           .getOrElse(mismatch())
-        state.bind(reader,session,chunk,ref.ordinal,head,ref.score)
+        val bound=state.bind(reader,session,chunk,ref.ordinal,head,ref.score)
+        if(!bound.view.generationId.exists(_.toString==ref.version.takeWhile(_!='.'))) mismatch()
+        bound
       }
       budget.admit(if(refs.isEmpty) referenceBytes(total,None) else ReadSources.sum(refs.map(ref => referenceBytes(total,Some(ref)))))
       refs.foreach(state.checkView(reader,_))
