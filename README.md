@@ -1092,7 +1092,10 @@ Haystack and Manure.
 - **`nixosModules.crawl4ai-isolation`** — the host-side nftables bridge filter
   for the Crawl4AI container: it may serve answers and reach the public
   internet, and may not open connections to local or non-global addresses,
-  including the host.
+  including the host. The IPv4 destination lists are options:
+  `allowedDestinations` is accepted before `deniedDestinations`, which
+  defaults to the IANA special-purpose ranges. IPv6 from the container is
+  always dropped.
 
 ---
 
