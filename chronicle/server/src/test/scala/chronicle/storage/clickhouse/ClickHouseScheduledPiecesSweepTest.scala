@@ -346,7 +346,18 @@ final class ClickHouseScheduledPiecesSweepTest extends munit.FunSuite {
     }
   }}
 
-  test("an overlapping upkeep call cannot sweep or count a committed collector step during its lost-reply readback") { ClickHouseFixture { fixture =>
+  private val overlapCase = "an overlapping upkeep call cannot sweep or count a committed collector step during its lost-reply readback"
+  // Q600, coordinator: 36.019 s completed at gate load 31.50 (case load 30.89–39.88).
+  // Three times that completed measurement, rounded up to 15 seconds; the other cases keep their bounds.
+  private val overlapBound = 120.seconds
+  private var runningOverlap = false
+  override def munitTimeout: Duration = if (runningOverlap) overlapBound else super.munitTimeout
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("the bound of the joined recovery case", test =>
+      if (test.name != overlapCase) test
+      else test.withBody { () => runningOverlap = true; try test.body() finally runningOverlap = false })
+
+  test(overlapCase) { ClickHouseFixture { fixture =>
     val piecesStep = ClickHousePiecesCollection.stepName(Namespace.Pieces)
     val replay = ClickHousePiecesCollection.replayName(Namespace.Pieces)
     val log = new UpkeepLog
