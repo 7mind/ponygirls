@@ -467,6 +467,28 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
     }
   }
 
+  test("an ANALYZE relation lock refuses the freeze without fencing the active archive") {
+    owned { f =>
+      f.db.initialize()
+      val fence = current(f.db)
+      val active = run(fence.standing)
+      val asked = request()
+      Using.resource(f.connection()) { maintenance =>
+        maintenance.setAutoCommit(false)
+        try {
+          // ANALYZE keeps its ShareUpdateExclusiveLock until this transaction ends. Hold it
+          // through the product's bounded refusal instead of racing a timed release.
+          Sql.exec(maintenance,"ANALYZE ch_archive_fragments")
+          refusal(Refusal.SourceBusy)(fence.freeze(asked))
+          assertEquals(run(fence.standing),active)
+          f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_archive_fragments WHERE false"))
+        } finally maintenance.rollback()
+      }
+      val frozen = run(fence.freeze(asked))
+      assertEquals(run(fence.standing),SourceStanding.Frozen(frozen))
+    }
+  }
+
   test("a freeze accepts retained historical markers but refuses an unknown maximum") {
     owned { f =>
       f.db.initialize()
