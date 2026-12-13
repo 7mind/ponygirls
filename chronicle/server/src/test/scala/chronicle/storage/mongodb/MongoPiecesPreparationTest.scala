@@ -123,7 +123,10 @@ private[mongodb] object MongoPiecesFixture extends PiecesPreparationContract.Bac
     }
     def traceCarry(trace: PiecesCarryFixture.Trace)(work: => Boolean): Boolean = { carry = Some(trace); try work finally carry = None }
     def read[A](work: PublicationPieces => A): A = verification.reading(unit => work(new MongoPublicationPieces(unit, verification.standing(unit, _))))
-    def joined[A](work: (Journal, RetrievalUnit) => A): A = units.writeJoined(MongoSearchUnits.Switches(1, 0)) { (native, _, pieces, _) =>
+    def joined[A](work: (Journal, RetrievalUnit) => A): A = joinedOn(MongoSearchUnits.Switches(1, 0))(work)
+    // Receipt mismatch arrangements detach and replace in one borrow; charge both native switches.
+    override def verifyJoined[A](work: (Journal, RetrievalUnit) => A): A = joinedOn(MongoSearchUnits.Switches(2, 0))(work)
+    private def joinedOn[A](switches: MongoSearchUnits.Switches)(work: (Journal, RetrievalUnit) => A): A = units.writeJoined(switches) { (native, _, pieces, _) =>
       val journal = MongoPiecesJournal.write(native)
       val damaged = new Journal {
         export journal.{record as _, *}
@@ -231,14 +234,36 @@ private[mongodb] object MongoPiecesFixture extends PiecesPreparationContract.Bac
     def reindex: OwnerReindex = verification.reindex
     def retirements: Int = legacyStore.retirements
     def verifyOwners: OwnerMutations = verification.mutations
-    def verifyWrite[A](work: (RetrievalUnit, RetrievalUnit) => A): A = units.write((_, pieces, heads) => work(pieces, heads))
+    // A verifier arrangement can retire two heads, or detach a head and install its older revision.
+    def verifyWrite[A](work: (RetrievalUnit, RetrievalUnit) => A): A =
+      units.writeJoined(MongoSearchUnits.Switches(pieces = 1, heads = 2))((_, _, pieces, heads) => work(pieces, heads))
+    // Keep the neutral projection; the native seal consumes opaque piece and pair cursors before it can switch.
+    override def verifyPlantHead(heads: RetrievalUnit, owner: String, id: UUID, revision: Int, request: IngestRequest): Unit = {
+      val info = SessionInfo(ContentView(revision, None), id, owner, revision, None, request.metadata, request.source, request.completion, request.redacted)
+      MongoHeadDualWrite.install(heads, SessionProjection.liveHead(info, None), request.requestId.toString)
+    }
+    // The matching checkpoint must use the native journal's description binding. The planted damage is the
+    // altered summary at slot 1, not the description request; both the stage and receipt remain real writes.
+    override def verifyDescriptionRequest(attempt: Attempt): String = attempt.request
     def purgeFilled(session: UUID): Unit = MongoAccountHooks.purge(verification, session)
     def retireFilled(generation: UUID): Unit = legacyStore.retire(generation)
-    // These are fixture operations of the separate published-fill and verification contracts, not claimed here.
-    def fill(session: UUID, limit: Int): PiecesFill.Outcome = throw new NotBuilt("published fill", None)
+    // The verifier contract builds ordinary published state using the real fill lane.
+    private var fillHooks = Option.empty[PiecesFillFixture.Hooks]
+    def fill(session: UUID, limit: Int): PiecesFill.Outcome = {
+      val real = new MongoPiecesFill(archive, catalog, session)
+      PiecesFill.run(session, fillHooks.fold[PiecesFill.Lane](real)(_.lane(real)), limit)
+    }
+    def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A = {
+      val previous = fillHooks
+      fillHooks = Some(setup)
+      try work finally fillHooks = previous
+    }
+    def verifyLane(candidate: SessionArchive, settings: Config): SearchVerify.Lane = {
+      val deployment = candidate.asInstanceOf[MongoStorage]
+      new MongoSearchVerify(deployment, if (deployment eq archive) catalog else IndexProfileCatalog.current(settings))
+    }
+    // These are fixture operations of the separate published-fill contract, not registered here.
     def fillFrom(archive: SessionArchive, session: UUID, limit: Int): PiecesFill.Outcome = throw new NotBuilt("published fill", None)
-    def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A = throw new NotBuilt("published fill", None)
-    def verifyLane(candidate: SessionArchive, settings: Config): SearchVerify.Lane = throw new NotBuilt("search verify", None)
     def addFillTail(key: Key): Unit = throw new NotBuilt("published fill", None)
     def overlapFillOrigins(origin: Key, current: Key): Unit = throw new NotBuilt("published fill", None)
   }
