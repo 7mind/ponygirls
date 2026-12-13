@@ -40,7 +40,7 @@ private[transfer] object RootDiskFixture {
       Sql.exec(c,s"INSERT INTO $t VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL,NULL)",r.binding.hex,r.root.hex,v.readHead.generation,
         HexFormat.of().formatHex(v.readHead.token.toArray),v.verifiedHead.generation,HexFormat.of().formatHex(v.verifiedHead.token.toArray),v.verifiedHead.generation)
       val header = r.frozen.header; val b = r.placement.asInstanceOf[Manifest.Placement.Files].root
-      Sql.exec(c,s"""CREATE TABLE ${t}_import(instance uuid, db text, backend text, root text, freeze uuid, layout integer,
+      Sql.exec(c,s"""CREATE TABLE ${t}_import(instance uuid, db text, backend text, root text, freeze_id uuid, layout integer,
         at text, deployment text, account text, adoption text, policy text)""")
       Sql.exec(c,s"INSERT INTO ${t}_import VALUES(?,?,?,?,?,?,?,?,?,?,?)",r.target.instance,r.target.database,r.target.backend.toString,
         HexFormat.of().formatHex(b.encode),r.id.value,header.sourceLayout,header.frozenAt.toString,header.deployment.hex,
@@ -51,7 +51,7 @@ private[transfer] object RootDiskFixture {
       // Do not mistake the old MVCC snapshot for standing if a previous client lost its
       // guards with a decision already in the server. Observe in a fresh statement after it.
       Sql.exec(c,s"LOCK TABLE $t IN SHARE MODE")
-      val frozen = Sql.one(c,s"SELECT instance,db,backend,root,freeze,layout,at,deployment,account,adoption,policy FROM ${t}_import") { row =>
+      val frozen = Sql.one(c,s"SELECT instance,db,backend,root,freeze_id,layout,at,deployment,account,adoption,policy FROM ${t}_import") { row =>
         val id = TargetId(row.getObject(1,classOf[java.util.UUID]),row.getString(2),Backend.valueOf(row.getString(3)))
         val b = RootBinding.decode(HexFormat.of().parseHex(row.getString(4)))
         val req = FreezeRequest(FreezeId(row.getObject(5,classOf[java.util.UUID])),id,Manifest.Placement.Files(b))
