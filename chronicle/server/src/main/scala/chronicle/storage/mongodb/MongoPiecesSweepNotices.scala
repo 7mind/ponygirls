@@ -9,6 +9,7 @@ import logstage.IzLogger
 import org.bson.BsonDocument
 import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored}
 import ponygirls.retrieval.Incarnation
+import scala.collection.mutable.Queue
 import scala.util.control.NonFatal
 
 private[mongodb] object MongoPiecesSweepNotices {
@@ -106,53 +107,76 @@ private[mongodb] object MongoPiecesSweepNotices {
     case Receipt extends Phase(PruneUnit)
     case Anchor extends Phase(AnchorUnit)
   }
-  private final case class Step(examined: Int, pruned: Int, acknowledged: Int, busy: Int)
-  private val idle = Step(0, 0, 0, 0)
+  private final case class Step(examined: Int, pruned: Int, acknowledged: Int, busy: Int, epoch: Option[Long])
+  private val idle = Step(0, 0, 0, 0, None)
+  private final case class AnchorCursor(key: PruneKey, epoch: Option[Long])
+  private val lastCandidate = new UUID(-1L, -1L)
 
   final class Lane(storage: MongoStorage, search: MongoSearchUnits, budget: Int) {
     private var receiptCursor = Option.empty[PruneKey]
-    private var anchorCursor = Option.empty[PruneKey]
+    private var anchorCursor = Option.empty[AnchorCursor]
 
     def receiptPass(logger: IzLogger, refused: (PruneKey, Throwable) => Unit): Unit =
-      walk(Phase.Receipt, receiptCursor, key => receiptCursor = Some(key), Set.empty, logger, refused)
+      walk(Phase.Receipt, receiptCursor, (key, _) => receiptCursor = Some(key), Set.empty, logger, refused)
 
     // Do not change the same notice through the other frontier on its refusing pass. Exclude these bounded keys
     // before applying the page limit so they cannot take another notice's turn in the anchor walk.
-    def anchorPass(logger: IzLogger, excluded: Set[PruneKey], refused: (PruneKey, Throwable) => Unit): Unit =
-      walk(Phase.Anchor, anchorCursor, key => anchorCursor = Some(key), excluded, logger, refused)
+    def anchorPass(logger: IzLogger, excluded: Set[PruneKey], refused: (PruneKey, Throwable) => Unit): Unit = {
+      val from = anchorCursor.map { cursor =>
+        val moved = cursor.epoch.exists(epoch => search.readForFill { (_, _, pieces, _) =>
+          pieces.incarnation(cursor.key.session.toString).epoch != epoch
+        })
+        // If a detach reset this source's proof, start beyond the entire source. Its new notices must not
+        // hide a waiting source. The wrap can still reach it, and its durable frontiers are untouched.
+        if (moved) PruneKey(cursor.key.session, Some(lastCandidate)) else cursor.key
+      }
+      walk(Phase.Anchor, from, (key, epoch) => anchorCursor = Some(AnchorCursor(key, epoch)), excluded, logger, refused)
+    }
 
-    private def walk(phase: Phase, start: Option[PruneKey], advance: PruneKey => Unit, excluded: Set[PruneKey],
+    private def walk(phase: Phase, start: Option[PruneKey], advance: (PruneKey, Option[Long]) => Unit, excluded: Set[PruneKey],
         logger: IzLogger, refused: (PruneKey, Throwable) => Unit): Unit = {
       var remaining = budget
+      var selected = 0
       var examined = 0
       var pruned = 0
       var acknowledged = 0
       var busy = 0
+      val pending = Queue.empty[PruneKey]
+      def visit(key: PruneKey, first: Boolean): Unit = {
+        remaining -= 1
+        if (first) {
+          selected += 1
+          // Scheduling advances even on refusal. Only the committing unit can move the notice's durable frontier.
+          advance(key, None)
+        }
+        val result = try step(phase, key) catch {
+          case error if MongoPiecesSweep.conflict(error) => idle.copy(busy = 1)
+          case NonFatal(error) =>
+            refused(key, error)
+            val line = s"pieces sweep: ${phase.unit} refused session=${key.session} candidate=${key.candidate}"
+            logger.info(s"$line")
+            idle
+        }
+        if (first && result.epoch.nonEmpty) advance(key, result.epoch)
+        if (result.examined > 0) pending.enqueue(key)
+        examined += result.examined
+        pruned += result.pruned
+        acknowledged += result.acknowledged
+        busy += result.busy
+      }
       def scan(after: Option[PruneKey], through: Option[PruneKey]): Boolean = {
         val page = storage.reading(seek(_, after, through, remaining, excluded))
-        page.foreach { key =>
-          // Scheduling advances even on refusal. Only the committing unit can move the notice's durable frontier.
-          advance(key)
-          remaining -= 1
-          val result = try step(phase, key) catch {
-            case error if MongoPiecesSweep.conflict(error) => idle.copy(busy = 1)
-            case NonFatal(error) =>
-              refused(key, error)
-              val line = s"pieces sweep: ${phase.unit} refused session=${key.session} candidate=${key.candidate}"
-              logger.info(s"$line")
-              idle
-          }
-          examined += result.examined
-          pruned += result.pruned
-          acknowledged += result.acknowledged
-          busy += result.busy
-        }
+        page.foreach(visit(_, first = true))
         remaining > 0
       }
       try {
         if (scan(start, None) && start.nonEmpty) scan(None, start)
-      } finally if (remaining < budget) {
-        val line = s"pieces sweep: ${phase.unit} notices=${budget - remaining} examined=$examined pruned=$pruned acknowledged=$acknowledged busy=$busy"
+        // Give every selected notice its turn before spending spare turns on its next row. Each turn still
+        // admits at most one journal row and the matching frontier change in their own transaction.
+        while (remaining > 0 && pending.nonEmpty) visit(pending.dequeue(), first = false)
+      } finally if (selected > 0) {
+        val turns = budget - remaining
+        val line = s"pieces sweep: ${phase.unit} notices=$selected turns=$turns examined=$examined pruned=$pruned acknowledged=$acknowledged busy=$busy"
         logger.info(s"$line")
       }
     }
@@ -183,7 +207,7 @@ private[mongodb] object MongoPiecesSweepNotices {
               if (acknowledge) Check(rows.delete(current.id), "internal", "pieces prune notice disappeared")
               else rows.put(saved.document)
             }
-            Step(count, pruned, if (acknowledge) 1 else 0, 0)
+            Step(count, pruned, if (acknowledge) 1 else 0, 0, Option.when(phase == Phase.Anchor)(life.epoch))
           }
         }
       }
