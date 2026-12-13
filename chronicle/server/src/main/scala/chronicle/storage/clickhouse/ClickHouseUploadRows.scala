@@ -224,7 +224,7 @@ private[clickhouse] object ClickHouseUploadRows {
   def binding(row: Row): Binding = Binding(number(Intent, parts(Intent, row.key)(3), 10), row.columns.s1, id(Intent, row.body))
   def intentKey(a: StoredUpload): String = Intent.key(a.owner, a.key, a.requestId, a.serial)
   def intended(a: StoredUpload): Binding = Binding(a.serial, Uploads.declarationDigest(a.declaration), a.id)
-  private def intentRow(a: StoredUpload, digest: String): Row =
+  private[clickhouse] def intentRow(a: StoredUpload, digest: String): Row =
     Row(Intent.name, intentKey(a), a.id.toString, Columns.empty.copy(s1 = digest))
   def latest(view: ReadView, owner: String, key: String, request: UUID): Option[Binding] =
     view.range(Intent.page(owner, key, request)(None, 1).copy(reverse = true)).headOption.map(binding)
@@ -258,13 +258,27 @@ private[clickhouse] object ClickHouseUploadRows {
 
   def terminalPartRow(parent: M.Record.TerminalUpload, marker: M.Record.UploadPart): Row = {
     import ClickHouseTransferUploadsChecks as check
+    terminalPartRow(parent.upload, parent.parts, check.ends(parent.base), check.ends(parent.end), marker)
+  }
+
+  def terminalPartRow(a: StoredUpload, marker: M.Record.UploadPart): Row = {
+    import ClickHouseTransferUploadsChecks as check
+    val at = M.key(marker)
+    check.need(a.history.nonEmpty && a.cleaned && a.phase != UploadPhase.Open, at, Refusal.MissingLink)
+    val f = a.frontier
+    val baseRecords = a.history.flatMap(_.base).flatMap(_.records).getOrElse(0)
+    terminalPartRow(a.id, a.parts, Ends(f.messageEnd - f.messages, f.rawEnd - f.rawBytes, baseRecords), check.ends(a), marker)
+  }
+
+  private def terminalPartRow(upload: UUID, parts: Int, base: Ends, end: Ends, marker: M.Record.UploadPart): Row = {
+    import ClickHouseTransferUploadsChecks as check
     val at = M.key(marker)
     val current = check.ends(marker)
-    check.need(marker.upload == parent.upload, at, Refusal.MissingLink)
-    check.need(marker.position >= 0 && marker.position < parent.parts, at, Refusal.InvalidDensity)
-    check.need(check.digest(marker.sha256) && check.ends(parent.base).precedes(current) && current.precedes(check.ends(parent.end)) &&
-      (marker.position != parent.parts - 1 || current == check.ends(parent.end)), at)
-    partRow(StoredUploadPart(marker.upload, marker.position, marker.sha256, None, Vector.empty, Option.when(parent.parts > 1)(current)))
+    check.need(marker.upload == upload, at, Refusal.MissingLink)
+    check.need(marker.position >= 0 && marker.position < parts, at, Refusal.InvalidDensity)
+    check.need(check.digest(marker.sha256) && base.precedes(current) && current.precedes(end) &&
+      (marker.position != parts - 1 || current == end), at)
+    partRow(StoredUploadPart(marker.upload, marker.position, marker.sha256, None, Vector.empty, Option.when(parts > 1)(current)))
   }
 
   def partRow(p: StoredUploadPart): Row = {
@@ -283,10 +297,33 @@ private[clickhouse] object ClickHouseUploadRows {
   def partsOf(view: ReadView, a: StoredUpload): Vector[StoredUploadPart] = {
     val width = (ReadLimits.of(view.maxAnswerBytes).answerBytes / PartRowBytes).max(1L).min(PartPageRows).toInt
     def page(after: Option[String]): Vector[Row] = view.range(Part.page(a.id)(after, width))
-    val parts = Iterator.iterate(page(None))(prev => if (prev.size == width) page(prev.lastOption.map(_.key)) else Vector.empty)
-      .takeWhile(_.nonEmpty).flatten.take(a.parts + 1).map(part).toVector
-    if (parts.size != a.parts || parts.iterator.zipWithIndex.exists { (part, ordinal) => part.ordinal != ordinal }) broken(Part)
-    parts
+    val rows = Iterator.iterate(page(None))(prev => if (prev.size == width) page(prev.lastOption.map(_.key)) else Vector.empty)
+      .takeWhile(_.nonEmpty).flatten.take(a.parts + 1)
+    if (a.history.isEmpty) {
+      val parts = rows.map(part).toVector
+      if (parts.size != a.parts || parts.iterator.zipWithIndex.exists { (part, ordinal) => part.ordinal != ordinal }) broken(Part)
+      parts
+    } else {
+      val parts = rows.map(protectedPart).toVector
+      var last = -1
+      val f = a.frontier
+      var previous = Ends(f.messageEnd - f.messages, f.rawEnd - f.rawBytes, a.history.flatMap(_.base).flatMap(_.records).getOrElse(0))
+      val end = ClickHouseTransferUploadsChecks.ends(a)
+      parts.foreach { p =>
+        val current = p.ends.orElse(Option.when(a.parts == 1)(end)).getOrElse(broken(Part))
+        if (p.upload != a.id || p.ordinal <= last || p.ordinal >= a.parts || !previous.precedes(current) || !current.precedes(end) ||
+          (p.ordinal == a.parts - 1 && current != end)) broken(Part)
+        last = p.ordinal
+        previous = current
+      }
+      parts
+    }
+  }
+
+  private[clickhouse] def protectedPart(row: Row): StoredUploadPart = {
+    val p = part(row)
+    if (p.segment.nonEmpty || p.file.nonEmpty || !ClickHouseTransferUploadsChecks.digest(p.digest) || partRow(p) != row) broken(Part)
+    p
   }
   def part(row: Row): StoredUploadPart = {
     val key = parts(Part, row.key)
