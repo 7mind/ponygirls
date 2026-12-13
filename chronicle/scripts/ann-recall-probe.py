@@ -159,7 +159,7 @@ class Session:
             rows.append(line.split('|'))
         self.errors.seek(0)
         error = self.errors.read()[-2000:]
-        if any(reason in error for reason in ('statement timeout', 'transaction timeout', 'idle-in-transaction timeout')):
+        if any(reason in error for reason in ('statement timeout', 'lock timeout', 'transaction timeout', 'idle-in-transaction timeout')):
             raise Aborted(f'server timeout: {error.strip()}')
         raise RuntimeError(f'psql ended: {error.strip()}')
 
