@@ -24,16 +24,14 @@ final class PostgresTransferRootTest extends munit.FunSuite {
     }
   }
 
-  // Baseline: the ordinary fixture opener has no database admission. The transfer-specific
-  // entrance must make the refusal before its caller can create even a lazy staging lock.
-  private def serving(root: DiskByteFixture.Root,b: RootBinding,fence: PostgresTransferFence): Resource[IO,DiskImmutableBytes] =
-    Resource.fromAutoCloseable(IO.blocking(root.open(b)))
+  private def serving(root: DiskByteFixture.Root,b: RootBinding,db: Database): Resource[IO,DiskImmutableBytes] =
+    PostgresTransferRoot.source(root.location,b,db,stored.copy(placement=Manifest.Placement.Files(b)))
 
   test("a frozen source cannot create its first staging lock on the still-unstamped directory") {
-    installed { (_,root,b,fence) =>
+    installed { (f,root,b,fence) =>
       val frozen = run(fence.freeze(request(Manifest.Placement.Files(b))))
       val token = WriterToken(OwnerIdentity(uuid(),OwnerScope.Writer,uuid()),WriterGeneration(uuid()),Shard(83))
-      authority(serving(root,b,fence).use(disk => IO.blocking(disk.withStaging(token)(()))))
+      authority(serving(root,b,f.db).use(disk => IO.blocking(disk.withStaging(token)(()))))
       assert(!Files.exists(root.path.resolve(FileLayout.shardLock(token.shard))))
       assertEquals(run(fence.rootStanding),(SourceStanding.Frozen(frozen),None))
     }
@@ -41,7 +39,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
 
   // The committed test target is in the fixture’s second schema, outside the source fence. Its
   // event row retains both historical heads; ordinary writes advance only its separate live head.
-  private final class Target(f: PostgresTransferFenceFixture.Fixture, val frozen: Frozen) {
+  private final class Target(val f: PostgresTransferFenceFixture.Fixture, val frozen: Frozen) {
     private val t = s"${quote(f.outside)}.successor"
     private val id = frozen.request.successor
     private def head(generation: Long, token: String): NativeHead = NativeHead(id,generation,HexFormat.of().parseHex(token).toVector)
@@ -80,11 +78,13 @@ final class PostgresTransferRootTest extends munit.FunSuite {
     def write(): Unit = f.db.transaction(c => demand(Sql.exec(c,s"UPDATE $t SET live_gen=live_gen+1 WHERE retired IS NOT NULL") == 1,Refusal.NotReady))
   }
 
-  // Baseline offline hand-off: H1 records only an intent. Returning it as a disk receipt would be premature.
+  private def reader(observe: IO[TargetStanding]): PostgresTransferRoot.Target = new PostgresTransferRoot.Target {
+    def standing(id: FreezeId) = observe
+    def disable(c: Cancelling) = IO.raiseError(new AssertionError("unexpected cancellation"))
+  }
   private def handoff(root: DiskByteFixture.Root,b: RootBinding,fence: PostgresTransferFence,t: Target,r: Retirement): IO[RootHandoff] =
-    Resource.fromAutoCloseable(IO.blocking(root.openExclusive(b))).use { _ =>
-      IO.blocking(demand(t.observe == TargetStanding.Verified(r.verified),Refusal.RootAuthority)) *> fence.recordHandoff(b,r)
-    }
+    PostgresTransferRoot.offline(root.location,b,t.f.db,stored.copy(placement=Manifest.Placement.Files(b)),reader(IO.blocking(t.observe)))
+      .flatMap(_.exclusively(r.reservation.frozen.request)(_.handoff(r)))
 
   test("a hand-off receipt survives reopen as a second name for the binding inode, not just a source intent") {
     installed { (f,root,b,fence) =>
@@ -108,10 +108,13 @@ final class PostgresTransferRootTest extends munit.FunSuite {
     }
   }
 
-  // Baseline offline pre-freeze open checks the top level, not the contents of objects/.
   private def inspecting[A](f: PostgresTransferFenceFixture.Fixture,root: DiskByteFixture.Root,b: RootBinding,
-    fence: PostgresTransferFence,asked: FreezeRequest)(work: IO[A]): IO[A] =
-    Resource.fromAutoCloseable(IO.blocking(root.openExclusive(b))).use(_ => work)
+    fence: PostgresTransferFence,asked: FreezeRequest)(work: IO[A]): IO[A] = {
+    val head = NativeHead(asked.successor,0,Vector(0.toByte))
+    val empty = TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1))))
+    PostgresTransferRoot.offline(root.location,b,f.db,stored.copy(placement=Manifest.Placement.Files(b)),reader(IO.pure(empty)))
+      .flatMap(_.exclusively(asked)(_ => work))
+  }
 
   test("offline inspection vetoes unexplained names without erasing or freezing") {
     installed { (f,root,b,fence) =>
