@@ -25,7 +25,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     assertEquals(out.map(_._1).distinct.size,out.size); out.toMap
   }
   protected def rawClearPointer(a: SessionArchive,id: UUID): Unit
-  private def verify(l: HeldFillWalk.Lane): (Boolean,List[HeldSearchVerify.Result]) = {
+  protected def verify(l: HeldFillWalk.Lane): (Boolean,List[HeldSearchVerify.Result]) = {
     val out=ListBuffer.empty[HeldSearchVerify.Result]
     val clean=new HeldSearchVerify(l.reading,IO.unit,2).run(f => {out+=f.result; ()}).unsafeRunSync()
     clean -> out.toList
@@ -149,6 +149,10 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       assertEquals(scan(l)(id),Result.OrdinaryCurrent); assert(verify(l)._1)
       assertEquals(intercept[RetrievalError](l.switch.read(id,None)(_.index.stageStatus(h.token.stage))).code,"stale-claim")
       assertEquals(l.switch.read(id,None)(_.journal.anchor(h.token.stage.incarnation,h.token.stage.version)),Some(h.token.stage))
+      val replay=new Forward(l) {
+        override def cleanup(id: UUID,seen: HeldFillWalk.Seen): Unit=fail("settled predecessor re-entered retirement")
+      }
+      assertEquals(scan(replay)(id),Result.OrdinaryCurrent)
     }
   }
   test("a stable unreadable earlier-space header records a held omission for the verifier") {
@@ -222,6 +226,26 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       assertEquals(scan(busy,revisits=1),Map(ids.head->Result.Busy,ids.last->Result.Installed)); assertEquals(attempts,2)
       cause.addSuppressed(new IllegalStateException("rollback failed")); assert(intercept[StorageFailure](scan(busy)) eq failure)
       assertEquals(attempts,3)
+    }
+  }
+  test("a stale target-creation unit with failed rollback escapes without a revisit") {
+    fixture { f =>
+      val (id,_)=publish(f,2); val real=lane(f.startTransitionProfile(next)._1)
+      val failure=DomainError("stale-publication","fault during target creation"); failure.addSuppressed(new IllegalStateException("rollback failed"))
+      var failing=0
+      val injected=new Forward(real) {
+        override val switch: HeldRestoreSwitch.Lane=new HeldRestoreSwitch.Lane {
+          val origin=real.switch; export origin.{write,read}
+          val preparation: HeldRestoreWork.Lane=new HeldRestoreWork.Lane {
+            def unit[A](id: UUID,proofWrite: Boolean)(work: HeldRestoreWork.Scope => A): A=origin.preparation.unit(id,proofWrite) { s =>
+              val before=s.index.incarnation(id.toString); val result=work(s)
+              if(!before.live && s.index.incarnation(id.toString).live && failing==0) { failing+=1; throw failure }; result
+            }
+          }
+        }
+      }
+      assert(intercept[DomainError](scan(injected,revisits=1)) eq failure); assertEquals(failing,1)
+      assert(!real.switch.read(id,None)(_.index.incarnation(id.toString).live))
     }
   }
   for(reply <- List("committed","rolled back","mixed")) test(s"a $reply switch with a lost reply is resolved only by independently matching both sides") {

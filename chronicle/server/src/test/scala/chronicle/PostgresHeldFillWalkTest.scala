@@ -14,6 +14,26 @@ final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPieces
   def rawClearPointer(a: SessionArchive,id: java.util.UUID): Unit=a.asInstanceOf[PostgresArchive].db.transaction { c =>
     assertEquals(Sql.exec(c,"UPDATE ch_sources SET published=NULL WHERE id=? AND published IS NOT NULL",id),1)
   }
+  for(admitted <- List(true,false)) test(s"walk uses forward legacy admission for an inherited ${if(admitted) "non-slot" else "NULL"} tie") {
+    fixture { f =>
+      val line=new PiecesCarryFixture.Line(f,config,List(3d,4d,0d),Vector(4,6),true)
+      val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
+      val parent=line.key.candidate
+      val child=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,6,Vector.empty,Vector.empty))))
+      f.archive.asInstanceOf[PostgresArchive].db.transaction { c =>
+        val tie=if(admitted) "1" else "NULL"
+        assertEquals(Sql.exec(c,s"UPDATE ch_search_chunks SET ordinal=$tie WHERE generation=? AND ordinal=0",parent),1)
+        assertEquals(Sql.one(c,s"SELECT count(*) FROM ch_search_chunks s WHERE s.session_id=? AND ${GenerationRows.publishedPiece("s")}",line.session)(_.getInt(1)),Some(if(admitted) 6 else 5))
+      }
+      val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      val observed=scan(l)(line.session); val (clean,findings)=verify(l)
+      if(admitted) { assertEquals(observed,HeldFillWalk.Result.Installed); assert(clean) }
+      else {
+        assertEquals((observed,clean),(HeldFillWalk.Result.HeldOmission(HeldPiecesProof.Reason.Posting),false),findings.toString)
+        assertEquals(l.switch.read(line.session,None)(_.index.manifestHead(line.session.toString)),None)
+      }
+    }
+  }
   test("an orphan proof-only key beyond the source directory is revisited after restart") {
     fixture { f =>
       val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val l=lane(a)
