@@ -203,7 +203,8 @@ final class ClickHouseManifestReadTest extends munit.FunSuite with ClickHouseCon
         }
         val worker = ModelFixtures.worker(archive, new PublicationFixtures.Scripted(), new PublicationFixtures.Vectors,
           incremental, new WorkerLog().logger)
-        assert(worker.once.unsafeRunSync())
+        val processed = worker.once.unsafeRunSync()
+        assert(processed)
         landing.get().get
       }
       ingest(initial, "root title", 0)
