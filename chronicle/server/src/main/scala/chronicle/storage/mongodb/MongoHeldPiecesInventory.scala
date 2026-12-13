@@ -89,8 +89,10 @@ private[mongodb] object MongoHeldPiecesInventory {
       }
       requireFact(next == node.pieces, Reason.Coverage)
     }
-    val extra = Filters.and(Keys.under(Keys.id(g.id)), Filters.gte("_id", PieceDocs.key(g.id, g.pieces)))
-    requireFact(PieceDocs.collection.in(unit).first(Query(extra).hinted(ContentRows.ascending).projected(ContentRows.keyAlone)).isEmpty, Reason.Coverage)
+    // Not only below its end: a boundary moved past a physical row would otherwise hide that row, and the proof
+    // would seal the preceding version's replaced chunk in its place. Every ancestor is read against its own
+    // declaration, never the latest selection (its rows that a later version replaced may survive).
+    chain.foreach(ownRows(unit, _))
     val exact = some(GenerationDocs.forSwitch(unit, g.id), Reason.Lineage)._2.map(_.of(GenerationRows.Kind.Piece))
     exact.foreach { intervals =>
       requireFact(intervals.map(_.run) == holds, Reason.Lineage)
@@ -104,6 +106,16 @@ private[mongodb] object MongoHeldPiecesInventory {
     requireFact(serving.runs == runs, Reason.Coverage)
     // The parent and all origin identities and runs are part of the checkpoint basis, not just its payload fold.
     Membership(g, serving, runs, Wire.hash(chain.mkString("\n") + "\n" + exact.toString + "\n" + Published.document(serving).toJson))
+  }
+
+  /** The physical rows under a version's own key are exactly in its own declared ranges: one bounded key scan. */
+  private def ownRows(unit: ReadUnit, node: StoredGeneration): Unit = {
+    requireFact(node.pieces <= PostingRows, Reason.Count)
+    val declared = Published.runs(node.holds.piece, node.pieces).filter(_.origin == node.id)
+      .flatMap(run => (run.lo until run.hi).map(PieceDocs.key(node.id, _))).toSet
+    val keys = Query(Keys.under(Keys.id(node.id))).sorted(ContentRows.ascending).hinted(ContentRows.ascending)
+      .projected(ContentRows.keyAlone).limited(declared.size + 1)
+    PieceDocs.collection.in(unit).foreach(keys)(doc => requireFact(declared.contains(Stored(PieceDocs.collection.name, doc).id), Reason.Coverage))
   }
 
   private def posting(row: Stored, b: Binding, run: PieceRun, slot: Int): Unit =
