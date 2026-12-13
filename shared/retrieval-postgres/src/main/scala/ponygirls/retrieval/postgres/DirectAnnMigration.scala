@@ -132,10 +132,15 @@ BEGIN
   END IF;
 END $$$$;
 DO $$$$ BEGIN
-  IF EXISTS (SELECT FROM pony_retrieval_chunks ch WHERE NOT EXISTS (
-    SELECT FROM pony_retrieval_generations g JOIN $Entries e ON e.namespace=g.namespace AND e.profile=g.profile AND e.space=g.space
-    WHERE g.namespace=ch.namespace AND g.id=ch.generation AND g.source_id=ch.source_id AND g.profile=ch.profile
-      AND e.id=ch.$EntryId AND e.digest=sha256(vector_send(ch.embedding)) AND vector_send(e.embedding)=vector_send(ch.embedding))) THEN
+  -- Each predecessor key admits at most one witness. Join by those keys before testing the binding
+  -- and wire bytes; no witness or an unknown comparison must be rejected as well as a mismatch.
+  IF EXISTS (
+    SELECT FROM pony_retrieval_chunks ch
+    LEFT JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation
+    LEFT JOIN $Entries e ON e.namespace=g.namespace AND e.id=ch.$EntryId
+    WHERE (g.source_id=ch.source_id AND g.profile=ch.profile AND e.profile=g.profile AND e.space=g.space
+      AND e.digest=sha256(vector_send(ch.embedding)) AND vector_send(e.embedding)=vector_send(ch.embedding)) IS NOT TRUE
+  ) THEN
     RAISE EXCEPTION 'Direct physical chunk lacks a byte-verified entry' USING ERRCODE='23514';
   END IF;
 END $$$$;
