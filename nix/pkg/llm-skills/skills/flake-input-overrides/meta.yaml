@@ -1,0 +1,14 @@
+name: flake-input-overrides
+description: >-
+  Test a change that spans several Nix flakes without pushing: evaluate, build
+  or check a consumer flake against a provider's local checkout, worktree,
+  commit or uncommitted tree with --override-input, keep flake.lock untouched,
+  show which provider revision was tested, prove a change inert by comparing
+  derivation paths, and publish provider-first afterwards. Use when a change in
+  one flake (the provider) must be verified through another flake that locks
+  it (the consumer), when a consumer change needs options, packages or
+  functions the provider has not published yet, or before pushing a provider
+  only to test a consumer. Not for single-flake work, for upgrading inputs
+  (flake-upgrade, flake-mass-upgrade), or for publishing and lock propagation
+  themselves (flurry, where installed). Grants no push, deploy or lock-commit
+  authority.
