@@ -31,9 +31,7 @@ private[chronicle] final class PostgresManifestArchiveFields(c: Connection,archi
     read(sql.browse(position),false,false,empty,Nil).page
   }
   private def confirm(facts: Facts): Unit = {
-    val words=facts.words.iterator.filter(_.corpus==ValueCorpus.Publications).map(w=>(w.source,w.version,w.publication))
-    val cut=facts.candidates.iterator.map(_.ref).map(r=>(r.source,r.version,r.publication))
-    (words++cut).toSet.foreach((id,v,p)=>hydration.confirm(uuid(id),v,p))
+    ManifestPublicationAuthority.identities(facts).foreach((id,v,p)=>hydration.confirm(uuid(id),v,p))
   }
   def finishList(facts: Facts): Selection = {
     guard.check()

@@ -120,13 +120,11 @@ private[chronicle] object PostgresManifestArchiveHydration {
       AND NOT EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=g.id)""",
     List(version,pin,epoch,session,reader,reader,reader))
   def slotQuery(generation: UUID,slot: Int): Query = slotQuery(generation,Vector(slot))
-  def slotQuery(generation: UUID,slots: Vector[Int]): Query = slotQuery(Query(
-    "SELECT id,session_id,profile,lineage,lineage_version,revision,retired FROM ch_generations WHERE id=?",List(generation)),slots,receipt=false)
   // Scan lineage ranges once, intersecting with the sparse request before materializing any ranges. Do not discard
   // an invalid range or chunk before checking multiplicity. Scalar equalities expose both keys of ch_chunks_order.
-  private def slotQuery(serving: Query,slots: Vector[Int],receipt: Boolean): Query = Query(
-    s"""WITH serving AS MATERIALIZED(${serving.sql}), wanted AS MATERIALIZED(SELECT slot FROM unnest(?::int[]) w(slot)
-        ${if(receipt) "WHERE slot < (SELECT piece_count FROM serving)" else ""}),
+  def slotQuery(generation: UUID,slots: Vector[Int]): Query = Query(
+    s"""WITH serving AS MATERIALIZED(SELECT id,session_id,profile,lineage,lineage_version,revision,retired FROM ch_generations WHERE id=?),
+      wanted AS MATERIALIZED(SELECT slot FROM unnest(?::int[]) w(slot)),
       coverage AS (SELECT range_agg(int8range(slot::bigint,slot::bigint+1)) AS slots FROM wanted),
       ranges AS MATERIALIZED(SELECT seg.origin,seg.lo,seg.hi FROM serving g CROSS JOIN coverage
         JOIN ch_lineage_segments seg ON seg.lineage=g.lineage AND seg.kind='${GenerationRows.Kind.Piece.sql}'
@@ -134,7 +132,6 @@ private[chronicle] object PostgresManifestArchiveHydration {
         WHERE g.lineage_version IS NOT NULL AND int8range(seg.lo,greatest(seg.lo,seg.hi)) && coverage.slots)
       SELECT ch.id,m.origin,posting.ordinal AS tie_ordinal,w.slot,posting.id AS posting_id,
         count(*) OVER(PARTITION BY w.slot) AS members,g.id AS serving_id,g.revision,g.retired
-        ${if(receipt) ",g.version,g.installed_pin" else ""}
       FROM serving g CROSS JOIN wanted w
       CROSS JOIN LATERAL (
         SELECT g.id AS origin WHERE g.lineage_version IS NULL
@@ -146,7 +143,7 @@ private[chronicle] object PostgresManifestArchiveHydration {
         WHERE o.id=m.origin AND o.session_id=g.session_id AND o.profile=g.profile LIMIT 1) origin ON true
       LEFT JOIN LATERAL (SELECT p.id,p.ordinal FROM ch_search_chunks p WHERE p.id=ch.id AND p.generation=origin.id
         AND p.session_id=g.session_id AND p.profile=g.profile AND p.revision=origin.revision LIMIT 1) posting ON true""",
-    serving.args:+slots.mkString("{",",","}"))
+    List(generation,slots.mkString("{",",","}")))
 
   def payloadQuery(origin: UUID,slot: Int,id: UUID): Query = Query(
     """SELECT ch.value,posting.ordinal AS tie_ordinal FROM ch_chunks ch

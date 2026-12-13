@@ -41,7 +41,10 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       val pieces=scope.reads(selected.piecesView(joint))
       val ordinary=new MemoryPiecesPreparation(joint,state.preparation)
       work(archive,pieces,scope.reads(joint.view(selected.heads)),k => { pieces.layout; ordinary.history(k) },
-        id => new MemoryHeldRestoreJournal(joint,state.heldRestore,id,() => { pieces.layout; () }))
+        id => new HeldRestoreJournal.Reader {
+          private val row=new MemoryHeldRestoreJournal(joint,state.heldRestore,id,() => { pieces.layout; () })
+          export row.{current,anchor}
+        })
     }
 
   private def readJoinedUsing[A](selected: => MemorySearchUnits,beforeFence: () => Unit)

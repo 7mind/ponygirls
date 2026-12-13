@@ -10,6 +10,13 @@ private[chronicle] object ManifestPublicationAuthority {
   final case class Installed(view: ContentView,count: Int)
   final case class Live(source: HeldPiecesProof.Source,profile: IndexProfile,form: ManifestVectorForm,count: Int)
 
+  /** Only publication facts cross the receipt boundary. Head metadata still belongs to the raw-head door. */
+  def identities(facts: ManifestArchiveInterfaces.Facts): Set[(String,String,Option[String])] = {
+    val words=facts.words.iterator.filter(_.corpus==ValueCorpus.Publications).map(w=>(w.source,w.version,w.publication))
+    val cut=facts.candidates.iterator.map(_.ref).map(r=>(r.source,r.version,r.publication))
+    (words++cut).toSet
+  }
+
   def restored(live: Live,life: Incarnation,head: ManifestHead,journal: HeldRestoreJournal.Reader,index: RetrievalReads): Installed = {
     def requireFact(ok: Boolean): Unit = if(!ok) ManifestSearch.mismatch()
     val row=journal.current.getOrElse(ManifestSearch.mismatch()); val r=row.receipt.getOrElse(ManifestSearch.mismatch())
