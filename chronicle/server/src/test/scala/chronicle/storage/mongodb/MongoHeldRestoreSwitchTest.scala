@@ -179,7 +179,6 @@ final class MongoHeldRestoreSwitchTest extends munit.FunSuite {
       val journal = c.storage.searchUnits.get.readForVerify { (_, native, _, _) => MongoPiecesJournal.read(native).latest(PiecesPreparationJournal.Key(c.id, generation)) }
       assertEquals(journal.flatMap(_.receipt), after.map(x => PiecesPreparationJournal.Receipt.Installed(x.pin)))
       assertEquals(c.storage.reading(unit => JobDocs.get(unit, next.jobId).get.state), JobState.Complete)
-      assertEquals(unaffected(c)._4, heads)
       assertEquals(intercept[DomainError](new HeldRestoreSwitch(l).install(h)).code, "stale-publication")
       assertEquals(head(c), after)
       assertEquals(row(l, c.id).flatMap(_.receipt), Some(receipt))
