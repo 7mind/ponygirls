@@ -120,10 +120,14 @@ private[mongodb] final class MongoPublicationPieces(unit: ReadUnit, standing: Cl
           if (row.document.containsKey(SearchDocs.Rank)) row.intOption(SearchDocs.Rank) else Some(slot)
         }
         if (seeking && !ranking.contains(slot) && plan.target.isInstanceOf[Target.Fill]) missing()
-        val archived = PieceDocs.archive(stored, vectors.get(key).map { row =>
+        // Decode the stored Float32 representation, not the legacy serving validator. Preparation must
+        // distinguish a present non-finite vector (an omission) from a malformed BSON field (a store fault).
+        val archived = if (PieceDocs.independent(stored)) {
+          Option.unless(stored.document.get(PieceDocs.Archive).isNull)(stored.vector(PieceDocs.Archive))
+        } else vectors.get(key).map { row =>
           attributed(row)
-          PieceDocs.readVector(row, SearchDocs.Embedding)
-        })
+          row.vector(SearchDocs.Embedding)
+        }
         val bits = archived.fold[VectorBits](VectorBits.Absent)(v => VectorBits.Piece(v.iterator.map(java.lang.Float.floatToRawIntBits).toVector))
         piece(slot, origin, slot, ranking, chunk, bits)
       }

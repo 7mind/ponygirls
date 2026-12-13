@@ -35,7 +35,7 @@ final class MongoPiecesPreparationEnvelopeTest extends munit.FunSuite {
     val before = images
     val prior = pointers
     val debit = 14 // five native switch documents, one retired lineage, one journal row and seven reserved Manifest documents
-    val entries = 30
+    val entries = 31 // the receipt replaces both the open-attempt key and the replacement anchor
     val limited = f.opened(config, catalog, UnitBounds(debit - 1, entries))
     val failure = intercept[Throwable](limited.publishProblems(second, payload))
     assertEquals(StorageFailure.classOf(failure), Some(StorageFailureClass.UnitTooLarge))
