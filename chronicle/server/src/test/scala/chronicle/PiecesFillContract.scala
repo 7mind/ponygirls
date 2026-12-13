@@ -148,7 +148,9 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
         assertEquals(line.key,parent)
         throw failure
       }}
-      assert(StoreUnits.unrefused(StoreUnits.Repeats.production)(ordinary).unsafeRunSync())
+      // Do not hold MUnit's clue lock while the fill worker checks its injection witness.
+      val published=StoreUnits.unrefused(StoreUnits.Repeats.production)(ordinary).unsafeRunSync()
+      assert(published)
       assert(fillDone)
       assertEquals(attempts,2)
       assertEquals(f.attemptsUsed(child.jobId),paid)
