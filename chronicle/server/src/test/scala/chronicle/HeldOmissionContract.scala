@@ -13,6 +13,7 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
   protected def lane(a: SessionArchive): HeldRestoreSwitch.Lane
   protected def reconciliation(a: SessionArchive): HeldOmissionReconcile.Lane
   protected def lose(f: PublicationFixture,a: SessionArchive,c: Claim,commit: Boolean,failure: StorageFailure)(ended: () => Unit): Boolean
+  protected def holdWriter(a: SessionArchive,id: UUID)(work: => Unit): Unit
   protected def omitted(f: PublicationFixture,a: SessionArchive,c: Claim): Boolean
   protected def plant(work: (PublicationFixture,SessionArchive,Claim,HeldRestorePreparation.Outcome.Prepared) => Unit): Unit=backend.use(config,SpaceForm.Piece) { f =>
     f.verifyWrite((_,heads) => heads.setAdmissionEnabled(Owner,true))
@@ -106,6 +107,22 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     assert(reached); assertEquals(failure.failureClass,StorageFailureClass.OutcomeUnknown); assert(failure eq original)
     assertEquals(f.transitionJob(c.jobId).state,JobState.Complete)
   }}
+  test("a writer still holding the source when the reply is lost keeps the original uncertainty") { plant { (f,a,c,h) =>
+    val id=c.sessionId; new HeldRestoreSwitch(lane(a)).install(h)
+    val original=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
+    val admitted=new java.util.concurrent.CountDownLatch(1); val release=new java.util.concurrent.CountDownLatch(1)
+    var peer=Option.empty[java.util.concurrent.Future[Unit]]
+    try {
+      val error=intercept[StorageFailure](lose(f,a,c,true,original)(() => {
+        peer=Some(UploadHooks.started("omission-writer")(holdWriter(a,id) {
+          admitted.countDown(); require(release.await(UploadHooks.patience.toMillis,java.util.concurrent.TimeUnit.MILLISECONDS))
+        })._2)
+        require(admitted.await(UploadHooks.patience.toMillis,java.util.concurrent.TimeUnit.MILLISECONDS))
+      }))
+      assert(error eq original); assert(error.getSuppressed.nonEmpty)
+    } finally { release.countDown(); peer.foreach(UploadHooks.outcome(_)) }
+    assertEquals(f.transitionJob(c.jobId).state,JobState.Complete)
+  }}
   test("a historical profile omission settles twice without disturbing another draft in its remaining life") {
     val (catalog,old)=PiecesPreparationContract.alternate(config)
     backend.withAlternate(config,catalog) { f =>
@@ -122,10 +139,16 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
       val r: Receipt.NotIndexed=Receipt.NotIndexed(None,draft.incarnation)
       val settled=HeldOmissionReconcile.Outcome.Settled(key,Reason.Profile,None,r)
       assertEquals(settle.settle(key),settled); assertEquals(settle.settle(key),settled)
-      f.verifyWrite { (i,_) =>
+      val pin=f.verifyWrite { (i,_) =>
         assertEquals(i.appendDescription(draft,0,Vector(SessionProjection.Keys.publishedTag.pair("other"))),1)
-        i.purgeManifest(raw,draft.incarnation)
+        val authority=ManifestAuthority("independent",None)
+        val token=i.beginStage(StageSpec(raw,draft.incarnation,"other",None,authority,ponygirls.retrieval.lexical.LexicalRule.id,
+          ManifestMode.WordsOnly,0,draft,Set(Owner),Some(Owner),None,StageProgress.Empty.digest,None))(Some(authority))
+        assert(i.sealStage(token,StageProgress.Empty,0)(Some(authority)).sealedVersion); i.installStage(token)(Some(authority))
       }
+      assertEquals(settle.settle(key),HeldOmissionReconcile.Outcome.ConflictingPoint)
+      assertEquals(f.readIndex((i,_) => i.manifestHead(raw).map(_.pin)),Some(pin))
+      f.verifyWrite((i,_) => i.purgeManifest(raw,draft.incarnation))
       assertEquals(settle.settle(key),HeldOmissionReconcile.Outcome.ConflictingPoint); assertEquals(f.readTransition((j,_,_,_) => j.latest(key)),before)
     }
   }

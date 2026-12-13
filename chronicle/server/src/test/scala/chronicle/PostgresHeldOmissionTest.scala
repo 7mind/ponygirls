@@ -6,6 +6,9 @@ final class PostgresHeldOmissionTest extends HeldOmissionContract(PostgresPieces
     val writer=new PostgresArchive(a.asInstanceOf[PostgresArchive].db,next) { override protected def piecesCountLimit=0 }
     writer.publishProblems(c,PiecesPreparationContract.rows(c,1,List(3d,4d,0d)))
   }
+  def holdWriter(a: SessionArchive,id: java.util.UUID)(work: => Unit): Unit=a.asInstanceOf[PostgresArchive].db.transaction { c =>
+    require(Sql.one(c,"SELECT 1 FROM ch_sources WHERE id=? FOR NO KEY UPDATE",id)(_.getInt(1)).nonEmpty); work
+  }
   def reconciliation(a: SessionArchive)=new PostgresHeldOmissionReconcile(a.asInstanceOf[PostgresArchive].db)
   def lose(f: PiecesPreparationContract.Fixture,a: SessionArchive,c: Claim,commit: Boolean,failure: StorageFailure)(ended: () => Unit): Boolean = {
     val stops=new PostgresAdapter.FileConnectionStops
