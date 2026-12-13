@@ -46,6 +46,28 @@ private[clickhouse] final class ClickHouseSearchVerify(storage: ClickHouseStorag
     }
 
     work(new Reading {
+      // The reverse walk reads one inventory page before asking expected about its sources. Keep only
+      // its pin/count pairs in this borrow, so the three-way check does not need another sweep or payload read.
+      private var inventory = Map.empty[String, (ManifestPin, Int)]
+      private val inspectingPieces: RetrievalReads = new RetrievalReads {
+        export pieces.{accepted, requireCurrent, search, rank, members, visible, outstanding, values, facets}
+        override def layout: RetrievalLayout = pieces.layout
+        override def admissionAccounts(after: Option[String], limit: Int): AdmissionPage[String] = pieces.admissionAccounts(after, limit)
+        override def admissionMemberships(after: Option[AdmissionEdge], limit: Int): AdmissionPage[AdmissionEdge] = pieces.admissionMemberships(after, limit)
+        override def incarnation(id: String): Incarnation = pieces.incarnation(id)
+        override def manifestHead(id: String): Option[ManifestHead] = pieces.manifestHead(id)
+        override def stageStatus(token: StageToken): StageStatus = pieces.stageStatus(token)
+        override def collectionCheckpoint: Long = pieces.collectionCheckpoint
+        override def collectionBacklog: CollectionBacklog = pieces.collectionBacklog
+        override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = {
+          val page = pieces.manifestRecords(after, limit)
+          inventory = page.iterator.map(record => record.source -> (record.head.pin, record.chunkCount)).toMap
+          page
+        }
+        override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = pieces.manifestPieces(id, pin, first, count)
+        override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+          pieces.publishedVectors(id, pin, first, count, deadline)(proof)
+      }
       val publication: PublicationPieces = new VerificationReader(view, pieces, history)
       def sources(after: Option[UUID]): List[SearchFill.Source] = Rows.sources(view, after)
       def source(id: UUID): Option[SearchFill.Source] = Rows.source(view, id)
@@ -57,14 +79,14 @@ private[clickhouse] final class ClickHouseSearchVerify(storage: ClickHouseStorag
         SearchFill.differs(row, pieces, heads)
       }
       def expected(row: SearchFill.Source): PiecesFill.Expectation = {
-        val current = row.published.map { id =>
-          val gen = header(view, row.id, id)
+        val generation = row.published.map(header(view, row.id, _))
+        val current = generation.map { gen =>
           val rev = revision(view, row.id, gen.revision)
           val target = Option.when(accounts.enabled(row.owner)) {
             view.get(OwnerTargetKind.name, OwnerTargetKind.key(row.owner)).map(TargetRow.checked).map(_._2).getOrElse(unproved())
           }
           val policy = OwnerAccess.indexing(view, row.owner, storage.indexingPolicy)
-          PiecesFill.Publication(row.owner, id, gen.revision, Some(rev.binding), gen.profile, readable(view, gen), target,
+          PiecesFill.Publication(row.owner, gen.id, gen.revision, Some(rev.binding), gen.profile, readable(view, gen), target,
             ChronicleIndexing.Eligibility(policy.allowed, policy.epoch))
         }
         def boundHistory(key: Key): Vector[PiecesPreparationJournal.Attempt] = {
@@ -74,7 +96,10 @@ private[clickhouse] final class ClickHouseSearchVerify(storage: ClickHouseStorag
             val binding = a.binding
             val wrongReceipt = a.receipt.exists {
               case Receipt.Installed(_) => a.state != JournalState.Sealed || !binding.indexed.exists(_.incarnation.live)
-              case Receipt.NotIndexed(_, _) => a.state != JournalState.NotIndexable || a.reason.isEmpty
+              case Receipt.NotIndexed(detached, remaining) =>
+                a.state != JournalState.NotIndexable || a.reason.isEmpty || remaining.epoch < 0L || detached.exists { old =>
+                  !old.incarnation.live || old.incarnation.epoch < 0L || remaining.live || old.incarnation.epoch != remaining.epoch - 1L
+                }
             }
             binding.owner != p.owner || binding.profile != p.profile || binding.revision != p.revision ||
               !p.revisionBinding.contains(binding.revisionBinding) || wrongReceipt
@@ -82,6 +107,13 @@ private[clickhouse] final class ClickHouseSearchVerify(storage: ClickHouseStorag
           held
         }
         val answer = PiecesFill.expected(row.id, PiecesFill.Authority(current, publication, profile, catalog, boundHistory), RetrievalUnit.MaxManifestPieces)
+        // Leave receipt/Manifest disagreements to the ordinary receipt finding. Even if they agree,
+        // their declared extent must agree with the native header before the reverse walk can certify it.
+        for {
+          gen <- generation
+          receipt <- answer.installed
+          if inventory.get(row.id.toString).contains((receipt.pin, receipt.count))
+        } if (gen.pieces != receipt.count) unproved()
         // A bad receipt life is a stable receipt finding, not permission to read content in that life.
         val canRead = answer.readable && answer.installed.forall { i =>
           val life = pieces.incarnation(row.id.toString)
@@ -91,7 +123,7 @@ private[clickhouse] final class ClickHouseSearchVerify(storage: ClickHouseStorag
       }
       def index(namespace: Namespace): RetrievalReads = namespace match {
         case Namespace.Heads => heads
-        case Namespace.Pieces => pieces
+        case Namespace.Pieces => inspectingPieces
       }
       def enabled(after: Option[String], limit: Int): Vector[String] = Rows.enabled(view, after, limit)
       def memberships(after: Option[AdmissionEdge], limit: Int): Vector[AdmissionEdge] = Rows.memberships(view, after, limit)
