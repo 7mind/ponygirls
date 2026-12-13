@@ -51,11 +51,30 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assertEquals(row.phase,phase); row
   }
   private def unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
-  private def lose(real: HeldRestoreWork.Lane,committed: Boolean,after: () => Unit=() => ()): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
+  /** Apply the step in its real scope and propagate the armed pre-submit failure after scope exit. */
+  protected def abortPreparationBeforeSubmit[A](a: SessionArchive,real: HeldRestoreWork.Lane,id: UUID,proofWrite: Boolean)
+    (action: HeldRestoreWork.Scope => A)(simulated: => StorageFailure): Nothing =
+    real.unit[Nothing](id,proofWrite) { s => action(s); throw simulated }
+  private def loseBeforeSubmit(a: SessionArchive,real: HeldRestoreWork.Lane): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
     var fault=true
-    def unit[A](session: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A = {
-      val answer=real.unit(session,writing) { s => val out=action(s); if(fault && !committed) { fault=false; throw unknown }; out }
-      if(fault) { fault=false; after(); throw unknown }; answer
+    def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A =
+      if(!fault) real.unit(id,writing)(action)
+      else {
+        lazy val supplied=unknown
+        val error=intercept[StorageFailure] {
+          abortPreparationBeforeSubmit(a,real,id,writing) { s =>
+            val answer=action(s); fault=false; answer
+          }(supplied)
+        }
+        assert(error eq supplied)
+        throw error
+      }
+  }
+  private def loseAfterCommit(real: HeldRestoreWork.Lane,after: () => Unit=() => (),supplied: => StorageFailure=unknown): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
+    var fault=true
+    def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A = {
+      val answer=real.unit(id,writing)(action)
+      if(fault) { fault=false; after(); throw supplied }; answer
     }
   }
   private def dark(index: RetrievalReads,id: UUID): Unit = for(reader <- List(Owner,"b")) {
@@ -85,7 +104,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     val h=plant(f,145,labels=146); val real=lane(f.startTransitionProfile(next)._1)
     val before=at(h.id,real,Phase.Description)
     var physical: Option[AnyRef]=None; var committed=Option.empty[Row]
-    val broken=lose(real,true,() => {
+    val broken=loseAfterCommit(real,() => {
       val r=saved(real,h.id).get; committed=Some(r); assert(r.pairs.count>0); assertEquals(r.stage,None)
       val remaining=h.pairs.drop(r.pairs.count); assert(remaining.size>1)
       val offer=kind match {
@@ -101,7 +120,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     else { assertEquals(intercept[RetrievalError](advance()).code,"conflict"); assertEquals(saved(real,h.id),committed) }
     assertEquals(Some(f.readTransition((_,_,_,drafts) => drafts)),physical)
   }}
-  for(form <- SpaceForm.values; width <- List(1,9)) test(s"$form width $width: reproduce the exact earlier publication and stop uninstalled") {
+  for(form <- backend.forms; width <- List(1,9)) test(s"$form width $width: reproduce the exact earlier publication and stop uninstalled") {
     backend.use(config,form) { f =>
       if(form==SpaceForm.Text) plant(f,4,List(3,4,0).map(_.toDouble))
       val h=plant(f,4); val ties=ordinals(f.archive,h.g,4); val a=f.startTransitionProfile(next)._1
@@ -140,7 +159,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
         val worker=cursor match {
           case _: Cursor.Proof => p
           case Cursor.Target(b) if b.fence.incarnation.live => p
-          case _ => new HeldRestoreWriter(lose(real,commit))
+          case _ => new HeldRestoreWriter(if(commit) loseAfterCommit(real) else loseBeforeSubmit(a,real))
         }
         out=worker.advance(cursor,128); i+=1
         val r=saved(real,h.id)
@@ -178,26 +197,33 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assertEquals(saved(l,h.id),Some(old)); assertEquals(l.unit(h.id,false)(_.journal.anchor(token.incarnation,token.version)),Some(token))
     val fresh=at(h.id,l,Phase.Append); assertEquals(fresh.effective.target.replaces,Some(token)); assertNotEquals(fresh.stage,old.stage)
   })}
-  for(kind <- List("identical","different","split")) test(s"rolled-back description begin and a contested $kind page") { fixture({ (f,h,_,l) =>
+  for(kind <- List("identical","different","split")) test(s"rolled-back description begin and a contested $kind page") { fixture({ (f,h,a,l) =>
     val before=at(h.id,l,Phase.Description); val target=before.effective.target
     val offer=kind match {
       case "identical" => h.pairs
       case "different" => h.pairs.updated(0,SessionProjection.Keys.publishedBranch.pair("other"))
       case _ => h.pairs.take(1)
     }
-    val failed=unknown; var inject=true
+    val failed=unknown; var inject=true; var competed=false
     val fault=new HeldRestoreWork.Lane {
       def unit[A](id: UUID,writing: Boolean)(work: HeldRestoreWork.Scope => A): A = if(!inject) l.unit(id,writing)(work) else {
         inject=false
-        try l.unit(id,writing) { s => work(s); throw failed }
-        catch { case e: StorageFailure if e eq failed =>
-          assertEquals(saved(l,id),Some(before))
-          f.verifyWrite { (i,_) =>
-            val token=i.beginDescription(DescriptionSpec(target.source,target.incarnation,DescriptionTarget.Install(target.version,target.expected,target.owners),
-              target.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),h.pairs.size))
-            assertEquals(token,target.description); assertEquals(i.appendDescription(token,0,offer),offer.size)
-          }; throw e
+        var written=false
+        val error=intercept[StorageFailure] {
+          abortPreparationBeforeSubmit(a,l,id,writing) { s =>
+            val answer=work(s); written=true; answer
+          }(failed)
         }
+        assert(written)
+        assert(error eq failed)
+        assertEquals(saved(l,id),Some(before))
+        f.verifyWrite { (i,_) =>
+          val token=i.beginDescription(DescriptionSpec(target.source,target.incarnation,DescriptionTarget.Install(target.version,target.expected,target.owners),
+            target.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),h.pairs.size))
+          assertEquals(token,target.description); assertEquals(i.appendDescription(token,0,offer),offer.size)
+        }
+        competed=true
+        throw error
       }
     }
     def resume()=new HeldRestoreWriter(fault).advance(Cursor.Preparing(before.cursor),1)
@@ -207,11 +233,12 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       assertEquals(intercept[RetrievalError](new HeldRestoreWriter(l).advance(Cursor.Preparing(before.cursor),1)).code,"conflict")
       assertEquals(saved(l,h.id),Some(before))
     }
+    assert(competed)
   })}
   /** Install a supported historical state, then lend a storage-only substitution and its undo. */
   protected def changeHeldLeaf(a: SessionArchive,id: UUID): () => (() => Unit)
   for(lost <- List(false,true)) test(s"restoring original evidence cannot repair the persisted append fold, lost end reply=$lost") {
-    backend.use(config,SpaceForm.Text) { f =>
+    backend.use(config,backend.heldEvidenceForm) { f =>
       val h=plant(f,129); val change=changeHeldLeaf(f.archive,h.chunks.head.id)
       val a=f.startTransitionProfile(next)._1; val l=lane(a); val p=new HeldRestoreWriter(l)
       val old=at(h.id,l,Phase.Append); val token=old.stage.get.stage; val original=old.seal.request.held.contentDigest
@@ -222,7 +249,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       val present=firstPart(a,token); assert(present()); val resumed=new HeldRestoreWriter(l); assertEquals(resumed.open(h.id),continued)
       val verifying=drive(resumed,continued,3) { _ => saved(l,h.id).exists(_.phase==Phase.Verify) }
       val full=saved(l,h.id).get; assertEquals(full.appended.next,h.chunks.size); assertNotEquals(full.appended.digest,original)
-      val last=if(lost) new HeldRestoreWriter(lose(l,true)) else resumed
+      val last=if(lost) new HeldRestoreWriter(loseAfterCommit(l)) else resumed
       val rejected=last.advance(verifying.asInstanceOf[Outcome.More].cursor,1)
       val ended=saved(l,h.id).get
       assertEquals(rejected,Outcome.Rejected(ended.cursor,HeldRestoreJournal.Refusal.ContentChanged)); assertEquals(ended.phase,Phase.ContentChanged)
@@ -272,7 +299,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       val prefix=at(h.id,l,Phase.Pairs); val p=new HeldRestoreWriter(l)
       assert(prefix.pairs.count>0 && prefix.pairs.count<h.pairs.size); assert(prefix.seek.exists(_.fixed.isEmpty))
       val pages=Vector.newBuilder[Vector[ProjectionAttribute]]
-      val replay=captured(lose(l,true)) { (name,args) => if(name=="appendDescription") pages+=args(2).asInstanceOf[Vector[ProjectionAttribute]] }
+      val replay=captured(loseAfterCommit(l)) { (name,args) => if(name=="appendDescription") pages+=args(2).asInstanceOf[Vector[ProjectionAttribute]] }
       val worker=new HeldRestoreWriter(replay); val committed=worker.advance(Cursor.Preparing(prefix.cursor),3)
       val offered=pages.result(); assertEquals(offered,Vector.fill(2)(h.pairs.drop(prefix.pairs.count)))
       val last=saved(l,h.id).get; assertEquals(last.pairs.count,h.pairs.size)
@@ -361,12 +388,12 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assertEquals(p.advance(Cursor.Preparing(done.row.cursor),1),Outcome.Stale)
   })}
   test("lost final seal reply plus a superseding publication preserves uncertainty") { fixture({ (f,h,a,l) =>
-    val r=at(h.id,l,Phase.Verify)
-    val writer=new HeldRestoreWriter(lose(l,true,() => {
+    val r=at(h.id,l,Phase.Verify); val supplied=unknown
+    val writer=new HeldRestoreWriter(loseAfterCommit(l,() => {
       a.ingest(Owner,request(3,Some(h.job.snapshot.source),1)); val c=a.claim(Set(next.profile),ClaimScope.Owner(Owner),300).get
       assert(a.publishProblems(c,rows(c,2,direction)))
-    }))
-    assertEquals(intercept[StorageFailure](writer.advance(Cursor.Preparing(r.cursor),3)).failureClass,StorageFailureClass.OutcomeUnknown)
+    },supplied))
+    assert(intercept[StorageFailure](writer.advance(Cursor.Preparing(r.cursor),3)) eq supplied)
     assertEquals(new HeldRestoreWriter(l).advance(Cursor.Preparing(r.cursor),3),Outcome.Stale)
     assert(f.readIndex((i,_) => i.manifestHead(h.id.toString)).forall(_.pin.id!=r.stage.get.stage.id))
   })}

@@ -41,6 +41,12 @@ private[chronicle] object PiecesPreparationContract {
     def fill(session: UUID,limit: Int): PiecesFill.Outcome
     def fillFrom(archive: SessionArchive,session: UUID,limit: Int): PiecesFill.Outcome
     def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A
+    /** Keep the real fill and observation. A native override must reach the install and receipt in
+      * the overlay, then prove no control write was submitted; an unchanged read after a lost reply is not proof. */
+    def abortFillBeforeSubmit[A](hooks: PiecesFillFixture.Hooks,failure: StorageFailure)(work: => A): A = {
+      hooks.installFailure=Some(failure)
+      withFill(hooks)(work)
+    }
     def verifyLane(candidate: SessionArchive,settings: Config): SearchVerify.Lane
     def verifyWrite[A](work: (RetrievalUnit,RetrievalUnit) => A): A
     def verifyJoined[A](work: (Journal,RetrievalUnit) => A): A = joined(work)
@@ -56,6 +62,10 @@ private[chronicle] object PiecesPreparationContract {
     def attemptsUsed(job: UUID): Int
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean
     def atSwitch(stop: SwitchStop)(action: () => Unit)(work: => Boolean): Boolean
+    /** Abort the real publication switch before submission. Signal reached at the injected fault,
+      * not from recovery, and leave the fresh observation to the switch. */
+    def abortPublicationBeforeSubmit(failure: StorageFailure)(reached: () => Unit)(work: => Boolean): Boolean =
+      atSwitch(SwitchStop.Written)(() => { reached(); throw failure })(work)
     def limitCount(limit: Int)(work: => Boolean): Boolean
     def refuseSingleton(work: => Boolean): Boolean
     def reindex: OwnerReindex
@@ -86,6 +96,8 @@ private[chronicle] object PiecesPreparationContract {
   }
   trait Backend {
     def forms: List[SpaceForm]
+    /** These held cases exercise evidence, not the shared-text representation itself. */
+    def heldEvidenceForm: SpaceForm = if(forms.contains(SpaceForm.Text)) SpaceForm.Text else SpaceForm.Piece
     def pieceCountSealCursor: Boolean
     def use(config: Config,form: SpaceForm)(work: Fixture => Unit): Unit
     def withAlternate(config: Config,catalog: IndexProfileCatalog)(work: Fixture => Unit): Unit
@@ -695,7 +707,17 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           assert(lost eq unknown)
           false
         case "lost rollback" =>
-          assertEquals(failure(SwitchStop.Written,unknown).failureClass,StorageFailureClass.ConflictWithWriter); false
+          var fromPublish=Option.empty[StorageFailure]
+          val propagated=intercept[StorageFailure] {
+            f.abortPublicationBeforeSubmit(unknown)(() => events+=1) {
+              val failed=intercept[StorageFailure](publish(c))
+              fromPublish=Some(failed); throw failed
+            }
+          }
+          val failed=fromPublish.getOrElse(fail("the fixture did not run the failing publication"))
+          assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+          assert(failed.origin eq unknown)
+          assert(propagated eq failed); false
         case "caught stale refusal" =>
           var continued=false
           val refused=intercept[StorageFailure] {

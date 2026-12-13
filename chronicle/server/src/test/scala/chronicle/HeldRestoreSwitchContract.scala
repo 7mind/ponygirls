@@ -54,18 +54,22 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   protected def readonly(l: Lane)=new HeldRestoreSwitch(new Forward(l) {
     override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A=fail("replay entered the switching writer")
   })
-  private def lost(p: Plant,committed: Boolean,failure: Throwable,between: () => Unit): Lane=new Forward(p.l) {
+  /** Run install and receipt recording, then abort before submission and propagate the supplied failure. */
+  protected def abortSwitchBeforeSubmit[A](a: SessionArchive,real: Lane,id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A)
+    (supplied: StorageFailure): Nothing = {
+    val rollback=new IllegalStateException("roll back this switch")
+    try real.write[Nothing](id) { (s,x) => work(s,x); throw rollback }
+    catch { case e: IllegalStateException if e eq rollback => throw supplied }
+  }
+  private def lostAfterCommit(p: Plant,failure: Throwable,between: () => Unit): Lane=new Forward(p.l) {
     override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
-      val rollback=new IllegalStateException("roll back this switch")
-      try real.write(id) { (s,x) => val result=work(s,x); if(!committed) throw rollback; result }
-      catch { case e: IllegalStateException if e eq rollback => () }
-      between(); throw failure
+      real.write(id)(work); between(); throw failure
     }
   }
   private def unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
   private def query(index: RetrievalReads,id: UUID,reader: String,mode: RetrievalMode)=index.search(RetrievalQuery(SourceAdmission.Reader(reader),"finding",mode,
     Vector.empty,false,0,10,EpochSeconds.fromInstant(MemoryStore.start),None,Some(SourceIds.of(Set(id.toString)))),Option.when(mode==RetrievalMode.Semantic)(direction)).hits
-  for((form,n) <- List(SpaceForm.Text -> 3,SpaceForm.Piece -> 3,SpaceForm.Piece -> 0)) test(s"$form/$n: switch retains the earlier bits and published metadata, without enabling or relabeling them") {
+  for((form,n) <- List(SpaceForm.Text -> 3,SpaceForm.Piece -> 3,SpaceForm.Piece -> 0) if backend.forms.contains(form)) test(s"$form/$n: switch retains the earlier bits and published metadata, without enabling or relabeling them") {
     plant(form,n,true) { p =>
       val f=p.f; val h=p.h; val b=h.row.seal.binding; val key=PiecesPreparationJournal.Key(p.id,b.source.generation)
       def unaffected=(f.archive.session(Owner,p.id).view,f.archive.statuses(Owner,0,100),f.transitionJob(p.incoming),f.transitionJob(p.job.jobId),f.readTransition { (j,pieces,heads,_) =>
@@ -172,10 +176,15 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     assertEquals(intercept[DomainError](p.switch.install(h)).code,"stale-publication")
   }}
   for(commit <- List(false,true)) test(s"lost switch reply commit=$commit: observe both sides outside the failed scope, never repeat the write") { plant(SpaceForm.Piece,2,false) { p =>
-    val failure=unknown; val s=new HeldRestoreSwitch(lost(p,commit,failure,() => ()))
+    val supplied=unknown
+    val broken=if(commit) lostAfterCommit(p,supplied,() => ()) else new Forward(p.l) {
+      override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A =
+        abortSwitchBeforeSubmit(p.a,real,id)(work)(supplied)
+    }
+    val s=new HeldRestoreSwitch(broken)
     if(commit) { val receipt=s.install(p.h); assertEquals(p.head,Some(receipt.head)); assertEquals(readonly(p).install(p.h),receipt) }
     else {
-      val retry=intercept[StorageFailure](s.install(p.h)); assertEquals(retry.failureClass,StorageFailureClass.ConflictWithWriter); assert(retry.origin eq failure)
+      val retry=intercept[StorageFailure](s.install(p.h)); assertEquals(retry.failureClass,StorageFailureClass.ConflictWithWriter); assert(retry.origin eq supplied)
       assertEquals(p.row,p.h.row); assertEquals(p.head,None); assertEquals(p.read(_.index.stageStatus(p.h.token.stage)).installed,None); p.switch.install(p.h)
     }
   }}
@@ -221,7 +230,7 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   }}
   test("an unavailable fresh observation is secondary to the original lost reply") { plant(SpaceForm.Piece,2,false) { p =>
     val failure=StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("disconnected")); val secondary=unknown; var committed=false
-    val broken=new Forward(lost(p,true,failure,() => committed=true)) {
+    val broken=new Forward(lostAfterCommit(p,failure,() => committed=true)) {
       override def read[A](id: UUID,ended: Option[String])(work: HeldRestoreSwitch.Read => A): A=if(committed) throw secondary else real.read(id,ended)(work)
     }
     val seen=intercept[StorageFailure](new HeldRestoreSwitch(broken).install(p.h)); assert(seen eq failure); assert(seen.getSuppressed.contains(secondary))
@@ -229,7 +238,7 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   }}
   for(event <- List("head only","index purge","purge","successor","authority")) test(s"$event before observation cannot confirm the lost switch") { plant(SpaceForm.Piece,2,false) { p =>
     val failure=unknown; var written=Option.empty[Receipt]
-    val broken=lost(p,true,failure,() => {
+    val broken=lostAfterCommit(p,failure,() => {
       written=p.row.receipt
       event match {
         case "head only" => p.l.preparation.unit(p.id,false)(_.journal.save(p.h.row))

@@ -58,7 +58,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
   protected def only(a: SessionArchive,id: UUID,count: Int,result: Result): Unit =
     assertEquals(run(a),(result==HeldResolvedPrefix || result==OrdinaryInstalled,List(Finding(Address.Publication(id.toString,None,Some(count)),result))))
 
-  for((form,n) <- List(SpaceForm.Piece -> 0,SpaceForm.Piece -> 4,SpaceForm.Text -> 4)) test(s"restores $form/$n under another space and verifies across live policy and deployment changes") {
+  for((form,n) <- List(SpaceForm.Piece -> 0,SpaceForm.Piece -> 4,SpaceForm.Text -> 4) if backend.forms.contains(form)) test(s"restores $form/$n under another space and verifies across live policy and deployment changes") {
     plant(form,n,true) { p =>
       p.install()
       val before=p.unchanged
@@ -267,7 +267,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
   }
 
   test("an inventory page over the fixture budget leaves the unseen tail unproved") {
-    plant(SpaceForm.Text,4,true) { p =>
+    plant(backend.heldEvidenceForm,4,true) { p =>
       p.install()
       val observed=run(p.a,selected=real => new Lane {
         def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = real.read(step) { at =>
