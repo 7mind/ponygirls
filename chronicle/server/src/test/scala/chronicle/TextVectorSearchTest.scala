@@ -143,7 +143,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     entries
   }
 
-  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning sends before its first leg two reads of the registry of the spaces and each setting of the index's scan once; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place between the list's two page statements and its number, one") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
+  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning sends before its first leg two reads of the registry of the spaces and each setting of the index's scan once; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place between the list's two page statements and its number, one; from the first statement of a request that a builder names to the last, every statement that the request sent is counted, whatever it reads") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
     (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
@@ -164,23 +164,32 @@ final class TextVectorSearchTest extends munit.FunSuite {
       // A statement's kind is told by what the product's own builders give for the search that sent it, with every
       // run of white space as one space: the whole text, or for a statement that a door ends with a final select
       // of its own the text up to that select. No wording of a statement is written here, so a statement written
-      // otherwise with the same meaning keeps its kind. A statement of [[ofVectors]] that no builder names is told
-      // by the name that brought it among them: a read of the registry of the spaces by the registry's table, a
-      // setting of the index's scan by pgvector's name of its settings (the settings that the product holds as a
-      // list are told by the list). What is none of these is [[unnamed]], whatever its text: the expectations
-      // below say where a request sends such a statement, and how many.
+      // otherwise with the same meaning keeps its kind. A statement that no builder names is told by a name in it:
+      // a read of the registry of the spaces by the registry's table, a setting of the index's scan by pgvector's
+      // name of its settings (the settings that the product holds as a list are told by the list). What is none
+      // of these is [[unnamed]], whatever its text and whatever it reads: the expectations below say where a
+      // request sends such a statement, and how many. Which statements of a request are read for that, `sent`
+      // says.
       val vectors=PostgresAdapter.stored(store.db,store.config)
       val module=new PieceRetrieval(store.config,budget,LexicalRanking.production)
       type Kind=(String => Boolean,String)
       def is(built: String): String => Boolean = { val whole=PieceStatements.text(built); _==whole }
       def begins(built: String): String => Boolean = { val head=PieceStatements.text(built); _.startsWith(head) }
       val settings: List[Kind]=CandidateSql.configureStatements.map(setting => is(setting) -> "scan")
-      /** What `read` sent of the statements of [[ofVectors]], every one of them, in the order sent, each with its
-        * kind: a read of the registry and a setting of the scan are an entry each, as often as they are sent. */
+      /** What `read` sent, each statement with its kind, in the order sent. From the first statement of the request
+        * that a builder of `known` names to the last, every statement that the request sent is an entry, whatever
+        * it reads: a request that sends between two of its named statements one more than the expectation holds is
+        * told, also where that statement reads no vector and no table of a space. Before the first of the named
+        * statements and after the last, the entries are the statements of [[ofVectors]], every one of them: a read
+        * of the registry and a setting of the scan are an entry each, as often as they are sent. What else a
+        * request sends there (its reads of the reader and of the sessions before a leg, its reads of what it
+        * found after one) is no part of what the case holds. */
       def sent(known: List[Kind])(read: => Any): List[(String,String)] = {
         recorded.taken()
         val _=read
-        recorded.taken().map(PieceStatements.text).filter(ofVectors).map { statement =>
+        val all=recorded.taken().map(PieceStatements.text)
+        val named=all.zipWithIndex.collect { case (statement,place) if known.exists(_._1(statement)) => place }
+        all.zipWithIndex.collect { case (statement,place) if ofVectors(statement) || named.headOption.exists(from => place>=from && place<=named.last) =>
           (known++settings).collectFirst { case (told,kind) if told(statement) => kind }
             .getOrElse(if(statement.contains(registry)) "space" else if(statement.contains(scanSettings)) "scan" else unnamed) -> statement
         }
@@ -253,8 +262,8 @@ final class TextVectorSearchTest extends munit.FunSuite {
       // The Archive's list: its page statement with the operand's leg through the index, the count of the
       // operand's visible set, and the page statement once more with the operand ranked exactly. The product's
       // builder of a list's statement names the two page statements. The count has no builder
-      // (PostgresArchiveIndex.visibleCount builds it and sends it in one): it is the one statement of the request
-      // that no builder names, between the two page statements.
+      // (PostgresArchiveIndex.visibleCount builds it and sends it in one): it is the one statement that no builder
+      // names among all that the request sends between the two page statements, whatever they read.
       def operands(expression: String,limit: Int): (ArchiveQuery,ParsedArchiveExpression,List[ArchiveVector]) = {
         val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true); val parsed=ArchiveExpression.parse(query.expression)
         (query,parsed,parsed.textOperands.map(ArchiveVector(_,east)))
