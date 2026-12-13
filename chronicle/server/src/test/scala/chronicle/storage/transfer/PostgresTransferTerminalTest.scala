@@ -12,7 +12,7 @@ import PostgresTransferFenceFixture.*
 
 final class PostgresTransferTerminalTest extends munit.FunSuite {
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
-  private def source(f: Fixture, fence: PostgresTransferFence, base: Path): StoreRetirement =
+  private def source(f: PostgresTransferFenceFixture.Fixture, fence: PostgresTransferFence, base: Path): StoreRetirement =
     new PostgresTransferExport(fence,base,f.db.profiles,f.config.indexingPolicy.defaultEnabled,Bounds.Production,Bounds.Production,None)
 
   test("Active PostgreSQL with a plausible committed negative but no closed cancellation refuses both commands") {
