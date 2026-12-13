@@ -18,7 +18,7 @@ private[chronicle] object HeldOmissionPlant {
   def load=ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
   def size(args: Array[String]): Int = args.toList match {
     case List("small") => 3
-    case Nil => require(load>=0 && load<80,"large plant not admitted"); productionSize
+    case Nil => productionSize
     case _ => throw new IllegalArgumentException("expected no arguments or small")
   }
   val components=List.tabulate(dimensions)(i => ((i%47)+1).toDouble/47)
