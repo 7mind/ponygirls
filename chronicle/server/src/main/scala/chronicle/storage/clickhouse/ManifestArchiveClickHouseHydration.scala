@@ -48,6 +48,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   private val installed = scala.collection.mutable.Map.empty[UUID, Publication]
   private val lifetimes = scala.collection.mutable.Map.empty[(ValueCorpus, UUID), Incarnation]
   private val locations = scala.collection.mutable.Map.empty[Address, Located]
+  private val reserved = scala.collection.mutable.Map.empty[Bound, Int]
   private val boundHeads = scala.collection.mutable.Map.empty[Address, Bound]
   private def index(corpus: ValueCorpus): RetrievalReads = if (corpus == ValueCorpus.Heads) heads else pieces
   private def lifetime(corpus: ValueCorpus, session: UUID): Incarnation =
@@ -107,13 +108,17 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
 
   private def bindHead(a: Address): Bound = boundHeads.getOrElseUpdate(a, {
     val s = source(a.session)
+    requireProof(s.head > 0)
     val key = RevRow.key(s.id, s.head)
     val metadata = "JSONExtractRaw(body,'envelope','metadata')"
     // ArchiveProjection.metadataValues: four required values, present optionals, then all raw tags.
     val optional = List("project", "workdir", "gitRemote", "gitBranch", "gitCommit", "model")
       .map(k => s"isNotNull(JSONExtract($metadata,'$k','Nullable(String)'))").mkString(" + ")
     val slots = s"4 + $optional + length(JSONExtract($metadata,'tags','Array(String)'))"
-    val q = SnapshotQuery(s"SELECT $slots AS slots FROM head_revision WHERE key = {key:String}",
+    val identity = "JSONExtractRaw(body,'envelope','source')"
+    val required = List(metadata -> "title", metadata -> "producer", identity -> "format", identity -> "producerSessionId")
+      .map((json, key) => s"isNotNull(JSONExtract($json,'$key','Nullable(String)'))").mkString(" AND ")
+    val q = SnapshotQuery(s"SELECT $slots AS slots FROM head_revision WHERE key = {key:String} AND ($required)",
       List(SnapshotTable("head_revision", Rev.name, key)), List("key" -> Parameter.Text(key)))
     requireProof(a.slot >= 0 && a.slot < one(work.read(q)(_.whole("slots"))))
     val life = lifetime(ValueCorpus.Heads, s.id)
@@ -155,6 +160,20 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     check()
     if (a.corpus == ValueCorpus.Heads) bindHead(a) else locate(a).bound
   }
+  /** Reserve the native body envelope for the chosen places of the page, not for the
+    * lookahead or discarded witnesses. Per-delivery caller admission still happens in piece. */
+  def reserveDelivery(refs: Iterator[Bound]): Unit = {
+    check()
+    refs.foreach { ref =>
+      val at = selected(ref.address.session, ref.address.version, ref.address.publication)
+      val slot = locate(ref.address)
+      requireProof(ref == slot.bound)
+      if (!evidence(CohortRetirement.retired(native, at.gen))) {
+        work.bodies(Iterator.single(slot.slot.bytes))
+        reserved(ref) = reserved.getOrElse(ref, 0) + 1
+      }
+    }
+  }
   def piece(ref: Bound): PieceRead = {
     check()
     val a = ref.address
@@ -168,7 +187,11 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     else {
       requireProof(at.gen.current)
       budget.admit(slot.slot.cost)
-      work.bodies(Iterator.single(slot.slot.bytes))
+      reserved.get(ref) match {
+        case Some(1) => reserved.remove(ref)
+        case Some(n) => reserved(ref) = n - 1
+        case None => work.bodies(Iterator.single(slot.slot.bytes))
+      }
       check()
       val id = uuid(a.id)
       fetched(id)

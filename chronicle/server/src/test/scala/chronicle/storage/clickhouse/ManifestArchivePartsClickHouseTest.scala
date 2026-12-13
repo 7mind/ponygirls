@@ -206,20 +206,22 @@ final class ManifestArchivePartsClickHouseTest extends munit.FunSuite with Click
   }}
 
   test("one complete mixed fact envelope fits; one extra fact refuses the page") { check("envelope") { w =>
-    val real = w.raw("a", "seed", "seed")
+    val real = w.raw("a", "A-seed", "seed")
     val src = source(w.store, real)
     val revision = revisionOf(w.store, real, 1)
+    val behind = revision.envelope.mapObject(fields => fields.add("metadata", Wire.encode(Metadata.codecJson,
+      revision.request.metadata.copy(title = "Z-behind"))))
     val n = ManifestArchiveClickHouseFields.FactRows
     val other = Vector.fill(n - 1)(UUID.randomUUID())
     other.grouped(128).foreach { batch => w.store.writing { view => batch.foreach { id =>
       view.put(SrcRow.row(src.copy(id = id, key = Wire.hash(id.toString))))
-      view.put(RevRow.row(revision.copy(source = id)))
+      view.put(RevRow.row(revision.copy(source = id, envelope = behind)))
       view.put(SrcByRow.row(HeadDescription("a", id, 1, revision.messages, None, "")))
     }}}
-    val q = query("mode:lexical copper AND project:absent")
+    val q = query("mode:lexical copper AND project:seed")
     val facts = Facts((real +: other).map(id => head(id, 0)), Vector.empty)
     val (answer, millis) = timed(w.read("a", q)((f, _) => f.finishList(facts)))
-    assertEquals((ids(answer), answer.page.total), (Nil, 0L))
+    assertEquals((ids(answer), answer.page.total), (List(real), n.toLong))
     w.report(n, millis)
     w.withoutBodies(refuses("read-budget")(w.read("a", q)((f, _) => f.finishList(facts.copy(words = facts.words :+ head(real, 0))))))
   }}

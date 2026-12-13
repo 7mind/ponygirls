@@ -37,6 +37,14 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
   private def text(json: String, key: String): String = s"JSONExtractString($json, '$key')"
   private def quoteKey(s: String): String = s"if(empty($s), '%', replaceAll(replaceAll($s, '%', '%25'), '/', '%2F'))"
 
+  // ReadBudget.bytes over a native column, without returning the column's contents; the
+  // framing follows the same string rule as the ClickHouse Find locator measurement.
+  private def stringCost(value: String): String =
+    s"(2 + length($value) + countSubstrings($value, '\"') + countSubstrings($value, '\\\\') + " +
+      s"5 * countMatches($value, '[\\\\x00-\\\\x1f]') - 4 * countMatches($value, '[\\\\x08\\\\x09\\\\x0a\\\\x0c\\\\x0d]'))"
+  private def frame(names: List[String]): Long =
+    ReadBudget.bytes(Json.obj(names.map(_ -> Json.Null)*)) - names.size.toLong * ReadBudget.bytes(Json.Null)
+
   /** A census stores at most this many exact prefixes as a pruning hint. Larger requests still
     * evaluate the same expression once, on the store; they never partition or truncate the answer. */
   val ExactPrefixes = 64
@@ -224,7 +232,7 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
       val q = page.query
       val formula = page.parsed.expression
       val packed = e.facts(flags)
-      val facts = s"archive_facts AS (SELECT f.1 AS id, f.2 AS terms, f.3 AS head_hit, f.4 AS piece_hit, f.5 AS score FROM (SELECT arrayJoin($packed) AS f))"
+      val facts = s"archive_facts AS (SELECT f.1 AS id, f.2 AS terms, f.3 AS fact_head, f.4 AS fact_piece, f.5 AS fact_score FROM (SELECT arrayJoin($packed) AS f))"
       val sort = if (ranked) ArchiveSort.LastTimestamp else q.sort
       val direction = if (ranked) SortDirection.Desc else q.direction
       val dir = if (direction == SortDirection.Asc) "ASC" else "DESC"
@@ -234,15 +242,15 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
           val full = e.predicate(formula, name => s"has(f.terms, ${page.parsed.termIndex(name)})")
           val baseline = e.predicate(formula, _ => "0")
           s"SELECT h.id AS id, head_key, revision, ${e.column(sort)} AS sort_key, " +
-            s"if(f.id = '', $zero, f.score) AS relevance, f.head_hit AS head_hit, f.piece_hit AS piece_hit, [] AS clause_flags " +
+            s"if(f.id = '', $zero, f.fact_score) AS relevance, f.fact_head AS head_hit, f.fact_piece AS piece_hit, [] AS clause_flags " +
             "FROM field_input h ALL LEFT JOIN archive_facts f ON h.id = f.id " +
             s"WHERE if(f.id = '', ($baseline), ($full))"
         case Some(cs) =>
           val qualifying = cs.zipWithIndex.map { (c, i) => s"if(has(f.terms, $i) AND (${e.predicate(c.filter)}), [$i], [])" }
           val flags = qualifying.mkString("arrayConcat(CAST([], 'Array(UInt32)'),", ",", ")")
           s"SELECT h.id AS id, head_key, revision, ${e.column(sort)} AS sort_key, " +
-            s"$flags AS clause_flags, toUInt8(notEmpty(clause_flags)) AS head_hit, f.piece_hit AS piece_hit, " +
-            s"if(head_hit, if(piece_hit, greatest(f.score, $flat), $flat), f.score) AS relevance " +
+            s"$flags AS clause_flags, toUInt8(notEmpty(clause_flags)) AS head_hit, f.fact_piece AS piece_hit, " +
+            s"if(head_hit, if(piece_hit, greatest(f.fact_score, $flat), $flat), f.fact_score) AS relevance " +
             "FROM field_input h ALL INNER JOIN archive_facts f ON h.id = f.id WHERE h.consent AND (head_hit OR piece_hit)"
       }
       val seek = e.scoreSeek(sort, direction, cursor, cursorScore)
@@ -250,6 +258,17 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
         s"toUInt8(sum(160 + 12 * length(clause_flags) + if(later, 6 * length(head_key), 0)) OVER () <= $maxBytes) AS admitted FROM " +
         s"(SELECT *, count() OVER () AS total, toUInt8($seek) AS later FROM ($matched) " +
         s"ORDER BY $order LIMIT ${q.limit + 1}) ORDER BY $order", facts)
+    }
+
+    /** Count the exact JSON cost of the named native row: metadata, source and job are text
+      * columns on this statement. No descriptions, tags or values leave the measuring query. */
+    def selectedCost(delivery: SnapshotQuery): SnapshotQuery = {
+      val strings = List("head_key", "owner", "last_at", "generation", "shown_metadata", "shown_source", "completion", "shown_job")
+      val numbers = List("revision", "messages", "indexed", "parked", "redacted")
+      val tags = "2 + arraySum(arrayMap(v -> " + stringCost("v") + ", tags)) + 2 * greatest(toInt64(length(tags)) - 1, 0)"
+      val weight = (strings.map(stringCost) ++ numbers.map(n => s"length(toString($n))") :+ tags).mkString(" + ")
+      val overhead = frame(strings ++ numbers :+ "tags")
+      delivery.copy(text = s"SELECT count() AS n, sum($overhead + $weight) AS bytes, min(admitted) AS admitted, min(valid) AS valid FROM (${delivery.text})")
     }
 
     def selected(maxBytes: Long): SnapshotQuery = {
@@ -262,6 +281,11 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
         s"(SELECT *, $shown AS shown_tags, toUInt8(sum(512 + 6 * (length(head_key) + length(owner) + length(metadata) + length(source) + " +
         s"length(job_body) + arraySum(arrayMap(x -> length(x)+8, shown_tags)))) OVER () <= $maxBytes) AS admitted FROM field_input)")
     }
+  }
+
+  def anchorCost(anchor: SnapshotQuery): SnapshotQuery = {
+    val bytes = frame(List("sort_value"))
+    anchor.copy(text = s"SELECT $bytes + if(present, ${stringCost("value")}, 4) AS bytes FROM (${anchor.text})")
   }
 
   def anchor(access: OwnerAccess.Relation, head: Head, revision: Int, sort: ArchiveSort): SnapshotQuery = {

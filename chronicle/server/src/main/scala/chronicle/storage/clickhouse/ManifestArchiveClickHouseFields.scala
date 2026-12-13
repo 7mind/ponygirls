@@ -74,10 +74,11 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
       List(SnapshotTable("anchor_source", Src.name, id)), Nil)
     val head = select(point)(r => Head(SrcBy.key(r.text("owner"), p.id), Math.toIntExact(r.whole("revision"))))
       .headOption.filter(_.revision >= saved.revision).getOrElse(conflict())
-    val key = select(anchor(access, head, saved.revision, query.sort)) { r =>
+    val read = anchor(access, head, saved.revision, query.sort)
+    budget.admit(select(anchorCost(read))(_.whole("bytes")).headOption.getOrElse(conflict()))
+    val key = select(read) { r =>
       Option.when(r.whole("present") == 1L)(TextFold.fold(r.text("value")))
     }.headOption.getOrElse(conflict())
-    budget.admit(ReadBudget.bytes(Json.obj("sort_value" -> key.fold(Json.Null)(Json.fromString))))
     p.copy(last = RevisionSortAnchor.resolve(saved, key), anchor = None)
   }}
 
@@ -106,8 +107,8 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     val after = candidates.flatMap(_._1)
     val picked = after.take(query.limit)
     val read = if (admission == ReadBudget.Unrestricted) picked else after
-    val delivered = if (read.isEmpty) Nil else hydrate(read)
-    charge(admission, delivered, Some(total))
+    countCharge(admission, total)
+    val delivered = if (read.isEmpty) Nil else hydrate(read, admission)
     val rows = delivered.take(picked.size)
     val next = Option.when(after.size > picked.size) {
       val last = rows.last
@@ -133,9 +134,8 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     }
   }
 
-  private def charge(admission: ReadBudget, rows: List[ArchiveRow], total: Option[Long]): Unit =
-    admission.admit(ReadSources.sum(total.toList.map(n => JsonUtf8Size(Json.obj("total" -> Json.fromLong(n)))) ++
-      rows.map(row => ReadBudget.bytes(Json.obj("row" -> Wire.encode(ArchiveRow.codecJson, row))))))
+  private def countCharge(admission: ReadBudget, total: Long): Unit =
+    admission.admit(JsonUtf8Size(Json.obj("total" -> Json.fromLong(total))))
 
   private final case class Pick(head: Head, score: Int, positiveHead: Boolean, positivePiece: Boolean, clauses: Set[Int])
 
@@ -185,10 +185,10 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     val total = found.headOption.fold(0L)(_._2)
     val after = found.flatMap(_._1)
     val keys = if (clauses.nonEmpty) after.take(query.limit) else after
-    val rows = if (keys.isEmpty) Nil else hydrate(keys.map(_.head)).zip(keys).map { (row, selected) =>
+    if (clauses.isEmpty) countCharge(admission, total)
+    val rows = if (keys.isEmpty) Nil else hydrate(keys.map(_.head), admission).zip(keys).map { (row, selected) =>
       row.copy(matchedView = ManifestArchiveRules.matchedView(row, selected.positiveHead, selected.positivePiece))
     }
-    charge(admission, rows, Option.when(clauses.isEmpty)(total))
     val returned = rows.take(query.limit).zip(keys)
     val next = Option.when(after.size > returned.size) {
       val (last, key) = returned.last
@@ -231,18 +231,27 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     val scope = ManifestArchiveRules.countScope(page)
     val result = ArchiveResult(returned.map(_._1), total, next, scope,
       Option.when(scope == ArchiveTextScope.BoundedCandidateSets)(SearchPolicy.candidatesPerLeg), ranked)
-    if (page.surface == Surface.Cards) ArchiveSearchPolicy.result(ArchiveSearchResult(result, Nil))
+    if (page.surface == Surface.Cards) {
+      ArchiveSearchPolicy.result(ArchiveSearchResult(result, Nil))
+      hydration.reserveDelivery(returned.iterator.flatMap((row, _) => places.getOrElse(row.head.id, Nil).iterator.map(_.ref)))
+    }
     Selection(result, places)
   }
 
-  private def hydrate(picked: Vector[Head]): List[ArchiveRow] = {
+  private def hydrate(picked: Vector[Head], admission: ReadBudget): List[ArchiveRow] = {
     // Request size is checked before the statement. In particular a page cannot turn many long
     // owner keys into an unbounded IN list; no fallback sends the rest of the corpus over the wire.
     val source = new Corpus(access, picked, Needs(tags = true, job = true, publication = true))
     val (count, bytes, bad) = one(source.preflight)(r => (r.whole("n"), r.whole("bytes"), r.whole("bad")))
     if (bytes > LogicalBytes) budget()
     if (count != picked.size || bad != 0L) projection()
-    val got = select(source.selected(replyBytes)) { r =>
+    val delivery = source.selected(replyBytes)
+    admission.admit(one(source.selectedCost(delivery)) { r =>
+      if (r.whole("admitted") == 0L) budget()
+      if (r.whole("valid") == 0L || r.whole("n") != picked.size) projection()
+      r.whole("bytes")
+    })
+    val got = select(delivery) { r =>
       if (r.whole("admitted") == 0L) budget()
       if (r.whole("valid") == 0L) projection()
       val point = Head(r.text("head_key"), Math.toIntExact(r.whole("revision")))
