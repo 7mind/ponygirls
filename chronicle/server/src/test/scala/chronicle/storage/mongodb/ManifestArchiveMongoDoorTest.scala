@@ -115,6 +115,27 @@ final class ManifestArchiveMongoDoorTest extends munit.FunSuite with ClauseSearc
     }
   }
 
+  test("the lexical relevance cursor visits both published word matches in order") {
+    ManifestArchiveMongoDoorAdapter.store(Fixtures.config()) { s =>
+      val older = publish(s, "a", head("bearing", List("copper latch")), _ => east)
+      val newer = publish(s, "b", head("hinge", List("copper bracket"), time = Some("2026-02-01T00:00:00Z")), _ => east)
+      s.share("b", "a")
+      val olderView = s.archive.session("a", older).view
+      val newerView = s.archive.session("b", newer).view
+      val q = card("mode:lexical copper", limit = 1).copy(sort = ArchiveSort.Title, direction = SortDirection.Asc)
+
+      // One word match each ties by relevance: activity breaks the tie, in the opposite order to the title column.
+      def matches(result: ArchiveResult): List[(UUID, Option[ContentView])] =
+        result.rows.map(row => row.head.id -> row.matchedView)
+      val first = listed(s.archiveIndex, q)
+      assertEquals((matches(first), first.total, first.relevanceOrdered), (List(newer -> Option(newerView)), 2L, true))
+      val cursor = first.nextCursor.getOrElse(fail("missing continuation"))
+      val next = listed(s.archiveIndex, q.copy(cursor = Some(cursor)))
+      assertEquals((matches(next), next.total, next.relevanceOrdered, next.nextCursor),
+        (List(older -> Option(olderView)), 2L, true, None))
+    }
+  }
+
   test("retiring the still-named publication keeps semantic standing but refuses its witness") {
     ManifestArchiveMongoDoorAdapter.store(Fixtures.config()) { s =>
       val storage = s.archive.asInstanceOf[MongoStorage]
