@@ -546,6 +546,12 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       migrate(c,PostgresLifecycle.heldRestoreMigration)
       Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",restore)
     }
+    val receipts=PostgresLifecycle.rootReceiptVersion
+    if(Sql.one(c,"SELECT 1 FROM ch_schema_migrations WHERE version=?",receipts)(_ => true).isEmpty) {
+      migrate(c,PostgresLifecycle.rootReceiptMigration)
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",receipts)
+      PostgresTransferFence.requireActive(c)
+    }
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
@@ -663,6 +669,7 @@ object PostgresLifecycle {
   private val fileReservationsMigration="068_file_reservations.sql"
   private val heldProofMigration="069_held_pieces_proof.sql"
   private val heldRestoreMigration="070_held_restore_preparation.sql"
+  private val rootReceiptMigration="071_transfer_root_receipt.sql"
   private def versionOf(name: String): Int = name.takeWhile(_!='_').toInt
   /** The marker of the prune migration. It is not the latest migration: a start runs it once, when this marker is
     * absent, and a fixture that removes the prune schema removes this marker with it. */
@@ -672,11 +679,12 @@ object PostgresLifecycle {
   private[chronicle] val fileReservationsVersion: Int = versionOf(fileReservationsMigration)
   private val heldProofVersion=versionOf(heldProofMigration)
   private val heldRestoreVersion=versionOf(heldRestoreMigration)
+  private[chronicle] val rootReceiptVersion=versionOf(rootReceiptMigration)
   // The final registered migration and all markers a completed start leaves, including those from
   // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
   private[chronicle] val searchFillSchema = {
-    val version=heldRestoreVersion
-    (heldRestoreMigration,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 45) ++ (60 to version))
+    val version=rootReceiptVersion
+    (rootReceiptMigration,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 45) ++ (60 to version))
   }
   /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
     * library refused, or whose account tables are of a schema this release does not know. The library refuses with

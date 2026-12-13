@@ -226,10 +226,11 @@ private[chronicle] object PostgresTransferFence {
   def requireActive(c: Connection): Boolean = try {
     val schema = Schema.current(c)
     val installed = schema.installed(c)
-    if (installed) schema.state(c).standing match {
+    if (installed) schema.admissionState(c).standing match {
       case _: SourceStanding.Active => ()
       case _ => throw DomainError("transfer-source-fenced","transfer-source-fenced")
     }
+    else check(!schema.marked(c,PostgresLifecycle.rootReceiptVersion),Refusal.SourceLayout)
     installed
   } catch { case TransferFailure(Refusal.SourceLayout,_,_) => throw DomainError("transfer-source-layout","transfer-source-layout") }
 
@@ -294,16 +295,29 @@ private[chronicle] object PostgresTransferFence {
     def table(relation: String): String = s"${ident(name)}.${ident(relation)}"
     private def kind(c: Connection, relation: String): Option[String] = Sql.one(c,"""SELECT r.relkind::text
       FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=? AND r.relname=?""",name,relation)(_.getString(1))
-    def installed(c: Connection): Boolean = kind(c,Ledger).exists { k =>
+    def installed(c: Connection): Boolean = marked(c,Marker)
+    def marked(c: Connection,version: Int): Boolean = kind(c,Ledger).exists { k =>
       check(k == "r",Refusal.SourceLayout)
-      Sql.one(c,s"SELECT EXISTS(SELECT 1 FROM ONLY ${table(Ledger)} WHERE version=?)",Marker)(_.getBoolean(1)).contains(true)
+      Sql.one(c,s"SELECT EXISTS(SELECT 1 FROM ONLY ${table(Ledger)} WHERE version=?)",version)(_.getBoolean(1)).contains(true)
     }
-    def state(c: Connection): State = {
+    // Only lifecycle admission may inspect a pre-receipt layout. Even there, a column left by a
+    // marker-only loss has to be understood. A marked but missing column is never SQL NULL.
+    def admissionState(c: Connection): State = load(c,upgrade=true)
+    def state(c: Connection): State = load(c,upgrade=false)
+    private def load(c: Connection,upgrade: Boolean): State = {
       check(kind(c,Control).contains("r") && kind(c,Closed).contains("r"),Refusal.SourceLayout)
-      controlRow(c)
+      controlRow(c,upgrade)
     }
-    private def controlRow(c: Connection): State = {
-      Sql.rows(c,s"SELECT singleton,archive,phase,witness FROM ONLY ${table(Control)} LIMIT 2") { row =>
+    private def controlRow(c: Connection,upgrade: Boolean): State = {
+      val current = marked(c,PostgresLifecycle.rootReceiptVersion)
+      check(upgrade || current,Refusal.SourceLayout)
+      val column = Sql.one(c,"""SELECT atttypid='pg_catalog.jsonb'::pg_catalog.regtype AND NOT attnotnull
+          AND NOT atthasdef AND attgenerated='' FROM pg_catalog.pg_attribute
+        WHERE attrelid=?::pg_catalog.regclass AND attname='root_receipt' AND attnum>0 AND NOT attisdropped""",
+        table(Control))(_.getBoolean(1))
+      check(column.forall(identity) && (!current || column.nonEmpty),Refusal.SourceLayout)
+      val receiptColumn = if (column.nonEmpty) ",root_receipt" else ""
+      Sql.rows(c,s"SELECT singleton,archive,phase,witness$receiptColumn FROM ONLY ${table(Control)} LIMIT 2") { row =>
         val columns = row.getMetaData
         check(List(1,2,3,4).map(columns.getColumnTypeName) == List("bool","uuid","text","jsonb"),Refusal.SourceLayout)
         val archive = row.getObject(2,classOf[UUID])
@@ -328,6 +342,7 @@ private[chronicle] object PostgresTransferFence {
           case _ => throw TransferFailure(Refusal.SourceLayout)
         }
         check(state.archive == archive,Refusal.SourceLayout)
+        check(column.isEmpty || row.getString(5) == null,Refusal.SourceLayout)
         state
       } match {
         case found :: Nil => found
@@ -344,7 +359,7 @@ private[chronicle] object PostgresTransferFence {
         name,Control,Closed)(r => r.getString(1) -> r.getString(2))
       def heap(relation: String): Boolean = kinds.collect { case (`relation`,k) => k } == List("r")
       check(heap(Control) && heap(Closed),Refusal.SourceLayout)
-      controlRow(c)
+      controlRow(c,upgrade=false)
     }
     def requireReadLedger(c: Connection, frozenLayout: Int): Unit = {
       val (_,layout,required) = PostgresLifecycle.searchFillSchema
