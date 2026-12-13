@@ -129,6 +129,11 @@ final class PostgresToClickHouseSearchAdmissionTest extends munit.FunSuite {
                     assert(p.next.nonEmpty)
                   }
                 }
+                observed <- scan
+                verified <- fresh.verifyAt(slice.reservation, observed)
+                standing <- fresh.standing(Some(slice.reservation.id))
+                _ <- IO(assertEquals(standing, TargetStanding.Verified(verified)))
+                // Raw fault injection is not a journaled import commit; verify the untouched head first.
                 _ <- engine.write(v => index.on(v).setAdmissionMembership(disabledId, group.toString, false))
                 lost <- typed(scan, Refusal.MissingLink, Logical.AdmissionMember)
                 _ <- IO(assertEquals(lost.range, Some(rangeOf(key(Record.AdmissionMember(pieces, disabledId, group.toString))))))
@@ -150,10 +155,7 @@ final class PostgresToClickHouseSearchAdmissionTest extends munit.FunSuite {
                   write.setAdmissionEnabled(disabledId, false)
                   write.setAdmissionEnabled("d", true)
                 }
-                observed <- scan
-                verified <- fresh.verifyAt(slice.reservation, observed)
-                standing <- fresh.standing(Some(slice.reservation.id))
-                _ <- IO(assertEquals(standing, TargetStanding.Verified(verified)))
+                _ <- scan
               } yield ()
             }
           } yield () }.unsafeRunSync()
