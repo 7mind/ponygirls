@@ -43,6 +43,7 @@ private[mongodb] object MongoHeldFixture extends munit.Assertions {
   final class Case(endpoint: MongoEndpoint, val old: MongoPiecesFixture.Case, val startup: MongoSearchStartup, val resolved: MongoSearchStartup.Resolved,
       val seam: AfterCommit, val id: UUID, val key: UUID) {
     def storage: MongoStorage = startup.storage
+    def location: MongoEndpoint = endpoint
     def proof: HeldPiecesProof = new MongoHeldPiecesProof(storage, catalog, resolved).producer
     def preparation: MongoHeldRestorePreparation = new MongoHeldRestorePreparation(storage, catalog, resolved)
     def reopen[A](work: MongoHeldRestorePreparation => A): A =
@@ -87,9 +88,14 @@ private[mongodb] object MongoHeldFixture extends munit.Assertions {
         val child = line.next(2)
         assert(old.withoutPreparation(old.archive.publishProblems(child, line.child(child, 15, Vector(0, 13), Vector.empty))))
         obsolete.foreach { rows =>
+          val replaced = PieceDocs.key(line.key.candidate, 13)
+          val childRows = old.archive.reading { unit =>
+            Vector(PieceDocs.collection, SearchDocs.words, SearchDocs.vectors).map(c => c -> c.in(unit).get(replaced).get)
+          }
           val third = line.next(3)
           assert(old.withoutPreparation(old.archive.publishProblems(third, line.child(third, 18, Vector(0, 16), Vector.empty))))
           old.archive.writing(unit => rows.foreach((coll, row) => coll.in(unit).put(row)))
+          old.archive.writing(unit => childRows.foreach((coll, row) => coll.in(unit).put(row)))
         }
         (line.session, line.key.candidate)
       } else {
@@ -229,6 +235,53 @@ final class MongoHeldPiecesProofTest extends munit.FunSuite {
       }
       assertEquals(semantic.toSet, before.toSet - replaced + obsolete)
       assertEquals(finish(c, c.proof.open(c.id)), Outcome.Omitted(c.id, c.key, Reason.Lineage))
+    }
+  }
+
+  test("a publication cannot hide its own physical row by shrinking its declared own range") {
+    timed("shrunk own range", inherited = true, threeVersions = true) { c =>
+      val current = c.scope
+      val Vector(root, parent, latest) = current.runs: @unchecked
+      val slot = latest.lo
+      val donor = PieceDocs.key(parent.origin, slot)
+      val own = PieceDocs.key(latest.origin, slot)
+      def chunk(key: String) = c.storage.reading { unit =>
+        PieceDocs.chunk(Stored(PieceDocs.collection.name, PieceDocs.collection.in(unit).get(key).get)).id.toString
+      }
+      val donorChunk = chunk(donor)
+      val ownChunk = chunk(own)
+      assertNotEquals(donorChunk, ownChunk)
+      def semantic = c.storage.reading(unit => SearchStatements.window(c.corpus, vector.map(_.toFloat).toArray, latest.hi)
+        .in(unit, None).map(_._1.key).toSet)
+      val before = semantic
+      assert(before.contains(own) && !before.contains(donor))
+      val original = seal(finish(c, c.proof.open(c.id)))
+      assertEquals(c.proof.withSeal(original)(_.pieces(slot, 1).head.chunk.id), ownChunk)
+      c.storage.writing { unit =>
+        val rows = GenerationDocs.collection.in(unit)
+        val doc = rows.get(c.key.toString).get
+        val pieces = doc.getDocument(GenerationDocs.HeldField).getArray(GenerationRows.Kind.Piece.sql)
+        val left = pieces.get(pieces.size() - 2).asDocument
+        val right = pieces.get(pieces.size() - 1).asDocument
+        val next = slot + 1
+        left.put("hi", Doc.long(next.toLong)); right.put("lo", Doc.long(next.toLong))
+        left.put("since", Doc.int(current.version)); right.put("since", Doc.int(current.version))
+        rows.put(doc)
+        Published.put(unit, current.copy(runs = Vector(root, parent.copy(hi = next), latest.copy(lo = next))))
+      }
+      assertEquals(chunk(own), ownChunk)
+      assertEquals(semantic, before - own + donor)
+      val outcome = finish(c, c.proof.open(c.id))
+      outcome match {
+        case Outcome.Proven(reopened) =>
+          val admitted = c.proof.withSeal(reopened)(_.pieces(slot, 1).head.chunk.id)
+          assertEquals(admitted, donorChunk)
+          fail(s"proof sealed the replaced child chunk $admitted instead of refusing the hidden own chunk $ownChunk")
+        case other => assertEquals(other, Outcome.Omitted(c.id, c.key, Reason.Coverage))
+      }
+      assertEquals(intercept[DomainError](c.proof.withSeal(original)(_ => ())).code, "stale-publication")
+      assertEquals(c.index(_.manifestHead(c.id.toString)), None)
+      assertEquals(c.storage.reading(unit => MongoHeldRestoreJournal.collection.in(unit).first(Query.all)), None)
     }
   }
 
