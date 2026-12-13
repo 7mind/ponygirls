@@ -1,6 +1,6 @@
 package chronicle
 
-import cats.effect.{Deferred,IO,Outcome,Resource}
+import cats.effect.{Deferred,ExitCode,IO,Outcome,Resource}
 import cats.syntax.all.*
 import chronicle.plugins.{StoreLaunch,StoreModules}
 import distage.{DIKey,Module,Tag}
@@ -25,7 +25,7 @@ private[chronicle] trait DarkStoreProcess {
 }
 
 private[chronicle] object DarkStoreProcess extends DarkStoreProcess {
-  final class Running[A](val address: InetSocketAddress,val root: A)
+  final class Running[A](val address: InetSocketAddress,val root: A,val ended: IO[Outcome[IO,Throwable,ExitCode]])
 
   def read(path: String): ConfigFile = ConfigFile.parseWith(Wire.parse(Files.readString(Path.of(path))),admit)
 
@@ -41,10 +41,13 @@ private[chronicle] object DarkStoreProcess extends DarkStoreProcess {
       inspect: Set[DIKey] => IO[Unit]): Resource[IO,Running[A]] = for {
     file <- Resource.eval(stage("config",IO.blocking(read(path))))
     ready <- Resource.eval(Deferred[IO,Running[A]])
+    ended <- Resource.eval(Deferred[IO,Outcome[IO,Throwable,ExitCode]])
     serve = Main.servedOwned[A](file,workersEnabled,watch,StoreModules.production ++ plugins,inspect,
-      (address,root) => ready.complete(new Running(address,root)).void)
-    process <- Resource.make(serve.start)(_.cancel)
-    running <- Resource.eval(IO.race(ready.get,process.join).flatMap {
+      (address,root) => ready.complete(new Running(address,root,ended.get)).void)
+      .redeem[Outcome[IO,Throwable,ExitCode]](error => Outcome.errored(error),code => Outcome.succeeded(IO.pure(code)))
+      .flatMap(ended.complete(_).void).onCancel(ended.complete(Outcome.canceled).void)
+    _ <- Resource.make(serve.start)(_.cancel)
+    running <- Resource.eval(IO.race(ready.get,ended.get).flatMap {
       case Left(answer) => IO.pure(answer)
       case Right(Outcome.Errored(error)) => IO.raiseError(error)
       case Right(_) => IO.raiseError(DomainError("internal","the process ended before its listener opened"))

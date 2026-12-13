@@ -1,20 +1,23 @@
 package chronicle
 
-import cats.effect.{Deferred,IO,Resource}
+import cats.effect.{Deferred,IO,Outcome,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.api.LoginRequest
+import chronicle.api.{LoginRequest,RawManifest}
 import chronicle.plugins.StoreLaunch
 import chronicle.storage.memory.{MemoryManifestSearch,MemoryStorage}
 import distage.*
 import io.circe.Json
-import java.net.{InetAddress,ServerSocket,URI}
+import java.net.{ConnectException,InetAddress,InetSocketAddress,ServerSocket,Socket,URI}
 import java.net.http.{HttpClient,HttpRequest,HttpResponse}
 import java.time.{Clock,Duration,Instant}
+import java.util.UUID
+import java.util.concurrent.TimeUnit.NANOSECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.retrieval.{AdoptedManifest,ManifestSource}
 import ponygirls.runtime.StartFailure.unstage
 import ponygirls.storage.Store
+import scala.concurrent.duration.FiniteDuration
 
 final class StoreLaunchTest extends munit.FunSuite {
   import IdentityCases.{declared,json,reported,written}
@@ -246,11 +249,106 @@ final class StoreLaunchTest extends munit.FunSuite {
     }
   }
 
-  private def login(port: Int): Int = scala.util.Using.resource(HttpClient.newHttpClient()) { client =>
-    val request=HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/login")).timeout(Duration.ofSeconds(10))
-      .header("Origin",config.allowedOrigin).header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces)).build()
-    client.send(request,HttpResponse.BodyHandlers.discarding()).statusCode()
+  test("a fatal store fault ends the listening process with the same failure and releases its owner") {
+    val fixture=new Fixture(Store.Mongo)
+    val fatal=DomainError("internal","fixture store fault")
+    written(mongoFile()) { path =>
+      runFaultCase(for {
+        reading <- Deferred[IO,Unit]
+        finishRead <- Deferred[IO,Unit]
+        fired <- Deferred[IO,Throwable]
+        _ <- IO {
+          fixture.onManifest=() => (reading.complete(()) *> finishRead.get).unsafeRunSync()
+          // Ember may drain the in-flight response. Unblock it only once the store has raised the fault.
+          fixture.faulted=fired.get.flatMap(IO.raiseError[Nothing]).onError { case _ => finishRead.complete(()).void }
+        }
+        _ <- DarkStoreProcess.serve[Roots](path,fixture.module,true,watch,_ => IO.unit).use { running =>
+          Resource.fromAutoCloseable(IO(HttpClient.newHttpClient())).use { client =>
+            val port=running.address.getPort
+            IO.blocking {
+              val reply=client.send(loginRequest(port),HttpResponse.BodyHandlers.discarding())
+              assertEquals(reply.statusCode(),200)
+              val cookie=reply.headers().firstValue("Set-Cookie").orElseThrow().takeWhile(_!=';')
+              HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/raw/${UUID.randomUUID()}"))
+                .header("Cookie",cookie).GET().build()
+            }.flatMap { request =>
+              val read=IO.fromCompletableFuture(IO(client.sendAsync(request,HttpResponse.BodyHandlers.discarding()))).attempt
+              Resource.make(read.start)(fiber => finishRead.complete(()) *> fiber.cancel).use { _ =>
+                reading.get *> fired.complete(fatal) *> running.ended.flatMap {
+                  case Outcome.Errored(error) => IO(assert(error eq fatal))
+                  case other => IO(fail(s"expected a store failure, got $other"))
+                } *> closed(running.address) *> IO(released(fixture))
+              }
+            }
+          }
+        }
+      } yield ())
+    }
   }
+
+  test("a fatal store fault interrupts graph acquisition before the listener binds") {
+    val fixture=new Fixture(Store.Mongo)
+    val fatal=DomainError("internal","fixture store fault during wiring")
+    written(mongoFile()) { path =>
+      runFaultCase(for {
+        wiring <- Deferred[IO,Unit]
+        unblock <- Deferred[IO,Unit]
+        unwound <- Deferred[IO,Int]
+        _ <- IO {
+          fixture.onWiring=(wiring.complete(()) *> unblock.get).onCancel(IO(fixture.owners.get).flatMap(unwound.complete).void)
+          fixture.faulted=wiring.get *> IO.raiseError(fatal)
+        }
+        serve=DarkStoreProcess.serve[Roots](path,fixture.module,false,watch,_ => IO.unit)
+          .use(_ => IO.unit).attempt
+        result <- Resource.make(serve.start)(fiber => unblock.complete(()) *> fiber.cancel).use(_.joinWithNever)
+        _ <- IO {
+          result match {
+            case Left(error) => assert(error eq fatal)
+            case Right(_) => fail("the process returned without the store failure")
+          }
+          released(fixture)
+        }
+        _ <- unwound.tryGet.map(answer => assertEquals(answer,Some(1)))
+      } yield ())
+    }
+  }
+
+  test("cancelling the listening process cancels its pending fault effect without reporting a fault") {
+    val fixture=new Fixture(Store.Mongo)
+    written(mongoFile()) { path =>
+      runFaultCase(for {
+        watching <- Deferred[IO,Unit]
+        stopped <- Deferred[IO,Unit]
+        _ <- IO {
+          fixture.faulted=(watching.complete(()) *> IO.never[Nothing]).onCancel(stopped.complete(()).void)
+        }
+        running <- DarkStoreProcess.serve[Roots](path,fixture.module,false,watch,_ => IO.unit).use(r => watching.get.as(r))
+        _ <- running.ended.flatMap {
+          case Outcome.Canceled() => IO.unit
+          case other => IO(fail(s"expected cancellation, got $other"))
+        }
+        _ <- stopped.tryGet.map(answer => assert(answer.nonEmpty))
+        _ <- closed(running.address)
+        _ <- IO(released(fixture))
+      } yield ())
+    }
+  }
+
+  private def caseWait: FiniteDuration = FiniteDuration(munitTimeout.toNanos,NANOSECONDS)
+  private def runFaultCase(test: IO[Unit]): Unit = test.timeout(caseWait).unsafeRunSync()
+  private def released(fixture: Fixture): Unit = assertEquals((fixture.owners.get,fixture.releases.get),(0,1))
+  private def closed(address: InetSocketAddress): IO[Unit] =
+    Resource.fromAutoCloseable(IO(new Socket)).use { socket => IO.blocking {
+      intercept[ConnectException](socket.connect(address))
+      ()
+    }}
+
+  private def login(port: Int): Int = scala.util.Using.resource(HttpClient.newHttpClient()) { client =>
+    client.send(loginRequest(port),HttpResponse.BodyHandlers.discarding()).statusCode()
+  }
+  private def loginRequest(port: Int): HttpRequest =
+    HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/login")).timeout(Duration.ofSeconds(10))
+      .header("Origin",config.allowedOrigin).header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces)).build()
 
   private final class Ready(val storage: MemoryStorage,val occurrence: Int) {
     val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {
@@ -269,9 +367,14 @@ final class StoreLaunchTest extends munit.FunSuite {
     val owners=new AtomicInteger(0)
     val reads=new AtomicInteger(0)
     val starts=new AtomicInteger(0)
+    val releases=new AtomicInteger(0)
     val strictOpens=new AtomicInteger(0)
     @volatile var onWait: IO[Unit]=IO.unit
     @volatile var onOpen: IO[Unit]=IO.unit
+    @volatile var onManifest: () => Unit=() => ()
+    @volatile var onWiring: IO[Unit]=IO.unit
+    // The deterministic store has no fatal fault signal unless a case supplies one.
+    @volatile var faulted: IO[Nothing]=IO.never
 
     private def count(counter: AtomicInteger): Resource[IO,Unit] =
       Resource.make(IO(counter.incrementAndGet()).void)(_ => IO(counter.decrementAndGet()).void)
@@ -293,14 +396,18 @@ final class StoreLaunchTest extends munit.FunSuite {
           new StoreLaunch.Open((selected,identity) => {
             assert(identity.resolution eq resolution)
             assertEquals(selected.nativeStore,Some(settings))
-            new StoreLaunch.Serving(count(owners).evalMap { _ => IO.defer(onOpen) *> current(ordinal) *> IO.blocking {
+            val owned=Resource.make(IO(owners.incrementAndGet()).void)(_ => IO {
+              owners.decrementAndGet()
+              releases.incrementAndGet()
+              ()
+            })
+            new StoreLaunch.Serving(owned.evalMap { _ => IO.defer(onOpen) *> current(ordinal) *> IO.blocking {
               val catalog=IndexProfileCatalog.current(selected)
               val storage=new MemoryStorage(selected,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
               val lines=List.newBuilder[String]
               storage.lifecycle.start(ArchiveDeclaration.of(selected,catalog),line => { lines += line; () })
               starts.incrementAndGet()
-              // The deterministic store has no fatal fault signal.
-              new StoreLaunch.Started(new Ready(storage,ordinal),lines.result(),IO.never)
+              new StoreLaunch.Started(new Ready(storage,ordinal),lines.result(),faulted)
             }})
           },(selected,request,report) => count(owners).evalMap { _ => current(ordinal) *> IO {
             assertEquals(selected.nativeStore,Some(settings))
@@ -319,7 +426,16 @@ final class StoreLaunchTest extends munit.FunSuite {
       make[SessionArchive].from((ready: Ready) => ready.storage.archive: SessionArchive)
       make[SessionReads].from((ready: Ready) => ready.storage.sessionReads)
       make[WorkerArchive].from((ready: Ready) => ready.storage.workerArchive)
-      make[RawStore].from((ready: Ready) => ready.storage.raws)
+      make[RawStore].from((ready: Ready) => new RawStore {
+        private val store=ready.storage.raws
+        def raw(reader: String,id: UUID,revision: Option[Int]) = store.raw(reader,id,revision)
+        def manifest(reader: String,judged: AccountReading => Unit,id: UUID,revision: Option[Int]): RawManifest = {
+          onManifest()
+          store.manifest(reader,judged,id,revision)
+        }
+        def pin(reader: String,judged: AccountReading => Unit,id: UUID,revision: Int,file: Int) = store.pin(reader,judged,id,revision,file)
+        def window(reader: String,judged: AccountReading => Unit,pin: RawStore.Pin,from: Long,until: Long) = store.window(reader,judged,pin,from,until)
+      })
       make[UploadStore].from((ready: Ready) => ready.storage.uploads)
       make[SearchIndex].from { (ready: Ready,settings: SearchDoor.SharedIndex,clock: Clock) =>
         new MemoryManifestSearch(ready.storage,settings.within,clock): SearchIndex
@@ -331,7 +447,7 @@ final class StoreLaunchTest extends munit.FunSuite {
       make[ActivityIndex].from((ready: Ready) => ready.storage.activity)
       make[CollectorProgressStore].from((ready: Ready) => ready.storage.collectors)
       make[StorageMaintenance].from((ready: Ready) => ready.storage.maintenance)
-      make[ModelsMount].from((_: Ready) => ModelsMount.Absent("fixture"): ModelsMount)
+      make[ModelsMount].fromEffect((_: Ready) => onWiring.as(ModelsMount.Absent("fixture"): ModelsMount))
       make[ExpressionHintIndex].from((ready: Ready) => ready.storage.hints)
     }
   }

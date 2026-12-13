@@ -184,11 +184,16 @@ object Main extends IOApp {
   private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
     runServing[Unit,Unit](file,workersEnabled,graph)(
       (activation,events) => StoreModules.process(file,graph,activation).flatMap(store => identified(file,store,watch,events)),
-      (input,activation,_,_) => ChronicleInjector().produceGet[RuntimeServices](input,activation).toCats[IO].map(new Built(_,None,())),
+      (input,activation,_,_,run) => ChronicleInjector().produceGet[RuntimeServices](input,activation).toCats[IO]
+        .use(runtime => untilFault(IO.never)(run(new Built(runtime,None,())))),
       (_,_) => IO.unit)
 
   private final class Built[A](val runtime: RuntimeServices,val started: Option[List[String]],val root: A)
   private final class Selected[A](val runtime: RuntimeServices,val root: A)
+  // Cross the wiring stage without giving the store's own fault a wiring label.
+  private final case class OwnedStoreFault(error: Throwable) extends RuntimeException with scala.util.control.NoStackTrace
+  private def untilFault(faulted: IO[Nothing])(serve: IO[Nothing]): IO[Nothing] =
+    IO.race[Nothing,Nothing](faulted,serve).map(_.merge)
 
   private[chronicle] def servedOwned[A: Tag](file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module,
       inspect: Set[DIKey] => IO[Unit],listening: (InetSocketAddress,A) => IO[Unit]): IO[ExitCode] =
@@ -196,25 +201,27 @@ object Main extends IOApp {
       (activation,events) => StoreModules.launch(file,graph,activation).flatMap { store =>
         identifyLaunch(file,store,watch,events).map(found => new Identified(found.config,found.resolution,found.bound,(store,found.opened)))
       },
-      (input,activation,found,identity) => {
+      (input,activation,found,identity,run) => {
         val (store,open)=found.opened
         val selected = input.overriddenBy(new ModuleDef { make[StoreLaunch].fromValue(store) }) ++ new ModuleDef {
           make[Selected[A]].from { (runtime: RuntimeServices,root: A) => new Selected(runtime,root) }
         }
-        nativeGraph[A](selected,activation,open.serving(found.config,identity),inspect)
+        nativeGraph[A](selected,activation,open.serving(found.config,identity),inspect,run)
       },listening)
 
   private def nativeGraph[A: Tag](input: Module,activation: Activation,serving: StoreLaunch.Serving[?],
-      inspect: Set[DIKey] => IO[Unit]): Resource[IO,Built[A]] = {
-    def held[S](selected: StoreLaunch.Serving[S]): Resource[IO,Built[A]] = Resource.eval(Deferred[IO,S]).flatMap { ready =>
+      inspect: Set[DIKey] => IO[Unit],run: Built[A] => IO[Nothing]): IO[Nothing] = {
+    def held[S](selected: StoreLaunch.Serving[S]): IO[Nothing] = Deferred[IO,S].flatMap { ready =>
       val graph=input ++ selected.binding(ready.get)
       val injector=ChronicleInjector()
       val inputPlan=PlannerInput(graph,Roots(DIKey[Selected[A]]),activation)
       val reviewed=IO.fromEither(injector.plan(inputPlan).left.map(_ => DomainError("internal","the selected serving graph cannot be planned")))
         .flatMap(planned => inspect(planned.keys.toSet))
-      Resource.eval(reviewed) *> selected.start.adaptError(StartFailure.staged("migrate")).flatMap { started =>
-        Resource.eval(ready.complete(started.value)) *> injector.produceGet[Selected[A]](graph,activation).toCats[IO]
-          .map(result => new Built(result.runtime,Some(started.lines),result.root))
+      reviewed *> selected.start.adaptError(StartFailure.staged("migrate")).use { started =>
+        val wired=Resource.eval(ready.complete(started.value)) *> injector.produceGet[Selected[A]](graph,activation).toCats[IO]
+        untilFault(started.faulted.adaptError { case error => OwnedStoreFault(error) }) {
+          wired.use(result => run(new Built(result.runtime,Some(started.lines),result.root)))
+        }
       }
     }
     held(serving)
@@ -222,7 +229,7 @@ object Main extends IOApp {
 
   private def runServing[S,A](file: ConfigFile,workersEnabled: Boolean,graph: Module)(
       prepare: (Activation,ManifestEvent => IO[Unit]) => Resource[IO,Identified[S]],
-      build: (Module,Activation,Identified[S],EmbeddingIdentity) => Resource[IO,Built[A]],
+      build: (Module,Activation,Identified[S],EmbeddingIdentity,Built[A] => IO[Nothing]) => IO[Nothing],
       listening: (InetSocketAddress,A) => IO[Unit]): IO[ExitCode] =
     transitionQueue.flatMap { events =>
       val activation=servingActivation(file)
@@ -231,7 +238,7 @@ object Main extends IOApp {
       prepare(activation,events.offer).use { found => found.bound(line).use { identity =>
         val config=found.config
         stage("wiring",ModelHttp.client(config).use { client =>
-          build(servingGraph(graph,config,client,identity),activation,found,identity).use { built =>
+          build(servingGraph(graph,config,client,identity),activation,found,identity,built => {
             val services=built.runtime
             val initialize=built.started.fold(start(services.lifecycle,services.declaration,line))(reports => IO(reports.foreach(line)))
             val checked=config.search match {
@@ -246,8 +253,10 @@ object Main extends IOApp {
             checked *>
               transitions(events,services.logger).background.surround(IO.defer(serveListening(config,services,workersEnabled,started.toArray(Array.empty[String]).toList,
                 address => listening(address,built.root))))
-          }
-        })
+          })
+        }).adaptError {
+          case StartFailure.StageFailure("wiring",_,OwnedStoreFault(error)) => error
+        }
       } }
     }.as(ExitCode.Success)
   // The initializer already checks the index. Render only its fixed, operator-facing reasons, never a stored value.
