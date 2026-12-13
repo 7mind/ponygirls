@@ -406,6 +406,80 @@ final class ManifestTransferReverseTest extends munit.FunSuite {
     }
   }
 
+  test("an unvalidated account constraint cannot hide a stored matching NULL") {
+    fixture { f =>
+      val c = f.c
+      f.write { f.insert(s"INSERT INTO $Accounts VALUES (?,?)",key(Primary),bytes("keeps-first-page")) }
+      val heap = f.read { f.reader().captureAdmissionHeap(false) }
+      val at = f.write {
+        exec(c,s"ALTER TABLE $Accounts ALTER COLUMN account DROP NOT NULL")
+        val tuple = one(c,s"INSERT INTO $Accounts VALUES (?,NULL) RETURNING $TidBlock,$TidSlot",key(Primary)) { r =>
+          Tuple(r.getLong(1),r.getInt(2))
+        }.get
+        exec(c,s"ALTER TABLE $Accounts ADD CONSTRAINT account_nn NOT NULL account NOT VALID")
+        tuple
+      }
+      assert(at.block < heap.blocks)
+      f.read {
+        val probes = ArrayBuffer.empty[String]
+        val tracked = observe(f,PointStatement)((sql,_) => probes += sql)
+        val r = new Reader(tracked,f.table,new Meter)
+        incomplete(r.admissionAt(Primary,false,heap,at))
+        incomplete(r.admissions(Primary,false,heap,None,1))
+        incomplete(r.captureAdmissionHeap(false))
+        assertEquals(probes.size,0)
+      }
+    }
+  }
+
+  test("a cursor refuses a key collation change before the resumed seek") {
+    fixture { f =>
+      val c = f.c
+      val lower = "10000000-0000-0000-0000-000000000000"
+      val higher = "2aaaaaaa-0000-0000-0000-000000000000"
+      f.write {
+        f.insert(s"INSERT INTO $PairPages VALUES (?,?,0,1)",key(Primary),lower)
+        f.insert(s"INSERT INTO $PairPages VALUES (?,?,0,1)",key(Primary),higher)
+      }
+      val cursor = f.read {
+        val r = f.reader()
+        val first = r.pairPages(Primary,None,1).head.at
+        assertEquals(first.key,lower -> 0)
+        assertEquals(r.pairPages(Primary,Some(first),1).map(_.at.key),Vector(higher -> 0))
+        first
+      }
+      f.write {
+        exec(c,"CREATE COLLATION rev_numeric (provider=icu,locale='und-u-kn-true')")
+        exec(c,s"ALTER TABLE $PairPages ALTER COLUMN root TYPE text COLLATE rev_numeric")
+      }
+      f.read {
+        val probes = ArrayBuffer.empty[String]
+        val tracked = observe(f,LogicalStatement)((sql,_) => probes += sql)
+        incomplete(new Reader(tracked,f.table,new Meter).pairPages(Primary,Some(cursor),1))
+        assertEquals(probes.size,0)
+      }
+    }
+  }
+
+  test("a virtual range field cannot allocate in the sizing statement") {
+    fixture { f =>
+      setup(f)
+      f.write {
+        exec(f.c,s"ALTER TABLE $Ranges DROP COLUMN carry_digest")
+        exec(f.c,s"ALTER TABLE $Ranges ADD COLUMN carry_digest text GENERATED ALWAYS AS (repeat('x',1048576+count)) VIRTUAL")
+      }
+      f.read {
+        val probes = ArrayBuffer.empty[String]
+        val tracked = observe(f,LogicalStatement)((sql,_) => probes += sql)
+        val meter = new Meter {
+          override def allocate(n: Long): Unit = if (n > 65536) throw RetrievalError("fixture-budget","fixture exhausted")
+        }
+        incomplete(new Reader(tracked,f.table,meter).ranges(Primary,None,1))
+        assertEquals(probes.size,0)
+      }
+    }
+  }
+
   test("exact physical windows advance over foreign rows and holes, and reject stale heap witnesses") {
     fixture { f =>
       val c = f.c
@@ -501,7 +575,8 @@ final class ManifestTransferReverseTest extends munit.FunSuite {
           }
           assert(eof && crossedEmptyBlock && crossedForeignSlot)
           val expected = Vector("main-3","main-6","main-9","main-12",last) :+ (if (member) disabled else first)
-          assertEquals(found.flatMap(_.account).sorted.toVector,expected.sorted)
+          val expectedPairs = expected.sorted.map(account => account -> Option.when(member)(if (account == last) "group" else group))
+          assertEquals(found.map(a => a.account.get -> a.group).toVector.sortBy(_._1),expectedPairs)
           val hit = found.find(_.account.contains(last)).get
           val (point,latePlans) = measured(f,s"$name/late-point",PointStatement)(_.admissionAt(Primary,member,heap,hit.tuple))
           assertEquals(point,Some(hit))

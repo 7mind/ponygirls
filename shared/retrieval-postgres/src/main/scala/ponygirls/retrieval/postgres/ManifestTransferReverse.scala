@@ -154,15 +154,20 @@ object ManifestTransferReverse {
 
     private def fieldSpec(fields: Vector[Column]): String =
       fields.map(f => s"${f.name}:${f.pgType}:${!f.nullable}").mkString(",")
+    // The shipped text columns use the database default. Requiring it on reopen keeps a
+    // cursor from resuming in a different column order, even after an index rebuild.
+    // attnotnull alone also describes NOT VALID constraints on PostgreSQL 18.
     private val FieldsMatch = """NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(pg_catalog.string_to_array(?,',')) AS f(spec)
       LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND NOT a.attisdropped
         AND a.attname=pg_catalog.split_part(f.spec,':',1)
-      LEFT JOIN pg_catalog.pg_collation co ON co.oid=a.attcollation
+      LEFT JOIN pg_catalog.pg_type typ ON typ.oid=a.atttypid
       WHERE a.attnum IS NULL OR a.atttypid<>pg_catalog.to_regtype('pg_catalog.'||pg_catalog.split_part(f.spec,':',2))
+        OR a.attcollation IS DISTINCT FROM typ.typcollation
+        OR a.attgenerated='v'
         OR a.attnotnull<>pg_catalog.split_part(f.spec,':',3)::boolean
-        OR NOT coalesce(co.collisdeterministic,a.attcollation=0)
-        OR CASE WHEN co.collprovider<>'d' THEN
-          co.collversion IS DISTINCT FROM pg_catalog.pg_collation_actual_version(co.oid) ELSE false END)"""
+        OR (a.attnotnull AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint nn
+          WHERE nn.conrelid=t.oid AND nn.contype='n' AND nn.conkey=ARRAY[a.attnum]
+            AND nn.convalidated AND nn.conenforced)))"""
 
     private def logicalLayout(name: String, table: String, keys: Vector[Column], fields: Vector[Column]): Unit = {
       locked(table)
