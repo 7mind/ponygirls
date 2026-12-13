@@ -43,7 +43,8 @@ private[chronicle] object MongoCommandEndpoint {
         // `standing` has no reservation inventory proof; `journal` is not that proof either. Do not
         // call reserve to obtain one: on a concurrent loss of the reservation it has a write path.
         _ <- standing match {
-          case _: TargetStanding.Reserved => IO.raiseError(TransferFailure(Refusal.NotReady))
+          case _: TargetStanding.Reserved | _: TargetStanding.Verified | _: TargetStanding.Complete =>
+            IO.raiseError(TransferFailure(Refusal.NotReady))
           case _ => IO.unit
         }
       } yield seen))
