@@ -6,7 +6,7 @@ import chronicle.PiecesPreparationJournal.*
 import chronicle.api.JobState
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, UnitLimits, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Engines, Fault, FaultProxy, Held as HeldRequest, UnitLimits, WriteView}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.retrieval.lexical.LexicalRule
@@ -245,7 +245,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     assertEquals(proxy.unused, 0)
   }}
 
-  test("a switch whose block never reached the server, its caller told an unknown outcome at the deadline: the unchanged Running tuple is ConflictWithWriter, and the delayed block, let through after the deadline, is refused: nothing of the attempt appears") { ClickHouseFixture { fixture =>
+  test("a switch whose block never reached the server, its caller told an unknown outcome at the deadline: the unchanged Running tuple leaves OutcomeUnknown standing, and the delayed block, let through after the deadline, is refused: nothing of the attempt appears") { ClickHouseFixture { fixture =>
     val w = bounded(fixture)
     val claim = w.claimed()
     val rows = w.staged(claim)
@@ -257,11 +257,11 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     val (_, pending) = UploadHooks.started("block-in-flight")(tried(entry.complete(claim, rows, attempt)))
     try {
       Engines.await(parked)
-      assertEquals(pending.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.ConflictWithWriter))
+      assertEquals(pending.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.OutcomeUnknown))
       assertEquals(seen(w.other, claim, attempt.key.candidate), before)
       val slotsHeld = slots(fixture)
       open.countDown()
-      UploadHooks.await(slots(fixture) != slotsHeld)
+      assert(UploadHooks.await(slots(fixture) != slotsHeld), "the runtime closed the delayed block's slot")
       assertEquals(seen(w.other, claim, attempt.key.candidate), before)
     } finally open.countDown()
   }}
@@ -284,6 +284,163 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     val after = seen(w.other, claim, attempt.key.candidate)
     assertEquals((after.job, after.pointer, after.receipt, after.pin), (JobState.Failed, None, None, None))
   }}
+
+  private def measured(name: String)(run: ClickHouseFixture => Unit): Unit = {
+    val host = load
+    val (_, elapsed) = timed(ClickHouseFixture(run))
+    println(s"chronicle-clickhouse time: $name: $elapsed ms (load $host)")
+  }
+
+  private def history(on: ClickHouseSearchUnits, key: Key): Vector[Attempt] =
+    on.readSnapshot((view, _, _, _) => ClickHousePiecesJournal.read(view).history(key))
+
+  private def installed(on: ClickHouseSearchUnits, claim: Claim, key: Key): Receipt = {
+    val after = seen(on, claim, key.candidate)
+    val pin = after.pin.getOrElse(fail("the committed generation must have a pin"))
+    val receipt = Receipt.Installed(pin)
+    assertEquals((after.job, after.pointer, after.staged, after.receipt), (JobState.Complete, Some(key.candidate), false, Some(receipt)))
+    assertEquals(history(on, key).flatMap(_.receipt), Vector(receipt))
+    receipt
+  }
+
+  test("a held switch block can land after an unknown outcome; a fresh snapshot after it lands confirms the exact receipt") {
+    measured("late switch landing") { fixture =>
+      // The writer's reply is bounded by Short, but the table was opened with the longer server bound.
+      val w = world(fixture)
+      val claim = w.claimed()
+      val rows = w.staged(claim)
+      val attempt = prepared(w, claim, 1, omit = false)
+      val before = seen(w.other, claim, attempt.key.candidate)
+      val slotsBefore = slots(fixture)
+      val (entry, gate, proxy, _) = troubled(fixture)
+      val (held, parked, open) = (new HeldRequest, new CountDownLatch(1), new CountDownLatch(1))
+      arming(gate) {
+        proxy.arm(FaultProxy.commit, Fault.Hold(held))
+        proxy.arm(FaultProxy.commit, Fault.Pause(parked, open))
+      }
+      val (_, pending) = UploadHooks.started("late-switch")(tried(entry.complete(claim, rows, attempt)))
+      try {
+        Engines.await(held.arrived)
+        Engines.await(parked)
+        assertEquals(UploadHooks.outcome(pending), Left(StorageFailureClass.OutcomeUnknown))
+        assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+        assertEquals(slots(fixture), slotsBefore)
+        held.release()
+        val receipt = installed(w.other, claim, attempt.key)
+        assertEquals(history(w.other, attempt.key), Vector(attempt.copy(receipt = Some(receipt))))
+        assertEquals(slots(fixture), slotsBefore + 1)
+      } finally { held.abandon(); open.countDown() }
+    }
+  }
+
+  test("runtime registration loss proves the switch absent: conflict on the unchanged tuple, then one install") {
+    measured("unavailable switch and retry") { fixture =>
+      val w = world(fixture)
+      val claim = w.claimed()
+      val rows = w.staged(claim)
+      val attempt = prepared(w, claim, 1, omit = false)
+      val before = seen(w.other, claim, attempt.key.candidate)
+      val slotsBefore = slots(fixture)
+      val unclassified = StorageFailure(StorageFailureClass.Unavailable, None, new java.io.IOException("callback unavailable"))
+      w.switchReturning = () => throw unclassified
+      assert(raised(w.switching.complete(claim, rows, attempt)) eq unclassified)
+      assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+      w.switchReturning = () => ()
+      // A server restart forgets this registration. Reproduce the registration loss on this case's owned database.
+      w.switchOpened = _ => fixture.db.command("TRUNCATE TABLE incarnation")
+      val error = raised(w.switching.complete(claim, rows, attempt))
+      assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.ConflictWithWriter))
+      assertEquals(StorageFailure.classOf(error.getCause), Some(StorageFailureClass.Unavailable))
+      StorageFailure.reported(error.getCause) match {
+        case native: ClickHouseFailure => assertEquals(native.kind, ClickHouseFailure.Kind.Unavailable)
+        case other => fail(s"expected the runtime's refusal, got ${other.getClass.getName}")
+      }
+      assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+      assertEquals(slots(fixture), slotsBefore)
+      w.switchOpened = _ => ()
+      assert(w.switching.complete(claim, rows, attempt))
+      val receipt = installed(w.other, claim, attempt.key)
+      assertEquals(history(w.other, attempt.key), Vector(attempt.copy(receipt = Some(receipt))))
+      assertEquals(slots(fixture), slotsBefore + 1)
+    }
+  }
+
+  test("a worker whose switch is still unresolved cannot record failure; after the lease expires the reclaimed job installs once") {
+    measured("worker reclaim after unknown switch") { fixture =>
+      val w = world(fixture)
+      val queued = w.storage.ingest(owner, PublicationFixtures.request(PublicationFixtures.passages(1), Some(identity())))
+      val proxy = new FaultProxy(fixture.db.server.uri)
+      val (held, parked, open) = (new HeldRequest, new CountDownLatch(1), new CountDownLatch(1))
+      try {
+        val (engine, limits) = fixture.configured(c => c.copy(endpoint = c.endpoint.copy(uri = proxy.uri), units = Short,
+          writers = c.writers.copy(queueTimeout = 500.millis)))
+        val gate = new UnitGate
+        val storage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, limits, gate, None, () => ())
+        engine.createTables(Nil).unsafeRunSync()
+        arming(gate) {
+          proxy.arm(FaultProxy.commit, Fault.Hold(held))
+          (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)))
+        }
+        val leases = Worker.Leases.production.copy(lease = 6.seconds, skewMargin = Duration.Zero)
+        def worker(archive: SessionArchive): Worker = new Worker(archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors,
+          config, catalog, ModelAdmission.make(config.indexing).unsafeRunSync(), new WorkerLog().logger,
+          ModelFixtures.failureBackoff, ModelFixtures.snapshots, leases)
+        var calls = Vector.empty[(Claim, Either[StorageFailureClass, Boolean])]
+        var failureRecord = Option.empty[StorageFailureClass]
+        val interrupted = new ForwardingArchive(storage) {
+          override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = {
+            try {
+              val answer = storage.publishWithPieces(claim, rows)
+              calls :+= claim -> Right(answer)
+              answer
+            } catch {
+              case error: StorageFailure => calls :+= claim -> Left(error.failureClass); throw error
+            }
+          }
+          override def fail(claim: Claim, code: String, stage: IndexingStage): Unit = {
+            assertEquals(stage, IndexingStage.Publication)
+            try super.fail(claim, code, stage) catch {
+              case error: StorageFailure => failureRecord = Some(error.failureClass); throw error
+            }
+          }
+        }
+        assert(worker(interrupted).once.unsafeRunSync())
+        assertEquals(calls.map(_._2), Vector(Left(StorageFailureClass.OutcomeUnknown)))
+        Engines.await(held.arrived)
+        Engines.await(parked)
+        assertEquals(failureRecord, Some(StorageFailureClass.Unavailable))
+        val claim = calls.head._1
+        assertEquals(claim.jobId, queued.jobId)
+        val key = Key(claim.sessionId, w.staging(claim).generation)
+        val first = seen(w.other, claim, key.candidate)
+        assertEquals(history(w.other, key).last.state, State.Sealed)
+        assertEquals((first.job, first.pointer, first.staged, first.receipt, first.pin), (JobState.Running, None, true, None, None))
+        val end = ClickHouseJobTimes.leaseMillis(jobOf(w.storage, claim.jobId).until.get)
+        assert(serverNow(fixture) < end)
+        assertEquals(w.storage.claim(w.storage.knownProfiles, ClaimScope.Owner(owner), 300), None)
+        assert(UploadHooks.await(serverNow(fixture) > end), "the original lease expired on the store clock")
+        var reclaimed = Vector.empty[Claim]
+        val reopened = new ForwardingArchive(w.storage) {
+          override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = {
+            reclaimed :+= claim
+            w.storage.publishWithPieces(claim, rows)
+          }
+        }
+        assert(worker(reopened).once.unsafeRunSync())
+        assertEquals(reclaimed.map(_.jobId), Vector(claim.jobId))
+        val next = reclaimed.head
+        assert(next.fence > claim.fence)
+        val generation = w.pointer(next).getOrElse(fail("the reclaimed job did not publish"))
+        val receipt = installed(w.other, next, Key(next.sessionId, generation))
+        assert(!worker(reopened).once.unsafeRunSync())
+        assertEquals(reclaimed, Vector(next))
+        // The original request now has neither its lease nor its predecessor head.
+        held.release()
+        assertEquals(installed(w.other, next, Key(next.sessionId, generation)), receipt)
+        if (generation != key.candidate) assert(history(w.other, key).forall(_.receipt.isEmpty))
+      } finally { held.abandon(); open.countDown(); proxy.close() }
+    }
+  }
 
   private val leaseWindow = 6000L
   private def expiring(w: World, claim: Claim): Long = {
