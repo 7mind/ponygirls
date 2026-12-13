@@ -11,7 +11,7 @@ import ponygirls.retrieval.mongodb.MongoManifestLedger
 import scala.collection.mutable.ListBuffer
 
 final class MongoSearchCommandsTest extends munit.FunSuite {
-  import PiecesPreparationContract.{Owner, request, rows}
+  import chronicle.PiecesPreparationContract.{Owner, request, rows}
   import chronicle.PiecesPreparationJournal.Receipt
   private val config = Fixtures.config()
   private def settings(f: MongoFixture) = MongoSearchReady.Settings(f.db.endpoint, config, ServerSuite.Limits, Limits.production, MongoSearchReady.Placement.Native)

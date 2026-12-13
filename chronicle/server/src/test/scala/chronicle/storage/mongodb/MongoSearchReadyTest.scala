@@ -3,6 +3,7 @@ package chronicle.storage.mongodb
 import cats.effect.{Deferred, IO}
 import cats.effect.unsafe.implicits.global
 import chronicle.{ArchiveDeclaration, Config, DomainError, EmbeddingResolution, Fixtures, IndexProfileCatalog, SearchPolicy, SessionProjection}
+import chronicle.PiecesPreparationContract
 import chronicle.storage.files.{ByteFailure, DiskByteFixture, FileLayout, Sha256}
 import java.lang.management.ManagementFactory
 import java.nio.file.Files
