@@ -1123,3 +1123,28 @@ reopen; do not move a position to a different store. In one borrow compare each 
 `manifestRecords(after, 1)`, including EOF. Walk ranges through an empty page, even for zero slots,
 and check contiguity and the final end against the declaration. Missing evidence (`None`) is not
 EOF. Until the join is wired and tested, the consumer has an unproved result, not a clean verdict.
+
+#### Reviewed anchor and unit accounting bounds
+
+The scan ceilings and per-page unit accounting above describe the initial reader; the following
+supersedes them. Both witnesses now compare the exact token to independent live-fence, sealed
+stage, and installed-version records. Head pages batch those exact `_id` reads and refuse the
+whole page if even one anchor disagrees. BSON admission covers the projected anchors and their
+sizing replies. A failing statement preserves the underlying error unless the caller deadline
+has already expired, in which case the page reports `DeadlineExceeded`.
+
+Document and key reservations are cumulative across reverse calls on the same borrowed unit,
+including unsuccessful reads already sent. They do not account for reads made by other adapters.
+The first reverse binding probe reserves an extra document and two keys because snapshot
+selection may discard that probe's first reply and replay it at the committed floor. Including
+this replay and index stop keys, a full range page reserves at most 2,061 documents / 2,076 keys;
+a full head page reserves at most 8,197 documents / 14,354 keys. These are conservative ceilings,
+not ordinary profiler counts. In one borrow, twelve full range pages fit but a thirteenth does
+not; after twelve, 133 more ranges fit while 134 cross the 25,000-document bound once the replay
+reservation is included.
+
+In the owned-server fixture at load 43.03, a 1,024-head page at the inclusive 2 MiB limit took
+63 ms with 8,196 documents and 8,196 keys examined, including anchors. A 1,024-range page took
+13 ms with 2,060 documents and 2,060 keys examined. The fixture did not replay the binding probe.
+Requests for 1,025 rows or 2 MiB plus one byte refused before any evidence scan. All accepted
+maxima remained below half the production statement deadline.

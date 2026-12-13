@@ -1,10 +1,11 @@
 package ponygirls.retrieval.mongodb
 
-import java.util.UUID
+import java.util.{UUID, WeakHashMap}
 import org.bson.{BsonDocument, BsonNull}
 import ponygirls.mongodb.{Doc, MongoFailure, MongoLimits, MongoStore, ReadUnit, Stored}
 import ponygirls.retrieval.{ManifestHead, ReadDeadline, RetrievalChecks, RetrievalError, RetrievalLayout, SourceAdmission, StageToken, UnavailableReason}
 import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 /** Physical evidence for an explicitly bound Manifest namespace, not a verification verdict. */
 object MongoManifestReverse {
@@ -51,6 +52,8 @@ object MongoManifestReverse {
   private val LifeFields = fields("epoch", "live")
   private val StageFields = fields("token.namespace", "token.source", "token.incarnation.epoch", "token.incarnation.live",
     "token.version", "token.id", "retired", "verified.sealed")
+  private val VersionFields = fields("latest.namespace", "latest.source", "latest.incarnation.epoch", "latest.incarnation.live",
+    "latest.version", "latest.id", "installed")
   private val RangeFields = fields("first", "count")
   private def fields(names: String*): BsonDocument = Doc(("_id" +: names).map(_ -> Doc.int(1))*)
   private val Size = Doc("$group" -> Doc("_id" -> BsonNull.VALUE, "rows" -> Doc("$sum" -> Doc.int(1)),
@@ -71,14 +74,33 @@ object MongoManifestReverse {
     Doc("_id" -> Doc(after.fold("$gte" -> Doc.text(prefix))(key => "$gt" -> Doc.text(key)),
       "$lt" -> Doc.text(prefix.dropRight(1) + "0")))
 
+  // OpenUnit keys have identity equality. The value holds only counters, never a borrow, cursor or session.
+  private val unitScans = new WeakHashMap[ReadUnit, ScanBudget]()
+  private def scansOn(unit: ReadUnit): ScanBudget = unitScans.synchronized {
+    unitScans.computeIfAbsent(unit, _ => new ScanBudget)
+  }
+  private final class ScanBudget {
+    private var documents = 0L
+    private var keys = 0L
+    def reserve(limit: Int, stopKeys: Int): Unit = synchronized {
+      // The first reverse statement is a single layout-marker probe. Snapshot selection can discard
+      // its first reply and replay it at the committed floor, even if the collection already exists.
+      val replay = if (documents == 0L) 1L else 0L
+      val nextDocuments = documents + limit + replay
+      val nextKeys = keys + limit + stopKeys + 2L * replay
+      if (nextDocuments > MongoStore.UnitDocuments || nextKeys > MongoStore.UnitIndexEntries) capacity()
+      documents = nextDocuments
+      keys = nextKeys
+    }
+  }
+
   private final class Page(unit: ReadUnit, request: PageRequest) {
     RetrievalChecks(request.rows.value > 0 && request.bytes.value > 0L, "invalid", "invalid Manifest reverse page bounds")
     if (request.rows.value > MaxRows || request.bytes.value > MaxBytes) capacity()
     private val caller = request.deadline.start()
     private val store = ReadDeadline.Within(unit.statementLimit.min(MongoLimits.production.unit)).start()
     private var bytes = request.bytes.value
-    private var documents = 0L
-    private var keys = 0L
+    private val scans = scansOn(unit)
 
     def checkTime(): Unit = { caller.check(); store.check() }
     private def within(): Option[FiniteDuration] = {
@@ -91,21 +113,16 @@ object MongoManifestReverse {
       if (amount > bytes) capacity()
       bytes -= amount
     }
-    private def reserve(limit: Int): Unit = {
-      // Each statement is an exact _id seek, with no residual predicate: its bounded matches and
-      // at most one extra key to stop the scan. Count both passes and all anchor reads together.
-      documents += limit.toLong
-      keys += limit.toLong + 1L
-      if (documents > MongoStore.UnitDocuments || keys > MongoStore.UnitIndexEntries) capacity()
-    }
-
-    def seek(collection: String, filter: BsonDocument, limit: Int, projection: Option[BsonDocument]): Vector[BsonDocument] = {
+    def seek(collection: String, filter: BsonDocument, limit: Int, projection: Option[BsonDocument], stopKeys: Int = 1): Vector[BsonDocument] = {
       val steps = Vector(Doc("$match" -> filter), Doc("$sort" -> Ascending), Doc("$limit" -> Doc.int(limit))) ++
         projection.map(p => Doc("$project" -> p))
       val rows = unit.in(collection)
       def read(stages: Vector[BsonDocument]): Vector[BsonDocument] = {
-        reserve(limit)
-        val result = rows.aggregate(stages, within())
+        val remaining = within()
+        scans.reserve(limit, stopKeys)
+        val result = try rows.aggregate(stages, remaining) catch {
+          case NonFatal(error) => caller.check(); throw error
+        }
         checkTime()
         result
       }
@@ -134,6 +151,18 @@ object MongoManifestReverse {
       row
     }
 
+    def anchors(keys: Vector[String], projection: BsonDocument): Map[String, Stored] = keys match {
+      case Vector() => Map.empty
+      case Vector(key) => Map(key -> point(Staged, key, Some(projection)))
+      case many =>
+        val filter = Doc("_id" -> Doc("$in" -> Doc.texts(many)))
+        // Disjoint point intervals can each examine a stop key, plus the end of the scan.
+        val rows = seek(Staged, filter, many.size, Some(projection), stopKeys = many.size + 1)
+        val found = rows.iterator.map(raw => Stored(Staged, raw)).map(s => s.id -> s).toMap
+        corruptUnless(found.keySet == many.toSet)
+        found
+    }
+
     def bind(namespace: MongoRetrieval): Unit = {
       RetrievalChecks(namespace.layout == RetrievalLayout.Manifest, "config", "an explicit Manifest namespace is required")
       // Same explicit marker and exact rule as requireBound; no unbound-namespace occupancy scan.
@@ -159,6 +188,20 @@ object MongoManifestReverse {
     Head(StageToken(namespace.namespace, source, life, head.pin.version, root), head, new HeadPosition(namespace.namespace, key))
   }
 
+  private def proveInstallations(page: Page, keys: StagedKeys, tokens: Vector[StageToken]): Unit = decode {
+    val lives = page.anchors(tokens.map(t => keys.life(t.source)), LifeFields)
+    val stages = page.anchors(tokens.map(keys.stage), StageFields)
+    val versions = page.anchors(tokens.map(keys.version), VersionFields)
+    tokens.foreach { token =>
+      val life = lives(keys.life(token.source))
+      val stage = stages(keys.stage(token))
+      val version = versions(keys.version(token))
+      corruptUnless(StagedDocuments.life(life) == token.incarnation && StagedDocuments.stageToken(stage.nested("token")) == token &&
+        !stage.flag("retired") && stage.nested("verified").flag("sealed") && version.flag("installed") &&
+        StagedDocuments.stageToken(version.nested("latest")) == token)
+    }
+  }
+
   /** The read-only implementation; it opens no session and binds no rule. */
   val reader: Reader = new Reader {
     override def heads(unit: ReadUnit, namespace: MongoRetrieval, after: Option[HeadPosition], request: PageRequest): Vector[Head] = {
@@ -173,6 +216,7 @@ object MongoManifestReverse {
         previous = Some(found.position.key)
         found
       }
+      proveInstallations(page, keys, result.map(_.installed))
       page.checkTime()
       result
     }
@@ -186,12 +230,7 @@ object MongoManifestReverse {
       val keys = new StagedKeys(namespace.ns)
       val current = installed(namespace, keys, page.point(Staged, keys.head(token.source), Some(HeadFields)))
       corruptUnless(current.installed == token && after.forall(_.head == current.head))
-      decode {
-        val life = page.point(Staged, keys.life(token.source), Some(LifeFields))
-        val stage = page.point(Staged, keys.stage(token), Some(StageFields))
-        corruptUnless(StagedDocuments.life(life) == token.incarnation && StagedDocuments.stageToken(stage.nested("token")) == token &&
-          !stage.flag("retired") && stage.nested("verified").flag("sealed"))
-      }
+      proveInstallations(page, keys, Vector(token))
       var previous = after.map(_.key)
       val result = page.seek(Staged, interval(keys.ranges(token.id), previous), request.rows.value, Some(RangeFields)).map { raw => decode {
         val row = Stored(Staged, raw)

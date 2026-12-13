@@ -1,11 +1,13 @@
 package ponygirls.retrieval.mongodb
 
+import com.mongodb.ConnectionString
 import com.mongodb.client.MongoClients
 import java.nio.file.{Files, Path}
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import org.bson.{BsonDocument, BsonNull, RawBsonDocument}
 import org.bson.codecs.BsonDocumentCodec
-import ponygirls.mongodb.{Doc, ServerSuite, TestDatabase}
+import ponygirls.mongodb.{CutProxy, Doc, MongoEndpoint, MongoFailure, MongoStore, ServerSuite, TestDatabase}
 import ponygirls.retrieval.mongodb.MongoManifestReverse.*
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -135,6 +137,22 @@ final class MongoManifestReverseSuite extends ServerSuite {
     refused(Incomplete)(f.heads(None, ask(1)))
   }
 
+  fixtureTest("an epoch-only head corruption fails the whole page despite the forward record agreeing") { db =>
+    val f = new Fixture(db)
+    f.install("a", "v1")
+    val token = f.install("b", "v1")
+    val head = f.raw(f.keys.head(token.source))
+    val altered = head.clone().append("incarnation", StagedDocuments.life(token.incarnation.copy(epoch = token.incarnation.epoch + 1L)))
+    f.put(altered)
+    assertEquals(f.forward(_.manifestRecords(Some("a"), 1)).head.incarnation.epoch, token.incarnation.epoch + 1L)
+    assertEquals(f.forward(_.incarnation(token.source)), token.incarnation)
+    refused(Incomplete)(f.heads(None, ask(2)))
+    f.put(head)
+    val registered = f.raw(f.keys.version(token))
+    f.put(registered.clone().append("installed", Doc.flag(false)))
+    refused(Incomplete)(f.heads(None, ask(2)))
+  }
+
   fixtureTest("short and full range pages show surplus, gaps and overlap without consulting the declaration") { db =>
     val f = new Fixture(db)
     val token = f.install("sample", "v1", Vector(2, 1))
@@ -214,57 +232,62 @@ final class MongoManifestReverseSuite extends ServerSuite {
     val f = new Fixture(db)
     val maximum = StagedView.PageRows
     val token = f.install("z", "v1")
-    val installed = f.raw(f.keys.head(token.source))
-    val incarnation = installed.getDocument("incarnation")
-    def smallHead(source: String): BsonDocument = {
-      val root = UUID.randomUUID().toString
-      StagedDocuments.row(f.keys.head(source), "source" -> Doc.text(source), "encoded" -> Doc.text(Keys.base64(source)),
-        "incarnation" -> incarnation, "root" -> Doc.text(root),
-        "head" -> StagedDocuments.head(ManifestHead(ManifestPin("v", root), "metadata")))
+    def smallInstall(source: String): (BsonDocument, Vector[BsonDocument]) = {
+      val stage = StageToken(f.index.namespace, source, token.incarnation, "v", UUID.randomUUID().toString)
+      val head = StagedDocuments.row(f.keys.head(source), "source" -> Doc.text(source), "encoded" -> Doc.text(Keys.base64(source)),
+        "incarnation" -> StagedDocuments.life(stage.incarnation), "root" -> Doc.text(stage.id),
+        "head" -> StagedDocuments.head(ManifestHead(ManifestPin(stage.version, stage.id), "metadata")))
+      val fence = StagedDocuments.life(stage.incarnation).append("_id", Doc.text(f.keys.life(source)))
+      val witness = StagedDocuments.row(f.keys.stage(stage), "token" -> StagedDocuments.stageToken(stage),
+        "retired" -> Doc.flag(false), "verified" -> Doc("sealed" -> Doc.flag(true)))
+      val version = StagedDocuments.row(f.keys.version(stage), "latest" -> StagedDocuments.stageToken(stage), "installed" -> Doc.flag(true))
+      head -> Vector(fence, witness, version)
     }
-    val earlier = Vector.tabulate(maximum)(i => smallHead(f"a$i%04d"))
-    val wide = Vector.tabulate(maximum)(i => smallHead(f"b$i%04d"))
-    // Serialized independently of the reader: two layout documents, the page, and one fixed summary for each.
+    val earlier = Vector.tabulate(maximum)(i => smallInstall(f"a$i%04d"))
+    val wide = Vector.tabulate(maximum)(i => smallInstall(f"b$i%04d"))
+    // Serialized independently: two layout documents, heads, three sets of anchors, and one summary per seek.
     val summary = bsonBytes(Doc("_id" -> BsonNull.VALUE, "rows" -> Doc.int(0), "bytes" -> Doc.long(0L)))
-    val padding = WholeBytes - db.rows(Layouts).map(bsonBytes).sum - wide.map(bsonBytes).sum - 3L * summary
+    def physical(page: Vector[(BsonDocument, Vector[BsonDocument])]): Vector[BsonDocument] =
+      page.flatMap((head, anchors) => head +: anchors)
+    val padding = WholeBytes - db.rows(Layouts).map(bsonBytes).sum - physical(wide).map(bsonBytes).sum - 6L * summary
     assert(padding > maximum)
-    wide.zipWithIndex.foreach { (raw, i) =>
+    wide.zipWithIndex.foreach { case ((raw, _), i) =>
       val extra = padding / maximum + (if (i < padding % maximum) 1L else 0L)
-      raw.getDocument("head").getDocument("pin").append("version", Doc.text("v" + "x" * extra.toInt))
+      raw.getDocument("head").append("revision", Doc.text("metadata" + "x" * extra.toInt))
       // This BSON is not witness evidence and must not consume the page's projected byte allowance.
       if (i == maximum - 1) raw.append("header", Doc.text("not projected" * 1024))
     }
-    f.insert(earlier ++ wide ++ Vector.tabulate(maximum + 1)(i => f.range(token, i, 1)))
+    f.insert(physical(earlier) ++ physical(wide) ++ Vector.tabulate(maximum + 1)(i => f.range(token, i, 1)))
     val after = f.heads(None, ask(maximum)).last.position
     val before = f.store.read(_.head)
     val unchanged = db.rows(Staged)
     Using.resource(MongoClients.create(db.server.uri)) { client =>
       val owned = client.getDatabase(db.name)
       val profile = owned.getCollection("system.profile", classOf[BsonDocument])
-      var used = 0
-      def measure[A](name: String, ceilingDocs: Long, ceilingKeys: Long)(run: => A): A = {
+      def measure[A](name: String, ceilingDocs: Long, ceilingKeys: Long, floorDocs: Long = 0L)(run: => A): A = {
+        // Large $in commands occupy the capped profile quickly. Start each measured operation in a fresh profile.
+        profile.drop()
         owned.runCommand(Doc("profile" -> Doc.int(2)))
         val result = try timed(name)(run) finally owned.runCommand(Doc("profile" -> Doc.int(0)))
         val all = profile.find().iterator()
         val records = try all.asScala.toVector finally all.close()
         val ours = Set(s"${db.name}.$Staged", s"${db.name}.$Layouts")
-        val scans = records.drop(used).filter(p => Option(p.get("ns")).exists(v => ours(v.asString().getValue)))
-        used = records.size
+        val scans = records.filter(p => Option(p.get("ns")).exists(v => ours(v.asString().getValue)))
         def sum(field: String): Long = scans.flatMap(p => Option(p.get(field))).map(_.asNumber().longValue()).sum
         val docs = sum("docsExamined")
         val keys = sum("keysExamined")
-        assert(docs <= ceilingDocs && keys <= ceilingKeys, s"$name examined $docs documents and $keys keys")
+        assert(floorDocs <= docs && docs <= ceilingDocs && keys <= ceilingKeys, s"$name examined $docs documents and $keys keys")
         val plans = scans.flatMap(p => Option(p.get("planSummary"))).map(_.asString().getValue).toSet
         if (ceilingDocs > 0) assert(docs > 0 && keys > 0 && plans.nonEmpty, s"missing execution evidence for $name")
         assert(plans.forall(plan => plan.contains("IXSCAN { _id: 1 }") || plan == "IDHACK"), s"$name plans: $plans")
         println(s"mgr $name examined docs=$docs keys=$keys plans=$plans")
         result
       }
-      val heads = measure("heads at 1024 rows and 2097152 bytes", 2 * (maximum + 2), 2 * (maximum + 5)) {
+      val heads = measure("heads at 1024 rows and 2097152 bytes including anchors", 8197, 14354, floorDocs = 8196) {
         f.heads(Some(after), ask(maximum))
       }
-      assertEquals(heads.map(_.installed.source), wide.map(_.getString("source").getValue))
-      measure("heads with one byte too little", maximum + 4, maximum + 9) {
+      assertEquals(heads.map(_.installed.source), wide.map(_._1.getString("source").getValue))
+      measure("heads with one byte too little", 7173, 12305, floorDocs = 7172) {
         refused(Capacity)(f.heads(Some(after), ask(maximum, WholeBytes - 1L)))
       }
       measure("heads with one over the byte limit", 0, 0) {
@@ -273,7 +296,7 @@ final class MongoManifestReverseSuite extends ServerSuite {
       measure("heads with one over the row limit", 0, 0) {
         refused(Capacity)(f.heads(Some(after), ask(maximum + 1)))
       }
-      val ranges = measure("ranges at 1024 rows", 2 * (maximum + 5), 2 * (maximum + 11)) {
+      val ranges = measure("ranges at 1024 rows", 2061, 2076, floorDocs = 2060) {
         f.ranges(token, None, ask(maximum))
       }
       assertEquals(coordinates(ranges), Vector.tabulate(maximum)(_ -> 1))
@@ -284,6 +307,57 @@ final class MongoManifestReverseSuite extends ServerSuite {
     }
     assertEquals(f.store.read(_.head), before)
     assertEquals(db.rows(Staged), unchanged)
+  }
+
+  fixtureTest("the next reverse page cannot spend the same borrowed unit's document allowance again") { db =>
+    val f = new Fixture(db)
+    val token = f.install("ranges", "v1")
+    val rows = StagedView.PageRows
+    f.insert(Vector.tabulate(rows + 1)(i => f.range(token, i, 1)))
+    def afterEleven(run: ponygirls.mongodb.ReadUnit => Unit): Unit = f.store.read { unit =>
+      (1 to 11).foreach(_ => assertEquals(reader.ranges(unit, f.index, token, None, ask(rows)).size, rows))
+      run(unit)
+    }
+    afterEleven { unit =>
+      def read(): Vector[StoredRange] = reader.ranges(unit, f.index, token, None, ask(rows))
+      assertEquals(timed("twelfth page admitted in one borrow")(read()).size, rows)
+      timed("thirteenth page denied in one borrow")(refused(Capacity)(read()))
+    }
+    // Twelve full pages and a 134-row page would reserve exactly 25,000 ordinary document reads.
+    // Leave room for the first binding probe's replay, even when the ordinary fixture doesn't replay it.
+    def remainder(count: Int)(check: (() => Vector[StoredRange]) => Unit): Unit = afterEleven { unit =>
+      assertEquals(reader.ranges(unit, f.index, token, None, ask(rows)).size, rows)
+      check(() => reader.ranges(unit, f.index, token, None, ask(count)))
+    }
+    remainder(133)(page => assertEquals(timed("133-row remainder admitted with replay reservation")(page()).size, 133))
+    remainder(134)(page => timed("134-row remainder crosses replay-inclusive document bound")(refused(Capacity)(page())))
+    assertEquals(f.ranges(token, None, ask(rows)).size, rows)
+  }
+
+  fixtureTest("an expired caller deadline survives a failed statement but does not replace an earlier failure") { db =>
+    val f = new Fixture(db)
+    f.install("a", "v1")
+    val connection = new ConnectionString(db.server.uri)
+    val serverPort = connection.getHosts.get(0).split(":")(1).toInt
+    Using.resource(new CutProxy(serverPort)) { proxy =>
+      val uri = s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true"
+      Using.resource(MongoStore.open(MongoEndpoint(uri, db.name, None), ServerSuite.Limits, "reverse-timeout")) { store =>
+        val elapsed = new AtomicLong(0L)
+        val bound = 3.seconds
+        def read(): Vector[Head] = {
+          val clock = ReadDeadline.within(bound, () => elapsed.get())
+          store.read(reader.heads(_, f.index, None, ask(1, time = clock)))
+        }
+        assertEquals(read().size, 1)
+        proxy.onReply("aggregate")(throw new java.io.IOException("fixture lost the sizing reply"))
+        assertEquals(intercept[MongoFailure](read()).kind, MongoFailure.Kind.Unavailable)
+        proxy.onReply("aggregate") {
+          elapsed.set(bound.toNanos + 1L)
+          throw new java.io.IOException("fixture lost the sizing reply after the caller deadline")
+        }
+        refused(UnavailableReason.DeadlineExceeded)(read())
+      }
+    }
   }
 
   fixtureTest("a shorter caller deadline fails the whole read with a typed timeout") { db =>
