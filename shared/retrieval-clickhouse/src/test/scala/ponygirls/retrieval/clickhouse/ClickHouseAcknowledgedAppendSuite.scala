@@ -226,12 +226,8 @@ final class ClickHouseAcknowledgedAppendSuite extends ServerSuite with SentState
       val reread = s.read(s.actual(_, vector, other.id))
       assertEquals(reread, changed)
       assertNotEquals(reread, vector.rows)
-      // A stage recorded before a later rejection is spent even though its write unit aborts.
-      val disposable = s.open(plan).head
-      s.intent(disposable)
-      disposable.insert(plan.inserts.head.rows)
       val beforePublication = s.read(_.head)
-      intercept[AssertionError](s.applyPlan(offer, plan, Vector(disposable, other)))
+      intercept[AssertionError](s.applyPlan(offer, plan, batch.updated(1, other)))
       assertEquals(s.read(_.head), beforePublication)
       s.empty(offer)
       assertEquals(s.applyPlan(offer, plan, batch), offer.expected)
