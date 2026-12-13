@@ -9,7 +9,7 @@ import ponygirls.retrieval.Incarnation
 /** Dark maintenance entrance for one native published lineage; neither a claim nor the ingest head is authority. */
 private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage, units: ClickHouseSearchUnits,
     catalog: IndexProfileCatalog, session: UUID) extends PiecesFill.Lane {
-  import ChronicleKinds.*
+  import ChronicleKinds.{Gen, Profile, Rev, Space, Src, Target, User}
   import ClickHousePiecesFill.*
 
   private val profile = units.publicationProfile
