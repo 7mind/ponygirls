@@ -18,8 +18,10 @@ import ponygirls.clickhouse.{EngineConfig, Engines, Fault, FaultProxy}
 
 final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
   private val recoveryCase = "real frozen parents and tag facts survive first-count interruption, reopen and independent verification"
-  // PROVISIONAL (ruling B, 13 Dec): replaced by the coordinator at the merge from the measured time
-  private val caseBounds = Map(recoveryCase -> 20.minutes)
+  // Set by the coordinator (owner decisions Q600 and Q626): on 13 December 2026 the case completed in 305.417 s at host
+  // load 34.94 to 42.78 (155.9 s validating and promoting, 94.4 s reading back and verifying, 32.2 s admitting and
+  // copying); three times that, rounded up to 15 s. The other cases keep the leg's bound.
+  private val caseBounds = Map(recoveryCase -> 930.seconds)
   @volatile private var runningCase = Option.empty[String]
   override def munitTimeout: Duration = runningCase.flatMap(caseBounds.get).getOrElse(ClickHouseAdapter.LegBound)
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
