@@ -11,6 +11,10 @@ import ponygirls.retrieval.*
 import scala.collection.mutable.ArrayBuffer
 
 final class ManifestArchivePartsClickHouseTest extends munit.FunSuite with ClickHouseContentFixtures {
+  // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
+  // coordinator, not by a unit). Largest completed case, of 14 completed case runs kept: 19.2 s on 13 December 10:50 UTC, host load about 53.
+  // Three times that, rounded up to 15 s: 60 s (before: munit's 30 seconds).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(60, java.util.concurrent.TimeUnit.SECONDS)
   private val settings = PiecesCarryFixture.config
   private val catalog = IndexProfileCatalog.current(settings)
   private def check(name: String)(run: World => Unit): Unit = {

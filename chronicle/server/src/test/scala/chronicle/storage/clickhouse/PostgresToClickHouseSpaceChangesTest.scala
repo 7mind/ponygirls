@@ -12,7 +12,10 @@ import java.util.UUID
 import ponygirls.clickhouse.Engines
 
 final class PostgresToClickHouseSpaceChangesTest extends munit.FunSuite {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
+  // coordinator, not by a unit). Largest completed case, of 1 completed case runs kept: 137.0 s on 12 December 23:39 UTC, host load not recorded.
+  // Three times that, rounded up to 15 s: 420 s (before: the leg bound of 5 minutes).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(420, java.util.concurrent.TimeUnit.SECONDS)
 
   private val kinds = Authority ++ Logical.values.filter(_.family == Family.Registry)
   private val earlier = Instant.parse("1969-12-31T23:59:59.123456Z")

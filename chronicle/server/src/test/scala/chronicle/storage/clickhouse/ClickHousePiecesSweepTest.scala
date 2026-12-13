@@ -12,6 +12,10 @@ import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 
 final class ClickHousePiecesSweepTest extends munit.FunSuite {
+  // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
+  // coordinator, not by a unit). Largest completed case, of 15 completed case runs kept: 11.6 s on 13 December 10:57 UTC, host load about 45.
+  // Three times that, rounded up to 15 s: 45 s (before: munit's 30 seconds).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(45, java.util.concurrent.TimeUnit.SECONDS)
   import ClickHouseSweepFixture.*
   import ChronicleKinds.{Job, SGen, Src}
 

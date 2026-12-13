@@ -11,6 +11,10 @@ import scala.util.Try
 import ponygirls.clickhouse.{ReadView, StagedRow, StagedValue}
 
 final class ClickHousePublicationPiecesTest extends PublicationPiecesContract(ClickHousePublicationPiecesFixture) {
+  // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
+  // coordinator, not by a unit). Largest completed case, of 200 completed case runs kept: 102.2 s on 12 December 23:55 UTC, host load not recorded.
+  // Three times that, rounded up to 15 s: 315 s (before: the contract's 2 minutes).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(315, java.util.concurrent.TimeUnit.SECONDS)
   import ClickHousePublicationPiecesFixture.*
   import PublicationPieces.*
 

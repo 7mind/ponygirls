@@ -17,7 +17,10 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 final class PostgresToClickHouseWorkQueueTest extends munit.FunSuite {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
+  // coordinator, not by a unit). Largest completed case, of 1 completed case runs kept: 231.4 s on 13 December 02:35 UTC, host load not recorded.
+  // Three times that, rounded up to 15 s: 705 s (before: the leg bound of 5 minutes).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(705, java.util.concurrent.TimeUnit.SECONDS)
   private val focus = Set(Logical.Job, Logical.Collector)
   private val kinds = Pair.Authority.toSet ++ ClickHouseTransferArchiveImport.kinds ++ ClickHouseTransferRegistry.kinds ++ focus + Logical.ValueBlock
   private val olderWait = Instant.parse("2026-03-04T05:06:07.123456Z")

@@ -11,6 +11,10 @@ import ponygirls.clickhouse.{ClickHouseEngine, RecordingWire, WireAnswer, WireRe
 import scala.collection.mutable.ArrayBuffer
 
 final class ManifestArchiveFieldsClickHouseTest extends munit.FunSuite with ClickHouseContentFixtures {
+  // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
+  // coordinator, not by a unit). Largest completed case, of 29 completed case runs kept: 10.6 s on 13 December 07:32 UTC, host load about 29.
+  // Three times that, rounded up to 15 s: 45 s (before: munit's 30 seconds).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(45, java.util.concurrent.TimeUnit.SECONDS)
   private def check(work: ClickHouseFixture => Unit): Unit = {
     val before = load
     try ClickHouseFixture(work) finally println(s"Archive fields one-minute load: $before -> $load")
