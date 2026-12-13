@@ -1225,17 +1225,26 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         def requireStaging(): Unit = locked(guard())
       }),piecesCountLimit)
     }
-    def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean = {
-      val seam=publicationSearchUnits
+    def switchPieces(claim: Claim,validStage: () => Boolean)(work: (PiecesSwitch.Switch,RetrievalUnit,PiecesPreparationJournal.Journal,HeldOmissionReconcile.Reader) => Boolean): Boolean = {
+      val seam=publicationSearchUnits; val id=claim.sessionId; val omission=new MemoryHeldOmissionReconcile(MemoryArchive.this)
       PiecesSwitch.run { switching =>
-        val answer=seam.switchPublicationJoined((pieces,journal) => work(switching,pieces,journal))
+        val answer=seam.switchPublicationJoined(id)((pieces,journal,restore) => work(switching,pieces,journal,omission.reader(id,restore)))
         if(answer) afterPiecesSwitchUnit()
         answer
-      } { (key,attempt) =>
-        seam.observePublicationJoined { (pieces,journal) =>
+      } { (key,attempt,held) =>
+        def observe(pieces: ponygirls.retrieval.RetrievalReads,journal: PiecesPreparationJournal.Journal) = {
           val job=jobs.get(claim.jobId).filter(_.claim==claim).map(_.state)
-          PiecesSwitch.observation(key,attempt,journal,job,published(key.session).map(_.generation),pieces)
+          PiecesSwitch.switchObservation(key,attempt,journal,job,published(key.session).map(_.generation),pieces,held.nonEmpty)
         }
+        held.fold(seam.observePublicationJoined(observe)) { expected => admitHeldProof {
+          seam.observeHeldRestore(id) { (pieces,journal,_,restore) =>
+            val seen=observe(pieces,journal)
+            omission.reader(id,restore).confirm(expected,seen,pieces) {
+              valid(claim) && validStage()
+            }
+            seen
+          }
+        }}
       }
     }
     def installPieces(work: => Unit): Unit = installPreparedPieces(work)

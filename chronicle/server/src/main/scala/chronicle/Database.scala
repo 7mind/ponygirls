@@ -1120,7 +1120,9 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       // Take the relation locks in startup order before any authority row lock: the job index migration
       // can hold SHARE on jobs while asking for chunks, and this unit needs ROW EXCLUSIVE to complete (or supersede).
       Sql.exec(c,"LOCK TABLE ch_jobs IN ROW EXCLUSIVE MODE")
-      if(parent.nonEmpty) Sql.exec(c,"LOCK TABLE ch_chunks IN ACCESS SHARE MODE")
+      if(prepared.exists(a => a.state==PiecesPreparationJournal.State.NotIndexable && a.binding.pointer.nonEmpty))
+        new PostgresPublicationPieces(c).lockTables()
+      else if(parent.nonEmpty) Sql.exec(c,"LOCK TABLE ch_chunks IN ACCESS SHARE MODE")
       def leased: Boolean = Sql.one(c,s"SELECT 1 FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_ => true).contains(true)
       val authorized=current(c,claim) && lockJob(c,claim) && leased && revisionMatches(c,claim)
       val superseded=authorized && Sql.one(c,"SELECT g.revision>? FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",claim.revision,claim.sessionId)(_.getBoolean(1)).contains(true)
@@ -1134,7 +1136,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
           val key=PiecesPreparationJournal.Key(claim.sessionId,generation)
           installPreparedPieces {
             switching.install(claim,key,PublicationPieces.Basis(previous,Some(searched.journalIdentity)),witness.count,
-              prepared,new PostgresPiecesPreparation(c),pieces)(leased)
+              prepared,new PostgresPiecesPreparation(c),pieces,PostgresHeldOmissionReconcile.reader(c,claim.sessionId,pieces))(leased)
           }
           if(Sql.exec(c,"DELETE FROM ch_staged_generations WHERE generation=?",generation)!=1) throw new PiecesSwitch.Refused
           Sql.exec(c,"UPDATE ch_generations SET passage_count=? WHERE id=?",passages.toLong,generation)
@@ -1154,14 +1156,27 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
           true
       }
     }
-  } { (key,attempt) =>
+  } { (key,attempt,held) =>
     db.searchUnits.observePublicationSwitch { (c,pieces) =>
+      if(held.nonEmpty) Sql.exec(c,"LOCK TABLE ch_chunks,ch_search_chunks IN ACCESS SHARE MODE NOWAIT")
       // A detached connection can have sent COMMIT. Don't mistake an old MVCC snapshot for rollback while that
       // transaction is finishing: NOWAIT (or a row changed since the RR snapshot) leaves the outcome unresolved.
       val pointer=Sql.one(c,"SELECT published FROM ch_sources WHERE id=? AND NOT tombstone FOR SHARE NOWAIT",key.session)(
         r => Option(r.getObject(1,classOf[UUID]))).getOrElse(throw DomainError("internal","publication switch source disappeared"))
       val job=Sql.one(c,s"SELECT state FROM ch_jobs WHERE $jobIdentity",jobArgs(claim)*)(r => JobState.parse(r.getString(1))).flatten
-      PiecesSwitch.observation(key,attempt,new PostgresPiecesPreparation(c),job,pointer,pieces)
+      val seen=PiecesSwitch.switchObservation(key,attempt,new PostgresPiecesPreparation(c),job,pointer,pieces,held.nonEmpty)
+      held.foreach { row =>
+        PostgresHeldOmissionReconcile.reader(c,key.session,pieces).confirm(row,seen,pieces) {
+          val authorized=Sql.one(c,s"""SELECT 1 FROM ch_jobs j JOIN ch_staged_generations st ON st.job_id=j.id AND st.run_id=j.run_id
+            JOIN ch_users u ON u.id=? AND u.enabled JOIN ch_owner_targets t ON t.owner=u.id
+            JOIN ch_revisions r ON r.session_id=j.session_id AND r.revision=j.revision
+            WHERE j.id=? AND j.state='Running' AND j.lease_until>clock_timestamp() AND t.profile=? AND t.epoch=? AND r.binding_id=?
+            AND st.generation=? AND st.xmin::text=? AND st.ctid::text=?""",claim.owner,claim.jobId,claim.profile,claim.targetEpoch,
+            claim.revisionBinding.id,generation,searched.xmin,searched.ctid)(_ => true).nonEmpty
+          authorized && ChronicleIndexing.read(c,db.indexingDefaultEnabled,claim.owner).admits(claim)
+        }
+      }
+      seen
     }
   }
   /** Deletes the search rows of the generations a switch of the claim's source replaced (with every generation of a

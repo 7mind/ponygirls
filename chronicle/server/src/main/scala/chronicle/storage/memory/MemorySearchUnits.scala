@@ -110,6 +110,11 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       }
     }
 
+  private[memory] def switchPublicationJoined[A](id: java.util.UUID)(work: (RetrievalUnit,PiecesPreparationJournal.Journal,HeldRestoreJournal.Reader) => A): A =
+    archive.committed { archive.undoArchive { archive.accounts.read { _ =>
+      heldRestoreUnit(id)((index,ordinary,_,restore) => work(index,ordinary,restore))
+    }}}
+
   private[memory] def observePublicationJoined[A](work: (RetrievalReads,PiecesPreparationJournal.Journal) => A): A =
     archive.committed {
       archive.accounts.read { _ =>
