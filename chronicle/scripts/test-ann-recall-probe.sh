@@ -61,8 +61,10 @@
 # both steps in 155 s, the directory 1.4 GiB at their end. From the repository root:
 #
 #   nix develop .#chronicle --command bash -c '
-#     export TMPDIR=$(mktemp -d /tmp/recall-probe.XXXXXX)      # short: the PostgreSQL sockets live here
-#     RECALL_PROBE_DATA_DIR=/large/disk/recall-probe \           # new or empty directory for the cluster
+#     # TMPDIR is short: the PostgreSQL sockets live in it. RECALL_PROBE_DATA_DIR is a new or empty directory for the
+#     # cluster.
+#     export TMPDIR=$(mktemp -d /tmp/recall-probe.XXXXXX)
+#     RECALL_PROBE_DATA_DIR=/large/disk/recall-probe \
 #     CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
 #       bash chronicle/scripts/test-ann-recall-probe.sh'
 #
