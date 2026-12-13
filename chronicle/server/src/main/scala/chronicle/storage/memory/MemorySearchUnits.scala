@@ -161,6 +161,14 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
     work(scope.reads(piecesView(joint)),scope.reads(joint.view(heads)),journal.history)
   }
 
+  private[memory] def readForHeldVerify[A](work: (RetrievalReads,PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt],
+      java.util.UUID => MemoryHeldPiecesJournal,java.util.UUID => HeldRestoreJournal.Reader) => A): A = scopedRows { (joint,scope) =>
+    val index=scope.reads(piecesView(joint)); val check=() => { index.layout; () }
+    work(index,new MemoryPiecesPreparation(joint,state.preparation).history,
+      id => new MemoryHeldPiecesJournal(joint,state.heldProof,id,check),
+      id => new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
+  }
+
   /** The caller holds the archive lock and undo scope (also the account undo for owner units).
     * Neither admission changes nor detachment consult consent, so no policy refresh is needed. */
   private[memory] def writeOwner[A](work: PiecesPurge.Pending => A): A = scopedRows { (joint,scope) =>
