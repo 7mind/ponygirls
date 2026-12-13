@@ -63,26 +63,34 @@ private[mongodb] object MongoHeldPiecesInventory {
     }
     val holds = g.holds.piece
     val origins = chain.iterator.map(o => o.id -> o).toMap
-    requireFact(g.pieces >= 0 && g.pieces <= PostingRows && holds.size <= LineageRows, Reason.Count)
-    var next = 0L
-    holds.zipWithIndex.foreach { (run, i) =>
-      requireFact(run.lo == (0, next) && next <= g.pieces, Reason.Coverage)
-      val end = if (i == holds.size - 1) {
-        requireFact(run.hi == Points.Open && run.origin == g.id, Reason.Coverage)
-        val rows = PieceDocs.collection.in(unit)
-        val extra = Filters.and(Keys.under(Keys.id(run.origin)), Filters.gte("_id", PieceDocs.key(run.origin, g.pieces)))
-        requireFact(rows.first(Query(extra).hinted(ContentRows.ascending).projected(ContentRows.keyAlone)).isEmpty, Reason.Coverage)
-        g.pieces.toLong
-      } else {
-        requireFact(run.hi._1 == 0 && run.hi._2 > next && run.hi._2 <= g.pieces, Reason.Coverage)
-        run.hi._2
+    requireFact(g.pieces >= 0 && g.pieces <= PostingRows, Reason.Count)
+    chain.zipWithIndex.foreach { (node, version) =>
+      val runs = node.holds.piece
+      requireFact(runs.size <= LineageRows, Reason.Count)
+      requireFact(runs.nonEmpty && node.pieces >= 0, Reason.Coverage)
+      var next = 0L
+      runs.zipWithIndex.foreach { (run, i) =>
+        requireFact(run.lo == (0, next) && next <= node.pieces, Reason.Coverage)
+        val end = if (i == runs.size - 1) {
+          requireFact(run.hi == Points.Open && run.origin == node.id, Reason.Coverage)
+          node.pieces.toLong
+        } else {
+          requireFact(run.hi._1 == 0 && run.hi._2 > next && run.hi._2 <= node.pieces, Reason.Coverage)
+          run.hi._2
+        }
+        if (run.origin != node.id) {
+          // Physical ownership is not enough: a grandparent's piece may have been replaced at this slot.
+          // Prove each inherited range against the preceding, already checked membership, not origin history.
+          requireFact(version > 0, Reason.Lineage)
+          val parent = chain(version - 1)
+          requireFact(end <= parent.pieces && Runs.ordinals(parent.holds.piece, next, end).forall(_.origin == run.origin), Reason.Lineage)
+        }
+        next = end
       }
-      val origin = some(origins.get(run.origin), Reason.Lineage)
-      if (end > next) requireFact(end <= origin.pieces && Runs.ordinals(origin.holds.piece, next, end) ==
-        Vector(Run(origin.id, (0, next), (0, end))), Reason.Lineage)
-      next = end
+      requireFact(next == node.pieces, Reason.Coverage)
     }
-    requireFact(holds.nonEmpty && next == g.pieces, Reason.Coverage)
+    val extra = Filters.and(Keys.under(Keys.id(g.id)), Filters.gte("_id", PieceDocs.key(g.id, g.pieces)))
+    requireFact(PieceDocs.collection.in(unit).first(Query(extra).hinted(ContentRows.ascending).projected(ContentRows.keyAlone)).isEmpty, Reason.Coverage)
     val exact = some(GenerationDocs.forSwitch(unit, g.id), Reason.Lineage)._2.map(_.of(GenerationRows.Kind.Piece))
     exact.foreach { intervals =>
       requireFact(intervals.map(_.run) == holds, Reason.Lineage)
@@ -147,6 +155,7 @@ private[mongodb] object MongoHeldPiecesInventory {
     }
     val ids = mutable.Set.empty[UUID]
     val tags = mutable.Set.empty[String]
+    val semanticTies = Vector.newBuilder[(Option[Int], String, String)]
     val result = m.runs.flatMap { run =>
       var slot = run.lo
       val pieces = Vector.newBuilder[RestorePiece]
@@ -162,8 +171,12 @@ private[mongodb] object MongoHeldPiecesInventory {
         checked(Reason.Identity) { val _ = PieceDocs.link(body, id) }
         val word = some(words.get(key), Reason.Posting)
         val vector = some(vectors.get(key), Reason.Vector)
-        checked(Reason.Posting) {
-          requireFact(!vector.document.containsKey(SearchEntry.Id) || vector.text(SearchEntry.Id) == chunk.id.toString, Reason.Posting)
+        val chunkId = chunk.id.toString
+        val legacyTie = checked(Reason.Posting) {
+          if (!vector.document.containsKey(SearchEntry.Id)) key else {
+            requireFact(vector.text(SearchEntry.Id) == chunkId, Reason.Posting)
+            chunkId
+          }
         }
         def bits(values: Array[Float]): Vector[Int] = values.iterator.map(java.lang.Float.floatToRawIntBits).toVector
         val stored = checked(Reason.Vector)(vector.vector(SearchDocs.Embedding))
@@ -175,12 +188,19 @@ private[mongodb] object MongoHeldPiecesInventory {
           catch { case _: TransferFailure => throw new Invalid(Reason.Posting) }
         }
         requireFact(evidence.rank.forall(_ >= 0) && evidence.postings == SearchDocs.posting(b.source.owner, b.source.session, id, SearchEntry.of(chunk)), Reason.Posting)
+        semanticTies += ((evidence.rank, legacyTie, chunkId))
         pieces += HeldPiecesWork.piece(b, chunk, chunk.id, evidence.rank, PublicationPieces.VectorBits.Piece(bits(stored)))
         slot += 1
       }
       requireFact(slot == run.hi, Reason.Coverage)
       pieces.result()
     }
+    // The old window used vector id or physical key; restore always uses chunk id. For each rank,
+    // including explicit NULL, compare the two orders even if the current vectors might score differently.
+    val preservesTies = semanticTies.result().groupBy(_._1).valuesIterator.forall { ties =>
+      ties.sortBy(_._2).map(_._3) == ties.map(_._3).sorted
+    }
+    requireFact(preservesTies, Reason.Posting)
     val overrideTags = if (m.generation.flat) GenerationDocs.collection.in(unit).get(m.generation.id.toString)
       .flatMap(GenerationDocs.publicationTags) else None
     requireFact(overrideTags.fold(tags.toSet)(_.toSet) == m.serving.generated.toSet, Reason.Attributes)
