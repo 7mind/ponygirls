@@ -4,39 +4,35 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.{ArchiveDeclaration, ClaimScope, DomainError, IndexProfileCatalog, PublicationFixtures, SearchWords, Uploads, Wire}
-import chronicle.api.{Chunk, Message, PassageFormat, PassageInfo, PassagePoint, PassageSourceSpan, Span}
+import chronicle.api.{Chunk, IngestRequest, Message, PassageFormat, PassageInfo, PassagePoint, PassageSourceSpan, Span}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.{Fixtures as F}
 import java.util.UUID
 import ponygirls.mongodb.{ServerSuite, TestDatabase}
 
-final class MongoTransferPublicationImportTest extends ServerSuite {
-  import MongoTransferRegistryImportFixtures.{Wide, frames, pages, preflight, refused, run, until}
-
-  private val config = MongoTransferRegistryImportFixtures.config
-  private val session = F.id(410)
-  private val root = F.id(499)
-  private val child = F.id(411) // UUID order is deliberately not the order of lineage switches.
-  private val flat = F.id(413)
-  private val retiredLineage = F.id(414)
+private[mongodb] object MongoTransferPublicationImportInput {
+  val config = MongoTransferRegistryImportFixtures.config
+  val session = F.id(410)
+  val root = F.id(499)
+  val child = F.id(411) // UUID order is deliberately not the order of lineage switches.
+  val flat = F.id(413)
+  val retiredLineage = F.id(414)
   private val passId = F.id(430)
-  private val transcript = List(PublicationFixtures.message("body", 0, "two bytes"), PublicationFixtures.context(1))
-  private val request = PublicationFixtures.request(transcript).copy(files = Nil)
-  private val passage = PassageInfo(passId, 0, "final", List("final tag"), PassagePoint("body", 0, 0), PassagePoint("body", 0, 2), 2L, 1L, 1L)
-  private val chunk = Chunk(F.id(432), session, "two", "final", List("piece-only", "final tag"), List(Span("body", 0, 2)), 0.0)
-  private val window = SpanBytes("body", 0, 0, 2)
+  val transcript = List(PublicationFixtures.message("body", 0, "two bytes"), PublicationFixtures.context(1))
+  val request = PublicationFixtures.request(transcript).copy(files = Nil)
+  val passage = PassageInfo(passId, 0, "final", List("final tag"), PassagePoint("body", 0, 0), PassagePoint("body", 0, 2), 2L, 1L, 1L)
+  val chunk = Chunk(F.id(432), session, "two", "final", List("piece-only", "final tag"), List(Span("body", 0, 2)), 0.0)
+  val window = SpanBytes("body", 0, 0, 2)
   private val suffix = SpanBytes(transcript(1).id, 1, 0, 4)
   private val end = Position(chronicle.GenerationRows.openMajor, chronicle.GenerationRows.openEnd)
 
-  private def fixture(liveFlat: Boolean, blockedSummary: Boolean = false, tokenHeavyCut: Boolean = false): F.Seed = {
+  def fixture(liveFlat: Boolean, blockedSummary: Boolean = false, tokenHeavyCut: Boolean = false): F.Seed = {
     val base = MongoTransferRegistryImportFixtures.basic(config)
     val registered = MongoTransferRegistryImportFixtures.profile(config)
     val profile = registered.profile
     val revision = RevisionId(session, 1)
-    val origin = ArchiveOrigin.Legacy(revision)
     val owner = config.users.head.id
-    val envelope = Value.SemanticJson(Wire.parse(Revisions.envelope(request)))
     val source = Record.Source(session, owner, Uploads.sourceKey(request.source), 1, Some(child), tombstone = false)
     def generation(id: UUID, l: Option[Lineage], retired: Boolean, passages: Long = 1L): Record.Generation =
       Record.Generation(GenerationId(session, id), 1, profile, Some(PassageFormat.ContextAwareProblems.toString), passages, retired, None, l)
@@ -64,15 +60,51 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
     val summaryBlocks = if (!blockedSummary) Vector.empty else initial.grouped(BlockBytes).zipWithIndex.map { (bytes, i) =>
       Record.ValueBlock(key(pass), ValueField.Summary, i.toLong * BlockBytes, bytes)
     }.toVector
-    base.copy(records = base.records ++ Vector(source, Record.Revision(revision, F.id(431), origin, Some(request.digest), envelope, None, transcript.size, 0),
-      Record.Origin(origin, session, None, transcript.size, 0)) ++
-      transcript.map(m => Record.Message(origin, m.recordIndex, m.id, Value.SemanticJson(Wire.encode(Message.codecJson, m)))) ++
+    base.copy(records = base.records ++ Vector(source) ++ legacy(revision, F.id(431), request) ++
       live ++ Vector(old) ++ history ++ intervals ++ Vector(pass, Record.Span(root, passId, 0L, window),
         Record.Context(root, 0L, window), Record.Context(child, 1L, suffix), piece, Record.PieceLink(root, chunk.id, 0, 0)) ++
       summaryBlocks ++ chunk.tags.flatMap(tag => Vector(Record.PublicationTag(root, tag), Record.LineageTag(root, tag, 1L))))
   }
+  def legacy(id: RevisionId, binding: UUID, request: IngestRequest): Vector[Record] = {
+    val origin = ArchiveOrigin.Legacy(id)
+    val messages = request.messages.zipWithIndex.map((m, n) => Record.Message(origin, n, m.id, Value.SemanticJson(Wire.encode(Message.codecJson, m))))
+    val files = request.files.zipWithIndex.flatMap { (raw, n) =>
+      val file = FileId(origin, n)
+      val bytes = utf8(raw.content)
+      val ref = F.ref(bytes)
+      Vector(Record.RevisionFile(id, n, file, raw.path, ref), Record.File(file, ref)) ++ bytes.grouped(BlockBytes).zipWithIndex.map { (block, i) =>
+        Record.FileBlock(file, i.toLong * BlockBytes, block)
+      }
+    }
+    Vector(Record.Revision(id, binding, origin, Some(request.digest), Value.SemanticJson(Wire.parse(Revisions.envelope(request))),
+      None, messages.size, request.files.size), Record.Origin(origin, id.session, None, messages.size, 0)) ++ messages ++ files
+  }
+  def pointed(tags: Vector[String], blockedSummary: Boolean): F.Seed = {
+    val base = fixture(liveFlat = true, blockedSummary = blockedSummary)
+    base.copy(records = base.records.flatMap {
+      case r: Record.Source => Vector(r.copy(published = Some(flat)))
+      case r: Record.Generation if r.id.id == flat => Vector(r.copy(passageCount = 1L, format = Some(PassageFormat.ContextAwareProblems.toString)))
+      case r: Record.Piece =>
+        val words = SearchWords.of(SearchWords.document(chunk)).groupMapReduce(identity)(_ => 1L)(_ + _).iterator.map(CountedWord.apply).toVector
+        val postings = PostingEvidence.fromWords(config.users.head.id, session, IndexSubject.Publication(flat), chunk.id.toString, words)
+        Vector(r.copy(id = r.id.copy(origin = flat), legacySearch = r.legacySearch.map(_.copy(postings = postings))))
+      case r: Record.PieceLink => Vector(r.copy(origin = flat))
+      case r: Record.Passage => Vector(r.copy(origin = flat))
+      case r: Record.Span => Vector(r.copy(origin = flat))
+      case _: Record.PublicationTag => Vector.empty
+      case r: Record.ValueBlock => Vector(r.copy(parent = r.parent.copy(parts = r.parent.parts.updated(0, Part.Id(flat)))))
+      case _: (Record.Generation | Record.Interval | Record.Context | Record.LineageTag) => Vector.empty
+      case r => Vector(r)
+    } ++ tags.map(Record.PublicationTag(flat, _)))
+  }
+}
+
+final class MongoTransferPublicationImportTest extends ServerSuite {
+  import MongoTransferRegistryImportFixtures.{Wide, frames, pages, preflight, refused, run, timed, until}
+  import MongoTransferPublicationImportInput.*
+
   private def open(db: TestDatabase, seed: F.Seed, bounds: Bounds = Wide) = MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), bounds,
-    Vector(new MongoTransferRegistryImport(bounds), new MongoTransferPublicationImportFixture, new MongoTransferPublicationImport(bounds)))
+    Vector(new MongoTransferRegistryImport(bounds), new MongoTransferArchiveImport(bounds), new MongoTransferPublicationImport(bounds)))
 
   database.test("publication membership and payload reappear from products across a stopped import") { db =>
     val seed = fixture(liveFlat = false, blockedSummary = true)
@@ -229,7 +261,44 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
     } yield () } }.unsafeRunSync()
   }
 
-  database.test("a live flat pin refuses without a reservation while the rebuild selector excludes it") { db =>
+  database.test("a pointed flat round trips an authoritative empty tag set alongside nonempty piece tags") { db =>
+    timed("flat empty tags") {
+      val seed = pointed(Vector.empty, blockedSummary = false)
+      F.memory(seed, F.Options()).use { pair =>
+        open(db, seed).use(t => run(pair.source, t, seed, Wide, _ => IO.unit)).flatMap { result =>
+          IO(assert(result.isInstanceOf[StoreMigration.Result.Finished])) *> open(db, seed).use(_.exporting(Wide) { view =>
+            pages(view, Kind.PublicationTag).map(rows => assertEquals(rows, Vector.empty))
+          }) *> IO.blocking {
+            db.store().read { unit =>
+              val viewed = PublicationPorts.forView(unit, session, flat, 1, None)
+              val (_, total, pieces) = Generations.chunkPage(unit, viewed, 0, 1, None)
+              assertEquals((total, pieces()), (1, List(chunk)))
+              assertEquals(Published.get(unit, session).map(_.generated), Some(Vector.empty[String]))
+            }
+          }
+        }
+      }.unsafeRunSync()
+    }
+  }
+
+  database.test("flat generation and scope over a shared unit budget refuse together before reserve") { db =>
+    timed("flat combined budget") {
+      val bounds = Bounds(256, 96 * 1024)
+      val tag = "x" * (bounds.bytes.toInt / 3)
+      val seed = pointed(Vector(tag), blockedSummary = false)
+      val gen = seed.records.collectFirst { case r: Record.Generation => r }.get
+      F.memory(seed, F.Options()).use { pair =>
+        open(db, seed, bounds).use { t => for {
+          before <- TransferPairSupport.pristine(t)
+          e <- refused(run(pair.source, t, seed, bounds, _ => IO.unit), Refusal.Limit)
+          _ <- IO(assertEquals((e.kind, e.range), (Some(Kind.Generation), Some(rangeOf(key(gen))))))
+          _ <- open(db, seed, bounds).use(TransferPairSupport.pristine).map(after => assertEquals(after, before))
+        } yield () }
+      }.unsafeRunSync()
+    }
+  }
+
+  database.test("an unpointed flat generation without a stage refuses without a reservation") { db =>
     val seed = fixture(liveFlat = true)
     F.memory(seed, F.Options()).use { pair => open(db, seed).use { t => for {
       e <- refused(run(pair.source, t, seed, Wide, _ => IO.unit), Refusal.UnrepresentableStaging)

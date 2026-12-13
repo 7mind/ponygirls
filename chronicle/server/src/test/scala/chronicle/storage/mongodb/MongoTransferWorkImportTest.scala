@@ -211,7 +211,7 @@ private[mongodb] object MongoTransferWorkImportFixtures {
   def report: CollectorProgressUpdate = CollectorProgressUpdate("collector", (1L << 53) + 1L, UUID.randomUUID(), CollectorPhase.Uploading,
     F.now.toString, CollectorCounters(1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, (1L << 53) + 1L), 431L, 213L, Some(300L), None)
   def families(bounds: Bounds): Vector[MongoTransferKindSeam] =
-    Vector(new MongoTransferRegistryImport(bounds), new MongoTransferWorkImportParents, new MongoTransferWorkImport(bounds))
+    Vector(new MongoTransferRegistryImport(bounds), new MongoTransferArchiveImport(bounds), new MongoTransferWorkImport(bounds))
   def open(db: TestDatabase, seed: F.Seed, seam: MongoTransfer.Seam = MongoTransfer.Seam.none): Resource[IO, MongoTransfer] =
     MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), Wide, seam, families(Wide))
   def capture(source: StoreRetirement, target: MongoTransfer, seed: F.Seed): IO[TransferPairSupport.Slice] =
@@ -239,10 +239,18 @@ private[mongodb] object MongoTransferWorkImportFixtures {
     val registry = MongoTransferRegistryImportFixtures.basic(base)
     val owner = base.users.head.id
     val profile = MongoTransferRegistryImportFixtures.profile(base).profile
+    val emptyParent = Digest.hash(Vector.empty)
     def make(session: Long, job: Long): (Record.Job, Vector[Record]) = {
       val source = new UUID(0L, session)
-      val request = MongoTransferWorkImportParents.empty(Product.snapshot())
-      val rows = MongoTransferWorkImportParents.parents(owner, request, source)
+      val request = Product.snapshot().copy(messages = Nil, digest = emptyParent.hex,
+        files = List(chronicle.api.RawFile("empty.jsonl", emptyParent.hex, "")))
+      val sourceKey = Uploads.sourceKey(request.source)
+      val revision = RevisionId(source, 1)
+      val result = chronicle.api.IngestReceipt(request.requestId, source, revision.revision, F.id(job))
+      val rows = Vector(Record.Source(source, owner, sourceKey, revision.revision, None, false),
+        Record.IngestReceipt(owner, sourceKey, request.requestId, Wire.hash(Wire.canonical(Wire.encode(chronicle.api.IngestRequest.codecJson, request))),
+          Value.SemanticJson(chronicle.Wire.encode(chronicle.api.IngestReceipt.codecJson, result)))) ++
+        MongoTransferPublicationImportInput.legacy(revision, UUID.randomUUID(), request)
       Record.Job(new UUID(0L, job), RevisionId(source, 1), profile, UUID.randomUUID(), JobState.Queued, 1, 7L,
         Some(F.now.plusNanos(23000L)), None, None, 0, Some(2), 3L, 0, None, 3L, Some(F.now), Some(false)) -> rows
     }

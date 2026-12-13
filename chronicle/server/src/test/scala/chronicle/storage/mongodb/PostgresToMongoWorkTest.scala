@@ -13,8 +13,7 @@ import ponygirls.mongodb.ServerSuite
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
-/** A bounded slice through the real prepared PostgreSQL reader. Ruling F supplies only the empty-epoch
-  * Archive prerequisites on MongoDB; this is not a full-archive rehearsal. */
+/** A bounded slice through the real prepared PostgreSQL reader, including the closed Archive parents. */
 final class PostgresToMongoWorkTest extends ServerSuite {
   import MongoTransferWorkImportFixtures.{Accepted, Input, Single, Wide, families, report}
 
@@ -39,7 +38,9 @@ final class PostgresToMongoWorkTest extends ServerSuite {
         val (job, update) = Pair.started(config) { db =>
           val archive = new PostgresArchive(db, config, RevisionLayoutPolicy.Epochs)
           val owner = config.users.head.id
-          val receipt = archive.ingest(owner, MongoTransferWorkImportParents.empty(Product.snapshot()))
+          val digest = Digest.hash(Vector.empty).hex
+          val receipt = archive.ingest(owner, Product.snapshot().copy(messages = Nil, digest = digest,
+            files = List(chronicle.api.RawFile("empty.jsonl", digest, ""))))
           val claim = archive.claim(archive.knownProfiles, ClaimScope.Owner(owner), 300).get
           assertEquals(claim.jobId, receipt.jobId)
           val key = IndexCheckpoints.annotation(claim, 0, Input)
@@ -61,7 +62,7 @@ final class PostgresToMongoWorkTest extends ServerSuite {
             b.adoption, b.policy, input.declaration.users, input.keyId, disabled.indexingPolicy.defaultEnabled, input.declaration.profiles)
           val fence = new PostgresTransferFence(db, b)
           val kinds = Kind.values.toVector.filter(k => Pair.Authority.contains(k) || k.family == Family.Registry ||
-            MongoTransferWorkImport.Supported(k) || MongoTransferWorkImportParents.Kinds(k))
+            MongoTransferWorkImport.Supported(k) || MongoTransferArchiveImport.kinds(k))
           val slices = for {
             path <- directory
             t <- MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, deployment, Wide, families(Wide))
@@ -77,6 +78,7 @@ final class PostgresToMongoWorkTest extends ServerSuite {
               assertEquals(small.view.mapValues(MongoTransferRegistryImportFixtures.frames).toMap, wide.view.mapValues(MongoTransferRegistryImportFixtures.frames).toMap)
               assert(wide(Kind.Job).exists { case j: Record.Job => j.job == job && j.state == JobState.Queued; case _ => false })
               assert(wide(Kind.Collector).exists { case r: Record.Collector => r.sequence == update.sequence; case _ => false })
+              assert(wide(Kind.RevisionFile).nonEmpty && wide(Kind.File).nonEmpty && wide(Kind.IngestReceipt).nonEmpty)
               assert(wide(Kind.Checkpoint).nonEmpty && wide(Kind.Attempt).nonEmpty)
             }
             source = F.frozenSlice(read.frozen, small, read.page, read.requireUnchanged)
