@@ -4,9 +4,10 @@ import chronicle.*
 import java.util.UUID
 import PiecesPreparationJournal.Key
 
-private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUID) extends PiecesFill.Lane {
-  private var knownOwner=Option.empty[String]
-  def this(archive: MemoryArchive,session: UUID,owner: String) = { this(archive,session); knownOwner=Some(owner) }
+private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUID,walkOwner: Option[String] = None) extends PiecesFill.Lane {
+  private var knownOwner=walkOwner
+  def this(archive: MemoryArchive,session: UUID,owner: String) = this(archive,session,Some(owner))
+  private def admitted[A](work: => A): A = if(walkOwner.isDefined) archive.admitHeldProof(work) else archive.committed(work)
   private def publication: Option[PiecesFill.Publication] = knownOwner match {
     case Some(owner) => archive.piecesFillPublication(session,owner)
     case None =>
@@ -15,7 +16,7 @@ private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUI
       found
   }
 
-  def read[A](work: PiecesFill.Entrance => A): A = archive.committed {
+  def read[A](work: PiecesFill.Entrance => A): A = admitted {
     val units=archive.publicationSearchUnits
     units.observePublicationJoined { (pieces,journal) =>
       work(entrance(units,pieces,journal.history,publication))
@@ -27,7 +28,7 @@ private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUI
     PiecesFill.Entrance(found,archive.publicationPieces,pieces,units.publicationProfile,
       archive.piecesFillCatalog,history,p => archive.piecesFillMetadata(session,p.revision))
 
-  def unit[A](work: PiecesFill.Scope => A): A = archive.committed {
+  def unit[A](work: PiecesFill.Scope => A): A = admitted {
     val units=archive.publicationSearchUnits
     units.writePublicationJoined { (reader,_,pieces,_,journal) =>
       val found=publication
@@ -38,7 +39,7 @@ private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUI
 
   def finish[A](work: PiecesFill.Scope => A): A = unit(work)
 
-  def observe(key: Key,attempt: Int): PiecesFill.Observed = archive.committed {
+  def observe(key: Key,attempt: Int): PiecesFill.Observed = admitted {
     val units=archive.publicationSearchUnits
     units.observePublicationJoined { (pieces,journal) =>
       val published=publication

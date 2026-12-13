@@ -8,8 +8,10 @@ private[chronicle] final class MemoryHeldFillWalk(archive: MemoryArchive) extend
   val reading=new MemorySearchVerify(archive).heldLane
   val switch=new MemoryHeldRestoreSwitch(archive)
   val reconciliation=new MemoryHeldOmissionReconcile(archive)
-  def seek(after: Option[UUID],limit: Int): List[UUID]=archive.committed(archive.heldFillIds(after,limit))
-  def ordinary(id: UUID): PiecesFill.Outcome = archive.committed(archive.searchVerifySource(id)).fold(PiecesFill.Outcome.Absent)(row =>
+  def seek(after: Option[UUID],limit: Int): List[UUID]=archive.admitHeldProof {
+    (archive.heldFillIds(after,limit) ++ archive.publicationSearchUnits.heldWorkIds(after,limit)).distinct.sorted(using MemoryHeldRestoreJournal.keyOrder).take(limit)
+  }
+  def ordinary(id: UUID): PiecesFill.Outcome = archive.admitHeldProof(archive.searchVerifySource(id)).fold(PiecesFill.Outcome.Absent)(row =>
     PiecesFill.run(id,new MemoryPiecesFill(archive,id,row.owner),RetrievalUnit.MaxManifestPieces))
   def cleanup(id: UUID,seen: HeldFillWalk.Seen): Unit = switch.preparation.unit(id,true) { s =>
     HeldFillWalk.retire(id,seen,archive.searchVerifySource(id),s)
