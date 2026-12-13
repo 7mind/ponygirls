@@ -15,6 +15,7 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
   protected def lose(f: PublicationFixture,a: SessionArchive,c: Claim,commit: Boolean,failure: StorageFailure)(ended: () => Unit): Boolean
   protected def holdWriter(a: SessionArchive,id: UUID)(work: => Unit): Unit
   protected def omitted(f: PublicationFixture,a: SessionArchive,c: Claim): Boolean
+  protected def changePublishedCount(a: SessionArchive,id: UUID,generation: UUID,before: Int,after: Int): Unit
   protected def plant(work: (PublicationFixture,SessionArchive,Claim,HeldRestorePreparation.Outcome.Prepared) => Unit): Unit=backend.use(config,SpaceForm.Piece) { f =>
     f.verifyWrite((_,heads) => heads.setAdmissionEnabled(Owner,true))
     val source=request(1,None,0); val id=f.archive.ingest(Owner,source).sessionId; val older=claim(f,config)
@@ -75,6 +76,30 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     assertEquals(refusal.problem,if(fault=="missing receipt") HeldOmissionReconcile.ReceiptProblem.Missing else HeldOmissionReconcile.ReceiptProblem.Conflicting)
     assertEquals(l.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString))),(before,Some(receipt.head)))
     assertEquals(f.archive.session(Owner,id).view.generationId,Some(receipt.binding.source.generation)); assertEquals(f.transitionJob(c.jobId).state,JobState.Running)
+  }}
+  test("an intact installed receipt cannot detach a predecessor whose live publication count changed") { plant { (f,a,c,h) =>
+    val id=c.sessionId; val l=lane(a); val receipt=new HeldRestoreSwitch(l).install(h)
+    println(s"RR load live-only omission refusal: ${java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage}")
+    val binding=receipt.binding; val generation=binding.source.generation
+    def recorded=l.read(id,None)(v => (v.journal.current.get,v.index.manifestHead(id.toString),
+      v.index.incarnation(id.toString),v.index.stageStatus(receipt.token.stage)))
+    val before=recorded
+    val row=before._1
+    assertEquals(row.receipt,Some(receipt))
+    assertEquals(row.installed(receipt.life,receipt.head),receipt)
+    assert(l.read(id,None)(_.sameSpaceIdentity(binding)))
+    val pointer=f.archive.session(Owner,id).view; val job=f.transitionJob(c.jobId)
+    assertEquals(pointer.generationId,Some(generation)); assertEquals(job.state,JobState.Running)
+
+    changePublishedCount(a,id,generation,binding.count,binding.count+1)
+    assertEquals(recorded,before)
+    assert(!l.read(id,None)(_.sameSpaceIdentity(binding)))
+    val error=intercept[StorageFailure](omitted(f,a,c))
+    assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
+    assertEquals(error.origin.asInstanceOf[HeldOmissionReconcile.Refusal].problem,HeldOmissionReconcile.ReceiptProblem.Conflicting)
+    assertEquals(recorded,before)
+    assertEquals(f.archive.session(Owner,id).view,pointer)
+    assertEquals(f.transitionJob(c.jobId),job)
   }}
   test("a held receipt for the published predecessor cannot certify a moved, now headless life") { plant { (f,a,c,h) =>
     val id=c.sessionId; val l=lane(a); val r=new HeldRestoreSwitch(l).install(h)
