@@ -7,6 +7,7 @@ import ponygirls.clickhouse.{ClickHouseStart,EngineConfig}
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage,StageFailure}
 import ponygirls.retrieval.{BoundEmbedding,EmbeddingTelemetry,ManifestLedger,RetrievalError,RetrievalProfile}
+import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
 import haystack.storage.{ItemRepository,StoreMigrationRefused,TransferRefused}
@@ -81,6 +82,7 @@ object Main extends IOApp {
     case fault:Fault if fault.code=="config"=>(fault.code,fault.message)
     case fault:Fault=>(fault.code,fault.code)
     case account:AccountFailure=>(account.code,account.code)
+    case MissingTemporaryPrivilege(cause) => ("config", cause.getMessage)
     case retrieval:RetrievalError=>(retrieval.code,retrieval.code)
   }
   private def failure(error:Throwable):IO[ExitCode]={
