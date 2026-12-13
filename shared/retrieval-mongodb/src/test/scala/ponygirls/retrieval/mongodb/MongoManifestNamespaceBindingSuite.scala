@@ -109,4 +109,29 @@ final class MongoManifestNamespaceBindingSuite extends ServerSuite {
     assertEquals(store.read(_.head) -> db.rows(MongoRetrieval.Layouts), installed)
   }
 
+  measured("one successful binding consumes bytes that the next call in the same unit cannot spend") { db =>
+    val store = db.store()
+    MongoRetrieval.prepare(store)
+    val left = "left"
+    val right = "next"
+    val oneRule = Encoded.bytes(StagedView.layoutRule(index(left).ns))
+    val limits = RetrievalLimits.production.copy(unitBytes = oneRule)
+    def limited(name: String): MongoRetrieval =
+      new MongoRetrieval(name, None, MongoRetrieval.CandidatesPerLeg, None, limits, RetrievalLayout.Manifest)
+    val first = limited(left)
+    val second = limited(right)
+    val before = store.read(_.head) -> db.rows(MongoRetrieval.Layouts)
+    var firstBound = false
+    val refused = intercept[RetrievalError] {
+      store.write { unit =>
+        bind(unit, first)
+        requireBound(unit, first)
+        firstBound = true
+        bind(unit, second)
+      }
+    }
+    assert(firstBound)
+    assertEquals(refused.reason, Some(UnavailableReason.CapacityExceeded))
+    assertEquals(store.read(_.head) -> db.rows(MongoRetrieval.Layouts), before)
+  }
 }
