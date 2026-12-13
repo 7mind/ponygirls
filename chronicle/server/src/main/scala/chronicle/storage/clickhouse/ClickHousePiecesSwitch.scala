@@ -28,17 +28,24 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
   import ChronicleKinds.*
 
   def complete(claim: Claim, rows: ProblemRows, prepared: Attempt): Boolean =
+    completeOn(claim, Some(prepared))(storage.publishWith(claim, rows, _))
+
+  /** Prepare only after legacy staging and use the same completion on the switch-only continuation. */
+  def publish(claim: Claim, rows: ProblemRows)(prepare: StoredStaging => Option[Attempt]): Boolean =
+    storage.publishContinuing(claim, rows) { (staged, finish) => completeOn(claim, staged.flatMap(prepare))(finish) }
+
+  private def completeOn(claim: Claim, prepared: Option[Attempt])(finish: Publication.Completion => Boolean): Boolean =
     PiecesSwitch.run { switching =>
-      storage.publishWith(claim, rows, (view, landing) => units.writeJoinedOn(view) { (archive, pieces) =>
+      finish(Publication.Completion((view, landing) => units.writeJoinedOn(view) { (archive, pieces) =>
         val staging = landing.staging
         Check(staging.job == claim.jobId && staging.run == claim.runId && landing.described.id == staging.generation && landing.described.source == claim.sessionId,
           "internal", "the staged generation is not the claim's")
         val counts = staging.counts.getOrElse(throw DomainError("internal", "staged generation without its counts"))
         Check(landing.described.pieces == counts.pieces && landing.parent.forall(parent => landing.pointer.contains(parent.generation)),
           "internal", "the switch's generation does not agree with its staged counts and parent")
-        switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, Some(prepared),
+        switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, prepared,
           ClickHousePiecesJournal.write(archive), pieces, chronicle.HeldOmissionReconcile.absent)(landing.live())
-      })
+      }, prepared = prepared.nonEmpty))
     }((key, number, _) => observe(claim)(key, number))
 
   /** The fresh readback: the attempt `number` of `key`, the job when it is bound to the claim's coordinates, the

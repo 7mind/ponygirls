@@ -6,7 +6,7 @@ import chronicle.PiecesPreparationJournal.*
 import chronicle.api.JobState
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, UnitLimits}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, UnitLimits, WriteView}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.retrieval.lexical.LexicalRule
@@ -25,7 +25,18 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   /** A storage that names metadata heads, with its dark entry, over `engine`, and a handle of another engine for reading. */
   private final class World(fixture: ClickHouseFixture, engine: ClickHouseEngine, limits: StorageLimits, units: UnitLimits) {
     val gate = new UnitGate
-    val storage: ClickHouseStorage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, limits, gate, None, () => ())
+    var switchOpened: WriteView => Unit = _ => ()
+    var switchReturning: () => Unit = () => ()
+    private val seam = new UnitSeam {
+      def unit[A](name: String, work: WriteView => A): WriteView => A = gate.unit(name, view => {
+        if (name == Units.PublishSwitch) switchOpened(view)
+        val result = work(view)
+        if (name == Units.PublishSwitch) switchReturning()
+        result
+      })
+      def left(name: String): Unit = gate.left(name)
+    }
+    val storage: ClickHouseStorage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, limits, seam, None, () => ())
     storage.start(declared(), _ => ())
     val searching: ClickHouseSearchUnits = storage.searchUnits.get
     engine.createTables(searching.tables).unsafeRunSync()
@@ -274,19 +285,57 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     assertEquals((after.job, after.pointer, after.receipt, after.pin), (JobState.Failed, None, None, None))
   }}
 
-  test("a lease that ends after the switch's unit opened leaves nothing of the attempt: the entry answers false, and a fresh handle sees a Running job, no pointer, no receipt and no head") { ClickHouseFixture { fixture =>
-    val w = world(fixture)
+  private val leaseWindow = 6000L
+  private def expiring(w: World, claim: Claim): Long = {
+    val job = jobOf(w.storage, claim.jobId)
+    w.storage.writing { view =>
+      val end = view.stamp + leaseWindow
+      JobRows.put(view, job.copy(until = Some(ClickHouseJobTimes.fromMillis(end))))
+      end
+    }
+  }
+  private def serverNow(fixture: ClickHouseFixture): Long = fixture.db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp").head.whole("stamp")
+
+  test("the sealed install probe refuses a lease that expired after opening without submitting a switch block") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val w = new World(fixture, engine, fixture.limits, Engines.Units)
     val claim = w.claimed()
     val rows = w.staged(claim)
     val attempt = prepared(w, claim, 1, omit = false)
-    val job = jobOf(w.storage, claim.jobId)
-    val lease = 6000L
-    w.storage.writing(view => JobRows.put(view, job.copy(until = Some(ClickHouseJobTimes.fromMillis(view.stamp + lease)))))
     val before = seen(w.other, claim, attempt.key.candidate)
+    val end = expiring(w, claim)
+    w.switchOpened = view => {
+      assert(view.stamp < end, "the switch opened while the lease was valid")
+      Thread.sleep(leaseWindow + 1000L)
+      assert(serverNow(fixture) > end, "the lease ended on the server before probing")
+    }
+    val sent = wire.requests.size
+    val answer = tried(w.switching.complete(claim, rows, attempt))
+    val submitted = wire.requests.drop(sent).count(ClickHouseFixture.named(_) == "block")
+    assertEquals((answer, submitted), (Left(StorageFailureClass.ConflictWithWriter), 0))
+    assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+  }}
+
+  test("a lease that ends after the install probe leaves nothing of the attempt: the server rejects the switch block, the entry answers false, and a fresh handle sees a Running job, no pointer, no receipt and no head") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val w = new World(fixture, engine, fixture.limits, Engines.Units)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val before = seen(w.other, claim, attempt.key.candidate)
+    val end = expiring(w, claim)
     val reached = new java.util.concurrent.atomic.AtomicBoolean(false)
-    w.gate.inside = name => if (name == Units.PublishSwitch) { reached.set(true); Thread.sleep(lease + 1000L) }
+    w.switchOpened = view => assert(view.stamp < end, "the switch's unit was opened with the lease valid")
+    w.switchReturning = () => {
+      assert(serverNow(fixture) < end, "the switch decided while the lease was valid")
+      reached.set(true)
+      Thread.sleep(leaseWindow + 1000L)
+      assert(serverNow(fixture) > end, "the lease ended on the server before commit")
+    }
+    val sent = wire.requests.size
     assertEquals(tried(w.switching.complete(claim, rows, attempt)), Right(false))
-    assert(reached.get, "the switch's unit was opened with the lease valid")
+    assert(reached.get, "the switch returned from its work before the commit fence")
+    assertEquals(wire.requests.drop(sent).count(ClickHouseFixture.named(_) == "block"), 1)
     assertEquals(seen(w.other, claim, attempt.key.candidate), before)
   }}
 
