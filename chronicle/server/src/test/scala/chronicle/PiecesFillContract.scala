@@ -25,7 +25,11 @@ private[chronicle] object PiecesFillFixture {
     var refuseLeaf=false
     var installFailure=Option.empty[StorageFailure]
     var measureReads=false
-    var observations=0
+    private var observed=0
+    private var failedFinish=Option.empty[StorageFailure]
+    private var recovered=Vector.empty[StorageFailure]
+    def observations: Int = observed
+    def observationsOf(failure: StorageFailure): Int = recovered.count(_ eq failure)
     val readPages=scala.collection.mutable.ArrayBuffer.empty[(Int,Int)]
     val segmentPages=scala.collection.mutable.ArrayBuffer.empty[Int]
 
@@ -74,11 +78,17 @@ private[chronicle] object PiecesFillFixture {
     def lane(real: PiecesFill.Lane): PiecesFill.Lane = new PiecesFill.Lane {
       def read[A](work: PiecesFill.Entrance => A): A = measure(trace => real.read(scope => work(scope.copy(reader=trace(scope.reader)))))
       def observe(key: PiecesPreparationJournal.Key,attempt: Int): PiecesFill.Observed = {
-        observations+=1
-        real.observe(key,attempt)
+        val answer=real.observe(key,attempt)
+        observed+=1
+        failedFinish.foreach(failure => recovered :+= failure)
+        answer
       }
       def unit[A](work: PiecesFill.Scope => A): A = write[A](real.unit[A])(work)
-      def finish[A](work: PiecesFill.Scope => A): A = write[A](real.finish[A])(work)
+      def finish[A](work: PiecesFill.Scope => A): A = {
+        failedFinish=None
+        try write[A](real.finish[A])(work)
+        catch { case failure: StorageFailure => failedFinish=Some(failure); throw failure }
+      }
     }
   }
 }
@@ -143,6 +153,7 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
         } else f.traceCarry(trace)(f.archive.publishProblems(child,offered))
       }.handleErrorWith { failure => IO {
         assertEquals(StorageFailure.classOf(failure),Some(StorageFailureClass.ConflictWithWriter))
+        munit.Assertions.assert(ProductCall.switchRace(failure))
         assertEquals(f.job(child.jobId),JobState.Running)
         assertEquals(f.attemptsUsed(child.jobId),paid)
         assertEquals(line.key,parent)
@@ -378,13 +389,15 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
       var events=0
+      val supplied=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("commit answer lost"))
       hooks.committed=() => if(head(f,filled.session).nonEmpty) {
         events+=1
-        throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("commit answer lost"))
+        throw supplied
       }
       val outcome=ProductCall.returned[Outcome](run => f.withFill(hooks)(run()))(f.fill(filled.session,Limit)) {
         assertEquals(events,1)
         assertEquals(hooks.observations,1)
+        assertEquals(hooks.observationsOf(supplied),1)
       }
       assertEquals(outcome,Installed)
       assertEquals(unchanged(f,filled)(f.fill(filled.session,Limit)),AlreadyInstalled)

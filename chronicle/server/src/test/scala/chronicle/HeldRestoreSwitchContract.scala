@@ -282,6 +282,7 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     if(heldFirst) {
       var held=Option.empty[Receipt]; trace.committed=() => if(trace.sealedVersion && held.isEmpty) held=Some(p.switch.install(p.h))
       val error=intercept[StorageFailure](contest(p.f,p.a,trace,c)); assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
+      assert(ProductCall.switchRace(error))
       assertEquals(p.head,held.map(_.head)); assert(held.nonEmpty); assertEquals(p.f.archive.session(Owner,p.id).view.generationId,Some(p.h.row.seal.binding.source.generation))
       assertEquals(p.f.transitionJob(c.jobId).state,chronicle.api.JobState.Running)
       assert(p.a.publishProblems(c,rows(c,2,direction)))
