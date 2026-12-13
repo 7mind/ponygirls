@@ -1,0 +1,233 @@
+package chronicle
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import java.util.UUID
+import scala.collection.mutable.ListBuffer
+import ponygirls.retrieval.*
+import HeldSearchVerify.*
+import HeldSearchVerify.Result.*
+import HeldRestorePreparation.Outcome
+import PiecesPreparationContract.{Fixture as PublicationFixture,Owner,claim,request,rows}
+
+private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
+  protected val config=PiecesCarryFixture.config
+  protected val next=config.copy(embedding=config.embedding.copy(revision="held-verify-other-space"))
+  protected val components=List(3d,4d,0d)
+  protected def verifyLane(a: SessionArchive): HeldSearchVerify.Lane
+  protected def switchLane(a: SessionArchive): HeldRestoreSwitch.Lane
+  protected def dropPosting(a: SessionArchive,id: UUID): Unit
+  protected def changeIndex(a: SessionArchive,receipt: HeldRestoreJournal.Receipt,damage: String): Unit
+  protected def beforeProof(a: SessionArchive,generation: UUID,count: Int): Unit
+  protected def legacyState(a: SessionArchive,generation: UUID): Any
+
+  protected def prepared(lane: HeldRestoreSwitch.Lane,id: UUID): Outcome.Prepared =
+    HeldSearchVerifyContract.prepare(lane,id,8) match {
+      case p: Outcome.Prepared => p
+      case other => fail(s"preparation refused: ${other.getClass.getSimpleName}")
+    }
+
+  protected final case class Plant(f: PublicationFixture,a: SessionArchive,id: UUID,job: Claim,lane: HeldRestoreSwitch.Lane,h: Outcome.Prepared,first: Option[UUID]) {
+    def install(): HeldRestoreJournal.Receipt = new HeldRestoreSwitch(lane).install(h)
+    def piece: UUID = first.get
+    def unchanged: Any = {
+      val source=lane.read(id,None)(v => (v.source.subject(),v.source.checkpoint(),v.journal.current,v.index.manifestHead(id.toString),
+        v.index.incarnation(id.toString),v.index.collectionCheckpoint,v.index.stageStatus(h.token.stage)))
+      val key=PiecesPreparationJournal.Key(id,h.row.seal.binding.source.generation)
+      val joined=f.readTransition((j,i,heads,drafts) => (j.history(key),i.manifestRecords(None,8),heads.manifestRecords(None,8),heads.collectionCheckpoint,drafts))
+      (source,joined,f.archive.session(Owner,id),f.transitionJob(job.jobId),legacyState(a,key.candidate))
+    }
+  }
+  protected def plant(form: SpaceForm,n: Int,off: Boolean)(work: Plant => Unit): Unit=backend.use(config,form) { f =>
+    val id=f.archive.ingest(Owner,request(n,None,0)).sessionId; val c=claim(f,config)
+    assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,components))))
+    val generation=f.archive.session(Owner,id).view.generationId.get
+    beforeProof(f.archive,generation,n)
+    val first=f.legacy(id,PiecesPreparationContract.Marker).headOption.map(_._2)
+    val newer=f.archive.ingest(Owner,request(n+1,Some(c.snapshot.source),1))
+    assertEquals(newer.sessionId,id)
+    val a=f.startTransitionProfile(next)._1; if(off) f.indexing(false)
+    val l=switchLane(a); work(Plant(f,a,id,c,l,prepared(l,id),first))
+  }
+
+  protected def run(a: SessionArchive,pause: IO[Unit] = IO.unit,selected: HeldSearchVerify.Lane => HeldSearchVerify.Lane = identity): (Boolean,List[Finding]) = {
+    val found=ListBuffer.empty[Finding]
+    val clean=new HeldSearchVerify(selected(verifyLane(a)),pause,2).run(f => { found+=f; () }).unsafeRunSync()
+    (clean,found.toList)
+  }
+  protected def only(a: SessionArchive,id: UUID,count: Int,result: Result): Unit =
+    assertEquals(run(a),(result==HeldInstalled || result==OrdinaryInstalled,List(Finding(Address.Publication(id.toString,None,Some(count)),result))))
+
+  for((form,n) <- List(SpaceForm.Piece -> 0,SpaceForm.Piece -> 4,SpaceForm.Text -> 4)) test(s"restores $form/$n under another space and verifies across live policy and deployment changes") {
+    plant(form,n,true) { p =>
+      p.install()
+      val before=p.unchanged
+      only(p.a,p.id,n,HeldInstalled)
+      assertEquals(p.unchanged,before)
+      p.f.indexing(true)
+      only(p.a,p.id,n,HeldInstalled)
+      val a=p.f.startTransitionProfile(config)._1
+      only(a,p.id,n,HeldInstalled)
+    }
+  }
+
+  test("the carried legacy sequence is verified by logical slots and not by generation prefix") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val line=new PiecesCarryFixture.Line(f,config,components,Vector(4,6),true)
+      val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
+      val child=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,6,Vector.empty,Vector.empty))))
+      val a=f.startTransitionProfile(next)._1; val l=switchLane(a); val receipt=new HeldRestoreSwitch(l).install(prepared(l,line.session))
+      only(a,line.session,6,HeldInstalled)
+      changeIndex(a,receipt,"component")
+      assertEquals(run(a)._2,List(Finding(Address.Publication(line.session.toString,Some(0),Some(6)),IndexContent)))
+    }
+  }
+
+  test("a stable Chronicle omission, a missing publication and an orphan are separate facts") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      def publish(n: Int): UUID = {
+        val id=f.archive.ingest(Owner,request(n,None,0)).sessionId
+        val c=claim(f,config); assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,components)))); id
+      }
+      val omitted=publish(3); assertEquals(f.fill(omitted,0),PiecesFill.Outcome.NotIndexed(PiecesPreparationJournal.Reason.Count))
+      val missing=publish(2); val ordinary=publish(4)
+      assertEquals(f.fill(ordinary,100),PiecesFill.Outcome.Installed)
+      val orphan=UUID.randomUUID(); val tomb=f.archive.ingest(Owner,request(0,None,0)).sessionId; f.purgeFilled(tomb)
+      f.verifyWrite { (pieces,_) =>
+        HeadDualWrite.install(pieces,Owner,orphan,1,request(1,None,0),None)
+        HeadDualWrite.install(pieces,Owner,tomb,1,request(1,None,0),None)
+      }
+      val (clean,observed)=run(f.archive)
+      assert(!clean)
+      assertEquals(observed.map {
+        case Finding(Address.Publication(id,_,_),result) => id -> result
+        case other => fail(s"unexpected address: ${other.address}")
+      }.toSet,Set(omitted.toString -> OrdinaryOmission(PiecesPreparationJournal.Reason.Count),missing.toString -> Missing,
+        ordinary.toString -> OrdinaryInstalled,orphan.toString -> Orphan,tomb.toString -> Unexpected))
+      f.verifyWrite { (pieces,_) =>
+        val source=omitted.toString; val life=pieces.incarnation(source)
+        if(life.live) { PiecesPurge.detach(pieces,source); () }
+        else { pieces.createIncarnation(source,life)(true); () }
+      }
+      assert(run(f.archive)._2.exists(f => f.address==Address.Publication(omitted.toString,None,Some(3)) && f.result==StaleInstallation))
+      f.verifyWrite((pieces,_) => HeadDualWrite.install(pieces,Owner,omitted,1,request(1,None,0),None))
+      assert(run(f.archive)._2.exists(f => f.address==Address.Publication(omitted.toString,None,Some(3)) && f.result==Unexpected))
+    }
+  }
+
+  test("a held proof omission is reported until its authority moves") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val id=f.archive.ingest(Owner,request(3,None,0)).sessionId; val c=claim(f,config)
+      assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,components))))
+      val piece=f.legacy(id,PiecesPreparationContract.Marker).head._2
+      val generation=f.archive.session(Owner,id).view.generationId.get
+      val a=f.startTransitionProfile(next)._1; dropPosting(a,piece)
+      val l=switchLane(a)
+      assertEquals(HeldSearchVerifyContract.prepare(l,id,8),Outcome.Omitted(id,generation,HeldPiecesProof.Reason.Posting))
+      only(a,id,3,HeldOmission(HeldPiecesProof.Reason.Posting))
+      f.indexing(false)
+      only(a,id,3,CheckpointMoved)
+    }
+  }
+
+  test("a missing legacy posting does not become a NULL tie and is not repaired") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      val piece=p.piece; p.install(); dropPosting(p.a,piece)
+      val before=p.unchanged; val (clean,findings)=run(p.a)
+      assert(!clean)
+      assert(findings.exists(_.result==Legacy(HeldPiecesProof.Reason.Posting)))
+      assertEquals(p.unchanged,before)
+    }
+  }
+
+  for((damage,wanted) <- List("attributes" -> IndexAttributes,"header" -> IndexHeader,"component" -> IndexContent,"tie" -> IndexContent,"missing-slot" -> IndexIncomplete)) {
+    test(s"changed installed $damage is not excused by the recorded digest") {
+      plant(SpaceForm.Piece,if(damage=="attributes") 0 else 4,false) { p =>
+        val installed=p.install(); changeIndex(p.a,installed,damage)
+        val before=p.unchanged; val (clean,findings)=run(p.a)
+        assert(!clean); assertEquals(findings.map(_.result),List(wanted))
+        assertEquals(p.unchanged,before)
+      }
+    }
+  }
+
+  test("a purge between content pages is movement") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      p.install(); var purged=false
+      val observed=run(p.a,selected=real => new Lane {
+        def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = {
+          val result=real.read(step)(work)
+          if(step==Step.Content && !purged) { purged=true; p.f.purgeFilled(p.id) }
+          result
+        }
+      })
+      assert(purged); assert(!observed._1); assertEquals(observed._2.map(_.result),List(Moved))
+    }
+  }
+
+  test("a new published generation between pages is movement, not damage to the old one") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      p.install(); var published=false
+      val observed=run(p.a,selected=real => new Lane {
+        def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = {
+          val result=real.read(step)(work)
+          if(step==Step.Content && !published) {
+            val nextJob=p.a.claim(Set(next.profile),ClaimScope.Owner(Owner),300).get
+            assert(p.a.publishProblems(nextJob,rows(nextJob,2,components)))
+            published=true
+          }
+          result
+        }
+      })
+      assert(published); assert(!observed._1); assertEquals(observed._2.map(_.result),List(Moved))
+    }
+  }
+
+  test("a purge at the second look cannot certify a formerly installed publication") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      p.install(); var purged=false
+      val observed=run(p.a,IO { if(!purged) { purged=true; p.f.purgeFilled(p.id) } })
+      assert(purged); assert(!observed._1); assertEquals(observed._2.map(_.result),List(Moved))
+    }
+  }
+
+  test("a committed switch with a lost reply is verified by fresh observation") {
+    plant(SpaceForm.Piece,4,true) { p =>
+      val failure=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost switch reply"))
+      val lost=new HeldRestoreSwitch.Lane {
+        def preparation=p.lane.preparation
+        def read[A](id: UUID,ended: Option[String])(work: HeldRestoreSwitch.Read => A): A=p.lane.read(id,ended)(work)
+        def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = { p.lane.write(id)(work); throw failure }
+      }
+      new HeldRestoreSwitch(lost).install(p.h)
+      only(p.a,p.id,4,HeldInstalled)
+    }
+  }
+
+  test("an inventory page over the fixture budget leaves the unseen tail unproved") {
+    plant(SpaceForm.Text,4,true) { p =>
+      p.install()
+      val observed=run(p.a,selected=real => new Lane {
+        def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = real.read(step) { at =>
+          // A test budget of zero pairs; use the real adapter's page rather than a prewritten finding.
+          if(step==Step.ManifestSeek && at.index.manifestRecords(None,1).exists(_.description.attributes.nonEmpty))
+            throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+          work(at)
+        }
+      })
+      assertEquals(observed,(false,List(Finding(Address.Manifest(None),Unproved(Step.ManifestSeek,
+        Failure.Port("unavailable",Some(UnavailableReason.CapacityExceeded)))))))
+    }
+  }
+}
+
+private[chronicle] object HeldSearchVerifyContract {
+  def prepare(lane: HeldRestoreSwitch.Lane,id: UUID,rows: Int): Outcome = {
+    val writer=new HeldRestoreWriter(lane.preparation)
+    var result=writer.open(id); var steps=0
+    while(result.isInstanceOf[Outcome.More] && steps<RetrievalUnit.MaxManifestPieces.toLong*4+100) {
+      result=writer.advance(result.asInstanceOf[Outcome.More].cursor,rows); steps+=1
+    }
+    result
+  }
+}
