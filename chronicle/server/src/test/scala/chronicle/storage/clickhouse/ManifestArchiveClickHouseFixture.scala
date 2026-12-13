@@ -40,7 +40,7 @@ private[clickhouse] final class ManifestArchiveClickHouseFixture(owned: ClickHou
     def passages(reader: String, id: UUID, offset: Int, limit: Int, view: Option[ContentView]) = storage.passages(reader, id, offset, limit, view)
     def passageSpans(reader: String, id: UUID, passage: UUID, offset: Int, limit: Int, view: Option[ContentView]) =
       storage.passageSpans(reader, id, passage, offset, limit, view)
-    def locateMessage(reader: String, id: UUID, view: Option[ContentView], message: String) = storage.locateMessage(reader, id, view, message)
+    def locateMessage(reader: String, id: UUID, view: ContentView, message: String) = storage.locateMessage(reader, id, view, message)
     def statuses(reader: String, offset: Int, limit: Int, budget: ReadBudget) = storage.statuses(reader, offset, limit, budget)
     def readMessageContext(reader: String, id: UUID, view: ContentView, anchor: Span, before: Int, after: Int, budget: ReadBudget) =
       storage.readMessageContext(reader, id, view, anchor, before, after, budget)
