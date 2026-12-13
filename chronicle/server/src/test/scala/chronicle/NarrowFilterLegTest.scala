@@ -261,10 +261,16 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   private val ofSession=Set("ch_sources","ch_revision_info","ch_generations","ch_lineage_tags","ch_generation_tags","ch_users","ch_members","ponygirls_indexing_preferences","ch_owner_targets","ch_jobs")
   /** The conditions by which a lookup names the row of the outer side that it is asked for, as a plan writes them:
     * a column of the table, with its alias or without, equal to a column of another row. Of a reference the
-    * chunk's id; of a vector the owner and the text's key, both members of the vectors' key. */
-  private val byChunk="""\((\w+\.)?chunk = \w+\.id\)""".r
-  private val byOwner="""\((\w+\.)?owner = \w+\.owner\)""".r
-  private val byTextKey="""\((\w+\.)?text_key = \w+\.text_key\)""".r
+    * chunk's id; of a vector the owner and the text's key, both members of the vectors' key. An equality is the
+    * same condition whichever of its sides is written first, and a plan writes the two sides as the statement
+    * has them where it filters a scan of the table, and the index's column first where it reads an index: each
+    * condition is read in either order of its sides ([[equated]]), the same two columns and nothing else. */
+  private val byChunk=equated("chunk","id")
+  private val byOwner=equated("owner","owner")
+  private val byTextKey=equated("text_key","text_key")
+  /** The equality of the table's column `own`, with its alias or without, and the column `outer` of another row,
+    * as a plan writes it, in either order of the two sides. */
+  private def equated(own: String,outer: String): scala.util.matching.Regex = raw"""\(((\w+\.)?$own = \w+\.$outer|\w+\.$outer = (\w+\.)?$own)\)""".r
   /** A scan of `table` in the plan of a leg, read as the lookup of a row: `scan`, its kind; `conditions`, what it
     * applies, wherever the plan states it (an index's condition, a recheck's, a filter; of a bitmap's heap scan
     * also the conditions of the index scans below it); `top`, the kind of the lookup's topmost node, and `asked`,
