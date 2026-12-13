@@ -215,9 +215,9 @@ final class RuntimeMemorySuite extends RuntimeContract(MemoryLeg)
   * columns of earlier schemas, which are written and read with SQL.
   */
 final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
-  private def serviceLedger(db: JdbcDatabase) = db.transaction(c => Jdbc.rows(c,
+  private def serviceLedger(c: java.sql.Connection) = Jdbc.rows(c,
     "SELECT version,name,checksum,applied_at FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(
-      r => (r.getInt(1),r.getString(2),r.getString(3),r.getTimestamp(4).toInstant)))
+      r => (r.getInt(1),r.getString(2),r.getString(3),r.getTimestamp(4).toInstant))
 
   test("a started predecessor keeps its payload and metadata after upgrade but cannot start again") {
     BackendFixture.deployment(true).use { deployment =>
@@ -229,7 +229,7 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
         def migrate() = migrateOld
         def initialize(work: RootBindingUnit => Unit) = stores.binding.initialize(work)
       ),_ => IO.unit)
-      def ledger = JdbcDatabase.resource(config.database).use(serviceLedger)
+      def ledger = JdbcDatabase.resource(config.database).use(_.transaction(serviceLedger))
       val path = "prior.txt"
       val bytes = Exact.utf8("unchanged by the service migration")
       val sha = SecretCodec.sha256(bytes)
@@ -269,7 +269,7 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
 
   test("production plugin graph acquires, migrates, reopens same physical root and releases claim") {
     BackendFixture.configuration.use { (config,token,_) =>
-      def initialize = Main.resources(config).use(services => serviceLedger(services.postgresDiagnostics.get.database))
+      def initialize = Main.resources(config).use(_.postgresDiagnostics.get.database.transaction(serviceLedger))
       for
         first <- initialize
         repeated <- initialize
@@ -323,7 +323,7 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
         _ <- Main.resources(config).use { services => for
           current <- services.artifacts.info(identity,original._1.id)
           _ <- IO(assertEquals(current,original._1))
-          historical <- services.postgresDiagnostics.get.database.migrate("manure",PostgresRootBinding.preFenceMigrations).attempt
+          historical <- JdbcDatabase.resource(config.database).use(_.migrate("manure",PostgresRootBinding.preFenceMigrations)).attempt
           _ = assertEquals(historical,Left(RuntimeFailure("migration-history-mismatch")))
           _ <- services.postgresDiagnostics.get.database.transaction { c =>
             assertEquals(ledger(c),original._3)
