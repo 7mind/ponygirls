@@ -86,9 +86,9 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     val w = world(f)
     val (key, _) = w.root(EnvelopePieces + 1)
     val legacy = w.storage.session(Owner, key.session)
-    val refused = new IllegalStateException("injected finish fault")
+    val refused = StorageFailure(StorageFailureClass.Fault, None, new IllegalStateException("injected finish fault"))
     w.gate.inside = name => if (name == ClickHousePiecesFill.Finish) throw refused
-    assert(intercept[IllegalStateException](w.fill(key, w.storage, EnvelopePieces)) eq refused)
+    assert(raised(w.fill(key, w.storage, EnvelopePieces)) eq refused)
     val pending = w.seen(key)
     assertEquals(pending.history.last.reason, Some(Reason.Count))
     assertEquals(pending.history.last.receipt, None)

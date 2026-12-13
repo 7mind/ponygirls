@@ -52,6 +52,7 @@ object ClickHousePiecesFillMeasurement {
     require(payload.nonEmpty && vectors.nonEmpty)
     def report(label: String, scans: Vector[Sample]): Unit = {
       val heaviest = scans.maxBy(_.bytes)
+      require(heaviest.rows > 0 && heaviest.bytes > 0, s"missing physical counters for $label")
       val windows = scans.map { sample =>
         val params = sample.request.query.toMap
         params.get("param_fo").zip(params.get("param_uo")).mkString
