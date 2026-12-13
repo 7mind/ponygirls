@@ -4,7 +4,7 @@ import chronicle.{Check, Claim, Config, DomainError, GenerationRows, IndexPolicy
   SessionArchive, StagedPhase, StorageFailure, StorageFailureClass}
 import chronicle.api.{JobState, PassageFormat}
 import java.util.UUID
-import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable, Stage, WriteView}
+import ponygirls.clickhouse.{ClickHouseFailure, Columns, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable, Stage, WriteView}
 import scala.collection.mutable
 
 /** A part of a publication, as a case's place around its record is told it ([[UnitSeam.part]]): the ordinals of the
@@ -288,6 +288,25 @@ private[clickhouse] object Publication {
   type Consume = (WriteView, Landing) => Unit
   val Ordinary: Consume = (_, _) => ()
 
+  private val LeaseScanRows = 65536L
+  private val LeaseScanBytes = 32L * 1024 * 1024
+  private val LeaseMemoryBytes = 64L * 1024 * 1024
+  private val LeaseLimitCodes = Set(158, 241, 307)
+
+  /** The writer's fixed head binds the job; the server's clock is sampled when the install calls its by-name probe.
+    * This is not the final lease fence: the block still relies on the same lease at commit. */
+  private def liveLease(view: WriteView, job: StoredJob): Boolean = job.until.exists { until =>
+    val key = Job.key(job.id)
+    val statement = SnapshotQuery("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp FROM held_job " +
+      "WHERE key = {held_key:String} AND t1 = {held_until:Int64} LIMIT 1 " +
+      s"SETTINGS max_threads=1, max_rows_to_read=$LeaseScanRows, max_bytes_to_read=$LeaseScanBytes, max_memory_usage=$LeaseMemoryBytes, read_overflow_mode='throw'",
+      List(SnapshotTable("held_job", Job.name, key)), List("held_key" -> Parameter.Text(key), "held_until" -> Parameter.Whole(until)))
+    try view.select(statement)(_.whole("stamp")).exists(stamp => until > ClickHouseJobTimes.fromMillis(stamp))
+    catch { case failure: ClickHouseFailure if failure.exception.exists(LeaseLimitCodes) =>
+      throw DomainError("read-budget", "publication lease probe exceeds its native read envelope")
+    }
+  }
+
   def priorKeys(source: UUID, id: UUID): Vector[(String, String)] =
     Vector(Gen.name -> GenRow.key(source, id), PinRetirement.name -> PinRetirement.key(source, id))
 
@@ -343,7 +362,7 @@ private[clickhouse] object Publication {
         }
         accepted.foreach { publishingTicket =>
           // Before any legacy write: an index change that this unit takes up observes the state the switch decided from.
-          consume(view, Landing(claim, staging, row, published.map(_.generation), parent, () => standing.current.exists((held, _) => held == job)))
+          consume(view, Landing(claim, staging, row, published.map(_.generation), parent, () => liveLease(view, job)))
           if (publishingTicket.isEmpty) retirement.inline(view, generation)
           val version = parent.fold(0)(_.version + 1)
           parent match {
