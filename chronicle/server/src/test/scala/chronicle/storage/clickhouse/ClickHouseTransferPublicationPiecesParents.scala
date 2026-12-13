@@ -18,11 +18,10 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesParents {
   val archiveKinds = Set(Logical.Source, Logical.Revision, Logical.Origin, Logical.Message)
 
   def entrance(f: ClickHouseFixture, config: EngineConfig, declaration: ArchiveDeclaration, binding: chronicle.PostgresTransferFence.Bindings,
-    bounds: Bounds, parents: Vector[Record], jobs: Map[RevisionId, Record.Job], includeTags: Boolean): Resource[IO, StoreImport] = ClickHouseEngine.resource(config).map { engine =>
+    bounds: Bounds, parents: Vector[Record], jobs: Map[RevisionId, Record.Job]): Resource[IO, StoreImport] = ClickHouseEngine.resource(config).map { engine =>
     val physical = new Physical(f.db.direct, f.db.name, config.units)
     val real = Vector(new ClickHouseTransferRegistryImport(declaration, config, bounds), new Archive(parents),
-      new ClickHouseTransferPublicationPayload(config, bounds), new ClickHouseTransferPublicationPieces(declaration, config, bounds)) ++
-      Option.when(includeTags)(new ClickHouseTransferPublicationTags(config, bounds))
+      new ClickHouseTransferPublicationPayload(config, bounds), new ClickHouseTransferPublicationPieces(declaration, config, bounds))
     new ClickHouseTransfer(engine, physical, config, declaration, binding.placement, binding.accountKeyIdentity,
       binding.adoption, binding.policy, bounds, real :+ new Core(parents.filter(p => kinds(p.kind)), jobs))
   }

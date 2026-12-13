@@ -119,7 +119,7 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
           slice = got.copy(rows = got.rows - Logical.Job)
           parents = (ClickHouseTransferPublicationPiecesParents.kinds ++ ClickHouseTransferPublicationPiecesParents.archiveKinds).toVector.flatMap(slice.rows)
           enter = (of: ponygirls.clickhouse.EngineConfig) =>
-            ClickHouseTransferPublicationPiecesParents.entrance(f, of, declaration, binding, Wide, parents, jobs, includeTags = false)
+            ClickHouseTransferPublicationPiecesParents.entrance(f, of, declaration, binding, Wide, parents, jobs)
           pieces = slice.rows(Logical.Piece).collect { case p: Record.Piece => p }
           links = slice.rows(Logical.PieceLink).collect { case l: Record.PieceLink => l }
           equal = links.filter(l => l.origin == root.generationId.get && l.position < 2).sortBy(_.position)
