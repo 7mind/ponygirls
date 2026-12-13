@@ -288,7 +288,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       val prefix=at(h.id,l,Phase.Pairs); val p=new HeldRestoreWriter(l)
       assert(prefix.pairs.count>0 && prefix.pairs.count<h.pairs.size); assert(prefix.seek.exists(_.fixed.isEmpty))
       val pages=Vector.newBuilder[Vector[ProjectionAttribute]]
-      val replay=captured(lose(l,true)) { (name,args) => if(name=="appendDescription") pages+=args(2).asInstanceOf[Vector[ProjectionAttribute]] }
+      val replay=captured(loseAfterCommit(l)) { (name,args) => if(name=="appendDescription") pages+=args(2).asInstanceOf[Vector[ProjectionAttribute]] }
       val worker=new HeldRestoreWriter(replay); val committed=worker.advance(Cursor.Preparing(prefix.cursor),3)
       val offered=pages.result(); assertEquals(offered,Vector.fill(2)(h.pairs.drop(prefix.pairs.count)))
       val last=saved(l,h.id).get; assertEquals(last.pairs.count,h.pairs.size)
