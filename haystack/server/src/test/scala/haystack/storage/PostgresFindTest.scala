@@ -189,7 +189,7 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
           assertEquals(approximate(statements), Vector.empty, "the statements of the index's approximate path")
           val beside = chunks(control).filter(sql => approximate(Vector(sql)).isEmpty)
           val (shared, own) = chunks(statements).partition(beside.contains)
-          assertEquals(own.size, approximate(control).count(_ == "index"), "the statements through the index's chunks that the control does not send beside its path: the ranked page, one as the control's page over the vector index is one")
+          assertEquals(own.size, 1, "the statements through the index's chunks that the control does not send beside its path: a read by meaning sends one ranked page")
           assertEquals(shared.toSet, beside.toSet, "the statements through the index's chunks beside the ranked page: those the control sends beside its path")
         }
       }
