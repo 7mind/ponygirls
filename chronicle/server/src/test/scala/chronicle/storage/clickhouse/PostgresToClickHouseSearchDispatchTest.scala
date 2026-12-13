@@ -66,7 +66,7 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
       rows <- source.exporting(wide)(view => search.traverse(k => drain(None, view.page(k, _)).map(k -> _)).map(_.toMap))
     } yield Pair.Slice(source, seal, Reservation(r.frozen, seal.root), rows)
   }
-  private def typed[A](io: IO[A], code: Refusal): IO[TransferFailure] = io.attempt.map {
+  private def typed[A](io: => IO[A], code: Refusal): IO[TransferFailure] = IO.defer(io).attempt.map {
     case Left(e: TransferFailure) => assertEquals(e.code, code); e
     case Left(e) => throw e
     case Right(_) => fail(s"expected $code")
