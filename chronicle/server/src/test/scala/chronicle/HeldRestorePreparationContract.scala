@@ -55,20 +55,36 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
   protected def abortPreparationBeforeSubmit[A](a: SessionArchive,real: HeldRestoreWork.Lane,id: UUID,proofWrite: Boolean)
     (action: HeldRestoreWork.Scope => A)(simulated: => StorageFailure): Nothing =
     real.unit[Nothing](id,proofWrite) { s => action(s); throw simulated }
-  private def loseBeforeSubmit(a: SessionArchive,real: HeldRestoreWork.Lane): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
-    var fault=true
+  private final class LoseBeforeSubmit(a: SessionArchive,real: HeldRestoreWork.Lane,afterAbort: UUID => Unit = _ => ()) extends HeldRestoreWork.Lane {
+    private var completed=0
+    private var requests=0
+    private var observations=0
+    private var aborted=false
     def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A =
-      if(!fault) real.unit(id,writing)(action)
+      if(aborted) real.unit(id,writing) { s => observations+=1; action(s) }
       else {
-        lazy val supplied=unknown
+        val supplied=unknown
         val error=intercept[StorageFailure] {
           abortPreparationBeforeSubmit(a,real,id,writing) { s =>
-            val answer=action(s); fault=false; answer
-          }(supplied)
+            val answer=action(s); completed+=1; answer
+          } {
+            // Apply the step in its open unit before asking for the failure that aborts submission.
+            requests+=1
+            assertEquals(completed,1)
+            supplied
+          }
         }
         assert(error eq supplied)
+        afterAbort(id)
+        aborted=true
         throw error
       }
+
+    def assertRecovered(): Unit = {
+      assertEquals(completed,1)
+      assertEquals(requests,1)
+      assertEquals(observations,1)
+    }
   }
   private def loseAfterCommit(real: HeldRestoreWork.Lane,after: () => Unit=() => (),supplied: => StorageFailure=unknown): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
     var fault=true
@@ -156,12 +172,17 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       while(out.isInstanceOf[Outcome.More] && i<200) {
         val cursor=out.asInstanceOf[Outcome.More].cursor
         val prev=saved(real,h.id)
-        val worker=cursor match {
-          case _: Cursor.Proof => p
-          case Cursor.Target(b) if b.fence.incarnation.live => p
-          case _ => new HeldRestoreWriter(if(commit) loseAfterCommit(real) else loseBeforeSubmit(a,real))
+        out=cursor match {
+          case _: Cursor.Proof => p.advance(cursor,128)
+          case Cursor.Target(b) if b.fence.incarnation.live => p.advance(cursor,128)
+          case _ if commit => new HeldRestoreWriter(loseAfterCommit(real)).advance(cursor,128)
+          case _ =>
+            val fault=new LoseBeforeSubmit(a,real)
+            val answer=new HeldRestoreWriter(fault).advance(cursor,128)
+            fault.assertRecovered()
+            answer
         }
-        out=worker.advance(cursor,128); i+=1
+        i+=1
         val r=saved(real,h.id)
         sawLast ||= r.exists(x => x.pairs.count==h.pairs.size && x.phase==Phase.Pairs)
         partial ||= r.exists(_.verification.exists(v => v.checked>0 && !v.sealedVersion))
@@ -204,28 +225,16 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       case "different" => h.pairs.updated(0,SessionProjection.Keys.publishedBranch.pair("other"))
       case _ => h.pairs.take(1)
     }
-    val failed=unknown; var inject=true; var competed=false
-    val fault=new HeldRestoreWork.Lane {
-      def unit[A](id: UUID,writing: Boolean)(work: HeldRestoreWork.Scope => A): A = if(!inject) l.unit(id,writing)(work) else {
-        inject=false
-        var written=false
-        val error=intercept[StorageFailure] {
-          abortPreparationBeforeSubmit(a,l,id,writing) { s =>
-            val answer=work(s); written=true; answer
-          }(failed)
-        }
-        assert(written)
-        assert(error eq failed)
-        assertEquals(saved(l,id),Some(before))
-        f.verifyWrite { (i,_) =>
-          val token=i.beginDescription(DescriptionSpec(target.source,target.incarnation,DescriptionTarget.Install(target.version,target.expected,target.owners),
-            target.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),h.pairs.size))
-          assertEquals(token,target.description); assertEquals(i.appendDescription(token,0,offer),offer.size)
-        }
-        competed=true
-        throw error
+    var competed=false
+    val fault=new LoseBeforeSubmit(a,l,id => {
+      assertEquals(saved(l,id),Some(before))
+      f.verifyWrite { (i,_) =>
+        val token=i.beginDescription(DescriptionSpec(target.source,target.incarnation,DescriptionTarget.Install(target.version,target.expected,target.owners),
+          target.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),h.pairs.size))
+        assertEquals(token,target.description); assertEquals(i.appendDescription(token,0,offer),offer.size)
       }
-    }
+      competed=true
+    })
     def resume()=new HeldRestoreWriter(fault).advance(Cursor.Preparing(before.cursor),1)
     if(kind=="identical") { assert(resume().isInstanceOf[Outcome.More]); assertEquals(saved(l,h.id).get.pairs.count,h.pairs.size) }
     else {
@@ -234,6 +243,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       assertEquals(saved(l,h.id),Some(before))
     }
     assert(competed)
+    fault.assertRecovered()
   })}
   /** Install a supported historical state, then lend a storage-only substitution and its undo. */
   protected def changeHeldLeaf(a: SessionArchive,id: UUID): () => (() => Unit)

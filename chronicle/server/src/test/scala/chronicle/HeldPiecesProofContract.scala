@@ -40,14 +40,21 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   private final class AbortedProof(a: SessionArchive,real: HeldPiecesWork.Store,simulated: () => StorageFailure) extends HeldPiecesWork.Store {
     private var writes=0
     private var observations=0
+    private var requests=0
     private var injected=Option.empty[StorageFailure]
 
     def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A =
       if(writing) {
+        val supplied=simulated()
         try abortProofBeforeSubmit(a,real,id) { v =>
           val answer=action(v); writes+=1; answer
-        }(simulated())
-        catch { case e: StorageFailure if e.failureClass==StorageFailureClass.OutcomeUnknown || e.failureClass==StorageFailureClass.Unavailable =>
+        } {
+          // Complete the checkpoint action in the open unit before asking for the pre-submit failure.
+          requests+=1
+          assertEquals(writes,1)
+          supplied
+        } catch { case e: StorageFailure =>
+          assert(e eq supplied)
           injected=Some(e); throw e
         }
       } else {
@@ -57,9 +64,10 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
       }
 
     def assertRollback(work: => Any): Unit = {
-      writes=0; observations=0; injected=None
+      writes=0; observations=0; requests=0; injected=None
       val retry=intercept[StorageFailure](work)
       assertEquals(writes,1)
+      assertEquals(requests,1)
       assertEquals(observations,1)
       assertEquals(retry.failureClass,StorageFailureClass.ConflictWithWriter)
       assert(injected.exists(retry.origin eq _))
