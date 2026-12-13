@@ -442,6 +442,16 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     }
   }
 
+  test("an unactivated lineage root whose search rows carry the NULL ordinals of a release before 028 closes: the flat ordinal rule applies") {
+    unactivated(superseded = false) { (f,h) =>
+      // That release wrote a root's search rows without the slot a lineage release stores: the existing flat case above
+      // ("the NULLs of an interrupted upgrade") and PostgresHeldPiecesProofTest (`ties`, the unactivated root's NULL ordinal)
+      // plant it the same way. A versioned rule would refuse every such row InvalidPosting.
+      assert(f.db.transaction(c => Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=NULL WHERE generation=?",h.lineage)) > 0)
+      assertEquals(verdict(f.db),Right(()),observed)
+    }
+  }
+
   test("the lineage seek, the interval read and the search page are index range scans at early, late and final cuts") {
     owned { f =>
       f.db.initialize()
