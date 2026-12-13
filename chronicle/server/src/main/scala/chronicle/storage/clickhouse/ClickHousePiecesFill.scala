@@ -76,8 +76,12 @@ private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage,
     }
   }
 
-  // The neutral switch calls recheck after comparing authority and before the first index mutation.
-  // Re-open the exact Fill plan and consume the same native pages, on this writer's own snapshot.
+  // The neutral switch calls recheck after comparing authority and before the first index mutation. On this writer's own
+  // snapshot it reads the WHOLE target through the native reader, once for each plan: the Fill plan that preparation
+  // read, and the Published plan that the published reader will use once the pin has landed. A fact either reader
+  // rejects (an interval, a duplicate id, a vector, a claim) is the reader's own refusal, and `readableLayout` makes it
+  // Stale. There is no window: a target that one read cannot take (more than the reader's page of slots, or its byte and
+  // row guards) is refused whole by the reader's typed `read-budget`, with no pin, no receipt and the seal kept.
   private def finishReader(reader: PublicationPieces): PublicationPieces = new PublicationPieces {
     import PublicationPieces.*
     export reader.{facts, pieces, plan, tags, vectorForm}
@@ -86,44 +90,19 @@ private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage,
     def recheck(expected: Plan): Unit = readableLayout {
       val current = reader.plan(expected.target)
       if (current != expected) stale()
-      val limit = PiecesPreparation.WorkingRows
-      requireIntervals(reader, current, limit)
-      var first = 0
-      while (first < current.count) {
-        val count = limit.min(current.count - first)
-        reader.pieces(current, first, count, Selection.Whole)
-        first += count
+      val published = expected.target match {
+        case PublicationPieces.Target.Fill(source, generation) => reader.plan(PublicationPieces.Target.Published(source, generation))
+        case _ => stale()
       }
+      // Flat storage has no intervals (the reader answers None): this fill installs native lineages only.
+      if (reader.fillSegments(current, None, 1).isEmpty) stale()
+      Vector(current, published).foreach(plan => reader.pieces(plan, 0, plan.count.max(1), Selection.Whole))
       var next = Option.empty[String]
       var more = true
       while (more) {
-        next = reader.tags(current, next, limit).next
+        next = reader.tags(current, next, PiecesPreparation.WorkingRows).next
         more = next.nonEmpty
       }
-    }
-  }
-
-  // Compare coverage across pages. The reader decodes each interval; the extra entry keeps an equal
-  // upper bound from being hidden by the next page's exclusive seek.
-  private def requireIntervals(reader: PublicationPieces, plan: PublicationPieces.Plan, limit: Int): Unit = {
-    import ClickHousePublicationPiecesRows.density
-    val count = plan.count.toLong
-    var end = 0L
-    var after = Option.empty[Long]
-    var more = true
-    while (more) {
-      val intervals = reader.fillSegments(plan, after, limit + 1).getOrElse(PublicationPieces.stale())
-      val (page, lookahead) = intervals.splitAt(limit)
-      page.iterator.zipWithIndex.foreach { (segment, i) =>
-        density(segment.from == end)
-        segment.until match {
-          case Some(next) => density(next > end && next <= count); end = next
-          case None => density(i == page.size - 1 && lookahead.isEmpty && end <= count); end = count
-        }
-      }
-      more = lookahead.nonEmpty
-      density(if (more) lookahead.head.from == end else end == count)
-      after = Some(end)
     }
   }
 
