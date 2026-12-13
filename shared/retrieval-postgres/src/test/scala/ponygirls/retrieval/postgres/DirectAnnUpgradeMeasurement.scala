@@ -14,7 +14,8 @@ import scala.util.Using
   * non-superuser role, database, empty schema and extension; it alone starts/stops the durable server.
   * plant ROWS GROUP; then cancel, restart the server, measure. For the no-graph control start a different
   * fresh database with plant-no-graph ROWS GROUP and measure directly. Neither path drops an index.
-  * `plan` rehearses up to verification and rolls back; `bounded` runs the real conversion and commit.
+  * `plan` rehearses up to verification; `update-plan` executes the link UPDATE, with optional post-intern
+  * statistics. Both roll back. Only `bounded` runs the real conversion under its deadlines through commit.
   * Each matrix cell can target a different owned database with `at URL ROLE` and the fixture role prefix. */
 object DirectAnnUpgradeMeasurement {
   import Jdbc.*
@@ -64,14 +65,16 @@ object DirectAnnUpgradeMeasurement {
     EXISTS(SELECT FROM pg_attribute WHERE attrelid='$table'::regclass AND attname='ann_entry_id'),coalesce(pg_relation_size(to_regclass('$graph')),0),
     pg_total_relation_size('$table'),pg_current_wal_insert_lsn()::text""")(r => (1 to 7).map(r.getString).mkString("/")).get
   private def load=Files.readString(Path.of("/proc/loadavg")).takeWhile(_!=' ')
-  private def measure(c: Connection,cell: Cell,cancel: Boolean,temp: Path): Unit = Using.resource(cell.open()) { observer =>
+  private def observe(c: Connection,cell: Cell,cancel: Boolean,temp: Path,bounded: Boolean)(body: (() => Long) => Unit): Unit = Using.resource(cell.open()) { observer =>
     val pid=one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get; c.commit()
     val startLSN=one(observer,"SELECT pg_current_wal_insert_lsn()::text")(_.getString(1)).get
-    println(s"upgrade pid=$pid load-start=$load statement-timeout=${one(c,"SHOW statement_timeout")(_.getString(1)).get}")
+    val run=if(bounded) "upgrade" else "diagnostic"
+    println(s"$run pid=$pid load-start=$load statement-timeout=${one(c,"SHOW statement_timeout")(_.getString(1)).get} db=${cell.role}")
     c.commit()
     println("before ledger/chunks/entries/link/graph-bytes/chunks-total/lsn="+held(observer))
-    println(rows(observer,"SELECT name,setting,unit FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes','statement_timeout','lock_timeout','idle_in_transaction_session_timeout','transaction_timeout','work_mem','maintenance_work_mem','shared_buffers','max_parallel_workers_per_gather','wal_compression') ORDER BY name")(
+    println(rows(c,"SELECT name,setting,unit FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes','statement_timeout','lock_timeout','idle_in_transaction_session_timeout','transaction_timeout','work_mem','maintenance_work_mem','shared_buffers','max_parallel_workers_per_gather','wal_compression') ORDER BY name")(
       r => s"${r.getString(1)}=${r.getString(2)}${Option(r.getString(3)).getOrElse("")}").mkString(" "))
+    c.commit()
     val done=new AtomicBoolean(false); val began=System.nanoTime(); def ms=(System.nanoTime()-began)/1000000
     val watch=new java.util.concurrent.FutureTask[Unit](() => {
       var previous=""; var peak=0L; var sent=false
@@ -100,12 +103,15 @@ object DirectAnnUpgradeMeasurement {
     })
     val thread=new Thread(watch,"direct-upgrade-observer"); thread.setDaemon(true); thread.start()
     try {
-      DirectAnnMigration(c); println(s"entrance-return-ms=$ms"); c.commit(); println(s"committed-ms=$ms")
+      body(() => ms)
     } catch { case e: SQLException => println(s"refusal=${e.getSQLState} at-ms=$ms"); c.rollback(); println(s"rollback-ms=$ms") }
     finally { done.set(true); watch.get(10,java.util.concurrent.TimeUnit.SECONDS) }
     println(s"upgrade load-end=$load")
     println("after ledger/chunks/entries/link/graph-bytes/chunks-total/lsn="+held(observer))
     println("wal-bytes="+one(observer,"SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),?::pg_lsn)",startLSN)(_.getLong(1)).get)
+  }
+  private def measure(c: Connection,cell: Cell,cancel: Boolean,temp: Path): Unit = observe(c,cell,cancel,temp,bounded=true) { ms =>
+    DirectAnnMigration(c); println(s"entrance-return-ms=${ms()}"); c.commit(); println(s"committed-ms=${ms()}")
   }
   private[postgres] def conversionStatements: List[String] =
     org.postgresql.core.Parser.parseJdbcSql(DirectAnnMigration.step._2,true,false,true,false,true).asScala.toList.map(_.nativeSql)
@@ -130,6 +136,49 @@ object DirectAnnUpgradeMeasurement {
     } finally { c.rollback(); println(s"plan rollback load-end=$load") }
   }
 
+  private val inputs=List(table,"pony_retrieval_generations",ManifestAnn.Entries)
+  private def statistics(c: Connection,label: String): Unit = {
+    println(s"statistics $label ${rows(c,"""SELECT c.relname,c.reltuples,c.relpages,c.relallvisible,
+      coalesce(s.n_live_tup,0),coalesce(s.n_mod_since_analyze,0),coalesce(s.analyze_count,0),coalesce(s.autoanalyze_count,0),
+      s.last_analyze,s.last_autoanalyze,s.last_vacuum,s.last_autovacuum FROM pg_class c
+      LEFT JOIN pg_stat_all_tables s ON s.relid=c.oid WHERE c.relnamespace=current_schema()::regnamespace
+      AND (c.relname IN ('pony_retrieval_chunks','pony_retrieval_generations','pony_retrieval_mf_ann_entries')
+        OR c.oid IN (SELECT indexrelid FROM pg_index WHERE indrelid IN ('pony_retrieval_chunks'::regclass,
+          'pony_retrieval_generations'::regclass,'pony_retrieval_mf_ann_entries'::regclass))) ORDER BY c.relname""")(
+        r => (1 to 12).map(r.getString).mkString("/")).mkString(" ")}")
+    println(s"column statistics $label ${rows(c,"""SELECT tablename,attname,null_frac,avg_width,n_distinct,
+      most_common_freqs::text FROM pg_stats WHERE schemaname=current_schema()
+      AND tablename IN ('pony_retrieval_chunks','pony_retrieval_generations','pony_retrieval_mf_ann_entries')
+      AND attname IN ('namespace','id','generation','profile','space','digest','embedding','lex_build','ann_entry_id')
+      ORDER BY tablename,attname""")(r => (1 to 6).map(r.getString).mkString("/")).mkString(" ")}")
+  }
+  private def updatePlan(c: Connection,cell: Cell,temp: Path,analyze: List[String]): Unit = {
+    val statements=conversionStatements
+    val at=statements.indexWhere(_.contains("UPDATE pony_retrieval_chunks ch SET"))
+    require(at>0)
+    val update="(?s).*?\\b(UPDATE pony_retrieval_chunks ch SET [^;]+);.*".r
+    val sql=update.findFirstMatchIn(statements(at)).get.group(1)
+    require(one(c,"SHOW statement_timeout")(_.getString(1)).contains("30s"))
+    exec(c,"SET statement_timeout='12min'"); c.commit()
+    observe(c,cell,cancel=false,temp,bounded=false) { ms =>
+      try {
+        println(s"rollback-only UPDATE diagnostic analyze=${analyze.mkString(",")}")
+        statistics(c,"as cloned")
+        exec(c,"SELECT pg_advisory_xact_lock(71393722)")
+        statements.take(at).foreach(query => exec(c,query))
+        // These matched plants have no old lexical rows: the original link block does not alter its CHECK.
+        require(one(c,s"SELECT NOT EXISTS(SELECT FROM $table WHERE lex_build IS NULL)")(_.getBoolean(1)).contains(true))
+        statistics(c,"after intern")
+        analyze.foreach { t => val began=ms(); exec(c,s"ANALYZE $t"); println(s"analyzed $t in ${ms()-began} ms") }
+        if(analyze.nonEmpty) statistics(c,"after analyze")
+        val began=ms()
+        println(rows(c,"EXPLAIN (VERBOSE, SETTINGS) "+sql)(_.getString(1)).mkString("\n"))
+        println(rows(c,"EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS) "+sql)(_.getString(1)).mkString("\n"))
+        println(s"executed UPDATE diagnostic ms=${ms()-began}")
+      } finally { c.rollback(); println(s"diagnostic rollback-ms=${ms()}") }
+    }
+  }
+
   def main(args: Array[String]): Unit = {
     val (cell,ops)=args.toList match {
       case "at"::url::role::rest =>
@@ -146,8 +195,16 @@ object DirectAnnUpgradeMeasurement {
         case "bounded"::op::n::g::dir::Nil if Set("plant","plant-no-graph")(op) =>
           require(one(c,"SHOW statement_timeout")(_.getString(1)).contains("30s"))
           plant(c,n.toInt,g.toInt,op=="plant"); measure(c,cell,cancel=false,Path.of(dir))
+        case "update-plan"::stats::dir::Nil =>
+          val analyze=stats match {
+            case "as-planted" => Nil
+            case "fresh" => inputs
+            case "entries-only" => List(ManifestAnn.Entries)
+            case _ => throw new IllegalArgumentException("expected as-planted, fresh, or entries-only")
+          }
+          updatePlan(c,cell,Path.of(dir),analyze)
         case op::dir::Nil if Set("cancel","measure")(op) => measure(c,cell,op=="cancel",Path.of(dir))
-        case _ => throw new IllegalArgumentException("[at URL ROLE] plant|plant-no-graph ROWS GROUP; plan ROWS GROUP; bounded plant|plant-no-graph ROWS GROUP OWNED_PGSQL_TMP; cancel|measure OWNED_PGSQL_TMP")
+        case _ => throw new IllegalArgumentException("[at URL ROLE] plant|plant-no-graph ROWS GROUP; plan ROWS GROUP; update-plan as-planted|fresh|entries-only OWNED_PGSQL_TMP; bounded plant|plant-no-graph ROWS GROUP OWNED_PGSQL_TMP; cancel|measure OWNED_PGSQL_TMP")
       }
     }
   }
