@@ -79,6 +79,13 @@ private[chronicle] object HeldFillWalk {
       }))
       val clean=pending.exists(r => !ready.contains(r.seal.binding)) || obsoleteProof
       val action=g match {
+        // No source guard is available here. A proof without a restore header has no
+        // independently readable epoch; never infer that it belongs to a different life.
+        case None if pt.life.live && (restore.exists(_.effective.target.incarnation==pt.life) ||
+            proof.exists(p => !restore.exists(_.cursor.attempt==p.cursor.attempt))) =>
+          Action.End(Result.UnfencedWork(id,if(row.isEmpty) MissingAuthority.SourceRow else MissingAuthority.PublishedPointer))
+        case None if row.exists(_.tombstone) && pt.life.live && restore.exists(_.effective.target.incarnation!=pt.life) =>
+          Action.End(Result.ConflictingPoint) // The prior life was fenced. No purge of a new, unrelated life.
         case None if row.exists(_.tombstone) && pt.life.live => Action.Tombstone
         case None => Action.End(if(pt.head.isEmpty) Result.NoPublication else Result.ConflictingPoint)
         case Some(generation) =>
@@ -165,6 +172,11 @@ private[chronicle] object HeldFillWalk {
   }
   private def turn(l: Lane,id: UUID,steps: Int): Result = {
     val d=decision(l,id)
+    d.action match {
+      case Action.End(r: Result.UnfencedWork) => return r
+      case Action.End(Result.ConflictingPoint) => return Result.ConflictingPoint
+      case _ => ()
+    }
     if(d.action==Action.Tombstone) { l.detach(d.seen.row.get); return Result.Detached }
     if(d.cleanup) l.cleanup(id,d.seen)
     d.action match {
