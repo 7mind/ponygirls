@@ -1148,3 +1148,7 @@ In the owned-server fixture at load 43.03, a 1,024-head page at the inclusive 2 
 13 ms with 2,060 documents and 2,060 keys examined. The fixture did not replay the binding probe.
 Requests for 1,025 rows or 2 MiB plus one byte refused before any evidence scan. All accepted
 maxima remained below half the production statement deadline.
+
+The preceding caller-only deadline wording is superseded: at statement success or failure,
+expiry of either the caller timer or the page's store timer gives `DeadlineExceeded`. A statement
+that fails before either timer expires keeps its original failure.

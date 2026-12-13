@@ -94,11 +94,11 @@ object MongoManifestReverse {
     }
   }
 
-  private final class Page(unit: ReadUnit, request: PageRequest) {
+  private final class Page(unit: ReadUnit, request: PageRequest, nanoTime: () => Long) {
     RetrievalChecks(request.rows.value > 0 && request.bytes.value > 0L, "invalid", "invalid Manifest reverse page bounds")
     if (request.rows.value > MaxRows || request.bytes.value > MaxBytes) capacity()
     private val caller = request.deadline.start()
-    private val store = ReadDeadline.Within(unit.statementLimit.min(MongoLimits.production.unit)).start()
+    private val store = ReadDeadline.within(unit.statementLimit.min(MongoLimits.production.unit), nanoTime).start()
     private var bytes = request.bytes.value
     private val scans = scansOn(unit)
 
@@ -121,7 +121,7 @@ object MongoManifestReverse {
         val remaining = within()
         scans.reserve(limit, stopKeys)
         val result = try rows.aggregate(stages, remaining) catch {
-          case NonFatal(error) => caller.check(); throw error
+          case NonFatal(error) => checkTime(); throw error
         }
         checkTime()
         result
@@ -203,9 +203,11 @@ object MongoManifestReverse {
   }
 
   /** The read-only implementation; it opens no session and binds no rule. */
-  val reader: Reader = new Reader {
+  val reader: Reader = readerWithClock(() => System.nanoTime())
+
+  private[mongodb] def readerWithClock(nanoTime: () => Long): Reader = new Reader {
     override def heads(unit: ReadUnit, namespace: MongoRetrieval, after: Option[HeadPosition], request: PageRequest): Vector[Head] = {
-      val page = new Page(unit, request)
+      val page = new Page(unit, request, nanoTime)
       corruptUnless(after.forall(_.namespace == namespace.namespace))
       page.bind(namespace)
       val keys = new StagedKeys(namespace.ns)
@@ -223,7 +225,7 @@ object MongoManifestReverse {
 
     override def ranges(unit: ReadUnit, namespace: MongoRetrieval, token: StageToken, after: Option[RangePosition],
         request: PageRequest): Vector[StoredRange] = {
-      val page = new Page(unit, request)
+      val page = new Page(unit, request, nanoTime)
       corruptUnless(token.namespace == namespace.namespace && after.forall(_.token == token))
       SourceAdmission.checkKey(token.source)
       page.bind(namespace)

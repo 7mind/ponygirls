@@ -341,9 +341,10 @@ final class MongoManifestReverseSuite extends ServerSuite {
     val serverPort = connection.getHosts.get(0).split(":")(1).toInt
     Using.resource(new CutProxy(serverPort)) { proxy =>
       val uri = s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true"
-      Using.resource(MongoStore.open(MongoEndpoint(uri, db.name, None), ServerSuite.Limits, "reverse-timeout")) { store =>
+      val bound = 3.seconds
+      val limits = ServerSuite.Limits.copy(statement = bound)
+      Using.resource(MongoStore.open(MongoEndpoint(uri, db.name, None), limits, "reverse-timeout")) { store =>
         val elapsed = new AtomicLong(0L)
-        val bound = 3.seconds
         def read(): Vector[Head] = {
           val clock = ReadDeadline.within(bound, () => elapsed.get())
           store.read(reader.heads(_, f.index, None, ask(1, time = clock)))
@@ -356,6 +357,22 @@ final class MongoManifestReverseSuite extends ServerSuite {
           throw new java.io.IOException("fixture lost the sizing reply after the caller deadline")
         }
         refused(UnavailableReason.DeadlineExceeded)(read())
+
+        val storeElapsed = new AtomicLong(0L)
+        val byStoreClock = readerWithClock(() => storeElapsed.get())
+        def readWithStoreDefault(): Vector[Head] = store.read(byStoreClock.heads(_, f.index, None, ask(1)))
+        assertEquals(readWithStoreDefault().size, 1)
+        proxy.onReply("aggregate")(throw new java.io.IOException("fixture lost the sizing reply before the store deadline"))
+        timed("failed reply before the store deadline") {
+          assertEquals(intercept[MongoFailure](readWithStoreDefault()).kind, MongoFailure.Kind.Unavailable)
+        }
+        proxy.onReply("aggregate") {
+          storeElapsed.set(bound.toNanos + 1L)
+          throw new java.io.IOException("fixture lost the sizing reply after the store deadline")
+        }
+        timed("failed reply after the store deadline") {
+          refused(UnavailableReason.DeadlineExceeded)(readWithStoreDefault())
+        }
       }
     }
   }
