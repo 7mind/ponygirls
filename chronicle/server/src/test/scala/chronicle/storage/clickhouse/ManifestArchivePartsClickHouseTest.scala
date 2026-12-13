@@ -126,6 +126,11 @@ final class ManifestArchivePartsClickHouseTest extends munit.FunSuite with Click
       val last = third.page.rows.head
       val tail = read(q.copy(cursor = Some(ArchivePaging.cursor(q, "a", ArchiveRows.key(q.sort, last).map(_.text), last.head.id, 1))))
       assertEquals((ids(tail), tail.page.total, tail.page.nextCursor), (Nil, 3L, None))
+      val relevance = q.copy(preferRelevance = true)
+      val scored = read(relevance)
+      assertEquals(ids(scored), List(indexed))
+      val remaining = read(relevance.copy(cursor = scored.page.nextCursor, limit = 2))
+      assertEquals((ids(remaining), remaining.page.total), (List(negative, raw).sortBy(_.toString), 3L))
     }
     val row = ClickHousePiecesJournalRows.row(pub.attempt.copy(receipt = None))
     w.store.writing(_.put(row))

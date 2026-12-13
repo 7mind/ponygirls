@@ -41,7 +41,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   }
   private val work = new ClickHouseManifestPayload.Work(native, None)
   private val journal = ClickHousePiecesJournal.read(native)
-  private final case class Publication(source: StoredSource, gen: StoredGeneration, life: Incarnation, pin: ManifestPin) {
+  private final case class Publication(source: StoredSource, gen: StoredGeneration, life: Incarnation, pin: ManifestPin, retired: Boolean) {
     def content: ContentView = ContentView(gen.revision, Some(gen.id))
   }
   private final case class Located(bound: Bound, slot: ClickHouseManifestPayload.Slot)
@@ -100,7 +100,9 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
       val status = try point(pieces.stageStatus(token)) catch { case e: RetrievalError if e.code == "stale-claim" => mismatch() }
       requireProof(status == StageStatus(progress, Some(SealProgress(g.pieces, true)), Some(pin)))
       ClickHouseManifestPayload.lineage(native, g)
-      Publication(s, g, life, pin)
+      val retired = evidence(CohortRetirement.retired(native, g))
+      requireProof(g.current || retired)
+      Publication(s, g, life, pin, retired)
     })
     requireProof(at.pin.version == version && publication.contains(at.pin.id))
     at
@@ -168,7 +170,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
       val at = selected(ref.address.session, ref.address.version, ref.address.publication)
       val slot = locate(ref.address)
       requireProof(ref == slot.bound)
-      if (!evidence(CohortRetirement.retired(native, at.gen))) {
+      if (!at.retired) {
         work.bodies(Iterator.single(slot.slot.bytes))
         reserved(ref) = reserved.getOrElse(ref, 0) + 1
       }
@@ -183,7 +185,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     val at = selected(a.session, a.version, a.publication)
     requireProof(slot.bound == ref && at.source == s)
     budget.admit(Reads.viewCharge(s, allowed = true))
-    if (evidence(CohortRetirement.retired(native, at.gen))) PieceRead.Retired(ref)
+    if (at.retired) PieceRead.Retired(ref)
     else {
       requireProof(at.gen.current)
       budget.admit(slot.slot.cost)
