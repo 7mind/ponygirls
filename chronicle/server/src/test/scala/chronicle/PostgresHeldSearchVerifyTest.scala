@@ -1,6 +1,8 @@
 package chronicle
 
 import java.util.UUID
+import HeldSearchVerify.{Address,Finding,Lane,Step}
+import HeldSearchVerify.Result.{InconsistentReceipt,Unproved}
 import ponygirls.retrieval.*
 
 final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(PostgresPiecesPreparationFixture) {
@@ -35,6 +37,45 @@ final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(Postgr
           ns,receipt.head.pin.id,offset)
     }
     assertEquals(changed,1)
+  }
+
+  for(column <- List("stage_id","attempt")) test(s"a corrupted physical restore $column is inconsistent despite the unchanged checkpoint") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      val receipt=p.install()
+      db(p.a).transaction { c =>
+        val changed=if(column=="attempt") Sql.exec(c,"UPDATE ch_held_restore_preparation SET attempt=? WHERE session_id=? AND attempt=?",
+          UUID.randomUUID(),p.id,receipt.at.attempt)
+        else Sql.exec(c,"UPDATE ch_held_restore_preparation SET stage_id='wrong-anchor' WHERE session_id=? AND stage_id=?",
+          p.id,receipt.token.stage.id)
+        assertEquals(changed,1)
+      }
+      val (clean,observed)=run(p.a)
+      assert(!clean); assert(observed.nonEmpty && observed.forall(_.result==InconsistentReceipt))
+    }
+  }
+
+  test("a corrupt raw seek key cannot make the reverse walk revisit one installation") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      val receipt=p.install()
+      val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      db(p.a).transaction { c =>
+        assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_heads SET raw_source=convert_to('zzzz','UTF8') WHERE namespace=? AND token=?",
+          ns,receipt.token.stage.id),1)
+      }
+      var seeks=0
+      val (clean,observed)=run(p.a,selected=real => new Lane {
+        def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = {
+          // Bound the old verifier's loop without waiting for the suite timeout.
+          if(step==Step.ManifestSeek) {
+            seeks+=1
+            if(seeks>5) throw new IllegalStateException("fixture stopped repeated seek")
+          }
+          real.read(step)(work)
+        }
+      })
+      assert(!clean); assertEquals(observed.size,2)
+      assert(observed.exists { case Finding(Address.Manifest(Some(id)),Unproved(Step.ManifestSeek,_)) => id==p.id.toString; case _ => false })
+    }
   }
 
   for(admitted <- List(true,false)) test(s"a carried posting is ${if(admitted) "admitted at its non-slot tie" else "not admitted at a NULL tie"}") {

@@ -177,6 +177,42 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
     }
   }
 
+  test("a source that vanishes between its seek and header is movement") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      p.install(); var purged=false
+      val observed=run(p.a,selected=real => new Lane {
+        def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = {
+          val result=real.read(step)(work)
+          if(step==Step.SourceSeek && !purged) { purged=true; p.f.purgeFilled(p.id) }
+          result
+        }
+      })
+      assert(purged); assertEquals(observed,(false,List(Finding(Address.Publication(p.id.toString,None,None),Moved))))
+    }
+  }
+
+  test("a missing posting at the positive second look prevents a clean result") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      val piece=p.piece; p.install()
+      val observed=run(p.a,IO(dropPosting(p.a,piece)))
+      assert(!observed._1)
+      assertEquals(run(p.a)._2.map(_.result),List(Legacy(HeldPiecesProof.Reason.Posting)))
+    }
+  }
+
+  test("a historical ordinary receipt from an ended life does not conflict with a restored head") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val id=f.archive.ingest(Owner,request(4,None,0)).sessionId; val c=claim(f,config)
+      assert(f.archive.publishProblems(c,rows(c,2,components)))
+      val ordinary=f.readIndex((i,_) => (i.incarnation(id.toString),i.manifestHead(id.toString).get.pin))
+      f.verifyWrite((i,_) => PiecesPurge.detach(i,id.toString))
+      val a=f.startTransitionProfile(next)._1; val l=switchLane(a)
+      val held=new HeldRestoreSwitch(l).install(prepared(l,id))
+      assert(held.life.epoch>ordinary._1.epoch); assertNotEquals(held.head.pin,ordinary._2)
+      only(a,id,4,HeldInstalled)
+    }
+  }
+
   test("a purge between content pages is movement") {
     plant(SpaceForm.Piece,4,false) { p =>
       p.install(); var purged=false
