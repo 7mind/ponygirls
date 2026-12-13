@@ -2,8 +2,36 @@ package chronicle.storage.clickhouse
 
 import chronicle.{ClaimScope, DomainError, Fixtures, Jobs}
 import chronicle.api.JobState
-import ponygirls.clickhouse.{SnapshotQuery, SnapshotTable}
+import ponygirls.clickhouse.{SnapshotQuery, SnapshotTable, WireRequest}
 import scala.concurrent.duration.*
+
+private[clickhouse] object QueueGuardTrace {
+  val Census = "statement: JobQ census"
+  val Heads = "statement: JobQ heads"
+  private val floor = ClickHouseFixture.Floor
+  val Empty = List(Census, floor)
+  val WithHeads = Empty ++ List(Heads, floor)
+
+  def name(wireName: String): String =
+    if (wireName.startsWith("statement: SELECT /* JobQ census */")) Census
+    else if (wireName.startsWith("statement: SELECT /* JobQ heads */")) Heads
+    else wireName
+  def heads(request: WireRequest): Boolean = ClickHouseFixture.text(request).contains("/* JobQ heads */")
+  def sourcePrefixes(request: WireRequest): List[String] = {
+    val params = request.query.toMap
+    params.iterator.collect { case (field, ChronicleKinds.SrcBy.name) if field.startsWith("param_snapshot_kind_") =>
+      val index = field.stripPrefix("param_snapshot_kind_")
+      val prefix = s"param_snapshot_prefix_$index"
+      params.iterator.collect { case (field, value) if field == prefix || field.startsWith(prefix + "_") => value }
+    }.flatten.toList
+  }
+  def isPreflight(line: ActivityReadWire.Sent): Boolean = Set(Census, Heads)(name(line.name))
+  def business(lines: List[ActivityReadWire.Sent]): List[ActivityReadWire.Sent] = lines match {
+    case first :: after :: rest if isPreflight(first) && after.name == floor => business(rest)
+    case first :: rest => first :: business(rest)
+    case Nil => Nil
+  }
+}
 
 final class ClickHouseLiveSourcesTest extends munit.FunSuite with ClickHouseContentFixtures {
   override val munitTimeout: Duration = ClickHouseAdapter.LegBound
@@ -47,17 +75,23 @@ final class ClickHouseLiveSourcesTest extends munit.FunSuite with ClickHouseCont
       val sent = wire.sent.drop(before)
       println(s"chronicle-clickhouse queue census $phase: $elapsed ms at load $at–$load; ${sent.size} statements, " +
         s"${sent.map(_.examined).sum} rows / ${sent.map(_.readBytes).sum} bytes examined; ${sent.map(_.answered).sum} bytes answered")
+      val guard = sent.filter(QueueGuardTrace.isPreflight)
+      println(s"chronicle-clickhouse queue preflight $phase: ${guard.size} statements, ${guard.map(_.examined).sum} rows / ${guard.map(_.readBytes).sum} bytes examined; " +
+        s"max per statement ${guard.map(_.examined).max} rows / ${guard.map(_.readBytes).max} bytes examined")
       result -> sent
     }
     ClaimPopulation.plant(storage, request, (1 to size).map(job).toVector)
-    val (taken, _) = measure("fit")(claim())
+    val (taken, fit) = measure("fit")(claim())
     assertEquals(taken.map(_.jobId), Some(job(size).id))
+    assertEquals(fit.filter(line => QueueGuardTrace.name(line.name) == QueueGuardTrace.Census).map(_.answers), List(size.toLong, size.toLong))
+    assertEquals(fit.filter(line => QueueGuardTrace.name(line.name) == QueueGuardTrace.Heads).map(_.answers).sum, 2L * size)
     val spent = job(size + 1).copy(state = JobState.Running, attempts = Jobs.attemptLimit, until = Some(now - 1L))
     ClaimPopulation.plant(storage, request, Vector(spent))
     val before = slots(fixture)
     val (refusal, sent) = measure("one over")(intercept[DomainError](claim()))
     assertEquals(refusal.code, "read-budget")
-    assert(!sent.exists(line => Set("statement: candidates", "statement: claim repairs", "block")(line.name)), sent.toString)
+    assertEquals(sent.map(line => QueueGuardTrace.name(line.name)), List("opening read", "several reads") ++ QueueGuardTrace.Empty)
+    assertEquals(sent.filter(QueueGuardTrace.isPreflight).map(_.answers), List(1L))
     assertEquals(slots(fixture), before)
     assertEquals(jobOf(storage, spent.id), spent)
   }}

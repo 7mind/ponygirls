@@ -252,7 +252,7 @@ private[clickhouse] object ActivitySelection {
   * source/profile; the rank is an exact prefix count of candidates, not an ordering of the selected page. */
 private[clickhouse] object ActivityQueueProjection {
   import ActivityProjections.Plan
-  import ChronicleKinds.{Job, JobQ, SrcBy, Target, User}
+  import ChronicleKinds.{Job, JobQ, Target, User}
   import ponygirls.auth.IndexingPolicy
   import ponygirls.auth.clickhouse.IndexingPreferenceLayout
   def directory: List[SnapshotTable] = {
@@ -281,19 +281,18 @@ private[clickhouse] object ActivityQueueProjection {
     }
     val zeroIsAmbiguous = s"t1 = 0 AND (n1 = 1 OR $at < 0)"
     val reasons = ActivityQueueSql.reasonOrder.map(reason => s"'$reason'").mkString("[", ",", "]")
-    val tables = directory ++ List(SnapshotTable("unfinished_index", JobQ.name, ""), SnapshotTable("queue_source_index", SrcBy.name, ""), SnapshotTable("queue_job_index", Job.name, ""))
+    val tables = directory ++ List(SnapshotTable("unfinished_index", JobQ.name, ""), SnapshotTable("queue_job_index", Job.name, ""))
     val ctes = List(
-      "queue_sources AS (SELECT key, n1 AS queue_head FROM queue_source_index)",
       "queue_authority AS (SELECT t.key AS target_owner, t.s1 AS target_profile, JSONExtractBool(u.body, 'enabled') AS enabled FROM queue_targets AS t INNER JOIN queue_users AS u ON t.key = u.key)",
       s"queue_choices AS (SELECT key, (${IndexingPreferenceLayout.Enabled}) AS choice_enabled, n1 AS indexing_epoch FROM queue_preferences)",
       s"queue_zero_lease AS (SELECT key, ifNull(toString(${ClickHouseJobTimes.bodySql("body", "until")}), '') AS epoch_us FROM queue_job_index " +
         s"WHERE key IN (SELECT key FROM unfinished_index WHERE $zeroIsAmbiguous))",
-      s"queue_joined AS (SELECT q.key AS claim_id, q.a1[1] AS source_id, q.s1 AS queue_owner, s.queue_head AS queue_head, q.s2 AS queue_profile, q.n2 AS queue_revision, q.n1 AS queue_state, " +
+      s"queue_joined AS (SELECT q.key AS claim_id, q.a1[1] AS source_id, q.s1 AS queue_owner, q.live_head AS queue_head, q.s2 AS queue_profile, q.n2 AS queue_revision, q.n1 AS queue_state, " +
         s"q.a1[2] AS bulk_class, ${JobWait.queueSql("q.a1[3]")} AS waiting_us, toInt64OrNull(q.a1[4]) AS total_windows, toInt64OrZero(q.a1[5]) AS attempts, " +
         s"toInt64OrZero(q.a1[6]) AS attempt_epoch, $encodedOwner AS owner_key, d.target_profile AS queue_target, d.enabled AS owner_enabled, " +
         s"if(c.key = '', $policyDefault, ifNull(c.choice_enabled, $policyDefault)) AS indexing_on, c.indexing_epoch AS policy_epoch, " +
         s"if(q.t1 = 0, toDecimal128(toInt64OrNull(z.epoch_us), 9) / 1000000, toDecimal128(q.t1, 9) / 1000000) AS lease_time " +
-        "FROM unfinished_index AS q INNER JOIN queue_sources AS s ON concat(owner_key,'/',q.a1[1]) = s.key " +
+        "FROM unfinished_index AS q " +
         s"LEFT JOIN queue_authority AS d ON owner_key = d.target_owner LEFT JOIN queue_choices AS c ON $preference = c.key " +
         "LEFT JOIN queue_zero_lease AS z ON q.key = z.key)",
       s"queue_flags AS (SELECT *, queue_state = 1 AS running, running AND ifNull(lease_time > $at, 0) AS leased, " +

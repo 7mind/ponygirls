@@ -39,7 +39,7 @@ private[clickhouse] object Claims {
     case Today(large: LargeJobs)
     case Waiting(lane: ClaimLane)
   }
-  final case class Reading(groups: List[Group], winner: Option[(ClaimRule.Take, StoredJob)], superseded: Boolean, exhausted: Boolean) {
+  final case class Reading(batches: List[Batch], winner: Option[(ClaimRule.Take, StoredJob)], superseded: Boolean, exhausted: Boolean) {
     def idle: Boolean = winner.isEmpty && !superseded && !exhausted
   }
   /** The store's order of text: by the UTF-8 bytes, as the server orders a `String`. */
@@ -73,17 +73,13 @@ private[clickhouse] object Claims {
   private val WindowKeyAnswerBytes = 160L
   private val CheckEpochLeases = "check-epoch-leases"
 
-  /** Exact owner/profile pairs travel as hex so that arbitrary key text cannot change the separators. Also bound
-    * the URL-encoded parameter, not just the number of pairs. For scoped heads each prefix then takes at most
-    * three times the bytes of its owner's hex (escaping a slash, percent or line break takes at most six bytes
-    * per input byte); all prefixes plus the pair parameter fit the request line. */
+  private val QueueTable = SnapshotTable("q", JobQ.name, "")
+
+  /** Exact owner/profile pairs travel as hex so that arbitrary key text cannot change the separators. */
   final case class Group(pairs: List[ClaimRule.Pair], encoded: String, epochLeases: Boolean) {
-    def tables: List[SnapshotTable] = {
-      val prefixes = if (pairs.size <= SnapshotTable.MaxPrefixes) pairs.map(pair => SrcBy.prefix(pair.owner)) else List("")
-      List(SnapshotTable("q", JobQ.name, ""), SnapshotTable.under("h", SrcBy.name, prefixes)) ++
-        Option.when(epochLeases)(SnapshotTable("bodies", Job.name, ""))
-    }
+    def tables: List[SnapshotTable] = QueueTable :: Option.when(epochLeases)(SnapshotTable("bodies", Job.name, "")).toList
   }
+  final case class Batch(group: Group, queue: LiveSources.Queue)
   private def encoded(pair: ClaimRule.Pair): String = {
     def hex(value: String): String = java.util.HexFormat.of().formatHex(value.getBytes(UTF_8))
     s"${hex(pair.owner)}:${hex(pair.profile)}:${pair.indexingEpoch}"
@@ -109,8 +105,20 @@ private[clickhouse] object Claims {
     out.result()
   }
 
-  /** The live revision and indexing epoch of each unfinished job of an asked pair. `LiveSources` still guards
-    * JobQ; `h` adds the revision and the exact owner/source binding before any limit or aggregation. */
+  private def requested(view: ReadView, asking: List[ClaimRule.Pair]): List[Batch] = {
+    val batches = groups(asking)
+    if (batches.isEmpty) Nil else {
+      val parameters = batches.zipWithIndex.map((group, i) => s"queue_asked_$i" -> Parameter.Text(group.encoded))
+      val asked = parameters.map { (name, _) =>
+        s"SELECT unhex(parts[1]), unhex(parts[2]) FROM (SELECT splitByChar(':', arrayJoin(splitByChar(',', {$name:String}))) AS parts)"
+      }.mkString(" UNION ALL ")
+      // Admit all groups before running any of their selections. Last group overflow cannot leave a prefix plan.
+      val queue = LiveSources.capture(view, QueueTable, s"(s1, s2) IN ($asked)", parameters)
+      batches.map(Batch(_, queue))
+    }
+  }
+
+  /** The live revision and indexing epoch of each unfinished job of an asked pair, from the exact JobQ guard. */
   private def relation(epochLeases: Boolean): String = {
     // JobQ encodes both None and Some(0) as zero. Only a Running head in its owner's epoch needs the distinction:
     // at zero, either form means no valid lease for an older revision, and invalidated heads are taken either way.
@@ -122,11 +130,10 @@ private[clickhouse] object Claims {
     SELECT unhex(parts[1]) AS owner, unhex(parts[2]) AS profile, toInt64(parts[3]) AS owner_epoch
     FROM (SELECT splitByChar(':', arrayJoin(splitByChar(',', {pairs:String}))) AS parts)
   ), admitted AS (
-    SELECT q.key AS job_key, q.a1[1] AS source, q.s1 AS owner, q.n2 AS revision, h.n1 AS live_head,
+    SELECT q.key AS job_key, q.a1[1] AS source, q.s1 AS owner, q.n2 AS revision, q.live_head AS live_head,
       q.n1 = 1 AS running, q.t1 AS until, a.owner_epoch AS owner_epoch, toInt64(q.a1[6]) AS job_epoch,
       toInt64(q.a1[5]) AS attempts, q.a1[2] AS job_class, ${JobWait.queueSql("q.a1[3]")} AS waiting_since, q.a1[4] AS total
     FROM q ALL INNER JOIN asked AS a ON q.s1 = a.owner AND q.s2 = a.profile
-    ALL INNER JOIN h ON h.key = concat(if(q.s1 = '', '%', replaceAll(replaceAll(q.s1, '%', '%25'), '/', '%2F')), '/', q.a1[1])
   ), checked AS (
     SELECT *, $present AS has_lease, running AND revision < live_head AND (until = 0 OR until <= {now:Int64} OR job_epoch < owner_epoch) AS superseded,
       running AND revision = live_head AND job_epoch = owner_epoch AND has_lease AND until < {now:Int64} AND attempts >= {limit:Int64} AS exhausted
@@ -188,21 +195,22 @@ private[clickhouse] object Claims {
     val asking = pairs(view, profiles, scope, policy)
     val quick = selection(order, epochLeases = false)
     lazy val exact = selection(order, epochLeases = true)
-    def select(group: Group): Option[Selection] = {
+    def select(batch: Batch): Option[Selection] = {
+      val group = batch.group
       val text = if (group.epochLeases) exact else quick
-      view.select(SnapshotQuery(text, group.tables, parameters(view, group))) { record =>
+      batch.queue.select(SnapshotQuery(text, group.tables, parameters(view, group))) { record =>
         val id = record.text("job")
         if (id == CheckEpochLeases && !group.epochLeases) Selection.EpochLeases
         else Selection.Found(Offered(Option.when(id.nonEmpty)(JobRef(Stored.id(JobQ, id), Stored.id(JobQ, record.text("source")))),
           record.whole("has_superseded") != 0L, Option.when(record.whole("has_exhausted") != 0L)(record.text("first_exhausted_owner"))))
       }.headOption
     }
-    val batches = groups(asking).map { group =>
-      select(group) match {
+    val batches = requested(view, asking).map { batch =>
+      select(batch) match {
         case Some(Selection.EpochLeases) =>
-          val checked = group.copy(epochLeases = true)
+          val checked = batch.copy(group = batch.group.copy(epochLeases = true))
           checked -> select(checked)
-        case found => group -> found
+        case found => batch -> found
       }
     }
     val offered = batches.flatMap(_._2).collect { case Selection.Found(found) => found }
@@ -251,7 +259,7 @@ private[clickhouse] object Claims {
     }
     jobs.foreach(job => JobRows.put(view, job.copy(kept = false).superseded))
   }
-  private def repair(view: WriteView, batches: List[Group], older: Boolean, spent: Boolean, cutoff: Option[String]): Unit = {
+  private def repair(view: WriteView, batches: List[Batch], older: Boolean, spent: Boolean, cutoff: Option[String]): Unit = {
     val wanted = (if (older) List("superseded") else Nil) ++ (if (spent) List("exhausted AND (NOT {cut:UInt8} OR owner <= {owner_limit:String})") else Nil)
     if (wanted.nonEmpty) {
       val cutoffParameters = if (spent) List("cut" -> Parameter.Whole(if (cutoff.isDefined) 1L else 0L), "owner_limit" -> Parameter.Text(cutoff.getOrElse(""))) else Nil
@@ -261,7 +269,7 @@ private[clickhouse] object Claims {
       val pageSize = (view.maxAnswerBytes / RepairAnswerRowBytes).min(RepairPage.toLong).max(1L).toInt
       // Page from the same unmodified snapshot, before putting anything into the writer's overlay. Buffer only
       // references here: the engine will still decide the real block limit, including any partials and the take.
-      batches.foreach { group =>
+      batches.foreach { case Batch(group, queue) =>
         if (older || cutoff.forall(owner => textOrder.lteq(group.pairs.head.owner, owner))) {
           val checking = group.copy(epochLeases = group.epochLeases && spent)
           val text = s"""SELECT * FROM (
@@ -273,7 +281,7 @@ private[clickhouse] object Claims {
           var after = ""
           var more = true
           while (more) {
-            val page = view.select(SnapshotQuery(text, checking.tables, parameters(view, group) ++ cutoffParameters ++
+            val page = queue.select(SnapshotQuery(text, checking.tables, parameters(view, group) ++ cutoffParameters ++
               List("after" -> Parameter.Text(after), "page" -> Parameter.Whole(pageSize.toLong)))) { row =>
               Repair(JobRef(Stored.id(JobQ, row.text("claim_repair")), Stored.id(JobQ, row.text("source"))), row.whole("superseded") != 0L)
             }
@@ -285,7 +293,7 @@ private[clickhouse] object Claims {
           }
         }
       }
-      val owners = batches.flatMap(_.pairs).map(pair => pair.owner -> pair).toMap
+      val owners = batches.flatMap(_.group.pairs).map(pair => pair.owner -> pair).toMap
       val now = Instant.ofEpochMilli(view.stamp)
       pending.result().grouped(RepairPage).foreach { page =>
         val (jobs, sources) = canonical(view, page.map(_.ref))
@@ -310,11 +318,11 @@ private[clickhouse] object Claims {
 
   /** The first writer, opened only after the preliminary read finds supersession, need not select a winner. */
   def supersede(view: WriteView, profiles: Set[String], scope: ClaimScope, policy: ponygirls.auth.IndexingPolicy): Unit =
-    repair(view, groups(pairs(view, profiles, scope, policy)), older = true, spent = false, cutoff = None)
+    repair(view, requested(view, pairs(view, profiles, scope, policy)), older = true, spent = false, cutoff = None)
 
   /** Repairs that appeared since the preliminary read are included in the writer's one block with the take. */
   def take(view: WriteView, reading: Reading, order: Order, leaseSeconds: Int, revision: (UUID, Int) => StoredRevision, messages: (String, StoredRevision) => chronicle.ClaimedMessages): Option[Claim] = {
-    repair(view, reading.groups, reading.superseded, reading.exhausted, cutoff(order, reading.winner.map(_._1)))
+    repair(view, reading.batches, reading.superseded, reading.exhausted, cutoff(order, reading.winner.map(_._1)))
     reading.winner.map { (taken, job) =>
       val claimed = job.copy(state = JobState.Running, attempts = job.attempts + taken.charge, fence = job.fence + 1, indexingEpoch = taken.pair.indexingEpoch,
         targetEpoch = taken.pair.targetEpoch, until = Some(ClickHouseJobTimes.fromMillis(Math.addExact(view.stamp, Math.multiplyExact(leaseSeconds.toLong, 1000L)))), completed = 0, total = None)

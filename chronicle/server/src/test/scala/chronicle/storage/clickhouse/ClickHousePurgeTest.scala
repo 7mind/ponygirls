@@ -297,7 +297,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assertEquals(sourceRows(state(fixture)), sourceRows(purged), "none of the stale writers committed a source change")
   }}
 
-  test("reseed and status use the live relation with identical SQL and round trips while purges await erasure") { ClickHouseFixture { fixture =>
+  test("reseed and status use the live relation while purges await erasure: only the exact-head request changes") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
     val storage = started(fixture, engine)
     val live = storage.ingest(owner, Fixtures.snapshot())
@@ -310,12 +310,20 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       val result = storage.statuses(owner, 0, 1, budget)
       assertEquals((result.total, result.jobs.map(_.id)), (1, List(live.jobId)))
     }
-    def reseed(): List[String] = measured { assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)) }
-    val (beforePage, beforeSeed) = (listing(), reseed())
+    def reseed(sources: Set[UUID]): List[String] = {
+      val before = wire.requests.size
+      assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0))
+      val sent = wire.requests.drop(before)
+      val (heads, remaining) = sent.partition(QueueGuardTrace.heads)
+      assertEquals(heads.size, 1)
+      assertEquals(QueueGuardTrace.sourcePrefixes(heads.head).toSet, sources.map(ChronicleKinds.SrcBy.key(owner, _)))
+      remaining.map(ClickHouseFixture.text)
+    }
+    val (beforePage, beforeSeed) = (listing(), reseed(Set(live.sessionId)))
     val pending = Vector.fill(24)(storage.ingest(owner, Fixtures.snapshot()))
     pending.foreach(done => assert(purge(storage, done.sessionId)))
     assertEquals(listing(), beforePage)
-    assertEquals(reseed(), beforeSeed)
+    assertEquals(reseed(pending.map(_.sessionId).toSet + live.sessionId), beforeSeed)
     assertEquals(take(storage).map(_.jobId), Some(live.jobId))
   }}
 
