@@ -175,6 +175,24 @@ def cluster():
     return log
 
 
+class Holder:
+    """A second connection of this script's, as the cluster's owner, in a transaction that has run `statement` and
+    holds its locks until `release`, which rolls it back."""
+    def __init__(self, statement):
+        self.process = subprocess.Popen([str(PG / 'psql'), '-X', '-h', str(SOCKETS), '-p', str(PORT), '-U', 'postgres', '-d', 'chronicle', '-v', 'ON_ERROR_STOP=1', '-qAt'],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.process.stdin.write(f"BEGIN;\n{statement};\nSELECT 'held';\n"); self.process.stdin.flush()
+        if self.process.stdout.readline().strip() != 'held':
+            self.process.stdin.close(); self.process.wait(60)
+            raise AssertionError(f'the lock was not taken: {self.process.stderr.read()[-500:]}')
+
+    def release(self):
+        try:
+            self.process.stdin.write('ROLLBACK;\n'); self.process.stdin.close()
+        except OSError: pass
+        self.process.wait(60)
+
+
 # ---------------------------------------------------------------- the server
 
 class Server:
@@ -569,6 +587,7 @@ def checked():
                   f'rows {baseline["legRows"]}, scans {baseline["hnswScansPerLeg"]}')
             check(f'{label}: the leg finds the nearest pieces of an archive that a walk reaches whole', all(baseline['recall'][k]['recall'] >= 0.95 for k in ('10', '100')),
                   ', '.join(f'recall@{k} {baseline["recall"][k]["recall"]:.4f}' for k in ('10', '100')))
+            check(f'{label}: a run that is given no --lock-seconds waits for a lock for no more than the default of 5 s', baseline['limits']['lock_timeout'] == '5s', baseline['limits'])
             check(f'{label}: the sessions of the other embedding space are counted and named on the screen',
                   baseline['admittedSessions']['otherSpaces'] == 20 and 'published under another embedding space' in run.stdout + run.stderr, baseline['admittedSessions'])
         held, reads = limited(statements, 300 * 1000)
@@ -649,6 +668,19 @@ def checked():
         refused('a statement limit of a millisecond ends the run with nothing measured', run, DATA / 'statement-bound.json', 'ABORTED', 'timeout')
         run, statements, result = measure(log, 'budget', READER, 'on', '--queries-from', str(DATA / 'baseline.json'), '--max-seconds', '0.6')
         refused('a budget of 0.6 s ends the run with nothing measured', run, DATA / 'budget.json', 'ABORTED')
+        # A lock that a statement waits for: the vector index's, held as a rebuild of the index holds it (here by the
+        # index's move to the tablespace that it is in, which moves nothing and is rolled back). The first statement
+        # that is planned over the vector table waits for it.
+        holder = Holder(f'ALTER INDEX {INDEX} SET TABLESPACE pg_default')
+        try:
+            clock = time.monotonic()
+            run, statements, result = measure(log, 'lock', READER, 'on', '--trial', '--queries', '20', '--lock-seconds', '1')
+            waited = time.monotonic() - clock
+        finally:
+            holder.release()
+        refused('a statement that waits for a lock for longer than --lock-seconds ends the run as the other limits do, with nothing measured', run, DATA / 'lock.json',
+                'ABORTED', 'lock timeout')
+        check('the run that waited for the lock under --lock-seconds 1 did not end before a second had passed', waited >= 1, f'{waited:.2f} s')
 
         # ---- what a run prints
         identifier = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')

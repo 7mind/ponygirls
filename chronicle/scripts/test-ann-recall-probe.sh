@@ -41,8 +41,10 @@
 #                   first the screen has its seconds and the seconds projected for the others; where those are more
 #                   than is left for them (the check leaves them a millisecond, by --exact-seconds) the run ends there
 #                   (status 2, no file) with one range read and no more; more short legs than --max-short, a statement
-#                   limit of a millisecond and a budget of 0.6 s end a run the same way; an account without a vector
-#                   in the space is refused before any scan;
+#                   limit of a millisecond and a budget of 0.6 s end a run the same way, and so does a lock that a
+#                   statement waits for (a second connection holds the vector index's; the run has --lock-seconds 1
+#                   and does not end before the second has passed; the default of 5 s is asserted apart, of a run
+#                   that names none); an account without a vector in the space is refused before any scan;
 #   what is shown   nothing that a run printed holds a UUID, a vector, a word or a key of a planted text, or an
 #                   account other than its reader.
 # An assertion prints `ok - …` or `not ok - …`; the check ends with a line of JSON, its counts, and fails if one failed.
