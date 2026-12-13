@@ -17,15 +17,18 @@ private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorag
     search: () => Option[ClickHouseSearchUnits]) extends AccountUnits {
   import ClickHouseSearchAdmission.Effects
 
-  private val observer = new AtomicReference[Option[(String, String) => Unit]](None)
-  private[clickhouse] def observingAdmission[A](after: (String, String) => Unit)(work: => A): A = {
-    require(observer.compareAndSet(None, Some(after)), "an admission observer is already installed on this handle")
+  private val observer = new AtomicReference[Option[ClickHouseSearchAdmission.Observer]](None)
+  private[clickhouse] def observingAdmission[A](hooks: ClickHouseSearchAdmission.Observer)(work: => A): A = {
+    require(observer.compareAndSet(None, Some(hooks)), "an admission observer is already installed on this handle")
     try work finally observer.set(None)
   }
   private[clickhouse] def afterAdmissionMutation(namespace: String, operation: String): Unit = operation match {
-    case "setAdmissionEnabled" | "setAdmissionMembership" => observer.get().foreach(_(namespace, operation))
+    case "setAdmissionEnabled" | "setAdmissionMembership" => observer.get().foreach(_.afterMutation(namespace, operation))
     case _ => ()
   }
+  def installingAdmission[A](view: WriteView, declared: Int)(install: WriteView => A): A =
+    ClickHouseSearchAdmission.installing(view, search(), declared, observer.get())(install)
+
   def read[A](work: AccountReading => A): A = storage.reading(joinReading(_)(work))
   def write[A](work: AccountUnit => A): A = storage.writing(joinWriting(_)(work))
 

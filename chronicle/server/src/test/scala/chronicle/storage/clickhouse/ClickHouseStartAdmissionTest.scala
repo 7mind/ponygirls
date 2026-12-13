@@ -7,51 +7,61 @@ import ponygirls.clickhouse.Engines
 import ponygirls.retrieval.{AdmissionEdge, AdmissionPage}
 
 final class ClickHouseStartAdmissionTest extends StartAdmissionContract with ClickHouseAdmissionLoad {
+  import ClickHouseSearchAdmission.ReplyBudget
+
   test("one edge over the start envelope refuses without publishing directory, session, epochs or either namespace") {
-    ClickHouseFixture { fixture =>
-      val initial = Fixtures.config()
-      val prepared = new ClickHouseSearchAdmissionFixture(fixture, Engines.Units)
-      val storage = prepared.handle(initial)
-      val other = prepared.independent(initial)
-      val search = prepared.port(storage, other, initial)
-      val auth = prepared.auth(storage, initial)
-      prepared.start(storage, initial, _ => ())
-      val (session, _) = AccountFixtures.session(auth, "b")
-      storage.writing { view =>
-        Vector.fill(ClickHouseSearchAdmission.PrefixRows + 1)(UUID.randomUUID()).foreach { group =>
-          view.put(Sharing.groupRow(group, "a", "legacy"))
-          Sharing.transferredMember(group, "a").foreach(view.put)
-        }
+    refuses(ClickHouseSearchAdmission.PrefixRows + 1, None)
+  }
+
+  test("an admission census above its reply budget refuses whole") {
+    refuses(12, Some(ReplyBudget(8 * 1024)))
+  }
+
+  private def refuses(edges: Int, budget: Option[ReplyBudget]): Unit = ClickHouseFixture { fixture =>
+    val initial = Fixtures.config()
+    val prepared = new ClickHouseSearchAdmissionFixture(fixture, Engines.Units)
+    val storage = prepared.handle(initial)
+    val other = prepared.independent(initial)
+    val search = prepared.port(storage, other, initial)
+    val auth = prepared.auth(storage, initial)
+    prepared.start(storage, initial, _ => ())
+    val (session, _) = AccountFixtures.session(auth, "b")
+    storage.writing { view =>
+      Vector.fill(edges)(UUID.randomUUID()).foreach { group =>
+        view.put(Sharing.groupRow(group, "a", "legacy"))
+        Sharing.transferredMember(group, "a").foreach(view.put)
       }
-      def all[A](fetch: (Option[A], Int) => AdmissionPage[A]): Set[A] = {
-        val first = fetch(None, AdmissionPage.MaxLimit)
-        assertEquals(first.next, None)
-        first.rows.toSet
-      }
-      def image = {
-        val control = other.reading { view =>
-          (view.head, Epochs.security(view), Epochs.indexing(view), Users.get(view, "a").map(_.login),
-            Users.get(view, "b").map(_.enabled), Sharing.groups(view, "a").toSet)
-        }
-        val facts = search.read { (_, pieces, heads) =>
-          Vector(pieces, heads).map(unit => (all(unit.admissionAccounts), all(unit.admissionMemberships)))
-        }
-        (control, facts, prepared.auth(other, initial).accountSession(session).nonEmpty)
-      }
-      val before = image
-      assert(before._3)
-      val changed = initial.copy(users = initial.users.map { user =>
-        if (user.id == "a") user.copy(login = "changed-a") else if (user.id == "b") user.copy(enabled = false) else user
-      })
-      val reports = Vector.newBuilder[String]
-      val at = prepared.wire.requests.size
-      val meteredAt = prepared.meter.sent.size
-      val failure = intercept[StorageFailure](prepared.start(storage, changed, line => { reports += line; () }))
-      assertEquals(StorageFailure.code(failure), Some("unit-too-large"))
-      assertEquals(reports.result(), Vector.empty[String])
-      printCharge(prepared, "refused", at, meteredAt)
-      assertEquals(image, before)
     }
+    def all[A](fetch: (Option[A], Int) => AdmissionPage[A]): Set[A] = {
+      val first = fetch(None, AdmissionPage.MaxLimit)
+      assertEquals(first.next, None)
+      first.rows.toSet
+    }
+    def image = {
+      val control = other.reading { view =>
+        (view.head, Epochs.security(view), Epochs.indexing(view), Users.get(view, "a").map(_.login),
+          Users.get(view, "b").map(_.enabled), Sharing.groups(view, "a").toSet)
+      }
+      val facts = search.read { (_, pieces, heads) =>
+        Vector(pieces, heads).map(unit => (all(unit.admissionAccounts), all(unit.admissionMemberships)))
+      }
+      (control, facts, prepared.auth(other, initial).accountSession(session).nonEmpty)
+    }
+    val before = image
+    assert(before._3)
+    val changed = initial.copy(users = initial.users.map { user =>
+      if (user.id == "a") user.copy(login = "changed-a") else if (user.id == "b") user.copy(enabled = false) else user
+    })
+    val reports = Vector.newBuilder[String]
+    val at = prepared.wire.requests.size
+    val meteredAt = prepared.meter.sent.size
+    val failure = prepared.observing(storage, (_, _) => (), budget) {
+      intercept[StorageFailure](prepared.start(storage, changed, line => { reports += line; () }))
+    }
+    assertEquals(StorageFailure.code(failure), Some("unit-too-large"))
+    assertEquals(reports.result(), Vector.empty[String])
+    printCharge(prepared, s"refused ($edges edges)", at, meteredAt)
+    assertEquals(image, before)
   }
 
   private def printCharge(prepared: ClickHouseSearchAdmissionFixture, condition: String, position: Int, meteredAt: Int): Unit = {
@@ -60,7 +70,9 @@ final class ClickHouseStartAdmissionTest extends StartAdmissionContract with Cli
     val blocks = sent.filter(_.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow"))
     val rows = blocks.iterator.map(_.body.count(_ == '\n'.toByte)).sum
     val bytes = blocks.iterator.map(_.body.length.toLong).sum
-    println(s"ClickHouse start admission $condition: ${sent.size} statements, ${costs.iterator.map(_.examined).sum} native read rows, " +
+    val charge = prepared.lastCharge
+    println(s"ClickHouse start admission $condition: ${charge.prefixes} census prefixes, ${charge.rows} logical rows, ${charge.bytes} charged bytes; " +
+      s"${sent.size} statements, ${costs.iterator.map(_.examined).sum} native read rows, " +
       s"${costs.iterator.map(_.readBytes).sum} native read bytes, ${blocks.size} blocks, $rows block rows, $bytes block bytes")
   }
 
@@ -69,7 +81,7 @@ final class ClickHouseStartAdmissionTest extends StartAdmissionContract with Cli
     val prepared = new ClickHouseSearchAdmissionFixture(fixture, Engines.Units)
     val storage = prepared.handle(initial)
     val other = prepared.independent(initial)
-    prepared.observing(storage, observer.seen) {
+    prepared.observing(storage, observer.seen, None) {
       run(new Store {
         val writes = observer
         def start(config: Config, report: String => Unit): Unit = prepared.start(storage, config, report)

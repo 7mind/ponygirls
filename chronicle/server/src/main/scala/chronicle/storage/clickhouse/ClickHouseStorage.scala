@@ -755,7 +755,7 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
       val enabled = declaration.accountsEnabled
       val managed = declaration.tokens.map(token => ManagedToken(token.id.toString, token.owner, token.hash, token.name,
         chronicle.ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
-      ClickHouseSearchAdmission.installing(view, search, declared.size) { accountView =>
+      accountUnits.installingAdmission(view, declared.size) { accountView =>
         val writes = new AccountWrites(accountView)
         try {
           ClickHouseAccounts.initialize(accountView)

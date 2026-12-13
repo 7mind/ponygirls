@@ -46,7 +46,7 @@ final class ClickHouseAccountAdmissionTest extends AccountAdmissionContract with
     val storage = prepared.handle(initial)
     val other = prepared.independent(initial)
     val waiting = ClickHouseAccountHooks.waiting(prepared.engine)
-    prepared.observing(storage, observer.seen) {
+    prepared.observing(storage, observer.seen, None) {
       prepared.start(storage, initial, _ => ())
       run(new Store {
         val setup = initial

@@ -9,6 +9,9 @@ import ponygirls.clickhouse.{ClickHouseEngine, Engines, RecordingWire, UnitLimit
 import ponygirls.retrieval.{RetrievalReads, RetrievalUnit}
 
 private[clickhouse] final class ClickHouseSearchAdmissionFixture(fixture: ClickHouseFixture, bounds: UnitLimits) {
+  import ClickHouseSearchAdmission.{CensusCharge, Observer, ReplyBudget}
+
+  private val charge = new AtomicReference[Option[CensusCharge]](None)
   private val fence = new AtomicReference[Option[() => Unit]](None)
   val meter = new ActivityReadWire(fixture.db.wire())
   val wire = new RecordingWire(meter)
@@ -24,8 +27,9 @@ private[clickhouse] final class ClickHouseSearchAdmissionFixture(fixture: ClickH
     def read[A](work: (AccountReading, RetrievalReads, RetrievalReads) => A): A = reads.read(work)
     def write[A](work: (AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = search(storage).write(work)
   }
-  def observing[A](storage: ClickHouseStorage, after: (String, String) => Unit)(run: => A): A =
-    storage.accountUnits.observingAdmission(after)(run)
+  def lastCharge: CensusCharge = charge.get().get
+  def observing[A](storage: ClickHouseStorage, after: (String, String) => Unit, budget: Option[ReplyBudget])(run: => A): A =
+    storage.accountUnits.observingAdmission(Observer(after, measured => charge.set(Some(measured)), budget))(run)
   def reader(storage: ClickHouseStorage, config: Config, beforeFence: () => Unit): ClickHouseSearchUnits =
     new ClickHouseSearchUnits(storage, IndexProfileCatalog.current(config).preferred, beforeFence)
   def beforeFence[A](run: => A)(pause: () => Unit): A = {
