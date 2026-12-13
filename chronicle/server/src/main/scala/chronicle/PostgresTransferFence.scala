@@ -20,9 +20,10 @@ import scala.util.control.NonFatal
 private[chronicle] final class PostgresTransferFence(db: Database, bindings: PostgresTransferFence.Bindings) {
   import PostgresTransferFence.*
 
-  private def decision[A](work: (Connection, Schema, State) => A): IO[A] = IO.blocking {
+  private def transact[A](work: (Connection, Schema, State) => A): A = {
     try db.transaction { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
+      Sql.exec(c,"SET LOCAL synchronous_commit TO on")
       // Do not widen a provisioned lock timeout. Bound an otherwise unbounded/default-long one.
       Sql.exec(c,"""SELECT pg_catalog.set_config('lock_timeout',
         least(coalesce(nullif((extract(epoch FROM pg_catalog.current_setting('lock_timeout')::interval)*1000)::bigint,0),?),?)::text,true)""",LockWaitMillis,LockWaitMillis)
@@ -36,7 +37,49 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
     }
   }
 
+  private def decision[A](work: (Connection, Schema, State) => A): IO[A] = IO.blocking(transact(work))
+
   def standing: IO[SourceStanding] = decision((_,_,state) => state.standing)
+
+  /** Observe both members from the same committed control row; separate reads are not a decision witness. */
+  def rootStanding: IO[(SourceStanding, Option[RootReceipt])] = decision((_,_,s) => (s.standing,s.receipt))
+
+  /** Record or replay the intent for this entire Retired witness. The caller holds the independently checked
+    * root and has observed the matching durable target Verified; the returned intent alone is not a disk stamp. */
+  def recordHandoff(root: RootBinding, retirement: Retirement): IO[RootHandoff] = record(RootReceipt.Handoff.apply) { state =>
+    check(state.standing == SourceStanding.Retired(retirement),Refusal.WrongRetirement)
+    check(bindings.matches(retirement.reservation.frozen.header),Refusal.RootAuthority)
+    RootAuthority.handoff(root,retirement)
+  }
+
+  /** Record once or replay the exact reclaim. Under the checked unstamped root the caller must first replay
+    * disable(cancelling) and observe its exact committed Disabled; Disabled alone does not identify its winner. */
+  def recordReclaim(root: RootBinding, cancelling: Cancelling, disabled: Disabled): IO[RootReclaim] = record(RootReceipt.Reclaim.apply) { state =>
+    val f = cancelling.frozen
+    check(state.standing == SourceStanding.Cancelling(cancelling),Refusal.SourceChanged)
+    check(bindings.matches(f.header) && f.request.placement == Placement.Files(root) && root.archive == state.archive,Refusal.RootAuthority)
+    check(disabled.id == f.request.id && disabled.target == f.request.successor,Refusal.Disabled)
+    state.receipt match {
+      case None => RootReclaim(root,cancelling,disabled,UUID.randomUUID())
+      case Some(RootReceipt.Reclaim(q)) if q.root == root && q.cancelling == cancelling && q.disabled == disabled => q
+      case _ => throw TransferFailure(Refusal.RootAuthority)
+    }
+  }
+
+  private def record[A](tag: A => RootReceipt)(claim: State => A): IO[A] = IO.blocking {
+    PostgresFileWrites.confirmed[A,(SourceStanding,A)](note => transact { (c,schema,state) =>
+      val result = claim(state)
+      val receipt = tag(result)
+      state.receipt match {
+        case None => schema.write(c,state,state.copy(receipt=Some(receipt)))
+        case Some(prior) => check(prior == receipt,Refusal.RootAuthority)
+      }
+      note((state.standing,result))
+      result
+    }) { case (standing,result) => transact { (_,_,now) =>
+      Option.when(now.standing == standing && now.receipt.contains(tag(result)))(result)
+    }}
+  }
 
   /** One internal bounded read. The blocking lock and the marker read must be different SQL statements. */
   private[chronicle] def readFrozen[A](expected: Frozen)(materialize: ReadSession => A): IO[A] = IO.blocking {
@@ -85,6 +128,10 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
         val live = Sql.one(c,s"""SELECT EXISTS(SELECT 1 FROM ${qualified("ch_jobs")} WHERE state='Running')
           OR EXISTS(SELECT 1 FROM ${qualified("ch_uploads")} WHERE phase='Open')""")(_.getBoolean(1)).get
         check(!live,Refusal.LiveWork)
+        request.placement match {
+          case Placement.Files(binding) => PostgresTransferRootObligations.requireClear(schema.lockedSession(c,tables),binding)
+          case Placement.Store => ()
+        }
         val frozenAt = Sql.one(c,"SELECT pg_catalog.clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get
         val frozen = Frozen(request,bindings.header(layout,archive,request.id,frozenAt))
         tables.foreach { relation =>
@@ -92,7 +139,7 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
           Sql.exec(c,s"CREATE TRIGGER $Guard BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON $table FOR EACH STATEMENT EXECUTE FUNCTION ${qualified(GuardFunction)}()")
           Sql.exec(c,s"ALTER TABLE ONLY $table ENABLE ALWAYS TRIGGER $Guard")
         }
-        schema.write(c,state,State(SourceStanding.Frozen(frozen),tables))
+        schema.write(c,state,State(SourceStanding.Frozen(frozen),tables,None))
         frozen
       case _ => throw TransferFailure(Refusal.SourceChanged)
     }
@@ -118,13 +165,15 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
     state.standing match {
       case active: SourceStanding.Active if active.archive == cancelling.frozen.header.archive && schema.closed(c,request.id).contains(receipt) => active
       case SourceStanding.Cancelling(found) if found == cancelling =>
+        check(state.receipt == root.map(RootReceipt.Reclaim.apply) &&
+          root.forall(_ => bindings.matches(cancelling.frozen.header)),Refusal.RootAuthority)
         check(schema.lockTables(c) == state.tables,Refusal.SourceLayout)
         schema.requireGuards(c,state.tables)
         state.tables.foreach(t => Sql.exec(c,s"DROP TRIGGER $Guard ON ${schema.table(t.name)}"))
         val written = Sql.exec(c,s"INSERT INTO ${schema.table(Closed)} (freeze_id,receipt) VALUES (?,?::jsonb)",request.id.value,encode(receipt))
         check(written == 1,Refusal.SourceChanged)
         val active = SourceStanding.Active(cancelling.frozen.header.archive)
-        schema.write(c,state,State(active,Nil))
+        schema.write(c,state,State(active,Nil,None))
         active
       case _ => throw TransferFailure(Refusal.SourceChanged)
     }
@@ -215,10 +264,11 @@ private[chronicle] object PostgresTransferFence {
   def requireActive(c: Connection): Boolean = try {
     val schema = Schema.current(c)
     val installed = schema.installed(c)
-    if (installed) schema.state(c).standing match {
+    if (installed) schema.admissionState(c).standing match {
       case _: SourceStanding.Active => ()
       case _ => throw DomainError("transfer-source-fenced","transfer-source-fenced")
     }
+    else check(!schema.marked(c,PostgresLifecycle.rootReceiptVersion),Refusal.SourceLayout)
     installed
   } catch { case TransferFailure(Refusal.SourceLayout,_,_) => throw DomainError("transfer-source-layout","transfer-source-layout") }
 
@@ -235,7 +285,7 @@ private[chronicle] object PostgresTransferFence {
     */
   private final case class ReadMember(table: Table, kind: String, owned: Boolean, guarded: Boolean)
   private final case class Cancellation(cancelling: Cancelling, disabled: Disabled, root: Option[RootReclaim])
-  private final case class State(standing: SourceStanding, tables: List[Table]) {
+  private final case class State(standing: SourceStanding, tables: List[Table], receipt: Option[RootReceipt]) {
     def archive: UUID = standing match {
       case SourceStanding.Active(id) => id
       case SourceStanding.Frozen(f) => f.header.archive
@@ -268,6 +318,15 @@ private[chronicle] object PostgresTransferFence {
   private given Codec[NativeHead] = Codec.forProduct3("target","generation","token")(NativeHead.apply)(h => (h.target,h.generation,h.token))
   private given Codec[Verified] = Codec.forProduct3("reservation","readHead","verifiedHead")(Verified.apply)(v => (v.reservation,v.readHead,v.verifiedHead))
   private given Codec[Retirement] = Codec.forProduct3("reservation","verified","transition")(Retirement.apply)(r => (r.reservation,r.verified,r.transition))
+  private given Codec[RootHandoff] = Codec.forProduct3("root","retirement","transition")(RootHandoff.apply)(h => (h.root,h.retirement,h.transition))
+  private given Codec[RootReceipt] = Codec.from(Decoder.instance { c => c.keys.map(_.toList) match {
+    case Some(List("handoff")) => c.get[RootHandoff]("handoff").map(RootReceipt.Handoff.apply)
+    case Some(List("reclaim")) => c.get[RootReclaim]("reclaim").map(RootReceipt.Reclaim.apply)
+    case _ => Left(io.circe.DecodingFailure("invalid root receipt",c.history))
+  }}, Encoder.instance {
+    case RootReceipt.Handoff(h) => io.circe.Json.obj("handoff" -> summon[Codec[RootHandoff]].apply(h))
+    case RootReceipt.Reclaim(q) => io.circe.Json.obj("reclaim" -> summon[Codec[RootReclaim]].apply(q))
+  })
   private given Codec[Cancellation] = Codec.forProduct3("cancelling","disabled","root")(Cancellation.apply)(r => (r.cancelling,r.disabled,r.root))
   private given Codec[Table] = Codec.forProduct2("oid","name")(Table.apply)(t => (t.oid,t.name))
   private given [A: Codec]: Codec[Detail[A]] = Codec.forProduct2("witness","tables")(Detail.apply[A])(d => (d.witness,d.tables))
@@ -283,31 +342,55 @@ private[chronicle] object PostgresTransferFence {
     def table(relation: String): String = s"${ident(name)}.${ident(relation)}"
     private def kind(c: Connection, relation: String): Option[String] = Sql.one(c,"""SELECT r.relkind::text
       FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=? AND r.relname=?""",name,relation)(_.getString(1))
-    def installed(c: Connection): Boolean = kind(c,Ledger).exists { k =>
+    def installed(c: Connection): Boolean = marked(c,Marker)
+    def marked(c: Connection,version: Int): Boolean = kind(c,Ledger).exists { k =>
       check(k == "r",Refusal.SourceLayout)
-      Sql.one(c,s"SELECT EXISTS(SELECT 1 FROM ONLY ${table(Ledger)} WHERE version=?)",Marker)(_.getBoolean(1)).contains(true)
+      Sql.one(c,s"SELECT EXISTS(SELECT 1 FROM ONLY ${table(Ledger)} WHERE version=?)",version)(_.getBoolean(1)).contains(true)
     }
-    def state(c: Connection): State = {
+    // Only lifecycle admission may inspect a pre-receipt layout. Even there, a column left by a
+    // marker-only loss has to be understood. A marked but missing column is never SQL NULL.
+    def admissionState(c: Connection): State = load(c,upgrade=true)
+    def state(c: Connection): State = load(c,upgrade=false)
+    private def load(c: Connection,upgrade: Boolean): State = {
       check(kind(c,Control).contains("r") && kind(c,Closed).contains("r"),Refusal.SourceLayout)
-      controlRow(c)
+      controlRow(c,upgrade)
     }
-    private def controlRow(c: Connection): State = {
-      Sql.rows(c,s"SELECT singleton,archive,phase,witness FROM ONLY ${table(Control)} LIMIT 2") { row =>
+    private def controlRow(c: Connection,upgrade: Boolean): State = {
+      // A catalog read does not lock the described table. Keep its layout stable through the row
+      // SELECT: in particular, a nullable text substituted for jsonb must not pass as SQL NULL.
+      try Sql.exec(c,s"LOCK TABLE ONLY ${table(Control)} IN ACCESS SHARE MODE") catch {
+        case e: SQLException if Set("42P01","42809")(e.getSQLState) => throw TransferFailure(Refusal.SourceLayout)
+      }
+      val current = marked(c,PostgresLifecycle.rootReceiptVersion)
+      check(upgrade || current,Refusal.SourceLayout)
+      // ACCESS SHARE can also lock a view installed while we were acquiring the lock. Check the
+      // locked relation itself, even when admitting a legacy heap without the receipt column.
+      val column = Sql.one(c,"""SELECT t.relkind::text,a.attnum IS NOT NULL,
+          a.atttypid='pg_catalog.jsonb'::pg_catalog.regtype AND NOT a.attnotnull AND NOT a.atthasdef AND a.attgenerated=''
+        FROM pg_catalog.pg_class t LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attname='root_receipt'
+          AND a.attnum>0 AND NOT a.attisdropped WHERE t.oid=?::pg_catalog.regclass""",table(Control)) { row =>
+        check(row.getString(1) == "r",Refusal.SourceLayout)
+        Option.when(row.getBoolean(2))(row.getBoolean(3))
+      }.getOrElse(throw TransferFailure(Refusal.SourceLayout))
+      check(column.forall(identity) && (!current || column.nonEmpty),Refusal.SourceLayout)
+      val receiptColumn = if (column.nonEmpty) ",root_receipt" else ""
+      Sql.rows(c,s"SELECT singleton,archive,phase,witness$receiptColumn FROM ONLY ${table(Control)} LIMIT 2") { row =>
         val columns = row.getMetaData
         check(List(1,2,3,4).map(columns.getColumnTypeName) == List("bool","uuid","text","jsonb"),Refusal.SourceLayout)
         val archive = row.getObject(2,classOf[UUID])
         val witness = Option(row.getString(4))
         check(row.getBoolean(1) && archive != null,Refusal.SourceLayout)
+        val receipt = column.flatMap(_ => Option(row.getString(5))).map(decode[RootReceipt])
         def withWitness[A: Codec](wrap: A => SourceStanding): State = {
           val d = decode[Detail[A]](witness.getOrElse(throw TransferFailure(Refusal.SourceLayout)))
           val oids = d.tables.map(_.oid)
           val names = d.tables.map(_.name)
           check(oids.forall(_ > 0) && oids.distinct == oids && names.distinct == names && names.contains(Ledger) &&
             !names.exists(Set(Control,Closed)),Refusal.SourceLayout)
-          State(wrap(d.witness),d.tables)
+          State(wrap(d.witness),d.tables,receipt)
         }
         val state = row.getString(3) match {
-          case "Active" if witness.isEmpty => State(SourceStanding.Active(archive),Nil)
+          case "Active" if witness.isEmpty => State(SourceStanding.Active(archive),Nil,receipt)
           case "Frozen" => withWitness[Frozen](SourceStanding.Frozen.apply)
           case "Cancelling" => withWitness[Cancelling](SourceStanding.Cancelling.apply)
           case "Retired" => withWitness[Retirement] { r =>
@@ -316,7 +399,26 @@ private[chronicle] object PostgresTransferFence {
           }
           case _ => throw TransferFailure(Refusal.SourceLayout)
         }
-        check(state.archive == archive,Refusal.SourceLayout)
+        val selected = state.standing match {
+          case SourceStanding.Frozen(f) => Some(f.request.placement)
+          case SourceStanding.Cancelling(c) => Some(c.frozen.request.placement)
+          case SourceStanding.Retired(r) => Some(r.reservation.placement)
+          case _: SourceStanding.Active => None
+        }
+        check(state.archive == archive && selected.forall {
+          case Placement.Files(binding) => binding.archive == archive
+          case Placement.Store => true
+        },Refusal.SourceLayout)
+        receipt.foreach {
+          case RootReceipt.Handoff(h) =>
+            val r = h.retirement
+            check(state.standing == SourceStanding.Retired(r) && h.root.archive == archive &&
+              r.reservation.placement == Placement.Files(h.root) && h == RootAuthority.handoff(h.root,r),Refusal.SourceLayout)
+          case RootReceipt.Reclaim(q) =>
+            val request = q.cancelling.frozen.request
+            check(state.standing == SourceStanding.Cancelling(q.cancelling) && q.root.archive == archive &&
+              request.placement == Placement.Files(q.root) && q.disabled.id == request.id && q.disabled.target == request.successor,Refusal.SourceLayout)
+        }
         state
       } match {
         case found :: Nil => found
@@ -333,7 +435,7 @@ private[chronicle] object PostgresTransferFence {
         name,Control,Closed)(r => r.getString(1) -> r.getString(2))
       def heap(relation: String): Boolean = kinds.collect { case (`relation`,k) => k } == List("r")
       check(heap(Control) && heap(Closed),Refusal.SourceLayout)
-      controlRow(c)
+      controlRow(c,upgrade=false)
     }
     def requireReadLedger(c: Connection, frozenLayout: Int): Unit = {
       val (_,layout,required) = PostgresLifecycle.searchFillSchema
@@ -376,9 +478,10 @@ private[chronicle] object PostgresTransferFence {
     def write(c: Connection, before: State, after: State): Unit = {
       val (from, prior) = stored(before)
       val (to, next) = stored(after)
-      check(before.archive == after.archive && Sql.exec(c,s"""UPDATE ONLY ${table(Control)} SET phase=?,witness=nullif(?::jsonb,'null')
-        WHERE singleton AND archive=? AND phase=? AND witness IS NOT DISTINCT FROM nullif(?::jsonb,'null')""",
-        to,next,before.archive,from,prior) == 1,Refusal.SourceChanged)
+      check(before.archive == after.archive && Sql.exec(c,s"""UPDATE ONLY ${table(Control)} SET phase=?,witness=nullif(?::jsonb,'null'),root_receipt=nullif(?::jsonb,'null')
+        WHERE singleton AND archive=? AND phase=? AND witness IS NOT DISTINCT FROM nullif(?::jsonb,'null')
+        AND root_receipt IS NOT DISTINCT FROM nullif(?::jsonb,'null')""",
+        to,next,after.receipt.fold("null")(encode[RootReceipt]),before.archive,from,prior,before.receipt.fold("null")(encode[RootReceipt])) == 1,Refusal.SourceChanged)
     }
     def tables(c: Connection): List[Table] = {
       val all = Sql.rows(c,"""SELECT r.oid::bigint,r.relname,r.relkind::text,pg_catalog.pg_get_userbyid(r.relowner)=current_user
@@ -391,6 +494,7 @@ private[chronicle] object PostgresTransferFence {
       check(all.size == content.size+2 && content.exists(_.name == Ledger),Refusal.SourceLayout)
       content
     }
+    def lockedSession(c: Connection,tables: List[Table]): ReadSession = new ReadSession(c,name,tables.map(_.name).toSet)
     def lockTables(c: Connection): List[Table] = {
       val before = tables(c)
       Sql.exec(c,s"LOCK TABLE ${before.map(t => s"ONLY ${table(t.name)}").mkString(",")} IN ACCESS EXCLUSIVE MODE")

@@ -20,6 +20,8 @@ private[chronicle] object PostgresTransferClosureInventory {
   // DDL sources: Chronicle's lifecycle, AccountSql/ImperativeAccountSql/IndexingPreferenceSql,
   // and the shared PostgreSQL retrieval schema (both its direct compatibility layout and Manifest).
   // A mixed-use relation is listed by its carried facts; a listing is NOT permission to copy all its rows.
+  private final case class Column(name: String,tpe: String,notNull: Boolean)
+  private final case class Relation(name: String,use: Use,columns: Vector[Column])
   private val layout = Vector(
     Authority -> """ch_users ch_groups ch_members ch_invites ch_mutations ch_security_epoch
       ponygirls_account_users ponygirls_account_sessions ponygirls_account_tokens ponygirls_imperative_users
@@ -48,7 +50,7 @@ private[chronicle] object PostgresTransferClosureInventory {
       ch_pieces_prune ch_pieces_prune_seed pony_retrieval_mf_queue pony_retrieval_mf_checkpoint""",
     Readings -> """ch_model_minutes ch_model_hours ch_model_adoptions
       pony_retrieval_model_minutes pony_retrieval_model_hours pony_retrieval_model_adoptions""",
-    Control -> """ch_schema_migrations ch_transfer_control ch_transfer_cancellations pony_retrieval_migrations
+    Control -> """ch_schema_migrations ch_transfer_cancellations pony_retrieval_migrations
       ponygirls_account_schema ponygirls_imperative_schema""",
     // ch_held_restore_preparation is the journal of a held publication's restore preparation (migration 070):
     // like the held proof beside it, private working state of this store, classified here and not carried.
@@ -58,8 +60,9 @@ private[chronicle] object PostgresTransferClosureInventory {
       pony_retrieval_manifests""",
     Compatibility -> """ch_sessions ch_tokens pony_retrieval_mf_read_sources pony_retrieval_mf_read_source_admission
       pony_retrieval_mf_read_generations pony_retrieval_mf_read_chunks"""
-  ).flatMap((use,names) => names.split("\\s+").toVector.map(_ -> use))
-  private val declared = layout.toMap
+  ).flatMap((use,names) => names.split("\\s+").toVector.map(Relation(_,use,Vector.empty))) :+
+    Relation("ch_transfer_control",Control,Vector(Column("root_receipt","pg_catalog.jsonb",false)))
+  private val declared = layout.map(r => r.name -> r.use).toMap
   // PostgreSQL's non-pretty deparse, with whitespace collapsed, of the serving ManifestSchema views.
   // The checked path contains only pg_catalog and this archive (plus pg_temp); foreign dependencies
   // therefore deparse qualified and cannot stand in for these relations. No view is executed.
@@ -130,10 +133,10 @@ private[chronicle] object PostgresTransferClosureInventory {
           val vector = relation(s,text.vectors,"r")
           val piece = relation(s,text.pieces,"r")
           Vector(vector,piece).foreach { oid =>
-            column(s,oid,"owner","pg_catalog.text")
-            column(s,oid,"text_key","pg_catalog.bytea")
+            column(s,oid,"owner","pg_catalog.text",true)
+            column(s,oid,"text_key","pg_catalog.bytea",true)
           }
-          column(s,piece,"chunk","pg_catalog.uuid")
+          column(s,piece,"chunk","pg_catalog.uuid",true)
           width(s,vector,"halfvec",text.dimensions,required = true)
           requireOrders(s,Vector(Ordered(text.vectors,Vector("owner","text_key")),Ordered(text.pieces,Vector("chunk"))))
         }
@@ -174,8 +177,9 @@ private[chronicle] object PostgresTransferClosureInventory {
 
     layout.grouped(CatalogBatch).toVector.traverse_ { batch =>
       checked { s =>
-        batch.foreach { (name,use) =>
+        batch.foreach { case Relation(name,use,columns) =>
           val oid = relation(s,name,if (use == Compatibility) "v" else "r")
+          columns.foreach(col => column(s,oid,col.name,col.tpe,col.notNull))
           if (variableWidth(name)) width(s,oid,"vector",NoTypmod,required = false)
         }
       }
@@ -244,10 +248,10 @@ private[chronicle] object PostgresTransferClosureInventory {
     check(proof.contains(true))
   }
 
-  private def column(s: ReadSession, oid: Long, name: String, tpe: String): Unit = {
-    check(Sql.one(s.connection,"""SELECT attnotnull AND atttypid=?::pg_catalog.regtype AND atttypmod=?
+  private def column(s: ReadSession, oid: Long, name: String, tpe: String, notNull: Boolean): Unit = {
+    check(Sql.one(s.connection,"""SELECT attnotnull=? AND atttypid=?::pg_catalog.regtype AND atttypmod=?
       FROM pg_catalog.pg_attribute WHERE attrelid=?::pg_catalog.oid AND attname=?::pg_catalog.name
-        AND attnum>0 AND NOT attisdropped""",tpe,NoTypmod,oid,name)(_.getBoolean(1)).contains(true))
+        AND attnum>0 AND NOT attisdropped""",notNull,tpe,NoTypmod,oid,name)(_.getBoolean(1)).contains(true))
   }
 
   private def width(s: ReadSession, oid: Long, tpe: String, mod: Int, required: Boolean): Unit = {
