@@ -45,7 +45,7 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesProof {
 
   def binding(k: Key, chunk: Chunk, passage: Record.Passage, spans: Vector[Record.Span]): Int = {
     val source = chunk.spans.head
-    val covering = spans.filter(s => s.origin == passage.origin && s.passage == passage.id &&
+    val covering = spans.filter(s => s.passage == passage.id &&
       s.bytes.messageId == source.messageId && s.bytes.start <= source.start && source.end <= s.bytes.end)
     check(k, source.start >= 0 && source.end > source.start && covering.size == 1, Refusal.MissingLink)
     covering.head.bytes.position
@@ -75,12 +75,12 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesProof {
     private val spaces = index(records.collect { case s: Record.Space => s })(_.id, key)
     private val profiles = index(records.collect { case p: Record.Profile => p })(_.id, key)
     private val passages = index(records.collect { case p: Record.Passage => p })(p => (p.origin, p.position), key)
-    private val spans = records.collect { case s: Record.Span => s }.groupBy(s => (s.origin, s.passage))
+    private val spans = records.collect { case s: Record.Span => s }.groupBy(_.passage)
     private val pieces = records.collect { case p: Record.Piece => p }
     private val byOrdinal = index(pieces)(p => (p.id.origin, p.id.ordinal), key)
     private val byId = index(pieces)(p => (p.id.origin, p.id.id), key)
     private val links = index(records.collect { case l: Record.PieceLink => l })(l => (l.origin, l.id), key)
-    private val intervals = records.collect { case i: Record.Interval if i.segment == SegmentKind.Piece => i }.groupBy(_.lineage)
+    private val intervals = records.collect { case i: Record.Interval => i }.groupBy(i => (i.lineage, i.segment))
 
     def parent(id: UUID, k: Key): Parent = {
       val g = genById.getOrElse(id, refuse(k, Refusal.MissingLink))
@@ -100,7 +100,20 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesProof {
     def message(p: Record.Piece, l: Record.PieceLink, c: Chunk, g: Parent): Int = {
       val k = key(l)
       val pass = at(l)
-      val position = binding(k, c, pass, spans.getOrElse((l.origin, pass.id), Vector.empty))
+      check(k, pass.spanCount > 0 && pass.spanCount <= ParentRows, Refusal.Limit)
+      val candidates = spans.getOrElse(pass.id, Vector.empty)
+      // A child can reauthor the passage (and a piece in it) without reauthoring its prefix spans.
+      val resolved = g.g.lineage match {
+        case None => candidates.filter(_.origin == g.origin)
+        case Some(lineage) =>
+          val ranges = active(g.g, lineage, SegmentKind.Span)
+          candidates.filter { s =>
+            val point = Position(pass.position, s.position)
+            ranges.exists(i => s.origin == i.origin && point >= i.lo && point < i.hi)
+          }
+      }
+      check(k, resolved.map(_.position).sorted == (0L until pass.spanCount).toVector, Refusal.MissingLink)
+      val position = binding(k, c, pass, resolved)
       val r = revision(g, k)
       val in = msgByKey.getOrElse((r.origin, position), refuse(k, Refusal.MissingLink))
       val span = c.spans.head
@@ -115,6 +128,21 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesProof {
       position
     }
 
+    private def active(g: Record.Generation, l: Lineage, lane: SegmentKind): Vector[Record.Interval] = {
+      val ranges = intervals.getOrElse((l.id, lane), Vector.empty).filter(i => i.since.exists(_ <= l.version) && i.until.forall(_ > l.version)).sortBy(_.lo)
+      var end = Zero
+      ranges.foreach { i =>
+        val author = genById.getOrElse(i.origin, refuse(key(i), Refusal.MissingLink))
+        check(key(i), i.stagedBy.contains(i.origin) && author.id.session == g.id.session && !author.retired &&
+          author.lineage.exists(a => a.id == l.id && i.since.exists(_ >= a.version)) && i.lo == end &&
+          i.lo.major >= Zero.major && i.lo.minor >= Zero.minor && i.hi <= Open && i.lo < i.hi &&
+          (lane == SegmentKind.Span || (i.lo.major == Zero.major && (i.hi.major == Zero.major || i.hi == Open))), Refusal.InvalidInterval)
+        end = i.hi
+      }
+      check(Key(Logical.Interval, Vector(Part.Id(l.id))), end == Open, Refusal.InvalidInterval)
+      ranges
+    }
+
     def held(g: Record.Generation): Vector[Record.Piece] = g.lineage match {
       case None =>
         val own = pieces.filter(_.id.origin == g.id.id).sortBy(_.id.ordinal)
@@ -122,17 +150,7 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesProof {
         own
       case Some(l) =>
         val k = Key(Logical.Generation, Vector(Part.Id(g.id.session), Part.Id(g.id.id)))
-        val ranges = intervals.getOrElse(l.id, Vector.empty).filter(i => i.since.exists(_ <= l.version) && i.until.forall(_ > l.version)).sortBy(_.lo)
-        var end = Zero
-        ranges.foreach { i =>
-          val author = genById.getOrElse(i.origin, refuse(key(i), Refusal.MissingLink))
-          check(key(i), i.stagedBy.contains(i.origin) && author.id.session == g.id.session && !author.retired &&
-            author.lineage.exists(a => a.id == l.id && i.since.exists(_ >= a.version)) && i.lo == end &&
-            i.lo.major == Zero.major && i.lo.minor >= Zero.minor && i.hi <= Open && (i.hi.major == Zero.major || i.hi == Open) && i.lo < i.hi,
-            Refusal.InvalidInterval)
-          end = i.hi
-        }
-        check(k, end == Open, Refusal.InvalidInterval)
+        val ranges = active(g, l, SegmentKind.Piece)
         val rows = pieces.filter(p => ranges.exists { r =>
           val point = Position(0, p.id.ordinal.toLong)
           p.id.origin == r.origin && point >= r.lo && point < r.hi

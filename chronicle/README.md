@@ -992,8 +992,9 @@ estimate. PostgreSQL remains the production store; a hardening review is owed be
 **Publication pieces and links (46–47).** The offline part installs each authored piece and its unique link
 once; a carried version points to the same named batch through its intervals. The link's transfer position is
 the piece ordinal, not the native message position. Admission checks both passage and piece identities and
-binds the chunk's byte span to the message in its authoring revision. The current scope's existing metadata
-stays; only its runs come from the installed intervals and named batches. Verification hashes actual stored
+resolves the passage's spans at the piece author's lineage version, including spans carried from an earlier
+origin. It then binds the chunk's byte span to the message in its authoring revision. The current scope's
+existing metadata stays; only its runs come from the installed intervals and named batches. Verification hashes actual stored
 word multiplicities and reads the native Float32 bits as integers. Search is a smoke check, not an equality test.
 
 The part bounds the census at **six authored pieces total**, charging payload, vectors, locators and exact

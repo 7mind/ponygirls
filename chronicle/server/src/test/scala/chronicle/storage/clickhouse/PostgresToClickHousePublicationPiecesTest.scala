@@ -69,6 +69,14 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
     "SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database=currentDatabase() AND active").head.whole("bytes")
 
   test("a product root and carried child preserve both posting evidence and raw vector bits across a lost INSERT reply and reopen") {
+    roundTrip(continuedPassage = false)
+  }
+
+  test("an appended piece resolves its open passage's carried span before promotion and at readback") {
+    roundTrip(continuedPassage = true)
+  }
+
+  private def roundTrip(continuedPassage: Boolean): Unit = {
     postgres { config => started(config) { db =>
       import PublicationFixtures.*
       val pg = new PostgresArchive(db, config)
@@ -76,14 +84,15 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
       // JSON expansion, not 64 separate messages, fills the first window. Three pieces (two with
       // equal text) are carried; one old tail piece is superseded and the child authors two.
       val padding = "\u0001" * (11 * chronicle.ProblemPassages.maximumFragmentBytes)
+      def messageId(standalone: String, continuation: String): String = if (continuedPassage) continuation else standalone
       val messages = List(message("n0-first", 0, "single finding"), message("n1-second", 1, "single finding"),
-        message("n2-third", 2, "third finding"), message("c3-padding", 3, padding), message("n4-tail", 4, "a finding in the final window"))
+        message(messageId("n2-third", "k2-second"), 2, "third finding"), message("c3-padding", 3, padding), message(messageId("n4-tail", "k4-second"), 4, "a finding in the final window"))
       val base = request(messages)
       val receipt = pg.ingest("a", base)
       assert(worker.once.unsafeRunSync())
       val id = receipt.sessionId
       val root = pg.session("a", id).view
-      pg.ingest("a", request(messages :+ message("n5-next", 5, "an appended finding"), Some(base.source), root.revision))
+      pg.ingest("a", request(messages :+ message(messageId("n5-next", "k5-second"), 5, "an appended finding"), Some(base.source), root.revision))
       assert(worker.once.unsafeRunSync())
       val child = pg.session("a", id).view
       val beforeRoot = pg.pageChunks("a", id, 0, 100, Some(root))
@@ -128,6 +137,20 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
             assertEquals(equal.size, 2)
             assert(pieces.exists(p => p.id.origin == root.generationId.get && p.vector == VectorBits.Absent))
             assert(pieces.exists(p => p.id.origin == root.generationId.get && p.vector != VectorBits.Absent))
+            if (continuedPassage) {
+              import scala.math.Ordering.Implicits.*
+              val author = child.generationId.get
+              val pass = slice.rows(Logical.Passage).collectFirst { case p: Record.Passage if p.origin == author && p.position == 1 => p }.get
+              val own = slice.rows(Logical.Span).collect { case s: Record.Span if s.origin == author && s.passage == pass.id => s.position }.sorted
+              assert(own.nonEmpty && own.head > 0L)
+              val lineage = slice.rows(Logical.Generation).collectFirst { case g: Record.Generation if g.id.id == author => g.lineage.get }.get
+              val first = Position(pass.position, 0L)
+              val carried = slice.rows(Logical.Interval).collect {
+                case i: Record.Interval if i.lineage == lineage.id && i.segment == SegmentKind.Span &&
+                  i.since.exists(_ <= lineage.version) && i.until.forall(_ > lineage.version) && i.lo <= first && first < i.hi => i.origin
+              }
+              assertEquals(carried, Vector(root.generationId.get))
+            }
           }
           swapped = substitute(slice, Logical.PieceLink, links.map { l =>
             if (l == equal.head) l.copy(passageOrdinal = equal.last.passageOrdinal)

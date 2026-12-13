@@ -146,15 +146,28 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesRead {
     })
     check(k, parent.spanCount > 0 && parent.spanCount <= ParentRows, Refusal.Limit)
     val source = chunk.spans.head
-    val spans = Generations.Held(n.owner, n.session, n.g.lineage, Lane.Span, None, Some(n.origin))
-    val bound = select(v, k, spans.query("r.passage_id AS id, r.value AS value", (parent.ordinal, 0L), (parent.ordinal, parent.spanCount),
-      parent.spanCount + 1L, "toInt64(r.span)")) { r =>
-      check(k, r.text("id") == parent.id.toString, Refusal.MissingLink)
-      val s = checked(k, Refusal.InvalidBytes)(chronicle.Wire.decode(chronicle.api.PassageSourceSpan.codecJson, chronicle.Wire.parse(r.text("value"))))
-      s
+    val from: Points.Point = (parent.ordinal, 0L)
+    val until: Points.Point = (parent.ordinal, parent.spanCount)
+    val slices = n.g.version match {
+      case None => Vector((n, from, until))
+      case Some(version) => active(v, n, Lane.Span, version, k).flatMap { s =>
+        val lo = if (s.lo > from) s.lo else from
+        val hi = if (s.hi < until) s.hi else until
+        Option.when(lo < hi)((author(v, n, s, k), lo, hi))
+      }
     }
-    check(k, bound.size == parent.spanCount, Refusal.MissingLink)
-    val p = one(k, bound.filter(s => s.messageId == source.messageId && s.start <= source.start && source.end <= s.end)).messagePosition
+    val bound = slices.flatMap { (origin, lo, hi) =>
+      // Preserve the origin-qualified Batch and staged-data reads even when a passage has carried spans.
+      val spans = Generations.Held(n.owner, n.session, n.g.lineage, Lane.Span, None, Some(origin.origin))
+      select(v, k, spans.query("r.passage_id AS id, toInt64(r.span) AS span_ordinal, r.value AS value", lo, hi,
+        hi._2 - lo._2 + 1L, "span_ordinal")) { r =>
+        check(k, r.text("id") == parent.id.toString, Refusal.MissingLink)
+        val s = checked(k, Refusal.InvalidBytes)(chronicle.Wire.decode(chronicle.api.PassageSourceSpan.codecJson, chronicle.Wire.parse(r.text("value"))))
+        r.whole("span_ordinal") -> s
+      }
+    }
+    check(k, bound.map(_._1) == (0L until parent.spanCount).toVector, Refusal.MissingLink)
+    val p = one(k, bound.map(_._2).filter(s => s.messageId == source.messageId && s.start <= source.start && source.end <= s.end)).messagePosition
     message(v, n, k, chunk, p)
     p
   }
@@ -168,29 +181,38 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesRead {
       scope.lineage == head.g.lineage && scope.version == head.g.version.getOrElse(0), Refusal.MissingLink)
     head -> scope
   }
+  private def active(v: ReadView, head: Native, lane: Lane, version: Int, k: Key): Vector[Segment] = {
+    val prefix = LSeg.prefix(head.g.lineage, lane.sql)
+    val held = sql(v, k, s"SELECT key,body,s1,n1,n2,a1 FROM ranges WHERE n1 <= {version:Int64} AND n2 > {version:Int64} ORDER BY key LIMIT ${ParentRows + 1}",
+      List(SnapshotTable("ranges", LSeg.name, prefix)), List("version" -> whole(version))) { r =>
+      checked(k, Refusal.InvalidInterval)(LSegRow.value(Row(LSeg.name, r.text("key"), r.text("body"),
+        Columns.empty.copy(s1 = r.text("s1"), n1 = r.whole("n1"), n2 = r.whole("n2"), a1 = r.texts("a1")))))
+    }.sortBy(_.lo)
+    check(k, held.size <= ParentRows, Refusal.Limit)
+    var end: Points.Point = (0, 0L)
+    held.foreach { s =>
+      check(k, s.lineage == head.g.lineage && s.kind == lane && s.lo == end && s.hi > s.lo && s.hi <= Points.Open &&
+        (lane == Lane.Span || (s.lo._1 == 0 && (s.hi._1 == 0 || s.hi == Points.Open))), Refusal.InvalidInterval)
+      end = s.hi
+    }
+    check(k, end == Points.Open, Refusal.InvalidInterval)
+    held
+  }
+  private def author(v: ReadView, head: Native, s: Segment, k: Key): Native = {
+    val owner = if (s.origin == head.origin) head else parent(v, head.session, s.origin, k)
+    check(k, owner.g.lineage == head.g.lineage && owner.g.version.exists(_ <= s.since), Refusal.InvalidInterval)
+    owner
+  }
   def runs(v: ReadView, head: Native, k: Key): Vector[PieceRun] = head.g.version match {
     case Some(version) =>
-      val prefix = LSeg.prefix(head.g.lineage, Lane.Piece.sql)
-      val held = sql(v, k, s"SELECT key,body,s1,n1,n2,a1 FROM ranges WHERE n1 <= {version:Int64} AND n2 > {version:Int64} ORDER BY key LIMIT ${ParentRows + 1}",
-        List(SnapshotTable("ranges", LSeg.name, prefix)), List("version" -> whole(version))) { r =>
-        checked(k, Refusal.InvalidInterval)(LSegRow.value(Row(LSeg.name, r.text("key"), r.text("body"),
-          Columns.empty.copy(s1 = r.text("s1"), n1 = r.whole("n1"), n2 = r.whole("n2"), a1 = r.texts("a1")))))
-      }.sortBy(_.lo)
-      check(k, held.size <= ParentRows, Refusal.Limit)
-      var end: Points.Point = (0, 0L)
-      val all = held.flatMap { s =>
-        check(k, s.lineage == head.g.lineage && s.kind == Lane.Piece && s.lo == end && s.lo._1 == 0 && s.hi > s.lo &&
-          (s.hi._1 == 0 || s.hi == Points.Open) && s.hi <= Points.Open, Refusal.InvalidInterval)
-        end = s.hi
-        val owner = if (s.origin == head.origin) head else parent(v, head.session, s.origin, k)
-        check(k, owner.g.lineage == head.g.lineage && owner.g.version.exists(_ <= s.since), Refusal.InvalidInterval)
-        batches(v, owner, k).flatMap { b =>
+      val all = active(v, head, Lane.Piece, version, k).flatMap { s =>
+        batches(v, author(v, head, s, k), k).flatMap { b =>
           val from = b.lo._2.max(s.lo._2)
           val until = if (s.hi == Points.Open) b.hi._2 else b.hi._2.min(s.hi._2)
           Option.when(from < until)(PieceRun(b.stage, b.second, from, until))
         }
       }.sortBy(_.lo)
-      check(k, end == Points.Open && all.size <= MaxPieces, Refusal.InvalidInterval)
+      check(k, all.size <= MaxPieces, Refusal.InvalidInterval)
       all
     case None => batches(v, head, k).sortBy(_.lo).map(b => PieceRun(b.stage, b.second, b.lo._2, b.hi._2))
   }
