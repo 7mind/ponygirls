@@ -25,7 +25,8 @@ private[chronicle] object HeldSearchVerify {
   /** HeldResolvedPrefix certifies what the port resolves at slots [0,N) and reverse legacy admission.
     * The reverse inventory is the port's head enumeration in stored seek-key order. On PostgreSQL that read refuses a head
     * whose stored seek key disagrees with its id (an Unproved finding at the position, never a skipped head), and the
-    * stored ranges of the exact token are enumerated and must partition [0,N) (RangeOverlap, RangeGap, RangeSurplus).
+    * stored ranges of the exact token, of an ordinary installation as of a held one, are enumerated and must partition [0,N)
+    * (RangeOverlap, RangeGap, RangeSurplus; a head that shares its seek key with another is refused like a misbound one).
     * In memory the ranges are not enumerated: that store builds them only by dense appends at the frontier
     * (MemoryManifest.scala, the part append), so the partition holds by its construction, not by this verifier. */
   enum Result {
@@ -255,7 +256,7 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
         case Right(Some(found)) if found.isEmpty => IO.pure(if(end==n) None else fault(RangeGap))
         case Right(Some(found)) =>
           val (next,bad)=found.foldLeft((end,Option.empty[Result])) { case ((at,seen),r) =>
-            val bound=if(r.first<at) Some(RangeOverlap) else if(at>=n) Some(RangeSurplus) else if(r.first>at) Some(RangeGap)
+            val bound=if(r.first<0) Some(RangeSurplus) else if(r.first<at) Some(RangeOverlap) else if(at>=n) Some(RangeSurplus) else if(r.first>at) Some(RangeGap)
               else if(r.first.toLong+r.count>n) Some(RangeSurplus) else None
             (r.first.toLong+r.count,seen.orElse(bound))
           }
@@ -387,7 +388,7 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
       in.look.result match {
         case HeldResolvedPrefix | OrdinaryInstalled => header(in) match {
           case HeldResolvedPrefix => verifyHeld(in)
-          case OrdinaryInstalled => attributes(in,None,0,HeldPiecesWork.EmptyPairs).map(_.left.toOption)
+          case OrdinaryInstalled => partition(in).flatMap(_.fold(attributes(in,None,0,HeldPiecesWork.EmptyPairs).map(_.left.toOption))(found => IO.pure(Some(found))))
           case bad => IO.pure(Some(Finding(where,bad)))
         }
         case NoPublication => IO.pure(Some(Finding(where,Unexpected)))
