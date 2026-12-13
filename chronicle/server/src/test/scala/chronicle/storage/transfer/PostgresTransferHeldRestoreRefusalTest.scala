@@ -148,7 +148,9 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
       Part.Subject(IndexSubject.Publication(source.generation)),Part.Text(receipt.head.pin.version)))
   }
 
-  private enum Damage { case MissingReceipt, NullReceipt, DifferentPin, DifferentRoot, DifferentPhysicalStage }
+  private enum Damage {
+    case MissingReceipt, NullReceipt, DifferentPin, DifferentRoot, DifferentPhysicalStage, DifferentAttempt, DifferentEmbeddingDescriptor
+  }
   for (damage <- Damage.values) test(s"$damage is not evidence of a completed held restore") {
     earlierSpace { (archive,config,id,_) =>
       val receipt = install(new PostgresHeldRestoreSwitch(archive.db),id)
@@ -158,6 +160,10 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
         case Damage.DifferentPin => ("checkpoint=jsonb_set(checkpoint,'{receipt,1,1}',to_jsonb(?::text))",List(uuid().toString))
         case Damage.DifferentRoot => ("checkpoint=jsonb_set(checkpoint,'{receipt,1,2}',to_jsonb(?::text))",List(uuid().toString))
         case Damage.DifferentPhysicalStage => ("stage_id=?",List(uuid().toString))
+        case Damage.DifferentAttempt =>
+          val other = uuid()
+          ("attempt=?, checkpoint=jsonb_set(checkpoint,'{attempt}',to_jsonb(?::uuid))",List(other,other))
+        case Damage.DifferentEmbeddingDescriptor => ("checkpoint=jsonb_set(checkpoint,'{profile,3}','{}'::jsonb)",Nil)
       }
       val (edit,args) = replacement
       archive.db.transaction { c =>
@@ -250,7 +256,20 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
         assert(Sql.one(c,"""SELECT pg_column_compression(checkpoint) IS NOT NULL AND pg_column_size(checkpoint)<?
           FROM ch_held_restore_preparation WHERE session_id=? AND attempt=?""",BlockBytes,id,receipt.at.attempt)(_.getBoolean(1)).contains(true))
       }
-      assertEquals(intercept[TransferFailure](preparedInstallations(archive,config)),TransferFailure(Refusal.Limit,Some(Kind.IndexInstallation)))
+      val trace = new PostgresAdapter.FileConnectionStops
+      val factory = new ponygirls.runtime.JdbcConnectionFactory {
+        def open(url: String,properties: java.util.Properties): java.sql.Connection = {
+          require(url == config.jdbcUrl)
+          trace.wrap(ponygirls.runtime.JdbcConnectionFactory.driverManager.open(url,properties))
+        }
+      }
+      Using.resource(Database.withFactory(config,archive.db.profiles,factory)) { db =>
+        val (refusal,statements) = trace.traceSql(intercept[TransferFailure](preparedInstallations(new PostgresArchive(db,config),config)))
+        assertEquals(refusal,TransferFailure(Refusal.Limit,Some(Kind.IndexInstallation)))
+        // On refusal only the stored-size probe may have reached the checkpoint, not a detoasting probe.
+        val probes = statements.filter(s => s.contains("ch_held_restore_preparation") && s.contains("FROM anchor"))
+        assertEquals(probes.size,1)
+      }
     }
   }
 
