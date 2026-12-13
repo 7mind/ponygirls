@@ -748,6 +748,7 @@ for required grants, restart steps and the limits of protection against a clock 
    up the same payload root, including staged uploads, plus any offline import control directory and relevant
    credential configuration. Protect the backups as secrets. The PostgreSQL role running transfer must be able to
    install triggers on every table; use an authorized migration role if an offline receipt table has another owner.
+   The serving runtime role needs `TEMPORARY` on its database from this build on; the Nix provider grants it.
 2. In a separate config file keep the PostgreSQL `database` section and name a dedicated, empty ClickHouse or
    MongoDB database in the matching target section. Set `storage` to that target. Keep the same payload directory,
    credentials, and enforced root binding and authority settings, with `files: filesystem`.
