@@ -145,6 +145,17 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
     assert(readIndex(w, id)._2.head.isEmpty)
   }
 
+  check("a truncated source page cannot certify EOF or authorize a head repair") { (f, w) =>
+    val id = w.storage.ingest(Owner, w.request(1, None, 0, "missing from reply")).sessionId
+    val (engine, proxy) = f.proxied()
+    proxy.arm(_.text.contains("/* search-fill sources */"), Fault.Garble(""))
+    val before = slots(f)
+    val failure = intercept[DomainError](run(walk(w, on = Some(f.storage(engine, w.config))), ArrayBuffer.empty[String]))
+    assertEquals(failure.code, "search-fill-unproved")
+    assertEquals(slots(f), before)
+    assertEquals(readIndex(w, id)._2.head, None)
+  }
+
   check("an inactive future piece version refuses after head repair and before any fill checkpoint") { (_, w) =>
     val (valid, _) = w.root(1)
     val (invalid, _) = w.root(1)
