@@ -1,8 +1,11 @@
 package chronicle.storage.mongodb
 
-import chronicle.DomainError
-import org.bson.BsonInt32
-import ponygirls.mongodb.{Direct, Doc, Index, ReadUnit, Reads, WriteUnit, Writes}
+import chronicle.{Check, DomainError}
+import com.mongodb.MongoClientSettings
+import org.bson.{BsonDocument, BsonInt32}
+import ponygirls.auth.mongodb.MongoAccountTransferData
+import ponygirls.mongodb.{Direct, Doc, Index, MongoInventory, ReadUnit, Reads, WriteUnit, Writes}
+import scala.jdk.CollectionConverters.*
 
 /** A collection of the store as its concern declares it: its name, and its indexes beside the one of `_id`. Every
   * collection of Chronicle's begins with `ch_`. A unit reaches a collection through its declaration ([[in]]), so that
@@ -30,9 +33,29 @@ private[mongodb] object Catalogue {
 
   /** Dark joined startup also owns the preparation journal; bare startup does not create it. */
   def ensureJoined(direct: Direct): Unit = {
-    ensure(direct)
     val journal = MongoPiecesJournalDocs.collection
     direct.ensure(journal.name, journal.indexes)
+  }
+
+  /** Compare physical facts without ensuring anything. A layout row alone is not a complete bare catalogue. */
+  def requireBare(observed: MongoInventory.Database): Unit = {
+    def keys(document: BsonDocument) = document.entrySet().asScala.toVector
+    val codecs = MongoClientSettings.getDefaultCodecRegistry
+    val bare = all.map(c => c.name -> c.indexes).toMap ++ MongoAccountTransferData.catalogue
+    val objects = observed.objects.iterator.map(obj => obj.name -> obj).toMap
+    val idKeys = Doc("_id" -> Doc.int(1))
+    val complete = observed.generation.exists(n => n > 0L && observed.exactHead(n)) && bare.forall { (name, declared) =>
+      objects.get(name).exists { obj =>
+        val indexes = obj.indexes.iterator.map(index => index.getString("name").getValue -> index).toMap
+        def matches(index: BsonDocument, expected: BsonDocument): Boolean = keys(index.getDocument("key")) == keys(expected)
+        obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation") &&
+          indexes.get("_id_").exists(matches(_, idKeys)) && declared.forall { index =>
+            indexes.get(index.name).exists(stored => matches(stored, index.keys.toBsonDocument(classOf[BsonDocument], codecs)) &&
+              stored.getBoolean("unique", org.bson.BsonBoolean.FALSE).getValue == index.unique)
+          }
+      }
+    }
+    Check(complete, MongoSearchStartup.BareLayoutRequired, MongoSearchStartup.StartBareFirst)
   }
 }
 

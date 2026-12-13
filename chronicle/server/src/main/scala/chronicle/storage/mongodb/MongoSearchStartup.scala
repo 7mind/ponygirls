@@ -1,28 +1,63 @@
 package chronicle.storage.mongodb
 
 import chronicle.{Check, Config, DomainError, EmbeddingLedger, EmbeddingResolution, IndexProfile, IndexProfileCatalog, SessionProjection, Wire}
-import ponygirls.mongodb.{Doc, MongoStore, ReadUnit, WriteUnit}
+import ponygirls.mongodb.{Doc, MongoEndpoint, MongoInventory, MongoLimits, MongoStore, ReadUnit, WriteUnit}
 import ponygirls.retrieval.{AdoptedManifest, Adoption, RetrievalError, RetrievalLayout}
-import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval, RetrievalLimits}
+import ponygirls.retrieval.mongodb.{MongoManifestHistory, MongoManifestLedger, MongoRetrieval, RetrievalLimits}
+import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 /** Dark entry on database placement: both adapters use the same runtime and the declaration uses the same
-  * catalog as the joined storage. The caller owns `store` and resolves the identity before calling `start`.
-  * Neither this entry nor its witness is a serving selector or a proof of process readiness. */
-private[mongodb] final class MongoSearchStartup(store: MongoStore, config: Config,
-    limits: Limits = Limits.production, seam: UnitSeam = UnitSeam.none) {
+  * catalog as the joined storage. Bare startup must already have laid out the database. The caller closes this
+  * handle and resolves the identity before calling `start`. This is not a selector or a proof of process readiness. */
+private[mongodb] final class MongoSearchStartup private (store: MongoStore, endpoint: MongoEndpoint, config: Config,
+    limits: Limits, seam: UnitSeam) extends AutoCloseable {
   private val catalog = IndexProfileCatalog.current(config)
   val storage: MongoStorage = MongoStorage.withSearchUnits(store, config, catalog, limits, seam,
     MongoSearchUnits.Hooks.none, MongoFilePlacement.Native)
 
-  def start(resolution: EmbeddingResolution, report: String => Unit): MongoSearchStartup.Witness =
-    storage.startJoined(resolution, () => MongoRetrieval.prepareCollections(store), report)
+  def saved(): MongoSearchStartup.Saved = MongoSearchStartup.saved(store)
 
-  def reopen(resolution: EmbeddingResolution): MongoSearchStartup.Witness =
+  def start(resolution: MongoSearchStartup.Resolved, report: String => Unit): MongoSearchStartup.Witness =
+    storage.startJoined(resolution, () => Catalogue.requireBare(MongoInventory.read(endpoint, store.limits)),
+      () => MongoRetrieval.prepareCollections(store), report)
+
+  def reopen(resolution: MongoSearchStartup.Resolved): MongoSearchStartup.Witness =
     storage.reading(MongoSearchStartup.reopenOn(_, resolution, catalog.preferred))
+
+  def close(): Unit = store.close()
 }
 
 private[mongodb] object MongoSearchStartup {
-  final case class Witness(adoption: AdoptedManifest, profile: String)
+  final case class Witness(adoption: AdoptedManifest, profile: String, ordinal: Long)
+
+  val BareLayoutRequired = "bare-layout-required"
+  val StartBareFirst = "run bare MongoDB startup to lay out Chronicle before joined search startup"
+
+  /** A single endpoint supplies both the runtime and physical catalogue observation. They cannot name different
+    * targets. No units are opened here. */
+  def open(endpoint: MongoEndpoint, config: Config, runtime: MongoLimits, limits: Limits = Limits.production,
+      seam: UnitSeam = UnitSeam.none): MongoSearchStartup = {
+    val store = MongoStore.open(endpoint, runtime, "chronicle-search-startup")
+    try new MongoSearchStartup(store, endpoint, config, limits, seam) catch {
+      case NonFatal(error) =>
+        try store.close() catch { case NonFatal(close) => error.addSuppressed(close) }
+        throw error
+    }
+  }
+
+  private final case class Entry(ordinal: Long, adoption: AdoptedManifest)
+
+  /** Carry the native occurrence across the provider call. `EmbeddingResolution` alone contains only its value. */
+  final class Saved private[MongoSearchStartup] (private val entry: Option[Entry]) {
+    def adoption: Option[AdoptedManifest] = entry.map(_.adoption)
+    def resolve(resolution: EmbeddingResolution): Resolved = {
+      Check(resolution.saved == adoption, "config", "the embedding resolution is not based on this saved adoption")
+      new Resolved(entry, resolution)
+    }
+  }
+  final class Resolved private[MongoSearchStartup] (
+      private[MongoSearchStartup] val entry: Option[Entry], private[MongoSearchStartup] val choice: EmbeddingResolution)
 
   private val ledger = new MongoManifestLedger(EmbeddingLedger.namespace)
   // One receipt in the Chronicle layout collection, separate from the layout number and from the shared ledger.
@@ -31,10 +66,39 @@ private[mongodb] object MongoSearchStartup {
   private val StartFirst = "run joined MongoDB search startup under this embedding identity first"
 
   /** Snapshot before asking the embedding identity provider. No collections are created, even on a fresh store. */
-  def saved(store: MongoStore): Option[AdoptedManifest] = store.read { unit =>
+  def saved(store: MongoStore): Saved = store.read { unit =>
     MongoTransferJournal.guard(unit)
     Layout.held(unit).foreach(Layout.admit)
-    ledger.current(unit)
+    new Saved(latest(unit))
+  }
+
+  /** The public history adapter supplies checked occurrences, but only seeks forward. Bracket the last ordinal
+    * exponentially, then bisect. Each probe materializes at most one ledger document, and neither phase makes
+    * more probes than there are bits in a positive Long. No scan of the history or duplicated namespace codec. */
+  private def latest(unit: ReadUnit): Option[Entry] = {
+    def next(after: Option[Long]): Option[Entry] = {
+      val batch = MongoManifestHistory.seek(unit, ledger, after, 1, MongoStore.DocumentBytes.toLong)
+      Check(batch.rows.nonEmpty || !batch.more, "internal", "a manifest adoption could not be read")
+      batch.rows.headOption.map(row => Entry(row.ordinal, row.adoption))
+    }
+    @tailrec def bisect(low: Entry, high: Long): Entry = {
+      if (low.ordinal == high) low
+      else {
+        val probe = low.ordinal + (high - low.ordinal) / 2L
+        next(Some(probe)) match {
+          case Some(found) => bisect(found, high)
+          case None => bisect(low, probe)
+        }
+      }
+    }
+    @tailrec def bracket(low: Entry, skip: Long): Entry = {
+      val probe = low.ordinal + math.min(skip, Long.MaxValue - low.ordinal)
+      next(Some(probe)) match {
+        case Some(found) => bracket(found, if (skip == 0L) 1L else skip + math.min(skip, Long.MaxValue - skip))
+        case None => bisect(low, probe)
+      }
+    }
+    next(None).map(bracket(_, 0L))
   }
 
   private def checkProfile(resolution: EmbeddingResolution, profile: IndexProfile): Unit =
@@ -57,18 +121,19 @@ private[mongodb] object MongoSearchStartup {
     layouts.foreach(index => { index.reads(unit).collectionCheckpoint; () })
   }
 
-  private def receipt(adoption: AdoptedManifest, profile: IndexProfile) = Doc("_id" -> Doc.text(Receipt),
-    "manifest" -> Doc.text(Wire.hash(adoption.manifest.json.noSpaces)), "at" -> Doc.instant(adoption.adoptedAt),
-    "source" -> Doc.text(adoption.source.toString), "profile" -> Doc.text(profile.profile))
+  private def receipt(entry: Entry, profile: IndexProfile) = Doc("_id" -> Doc.text(Receipt), "ordinal" -> Doc.long(entry.ordinal),
+    "manifest" -> Doc.text(Wire.hash(entry.adoption.manifest.json.noSpaces)), "at" -> Doc.instant(entry.adoption.adoptedAt),
+    "source" -> Doc.text(entry.adoption.source.toString), "profile" -> Doc.text(profile.profile))
 
   /** The sole authoritative phase, after guarded idempotent collection preparation. Every change, including the
     * retrieval layout, adoption and receipt, commits with the registry, owner targets and joined admission. */
-  def installing[A](unit: WriteUnit, resolution: EmbeddingResolution, profile: IndexProfile)(install: => A): (A, Witness) = {
+  def installing[A](unit: WriteUnit, resolved: Resolved, profile: IndexProfile)(install: => A): (A, Witness) = {
     MongoTransferJournal.guard(unit)
-    Layout.held(unit).foreach(Layout.admit)
+    Layout.require(unit)
+    val resolution = resolved.choice
     checkProfile(resolution, profile)
-    val held = ledger.on(unit)
-    Check(held.current == resolution.saved, "conflict", "the manifest ledger changed after identity resolution")
+    val saved = latest(unit)
+    Check(saved == resolved.entry, "conflict", "the manifest ledger changed after identity resolution")
     val decision = resolution.decision
     Check(keeps(resolution) || (decision match {
       case Adoption.Adopted(manifest, replaced) => replaced == resolution.saved.map(_.manifest) && !replaced.exists(_.id == manifest.id)
@@ -76,32 +141,37 @@ private[mongodb] object MongoSearchStartup {
     }), "config", "the embedding decision does not follow from the saved adoption")
     compatible(MongoRetrieval.initialize(unit))
     checkLayouts(unit)
-    try Adoption.record(held, resolution.saved, decision, resolution.source, unit.now)
-    catch { case error: RetrievalError => throw DomainError(error.code, error.detail) }
-    val adoption = held.current.filter(_.manifest.id == resolution.manifest.id)
-      .getOrElse(throw DomainError("internal", "joined startup did not bind its embedding adoption"))
+    val entry = decision match {
+      case Adoption.Adopted(manifest, _) =>
+        val adopted = try ledger.on(unit).adopt(manifest, resolution.source, unit.now)
+        catch { case error: RetrievalError => throw DomainError(error.code, error.detail) }
+        // Read the occurrence the shared writer actually appended, not a reconstruction from its payload.
+        latest(unit).filter(row => row.adoption == adopted && !saved.contains(row))
+          .getOrElse(throw DomainError("internal", "joined startup did not append its embedding adoption"))
+      case _ => saved.getOrElse(throw DomainError("internal", "joined startup has no saved adoption to keep"))
+    }
     val result = install
     val rows = Layout.collection.in(unit)
-    val expected = receipt(adoption, profile)
+    val expected = receipt(entry, profile)
     if (!rows.get(Receipt).contains(expected)) {
       unit.admit(1L, Layout.collection.entries.toLong)
       rows.put(expected)
     }
-    result -> Witness(adoption, profile.profile)
+    result -> Witness(entry.adoption, profile.profile, entry.ordinal)
   }
 
   /** Read-only handoff for a caller's own snapshot. No DDL, adoption, queue repair or admission reconciliation.
     * The receipt is historical; a returned witness is not a lease for later work, an exhaustive health check, or
     * evidence of explicit rule binding for either empty namespace. */
-  def reopenOn(unit: ReadUnit, resolution: EmbeddingResolution, profile: IndexProfile): Witness = {
+  def reopenOn(unit: ReadUnit, resolved: Resolved, profile: IndexProfile): Witness = {
     MongoTransferJournal.guard(unit)
     Layout.require(unit)
     checkLayouts(unit)
-    checkProfile(resolution, profile)
-    val adoption = resolution.saved.filter(_ => keeps(resolution)).filter(ledger.current(unit).contains)
+    checkProfile(resolved.choice, profile)
+    val entry = resolved.entry.filter(_ => keeps(resolved.choice)).filter(latest(unit).contains)
       .getOrElse(throw DomainError("config", StartFirst))
-    Check(Layout.collection.in(unit).get(Receipt).contains(receipt(adoption, profile)) &&
+    Check(Layout.collection.in(unit).get(Receipt).contains(receipt(entry, profile)) &&
       Registry.registering(unit, List(profile)).isEmpty, "config", StartFirst)
-    Witness(adoption, profile.profile)
+    Witness(entry.adoption, profile.profile, entry.ordinal)
   }
 }
