@@ -235,6 +235,103 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
+  test("the pre-fence service ledger with Manifest retrieval resumes without a serving migration") {
+    def migrate(db: JdbcDatabase) = db.migrate("manure",PostgresRootBinding.preFenceMigrations)
+    val source: TransferPostgresFixture.Tracked = if sys.env.contains("PONYGIRLS_OWNED_FIXTURE_ROOT") then
+      TransferPostgresFixture.ownedWith((_,db) => migrate(db))
+    else BackendFixture.configurationInRoleSchema.map((config,token,other) => (config,token,other,None))
+    (source,target).tupled.use { case ((config,token,_,known),to) =>
+      val runtime = JdbcDatabase.resource(config.database)
+      val ledger = runtime.use(_.transaction { c =>
+        Jdbc.rows(c,"SELECT version,name,checksum,applied_at FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(
+          r => (r.getInt(1),r.getString(2),r.getString(3),r.getTimestamp(4).toInstant))
+      })
+      val retrieval = runtime.use(_.transaction(c => Jdbc.rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(
+        r => r.getInt(1) -> r.getString(2))))
+      for
+        artifact <- RootDirectories.resource(config,true).use { dirs => runtime.use { db =>
+          val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
+          search.open(None)
+          val transactions = new manure.plugins.RuntimeTransactions(db,dirs.lease)
+          val binding = new PostgresRootBinding(db,transactions,search)
+          val auth = new Auth(config.users,config.accounts)
+          val meta = new PostgresMetadata(transactions,dirs.lease,search)
+          val identity = auth.authenticate(token).getOrElse(fail("fixture bearer was refused"))
+          for
+            _ <- migrate(db)
+            _ <- binding.initialize(_.adopt(RootBinding.physical(dirs.payload)))
+            _ <- new Accounts(meta,auth,LaterParts.classified).initialize()
+            gate <- cats.effect.std.Semaphore[IO](1L)
+            artifacts = new Artifacts(meta,new FilesystemPayloads(dirs.payload,config.limits),config.limits,
+              SystemDomainClock,auth,dirs.lease,gate,NoFaults)
+            _ <- artifacts.initialize()
+            upload <- artifacts.init(identity,InitUpload("pre-fence payload",ArtifactKind.File,Visibility.Public,
+              Vector(ManifestEntry(path,false,bytes.length,sha)),None,Vector("prior"),None,None))
+            _ <- artifacts.putChunk(identity,upload.artifact.id,path,0,bytes,sha)
+            ready <- artifacts.finish(identity,upload.artifact.id)
+            _ <- TransferPostgresFixture.historical(db,known,Historical.manifestAnnStore)
+          yield ready
+        }}
+        before <- ledger
+        oldRetrieval <- retrieval
+        seen <- IO.ref(Option.empty[(String,Vector[TransferDigest.Kind])])
+        snapshot <- runtime.use(db => new PostgresTransfer(db,config).freeze { (origin,_,view,_) =>
+          TransferDigest.read(view,_ => ()).flatMap(digest => seen.set(Some(origin -> digest))) *> IO.raiseError(Interrupted)
+        }).attempt
+        _ = assertEquals(snapshot,Left(Interrupted))
+        expected <- seen.get.map(_.get)
+        earlier = before.head
+        rename = (checksum: String) => runtime.use(_.transaction(c => Jdbc.exec(c,
+          "UPDATE ponygirls_runtime_migrations SET checksum=? WHERE namespace='manure' AND version=?",checksum,earlier._1)))
+        _ <- Resource.make(rename("0" * 64))(_ => rename(earlier._3)).use { _ => for
+          corrupt <- ledger
+          refused <- run(config,to,_ => IO(fail("altered history reached a transfer step"))).attempt
+          _ = assertEquals(code(refused),TransferFailure.SourceLayout.code)
+          empty <- targetState(config,to)
+          _ = assertEquals(empty,ImportState.Empty)
+          held <- ledger
+          _ = assertEquals(held,corrupt)
+        yield () }
+        stopped <- run(config,to,step => IO.raiseWhen(step == TransferStep.Retired)(Interrupted)).attempt
+        _ = assertEquals(stopped,Left(Interrupted))
+        reserved <- targetState(config,to)
+        mark = reserved match
+          case ImportState.Present(value) => value
+          case _ => fail("retirement did not preserve the reservation")
+        _ = assertEquals(mark.source.origin,expected._1)
+        _ = assertEquals(mark.source.digest,TransferDigest.id(expected._2))
+        retired <- ledger
+        _ = assertEquals(retired.dropRight(1),before)
+        suffix = retired.last
+        alter = (checksum: String) => runtime.use(_.transaction { c =>
+          Jdbc.exec(c,"ALTER TABLE ponygirls_runtime_migrations DISABLE TRIGGER manure_store_retired")
+          Jdbc.exec(c,"UPDATE ponygirls_runtime_migrations SET checksum=? WHERE namespace='manure' AND version=?",checksum,suffix._1)
+          Jdbc.exec(c,"ALTER TABLE ponygirls_runtime_migrations ENABLE ALWAYS TRIGGER manure_store_retired")
+        })
+        _ <- Resource.make(alter("0" * 64))(_ => alter(suffix._3)).use { _ => for
+          refused <- run(config,to,_ => IO(fail("altered retirement reached a transfer step"))).attempt
+          _ = assertEquals(code(refused),TransferFailure.SourceLayout.code)
+          unchanged <- targetState(config,to)
+          _ = assertEquals(unchanged,reserved)
+        yield () }
+        _ <- run(config,to,_ => IO.unit)
+        actual <- to.open(config.copy(store=to.settings),RootLease.processLocal()).use(_.exporting(view => TransferDigest.read(view,_ => ())))
+        _ = assertEquals(actual,expected._2)
+        completed <- targetState(config,to)
+        _ = assert(completed match
+          case ImportState.Present(value) => value.complete && value.source == mark.source
+          case _ => false)
+        _ <- Main.resources(config.copy(store=to.settings)).use(_.artifacts.openContent(artifact.id,path,None,None,None).use { (_,file) =>
+          IO.blocking(assert(file.read(0,bytes.length).sameElements(bytes)))
+        })
+        after <- ledger
+        _ = assertEquals(after,retired)
+        retained <- retrieval
+        _ = assertEquals(retained,oldRetrieval)
+      yield ()
+    }.unsafeToFuture()
+  }
+
   transferTest("every step resumes; the verified head completes once, and the same files, credentials and metadata still work") { source =>
     (source,target).tupled.use { case ((config,token,_),to) =>
       val targetConfig = config.copy(store=to.settings)

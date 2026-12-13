@@ -47,6 +47,7 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
     val source = verifyCatalog(c)
     if !source.tables(RetirementTable) then throw TransferFailure.Invalid
     requireGuards(source)
+    verifyVersions(c,retired=true)
     (retirement(c),source.relations)
   }.flatMap { (opened,relations) => work(view(new JdbcTransactions:
     def transaction[B](read: Connection => B): IO[B] = database.transaction { c =>
@@ -170,8 +171,10 @@ private[manure] object PostgresTransfer:
     val migrations = Jdbc.rows(c,s"SELECT version,name,checksum FROM $Ledger WHERE namespace='manure' ORDER BY version") { r =>
       (r.getInt(1),r.getString(2),r.getString(3))
     }
-    val expected = PostgresRootBinding.migrations.map(m => (m.version,m.name,m.checksum)).toVector
-    if migrations != (if retired then expected :+ (Sentinel,Guard,Guard) else expected) then throw TransferFailure.SourceLayout
+    val retirementSuffix = Option.when(retired)((Sentinel,Guard,Guard)).toList
+    val supported = List(PostgresRootBinding.preFenceMigrations,PostgresRootBinding.migrations)
+    if !supported.exists(history => migrations == history.map(m => (m.version,m.name,m.checksum)).toVector ++ retirementSuffix)
+    then throw TransferFailure.SourceLayout
 
   private def retirement(c: Connection): ImportSource =
     Jdbc.rows(c,s"SELECT origin,digest,owner,target FROM $RetirementTable WHERE singleton") { r =>
