@@ -239,9 +239,9 @@ indexing workers. Sessions, uploads, account state, indexing and other writes ar
 a restart begins empty. There is no Models view (no routes or readings loop). `migrate`, `reseed-claim-order` and
 `count-embedding-change` refuse with `config` in their own stages: the memory store keeps nothing between processes.
 A declared embedding identity is adopted at each start. A reported block asks its service at each start and, with
-no saved adoption to fall back to, fails `model-identity-unknown` if the service does not answer. Until Chronicle
-moves search to the shared port, memory keeps its own simple rules: folded unstemmed words without query syntax in
-the published-piece index, and folded substring matching in the Archive's Lexical mode.
+no saved adoption to fall back to, fails `model-identity-unknown` if the service does not answer. With the default
+`search.index: legacy`, memory uses folded unstemmed words without query syntax in the published-piece index and
+folded substring matching in Archive Lexical. With `shared` both readers use the shared index and exact scans.
 
 The `config` refusals for the unfinished stores list the remaining work:
 
@@ -488,7 +488,7 @@ PostgreSQL prepares the retrieval schema at startup. Its one head part and one p
 adapter's 8 MiB encoded limit, including framing and (for the part) lexical analysis; the largest field varies
 with the rest of the head. Capacity refusal leaves both stores of the revision unchanged and returns store
 unavailability, without truncating fields. Memory has no encoded-byte ceiling. By default neither search door reads the
-new index (`search.index: shared` moves the MCP door to it; see the paragraphs on `search.index` under
+new index (`search.index: shared` moves the MCP and Archive doors to it; see the paragraphs on `search.index` under
 [Shared-index collection](#shared-index-collection)); publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery).
 
 On PostgreSQL, run `chronicle-server search-fill CONFIG.json [PACE_MS]` to backfill existing session heads and
@@ -753,7 +753,7 @@ ordinary lock with read-only views; memory has no persistent one-shot command.
 | `SearchIndex` | `MemorySearch.scala`, mixed into `DummyArchive` → `MemorySearch` over the same archive | **Stand-in** against the campaign's common lexical rule. `search` uses folded unstemmed words, no syntax, and its own score; lexical and hybrid must use the shared terms, query syntax, stemming, and stop words. `SearchIndexContract` and `EmbeddingSpaceSearchContract`; `MemorySearchRulesTest` (the “words: a piece matches…” and “scores: semantic…” cases) pins today's behavior. |
 | `SearchUnits` | New joint seam → `MemorySearchUnits` | **Head writes wired**: Chronicle rows, accounts and both Manifest namespaces share the archive lock and undo scope. A read rechecks the indexing epoch after leaving its snapshot. Serving account enablement and group membership changes commit admission facts in both search namespaces with the legacy rows; startup and restart do not yet mirror the directory, and legacy search does not read those facts. `SearchUnitsContract`, `HeadDualWriteContract`, `AccountAdmissionContract`. |
 | `EmbeddingStanding` | New read port → `MemoryEmbeddingStanding` over the same archive | **Whole**: reader and archive-wide standing and effective head-job status use live authority, publications and jobs under one lock. `EmbeddingStandingContract`; neither search door nor Models uses the new port yet. |
-| `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and, in the list and in a search that is not answered by clauses, the memory-specific leg-count ranking and cursor. A search that is answered by clauses has a ranking and a cursor of its own (`chronicle-memory/clauses/v1`), adds in Hybrid a clause's best 1,000 pieces by its words whatever the number of pieces that hold them (no bound of 10,000 pieces), and reads one snapshot of the archive under the archive's lock, not a transaction of a database. Move both doors to the shared retrieval rule and use the persisted revision projection wherever required. `ArchiveIndexContract`, `ArchiveClauseSearchContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
+| `ArchiveIndex` | `MemorySearch` (legacy), `ManifestArchiveDoor` (shared) | The boot selector chooses both Table and Cards. Legacy keeps folded Lexical substrings and its memory-specific ranking. Shared uses published stemmed words and head metadata; its list and clause cursors name separate ranking rules. Both read the same process's archive, without a second memory state. |
 | `ActivityIndex` | `MemoryActivity.scala` and seed-backed `DummyActivity` → `MemoryActivity` over the archive | **Whole**: owner authority, the stored target and profile, live heads, jobs and revisions, publications and collector reports share one snapshot. The claim-order views use the same snapshot with the deployment's claim rules; receipt order and cursors use PostgreSQL's microsecond precision. `ActivityContract` and `ActivityClaimOrderContract` exercise this index. |
 | `ExpressionHintIndex` | Seed-backed `DummyHints` → `CorpusExpressionHintIndex` over `MemoryExpressionHints` | **Whole**: authorized live head metadata and generated tags, owner reports and collector assignment, and scoped job descriptions are read from the archive. Candidates are bounded and ordered by fold, then by their stored value. `ExpressionHintsContract` exercises the product index, including a live ingest. |
 | `CollectorProgressStore` | `DummyCollectorProgressStore` in `CollectorProgressTest.scala` → the archive's `collectors` port | **Whole**: enabled-owner admission, per-owner capacity and monotone sequences are checked in one write unit. `status` reads the reports Activity and hints use, under the archive's lock. `CollectorProgressContract` covers authority and report rules. |
@@ -5020,7 +5020,8 @@ namespace at these shapes. The 256-step budget gives about 369,000 steps/day per
 or about 351,000 at 63 seconds between pass starts. That leaves margin for the measured workload. Actual
 throughput depends on the work mix, the duration of all maintenance steps and consecutive successful passes.
 
-In a hand-written server configuration, `search.index` selects `legacy` (the default) or `shared` at process start.
+In a hand-written PostgreSQL or memory server configuration, `search.index` selects `legacy` (the default) or
+`shared` at process start for session search and both Archive presentations (Table and Cards).
 `search.indexDeadlineMs` is an integer from 1 to 9,223,372,036,854 milliseconds (the largest whole millisecond
 value representable by the reader’s duration type), with no default. It is required for `shared`. `search.indexScan`
 is `exact` (the default) or `approximate`. `legacy` validates both settings but uses neither, so switching back
@@ -5029,7 +5030,7 @@ The shared reader uses the same `chronicle-pieces` namespace and deployment prof
 initializes and checks on PostgreSQL and prepares in the same archive on memory; an exact reader can serve a fresh
 empty index. On PostgreSQL an incompatible namespace marker or profile prevents startup before listening. A successful
 shared start logs `search index=shared indexDeadlineMs=<value>`, appending `indexScan=approximate` only when
-selected. Its lexical rule matches Unicode words rather than substrings, applies English stemming and stop words,
+selected. The shared session search matches Unicode words rather than substrings, applies English stemming and stop words,
 and understands quoted phrases, `or`, and leading minus.
 The shared search index serves production-size corpora on PostgreSQL only; see [Corpus limits by store](../shared/retrieval-core/README.md#corpus-limits-by-store).
 
@@ -5045,11 +5046,15 @@ piece, and a window still short after the wider pass is refused, never returned 
 
 This selects `search_sessions`, `related_sessions`, `list_facets` and `search_tags` in MCP (including the MCP test
 model's tools), and `Search`, `ScopedSearch`, `Related`, `Facets` and `ScopedFacets` on the versioned socket. The
-MCP catalog follows the selected reader. The dashboard's Archive uses its own `ArchiveIndex` and does not follow
-`search.index`; neither does Find within a session. One-shot commands do not build a session search reader.
+MCP catalog follows the selected reader. Archive `Archive` (Table) and `ArchiveSearch` (Cards, also used by CLI `archive`) follow the same boot choice.
+Legacy Archive Lexical matches case-insensitive literal substrings in source and metadata.
+Shared Archive Lexical matches stemmed words in published piece text, summaries, tags and head metadata, not substrings within words; stop-only and punctuation-only operands match nothing.
+Unpublished titles can match, but unpublished, ahead-of-publication and context-only message text does not; Find remains literal.
+One-shot commands do not build a session search reader.
 
-The joined Archive reader (not selected by `search.index`) binds every returned evidence address before
-choosing pieces. PostgreSQL takes the tie from `ch_search_chunks.ordinal`, distinguishing an unknown ordinal
+The shared Archive reader binds every returned evidence address before choosing pieces.
+The request path chooses by the bound reader's type; a reader that does not present the shared door's type, including a forwarding wrapper, uses the legacy request path and its preflight.
+ PostgreSQL takes the tie from `ch_search_chunks.ordinal`, distinguishing an unknown ordinal
 from a missing or misattributed posting. Binding makes one pass over the serving lineage's piece-range
 metadata, keeping only version-valid ranges that contain a requested slot. That pass scales with the range
 rows for the lineage, not the number of pieces they cover; only the named chunk and posting keys are probed.
@@ -5060,17 +5065,16 @@ the tested row comparison to a generation-only scan, discarding 23,999 chunks on
 scalar form used both keys of `ch_chunks_order`; the posting probes used `ch_search_chunks_pkey`. These are
 fixture observations, not production ceilings; the 80,096-piece plans were deferred under the host hold.
 
-**What the shared index does not do yet in this release** (the owner's decisions of 11 December 2026). With
-`search.index: shared`:
+**Production activation is separate from making the reader selectable.** Before switching, measure representative
+PostgreSQL recall, latency and completion against legacy (including selective exact ranking and rescue after a short
+approximate window), the Archive's cost at production corpus size, and the installation write hold for the largest
+production publication. Fixture verification does not establish those bounds.
 
-- **Semantic and Hybrid opt-in requires real-data checks.** An exact scan does not finish at production corpus
-  size. Fixture results for the entries index do not establish production readiness; check recall, latency and
-  completion on representative real queries and scopes before selecting approximate shared search. Lexical search
-  is not affected.
-- **Sessions published under an earlier embedding space are not in the shared index.** `search-fill` holds them
-  and counts them under the hold for the embedding space. Neither door's search reaches them; the difference is
-  that the legacy door's facet counts and tag lists count every published session, and the shared door's do not
-  count these. Their fill is due with the Archive door.
+The shipped `search-fill` still holds and counts earlier-space publications it cannot install. The separate held
+walk is not invoked by that command. Where a proved earlier-space installation exists, shared Lexical can read
+its words, and shared Hybrid can match those words; its earlier vectors are not used in semantic ranking.
+Per Q620, aggregates of restored publications rely on live index admission and the atomic publication of installation
+and receipt; the verifier reports a lost receipt.
 
 Bounded PostgreSQL worker lanes claim `FOR UPDATE SKIP LOCKED`, increment a fencing token, renew300s leases every30s and perform bounded requests. Under the default claim order (`indexing.claimOrder` `source-id`: owners by id, then sources by id) a claim that finds a job and cannot take it, because another lane claimed it first or another transaction holds its row, passes it and asks the same owner for its next job; it tries at most eight jobs of one owner (`ClaimOrder.maxProbes`) before it goes on to the next owner. Short of that bound a lane neither idles nor serves a later owner while an earlier owner has work that this lane's claim may take and that stays free for the whole claim. Five automatic job claims maximum for infrastructure recovery; expired last-attempt leases become visible Failed. Annotation validation has its own durable, per-window limit of five rejected responses, rather than spending one job claim for each rejection at a different window. Raw/status reads do not depend on the index. New archive heads fence unfinished older jobs with `superseded-revision`, except a job Running with a valid lease, which finishes and publishes its own revision; the head job of that source and profile waits for it, and the next claim supersedes an older job whose lease ended. A job of an older revision is never queued again (a retryable failure or large-job deferral ends it superseded), and a publication never replaces a newer revision's published generation. A server start supersedes every unfinished older job, as their leases belong to the previous process. Failed retry preserves its run UUID, accepted work and historical error/stage, advances the annotation retry epoch, and retains prior reservation rows for audit; deliberate Complete recompute and confirmed force-all owner rebuild rotate runs. Every checkpoint read/write and final publication rechecks live owner, target/profile/epoch, immutable source binding, job/run/fence and lease. Accepted annotation decisions and exact-source vector batches survive reclaim/restart; response-before-commit crashes can still repeat an uncommitted provider call. Publication, search replacement and one-shot retirement are atomic and roll back together on lease loss. Ordinary future publications preserve current-policy history; explicit accepted rebuilds may retire obsolete derived pins, never raw revisions/receipts/job IDs.
 
