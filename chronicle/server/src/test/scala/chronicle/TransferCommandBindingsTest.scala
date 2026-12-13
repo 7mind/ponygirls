@@ -146,6 +146,30 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
     } }
   }
 
+  test("frozen recheck refuses an adoption that changed after the offline observation") {
+    PostgresTransferFenceFixture.owned { f => scratch { dir =>
+      f.db.initialize()
+      val SourceStanding.Active(archiveId) = run(new PostgresTransferFence(f.db, PostgresTransferFenceFixture.stored).standing): @unchecked
+      val id = FreezeId(archive())
+      val request = FreezeRequest(id, TargetId(archive(), "fixture", Backend.MongoDB), Placement.Store)
+      val parsed = spec(settings(f.config, archiveId, dir), id, "run")
+      run(source(parsed).use { opened =>
+        val ledger = new ponygirls.retrieval.postgres.PostgresManifestLedger(EmbeddingLedger.table, EmbeddingLedger.namespace)
+        val other = ponygirls.retrieval.EmbeddingManifest(EmbeddingSpaceDescriptor.from(f.config.embedding.copy(revision = "after-open")), None)
+        for {
+          changed <- IO.blocking(f.db.transaction(c => ledger.on(c).adopt(other,
+            ponygirls.retrieval.ManifestSource.Declared, java.time.Instant.now())))
+          frozen <- new PostgresTransferFence(f.db, opened.authority.bindings).freeze(request)
+          result <- opened.recheckFrozen(frozen, request).attempt
+          _ <- IO {
+            assert(result.swap.exists { case e: TransferFailure => e.code == Refusal.Deployment; case _ => false })
+            assert(f.db.transaction(EmbeddingLedger.saved).contains(changed))
+          }
+        } yield ()
+      })
+    } }
+  }
+
   test("refuse an uninstalled or different PostgreSQL archive without laying it out") {
     PostgresTransferFenceFixture.owned { f => scratch { dir =>
       val id = FreezeId(archive())
