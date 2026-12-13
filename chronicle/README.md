@@ -882,6 +882,19 @@ lost-INSERT/replay fixture reached 91,311 active bytes, including abandoned scra
 space or rehearses the complete manifest. The pair test in its registry-joined form (real owner target, then the
 ordinary append that consumes a raw-only record key) has not been run: it needs the Registry family beside this one.
 
+**Terminal upload extension (28–29).** This lifts the Archive upload veto above for Store placement only.
+The frozen and restored receipt proofs bound the complete attempt census to eight terminal headers; smaller
+pages do not reduce that work. The native row and semantic render ceiling is 4 KiB, with up to 256 accepted
+ordinals per header and 1,024 surviving markers per two-hex-digit UUID prefix. History keeps only surviving
+markers with their absolute ends. The pair test admits exactly eight headers and two surviving markers and
+refuses a ninth header with `Limit` before the target is reserved. In that run (the whole pair, with its
+other kinds, at a host one-minute load of 65 to 90) preflight and stage took 58 s, validate and promote 114 s and
+independent readback 53 s; the sampled peak of active bytes with scratch and products coexisting was 166,686.
+Only the exact committed attempt can bind a kind-27 receipt as upload
+replay. A cleaned terminal never installs a writer, files or stage names. Native readback checks both kinds
+and rejects unexplained intents and markers even when there are no headers. Forgetting a history removes
+only its surviving markers and own intent. A hardening review of the importers must precede any production transfer.
+
 **Accepted-work extension (kinds 34–39).** The default dark entrance also registers run continuations,
 checkpoints, references, attempts, kept partials and active-chain markers. It does not supply their Job or
 Archive parents. Continuations derive the source from the receiving job and keep both exact run pairs,
