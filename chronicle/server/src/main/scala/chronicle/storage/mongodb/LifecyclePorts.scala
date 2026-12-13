@@ -43,15 +43,16 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
       prepareRetrieval: () => Unit, report: String => Unit): MongoSearchStartup.Witness = {
     val admission = searchAdmission.getOrElse(throw DomainError("config", "joined MongoDB search is not attached"))
     val declaration = ArchiveDeclaration.of(deployment, executable)
+    val root = MongoFilePlacement.rootOf(files)
     reading { unit =>
-      MongoTransferJournal.guard(unit)
-      Check(Layout.held(unit).contains(Layout.Number.toString), MongoSearchStartup.BareLayoutRequired, MongoSearchStartup.StartBareFirst)
+      MongoSearchStartup.requireBareOn(unit)
+      MongoFilePlacement.requirePlacement(unit, root)
     }
     direct(_ => verifyBare())
     direct(Catalogue.ensureJoined)
     direct(_ => prepareRetrieval())
     val ((at, changed), witness) = writing(installation.archiveInstallation { unit =>
-      MongoSearchStartup.installing(unit, resolution, executable.preferred) {
+      MongoSearchStartup.installing(unit, resolution, executable.preferred, root) {
         AccountAdmission.boundary(admission.installing(unit)(install(unit, declaration)))
       }
     })
