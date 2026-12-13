@@ -33,11 +33,14 @@
 #                   comparison finds no defect; the comparison refuses a pair of two forms and names both, and a pair
 #                   under two defaults of an owner's indexing; a run refuses a baseline of another form or space, a
 #                   schema that contradicts the space's form, and a `text` space without --indexing-default;
-#   the bounds      the vector table is read in 16 block ranges, and after the first the screen has its seconds and the
-#                   seconds projected for the others; a bound of the pass below that projection ends the run there
-#                   (status 2, no file) with one range read and no more; so do more short legs than --max-short, a
-#                   statement limit of a millisecond and a budget of 0.6 s; an account without a vector in the space
-#                   is refused before any scan;
+#   the bounds      each statement of a run that reads a relation is sent in a transaction that began read-only,
+#                   directly after its limit was set to no more than the statement limit, and under a budget below
+#                   that limit to no more than the budget; the vector table is read in 16 block ranges, and after the
+#                   first the screen has its seconds and the seconds projected for the others; where those are more
+#                   than is left for them (the check leaves them a millisecond, by --exact-seconds) the run ends there
+#                   (status 2, no file) with one range read and no more; more short legs than --max-short, a statement
+#                   limit of a millisecond and a budget of 0.6 s end a run the same way; an account without a vector
+#                   in the space is refused before any scan;
 #   what is shown   nothing that a run printed holds a UUID, a vector, a word or a key of a planted text, or an
 #                   account other than its reader.
 # An assertion prints `ok - …` or `not ok - …`; the check ends with a line of JSON, its counts, and fails if one failed.

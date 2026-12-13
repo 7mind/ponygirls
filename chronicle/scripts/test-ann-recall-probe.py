@@ -42,8 +42,10 @@ EXECUTION = re.compile(r'(?:statement|execute (?!fetch from )[^:]+): (.*)', re.S
 # (PieceRetrieval.candidates), and the relation through which the probe takes the service's text (the fusion's
 # `ranked`, which has each candidate's distance).
 RETRIEVAL_INDEX, LEG_RELATION, LAST_RELATION = 'ch.session_id IN (SELECT a.id FROM admitted a)', 'ann', 'ranked'
-# A setting of the index scan, as the service's driver and the probe's psql send one.
+# A setting of the index scan, as the service's driver and the probe's psql send one; and a setting of the limit of
+# the statement that follows it, in milliseconds.
 SCAN_SETTING = re.compile(r'SET LOCAL hnsw\.(\w+) = (\w+);?')
+STATEMENT_LIMIT = re.compile(r"SET LOCAL statement_timeout = '(\d+)';?")
 # What a statement that reads a block range of a table has, and what one that computes a distance has.
 BLOCK_RANGE, DISTANCE = '.ctid', '<=>'
 # A word of every planted text, which nothing that the probe prints may hold.
@@ -285,6 +287,20 @@ def scan_settings(statements):
     return {found[1]: found[2] for text in statements for found in [SCAN_SETTING.fullmatch(text)] if found}
 
 
+def limited(statements, most):
+    """Whether each statement of one run of the probe that reads a relation was sent in a transaction that began read-only,
+    directly after a setting of its statement limit to at most `most` milliseconds; and the number of such statements."""
+    read_only, limit, reads, held = False, None, 0, True
+    for text in statements:
+        if text.startswith('BEGIN'):
+            read_only = 'READ ONLY' in text
+        found = STATEMENT_LIMIT.fullmatch(text)
+        if not found and ' FROM ' in text:
+            reads += 1; held = held and read_only and limit is not None and limit <= most
+        limit = int(found[1]) if found else None
+    return reads > 0 and held, reads
+
+
 def legs_of(statements):
     """Of statements, those with the service's relation of the leg."""
     return [text for text in statements if any(name == LEG_RELATION for name, _ in relations(text))]
@@ -481,7 +497,8 @@ def held_to_service(label, statements, result, product):
     LAST_RELATION and names no table after it; one for each query; under the service's settings of the index scan."""
     service = product['leg']
     ends = dict(relations(service))
-    assert LEG_RELATION in ends and LAST_RELATION in ends, f'the service\'s statement has no relation {LEG_RELATION} or {LAST_RELATION}: {sorted(ends)}'
+    if LEG_RELATION not in ends or LAST_RELATION not in ends:
+        return check(f'{label}: the service\'s statement of the leg has the relations {LEG_RELATION} and {LAST_RELATION}, through which the probe takes it', False, f'it has {sorted(ends)}')
     head, legs = service[:ends[LAST_RELATION]], legs_of(statements)
     wrong = [text for text in legs if not text.startswith(head) or '(' in text[len(head):] or 'ch_' in text[len(head):]]
     detail = ''
@@ -550,6 +567,9 @@ def checked():
                   ', '.join(f'recall@{k} {baseline["recall"][k]["recall"]:.4f}' for k in ('10', '100')))
             check(f'{label}: the sessions of the other embedding space are counted and named on the screen',
                   baseline['admittedSessions']['otherSpaces'] == 20 and 'published under another embedding space' in run.stdout + run.stderr, baseline['admittedSessions'])
+        held, reads = limited(statements, 300 * 1000)
+        check(f'{label}: each of the run\'s statements that read a relation was sent in a read-only transaction, directly after its limit was set to no more than '
+              'the statement limit of 300 s', held, f'{reads} statements')
         ranges = [text for text in statements if BLOCK_RANGE in text]
         told = re.search(r'exact pass: range 1 of (\d+) .* took ([0-9.]+) s; about ([0-9.]+) s for the other (\d+); ([0-9.]+) s of the budget left', run.stderr)
         check(f'{label}: the vector table is read in 16 block ranges, and after the first the screen has its seconds and those projected for the others',
@@ -594,8 +614,10 @@ def checked():
 
         # ---- the deployment's other default: MEMBER, who has chosen nothing, is not to be found
         label = f'{READER}, indexing default off'
-        run, statements, off = measure(log, 'off', READER, 'off', '--trial', '--queries', '40')
+        run, statements, off = measure(log, 'off', READER, 'off', '--trial', '--queries', '40', '--max-seconds', '120')
         check(f'{label}: a trial of 40 queries is measured', run.returncode == 0 and off is not None, f'status {run.returncode}: {run.stderr.strip()[-400:]!r}')
+        held, reads = limited(statements, 120 * 1000)
+        check(f'{label}: under a budget of 120 s, below the statement limit, each statement that read a relation had no more than the budget for its limit', held, f'{reads} statements')
         held_to_service(label, statements, off, product['off'])
         held_to_ranking(label, off, READER, 'off')
 

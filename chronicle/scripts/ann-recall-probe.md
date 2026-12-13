@@ -198,7 +198,9 @@ lookups a piece, which is why the service ranks exactly only a set of a bounded 
   reader's owners, the distances a text, the range's seconds, the seconds projected for the other fifteen and the
   budget left. Where the projection is above the budget left, the probe ends there: `ABORTED …`, exit 2, no file,
   and nothing more of the table is read. `--exact-seconds S` is a bound of the pass's own: the probe ends the same way
-  where the first range and the projection together are above S (default: the budget left alone).
+  where the first range and the projection together are above S (default: the budget left alone). The projection
+  takes each of the other ranges for as long as the first. Where the texts of the reader's owners are not spread
+  evenly over the table it is too small or too large; the statement limit and the budget bound the pass all the same.
 - A leg shorter than 100 pieces gets an exact ranking from the sessions' side: every visible piece's distance, by the
   vector that its reference names, sorted by the database. It reads every visible piece once, with two lookups each,
   and there are at most `--max-short` of them.
@@ -268,7 +270,10 @@ PGSERVICE=chronicle-ro python3 chronicle/scripts/ann-recall-probe.py measure --r
 python3 chronicle/scripts/ann-recall-probe.py compare ann-recall-text-baseline.json ann-recall-text-after.json
 ```
 
-Run it in a quiet hour. Production is quietest 04:00–09:00Z (`reports/deploy4/PREP.md`).
+Run it in a quiet hour. Production is quietest 04:00–09:00Z (`reports/deploy4/PREP.md`). Do not run it beside a start
+of the service (a deployment): a start locks the service's tables exclusively, one after another, and the probe reads
+them in an order of its own under a lock timeout of 5 s. Whether the two can come to wait for each other has not been
+examined, for either form.
 
 **Cost, in a `piece` space.** The ANN legs take N index scans. The exact pass reads every visible row once and computes
 N distances per row on one backend. At 16,000–20,500 visible rows it took 13–15 s locally. Scale the time budget to the

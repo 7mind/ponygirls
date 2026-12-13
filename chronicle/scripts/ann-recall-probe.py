@@ -480,15 +480,16 @@ def measure_text(args, session, server, baseline, profile, space, described, sta
                 if i != '-1':
                     exact[int(i)].append((row, float(distance), *ties, row))
             if number == 1 and count > 1:
-                rest, left = seconds[0] * (count - 1), session.deadline - time.monotonic()
+                rest, budget = seconds[0] * (count - 1), session.deadline - time.monotonic()
                 print(f"ann-recall-probe: exact pass: range 1 of {count} of the vector table ({size / 2 ** 20:,.0f} MB, {texts:,} texts of the reader's owners, {len(bounded)} distances a text) "
-                      f"took {seconds[0]:.2f} s; about {rest:.1f} s for the other {count - 1}; {left:.0f} s of the budget left", file=sys.stderr, flush=True)
-                over = ([f'the {left:.0f} s left of the budget (--max-seconds)'] if rest > left else []) + \
-                       ([f'the {args.exact_seconds:g} s of --exact-seconds'] if args.exact_seconds is not None and seconds[0] + rest > args.exact_seconds else [])
-                if over:
-                    raise Aborted(f'the exact pass would take about {seconds[0] + rest:.1f} s, {rest:.1f} s of them for the {count - 1} block ranges not yet read (range 1 of {count} of the '
-                                  f'vector table took {seconds[0]:.2f} s): above {" and ".join(over)}. Nothing more of the table is read. Give the pass a larger bound in a quiet hour '
-                                  'rather than fewer queries')
+                      f"took {seconds[0]:.2f} s; about {rest:.1f} s for the other {count - 1}; {budget:.0f} s of the budget left", file=sys.stderr, flush=True)
+                # What is left for the other ranges: the budget, and no more than a bound of the pass's own leaves.
+                left = budget if args.exact_seconds is None else min(budget, max(0.0, args.exact_seconds - seconds[0]))
+                if rest > left:
+                    own = f'; --exact-seconds {args.exact_seconds:g} for the whole pass' if args.exact_seconds is not None else ''
+                    raise Aborted(f'the other {count - 1} block ranges of the exact pass would take about {rest:.1f} s (range 1 of {count} of the vector table took {seconds[0]:.2f} s), '
+                                  f'above the {left:.1f} s left for them ({budget:.0f} s of the budget, --max-seconds{own}). Nothing more of the table is read. '
+                                  'Give the pass more time in a quiet hour rather than fewer queries')
         passed.update(ranges=count, seconds=round(sum(seconds), 2), firstRangeSeconds=round(seconds[0], 3), distancesPerText=len(bounded))
     plain_exact = lambda vector: session.run(text.ranked_sessions(top), bound + [vector])
     for i in short:
@@ -855,8 +856,8 @@ def main():
     m.add_argument('--max-table-rows', type=int, default=20_000_000, help='abort before any scan when ch_search_chunks is estimated larger')
     m.add_argument('--max-exact-rows', type=int, default=2_000_000, help='abort when the exact pass returns more rows')
     m.add_argument('--exact-seconds', type=float,
-                   help='schema text: a bound of the exact pass\'s read of the vector table (default: the budget left). The pass ends after its first block range '
-                        'where the seconds projected from that range are more')
+                   help='schema text: a bound of the exact pass\'s read of the vector table, beside the budget (default: the budget left alone). The pass ends after '
+                        'its first block range where the seconds projected for the other ranges are more than is left for them')
     m.add_argument('--max-short', type=int, default=5, help='abort when more legs return fewer than 100 rows (each costs an exact scan)')
     m.add_argument('--verify-exact', type=int, default=0, help='cross-check the single exact pass against plain exact scans of the first N queries')
     m.add_argument('--dsn', help='a libpq connection string or service (default: the PG* environment)')
