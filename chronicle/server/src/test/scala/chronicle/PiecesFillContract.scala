@@ -23,7 +23,7 @@ private[chronicle] object PiecesFillFixture {
     var afterCheckpoint: Option[PiecesPreparationJournal.Attempt => Unit] = None
     var latestUnitNanos=0L
     var refuseLeaf=false
-    var loseInstall=false
+    var installFailure=Option.empty[StorageFailure]
     var measureReads=false
     var observations=0
     val readPages=scala.collection.mutable.ArrayBuffer.empty[(Int,Int)]
@@ -50,14 +50,13 @@ private[chronicle] object PiecesFillFixture {
     private def write[A](run: (PiecesFill.Scope => A) => A)(work: PiecesFill.Scope => A): A = {
       val started=System.nanoTime()
       val answer=measure(trace => run { scope =>
-        val index=if(!refuseLeaf && !loseInstall && beforeIndex.isEmpty && afterIndex.isEmpty) scope.pieces.index else
+        val index=if(!refuseLeaf && installFailure.isEmpty && beforeIndex.isEmpty && afterIndex.isEmpty) scope.pieces.index else
           instrument(classOf[RetrievalUnit],scope.pieces.index) { (name,_,execute) =>
             beforeIndex.foreach(_(name))
             if(name=="stagePart" && refuseLeaf) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
             val result=execute()
             afterIndex.foreach(_(name))
-            if(name=="installStage" && loseInstall)
-              throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("install answer lost before commit"))
+            if(name=="installStage") installFailure.foreach(e => throw e)
             result
           }
         val journal=afterCheckpoint.fold(scope.pieces.journal)(callback =>
@@ -381,15 +380,17 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     fixture { f =>
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
+      val supplied=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("install answer lost before commit"))
       var fromFill=Option.empty[StorageFailure]
       val propagated=intercept[StorageFailure] {
-        f.abortFillBeforeSubmit(hooks) {
+        f.abortFillBeforeSubmit(hooks,supplied) {
           val failed=intercept[StorageFailure](f.fill(filled.session,Limit))
           fromFill=Some(failed); throw failed
         }
       }
       val failed=fromFill.getOrElse(fail("the fixture did not run the failing fill"))
       assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+      assert(failed.origin eq supplied)
       assert(propagated eq failed)
       assertEquals(hooks.observations,1)
       assertEquals(head(f,filled.session),None)

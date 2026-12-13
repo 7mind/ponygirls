@@ -59,15 +59,22 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     var fault=true
     def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A =
       if(!fault) real.unit(id,writing)(action)
-      else abortPreparationBeforeSubmit(a,real,id,writing) { s =>
-        val answer=action(s); fault=false; answer
-      }(unknown)
+      else {
+        lazy val supplied=unknown
+        val error=intercept[StorageFailure] {
+          abortPreparationBeforeSubmit(a,real,id,writing) { s =>
+            val answer=action(s); fault=false; answer
+          }(supplied)
+        }
+        assert(error eq supplied)
+        throw error
+      }
   }
-  private def loseAfterCommit(real: HeldRestoreWork.Lane,after: () => Unit=() => ()): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
+  private def loseAfterCommit(real: HeldRestoreWork.Lane,after: () => Unit=() => (),supplied: => StorageFailure=unknown): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
     var fault=true
     def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A = {
       val answer=real.unit(id,writing)(action)
-      if(fault) { fault=false; after(); throw unknown }; answer
+      if(fault) { fault=false; after(); throw supplied }; answer
     }
   }
   private def dark(index: RetrievalReads,id: UUID): Unit = for(reader <- List(Owner,"b")) {
@@ -208,7 +215,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
           }(failed)
         }
         assert(written)
-        assert(error.failureClass==StorageFailureClass.OutcomeUnknown || error.failureClass==StorageFailureClass.Unavailable)
+        assert(error eq failed)
         assertEquals(saved(l,id),Some(before))
         f.verifyWrite { (i,_) =>
           val token=i.beginDescription(DescriptionSpec(target.source,target.incarnation,DescriptionTarget.Install(target.version,target.expected,target.owners),
@@ -381,12 +388,12 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assertEquals(p.advance(Cursor.Preparing(done.row.cursor),1),Outcome.Stale)
   })}
   test("lost final seal reply plus a superseding publication preserves uncertainty") { fixture({ (f,h,a,l) =>
-    val r=at(h.id,l,Phase.Verify)
+    val r=at(h.id,l,Phase.Verify); val supplied=unknown
     val writer=new HeldRestoreWriter(loseAfterCommit(l,() => {
       a.ingest(Owner,request(3,Some(h.job.snapshot.source),1)); val c=a.claim(Set(next.profile),ClaimScope.Owner(Owner),300).get
       assert(a.publishProblems(c,rows(c,2,direction)))
-    }))
-    assertEquals(intercept[StorageFailure](writer.advance(Cursor.Preparing(r.cursor),3)).failureClass,StorageFailureClass.OutcomeUnknown)
+    },supplied))
+    assert(intercept[StorageFailure](writer.advance(Cursor.Preparing(r.cursor),3)) eq supplied)
     assertEquals(new HeldRestoreWriter(l).advance(Cursor.Preparing(r.cursor),3),Outcome.Stale)
     assert(f.readIndex((i,_) => i.manifestHead(h.id.toString)).forall(_.pin.id!=r.stage.get.stage.id))
   })}

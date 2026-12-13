@@ -350,16 +350,17 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
       aborted.assertRollback(stopped.open(h.id))
       assertEquals(real.unit(h.id,false)(_.checkpoint().map(_.cursor)),Some(original))
       val replaced=p.open(h.id).asInstanceOf[More].cursor; assertEquals(p.advance(original,1),Stale)
+      val supplied=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("peer advanced before observation"))
       val lost=new HeldPiecesProducer(new HeldPiecesWork.Store {
         def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A = {
           val result=real.unit(id,writing)(action)
           if(writing) {
             val later=p.open(id).asInstanceOf[More].cursor; assert(p.advance(later,1)!=Stale)
-            throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("peer advanced before observation"))
+            throw supplied
           }; result
         }
       })
-      assertEquals(intercept[StorageFailure](lost.advance(replaced,1)).failureClass,StorageFailureClass.OutcomeUnknown)
+      assert(intercept[StorageFailure](lost.advance(replaced,1)) eq supplied)
       assertEquals(proof(p,h.id,2).binding.source.generation,h.generation)
     }
   }
@@ -396,11 +397,12 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   }
   test("unavailability before a page does not certify bad evidence") { scenario(1,SpaceForm.Piece) { (_,h,a,p) =>
     val real=store(a); val c=p.open(h.id).asInstanceOf[More].cursor
+    val supplied=StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("database unavailable"))
     val broken=new HeldPiecesProducer(new HeldPiecesWork.Store {
       def unit[A](id: UUID,writing: Boolean)(work: HeldPiecesWork.View => A): A =
-        if(writing) throw StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("database unavailable")) else real.unit(id,false)(work)
+        if(writing) throw supplied else real.unit(id,false)(work)
     })
-    assertEquals(intercept[StorageFailure](broken.advance(c,1)).failureClass,StorageFailureClass.Unavailable)
+    assert(intercept[StorageFailure](broken.advance(c,1)) eq supplied)
     assertEquals(p.open(h.id),More(c)); assertEquals(proof(p,h.id,1).binding.count,1)
   }}
   for(count <- List(0,3)) test(s"$count pieces: one checkpoint decides lost replies at every boundary without side effects") {

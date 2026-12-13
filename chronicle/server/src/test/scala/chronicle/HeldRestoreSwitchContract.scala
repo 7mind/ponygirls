@@ -54,13 +54,12 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   protected def readonly(l: Lane)=new HeldRestoreSwitch(new Forward(l) {
     override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A=fail("replay entered the switching writer")
   })
-  /** Run install and receipt recording, then abort before submission. Report the armed failure
-    * from outside the writer, so the case can check that recovery preserves its cause. */
+  /** Run install and receipt recording, then abort before submission and propagate the supplied failure. */
   protected def abortSwitchBeforeSubmit[A](a: SessionArchive,real: Lane,id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A)
-    (simulated: StorageFailure)(onAbort: StorageFailure => Nothing): Nothing = {
+    (supplied: StorageFailure): Nothing = {
     val rollback=new IllegalStateException("roll back this switch")
     try real.write[Nothing](id) { (s,x) => work(s,x); throw rollback }
-    catch { case e: IllegalStateException if e eq rollback => onAbort(simulated) }
+    catch { case e: IllegalStateException if e eq rollback => throw supplied }
   }
   private def lostAfterCommit(p: Plant,failure: Throwable,between: () => Unit): Lane=new Forward(p.l) {
     override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
@@ -177,15 +176,15 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     assertEquals(intercept[DomainError](p.switch.install(h)).code,"stale-publication")
   }}
   for(commit <- List(false,true)) test(s"lost switch reply commit=$commit: observe both sides outside the failed scope, never repeat the write") { plant(SpaceForm.Piece,2,false) { p =>
-    val simulated=unknown; var failure=Option.empty[StorageFailure]
-    val broken=if(commit) lostAfterCommit(p,simulated,() => ()) else new Forward(p.l) {
+    val supplied=unknown
+    val broken=if(commit) lostAfterCommit(p,supplied,() => ()) else new Forward(p.l) {
       override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A =
-        abortSwitchBeforeSubmit(p.a,real,id)(work)(simulated) { e => failure=Some(e); throw e }
+        abortSwitchBeforeSubmit(p.a,real,id)(work)(supplied)
     }
     val s=new HeldRestoreSwitch(broken)
     if(commit) { val receipt=s.install(p.h); assertEquals(p.head,Some(receipt.head)); assertEquals(readonly(p).install(p.h),receipt) }
     else {
-      val retry=intercept[StorageFailure](s.install(p.h)); assertEquals(retry.failureClass,StorageFailureClass.ConflictWithWriter); assert(failure.exists(retry.origin eq _))
+      val retry=intercept[StorageFailure](s.install(p.h)); assertEquals(retry.failureClass,StorageFailureClass.ConflictWithWriter); assert(retry.origin eq supplied)
       assertEquals(p.row,p.h.row); assertEquals(p.head,None); assertEquals(p.read(_.index.stageStatus(p.h.token.stage)).installed,None); p.switch.install(p.h)
     }
   }}

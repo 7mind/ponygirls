@@ -43,8 +43,8 @@ private[chronicle] object PiecesPreparationContract {
     def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A
     /** Keep the real fill and observation. A native override must reach the install and receipt in
       * the overlay, then prove no control write was submitted; an unchanged read after a lost reply is not proof. */
-    def abortFillBeforeSubmit[A](hooks: PiecesFillFixture.Hooks)(work: => A): A = {
-      hooks.loseInstall=true
+    def abortFillBeforeSubmit[A](hooks: PiecesFillFixture.Hooks,failure: StorageFailure)(work: => A): A = {
+      hooks.installFailure=Some(failure)
       withFill(hooks)(work)
     }
     def verifyLane(candidate: SessionArchive,settings: Config): SearchVerify.Lane
@@ -716,6 +716,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           }
           val failed=fromPublish.getOrElse(fail("the fixture did not run the failing publication"))
           assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+          assert(failed.origin eq unknown)
           assert(propagated eq failed); false
         case "caught stale refusal" =>
           var continued=false
