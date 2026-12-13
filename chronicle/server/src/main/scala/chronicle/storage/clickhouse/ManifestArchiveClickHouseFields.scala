@@ -1,11 +1,15 @@
 package chronicle.storage.clickhouse
 
 import chronicle.*
-import chronicle.ManifestArchiveInterfaces.{Page, QualifyingIds}
+import chronicle.ManifestArchiveInterfaces.*
 import chronicle.api.*
+import io.circe.Json
+import java.math.{BigDecimal as Decimal}
 import java.net.URLEncoder
+import java.util.UUID
 import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.{MemberRef, RankedRef, ValueCorpus}
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Columns, Parameter, ReadView, Record, RequestLimits, Row, SnapshotQuery, SnapshotTable}
 import scala.concurrent.duration.FiniteDuration
 
@@ -64,13 +68,15 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     source
   }
   private val query = page.query
-  private def position: Option[ArchiveCursor] = page.cursor.map { p => p.anchor.fold(p) { saved =>
+  private def position(budget: ReadBudget): Option[ArchiveCursor] = page.cursor.map { p => p.anchor.fold(p) { saved =>
     val id = p.id.toString
     val point = SnapshotQuery("SELECT s1 AS owner, n1 AS revision FROM anchor_source WHERE NOT JSONExtractBool(body,'tombstone')",
       List(SnapshotTable("anchor_source", Src.name, id)), Nil)
     val head = select(point)(r => Head(SrcBy.key(r.text("owner"), p.id), Math.toIntExact(r.whole("revision"))))
       .headOption.filter(_.revision >= saved.revision).getOrElse(conflict())
-    val key = select(anchor(access, head, saved.revision, query.sort)) { r =>
+    val read = anchor(access, head, saved.revision, query.sort)
+    budget.admit(select(anchorCost(read))(_.whole("bytes")).headOption.getOrElse(conflict()))
+    val key = select(read) { r =>
       Option.when(r.whole("present") == 1L)(TextFold.fold(r.text("value")))
     }.headOption.getOrElse(conflict())
     p.copy(last = RevisionSortAnchor.resolve(saved, key), anchor = None)
@@ -86,10 +92,11 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     ids
   }
 
-  def browse(): ArchiveResult = {
+  def browse(): ArchiveResult = browse(ReadBudget.unrestricted)
+  private def browse(admission: ReadBudget): ArchiveResult = {
     ArchivePaging.page(query.limit)
     val tree = page.parsed.expression
-    val cursor = { access; position }
+    val cursor = { access; position(admission) }
     val source = corpus(needs(tree, query.sort == ArchiveSort.Tags, query.sort == ArchiveSort.Status))
     val candidates = select(source.page(tree, query, cursor, replyBytes)) { row =>
       if (row.whole("admitted") == 0L) budget()
@@ -99,7 +106,10 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     val total = candidates.headOption.fold(0L)(_._2)
     val after = candidates.flatMap(_._1)
     val picked = after.take(query.limit)
-    val rows = if (picked.isEmpty) Nil else hydrate(picked)
+    val read = if (admission == ReadBudget.Unrestricted) picked else after
+    countCharge(admission, total)
+    val delivered = if (read.isEmpty) Nil else hydrate(read, admission)
+    val rows = delivered.take(picked.size)
     val next = Option.when(after.size > picked.size) {
       val last = rows.last
       val key = ArchiveRows.key(query.sort, last).map(_.text)
@@ -108,14 +118,159 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     ArchiveResult(rows, total, next, ArchiveTextScope.ExactLexical, None, false)
   }
 
-  private def hydrate(picked: Vector[Head]): List[ArchiveRow] = {
+  /** The joined unit supplies the one card budget and remaining allowance shared with hydration.
+    * Table reads are uncharged; the existing native reply/scan envelope still applies. */
+  def operations(hydration: ManifestArchiveClickHouseHydration, budget: ReadBudget): Fields = new Fields {
+    private val admission = if (page.surface == Surface.Cards) budget else ReadBudget.unrestricted
+    def browse(): ArchiveResult = ManifestArchiveClickHouseFields.this.browse(admission)
+    def qualifyingIds(fields: ArchiveExpression): QualifyingIds = ManifestArchiveClickHouseFields.this.qualifyingIds(fields)
+    def finishList(facts: Facts): Selection = {
+      if (page.route != ClauseRoute.Statements) projection()
+      finish(facts, None, hydration, admission)
+    }
+    def finishClauses(facts: Facts): Selection = page.route match {
+      case ClauseRoute.Clauses(Nil) =>
+        remaining(); view.head; access
+        if (facts.words.nonEmpty || facts.candidates.nonEmpty) projection()
+        Selection(result(Nil, 0L, None, ranked = true), Map.empty)
+      case ClauseRoute.Clauses(clauses) => finish(facts, Some(clauses), hydration, admission)
+      case _ => projection()
+    }
+  }
+
+  private def countCharge(admission: ReadBudget, total: Long): Unit =
+    admission.admit(JsonUtf8Size(Json.obj("total" -> Json.fromLong(total))))
+
+  private def result(rows: List[ArchiveRow], total: Long, next: Option[String], ranked: Boolean): ArchiveResult = {
+    val scope = ManifestArchiveRules.countScope(page)
+    ArchiveResult(rows, total, next, scope, Option.when(scope == ArchiveTextScope.BoundedCandidateSets)(SearchPolicy.candidatesPerLeg), ranked)
+  }
+
+  private final case class Pick(head: Head, score: Int, positiveHead: Boolean, positivePiece: Boolean, clauses: Set[Int])
+
+  private def finish(input: Facts, clauses: Option[List[ArchiveClause]], hydration: ManifestArchiveClickHouseHydration,
+      admission: ReadBudget): Selection = {
+    val idOf: String => UUID = ManifestArchiveClickHouseHydration.uuid
+    val termCount = clauses.fold(page.parsed.terms.size)(_.size)
+    val ids = factIds(input, termCount, clauses.nonEmpty)
+    val eligible = if (ids.isEmpty) { access; Set.empty[String] } else {
+      val found = select(indexedIds(access, ids, replyBytes)) { row =>
+        if (row.whole("admitted") == 0L) budget()
+        row.text("indexed_id")
+      }
+      if (found.distinct.size != found.size || !found.toSet.subsetOf(ids.toSet)) projection()
+      found.toSet
+    }
+    val facts = Facts(input.words.filter(w => eligible(w.source)), input.candidates.filter(c => eligible(c.ref.source)))
+    val ranked = clauses.nonEmpty || ArchiveExpression.relevanceOrdered(query, page.parsed)
+    val cursor = position(admission)
+    val cursorScore = Option.when(ranked)(cursor.map(c => new Decimal(c.relevanceScore.getOrElse(projection())))).flatten
+    val positives = ArchiveExpression.positiveTerms(page.parsed).toSet
+    val scores = if (clauses.nonEmpty) facts.candidates.groupMapReduce(_.ref.source) { candidate =>
+      val r = candidate.ref
+      ManifestArchiveRules.pieceScore(r.score, idOf(r.source), idOf(r.chunkId))
+    }((a,b) => a.max(b)) else if (ranked) ManifestArchiveRules.listScores(page.parsed, facts) else Map.empty[String, Decimal]
+    val scorebook = new Scorebook(scores.valuesIterator ++ cursorScore.iterator)
+    val words = facts.words.groupBy(_.source)
+    val pieces = facts.candidates.groupBy(_.ref.source)
+    val flags = ids.filter(eligible).map { id =>
+      val ws = words.getOrElse(id, Vector.empty)
+      val ps = pieces.getOrElse(id, Vector.empty)
+      val terms = (ws.iterator.map(_.index) ++ (if (clauses.isEmpty) ps.iterator.map(_.index) else Iterator.empty)).toVector.distinct
+      val h = ws.exists(w => w.corpus == ValueCorpus.Heads && positives(w.index))
+      val p = if (clauses.nonEmpty) ps.nonEmpty else ps.exists(c => positives(c.index)) || ws.exists(w => w.corpus == ValueCorpus.Publications && positives(w.index))
+      Flag(id, terms, h, p, scorebook.ordinal(scores.getOrElse(id, Decimal.ZERO)))
+    }
+    val required = clauses match {
+      case None => needs(page.parsed.expression, query.sort == ArchiveSort.Tags, query.sort == ArchiveSort.Status)
+      case Some(cs) => needs(cs.iterator.map(_.filter).foldLeft[ArchiveExpression](ArchiveExpression.True)(ArchiveExpression.And.apply), tags = false, job = false)
+    }
+    val selection = corpus(required.copy(publication = true)).mixed(page, clauses, flags, ranked, scorebook.ordinal(Decimal.ZERO),
+      scorebook.ordinal(ManifestArchiveRules.flatScore), cursor, cursorScore.map(scorebook.ordinal), replyBytes)
+    // Refuse an oversized encoded request before issuing publication proof reads for it.
+    admitRequest(selection)
+    ManifestPublicationAuthority.identities(facts).foreach((source, version, pin) => hydration.confirm(idOf(source), version, pin))
+    val found = select(selection) { row =>
+      if (row.whole("admitted") == 0L) budget()
+      val key = Option.when(row.whole("later") == 1L) {
+        Pick(Head(row.text("address"), Math.toIntExact(row.whole("revision"))), Math.toIntExact(row.whole("relevance")),
+          row.whole("head_hit") == 1L, row.whole("piece_hit") == 1L, row.wholes("clause_flags").map(Math.toIntExact).toSet)
+      }
+      key -> row.whole("total")
+    }
+    val total = found.headOption.fold(0L)(_._2)
+    val after = found.flatMap(_._1)
+    val keys = if (clauses.nonEmpty) after.take(query.limit) else after
+    if (clauses.isEmpty) countCharge(admission, total)
+    val rows = if (keys.isEmpty) Nil else hydrate(keys.map(_.head), admission)
+    val returned = rows.take(query.limit).zip(keys)
+    val next = Option.when(after.size > returned.size) {
+      val (last, key) = returned.last
+      val id = last.head.id
+      val time = ArchiveRows.key(ArchiveSort.LastTimestamp, last).map(_.text)
+      if (clauses.nonEmpty) ManifestArchiveRules.clauseCursor(query, reader, ArchiveClauseSession(id, scorebook.value(key.score), time, Nil))
+      else if (ranked) ManifestArchiveRules.listCursor(query, reader, scorebook.value(key.score), time, id)
+      else ArchivePaging.cursor(query, reader, ArchiveRows.key(query.sort, last).map(_.text), id, last.head.revision)
+    }
+    val witnessed = returned.map { (row, selected) =>
+      val id = row.head.id
+      val ws = words.getOrElse(id.toString, Vector.empty).filter(w => clauses.isEmpty || selected.clauses(w.index))
+      val cs = pieces.getOrElse(id.toString, Vector.empty)
+      val wordAddresses = ws.map(w => w -> hydration.address(w.corpus, id, w.version, w.publication, w.hit.ordinal, w.hit.chunkId))
+      val pieceAddresses = cs.map { c =>
+        val r = c.ref
+        c -> hydration.address(ValueCorpus.Publications, id, r.version, r.publication, r.ordinal, r.chunkId)
+      }
+      val addresses = (wordAddresses.map(_._2) ++ pieceAddresses.map(_._2)).distinct
+      if (addresses.filter(_.corpus == ValueCorpus.Publications).groupBy(_.id).valuesIterator.exists(_.map(_.slot).distinct.size != 1)) projection()
+      val bound = addresses.iterator.map(a => a -> hydration.bind(a)).toMap
+      val chosen = clauses match {
+        case None =>
+          ManifestArchiveRules.listPlaces(page.parsed, wordAddresses.map((w, a) => w.index -> bound(a)).toList,
+            pieceAddresses.map((c, a) => (c.index, c.ref.distance.getOrElse(projection()), bound(a))).toList)
+        case Some(cs) =>
+          val proven = pieceAddresses.map { (c, a) =>
+            val piece = idOf(a.id)
+            ArchiveClausePiece(c.index, id, piece, bound(a).tieOrdinal, ManifestArchiveRules.pieceScore(c.ref.score, id, piece), c.ref.matched) -> bound(a)
+          }
+          val head = ArchiveClauseHead(id, ArchiveRows.key(ArchiveSort.LastTimestamp, row).map(_.text), selected.clauses,
+            Option.when(selected.positiveHead)(ManifestArchiveRules.flatScore))
+          val merged = ArchiveClauseMerge.sessions(proven.map(_._1).toList, List(head)).head
+          if (merged.score.compareTo(scorebook.value(selected.score)) != 0) projection()
+          ManifestArchiveRules.clausePlaces(cs, merged, proven.map((p, b) => (p.clause, p.id) -> b).toMap)
+      }
+      // Browse hides retired publications. Cards nevertheless deliver the exact bound retirement
+      // through piece(), not a missing-view error or an inferred replacement view.
+      val named = if (page.surface == Surface.Cards && selected.positivePiece && row.publishedView.isEmpty)
+        chosen.headOption.flatMap(place => hydration.retiredView(place.ref)).fold(row)(view => row.copy(publishedView = Some(view)))
+      else row
+      val matched = named.copy(matchedView = ManifestArchiveRules.matchedView(named, selected.positiveHead, selected.positivePiece))
+      ManifestArchiveRules.checkPlaces(matched, chosen)
+      matched -> chosen
+    }
+    val places = witnessed.collect { case (row, chosen) if chosen.nonEmpty => row.head.id -> chosen }.toMap
+    val pageResult = result(witnessed.map(_._1), total, next, ranked)
+    if (page.surface == Surface.Cards) {
+      ArchiveSearchPolicy.result(ArchiveSearchResult(pageResult, Nil))
+      hydration.reserveDelivery(witnessed.iterator.flatMap(_._2.iterator.map(_.ref)))
+    }
+    Selection(pageResult, places)
+  }
+
+  private def hydrate(picked: Vector[Head], admission: ReadBudget): List[ArchiveRow] = {
     // Request size is checked before the statement. In particular a page cannot turn many long
     // owner keys into an unbounded IN list; no fallback sends the rest of the corpus over the wire.
     val source = new Corpus(access, picked, Needs(tags = true, job = true, publication = true))
     val (count, bytes, bad) = one(source.preflight)(r => (r.whole("n"), r.whole("bytes"), r.whole("bad")))
     if (bytes > LogicalBytes) budget()
     if (count != picked.size || bad != 0L) projection()
-    val got = select(source.selected(replyBytes)) { r =>
+    val delivery = source.selected(replyBytes)
+    admission.admit(one(source.selectedCost(delivery)) { r =>
+      if (r.whole("admitted") == 0L) budget()
+      if (r.whole("valid") == 0L || r.whole("n") != picked.size) projection()
+      r.whole("bytes")
+    })
+    val got = select(delivery) { r =>
       if (r.whole("admitted") == 0L) budget()
       if (r.whole("valid") == 0L) projection()
       val point = Head(r.text("head_key"), Math.toIntExact(r.whole("revision")))
@@ -141,6 +296,52 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
 }
 
 private[clickhouse] object ManifestArchiveClickHouseFields {
+  val FactRows = 2048
+  private val FactTextBytes = 512L * 1024
+  /** The joined unit can share one meter across each membership fold and rank window, before
+    * handing refs to the neutral consumer. Finishing also checks the fully numbered facts. */
+  final class FactAdmission {
+    private var rows = 0
+    private var room = FactTextBytes
+    private def text(s: String): Unit = {
+      if (s.length.toLong > room) budget()
+      room -= s.getBytes(UTF_8).length.toLong
+      if (room < 0L) budget()
+    }
+    private[ManifestArchiveClickHouseFields] def one(source: String, version: String, publication: Option[String], id: String): Unit = {
+      if (rows == FactRows) budget()
+      rows += 1
+      text(source); text(version); publication.foreach(text); text(id)
+    }
+    def member(ref: MemberRef): Unit = ref.matches.foreach(m => one(ref.source, ref.version, ref.publication, m.chunkId))
+    def ranked(ref: RankedRef): Unit = one(ref.source, ref.version, ref.publication, ref.chunkId)
+  }
+  private def factIds(facts: Facts, terms: Int, clauses: Boolean): Vector[String] = {
+    if (facts.words.size.toLong + facts.candidates.size > FactRows) budget()
+    val admitted = new FactAdmission
+    def check(i: Int, source: String, version: String, publication: Option[String], id: String): String = {
+      admitted.one(source, version, publication, id)
+      if (i < 0 || i >= terms) projection()
+      ManifestArchiveClickHouseHydration.uuid(source).toString
+    }
+    (facts.words.iterator.map { w =>
+      if (clauses && w.corpus != ValueCorpus.Heads) projection()
+      check(w.index, w.source, w.version, w.publication, w.hit.chunkId)
+    } ++ facts.candidates.iterator.map { c =>
+      val r = c.ref
+      check(c.index, r.source, r.version, r.publication, r.chunkId)
+    }).toVector.distinct
+  }
+
+  // Compare exact numerics once in the JVM for the score dictionary, not the rows. The order,
+  // equality and seek of scores are then all done by the statement with dense integer ordinals.
+  private final class Scorebook(values: Iterator[Decimal]) {
+    private val ordered = (values ++ Iterator(Decimal.ZERO, ManifestArchiveRules.flatScore)).map(_.stripTrailingZeros()).toVector.distinct.sorted
+    private val ranks = ordered.zipWithIndex.toMap
+    def ordinal(score: Decimal): Int = ranks.getOrElse(score.stripTrailingZeros(), projection())
+    def value(ordinal: Int): Decimal = ordered.lift(ordinal).getOrElse(projection())
+  }
+
   val HeadKeys = 2048L
   private val LogicalBytes = 8L * 1024 * 1024
   private val ReplyBytes = 4L * 1024 * 1024
