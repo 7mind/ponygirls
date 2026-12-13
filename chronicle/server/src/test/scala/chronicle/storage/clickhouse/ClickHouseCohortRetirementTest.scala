@@ -583,7 +583,7 @@ final class ClickHouseCohortRetirementTest extends munit.FunSuite with ClickHous
           changed match {
             case "lease" =>
               val job = JobRows.value(JobRows.kind, view.get(JobRows.kind.name, JobRows.kind.key(first.jobId)).get.body)
-              JobRows.put(view, job.copy(until = Some(view.stamp)))
+              JobRows.put(view, job.copy(until = Some(ClickHouseJobTimes.fromMillis(view.stamp))))
             case "pin marker" => view.delete(PinRetirement.name, PinRetirement.key(first.sessionId, prior))
             case _ =>
               val stored = CohortRows.member(view, member.ref).get

@@ -27,7 +27,7 @@ private[clickhouse] object ActivityPlanting {
           view.put(RevRow.row(StoredRevision(source, revision, UUID.randomUUID(), epoch, 0, 0, 0, 0L, 0L, Nil, "0" * 64, None, None, RevRow.described(request), chronicle.Wire.parse(EpochWriter.envelope(request)))))
           val (job, head) = (UUID.randomUUID(), revision == revisions)
           JobRows.put(view, StoredJob(job, source, owner, revision, profile, if (head) JobState.Queued else JobState.Failed, if (head) 1L else 2L, UUID.randomUUID(), 0, None,
-            if (head) None else Some(Jobs.supersededRevision), None, 0, None, 0L, 0L, if (head) Some(view.stamp) else None, if (head) Some(false) else None, 0))
+            if (head) None else Some(Jobs.supersededRevision), None, 0, None, 0L, 0L, if (head) Some(JobWait.fromMillis(view.stamp)) else None, if (head) Some(false) else None, 0))
           job
         }.toVector
         planted += source -> jobs

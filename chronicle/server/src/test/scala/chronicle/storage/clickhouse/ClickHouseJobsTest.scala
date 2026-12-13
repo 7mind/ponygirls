@@ -52,7 +52,7 @@ private[clickhouse] object ClaimPopulation {
   }
   def job(id: Int, source: Int, owner: String, profile: String, waiting: Long): StoredJob =
     StoredJob(new UUID(0L, id.toLong), new UUID(1L, source.toLong), owner, 1, profile, JobState.Queued, 0L,
-      new UUID(2L, id.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(waiting), Some(false), 0)
+      new UUID(2L, id.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(JobWait.fromMicros(waiting)), Some(false), 0)
 }
 
 /** Jobs on the ClickHouse storage (slice A2 of the design): what stands in the place of PostgreSQL's row locks, and
@@ -268,7 +268,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     val TransientOutcome.Held(2, next) = later.holdTransient(taken, None, Deadline.now + 30.seconds): @unchecked
     val expected = moment.plusMillis(shift.get + Jobs.transientBackoff.delay(2).toMillis)
     assert(!next.isBefore(expected) && !next.isAfter(expected.plusSeconds(30)), s"a hold recorded at a store's time ${shift.get} ms ahead ends $next, expected from $expected")
-    assertEquals(jobOf(steady, receipt.jobId).until, Some(next.toEpochMilli))
+    assertEquals(jobOf(steady, receipt.jobId).until, Some(ClickHouseJobTimes.micros(next)))
   }}
 
   test("a lease is judged at a unit's read and by the server at its commit: a renewal, a progress report and an accepted value whose claim's lease ends inside their unit leave nothing, and say what they say to a claim that is no longer current") { ClickHouseFixture { fixture =>
@@ -281,7 +281,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
       val leased = jobOf(storage, receipt.jobId)
       val entered = new AtomicBoolean(false)
       // The unit has read: the lease was valid at its stamp. It goes on once the store's clock has passed the lease's end.
-      gate.inside = name => if (name == operation && entered.compareAndSet(false, true)) while (!view.now.isAfter(java.time.Instant.ofEpochMilli(leased.until.get))) Thread.sleep(50)
+      gate.inside = name => if (name == operation && entered.compareAndSet(false, true)) while (!view.now.isAfter(ClickHouseJobTimes.instant(leased.until.get))) Thread.sleep(50)
       val blocks = slots(fixture)
       var answer: Any = null
       val statements = sent(wire) { answer = try run(claim) catch { case refused: DomainError => refused.code } finally gate.inside = _ => () }
@@ -331,7 +331,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     storage.writing { rows =>
       val job = JobRows.value(JobRows.kind, rows.get(JobRows.kind.name, JobRows.kind.key(receipt.jobId)).get.body)
       JobRows.put(rows, job.copy(state = JobState.Queued, attempts = 0, fence = job.fence + 1, run = rebuilt, until = None, consecutive = 0, error = None, failureStage = None, completed = 0, total = None,
-        waitingSince = Some(rows.stamp), bulk = Some(true)))
+        waitingSince = Some(JobWait.fromMillis(rows.stamp)), bulk = Some(true)))
     }
     val next = owned(storage).get
     assertEquals((next.jobId, next.runId, jobOf(storage, receipt.jobId).retryEpoch), (receipt.jobId, rebuilt, 0L))
@@ -351,9 +351,9 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     val count = 4097
     val jobs = (1 to count).toVector.map { i =>
       val source = if (i == count) 1 else if (i == count - 1) count else i + 1
-      val age = now.minusSeconds(if (i == count) 20L else if (i == count - 1) 30L else 10L).toEpochMilli
+      val age = ClickHouseJobTimes.micros(now.minusSeconds(if (i == count) 20L else if (i == count - 1) 30L else 10L))
       ClaimPopulation.job(if (waiting && i >= count - 1) 2 * count - 1 - i else i, source, "a", config.profile, age).copy(state = JobState.Running, fence = 3, attempts = 1,
-        until = Some(now.minusSeconds(60).toEpochMilli), completed = 1, total = Some(2))
+        until = Some(ClickHouseJobTimes.micros(now.minusSeconds(60))), completed = 1, total = Some(2))
     }
     ClaimPopulation.plant(storage, Fixtures.snapshot().copy(messages = Nil, files = Nil), jobs)
     val sources = jobs.map(job => job.source -> ClaimRule.Source(job.source, job.owner, job.revision, true)).toMap
@@ -371,7 +371,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
       assertEquals((claim.jobId, claim.runId, claim.fence, claim.facts), (old.id, old.run, old.fence + 1, expected.facts))
       val after = jobOf(storage, old.id)
       assertEquals(after, old.copy(fence = old.fence + 1, attempts = old.attempts + expected.charge, completed = 0, total = None, until = after.until))
-      assert(after.until.exists(_ > now.toEpochMilli))
+      assert(after.until.exists(_ > ClickHouseJobTimes.micros(now)))
       queue = queue.without(List(expected.job))
     }
     val changed = jobs.map(job => job.id).toSet -- queue.jobs.map(_.id)
@@ -386,7 +386,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
       val now = store(storage).now
       val lane = ClaimLane.of(2, 1, 1)
       val scope = ClaimScope.Owner("a")
-      def job(i: Int): StoredJob = ClaimPopulation.job(i, i, "a", config.profile, now.minusSeconds(60 - i).toEpochMilli)
+      def job(i: Int): StoredJob = ClaimPopulation.job(i, i, "a", config.profile, ClickHouseJobTimes.micros(now.minusSeconds(60 - i)))
       def running(i: Int, attempts: Int, until: Option[Long]): StoredJob = job(i).copy(state = JobState.Running, fence = 3, attempts = attempts, until = until)
       val missing = running(1, 1, None)
       val epoch = running(2, 1, Some(0L))
@@ -407,7 +407,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
       assertEquals(take.map(c => (c.jobId, c.fence, c.facts)), plan.taken.map(t => (t.job.id, epoch.fence + 1L, t.facts)))
       val current = jobOf(storage, epoch.id)
       assertEquals(current, epoch.copy(attempts = epoch.attempts + plan.taken.get.charge, fence = epoch.fence + 1L, until = current.until))
-      assert(current.until.exists(_ > now.toEpochMilli))
+      assert(current.until.exists(_ > ClickHouseJobTimes.micros(now)))
       assertEquals(jobOf(storage, spent.id), spent.copy(state = JobState.Failed, fence = spent.fence + 1L, until = None, error = Some("lease-exhausted")))
       Vector(missing, missingSpent, queued).foreach(job => assertEquals(jobOf(storage, job.id), job))
     }
@@ -418,13 +418,13 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     val now = store(ready).now.toEpochMilli
     val jobs = (1 to 128).toVector.map { i =>
       val owner = if (i % 2 == 0) "a" else "b"
-      ClaimPopulation.job(i, i, owner, config.profile, now).copy(state = JobState.Running, fence = 3, attempts = 1,
-        until = Some(now - 60000L), kept = true)
+      ClaimPopulation.job(i, i, owner, config.profile, ClickHouseJobTimes.fromMillis(now)).copy(state = JobState.Running, fence = 3, attempts = 1,
+        until = Some(ClickHouseJobTimes.fromMillis(now - 60000L)), kept = true)
     }
     val request = Fixtures.snapshot().copy(messages = Nil, files = Nil)
     ClaimPopulation.plant(ready, request, jobs)
     val heads = jobs.map(job => ClaimPopulation.job(128 + job.id.getLeastSignificantBits.toInt, job.source.getLeastSignificantBits.toInt,
-      job.owner, job.profile, now).copy(revision = 2, until = Some(now + 3600000L)))
+      job.owner, job.profile, ClickHouseJobTimes.fromMillis(now)).copy(revision = 2, until = Some(ClickHouseJobTimes.fromMillis(now + 3600000L))))
     ClaimPopulation.plant(ready, request.copy(expectedRevision = 1), heads)
     val windows = jobs.flatMap { job =>
       val count = if (job.id.getLeastSignificantBits <= 64L) 3 else 1
@@ -458,7 +458,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     }}
     val now = store(storage).now
     def job(id: Int, source: Int, owner: String, age: Long): StoredJob =
-      ClaimPopulation.job(id, source, owner, config.profile, now.minusSeconds(age).toEpochMilli)
+      ClaimPopulation.job(id, source, owner, config.profile, ClickHouseJobTimes.micros(now.minusSeconds(age)))
     val tied = job(1, 1, late, 10)
     val unclassified = job(2, 2, early, 100).copy(bulk = None)
     val jobs = Vector(tied, unclassified, job(3, 3, early, 20).copy(waitingSince = None),
@@ -494,9 +494,9 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     val now = view.now
     view.plant(older.jobId)(_.copy(until = Some(now.minusSeconds(60))))
     view.plant(head.jobId)(_.copy(until = Some(now.plusSeconds(3600))))
-    def initial(id: Int, owner: String): StoredJob = ClaimPopulation.job(id, id, owner, config.profile, now.toEpochMilli)
+    def initial(id: Int, owner: String): StoredJob = ClaimPopulation.job(id, id, owner, config.profile, ClickHouseJobTimes.micros(now))
     def spent(id: Int, owner: String): StoredJob = initial(id, owner).copy(state = JobState.Running, fence = 3,
-      attempts = Jobs.attemptLimit, until = Some(now.minusSeconds(60).toEpochMilli))
+      attempts = Jobs.attemptLimit, until = Some(ClickHouseJobTimes.micros(now.minusSeconds(60))))
     val exhaustion = (1 to Claims.RepairPage + 1).toVector.map(i => spent(i, "a"))
     val winner = initial(exhaustion.size + 1, "b")
     val later = spent(exhaustion.size + 2, "c")

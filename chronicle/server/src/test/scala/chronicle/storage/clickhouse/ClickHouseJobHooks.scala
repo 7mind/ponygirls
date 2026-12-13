@@ -32,12 +32,12 @@ trait ClickHouseJobHooks { self: ClickHouseStore =>
 
   // Jobs (slice A2): what a case reads and arranges of the queue, the ledger and the accepted work, through the
   // storage's own rows.
-  private def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
+  private def instant(us: Long): Instant = ClickHouseJobTimes.instant(us)
   private[clickhouse] def stored(view: ReadView, job: UUID): StoredJob =
     view.get(JobRows.kind.name, JobRows.kind.key(job)).map(row => JobRows.value(JobRows.kind, row.body)).getOrElse(throw new NoSuchElementException(s"no job $job"))
   private def stage(job: StoredJob): Option[IndexingStage] = job.failureStage.map(IndexingStage.valueOf)
   private def queueRow(row: StoredJob): QueueRow =
-    QueueRow(row.state, row.attempts, row.fence, row.until.map(instant), row.indexingEpoch, row.waitingSince.map(instant), row.bulk, row.total, row.completed, row.error, row.consecutive)
+    QueueRow(row.state, row.attempts, row.fence, row.until.map(instant), row.indexingEpoch, row.waitingSince.map(_.instant), row.bulk, row.total, row.completed, row.error, row.consecutive)
   def queueRow(job: UUID): QueueRow = storage.reading { view =>
     val row = stored(view, job)
     val byOwner = ChronicleKinds.JobBy
@@ -49,8 +49,8 @@ trait ClickHouseJobHooks { self: ClickHouseStore =>
     * job: the queue's row follows. */
   def plant(job: UUID)(change: QueueRow => QueueRow): Unit = storage.writing { view =>
     val kept = stored(view, job); val row = change(queueRow(kept))
-    JobRows.put(view, kept.copy(state = row.state, attempts = row.attempts, fence = row.fence, until = row.until.map(_.toEpochMilli), indexingEpoch = row.indexingEpoch,
-      waitingSince = row.waitingSince.map(_.toEpochMilli), bulk = row.bulk, total = row.total, completed = row.completed, error = row.error, consecutive = row.consecutive))
+    JobRows.put(view, kept.copy(state = row.state, attempts = row.attempts, fence = row.fence, until = row.until.map(ClickHouseJobTimes.micros), indexingEpoch = row.indexingEpoch,
+      waitingSince = row.waitingSince.map(t => if (t.getNano % 1000000 == 0) JobWait.fromMillis(t.toEpochMilli) else JobWait.fromMicros(ClickHouseJobTimes.micros(t))), bulk = row.bulk, total = row.total, completed = row.completed, error = row.error, consecutive = row.consecutive))
   }
   def job(id: UUID): JobRecord = storage.reading { view => val row = stored(view, id); JobRecord(row.state, row.attempts, row.error, stage(row), row.consecutive, row.until.map(instant)) }
   def failureStage(job: UUID): Option[IndexingStage] = storage.reading(view => stage(stored(view, job)))
@@ -58,7 +58,7 @@ trait ClickHouseJobHooks { self: ClickHouseStore =>
     * `duration` instead, as on PostgreSQL. A job's rows are written through the one place that writes them. */
   def advance(duration: FiniteDuration): Unit = storage.writing { view =>
     Users.rest(view, JobRows.kind, view.range(JobRows.kind.page()(None, Users.PageRows))).map(row => JobRows.value(JobRows.kind, row.body)).filter(_.until.nonEmpty)
-      .foreach(job => JobRows.put(view, job.copy(until = job.until.map(_ - duration.toMillis))))
+      .foreach(job => JobRows.put(view, job.copy(until = job.until.map(us => Math.subtractExact(us, duration.toMicros)))))
   }
   private def target(view: ReadView, owner: String): OwnerTarget =
     view.get(TargetRow.kind.name, TargetRow.kind.key(owner)).map(TargetRow.value(_)._2).getOrElse(throw new NoSuchElementException(s"no target of $owner"))

@@ -709,7 +709,7 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
         assertEquals((store(storage).retirements, batches(storage).filter(batch => parent.generationId.contains(batch.lineage) && batch.kind == RowKind.Piece).map(_.second).distinct), (0, Vector("")),
           "the names of the parent's vectors are gone")
         val job = jobOf(storage, claim.jobId)
-        assertEquals((job.state, job.until.exists(_ > store(storage).now.toEpochMilli)), (JobState.Running, true), "the version's claim is current and its lease intact")
+        assertEquals((job.state, job.until.exists(_ > ClickHouseJobTimes.micros(store(storage).now))), (JobState.Running, true), "the version's claim is current and its lease intact")
       }
       answered = Some(HeldCall.answer(storage.publishProblems(claim, new ProblemRows {
         def parent: Option[PublicationParent] = rows.parent

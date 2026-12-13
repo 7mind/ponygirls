@@ -127,7 +127,7 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     val ingested = storage.ingest(owner, Fixtures.snapshot())
     val claim = claimed(storage)
     val held = job(storage, claim.jobId)
-    storage.writing(view => JobRows.put(view, held.copy(state = JobState.Queued, until = Some(Math.addExact(view.stamp, 300000L)),
+    storage.writing(view => JobRows.put(view, held.copy(state = JobState.Queued, until = Some(ClickHouseJobTimes.fromMillis(Math.addExact(view.stamp, 300000L))),
       error = Some("held"), failureStage = Some(IndexingStage.Annotation.toString))))
     val changed = config.copy(annotation = config.annotation.copy(revision = config.annotation.revision + "-next"))
     val next = IndexProfileCatalog.current(changed)
@@ -299,7 +299,7 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     status(0, 0, 0, 2)
     val running = job(storage, older.jobId)
     storage.writing { view =>
-      JobRows.put(view, running.copy(until = Some(view.stamp)))
+      JobRows.put(view, running.copy(until = Some(ClickHouseJobTimes.fromMillis(view.stamp))))
       view.put(GenRow.row(gen.copy(published = true, retired = true, retiredBy = Some(UUID.randomUUID()))))
     }
     status(1, 1, 0, 0)
@@ -389,7 +389,7 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
         view.put(SrcRow.row(StoredSource(source, who, Wire.hash(source.toString), 1, epoch, None, tombstone = false)))
         view.put(SrcByRow.row(HeadDescription(who, source, 1, 0, None, "")))
         if (index % 2 == 0) JobRows.queued(view, StoredJob(new UUID(4L, index.toLong), source, who, 1, profile, JobState.Queued,
-          0L, new UUID(5L, index.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(view.stamp), Some(false), 0))
+          0L, new UUID(5L, index.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(JobWait.fromMillis(view.stamp)), Some(false), 0))
       }
     }
   }

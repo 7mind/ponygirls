@@ -329,7 +329,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         ordered.foreach { receipt =>
           val key = ChronicleKinds.Job.key(receipt.jobId)
           val job = JobRows.value(ChronicleKinds.Job, view.get(ChronicleKinds.Job.name, key).get.body)
-          JobRows.put(view, job.copy(waitingSince = Some(view.stamp)))
+          JobRows.put(view, job.copy(waitingSince = Some(JobWait.fromMillis(view.stamp))))
         }
       }
       purged.foreach(receipt => assert(purge(storage, receipt.sessionId)))

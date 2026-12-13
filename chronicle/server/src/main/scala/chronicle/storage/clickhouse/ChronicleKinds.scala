@@ -208,6 +208,7 @@ object ChronicleKinds {
     * job's rows. `a1`: the source, the class (`bulk`, `fresh`, or the empty text of a job without one), since when it
     * waits (milliseconds, or the empty text), its window count (the empty text: none), its attempts, its indexing
     * epoch, and the name of its owner and profile as a claim asks for them, each as text. */
+  // Fractional waits carry a `u` before the signed epoch microseconds; whole milliseconds keep their old spelling.
   val JobQ: Kind = kind("jobq", List(Id("job")), "none; present while the job is Queued or Running",
     "s1 owner, s2 profile, n1 state, n2 revision, t1 end of lease or hold (0: none), a1 source, class, waiting since, window count, attempts, indexing epoch, owner and profile",
     "what ClaimOrder selects by", "A1, A2")

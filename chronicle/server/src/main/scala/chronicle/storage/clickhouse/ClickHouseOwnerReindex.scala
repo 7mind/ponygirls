@@ -234,7 +234,7 @@ private[clickhouse] final class ClickHouseOwnerReindex(catalog: IndexProfileCata
         if (key.map(row => Stored.id(JobKey, row.body)) != prior.map(_.id)) Stored.broken(JobKey)
         val job = StoredJob(prior.fold(UUID.randomUUID())(_.id), source.id, owner, source.head, profile, JobState.Queued,
           prior.fold(0L)(old => nextFence(old, if (old.unfinished) 2 else 1)), UUID.randomUUID(), 0, None, None, None, 0, None,
-          indexingEpoch, epoch, Some(stamp), Some(true), 0)
+          indexingEpoch, epoch, Some(JobWait.fromMillis(stamp)), Some(true), 0)
         val member = CohortMember(MemberRef(owner, request, source.id), source.head, profile, epoch, job.id, job.run,
           source.published.map(_.generation), MemberWitness.empty, MemberWitness.empty)
         members += member
@@ -286,7 +286,7 @@ private[clickhouse] final class ClickHouseOwnerReindex(catalog: IndexProfileCata
         val matching = rows(1).map(row => JobRows.value(JobBy, row.body)).filter(job =>
           job.owner == owner && job.id == member.job && job.source == member.ref.source && job.revision == member.revision &&
             job.profile == member.profile && job.run == member.run)
-        def leased(job: StoredJob): Boolean = job.state == JobState.Running && job.until.exists(_ > view.stamp)
+        def leased(job: StoredJob): Boolean = job.state == JobState.Running && job.until.exists(_ > ClickHouseJobTimes.fromMillis(view.stamp))
         if (rows(0).isEmpty || matching.isEmpty || (rows(0).exists(_.columns.n1 != member.revision) && !matching.exists(leased)))
           superseded = Math.incrementExact(superseded)
         else if (matching.exists(_.state == JobState.Failed)) failed = Math.incrementExact(failed)

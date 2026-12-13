@@ -38,7 +38,7 @@ trait ClickHouseActivitySeed { self: StoreAdapter =>
     }
     seed.jobs.grouped(200).foreach(jobs => storage.writing { view =>
       jobs.foreach(job => seed.heads.find(_.id == job.info.sessionId).foreach { head =>
-        JobRows.put(view, StoredJob(job.info.id, job.info.sessionId, head.owner, job.info.revision, job.profile, job.info.state, 1L, UUID.randomUUID(), job.info.attempts, job.lease.map(_.toEpochMilli),
+        JobRows.put(view, StoredJob(job.info.id, job.info.sessionId, head.owner, job.info.revision, job.profile, job.info.state, 1L, UUID.randomUUID(), job.info.attempts, job.lease.map(ClickHouseJobTimes.micros),
           job.info.error, job.info.failureStage.map(_.toString), job.info.completedWindows, job.info.totalWindows, 0L, 0L, None, None, 0))
       })
     })
