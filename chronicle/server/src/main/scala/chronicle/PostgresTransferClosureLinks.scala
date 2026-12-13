@@ -33,7 +33,9 @@ private[chronicle] object PostgresTransferClosureLinks {
   private val uploads = order("ch_uploads","id")
   private val parts = order("ch_upload_parts","upload","ordinal")
   private val cohorts = order("ch_reindex_requests","owner","request_id")
+  private val cohortMembers = order("ch_reindex_members","owner","request_id","session_id")
   private val continuations = order("ch_run_continuations","job_id","run_id")
+  private val cohortRunIndex = "ch_reindex_members_run"
   private val checkpoint = Vector("job_id","run_id","stage","window_ordinal","part")
   private val window = Vector("job_id","run_id","retry_epoch","window_ordinal")
   private val own = Ordered("ch_index_checkpoints",checkpoint)
@@ -50,7 +52,7 @@ private[chronicle] object PostgresTransferClosureLinks {
     Kind.SpaceChange -> order("ch_embedding_space_changes","id"), Kind.Source -> sources, Kind.Revision -> revisions,
     Kind.IngestReceipt -> receipts, Kind.TerminalUpload -> uploads, Kind.UploadPart -> parts, Kind.Job -> jobs,
     Kind.Collector -> order("ch_collector_progress","owner","collector_id"), Kind.CohortRequest -> cohorts,
-    Kind.CohortMember -> order("ch_reindex_members","owner","request_id","session_id"), Kind.Continuation -> continuations,
+    Kind.CohortMember -> cohortMembers, Kind.Continuation -> continuations,
     Kind.Checkpoint -> own, Kind.CheckpointRef -> refs, Kind.Attempt -> attempts, Kind.Partial -> partials, Kind.ActiveChain -> chains)
 
   private val fingerprints = order("ponygirls_account_users","id")
@@ -95,6 +97,26 @@ private[chronicle] object PostgresTransferClosureLinks {
 
   private final class Read(val s: ReadSession, val kind: Kind) {
     private val admitted = scala.collection.mutable.Set.empty[Ordered]
+    private var cohortRunAdmitted = false
+    def rebuildMember(run: Run): Boolean = {
+      val relation = table(cohortMembers)
+      if (!cohortRunAdmitted) {
+        // This is a nonunique pair index: prove the equality probe, not a unique enumeration.
+        val index = one(Query("""SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_index i
+          JOIN pg_catalog.pg_class ix ON ix.oid=i.indexrelid
+          JOIN pg_catalog.pg_am am ON am.oid=ix.relam
+          WHERE i.indrelid=pg_catalog.to_regclass(?) AND ix.relname=? AND am.amname='btree'
+            AND i.indisvalid AND i.indisready AND i.indpred IS NULL AND i.indnkeyatts=2
+            AND NOT EXISTS (SELECT 1 FROM (VALUES (0,'job_id'),(1,'run_id')) w(slot,column_name)
+              WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_opclass op ON op.oid=i.indclass[w.slot]
+                WHERE a.attrelid=i.indrelid AND a.attnum=i.indkey[w.slot] AND a.attname=w.column_name
+                  AND NOT a.attisdropped AND a.atttypid='pg_catalog.uuid'::pg_catalog.regtype AND op.opcdefault)))""",
+          Vector(relation,cohortRunIndex)))(_.getBoolean(1))
+        need(index.contains(true),Refusal.SourceLayout)
+        cohortRunAdmitted = true
+      }
+      one(Query(s"SELECT 1 FROM ONLY $relation WHERE job_id=? AND run_id=? LIMIT 1",runKey(run)))(_.getInt(1)).nonEmpty
+    }
     def admit(o: Ordered): Unit = if (!admitted(o)) {
       requireOrders(s,Vector(o))
       val names = o.columns.map(_ => "?").mkString(",")
@@ -322,9 +344,10 @@ private[chronicle] object PostgresTransferClosureLinks {
       val (token,args) = r.optEq("token",row.token)
       r.fact(o,nativeKey(row),s"digest=? AND $token",(Vector[Sql.Param](row.digest) ++ args)*)
       row.token.foreach { id =>
-        // A removed managed token leaves a historic receipt. Any retained identity still has to name this owner.
+        // Stored managed=false is an issued identity. For a configured ID the receipt has no
+        // installation witness or time: the current token may be a newer installation for another owner.
         r.admit(tokens)
-        r.need(r.one(Query(s"SELECT owner=? FROM ONLY ${r.table(tokens)} WHERE id=?",Vector(row.owner,id.toString)))(_.getBoolean(1)).forall(identity))
+        r.need(r.one(Query(s"SELECT managed OR owner=? FROM ONLY ${r.table(tokens)} WHERE id=?",Vector(row.owner,id.toString)))(_.getBoolean(1)).forall(identity))
       }
       // Project only a boolean; never load the secret, even when the receipt is blocked.
       val safe = "(result #> '{Token,result,secret}') IS NULL OR (result #> '{Token,result,secret}') = 'null'::jsonb"
@@ -481,7 +504,11 @@ private[chronicle] object PostgresTransferClosureLinks {
         val number = r.point(receipts,rec,"""CASE WHEN result->>'revision' ~ '^[0-9]{1,10}$' THEN (result->>'revision')::bigint END""")(_.getLong(1))
         r.need(number.exists(n => n > 0 && n <= Int.MaxValue))
         r.fact(epochs,Vector(row.epoch),"session_id=?",row.session)
-        epochPrefix(r,Vector(row.session,number.get),row.epoch,e)
+        val atRevision = Vector[Sql.Param](row.session,number.get)
+        epochPrefix(r,atRevision,row.epoch,e)
+        // Both rows keep the state the commit writer copied, including the compact Files form.
+        // The reconstructed tail on a Revision record is not a native comparison operand.
+        r.fact(revisions,atRevision,s"raw_state=(SELECT raw_state FROM ONLY ${r.table(uploads)} WHERE id=?)",row.upload)
       }
     }
     if (committed && row.parts > 0) {
@@ -532,7 +559,7 @@ private[chronicle] object PostgresTransferClosureLinks {
   }
   private def cohort(r: Read, row: Record.CohortMember): Unit = {
     owner(r,row.owner)
-    val o = order("ch_reindex_members","owner","request_id","session_id")
+    val o = cohortMembers
     val (previous,p) = r.optEq("previous_generation",row.previous)
     val (completed,c) = r.optEq("completed_generation",row.completed)
     val (retirement,t) = r.optEq("retirement_generation",row.retirement)
@@ -574,6 +601,7 @@ private[chronicle] object PostgresTransferClosureLinks {
     r.need(row.id.stage == Stage.Annotation && row.id.part == 0 && row.source.stage == Stage.Annotation && row.source.part == 0)
     r.need(row.id.run != row.source.run && holder.session == donor.session && ended(r,donor,row.source.run.run))
     compatible(r,holder.profile,donor.profile)
+    r.need(!r.rebuildMember(row.id.run))
     r.need(!r.has(own,checkpointKey(row.id)*))
     r.fact(refs,checkpointKey(row.id),s"""(source_job,source_run,source_stage,source_window,source_part)=(?,?,?,?,?)
       AND input_hash=? AND output_hash=? AND input_hash ~ '$sha' AND output_hash ~ '$sha'""",

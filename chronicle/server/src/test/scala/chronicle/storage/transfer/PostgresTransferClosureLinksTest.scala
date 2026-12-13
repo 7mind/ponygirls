@@ -70,7 +70,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     val next = config.copy(embedding=config.embedding.copy(revision="closure-held-next-space"))
     PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { fixture =>
       val ids = Vector.fill(9) {
-        val id = fixture.archive.ingest(Owner,ingestRequest(2,None,0)).sessionId
+        val id = fixture.archive.ingest(Owner,ingestRequest(1,None,0)).sessionId
         val job = claim(fixture,config)
         assertEquals(job.sessionId,id)
         assert(fixture.withoutPreparation(fixture.archive.publishProblems(job,rows(job,3,List(0.625,-0.75,0.0)))))
@@ -261,70 +261,96 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     }
   }
 
-  test("an ended annotation donor may have a different input hash, but must have the recorded output") {
-    owned { f =>
-      val config = f.config.copy(indexing=f.config.indexing.copy(incrementalPublication=false))
-      Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
-        db.initialize(); val archive = new PostgresArchive(db,config)
-        val ann = new WindowReuseFixtures.Annotator("closure reuse")
-        val embed = new Embedder {
-          def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1.0,0.0,0.0)))
-          def query(owner: String, text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
-        }
-        val worker = ModelFixtures.worker(archive,ann,embed,config,new WorkerLog().logger)
-        val original = archive.ingest("a",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,68)))
-        assert(worker.once.unsafeRunSync())
-        val fence = current(db)
-        val fabricated = uuid()
-        db.transaction { c =>
-          assertEquals(Sql.exec(c,"UPDATE ch_jobs SET state='Failed' WHERE id=?",original.jobId),1)
-          assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs
-            SELECT job_id,?,stage,window_ordinal,part,input_hash,job_id,run_id,stage,window_ordinal,part,output_hash
-            FROM ch_index_checkpoints WHERE job_id=? AND stage='Annotation' AND part=0 LIMIT 1""",fabricated,original.jobId),1)
-        }
-        val retryable = fence.freeze(request()).unsafeRunSync()
-        try preparedLinks(fence,retryable,db,config)(p => refusal(Refusal.MissingLink)(
-          PostgresTransferClosureLinks.check(fence,retryable,None,p,one)))
-        finally thaw(fence,retryable)
-        db.transaction { c =>
-          assertEquals(Sql.exec(c,"DELETE FROM ch_index_checkpoint_refs WHERE job_id=? AND run_id=?",original.jobId,fabricated),1)
-          assertEquals(Sql.exec(c,"UPDATE ch_jobs SET state='Complete' WHERE id=?",original.jobId),1)
-        }
-        val source = archive.headSnapshot("a",original.sessionId).source
-        archive.ingest("a",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,72),Some(source),1))
-        assert(worker.once.unsafeRunSync())
-        val first = fence.freeze(request()).unsafeRunSync()
-        val donor = preparedLinks(fence,first,db,config) { prepared =>
-          val ref = records(prepared,Kind.CheckpointRef,several).head.asInstanceOf[Record.CheckpointRef]
-          val native = records(prepared,Kind.Checkpoint,several).collectFirst { case c: Record.Checkpoint if c.id == ref.source => c }.get
-          assertNotEquals(native.inputHash,ref.inputHash)
-          assertEquals(native.outputHash,ref.outputHash)
-          PostgresTransferClosureLinks.check(fence,first,None,prepared,several).unsafeRunSync()
-          native
-        }
-        thaw(fence,first)
-        db.transaction { c =>
-          val broken = if (donor.outputHash.startsWith("0")) "1" else "0"
-          assertEquals(Sql.exec(c,"""UPDATE ch_index_checkpoints SET output_hash=?
-            WHERE job_id=? AND run_id=? AND stage=? AND window_ordinal=? AND part=?""",broken+donor.outputHash.drop(1),
-            donor.id.run.job,donor.id.run.run,donor.id.stage.toString,donor.id.window,donor.id.part),1)
-        }
-        val bad = fence.freeze(request()).unsafeRunSync()
-        preparedLinks(fence,bad,db,config) { prepared =>
-          val failure = intercept[TransferFailure](PostgresTransferClosureLinks.check(fence,bad,None,prepared,several).unsafeRunSync())
-          assertEquals(failure.code -> failure.kind,Refusal.MissingLink -> Some(Kind.CheckpointRef))
-        }
-        thaw(fence,bad)
-        db.transaction { c =>
-          assertEquals(Sql.exec(c,"""UPDATE ch_index_checkpoints SET output_hash=?,content_hash=NULL
-            WHERE job_id=? AND run_id=? AND stage=? AND window_ordinal=? AND part=?""",donor.outputHash,
-            donor.id.run.job,donor.id.run.run,donor.id.stage.toString,donor.id.window,donor.id.part),1)
-        }
-        val unreadable = fence.freeze(request()).unsafeRunSync()
-        preparedLinks(fence,unreadable,db,config)(p => refusal(Refusal.MissingLink)(
-          PostgresTransferClosureLinks.check(fence,unreadable,None,p,one)))
+  private def rawOnlyAppend(input: List[chronicle.api.Message], source: chronicle.api.SourceIdentity): chronicle.api.IngestRequest = {
+    val next = WindowReuseFixtures.request(input,Some(source),1)
+    val file = next.files.head
+    val content = file.content + "{\"id\":\"later-raw-record\"}\n"
+    val digest = chronicle.Wire.hash(content)
+    next.copy(digest=digest,files=List(file.copy(sha256=digest,content=content)))
+  }
+
+  private def withReuseWorker[A](f: PostgresTransferFenceFixture.Fixture, label: String)
+    (work: (Config,Database,PostgresArchive,Worker) => A): A = {
+    val config = f.config.copy(indexing=f.config.indexing.copy(incrementalPublication=false))
+    Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
+      db.initialize(); val archive = new PostgresArchive(db,config)
+      val embed = new Embedder {
+        def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1.0,0.0,0.0)))
+        def query(owner: String, text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
       }
+      val worker = ModelFixtures.worker(archive,new WindowReuseFixtures.Annotator(label),embed,config,new WorkerLog().logger)
+      work(config,db,archive,worker)
     }
+  }
+
+  private def publishReusedWindow(archive: PostgresArchive, worker: Worker): chronicle.api.IngestReceipt = {
+    // The second revision changes the raw cut but not the sole annotation window.
+    val input = WindowReuseFixtures.messages(0,1)
+    val original = archive.ingest("a",WindowReuseFixtures.request(input))
+    assert(worker.once.unsafeRunSync())
+    val source = archive.headSnapshot("a",original.sessionId).source
+    val head = archive.ingest("a",rawOnlyAppend(input,source))
+    assert(worker.once.unsafeRunSync())
+    head
+  }
+
+  test("a current failed donor at the head is still retryable") {
+    owned { f => withReuseWorker(f,"closure reuse") { (config,db,archive,worker) =>
+      val original = archive.ingest("a",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,1)))
+      assert(worker.once.unsafeRunSync())
+      val fence = current(db)
+      db.transaction { c =>
+        assertEquals(Sql.exec(c,"UPDATE ch_jobs SET state='Failed' WHERE id=?",original.jobId),1)
+        assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs
+          SELECT job_id,?,stage,window_ordinal,part,input_hash,job_id,run_id,stage,window_ordinal,part,output_hash
+          FROM ch_index_checkpoints WHERE job_id=? AND stage='Annotation' AND part=0 LIMIT 1""",uuid(),original.jobId),1)
+      }
+      val retryable = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,retryable,db,config)(p => refusal(Refusal.MissingLink)(
+        PostgresTransferClosureLinks.check(fence,retryable,None,p,one)))
+    }}
+  }
+
+  test("an ended annotation donor may have a different input hash, but must have the recorded output") {
+    owned { f => withReuseWorker(f,"closure reuse") { (config,db,archive,worker) =>
+      publishReusedWindow(archive,worker)
+      val fence = current(db)
+      val first = fence.freeze(request()).unsafeRunSync()
+      val donor = preparedLinks(fence,first,db,config) { prepared =>
+        val ref = records(prepared,Kind.CheckpointRef,several).head.asInstanceOf[Record.CheckpointRef]
+        val native = records(prepared,Kind.Checkpoint,several).collectFirst { case c: Record.Checkpoint if c.id == ref.source => c }.get
+        assertNotEquals(native.inputHash,ref.inputHash)
+        assertEquals(native.outputHash,ref.outputHash)
+        PostgresTransferClosureLinks.check(fence,first,None,prepared,several).unsafeRunSync()
+        native
+      }
+      thaw(fence,first)
+      db.transaction { c =>
+        val broken = if (donor.outputHash.startsWith("0")) "1" else "0"
+        assertEquals(Sql.exec(c,"""UPDATE ch_index_checkpoints SET output_hash=?
+          WHERE job_id=? AND run_id=? AND stage=? AND window_ordinal=? AND part=?""",broken+donor.outputHash.drop(1),
+          donor.id.run.job,donor.id.run.run,donor.id.stage.toString,donor.id.window,donor.id.part),1)
+      }
+      val bad = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,bad,db,config) { prepared =>
+        val failure = intercept[TransferFailure](PostgresTransferClosureLinks.check(fence,bad,None,prepared,several).unsafeRunSync())
+        assertEquals(failure.code -> failure.kind,Refusal.MissingLink -> Some(Kind.CheckpointRef))
+      }
+    }}
+  }
+
+  test("a single-space annotation reference requires a content-keyed donor") {
+    owned { f => withReuseWorker(f,"closure reuse") { (config,db,archive,worker) =>
+      val head = publishReusedWindow(archive,worker)
+      db.transaction { c =>
+        assertEquals(Sql.exec(c,"""UPDATE ch_index_checkpoints k SET content_hash=NULL
+          FROM ch_index_checkpoint_refs r WHERE r.job_id=? AND (k.job_id,k.run_id,k.stage,k.window_ordinal,k.part)=
+            (r.source_job,r.source_run,r.source_stage,r.source_window,r.source_part)""",head.jobId),1)
+      }
+      val fence = current(db); val unreadable = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,unreadable,db,config)(p => refusal(Refusal.MissingLink)(
+        PostgresTransferClosureLinks.check(fence,unreadable,None,p,one)))
+    }}
   }
 
   test("queued flat links cross, private lineage staging does not, and a retained pin cannot name either stage") {
@@ -538,8 +564,14 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
       val issued = auth.mutate(actor,call).asInstanceOf[Result.Token]
       assert(issued.result.secret.isDefined)
       val unsafe = chronicle.Wire.encode(Result.codecJson,issued)
-      val exact = if (blocked) unsafe.mapObject(_.add("Token",unsafe.hcursor.downField("Token").focus.get.mapObject(
-        _.add("padding",io.circe.Json.fromString("x" * BlockBytes))))) else unsafe
+      val exact = if (blocked) {
+        // A compressed repeated character would test the earlier size refusal, not blocked receipt inspection.
+        val bytes = new Array[Byte](BlockBytes*3/4+256)
+        new java.util.Random(47L).nextBytes(bytes)
+        val padding = java.util.Base64.getEncoder.withoutPadding().encodeToString(bytes)
+        unsafe.mapObject(_.add("Token",unsafe.hcursor.downField("Token").focus.get.mapObject(
+          _.add("padding",io.circe.Json.fromString(padding)))))
+      } else unsafe
       f.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_mutations SET result=?::jsonb WHERE owner='a' AND request_id=?",exact.noSpaces,call.requestId),1))
       val fence = current(f.db); val frozen = fence.freeze(request()).unsafeRunSync()
       preparedLinks(fence,frozen,f.db,f.config) { p =>
@@ -607,4 +639,81 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
       }
     }
   }
+
+  test("a committed upload and its surviving revision must agree on stored raw state") {
+    import UploadFixtures.{declaration,header,part,pi,send,source}
+    owned { f =>
+      f.db.initialize(); val uploads = new PostgresUploads(f.db,f.config,UploadPolicy.production)
+      val body = header(3) ++ pi("m","s","user","stored cut",1)
+      val open = uploads.open("a",declaration(source(),0,body,None))
+      send(uploads,"a",open.uploadId,part(0,body)); uploads.commit("a",open.uploadId)
+      f.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_uploads SET raw_state=set_byte(raw_state,0,get_byte(raw_state,0)#1) WHERE id=?",
+        open.uploadId),1))
+      val fence = current(f.db); val frozen = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,frozen,f.db,f.config) { p =>
+        val error = intercept[TransferFailure](PostgresTransferClosureLinks.check(fence,frozen,None,p,one).unsafeRunSync())
+        assertEquals(error.code -> error.kind,Refusal.MissingLink -> Some(Kind.TerminalUpload))
+      }
+    }
+  }
+
+  test("a product receipt survives removing and reinstalling its configured actor id for another owner") {
+    import chronicle.api.{ClientEnvelope,Operation}
+    owned { f =>
+      val (first,secret) = AccountFixtures.configured("a")
+      val withActor = f.config.copy(staticTokens=List(first.copy(operateJobs=true)))
+      val requestId = uuid()
+      Using.resource(new Database(withActor,IndexProfileCatalog.current(withActor))) { db =>
+        db.initialize(); val auth = new Auth(db,withActor); val archive = new PostgresArchive(db,withActor)
+        val receipt = archive.ingest("a",Fixtures.snapshot())
+        val claim = archive.claim(db.profiles.knownProfiles,ClaimScope.Owner("a"),60).get
+        archive.fail(claim,"model-http")
+        auth.mutate(auth.bearer(secret),ClientEnvelope(requestId,Operation.RetryJob(receipt.jobId)))
+      }
+      val removed = withActor.copy(staticTokens=Nil)
+      Using.resource(new Database(removed,IndexProfileCatalog.current(removed))) { db =>
+        db.initialize()
+        assert(db.transaction(c => Sql.one(c,"SELECT id FROM ponygirls_account_tokens WHERE id=?",first.id.toString)(_.getString(1))).isEmpty)
+      }
+      val (other,_) = AccountFixtures.configured("b")
+      val reinstalled = removed.copy(staticTokens=List(other.copy(id=first.id)))
+      Using.resource(new Database(reinstalled,IndexProfileCatalog.current(reinstalled))) { db =>
+        db.initialize()
+        assertEquals(db.transaction(c => Sql.one(c,"SELECT owner FROM ponygirls_account_tokens WHERE id=?",first.id.toString)(_.getString(1))),Some("b"))
+        val fence = current(db,TransferPairSupport.inputs(reinstalled,db).binding)
+        val frozen = fence.freeze(request()).unsafeRunSync()
+        preparedLinks(fence,frozen,db,reinstalled) { p =>
+          val receipt = records(p,Kind.Mutation,one).collectFirst { case row: Record.Mutation if row.request == requestId => row }.get
+          assertEquals(receipt.owner -> receipt.token,"a" -> Some(first.id))
+          PostgresTransferClosureLinks.check(fence,frozen,None,p,one).unsafeRunSync()
+        }
+      }
+    }
+  }
+
+  test("a reused head job cannot carry a reference relocated to its confirmed rebuild run") {
+    owned { f => withReuseWorker(f,"closure rebuild") { (config,db,archive,worker) =>
+      val head = publishReusedWindow(archive,worker)
+      val (prior,window) = db.transaction(c => Sql.one(c,"""SELECT run_id,window_ordinal FROM ch_index_checkpoint_refs
+        WHERE job_id=? AND stage='Annotation' AND part=0 ORDER BY run_id,window_ordinal LIMIT 1""",head.jobId)(x => (x.getObject(1,classOf[UUID]),x.getInt(2))).get)
+      val rebuild = new PostgresOwnerReindex(db)
+      val plan = rebuild.preview("a"); val cohort = uuid()
+      rebuild("a",cohort,plan.targetProfile,plan.selectionHash,true)
+      val run = db.transaction { c =>
+        val next = Sql.one(c,"SELECT run_id FROM ch_reindex_members WHERE owner='a' AND request_id=? AND session_id=? AND job_id=?",
+          cohort,head.sessionId,head.jobId)(_.getObject(1,classOf[UUID])).get
+        assertNotEquals(next,prior)
+        assertEquals(Sql.exec(c,"""UPDATE ch_index_checkpoint_refs SET run_id=?
+          WHERE job_id=? AND run_id=? AND stage='Annotation' AND window_ordinal=? AND part=0""",next,head.jobId,prior,window),1)
+        next
+      }
+      val fence = current(db); val frozen = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,frozen,db,config) { p =>
+        assert(records(p,Kind.CheckpointRef,one).exists { case ref: Record.CheckpointRef => ref.id.run == Run(head.jobId,run); case _ => false })
+        val error = intercept[TransferFailure](PostgresTransferClosureLinks.check(fence,frozen,None,p,one).unsafeRunSync())
+        assertEquals(error.code -> error.kind,Refusal.MissingLink -> Some(Kind.CheckpointRef))
+      }
+    }}
+  }
+
 }
