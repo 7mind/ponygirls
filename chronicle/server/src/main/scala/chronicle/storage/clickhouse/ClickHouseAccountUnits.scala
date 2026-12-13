@@ -1,16 +1,31 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.IO
-import chronicle.{AccountReading, AccountUnit, AccountUnits, Check, ChronicleAccounts, Identity, OwnerTarget, RunAuthority, RunAuthorization, StorageFailure, StorageFailureClass}
+import chronicle.{AccountAdmission, AccountReading, AccountUnit, AccountUnits, Check, ChronicleAccounts, Identity, OwnerTarget, RunAuthority, RunAuthorization, StorageFailure, StorageFailureClass}
 import java.time.Clock
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import ponygirls.auth.{AccountCredential, AccountEffects, AccountFailure, AccountGrant, AccountIssued, AccountReads, AccountSessions, AccountStore,
   AccountUser, DeclaredDirectory, Derived, IdentityHistory, ImperativeAccounts, ImperativePolicy, ImperativeSettings, IndexingChoice, IndexingPolicy,
   IndexingPreference, IndexingPreferences, IndexingService, ManagedToken}
 import ponygirls.auth.clickhouse.ClickHouseAccounts
 import ponygirls.clickhouse.{Columns, Found, KeyRange, ReadView, Record, Row, SnapshotQuery, StagedTable, WriteView}
+import ponygirls.retrieval.RetrievalUnit
 import scala.util.control.NonFatal
 
-private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorage, clock: Clock, profile: () => String) extends AccountUnits {
+private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorage, clock: Clock, profile: () => String,
+    search: () => Option[ClickHouseSearchUnits]) extends AccountUnits {
+  import ClickHouseSearchAdmission.Effects
+
+  private val observer = new AtomicReference[Option[(String, String) => Unit]](None)
+  private[clickhouse] def observingAdmission[A](after: (String, String) => Unit)(work: => A): A = {
+    require(observer.compareAndSet(None, Some(after)), "an admission observer is already installed on this handle")
+    try work finally observer.set(None)
+  }
+  private[clickhouse] def afterAdmissionMutation(namespace: String, operation: String): Unit = operation match {
+    case "setAdmissionEnabled" | "setAdmissionMembership" => observer.get().foreach(_(namespace, operation))
+    case _ => ()
+  }
   def read[A](work: AccountReading => A): A = storage.reading(joinReading(_)(work))
   def write[A](work: AccountUnit => A): A = storage.writing(joinWriting(_)(work))
 
@@ -19,8 +34,22 @@ private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorag
 
   def joinWriting[A](view: WriteView)(work: AccountUnit => A): A = joining(view)((_, joined) => work(joined))
 
-  def joining[A](view: WriteView)(work: (AccountWrites, AccountUnit) => A): A = {
-    val guarded = new AccountWrites(view)
+  def joining[A](view: WriteView)(work: (AccountWrites, AccountUnit) => A): A = search() match {
+    case None => joiningWith(view, Effects.Off)(work)
+    case Some(index) =>
+      val pending = new AccountAdmission.Pending
+      val answer = joiningWith(view, Effects.Deferred(pending))(work)
+      if (pending.checkpoint > 0) AccountAdmission.boundary {
+        index.admissionOn(view, ClickHouseSearchAdmission.Batch.Changes(pending))
+      }
+      answer
+  }
+
+  def joiningOn[A](view: WriteView, pieces: RetrievalUnit, heads: RetrievalUnit)(work: (AccountWrites, AccountUnit) => A): A =
+    joiningWith(view, Effects.Joined(pieces, heads))(work)
+
+  private def joiningWith[A](view: WriteView, admission: Effects)(work: (AccountWrites, AccountUnit) => A): A = {
+    val guarded = new AccountWrites(view, admission)
     ClickHouseAccounts.writing(guarded, clock, identity, ChronicleAccounts.rules, guarded.effects(() => ())) { rows =>
       val answer = work(guarded, new Joined(guarded, rows))
       guarded.usable()
@@ -102,6 +131,7 @@ private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorag
         view.put(UserRow.row(StoredUser(id, login, true, false, credential)))
         view.put(LoginRow.row(login -> id))
         view.put(TargetRow.row(id -> OwnerTarget(profile(), 0L)))
+        view.admissionEnabled(id, true)
       }
     }
     def updated(id: String, credential: String, enabled: Boolean): Boolean = projected(id).exists { before =>
@@ -109,6 +139,7 @@ private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorag
       if (before != after) view.required {
         view.put(UserRow.row(after))
         Epochs.secure(view, Epochs.security(view), 1)
+        if (before.enabled != after.enabled) view.admissionEnabled(id, after.enabled)
       }
       true
     }
@@ -121,7 +152,12 @@ private[clickhouse] object AccountFenceRow {
 
 /** A required companion write must refuse the whole unit even if the caller catches its failure. All writes,
   * including the library's, use the same engine block, whose row and byte bounds apply to its final changes. */
-private[clickhouse] final class AccountWrites(view: WriteView) extends WriteView {
+private[clickhouse] final class AccountWrites(view: WriteView, admission: ClickHouseSearchAdmission.Effects) extends WriteView {
+  def this(view: WriteView) = this(view, ClickHouseSearchAdmission.Effects.Off)
+
+  def admissionEnabled(id: String, enabled: Boolean): Unit = admission.add(AccountAdmission.Fact.Enabled(id, enabled))
+  def admissionMembership(id: String, group: UUID, member: Boolean): Unit = admission.add(AccountAdmission.Fact.Membership(id, group, member))
+
   private var refused = Option.empty[Throwable]
   def refuse(failure: Throwable): Unit = if (refused.isEmpty) refused = Some(failure)
   def usable(): Unit = refused.foreach(throw _)
@@ -148,7 +184,15 @@ private[clickhouse] final class AccountWrites(view: WriteView) extends WriteView
   def relyOnLease(until: Long): Unit = admitted(view.relyOnLease(until))
   def record(stage: ponygirls.clickhouse.Stage): String = admitted(view.record(stage))
   def staging: ponygirls.clickhouse.Staging = admitted(view.staging)
-  def attempt[A](work: => A): A = admitted(view.attempt(work))
+  def attempt[A](work: => A): A = admitted {
+    val mark = admission.checkpoint
+    var kept = false
+    try {
+      val answer = view.attempt(work)
+      kept = true
+      answer
+    } finally if (!kept) admission.rollback(mark)
+  }
 }
 
 private[clickhouse] final class ClickHouseRunAuthorization(storage: ClickHouseStorage, judge: (AccountReading, Identity) => Identity) extends RunAuthorization {
