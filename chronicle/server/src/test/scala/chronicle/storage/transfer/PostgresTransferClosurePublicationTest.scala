@@ -87,6 +87,34 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     }
   }
 
+  test("a root whose parts are all Context has no passage and no piece, and closes") {
+    owned { f =>
+      f.db.initialize()
+      val pg = new PostgresArchive(f.db,f.config)
+      val worker = ModelFixtures.worker(pg,scripted,embed,f.config,logstage.IzLogger())
+      pg.ingest("a",requestFor(Vector("context 1","context 3"),PgFixtures.snapshot().source,0))
+      assert(run(worker.once))
+      assertEquals(f.db.transaction(c => int(c,"SELECT passage_count::int+(SELECT count(*)::int FROM ch_chunks) FROM ch_generations WHERE lineage IS NOT NULL")),0)
+      assertEquals(verdict(f.db),Right(()),observed)
+    }
+  }
+
+  test("a lineage whose first version was all Context and that grows by a passage closes, with the root's empty piece row visible for version 0") {
+    owned { f =>
+      f.db.initialize()
+      val pg = new PostgresArchive(f.db,f.config)
+      val worker = ModelFixtures.worker(pg,scripted,embed,f.config,logstage.IzLogger())
+      val source = PgFixtures.snapshot().source
+      val contexts = Vector("context 1","context 3")
+      pg.ingest("a",requestFor(contexts,source,0)); assert(run(worker.once))
+      pg.ingest("a",requestFor(contexts ++ Vector("the running 4","the running 5"),source,1)); assert(run(worker.once))
+      val shape = f.db.transaction(c => Sql.rows(c,"SELECT count(DISTINCT lineage)::int,max(lineage_version),max(passage_count)::int FROM ch_generations WHERE lineage IS NOT NULL")(r => (r.getInt(1),r.getInt(2),r.getInt(3))))
+      assertEquals(shape,List((1,1,shape.head._3)),"one lineage of two versions")
+      assert(shape.head._3 > 0)
+      assertEquals(verdict(f.db),Right(()),observed)
+    }
+  }
+
   test("a second visible row over the same positions with another stagedBy conflicts while its lifetime intersects") {
     refuses(Refusal.InvalidInterval) { (c,h) =>
       assertEquals(Sql.exec(c,"""INSERT INTO ch_lineage_segments(lineage,origin,kind,since,until,lo_major,lo,hi_major,hi,staged_by)
