@@ -1234,7 +1234,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       } { (key,attempt,held) =>
         def observe(pieces: ponygirls.retrieval.RetrievalReads,journal: PiecesPreparationJournal.Journal) = {
           val job=jobs.get(claim.jobId).filter(_.claim==claim).map(_.state)
-          PiecesSwitch.observation(key,attempt,journal,job,published(key.session).map(_.generation),pieces)
+          PiecesSwitch.switchObservation(key,attempt,journal,job,published(key.session).map(_.generation),pieces,held.nonEmpty)
         }
         held.fold(seam.observePublicationJoined(observe)) { expected => admitHeldProof {
           seam.observeHeldRestore(id) { (pieces,journal,_,restore) =>

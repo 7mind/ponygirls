@@ -33,7 +33,7 @@ private[chronicle] object HeldOmissionReconcile {
     b.fence.incarnation==life && r.seal.request==spec && r.effective==spec.copy(target=target.copy(replaces=r.effective.target.replaces)) &&
       r.description.contains(description) && r.pairs==r.seal.pairs && r.appended.next==b.count
   }
-  final case class Reader(journal: HeldRestoreJournal.Reader,publication: () => Option[Publication]) {
+  final class Reader(journal: HeldRestoreJournal.Reader,publication: () => Option[Publication]) {
     def requireNoInstallation(key: Key): Unit = {
       if(journal.current.exists(r => r.receipt.exists(v => r.seal.binding.source.generation==key.candidate || v.binding.source.generation==key.candidate)))
         refuse(ReceiptProblem.Conflicting)

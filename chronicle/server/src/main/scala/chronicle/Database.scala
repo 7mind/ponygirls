@@ -1164,7 +1164,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       val pointer=Sql.one(c,"SELECT published FROM ch_sources WHERE id=? AND NOT tombstone FOR SHARE NOWAIT",key.session)(
         r => Option(r.getObject(1,classOf[UUID]))).getOrElse(throw DomainError("internal","publication switch source disappeared"))
       val job=Sql.one(c,s"SELECT state FROM ch_jobs WHERE $jobIdentity",jobArgs(claim)*)(r => JobState.parse(r.getString(1))).flatten
-      val seen=PiecesSwitch.observation(key,attempt,new PostgresPiecesPreparation(c),job,pointer,pieces)
+      val seen=PiecesSwitch.switchObservation(key,attempt,new PostgresPiecesPreparation(c),job,pointer,pieces,held.nonEmpty)
       held.foreach { row =>
         PostgresHeldOmissionReconcile.reader(c,key.session,pieces).confirm(row,seen,pieces) {
           val authorized=Sql.one(c,s"""SELECT 1 FROM ch_jobs j JOIN ch_staged_generations st ON st.job_id=j.id AND st.run_id=j.run_id

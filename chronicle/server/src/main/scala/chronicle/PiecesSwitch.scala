@@ -20,6 +20,12 @@ private[chronicle] object PiecesSwitch {
   def observation(key: Key,attempt: Int,journal: Journal,job: Option[JobState],pointer: Option[UUID],index: RetrievalReads): Observation =
     Observation(journal.history(key).find(_.number==attempt),job,pointer,point(index,key.session.toString))
 
+  /** A competing preparation can advance the ordinal without moving the publication, stage identity,
+    * or installed pin. Finding the older attempt somewhere in history is not an exact rollback. */
+  def switchObservation(key: Key,attempt: Int,journal: Journal,job: Option[JobState],pointer: Option[UUID],index: RetrievalReads,held: Boolean): Observation =
+    if(held) Observation(journal.latest(key).filter(_.number==attempt),job,pointer,point(index,key.session.toString))
+    else observation(key,attempt,journal,job,pointer,index)
+
   private[chronicle] def ownsDraft(a: Attempt,life: Incarnation): Boolean =
     a.binding.indexed.exists(i => i.incarnation==life && i.expected.isEmpty &&
       a.description.contains(DescriptionToken(SessionProjection.piecesNamespace,a.key.session.toString,i.incarnation,a.request)))
