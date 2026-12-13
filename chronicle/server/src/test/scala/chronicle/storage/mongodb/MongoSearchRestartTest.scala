@@ -8,7 +8,7 @@ import java.lang.management.ManagementFactory
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import org.bson.BsonDocument
 import ponygirls.auth.{IndexingChoice, IndexingService}
-import ponygirls.mongodb.{CutProxy, Doc, MongoEndpoint, MongoInventory, MongoStore, Query, ServerSuite}
+import ponygirls.mongodb.{CutProxy, Doc, MongoEndpoint, MongoStore, Query, ServerSuite}
 import ponygirls.retrieval.{ManifestSource, RetrievalError}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
 import scala.jdk.CollectionConverters.*
@@ -192,8 +192,6 @@ final class MongoSearchRestartTest extends munit.FunSuite {
     timed("partial bare index") { fixture =>
       val runtime = fixture.store()
       bare(fixture, runtime)
-      val listed = MongoInventory.read(fixture.db.endpoint, ServerSuite.Limits).objects.flatMap(_.indexes)
-      println(s"Owned MongoDB bare listIndexes fields (${listed.size} indexes): ${listed.map(_.keySet().asScala.toVector.sorted.mkString(",")).distinct.sorted.mkString("; ")}")
       Using.resource(MongoClients.create(fixture.db.server.uri)) { client =>
         val users = client.getDatabase(fixture.db.name).getCollection(Users.collection.name)
         users.dropIndex("login")

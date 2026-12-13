@@ -44,14 +44,21 @@ private[mongodb] object Catalogue {
     val bare = all.map(c => c.name -> c.indexes).toMap ++ MongoAccountTransferData.catalogue
     val objects = observed.objects.iterator.map(obj => obj.name -> obj).toMap
     val idKeys = Doc("_id" -> Doc.int(1))
+    def matches(listed: BsonDocument, name: String, key: BsonDocument, unique: Boolean): Boolean = {
+      val expected = Doc("name" -> Doc.text(name), "key" -> key)
+      if (unique) expected.append("unique", Doc.flag(true))
+      // Ignore only the server-added version. BSON document equality does not check compound key order.
+      val options = listed.clone()
+      options.remove("v")
+      options == expected && keys(options.getDocument("key")) == keys(key)
+    }
     val complete = observed.generation.exists(n => n > 0L && observed.exactHead(n)) && bare.forall { (name, declared) =>
       objects.get(name).exists { obj =>
         val indexes = obj.indexes.iterator.map(index => index.getString("name").getValue -> index).toMap
-        def matches(index: BsonDocument, expected: BsonDocument): Boolean = keys(index.getDocument("key")) == keys(expected)
         obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation") &&
-          indexes.get("_id_").exists(matches(_, idKeys)) && declared.forall { index =>
-            indexes.get(index.name).exists(stored => matches(stored, index.keys.toBsonDocument(classOf[BsonDocument], codecs)) &&
-              stored.getBoolean("unique", org.bson.BsonBoolean.FALSE).getValue == index.unique)
+          // MongoDB does not list a unique option for the implicit _id index.
+          indexes.get("_id_").exists(matches(_, "_id_", idKeys, false)) && declared.forall { index =>
+            indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique))
           }
       }
     }
