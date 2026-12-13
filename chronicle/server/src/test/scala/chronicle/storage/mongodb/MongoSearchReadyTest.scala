@@ -145,11 +145,47 @@ final class MongoSearchReadyTest extends munit.FunSuite {
       }}.unsafeRunSync()
       assertEquals(image(f), before)
       assertEquals(store.read(MongoFilePlacement.binding), Some(binding))
+      val moved = root.base.resolve("moved-during-report")
+      val called = new java.util.concurrent.atomic.AtomicBoolean(false)
+      def replace(): Unit = if (!Files.exists(moved)) {
+        Files.move(root.path, moved)
+        Files.createDirectory(root.path, permissions)
+      }
+      try {
+        val refused = MongoSearchReady.start(target, resolution(target), _ => replace())
+          .use(_ => IO(called.set(true))).attempt.unsafeRunSync()
+        assert(!called.get(), "startup must reconfirm the held root before invoking the ready callback")
+        assert(refused.left.toOption.exists(_.isInstanceOf[ByteFailure.Binding]))
+      } finally if (Files.exists(moved)) {
+        Files.delete(root.path)
+        Files.move(moved, root.path)
+      }
+      Using.resource(root.openExclusive(binding))(_ => ())
       val native = target.copy(placement = MongoSearchReady.Placement.Native)
       assertEquals(intercept[DomainError](MongoSearchReady.reopen(native, keep).use(_ => IO.unit).unsafeRunSync()).code,
         "file-placement")
       assertEquals(image(f), before)
     }}
+  }
+
+  test("a foreign root is refused before reservation so an eligible root can still start") {
+    timed("foreign first root") { f => DiskByteFixture.bound { (foreign, _) => DiskByteFixture.unbound { fresh =>
+      bare(f)
+      val store = f.store()
+      val target = settings(f).copy(placement = MongoSearchReady.Placement.Disk(foreign.path))
+      val install = resolution(target)
+      val before = image(f)
+      intercept[ByteFailure.Binding] {
+        MongoSearchReady.start(target, install, _ => fail("reported ready"))
+          .use(_ => IO(fail("exposed a ready archive"))).unsafeRunSync()
+      }
+      assertEquals(store.read(MongoFilePlacement.binding), None)
+      assertEquals(image(f), before)
+      val eligible = target.copy(placement = MongoSearchReady.Placement.Disk(fresh.path))
+      MongoSearchReady.start(eligible, install, _ => ()).use(_ => IO.unit).unsafeRunSync()
+      val binding = store.read(MongoFilePlacement.binding).get
+      Using.resource(fresh.openExclusive(binding))(_ => ())
+    }}}
   }
 
   test("an occupied or stamped file root yields no ready handle and a native archive cannot switch to files") {
