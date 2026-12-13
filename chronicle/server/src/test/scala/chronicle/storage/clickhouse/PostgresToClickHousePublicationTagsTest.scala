@@ -315,7 +315,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
     } }
   }
 
-  test("a frozen queued flat stage and its zero and signed tag deltas each refuse before reservation") {
+  test("a real prepared frozen flat-stage delta, including zero, is not applied history") {
     postgres { config => started(config) { db =>
       val pg = new PostgresArchive(db, config)
       val queued = pg.ingest("a", chronicle.Fixtures.snapshot())
