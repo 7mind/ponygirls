@@ -49,7 +49,8 @@ private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseS
       val native = rows
       if (!Keys.fits(reader)) noSession()
       // An absent head and a head the reader may not read take the same reads in the same order up to the answer,
-      // so no result, refusal or type tells them apart: the owner is compared only after the census of peers.
+      // and the source read is bounded and charged by a fixed reservation, whatever it returns, so that neither
+      // the result nor the refusal and its type tells them apart: the owner is compared only after the census of peers.
       val found = native.source(session)
       if (native.enabled(Vector(reader)).isEmpty) noSession()
       val peers = if (found.exists(_.owner == reader)) Vector.empty else native.enabled(native.peers(reader))
