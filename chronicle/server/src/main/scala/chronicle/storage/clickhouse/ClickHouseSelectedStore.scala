@@ -2,6 +2,7 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.IORuntime
+import cats.syntax.all.*
 import chronicle.*
 import chronicle.NativeStoreSettings.Placement
 import chronicle.plugins.StoreLaunch
