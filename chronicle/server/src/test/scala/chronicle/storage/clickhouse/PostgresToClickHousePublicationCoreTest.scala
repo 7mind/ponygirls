@@ -116,8 +116,9 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
             new ClickHouseTransferPublicationTags(config, Pair.Wide), new ClickHouseTransferPublicationPayload(config, Pair.Wide)))
           def opened(): StoreImport = new ClickHouseTransfer(fixture.engine(), physical, config, input.declaration, binding.placement,
             binding.accountKeyIdentity, binding.adoption, binding.policy, Pair.Wide, extensions)
-          val open = ClickHouseTransfer.resource(config, input.declaration, binding.placement, binding.accountKeyIdentity,
-            binding.adoption, binding.policy, Pair.Wide)
+          val withoutJobs = ClickHouseTransferParts.compose(extensions.flatMap(ClickHouseTransferParts.partsOf).filterNot(_.kinds(Logical.Job)))
+          def noJobs(): StoreImport = new ClickHouseTransfer(fixture.engine(), physical, config, input.declaration, binding.placement,
+            binding.accountKeyIdentity, binding.adoption, binding.policy, Pair.Wide, withoutJobs)
           val prep = for {
             path <- folder
             frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), id, Placement.Store)))
@@ -145,8 +146,8 @@ final class PostgresToClickHousePublicationCoreTest extends munit.FunSuite {
                   assertEquals(lane.map(i => i.lo -> i.hi), Vector(Position(0, 0L) -> boundary, boundary -> Position(Points.Open._1, Points.Open._2)))
                 }
               }
-              dark <- open.use(_.preflight(r, manifest, view)).attempt
-              _ <- IO(dark match {
+              unsupported <- noJobs().preflight(r, manifest, view).attempt
+              _ <- IO(unsupported match {
                 case Left(e: TransferFailure) => assertEquals((e.code, e.kind), (Refusal.InvalidRecord, Some(Logical.Job)))
                 case other => fail(s"expected kind 30 refusal, got $other")
               })
