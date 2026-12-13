@@ -1,18 +1,18 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, Config, DomainError, EmbeddingLedger, EmbeddingResolution, IndexProfile, IndexProfileCatalog, SessionProjection, Wire}
+import chronicle.{Check, Config, DomainError, EmbeddingLedger, EmbeddingResolution, IndexProfile, IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection, Wire}
 import ponygirls.mongodb.{Doc, MongoEndpoint, MongoInventory, MongoLimits, MongoStore, ReadUnit, WriteUnit}
 import ponygirls.retrieval.{AdoptedManifest, Adoption, RetrievalError, RetrievalLayout}
-import ponygirls.retrieval.mongodb.{MongoManifestHistory, MongoManifestLedger, MongoRetrieval, RetrievalLimits}
+import ponygirls.retrieval.mongodb.{MongoManifestHistory, MongoManifestLedger, MongoManifestNamespaceBinding, MongoRetrieval, RetrievalLimits}
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 /** Dark entry on database placement: both adapters use the same runtime and the declaration uses the same
   * catalog as the joined storage. Bare startup must already have laid out the database. The caller closes this
   * handle and resolves the identity before calling `start`. This is not a selector or a proof of process readiness. */
-private[mongodb] final class MongoSearchStartup private (store: MongoStore, endpoint: MongoEndpoint, config: Config,
+private[chronicle] final class MongoSearchStartup private (store: MongoStore, endpoint: MongoEndpoint, config: Config,
     limits: Limits, seam: UnitSeam) extends AutoCloseable {
-  private val catalog = IndexProfileCatalog.current(config)
+  private[mongodb] val catalog = IndexProfileCatalog.current(config)
   val storage: MongoStorage = MongoStorage.withSearchUnits(store, config, catalog, limits, seam,
     MongoSearchUnits.Hooks.none, MongoFilePlacement.Native)
 
@@ -23,12 +23,15 @@ private[mongodb] final class MongoSearchStartup private (store: MongoStore, endp
       () => MongoRetrieval.prepareCollections(store), report)
 
   def reopen(resolution: MongoSearchStartup.Resolved): MongoSearchStartup.Witness =
-    storage.reading(MongoSearchStartup.reopenOn(_, resolution, catalog.preferred))
+    storage.reading(confirm(_, resolution))
+
+  private[mongodb] def confirm(unit: ReadUnit, resolution: MongoSearchStartup.Resolved): MongoSearchStartup.Witness =
+    MongoSearchStartup.reopenOn(unit, resolution, catalog)
 
   def close(): Unit = store.close()
 }
 
-private[mongodb] object MongoSearchStartup {
+private[chronicle] object MongoSearchStartup {
   final case class Witness(adoption: AdoptedManifest, profile: String, ordinal: Long)
 
   val BareLayoutRequired = "bare-layout-required"
@@ -36,7 +39,7 @@ private[mongodb] object MongoSearchStartup {
 
   /** A single endpoint supplies both the runtime and physical catalogue observation. They cannot name different
     * targets. No units are opened here. */
-  def open(endpoint: MongoEndpoint, config: Config, runtime: MongoLimits, limits: Limits = Limits.production,
+  private[mongodb] def open(endpoint: MongoEndpoint, config: Config, runtime: MongoLimits, limits: Limits = Limits.production,
       seam: UnitSeam = UnitSeam.none): MongoSearchStartup = {
     val store = MongoStore.open(endpoint, runtime, "chronicle-search-startup")
     try new MongoSearchStartup(store, endpoint, config, limits, seam) catch {
@@ -113,12 +116,11 @@ private[mongodb] object MongoSearchStartup {
   private def compatible[A](work: => A): A = try work catch {
     case error: RetrievalError if error.code == "config" => throw DomainError("migration-required", error.detail)
   }
-  // Use only the adapter's compatibility checks. A successful read does NOT establish that an empty namespace
-  // has an explicit rule row; there is no public operation to install or attest that row without a real source.
-  private val layouts = Vector(SessionProjection.piecesNamespace, SessionProjection.headsNamespace).map(namespace =>
-    new MongoRetrieval(namespace, None, MongoRetrieval.CandidatesPerLeg, None, RetrievalLimits.production, RetrievalLayout.Manifest))
-  private def checkLayouts(unit: ReadUnit): Unit = compatible {
-    layouts.foreach(index => { index.reads(unit).collectionCheckpoint; () })
+  private def layouts(profile: IndexProfile): Vector[MongoRetrieval] = {
+    def manifest(namespace: String, embedding: Option[ponygirls.retrieval.RetrievalProfile]): MongoRetrieval =
+      new MongoRetrieval(namespace, embedding, SearchPolicy.candidatesPerLeg, None, RetrievalLimits.production, RetrievalLayout.Manifest)
+    Vector(manifest(SessionProjection.piecesNamespace, Some(SearchUnits.profile(profile))),
+      manifest(SessionProjection.headsNamespace, None))
   }
 
   private def receipt(entry: Entry, profile: IndexProfile) = Doc("_id" -> Doc.text(Receipt), "ordinal" -> Doc.long(entry.ordinal),
@@ -139,8 +141,10 @@ private[mongodb] object MongoSearchStartup {
       case Adoption.Adopted(manifest, replaced) => replaced == resolution.saved.map(_.manifest) && !replaced.exists(_.id == manifest.id)
       case _ => false
     }), "config", "the embedding decision does not follow from the saved adoption")
-    compatible(MongoRetrieval.initialize(unit))
-    checkLayouts(unit)
+    compatible {
+      MongoRetrieval.initialize(unit)
+      MongoManifestNamespaceBinding.checkOrBind(unit, layouts(profile))
+    }
     val entry = decision match {
       case Adoption.Adopted(manifest, _) =>
         val adopted = try ledger.on(unit).adopt(manifest, resolution.source, unit.now)
@@ -160,18 +164,17 @@ private[mongodb] object MongoSearchStartup {
     result -> Witness(entry.adoption, profile.profile, entry.ordinal)
   }
 
-  /** Read-only handoff for a caller's own snapshot. No DDL, adoption, queue repair or admission reconciliation.
-    * The receipt is historical; a returned witness is not a lease for later work, an exhaustive health check, or
-    * evidence of explicit rule binding for either empty namespace. */
-  def reopenOn(unit: ReadUnit, resolved: Resolved, profile: IndexProfile): Witness = {
+  /** Read-only handoff for a caller's own snapshot, not a lease for later work or an exhaustive health check. */
+  private def reopenOn(unit: ReadUnit, resolved: Resolved, catalog: IndexProfileCatalog): Witness = {
+    val profile = catalog.preferred
     MongoTransferJournal.guard(unit)
     Layout.require(unit)
-    checkLayouts(unit)
+    compatible(MongoManifestNamespaceBinding.requireBound(unit, layouts(profile)))
     checkProfile(resolved.choice, profile)
     val entry = resolved.entry.filter(_ => keeps(resolved.choice)).filter(latest(unit).contains)
       .getOrElse(throw DomainError("config", StartFirst))
     Check(Layout.collection.in(unit).get(Receipt).contains(receipt(entry, profile)) &&
-      Registry.registering(unit, List(profile)).isEmpty, "config", StartFirst)
+      Registry.registering(unit, catalog.profiles).isEmpty, "config", StartFirst)
     Witness(entry.adoption, profile.profile, entry.ordinal)
   }
 }
