@@ -27,7 +27,9 @@ private[manure] object TransferPostgresFixture:
     else Vector("public" -> BackendFixture.configuration,"role schema" -> BackendFixture.configurationInRoleSchema)
       .map((name,r) => name -> r.map((c,t,o) => (c,t,o,None)))
 
-  private def owned: Tracked =
+  private def owned: Tracked = ownedWith((binding,_) => binding.migrate())
+
+  private[manure] def ownedWith(migrate: (PostgresRootBinding,JdbcDatabase) => IO[Unit]): Tracked =
     for
       section <- Resource.eval(IO.blocking(descriptor))
       temp <- BackendFixture.temporary
@@ -41,12 +43,12 @@ private[manure] object TransferPostgresFixture:
         Config.load(path)
       })
       // No idle fixture session may remain open during the test's root-identity commands.
-      known <- Resource.make(prepare(config).map(new Identities(_))) { known =>
+      known <- Resource.make(prepare(config,migrate).map(new Identities(_))) { known =>
         JdbcDatabase.resource(config.database).use(_.transaction(c => cleanup(c,known.get)))
       }
     yield (config,token,other,Some(known))
 
-  private def prepare(config: Config): IO[Map[String,Long]] = JdbcDatabase.resource(config.database).use { db =>
+  private def prepare(config: Config,migrate: (PostgresRootBinding,JdbcDatabase) => IO[Unit]): IO[Map[String,Long]] = JdbcDatabase.resource(config.database).use { db =>
     val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
     search.open(None)
     val transactions = new JdbcTransactions:
@@ -54,7 +56,7 @@ private[manure] object TransferPostgresFixture:
     val binding = new PostgresRootBinding(db,transactions,search)
     db.transaction(c => require(PostgresTransfer.layout(c).relations.isEmpty,"transfer requires an empty owned source")) *>
       // Establish the table identities with the product bootstrap, without claiming a filesystem root.
-      binding.migrate() *> binding.initialize(_ => ()) *> db.transaction { c =>
+      migrate(binding,db) *> binding.initialize(_ => ()) *> db.transaction { c =>
         val layout = PostgresTransfer.layout(c)
         require(layout.missing.isEmpty && layout.unexpected.isEmpty,"bootstrap did not establish the owned source")
         layout.relations
