@@ -1,0 +1,92 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.api.*
+import java.util.UUID
+import ponygirls.clickhouse.{ClickHouseEngine, RecordingWire}
+import scala.concurrent.duration.{Duration, FiniteDuration}
+
+private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearchAdapter(ClickHouseAdapter) {
+  import ManifestSearchAdapter.{clock, contractDeadline}
+
+  override val parts: Set[StorePart] = ClickHouseAdapter.parts
+  override def lastPhase: Boolean = ClickHouseAdapter.lastPhase
+  override def caseBound(own: Duration): Duration = ClickHouseAdapter.caseBound(own)
+  override def form(config: Config): SpaceForm = SpaceForm.Piece
+
+  override def store(config: Config)(run: ContractStore => Unit): Unit =
+    ClickHouseFixture(fixture => run(new Dark(fixture, config)))
+
+  private def dark(store: ContractStore): Dark = store.asInstanceOf[Dark]
+  def units(store: ContractStore): ClickHouseSearchUnits = dark(store).storage.searchUnits.get
+  def index(store: ContractStore, within: FiniteDuration): SearchIndex = dark(store).index(within, _ => ())
+  def probeWithin(store: ContractStore, within: FiniteDuration)(run: (SearchIndex, () => List[String]) => Unit): Unit = {
+    val fetches = scala.collection.mutable.ListBuffer.empty[String]
+    run(dark(store).index(within, event => { fetches += event; () }), () => fetches.toList)
+  }
+  def measuredReader(store: ContractStore)(run: (SearchIndex, () => List[String], RecordingWire) => Unit): Unit = {
+    val source = dark(store)
+    val (reader, wire) = source.recorded()
+    val fetches = scala.collection.mutable.ListBuffer.empty[String]
+    val index = reader.manifestSearch(source.catalog.preferred, contractDeadline, clock, event => { fetches += event; () })
+    run(index, () => fetches.toList, wire)
+  }
+  def unpublishedNames(store: ContractStore, owner: String, identity: SourceIdentity, count: Int): Unit = {
+    dark(store).storage.writing { view =>
+      (0 until count).foreach { _ =>
+        val id = UUID.randomUUID()
+        view.put(SrcRow.row(StoredSource(id, owner, Wire.hash(id.toString), 1, UUID.randomUUID(), None, tombstone = false)))
+        view.put(SrcByRow.row(HeadDescription(owner, id, 1, 0, None, "")))
+        view.put(ProducerRow.row(owner, id, identity))
+      }
+    }
+  }
+  def publishWithLimit(store: ContractStore, taken: Claim, chunks: List[IndexedChunk], maximum: Int): Boolean =
+    dark(store).storage.publishWithPieces(taken, ProblemsPublication.rows(TestPublications.from(taken, chunks)), maximum)
+
+  private final class Dark(fixture: ClickHouseFixture, settings: Config) extends ContractStore {
+    private val deployed = IndexProfileCatalog.current(settings)
+    private def on(engine: ClickHouseEngine): ClickHouseStorage = ClickHouseStorage.withHeadWrites(engine, settings, deployed,
+      global, fixture.limits, UnitSeam.none, None, () => ())
+    private def open(): ClickHouseStorage = on(fixture.engine())
+    def recorded(): (ClickHouseStorage, RecordingWire) = {
+      val (engine, wire) = fixture.recorded()
+      on(engine) -> wire
+    }
+    val storage: ClickHouseStorage = open()
+    private val base = new ClickHouseStore(settings, storage, () => open())
+    storage.start(base.declaration(settings), _ => ())
+
+    export base.{storage as _, archive as _, opened as _, search as _, under as _, storePublication as _, form as _,
+      share as _, revokeSharing as _, disable as _, enable as _, *}
+    def form: SpaceForm = SpaceForm.Piece
+    def share(owner: String, reader: String): Unit = ManifestSearchAdapter.share(this, owner, reader)
+    def revokeSharing(owner: String, reader: String): Unit = ManifestSearchAdapter.revoke(this, owner, reader)
+    def disable(user: String): Unit = ManifestSearchAdapter.enable(this, user, false)
+    def enable(user: String): Unit = ManifestSearchAdapter.enable(this, user, true)
+    def under(declared: Config): ContractStore = new Dark(fixture, declared)
+    def search: SearchIndex = index(contractDeadline, _ => ())
+    def index(within: FiniteDuration, fetched: String => Unit): SearchIndex =
+      storage.manifestSearch(deployed.preferred, within, clock, fetched)
+
+    private def forwarding(native: ClickHouseStorage): SessionArchive & SessionReads = new ForwardingArchive(native) with SessionReads {
+      def readSession(reader: String, id: UUID, view: Option[ContentView], budget: ReadBudget): SessionResult = native.readSession(reader, id, view, budget)
+      def messages(reader: String, id: UUID, from: Int, limit: Int, view: Option[ContentView], budget: ReadBudget): MessagesResult =
+        native.messages(reader, id, from, limit, view, budget)
+      def pageChunks(reader: String, id: UUID, from: Int, limit: Int, view: Option[ContentView], budget: ReadBudget): ChunksResult =
+        native.pageChunks(reader, id, from, limit, view, budget)
+      export native.{locateMessage, passages, passageSpans}
+      def statuses(reader: String, from: Int, limit: Int, budget: ReadBudget): StatusResult = native.statuses(reader, from, limit, budget)
+      def readMessageContext(reader: String, id: UUID, view: ContentView, anchor: Span, before: Int, after: Int, budget: ReadBudget): MessageContextResult =
+        native.readMessageContext(reader, id, view, anchor, before, after, budget)
+      def searchSessionMessages(reader: String, id: UUID, view: ContentView, literal: String, cursor: Option[String], limit: Int,
+          budget: ReadBudget): SessionMessageSearchResult = native.searchSessionMessages(reader, id, view, literal, cursor, limit, budget)
+      override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = native.publishWithPieces(claim, rows)
+    }
+    val archive: SessionArchive & SessionReads = forwarding(storage)
+    def opened(): SessionArchive = forwarding(open())
+    def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit =
+      Check(archive.publish(claim, chunks), "test", "dark publication did not install")
+  }
+}
