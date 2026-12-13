@@ -279,7 +279,7 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
     private val entries = new ConcurrentLinkedQueue[(WireRequest, WireAnswer)]
     def sent: List[(WireRequest, WireAnswer)] = entries.iterator().asScala.toList
     def send(request: WireRequest): WireAnswer = {
-      val answer = inner.send(request.copy(query = request.query :+ ("log_queries" -> "1")))
+      val answer = inner.send(request)
       entries.add(request -> answer)
       answer
     }
@@ -318,8 +318,13 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
     val measured = new Measured(fixture.db.wire())
     val units = Engines.Units.copy(rows = rowCap)
     val accepted = open(fixture.over(_ => measured, units), StorageLimits.of(Engines.config(fixture.db, units)), UnitSeam.none)
+    // SelectedMarks is the delta on this owned server over the pass alone. Rows and bytes are the
+    // per-statement HTTP summaries, independent of global counters.
+    def selectedMarks(): Long = fixture.db.rows("SELECT value FROM system.events WHERE event = 'SelectedMarks'").head.whole("value")
     val start = measured.sent.size
+    val marksBefore = selectedMarks()
     val (_, elapsed) = timed(new ClickHousePiecesCollection(accepted).run(one, quiet, wall).unsafeRunSync())
+    val marks = selectedMarks() - marksBefore
     val statements = measured.sent.drop(start)
     val requests = statements.map(_._1)
     val replies = statements.map(_._2)
@@ -328,10 +333,6 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
     assertEquals(queues(accepted)._1.cursor, before._1.cursor + 1L)
     assert(liveKeys(fixture, pieceIdKind, pending.target + "/").isEmpty)
     assertEquals(w.physicalRows, physical)
-    fixture.db.command("SYSTEM FLUSH LOGS")
-    val queries = requests.flatMap(_.query.toMap.get("query_id")).map(s => "'" + s.replace("'", "''") + "'").mkString(",")
-    val marks = fixture.db.rows(s"SELECT sum(ProfileEvents['SelectedMarks']) AS marks FROM system.query_log " +
-      s"WHERE type = 'QueryFinish' AND query_id IN ($queries)").head.whole("marks")
     val readRows = sum(replies, "read_rows")
     val readBytes = sum(replies, "read_bytes")
     assert(marks > 0L && readRows > 0L && readBytes > 0L)
