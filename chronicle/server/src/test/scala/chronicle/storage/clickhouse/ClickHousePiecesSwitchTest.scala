@@ -1,0 +1,317 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.PiecesPreparationJournal.*
+import chronicle.api.JobState
+import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, UnitLimits}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+import ponygirls.retrieval.lexical.LexicalRule
+import scala.concurrent.duration.*
+
+/** The dark completion entry on ClickHouse ([[ClickHousePiecesSwitch]]): a terminal pieces preparation consumed inside
+  * the publication switch's own unit. The preparations are built here from the real index and the real journal
+  * (`ClickHousePiecesJournal`), not by `PiecesPreparation.prepare`, which this slice does not invoke; what each case
+  * reads back it reads through a handle of another engine. */
+final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseContentFixtures {
+  import ChronicleKinds.{Job, Src, SGen}
+  override val munitTimeout: scala.concurrent.duration.Duration = ClickHouseAdapter.LegBound
+  private val catalog = IndexProfileCatalog.current(config)
+  private val owner = "a"
+
+  /** A storage that names metadata heads, with its dark entry, over `engine`, and a handle of another engine for reading. */
+  private final class World(fixture: ClickHouseFixture, engine: ClickHouseEngine, limits: StorageLimits, units: UnitLimits) {
+    val gate = new UnitGate
+    val storage: ClickHouseStorage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, limits, gate, None, () => ())
+    storage.start(declared(), _ => ())
+    val searching: ClickHouseSearchUnits = storage.searchUnits.get
+    engine.createTables(searching.tables).unsafeRunSync()
+    storage.writing(searching.initialize)
+    val switching = new ClickHousePiecesSwitch(storage, searching)
+    val other: ClickHouseSearchUnits = new ClickHouseSearchUnits(fixture.storage(fixture.engine(units), config), catalog.preferred)
+    private val source = identity()
+    private var revisions = List.empty[(String, String)]
+    /** The next revision of the world's one source, claimed: its job is Running under the claim. */
+    def claimed(): Claim = {
+      revisions = revisions :+ (s"m${revisions.size}" -> s"message ${revisions.size}")
+      storage.ingest(owner, revision(source, revisions.size - 1, revisions))
+      storage.claim(storage.knownProfiles, ClaimScope.Owner(owner), 300).getOrElse(fail("a job is claimed"))
+    }
+    /** The claim's publication, stopped at its switch: every part is recorded and the generation is staged. */
+    def staged(claim: Claim): ProblemRows = {
+      val rows = new SyntheticRows(claim, 1, 1, 3)
+      gate.before = name => if (name == Units.PublishSwitch) throw StorageFailure(StorageFailureClass.Unavailable, None, new java.io.IOException("synthetic"))
+      assertEquals(HeldCall.answer(storage.publishProblems(claim, rows)), Left(StorageFailureClass.Unavailable.toString))
+      gate.before = _ => ()
+      rows
+    }
+    def staging(claim: Claim): StoredStaging = storage.reading(view => SGenRow.value(view.get(SGen.name, SGenRow.key(claim.jobId, claim.runId)).get))
+    def pointer(claim: Claim): Option[UUID] = storage.reading(view => SrcRow.value(view.get(Src.name, Src.key(claim.sessionId)).get).published.map(_.generation))
+  }
+  private def world(fixture: ClickHouseFixture): World = new World(fixture, fixture.engine(), fixture.limits, Engines.Units)
+  /** The units of every engine of a case that waits out a unit's deadline: two seconds. The table's `not_stale` bound is
+    * the first engine's unit duration (or production's, under shorter units), so a case that relies on a block being
+    * refused after the deadline makes its first engine, the world's, of this duration. */
+  private val Short = Engines.Units.copy(duration = 2.seconds)
+  private def bounded(fixture: ClickHouseFixture): World = new World(fixture, fixture.engine(Short), fixture.limits, Short)
+
+  /** What a reader of another handle finds of a publication: the job's state, the source's pointer, whether the
+    * generation is still staged, the journal's receipt, the pieces index's life and pin, the metadata heads. */
+  private final case class Seen(job: JobState, pointer: Option[UUID], staged: Boolean, receipt: Option[PiecesPreparationJournal.Receipt], life: Incarnation, pin: Option[ManifestPin], heads: List[ManifestRecord])
+  private def seen(on: ClickHouseSearchUnits, claim: Claim, generation: UUID): Seen = on.readSnapshot { (view, _, pieces, heads) =>
+    val rows = view.getAll(Vector(Job.name -> Job.key(claim.jobId), Src.name -> Src.key(claim.sessionId), SGen.name -> SGenRow.key(claim.jobId, claim.runId)), Vector.empty).rows
+    val source = claim.sessionId.toString
+    Seen(JobRows.value(Job, rows(0).get.body).state, SrcRow.value(rows(1).get).published.map(_.generation), rows(2).nonEmpty,
+      ClickHousePiecesJournal.read(view).latest(Key(claim.sessionId, generation)).flatMap(_.receipt), pieces.incarnation(source), pieces.manifestHead(source).map(_.pin),
+      heads.manifestRecords(None, 10))
+  }
+  private def tried[A](body: => A): Either[StorageFailureClass, A] = try Right(body) catch { case error: Throwable if StorageFailure.classOf(error).nonEmpty => Left(StorageFailure.classOf(error).get) }
+
+  private val pair = SessionProjection.Keys.publishedTag.pair("fruit")
+  /** A terminal preparation of the staged generation, recorded in the journal as `number`: sealed in the real index
+    * (a stage of the generation's pieces, described and verified), or, with `omit`, an unindexable piece. Its binding
+    * is the claim, the source's prior generation and the hash of the staged generation's row as the store holds it. */
+  private def prepared(w: World, claim: Claim, number: Int, omit: Boolean): Attempt = {
+    val staging = w.staging(claim)
+    val count = staging.counts.get.pieces
+    val key = Key(claim.sessionId, staging.generation)
+    val source = claim.sessionId.toString
+    val owners = Set(owner)
+    val chunks = Vector.tabulate(count)(i => InputChunk(s"p$i", s"pineapple $i", ChunkProvenance("text", None, None, None)))
+    val done = chunks.foldLeft(StageProgress.Empty)((progress, chunk) => StageProgress.append(progress, chunk, None))
+    val basis = PublicationPieces.Basis(w.pointer(claim), Some(Wire.hash(SGenRow.row(staging).body)))
+    val first = w.searching.writeJoined { (view, _, index, _) =>
+      val journal = ClickHousePiecesJournal.write(view)
+      val now = index.incarnation(source)
+      val life = if (now.live) now else index.createIncarnation(source, now)(true)
+      val head = index.manifestHead(source)
+      val indexed = Indexed(life, head, ManifestVectorForm.Float32, done.digest, 1, "pair digest", None)
+      val a = pending(key, number, PiecesPreparationJournal.claimed(claim, basis, count, Some(indexed)))
+      if (omit) { val omitted = a.notIndexable(Reason.Piece); journal.record(omitted, None); omitted } else {
+        val description = index.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install(a.version.get, head, owners), a.request,
+          ManifestDescription(Vector.empty, Set.empty, true, false, None), indexed.pairCount))
+        val pairs = index.appendDescription(description, 0, Vector(pair))
+        val stage = index.beginStage(StageSpec(source, life, a.version.get, head, a.authority, LexicalRule.id, ManifestMode.WordsOnly, count, description, owners, Some(owner), None,
+          done.digest, None))(Some(a.authority))
+        val checkpoint = a.copy(description = Some(description), stage = Some(stage), pairs = pairs)
+        journal.record(checkpoint, None)
+        checkpoint
+      }
+    }
+    if (omit) first else w.searching.writeJoined { (view, _, index, _) =>
+      val journal = ClickHousePiecesJournal.write(view)
+      val token = first.stage.get
+      val authority = Some(first.authority)
+      var progress = StageProgress.Empty
+      chunks.zipWithIndex.foreach((chunk, at) => progress = index.stagePart(token, StagePart.Chunks(at, Vector(chunk), Vector(None)))(authority))
+      var seal = index.sealStage(token, progress, 0)(authority)
+      while (!seal.sealedVersion) seal = index.sealStage(token, progress, seal.checked)(authority)
+      val ready = first.copy(appended = progress, checked = seal.checked, state = State.Sealed)
+      journal.record(ready, None)
+      ready
+    }
+  }
+
+  private def blockOf(fixture: ClickHouseFixture, claim: Claim): (Long, Map[String, List[String]]) = {
+    val slot = state(fixture)((Job.name, Job.key(claim.jobId)))._2
+    slot -> block(fixture, slot)
+  }
+
+  test("an installed replacement: the generation's pointer, the job Complete, the staged generation's removal, the pieces index's install and the journal's receipt are one block, the metadata head untouched") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val w = new World(fixture, engine, fixture.limits, Engines.Units)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val generation = attempt.key.candidate
+    val before = seen(w.other, claim, generation)
+    assertEquals((before.job, before.pointer, before.staged, before.receipt, before.pin), (JobState.Running, None, true, None, None))
+    assertEquals(before.heads.size, 1, "the revision's metadata head is named")
+    val (sent, slotsBefore) = (wire.requests.size, slots(fixture))
+    val (answer, elapsed) = timed(w.switching.complete(claim, rows, attempt))
+    assertEquals(answer, true)
+    val after = seen(w.other, claim, generation)
+    val pin = after.pin.getOrElse(fail("the pieces index serves the stage"))
+    assertEquals((after.job, after.pointer, after.staged, after.receipt, after.heads), (JobState.Complete, Some(generation), false, Some(PiecesPreparationJournal.Receipt.Installed(pin)), before.heads))
+    assertEquals(attempt.version, Some(pin.version))
+    // One block holds all of it.
+    val (slot, rowsOf) = blockOf(fixture, claim)
+    val journalKey = ClickHousePiecesJournalRows.key(attempt.key, attempt.number)
+    assert(rowsOf(Src.name).contains(Src.key(claim.sessionId)) && rowsOf(Job.name).contains(Job.key(claim.jobId)), "the pointer and the job are in the block")
+    assert(rowsOf(ClickHousePiecesJournalRows.kind.name).contains(journalKey), "the receipt is in the block")
+    assert(rowsOf(SGen.name).contains(SGenRow.key(claim.jobId, claim.runId)), "the staged generation's deletion is in the block")
+    assert(rowsOf.keySet.intersect(ClickHouseRetrieval.Kinds.toSet).nonEmpty, "the index's install is in the block")
+    val blocks = wire.requests.drop(sent).filter(ClickHouseFixture.named(_) == "block")
+    val versions = rowsOf.values.map(_.size).sum + 1
+    println(s"chronicle-clickhouse cost: dark completion of a root of one piece: ${slots(fixture) - slotsBefore} slot(s), the switch's block is $versions row versions with its header in slot $slot, ${blocks.map(_.body.length).mkString("+")} body bytes; kinds ${rowsOf.view.mapValues(_.size).toMap}")
+    println(s"chronicle-clickhouse time: dark completion of a root of one piece: $elapsed ms (one run; load $load)")
+  }}
+
+  test("a preparation sealed against a staged generation that is then rewritten completes nothing and takes no receipt: the entry answers ConflictWithWriter, a fresh handle sees a Running job, no pointer, no receipt and no head, and the ordinary publication still completes without an index") { ClickHouseFixture { fixture =>
+    val w = world(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val generation = attempt.key.candidate
+    val before = seen(w.other, claim, generation)
+    assertEquals(w.storage.discardCheckpoints(claim, IndexingStage.Embedding, 0), 0)
+    assertEquals(tried(w.switching.complete(claim, rows, attempt)), Left(StorageFailureClass.ConflictWithWriter))
+    assertEquals(seen(w.other, claim, generation), before)
+    assertEquals(w.other.readSnapshot((view, _, _, _) => ClickHousePiecesJournal.read(view).latest(attempt.key)), Some(attempt))
+    assert(w.storage.publishProblems(claim, rows), "the legacy completion is unaffected")
+    val after = seen(w.other, claim, generation)
+    assertEquals((after.job, after.pointer, after.receipt, after.pin), (JobState.Complete, Some(generation), None, None))
+  }}
+
+  test("a preparation whose incarnation moved after it was sealed completes nothing and takes no receipt: ConflictWithWriter, and a fresh handle sees none of it") { ClickHouseFixture { fixture =>
+    val w = world(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val generation = attempt.key.candidate
+    val life = attempt.binding.indexed.get.incarnation
+    w.searching.writeJoined((_, _, index, _) => index.purgeManifest(claim.sessionId.toString, life))
+    val before = seen(w.other, claim, generation)
+    assertEquals(tried(w.switching.complete(claim, rows, attempt)), Left(StorageFailureClass.ConflictWithWriter))
+    assertEquals(seen(w.other, claim, generation), before)
+    assertEquals((before.job, before.pointer, before.receipt, before.pin, before.staged), (JobState.Running, None, None, None, true))
+  }}
+
+  test("a genuine omission replaces an installed generation in one block: the legacy completion, the receipt of the exact detached pin and the withdrawal of the pieces incarnation, the metadata head kept; a later fitting publication installs") { ClickHouseFixture { fixture =>
+    val w = world(fixture)
+    val first = w.claimed()
+    val installed = prepared(w, { w.staged(first); first }, 1, omit = false)
+    assert(w.switching.complete(first, new SyntheticRows(first, 1, 1, 3), installed))
+    val pin = seen(w.other, first, installed.key.candidate).pin.getOrElse(fail("the first generation is installed"))
+    val life = installed.binding.indexed.get.incarnation
+    val second = w.claimed()
+    val rows = w.staged(second)
+    val omitted = prepared(w, second, 1, omit = true)
+    val before = seen(w.other, second, omitted.key.candidate)
+    assertEquals((before.job, before.pin, before.life), (JobState.Running, Some(pin), life))
+    assert(w.switching.complete(second, rows, omitted))
+    val after = seen(w.other, second, omitted.key.candidate)
+    assertEquals((after.job, after.pointer, after.staged, after.pin, after.heads), (JobState.Complete, Some(omitted.key.candidate), false, None, before.heads))
+    assertEquals(after.receipt, Some(PiecesPreparationJournal.Receipt.NotIndexed(Some(Detached(life, Some(pin))), Incarnation(life.epoch + 1L, false))))
+    assertEquals(after.life, Incarnation(life.epoch + 1L, false))
+    val third = w.claimed()
+    val fitting = { w.staged(third); prepared(w, third, 1, omit = false) }
+    assert(w.switching.complete(third, new SyntheticRows(third, 1, 1, 3), fitting))
+    val last = seen(w.other, third, fitting.key.candidate)
+    assertEquals((last.job, last.pointer, last.receipt.isEmpty, last.pin.map(_.version)), (JobState.Complete, Some(fitting.key.candidate), false, fitting.version))
+  }}
+
+  /** A storage over an engine whose units last two seconds and whose statements pass through a proxy, with the dark
+    * entry over it: another process than `w`'s, whose block the case can hold or lose. */
+  private def troubled(fixture: ClickHouseFixture): (ClickHousePiecesSwitch, UnitGate, FaultProxy, ClickHouseStorage) = {
+    val (engine, proxy) = fixture.proxied(Short)
+    val gate = new UnitGate
+    val storage = fixture.storage(engine, config, fixture.limits, gate)
+    (new ClickHousePiecesSwitch(storage, new ClickHouseSearchUnits(storage, catalog.preferred)), gate, proxy, storage)
+  }
+  private def arming(gate: UnitGate)(arm: => Unit): Unit = gate.before = name => if (name == Units.PublishSwitch) arm
+
+  test("a switch whose block landed while its answer and its repeat were lost: the caller's unknown outcome is resolved by a fresh readback of the exact committed tuple as success, with no second block") { ClickHouseFixture { fixture =>
+    val w = world(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val (entry, gate, proxy, _) = troubled(fixture)
+    val (landed, parked, open) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+    arming(gate) { proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown())); proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)) }
+    val (_, pending) = UploadHooks.started("lost-acknowledgement")(tried(entry.complete(claim, rows, attempt)))
+    try {
+      Engines.await(landed)
+      val slotsAtLanding = slots(fixture)
+      val (answer, elapsed) = timed(pending.get(60, TimeUnit.SECONDS))
+      val after = seen(w.other, claim, attempt.key.candidate)
+      assertEquals((answer, slots(fixture), after.job, after.pointer, after.receipt.nonEmpty, after.pin.nonEmpty), (Right(true), slotsAtLanding, JobState.Complete, Some(attempt.key.candidate), true, true))
+      println(s"chronicle-clickhouse time: a lost acknowledgement of the dark completion resolved by readback: told at the unit's 2 s deadline, answered $elapsed ms after the block landed (load $load)")
+    } finally open.countDown()
+    assertEquals(proxy.unused, 0)
+  }}
+
+  test("a switch whose block never reached the server, its caller told an unknown outcome at the deadline: the unchanged Running tuple is ConflictWithWriter, and the delayed block, let through after the deadline, is refused: nothing of the attempt appears") { ClickHouseFixture { fixture =>
+    val w = bounded(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val before = seen(w.other, claim, attempt.key.candidate)
+    val (entry, gate, proxy, _) = troubled(fixture)
+    val (parked, open) = (new CountDownLatch(1), new CountDownLatch(1))
+    arming(gate)(proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)))
+    val (_, pending) = UploadHooks.started("block-in-flight")(tried(entry.complete(claim, rows, attempt)))
+    try {
+      Engines.await(parked)
+      assertEquals(pending.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.ConflictWithWriter))
+      assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+      val slotsHeld = slots(fixture)
+      open.countDown()
+      UploadHooks.await(slots(fixture) != slotsHeld)
+      assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+    } finally open.countDown()
+  }}
+
+  test("a switch whose block never reached the server, while the job ended Failed beside it: mixed evidence is neither success nor conflict, the unknown outcome stands, and nothing of the attempt appears") { ClickHouseFixture { fixture =>
+    val w = bounded(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val (entry, gate, proxy, _) = troubled(fixture)
+    val (parked, open) = (new CountDownLatch(1), new CountDownLatch(1))
+    arming(gate)(proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)))
+    val (_, pending) = UploadHooks.started("block-in-flight")(tried(entry.complete(claim, rows, attempt)))
+    try {
+      Engines.await(parked)
+      val job = jobOf(w.storage, claim.jobId)
+      w.storage.writing(view => JobRows.put(view, job.copy(state = JobState.Failed, until = None)))
+      assertEquals(pending.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.OutcomeUnknown))
+    } finally open.countDown()
+    val after = seen(w.other, claim, attempt.key.candidate)
+    assertEquals((after.job, after.pointer, after.receipt, after.pin), (JobState.Failed, None, None, None))
+  }}
+
+  test("a lease that ends after the switch's unit opened leaves nothing of the attempt: the entry answers false, and a fresh handle sees a Running job, no pointer, no receipt and no head") { ClickHouseFixture { fixture =>
+    val w = world(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val job = jobOf(w.storage, claim.jobId)
+    val lease = 6000L
+    w.storage.writing(view => JobRows.put(view, job.copy(until = Some(view.stamp + lease))))
+    val before = seen(w.other, claim, attempt.key.candidate)
+    val reached = new java.util.concurrent.atomic.AtomicBoolean(false)
+    w.gate.inside = name => if (name == Units.PublishSwitch) { reached.set(true); Thread.sleep(lease + 1000L) }
+    assertEquals(tried(w.switching.complete(claim, rows, attempt)), Right(false))
+    assert(reached.get, "the switch's unit was opened with the lease valid")
+    assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+  }}
+
+  test("the combined block of the legacy switch and the index's install over the row bound of a unit is refused whole, UnitTooLarge, with no committed prefix, where the legacy switch alone fits the same bound") { ClickHouseFixture { fixture =>
+    val versions = {
+      val measured = world(fixture)
+      val claim = measured.claimed()
+      val rows = measured.staged(claim)
+      assert(measured.switching.complete(claim, rows, prepared(measured, claim, 1, omit = false)))
+      blockOf(fixture, claim)._2.values.map(_.size).sum + 1
+    }
+    val bound = versions - 1
+    println(s"chronicle-clickhouse cost: the combined switch block of one piece is $versions row versions with its header; refused whole at a unit bound of $bound rows")
+    val w = world(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val before = seen(w.other, claim, attempt.key.candidate)
+    // Another process whose units hold one row version fewer than the combined switch needs.
+    val (engine, limits) = fixture.configured(config => config.copy(units = config.units.copy(rows = bound)))
+    val scaled = fixture.storage(engine, config, limits)
+    val entry = new ClickHousePiecesSwitch(scaled, new ClickHouseSearchUnits(scaled, catalog.preferred))
+    assertEquals(tried(entry.complete(claim, rows, attempt)), Left(StorageFailureClass.UnitTooLarge))
+    assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+    assert(scaled.publishProblems(claim, rows), s"the legacy switch alone fits $bound rows")
+    assertEquals(seen(w.other, claim, attempt.key.candidate).job, JobState.Complete)
+  }}
+}

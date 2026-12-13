@@ -1233,6 +1233,28 @@ A real owned-server fixture read 256 pieces (67,474 encoded bytes) in 225 ms; ad
 its prefix made a one-tag page refuse whole with `read-budget` in 88 ms (suite start load 64.08). Reducing the
 answer size does not shrink the scanned prefix. These are fixture measurements, not production sizing.
 
+The dark completion entry (`ClickHousePiecesSwitch`, nothing selects it; ordinary `publishProblems` is unchanged) takes a
+materialized terminal pieces preparation and runs the same `PublishSwitch` unit; inside accepted Complete, before any
+legacy write, it borrows the unit's own journal and pieces index and calls `PiecesSwitch.install`. The legacy pointer,
+the job Complete, the staged generation's removal, the index's install or withdrawal and the journal receipt are one
+block. Pointer, piece count and the staged basis (the prior generation with the hash of the staged generation's row,
+after the job and run are bound by key) come from the tuple the switch just read, never from the attempt; a rewritten
+staged row or a moved incarnation makes an older preparation `ConflictWithWriter`. An unknown outcome is resolved by one
+fresh readback (journal, job bound to the claim's fence and run, source pointer, index life and head) and never by a
+second write: the committed tuple is success, the unchanged Running tuple `ConflictWithWriter`, anything else stays
+unknown. That conflict is sound only where the `control` table's `not_stale` bound equals the engine's unit duration,
+as in production: an engine of shorter units beside a longer table bound can still land a block after its caller was
+told, which the suite avoids by giving the case's first engine the short duration. First measurement of a root of one
+piece: one block of **24 versions including the header** (a legacy switch of 18 row versions plus the index's two stage
+rows and the journal's three), 15,828 request-body bytes, 524 to 702 ms (loads 75.50 and 155.97, one run each); a
+lost acknowledgement resolved by readback 1,653 to 2,358 ms after the block landed, with a 2 s unit deadline (loads
+119.83 and 73.69); at a scaled unit bound of 23 versions the same switch refused `UnitTooLarge` whole, with no journal,
+index, pointer or job change, where the legacy switch alone fit. By the counts of that block (18 legacy
+versions, two of them for each distinct tag, and 5 of the index and the journal), the production bound of 1,048,448
+versions would admit about 524,000 distinct tags in one combined switch; that is arithmetic, not a measurement, and
+other bounds may refuse earlier. No capacity-raising index, layout or protocol is added. Importers need a
+hardening review before any production transfer.
+
 - `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (56: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
   PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the
