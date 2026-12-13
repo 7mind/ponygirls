@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, Claim, Config, DomainError, GenerationRows, IndexPolicy, IndexProfileCatalog, PassageStorage, ProblemPassages, ProblemRows, PublicationParent, PublicationRules,
+import chronicle.{Check, Claim, Config, DomainError, GenerationRows, IndexPolicy, IndexProfileCatalog, PassageStorage, PiecesSwitch, ProblemPassages, ProblemRows, PublicationParent, PublicationRules,
   SessionArchive, StagedPhase, StorageFailure, StorageFailureClass}
 import chronicle.api.{JobState, PassageFormat}
 import java.util.UUID
@@ -284,9 +284,9 @@ private[clickhouse] object Publication {
     * row as the switch holds them, the source's published generation, the parent, and whether the claim's standing at
     * that head still holds. */
   final case class Landing(claim: Claim, staging: StoredStaging, described: StoredGeneration, pointer: Option[UUID], parent: Option[PublicationParent], live: () => Boolean)
-  /** What an accepted Complete does before it writes: the ordinary publication does nothing. */
-  type Consume = (WriteView, Landing) => Unit
-  val Ordinary: Consume = (_, _) => ()
+  /** What an accepted Complete does before it writes; a terminal preparation also binds the call's staged row. */
+  final case class Completion(consume: (WriteView, Landing) => Unit, prepared: Boolean)
+  val Ordinary: Completion = Completion((_, _) => (), prepared = false)
 
   private val LeaseScanRows = 65536L
   private val LeaseScanBytes = 32L * 1024 * 1024
@@ -321,12 +321,19 @@ private[clickhouse] object Publication {
     * that replaces a published generation of another lineage leaves that lineage's retirement. */
   def switch(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], call: StoredStaging, parent: Option[PublicationParent],
     run: Option[Row], hasTarget: Boolean, preparation: Preparation, segments: Int, counts: => Vector[(String, String, Long)],
-    parentRows: Vector[Option[Row]], consume: Consume): Boolean = {
+    parentRows: Vector[Option[Row]], completion: Completion): Boolean = {
     val claim = standing.claim
     val current = standing.current
     val published = standing.source.flatMap(_.published)
     val generation = call.generation
     val own = staged.filter(staging => !staging.abandoned && SGenRow.same(staging, call))
+    // The old row can prove what would have passed the cohort gate, but never names a writable candidate.
+    def completionCandidate: Option[(StoredStaging, Boolean)] = own.map(_ -> false).orElse {
+      val rewritten = completion.prepared && preparation != Preparation.Refused && whole(call) && staged.exists { now =>
+        !now.abandoned && now.generation == generation && now.job == call.job && now.run == call.run && now.source == call.source && now.parent == call.parent
+      }
+      Option.when(rewritten)(call -> true)
+    }
     // A prior pointer confers authority over its batch namespace, so bind it at THIS head.
     // Retirement ends pin/parent authority, not the source's ability to replace that exact pin
     // with a root. Only a proposed parent needs its conditional retirement marker checked.
@@ -348,12 +355,14 @@ private[clickhouse] object Publication {
       case PublicationRules.Switch.Abandoned =>
         for ((job, _) <- current; staging <- own) { Authority.rely(view, job); view.put(SGenRow.row(staging.copy(abandoned = true))) }
         false
-      case PublicationRules.Switch.Complete => (for { (job, _) <- current; staging <- own; row <- described if !row.published; source <- standing.source } yield
-        (job, staging, row, source)).exists { (job, staging, row, source) =>
+      case PublicationRules.Switch.Complete => (for {
+        (job, _) <- current; (staging, rewritten) <- completionCandidate; row <- described if !row.published; source <- standing.source
+      } yield (job, staging, rewritten, row, source)).exists { (job, staging, rewritten, row, source) =>
         Check(whole(staging), "internal", "a switch to a generation whose parts are not all recorded")
         val retirement = CohortRetirement.plan(view, claim, run, hasTarget)
-        retirement.requireRoot(parent.nonEmpty)
+        if (!rewritten) retirement.requireRoot(parent.nonEmpty)
         val accepted: Option[Option[UUID]] = preparation match {
+          case _ if rewritten && parent.nonEmpty && retirement.rootRequired => None
           case Preparation.Unneeded if !retirement.needsPrepare =>
             Some(None)
           case Preparation.Ticket(held) if CohortRetirement.installed(view, claim, staging, row, published, retirement, held) =>
@@ -361,8 +370,9 @@ private[clickhouse] object Publication {
           case _ => None
         }
         accepted.foreach { publishingTicket =>
+          if (rewritten) PiecesSwitch.race("prepared publication stage changed before completion")
           // Before any legacy write: an index change that this unit takes up observes the state the switch decided from.
-          consume(view, Landing(claim, staging, row, published.map(_.generation), parent, () => liveLease(view, job)))
+          completion.consume(view, Landing(claim, staging, row, published.map(_.generation), parent, () => liveLease(view, job)))
           if (publishingTicket.isEmpty) retirement.inline(view, generation)
           val version = parent.fold(0)(_.version + 1)
           parent match {
@@ -411,14 +421,14 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
     * a piece is found by a search when a published generation holds it, and its resume hint names nothing. */
   def publishProblems(claim: Claim, rows: ProblemRows): Boolean = publishWith(claim, rows, Publication.Ordinary)
 
-  /** `publishProblems` whose accepted Complete also runs `consume` in the switch's unit, before the legacy writes. */
-  private[clickhouse] def publishWith(claim: Claim, rows: ProblemRows, consume: Publication.Consume): Boolean =
-    publishContinuing(claim, rows)((_, finish) => finish(consume))
+  /** `publishProblems` whose accepted Complete also runs its completion in the switch's unit, before the legacy writes. */
+  private[clickhouse] def publishWith(claim: Claim, rows: ProblemRows, completion: Publication.Completion): Boolean =
+    publishContinuing(claim, rows)((_, finish) => finish(completion))
 
   /** With the legacy parts recorded, hand the caller a synchronous, switch-only continuation. Partial or refused
     * work has no candidate to prepare but still goes to the same switch to classify the publication. */
   private[clickhouse] def publishContinuing(claim: Claim, rows: ProblemRows)(
-    continue: (Option[StoredStaging], Publication.Consume => Boolean) => Boolean): Boolean = try {
+    continue: (Option[StoredStaging], Publication.Completion => Boolean) => Boolean): Boolean = try {
     start(claim, rows.parent) match {
       case None => false
       case Some((staging, deleted, needsPrepare)) =>
@@ -440,12 +450,12 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
           val (found, read, ranges) = standing(view, claim, selected, target)
           Publication.prepare(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, read.lift(2).flatten, ranges.exists(_.nonEmpty))
         })
-        continue(Option.when(Publication.whole(whole) && preparation != Publication.Preparation.Refused)(whole), consume =>
+        continue(Option.when(Publication.whole(whole) && preparation != Publication.Preparation.Refused)(whole), completion =>
           leased(false)(unit(Units.PublishSwitch) { view =>
             val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
             val (found, read, ranges) = standing(view, claim, selected ++ prior, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
             Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
-              ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size), consume)
+              ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size), completion)
           }))
     }
   } catch { case _: Publication.Stale => false }

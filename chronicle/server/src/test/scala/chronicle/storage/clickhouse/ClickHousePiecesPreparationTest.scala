@@ -237,7 +237,13 @@ final class ClickHousePiecesPreparationTest extends munit.FunSuite with ClickHou
     val before = sealedBefore.get
     assertEquals(w.observe(key, claim), before)
     val terminal = before.attempt.get
-    assertEquals(w.status(terminal.stage.get), StageStatus(terminal.appended, Some(SealProgress(terminal.checked, true)), None))
+    val sealedStatus = StageStatus(terminal.appended, Some(SealProgress(terminal.checked, true)), None)
+    assertEquals(w.status(terminal.stage.get), sealedStatus)
+
+    // The ordinary entry repeats the legacy parts and encounters the same invalidation, without taking this seal.
+    assertEquals(w.writer.publishProblems(claim, replay), false)
+    assertEquals(w.observe(key, claim), before)
+    assertEquals(w.status(terminal.stage.get), sealedStatus)
   }}
 
   test("a parent metadata change after preflight leaves neither a candidate checkpoint nor a switch") { ClickHouseFixture { fixture =>
