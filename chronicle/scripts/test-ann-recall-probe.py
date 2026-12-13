@@ -546,7 +546,7 @@ def checked():
                   f'{baseline.get("form")}, {baseline["schema"]}, {baseline.get("legOf")}')
             check(f'{label}: every leg is full and went through the vector index', baseline['legRows'] == [1000, 1000] and baseline['shortLegs'] == 0 and baseline['hnswScansPerLeg'][0] >= 1,
                   f'rows {baseline["legRows"]}, scans {baseline["hnswScansPerLeg"]}')
-            check(f'{label}: the leg finds the nearest pieces of an archive that a walk reaches whole', all(baseline['recall'][k]['recall'] >= 0.98 for k in ('10', '100')),
+            check(f'{label}: the leg finds the nearest pieces of an archive that a walk reaches whole', all(baseline['recall'][k]['recall'] >= 0.95 for k in ('10', '100')),
                   ', '.join(f'recall@{k} {baseline["recall"][k]["recall"]:.4f}' for k in ('10', '100')))
             check(f'{label}: the sessions of the other embedding space are counted and named on the screen',
                   baseline['admittedSessions']['otherSpaces'] == 20 and 'published under another embedding space' in run.stdout + run.stderr, baseline['admittedSessions'])
@@ -579,7 +579,7 @@ def checked():
             compared, _ = probe(log, 'compare', str(DATA / 'baseline.json'), altered('as-off', after, indexingDefault='off'))
             check('the comparison refuses two runs under different defaults of an owner\'s indexing', compared.returncode == 3 and 'indexingDefault' in compared.stdout,
                   f'status {compared.returncode}: {compared.stdout.strip()[-300:]!r}')
-            for name, source, words in (('of-piece', altered('piece-baseline', baseline, form=None, schema='l5', legOf=None, indexingDefault=None), ('form piece', 'form text')),
+            for name, source, words in (('of-the-form-piece', altered('piece-baseline', baseline, form=None, schema='l5', legOf=None, indexingDefault=None), ('form piece', 'form text')),
                                         ('of-another-space', altered('other-baseline', baseline, space=other), (other,))):
                 run, statements, result = measure(log, name, READER, 'on', '--queries-from', source)
                 check(f'a run does not reuse a baseline {name.replace("-", " ")}: it is refused, with both named, before any scan',

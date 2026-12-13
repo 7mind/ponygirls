@@ -41,7 +41,8 @@
 #   what is shown   nothing that a run printed holds a UUID, a vector, a word or a key of a planted text, or an
 #                   account other than its reader.
 # An assertion prints `ok - …` or `not ok - …`; the check ends with a line of JSON, its counts, and fails if one failed.
-# From the repository root:
+# A run on 2026-12-13 (the native server of 74a2d5a33; beside other work on the host, at a 1-minute load of about 20):
+# both steps in 155 s, the directory 1.4 GiB at their end. From the repository root:
 #
 #   nix develop .#chronicle --command bash -c '
 #     export TMPDIR=$(mktemp -d /tmp/recall-probe.XXXXXX)      # short: the PostgreSQL sockets live here
