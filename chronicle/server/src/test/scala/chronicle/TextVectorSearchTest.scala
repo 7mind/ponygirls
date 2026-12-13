@@ -37,8 +37,15 @@ final class TextVectorSearchTest extends munit.FunSuite {
     * of the index's scan or read the registry of the embedding spaces: each once, in the order in which it was first
     * sent, with its runs of white space as one space. */
   private def vectorStatements(sent: List[String]): List[String] = sent.map(PieceStatements.text).distinct.filter(ofVectors)
-  /** Whether a statement is one of those: [[vectorStatements]]' test of one statement. */
-  private def ofVectors(statement: String): Boolean = List("<=>","vector_dims",scanSettings,registry,"ch.embedding","::vector","halfvec","ch_text_").exists(statement.contains)
+  /** Whether a statement is one of those: [[vectorStatements]]' test of one statement. The names are looked for in
+    * the statement as [[folded]] gives it. */
+  private def ofVectors(statement: String): Boolean = { val lower=folded(statement); List("<=>","vector_dims",scanSettings,registry,"ch.embedding","::vector","halfvec","ch_text_").exists(lower.contains) }
+  /** A statement with its letters in lower case, as PostgreSQL reads a name that is not quoted: of a table, a
+    * column, a type, a function or a setting, `CH_EMBEDDING_SPACES` and `ch_embedding_spaces` are one name, so the
+    * letter case in which a statement writes a name is no part of what tells the statement. The names that a
+    * statement is told by are written here in lower case, as the schema and pgvector have them. (A quoted name
+    * and a string's text are folded with the rest: a statement is chosen by this and never compared by it.) */
+  private def folded(statement: String): String = statement.toLowerCase(java.util.Locale.ROOT)
   /** Two of the names by which a statement is one of those, and by which a case tells a statement that no builder of
     * the product names: a statement that reads the registry's table is a read of the registry however it is worded,
     * and a setting in pgvector's namespace is a setting of the scan. Neither is a wording of the product's.
@@ -53,6 +60,10 @@ final class TextVectorSearchTest extends munit.FunSuite {
     * `hnsw.max_scan_tuples`, …): the extension's name, not the product's. */
   private val registry="ch_embedding_spaces"
   private val scanSettings="hnsw."
+  /** Whether a statement names the registry's table, and whether it names a setting of pgvector's namespace, in
+    * whatever letter case ([[folded]]). */
+  private def readsRegistry(statement: String): Boolean = folded(statement).contains(registry)
+  private def setsScan(statement: String): Boolean = folded(statement).contains(scanSettings)
   /** The kind of a statement that a request sent and that no builder of the product names: it is told by
     * exclusion, whatever its text, and a case says where the request sends such a statement, and how many. The
     * count of an Archive operand's visible set is one: the product builds it and sends it in one
@@ -143,7 +154,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     entries
   }
 
-  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning sends before its first leg two reads of the registry of the spaces and each setting of the index's scan once; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place between the list's two page statements and its number, one; from the first statement of a request that a builder names to the last, every statement that the request sent is counted, whatever it reads") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
+  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning sends before its first leg two reads of the registry of the spaces, then each setting of the index's scan that the product holds in its list, once and in the list's order, and then the first pass's bound; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place between the list's two page statements and its number, one; from the first statement of a request that a builder names to the last, every statement that the request sent is counted, whatever it reads") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
     (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
@@ -175,7 +186,11 @@ final class TextVectorSearchTest extends munit.FunSuite {
       type Kind=(String => Boolean,String)
       def is(built: String): String => Boolean = { val whole=PieceStatements.text(built); _==whole }
       def begins(built: String): String => Boolean = { val head=PieceStatements.text(built); _.startsWith(head) }
-      val settings: List[Kind]=CandidateSql.configureStatements.map(setting => is(setting) -> "scan")
+      // The settings of the scan that the product holds as a list: each a kind of its own, told by the list's own
+      // statement and named by its place in the list. `besides`: the kind of a setting of pgvector's namespace
+      // that the list does not hold.
+      val settings: List[Kind]=CandidateSql.configureStatements.zipWithIndex.map((setting,place) => is(setting) -> s"scan setting ${place+1} of the product's list")
+      val besides="a scan setting that the product's list does not hold"
       /** What `read` sent, each statement with its kind, in the order sent. From the first statement of the request
         * that a builder of `known` names to the last, every statement that the request sent is an entry, whatever
         * it reads: a request that sends between two of its named statements one more than the expectation holds is
@@ -191,7 +206,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
         val named=all.zipWithIndex.collect { case (statement,place) if known.exists(_._1(statement)) => place }
         all.zipWithIndex.collect { case (statement,place) if ofVectors(statement) || named.headOption.exists(from => place>=from && place<=named.last) =>
           (known++settings).collectFirst { case (told,kind) if told(statement) => kind }
-            .getOrElse(if(statement.contains(registry)) "space" else if(statement.contains(scanSettings)) "scan" else unnamed) -> statement
+            .getOrElse(if(readsRegistry(statement)) "space" else if(setsScan(statement)) besides else unnamed) -> statement
         }
       }
       /** Holds the kinds of what `read` sent, in their order. A failure shows the beginning of each statement
@@ -232,10 +247,16 @@ final class TextVectorSearchTest extends munit.FunSuite {
       //    `StoredVector.ofDescribed(c,embedding.id,…)` of IndexProfiles.semantic, one read that verifies the
       //    space's descriptor and gives the stored form of its vectors ("it sends no statement more for the
       //    form", StoredVector.ofDescribed);
-      //  - the settings of the index's scan, each once: those that the product holds as a list
-      //    (CandidateSql.configureStatements, which SearchPolicy.configure sends), and after them one more, the
-      //    first pass's bound of the entries that the scan visits, SemanticLeg.configure's own statement.
-      val first=List.fill(2)("space")++List.fill(CandidateSql.configureStatements.size+1)("scan")
+      //  - the settings of the index's scan: each statement of the list that the product holds of them
+      //    (CandidateSql.configureStatements, which SearchPolicy.configure sends), once and in the list's order;
+      //    and after them one more, the first pass's bound of the entries that the scan visits,
+      //    SemanticLeg.configure's own statement. That one sets a setting of the list once more, with the
+      //    budget's value in the place of the policy's, so its place is after the list: sent before it, the
+      //    list's value would stand. No builder gives it: it is told as a setting of pgvector's namespace that
+      //    the list does not hold (this case's budget gives the first pass a bound of its own, 1, another than
+      //    the policy's). A request that sends one of the list's settings twice and another not at all sends as
+      //    many settings, and is told.
+      val first=List.fill(2)("space")++settings.map(_._2)++List(besides)
       // A walk that came back short, then the count and the exact ranking.
       val short=List("Index","count","Exact")
       val (byMeaning,worded,wordless)=(asked("",SearchMode.Semantic,none),asked("needle",SearchMode.Hybrid,none),asked("",SearchMode.Hybrid,none))
@@ -567,7 +588,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
       }
     }
     /** The settings of the index's scan among `sent`. */
-    def scan(sent: List[String]): List[String] = sent.filter(_.contains("hnsw."))
+    def scan(sent: List[String]): List[String] = sent.filter(setsScan)
     var ofText=List.empty[String]
     text { (store,space) =>
       ofText=searched(store) { (search,recorded) =>
