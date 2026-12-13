@@ -387,31 +387,32 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
     }
   }
 
-  private def withExtentCensus(plant: (Database,UUID,Long) => Unit)
-    (use: (PostgresTransferFence,Frozen,PostgresTransferPreparation,PostgresTransferPreparation.RootBorrow) => IO[Unit]): Unit =
+  // The census of stored placement rows beside the chain. Each case below builds a product-written archive on a disk
+  // root, plants raw rows with plain SQL before the freeze (the freeze admits them: it refuses only a private tail, a
+  // pending erasure and a retired range that is not clean), publishes the preparation and runs the closure.
+  private final class Writers(val db: Database, val ext: PostgresFileWrites.External, val product: PostgresArchive,
+    val uploads: PostgresUploads, val gate: PostgresFilePlacement.Gate)
+  private final case class Census(db: Database, session: UUID, root: chronicle.storage.files.RootBinding,
+    bytes: chronicle.storage.files.DiskImmutableBytes, fence: PostgresTransferFence, frozen: Frozen,
+    prepared: PostgresTransferPreparation, borrow: PostgresTransferPreparation.RootBorrow)
+  private val nothing: (Database,UUID) => Unit = (_,_) => ()
+
+  private def withCensus(layout: RevisionLayoutPolicy)(build: Writers => UUID)(plant: (Database,UUID) => Unit)(use: Census => IO[Unit]): Unit =
     owned { f =>
       f.db.initialize()
       val archiveId = run(current(f.db).standing) match { case SourceStanding.Active(archive) => archive; case _ => fail("source not active") }
       DiskByteFixture.unbound { disk =>
         val root = disk.reserve().copy(archive=archiveId)
         disk.adopt(root)
-        val src = source()
-        val first = header(1)
-        val last = first ++ Content(List("\"append-€\""),Nil)
         val session = Using.resource(disk.open(root)) { bytes =>
           Using.resource(new Database(f.config,f.db.profiles)) { sessions =>
             val gate = new PostgresFilePlacement.Gate(sessions)
             val ext = new PostgresFileWrites.External(root,bytes)
-            val product = ext.archive(f.db,f.config,RevisionLayoutPolicy.production,RawStream.Policy.production,logstage.IzLogger(),gate)
-            val uploads = ext.uploads(f.db,f.config,UploadPolicy.production,gate)
-            val committed = product.ingest("a",request(src,0,first))
-            val opened = uploads.open("a",declaration(src,1,last,Some(first)))
-            send(uploads,"a",opened.uploadId,part(0,Content(last.lines.drop(first.lines.size),Nil)))
-            uploads.commit("a",opened.uploadId)
-            committed.sessionId
+            build(new Writers(f.db,ext,ext.archive(f.db,f.config,layout,RawStream.Policy.production,logstage.IzLogger(),gate),
+              ext.uploads(f.db,f.config,UploadPolicy.production,gate),gate))
           }
         }
-        plant(f.db,session,utf8(last.raw).size.toLong)
+        plant(f.db,session)
         val placement = Placement.Files(root)
         val fence = current(f.db,stored.copy(placement=placement))
         val frozen = run(fence.freeze(freezeRequest(placement)))
@@ -419,24 +420,240 @@ final class PostgresTransferClosureBytesTest extends munit.FunSuite {
           val borrow = PostgresTransferPreparation.RootBorrow(RootBytes(root,bytes),IO.blocking { bytes.candidates(Shard(0),None,1); () })
           withBase { base =>
             publish(f.db,f.config,fence,frozen,base,Some(borrow))
-            proven(f.db,f.config,fence,frozen,base,Some(borrow))(p => use(fence,frozen,p,borrow))
+            proven(f.db,f.config,fence,frozen,base,Some(borrow))(p => use(Census(f.db,session,root,bytes,fence,frozen,p,borrow)))
           }
         }
       }
     }
 
-  test("a named object beyond the last published tail refuses even though the preparation emits no extent for it") {
-    withExtentCensus { (db,session,length) => db.transaction { c =>
-      assertEquals(Sql.exec(c,"""INSERT INTO ch_file_objects(object_id,tail,generation,start_offset,length,sha256,proof,seal)
-        SELECT set_byte(uuid_send(gen_random_uuid()),0,get_byte(o.object_id,0)),o.tail,o.generation,?,o.length,o.sha256,o.proof,o.seal
-        FROM ch_file_segments s JOIN ch_file_objects o USING(tail) WHERE s.source=? AND s.end_offset=?
-        ORDER BY o.start_offset DESC LIMIT 1""",length,session,length),1)
-    }} { (fence,frozen,prepared,borrow) =>
-      PostgresTransferClosureBytes.check(fence,frozen,prepared,Some(borrow),wide).attempt.map { result =>
-        assertEquals(result.left.toOption.collect { case e: TransferFailure => (e.code,e.kind) },
-          Some((Refusal.ManifestMismatch,Some(Kind.FileExtent))))
+  /** A first revision, then an upload that appends one line to it: two published tails of one epoch. With `abortFirst`
+    * the same append is first staged by an attempt that is aborted, retired and erased by the product's reclaim: that
+    * leaves a retired tail whose only object is erased. */
+  private def appended(abortFirst: Boolean)(w: Writers): UUID = {
+    val src = source()
+    val first = header(1)
+    val last = first ++ Content(List("\"append-€\""),Nil)
+    val delta = Content(last.lines.drop(first.lines.size),Nil)
+    val committed = w.product.ingest("a",request(src,0,first))
+    val declared = declaration(src,1,last,Some(first))
+    if (abortFirst) {
+      val ended = w.uploads.open("a",declared).uploadId
+      send(w.uploads,"a",ended,part(0,delta))
+      w.uploads.abort("a",ended)
+      import chronicle.storage.files.{ExtentOwner,OwnerIdentity,OwnerScope}
+      val tail = w.db.transaction(c => PostgresFileRows.privateTail(c,ExtentOwner(OwnerIdentity(committed.sessionId,OwnerScope.Attempt,ended),0))).get
+      val candidate = w.db.transaction { c => w.ext.placement.retire(c,tail.owner); w.ext.placement.next(c,tail.id).get }
+      val units = new PostgresFilePlacement.EraseUnits {
+        def gate: PostgresFilePlacement.Gate = w.gate
+        def read[A](work: java.sql.Connection => A): A = w.db.transaction(work)
+        def write[A](step: PostgresFilePlacement.EraseUnit)(work: java.sql.Connection => A): A = w.db.transaction(work)
+      }
+      assertEquals(w.ext.placement.reclaim(units,candidate.id,Some(candidate.generation)),PostgresFilePlacement.ReclaimResult.Erased)
+    }
+    val opened = w.uploads.open("a",declared.copy(requestId=UUID.randomUUID()))
+    send(w.uploads,"a",opened.uploadId,part(0,delta))
+    w.uploads.commit("a",opened.uploadId)
+    committed.sessionId
+  }
+
+  /** Three files of one legacy revision: an empty one (a published tail that ended where it began) and two with bytes. */
+  private def legacy(w: Writers): UUID = {
+    val a = line("a-€"); val b = line("b")
+    w.product.ingest("a",legacyRequest(Vector(RawFile("empty.txt",sha(""),""),RawFile("a.txt",sha(a),a),RawFile("b.txt",sha(b),b)))).sessionId
+  }
+
+  private def checkClosure(c: Census): IO[Evidence] =
+    PostgresTransferClosureBytes.check(c.fence,c.frozen,c.prepared,Some(c.borrow),wide)
+  private def refusedAt(kind: Kind)(c: Census): IO[Unit] = checkClosure(c).attempt.map { result =>
+    assertEquals(result.left.toOption.collect { case e: TransferFailure => (e.code,e.kind) },Some((Refusal.ManifestMismatch,Some(kind))))
+  }
+  private def lengthOf(c: java.sql.Connection, session: UUID): Long =
+    Sql.one(c,"SELECT max(end_offset) FROM ch_file_segments WHERE source=?",session)(_.getLong(1)).get
+  /** A copy of the object that ends the file, under a fresh object id of the same shard, at another start. */
+  private def copyLast(c: java.sql.Connection, session: UUID, start: Long, erased: Boolean): Unit =
+    assertEquals(Sql.exec(c,s"""INSERT INTO ch_file_objects(object_id,tail,generation,start_offset,length,sha256,proof,seal,ticket,erased)
+      SELECT set_byte(uuid_send(gen_random_uuid()),0,get_byte(o.object_id,0)),o.tail,o.generation,?,o.length,o.sha256,
+        ${if (erased) "''::bytea" else "o.proof"},o.seal,${if (erased) "gen_random_uuid()" else "NULL"},?
+      FROM ch_file_segments s JOIN ch_file_objects o USING(tail) WHERE s.source=? AND s.end_offset=(SELECT max(end_offset) FROM ch_file_segments WHERE source=?)
+      ORDER BY o.start_offset DESC LIMIT 1""",start,erased,session,session),1)
+  /** A tail of the file's own epoch and owner under a fresh generation, with or without the segment that would name it. */
+  private def plantTail(c: java.sql.Connection, session: UUID, state: String, base: Long, frontier: Long, clean: Long, segment: Boolean): UUID = {
+    val (epoch,scope,owner,file,shard) = Sql.one(c,"""SELECT t.epoch,t.scope,t.owner_id,t.file_index,g.shard FROM ch_file_segments s
+      JOIN ch_file_tails t ON t.tail=s.tail JOIN ch_file_generations g ON g.source=t.source AND g.scope=t.scope AND g.owner_id=t.owner_id
+        AND g.file_index=t.file_index AND g.generation=t.generation
+      WHERE s.source=? ORDER BY s.start_offset DESC LIMIT 1""",session)(r =>
+      (r.getObject(1,classOf[UUID]),r.getString(2),r.getObject(3,classOf[UUID]),r.getInt(4),r.getInt(5))).get
+    val generation = UUID.randomUUID(); val tail = UUID.randomUUID()
+    Sql.exec(c,"INSERT INTO ch_file_generations(source,scope,owner_id,file_index,generation,shard) VALUES(?,?,?,?,?,?)",
+      session,scope,owner,file,generation,shard)
+    Sql.exec(c,"INSERT INTO ch_file_tails(tail,source,epoch,file_index,scope,owner_id,generation,base,frontier,clean,state) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+      tail,session,epoch,file,scope,owner,generation,base,frontier,clean,state)
+    if (segment) Sql.exec(c,"INSERT INTO ch_file_segments(source,epoch,file_index,start_offset,end_offset,tail) VALUES(?,?,?,?,?,?)",
+      session,epoch,file,base,frontier,tail)
+    tail
+  }
+  /** An object row of one byte on a planted tail: live (a named object nobody erased) or erased (acknowledged). */
+  private def plantObject(c: java.sql.Connection, tail: UUID, at: Long, erased: Boolean): Unit = {
+    val generation = Sql.one(c,"SELECT generation FROM ch_file_tails WHERE tail=?",tail)(_.getObject(1,classOf[UUID])).get
+    assertEquals(Sql.exec(c,s"""INSERT INTO ch_file_objects(object_id,tail,generation,start_offset,length,sha256,proof,seal,ticket,erased)
+      VALUES(decode(?,'hex'),?,?,?,1,decode(repeat('00',32),'hex'),${if (erased) "''::bytea" else "decode(repeat('00',32),'hex')"},
+        decode(repeat('00',32),'hex'),${if (erased) "gen_random_uuid()" else "NULL"},?)""",
+      UUID.randomUUID().toString.replace("-",""),tail,generation,at,erased),1)
+  }
+  private def firstEnd(c: java.sql.Connection, session: UUID): Long =
+    Sql.one(c,"SELECT end_offset FROM ch_file_segments WHERE source=? ORDER BY start_offset LIMIT 1",session)(_.getLong(1)).get
+
+  private val BeyondCase = "a named object beyond the last published tail refuses even though the preparation emits no extent for it"
+  private val CensusRefusals: Vector[(String,(Database,UUID) => Unit)] = Vector(
+    BeyondCase -> ((db,session) => db.transaction(c => copyLast(c,session,lengthOf(c,session),erased=false))),
+    "a named object that starts inside the span of the last extent refuses" ->
+      ((db,session) => db.transaction(c => copyLast(c,session,lengthOf(c,session) - 1,erased=false))),
+    "an erased object beyond the last published tail refuses: the freeze admits an acknowledged erasure, a published tail has none" ->
+      ((db,session) => db.transaction(c => copyLast(c,session,lengthOf(c,session),erased=true))),
+    "a segment that starts at the end of the file refuses" ->
+      ((db,session) => db.transaction { c => val end = lengthOf(c,session); plantTail(c,session,"published",end,end + 1,end,segment=true); () }),
+    "a segment inside the span of the first segment, named by no chain position, refuses" ->
+      ((db,session) => db.transaction { c => val end = firstEnd(c,session); plantTail(c,session,"published",end - 1,end,end - 1,segment=true); () }),
+    "a published tail with bytes that no segment names refuses" ->
+      ((db,session) => db.transaction { c => val end = lengthOf(c,session); plantTail(c,session,"published",end,end + 1,end,segment=false); () }),
+    "a retired tail that holds a live object refuses though its cleaning cursor is at its end" ->
+      ((db,session) => db.transaction { c => val end = lengthOf(c,session)
+        plantObject(c,plantTail(c,session,"retired",end,end + 1,end + 1,segment=false),end,erased=false) }),
+    "a retired tail whose erased objects stop short of its frontier refuses" ->
+      ((db,session) => db.transaction { c => val end = lengthOf(c,session)
+        plantObject(c,plantTail(c,session,"retired",end,end + 2,end + 2,segment=false),end,erased=true) }),
+    "a published tail that ended where it began and holds an object refuses" ->
+      ((db,session) => db.transaction { c => val end = lengthOf(c,session)
+        plantObject(c,plantTail(c,session,"published",end,end,end,segment=false),end,erased=false) }))
+
+  CensusRefusals.foreach { (name,plant) =>
+    test(name) {
+      withCensus(RevisionLayoutPolicy.production)(appended(abortFirst=false))(plant)(refusedAt(Kind.FileExtent))
+    }
+  }
+
+  private final case class Rows(segments: Long, tails: Long, objects: Long)
+  private def rowsOf(db: Database, session: UUID): Rows = db.transaction { c =>
+    def count(sql: String): Long = Sql.one(c,sql,session)(_.getLong(1)).get
+    Rows(count("SELECT count(*) FROM ch_file_segments WHERE source=?"),count("SELECT count(*) FROM ch_file_tails WHERE source=?"),
+      count("SELECT count(*) FROM ch_file_objects o JOIN ch_file_tails t ON t.tail=o.tail WHERE t.source=?"))
+  }
+  private def storedCount(db: Database, sql: String, session: UUID): Long = db.transaction(c => Sql.one(c,sql,session)(_.getLong(1)).get)
+  /** Every row the source holds is read once beside the chain; the tails of the source are read once for each file. */
+  private def assertCensus(c: Census, got: Evidence): Unit = {
+    val rows = rowsOf(c.db,c.session)
+    assertEquals((got.censusSegments,got.censusTails,got.censusObjects),(rows.segments,rows.tails * got.files,rows.objects))
+  }
+
+  private val RetiredCase = "a retired tail whose objects were all erased is a legitimate leftover; the closure enumerates its rows and accepts"
+  private val EmptyCase = "an empty published tail and the tails of the source's other files are legitimate; each file closes on its own tails"
+  private val CancelCase = "a cancellation committed before an extent's disk read lets that read happen and stops the proof at the next unit"
+
+  test(RetiredCase) {
+    withCensus(RevisionLayoutPolicy.production)(appended(abortFirst=true))(nothing) { c =>
+      assertEquals(storedCount(c.db,"SELECT count(*) FROM ch_file_tails WHERE source=? AND state='retired' AND clean=frontier AND frontier>base",c.session),1L)
+      assertEquals(storedCount(c.db,"""SELECT count(*) FROM ch_file_objects o JOIN ch_file_tails t ON t.tail=o.tail
+        WHERE t.source=? AND t.state='retired' AND o.erased AND o.ticket IS NOT NULL""",c.session),1L)
+      checkClosure(c).flatMap { got =>
+        report("census retired",got)
+        assertCensus(c,got)
+        assertEquals(got.censusTails,3L)
+        censusPlans(c)
       }
     }
+  }
+
+  test(EmptyCase) {
+    withCensus(RevisionLayoutPolicy.Legacy)(legacy)(nothing) { c =>
+      assertEquals(storedCount(c.db,"SELECT count(*) FROM ch_file_tails WHERE source=? AND state='published' AND base=frontier",c.session),1L)
+      checkClosure(c).map { got =>
+        report("census legacy",got)
+        assertEquals(got.files,3L)
+        assertCensus(c,got)
+      }
+    }
+  }
+
+  test(CancelCase) {
+    withCensus(RevisionLayoutPolicy.production)(appended(abortFirst=false))(nothing) { c =>
+      val seen = DiskByteFixture.observed(c.bytes)
+      def reads: Int = seen.operations.count(_.isInstanceOf[chronicle.storage.files.ObservedImmutableBytes.Operation.Read])
+      val readsAtCancel = new AtomicInteger(-1)
+      seen.before = {
+        case _: chronicle.storage.files.ObservedImmutableBytes.Operation.Read if readsAtCancel.get < 0 =>
+          readsAtCancel.set(reads)
+          run(c.fence.beginCancel(c.frozen.request.id))
+          ()
+        case _ => ()
+      }
+      val borrow = PostgresTransferPreparation.RootBorrow(RootBytes(c.root,seen),IO.blocking { seen.candidates(Shard(0),None,1); () })
+      PostgresTransferClosureBytes.check(c.fence,c.frozen,c.prepared,Some(borrow),wide).attempt.map { result =>
+        assertEquals(result.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.SourceChanged))
+        // the hook runs as the first disk read is recorded and before it is performed: that read followed the committed
+        // cancellation, and the next unit stopped the proof before any later extent was read
+        assertEquals((readsAtCancel.get,reads),(1,1))
+      }
+    }
+  }
+
+  /** The plans of the census statements on this fixture's own tables: an early, a late and an end-of-data seek. */
+  private def censusPlans(c: Census): IO[Unit] = c.fence.readFrozen(c.frozen) { s =>
+    val read = new PostgresFrozenTransferArchive.UnitRead(s,Kind.FileExtent,Placement.Files(c.root))
+    PostgresFrozenTransferRead.requireOrders(s,Vector(PostgresFrozenTransferArchiveFiles.Segments,PostgresFrozenTransferArchiveFiles.Tails,PostgresFrozenTransferArchiveFiles.Objects))
+    def plan(label: String, q: PostgresFrozenTransferRead.Query, index: String): Unit = {
+      val lines = Sql.rows(s.connection,"EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) " + q.sql,q.args*)(_.getString(1))
+      assert(!lines.exists(_.contains("Seq Scan")),s"$label scanned: ${lines.mkString("; ")}")
+      assert(lines.exists(_.contains(index)),s"$label did not use $index: ${lines.mkString("; ")}")
+      println(s"CLOSURE BYTES PLAN $label: " + lines.filter(l => l.contains("Scan") || l.contains("rows=")).map(_.trim).mkString(" | "))
+    }
+    def uuids(sql: String, arg: UUID) = Sql.rows(s.connection,sql,arg)(r => r.getObject(1,classOf[UUID])).toVector
+    val (epoch,file) = Sql.one(s.connection,"SELECT epoch,file_index FROM ch_file_tails WHERE source=? LIMIT 1",c.session)(r => (r.getObject(1,classOf[UUID]),r.getInt(2))).get
+    val starts = Sql.rows(s.connection,"SELECT start_offset FROM ch_file_segments WHERE source=? ORDER BY start_offset",c.session)(_.getLong(1)).toVector
+    assert(starts.size >= 2)
+    val segments = PostgresTransferClosureBytes.segmentsQuery(read,c.session,epoch,file,_)
+    plan("census segments early",segments(-1L),"ch_file_segments_pkey")
+    plan("census segments late",segments(starts(starts.size - 2)),"ch_file_segments_pkey")
+    plan("census segments eof",segments(starts.last),"ch_file_segments_pkey")
+    val tails = uuids("SELECT tail FROM ch_file_tails WHERE source=? ORDER BY tail",c.session)
+    plan("census tails early",PostgresTransferClosureBytes.tailsQuery(read,c.session,None),"ch_file_tails_source")
+    plan("census tails late",PostgresTransferClosureBytes.tailsQuery(read,c.session,Some(tails(tails.size - 2))),"ch_file_tails_source")
+    plan("census tails eof",PostgresTransferClosureBytes.tailsQuery(read,c.session,Some(tails.last)),"ch_file_tails_source")
+    val named = uuids("SELECT tail FROM ch_file_segments WHERE source=? ORDER BY start_offset",c.session)
+    plan("census tail segment early",PostgresTransferClosureBytes.tailSegmentQuery(read,named.head),"ch_file_segments_tail_key")
+    plan("census tail segment late",PostgresTransferClosureBytes.tailSegmentQuery(read,named.last),"ch_file_segments_tail_key")
+    plan("census tail segment absent",PostgresTransferClosureBytes.tailSegmentQuery(read,UUID.randomUUID()),"ch_file_segments_tail_key")
+    val objects = PostgresTransferClosureBytes.objectsQuery(read,named.head,_)
+    val last = Sql.one(s.connection,"SELECT max(start_offset) FROM ch_file_objects WHERE tail=?",named.head)(_.getLong(1)).get
+    plan("census objects early",objects(-1L),"ch_file_objects_tail_start_offset_key")
+    plan("census objects late",objects(last - 1),"ch_file_objects_tail_start_offset_key")
+    plan("census objects eof",objects(last),"ch_file_objects_tail_start_offset_key")
+  }
+
+  test("a stream holds one page at a time: twenty pages are read through and the pages held at once never exceed one") {
+    val digest = Digest(Vector.fill(32)(0.toByte))
+    val file = FileId(ArchiveOrigin.Epoch(UUID.randomUUID()),0)
+    val pages = 20
+    val grid = Vector.fill(BlockBytes)(7.toByte)
+    def cursor(n: Int) = Cursor(Kind.FileBlock,digest,CursorPosition.Keyset(Key(Kind.FileBlock,Vector(Part.Num(n.toLong)))))
+    val served = new Source {
+      def page(kind: Kind, after: Option[Cursor], bounds: Bounds): IO[Page] = IO {
+        val n = after.fold(0)(_.position match {
+          case CursorPosition.Keyset(Key(_,Vector(Part.Num(at)))) => at.toInt + 1
+          case other => fail(s"unexpected cursor $other")
+        })
+        Page(Vector(Record.FileBlock(file,n.toLong * BlockBytes,grid)),Option.when(n + 1 < pages)(cursor(n)))
+      }
+      def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO.raiseError(new IllegalStateException("no window"))
+      def requireUnchanged: IO[Unit] = IO.unit
+    }
+    val tally = new PostgresTransferClosureBytes.Tally
+    val stream = new PostgresTransferClosureBytes.Stream(served,Kind.FileBlock,wide,tally)
+    def drain(read: Int): IO[Int] = stream.next.flatMap(_.fold(IO.pure(read))(_ => drain(read + 1)))
+    assertEquals(run(drain(0)),pages)
+    assertEquals(tally.pages,pages.toLong)
+    assert(tally.peakPageFrameBytes >= BlockBytes)
+    assertEquals(tally.peakHeldFrameBytes,tally.peakPageFrameBytes)
+    assertEquals(tally.heldFrameBytes,0L)
   }
 
   test(ExtentsCase) {
