@@ -12,6 +12,9 @@ private[mongodb] final class MongoSearchAdmissionFixture(val fixture: MongoFixtu
   val runtime: MongoStore = fixture.store()
   runtime.direct.prepare()
   MongoRetrieval.initialize(runtime)
+  // A joined publication writes the pieces journal; no start ensures its collection yet (the joined start is a
+  // later unit), so this fixture does, as MongoPiecesFixture.Case does.
+  runtime.direct.ensure(MongoPiecesJournalDocs.collection.name, MongoPiecesJournalDocs.collection.indexes)
 
   def handle(config: Config): MongoStorage = handle(runtime, config, Limits.production, UnitSeam.none)
   def independent(config: Config): MongoStorage = handle(fixture.store(), config, Limits.production, UnitSeam.none)
