@@ -12,6 +12,11 @@ import Manifest.*
 import PostgresTransferFenceFixture.*
 
 final class PostgresTransferReopenedStreamedBlocksTest extends munit.FunSuite {
+  // The suite's one case plants 166 product messages (2,656 tags of 64 scalars each), prepares them in full,
+  // closes, reopens and scans both attribute streams to the end of data. It completed in 22.780 s at a host
+  // load of 62 to 70 (plant 5.3 s, prepare 16.7 s, reopen and scan 0.6 s). About three times that: 90 seconds
+  // (owner decisions Q618 and Q619 of 13 December 2026).
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(90, java.util.concurrent.TimeUnit.SECONDS)
   private val wide = Bounds.Production
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def withBase[A](use: Path => A): A = {

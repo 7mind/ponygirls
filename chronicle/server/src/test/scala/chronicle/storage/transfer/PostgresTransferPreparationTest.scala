@@ -18,6 +18,13 @@ import Manifest.*
 import PostgresTransferFenceFixture.*
 
 final class PostgresTransferPreparationTest extends munit.FunSuite {
+  // A case that this campaign added and that plants real data has its own limit, taken from its measurements
+  // (owner decision Q619 of 13 December 2026); every other case keeps munit's 30 seconds. The transform is the
+  // last, so it is the outermost: the name is set before munit reads the limit of the running case.
+  private var running = Option.empty[String]
+  override def munitTimeout: Duration = running.flatMap(PostgresTransferPreparationTest.CaseBounds.get).getOrElse(super.munitTimeout)
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("the bound of the running case", test => test.withBody { () => running = Some(test.name); try test.body() finally running = None })
   private val wide = Bounds.Production
   private val one = Bounds(1,wide.bytes)
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
@@ -71,7 +78,7 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
     }
   }
 
-  test("publication evidence and blocked windows follow the durable, independently compared prefix") {
+  test(PostgresTransferPreparationTest.PublicationEvidence) {
     import PostgresTransferPreparation.{BlockWindow, ConsumedFrontier, PageRead}
     import PostgresTransferBlockSeam.Window
     import PostgresTransferPublicationMeasurement.{control,plant}
@@ -771,4 +778,15 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
       }
     }
   }
+}
+
+object PostgresTransferPreparationTest {
+  val PublicationEvidence = "publication evidence and blocked windows follow the durable, independently compared prefix"
+  /** That case plants ten publications, prepares them and compares the durable prefix independently. It completed
+    * in 23.12 s and 26.36 s at a host load of 42 to 67 and, under this limit, in 34.41 s at a load of 56 to 74;
+    * at the default 30 seconds it was cut at a load of 75 (31.99 s) and in wave 18's verification at a load of
+    * 80 to 170 (31.94 s). The owner set 90 seconds for it (decisions Q618 and Q619: the limit of a new
+    * PostgreSQL case comes from its measurements, about three times the largest). */
+  val PublicationEvidenceBound: FiniteDuration = 90.seconds
+  val CaseBounds: Map[String, FiniteDuration] = Map(PublicationEvidence -> PublicationEvidenceBound)
 }
