@@ -21,4 +21,25 @@ final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPieces
       assertEquals(l.switch.read(orphan,None)(_.source.checkpoint()),None)
     }
   }
+  test("an exclusive restore seek skips a deep history in one session prefix") {
+    PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
+      val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      val h=HeldSearchVerifyContract.prepare(l.switch,id,8).asInstanceOf[HeldRestorePreparation.Outcome.Prepared]
+      val tail=java.util.UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
+      val db=a.asInstanceOf[PostgresArchive].db
+      db.transaction { c =>
+        val history=512
+        assertEquals(Sql.exec(c,"UPDATE ch_held_restore_preparation SET ordinal=? WHERE session_id=? AND attempt=?",history+1,id,h.row.cursor.attempt),1)
+        assertEquals(Sql.exec(c,"""INSERT INTO ch_held_restore_preparation(session_id,attempt,ordinal,epoch,version,checkpoint)
+          SELECT r.session_id,gen_random_uuid(),n,r.epoch,r.version,r.checkpoint FROM ch_held_restore_preparation r,generate_series(1,?) n
+          WHERE session_id=? AND attempt=?""",history,id,h.row.cursor.attempt),history)
+        assertEquals(Sql.exec(c,"""INSERT INTO ch_held_restore_preparation(session_id,attempt,ordinal,epoch,version,checkpoint)
+          SELECT ?,gen_random_uuid(),1,epoch,version,checkpoint FROM ch_held_restore_preparation WHERE session_id=? AND attempt=?""",tail,id,h.row.cursor.attempt),1)
+        Sql.exec(c,"ANALYZE ch_held_restore_preparation")
+        val (sql,args)=PostgresHeldFillWalk.keys(Some(id),1)
+        Sql.rows(c,"EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) "+sql,args*)(_.getString(1)).foreach(println)
+      }
+      assertEquals(l.seek(None,1),List(id)); assertEquals(l.seek(Some(id),1),List(tail)); assertEquals(l.seek(Some(tail),1),Nil)
+    }
+  }
 }
