@@ -10,6 +10,8 @@ import scala.concurrent.duration.FiniteDuration
 private[chronicle] object MongoCommandEndpoint {
   import TransferCommandBindings.{NativeRequest, ObservedTarget, observedTarget, sanitized}
 
+  private val NamespaceNotFound = 26
+
   def inspect(endpoint: MongoEndpoint, waitFor: FiniteDuration, request: NativeRequest): Resource[IO, ObservedTarget] = {
     val limits = MongoLimits.production
     val expected = request.authority.bindings
@@ -17,7 +19,7 @@ private[chronicle] object MongoCommandEndpoint {
       expected.accountKeyIdentity, expected.adoption, expected.policy, request.authority.declaration.users,
       request.authority.keyId, request.authority.defaultIndexing.enabled, request.authority.declaration.profiles)
     def inventory = IO.interruptibleMany(MongoInventory.read(endpoint, limits)).adaptError {
-      case e: MongoFailure if e.server.contains(26) => TransferFailure(Refusal.TargetChanged)
+      case e: MongoFailure if e.server.contains(NamespaceNotFound) => TransferFailure(Refusal.TargetChanged)
     }
     def identity(found: MongoInventory.Database): Option[TargetId] =
       found.runtime.flatMap(_.uuid).map(TargetId(_, endpoint.database, Backend.MongoDB))

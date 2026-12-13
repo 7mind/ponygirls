@@ -235,7 +235,9 @@ private[chronicle] object TransferCommandBindings {
   private def verifyStored(c: Connection, table: String => String, trusted: Authority): Unit = {
     def exists(query: String, args: Sql.Param*): Boolean = Sql.one(c, s"SELECT EXISTS($query)", args*)(_.getBoolean(1)).contains(true)
     // These are the external placement's authority roots, including reservations without a live source.
-    val external = exists(s"SELECT 1 FROM ONLY ${table("ch_file_sources")} UNION ALL SELECT 1 FROM ONLY ${table("ch_file_objects")}")
+    val external = exists(s"SELECT 1 FROM ONLY ${table("ch_file_sources")}") || exists(s"SELECT 1 FROM ONLY ${table("ch_file_objects")}") ||
+      exists(s"SELECT 1 FROM ONLY ${table("ch_revisions")} WHERE files_binding IS NOT NULL") ||
+      exists(s"SELECT 1 FROM ONLY ${table("ch_uploads")} WHERE files_binding IS NOT NULL")
     check(!external, Refusal.Placement)
     val users = table("ponygirls_imperative_users")
     val wrongKey = trusted.keyId match {
