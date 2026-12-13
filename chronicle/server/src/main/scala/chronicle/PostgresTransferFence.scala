@@ -356,6 +356,11 @@ private[chronicle] object PostgresTransferFence {
       controlRow(c,upgrade)
     }
     private def controlRow(c: Connection,upgrade: Boolean): State = {
+      // A catalog read does not lock the described table. Keep its layout stable through the row
+      // SELECT: in particular, a nullable text substituted for jsonb must not pass as SQL NULL.
+      try Sql.exec(c,s"LOCK TABLE ONLY ${table(Control)} IN ACCESS SHARE MODE") catch {
+        case e: SQLException if Set("42P01","42809")(e.getSQLState) => throw TransferFailure(Refusal.SourceLayout)
+      }
       val current = marked(c,PostgresLifecycle.rootReceiptVersion)
       check(upgrade || current,Refusal.SourceLayout)
       val column = Sql.one(c,"""SELECT atttypid='pg_catalog.jsonb'::pg_catalog.regtype AND NOT attnotnull
