@@ -1,0 +1,226 @@
+package chronicle
+
+import cats.effect.IO
+import cats.syntax.all.*
+import java.util.UUID
+import ponygirls.retrieval.*
+import HeldPiecesWork.Subject
+import PiecesPreparationJournal.{Attempt,Key,Origin,Receipt,State}
+
+/** Dark pieces-only walk. A pass has no side queue: finish (or report a continuation for)
+  * one bounded turn before seeking the next key. Another process can start at the beginning;
+  * only Chronicle's journals and the independently read index point decide where it resumes. */
+private[chronicle] object HeldFillWalk {
+  enum Result {
+    case OrdinaryCurrent, RestoredCurrent, Installed, NoPublication, Detached
+    case HeldOmission(reason: HeldPiecesProof.Reason)
+    case OrdinaryOmission(reason: PiecesPreparationJournal.Reason)
+    case OrdinaryHold(why: PiecesFill.Hold)
+    case Unreadable(key: Key)
+    case MoreWork, Busy, Moved, ConflictingPoint
+  }
+  trait Lane {
+    def seek(after: Option[UUID],limit: Int): List[UUID]
+    def reading: HeldSearchVerify.Lane
+    def switch: HeldRestoreSwitch.Lane
+    def reconciliation: HeldOmissionReconcile.Lane
+    def ordinary(id: UUID): PiecesFill.Outcome
+    def cleanup(id: UUID,seen: Seen): Unit
+    def detach(row: SearchFill.Source): Unit
+  }
+  final case class Seen(row: Option[SearchFill.Source],point: PiecesSwitch.IndexPoint,proof: Option[HeldPiecesWork.Row],restore: Option[HeldRestoreJournal.Row])
+  private enum Action {
+    case End(result: Result)
+    case Reconcile(key: Key)
+    case Prepare, Tombstone
+  }
+  private final case class Decision(seen: Seen,cleanup: Boolean,action: Action)
+  private def check(ok: Boolean): Unit = if(!ok) throw DomainError("held-walk-conflict","inconsistent held work")
+
+  private def bound(a: Attempt,b: HeldPiecesProof.Binding): Boolean = {
+    val s=b.source; val x=a.binding
+    a.key==Key(s.session,s.generation) && s.owner==x.owner && s.revision==x.revision && s.revisionBinding==x.revisionBinding &&
+      x.profile==b.profile.profile && x.count==b.count && (x.origin!=Origin.PublishedFill || x.pointer.contains(s.generation))
+  }
+  private def recorded(a: Attempt,b: HeldPiecesProof.Binding,pin: ManifestPin): Boolean = {
+    val id=b.source.session.toString
+    a.state==State.Sealed && bound(a,b) && a.version.contains(pin.version) && a.binding.indexed.exists(x =>
+      x.incarnation.live && x.form==b.form && a.appended==StageProgress(b.count,x.digest) &&
+        a.stage.contains(StageToken(SessionProjection.piecesNamespace,id,x.incarnation,pin.version,pin.id)))
+  }
+  private def decision(l: Lane,id: UUID): Decision = l.reading.read(HeldSearchVerify.Step.Header) { at =>
+    val row=at.source(id); val g=row.filterNot(_.tombstone).flatMap(_.published)
+    val pt=PiecesSwitch.point(at.index,id.toString)
+    at.borrow(id) { (source,journal) =>
+      val restore=journal.current; val proof=source.checkpoint(); val s=source.subject()
+      val ready=s match {case Subject.Ready(b,_,_) => Some(b); case _ => None}
+      val seen=Seen(row,pt,proof,restore)
+      val pending=restore.filter(r => r.receipt.isEmpty && r.phase!=HeldRestoreJournal.Phase.ContentChanged)
+      val installed=restore.filter(r => r.receipt.nonEmpty && g.contains(r.seal.binding.source.generation))
+      // A receipt's pre-install proof is intentionally historical: its fence no longer matches
+      // the live head. Never turn its obsolete fingerprint into a cleanup request.
+      val obsoleteProof=proof.exists(p => !restore.exists(r => r.receipt.nonEmpty && r.cursor.attempt==p.cursor.attempt) && (s match {
+        case Subject.Ready(b,meta,layout) => p.generation!=b.source.generation || p.basis!=HeldPiecesWork.fingerprint(b,meta)+layout
+        case Subject.Bad(gen,why) => p.generation!=gen || !p.omission.contains(why) || p.basis!=why.toString
+        case _ => true
+      }))
+      val clean=pending.exists(r => !ready.contains(r.seal.binding)) || obsoleteProof
+      val action=g match {
+        case None if row.exists(_.tombstone) && pt.life.live => Action.Tombstone
+        case None => Action.End(if(pt.head.isEmpty) Result.NoPublication else Result.ConflictingPoint)
+        case Some(generation) =>
+          val key=Key(id,generation); val ordinary=at.ordinary(key)
+          // Claimed drafts are never converted into jobless work, including a sealed draft with no receipt.
+          val receipt=ordinary.reverseIterator.find(_.receipt.nonEmpty)
+          (installed,receipt.flatMap(a => a.receipt.map(a -> _))) match {
+            case (Some(r),old) if pt.head.nonEmpty =>
+              val b=ready.getOrElse(throw DomainError("held-walk-conflict","unreadable restored publication"))
+              check(b.source.session==id && b.source.generation==generation && old.forall {
+                case (a,Receipt.Installed(pin)) => recorded(a,b,pin) && a.binding.indexed.exists(_.incarnation.epoch<pt.life.epoch)
+                case _ => false
+              })
+              val v=r.receipt.get
+              check(v.token.stage.id==v.head.pin.id && v.binding.fence.incarnation==pt.life)
+              ManifestPublicationAuthority.restored(ManifestPublicationAuthority.Live(b.source,b.profile,b.form,b.count),pt.life,pt.head.get,journal,at.index)
+              Action.End(Result.RestoredCurrent)
+            case (Some(_),_) => Action.End(Result.ConflictingPoint)
+            case (_,Some((_,_: Receipt.NotIndexed))) => Action.Reconcile(key)
+            case (_,Some((a,Receipt.Installed(pin)))) =>
+              val valid=ready.exists(b => b.source.session==id && b.source.generation==generation && recorded(a,b,pin))
+              if(valid && pt.head.exists(_.pin==pin) && a.binding.indexed.exists(_.incarnation==pt.life) &&
+                  at.index.stageStatus(a.stage.get)==StageStatus(a.appended,Some(SealProgress(a.checked,true)),Some(pin))) Action.End(Result.OrdinaryCurrent)
+              else if(valid && pt.head.isEmpty && a.binding.indexed.exists(_.incarnation.epoch<pt.life.epoch)) Action.Prepare
+              else Action.End(Result.ConflictingPoint)
+            case _ if pt.head.nonEmpty => Action.End(Result.ConflictingPoint)
+            case _ if ordinary.exists(a => a.open && a.binding.origin!=Origin.PublishedFill) => Action.End(Result.Moved)
+            case _ => Action.Prepare
+          }
+      }
+      Decision(seen,clean,action)
+    }
+  }
+
+  /** Called after taking the existing preparation guards. The store rereads the source row and
+    * physical checkpoint at that point. No purge here; an epoch change already fenced the token. */
+  def retire(id: UUID,seen: Seen,live: Option[SearchFill.Source],s: HeldRestoreWork.Scope): Unit = {
+    if(live!=seen.row || PiecesSwitch.point(s.index,id.toString)!=seen.point || s.source.checkpoint()!=seen.proof || s.journal.current!=seen.restore)
+      PublicationPieces.stale()
+    val sub=s.source.subject()
+    val staleRow=seen.restore.filter(r => r.receipt.isEmpty && r.phase!=HeldRestoreJournal.Phase.ContentChanged && !(sub match {
+      case Subject.Ready(b,_,_) => b==r.seal.binding
+      case _ => false
+    }))
+    staleRow.foreach { r =>
+      val t=r.effective.target; val b=r.seal.binding
+      check(r.cursor.session==id && r.cursor.attempt==r.seal.attempt && b.source.session==id && b.fence.incarnation==t.incarnation &&
+        r.effective==r.seal.request.copy(target=r.seal.request.target.copy(replaces=t.replaces)) &&
+        t.source==id.toString && t.description==DescriptionToken(SessionProjection.piecesNamespace,id.toString,t.incarnation,s"held/${r.cursor.attempt}/${r.seal.pairs.digest}") &&
+        r.description.forall(_==t.description) && r.stage.forall(_ => r.description.nonEmpty))
+      if(t.incarnation==seen.point.life) {
+        // A missing/unpublished PG source has no preparation source lock. Only the tombstone
+        // authority can detach a live incarnation; do not retire anything under this observation.
+        if(!s.hasSourceLock || live.forall(x => x.tombstone || x.published.isEmpty)) PublicationPieces.stale()
+        r.stage match {
+          case Some(restore) =>
+            val token=restore.stage
+            check(token==StageToken(t.description.namespace,t.source,t.incarnation,t.version,token.id) &&
+              s.journal.anchor(t.incarnation,t.version).contains(token) && !seen.point.head.exists(_.pin==ManifestPin(t.version,token.id)))
+            // Port refuses installed or pinned stages under its own guard; collected is idempotent.
+            s.index.abandonStage(token)
+          case None => r.description.foreach(s.index.abandonDescription) // refuses an assigned description
+        }
+      }
+    }
+    seen.proof.foreach { p =>
+      val belongs=seen.restore.exists(r => r.cursor.attempt==p.cursor.attempt && r.receipt.nonEmpty)
+      val current=sub match {
+        case Subject.Ready(b,fixed,layout) => p.generation==b.source.generation && p.basis==HeldPiecesWork.fingerprint(b,fixed)+layout
+        case Subject.Bad(g,why) => p.generation==g && p.omission.contains(why) && p.basis==why.toString
+        case _ => false
+      }
+      if(!belongs && !current) s.source.erase()
+    }
+  }
+
+  private def settle(l: Lane,key: Key): Result = l.reconciliation.settle(key) match {
+    case HeldOmissionReconcile.Outcome.Settled(_,why,_,_) => Result.OrdinaryOmission(why)
+    case HeldOmissionReconcile.Outcome.StalePublication => Result.Unreadable(key)
+    case HeldOmissionReconcile.Outcome.ConflictingPoint => Result.ConflictingPoint
+  }
+  private def confirm(l: Lane,id: UUID,expected: Result,result: Result): Result = decision(l,id).action match {
+    case Action.End(`expected`) => result
+    case Action.End(Result.ConflictingPoint) => Result.ConflictingPoint
+    case _ => Result.Moved
+  }
+  private def turn(l: Lane,id: UUID,steps: Int): Result = {
+    val d=decision(l,id)
+    if(d.action==Action.Tombstone) { l.detach(d.seen.row.get); return Result.Detached }
+    if(d.cleanup) l.cleanup(id,d.seen)
+    d.action match {
+      case Action.End(result) => result
+      case Action.Reconcile(k) => settle(l,k)
+      case Action.Tombstone => throw new IllegalStateException
+      case Action.Prepare =>
+        val writer=new HeldRestoreWriter(l.switch.preparation)
+        import HeldRestorePreparation.Outcome as O
+        var out=writer.open(id); var left=steps
+        while(out.isInstanceOf[O.More] && left>0) {out=writer.advance(out.asInstanceOf[O.More].cursor,128); left-=1}
+        out match {
+          case p: O.Prepared => new HeldRestoreSwitch(l.switch).install(p); confirm(l,id,Result.RestoredCurrent,Result.Installed)
+          case O.Reconcile(k) => settle(l,k)
+          case O.SameSpace => l.ordinary(id) match {
+            case PiecesFill.Outcome.Installed => confirm(l,id,Result.OrdinaryCurrent,Result.Installed)
+            case PiecesFill.Outcome.AlreadyInstalled => confirm(l,id,Result.OrdinaryCurrent,Result.OrdinaryCurrent)
+            case PiecesFill.Outcome.NotIndexed(_) => d.seen.row.flatMap(_.published).fold(Result.Moved)(g => settle(l,Key(id,g)))
+            case PiecesFill.Outcome.Held(why) => Result.OrdinaryHold(why)
+            case _ => Result.Moved
+          }
+          case O.Omitted(_,g,why) => recordOmission(l,id,g,why)
+          case O.Absent | O.Stale => Result.Moved
+          case O.Occupied => Result.ConflictingPoint
+          case _: O.Rejected => Result.Moved
+          case _: O.More => Result.MoreWork
+        }
+    }
+  }
+  // open can refuse a bad header before it enters the proof producer. Persist the exact
+  // omission under the ordinary preparation admission, never an old reason at a moved point.
+  private def recordOmission(l: Lane,id: UUID,g: UUID,why: HeldPiecesProof.Reason): Result = {
+    val p=new HeldPiecesProducer(new HeldPiecesWork.Store {
+      def unit[A](session: UUID,writing: Boolean)(work: HeldPiecesWork.View => A): A = l.switch.preparation.unit(session,writing) { s =>
+        if(!s.hasSourceLock || s.index.manifestHead(id.toString).nonEmpty || s.ordinary(Key(id,g)).exists(_.receipt.nonEmpty)) PublicationPieces.stale()
+        s.source.subject() match {
+          case Subject.Bad(`g`,`why`) => ()
+          case Subject.Ready(b,_,_) if b.source.generation==g && s.source.checkpoint().exists(_.omission.contains(why)) => ()
+          case _ => PublicationPieces.stale()
+        }
+        work(s.source)
+      }
+    })
+    p.open(id) match {
+      case HeldPiecesProof.Outcome.Omitted(`id`,`g`,`why`) => Result.HeldOmission(why)
+      case _ => Result.Moved
+    }
+  }
+  def run(l: Lane,pageSize: Int,steps: Int,revisits: Int)(report: (UUID,Result) => Unit): IO[Boolean] = {
+    require(pageSize>0 && pageSize<=128 && steps>0 && revisits>=0)
+    def one(id: UUID,left: Int): IO[Result] = IO.interruptible(turn(l,id,steps)).recover {
+      case _: HeldSearchVerify.InconsistentJournal => Result.ConflictingPoint
+      case e: DomainError if Set("projection","held-walk-conflict","conflict")(e.code) => Result.ConflictingPoint
+      case e: RetrievalError if Set("conflict","stale-claim")(e.code) && e.getSuppressed.isEmpty => Result.ConflictingPoint
+      case e: DomainError if e.code=="stale-publication" && e.getSuppressed.isEmpty => Result.Moved
+      case e if SearchFillWalk.piecesBusy(e) => Result.Busy
+    }.flatMap { r => if(left>0 && (r==Result.Moved || r==Result.Busy || r==Result.MoreWork || r.isInstanceOf[Result.Unreadable])) IO.defer(one(id,left-1)) else IO.pure(r) }
+    def page(after: Option[UUID],complete: Boolean): IO[Boolean] = IO.blocking(l.seek(after,pageSize)).flatMap { ids =>
+      val keys=after.toList++ids
+      if(ids.size>pageSize || keys.zip(keys.drop(1)).exists((x,y) => x.toString>=y.toString)) IO.raiseError(DomainError("non-advancing-seek","held fill directory did not advance"))
+      else ids.foldLeftM(complete) { (done,id) => one(id,revisits).flatMap { r => IO {
+        report(id,r); done && (r match {
+          case Result.Busy | Result.Moved | Result.MoreWork | Result.ConflictingPoint | _: Result.Unreadable => false
+          case _ => true
+        })
+      }}}.flatMap(ok => ids.lastOption.fold(IO.pure(ok))(k => IO.defer(page(Some(k),ok))))
+    }
+    page(None,true)
+  }
+}
