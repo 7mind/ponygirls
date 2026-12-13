@@ -19,6 +19,7 @@ private object ReverseFixture {
   final class Keys(index: ClickHouseRetrieval, view: ReadView) extends ManifestState(index, view) {
     def sourceKey(source: String): String = key(source)
     def range(t: StageToken, first: Int): String = rangeKey(t, first)
+    def stage(t: StageToken): String = stageKey(t)
     def description(t: DescriptionToken): String = descriptionKey(t)
     def version(t: StageToken): String = versionKey(t.source, t.incarnation, t.version)
   }
@@ -83,6 +84,32 @@ final class ClickHouseManifestReverseSuite extends ServerSuite {
       local.raw { view =>
         main.on(view).createIncarnation("overlay", Incarnation.Initial)(true)
         assertEquals(pageLives(view, main, None, 8, MaxPageBytes).rows.map(_.source).toSet, Set(installed, headless, removed, "overlay"))
+      }
+    }}.unsafeRunSync()
+  }
+
+  store.test("reverse reads refuse the same incompatible namespace binding as serving reads") { db =>
+    val main = index("incompatible-binding")
+    val source = "session"
+    engine(db, main).use { eng => IO.blocking {
+      val local = new Store(eng, main)
+      assertEquals(local.read(pageLives(_, main, None, 1, MaxPageBytes)).rows, Vector.empty)
+      val life = local.create(source)
+      val (_, pin) = local.install(source, life, "installed", Vector.empty)
+      local.begin(source, life, "preparing", Vector.empty)
+      local.raw { view =>
+        def refuses(): Unit = {
+          val serving = intercept[RetrievalError](main.reads(view).incarnation(source))
+          assertEquals(serving.code, "config")
+          assertEquals(intercept[RetrievalError](pageLives(view, main, None, 1, MaxPageBytes)).code, serving.code)
+          assertEquals(intercept[RetrievalError](probeRangeEnd(view, main, source, life, pin)).code, serving.code)
+          assertEquals(intercept[RetrievalError](openStage(view, main, source, life, "preparing")).code, serving.code)
+        }
+        val rule = view.get(Names.Rule, main.namespaceKey).get
+        view.put(rule.copy(body = "incompatible"))
+        refuses()
+        view.delete(rule.kind, rule.key)
+        refuses()
       }
     }}.unsafeRunSync()
   }
@@ -195,6 +222,53 @@ final class ClickHouseManifestReverseSuite extends ServerSuite {
     }}.unsafeRunSync()
   }
 
+  store.test("a planted installed flag cannot hide a still-live uninstalled attempt") { db =>
+    val main = index("installed-flag")
+    val source = "session"
+    val version = "attempt"
+    engine(db, main).use { eng => IO.blocking {
+      val local = new Store(eng, main)
+      val life = local.create(source)
+      val (token, _, _) = local.begin(source, life, version, Vector.empty)
+      assertEquals(local.read(main.reads(_).manifestHead(source)), None)
+      local.raw { view =>
+        val row = view.get(Version, new Keys(main, view).version(token)).get
+        view.put(row.copy(body = Bodies.parse(row).deepMerge(Json.obj("installed" -> true.asJson)).noSpaces))
+      }
+      refusal(UnavailableReason.Incomplete)(local.read(openStage(_, main, source, life, version)))
+    }}.unsafeRunSync()
+  }
+
+  store.test("a planted installed latest id cannot contradict the current head of that version") { db =>
+    val main = index("installed-latest")
+    val source = "session"
+    val version = "installed"
+    engine(db, main).use { eng => IO.blocking {
+      val local = new Store(eng, main)
+      val life = local.create(source)
+      val (token, pin) = local.install(source, life, version, Vector.empty)
+      val original = local.raw { view =>
+        val row = view.get(Version, new Keys(main, view).version(token)).get
+        val other = token.copy(id = "nonmatching-id")
+        view.put(row.copy(body = Bodies.parse(row).deepMerge(Json.obj("latest" -> other.asJson)).noSpaces))
+        row
+      }
+      def recover = local.read(openStage(_, main, source, life, version))
+      assertEquals(local.read(main.reads(_).manifestHead(source)).map(_.pin), Some(pin))
+      refusal(UnavailableReason.Incomplete)(recover)
+      local.raw(_.put(original))
+      local.install(source, life, "replacement", Vector.empty)
+      assertEquals(recover, None)
+      def oldStage = local.read(view => view.get(Stage, new Keys(main, view).stage(token)))
+      assert(oldStage.nonEmpty)
+      val checkpoint = local.read(main.reads(_).collectionCheckpoint)
+      val collection = Iterator.iterate(local.write(_.collectManifest(checkpoint)))(step => local.write(_.collectManifest(step.next)))
+      assert(collection.take(8).exists(step => !step.progressed))
+      assertEquals(oldStage, None)
+      assertEquals(recover, None)
+    }}.unsafeRunSync()
+  }
+
   store.test("a priced life cut keeps the next row and an unanswerable first row refuses without mutation") { db =>
     val main = index("priced")
     engine(db, main).use { eng => IO.blocking {
@@ -241,6 +315,7 @@ object MeasureManifestReverse {
       Engines.over(db, Engines.Units, meter).use { eng => IO.blocking {
         val local = new Store(eng, measured)
         def plant(index: ClickHouseRetrieval, sources: Iterable[String], epoch: Long): Unit = local.raw { view =>
+          if (epoch == 0L) index.on(view).createIncarnation(sources.head, Incarnation.Initial)(true)
           val keys = new Keys(index, view)
           sources.foreach(source => view.put(Row(ManifestRows.Life, keys.sourceKey(source), "", Columns.empty.copy(n1 = epoch, n2 = 1L))))
         }

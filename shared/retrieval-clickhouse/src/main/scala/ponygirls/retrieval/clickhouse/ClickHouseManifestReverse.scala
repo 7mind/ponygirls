@@ -1,7 +1,7 @@
 package ponygirls.retrieval.clickhouse
 
 import io.circe.Decoder
-import ponygirls.clickhouse.{ClickHouseFailure, Columns, Parameter, ReadLimits, ReadView, Row, SnapshotQuery, SnapshotTable}
+import ponygirls.clickhouse.{ClickHouseFailure, Columns, Parameter, ReadLimits, ReadView, Record, Row, SnapshotQuery, SnapshotTable}
 import ponygirls.retrieval.*
 import scala.util.control.NonFatal
 
@@ -28,6 +28,8 @@ object ClickHouseManifestReverse {
   private val MaxMemoryBytes = 96L * 1024 * 1024
   private val ArrayItemFraming = 16L
   private val ReadLimitCodes = Set(158, 241, 307) // TOO_MANY_ROWS, MEMORY_LIMIT_EXCEEDED, TOO_MANY_BYTES
+  private val ReadGuard = s"SETTINGS max_threads=1, max_rows_to_read=$MaxPhysicalRows, max_bytes_to_read=$MaxPhysicalBytes, " +
+    s"max_memory_usage=$MaxMemoryBytes, read_overflow_mode='throw'"
 
   /** Strict seek in native key order, not source text order. `next` is present only if there is another row. */
   def pageLives(view: ReadView, index: ClickHouseRetrieval, after: Option[LifeCursor], rowLimit: Int, nativeBytes: Long): LifePage =
@@ -44,29 +46,32 @@ object ClickHouseManifestReverse {
 
   private final case class RowsPage(rows: Vector[Row], more: Boolean, used: Long)
 
+  private def select[A](view: ReadView, query: SnapshotQuery)(decode: Record => A): Vector[A] = bounded {
+    requireRoom(view.maxAnswerBytes >= BlockRowOverhead)
+    try view.select(query.copy(text = s"${query.text} $ReadGuard"))(decode)
+    catch { case e: ClickHouseFailure if e.exception.exists(ReadLimitCodes.contains) => capacity() }
+  }
+
   private def readRows(view: ReadView, kind: String, prefix: String, predicate: String, params: List[(String, Parameter)],
-    limit: Int, nativeBytes: Long): RowsPage = bounded {
+    limit: Int, nativeBytes: Long): RowsPage = {
     // Leave room for one small continuation marker. Rows beyond either cut never send their variable columns.
     val budget = nativeBytes.min(ReadLimits.of(view.maxAnswerBytes).answerBytes)
-    requireRoom(view.maxAnswerBytes >= BlockRowOverhead)
     val weight = s"$BlockRowOverhead + ${kind.length} + length(key) + length(body) + length(s1) + length(s2) + " +
       s"arraySum(arrayMap(x -> length(x) + $ArrayItemFraming, a1)) + arraySum(arrayMap(x -> length(x) + $ArrayItemFraming, a2))"
     val fits = s"pos <= $limit AND used <= {budget:UInt64}"
-    val settings = s"SETTINGS max_threads=1, max_rows_to_read=$MaxPhysicalRows, max_bytes_to_read=$MaxPhysicalBytes, " +
-      s"max_memory_usage=$MaxMemoryBytes, read_overflow_mode='throw'"
     val sql = s"""SELECT toUInt8($fits) AS included, used,
       |  if(included, key, '') AS address, if(included, body, '') AS document,
       |  if(included, s1, '') AS text1, if(included, s2, '') AS text2,
       |  n1, n2, t1, if(included, a1, []) AS texts1, if(included, a2, []) AS texts2
       |FROM (SELECT *, row_number() OVER (ORDER BY key) AS pos, sum(weight) OVER (ORDER BY key ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS used
       |  FROM (SELECT *, $weight AS weight FROM facts $predicate ORDER BY key LIMIT ${limit + 1}))
-      |WHERE pos = 1 OR used - weight <= {budget:UInt64} ORDER BY pos $settings""".stripMargin
+      |WHERE pos = 1 OR used - weight <= {budget:UInt64} ORDER BY pos""".stripMargin
     val query = SnapshotQuery(sql, List(SnapshotTable("facts", kind, prefix)), ("budget" -> Parameter.Whole(budget)) :: params)
-    val found = try view.select(query) { r =>
+    val found = select(view, query) { r =>
       val row = Option.when(r.whole("included") == 1L)(Row(kind, r.text("address"), r.text("document"),
         Columns(r.text("text1"), r.text("text2"), r.whole("n1"), r.whole("n2"), r.whole("t1"), r.texts("texts1"), r.texts("texts2"))))
       row -> r.whole("used")
-    } catch { case e: ClickHouseFailure if e.exception.exists(ReadLimitCodes.contains) => capacity() }
+    }
     val rows = found.collect { case (Some(row), used) => row -> used }
     requireRoom(found.isEmpty || rows.nonEmpty)
     RowsPage(rows.map(_._1), found.size > rows.size, rows.lastOption.fold(0L)(_._2))
@@ -81,6 +86,25 @@ object ClickHouseManifestReverse {
 
   private final class Reverse(index: ClickHouseRetrieval, view: ReadView) extends ManifestState(index, view) {
     check(index.manifest, "config", "reverse evidence requires a Manifest namespace")
+    checkBinding()
+
+    private def checkBinding(): Unit = {
+      val statements = index.statements
+      def absent(query: SnapshotQuery): Boolean = select(view, query)(_.whole("found")) match {
+        case Vector(0L) => true
+        case Vector(1L) => false
+        case _ => incomplete()
+      }
+      select(view, statements.ruleBinding)(_.whole("compatible")) match {
+        case Vector(1L) => ()
+        case Vector(0L) => check(false, "config", "incompatible Manifest lexical rule or layout")
+        case Vector() =>
+          // Like the serving view, allow an unbound empty namespace, not one with old layout or unmarked data.
+          check(absent(statements.hasLayout), "config", ClickHouseRetrieval.OtherLayout)
+          check(absent(statements.hasUnmarkedData), "config", "Manifest namespace has data without a lexical binding")
+        case _ => incomplete()
+      }
+    }
 
     private def point(kind: String, address: String): Option[Row] =
       readRows(view, kind, address, "WHERE key = {address:String}", List("address" -> Parameter.Text(address)), 1, ControlBytes).rows.headOption
@@ -152,13 +176,24 @@ object ClickHouseManifestReverse {
       point(Version, versionKey(source, life, version)).flatMap { named =>
         val t = field[StageToken](named, "latest")
         evidence(matches(t, source, life, version))
-        if (field[Boolean](named, "installed")) None
-        else {
-          // Collection can remove an abandoned attempt but leave Version.latest. A dangling link cannot prove why.
-          val stage = point(Stage, stageKey(t)).getOrElse(incomplete())
+        val markedInstalled = field[Boolean](named, "installed")
+        val current = point(Head, key(source)).map(r => r -> field[ManifestHead](r, "head")).filter(_._2.pin.version == version)
+        current.foreach { (row, head) =>
+          evidence(markedInstalled && head.pin.id == t.id && field[StageToken](row, "token") == t)
+        }
+        val attempt = point(Stage, stageKey(t))
+        val active = attempt.filter { stage =>
           evidence(field[StageToken](stage, "token") == t && (stage.columns.n1 == 0L || isRetired(stage)))
-          if (isRetired(stage)) None
-          else {
+          !isRetired(stage)
+        }
+        if (markedInstalled) {
+          // A superseded install can be retired or collected. A live attempt needs the matching installed head.
+          evidence(active.nonEmpty == current.nonEmpty && active.forall(field[Boolean](_, "sealed")))
+          None
+        } else {
+          // Collection can remove an abandoned attempt but leave Version.latest. A dangling link cannot prove why.
+          evidence(attempt.nonEmpty)
+          active.map { stage =>
             val spec = field[StageSpec](stage, "spec")
             val d = spec.description
             evidence(spec.source == source && spec.incarnation == life && spec.version == version &&
@@ -169,8 +204,7 @@ object ClickHouseManifestReverse {
             evidence(description.columns.n1 == 0L && field[Option[StageToken]](description, "assigned").contains(t) &&
               bound.source == source && bound.incarnation == life && bound.request == d.request &&
               bound.target == DescriptionTarget.Install(version, spec.expected, spec.owners) && validRowIdentity(revision))
-            evidence(!point(Head, key(source)).exists(row => field[ManifestHead](row, "head").pin == ManifestPin(version, t.id)))
-            Some(OpenStage(t, revision))
+            OpenStage(t, revision)
           }
         }
       }
