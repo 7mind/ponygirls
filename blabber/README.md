@@ -224,11 +224,11 @@ from the consistent pre-upgrade backup, accounting for intervening writes; never
 
 The stopped source needs a complete pre-fence or fenced service ledger, current account tables, and a complete
 checksummed backlog, Manifest ANN or registered Direct ANN retrieval layout. The transfer does not upgrade the source.
-Provision a dedicated, empty
-ClickHouse database or MongoDB database on a replica set. **Do not run `migrate` or `serve` on the target first.** Make a transfer
-configuration containing the PostgreSQL `database` section and the destination's `clickhouse` or `mongodb` section;
-select that destination using `storage`. Keep the account configuration, its credential files and any keys needed
-to decrypt existing accounts. Use the same binary, endpoints and configuration when resuming.
+Provision a dedicated, empty ClickHouse database or MongoDB database on a replica set. **Do not run `migrate` or
+`serve` on the target first.** Make a transfer configuration containing the PostgreSQL `database` section and the
+destination's `clickhouse` or `mongodb` section; select that destination using `storage`. Keep the account
+configuration, its credential files and any keys needed to decrypt existing accounts. Keep the same endpoints and
+configuration when resuming. This tool can finish an interrupted transfer of either supported service history.
 
 ```sh
 blabber-server check-config /runtime/transfer.json
