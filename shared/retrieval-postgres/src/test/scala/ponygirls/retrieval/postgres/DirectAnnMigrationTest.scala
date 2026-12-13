@@ -440,6 +440,32 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
     }
   }}
 
+  test("retirement refuses a later graph whose options change after enumeration") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val second=DirectAnnFixture.Window.profile
+      val firstName=s"${s.schema}.${graphName(legacyDim)}"
+      val secondName=s"${s.schema}.${graphName(second.space.dimensions)}"
+      val hook=s"${s.schema}_after_drop"
+      s.tx { c =>
+        LegacyCutoverCorpus.registerProfile(c,key("unused"),second)
+        exec(c,s"""CREATE FUNCTION $hook() RETURNS event_trigger LANGUAGE plpgsql AS $$$$ BEGIN
+          IF TG_TAG='DROP INDEX' AND to_regclass('$firstName') IS NULL AND to_regclass('$secondName') IS NOT NULL THEN
+            ALTER INDEX $secondName SET (m=8);
+          END IF;
+        END $$$$""")
+        exec(c,s"CREATE EVENT TRIGGER $hook ON ddl_command_end EXECUTE FUNCTION $hook()")
+      }
+      try {
+        val prior=snapshot(s); val catalog=s.tx(c => graphCatalog(c,s.schema))
+        config(s.upgrade())
+        assertEquals(snapshot(s),prior); assertEquals(s.tx(c => graphCatalog(c,s.schema)),catalog)
+      } finally s.tx(c => exec(c,s"DROP EVENT TRIGGER $hook"))
+      s.upgrade()
+      assert(!s.tx(c => graphCatalog(c,s.schema)).exists(r => Set(graphName(legacyDim),graphName(second.space.dimensions))(r(1))))
+    }
+  }
+
   test("an active concurrent builder blocks retirement; its abandoned authenticated index is recoverable") {
     withPredecessor { s =>
       s.plantMixed()
