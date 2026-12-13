@@ -17,7 +17,8 @@ private[clickhouse] object ClickHouseTransferPublicationCoreImportRead {
     val bytes = ponygirls.clickhouse.ReadLimits.of(view.maxAnswerBytes).answerBytes
     val revision = local(k)(RevRow.value(row(RevRow.kind, RevRow.key(s.id, g.revision), bytes)))
     val request = ClickHouseTransferSources.request(s.id, s.key, revision, ClickHouseTransferArchiveImportPlan.limits)
-    val expected = ClickHouseTransferPublicationCoreImportRows.publish(s.owner, g, request)
+    val pointer = s.published.getOrElse(throw TransferFailure(Refusal.MissingLink, Some(k.kind), Some(rangeOf(k))))
+    val expected = ClickHouseTransferPublicationCoreImportRows.publish(s.owner, g, pointer, request, Vector.empty)
     val scope = row(PubRow.kind, expected.head.key, bytes)
     local(k) {
       val held = PubRow.value(scope)

@@ -3,6 +3,7 @@ package chronicle.storage.clickhouse
 import cats.Eval
 import cats.effect.IO
 import cats.syntax.all.*
+import chronicle.api.IngestRequest
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.ImportClosure.{BlockObligation, FamilyOrder}
@@ -88,9 +89,34 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
     r.run.flatMap(_ => j)
   }
 
+  private def flatTags(in: StageView, id: UUID)(observe: Record => Unit): Vector[String] = {
+    val prefix = Vector(Part.Id(id))
+    val limit = ClickHouseTransferPublicationTagsFacts.GroupRows
+    val rows = walk(in, Logical.PublicationTag, prefix).take(limit + 1).map { r =>
+      observe(r)
+      r match {
+        case t: Record.PublicationTag if t.generation == id => t.tag
+        case _ => throw TransferFailure(Refusal.InvalidRecord, Some(r.kind), Some(rangeOf(key(r))))
+      }
+    }.toVector
+    need(rows.size <= limit, Key(Logical.PublicationTag, prefix), Refusal.Limit)
+    rows
+  }
+
+  private def projection(k: Key, owner: String, g: StoredGeneration, ptr: PublishedGeneration, request: IngestRequest)
+    (tags: => Vector[String]): Vector[Row] = {
+    val rows = publish(owner, g, ptr, request, if (g.flat) tags else Vector.empty)
+    if (g.flat) {
+      val max = ClickHouseTransferPublicationTagsFacts.GroupBytes.min(ClickHouseTransferPublicationTagsRead.answerRoom(config.maxAnswerBytes))
+      need(Measure.of(rows.last) <= max, k, Refusal.Limit)
+    }
+    rows
+  }
+
   private def plans(placement: Placement, generations: Vector[Record.Generation], intervals: Vector[Record.Interval],
     sources: Vector[Record.Source], revisions: Map[Key, Record.Revision], jobs: Vector[Record.Job],
-    pieces: UUID => Iterator[Record], links: UUID => Iterator[Record], windows: (Key, ValueField, Long) => Record.ValueBlock): Map[Key, Cost] = {
+    pieces: UUID => Iterator[Record], links: UUID => Iterator[Record], tags: UUID => Vector[String],
+    windows: (Key, ValueField, Long) => Record.ValueBlock): Map[Key, Cost] = {
     val census = Core.frozenCensus(placement, limits)
     sources.foreach(census.source)
     val bySource = sources.map(s => s.session -> s).toMap
@@ -104,9 +130,8 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
       val job = publishingJob(r, byCoordinates.get(RevisionId(r.id.session, r.revision) -> r.profile))
       val a = admitted(r, job, flat(r, pieces(r.id.id), links(r.id.id)), n => windows(k, ValueField.Cut, n))
       census.generation(a)
-      val projection = if (!s.published.contains(r.id.id)) Vector.empty else {
+      val scope = if (!s.published.contains(r.id.id)) Vector.empty else {
         val ptr = Core.publishedPointer(s, Some(a)).get
-        need(ptr.isInstanceOf[PublishedGeneration.Lineage], key(s), Refusal.SourceLayout)
         val revision = rev.get
         val headers = ClickHouseTransferArchiveImportPlan.limits
         val in = new ClickHouseTransferArchiveImportPlan.Input {
@@ -115,9 +140,9 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
           def block(parent: Key, field: ValueField, n: Long) = windows(parent, field, n)
         }
         val body = ClickHouseTransferArchiveImportPlan.body(in, revision, ValueField.Envelope, revision.envelope, headers.envelopeBytes)
-        publish(s.owner, a.generation, ClickHouseTransferArchiveProducts.envelope(key(revision), body))
+        projection(k, s.owner, a.generation, ptr, ClickHouseTransferArchiveProducts.envelope(key(revision), body))(tags(r.id.id))
       }
-      k -> charge(k, a.rows ++ projection, config)
+      k -> charge(k, a.rows ++ scope, config)
     }
     census.closeIdentities()
     intervals.groupBy(r => r.lineage -> r.segment).toVector.sortBy((a, _) => Intervals.groupKey(a._1, a._2))(using keyOrder).foreach {
@@ -163,14 +188,20 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
       j <- if (!hasWork) IO.pure(Vector.empty) else scan(Logical.Job)(_ => true)
       p <- if (flat.isEmpty) IO.pure(Vector.empty) else scan(Logical.Piece) { case r: Record.Piece => flat(r.id.origin); case _ => false }
       l <- if (flat.isEmpty) IO.pure(Vector.empty) else scan(Logical.PieceLink) { case r: Record.PieceLink => flat(r.origin); case _ => false }
+      pointed = s.iterator.collect { case r: Record.Source => r }.flatMap(_.published).filter(flat).toSet
+      t <- if (pointed.isEmpty) IO.pure(Vector.empty) else scan(Logical.PublicationTag) {
+        case r: Record.PublicationTag => pointed(r.generation)
+        case _ => false
+      }
       parents = (g ++ r).filter(x => values(x).exists(_._2.isInstanceOf[Value.Blocked])).map(key).toSet
       w <- if (parents.isEmpty) IO.pure(Vector.empty) else scan(Logical.ValueBlock) { case b: Record.ValueBlock => parents(b.parent); case _ => false }
       _ <- source.requireUnchanged
       result <- IO {
         val windows = w.map(x => key(x) -> x.asInstanceOf[Record.ValueBlock]).toMap
+        val tags = t.collect { case r: Record.PublicationTag => r }.groupMap(_.generation)(_.tag)
         val costs = plans(manifest.header.placement, g, i, s.map(_.asInstanceOf[Record.Source]), r.map(x => key(x) -> x.asInstanceOf[Record.Revision]).toMap,
           j.map(_.asInstanceOf[Record.Job]), id => p.iterator.filter(_.asInstanceOf[Record.Piece].id.origin == id),
-          id => l.iterator.filter(_.asInstanceOf[Record.PieceLink].origin == id), (k, f, n) => {
+          id => l.iterator.filter(_.asInstanceOf[Record.PieceLink].origin == id), id => tags.getOrElse(id, Vector.empty), (k, f, n) => {
             windows.getOrElse(ClickHouseTransferStage.blockKey(k, f, n), throw TransferFailure(Refusal.InvalidBytes, Some(k.kind), Some(rangeOf(k))))
           })
         val proofs = (g ++ i).map(row => key(row) -> (Digest.hash(encode(row)), costs(key(row)))).toMap
@@ -205,7 +236,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
     def dependents(kind: Logical, id: UUID) = walk(in, kind, Vector(Part.Id(id))).map { r => census.add(r); r }
     val windows = mutable.Map.empty[(Key, ValueField, Long), Record.ValueBlock]
     plans(Placement.Store, g, intervals, sources, r, jobs, id => dependents(Logical.Piece, id), id => dependents(Logical.PieceLink, id),
-      (k, f, n) => windows.getOrElseUpdate((k, f, n), { val b = in.block(k, f, n); census.add(b); b }))
+      id => flatTags(in, id)(census.add), (k, f, n) => windows.getOrElseUpdate((k, f, n), { val b = in.block(k, f, n); census.add(b); b }))
     None
   }
 
@@ -234,13 +265,16 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
         val cutWindows = mutable.Map.empty[Long, Record.ValueBlock]
         val a = admitted(r, publishingJob(r, j), flat(r, walk(in, Logical.Piece, origin), walk(in, Logical.PieceLink, origin)),
           n => cutWindows.getOrElseUpdate(n, in.block(k, ValueField.Cut, n)))
-        val projection = if (s.published.exists(_.generation == r.id.id)) {
+        val scope = s.published.filter(_.generation == r.id.id).toVector.flatMap { ptr =>
           frozenHead(r.id, r.retired)
-          need(s.published.contains(a.generation.pointer), k, Refusal.ManifestMismatch)
+          need(ptr == a.generation.pointer, k, Refusal.ManifestMismatch)
           val cut = local(k)(RevRow.value(needRow(unit, Rev, RevRow.key(s.id, r.revision), k)))
-          publish(s.owner, a.generation, ClickHouseTransferSources.request(s.id, s.key, cut, ClickHouseTransferArchiveImportPlan.limits))
-        } else Vector.empty
-        a.rows ++ projection
+          val request = ClickHouseTransferSources.request(s.id, s.key, cut, ClickHouseTransferArchiveImportPlan.limits)
+          // Tags' restored coverage proved these exact facts from the staged own payload.
+          // We read their prefix, but release no tag siblings with the generation.
+          projection(k, s.owner, a.generation, ptr, request)(flatTags(in, r.id.id)(_ => ()))
+        }
+        a.rows ++ scope
       case i: Record.Interval => Vector(Intervals.intervalRow(i))
       case _ => throw TransferFailure(Refusal.InvalidRecord, Some(k.kind), Some(rangeOf(k)))
     }

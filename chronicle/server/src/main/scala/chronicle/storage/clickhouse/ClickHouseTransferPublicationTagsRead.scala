@@ -18,6 +18,15 @@ private[clickhouse] object ClickHouseTransferPublicationTagsRead {
   private val ReadLimitCodes = Set(158, 241, 307)
   private val settings = s" SETTINGS max_threads=1, max_rows_to_read=$MaxPhysicalRows, max_bytes_to_read=$MaxPhysicalBytes, max_memory_usage=$MaxMemory, read_overflow_mode='throw'"
 
+  // Core owns the cut, its syntax and its windows. A tag census projects only the members
+  // used by the generation codec's identity/count checks, not the materialized native cut.
+  private val generationBody = {
+    val fields = Vector("revision", "profile", "format", "lineage", "version", "run", "job", "parent", "passages", "pieces",
+      "retired", "publishedBy", "retiredBy")
+    val members = fields.map(n => s"""'"$n":', ifNull(nullIf(JSONExtractRaw(body, '$n'), ''), 'null')""")
+    s"concat('{', ${members.mkString(", ',', ")}, '}')"
+  }
+
   def answerRoom(answer: Long): Long = answer / EscapeRoom
 
   def address(r: Record): Option[Row] = r match {
@@ -53,10 +62,11 @@ private[clickhouse] object ClickHouseTransferPublicationTagsRead {
     }
     private def read(k: Key, kind: Kind, prefix: String, cap: Int, bytes: Long): Vector[Row] = {
       val overhead = Measure.HeaderBytes + kind.name.length
-      val weight = s"$overhead + length(key) + length(body) + length(s1) + length(s2) + " +
+      val body = if (kind == Gen) generationBody else "body"
+      val weight = s"$overhead + length(key) + length($body) + length(s1) + length(s2) + " +
         "arraySum(arrayMap(x -> length(x) + 16, a1)) + arraySum(arrayMap(x -> length(x) + 16, a2))"
-      charged(k, kind, prefix, "FROM held", Nil, weight, "key, body, s1, s2, n1, n2, t1, a1, a2", "key", cap, bytes) { r =>
-        val row = Row(kind.name, r.text("key"), r.text("body"), Columns(r.text("s1"), r.text("s2"), r.whole("n1"), r.whole("n2"),
+      charged(k, kind, prefix, "FROM held", Nil, weight, s"key, $body AS payload, s1, s2, n1, n2, t1, a1, a2", "key", cap, bytes) { r =>
+        val row = Row(kind.name, r.text("key"), r.text("payload"), Columns(r.text("s1"), r.text("s2"), r.whole("n1"), r.whole("n2"),
           r.whole("t1"), r.texts("a1"), r.texts("a2")))
         work.add(k, Measure.of(row)); row
       }
@@ -92,14 +102,25 @@ private[clickhouse] object ClickHouseTransferPublicationTagsRead {
         case _ => None
       }
     }
+    private def projection(s: StoredSource, g: StoredGeneration, tags: Iterable[String], k: Key): Row = {
+      val revision = checked(k)(RevRow.value(point(k, Rev, RevRow.key(g.source, g.revision))))
+      val row = PubTagRow.row(PubTagRow.of(s.owner, s.id, tags, metadata(k, revision.envelope)))
+      requireAt(Measure.of(row) <= GroupBytes.min(answer), k, Refusal.Limit)
+      row
+    }
     def projection(lineage: UUID, tags: Iterable[String]): Option[Row] = {
       val k = groupKey(Logical.LineageTag, lineage)
-      live(root(lineage), k).map { (s, g) =>
-        val revision = checked(k)(RevRow.value(point(k, Rev, RevRow.key(g.source, g.revision))))
-        val row = PubTagRow.row(PubTagRow.of(s.owner, s.id, tags, metadata(k, revision.envelope)))
-        requireAt(Measure.of(row) <= GroupBytes.min(answer), k, Refusal.Limit)
-        row
-      }
+      live(root(lineage), k).map((s, g) => projection(s, g, tags, k))
+    }
+    private def checkProjection(s: StoredSource, g: StoredGeneration, tags: Iterable[String], k: Key): Unit = {
+      // Legacy tag queries join both the serving scope and the live owner head.
+      val liveHead = checked(k)(SrcByRow.value(point(k, SrcBy, SrcBy.key(s.owner, s.id))))
+      requireAt(liveHead.revision == s.head, k, Refusal.MissingLink)
+      val scope = checked(k)(PubRow.value(point(k, Pub, PubRow.key(s.owner, s.id))))
+      requireAt(s.published.contains(g.pointer) && scope.generation == g.id && scope.revision == g.revision && scope.lineage == g.lineage &&
+        scope.version == g.version.getOrElse(0) && !scope.retired && scope.current == g.current, k, Refusal.ManifestMismatch)
+      val expected = projection(s, g, tags, k)
+      requireAt(point(k, PubTag, expected.key) == expected, k, Refusal.ManifestMismatch)
     }
 
     private def unpackKey(k: Key, native: Kind, stored: String): UUID = checked(k) {
@@ -193,7 +214,12 @@ private[clickhouse] object ClickHouseTransferPublicationTagsRead {
       }
     }
     def check(): Unit = {
-      memberships()
+      val own = memberships().collect { case t: Record.PublicationTag => t }.groupMap(_.generation)(_.tag)
+      generations.filter(g => g.flat && !g.retired).foreach { g =>
+        val k = groupKey(Logical.PublicationTag, g.id)
+        val s = source(g, k)
+        if (s.published.exists(_.generation == g.id)) checkProjection(s, g, own.getOrElse(g.id, Vector.empty), k)
+      }
       counters(Logical.TagDelta)
       val actual = counters(Logical.LineageTag).collect { case t: Record.LineageTag => t }.groupBy(_.lineage)
       val versions = generations.filter(g => !g.retired && g.version.nonEmpty).groupBy(_.lineage)
@@ -215,16 +241,7 @@ private[clickhouse] object ClickHouseTransferPublicationTagsRead {
             owned(g, GenerationRows.Kind.Piece)
           })
           checkCounts(fact(latest), rows, windows, held, complete = active.nonEmpty)
-          active.foreach { (s, g) =>
-            // Legacy tag queries join both the serving scope and the live owner head.
-            val liveHead = checked(k)(SrcByRow.value(point(k, SrcBy, SrcBy.key(s.owner, s.id))))
-            requireAt(liveHead.revision == s.head, k, Refusal.MissingLink)
-            val scope = checked(k)(PubRow.value(point(k, Pub, PubRow.key(s.owner, s.id))))
-            requireAt(scope.generation == g.id && scope.revision == g.revision && scope.lineage == id &&
-              g.version.contains(scope.version) && !scope.retired && scope.current == g.current, k, Refusal.ManifestMismatch)
-            val expected = projection(id, held.keys).getOrElse(refuse(k, Refusal.MissingLink))
-            requireAt(point(k, PubTag, expected.key) == expected, k, Refusal.ManifestMismatch)
-          }
+          active.foreach { (s, g) => checkProjection(s, g, held.keys, k) }
         }
       }
     }

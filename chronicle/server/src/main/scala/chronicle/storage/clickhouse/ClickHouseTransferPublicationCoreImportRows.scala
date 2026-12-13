@@ -50,14 +50,19 @@ private[clickhouse] object ClickHouseTransferPublicationCoreImportRows {
   }).getOrElse(throw TransferFailure(Refusal.InvalidBytes, Some(kind)))
 
   def revisionKey(g: Record.Generation): Key = Key(Logical.Revision, Vector(Part.Id(g.id.session), Part.Num(g.revision)))
-  def publish(owner: String, g: StoredGeneration, request: api.IngestRequest): Vector[Row] = {
-    val k = generationKey(g.source, g.id)
-    val version = g.version.getOrElse(throw TransferFailure(Refusal.SourceLayout, Some(k.kind), Some(rangeOf(k))))
+  def publish(owner: String, g: StoredGeneration, pointer: PublishedGeneration, request: api.IngestRequest,
+    generated: Iterable[String]): Vector[Row] = {
+    val (lane, version) = pointer match {
+      case p: PublishedGeneration.Lineage => p.lineage -> p.version
+      // Pub's numeric slot is required by the existing search codec. A flat's batch namespace is
+      // its generation id; this slot does not give it a version row or a wire lineage.
+      case p: PublishedGeneration.Flat => p.generation -> 0
+    }
     val metadata = request.metadata
-    // Pieces names its acknowledged runs later; Tags folds the generated counts into this projection.
-    Vector(PubRow.row(PublishedScope(owner, g.source, g.id, g.revision, g.lineage, version, g.profile, g.current, g.retired,
+    // Pieces names its acknowledged runs later; Tags folds lineage counts, not flat membership.
+    Vector(PubRow.row(PublishedScope(owner, g.source, pointer.generation, pointer.revision, lane, version, g.profile, g.current, g.retired,
       RevRow.described(request), metadata.startedAt.flatMap(SearchPolicy.microsecond), metadata.project, metadata.gitBranch, Vector.empty)),
-      PubTagRow.row(PubTagRow.of(owner, g.source, Vector.empty, metadata.tags)))
+      PubTagRow.row(PubTagRow.of(owner, g.source, generated, metadata.tags)))
   }
 
   def charge(k: Key, rows: Vector[Row], config: ponygirls.clickhouse.EngineConfig): Cost = {
