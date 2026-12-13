@@ -169,12 +169,16 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
       prices = published.iterator.map(g => g.pin.id -> g.price).toMap
       sources <- serial(all(Src))(raw => read { v =>
         val k = kindKey(Logical.Source,raw); val id = k.parts.head.asInstanceOf[Part.Id].value; val s = source(v,id,limits)
-        s.published.foreach { p => val g = must(k,pins.byId.get(p.generation)); need(!s.tombstone && g.id.session == id,k,Refusal.MissingLink)
+        val projection = s.published.flatMap { p =>
+          val g = must(k,pins.byId.get(p.generation)); need(!s.tombstone && g.id.session == id,k,Refusal.MissingLink)
           val gen = generation(v,id,p.generation,limits); need(gen.pointer == p && p.revision <= s.head,k,Refusal.MissingLink)
           frozenHead(g.id,g.retired)
-          if (imported) ClickHouseTransferPublicationCoreImportRead.projection(v,s,gen,g.key,limits)
-        }; id -> (s.head,s.tombstone) })
-      _ = { val heads = sources.toMap; published.foreach { g =>
+          Option.when(imported)(ClickHouseTransferPublicationCoreImportRead.projection(v,s,gen,g.key,limits))
+        }
+        (id, (s.head,s.tombstone), projection)
+      })
+      _ <- if (imported) read(v => ClickHouseTransferPublicationCoreImportRead.projectionCoverage(v,sources.flatMap(_._3),limits)) else ().pure[F]
+      _ = { val heads = sources.iterator.map((id, head, _) => id -> head).toMap; published.foreach { g =>
         requireLiveSource(g.pin.key, g.revision, heads.get(g.pin.id.session))
       }}
       _ <- serial(all(LVer))(raw => read { v =>

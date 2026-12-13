@@ -82,6 +82,19 @@ final class ClickHouseTransferPublicationCoreImportTest extends munit.FunSuite w
         (pins ++ intervals).foreach(row => part.promote(v, windows, row, None).install(v, Vector.empty))
       }
       val install = (System.nanoTime() - installedAt) / 1e9
+      val scope = PubRow.key("a", source)
+      val tags = PubTagRow.key("a", source)
+      val misplaced = at
+      assert(engine.read(_.get(PubRow.kind.name, scope)).unsafeRunSync().nonEmpty)
+      val extraScope = intercept[TransferFailure](engine.read(part.checkProducts(_, misplaced, None, wide)).unsafeRunSync())
+      assertEquals((extraScope.code, extraScope.kind), (Refusal.ManifestMismatch, Some(Logical.Generation)))
+      db.writing(_.delete(PubRow.kind.name, scope))
+      val tagsOnly = at
+      assert(engine.read(_.get(PubTagRow.kind.name, tags)).unsafeRunSync().nonEmpty)
+      val extraTags = intercept[TransferFailure](engine.read(part.checkProducts(_, tagsOnly, None, wide)).unsafeRunSync())
+      assertEquals((extraTags.code, extraTags.kind), (Refusal.ManifestMismatch, Some(Logical.PublicationTag)))
+      db.writing(_.delete(PubTagRow.kind.name, tags))
+
       val w = at
       val readAt = System.nanoTime()
       val o = BlockObligation(r.binding, key(root), ValueField.Cut, ValueForm.SemanticJson, ref)
@@ -89,6 +102,7 @@ final class ClickHouseTransferPublicationCoreImportTest extends munit.FunSuite w
       val fresh = new ClickHouseTransferPublicationCoreImport(Engines.config(f.db, Engines.Units), wide)
       val reopened = f.engine()
       def read[A](work: ReadView => A): A = reopened.read(work).unsafeRunSync()
+      assertEquals(read(fresh.checkProducts(_, w, None, wide)), None)
       def all(k: Logical): Vector[Record] = {
         var after = Option.empty[Cursor]
         val out = Vector.newBuilder[Record]
