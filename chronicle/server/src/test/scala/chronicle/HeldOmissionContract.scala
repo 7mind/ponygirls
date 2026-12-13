@@ -50,7 +50,7 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     val last=Key(id,f.archive.session(Owner,id).view.generationId.get)
     f.readTransition((j,i,_,_) => assertEquals(j.latest(last).get.receipt,i.manifestHead(id.toString).map(h => Receipt.Installed(h.pin))))
   }}
-  for(fault <- List("missing receipt","birth","life","metadata")) test(s"$fault cannot authorize withdrawal of restored pieces") { plant { (f,a,c,h) =>
+  for(fault <- List("missing receipt","birth","life","metadata","origin mapping","attempt authority")) test(s"$fault cannot authorize withdrawal of restored pieces") { plant { (f,a,c,h) =>
     val id=c.sessionId; val l=lane(a); val receipt=new HeldRestoreSwitch(l).install(h)
     l.preparation.unit(id,false) { scope =>
       val r=scope.journal.current.get
@@ -60,7 +60,12 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
           val b=r.seal.binding; val changed=r.copy(seal=r.seal.copy(binding=b.copy(source=b.source.copy(firstRevision=UUID.randomUUID()))))
           changed.copy(receipt=Some(changed.installed(receipt.life,receipt.head)))
         case "life" => r.copy(receipt=Some(r.installed(receipt.life.copy(epoch=receipt.life.epoch+1),receipt.head)))
-        case _ => r.copy(receipt=Some(r.installed(receipt.life,receipt.head.copy(metadataRevision=UUID.randomUUID().toString))))
+        case "metadata" => r.copy(receipt=Some(r.installed(receipt.life,receipt.head.copy(metadataRevision=UUID.randomUUID().toString))))
+        case _ =>
+          val spec=r.seal.request
+          val other=if(fault=="attempt authority") spec.copy(target=spec.target.copy(authority=ManifestAuthority("other attempt",None)))
+            else spec.copy(held=spec.held.copy(pin=spec.held.pin.copy(id=UUID.randomUUID().toString)))
+          r.copy(seal=r.seal.copy(request=other),effective=other.copy(target=other.target.copy(replaces=r.effective.target.replaces)))
       }
       scope.journal.save(altered)
     }

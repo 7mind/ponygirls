@@ -26,4 +26,16 @@ final class PostgresHeldOmissionTest extends HeldOmissionContract(PostgresPieces
       writer.publishProblems(c,PiecesPreparationContract.rows(c,1,List(3d,4d,0d)))
     }
   }
+  for(column <- List("attempt","stage_id")) test(s"a receipt cannot stand for a different physical $column") { plant { (f,a,c,h) =>
+    val db=a.asInstanceOf[PostgresArchive].db; val l=lane(a); val r=new HeldRestoreSwitch(l).install(h)
+    db.transaction { conn =>
+      val replacement=java.util.UUID.randomUUID()
+      val n=if(column=="attempt") Sql.exec(conn,"UPDATE ch_held_restore_preparation SET attempt=? WHERE session_id=? AND attempt=?",replacement,c.sessionId,r.at.attempt)
+        else Sql.exec(conn,"UPDATE ch_held_restore_preparation SET stage_id=? WHERE session_id=? AND attempt=?",replacement.toString,c.sessionId,r.at.attempt)
+      assertEquals(n,1)
+    }
+    assertEquals(intercept[StorageFailure](omitted(f,a,c)).failureClass,StorageFailureClass.ConflictWithWriter)
+    assertEquals(f.archive.session(PiecesPreparationContract.Owner,c.sessionId).view.generationId,Some(r.binding.source.generation))
+    assertEquals(l.read(c.sessionId,None)(_.index.manifestHead(c.sessionId.toString)),Some(r.head))
+  }}
 }
