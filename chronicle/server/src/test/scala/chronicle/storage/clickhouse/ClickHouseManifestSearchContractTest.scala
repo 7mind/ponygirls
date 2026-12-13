@@ -230,9 +230,12 @@ private[clickhouse] object ClickHouseManifestSearchPartitions {
 }
 
 abstract class ClickHouseManifestSearchUnplacedCase(name: String) extends ClickHouseManifestSearchCases(_ == name) {
-  // PROVISIONAL, for one completed measurement (coordinator ruling C/D, Q600).
-  // At merge the coordinator replaces this with 3× the largest completed time rounded up to 15 seconds.
-  override val munitTimeout: Duration = 20.minutes
+  // Limit from the cases' first measurements (owner decisions Q600 and Q626): three times the largest COMPLETED time,
+  // rounded up to 15 s. Measured on 13 December in one run, each case alone in its class (seconds; host load at the
+  // case's start and end): year zero 802.4 (76 to 66), ahead 766.5 (52 to 51), plus year 731.2 (33 to 52), behind
+  // 663.3 (56 to 22), second 60 603.9 (16 to 18), last instant 599.1 (22 to 19), minus year 588.1 (19 to 16). Under the
+  // inherited bound of 300 s the seven had been reported at 628 to 684 s as timed out. Set by the coordinator.
+  override val munitTimeout: Duration = 2415.seconds
 }
 
 import ClickHouseManifestSearchPartitions as Parts
@@ -243,7 +246,11 @@ final class ClickHouseManifestSearchAheadTest extends ClickHouseManifestSearchUn
 final class ClickHouseManifestSearchBehindTest extends ClickHouseManifestSearchUnplacedCase(Parts.behind)
 final class ClickHouseManifestSearchSecond60Test extends ClickHouseManifestSearchUnplacedCase(Parts.second60)
 final class ClickHouseManifestSearchLastInstantTest extends ClickHouseManifestSearchUnplacedCase(Parts.lastInstant)
-final class ClickHouseManifestSearchCorpusTest extends ClickHouseManifestSearchCases(Parts.corpus)
+final class ClickHouseManifestSearchCorpusTest extends ClickHouseManifestSearchCases(Parts.corpus) {
+  // Limit from first measurements (Q600, Q626): this class's largest case completed in 263.3 s (13 December, host
+  // load about 50), 88 % of the inherited 300 s: three times that, rounded up to 15 s. Set by the coordinator.
+  override val munitTimeout: Duration = 795.seconds
+}
 final class ClickHouseManifestSearchScopeTest extends ClickHouseManifestSearchCases(Parts.scopes)
 final class ClickHouseManifestSearchTagsTest extends ClickHouseManifestSearchCases(Parts.tags)
 final class ClickHouseManifestSearchPagingTest extends ClickHouseManifestSearchCases(Parts.paging)
