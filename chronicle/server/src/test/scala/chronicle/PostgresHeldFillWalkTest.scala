@@ -2,6 +2,9 @@ package chronicle
 
 final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPiecesPreparationFixture) {
   def lane(a: SessionArchive): HeldFillWalk.Lane=new PostgresHeldFillWalk(a.asInstanceOf[PostgresArchive].db)
+  def rawClearPointer(a: SessionArchive,id: java.util.UUID): Unit=a.asInstanceOf[PostgresArchive].db.transaction { c =>
+    assertEquals(Sql.exec(c,"UPDATE ch_sources SET published=NULL WHERE id=? AND published IS NOT NULL",id),1)
+  }
   test("an orphan proof-only key beyond the source directory is revisited after restart") {
     PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
       val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val l=lane(a)

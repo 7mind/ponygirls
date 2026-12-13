@@ -22,6 +22,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     HeldFillWalk.run(l,1,steps,revisits)((id,result) => {out+=id->result; ()}).unsafeRunSync()
     assertEquals(out.map(_._1).distinct.size,out.size); out.toMap
   }
+  protected def rawClearPointer(a: SessionArchive,id: UUID): Unit
   private def verify(l: HeldFillWalk.Lane): (Boolean,List[HeldSearchVerify.Result]) = {
     val out=ListBuffer.empty[HeldSearchVerify.Result]
     val clean=new HeldSearchVerify(l.reading,IO.unit,2).run(f => {out+=f.result; ()}).unsafeRunSync()
@@ -114,6 +115,28 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       val unpublished=f.archive.ingest(Owner,request(0,None,0)).sessionId
       assertEquals(scan(l),Map(id->Result.NoPublication,unpublished->Result.NoPublication)); assert(verify(l)._1)
       l.switch.read(id,None) { s => assertEquals(s.source.checkpoint(),None); assert(!s.index.incarnation(id.toString).live) }
+    }
+  }
+  test("raw clearing only the published pointer leaves a same-life orphan untouched until a real successor publishes") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val endpoints=List(publish(f,3),publish(f,2)).sortBy(_._1.toString)
+      val (id,c)=endpoints.head; val later=endpoints.last._1
+      f.archive.ingest(Owner,request(2,Some(c.snapshot.source),1))
+      val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      val h=HeldSearchVerifyContract.prepare(l.switch,id,8).asInstanceOf[HeldRestorePreparation.Outcome.Prepared]
+      def saved=l.switch.read(id,None)(v => (v.journal.current,v.source.checkpoint(),v.journal.anchor(h.token.stage.incarnation,h.token.stage.version),
+        v.index.stageStatus(h.token.stage),PiecesSwitch.point(v.index,id.toString)))
+      val before=saved
+      rawClearPointer(a,id)
+      val results=ListBuffer.empty[(UUID,Result)]
+      assert(!HeldFillWalk.run(l,1,128,1)((id,r) => {results+=id->r; ()}).unsafeRunSync())
+      assertEquals(results.toList,List(id->Result.UnfencedWork(id,HeldFillWalk.MissingAuthority.PublishedPointer),later->Result.Installed))
+      assertEquals(saved,before)
+      val successor=a.claim(Set(next.profile),ClaimScope.Owner(Owner),300).get
+      assertEquals(successor.sessionId,id); assert(a.publishProblems(successor,rows(successor,2,List(3d,4d,0d))))
+      // Ordinary publication installs its own head, not this held stage.
+      assertEquals(l.switch.read(id,None)(_.index.stageStatus(h.token.stage).installed),None)
+      assertEquals(scan(l)(id),Result.OrdinaryCurrent); assert(verify(l)._1)
     }
   }
   private class Forward(val base: HeldFillWalk.Lane) extends HeldFillWalk.Lane {

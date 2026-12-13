@@ -11,11 +11,13 @@ import PiecesPreparationJournal.{Attempt,Key,Origin,Receipt,State}
   * one bounded turn before seeking the next key. Another process can start at the beginning;
   * only Chronicle's journals and the independently read index point decide where it resumes. */
 private[chronicle] object HeldFillWalk {
+  enum MissingAuthority { case SourceRow, PublishedPointer }
   enum Result {
     case OrdinaryCurrent, RestoredCurrent, Installed, NoPublication, Detached
     case HeldOmission(reason: HeldPiecesProof.Reason)
     case OrdinaryOmission(reason: PiecesPreparationJournal.Reason)
     case OrdinaryHold(why: PiecesFill.Hold)
+    case UnfencedWork(source: UUID,reason: MissingAuthority)
     case Unreadable(key: Key)
     case MoreWork, Busy, Moved, ConflictingPoint
   }
@@ -225,7 +227,7 @@ private[chronicle] object HeldFillWalk {
       if(ids.size>pageSize || keys.zip(keys.drop(1)).exists((x,y) => x.toString>=y.toString)) IO.raiseError(DomainError("non-advancing-seek","held fill directory did not advance"))
       else ids.foldLeftM(complete) { (done,id) => one(id,revisits).flatMap { r => IO {
         report(id,r); done && (r match {
-          case Result.Busy | Result.Moved | Result.MoreWork | Result.ConflictingPoint | _: Result.Unreadable => false
+          case Result.Busy | Result.Moved | Result.MoreWork | Result.ConflictingPoint | _: Result.Unreadable | _: Result.UnfencedWork => false
           case _ => true
         })
       }}}.flatMap(ok => ids.lastOption.fold(IO.pure(ok))(k => IO.defer(page(Some(k),ok))))
