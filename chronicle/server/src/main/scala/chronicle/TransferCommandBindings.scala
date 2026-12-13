@@ -34,7 +34,7 @@ private[chronicle] object TransferCommandBindings {
   final class ObservedTarget(val identity: TargetId, val standing: TargetStanding)
 
   final class Source private[TransferCommandBindings] (val archive: UUID, val observed: SourceStanding,
-    val authority: Authority, private val fence: PostgresTransferFence) {
+    val authority: Authority, private val fence: PostgresTransferFence, private[TransferCommandBindings] val recheckActiveRun: IO[Unit]) {
     /** D must call this after the freeze and before trusting observations used to open the resources. The
       * comparison and the reads are under the fence's checked frozen read, not under a pre-freeze snapshot. */
     def recheckFrozen(frozen: Frozen, request: FreezeRequest): IO[Unit] = IO {
@@ -49,7 +49,16 @@ private[chronicle] object TransferCommandBindings {
       val source = new PostgresTransferExport(fence, scratch, authority.declaration.profiles,
         authority.defaultIndexing.enabled, bounds, bounds, None)
       new StoreExport {
-        def exporting[A](requested: Bounds)(work: ExportView => IO[A]): IO[A] = source.exporting(requested)(work)
+        def exporting[A](requested: Bounds)(work: ExportView => IO[A]): IO[A] = source.exporting(requested) { view =>
+          IO {
+            view.witness match {
+              case ExportWitness.Source(frozen) =>
+                check(frozen.request == request, Refusal.WrongReservation)
+                requireHeader(frozen.header, archive, request.id, authority.bindings)
+              case _ => throw TransferFailure(Refusal.SourceChanged)
+            }
+          }.flatMap(_ => work(view))
+        }
       }
     }
   }
@@ -133,13 +142,13 @@ private[chronicle] object TransferCommandBindings {
         new ClickHouseCommandEndpoint.Request(endpoint, wait, native, from.authority.defaultIndexing))
     }
     _ <- Resource.eval(IO(checkPair(spec.invocation.mode, from.observed, to.standing)))
-  } yield new Opened(from, to, FreezeRequest(spec.invocation.id, to.identity, Placement.Store), scratch, spec.invocation.mode,
-    from.reader(scratch, native.bounds, FreezeRequest(spec.invocation.id, to.identity, Placement.Store))))
+    _ <- Resource.eval(IO.whenA(spec.invocation.mode == Mode.Run)(from.recheckActiveRun))
+    request = FreezeRequest(spec.invocation.id, to.identity, Placement.Store)
+  } yield new Opened(from, to, request, scratch, spec.invocation.mode, from.reader(scratch, native.bounds, request)))
     .handleErrorWith(error => Resource.eval(sanitized(IO.raiseError[Opened](error))))
 
   private def checkPair(mode: Mode, source: SourceStanding, target: TargetStanding): Unit = (mode, source, target) match {
     case (Mode.Run, _: SourceStanding.Active, _: TargetStanding.Empty) => ()
-    case (Mode.Cancel, _: SourceStanding.Active, _: TargetStanding.Disabled) => ()
     case (Mode.Resume, _: SourceStanding.Frozen, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified) => ()
     case (Mode.Cancel, _: SourceStanding.Frozen, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified) => ()
     case (Mode.Cancel, _: SourceStanding.Cancelling, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified | _: TargetStanding.Disabled) => ()
@@ -176,6 +185,10 @@ private[chronicle] object TransferCommandBindings {
     standing <- Resource.eval(sanitized(fence.standing))
     _ <- Resource.eval(sanitized(IO.blocking(db.transaction { c =>
       val table = checkedSession(c, spec.sourceArchive)
+      standing match {
+        case _: SourceStanding.Active => checkActiveHistory(c, table, spec.invocation)
+        case _ => ()
+      }
       verifyStored(c, table, trusted)
     })))
     _ <- Resource.eval(sanitized(fence.standing.flatMap(s => IO(check(s == standing, Refusal.SourceChanged)))))
@@ -195,7 +208,10 @@ private[chronicle] object TransferCommandBindings {
         case Mode.Cancel => check(!standing.isInstanceOf[SourceStanding.Retired], Refusal.WrongRetirement)
       }
     })
-    from = new Source(spec.sourceArchive, standing, trusted, fence)
+    recheck = sanitized(IO.blocking(db.transaction { c =>
+      checkActiveHistory(c, checkedSession(c, spec.sourceArchive), spec.invocation)
+    }))
+    from = new Source(spec.sourceArchive, standing, trusted, fence, recheck)
     _ <- Resource.eval(standing match {
       case SourceStanding.Frozen(f) => from.recheckFrozen(f, f.request)
       case _ => IO.unit
@@ -234,6 +250,22 @@ private[chronicle] object TransferCommandBindings {
     table
   }
 
+  // The caller holds StartLock in the same read-only transaction. Both the fence decisions and the
+  // archive's durable cancellation history are serialized by it.
+  private def checkActiveHistory(c: Connection, table: String => String, invocation: TransferCommandConfig.Invocation): Unit = {
+    val control = table("ch_transfer_control")
+    check(Sql.one(c, s"SELECT phase='Active' FROM ONLY $control WHERE singleton")(_.getBoolean(1)).contains(true), Refusal.SourceChanged)
+    val past = table("ch_transfer_cancellations")
+    val closed = Sql.one(c, s"SELECT 1 FROM ONLY $past WHERE freeze_id=?", invocation.id.value)(_ => true).nonEmpty
+    invocation.mode match {
+      case Mode.Run => check(!closed, Refusal.SourceChanged)
+      // A receipt's existence consumes the ID, but cannot prove it matches the native Disabled receipt.
+      // D owns that comparison using the fence's private cancellation codec and the terminal witness.
+      case Mode.Cancel => throw TransferFailure(if (closed) Refusal.NotReady else Refusal.WrongReservation)
+      case Mode.Resume => throw TransferFailure(Refusal.SourceChanged)
+    }
+  }
+
   private def quote(s: String): String = "\"" + s.replace("\"", "\"\"") + "\""
   private def isolate(c: Connection, schema: String): Unit = {
     // Implicit pg_catalog precedes name resolution without becoming current_schema() for EmbeddingLedger.
@@ -270,9 +302,9 @@ private[chronicle] object TransferCommandBindings {
     check(!exists(s"SELECT 1 FROM ONLY $declared d WHERE d.enabled AND NOT (?::jsonb ?? d.id) AND NOT EXISTS(SELECT 1 FROM ONLY $users i WHERE i.id=d.id)", ids), Refusal.Deployment)
     val tokens = table("ponygirls_account_tokens")
     trusted.declaration.tokens.foreach { t =>
-      val scopes = Json.arr((t.scopes.map(s => Json.fromString(s.toString)) ++ Option.when(t.operateJobs)(Json.fromString(JobOperations.scope)))*).noSpaces
+      val scopes = Json.arr(ChronicleAccounts.stored(t.scopes, t.operateJobs).map(Json.fromString)*).noSpaces
       check(exists(s"""SELECT 1 FROM ONLY $tokens WHERE id=? AND managed AND NOT revoked AND owner=? AND name=? AND digest=?
-        AND to_jsonb(scopes) @> ?::jsonb AND to_jsonb(scopes) <@ ?::jsonb""", t.id.toString, t.owner, t.name, t.hash, scopes, scopes), Refusal.Deployment)
+        AND to_jsonb(scopes) = ?::jsonb""", t.id.toString, t.owner, t.name, t.hash, scopes), Refusal.Deployment)
     }
     val tokenIds = Json.arr(trusted.declaration.tokens.map(t => Json.fromString(t.id.toString))*).noSpaces
     check(!exists(s"SELECT 1 FROM ONLY $tokens WHERE managed AND NOT revoked AND NOT (?::jsonb ?? id)", tokenIds), Refusal.Deployment)

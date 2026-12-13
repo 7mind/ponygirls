@@ -257,6 +257,8 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
       })
       val used = run(read(first).attempt)
       val unrelated = run(read(spec(raw, FreezeId(archive()), "cancel")).attempt)
+      val notChecked = run(read(spec(raw, id, "cancel")).attempt)
+      assert(notChecked.swap.exists { case e: TransferFailure => e.code == Refusal.NotReady; case _ => false })
       assert(used.swap.exists { case e: TransferFailure => e.code == Refusal.SourceChanged; case _ => false })
       assert(unrelated.swap.exists { case e: TransferFailure => e.code == Refusal.WrongReservation; case _ => false })
     } }
