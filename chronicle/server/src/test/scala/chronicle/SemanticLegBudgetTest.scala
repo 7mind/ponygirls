@@ -291,6 +291,79 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
       (Right(Map(0 -> 30L,1 -> full)),List(Map.empty[Int,LegPass],Map(0 -> LegPass.Exact,1 -> LegPass.Index),Map(0 -> LegPass.Exact,1 -> LegPass.Exact)),List(0 -> first,1 -> first,1 -> second)))
   }
 
+  test("unit LC (the list counts first): the legs of one set that was counted before their first execution: a set of the exact bound's pieces is ranked exactly, every leg in one execution, and nothing is counted again; a set of one piece more goes through the index first, and is the answer where every leg is full; an exact execution that is short in one leg refuses the request and nothing follows it; above the bound a leg that the walk left short is walked again beside the others, the set is counted once more, up to one piece past the completion's bound, and the third execution ranks exactly the leg that was short and no other") {
+    val s=shared; val full=SearchPolicy.candidatesPerLeg.toLong
+    val starved=SemanticLegBudget.production.copy(firstScanTuples=1,exactScanChunks=exactLimit,completedScanChunks=2000)
+    val refused=Left(("unavailable",SemanticLeg.incompleteDetail))
+    /** What `counted` makes of the legs 0 and 1 of one set of `visible` pieces, read against the budget's exact
+      * bound, where a walk returns `walked(leg)` rows of a leg and an exact ranking `ranked(leg)`: its answer or
+      * its refusal, the passes of each execution, and the cap of each count that it asked for. */
+    def made(visible: Long)(walked: Int => Long,ranked: Int => Long): (Either[(String,String),Map[Int,Long]],List[Map[Int,LegPass]],List[Int]) = s.db.transaction { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      var executions=List.empty[Map[Int,LegPass]]
+      var counts=List.empty[Int]
+      val legs=List(0,1)
+      def execute(passes: Map[Int,LegPass]): Map[Int,Long] = { executions:+=passes; legs.map(leg => leg -> (if(passes.get(leg).contains(LegPass.Exact)) ranked(leg) else walked(leg))).toMap }
+      def recount(cap: Int): Long = { counts:+=cap; math.min(visible,cap.toLong) }
+      val answer=try Right(SemanticLeg.counted(c,starved,legs,visible,starved.exactScanChunks,SemanticLeg.unrankedDetail)(recount)(execute)(identity)) catch { case error: DomainError => Left((error.code,error.detail)) }
+      (answer,executions,counts)
+    }
+    val both=Map(0 -> LegPass.Exact,1 -> LegPass.Exact)
+    val bound=exactLimit.toLong
+    // A set of the bound's pieces: one execution, both legs exact, though a walk would return nothing.
+    assertEquals(made(bound)(_ => 0L,_ => bound),(Right(Map(0 -> bound,1 -> bound)),List(both),Nil))
+    // One piece more: through the index, and nothing else where both legs hold the set.
+    assertEquals(made(bound+1)(_ => bound+1,_ => 0L),(Right(Map(0 -> (bound+1),1 -> (bound+1))),List(Map.empty[Int,LegPass]),Nil))
+    // A set within the bound of which the exact ranking returns one piece less in one leg: refused, after that
+    // one execution, with the detail that the caller states for a ranking without a scan (here the Archive's); a
+    // refusal after a walk, below, has the detail of a scan that ended early.
+    assertEquals(made(30L)(_ => full,leg => if(leg==0) 30L else 29L),(Left(("unavailable",SemanticLeg.unrankedDetail)),List(both),Nil))
+    // A set at the completion's bound of 2,000 pieces, above the exact bound: the first leg's walk is full and the
+    // second's returns nothing, in both passes; the set is counted once more, past the completion's bound, and
+    // the third execution ranks the second leg exactly and sends the first through the index again.
+    assertEquals(made(2000L)(leg => if(leg==0) full else 0L,_ => full),
+      (Right(Map(0 -> full,1 -> full)),List(Map.empty[Int,LegPass],Map(1 -> LegPass.Index),Map(1 -> LegPass.Exact)),List(SemanticLeg.visibleCap(starved.completedScanChunks))))
+    // One piece above the completion's bound: refused after that count, and nothing is ranked exactly.
+    assertEquals(made(2001L)(leg => if(leg==0) full else 0L,_ => full),(refused,List(Map.empty[Int,LegPass],Map(1 -> LegPass.Index)),List(SemanticLeg.visibleCap(starved.completedScanChunks))))
+  }
+
+  test("unit LC (the list counts first), on main: a first execution that leaves no leg short is the read's only execution of its statement: where every leg has a full window nothing is sent after it, no count and no second pass; where a leg gave fewer rows than a window, that leg alone is counted, once, and where it holds the whole of its visible set nothing is executed after the count, neither with the leg exact nor through the index again; one leg, as a search of either door and a list of one term pass it, in the semantic mode and in the hybrid mode alike, and two legs, as a list of two terms passes them") {
+    val s=shared; val full=SearchPolicy.candidatesPerLeg.toLong
+    // The production's budget, and one whose exact bound is below a window: under it a leg that holds more pieces
+    // than that bound would go through the index a second time, were it run again, and not be ranked exactly.
+    val narrow=SemanticLegBudget.production.copy(exactScanChunks=exactLimit)
+    /** What `complete` makes, under `limits`, of legs whose first execution returns `walked(leg)` rows and whose
+      * visible sets are `sizes`: its answer, the passes of each execution, and each count's leg and cap. An
+      * execution after the first would return the same rows. The function knows no mode and no stored form: a
+      * semantic and a hybrid read pass it the same legs, since the word query of a hybrid read is no leg of it. */
+    def made(limits: SemanticLegBudget,walked: Map[Int,Long],sizes: Map[Int,Long]): (Map[Int,Long],List[Map[Int,LegPass]],List[(Int,Int)]) = s.db.transaction { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      var executions=List.empty[Map[Int,LegPass]]
+      var counts=List.empty[(Int,Int)]
+      def execute(passes: Map[Int,LegPass]): Map[Int,Long] = { executions:+=passes; walked }
+      def visible(leg: Int,cap: Int): Long = { counts:+=(leg -> cap); math.min(sizes(leg),cap.toLong) }
+      (SemanticLeg.complete(c,limits,walked.keys.toList.sorted)(execute)(identity)(visible),executions,counts)
+    }
+    val once=List(Map.empty[Int,LegPass])
+    for((limits,label) <- List(SemanticLegBudget.production -> "the production's budget",narrow -> s"an exact bound of $exactLimit pieces")) {
+      val cap=SemanticLeg.visibleCap(limits)
+      // Every leg has a full window: the one execution, and no count, whatever the legs' sets hold beyond it.
+      for(legs <- List(List(0),List(0,1))) {
+        val walked=legs.map(_ -> full).toMap
+        assertEquals(made(limits,walked,legs.map(_ -> 10*full).toMap),(walked,once,Nil),s"$label: ${legs.size} leg(s), each with a full window")
+      }
+      // A leg with fewer rows than a window, which are the whole of its visible set: no piece, one piece, more
+      // pieces than the narrow exact bound, one less than a window. The leg is counted once, to the cap of the
+      // exact bound, and nothing is executed after the count. Beside a leg with a full window, which is not
+      // counted; and beside a second leg that holds its set as well, where each is counted once.
+      for(size <- List(0L,1L,exactLimit+250L,full-1)) {
+        assertEquals(made(limits,Map(0 -> size),Map(0 -> size)),(Map(0 -> size),once,List(0 -> cap)),s"$label: one leg that holds its $size visible pieces")
+        assertEquals(made(limits,Map(0 -> full,1 -> size),Map(0 -> 10*full,1 -> size)),(Map(0 -> full,1 -> size),once,List(1 -> cap)),s"$label: a leg with a full window and one that holds its $size visible pieces")
+        assertEquals(made(limits,Map(0 -> size,1 -> size),Map(0 -> size,1 -> size)),(Map(0 -> size,1 -> size),once,List(0 -> cap,1 -> cap)),s"$label: two legs that hold their $size visible pieces each")
+      }
+    }
+  }
+
   test("Effectual-GoodCommunication: production semantic leg budgets") {
     assertEquals(SemanticLegBudget.production.secondPassMillis,5000)
     assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.gatedScanChunks),(PostgresCandidatePolicy.maxScanTuples,PostgresCandidatePolicy.exactScanChunks))

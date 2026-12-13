@@ -3,13 +3,18 @@ package haystack.storage
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import haystack.query.*
+import haystack.retrieval.HaystackRetrieval
 import haystack.storage.postgres.{Migrations, PostgresFind, PostgresItemRepository, Sql}
-import java.sql.Connection
+import java.lang.reflect.{InvocationTargetException, Method, Proxy}
+import java.sql.{Connection, Driver, DriverManager}
+import java.util.Properties
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresCandidatePolicy, PostgresRetrieval, SemanticScan}
+import ponygirls.retrieval.postgres.{PostgresRetrieval, SemanticScan}
 import ponygirls.runtime.JdbcFailure
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import TestSupport.*
 
@@ -41,7 +46,7 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
     val added = late.copy(rollback = (nearness(2) + nearness(3)) / 2, tags = Vector("ops"))
     run(postgres.use { store =>
       // The index of the storage, as `PostgresStorage` opens it over the same database.
-      val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks))
+      val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Exact)
       for {
         storage <- loaded(store, tagged)
         before <- storage.items.find(asked)
@@ -94,6 +99,99 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
       } yield {
         assertEquals(answered.left.map { case failure: JdbcFailure => failure.sqlState; case other => other }.map(keys), Left(Some(ReadOnlyTransaction)))
         assertEquals(moved, false, "the sequence was moved: a statement of the find wrote")
+      }
+    })
+  }
+  /** A JDBC driver ahead of PostgreSQL's that keeps the text of every statement a connection prepares
+    * (`PostgresExportRowsTest` has the same one for the statements of an export). */
+  private final class Recorder extends Driver {
+    private val postgres = new org.postgresql.Driver
+    val statements = new ConcurrentLinkedQueue[String]
+    def connect(url: String, info: Properties): Connection = Option(postgres.connect(url, info)).map { opened =>
+      classOf[Connection].cast(Proxy.newProxyInstance(getClass.getClassLoader, Array[Class[?]](classOf[Connection]), (_, method: Method, args: Array[AnyRef]) => {
+        if (method.getName == "prepareStatement") statements.add(args(0).toString)
+        try method.invoke(opened, (if (args == null) Array.empty[AnyRef] else args)*) catch { case failure: InvocationTargetException => throw failure.getCause }
+      }))
+    }.orNull
+    def acceptsURL(url: String): Boolean = postgres.acceptsURL(url)
+    def getPropertyInfo(url: String, info: Properties): Array[java.sql.DriverPropertyInfo] = postgres.getPropertyInfo(url, info)
+    def getMajorVersion: Int = postgres.getMajorVersion
+    def getMinorVersion: Int = postgres.getMinorVersion
+    def jdbcCompliant: Boolean = postgres.jdbcCompliant
+    def getParentLogger: java.util.logging.Logger = postgres.getParentLogger
+  }
+  /** The recorder ahead of the registered PostgreSQL driver while it is in use: a pool opened meanwhile opens its
+    * connections through it. */
+  private val recorded: Resource[IO, Recorder] = Resource.make(IO {
+    val recorder = new Recorder
+    val registered = DriverManager.getDrivers.asScala.toVector.filter(_.isInstanceOf[org.postgresql.Driver])
+    registered.foreach(DriverManager.deregisterDriver)
+    DriverManager.registerDriver(recorder)
+    registered.foreach(DriverManager.registerDriver)
+    recorder
+  })(recorder => IO(DriverManager.deregisterDriver(recorder)))
+  /** What the shared index sends on its approximate path and never on its exact scan, each statement by its kind, in
+    * the order sent: the bounded count of the chunks in the query's scope, by which the adaptive scan chooses its
+    * path; a parameter of pgvector's HNSW scan; a statement that holds the expression the vector index is built on,
+    * without which PostgreSQL can serve nothing from that index. */
+  private def approximate(statements: Vector[String]): Vector[String] = statements.flatMap { sql =>
+    if (sql.contains(") bounded")) Some("count") else if (sql.contains("hnsw.")) Some("setting") else if (sql.contains("l2_normalize(")) Some("index") else None
+  }
+  // Blackbox-GoodCommunication below the port: the statements of a read by meaning through the storage as `Main`
+  // opens it, and those of the same read over the shared index's adaptive scan at bound 0, which with one chunk in
+  // scope is above its bound and takes the approximate path: the count, the four settings of the scan, the page
+  // ordered by the vector index's expression. The second sending is the control: it shows that the kinds told apart
+  // here are those of the approximate path as the library sends it, so that the first sending is compared with one
+  // it must differ from. Nothing of what the second read returned is asserted. Each read is one page of the index:
+  // the bounds are production's, and five records are fewer than a page.
+  // The two sendings are also compared in what they send through the index's chunks, which is every statement that
+  // names their table (the index's rule gate names it in each statement of the index, the reads after a page
+  // too): beside its path the control sends what the first sending sends beside its one ranked page, statement for
+  // statement, each taken once. For a find that is nothing; for a retrieve it is the read of each hit after the page.
+  // The retrieve's control is therefore the index's part of `HaystackRetrieval.search`, asked of the adaptive index
+  // in one unit of work: its query, then that read for each hit of the storage's page.
+  check("X3: a find and a retrieve by meaning through the storage read the index's chunks by one ranked page each: no count chooses a scan, and no setting and no statement is of the vector index") {
+    val indexing = IndexingPolicy.defaults
+    val asking = new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("a retrieve embeds no document"))
+      def query(text: String): IO[List[Double]] = IO.pure(Rollback)
+    }
+    val finds = Vector("mode:semantic deploy", "deploy").map(input(_, bounds = FindBounds.Production))
+    val modes = Vector(RetrievalMode.Semantic, RetrievalMode.Hybrid)
+    val five = Vector("one", "two", "three", "four", "five").map("p:" + _)
+    val walked = Vector("count", "setting", "setting", "setting", "setting", "index")
+    run(recorded.flatMap(recorder => postgres.map(recorder -> _)).use { (recorder, store) =>
+      /** `read`, with the statements prepared from its beginning to its end. */
+      def sent[A](read: IO[A]): IO[(A, Vector[String])] = IO(recorder.statements.clear()) *> read.map(_ -> recorder.statements.asScala.toVector)
+      val adaptive = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(0))
+      /** Those of `statements` that name the table of the index's chunks. */
+      def chunks(statements: Vector[String]): Vector[String] = statements.filter(_.contains("pony_retrieval_chunks"))
+      for {
+        storage <- loaded(store, tagged)
+        retrieval = new HaystackRetrieval(policy, profile, storage.index, storage.background, Some(asking), 4)
+        found <- finds.traverse(asked => sent(storage.items.find(asked)))
+        retrieved <- modes.traverse(mode => sent(retrieval.search("deploy", mode, None, false, 0, 10)))
+        foundOverTheIndex <- finds.traverse(asked => sent(atOneState(store)(c => PostgresFind.find(c, asked, Some(adaptive.reads(c)), Some(indexing)))))
+        now <- IO.realTimeInstant
+        retrievedOverTheIndex <- modes.zip(retrieved).traverse { case (mode, (page, _)) =>
+          val query = RetrievalQuery(Principals.one("authenticated"), "deploy", mode, Vector.empty, false, 0, 10, EpochSeconds.fromInstant(now))
+          sent(store.sql { c => val view = adaptive.reads(c); (view.search(query, Some(Rollback)), page.hits.map(view.visible(query, _))) })
+        }
+      } yield {
+        assertEquals(found.map((page, _) => scored(page)), Vector(five.zipWithIndex.map((key, index) => key -> sum(index + 1)), five.zipWithIndex.map((key, index) => key -> sum(1, index + 1))))
+        assertEquals(retrieved.map((page, _) => page.total), Vector(5L, 5L))
+        // Semantic: nearest first. Hybrid: the five titles hold the word alike, so the order of the five is the index's own.
+        assertEquals(retrieved(0)._1.hits.map(_.id), five.toList)
+        assertEquals(retrieved(1)._1.hits.map(_.id).sorted, five.sorted.toList)
+        val overTheIndex = foundOverTheIndex.map(_._2) ++ retrievedOverTheIndex.map(_._2)
+        for (statements <- overTheIndex) assertEquals(approximate(statements), walked, "the control: the adaptive scan above its bound")
+        for ((statements, control) <- (found.map(_._2) ++ retrieved.map(_._2)).zip(overTheIndex)) {
+          assertEquals(approximate(statements), Vector.empty, "the statements of the index's approximate path")
+          val beside = chunks(control).filter(sql => approximate(Vector(sql)).isEmpty)
+          val (shared, own) = chunks(statements).partition(beside.contains)
+          assertEquals(own.size, 1, "the statements through the index's chunks that the control does not send beside its path: a read by meaning sends one ranked page")
+          assertEquals(shared.toSet, beside.toSet, "the statements through the index's chunks beside the ranked page: those the control sends beside its path")
+        }
       }
     })
   }

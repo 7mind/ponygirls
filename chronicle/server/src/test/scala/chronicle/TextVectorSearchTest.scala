@@ -59,7 +59,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
   }
   /** The search rows of `session`, in the contract's order of exact ties. */
   private def pieces(store: PostgresStore,session: UUID): List[UUID] = store.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_search_chunks WHERE session_id=? ORDER BY ordinal,id",session)(_.getObject(1,classOf[UUID])))
-  private def unavailable(read: => Any,clue: String): Unit = { val error=intercept[DomainError](read); assertEquals((error.code,error.detail),("unavailable",SemanticLeg.incompleteDetail),clue) }
+  private def unavailable(read: => Any,clue: String,detail: String=SemanticLeg.incompleteDetail): Unit = { val error=intercept[DomainError](read); assertEquals((error.code,error.detail),("unavailable",detail),clue) }
   /** An archive expression's page for reader a, every operand embedded as `vector`. */
   private def browse(index: PostgresArchiveIndex,expression: String,vector: List[Double]): ArchiveResult = {
     val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
@@ -123,7 +123,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     entries
   }
 
-  test("N7: the searches of a space of the form piece send the statements of the release before the unit: the legs of Search and of an Archive operand through the index and exactly, the counts, the hybrid legs, the oracle, and the settings of a scan") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
+  test("N7: the searches of a space of the form piece send the statements of the release before the unit, but for one: the legs of Search, and of an Archive operand without a restriction, through the index and exactly, the counts, the hybrid legs, the oracle, and the settings of a scan; under a restriction the Archive's list counts first since unit LC: it sends no leg through the index, its count behind the gate has no pinned text and is not compared, and its page with the operand ranked exactly is the pinned one") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
     (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
@@ -163,7 +163,13 @@ final class TextVectorSearchTest extends munit.FunSuite {
       assertEquals(index.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted).page.rows.size,2)
       assertEquals(browse("project:main needle").rows.size,2)
     }
-    assertEquals(vectorStatements(recorded.taken()),PieceSearchStatements.sent)
+    // Since unit LC (the list counts first) the list request under a restriction sends, before its page with the
+    // operand ranked exactly, the count behind the gate, and no pass through the index. No text is pinned for that
+    // count (PieceSearchStatements has why): it is the one statement of the case that is not compared.
+    val gatedCountOfTheList=(statement: String) => statement.startsWith("WITH corpus AS MATERIALIZED(") && statement.endsWith("(SELECT g.few FROM gate g)")
+    val sent=vectorStatements(recorded.taken())
+    assertEquals(sent.count(gatedCountOfTheList),1,"the one request of the list under a restriction counts once, behind the gate")
+    assertEquals(sent.filterNot(gatedCountOfTheList),PieceSearchStatements.sent)
   }}
 
   test("unit NF, ruling 7: in a space of the form text a list request whose operand's first pass came back short sends the pass through the space's index, the count and the page once more with the operand ranked exactly, and that last statement is the pinned text, whole: the search rows of the admitted sessions, session by session, a passing row's reference and its vector each by its key, and the owner's indexing asked of the session") { text { (store,space) =>
@@ -365,7 +371,9 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val (owner,key)=store.db.transaction(c => Sql.one(c,s"DELETE FROM ${space.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => unavailable(store.search.search("a",meaning(mode,none),Some(east)),mode.toString))
     unavailable(browse(store.archiveIndex,"mode:semantic anything",east),"an Archive operand")
-    unavailable(browse(store.archiveIndex,"project:main mode:semantic anything",east),"an Archive operand under a restriction that admits the session")
+    // Under a restriction the Archive counts first and ranks the set exactly, with no scan of the index: the
+    // refusal of a ranking that returned fewer pieces than were counted has that route's own detail.
+    unavailable(browse(store.archiveIndex,"project:main mode:semantic anything",east),"an Archive operand under a restriction that admits the session",SemanticLeg.unrankedDetail)
     assertEquals(store.search.search("a",SearchQuery("",SearchMode.Lexical,none,100,0),None).total,1,"the lexical mode reads no vector")
     store.db.transaction(c => Sql.exec(c,s"INSERT INTO ${space.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
     assertEquals(store.search.search("a",semantic,Some(east)).total,1)

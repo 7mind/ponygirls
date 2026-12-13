@@ -92,8 +92,14 @@ name, artifact ID, tags, hostname and project path. Retrieval searches authorize
 paths, not file bytes. Lexical mode uses the existing English retrieval syntax;
 semantic/hybrid require the configured provider and can report
 `search-unavailable`; only a defaulted hybrid falls back to lexical, visibly.
-Retrieval results retain the backend's evidence, ranking, count scope,
-approximate candidate semantics and `pending` count.
+Retrieval results retain the backend's evidence, ranking, count scope and
+`pending` count. What a semantic or hybrid result is ranked from stays bounded:
+the semantic leg takes the 1 000 nearest artifacts, hybrid adds up to 1 000
+chunks that match the words, and a candidate-window count is of the distinct
+artifacts in that window, not of the corpus. The semantic leg itself is
+exact: it ranks the nearest artifacts of the query's whole scope and reads no
+approximate index (`../backend/README.md`, "The semantic leg is the exact
+scan").
 
 ## Quoting and text
 

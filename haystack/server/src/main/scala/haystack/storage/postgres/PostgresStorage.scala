@@ -5,7 +5,7 @@ import haystack.retrieval.ProjectionPolicy
 import haystack.storage.{ExportView, HaystackStorage, IndexManifests, ModelMeasurements, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
 import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingPreferenceSql, IndexingService, SharedAccountStorage}
 import ponygirls.retrieval.{AdoptedManifest, AdoptionHistory, IndexProbe, ManifestLedger, ModelReadingsStore, ModelReadingsWriter, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresCandidatePolicy, PostgresManifestLedger, PostgresModelReadings, PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresModelReadings, PostgresRetrieval, RetrievalTransactions, SemanticScan}
 import ponygirls.runtime.JdbcDatabase
 import java.sql.Connection
 import java.time.Instant
@@ -92,9 +92,9 @@ final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, re
 }
 object PostgresStorage {
   /** The storage as a server opens it: the account-controlled index of Haystack's namespace in the shared retrieval
-    * tables, with the adaptive semantic scan, and the item search bound to the same preferences. */
+    * tables, with the exact semantic scan, and the item search bound to the same preferences. */
   def apply(database: JdbcDatabase, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): PostgresStorage =
-    new PostgresStorage(database, policy, new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)), Some(indexing))
+    new PostgresStorage(database, policy, new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Exact), Some(indexing))
   /** The ledger of the manifests adopted for Haystack's index: the adapter's own table, the index's namespace. */
   private val manifests = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, HaystackStorage.IndexNamespace)
   /** The models' readings of Haystack's index: the adapter's own tables, the index's namespace. */

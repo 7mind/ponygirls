@@ -137,9 +137,10 @@ object MemoryStore:
   *  - One unit of work runs at a time, of either port and of either kind: there are no lock waits, no admission and
   *    no pool, a query's unit of work sees one state from its first call to its last, a unit that only reads waits
   *    for the unit that writes before it, and a unit inside another is refused.
-  *  - Lexical matching, every lexical score, the semantic scan, the arithmetic of scores and the order of sources with
-  *    equal scores are `MemoryRetrieval`'s, whose Scaladoc lists them: whole words without stemming, stop words,
-  *    phrases or negation, always the exact scan, ids compared by code unit.
+  *  - Lexical matching, every lexical score, the arithmetic of scores and the order of sources with equal scores are
+  *    `MemoryRetrieval`'s, whose Scaladoc lists them: whole words without stemming, stop words, phrases or negation,
+  *    ids compared by code unit. (The semantic leg is no difference: it is the exact scan here, and on PostgreSQL
+  *    `PostgresSearch.retrieval` names the exact scan too.)
   *  - `reproject` is one unit of work, and there is nothing of the catalogue to recompute: the catalogue matches on
   *    the artifacts themselves ([[CataloguePolicy.select]]).
   *  - Text that cannot be encoded as UTF-8 is not refused in artifacts and snapshots. (Account ids are kept under

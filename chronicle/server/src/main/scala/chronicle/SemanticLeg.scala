@@ -13,17 +13,17 @@ import ponygirls.runtime.ServerTimeout
   * where the set is counted first, and in the place of the second pass where a walk came back short.
   * `gatePieces`, `gatedScanChunks`: the count that precedes a walk is sent by every request under a filter, so
   * where the pieces that the publications of the filter's sessions recorded under the served embedding space sum
-  * to more than `gatePieces` it stops at `gatedScanChunks`+1, and a set within `gatedScanChunks` is ranked
-  * exactly. `completedScanChunks`: the pieces up to which a leg that is still short after its second pass is
-  * ranked exactly ([[SemanticLeg.complete]]); a budget in which it is no more than the exact bound completes
-  * nothing. */
+  * to more than `gatePieces` it stops at one above the larger of `gatedScanChunks` and a window
+  * ([[SemanticLeg.visibleCap]]), and a set within `gatedScanChunks` is ranked exactly. `completedScanChunks`:
+  * the pieces up to which a leg that is still short after its second pass is ranked exactly
+  * ([[SemanticLeg.complete]]); a budget in which it is no more than the exact bound completes nothing. */
 final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,secondScanTuples: Int,secondScanMemoryMultiplier: Int,secondPassMillis: Int,gatePieces: Int,gatedScanChunks: Int,completedScanChunks: Int) {
   Check(firstScanTuples>=1 && exactScanChunks>=0 && secondScanTuples>=firstScanTuples && secondScanMemoryMultiplier>=1 && secondPassMillis>=1 && gatePieces>=0 && gatedScanChunks>=0 && completedScanChunks>=0,
     "config","invalid semantic leg budget")
 }
 object SemanticLegBudget {
   /** The pieces up to which a visible set is ranked exactly and not walked (owner decision Q556 of 2026-12-09).
-    * Chronicle's own: Haystack and Manure choose their scan by the shared `PostgresCandidatePolicy.exactScanChunks`. Under a
+    * Chronicle's own: Haystack and Manure name `SemanticScan.Exact`, rank exactly at every size and read no bound. Under a
     * filter a walk needs about 1,000 times the archive's pieces over the filter's to fill a window with an evenly
     * spread text, and the second pass cannot complete what the filter left short. Measured on production that day,
     * read-only, with the product's statements: under a project of 99,905 pieces the walk refused two texts of four
@@ -81,6 +81,15 @@ private[chronicle] object SemanticLeg {
     "(index entries being published or not yet vacuumed, or a narrow filter); retry later, narrow the filters or use lexical mode"
   val scopeDeadlineDetail = "semantic candidates incomplete: the pieces of the scope's sessions could not be ranked within the statement deadline; " +
     "name fewer sessions or use lexical mode"
+  /** The detail of the refusal of an Archive request under a required field whose set was counted first, found
+    * within its bound and ranked exactly, in one execution and with no scan of the vector index, where that
+    * ranking returned fewer pieces of a term than min(window, the pieces counted): a counted piece was not
+    * ranked. The count asks for the pieces of the admitted sessions and the ranking for each one's stored vector
+    * too: in a space of the form `text` a piece without a reference, or whose text has no vector, is counted and
+    * gives the ranking no row ([[StoredVector.Text.keyed]]). [[incompleteDetail]] would send an operator to a
+    * scan that was not made. */
+  val unrankedDetail = "semantic candidates incomplete: the pieces under the filter were ranked exactly, with no index scan, and fewer came back than were counted " +
+    "(a counted piece has no stored vector to rank it by); retry later or use lexical mode"
   /** A leg under a scope of sessions: `execute` ranks the scope's pieces exactly, so its window is complete or the
     * read is refused. A statement that the read's deadline ends (the transaction's statement timeout: the ranking is
     * linear in the scope's pieces) is `unavailable` with [[scopeDeadlineDetail]], never a partial window. */
@@ -109,27 +118,38 @@ private[chronicle] object SemanticLeg {
     val short=sizes.filter((leg,size) => counted(leg)<needed(size))
     if(short.isEmpty) first else again(c,budget,legs,budget.exactScanChunks,sizes,short)(execute)(rows)(visible)
   }
-  /** A leg whose visible set was counted before its first execution (a leg under a filter,
-    * docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.8): `visible` of it, counted up to [[visibleCap]]
-    * of `exact`, the exact bound that the count was taken against: the budget's `exactScanChunks`, or its
-    * `gatedScanChunks` where the count's statement found that the pieces which the admitted sessions' publications
-    * recorded sum to more than `gatePieces`. The statement says which limit it applied, and the caller gives the
-    * bound of that limit: a count that stopped at its limit is above that bound, and is never read as a set within
-    * another. `execute(pass)` runs the statement with the leg in that pass, `rows` reports the leg's rows,
-    * `recount(cap)` counts the set again up to `cap`. A set of at most `exact` is ranked exactly, and no index pass
-    * is sent. A larger one goes through the index, and where the leg came back short it is run again and completed
-    * as [[complete]] does ([[again]]). A leg that is short in its last execution fails the request: never a
-    * silently partial window. */
-  def counted[A](c: Connection,budget: SemanticLegBudget,visible: Long,exact: Int)(recount: Int => Long)(execute: LegPass => A)(rows: A => Long): A =
+  /** The legs of one visible set that was counted before their first execution: the one leg of a search under a
+    * filter (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.8), and the legs of the terms of an
+    * Archive expression under its required fields, which all rank one set ([[PostgresArchiveIndex]]). `visible`:
+    * the set, counted up to [[visibleCap]] of `exact`, the exact bound that the count was taken against: the
+    * budget's `exactScanChunks`, or its `gatedScanChunks` where the count's statement found that the pieces which
+    * the admitted sessions' publications recorded sum to more than `gatePieces`. The statement says which limit it
+    * applied, and the caller gives the bound of that limit: a count that stopped at its limit is above that bound,
+    * and is never read as a set within another. `execute(passes)` runs the statement (legs absent from `passes`
+    * through the index) and `rows` reports each leg's rows by key, as [[complete]] takes them; `recount(cap)`
+    * counts the set again up to `cap`. A set of at most `exact` is ranked exactly, every leg in the one execution,
+    * and no index pass is sent. A larger one goes through the index, and the legs that came back short are run
+    * again and completed as [[complete]] does ([[again]]), with the set's size known for every leg and read
+    * against `exact`: after a count that stopped at the limit above the gate a short leg is therefore not ranked
+    * exactly before its second pass, whatever the budget's exact bound. A search under a filter goes on so. The
+    * Archive's list does not give such a count here: its legs go on as [[complete]] takes them, which counts a
+    * short leg against the budget's exact bound ([[PostgresArchiveIndex]]). A leg that is short in its last
+    * execution fails the request: never a silently partial window. `unranked`: the detail of that refusal where
+    * the one exact execution of a set within the bound returned fewer rows of a leg than it must, with no index
+    * scan sent. Each caller states it: a search under a filter states [[incompleteDetail]], the refusal that it
+    * has always given there; the Archive states [[unrankedDetail]]. */
+  def counted[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K],visible: Long,exact: Int,unranked: String)(recount: Int => Long)(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long]): A =
     if(visible<=exact) {
-      val only=execute(LegPass.Exact)
-      if(rows(only)<needed(visible)) incomplete
+      val only=execute(legs.map(_ -> LegPass.Exact).toMap)
+      val ranked=rows(only)
+      if(legs.exists(leg => ranked(leg)<needed(visible))) throw DomainError("unavailable",unranked)
       only
     } else {
-      val first=execute(LegPass.Index)
-      val sizes=Map(() -> visible)
-      if(rows(first)>=needed(visible)) first
-      else again(c,budget,List(()),exact,sizes,sizes)(passes => execute(passes(())))(result => Map(() -> rows(result)))((_,cap) => recount(cap))
+      val first=execute(Map.empty)
+      val walked=rows(first)
+      val sizes=legs.map(_ -> visible).toMap
+      val short=sizes.filter((leg,_) => walked(leg)<needed(visible))
+      if(short.isEmpty) first else again(c,budget,legs,exact,sizes,short)(execute)(rows)((_,cap) => recount(cap))
     }
   /** What follows a first execution that left the legs of `short` short, each with the size of its visible set as
     * counted up to [[visibleCap]] of `exact`; `sizes`: every size counted so far.
