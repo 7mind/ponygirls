@@ -112,12 +112,12 @@ private[mongodb] object MongoHeldServingFixture extends munit.Assertions {
     if (flat) {
       val g = view.generationId.get
       old.writing { unit =>
-        val generation = GenerationDocs.get(unit, g).get
+        val generation = GenerationDocs.get(unit, g, None).get
         val source = Sources.get(unit, id).get
         GenerationDocs.collection.in(unit).put(GenerationDocs.document(generation.copy(lineageId = None, version = None), None))
         Sources.collection.in(unit).put(Sources.document(source.copy(published = Some(PublishedGeneration.Flat(g, view.revision)))))
       }
-      assert(old.reading(GenerationDocs.get(_, g)).exists(_.flat))
+      assert(old.reading(GenerationDocs.get(_, g, None)).exists(_.flat))
       assertEquals(old.reading(Sources.get(_, id)).flatMap(_.published), Some(PublishedGeneration.Flat(g, view.revision)))
     }
     if (advance) {
