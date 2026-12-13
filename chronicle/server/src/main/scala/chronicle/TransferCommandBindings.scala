@@ -135,7 +135,7 @@ private[chronicle] object TransferCommandBindings {
     _ <- Resource.eval(IO(checkPair(spec.invocation.mode, from.observed, to.standing)))
   } yield new Opened(from, to, FreezeRequest(spec.invocation.id, to.identity, Placement.Store), scratch, spec.invocation.mode,
     from.reader(scratch, native.bounds)))
-    .adaptError { case e: Invalid => e; case e: TransferFailure => e; case NonFatal(_) => TransferFailure(Refusal.Interrupted) }
+    .handleErrorWith(error => Resource.eval(sanitized(IO.raiseError[Opened](error))))
 
   private def checkPair(mode: Mode, source: SourceStanding, target: TargetStanding): Unit = (mode, source, target) match {
     case (Mode.Run, _: SourceStanding.Active, _: TargetStanding.Empty) => ()
