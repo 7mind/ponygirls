@@ -8,12 +8,11 @@ import HeldRestorePreparation.Outcome
 import PiecesPreparationContract.{Owner,claim,request,rows}
 
 private[chronicle] enum HeldServingDamage(val row: HeldRestoreJournal.Row) {
-  import HeldRestoreJournal.Row
-  case MissingReceipt(replacement: Row) extends HeldServingDamage(replacement)
-  case BorrowedReceipt(replacement: Row) extends HeldServingDamage(replacement)
+  case MissingReceipt(replacement: HeldRestoreJournal.Row) extends HeldServingDamage(replacement)
+  case BorrowedReceipt(replacement: HeldRestoreJournal.Row) extends HeldServingDamage(replacement)
   /** The stored installation names a birth or revision binding other than the live source's,
     * under a receipt valid for the stored row. */
-  case ForeignBinding(replacement: Row) extends HeldServingDamage(replacement)
+  case ForeignBinding(replacement: HeldRestoreJournal.Row) extends HeldServingDamage(replacement)
 }
 
 private[chronicle] abstract class HeldServingContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
