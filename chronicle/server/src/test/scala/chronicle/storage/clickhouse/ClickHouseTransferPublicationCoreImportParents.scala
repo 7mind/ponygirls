@@ -25,12 +25,12 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImportParents(o
     def millis(t: Instant): Long = { val n = t.toEpochMilli; need(Instant.ofEpochMilli(n) == t, key(r), Refusal.InvalidRecord); n }
     need(r.transientRange.isEmpty, key(r), Refusal.InvalidRecord)
     StoredJob(r.job, r.revision.session, owner, r.revision.revision, r.profile, NativeState.parse(r.state.toString).get,
-      r.fence, r.run, r.attempts, r.holdUntil.map(millis), r.error, r.failureStage, r.completedWindows, r.totalWindows,
-      r.indexingEpoch, 0L, r.waitingSince.map(millis), r.bulk, r.transientFailures, r.retryEpoch)
+      r.fence, r.run, r.attempts, r.holdUntil.map(t => ClickHouseJobTimes.fromMillis(millis(t))), r.error, r.failureStage, r.completedWindows, r.totalWindows,
+      r.indexingEpoch, 0L, r.waitingSince.map(t => JobWait.fromMillis(millis(t))), r.bulk, r.transientFailures, r.retryEpoch)
   }
   private def record(j: StoredJob): Record.Job = Record.Job(j.id, RevisionId(j.source, j.revision), j.profile, j.run,
-    PortableState.valueOf(j.state.toString), j.attempts, j.fence, j.until.map(Instant.ofEpochMilli), j.error, j.failureStage,
-    j.completed, j.total, j.retryEpoch, j.consecutive, None, j.indexingEpoch, j.waitingSince.map(Instant.ofEpochMilli), j.bulk)
+    PortableState.valueOf(j.state.toString), j.attempts, j.fence, j.until.map(ClickHouseJobTimes.instant), j.error, j.failureStage,
+    j.completed, j.total, j.retryEpoch, j.consecutive, None, j.indexingEpoch, j.waitingSince.map(_.instant), j.bulk)
   private def index(j: StoredJob): Row = Row(JobKey.name, JobKey.key(j.source, j.revision, j.profile), Job.key(j.id), Columns.empty)
   private def rows(j: StoredJob): Vector[Row] = index(j) +: (JobRows.rows(j).toVector ++ Option.when(j.unfinished)(JobRows.queue(j)))
   def stage(row: Record): NativeRow = {

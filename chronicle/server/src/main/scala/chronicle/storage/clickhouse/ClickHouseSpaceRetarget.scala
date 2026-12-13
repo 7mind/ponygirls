@@ -88,7 +88,7 @@ private[clickhouse] object ClickHouseSpaceRetarget {
         val job = StoredJob(existing.fold(UUID.randomUUID())(_.id), source.id, source.owner, source.head, profile,
           if (fails) JobState.Failed else JobState.Queued, existing.fold(0L)(old => Math.incrementExact(old.fence)), UUID.randomUUID(),
           if (fails) earlier.attempts else 0, None, if (fails) earlier.error else None, if (fails) earlier.failureStage else None,
-          0, None, 0L, epoch, Some(if (earlier.unfinished) earlier.waitingSince.getOrElse(view.stamp) else view.stamp),
+          0, None, 0L, epoch, Some(if (earlier.unfinished) earlier.waitingSince.getOrElse(JobWait.fromMillis(view.stamp)) else JobWait.fromMillis(view.stamp)),
           Some(if (earlier.unfinished) earlier.bulk.getOrElse(false) else true), 0, retryEpoch = 0L, kept = existing.exists(_.kept))
         if (existing.isEmpty) add(Put(Row(JobKey.name, key, Job.key(job.id), Columns.empty)))
         jobRows(job)

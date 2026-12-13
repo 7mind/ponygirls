@@ -126,12 +126,12 @@ private[clickhouse] object ClickHouseTransferWorkAcceptedParents {
     require(row.transientRange.isEmpty)
     def milli(time: Instant): Long = { require(Instant.ofEpochMilli(time.toEpochMilli) == time); time.toEpochMilli }
     StoredJob(row.job, row.revision.session, owner, row.revision.revision, row.profile, chronicle.api.JobState.parse(row.state.toString).get,
-      row.fence, row.run, row.attempts, row.holdUntil.map(milli), row.error, row.failureStage, row.completedWindows, row.totalWindows,
-      row.indexingEpoch, epoch, row.waitingSince.map(milli), row.bulk, row.transientFailures, row.retryEpoch)
+      row.fence, row.run, row.attempts, row.holdUntil.map(t => ClickHouseJobTimes.fromMillis(milli(t))), row.error, row.failureStage, row.completedWindows, row.totalWindows,
+      row.indexingEpoch, epoch, row.waitingSince.map(t => JobWait.fromMillis(milli(t))), row.bulk, row.transientFailures, row.retryEpoch)
   }
   private def logicalJob(j: StoredJob): Record.Job = new Record.Job(j.id, RevisionId(j.source, j.revision), j.profile, j.run,
-    JobState.valueOf(j.state.toString), j.attempts, j.fence, j.until.map(Instant.ofEpochMilli), j.error, j.failureStage,
-    j.completed, j.total, j.retryEpoch, j.consecutive, None, j.indexingEpoch, j.waitingSince.map(Instant.ofEpochMilli), j.bulk)
+    JobState.valueOf(j.state.toString), j.attempts, j.fence, j.until.map(ClickHouseJobTimes.instant), j.error, j.failureStage,
+    j.completed, j.total, j.retryEpoch, j.consecutive, None, j.indexingEpoch, j.waitingSince.map(_.instant), j.bulk)
 
   final class Work(config: EngineConfig, bounds: Bounds) extends ClickHouseTransfer.FrozenAdmission {
     private val work = new ClickHouseTransferWorkAccepted(config, bounds)

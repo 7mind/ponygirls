@@ -281,7 +281,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     val attempt = prepared(w, claim, 1, omit = false)
     val job = jobOf(w.storage, claim.jobId)
     val lease = 6000L
-    w.storage.writing(view => JobRows.put(view, job.copy(until = Some(view.stamp + lease))))
+    w.storage.writing(view => JobRows.put(view, job.copy(until = Some(ClickHouseJobTimes.fromMillis(view.stamp + lease)))))
     val before = seen(w.other, claim, attempt.key.candidate)
     val reached = new java.util.concurrent.atomic.AtomicBoolean(false)
     w.gate.inside = name => if (name == Units.PublishSwitch) { reached.set(true); Thread.sleep(lease + 1000L) }

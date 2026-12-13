@@ -16,7 +16,7 @@ private[clickhouse] trait ClickHouseTransferWorkQueueCodec {
     import ClickHouseTransferWorkQueueScan.{LocatorBytes, NativeBytes}
     check(key, rows.forall(r => r.key.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= LocatorBytes && Measure.of(r) <= NativeBytes), Refusal.Limit)
     val identities: Vector[NativeIdentity] = rows.map(r => NativeIdentity(r.kind, r.key))
-    val cost: Cost = Cost(rows.size.toLong, rows.map(Measure.of).sum, rows.map(RawFiles.maxControlLine).max, 0, 0, Vector.empty, 0, Set.empty)
+    val cost: Cost = Cost(rows.size.toLong, rows.map(Measure.of).sum, rows.map(RawFiles.maxControlLine).max, 0, 0, Vector.empty, 0, Set.empty, 0)
     def admit(limits: UnitLimits): Unit = check(key, cost.versions + 1 <= limits.rows && cost.bytes + Measure.HeaderBytes <= limits.bytes && cost.largestRow <= limits.rowJson, Refusal.Limit)
     /** Call on the promoting writer before its first put. A pre-existing row is never replaced. */
     def checkFresh(unit: ReadView): Unit = {

@@ -6,7 +6,7 @@ import io.circe.Json
 import java.time.Clock
 import java.util.UUID
 import ponygirls.mongodb.{Query, ReadUnit, Stored}
-import ponygirls.retrieval.{ManifestPin, RetrievalReads}
+import ponygirls.retrieval.{ManifestHead, RetrievalReads}
 import scala.concurrent.duration.FiniteDuration
 
 /** Dark pieces-only door. The authoritative archive joins the index at the snapshot that ranked the hits. */
@@ -58,10 +58,13 @@ private[mongodb] final class MongoManifestSearch(storage: MongoStorage, prepare:
       (StoredVector.Piece, profile.embedding.dimensions)
     }
 
-    def bind(reader: String, session: UUID, generation: UUID, chunk: UUID, slot: Int, pin: ManifestPin, score: Double): Ref = {
+    def bind(reader: String, session: UUID, chunk: UUID, slot: Int, head: ManifestHead, score: Double): Ref = {
+      val pin = head.pin
       val source = Sources.readable(unit, reader, session, bound).getOrElse(mismatch())
       val indexing = storage.ownerIndexing(unit, source.owner, bound)
-      val pointer = Reads.published(source, indexing).filter(_.generation == generation).getOrElse(mismatch())
+      // This store binds what is published now; the caller refuses a hit whose ranked version names another generation.
+      val pointer = Reads.published(source, indexing).getOrElse(mismatch())
+      val generation = pointer.generation
       val view = ContentView(pointer.revision, Some(generation))
       val gen = try Generations.forView(unit, session, generation, view.revision, bound) catch {
         case error: DomainError if error.code == "not-found" => mismatch()

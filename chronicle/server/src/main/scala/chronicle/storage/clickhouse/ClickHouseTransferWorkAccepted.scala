@@ -129,7 +129,7 @@ private[clickhouse] final class ClickHouseTransferWorkAccepted(config: EngineCon
       val widest = Long.MinValue
       StoredJob(row.job, j.source, j.owner, j.revision, j.profile, chronicle.api.JobState.parse(row.state.toString).get, row.fence, row.run, row.attempts,
         row.holdUntil.map(_ => widest), row.error, row.failureStage, row.completedWindows, row.totalWindows, row.indexingEpoch,
-        widest, row.waitingSince.map(_ => widest), row.bulk, row.transientFailures, row.retryEpoch, kept = true)
+        widest, row.waitingSince.map(_ => JobWait.fromMicros(widest)), row.bulk, row.transientFailures, row.retryEpoch, kept = true)
     }
     private def price(r: Record, focusFrame: Long, j: Record.Job, binding: Holder, active: Option[Record.ActiveChain], text: Option[String]): Cost = {
       val k = key(r)
