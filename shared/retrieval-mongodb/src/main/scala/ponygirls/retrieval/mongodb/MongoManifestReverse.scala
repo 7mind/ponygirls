@@ -1,7 +1,10 @@
 package ponygirls.retrieval.mongodb
 
-import ponygirls.mongodb.ReadUnit
-import ponygirls.retrieval.{ManifestHead, ReadDeadline, StageToken}
+import java.util.UUID
+import org.bson.{BsonDocument, BsonNull}
+import ponygirls.mongodb.{Doc, MongoFailure, MongoLimits, MongoStore, ReadUnit, Stored}
+import ponygirls.retrieval.{ManifestHead, ReadDeadline, RetrievalChecks, RetrievalError, RetrievalLayout, SourceAdmission, StageToken, UnavailableReason}
+import scala.concurrent.duration.*
 
 /** Physical evidence for an explicitly bound Manifest namespace, not a verification verdict. */
 object MongoManifestReverse {
@@ -22,7 +25,7 @@ object MongoManifestReverse {
   final case class Head(installed: StageToken, head: ManifestHead, position: HeadPosition)
   final case class StoredRange(first: FirstSlot, count: SlotCount, position: RangePosition)
 
-  /** Each call materializes its result in the caller's one read-only snapshot. `after` is exclusive, and
+  /** Pass a unit from `MongoStore.read`. Each call materializes its result in that one snapshot. `after` is exclusive, and
     * only a successful empty result proves exhaustion: follow the last position even after a short page.
     * Positions belong to their namespace (heads) or exact installation (ranges); a mismatch is not EOF.
     * Excess or corrupt evidence fails the entire call with CapacityExceeded or Incomplete, respectively;
@@ -36,5 +39,172 @@ object MongoManifestReverse {
     def heads(unit: ReadUnit, namespace: MongoRetrieval, after: Option[HeadPosition], request: PageRequest): Vector[Head]
     def ranges(unit: ReadUnit, namespace: MongoRetrieval, token: StageToken, after: Option[RangePosition],
         request: PageRequest): Vector[StoredRange]
+  }
+
+  private val MaxRows = 1024
+  private val MaxBytes = 2L * 1024 * 1024
+  private val Layouts = MongoRetrieval.Layouts
+  private val Staged = MongoRetrieval.Staged
+  private val Ascending = StagedKeys.ascending
+  private val HeadFields = fields("source", "encoded", "incarnation.epoch", "incarnation.live",
+    "head.pin.version", "head.pin.id", "head.revision", "root")
+  private val LifeFields = fields("epoch", "live")
+  private val StageFields = fields("token.namespace", "token.source", "token.incarnation.epoch", "token.incarnation.live",
+    "token.version", "token.id", "retired", "verified.sealed")
+  private val RangeFields = fields("first", "count")
+  private def fields(names: String*): BsonDocument = Doc(("_id" +: names).map(_ -> Doc.int(1))*)
+  private val Size = Doc("$group" -> Doc("_id" -> BsonNull.VALUE, "rows" -> Doc("$sum" -> Doc.int(1)),
+    "bytes" -> Doc("$sum" -> Doc("$toLong" -> Doc("$bsonSize" -> Doc.text("$$ROOT"))))))
+  private val SizeReplyBytes = Encoded.bytes(Doc("_id" -> BsonNull.VALUE, "rows" -> Doc.int(0), "bytes" -> Doc.long(0L)))
+
+  private def capacity(): Nothing = throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+  private def incomplete(): Nothing = throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+  private def corruptUnless(ok: Boolean): Unit = if (!ok) incomplete()
+  private def decode[A](work: => A): A = try work catch {
+    case failure: MongoFailure if failure.kind == MongoFailure.Kind.StoredRow => incomplete()
+    case failure: RetrievalError if failure.code == "invalid" => incomplete()
+  }
+
+  // Binary string interval. Since every directory ends in '/', replacing it with its immediate byte
+  // successor bounds *all* suffixes, including empty, non-ASCII and suffixes above '~'.
+  private def interval(prefix: String, after: Option[String]): BsonDocument =
+    Doc("_id" -> Doc(after.fold("$gte" -> Doc.text(prefix))(key => "$gt" -> Doc.text(key)),
+      "$lt" -> Doc.text(prefix.dropRight(1) + "0")))
+
+  private final class Page(unit: ReadUnit, request: PageRequest) {
+    RetrievalChecks(request.rows.value > 0 && request.bytes.value > 0L, "invalid", "invalid Manifest reverse page bounds")
+    if (request.rows.value > MaxRows || request.bytes.value > MaxBytes) capacity()
+    private val caller = request.deadline.start()
+    private val store = ReadDeadline.Within(unit.statementLimit.min(MongoLimits.production.unit)).start()
+    private var bytes = request.bytes.value
+    private var documents = 0L
+    private var keys = 0L
+
+    def checkTime(): Unit = { caller.check(); store.check() }
+    private def within(): Option[FiniteDuration] = {
+      val storeNanos = store.remainingNanos.get
+      val left = caller.remainingNanos.fold(storeNanos)(nanos => math.min(nanos, storeNanos)).nanos
+      if (left < 1.milli) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+      Some(left)
+    }
+    private def charge(amount: Long): Unit = {
+      if (amount > bytes) capacity()
+      bytes -= amount
+    }
+    private def reserve(limit: Int): Unit = {
+      // Each statement is an exact _id seek, with no residual predicate: its bounded matches and
+      // at most one extra key to stop the scan. Count both passes and all anchor reads together.
+      documents += limit.toLong
+      keys += limit.toLong + 1L
+      if (documents > MongoStore.UnitDocuments || keys > MongoStore.UnitIndexEntries) capacity()
+    }
+
+    def seek(collection: String, filter: BsonDocument, limit: Int, projection: Option[BsonDocument]): Vector[BsonDocument] = {
+      val steps = Vector(Doc("$match" -> filter), Doc("$sort" -> Ascending), Doc("$limit" -> Doc.int(limit))) ++
+        projection.map(p => Doc("$project" -> p))
+      val rows = unit.in(collection)
+      def read(stages: Vector[BsonDocument]): Vector[BsonDocument] = {
+        reserve(limit)
+        val result = rows.aggregate(stages, within())
+        checkTime()
+        result
+      }
+      if (SizeReplyBytes > bytes) capacity()
+      read(steps :+ Size) match {
+        case Vector() => Vector.empty
+        case Vector(summary) => decode {
+          val cost = Stored(collection, summary)
+          val n = cost.int("rows")
+          val total = cost.long("bytes")
+          corruptUnless(n > 0 && n <= limit && total > 0L)
+          charge(SizeReplyBytes)
+          charge(total)
+          val found = read(steps)
+          corruptUnless(found.size == n)
+          found
+        }
+        case _ => incomplete()
+      }
+    }
+
+    def point(collection: String, key: String, projection: Option[BsonDocument]): Stored = {
+      val raw = seek(collection, Doc("_id" -> Doc.text(key)), 1, projection).headOption.getOrElse(incomplete())
+      val row = Stored(collection, raw)
+      decode { corruptUnless(row.id == key) }
+      row
+    }
+
+    def bind(namespace: MongoRetrieval): Unit = {
+      RetrievalChecks(namespace.layout == RetrievalLayout.Manifest, "config", "an explicit Manifest namespace is required")
+      // Same explicit marker and exact rule as requireBound; no unbound-namespace occupancy scan.
+      val layout = point(Layouts, MongoRetrieval.LayoutId, Some(fields(MongoRetrieval.LayoutField)))
+      corruptUnless(layout.document.get(MongoRetrieval.LayoutField) == Doc.int(MongoRetrieval.Layout))
+      val expected = StagedView.layoutRule(namespace.ns)
+      corruptUnless(point(Layouts, expected.getString("_id").getValue, None).document == expected)
+    }
+  }
+
+  private def installed(namespace: MongoRetrieval, keys: StagedKeys, row: Stored): Head = decode {
+    val source = row.text("source")
+    SourceAdmission.checkKey(source)
+    val key = row.id
+    corruptUnless(key == keys.head(source) && row.text("encoded") == Keys.base64(source))
+    val life = StagedDocuments.life(row.nested("incarnation"))
+    val head = StagedDocuments.head(row.nested("head"))
+    StagedView.valid(head)
+    val root = row.text("root")
+    // Stage IDs are issued by the writer; in particular a forged root cannot contain a directory delimiter.
+    val canonicalRoot = try UUID.fromString(root).toString catch { case _: IllegalArgumentException => incomplete() }
+    corruptUnless(life.live && life.epoch >= 0L && root == canonicalRoot && root == head.pin.id)
+    Head(StageToken(namespace.namespace, source, life, head.pin.version, root), head, new HeadPosition(namespace.namespace, key))
+  }
+
+  /** The read-only implementation; it opens no session and binds no rule. */
+  val reader: Reader = new Reader {
+    override def heads(unit: ReadUnit, namespace: MongoRetrieval, after: Option[HeadPosition], request: PageRequest): Vector[Head] = {
+      val page = new Page(unit, request)
+      corruptUnless(after.forall(_.namespace == namespace.namespace))
+      page.bind(namespace)
+      val keys = new StagedKeys(namespace.ns)
+      var previous = after.map(_.key)
+      val result = page.seek(Staged, interval(keys.headPrefix, previous), request.rows.value, Some(HeadFields)).map { raw =>
+        val found = installed(namespace, keys, Stored(Staged, raw))
+        corruptUnless(previous.forall(_ < found.position.key))
+        previous = Some(found.position.key)
+        found
+      }
+      page.checkTime()
+      result
+    }
+
+    override def ranges(unit: ReadUnit, namespace: MongoRetrieval, token: StageToken, after: Option[RangePosition],
+        request: PageRequest): Vector[StoredRange] = {
+      val page = new Page(unit, request)
+      corruptUnless(token.namespace == namespace.namespace && after.forall(_.token == token))
+      SourceAdmission.checkKey(token.source)
+      page.bind(namespace)
+      val keys = new StagedKeys(namespace.ns)
+      val current = installed(namespace, keys, page.point(Staged, keys.head(token.source), Some(HeadFields)))
+      corruptUnless(current.installed == token && after.forall(_.head == current.head))
+      decode {
+        val life = page.point(Staged, keys.life(token.source), Some(LifeFields))
+        val stage = page.point(Staged, keys.stage(token), Some(StageFields))
+        corruptUnless(StagedDocuments.life(life) == token.incarnation && StagedDocuments.stageToken(stage.nested("token")) == token &&
+          !stage.flag("retired") && stage.nested("verified").flag("sealed"))
+      }
+      var previous = after.map(_.key)
+      val result = page.seek(Staged, interval(keys.ranges(token.id), previous), request.rows.value, Some(RangeFields)).map { raw => decode {
+        val row = Stored(Staged, raw)
+        val first = row.int("first")
+        val count = row.int("count")
+        val key = row.id
+        corruptUnless(first >= 0 && count > 0 && first.toLong + count <= Int.MaxValue && key == keys.range(token.id, first) &&
+          previous.forall(_ < key))
+        previous = Some(key)
+        StoredRange(FirstSlot(first), SlotCount(count), new RangePosition(token, current.head, key))
+      } }
+      page.checkTime()
+      result
+    }
   }
 }
