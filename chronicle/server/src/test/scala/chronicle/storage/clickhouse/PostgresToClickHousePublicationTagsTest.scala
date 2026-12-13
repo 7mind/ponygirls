@@ -54,8 +54,6 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       case Right(_) => fail("the invalid frozen slice was admitted")
     }
   }
-  private def trimQueueTimes(db: chronicle.Database): Unit =
-    db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
   private def disk(f: ClickHouseFixture): Long = f.db.rows(
     "SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database = currentDatabase() AND active").head.whole("bytes")
   private def charges(f: ClickHouseFixture): IO[String] = f.engine().read { view =>
@@ -83,7 +81,6 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       val pgTags = new PostgresSearch(db, pg, config).tags("a", q, ReadBudget.unrestricted)
       val expectedCounts = pieces.flatMap(_.tags.distinct).groupMapReduce(identity)(_ => 1L)(_ + _)
       assert(pieces.exists(_.tags.contains(replacement)) && !expectedCounts.contains(earlier))
-      trimQueueTimes(db)
       val input = inputs(config, db); val binding = input.binding
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
@@ -222,7 +219,6 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
         pg.ingest("a", written.inputs.copy(requestId = UUID.randomUUID(), expectedRevision = written.child.revision + i,
           metadata = description))
       }
-      trimQueueTimes(db)
       val limits = Bounds(4, 256L * 1024)
       val input = inputs(config, db); val binding = input.binding
       ClickHouseFixture { f =>

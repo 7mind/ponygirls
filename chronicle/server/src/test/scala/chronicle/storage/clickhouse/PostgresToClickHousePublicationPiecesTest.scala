@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{DomainError, GenerationRows, ModelFixtures, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, PublicationFixtures, PublicationPieces, ReadBudget, SessionProjection, SessionScope, Sql, Wire}
+import chronicle.{DomainError, GenerationRows, ModelFixtures, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, PublicationFixtures, PublicationPieces, ReadBudget, SessionProjection, SessionScope, Wire}
 import chronicle.api.{Chunk, ContentView, SearchFilter, SearchMode, SearchQuery}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -203,7 +203,6 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
       val beforeRoot = pg.pageChunks("a", id, 0, 100, Some(root))
       val beforeChild = pg.pageChunks("a", id, 0, 100, Some(child))
       assert(beforeRoot.chunks.map(_.id).toSet.intersect(beforeChild.chunks.map(_.id).toSet).nonEmpty)
-      db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
       val in = inputs(config, db)
       val later = config.copy(embedding = config.embedding.copy(revision = "later space of the same width"))
       val declaration = chronicle.ArchiveDeclaration.of(later, chronicle.IndexProfileCatalog.current(later))
