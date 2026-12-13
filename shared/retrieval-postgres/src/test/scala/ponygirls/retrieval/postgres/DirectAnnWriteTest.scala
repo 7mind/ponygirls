@@ -32,8 +32,7 @@ private[postgres] object DirectAnnWritePlant {
       generation,p.binding.id,p.binding.space.id,bytes(p.binding.policy),ns,id)
     Job(ns,id,DirectAnnMutation.Fresh(claim.jobId,p.binding,generation,claim.chunks.size),claim,new PostgresRetrieval(p.namespace,Some(p.binding),CandidatePolicy.candidatesPerLeg,SemanticScan.Exact))
   }
-  def provision(s: Store): Unit={ s.tx(c => exec(c,DirectAnnMutation.FenceDdl)); () }
-  def empty[A](run: Store => A): A=DirectAnnFixture.withPredecessor { s => s.upgrade(); provision(s); run(s) }
+  def empty[A](run: Store => A): A=DirectAnnFixture.withPredecessor { s => s.upgrade(); run(s) }
   def snapshot(c: Connection,tables: String*): List[List[String]]=tables.toList.map(t => rows(c,s"SELECT to_jsonb(t)::text FROM pony_retrieval_$t t ORDER BY 1")(_.getString(1)))
 }
 
@@ -46,8 +45,13 @@ final class DirectAnnWriteTest extends munit.FunSuite {
   test("an unprovisioned namespace fence refuses the write without changing links") {
     withPredecessor { s =>
       s.upgrade(); val job=s.tx(c => stage(c,Mixed.publications.head))
+      s.tx(c => exec(c,s"DROP TABLE ${DirectAnnMutation.FenceTable}"))
       def physical=s.tx(c => snapshot(c,"chunks","mf_ann_entries")); val before=physical
-      assertEquals(intercept[SQLException](s.tx(job.replace)).getSQLState,"42P01"); assertEquals(physical,before)
+      val refused=intercept[SQLException](s.tx { c =>
+        exec(c,s"SET LOCAL search_path TO ${s.schema}")
+        job.uncontrolled.publish(c,job.claim)
+      })
+      assertEquals(refused.getSQLState,"42P01"); assertEquals(physical,before)
     }
   }
   test("physical links use each accepted ordinal's full stored bytes and binding, independent of owner") {
@@ -88,8 +92,12 @@ final class DirectAnnWriteTest extends munit.FunSuite {
   }
   test("a zero-chunk replacement leaves neither the previous chunk nor its private entry") {
     empty { s =>
-      val p=Mixed.publications.head; s.tx { c => stage(c,p).replace(c) }
-      s.tx(c => stage(c,p.copy(vectors=Nil,projection=p.projection.copy(chunks=Nil,version="empty"))).replace(c))
+      val p=Mixed.publications.head
+      def publish(c: Connection,p: Publication): String = {
+        val job=stage(c,p); job.uncontrolled.publish(c,job.claim)
+      }
+      s.tx(c => publish(c,p))
+      s.tx(c => publish(c,p.copy(vectors=Nil,projection=p.projection.copy(chunks=Nil,version="empty"))))
       assertEquals(s.tx(c => snapshot(c,"chunks","mf_ann_entries")),List(Nil,Nil))
     }
   }

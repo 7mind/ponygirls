@@ -147,6 +147,7 @@ END $$$$;
 ALTER TABLE pony_retrieval_chunks ALTER COLUMN $EntryId SET NOT NULL;
 ALTER TABLE pony_retrieval_chunks ADD FOREIGN KEY (namespace,$EntryId) REFERENCES $Entries(namespace,id) ON DELETE RESTRICT;
 CREATE INDEX pony_retrieval_direct_ann_refs ON pony_retrieval_chunks(namespace,$EntryId);
+${DirectAnnMutation.FenceDdl}
 """
 
   def apply(c: Connection): Unit = {

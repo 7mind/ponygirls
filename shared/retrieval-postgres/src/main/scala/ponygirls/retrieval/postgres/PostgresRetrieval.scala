@@ -179,8 +179,6 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     profile.foreach { p =>
       exec(c,"INSERT INTO pony_retrieval_profiles(namespace,id,space,descriptor,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",ns,p.id,p.space.id,p.space.json.noSpaces,bytes(p.policy))
       RetrievalChecks(one(c,"SELECT space=? AND descriptor=? AND policy=? FROM pony_retrieval_profiles WHERE namespace=? AND id=?",p.space.id,p.space.json.noSpaces,bytes(p.policy),ns,p.id)(_.getBoolean(1)).contains(true),"config","immutable retrieval profile mismatch")
-      val d=p.space.dimensions
-      if(!isManifest) exec(c,s"CREATE INDEX IF NOT EXISTS pony_retrieval_hnsw_d$d ON pony_retrieval_chunks USING hnsw ((l2_normalize(embedding)::halfvec($d)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$d")
     }
   }
   private def provenance(p: ChunkProvenance): String = Json.arr(Json.fromString(p.field),p.pointer.fold(Json.Null)(Json.fromString),p.start.fold(Json.Null)(Json.fromInt),p.end.fold(Json.Null)(Json.fromInt)).noSpaces
@@ -360,37 +358,58 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       }
     }
   }
+  private def sourceExists(c: Connection,id: String): Boolean =
+    one(c,"SELECT 1 FROM pony_retrieval_sources WHERE namespace=? AND id=?",ns,id)(_ => true).contains(true)
+  private def lockSource(c: Connection,id: String): Boolean =
+    checkedOne(c,true,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,id)(_ => true).contains(true)
   def remove(c: Connection,id: String): Unit = {
     direct()
     transaction(c)
-    checkedOne(c,true,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
-      exec(c,"UPDATE pony_retrieval_jobs SET state='Superseded',fence=fence+1 WHERE namespace=? AND source_id=?",ns,encoded)
-      exec(c,"UPDATE pony_retrieval_sources SET eligible=false,epoch=epoch+1,published=NULL,head_generation='',head_parked=false WHERE namespace=? AND id=?",ns,encoded)
-      exec(c,"DELETE FROM pony_retrieval_audience WHERE namespace=? AND source_id=?",ns,encoded)
-      exec(c,"DELETE FROM pony_retrieval_chunks WHERE namespace=? AND source_id=?",ns,encoded)
-      // A later explicit same-version restore must rebuild, not resurrect a stranded job.
-      exec(c,"DELETE FROM pony_retrieval_head_chunks WHERE namespace=? AND source_id=?",ns,encoded)
-      if(controlsIndexing) clearParked(c,encoded)
+    val encoded=sourceKey(id)
+    if(!sourceExists(c,encoded)) checkRule(c,false)
+    else DirectAnnMutation.fenced(c,ns) { links =>
+      if(lockSource(c,encoded)) {
+        exec(c,"UPDATE pony_retrieval_jobs SET state='Superseded',fence=fence+1 WHERE namespace=? AND source_id=?",ns,encoded)
+        exec(c,"UPDATE pony_retrieval_sources SET eligible=false,epoch=epoch+1,published=NULL,head_generation='',head_parked=false WHERE namespace=? AND id=?",ns,encoded)
+        exec(c,"DELETE FROM pony_retrieval_audience WHERE namespace=? AND source_id=?",ns,encoded)
+        links.erase(encoded,purge=false)
+        // A later explicit same-version restore must rebuild, not resurrect a stranded job.
+        exec(c,"DELETE FROM pony_retrieval_head_chunks WHERE namespace=? AND source_id=?",ns,encoded)
+        if(controlsIndexing) clearParked(c,encoded)
+      }
     }
   }
-  /** Deletes every row derived from the source in this namespace, in every table that holds rows of a source; a no-op for an unknown
-    * id. The source row is locked first, as every writer locks it: a worker transaction holding it commits first and
-    * its rows are deleted here; a later call of a held claim finds neither source nor job and is refused as stale.
-    * Afterwards a projection of the same id is a new source: nothing binds its version to earlier content. */
-  def purge(c: Connection,id: String): Unit = {
-    direct()
-    transaction(c)
-    checkedOne(c,true,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
+  /** Deletes every row derived from the source in this namespace. A later call with a held claim is stale;
+    * a new projection of the id binds it afresh, independently of any earlier content. */
+  def purge(c: Connection,id: String): Unit = purgeAll(c,List(id))
+  private def purgeFenced(c: Connection,links: DirectAnnMutation.Links,encoded: String): Unit = {
+    if(lockSource(c,encoded)) {
       exec(c,"DELETE FROM pony_retrieval_accepted a USING pony_retrieval_jobs j WHERE a.namespace=? AND j.namespace=a.namespace AND j.id=a.job_id AND j.source_id=?",ns,encoded)
       exec(c,"DELETE FROM pony_retrieval_jobs WHERE namespace=? AND source_id=?",ns,encoded)
-      exec(c,"DELETE FROM pony_retrieval_chunks WHERE namespace=? AND (source_id=? OR generation IN (SELECT id FROM pony_retrieval_generations WHERE namespace=? AND source_id=?))",ns,encoded,ns,encoded)
+      links.erase(encoded,purge=true)
       List("pony_retrieval_generations","pony_retrieval_head_chunks","pony_retrieval_parked_chunks","pony_retrieval_attributes","pony_retrieval_audience")
         .foreach(table => exec(c,s"DELETE FROM $table WHERE namespace=? AND source_id=?",ns,encoded))
       exec(c,"DELETE FROM pony_retrieval_sources WHERE namespace=? AND id=?",ns,encoded)
     }
   }
-  /** `purge` of each of `ids` in their order: the statements `purge` runs, for each id, and no other. */
-  def purgeAll(c: Connection,ids: Seq[String]): Unit = { direct(); ids.foreach(purge(c,_)) }
+  /** Like separate purges in input order, with one fence for the entire link-changing suffix. */
+  def purgeAll(c: Connection,ids: Seq[String]): Unit = {
+    direct()
+    val rest=ids.iterator
+    if(!rest.hasNext) return
+    transaction(c)
+    var first=sourceKey(rest.next())
+    // Prove leading misses using only the source identity. The namespace guard must still reject an
+    // incompatible layout, before reporting an invalid id later in the batch.
+    while(!sourceExists(c,first)) {
+      if(!rest.hasNext) { checkRule(c,false); return }
+      first=try sourceKey(rest.next()) catch { case e: RetrievalError => checkRule(c,false); throw e }
+    }
+    DirectAnnMutation.fenced(c,ns) { links =>
+      purgeFenced(c,links,first)
+      rest.foreach(id => purgeFenced(c,links,sourceKey(id)))
+    }
+  }
   /** `now` (caller's retry clock) decides back-off and expiry; leases use the database clock.
     * Due: Queued past its back-off, or Running past its lease (an expired lease is its own back-off). */
   def claim(c: Connection,leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
@@ -447,39 +466,63 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       RetrievalChecks(one(c,"SELECT digest=? FROM pony_retrieval_accepted WHERE namespace=? AND job_id=? AND ordinal=?",hash,ns,claim.jobId,firstOrdinal+i)(_.getBoolean(1)).contains(true),"conflict","accepted embedding batch changed")
     }
   }
+  // This identity probe does not take a source lock or use the lexical guard (which inspects chunks).
+  private def completedClaim(c: Connection,claim: WorkClaim,id: String): Boolean =
+    one(c,"""SELECT 1 FROM pony_retrieval_jobs WHERE namespace=? AND id=? AND source_id=? AND epoch=? AND profile=?
+      AND fence=? AND run_id=? AND state='Complete'""",ns,claim.jobId,id,claim.epoch,claim.profile,claim.fence,claim.run)(_ => true).contains(true)
   def publish(c: Connection,claim: WorkClaim): String = {
     if(isManifest) requireCurrent(c,claim)
     transaction(c)
     val id=sourceKey(claim.sourceId)
+    if(completedClaim(c,claim,id)) replay(c,claim,id)
+    else {
+      val beforeFence=c.setSavepoint()
+      val published=DirectAnnMutation.fenced(c,ns) { links =>
+        if(completedClaim(c,claim,id)) None
+        else {
+          c.releaseSavepoint(beforeFence)
+          Some(publishFresh(c,claim,id,links))
+        }
+      }
+      published.getOrElse {
+        // The identical job completed while acquisition waited. Discard only the speculative update,
+        // after closing the link-changing scope and before replay takes any authority locks.
+        c.rollback(beforeFence)
+        c.releaseSavepoint(beforeFence)
+        replay(c,claim,id)
+      }
+    }
+  }
+  private def publishFresh(c: Connection,claim: WorkClaim,id: String,links: DirectAnnMutation.Links): String = {
+    requireCurrent(c,claim)
+    val p=profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
+    RetrievalChecks(one(c,"SELECT count(*) FROM pony_retrieval_accepted WHERE namespace=? AND job_id=?",ns,claim.jobId)(_.getInt(1)).contains(claim.chunks.size),"incomplete-generation","cannot publish partial retrieval generation")
+    val savepoint=c.setSavepoint()
+    try {
+      val generation=UUID.randomUUID().toString
+      if(controlsIndexing) materializeParked(c,id)
+      exec(c,"""INSERT INTO pony_retrieval_generations(namespace,id,source_id,version,profile,space,policy,owner_keys)
+        SELECT namespace,?,id,version,?,?,?,owner_keys FROM pony_retrieval_sources WHERE namespace=? AND id=?""",generation,p.id,p.space.id,bytes(p.policy),ns,id)
+      links.replace(id,DirectAnnMutation.Fresh(claim.jobId,p,generation,claim.chunks.size))
+      // Recheck deadline after potentially large insert. Roll back even if caller catches the error.
+      RetrievalChecks(current(c,claim),"stale-claim","retrieval claim expired during publication")
+      exec(c,"UPDATE pony_retrieval_sources SET published=? WHERE namespace=? AND id=?",generation,ns,id)
+      exec(c,"UPDATE pony_retrieval_jobs SET state='Complete',lease_until=NULL WHERE namespace=? AND id=?",ns,claim.jobId)
+      c.releaseSavepoint(savepoint)
+      generation
+    } catch {
+      case scala.util.control.NonFatal(error) => c.rollback(savepoint); c.releaseSavepoint(savepoint); throw error
+    }
+  }
+  private def replay(c: Connection,claim: WorkClaim,id: String): String = {
     val lock=if(controlsIndexing) " FOR UPDATE OF s" else ""
-    val completed=checkedOne(c,true,s"""SELECT s.published,array_to_string(s.owner_keys,',') FROM pony_retrieval_sources s JOIN pony_retrieval_jobs j ON j.namespace=s.namespace AND j.source_id=s.id
+    checkedOne(c,true,s"""SELECT g.id,array_to_string(s.owner_keys,',') FROM pony_retrieval_sources s
+      JOIN pony_retrieval_jobs j ON j.namespace=s.namespace AND j.source_id=s.id AND j.epoch=s.epoch AND j.profile=s.target_profile
+      JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published AND g.source_id=s.id AND g.version=s.version AND g.profile=s.target_profile
       WHERE s.namespace=? AND s.id=? AND s.epoch=? AND s.version=? AND s.input_digest=? AND s.target_profile=? AND s.eligible
       AND j.id=? AND j.fence=? AND j.run_id=? AND j.state='Complete' AND (NOT ? OR j.preference_epoch=?)$lock""",ns,id,claim.epoch,key(claim.version),inputDigest(claim.chunks),claim.profile,claim.jobId,claim.fence,claim.run,controlsIndexing,claim.preferenceEpoch)(r => (r.getString(1),r.getString(2)))
       .collect { case (generation,owners) if lockedPreferenceEpoch(c,id,owners).contains(claim.preferenceEpoch) => generation }
-    completed.getOrElse {
-      requireCurrent(c,claim)
-      val p=profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
-      RetrievalChecks(one(c,"SELECT count(*) FROM pony_retrieval_accepted WHERE namespace=? AND job_id=?",ns,claim.jobId)(_.getInt(1)).contains(claim.chunks.size),"incomplete-generation","cannot publish partial retrieval generation")
-      val savepoint=c.setSavepoint()
-      try {
-        val generation=UUID.randomUUID().toString
-        if(controlsIndexing) materializeParked(c,id)
-        exec(c,"""INSERT INTO pony_retrieval_generations(namespace,id,source_id,version,profile,space,policy,owner_keys)
-          SELECT namespace,?,id,version,?,?,?,owner_keys FROM pony_retrieval_sources WHERE namespace=? AND id=?""",generation,p.id,p.space.id,bytes(p.policy),ns,id)
-        exec(c,"DELETE FROM pony_retrieval_chunks WHERE namespace=? AND source_id=?",ns,id)
-        exec(c,s"""INSERT INTO pony_retrieval_chunks(namespace,generation,source_id,id,chunk_id,ordinal,body,provenance,${LexicalColumns.columns},embedding,profile)
-          SELECT h.namespace,?,h.source_id,h.source_id||':'||h.chunk_id,h.chunk_id,h.ordinal,h.body,h.provenance,${LexicalColumns.qualified("h")},a.embedding,?
-          FROM pony_retrieval_head_chunks h JOIN pony_retrieval_accepted a ON a.namespace=h.namespace AND a.job_id=? AND a.ordinal=h.ordinal WHERE h.namespace=? AND h.source_id=?""",generation,p.id,claim.jobId,ns,id)
-        // Recheck deadline after potentially large insert. Roll back even if caller catches the error.
-        RetrievalChecks(current(c,claim),"stale-claim","retrieval claim expired during publication")
-        exec(c,"UPDATE pony_retrieval_sources SET published=? WHERE namespace=? AND id=?",generation,ns,id)
-        exec(c,"UPDATE pony_retrieval_jobs SET state='Complete',lease_until=NULL WHERE namespace=? AND id=?",ns,claim.jobId)
-        c.releaseSavepoint(savepoint)
-        generation
-      } catch {
-        case scala.util.control.NonFatal(error) => c.rollback(savepoint); c.releaseSavepoint(savepoint); throw error
-      }
-    }
+      .getOrElse(throw RetrievalError("stale-claim","retrieval claim no longer current"))
   }
   /** Requeues a current claim with back-off from `now` and returns its earliest retry time;
     * None when the claim is no longer current (superseded, removed, opted out or its lease lost). */
@@ -789,7 +832,7 @@ object PostgresRetrieval {
     * order; a migration the ledger holds with another checksum is `config`. Afterwards every table of the adapter
     * exists, so [[PostgresManifestLedger]] can be read and written before an index is constructed; an `initialize` in
     * the same transaction or a later one finds the migrations applied and adds what belongs to its index (the
-    * preferences' table of an account-controlled index, the profile's row and its vector index).
+    * preferences' table of an account-controlled index and the profile's row).
     *
     * `c` is the caller's transaction (`config` in autocommit). `initialize` of an account-controlled index takes the
     * preferences' lock before the adapter's: a caller that will initialize such an index in this transaction calls
@@ -919,7 +962,7 @@ CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT 
   val v9 = ManifestSchema.carriedDdl
   val v10 = ManifestSchema.heldDdl
   val v11 = ManifestSchema.backlogDdl
-  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9,10 -> v10,11 -> v11,12 -> ManifestSchema.annDdl)
+  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9,10 -> v10,11 -> v11,12 -> ManifestSchema.annDdl,DirectAnnMigration.step)
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {
@@ -934,7 +977,12 @@ CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT 
       val digest=RetrievalChecks.hash(ddl)
       one(c,"SELECT digest FROM pony_retrieval_migrations WHERE version=?",version)(_.getString(1)) match {
         case Some(value) => RetrievalChecks(value==digest,"config","retrieval migration checksum mismatch")
-        case None => Using.resource(c.createStatement())(_.execute(ddl)); exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,digest)
+        case None =>
+          try Using.resource(c.createStatement())(_.execute(ddl))
+          catch { case e: java.sql.SQLException if version==DirectAnnMigration.step._1 && e.getSQLState=="PGD01" =>
+            throw RetrievalError("config","incompatible Direct schema or registry policy")
+          }
+          exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,digest)
       }
     }
   }

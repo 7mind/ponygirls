@@ -63,6 +63,47 @@ final class RetrievalTablesTest extends munit.FunSuite {
     }
   }
 
+  test("profiled initialization recognizes the converted inventory and repeats without building a chunk graph") {
+    DirectAnnFixture.withPredecessor { s =>
+      import Jdbc.*
+      import RetrievalTables.TransferLayout.Installed
+      val index=s.reader(DirectAnnFixture.Mixed.namespace,DirectAnnFixture.Mixed.profile,SemanticScan.Exact)
+      def read(c: Connection) = {
+        exec(c,s"SET LOCAL search_path TO ${s.schema}")
+        (RetrievalTables.transferLayout(c),rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1)->r.getString(2)))
+      }
+      val before=s.tx(read)
+      s.tx(index.initialize)
+      val installed=s.tx(read)
+      assertEquals(installed._2.dropRight(1),before._2)
+      assertEquals((before._1,installed._1) match {
+        case (Installed(a),Installed(b)) => Some(b.tables--a.tables)
+        case _ => None
+      },Some(Set(DirectAnnMutation.FenceTable)))
+      s.tx(index.initialize)
+      assertEquals(s.tx(read),installed)
+      s.tx { c =>
+        val indexes=rows(c,"""SELECT am.amname,pg_get_indexdef(i.indexrelid,1,false),pg_get_indexdef(i.indexrelid,2,false)
+          FROM pg_index i JOIN pg_class ix ON ix.oid=i.indexrelid JOIN pg_am am ON am.oid=ix.relam
+          WHERE i.indrelid='pony_retrieval_chunks'::regclass AND i.indisvalid""")(r => (r.getString(1),r.getString(2),r.getString(3)))
+        assert(!indexes.exists(_._1=="hnsw"))
+        assert(indexes.contains(("btree","namespace",ManifestAnn.EntryId)))
+      }
+    }
+  }
+
+  test("initialization refuses an unrecognized predecessor check without recording the conversion") {
+    DirectAnnFixture.withPredecessor { s =>
+      import Jdbc.*
+      val index=s.reader(DirectAnnFixture.Mixed.namespace,DirectAnnFixture.Mixed.profile,SemanticScan.Exact)
+      s.tx(c => exec(c,"ALTER TABLE pony_retrieval_chunks DROP CONSTRAINT pony_retrieval_chunks_check"))
+      def layout=s.tx { c => exec(c,s"SET LOCAL search_path TO ${s.schema}"); RetrievalTables.transferLayout(c) }
+      val before=layout
+      assertEquals(intercept[ponygirls.retrieval.RetrievalError](s.tx(index.initialize)).code,"config")
+      assertEquals(layout,before)
+    }
+  }
+
   test("the inventory is exactly the tables and views that retrieval migrations create on the service's search path") {
     val schema = "retrieval_inventory_" + UUID.randomUUID().toString.replace("-", "")
     def relations(c: Connection): Set[(String, String, String)] = Jdbc.rows(c, """SELECT n.nspname, r.relname,
