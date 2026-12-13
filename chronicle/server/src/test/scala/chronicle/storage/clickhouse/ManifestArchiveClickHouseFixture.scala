@@ -28,6 +28,10 @@ private[clickhouse] final class ManifestArchiveClickHouseFixture(owned: ClickHou
   private val units = native.searchUnits.get
   private val base = new ClickHouseStore(config, native, () => open())
 
+  private[clickhouse] def nativeStore: ClickHouseStore = base
+  private[clickhouse] def mcpSearch(): SearchIndex =
+    native.manifestSearch(catalog.preferred, ManifestSearchAdapter.contractDeadline, ManifestSearchAdapter.clock, _ => ())
+
   // The legacy adapter still advertises no Archive. All writes here go through the ordinary joined
   // Chronicle storage, including the actual publication switch which installs the pin and receipt.
   private def forwarding(storage: ClickHouseStorage): SessionArchive & SessionReads = new ForwardingArchive(storage) with SessionReads {
