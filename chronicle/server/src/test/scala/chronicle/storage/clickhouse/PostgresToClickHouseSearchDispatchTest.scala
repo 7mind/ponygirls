@@ -178,6 +178,11 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
               val part = new ClickHouseTransferSearchDispatch(in.declaration, false, cfg, wide)
               refused(Refusal.InvalidRecord, Some(Logical.IndexOmission))(part.stage(omission.copy(namespace = heads)))
               assert(slice.rows(Logical.AdmissionMember).contains(membership))
+              val searchPart = ClickHouseTransferSearchDispatch(in.declaration, false, cfg, wide)
+              val frames = slice.rows.valuesIterator.flatten.toVector
+              val raw = frames.iterator.map(row => encode(row).size.toLong).sum
+              val scratch = frames.iterator.map(row => ClickHouseTransferStage.prepare(row, r.binding, _ => searchPart).frameBytes).sum
+              println(s"dispatch sealed envelope: ${frames.size} search frames, $raw canonical bytes, $scratch retained scratch-frame bytes")
             }
             _ <- open(true).use { mismatch =>
               typed(slice.source.exporting(wide)(mismatch.preflight(r, slice.manifest, _)), Refusal.ManifestMismatch).flatMap { failure =>
@@ -215,7 +220,12 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
             _ <- Engines.over(f.db, Engines.Units, reply).use { engine =>
               val t = bound(f, cfg, in, false, engine)
               val index = new ClickHouseRetrieval(pieces, None, 1, None, RetrievalLayout.Manifest)
+              val first = slice.rows(Logical.IndexPiece).head
               for {
+                _ <- t.exporting(Bounds(wide.records, encode(first).size.toLong))(_.page(first.kind, None)).map { cut =>
+                  assertEquals(cut.records.map(encode), Vector(encode(first)))
+                  assert(cut.next.nonEmpty)
+                }
                 start <- IO(reply.answers.size)
                 read <- t.exporting(wide) { outer => t.exporting(Pair.Single) { single =>
                   assertEquals(single.witness, outer.witness)
@@ -234,8 +244,7 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
                 }}
                 _ <- IO {
                   val answers = reply.answers.drop(start).map(_._2)
-                  val rows = slice.rows.valuesIterator.flatten.toVector
-                  println(s"dispatch fixed readback: ${rows.size} search frames, ${rows.map(encode(_).size.toLong).sum} retained logical bytes; ${answers.max} peak / ${answers.sum} total native answer bytes")
+                  println(s"dispatch fixed readback: ${answers.max} peak / ${answers.sum} total native answer bytes")
                 }
                 verified <- t.verifyAt(r, read)
                 standing <- t.standing(Some(r.id))
