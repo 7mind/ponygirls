@@ -54,7 +54,7 @@ final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContr
     () => store.mutations.mutate(owner)(_.removed(group, reader))
   }
 
-  test("revoking a real sharing edge during caller admission withholds the card and its witness") {
+  test("revoking a real sharing edge during caller admission delivers the snapshot card and witness, but not on the next read") {
     ManifestArchiveClickHouseFixture(Fixtures.config()) { f =>
       val (id, chunks) = publish(f, "a", request("shared", "copper latch"))
       val revoke = share(f.store, "a", "b")
@@ -67,9 +67,15 @@ final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContr
       val caller = ReadBudget.admitted(new ReadAdmission {
         def consume(bytes: Long): Unit = { assert(bytes > 0L); revoke(); charged = true }
       })
-      assertEquals(intercept[DomainError](f.door.planSearch("b", q, caller).execute("b", Nil)).code, "authorization-changed")
+      val delivered = f.door.planSearch("b", q, caller).execute("b", Nil)
       assert(charged)
-      assertEquals(f.door.planSearch("b", q, ReadBudget.unrestricted).execute("b", Nil).evidence, Nil)
+      assertEquals(delivered, visible)
+      val fetched = f.fetchedPieces
+      val next = f.door.planSearch("b", q, ReadBudget.unrestricted).execute("b", Nil)
+      assertEquals(next.page.total, 0L)
+      assertEquals(next.page.rows, Nil)
+      assertEquals(next.evidence, Nil)
+      assertEquals(f.fetchedPieces, fetched)
     }
   }
 

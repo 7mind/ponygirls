@@ -28,10 +28,6 @@ private[clickhouse] object ManifestArchiveClickHouseJoined {
     try work finally active.remove()
   }
 
-  private final case class AuthorityEpochs(security: Long, indexing: Long)
-  // Exact keys of the epoch kind. Capture the two counters in the same native snapshot.
-  private def epochs(view: ReadView): AuthorityEpochs = AuthorityEpochs(Epochs.security(view), Epochs.indexing(view))
-
   private final class Allowance(deadline: ManifestArchiveDeadline, cards: Boolean, statement: FiniteDuration) {
     private val thread = Thread.currentThread()
     private var open = true
@@ -93,7 +89,7 @@ private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHo
         try {
           Check(allowance.checked(account.enabled(reader)), "unauthorized", "reader disabled")
           val view = allowance.view(native)
-          val before = epochs(view)
+          val before = Epochs.indexing(view)
           val sampled = EpochSeconds.fromInstant(clock.instant())
           var bytes = 0L
           val measured = if (!cards) ReadBudget.unrestricted else ArchiveSearchPolicy.budget(ReadBudget.admitted(new ReadAdmission {
@@ -147,15 +143,13 @@ private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHo
       deadline.leftNanos
       if (cards) budget.admit(charge)
       deadline.leftNanos
-      // Caller admission can itself revoke sharing or consent. Ordinary publication switches
-      // do not move these counters and must not replace the already materialized row or witness.
+      // Sharing changes do not replace the materialized answer. Only an indexing change fences it.
       val current = storage.reading { view =>
         val allowance = new Allowance(deadline, cards, storage.limits.statement)
-        try epochs(allowance.view(view)) finally allowance.close()
+        try Epochs.indexing(allowance.view(view)) finally allowance.close()
       }
       deadline.leftNanos
-      Check(current.indexing == observed.indexing, "unavailable", AccessEpochs.indexingChanged)
-      Check(current.security == observed.security, "authorization-changed", "access changed during Archive read")
+      Check(current == observed, "unavailable", AccessEpochs.indexingChanged)
       answer
     } catch {
       case RetrievalError(_, _, Some(UnavailableReason.DeadlineExceeded)) => throw DomainError("deadline", "Archive retrieval deadline exceeded")
