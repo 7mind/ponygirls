@@ -44,12 +44,21 @@ final class ClickHouseManifestReadTest extends munit.FunSuite with ClickHouseCon
     val writing = new ClickHouseSearchUnits(writer, catalog.preferred)
     // Same database, independently opened storage/engine for both reads and the account write at the fence.
     val wire = new RecordingWire(fixture.db.wire())
+    val prefixSamples = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val engine = fixture.over(_ => new NativeWire {
-      def send(request: WireRequest): WireAnswer = {
-        // Profile only the measured interval probe, not the fixture's other statements.
-        val logged = if (profilePrefix && intervalScan(request))
-          request.copy(query = request.query ++ List("log_queries" -> "1", "log_profile_events" -> "1")) else request
-        wire.send(logged)
+      private def marks(): Option[Long] = scala.util.Try {
+        fixture.db.rows("SELECT value FROM system.events WHERE event = 'SelectedMarks'").head.whole("value")
+      }.toOption
+      def send(request: WireRequest): WireAnswer = if (!profilePrefix || !intervalScan(request)) wire.send(request) else {
+        // Marks are the global SelectedMarks delta on this dedicated server, with no other test running.
+        // Rows and bytes come from the interval query's own HTTP summary.
+        val first = marks()
+        val sampled = request.copy(query = request.query :+ ("send_progress_in_http_headers" -> "1"))
+        val (answer, elapsed) = timed(wire.send(sampled))
+        val selected = for (a <- first; b <- marks()) yield b - a
+        prefixSamples.add(s"${selected.fold("unobserved")(_.toString)} marks, $elapsed ms wire, " +
+          s"server code ${answer.exceptionCode.getOrElse("none")}, summary ${answer.summary.getOrElse("unobserved")}")
+        answer
       }
     })
     val handle = fixture.storage(engine, of)
@@ -348,28 +357,13 @@ final class ClickHouseManifestReadTest extends munit.FunSuite with ClickHouseCon
       }
       val fitting = 12000
       val excess = 50000 // This shape already refused before the second plant in the first measurement.
-      def report(when: String, from: Int): Unit = {
-        val sample = scala.util.Try {
-          val query = w.wire.requests.drop(from).find(intervalScan).get.query.toMap.apply("query_id")
-          val id = UUID.fromString(query).toString
-          f.db.command("SYSTEM FLUSH LOGS")
-          f.db.rows(s"SELECT read_rows, read_bytes, ProfileEvents['SelectedMarks'] AS marks, query_duration_ms, exception_code " +
-            s"FROM system.query_log WHERE query_id='$id' AND type IN ('QueryFinish','ExceptionWhileProcessing')").map { row =>
-            s"${row.whole("read_rows")} physical rows, ${row.whole("read_bytes")} bytes, ${row.whole("marks")} marks, " +
-              s"${row.whole("query_duration_ms")} ms statement, server code ${row.whole("exception_code")}"
-          }.headOption.getOrElse("no query log record")
-        }.fold(err => s"no physical sample (${err.getClass.getSimpleName})", result => result)
-        println(s"ClickHouse pieces reader prefix $when: $sample")
-      }
       history(1, fitting)
-      val fittedFrom = w.wire.requests.size
       val (result, elapsed) = timed(w.search("a", lexical("piece", 1)))
       assertEquals(result.hits.map(_.session.view), List(installed.view))
-      report("fit", fittedFrom)
+      println(s"ClickHouse pieces reader prefix fit: ${w.prefixSamples.poll()}")
       history(fitting + 1, excess)
-      val refusedFrom = w.wire.requests.size
       val ((), refused) = timed(w.withoutBodies(assertEquals(code(w.search("a", lexical("piece", 1)))._1, "read-budget")))
-      report("refusal", refusedFrom)
+      println(s"ClickHouse pieces reader prefix refusal: ${w.prefixSamples.poll()}")
       println(s"ClickHouse pieces reader prefix: $fitting inactive intervals in $elapsed ms; $excess refused in $refused ms (load $load)")
     }
   }
