@@ -197,7 +197,9 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
     val fired = new java.util.concurrent.atomic.AtomicBoolean(false)
     val factory = new ponygirls.runtime.JdbcConnectionFactory {
       def open(url: String, props: java.util.Properties): Connection = {
-        val c = java.sql.DriverManager.getConnection(url,props)
+        val options = new java.util.Properties
+        options.putAll(props); options.setProperty("options",props.getProperty("options","")+" -c synchronous_commit=off")
+        val c = java.sql.DriverManager.getConnection(url,options)
         java.lang.reflect.Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,m,args) => {
           val writing = m.getName == "prepareStatement" && args.headOption.exists(a =>
             List("CREATE TRIGGER", "DROP TRIGGER", "INSERT INTO", "UPDATE ONLY").exists(a.toString.startsWith))
@@ -523,6 +525,31 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
       val q = run(normal.recordReclaim(b,c,d)); run(normal.thaw(c,d,Some(q)))
       submits.clear(); trace(db => run(current(db).freeze(request())))
       assert(!submits.exists(entry => pageSql(entry._1)))
+    }
+  }
+  test("a marked row cannot be returned as Active from a replaced receipt layout") {
+    owned { f =>
+      f.db.initialize(); val active = run(current(f.db).standing)
+      var entered = false; var replaced = false
+      observing(f) { (_,sql) =>
+        if (!entered && sql.startsWith("SELECT singleton,archive,phase,witness")) {
+          entered = true
+          Using.resource(f.connection()) { ddl =>
+            ddl.setAutoCommit(false)
+            try {
+              Sql.exec(ddl,"LOCK TABLE ONLY ch_transfer_control IN ACCESS EXCLUSIVE MODE NOWAIT")
+              Sql.exec(ddl,"ALTER TABLE ch_transfer_control ALTER COLUMN root_receipt TYPE text USING root_receipt::text")
+              ddl.commit(); replaced = true
+            } catch { case e: SQLException if e.getSQLState == "55P03" => ddl.rollback() }
+          }
+        }
+        sql
+      } { db =>
+        val observed = run(current(db).rootStanding.attempt)
+        assert(entered)
+        if (replaced) assertEquals(observed.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.SourceLayout))
+        else assertEquals(observed,Right((active,None)))
+      }
     }
   }
 }
