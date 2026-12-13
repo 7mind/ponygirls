@@ -9,8 +9,11 @@ import ManifestArchiveClickHouseMeasurement.{publish, query, request}
 final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContract {
   private val RestrictionCase = "distinct per-window restrictions are replayable complete ids, including present-empty and more than a thousand"
   @volatile private var restrictionProbe = false
-  // Coordinator ruling B1: provisional only, to obtain the first completed measurement.
-  override def munitTimeout: Duration = if (restrictionProbe) 20.minutes else ClickHouseAdapter.LegBound
+  // Q600, coordinator ruling C: 652.899 s at one-minute load 65.94 -> 65.65, 48,636 native statements.
+  // Ingest dominated: lexical-marker point reads 10,070 / 152.565 s; multi-key reads 3,107 / 91.983 s;
+  // staged fragment inserts 2,006 / 74.642 s (summed wire times). Keep the real 1,001-ID replay.
+  private val RestrictionBound = 1965.seconds
+  override def munitTimeout: Duration = if (restrictionProbe) RestrictionBound else ClickHouseAdapter.LegBound
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
     new TestTransform("the ClickHouse restriction measurement allowance", test =>
       test.withBody(() => {
