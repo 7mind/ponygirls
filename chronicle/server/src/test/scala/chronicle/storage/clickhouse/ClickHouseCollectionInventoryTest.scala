@@ -151,9 +151,25 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     val read = new ClickHouseCollectionInventory(engine, Engines.config(fixture.db, Engines.Units), next, Placement.Store).read
     assert(read.unsafeRunSync().staged.contains(vectors))
     val before = control(fixture)
-    fixture.db.command(s"DROP TABLE ${vectors.name} SYNC")
+    val parked = s"${vectors.name}_parked"
+    fixture.db.command(s"RENAME TABLE ${vectors.name} TO $parked")
     assertEquals(intercept[ClickHouseFailure](read.unsafeRunSync()).kind, ClickHouseFailure.Kind.Unavailable)
     assertEquals(control(fixture), before)
+    fixture.db.command(s"RENAME TABLE $parked TO ${vectors.name}")
+
+    // Keep the published range, its profile and Chronicle's vector table, but lose the profile's space.
+    val previous = catalog.preferred
+    val spaceKey = ChronicleKinds.Space.key(previous.embedding.id)
+    engine.write(_.delete(ChronicleKinds.Space.name, spaceKey)).unsafeRunSync()
+    assertEquals(engine.read(_.get(ChronicleKinds.Profile.name, ChronicleKinds.Profile.key(previous.profile))
+      .map(ProfileRow.checked(_).space)).unsafeRunSync(), Some(previous.embedding.id))
+    assertEquals(store.read(_.manifestHead(source).map(_.pin)).unsafeRunSync(), Some(pin))
+    val chronicleVectors = ChronicleTables.vectors(previous.embedding.dimensions)
+    assert(fixture.db.rows(s"EXISTS TABLE ${chronicleVectors.name}").head.whole("result") == 1L)
+    val dangling = control(fixture)
+    fixture.db.command(s"DROP TABLE ${vectors.name} SYNC")
+    assertEquals(intercept[ClickHouseFailure](read.unsafeRunSync()).kind, ClickHouseFailure.Kind.Unavailable)
+    assertEquals(control(fixture), dangling)
   }}
 
   test("an absent required table is not a whole inventory") { ClickHouseFixture { fixture =>
