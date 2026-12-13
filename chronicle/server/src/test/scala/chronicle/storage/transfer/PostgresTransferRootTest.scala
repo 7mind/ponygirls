@@ -4,7 +4,8 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as _, *}
 import chronicle.storage.files.*
-import java.nio.file.Files
+import java.nio.file.{Files, LinkOption}
+import java.util.HexFormat
 
 final class PostgresTransferRootTest extends munit.FunSuite {
   import PostgresTransferFenceFixture.*
@@ -34,6 +35,75 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       authority(serving(root,b,fence).use(disk => IO.blocking(disk.withStaging(token)(()))))
       assert(!Files.exists(root.path.resolve(FileLayout.shardLock(token.shard))))
       assertEquals(run(fence.rootStanding),(SourceStanding.Frozen(frozen),None))
+    }
+  }
+
+  // The committed test target is in the fixture’s second schema, outside the source fence. Its
+  // event row retains both historical heads; ordinary writes advance only its separate live head.
+  private final class Target(f: PostgresTransferFenceFixture.Fixture, val frozen: Frozen) {
+    private val t = s"${quote(f.outside)}.successor"
+    private val id = frozen.request.successor
+    private def head(generation: Long, token: String): NativeHead = NativeHead(id,generation,HexFormat.of().parseHex(token).toVector)
+    def verify(r: Reservation): Verified = f.db.transaction { c =>
+      Sql.exec(c,"SET LOCAL synchronous_commit TO on")
+      Sql.exec(c,s"""CREATE TABLE $t(binding text NOT NULL, seal text NOT NULL, read_gen bigint NOT NULL,
+        read_token text NOT NULL, verified_gen bigint NOT NULL, verified_token text NOT NULL, live_gen bigint NOT NULL,
+        retired uuid, handoff uuid, complete_gen bigint, complete_token text)""")
+      val v = proof(r)
+      Sql.exec(c,s"INSERT INTO $t VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL,NULL)",r.binding.hex,r.root.hex,v.readHead.generation,
+        HexFormat.of().formatHex(v.readHead.token.toArray),v.verifiedHead.generation,HexFormat.of().formatHex(v.verifiedHead.token.toArray),v.verifiedHead.generation)
+      v
+    }
+    def observe: TargetStanding = f.db.transaction { c =>
+      Sql.one(c,s"SELECT binding,seal,read_gen,read_token,verified_gen,verified_token,retired,handoff,complete_gen,complete_token FROM $t") { row =>
+        val r = Reservation(frozen,Manifest.Digest.parse(row.getString(2)))
+        demand(row.getString(1) == r.binding.hex,Refusal.WrongReservation)
+        val v = Verified(r,head(row.getLong(3),row.getString(4)),head(row.getLong(5),row.getString(6)))
+        Option(row.getObject(7,classOf[java.util.UUID])).fold[TargetStanding](TargetStanding.Verified(v)) { transition =>
+          val retired = Retirement(r,v,transition)
+          val b = r.placement.asInstanceOf[Manifest.Placement.Files].root
+          val h = RootHandoff(b,retired,row.getObject(8,classOf[java.util.UUID]))
+          TargetStanding.Complete(Complete(v,retired,head(row.getLong(9),row.getString(10)),Some(h)))
+        }
+      }.get
+    }
+    def complete(h: RootHandoff): Unit = f.db.transaction { c =>
+      val r = h.retirement; val v = r.verified
+      Sql.exec(c,"SET LOCAL synchronous_commit TO on")
+      demand(h == RootAuthority.handoff(h.root,r) && Sql.exec(c,s"""UPDATE $t SET retired=?,handoff=?,
+        complete_gen=verified_gen+1,complete_token=encode(uuid_send(gen_random_uuid()),'hex'),live_gen=verified_gen+1
+        WHERE binding=? AND read_gen=? AND read_token=? AND verified_gen=? AND verified_token=? AND retired IS NULL AND live_gen=verified_gen""",
+        r.transition,h.transition,r.reservation.binding.hex,v.readHead.generation,HexFormat.of().formatHex(v.readHead.token.toArray),
+        v.verifiedHead.generation,HexFormat.of().formatHex(v.verifiedHead.token.toArray)) == 1,Refusal.TargetChanged)
+    }
+    def write(): Unit = f.db.transaction(c => demand(Sql.exec(c,s"UPDATE $t SET live_gen=live_gen+1 WHERE retired IS NOT NULL") == 1,Refusal.NotReady))
+  }
+
+  // Baseline offline hand-off: H1 records only an intent. Returning it as a disk receipt would be premature.
+  private def handoff(root: DiskByteFixture.Root,b: RootBinding,fence: PostgresTransferFence,t: Target,r: Retirement): IO[RootHandoff] =
+    Resource.fromAutoCloseable(IO.blocking(root.openExclusive(b))).use { _ =>
+      IO.blocking(demand(t.observe == TargetStanding.Verified(r.verified),Refusal.RootAuthority)) *> fence.recordHandoff(b,r)
+    }
+
+  test("a hand-off receipt survives reopen as a second name for the binding inode, not just a source intent") {
+    installed { (f,root,b,fence) =>
+      val frozen = run(fence.freeze(request(Manifest.Placement.Files(b))))
+      val t = new Target(f,frozen)
+      val reservation = Reservation(frozen,digest("sealed"))
+      val retired = run(fence.retire(reservation,t.verify(reservation)))
+      val lock = root.path.resolve(FileLayout.ServiceLock)
+      def key(p: java.nio.file.Path) = Files.readAttributes(p,classOf[java.nio.file.attribute.BasicFileAttributes],LinkOption.NOFOLLOW_LINKS).fileKey()
+      val original = key(lock)
+      val h = run(handoff(root,b,fence,t,retired))
+      assertEquals(run(fence.rootStanding),(SourceStanding.Retired(retired),Some(RootReceipt.Handoff(h))))
+      val stamp = root.path.resolve(".handoff-v1-"+RootAuthority.handoffDigest(b,retired).hex)
+      assert(Files.exists(stamp,LinkOption.NOFOLLOW_LINKS))
+      assertEquals(key(stamp),key(root.path.resolve(FileLayout.Marker)))
+      assertEquals(Files.readAllBytes(stamp).toVector,b.encode.toVector)
+      assertEquals(key(lock),original)
+      assertEquals(run(handoff(root,b,fence,t,retired)),h)
+      t.complete(h); t.write()
+      assertEquals(t.observe.asInstanceOf[TargetStanding.Complete].witness.handoff,Some(h))
     }
   }
 }
