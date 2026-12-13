@@ -3,12 +3,28 @@ package chronicle
 import chronicle.api.*
 import ManifestArchiveInterfaces.Joined
 import java.util.UUID
-import ponygirls.retrieval.ValueCorpus
+import ponygirls.retrieval.{ManifestHead,RetrievalReads,StageToken,ValueCorpus}
 import HeldRestorePreparation.Outcome
 import PiecesPreparationContract.{Owner,claim,request,rows}
 
+private[chronicle] enum HeldServingDamage(val row: HeldRestoreJournal.Row) {
+  import HeldRestoreJournal.Row
+  case MissingReceipt(replacement: Row) extends HeldServingDamage(replacement)
+  case BorrowedReceipt(replacement: Row) extends HeldServingDamage(replacement)
+  /** The stored installation names a birth or revision binding other than the live source's,
+    * under a receipt valid for the stored row. */
+  case ForeignBinding(replacement: Row) extends HeldServingDamage(replacement)
+}
+
 private[chronicle] abstract class HeldServingContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
   protected def lane(archive: SessionArchive): HeldRestoreSwitch.Lane
+  protected def withServingFixture(settings: Config,form: SpaceForm)(work: PiecesPreparationContract.Fixture => Unit): Unit =
+    backend.use(settings,form)(work)
+  protected def deploy(f: PiecesPreparationContract.Fixture,settings: Config): SessionArchive = f.startTransitionProfile(settings)._1
+  protected def overwriteTerminal(t: Plant,damage: HeldServingDamage): Unit
+  protected def storedTerminal(damage: HeldServingDamage): HeldRestoreJournal.Row = damage.row
+  protected def readTerminal[A](t: Plant,id: UUID)(read: (HeldRestoreJournal.Reader,RetrievalReads) => A): A =
+    t.l.read(id,None)(s => read(s.journal,s.index))
   protected def readers(f: PiecesPreparationContract.Fixture,archive: SessionArchive,config: Config): (SearchIndex,Joined)
   protected def aggregateFence(t: Plant,change: () => Unit): (SearchIndex,ReadBudget)
   protected def tiedMessages: List[String]
@@ -25,13 +41,13 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
   private def plant(advance: Boolean,form: SpaceForm)(work: Plant => Unit): Unit = {
     val a=config
     val b=a.copy(embedding=a.embedding.copy(revision="held-serving-space-b"))
-    backend.use(a,form) { f =>
+    withServingFixture(a,form) { f =>
       val id=f.archive.ingest(Owner,request(2,None,0)).sessionId
       val c=claim(f,a)
       assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,List(3d,4d,0d)))))
       seed(f.archive,f.archive.session(Owner,id).view.generationId.get)
       if(advance) f.archive.ingest(Owner,PublicationFixtures.request(List(PublicationFixtures.message("later",0,"aheadonly")),Some(c.snapshot.source),1))
-      val active=f.startTransitionProfile(b)._1
+      val active=deploy(f,b)
       val l=lane(active)
       val writer=new HeldRestoreWriter(l.preparation)
       var out=writer.open(id)
@@ -47,13 +63,31 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
   }
   private val filter=SearchFilter(None,None,None,None,Nil)
   private val q=SearchQuery(PiecesPreparationContract.Marker,SearchMode.Lexical,filter,1,1)
-  private def removeReceipt(l: HeldRestoreSwitch.Lane,p: Outcome.Prepared): Unit =
-    l.preparation.unit(p.row.cursor.session,false) { s =>
-      val installed=s.journal.current.get
-      assertEquals(installed.receipt.map(_.head),s.index.manifestHead(p.row.cursor.session.toString))
-      assert(installed.receipt.nonEmpty)
-      s.journal.save(installed.copy(receipt=None))
-    }
+  private final case class StoredTerminal(row: HeldRestoreJournal.Row,head: Option[ManifestHead],anchor: Option[StageToken])
+
+  private def terminal(t: Plant): StoredTerminal = {
+    val id=t.p.row.cursor.session; val stage=t.p.row.stage.get.stage
+    readTerminal(t,id)((journal,index) => StoredTerminal(journal.current.get,index.manifestHead(id.toString),
+      journal.anchor(stage.incarnation,stage.version)))
+  }
+  private def installed(t: Plant): StoredTerminal = {
+    val original=terminal(t); val receipt=original.row.receipt.get
+    assertEquals(original.head,Some(receipt.head))
+    assertEquals(original.anchor,Some(receipt.token.stage))
+    assertEquals(receipt,original.row.installed(receipt.life,receipt.head))
+    original
+  }
+  private def plantDamage(t: Plant,original: StoredTerminal,damage: HeldServingDamage): HeldRestoreJournal.Row = {
+    val expected=storedTerminal(damage)
+    overwriteTerminal(t,damage)
+    val observed=terminal(t)
+    assertEquals(observed,original.copy(row=expected))
+    observed.row
+  }
+  private def removeReceipt(t: Plant): Unit = {
+    val original=installed(t)
+    val _ = plantDamage(t,original,HeldServingDamage.MissingReceipt(original.row.copy(receipt=None)))
+  }
 
   private def totals(door: SearchIndex,reader: String,offset: Int = 1) = {
     val tail=door.search(reader,q.copy(offset=offset),SessionScope.none,None,ReadBudget.unrestricted)
@@ -103,7 +137,7 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
 
     def start(enabled: Boolean): SearchIndex = {
       val declared=t.deployed.copy(users=t.deployed.users.map(u => if(u.id==member) u.copy(enabled=enabled) else u))
-      val active=t.f.startTransitionProfile(declared)._1
+      val active=deploy(t.f,declared)
       readers(t.f,active,declared)._1
     }
     val disabled=start(false)
@@ -136,7 +170,7 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
     assertEquals(views(t.door),Set(t.view,ordinaryView))
     def start(enabled: Boolean): SearchIndex = {
       val declared=t.deployed.copy(users=t.deployed.users.map(u => if(u.id==Owner) u.copy(enabled=enabled) else u))
-      val active=t.f.startTransitionProfile(declared)._1
+      val active=deploy(t.f,declared)
       readers(t.f,active,declared)._1
     }
     val disabled=start(false)
@@ -148,7 +182,7 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
   }}
   test("corrupt state: a lost receipt refuses the hit; unbound aggregate shapes retain the index counts") { restored { t =>
     val own=totals(t.door,Owner); assertEquals(own._1,1)
-    removeReceipt(t.l,t.p)
+    removeReceipt(t)
     assertEquals(intercept[DomainError](hit(t.door)).code,"projection"); assertEquals(totals(t.door,Owner),own)
   }}
   private val word=ArchiveQuery("mode:lexical "+PiecesPreparationContract.Marker,ArchiveSort.Title,SortDirection.Asc,None,10,false)
@@ -163,25 +197,31 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
   test("a publication that excludes its own row needs a live receipt before the NOT count") { restored { t =>
     val not=word.copy(expression="mode:lexical NOT "+PiecesPreparationContract.Marker)
     def table=t.archive.planBrowse(Owner,not).execute(Owner,Nil)
-    assertEquals(table.total,0L); removeReceipt(t.l,t.p)
+    assertEquals(table.total,0L); removeReceipt(t)
     assertEquals(intercept[DomainError](table).code,"projection")
   }}
   test("the installed life and metadata revision cannot be borrowed from another head") { restored { t =>
-    val id=t.p.row.cursor.session
-    val original=t.l.read(id,None)(_.journal.current.get)
-    val r=original.receipt.get
+    val original=installed(t)
+    val r=original.row.receipt.get
     for(bad <- List(r.copy(life=r.life.copy(epoch=r.life.epoch+1)),r.copy(head=r.head.copy(metadataRevision=UUID.randomUUID().toString)))) {
-      t.l.preparation.unit(id,false)(_.journal.save(original.copy(receipt=Some(bad))))
+      val _ = plantDamage(t,original,HeldServingDamage.BorrowedReceipt(original.row.copy(receipt=Some(bad))))
       assertEquals(intercept[DomainError](hit(t.door)).code,"projection")
       assertEquals(intercept[DomainError](t.archive.planBrowse(Owner,word).execute(Owner,Nil)).code,"projection")
     }
   }}
   test("a consistent receipt and checkpoint for another birth or published revision binding proves neither") { restored { t =>
-    val id=t.p.row.cursor.session; val row=t.l.read(id,None)(_.journal.current.get); val receipt=row.receipt.get
+    val original=installed(t); val row=original.row; val receipt=row.receipt.get
     val binding=row.seal.binding; val source=binding.source
     for(foreign <- List(source.copy(firstRevision=UUID.randomUUID()),source.copy(revisionBinding=UUID.randomUUID()))) {
       val altered=row.copy(seal=row.seal.copy(binding=binding.copy(source=foreign)),receipt=None)
-      t.l.preparation.unit(id,false)(_.journal.save(altered.copy(receipt=Some(altered.installed(receipt.life,receipt.head)))))
+      val damage=HeldServingDamage.ForeignBinding(altered.copy(receipt=Some(altered.installed(receipt.life,receipt.head))))
+      val observed=plantDamage(t,original,damage)
+      assertNotEquals(observed.seal.binding.source,source)
+      assertEquals(observed.seal.binding.source,foreign)
+      assertEquals(observed.seal.copy(binding=binding,request=row.seal.request),row.seal)
+      assertEquals(observed.effective.target,row.effective.target)
+      assertEquals(observed.copy(seal=row.seal,effective=row.effective,receipt=row.receipt),row)
+      assertEquals(observed.receipt,Some(observed.installed(receipt.life,receipt.head)))
       assertEquals(intercept[DomainError](hit(t.door)).code,"projection")
     }
   }}
@@ -215,11 +255,11 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
       assertEquals((tableReads,cardReads),(0,1),"sound Table and Cards body reads")
     }
   }}
-  for(form <- List(SpaceForm.Text,SpaceForm.Piece)) test(s"returning to A admits A's original $form vector; equal width under B did not") { plant(true,form) { t =>
+  for(form <- backend.forms) test(s"returning to A admits A's original $form vector; equal width under B did not") { plant(true,form) { t =>
     val direction=List(3d,4d,0d)
     def nearest(door: SearchIndex)=door.search(Owner,q.copy(mode=SearchMode.Semantic,offset=0),SessionScope.none,Some(direction),ReadBudget.unrestricted)
     assertEquals(nearest(t.door).total,0)
-    val active=t.f.startTransitionProfile(config)._1; val (door,joined)=readers(t.f,active,config)
+    val active=deploy(t.f,config); val (door,joined)=readers(t.f,active,config)
     val result=nearest(door); assertEquals(result.total,1); assertEquals(result.hits.map(_.session.view),List(t.view))
     assert(result.hits.head.score>0.999999)
     val cards=new ManifestArchiveDoor(joined,(_,_,_)=>fail("no lookup")).planSearch(Owner,word.copy(expression="mode:semantic observation",preferRelevance=true),ReadBudget.unrestricted)
@@ -245,7 +285,7 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
     }
   }}
   test("a lower scoring restored session cannot authorize a clause count from outside the card page") { restored { t =>
-    val active=t.f.startTransitionProfile(config)._1; val (_,joined)=readers(t.f,active,config)
+    val active=deploy(t.f,config); val (_,joined)=readers(t.f,active,config)
     val group=UUID.randomUUID(); val invitation=UUID.randomUUID()
     t.f.verifyOwners.mutate("b") { u => u.created(group,"two publishers"); u.invited(invitation,group,Owner) }
     t.f.verifyOwners.mutate(Owner)(_.accepted(invitation,group))
@@ -255,7 +295,7 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
     val door=new ManifestArchiveDoor(joined,(_,_,_)=>fail("no lookup")); val query=word.copy(expression="mode:semantic observation",limit=1,preferRelevance=true)
     def found={ val plan=door.planSearch(Owner,query,ReadBudget.unrestricted); plan.execute(Owner,plan.embeddings.map(ArchiveVector(_,direction))) }
     val before=found; assertEquals(before.page.total,2L); assertEquals(before.page.rows.map(_.head.id),List(winner))
-    removeReceipt(t.l,t.p); assertEquals(intercept[DomainError](found).code,"projection")
+    removeReceipt(t); assertEquals(intercept[DomainError](found).code,"projection")
   }}
   test("a held receipt does not bypass pending or unknown standing") { plant(false,SpaceForm.Piece) { t =>
     def semantic=t.door.search(Owner,q.copy(mode=SearchMode.Semantic,offset=0),SessionScope.none,Some(List(3d,4d,0d)),ReadBudget.unrestricted)
@@ -292,11 +332,11 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
     assertEquals((afterCards.page.rows,afterCards.page.total,afterCards.evidence),(Nil,0L,Nil))
     assertEquals(intercept[DomainError](t.joined.joined(Owner,page,ReadBudget.unrestricted)(_.hydration.piece(bound))).code,"projection")
   }}
-  test("a carried slot belongs to its original writer but is delivered as the installed child") { backend.use(config,SpaceForm.Piece) { f =>
+  test("a carried slot belongs to its original writer but is delivered as the installed child") { withServingFixture(config,SpaceForm.Piece) { f =>
     val line=new PiecesCarryFixture.Line(f,config,List(3d,4d,0d),Vector(4,6),true)
     val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
     val child=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,6,Vector.empty,Vector.empty))))
-    val b=config.copy(embedding=config.embedding.copy(revision="held-carried-B")); val active=f.startTransitionProfile(b)._1
+    val b=config.copy(embedding=config.embedding.copy(revision="held-carried-B")); val active=deploy(f,b)
     val l=lane(active); val restored=HeldServingMeasurement.install(l,line.session,6)
     val view=ContentView(2,Some(restored.row.seal.binding.source.generation)); val (door,joined)=readers(f,active,b)
     val oldId=ProblemPassages.pieceId(root.runId,0L)

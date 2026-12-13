@@ -12,6 +12,8 @@ import ponygirls.runtime.JdbcConnectionFactory
 import scala.util.Using
 
 final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPreparationFixture) {
+  protected def overwriteTerminal(t: Plant,damage: HeldServingDamage): Unit =
+    t.l.preparation.unit(damage.row.cursor.session,false)(_.journal.save(damage.row))
   def readers(f: PiecesPreparationContract.Fixture,archive: SessionArchive,config: Config) = {
     val pg=archive.asInstanceOf[PostgresArchive]; val settings=SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,SearchDoor.Scan.Exact)
     (new PostgresManifestSearch(pg,settings,ManifestSearchAdapter.clock),ManifestArchiveRanks.postgres(pg,config.indexingPolicy,settings,ManifestSearchAdapter.clock))

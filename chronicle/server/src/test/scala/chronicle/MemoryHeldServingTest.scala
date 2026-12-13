@@ -3,6 +3,8 @@ package chronicle
 import chronicle.storage.memory.{ManifestArchiveJoined,MemoryArchive,MemoryHeldRestoreSwitch,MemoryManifestSearch,MemoryPublications,MemoryStorage}
 
 final class MemoryHeldServingTest extends HeldServingContract(MemoryPiecesPreparationFixture) {
+  protected def overwriteTerminal(t: Plant,damage: HeldServingDamage): Unit =
+    t.l.preparation.unit(damage.row.cursor.session,false)(_.journal.save(damage.row))
   def readers(f: PiecesPreparationContract.Fixture,archive: SessionArchive,config: Config)=(f.shared,new ManifestArchiveJoined(archive.asInstanceOf[MemoryArchive].publicationSearchUnits,ManifestSearchAdapter.clock,()=>System.nanoTime(),ManifestArchiveRanks.rank))
   def tiedMessages=List("n0","n1")
   def aggregateFence(t: Plant,change: () => Unit) = {
