@@ -54,6 +54,80 @@ private[postgres] object DirectAnnMigration {
   private val lexicalPredicate="47dd047b88f6c0222cf64192cb5fc6ee977272e6fd560b22b583c486e5df2e3f"
   private val quotedLexicalPredicate="f092d9ba8b13db8f4ff93ae91a4fa5121de1c8a4d2c9113f5e2203ff93e740cc"
 
+  // The graph name records its historical dimension even if no live registry row uses it. Look
+  // in the locked table's schema, not the search path; a reserved name on anything else is a collision.
+  private val retireGraphs=s"""DO $$$$ DECLARE
+    chunks oid := 'pony_retrieval_chunks'::regclass;
+    prefix constant text := 'pony_retrieval_hnsw_d';
+    previous_path text := pg_catalog.current_setting('search_path');
+    vector_schema name;
+    vector_extension oid;
+    candidate record;
+    suffix text;
+    dim integer;
+  BEGIN
+    SELECT e.oid,n.nspname INTO STRICT vector_extension,vector_schema FROM pg_catalog.pg_extension e
+      JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='vector';
+    -- Deparse without search-path shadows. The dependency check is independent of the printed names.
+    PERFORM pg_catalog.set_config('search_path',pg_catalog.format('pg_catalog, %I, pg_temp',vector_schema),true);
+    FOR candidate IN
+      SELECT idx.oid,idx.relname,n.nspname,idx.relkind,idx.reloptions,idx.relowner=t.relowner AS same_owner,
+        i.*,am.oid AS method,am.amname,oc.opcname,a.attnum AS embedding_col
+      FROM pg_catalog.pg_class t
+      JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      JOIN pg_catalog.pg_class idx ON idx.relnamespace=t.relnamespace
+      LEFT JOIN pg_catalog.pg_index i ON i.indexrelid=idx.oid
+      LEFT JOIN pg_catalog.pg_am am ON am.oid=idx.relam
+      LEFT JOIN pg_catalog.pg_opclass oc ON oc.oid=i.indclass[0]
+      LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attname='embedding' AND NOT a.attisdropped
+      WHERE t.oid=chunks AND (starts_with(idx.relname::text,prefix) OR (i.indrelid=chunks AND am.amname='hnsw'))
+      ORDER BY idx.relname
+    LOOP
+      suffix := substring(candidate.relname::text FROM length(prefix)+1);
+      IF NOT starts_with(candidate.relname::text,prefix) OR suffix COLLATE "C" !~ '^[1-9][0-9]{0,3}$$' THEN
+        RAISE EXCEPTION 'unrecognized Direct chunk graph name' USING ERRCODE='PGD01';
+      END IF;
+      dim := suffix::integer;
+      IF (dim<=${ponygirls.retrieval.Vectors.maxDimensions} AND candidate.relkind='i' AND candidate.indrelid=chunks
+        AND candidate.same_owner AND candidate.reloptions IS NULL AND candidate.amname='hnsw'
+        AND candidate.indnkeyatts=1 AND candidate.indnatts=1 AND candidate.indkey[0]=0
+        AND candidate.indoption[0]=0 AND candidate.indcollation[0]=0 AND NOT candidate.indisunique
+        AND NOT candidate.indisexclusion AND NOT candidate.indisprimary AND NOT candidate.indisreplident
+        AND candidate.opcname='halfvec_cosine_ops'
+      ) IS NOT TRUE THEN
+        RAISE EXCEPTION 'unrecognized Direct chunk graph identity' USING ERRCODE='PGD01';
+      END IF;
+      IF (pg_catalog.pg_get_expr(candidate.indexprs,chunks,true)=pg_catalog.format('%I(%I)::%I(%s)','l2_normalize','embedding','halfvec',dim)
+        AND pg_catalog.pg_get_expr(candidate.indpred,chunks,true)=pg_catalog.format('%I(%I) = %s','vector_dims','embedding',dim)
+        AND EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_am'::regclass
+          AND d.objid=candidate.method AND d.deptype='e' AND d.refclassid='pg_catalog.pg_extension'::regclass
+          AND d.refobjid=vector_extension)
+        AND EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_opclass'::regclass
+          AND d.objid=candidate.indclass[0] AND d.deptype='e' AND d.refclassid='pg_catalog.pg_extension'::regclass
+          AND d.refobjid=vector_extension)
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::regclass
+          AND d.objid=candidate.oid AND NOT (
+            (d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=chunks
+              AND d.refobjsubid IN (0,candidate.embedding_col)) OR EXISTS (SELECT FROM pg_catalog.pg_depend member
+              WHERE member.classid=d.refclassid AND member.objid=d.refobjid AND member.deptype='e'
+                AND member.refclassid='pg_catalog.pg_extension'::regclass AND member.refobjid=vector_extension)))
+      ) IS NOT TRUE THEN
+        RAISE EXCEPTION 'unrecognized Direct chunk graph definition' USING ERRCODE='PGD01';
+      END IF;
+      -- Concurrent builds and reindexes hold ShareUpdateExclusive on chunks across phases. Acquiring
+      -- AccessExclusive before this fresh catalog scan proves that even an invalid match has no builder.
+      BEGIN
+        EXECUTE pg_catalog.format('DROP INDEX %I.%I',candidate.nspname,candidate.relname);
+      EXCEPTION WHEN undefined_object THEN
+        RAISE EXCEPTION 'Direct chunk graph name changed during retirement' USING ERRCODE='PGD01';
+      END;
+      IF EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid=candidate.oid) THEN
+        RAISE EXCEPTION 'Direct chunk graph name changed during retirement' USING ERRCODE='PGD01';
+      END IF;
+    END LOOP;
+    PERFORM pg_catalog.set_config('search_path',previous_path,true);
+  END $$$$"""
+
   // Registry identifiers hash the stored compact UTF-8 JSON, not a PostgreSQL jsonb re-rendering. Check
   // the referenced descriptors once per binding, including the retired descriptor's extra identity field.
   val step: (Int,String) = 13 -> s"""
@@ -63,6 +137,7 @@ DO $$$$ BEGIN
   END IF;
 END $$$$;
 LOCK TABLE pony_retrieval_chunks IN ACCESS EXCLUSIVE MODE;
+$retireGraphs;
 DO $$$$ BEGIN
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_constraint ch
     WHERE ch.conrelid='pony_retrieval_chunks'::regclass AND ch.conname='pony_retrieval_chunks_check'
