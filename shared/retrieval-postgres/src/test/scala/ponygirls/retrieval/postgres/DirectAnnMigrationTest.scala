@@ -466,6 +466,24 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
     }
   }
 
+  test("retirement waits for a concurrent options change on the index, then authenticates again") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val graph=graphName(legacyDim)
+      val prior=snapshot(s)
+      val task=s.tx { holder =>
+        exec(holder,s"ALTER INDEX $graph SET (m=8)")
+        val (pid,migration)=contender(s,holder)
+        assert(one(holder,s"""SELECT EXISTS(SELECT FROM pg_locks WHERE pid=? AND relation='$graph'::regclass AND NOT granted)
+          AND EXISTS(SELECT FROM pg_locks WHERE pid=? AND relation='$chunks'::regclass AND mode='AccessExclusiveLock' AND granted)""",
+          pid,pid)(_.getBoolean(1)).contains(true))
+        migration
+      }
+      config(result(task)); assertEquals(snapshot(s),prior)
+      assert(s.tx(c => graphCatalog(c,s.schema)).exists(r => r(1)==graph && Option(r(8)).exists(_.contains("m=8"))))
+    }
+  }
+
   test("an active concurrent builder blocks retirement; its abandoned authenticated index is recoverable") {
     withPredecessor { s =>
       s.plantMixed()
@@ -479,7 +497,8 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
       })
       atIsolation(s,Connection.TRANSACTION_REPEATABLE_READ) { holder =>
         val blocker=backend(holder)
-        assert(one(holder,s"SELECT count(*)>0 FROM $chunks")(_.getBoolean(1)).contains(true))
+        assert(one(holder,"SELECT pg_current_snapshot()::text")(_.getString(1)).nonEmpty)
+        assert(one(holder,s"SELECT NOT EXISTS(SELECT FROM pg_locks WHERE pid=? AND relation='$chunks'::regclass)",blocker)(_.getBoolean(1)).contains(true))
         val thread=new Thread(task,"predecessor-concurrent-index-builder"); thread.setDaemon(true); thread.start()
         val builder=peer.get(waitBound.length,waitBound.unit)
         s.tx { c =>
@@ -490,8 +509,21 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
           while(!seen && !task.isDone && until.hasTimeLeft()) { exec(c,"SELECT pg_stat_clear_snapshot()"); seen=blocked() }
           if(task.isDone) result(task)
           assert(seen)
-          try fails("55P03")(s.tx { migrator => exec(migrator,"SET LOCAL lock_timeout='150ms'"); DirectAnnMigration(migrator) })
-          finally if(!task.isDone) assert(one(c,"SELECT pg_cancel_backend(?)",builder)(_.getBoolean(1)).contains(true))
+          try {
+            val starting=new CompletableFuture[Int]()
+            val upgrade=new FutureTask[Unit](() => s.tx { migrator =>
+              exec(migrator,"SET LOCAL lock_timeout='150ms'"); starting.complete(backend(migrator)); DirectAnnMigration(migrator)
+            })
+            val starter=new Thread(upgrade,"direct-ann-behind-index-builder"); starter.setDaemon(true); starter.start()
+            val migrator=starting.get(waitBound.length,waitBound.unit)
+            def builderBlocksChunkLock(): Boolean=one(c,s"""SELECT ?=ANY(pg_blocking_pids(?)) AND EXISTS (SELECT FROM pg_locks
+              WHERE pid=? AND relation='$chunks'::regclass AND mode='AccessExclusiveLock' AND NOT granted)""",builder,migrator,migrator)(_.getBoolean(1)).get
+            val observeUntil=waitBound.fromNow
+            var blockedOnBuilder=builderBlocksChunkLock()
+            while(!blockedOnBuilder && !upgrade.isDone && observeUntil.hasTimeLeft()) blockedOnBuilder=builderBlocksChunkLock()
+            assert(blockedOnBuilder)
+            fails("55P03")(result(upgrade))
+          } finally if(!task.isDone) assert(one(c,"SELECT pg_cancel_backend(?)",builder)(_.getBoolean(1)).contains(true))
           fails("57014")(result(task))
         }
       }
