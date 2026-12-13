@@ -12,6 +12,8 @@
 , podmanSocketUri ? null
 , mountsJson ? "[]"
 , managedConfigHome ? null
+, agyManagedAssets ? null
+, agySettingsJson ? ""
 , piSharedAssets ? [ ]
 , allowTmuxWindowQuery ? false
 , promptJson ? "[]"
@@ -99,6 +101,8 @@ let
     export YOLO_MOUNT_HELPERS=${../yolo/mounts.sh}
     export YOLO_MOUNTS_JSON=${lib.escapeShellArg mountsJson}
     export YOLO_MANAGED_CONFIG_HOME=${lib.escapeShellArg (if managedConfigHome == null then "" else managedConfigHome)}
+    export YOLO_AGY_MANAGED_ASSETS=${lib.escapeShellArg (if agyManagedAssets == null then "" else toString agyManagedAssets)}
+    export YOLO_AGY_SETTINGS_JSON=${lib.escapeShellArg agySettingsJson}
     export YOLO_CLIPBOARD_PROXY="${clipboardProxy}/bin/yolo-clipboard-proxy"
     export YOLO_CLIPBOARD_SHIM_DIR="${clipboardProxy}/tmux-shim"
     export YOLO_TMUX="${pkgs.tmux}/bin/tmux"

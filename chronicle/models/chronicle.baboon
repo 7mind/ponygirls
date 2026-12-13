@@ -3,7 +3,7 @@ version "1.9.0"
 
 enum SearchMode { Lexical Semantic Hybrid }
 
-enum SourceFormat { Claude Codex Pi Historian }
+enum SourceFormat { Claude Codex Pi Historian AntigravityCli }
 
 enum Completion { Quiescent Closed }
 

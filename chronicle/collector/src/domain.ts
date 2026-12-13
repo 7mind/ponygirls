@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-export type Format = 'pi' | 'claude' | 'codex';
+export type Format = 'pi' | 'claude' | 'codex' | 'agy';
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface JsonObject { [key: string]: Json }
 export interface ParsedRecord { value: JsonObject; id: string | null; parentId: string | null; index: number }

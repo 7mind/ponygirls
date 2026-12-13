@@ -26,6 +26,7 @@ import type { Config } from './config.ts';
 import type { GitMetadata, GitObservation } from './git.ts';
 import { headBase, type AppendCheckpoint, type Head, type Dropped, type EntryStatus, type HeadBase, type IdentifierRefusal, type LastPass, type RecordOverLimit, type Spool, type Pending, type QueuedAdmission, type SourceRead, type UnicodeRepair, type Upload, type UploadProbe } from './spool.ts';
 import type { CollectionOrigin } from './admission.ts';
+import { agyTranscriptId } from './agy.ts';
 
 export type { Counters } from './domain.ts';
 // `read` is null for a file not read again because its stat is unchanged since a settled read. A whole read holds the
@@ -76,6 +77,10 @@ export function uploadsPausedText(endpoint: string): string {
 export function policyDigest(config: Config, runtimePrivacyIdentity: string): string {
   return hash(JSON.stringify({ endpoint: config.endpoint, roots: config.roots, homeDir: config.homeDir, yoloDir: config.yoloDir, discoverNative: config.discoverNative, discoverYolo: config.discoverYolo, exclusions: config.exclusions, redactions: config.redactions, runtimePrivacyIdentity }));
 }
+// Switching off Agy auto-discovery retires only that stream's work. Existing formats and intentional explicit Agy
+// roots keep the base digest; validating the scoped policy does not need to decode any queued transcript payloads.
+const autoAgyPolicy = (base: string): string => hash(JSON.stringify([base, 'discover-agy']));
+const policyAllows = (config: Config, base: string, stored: string): boolean => stored === base || (config.discoverAgy && stored === autoAgyPolicy(base));
 function excludedTranscript(bytes: Buffer, config: Config): boolean {
   for (const line of bytes.toString('utf8').split('\n')) {
     if (line.length === 0) continue;
@@ -218,11 +223,13 @@ export class Collector {
     try { runtimePrivacy = resolveRuntimePrivacy(this.config, this.secrets); }
     catch { privacyUnavailable(); return finish(); }
     const digest = policyDigest(this.config, runtimePrivacy.identity);
+    const agyDigest = autoAgyPolicy(digest);
+    const filePolicy = (file: SourceFile): string => file.root.format === 'agy' && file.root.origin.kind !== 'explicit' ? agyDigest : digest;
     // Uploads queued under another policy are never sent: discarded, their sources stay collectable and are read again under the current one.
     const discardStale = (current: string): Pending[] => {
       const kept: Pending[] = [];
       for (const queued of this.spool.queue()) {
-        if (queued.policyDigest === current) { kept.push(queued); continue; }
+        if (policyAllows(this.config, current, queued.policyDigest)) { kept.push(queued); continue; }
         this.spool.discard(queued.requestId, POLICY_CHANGED); queueState.delete(queued.requestId);
         this.spool.diagnostic({ rootId: 'spool', pathId: queued.sourceKey, code: POLICY_CHANGED });
         counters.quarantined++;
@@ -285,8 +292,8 @@ export class Collector {
       this.spool.diagnostic({ rootId: file.root.id, pathId: hash(file.path), code, ...size }); counters.quarantined++; rootCoverage(file).quarantined++;
     };
     // Its content is still what the head or the queued upload holds, under the same policy and controls.
-    const settled = (read: SourceRead, stat: SourceStat | null, controls: Controls): boolean => {
-      if (stat === null || !sameStat(stat, read.stat) || read.policyDigest !== digest || read.controlsDigest !== controlsDigest(controls)) return false;
+    const settled = (read: SourceRead, stat: SourceStat | null, policy: string, controls: Controls): boolean => {
+      if (stat === null || !sameStat(stat, read.stat) || read.policyDigest !== policy || read.controlsDigest !== controlsDigest(controls)) return false;
       const head = this.spool.head(read.sourceKey); const queued = queuedContent.get(read.sourceKey);
       return !head.tombstone && ((head.digest === read.digest && head.revision === read.revision) || (queued?.digest === read.digest && queued.revision === read.revision));
     };
@@ -313,26 +320,32 @@ export class Collector {
       let aliases: string[];
       try { aliases = pathAliases(file.path); }
       catch (error) { diagnose(file, error instanceof CollectorError ? error.code : 'source-path-unavailable'); continue; }
-      if (heldByControls(controls, { paths: aliases })) { counters.excluded++; rootCoverage(file).excluded++; continue; }
+      const isAgy = file.root.format === 'agy';
+      // Its step log does not attest the workspace. Do not treat the storage path as evidence of the project.
+      const discoveryEvidence: AdmissionEvidence = { paths: aliases, ...(isAgy ? { uncertain: true as const } : {}) };
+      const agyId = isAgy ? agyTranscriptId(file.path) : null;
+      if (heldByControls(controls, discoveryEvidence) || (isAgy && this.config.exclusions.projects.length > 0) || (agyId !== null && this.config.exclusions.sessions.includes(agyId))) {
+        counters.excluded++; rootCoverage(file).excluded++; continue;
+      }
       const piParts = file.relativePath.split('/');
       if (file.root.layout === 'pi-subagents' && [piParts[0], piParts[2]].some(id => id !== undefined && this.config.exclusions.sessions.includes(id))) {
         counters.excluded++; rootCoverage(file).excluded++; continue;
       }
-      const pathId = hash(file.path); const id = fileId(file); const known = this.spool.sourceRead(id);
+      const pathId = hash(file.path); const id = fileId(file); const known = this.spool.sourceRead(id); const sourcePolicy = filePolicy(file);
       // Taken before any stat of this file: every stat recorded below is taken at this time or later.
       const readAt = readTime(this.clock);
       // A racy record stands until it is due for its one confirming read (`racyDue`).
       const revalidate = (row: RacyMark): boolean => racyDue(row, readAt);
-      if (known !== undefined && !revalidate(known) && settled(known, statSource(file), controls)) { addCandidate({ file, read: null, key: known.sourceKey, digest: known.digest, evidence: { paths: aliases } }); continue; }
+      if (known !== undefined && !revalidate(known) && settled(known, statSource(file), sourcePolicy, controls)) { addCandidate({ file, read: null, key: known.sourceKey, digest: known.digest, evidence: discoveryEvidence }); continue; }
       // An identifier with an unpaired surrogate is reported once: the file is not read again until its stat or the policy changes.
       const refused = this.spool.identifierRefusal(id);
       if (refused !== undefined) {
         const stat = statSource(file);
-        if (stat !== null && !revalidate(refused) && sameStat(stat, refused.stat) && refused.policyDigest === digest) continue;
+        if (stat !== null && !revalidate(refused) && sameStat(stat, refused.stat) && refused.policyDigest === sourcePolicy) continue;
         this.spool.clearIdentifierRefusal(id);
       }
       const refuse = (stat: SourceStat | null): void => {
-        if (stat !== null) this.spool.setIdentifierRefusal({ fileId: id, rootId: file.root.id, pathId, format: file.root.format, stat, policyDigest: digest, ...mark(stat) });
+        if (stat !== null) this.spool.setIdentifierRefusal({ fileId: id, rootId: file.root.id, pathId, format: file.root.format, stat, policyDigest: sourcePolicy, ...mark(stat) });
         diagnose(file, IDENTIFIER_UNICODE);
       };
       // A record above the record limit is reported once: the file is not read again until its stat or a limit changes.
@@ -354,7 +367,7 @@ export class Collector {
           // The head this file had at its last read: pass 1 records the prefix an append would extend.
           const hint = known === undefined ? null : headBase(this.spool.head(known.sourceKey));
           const result = preflight({ file, policy, exclusions: this.config.exclusions, maxFileBytes: this.config.maxFileBytes, scanBudget: this.config.maxScanBytes - counters.scannedBytes,
-            recordCap: recordCap.cap, maxMessages: this.config.maxMessages, prefixRecords: hint?.recordCount ?? null, start: this.passStart(id, file.root.format, digest, limitsDigest(file.root.format), queuedKeys) });
+            recordCap: recordCap.cap, maxMessages: this.config.maxMessages, prefixRecords: hint?.recordCount ?? null, start: this.passStart(id, file.root.format, sourcePolicy, limitsDigest(file.root.format), queuedKeys) });
           const size = Number(result.size);
           counters.scanned++; counters.scannedBytes += size; rootCoverage(file).scanned++; rootCoverage(file).bytes += size;
           const read = result.transcript === null ? null : { streamed: result.transcript, key: sourceKey(sourceIdentity(this.spool.namespace, file.root.id, file.root.format, result.transcript, file.path)) };
@@ -379,11 +392,11 @@ export class Collector {
           continue;
         }
         const snapshot = readSnapshot(file, this.config.maxFileBytes, this.config.maxScanBytes - counters.scannedBytes);
-        const evidence = evidenceFor(snapshot.bytes, file.path);
+        const evidence = isAgy ? discoveryEvidence : evidenceFor(snapshot.bytes, file.path);
         counters.scanned++; counters.scannedBytes += snapshot.bytes.length;
         rootCoverage(file).scanned++; rootCoverage(file).bytes += snapshot.bytes.length;
         const since = this.spool.observe(pathId, statSignature(snapshot.stat), now);
-        if (heldByControls(this.spool.controls(), evidence) || excludedTranscript(snapshot.bytes, this.config)) { counters.excluded++; rootCoverage(file).excluded++; continue; }
+        if (heldByControls(this.spool.controls(), evidence) || (!isAgy && excludedTranscript(snapshot.bytes, this.config))) { counters.excluded++; rootCoverage(file).excluded++; continue; }
         if (!snapshot.bytes.subarray(-1).equals(Buffer.from('\n'))) {
           if (now - since >= this.config.partialLineQuarantineMs) diagnose(file, 'partial-line-expired');
           else { counters.waiting++; rootCoverage(file).waiting++; }
@@ -424,7 +437,7 @@ export class Collector {
       const head = this.spool.head(key);
       if (head.tombstone) { counters.excluded++; continue; }
       const settle = (revision: number): void => {
-        for (const copy of copies) if (copy.read !== null) reads.push({ fileId: fileId(copy.file), stat: copy.read.stat, sourceKey: key, digest: candidate.digest, revision, policyDigest: digest, controlsDigest: controlsDigest(controls), ...copy.read.mark });
+        for (const copy of copies) if (copy.read !== null) reads.push({ fileId: fileId(copy.file), stat: copy.read.stat, sourceKey: key, digest: candidate.digest, revision, policyDigest: filePolicy(copy.file), controlsDigest: controlsDigest(controls), ...copy.read.mark });
       };
       if (head.digest === candidate.digest) { counters.unchanged++; settle(head.revision); continue; }
       if (queuedSources.has(key)) {
@@ -452,23 +465,23 @@ export class Collector {
       if (controls.paused) return finish();
       if (heldByControls(controls, evidence)) { counters.excluded++; continue; }
       const source = sourceIdentity(this.spool.namespace, candidate.file.root.id, candidate.file.root.format, transcript, candidate.file.path);
-      const requestId = randomUUID();
+      const requestId = randomUUID(); const sourcePolicy = filePolicy(candidate.file);
       if ('streamed' in read) {
         // The declaration is spooled before anything is sent; an append extends the head's base, a replacement starts over.
         const { streamed, end } = read; const prefix = appendable(head, streamed.prefix); const base = prefix === null ? undefined : new UploadBase(prefix.digest, prefix.rawBytes, prefix.messageCount, prefix.messageChain);
         const id = fileId(candidate.file);
-        const checkpoint = end === null ? null : { version: CHECKPOINT_VERSION, fileId: id, sourceKey: key, policyDigest: digest, limitsDigest: limitsDigest(candidate.file.root.format), state: end };
+        const checkpoint = end === null ? null : { version: CHECKPOINT_VERSION, fileId: id, sourceKey: key, policyDigest: sourcePolicy, limitsDigest: limitsDigest(candidate.file.root.format), state: end };
         const open = new UploadOpen(requestId, source, head.revision, candidate.file.relativePath, base, streamed.digest, streamed.rawBytes, streamed.messageCount, streamed.messageChain, Completion.Quiescent, streamed.redacted, revisionMetadata(source, meta));
         this.spool.planUpload({ requestId, sourceKey: key, fileId: id, open: encodeOpen(open), expectedRevision: head.revision, sourceDigest: streamed.digest,
           declared: { rawBytes: String(streamed.rawBytes), recordCount: streamed.recordCount, messageCount: streamed.messageCount, messageChain: streamed.messageChain },
           uploadId: null, append: prefix !== null, baseRecordCount: prefix?.recordCount ?? 0, baseFileOffset: String(prefix?.fileOffset ?? 0n), file: read.stat,
-          partBudget: null, partsAcked: 0, lastPartSha256: null, policyDigest: digest, evidence, origin: candidate.file.root.origin, status: 'pending', attempts: 0, nextAt: 0, error: null }, checkpoint);
+          partBudget: null, partsAcked: 0, lastPartSha256: null, policyDigest: sourcePolicy, evidence, origin: candidate.file.root.origin, status: 'pending', attempts: 0, nextAt: 0, error: null }, checkpoint);
         this.spool.setUnicodeRepair(key, head.revision + 1, streamed.repairs);
       } else {
         const payload = encodeSnapshot(requestId, source, head.revision, read.transcript, candidate.file.relativePath);
         const payloadBytes = Buffer.byteLength(payload);
         if (payloadBytes > this.config.maxPayloadBytes) { diagnose(candidate.file, 'payload-too-large', { measured: payloadBytes, limit: this.config.maxPayloadBytes }); continue; }
-        this.spool.enqueue({ requestId, sourceKey: key, sourceDigest: candidate.digest, payload, payloadDigest: hash(payload), expectedRevision: head.revision, policyDigest: digest, attempts: 0, nextAt: 0, status: 'pending', error: null, base: wholeBase(read.transcript), normalization: NORMALIZATION_VERSION }, candidate.file.root.origin, evidence);
+        this.spool.enqueue({ requestId, sourceKey: key, sourceDigest: candidate.digest, payload, payloadDigest: hash(payload), expectedRevision: head.revision, policyDigest: sourcePolicy, attempts: 0, nextAt: 0, status: 'pending', error: null, base: wholeBase(read.transcript), normalization: NORMALIZATION_VERSION }, candidate.file.root.origin, evidence);
         this.spool.setUnicodeRepair(key, head.revision + 1, read.transcript.repairs);
       }
       queueState.set(requestId, { sourceKey: key, status: 'pending' }); counters.enqueued++; settle(head.revision + 1);
@@ -496,7 +509,7 @@ export class Collector {
       let current: string;
       try { current = policyDigest(this.config, resolveRuntimePrivacy(this.config, this.secrets).identity); }
       catch { privacyUnavailable(); sending = false; break; }
-      if (current !== entry.policyDigest) { discardStale(current); sending = false; break; }
+      if (!policyAllows(this.config, current, entry.policyDigest)) { discardStale(current); sending = false; break; }
       try {
         if (hash(entry.payload) !== entry.payloadDigest) throw new UploadError('payload-digest-mismatch', false, false);
         const receipt = await this.ingester.send(entry.payload);
@@ -524,7 +537,7 @@ export class Collector {
       let current: string;
       try { current = policyDigest(this.config, resolveRuntimePrivacy(this.config, this.secrets).identity); }
       catch { privacyUnavailable(); return 'stop'; }
-      return current === entry.policyDigest ? 'send' : 'stop';
+      return policyAllows(this.config, current, entry.policyDigest) ? 'send' : 'stop';
     };
     const engine = new PartUploads({ spool: this.spool, uploader: this.uploader, config: this.config, limits, policy, recordCap: recordCap.cap,
       file: id => discovered.get(id), gate, sent: bytes => { uploadedBytes += bytes; }, nextAt: backoff, clock: this.clock });
@@ -539,7 +552,7 @@ export class Collector {
       // Another revision was acknowledged (by a whole upload or a downgraded collector): this intent can no longer commit.
       if (head.tombstone || head.revision !== entry.expectedRevision) { await engine.retire(entry, 'upload-superseded', false); requeue(entry); continue; }
       // Declared under another privacy or destination policy: never sent; a committed outcome is still recorded.
-      if (entry.policyDigest !== digest) {
+      if (!policyAllows(this.config, digest, entry.policyDigest)) {
         const outcome = await engine.retire(entry, POLICY_CHANGED, true);
         if (outcome?.kind === 'discarded') { this.spool.diagnostic({ rootId: 'spool', pathId: entry.sourceKey, code: POLICY_CHANGED }); counters.quarantined++; }
         requeue(entry); continue;

@@ -111,6 +111,7 @@
             : "${skills.package}"
             cp ${pkgs.writeText "context-with-env-body" (contexts.general + "\n\n" + skills.environmentContent)} "$out"
           '';
+          agy = pkgs.callPackage ./nix/pkg/agy/package.nix { };
           claude-code = pkgs.callPackage ./nix/pkg/claude-code/package.nix { };
           codex = pkgs.callPackage ./nix/pkg/codex/package.nix { };
           pi-coding-agent = pkgs.callPackage ./nix/pkg/pi-coding-agent/package.nix { };
@@ -184,6 +185,7 @@
           llm-skills-validation = import ./nix/tests/llm-skills-validation.nix { inherit pkgs; };
           agentic-services-credentials = import ./nix/tests/agentic-services-credentials.nix { inherit pkgs; };
           crawl4ai-hm-eval = import ./nix/tests/crawl4ai-hm-eval.nix { inherit pkgs nixpkgs; };
+          agy-hm-eval = import ./nix/tests/agy-hm-eval.nix { inherit pkgs; };
           codex-mcp-guard-hm-eval = import ./nix/tests/codex-mcp-guard-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           chronicle-web = self.packages.${system}.chronicle-web;
           chronicle-collector = self.packages.${system}.chronicle-collector;

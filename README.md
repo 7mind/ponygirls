@@ -87,15 +87,15 @@ implemented by the shared `@ponygirls/pi-ui` kit.
 
 | Package | What it is |
 |---|---|
-| `yolo` | **The sandbox launcher.** `yolo claude`, `yolo codex`, `yolo pi`, `yolo shell`, or `yolo cmd <anything>` runs the command inside a bubblewrap sandbox: a private `/dev`, a cleared environment, your project directory bound read-write and little else. Everything an agent can reach is explicitly granted — capabilities can be added or removed per run with tags (`gpu`, `display`, `vm`, `audio`, `codegraph`) and ad-hoc `--ro` / `--rw` / `--env` flags, plus `--bind SRC,DST` / `--ro-bind SRC,DST` to remap a host path onto a different sandbox path (Linux; a missing SRC refuses the launch). **Named profiles** (`--profile work`) give each agent an isolated set of credentials, settings, and session history under `~/.config/yolo/`, so one machine can hold work, personal, and throwaway identities; `--auth-override` lets one profile borrow another's credentials. A host-side clipboard broker keeps `tmux load-buffer`/`save-buffer` working across the boundary without exposing host tmux. CodeGraph indexes are prepared before Claude/Codex launch by a sandbox hook; Pi prepares its index asynchronously through its registry-driven extension. `--disable=codegraph` skips both automatic setup paths for one launch without disabling the MCP server. A launch prints nothing of its own before the tool starts; `--trace` (or `YOLO_TRACE=1`) prints the timestamped launch steps. Setting `smind.hm.dev.llm.yolo.codegraph = null` removes yolo's package, bootstrap hook, and prompt contribution, not Pi's independent integration. |
+| `yolo` | **The sandbox launcher.** `yolo claude`, `yolo codex`, `yolo pi`, `yolo agy`, `yolo shell`, or `yolo cmd <anything>` runs the command inside a bubblewrap sandbox: a private `/dev`, a cleared environment, your project directory bound read-write and little else. Everything an agent can reach is explicitly granted — capabilities can be added or removed per run with tags (`gpu`, `display`, `vm`, `audio`, `codegraph`) and ad-hoc `--ro` / `--rw` / `--env` flags, plus `--bind SRC,DST` / `--ro-bind SRC,DST` to remap a host path onto a different sandbox path (Linux; a missing SRC refuses the launch). **Named profiles** (`--profile work`) give each agent an isolated set of credentials, settings, and session history under `~/.config/yolo/`, so one machine can hold work, personal, and throwaway identities; `--auth-override` lets one profile borrow another's credentials. A host-side clipboard broker keeps `tmux load-buffer`/`save-buffer` working across the boundary without exposing host tmux. CodeGraph indexes are prepared before Claude/Codex/Antigravity CLI launch by a sandbox hook; Pi prepares its index asynchronously through its registry-driven extension. `--disable=codegraph` skips both automatic setup paths for one launch without disabling the MCP server. A launch prints nothing of its own before the tool starts; `--trace` (or `YOLO_TRACE=1`) prints the timestamped launch steps. Setting `smind.hm.dev.llm.yolo.codegraph = null` removes yolo's package, bootstrap hook, and prompt contribution, not Pi's independent integration. |
 | `reattach-llm` | Reattaches running Claude / Codex terminal sessions into an `llm` tmux session, so agent terminals survive SSH disconnects and can be re-entered later. |
 | `crawl4ai` (Linux) | **Crawl4AI** — the web-crawling library plus its self-hosted API/MCP server (Playwright Chromium, SSE at `/mcp/sse`). |
 | `crawl4ai-mcp` | A tiny stdio MCP client that proxies to the Crawl4AI SSE endpoint, keeping the API token out of process arguments and out of the Nix store. |
 
 On macOS, `yolo` resolves to `yolo-darwin`: the same launcher idea implemented
 with Seatbelt (via `claude-code-sandbox`) — per-profile isolation of Claude
-Code, Codex, and Pi configuration and credentials on a single user account.
-Its subcommands (`claude`, `codex`, `pi`, `shell`, `cmd`) and profile
+Code, Codex, Pi, and Antigravity CLI configuration and credentials on a single user account.
+Its subcommands (`claude`, `codex`, `pi`, `agy`, `shell`, `cmd`) and profile
 management match the Linux tool; the bubblewrap-only capabilities do not apply.
 
 #### Credential/profile overlays without isolation (Linux)
@@ -139,7 +139,7 @@ refresh, profile-state, environment and namespace acceptance on Linux.
 | Package | What it is |
 |---|---|
 | `chronicle` (Linux) | Scala 3/distage/logstage **native** server: authenticated MCP search, durable session ingestion, LLM-guided source-backed chunks, PostgreSQL full-text + pgvector search, and a Baboon/WebSocket dashboard. Static users mint scoped agent tokens and share through groups. |
-| `chronicle-collector` | Opt-in TypeScript user daemon/CLI for Claude, Codex and Pi histories, including yolo profiles and subagents. Private durable spool, pre-upload redaction, exact retries and honest quiescent-snapshot evidence. |
+| `chronicle-collector` | Opt-in TypeScript user daemon/CLI for Claude, Codex, Pi, and Antigravity CLI histories. Automatic Antigravity discovery has a separate `collector.discoverAgy` opt-in. Private durable spool, pre-upload redaction, and exact retries. |
 | `chronicle-web` | Responsive TypeScript dashboard with transcript/source navigation, access management and visible heartbeat-based connection recovery. |
 
 Start with the [server README](chronicle/README.md) and
@@ -239,7 +239,7 @@ stream framing, and uncertain-operation recovery.
 
 | Package | What it is |
 |---|---|
-| `llm-skills` | The shared **skill set** — progressive-disclosure instruction documents (SKILL.md with metadata) every agent can be handed: baboon, code-quality-review, constructive-test-taxonomy, dual-tests, dual-tests-driven-design, environment, flake-mass-upgrade, flake-upgrade, haystack-skills-sort, independent-mutation-review, izumi, query-filters, resilient-ws-ui, subagent-campaign, tass, test-junk-pruning, tui-testing. Metadata is validated at build time. |
+| `llm-skills` | The shared **skill set** — progressive-disclosure instruction documents (SKILL.md with metadata) every agent can be handed: baboon, code-quality-review, constructive-test-taxonomy, dual-tests, dual-tests-driven-design, environment, flake-input-overrides, flake-mass-upgrade, flake-upgrade, haystack-skills-sort, independent-mutation-review, izumi, query-filters, resilient-ws-ui, subagent-campaign, tass, test-junk-pruning, tui-testing. Metadata is validated at build time. |
 | `llm-contexts` | The shared **context fragments**: the general context every agent reads (CLAUDE.md / AGENTS.md memory) and Pi's repo-agnostic operating manual (appended into Pi's system prompt). |
 | `llm-context-with-env` | The general context combined with the sandbox-environment skill, for hosts running agents inside `yolo`. |
 
@@ -283,9 +283,8 @@ The main knobs (all under `smind.hm.dev.llm`):
   `opus` alias (high effort), Pi on `xiaomi-token-plan-ams` / `mimo-v2.6-pro`.
   Pi follows `fullscreenTui.enable`, which defaults to fullscreen mode.
 - **`assetBundles`** — contribute skills, slash commands, subagent
-  definitions, and memory fragments; everything is merged and delivered to all
-  three agents (`merged.skills`, `merged.commands`, `merged.agents`,
-  `merged.contextText` expose the result).
+  definitions, and memory fragments. The merged bundles feed the supported
+  asset types for each harness; Antigravity receives skills and shared rules.
 - **`commitPolicy`** — shared commit guidance for Claude Code, Codex, and Pi,
   independent of `generalContext.enable`. Defaults to `"no-preference"`, which
   emits no commit guidance. `"no-commits"` requires an explicit user request
@@ -312,9 +311,9 @@ The main knobs (all under `smind.hm.dev.llm`):
   `smind.hm.dev.llm.pi.providers.claude-code.enable = true;` to load the pinned
   Claude Code provider from the Nix store, without Git/npm installation at Pi
   startup. It uses the existing Claude Code login, including the active yolo profile.
-- **`crawl4ai`** — register the Crawl4AI MCP endpoint with Claude Code, Codex,
-  and Pi via the shared `programs.mcp` registry, without writing the API token
-  into the Nix store.
+- **`agy.enable`** — opt in to Google's pinned Antigravity CLI (`agy`) and shared rules, skills, and compatible MCP servers. The CLI's own updater is disabled; upgrade through Nix.
+- **`crawl4ai`** — register the Crawl4AI MCP endpoint through the shared
+  `programs.mcp` registry, without writing the API token into the Nix store.
 - **`notify.*`** — Matrix notifications for long background turns in Codex,
   Claude Code, and Pi. Completion alerts require at least 60 seconds and an
   unfocused terminal by default; headless runs count as background.
@@ -422,6 +421,14 @@ settings, MCP servers, skills, and extensions. Default-profile launches and
 bare harness commands use their own native configuration; binaries remain
 installed. This does not delete existing unmanaged configuration or credentials.
 Claude Code and Codex `mutableSettings` must remain disabled in this mode.
+
+#### Google Antigravity CLI
+
+Set `smind.hm.dev.llm.agy.enable = true;` to install `agy` and manage `~/.gemini/config/{AGENTS.md,skills,mcp_config.json}`. Google shares that customization directory with Antigravity App. With `yolo.configureDefaultProfile = false`, those managed assets go only to named Yolo profiles; `agy` remains installed for native use.
+
+Use `yolo agy` for the default CLI store or `yolo --profile work agy` for a separate one. Named profiles store Antigravity state under `<profile>/agy/home/.gemini/antigravity-cli` and use file-backed Google sign-in instead of the host keyring. Log in separately in each named profile. This is profile-local storage, not a way to confine explicitly forwarded API keys. `yolo agy` passes `--dangerously-skip-permissions` and session-only `--settings` (trusting the canonical launch directory, disabling Antigravity's inner terminal sandbox, allowing non-workspace access and artifact review auto-proceed, and applying `smind.hm.dev.llm.agy.cliSettings`) without modifying `~/.gemini/antigravity-cli/settings.json`; bare native `agy` is untouched. Enable Telemetry is account-scoped in Antigravity CLI and must be toggled in `/config`. `--auth-override` and `--copy-sessions` do not support `agy`.
+
+The MCP registry maps stdio and Streamable HTTP servers to Antigravity. Remote `Bearer ${NAME}` headers use a local stdio bridge that reads the runtime credential, not a token in the generated JSON or process arguments. Other environment substitutions are not forwarded; Home Manager warns and an `agy`-native entry can be set in `programs.agy.settings.mcpServers`.
 
 Integrations can extend `programs.mcp`, override `programs.<agent>.package`,
 contribute settings and files, and append to `yolo.mounts`. (Our own CQ
@@ -1085,7 +1092,10 @@ Haystack and Manure.
 - **`nixosModules.crawl4ai-isolation`** — the host-side nftables bridge filter
   for the Crawl4AI container: it may serve answers and reach the public
   internet, and may not open connections to local or non-global addresses,
-  including the host.
+  including the host. The IPv4 destination lists are options:
+  `allowedDestinations` is accepted before `deniedDestinations`, which
+  defaults to the IANA special-purpose ranges. IPv6 from the container is
+  always dropped.
 
 ---
 

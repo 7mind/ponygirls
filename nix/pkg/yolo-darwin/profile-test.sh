@@ -118,7 +118,7 @@ run_script --help
 assert_zero "--help exits zero" "$STATUS"
 run_script bogus
 assert_nonzero "unknown subcommand exits non-zero" "$STATUS"
-assert_contains "unknown subcommand lists supported tools" "$OUT" "claude, codex, pi, shell, cmd"
+assert_contains "unknown subcommand names the rejected tool" "$OUT" 'Unknown tool: bogus'
 run_script --profile .. cmd true
 assert_nonzero "invalid profile '..' exits non-zero" "$STATUS"
 assert_contains "invalid profile '..' reports charset error" "$OUT" "invalid profile name"
@@ -368,6 +368,87 @@ chmod +x \
   "$FAKE_BIN/prompt-sandbox" \
   "$FAKE_BIN/capture-sandbox" \
   "$FAKE_BIN/pi"
+
+# The launcher runs agy with its own HOME only after Seatbelt has been selected.
+AGY_MANAGED="$WORKDIR/agy-managed"
+AGY_RULE='fixture Antigravity rule'
+AGY_BACKING="$FAKE_HOME/.config/yolo/agy-fixture/agy/home"
+mkdir -p "$AGY_MANAGED" "$FAKE_HOME/.gemini/config"
+printf '%s\n' "$AGY_RULE" > "$AGY_MANAGED/AGENTS.md"
+printf '{}\n' > "$FAKE_HOME/.gemini/config/mcp_config.json"
+printf '%s\n' "#!$_bash_path" \
+  'printf "%s\n" "$HOME" "$XDG_CONFIG_HOME" "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-unset}" "$@"' \
+  > "$FAKE_BIN/agy"
+chmod +x "$FAKE_BIN/agy"
+run_agy() {
+  (cd "$PROJECT_DIR" && HOME="$FAKE_HOME" PATH="$FAKE_BIN:$PATH" \
+    YOLO_AGY_MANAGED_ASSETS="$AGY_MANAGED" YOLO_SANDBOX_EXEC="$FAKE_BIN/capture-sandbox" \
+    bash "$SCRIPT" --env "CAPTURE_PROFILE_FILE=$WORKDIR/agy-seatbelt" "$@" agy --model 'two words')
+}
+AGY_CFG_JSON='{"colorScheme":"dark","runningLightSpeed":"off","showTips":false}'
+AGY_PWD_REAL="$(cd -P -- "$PROJECT_DIR" && pwd -P)"
+OUT="$(YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_agy --profile agy-fixture --env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0)"
+assert_zero "named agy reaches the sandbox child" "$?"
+AGY_SETTINGS_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+assert_eq "named agy gets its own HOME, file OAuth, permission skip, and argv boundaries" \
+  "$AGY_BACKING"$'\n'"$AGY_BACKING/.config"$'\n1\n--dangerously-skip-permissions\n--settings\n'"$AGY_SETTINGS_ARG"$'\n--model\ntwo words' "$OUT"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! "$YOLO_JQ" -e --arg pwd "$AGY_PWD_REAL" '
+  .toolPermission == "always-proceed"
+  and .allowNonWorkspaceAccess == true
+  and .artifactReviewPolicy == "always-proceed"
+  and .enableTerminalSandbox == false
+  and .colorScheme == "dark"
+  and .runningLightSpeed == "off"
+  and .showTips == false
+  and (.trustedWorkspaces | index($pwd) != null)
+' <<< "$AGY_SETTINGS_ARG" >/dev/null 2>&1; then
+  echo "FAIL: named agy darwin --settings payload unexpected: [$AGY_SETTINGS_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+assert_eq "named agy receives the managed rule" "$AGY_RULE" "$(<"$AGY_BACKING/.gemini/config/AGENTS.md")"
+assert_nonzero "named agy does not import unmanaged native MCP settings" "$(test -e "$AGY_BACKING/.gemini/config/mcp_config.json"; echo $?)"
+assert_contains "named agy Seatbelt grants the selected home" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$AGY_BACKING\")"
+assert_contains "named agy Seatbelt masks the native Gemini tree" "$(<"$WORKDIR/agy-seatbelt")" '"HOME_DIR") "/.gemini"'
+OUT="$(YOLO_MANAGED_CONFIG_HOME="$WORKDIR/managed-home" YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_agy)"
+assert_zero "default agy reaches the sandbox child" "$?"
+AGY_DEFAULT_SETTINGS="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+assert_eq "default agy keeps the real home, native credential selection, and permission skip" \
+  "$FAKE_HOME"$'\n'"$FAKE_HOME/.config"$'\nunset\n--dangerously-skip-permissions\n--settings\n'"$AGY_DEFAULT_SETTINGS"$'\n--model\ntwo words' "$OUT"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! "$YOLO_JQ" -e --arg pwd "$AGY_PWD_REAL" '
+  .toolPermission == "always-proceed"
+  and .allowNonWorkspaceAccess == true
+  and .artifactReviewPolicy == "always-proceed"
+  and .enableTerminalSandbox == false
+  and (.trustedWorkspaces | index($pwd) != null)
+  and (has("colorScheme") | not)
+' <<< "$AGY_DEFAULT_SETTINGS" >/dev/null 2>&1; then
+  echo "FAIL: default agy darwin --settings with configureDefaultProfile=false unexpected: [$AGY_DEFAULT_SETTINGS]"
+  FAILURES=$((FAILURES + 1))
+fi
+assert_contains "default agy Seatbelt grants the CLI store" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$FAKE_HOME/.gemini/antigravity-cli\")"
+assert_not_contains "default agy Seatbelt does not grant all Gemini state" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$FAKE_HOME/.gemini\")"
+OUT="$(cd "$PROJECT_DIR" && HOME="$FAKE_HOME" PATH="$FAKE_BIN:$PATH" \
+  YOLO_AGY_MANAGED_ASSETS="$AGY_MANAGED" YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" YOLO_SANDBOX_EXEC="$FAKE_BIN/capture-sandbox" \
+  bash "$SCRIPT" --env "CAPTURE_PROFILE_FILE=$WORKDIR/agy-seatbelt" --profile agy-fixture agy --settings '{"colorScheme":"light","trustedWorkspaces":["/extra/dir"]}' --model 'two words')"
+assert_zero "darwin agy merges explicit user --settings" "$?"
+assert_eq "darwin agy passes only one --settings flag after merge" "1" "$(printf '%s\n' "$OUT" | grep -c -x -- '--settings')"
+AGY_MERGED_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! "$YOLO_JQ" -e --arg pwd "$AGY_PWD_REAL" '
+  .colorScheme == "light"
+  and .runningLightSpeed == "off"
+  and (.trustedWorkspaces | index($pwd) != null and index("/extra/dir") != null)
+' <<< "$AGY_MERGED_ARG" >/dev/null 2>&1; then
+  echo "FAIL: darwin merged agy --settings payload unexpected: [$AGY_MERGED_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+mkdir -p "$FAKE_HOME/.config/yolo/agy-link"
+ln -s "$AGY_BACKING" "$FAKE_HOME/.config/yolo/agy-link/agy"
+OUT="$(run_agy --profile agy-link 2>&1)"
+assert_nonzero "agy refuses a profile redirect" "$?"
+assert_not_contains "agy refuses a redirect before the child executes" "$OUT" 'two words'
 
 # ── custom system prompt ──
 PROMPT_JSON='[{"target":"claude","tags":[],"prompt":"claude only"},{"target":"*","tags":["gpu"],"prompt":"shared line"},{"target":"*","tags":["audio"],"prompt":"audio line"},{"target":"pi","tags":[],"prompt":"pi only"}]'
