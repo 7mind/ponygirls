@@ -74,9 +74,9 @@ lazy val losslessJson = project.in(file("shared/lossless-json")).settings(scala3
 lazy val manureTestGrouping: Option[TestGrouping] = sys.env.get("MANURE_TEST_GROUP_JDBC").map { databases =>
   TestGrouping(databases.split(' ').toSeq, sys.env.get("MANURE_TEST_GROUP_SEED").fold(0L)(_.toLong))
 }
-// The suites of ClickHouseSuites are no suites of Test (manureServer's filter): they take no place in a group either.
+// ClickHouse and MongoDB suites are separate lanes, not members of the PostgreSQL groups.
 def manureTestGroupingSettings(isolated: Seq[IsolatedSuite], serial: Seq[IsolatedSuite]): Seq[Setting[?]] =
-  manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings.of(Test, suite => !onClickHouse(suite), grouping.databases.map(database => Map("MANURE_TEST_JDBC_URL" -> database)), grouping.seed, "manure", isolated, serial))
+  manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings.of(Test, suite => !onClickHouse(suite) && !onMongo(suite), grouping.databases.map(database => Map("MANURE_TEST_JDBC_URL" -> database)), grouping.seed, "manure", isolated, serial))
 lazy val manureStorage = project.in(file("manure/server")).settings(scala3LibrarySettings ++ manureTestChildSettings).settings(
   name := "manure-storage"
 ).settings(manureTestGroupingSettings(Nil, Nil))
@@ -156,6 +156,7 @@ lazy val mongodbRuntime = project.in(file("shared/mongodb-runtime")).dependsOn(s
 // The account storage of shared/service-auth on the ClickHouse engine. Its suites are the account contracts of
 // shared/service-auth (test->test) on an owned server, with the engine's fixtures (test->test).
 lazy val serviceAuthClickhouse = project.in(file("shared/service-auth-clickhouse")).dependsOn(serviceAuth % "compile->compile;test->test", clickhouseRuntime % "compile->compile;test->test").settings(serviceSettings).settings(name := "service-auth-clickhouse")
+lazy val serviceAuthMongodb = project.in(file("shared/service-auth-mongodb")).dependsOn(serviceAuth % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", retrievalMongodb).settings(serviceSettings).settings(name := "service-auth-mongodb")
 lazy val retrievalPostgres = project.in(file("shared/retrieval-postgres")).dependsOn(serviceRuntime, serviceAuth, retrievalCore, modelHttp % "compile->compile;test->test").settings(serviceSettings).settings(name := "retrieval-postgres")
 // The retrieval index on the ClickHouse engine. Its suites take the engine's owned-server fixtures and the contract suites by test-to-test dependencies,
 // and the account adapter for one suite (ClickHouseAccountLayoutSuite: the index over that adapter's own preference rows); its main code depends on neither.
@@ -164,6 +165,8 @@ lazy val retrievalClickhouse = project.in(file("shared/retrieval-clickhouse")).d
 // account library for the indexing policy the contract's cases name; its main code names no account library. They need a MongoDB server the runner owns
 // (shared/retrieval-mongodb/scripts/test-mongodb.sh).
 lazy val retrievalMongodb = project.in(file("shared/retrieval-mongodb")).dependsOn(serviceRuntime, retrievalCore, modelHttp % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", serviceAuth % "test->compile").settings(serviceSettings).settings(name := "retrieval-mongodb")
+  // Its integration suite needs the account adapter, whose Compile already depends on the index layout type.
+  .settings(Test / unmanagedClasspath ++= (LocalProject("serviceAuthMongodb") / Compile / exportedProducts).value)
 // Haystack's suites on its third store. The suites of the ClickHouse storage (haystack.storage.clickhouse) are the classes of the server's test sources whose
 // names hold "ClickHouse": the ClickHouse legs of the contract suites, beside their Memory and Postgres legs, and what only that store has. They need a
 // ClickHouse server the runner owns and run in this configuration (haystack/scripts/test-clickhouse.sh: haystackServer/ClickHouseSuites/testFull); every other
@@ -188,11 +191,13 @@ def onMongo(suite: String): Boolean = suite.contains("Mongo")
 // The ClickHouse storage composes the engine and the two shared adapters; its suites take the engine's owned-server fixtures by a test-to-test dependency, and
 // from the account module's test sources the account plane's contract, which they run on each of Haystack's stores, the guard of the password derivations,
 // and the corpus of account rows that the migration's suites carry (AccountTransferSupport).
-lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites, ProvisionedSuites, BothStoresSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(ProvisionedSuites)(Defaults.testTasks) ++ inConfig(BothStoresSuites)(Defaults.testTasks)).settings(
-  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onProvisioned(suite) && !onBothStores(suite)),
+lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites, ProvisionedSuites, BothStoresSuites, MongoSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(ProvisionedSuites)(Defaults.testTasks) ++ inConfig(BothStoresSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onProvisioned(suite) && !onBothStores(suite) && !onMongo(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
   ProvisionedSuites / testOptions := Seq(Tests.Filter(onProvisioned)),
   BothStoresSuites / testOptions := Seq(Tests.Filter(onBothStores)),
+  MongoSuites / testOptions := Seq(Tests.Filter(onMongo)),
+  MongoSuites / parallelExecution := false,
   name := "haystack-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
   Compile / mainClass := Some("haystack.Main"),
@@ -217,24 +222,21 @@ lazy val manureIsolatedSuites = manureSerialSuites ++ Seq(
 // ClickHouse server the runner owns and run in ClickHouseSuites (manure/scripts/test-clickhouse.sh: manureServer/ClickHouseSuites/testFull); every other suite
 // runs in Test, as before (manure/scripts/test-backend.sh), in its groups. Each suite is in exactly one configuration; both write their JUnit XML to
 // manure/backend/target/test-reports, which each runner moves aside first.
-lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
-  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
+lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites, MongoSuites).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onMongo(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
+  MongoSuites / testOptions := Seq(Tests.Filter(onMongo)),
   name := "manure-server",
   Compile / mainClass := Some("manure.Main"),
   assembly / mainClass := Some("manure.Main"),
   assembly / assemblyJarName := "manure-server.jar"
 ).settings(manureTestGroupingSettings(manureIsolatedSuites, manureSerialSuites))
-// Its suites take the guard of the password derivations from the account module's test sources (test-to-test).
-// Blabber's storage on ClickHouse (blabber.storage.clickhouse) composes the engine and the two shared adapters; its suites take the engine's owned-server
-// fixtures by a test-to-test dependency. They are the classes of the server's test sources whose names hold "ClickHouse": the ClickHouse legs of the contract
-// suites, beside their in-memory, batching and Postgres legs, and what only that store has. They need a ClickHouse server the runner owns and run in
-// ClickHouseSuites (blabber/scripts/test-clickhouse.sh: blabberServer/ClickHouseSuites/testFull); every other suite runs in Test, as before
-// (blabber/scripts/test-postgres.sh). Each suite is in exactly one configuration; both write their JUnit XML to blabber/server/target/test-reports, which each
-// runner moves aside first.
-lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
-  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
+// The server's test sources hold the contract legs for both owned server fixtures (test->test).
+// ClickHouseSuites and MongoSuites select their database legs; Test runs the other suites. Each lane owns its reports.
+lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites, MongoSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onMongo(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
+  MongoSuites / testOptions := Seq(Tests.Filter(onMongo)),
   name := "blabber-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
   Compile / mainClass := Some("blabber.Main"),
@@ -267,7 +269,7 @@ lazy val ontologyServer = project.in(file("ontology/server")).dependsOn(ontology
   assembly / mainClass := Some("ontology.Main"),
   assembly / assemblyJarName := "ontology-server.jar"
 )
-lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
+lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
   name := "backend-foundation",
   publish / skip := true,
   cleanFiles += baseDirectory.value / "target" / "contracts-coassembly.jar",
@@ -315,6 +317,21 @@ lazy val chronicleIsolatedSuites = Seq(
   IsolatedSuite("chronicle.PostgresPassageWorkerTest", "real 2 s worker back-off per failure case; 22 s"),
   IsolatedSuite("chronicle.ArchivePostgresTest", "not order-dependent since PostgresAdapter empties its store; alone for the wall time: shared, 7 round-robin groups put 276 s of suites into one (162 s with 6)")
 )
+lazy val PostgresMongoSuites = config("postgresMongoSuites").extend(Test)
+lazy val PostgresClickHouseSuites = config("postgresClickHouseSuites").extend(Test)
+def onChroniclePostgresMongo(suite: String): Boolean = suite.startsWith("chronicle.storage.mongodb.PostgresToMongo")
+def onChroniclePostgresClickHouse(suite: String): Boolean = suite.startsWith("chronicle.storage.clickhouse.PostgresToClickHouse")
+def onChroniclePair(suite: String): Boolean = onChroniclePostgresMongo(suite) || onChroniclePostgresClickHouse(suite)
+def onChronicleTest(suite: String): Boolean = !onChroniclePair(suite) && !onClickHouse(suite) && !onMongo(suite)
+def onChronicleClickHouse(suite: String): Boolean = !onChroniclePair(suite) && onClickHouse(suite)
+def onChronicleMongo(suite: String): Boolean = !onChroniclePair(suite) && onMongo(suite)
+def chroniclePairSettings(lane: Configuration, accepts: String => Boolean): Seq[Setting[?]] =
+  inConfig(lane)(Defaults.testTasks) ++ Seq(
+    lane / testOptions := Seq(Tests.Filter(accepts)),
+    lane / fork := true,
+    lane / parallelExecution := false,
+    lane / testForkedParallel := false
+  )
 // Set by chronicle/scripts/test-postgres.sh: CHRONICLE_TEST_GROUP_JDBC lists one JDBC URL per group.
 // Unset (plain sbt test/testOnly): sbt's single forked group against CHRONICLE_TEST_JDBC.
 lazy val chronicleTestGrouping: Option[TestGrouping] = sys.env.get("CHRONICLE_TEST_GROUP_JDBC").map { databases =>
@@ -324,7 +341,7 @@ lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.
   Seq(
     Test / testGrouping := Def.uncached {
       // The suites of ClickHouseSuites and of MongoSuites are no suites of Test (its filter): they take no place in a group either.
-      val tests = (Test / definedTests).value.filterNot(test => onClickHouse(test.name) || onMongo(test.name))
+      val tests = (Test / definedTests).value.filter(test => onChronicleTest(test.name))
       val fork = (Test / forkOptions).value
       val log = streams.value.log
       TestGroups.assign(tests, chronicleIsolatedSuites, grouping.databases.size, grouping.seed).zipWithIndex.map { case (group, i) =>
@@ -364,7 +381,7 @@ lazy val chronicleClickHouseGroupServers: Option[Seq[Map[String, String]]] = sys
 // The grouping of the PostgreSQL lanes (TestGroupSettings) on owned ClickHouse servers: groups run concurrently, suites inside one forked group stay serial
 // (one suite at a time per server), and the group of a suite of chronicleClickHouseSerialSuites runs while no other group runs.
 lazy val chronicleClickHouseGroupingSettings: Seq[Setting[?]] = chronicleClickHouseGroupServers.toSeq.flatMap { servers =>
-  TestGroupSettings.of(ClickHouseSuites, onClickHouse, servers, sys.env.get("CHRONICLE_TEST_GROUP_SEED").fold(0L)(_.toLong), "chronicle-clickhouse", chronicleClickHouseIsolatedSuites, chronicleClickHouseSerialSuites)
+  TestGroupSettings.of(ClickHouseSuites, onChronicleClickHouse, servers, sys.env.get("CHRONICLE_TEST_GROUP_SEED").fold(0L)(_.toLong), "chronicle-clickhouse", chronicleClickHouseIsolatedSuites, chronicleClickHouseSerialSuites)
 }
 // Set by chronicle/scripts/test-mongodb.sh: CHRONICLE_MONGODB_TEST_GROUP_SERVERS names a directory that holds one file a group, 0 to n-1: the variables of
 // the group's owned MongoDB server as its run of the fixture gave them, a line NAME=value each. Unset (plain sbt MongoSuites/testFull or testOnly inside one
@@ -380,7 +397,7 @@ lazy val chronicleMongoGroupServers: Option[Seq[Map[String, String]]] = sys.env.
 // The grouping of the PostgreSQL lanes (TestGroupSettings) on owned MongoDB servers: groups run concurrently, suites inside one forked group stay serial
 // (one suite at a time per server).
 lazy val chronicleMongoGroupingSettings: Seq[Setting[?]] = chronicleMongoGroupServers.toSeq.flatMap { servers =>
-  TestGroupSettings.of(MongoSuites, onMongo, servers, sys.env.get("CHRONICLE_TEST_GROUP_SEED").fold(0L)(_.toLong), "chronicle-mongodb", Nil, Nil)
+  TestGroupSettings.of(MongoSuites, onChronicleMongo, servers, sys.env.get("CHRONICLE_TEST_GROUP_SEED").fold(0L)(_.toLong), "chronicle-mongodb", Nil, Nil)
 }
 // Chronicle's storage on MongoDB (chronicle.storage.mongodb) is built on shared/mongodb-runtime; its suites take that module's owned-server fixtures by a
 // test-to-test dependency. They are the classes of the server's test sources whose names hold "Mongo" (MongoSuites, chronicle/scripts/test-mongodb.sh).
@@ -389,10 +406,13 @@ lazy val chronicleMongoGroupingSettings: Seq[Setting[?]] = chronicleMongoGroupSe
 // their Dummy and Postgres legs, and what only that store has. They need a ClickHouse server the runner owns and run in ClickHouseSuites
 // (chronicle/scripts/test-clickhouse.sh: chronicleServer/ClickHouseSuites/testFull), in groups as the suites of Test do on PostgreSQL: one forked JVM and one
 // owned server a group, the groups side by side (chronicleClickHouseGroupingSettings). Every other suite runs in Test, as before (test-postgres.sh, test-fast.sh).
-lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test").configs(ClickHouseSuites, MongoSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)).settings(
-  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onMongo(suite)),
-  ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
-  MongoSuites / testOptions := Seq(Tests.Filter(onMongo)),
+lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, retrievalClickhouse, clickhouseRuntime % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, serviceAuthClickhouse).configs(ClickHouseSuites, MongoSuites, PostgresMongoSuites, PostgresClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)
+  ++ chroniclePairSettings(PostgresMongoSuites, onChroniclePostgresMongo)
+  ++ chroniclePairSettings(PostgresClickHouseSuites, onChroniclePostgresClickHouse)).settings(
+  Test / unmanagedSources += (LocalRootProject / baseDirectory).value / "shared/retrieval-postgres/src/test/scala/ponygirls/retrieval/postgres/ManifestAnnFixture.scala",
+  Test / testOptions += Tests.Filter(onChronicleTest),
+  ClickHouseSuites / testOptions := Seq(Tests.Filter(onChronicleClickHouse)),
+  MongoSuites / testOptions := Seq(Tests.Filter(onChronicleMongo)),
   name := "chronicle-server",
   // PostgreSQL suites truncate shared tables and mutate profile state.
   Test / parallelExecution := false,

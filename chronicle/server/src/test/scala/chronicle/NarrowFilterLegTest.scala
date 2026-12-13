@@ -5,7 +5,7 @@ import chronicle.api.*
 import io.circe.Json
 import java.sql.Connection
 import java.util.UUID
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 import scala.concurrent.duration.*
 import scala.util.Try
 
@@ -495,7 +495,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     try assert(steady.once.unsafeRunSync()) finally s.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_stop() CASCADE"))
     assertEquals(s.db.transaction(c => Sql.one(c,"SELECT (SELECT published IS NULL FROM ch_sources WHERE id=?),(SELECT count(*) FROM ch_search_chunks WHERE session_id=?)",unpublished,unpublished)(r => (r.getBoolean(1),r.getInt(2)))),
       Some((true,500)),"the rows of a session without a published generation")
-    val batch=CandidatePolicy.efSearch
+    val batch=PostgresCandidatePolicy.efSearch
     val hidden=List.tabulate(2)(n => publish(s,"c",thread(s"hidden $n","main",batch),0.002+0.125*n,0.125/batch))
     val gone=publish(s,"a",thread("gone","main",10),0.00005,0.00001)
     s.postgres.ingest("a",snapshot("plain later","rare",List("needle thread later")).copy(source=plainRequest.source,expectedRevision=1))
@@ -918,7 +918,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       // The group's other member reads the same sessions; the owner outside it its own alone, of which the nearer
       // session fills the window.
       assertEquals((sessions(on("b"),any),held(on("b"),ofRare)),(sessions(on("a"),any),held(on("a"),ofRare)))
-      assertEquals((on("c")(any)._1,on("c")(any)._2.size,sessions(on("c"),any),held(on("c"),ofRare)),(2L*CandidatePolicy.efSearch,SearchPolicy.candidatesPerLeg,Set(f.hidden.head),(0L,Set.empty[UUID])))
+      assertEquals((on("c")(any)._1,on("c")(any)._2.size,sessions(on("c"),any),held(on("c"),ofRare)),(2L*PostgresCandidatePolicy.efSearch,SearchPolicy.candidatesPerLeg,Set(f.hidden.head),(0L,Set.empty[UUID])))
 
       // Owner b's indexing off: its sessions stay in the corpus of every reader of the group, and no row of them passes.
       s.chooseIndexing("b",false)
@@ -1193,7 +1193,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * vector of its own: 1,200 pieces, more than the limit of a first count, of which a pass that ends with its
     * first batch reaches none. */
   private def crowd(s: PostgresStore): List[UUID] = {
-    val batch=CandidatePolicy.efSearch; val each=crowded/3
+    val batch=PostgresCandidatePolicy.efSearch; val each=crowded/3
     (0 until 2).foreach(n => publish(s,"c",thread(s"hidden $n","main",batch),0.002+0.125*n,0.125/batch))
     val wide=List.tabulate(3)(n => publish(s,"a",thread(s"wide $n","wide",each),0.3+0.1*n,0.1/each))
     s.db.transaction { c => Sql.exec(c,"ANALYZE"); () }

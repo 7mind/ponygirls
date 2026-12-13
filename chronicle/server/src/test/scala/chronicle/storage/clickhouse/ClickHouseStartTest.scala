@@ -53,20 +53,72 @@ final class ClickHouseStartTest extends munit.FunSuite {
     assertEquals(fixture.db.rows("SELECT name FROM system.tables WHERE database = currentDatabase()").map(_.text("name")).toSet, (vectors :: tables).toSet)
     val rows = state(fixture)
     val users = List("a", "b", "c")
-    assertEquals(rows.keySet, Set("ch.layout" -> "chronicle", "ch.epoch" -> "security", "ch.epoch" -> "indexing", "ch.space" -> profile.embedding.id, "ch.profile" -> profile.profile) ++
-      users.flatMap(user => List("ch.user" -> user, "ch.login" -> user, "ch.target" -> user)))
+    assertEquals(rows.keySet, Set("ch.layout" -> "chronicle", "ch.epoch" -> "security", "ch.epoch" -> "indexing", "ch.space" -> profile.embedding.id, "ch.profile" -> profile.profile, "account.layout" -> "version") ++
+      users.flatMap(user => List("ch.user" -> user, "ch.login" -> user, "ch.target" -> user, "account.user" -> user)))
     assertEquals(rows("ch.layout" -> "chronicle"), (ChronicleKinds.LayoutVersion.toString, ChronicleKinds.LayoutVersion.toLong, 1L))
     assertEquals(List("security", "indexing").map(key => rows("ch.epoch" -> key)), List(("", 0L, 1L), ("", 0L, 1L)))
     assertEquals(users.map(user => rows("ch.login" -> user)._1), users)
     assertEquals(users.map(user => rows("ch.target" -> user)._2), List(0L, 0L, 0L))
     assertEquals(fixture.db.rows("SELECT seq, count() AS rows, uniqExact(_block_number) AS blocks FROM control GROUP BY seq").map(row => (row.whole("seq"), row.whole("rows"), row.whole("blocks"))),
-      Vector((1L, 15L, 1L)), "the header and fourteen rows, one block")
+      Vector((1L, 19L, 1L)), "the header and eighteen rows, one block")
     assertEquals(epochs(storage), (0L, 0L))
     assertEquals(enabled(storage), users.map(_ -> true).toMap)
     assertEquals(storage.reading(view => view.range(TargetRow.kind.page()(None, 10)).map(TargetRow.value)).toMap, users.map(_ -> OwnerTarget(profile.profile, 0L)).toMap)
   }}
 
-  test("what the operations cost: a reading of an epoch two statements; a start the tables' statements and a unit of one statement of reads, with a block and its read-back only when it changes a row") { ClickHouseFixture { fixture =>
+  test("invitation readback keeps a fractional microsecond-precision expiry") { ClickHouseFixture { fixture =>
+    val storage = fixture.storage()
+    started(storage, base)
+    val (group, invite) = (UUID.randomUUID(), UUID.randomUUID())
+    val stamp = storage.reading(_.stamp)
+    val expires = java.time.Instant.ofEpochMilli(stamp).plusSeconds(60L).plusNanos(123000L)
+    val micros = Math.addExact(Math.multiplyExact(expires.getEpochSecond, 1000000L), expires.getNano / 1000L)
+    val (i, byUser, byGroup) = (ChronicleKinds.Invite, ChronicleKinds.InviteByUser, ChronicleKinds.InviteByGroup)
+    storage.writing { view =>
+      view.put(Sharing.groupRow(group, "a", "shared"))
+      view.put(Row(i.name, i.key(invite), io.circe.Json.obj("group" -> io.circe.Json.fromString(group.toString),
+        "target" -> io.circe.Json.fromString("b"), "until" -> io.circe.Json.fromLong(micros), "accepted" -> io.circe.Json.False).noSpaces,
+        Columns.empty.copy(t1 = micros)))
+      view.put(Row(byUser.name, byUser.key("b", invite), "", Columns.empty))
+      view.put(Row(byGroup.name, byGroup.key(group, invite), "", Columns.empty))
+    }
+    assertEquals(storage.mutations.groups("b").invitations.map(value => java.time.Instant.parse(value.expiresAt)), List(expires))
+  }}
+
+  test("a committed layout with an unknown outcome does not prove a serving handle") { ClickHouseFixture { fixture =>
+    import cats.effect.IO
+    import cats.effect.unsafe.implicits.global
+    import java.util.concurrent.atomic.AtomicBoolean
+    import ponygirls.clickhouse.{Engines, ManualPace, RecordingWire, Wire, WireAnswer, WireLost, WireRequest}
+    val first = new AtomicBoolean(true)
+    val pace = new ManualPace
+    val wire = new RecordingWire(new Wire {
+      private val inner = fixture.db.wire()
+      def send(request: WireRequest): WireAnswer = {
+        val response = inner.send(request)
+        if (ClickHouseFixture.named(request) == "block" && response.status == 200 && first.compareAndSet(true, false)) {
+          pace.advance(Engines.Units.duration)
+          throw WireLost(WireLost.Reason.Connection)
+        }
+        response
+      }
+    })
+    Engines.over(fixture.db, Engines.Units, wire, pace).use { engine => IO.blocking {
+      val ordinary = fixture.storage(engine)
+      val unknown = intercept[StorageFailure](ordinary.writing(_.put(LayoutRow.row(ChronicleKinds.LayoutVersion))))
+      assertEquals(unknown.failureClass, StorageFailureClass.OutcomeUnknown)
+      assertEquals(ordinary.reading(_.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey)), Some(LayoutRow.row(ChronicleKinds.LayoutVersion)))
+      val before = wire.requests.size
+      ordinary.writing(_.put(Row("fixture", "after", "", Columns.empty)))
+      def guardReads(from: Int): Int = wire.requests.drop(from).count(_.query.exists(_._2 == ClickHouseTransferRows.State))
+      assertEquals(guardReads(before), 1, "the first acknowledged write has to judge transfer admission itself")
+      val proved = wire.requests.size
+      ordinary.writing(_.put(Row("fixture", "proved", "", Columns.empty)))
+      assertEquals(guardReads(proved), 0, "proof is retained after acknowledgement")
+    }}.unsafeRunSync()
+  }}
+
+  test("what the operations cost: a reading of an epoch two statements; a start the tables' statements and one unit for reconciliation of the archive and shared accounts, with a block and its read-back only when it changes a row") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
     val storage = fixture.storage(engine)
     val creates = (tables :+ s"ch_vectors_${base.profiles.preferred.embedding.dimensions}").map("create " + _)
@@ -79,25 +131,29 @@ final class ClickHouseStartTest extends munit.FunSuite {
       "a user enabled" -> sent(wire)(storage.writing(Users.enable(_, "b", true))),
       "a user enabled that is enabled" -> sent(wire)(storage.writing(Users.enable(_, "b", true))),
       // Another process on the store: its first unit that may write registers its writer and checks the log's chain.
-      "start, laid out, same declaration, another engine" -> { val (other, sending) = fixture.recorded(); sent(sending)(fixture.storage(other).start(base, _ => ())) })
+      "start, reconcile fingerprints on another engine" -> { val (other, sending) = fixture.recorded(); sent(sending)(fixture.storage(other).start(base, _ => ())) })
     costs.foreach((operation, statements) => println(s"chronicle-clickhouse cost: $operation: ${statements.size}: ${statements.mkString(", ")}"))
     val unit = List("opening read", "several reads")
     val block = List("block", "read-back")
+    val accountReads = List("several reads", "key of account.layout", "range of account.imperative-user", "range of account.user", "range of account.session", "range of account.token")
+    val unchanged = accountReads
+    val changed = accountReads ++ List("range of account.token", "range of account.session") ++ List.fill(3)("range of account.token-owner") ++ block
     // Two reads of the engine after the tables' statements, each named here by the head of its text. The tables'
     // definitions, once for an engine: it verifies the tables it starts on. And what collection recorded in the
     // store (the recorded floor), the last statement of every `createTables`.
     val definitions = List("SELECT groupArray(name) AS names, groupArray(create_table_qu")
     val recorded = List("SELECT groupArray(n1) AS floors, groupArray(n2) AS horizons,")
+    val admission = List("SELECT countIf(name = 'control') AS control, countIf(name = ", "opening read", "key of ch.transfer.state")
     assertEquals(costs.toMap, Map(
       // The first unit of an engine registers its writer before it opens.
-      "start, empty store" -> (creates ++ definitions ++ recorded ++ List("registration") ++ unit ++ block),
-      "start, laid out, same declaration" -> (creates ++ recorded ++ unit),
-      "start, laid out, one user changed" -> (creates ++ recorded ++ unit ++ block),
+      "start, empty store" -> (admission ++ creates ++ definitions ++ recorded ++ List("registration", "opening read", "several reads") ++ changed),
+      "start, laid out, same declaration" -> (creates ++ recorded ++ List("opening read") ++ unchanged),
+      "start, laid out, one user changed" -> (creates ++ recorded ++ List("opening read") ++ changed),
       "security" -> List("opening read", "key of ch.epoch"),
       "indexing" -> List("opening read", "key of ch.epoch"),
       "a user enabled" -> (unit ++ block),
       "a user enabled that is enabled" -> unit,
-      "start, laid out, same declaration, another engine" -> (creates ++ definitions ++ recorded ++ List("registration", "opening read", "chain page", "several reads"))))
+      "start, reconcile fingerprints on another engine" -> (admission ++ creates ++ definitions ++ recorded ++ List("registration", "opening read", "chain page", "several reads") ++ changed)))
   }}
 
   test("a store of another layout is refused migration-required before any other row of it is read, and nothing is written: one that holds the layout's row alone and one this release laid out") { ClickHouseFixture { fixture =>
@@ -280,9 +336,10 @@ final class ClickHouseStartTest extends munit.FunSuite {
     assertEquals(storage.reading(view => view.range(LoginRow.kind.page()(None, 100)).map(LoginRow.value)).toMap, passed.map(_.swap).toMap)
   }}
 
-  test("what the lifecycle does not have yet says so: the two counts of imperative accounts") { ClickHouseFixture { fixture =>
+  test("the imperative account counts are zero on a started archive with no imperative accounts") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()
-    List[() => Any](() => storage.activeImperativeAccounts(), () => storage.imperativeAccountsSealedByAnotherKey("key")).foreach(member => intercept[NotBuilt](member()))
+    started(storage, base)
+    assertEquals((storage.activeImperativeAccounts(), storage.imperativeAccountsSealedByAnotherKey("key")), (0, 0))
   }}
   // Until the declared directory's rule (DeclaredDirectoryRule: an id and a login of at most 128 characters) this case
   // declared an id and a login of Keys.MaxText+1 characters and an id of that many once each character is written as

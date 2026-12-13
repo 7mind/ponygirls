@@ -1,10 +1,11 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, CheckpointInputMismatch, CheckpointKey, Claim, DomainError, IndexCheckpoints, IndexingStage}
+import chronicle.{Check, CheckpointInputMismatch, CheckpointKey, Claim, DomainError, IndexCheckpoints, IndexingStage, PublishedDecisions}
 import com.mongodb.client.model.Filters
 import io.circe.Json
 import java.util.UUID
 import org.bson.BsonDocument
+import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored}
 
 /** Where accepted work stands: at a part of a window of a stage, in a run of a job. */
@@ -60,7 +61,8 @@ private[mongodb] final case class StoredReference(at: Coordinates, input: String
   *
   * The index [[Content]] (`content`, `source`, `_id`) answers the checkpoints that the runs of a source accepted for
   * a content hash, in the order of their keys ([[candidates]]). The store has no partial index, so it holds every
-  * document, a reference and a checkpoint without a content hash under null. */
+  * document, a reference and a checkpoint without a content hash under null. [[EmbeddingOwn]] pages own embedding
+  * parts and [[NamedKey]] probes exact inbound links for [[PartRetiring]]. */
 private[mongodb] object Work {
   private val Id = "_id"
   private val Kind = "kind"
@@ -73,7 +75,20 @@ private[mongodb] object Work {
   private val Chunks = "chunks"
   private val Named = "named"
   val Content: Index = Index("content", Doc(Hashed -> Doc.int(1), Source -> Doc.int(1), Id -> Doc.int(1)), unique = false)
-  val collection: Collection = Collection("ch_work", Vector(Content))
+  val EmbeddingOwn: Index = Index("embedding_own", Doc(Stage -> Doc.int(1), Kind -> Doc.int(1), Id -> Doc.int(1)), unique = false)
+  val NamedKey: Index = Index("named", Doc(Named -> Doc.int(1), Id -> Doc.int(1)), unique = false)
+  val collection: Collection = Collection("ch_work", Vector(Content, EmbeddingOwn, NamedKey))
+
+  def retirementPage(scope: Option[Bson], after: Option[String], limit: Int): Query = {
+    val filters = Vector(Filters.eq(Stage, IndexingStage.Embedding.toString), Filters.eq(Kind, Own)) ++ scope ++ after.map(Filters.gt(Id, _))
+    Query(Filters.and(filters*)).sorted(StoredKeys.ascending).hinted(EmbeddingOwn.keys).limited(limit)
+  }
+  /** One equality arm of a transfer seek, ordered solely by coordinates within the fixed stage. */
+  def transferRange(stage: IndexingStage, reference: Boolean, after: Option[String]): Bson =
+    Filters.and((Vector(Filters.eq(Stage, stage.toString), Filters.eq(Kind, if (reference) Referenced else Own)) ++ after.map(Filters.gt(Id, _)))*)
+
+  def inbound(at: Coordinates, limit: Int): Query =
+    Query(Filters.eq(Named, at.key)).sorted(StoredKeys.ascending).hinted(NamedKey.keys).limited(limit)
   private def internal(detail: String): Nothing = throw DomainError("internal", detail)
 
   def document(work: StoredWork): BsonDocument = {
@@ -87,7 +102,7 @@ private[mongodb] object Work {
       Named -> Doc.optional(named)(at => Doc.text(at.key)))
   }
   /** The coordinates that `key` names, the key of a document as the field `field` holds it. */
-  private def coordinates(field: String, key: String): Coordinates = {
+  def coordinates(field: String, key: String): Coordinates = {
     val parts = StoredKeys.parts(collection, field, key, 5)
     Coordinates(StoredKeys.id(collection, field, parts(0)), StoredKeys.id(collection, field, parts(1)), StoredKeys.stage(collection, field, parts(2)), StoredKeys.int(collection, field, parts(3)),
       StoredKeys.int(collection, field, parts(4)))
@@ -122,6 +137,14 @@ private[mongodb] object Work {
   def candidates(unit: ReadUnit, source: UUID, profile: String, content: String, stage: IndexingStage, beside: (UUID, UUID), limit: Int): Vector[StoredCheckpoint] =
     collection.in(unit).all(Query(Filters.and(Filters.eq(Hashed, content), Filters.eq(Source, source.toString), Filters.eq(Profile, profile), Filters.eq(Stage, stage.toString),
       Filters.nor(Keys.under(Keys.id(beside._1), Keys.id(beside._2))))).sorted(Content.keys).hinted(Content.keys).limited(limit)).map(work).collect { case own: StoredCheckpoint => own }
+  /** One page of the decision lookup's content range, by the existing content index and a strict `_id` cursor.
+    * Part zero is selected by the caller so even a page of non-decision parts advances the cursor. */
+  def decisionPage(unit: ReadUnit, claim: Claim, profile: String, content: String, after: Option[String], limit: Int): Vector[StoredCheckpoint] = {
+    val filters = Vector(Filters.eq(Hashed, content), Filters.eq(Source, claim.sessionId.toString), Filters.eq(Profile, profile),
+      Filters.eq(Stage, IndexingStage.Annotation.toString), Filters.eq(Kind, Own), Filters.nor(Keys.under(Keys.id(claim.jobId), Keys.id(claim.runId)))) ++
+      after.map(Filters.gt(Id, _))
+    collection.in(unit).all(Query(Filters.and(filters*)).sorted(Content.keys).hinted(Content.keys).limited(limit)).map(work).collect { case own: StoredCheckpoint => own }
+  }
   /** The references of the stage `stage` of the run `run` of `job` that name one of `named`: one range of keys, the
     * run's work of the stage, of which the server answers the documents that name one of them. */
   def naming(unit: ReadUnit, job: UUID, run: UUID, stage: IndexingStage, named: Seq[Coordinates]): Vector[StoredReference] = if (named.isEmpty) Vector.empty else
@@ -137,15 +160,15 @@ private[mongodb] object Work {
     * (`IndexCheckpoints.checkpoint`): its own checkpoint, or the checkpoint that its reference names, each read from
     * its chunks and held to its hash. Work that the run holds there for another input is a mismatch of the
     * checkpoint's identity. A reference is read when the checkpoint it names holds the output that the reference
-    * recorded and is accepted work for the key's input, which the key's content hash shows where the key carries
-    * one and which a key without one does not ask; a reference that does not find that is `internal`, never
-    * another lookup. */
-  def accepted(unit: ReadUnit, key: CheckpointKey, held: Option[StoredWork]): Option[Json] = held.map { work =>
+    * recorded and is accepted work for the key's input ([[PublishedDecisions.names]]); the registry and positional
+    * proof are only consulted if the content hash does not suffice. */
+  def accepted(unit: ReadUnit, key: CheckpointKey, held: Option[StoredWork])(secondSpace: => Boolean, verifies: StoredCheckpoint => Boolean): Option[Json] = held.map { work =>
     if (work.input != key.inputHash) throw new CheckpointInputMismatch
     work match {
       case own: StoredCheckpoint => value(unit, own)
       case reference: StoredReference => get(unit, reference.named) match {
-        case Some(named: StoredCheckpoint) if named.output == reference.output && key.contentHash.forall(named.content.contains) => value(unit, named)
+        case Some(named: StoredCheckpoint) if named.source == reference.source && named.at.stage == reference.at.stage && named.output == reference.output &&
+            PublishedDecisions.names(key, named.content.filter(_.nonEmpty), secondSpace, verifies(named)) => value(unit, named)
         case _ => internal("checkpoint reference does not name its accepted output")
       }
     }

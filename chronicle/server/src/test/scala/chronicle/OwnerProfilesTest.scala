@@ -13,7 +13,9 @@ abstract class OwnerProfileContract(adapter: StoreAdapter) extends munit.FunSuit
     val plan=service.preview(owner)
     service(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true)
   }
-  test("Behavioral Blackbox Atomic/GoodCommunication regression: explicit owner rebuild preserves another owner's pending current execution") { withOwnerProfiles { (a,reindex,c,catalog) =>
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+
+  on(StorePart.OwnerRebuild)("Behavioral Blackbox Atomic/GoodCommunication regression: explicit owner rebuild preserves another owner's pending current execution") { withOwnerProfiles { (a,reindex,c,catalog) =>
     val own=a.ingest("a",Fixtures.snapshot()); val other=a.ingest("b",Fixtures.snapshot())
     val obsolete=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     val unrelated=a.claim(catalog.knownProfiles,ClaimScope.Owner("b"),300).get
@@ -29,7 +31,7 @@ abstract class OwnerProfileContract(adapter: StoreAdapter) extends munit.FunSuit
     assert(!reindex.completed("a"),"empty claim cannot establish completion when a parallel worker holds it")
     assert(ProblemPublicationFixtures.publish(a,fresh,catalog)); assert(reindex.completed("a")); assertEquals(a.session("a",own.sessionId).indexedRevision,Some(1))
   }}
-  test("Behavioral Blackbox Atomic/GoodCommunication: target-resolved ingestion, preview conflicts, and force-all running-target replacement") { withOwnerProfiles { (a,reindex,c,catalog) =>
+  on(StorePart.OwnerRebuild)("Behavioral Blackbox Atomic/GoodCommunication: target-resolved ingestion, preview conflicts, and force-all running-target replacement") { withOwnerProfiles { (a,reindex,c,catalog) =>
     val original=Fixtures.snapshot(); val out=a.ingest("a",original)
     val stale=reindex.preview("a")
     a.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1))
@@ -47,7 +49,8 @@ abstract class OwnerProfileContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(appended.profile,catalog.preferred.profile); assertEquals(appended.revision,3)
     assertEquals(a.session("a",out.sessionId).indexedRevision,Some(2))
   }}
-  test("Behavioral Blackbox Atomic/GoodCommunication: owner and job identity cannot be forged in worker claims") { withOwnerProfiles { (a,reindex,c,catalog) =>
+  test("Behavioral Blackbox Atomic/GoodCommunication: owner and job identity cannot be forged in worker claims") { withStore { s =>
+    val a=s.archive; val catalog=s.catalog
     a.ingest("a",Fixtures.snapshot()); val other=a.ingest("b",Fixtures.snapshot())
     val claim=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     List(claim.copy(owner="b"),claim.copy(sessionId=other.sessionId),claim.copy(revision=claim.revision+1),claim.copy(fence=claim.fence+1),claim.copy(targetEpoch=claim.targetEpoch+1)).foreach { forged =>
@@ -55,7 +58,7 @@ abstract class OwnerProfileContract(adapter: StoreAdapter) extends munit.FunSuit
     }
     assert(a.renew(claim,300)); assert(a.publish(claim,Nil))
   }}
-  test("Behavioral Blackbox Atomic/GoodCommunication: owner plan preserves publication until atomic replacement and binds job versions") { withStore { s =>
+  on(StorePart.OwnerRebuild)("Behavioral Blackbox Atomic/GoodCommunication: owner plan preserves publication until atomic replacement and binds job versions") { withStore { s =>
     val a=s.archive; val reindex=s.reindex; val catalog=s.catalog
     val source=Fixtures.snapshot(); val out=a.ingest("a",source)
     assert(a.publish(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get,Nil))
@@ -69,7 +72,7 @@ abstract class OwnerProfileContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(s.headSnapshot("a",out.sessionId).files,source.files)
     assert(ProblemPublicationFixtures.publish(a,claim,catalog)); assertNotEquals(a.session("a",out.sessionId).view,published)
   }}
-  test("Behavioral Blackbox Atomic/GoodCommunication: failed destination work is retried by an explicit confirmed owner plan") { withOwnerProfiles { (a,reindex,c,catalog) =>
+  on(StorePart.OwnerRebuild)("Behavioral Blackbox Atomic/GoodCommunication: failed destination work is retried by an explicit confirmed owner plan") { withOwnerProfiles { (a,reindex,c,catalog) =>
     a.ingest("a",Fixtures.snapshot()); applyPlan(reindex,"a")
     (1 to 5).foreach { _ => a.fail(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get,"synthetic-model-failure") }
     assertEquals(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300),None)

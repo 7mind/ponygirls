@@ -18,6 +18,19 @@ final class EncodingSuite extends munit.FunSuite {
     assert(lines.endsWith("\n"))
   }
 
+  test("slot keys, stage ids and wire instants use ASCII digits whatever the process's format locale") {
+    import java.util.Locale
+    val original = Locale.getDefault(Locale.Category.FORMAT)
+    try {
+      Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"))
+      assertEquals(String.format("%d", Integer.valueOf(7)), "\u0667")
+      assertEquals(Rows.slotKey(41), "00000000000000000041")
+      assertEquals(Rows.instant(5001, Rows.Millis), "0000000005.001")
+      assertEquals(Stage.id(41, "stage"), "0000000000041-stage")
+      assertEquals(Stage.before(41), "0000000000041-")
+    } finally Locale.setDefault(Locale.Category.FORMAT, original)
+  }
+
   test("a void header is a block of one line; a void header with rows, and an id beyond its length, are refused") {
     val void = Header(7, 5, Rows.voidId("commit-id"), void = true, "session-id", 1000L, Rows.Forever)
     assertEquals(new String(Rows.block(void, Nil), StandardCharsets.UTF_8).linesIterator.toList, List(

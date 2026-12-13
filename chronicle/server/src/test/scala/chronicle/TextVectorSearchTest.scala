@@ -2,7 +2,7 @@ package chronicle
 
 import chronicle.api.*
 import java.util.UUID
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -126,7 +126,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
   test("N7: the searches of a space of the form piece send the statements of the release before the unit, but for one: the legs of Search, and of an Archive operand without a restriction, through the index and exactly, the counts, the hybrid legs, the oracle, and the settings of a scan; under a restriction the Archive's list counts first since unit LC: it sends no leg through the index, its count behind the gate has no pinned text and is not compared, and its page with the operand ranked exactly is the pinned one") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
-    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",CandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
+    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
     val visible=(0 until 2).toList.map(session => publish(store,"a","main",spread(s"main $session",5,0.3+0.02*session,0.31+0.02*session)))
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     val recorded=new RecordedStatements
@@ -175,7 +175,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
   test("unit NF, ruling 7: in a space of the form text a list request whose operand's first pass came back short sends the pass through the space's index, the count and the page once more with the operand ranked exactly, and that last statement is the pinned text, whole: the search rows of the admitted sessions, session by session, a passing row's reference and its vector each by its key, and the owner's indexing asked of the session") { text { (store,space) =>
     // N7's fixture in the other form: twice a batch of the index's scan of pieces that the reader may not read,
     // nearest to the query, so that a first pass that ends after one batch is short; ten pieces of the reader's own.
-    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",CandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
+    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
     (0 until 2).foreach(session => publish(store,"a","main",spread(s"main $session",5,0.3+0.02*session,0.31+0.02*session)))
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     val recorded=new RecordedStatements

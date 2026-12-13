@@ -9,6 +9,7 @@ import java.util.UUID
 import ponygirls.auth.{IndexingPolicy, Secrets}
 import ponygirls.retrieval.{EmbeddingManifest, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{BoundedSecretFile, DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
+import ponygirls.storage.Store
 import scala.concurrent.duration.*
 
 case class DomainError(code: String, detail: String) extends RuntimeException(code)
@@ -133,7 +134,7 @@ object EmbeddingBlock {
   * does not exist yet, and then what the embedding service would refuse of the block when it is acquired
   * (`HttpEmbeddingService.check`: a transport outside its bounds, a manifest URL that is no full HTTP URL or is not
   * of the embedding operation's origin), `config`, so that such a block is refused in the stage that reads the file. */
-final class ConfigFile private (val embedding: EmbeddingBlock,settings: EmbeddingConfig => Config,val listenHost: String,val listenPort: Int,val jdbcConfig: JdbcConfig,val databaseLimits: JdbcLimits,val databaseStartWait: FiniteDuration) {
+final class ConfigFile private (val storage: Store.AxisChoiceDef,val search: SearchDoor.Settings,val embedding: EmbeddingBlock,settings: EmbeddingConfig => Config,val listenHost: String,val listenPort: Int,val jdbcConfig: JdbcConfig,val databaseLimits: JdbcLimits,val databaseStartWait: FiniteDuration) {
   /** The configuration under `manifest`: this file's settings, and an `embedding` whose identity members are those of
     * the manifest's space. It is validated whole ([[Config.validate]]): every check that is made of a declared
     * identity where its file is read is made of a reported one here, by the same code and with the same failure,
@@ -161,7 +162,7 @@ object ConfigFile {
         try HttpEmbeddingService.check(EmbeddingIdentity.transport(reached),manifestUrl) catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
         config
     }
-    new ConfigFile(stated.block,stated.settings,checked.listenHost,checked.listenPort,checked.jdbcConfig,checked.databaseLimits,checked.databaseStartWait)
+    new ConfigFile(stated.storage,checked.search,stated.block,stated.settings,checked.listenHost,checked.listenPort,checked.jdbcConfig,checked.databaseLimits,checked.databaseStartWait)
   }
   /** The server's configuration file ([[parse]]). */
   def read(path: String): ConfigFile = parse(Wire.parse(Files.readString(Path.of(path))))
@@ -176,20 +177,29 @@ object ConfigFile {
   * and the rest of the window is asked; off, it is rejected `annotation-partition-incomplete` and the whole window asked
   * again. Not part of the index profile. `claimOrder` (read at start; indexing-claim-order spec §6): `SourceId` is today's
   * order, `Waiting` the waiting order of ClaimOrder with `bulkLanes` bulk-preferring lanes (ignored under `SourceId`).
+  * `largeLanes` (read at start): the lanes that run large jobs (LargeJobs), and so the large jobs that
+  * run at once in this process: under `Waiting` the first `largeLanes` lanes (ClaimLane.of), each owning one large-job
+  * permit; under `SourceId` the permits that iterations hold at once (ModelAdmission). Not part of the index profile.
   * `providerBackoff` (read at start; provider back-off, design note 20261126-1845, owner's decisions Q177/Q178): a classified
   * model-provider failure holds its job (ProviderBackoff) and pauses the lane that ran it; off, every provider failure is
   * recorded as before. */
-final case class IndexingCapacity(annotationSessions: Int,embeddingRequests: Int,embeddingBatchSize: Int,incrementalPublication: Boolean=true,metadataHorizonWindows: Int=ProblemRows.metadataHorizonWindows,publicationStatementTimeout: Option[FiniteDuration]=None,annotationContinuations: Boolean=false,claimOrder: ClaimOrderSetting=ClaimOrderSetting.SourceId,bulkLanes: Int=1,providerBackoff: Boolean=false) {
+final case class IndexingCapacity(annotationSessions: Int,embeddingRequests: Int,embeddingBatchSize: Int,incrementalPublication: Boolean=true,metadataHorizonWindows: Int=ProblemRows.metadataHorizonWindows,publicationStatementTimeout: Option[FiniteDuration]=None,annotationContinuations: Boolean=false,claimOrder: ClaimOrderSetting=ClaimOrderSetting.SourceId,bulkLanes: Int=1,providerBackoff: Boolean=false,largeLanes: Int=1) {
   def validate(): Unit = {
     Check(annotationSessions>=1 && annotationSessions<=8,"config","annotation session capacity must be 1..8")
     Check(embeddingRequests>=1 && embeddingRequests<=32,"config","embedding request capacity must be 1..32")
     Check(embeddingBatchSize>=1 && embeddingBatchSize<=16,"config","embedding batch size must be 1..16")
     Check(bulkLanes>=1,"config","indexing.bulkLanes must be at least 1")
-    // Lane 0 runs large jobs, `bulkLanes` lanes prefer bulk work and at least one prefers fresh work (spec R5).
+    Check(largeLanes>=1,"config","indexing.largeLanes must be at least 1")
+    // The first `largeLanes` lanes run large jobs, `bulkLanes` lanes prefer bulk work and at least one prefers fresh work
+    // (spec R5). The large lanes are compared with what the checks before leave of the sessions (1 to 6), not added to the
+    // bulk lanes: a sum of two given numbers can be no Int.
     if(claimOrder==ClaimOrderSetting.Waiting) {
       Check(annotationSessions>=3,"config","indexing.claimOrder \"waiting\" needs indexing.annotationSessions of at least 3")
       Check(bulkLanes<=annotationSessions-2,"config","indexing.bulkLanes must be 1..annotationSessions-2 with indexing.claimOrder \"waiting\"")
+      Check(largeLanes<=annotationSessions-bulkLanes-1,"config","indexing.largeLanes must be 1..annotationSessions-bulkLanes-1 with indexing.claimOrder \"waiting\"")
     }
+    // Under today's order a large-job permit is held by an iteration of any lane: no more permits than lanes.
+    else Check(largeLanes<=annotationSessions,"config","indexing.largeLanes must be 1..annotationSessions with indexing.claimOrder \"source-id\"")
   }
   /** The publication keys, checked at start (Config.validate). */
   def validatePublication(limits: JdbcLimits): Unit = {
@@ -208,17 +218,17 @@ object IndexingCapacity {
   /** The start failures of a present `indexing.claimOrder` / `indexing.bulkLanes` of the wrong kind (name the key only). */
   val claimOrderInvalid = "indexing.claimOrder must be \"source-id\" or \"waiting\""
   val bulkLanesInvalid = "indexing.bulkLanes must be an integer"
+  /** The start failure of a present `indexing.largeLanes` that is not an integer (names the key, not the value). */
+  val largeLanesInvalid = "indexing.largeLanes must be an integer"
   /** The start failure of a present `indexing.providerBackoff` that is not a boolean (names the key, not the value). */
   val providerBackoffInvalid = "indexing.providerBackoff must be true or false"
   /** Decoding failures whose message names the key, reported as they are by Config.load. */
-  val namedFailures: Set[String] = Set(continuationsInvalid,claimOrderInvalid,bulkLanesInvalid,providerBackoffInvalid)
+  val namedFailures: Set[String] = Set(continuationsInvalid,claimOrderInvalid,bulkLanesInvalid,providerBackoffInvalid,largeLanesInvalid)
   /** A publication's statements (P1-P3) run up to this long: after a database restart the vector index is read from disk. */
   val publicationStatementTimeout: FiniteDuration = 5.minutes
   val maximumPublicationStatementTimeout: FiniteDuration = 1.hour
-  /** Large jobs (LargeJobs) running at once; small jobs use every annotation session. */
-  val largeJobs: Int = 1
 }
-final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long=Config.defaultMaxRecordBytes,databaseStartWaitMs: Long=DatabaseWait.defaultBound.toMillis,databaseRequestConnections: Option[Int]=None,databaseBackgroundConnections: Option[Int]=None,indexingPolicy: IndexingPolicy=IndexingPolicy.defaults) {
+final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long=Config.defaultMaxRecordBytes,databaseStartWaitMs: Long=DatabaseWait.defaultBound.toMillis,databaseRequestConnections: Option[Int]=None,databaseBackgroundConnections: Option[Int]=None,indexingPolicy: IndexingPolicy=IndexingPolicy.defaults,search: SearchDoor.Settings=SearchDoor.LegacyIndex) {
   def accountsEnabled: Boolean = accounts.exists(_.enabled)
   /** The browser session cookie's name, the only one read and written. With `secureCookies` (an `https:` origin) it has the
     * `__Host-` prefix, which browsers accept only from this exact host over HTTPS with `Secure`, `Path=/` and no `Domain`, so
@@ -388,7 +398,9 @@ object Config {
         .toRight(io.circe.DecodingFailure(IndexingCapacity.bulkLanesInvalid,cursor.downField("bulkLanes").history)))
       backoff <- cursor.downField("providerBackoff").focus.fold(Right(IndexingCapacity.defaults.providerBackoff))(_.asBoolean
         .toRight(io.circe.DecodingFailure(IndexingCapacity.providerBackoffInvalid,cursor.downField("providerBackoff").history)))
-    } yield IndexingCapacity(annotation,embedding,batch,incremental,horizon,publication.map(_.millis),continued,order,bulk,backoff)
+      large <- cursor.downField("largeLanes").focus.fold(Right(IndexingCapacity.defaults.largeLanes))(value => value.asNumber.flatMap(_.toInt)
+        .toRight(io.circe.DecodingFailure(IndexingCapacity.largeLanesInvalid,cursor.downField("largeLanes").history)))
+    } yield IndexingCapacity(annotation,embedding,batch,incremental,horizon,publication.map(_.millis),continued,order,bulk,backoff,large)
   }
   given Decoder[JdbcLimits] = Decoder.instance { cursor => for {
     connections <- cursor.get[Int]("maxConnections")
@@ -407,20 +419,34 @@ object Config {
     request <- present[Int](cursor,"requestConnections")
     background <- present[Int](cursor,"backgroundConnections")
   } yield (request,background))
+  private final case class DatabaseSettings(url: String,user: String,passwordFile: String,limits: JdbcLimits,
+      waitMs: Long,request: Option[Int],background: Option[Int])
+  private val databaseMembers=Set("jdbcUrl","databaseUser","databasePasswordFile","databaseLimits")
+  // The legacy Config fields stay populated but no memory binding opens them. The inert statement limit is the
+  // runtime's minimum, so omitting database settings adds no PostgreSQL-specific floor to publication settings.
+  private val unusedDatabase=DatabaseSettings("jdbc:postgresql://localhost:1/unused","unused","/dev/null",
+    JdbcLimits(1,0,1.second,1.second,1.millis,1.second,1.second,1.second),DatabaseWait.defaultBound.toMillis,None,None)
+  private def database(cursor: io.circe.HCursor,storage: Store.AxisChoiceDef): Decoder.Result[DatabaseSettings] =
+    if(storage==Store.Memory && databaseMembers.forall(key => cursor.downField(key).focus.isEmpty)) Right(unusedDatabase)
+    else for {
+      jdbcUrl <- cursor.get[String]("jdbcUrl")
+      user <- cursor.get[String]("databaseUser")
+      passwordFile <- cursor.get[String]("databasePasswordFile")
+      limits <- cursor.get[JdbcLimits]("databaseLimits")
+      waitMs <- cursor.downField("databaseLimits").as(using startWaitMs)
+      pooled <- cursor.downField("databaseLimits").as(using poolKeys)
+    } yield DatabaseSettings(jdbcUrl,user,passwordFile,limits,waitMs,pooled._1,pooled._2)
   /** What a file states: its `embedding` block as read, and the configuration it gives for an [[EmbeddingConfig]]
     * (the block's own for a declared block, a resolved one for a reported block: [[ConfigFile]]). */
-  private[chronicle] final class Stated(val block: EmbeddingBlock,val settings: EmbeddingConfig => Config)
+  private[chronicle] final class Stated(val storage: Store.AxisChoiceDef,val block: EmbeddingBlock,val settings: EmbeddingConfig => Config)
   private[chronicle] val stated: Decoder[Stated] = Decoder.instance { cursor => for {
+    storage <- StorageSelection.read(cursor)
+    search <- SearchDoor.read(cursor,storage)
     listenHost <- cursor.get[String]("listenHost")
     listenPort <- cursor.get[Int]("listenPort")
     allowedOrigin <- cursor.get[String]("allowedOrigin")
     secureCookies <- cursor.get[Boolean]("secureCookies")
-    jdbcUrl <- cursor.get[String]("jdbcUrl")
-    databaseUser <- cursor.get[String]("databaseUser")
-    databasePasswordFile <- cursor.get[String]("databasePasswordFile")
-    databaseLimits <- cursor.get[JdbcLimits]("databaseLimits")
-    databaseStartWaitMs <- cursor.downField("databaseLimits").as(using startWaitMs)
-    pooled <- cursor.downField("databaseLimits").as(using poolKeys)
+    db <- database(cursor,storage)
     users <- cursor.get[List[UserConfig]]("users")
     staticTokens <- if(cursor.downField("staticTokens").focus.isEmpty) Right(Nil) else cursor.get[List[StaticTokenConfig]]("staticTokens")
     maxBodyBytes <- cursor.get[Int]("maxBodyBytes")
@@ -440,21 +466,24 @@ object Config {
     // Retired (ingest-limits spec §5.2.7): accepted and validated so existing configurations start, without effect.
     maxSmallJobBudgetBytes <- present[Long](cursor,"maxSmallJobBudgetBytes")
     maxRecordBytes <- optional(cursor,"maxRecordBytes",defaultMaxRecordBytes)
-  } yield new Stated(block,embedding => Config(listenHost,listenPort,allowedOrigin,secureCookies,jdbcUrl,databaseUser,databasePasswordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,databaseLimits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,databaseStartWaitMs,pooled._1,pooled._2,indexingPolicy)) }
-  /** A configuration whose `embedding` block declares its identity; a reported block is a failure
-    * ([[EmbeddingBlock.unresolved]]): only a start resolves one ([[ConfigFile]]). */
-  given Decoder[Config] = stated.emap(file => file.block match {
-    case EmbeddingBlock.Declared(embedding) => Right(file.settings(embedding))
-    case _: EmbeddingBlock.Reported => Left(EmbeddingBlock.unresolved)
-  })
+  } yield new Stated(storage,block,embedding => Config(listenHost,listenPort,allowedOrigin,secureCookies,db.url,db.user,db.passwordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,db.limits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,db.waitMs,db.request,db.background,indexingPolicy,search)) }
+  private val postgresRequired = "this configuration reader requires storage: postgresql"
+  /** Legacy tools use the JDBC settings from `Config` directly. Only the server's `ConfigFile` keeps the store
+    * choice, and only a start resolves a reported embedding block ([[EmbeddingBlock.unresolved]]). */
+  given Decoder[Config] = stated.emap { file =>
+    if(file.storage!=Store.Postgres) Left(postgresRequired)
+    else file.block match {
+      case EmbeddingBlock.Declared(embedding) => Right(file.settings(embedding))
+      case _: EmbeddingBlock.Reported => Left(EmbeddingBlock.unresolved)
+    }
+  }
   /** Decoding failures whose message names its keys (never a value), reported as they are. */
-  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures
+  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures++StorageSelection.namedFailures++SearchDoor.namedFailures+postgresRequired
   /** The failure of a configuration that cannot be decoded: `invalid configuration`, except a failure that names its
     * keys. */
   private[chronicle] def unreadable(failure: io.circe.DecodingFailure): DomainError =
     DomainError("config",if(namedFailures(failure.message)) failure.message else "invalid configuration")
-  /** A configuration file whose `embedding` block declares its identity, for a reader that resolves nothing (tools and
-    * fixtures); the server reads its file with [[ConfigFile.read]]. */
+  /** A PostgreSQL configuration file with a declared embedding identity; the server uses [[ConfigFile.read]]. */
   def load(path: String): Config = { val c = Wire.parse(Files.readString(Path.of(path))).as[Config].fold(failure => throw unreadable(failure), identity); c.validate(); c }
   def credential(path: String): String = BoundedSecretFile.read(Path.of(path),16384).stripTrailing()
 }
@@ -510,7 +539,8 @@ enum ClaimScope {
 }
 /** Whether a claim may take a large job (more than LargeJobs.windows): a claim that may not passes one it knows by and
   * defers one it finds while running; the job waits in the queue for a claim that may. Large jobs share lane time, not
-  * heap: a job's heap is one window whatever its size (ingest-limits spec §5.2.7). */
+  * heap: whatever its size, a job holds a window while it indexes and a batch while it publishes (ingest-limits spec
+  * §5.2.7; what was measured of it: ModelAdmission.largeJob). */
 enum LargeJobs {
   case Admitted
   case Skipped

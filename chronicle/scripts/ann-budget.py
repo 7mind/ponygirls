@@ -84,7 +84,7 @@ SCAN_SETTING = 'SET LOCAL hnsw.'
 LEG_STATEMENTS = {'retrieval index': RETRIEVAL_INDEX, 'retrieval exact': RETRIEVAL_EXACT, 'retrieval count': RETRIEVAL_COUNT,
                   'operand index': OPERAND_INDEX, 'operand exact': OPERAND_EXACT, 'operand count': OPERAND_COUNT, 'setting': SCAN_SETTING}
 # The two scan settings by which a pass through the index is told, and their values in the first pass
-# (CandidatePolicy.maxScanTuples and scanMemoryMultiplier) and in the second (SemanticLegBudget.production:
+# (PostgresCandidatePolicy.maxScanTuples and scanMemoryMultiplier) and in the second (SemanticLegBudget.production:
 # secondScanTuples and secondScanMemoryMultiplier). The second pass's deadline (secondPassMillis) is not among them:
 # its statement is the one that tightens any transaction's statement timeout, and its value is a parameter, which
 # the log does not have.

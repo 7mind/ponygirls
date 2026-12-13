@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.files.RootBinding
 import java.sql.Connection
 import java.util.UUID
 import scala.util.Using
@@ -34,6 +35,15 @@ private[chronicle] object RevisionContent {
     Sql.one(c,"SELECT epoch,message_count,raw_bytes FROM ch_revisions WHERE session_id=? AND revision=?",id,revision) { r =>
       Option(r.getObject("epoch",classOf[UUID])).fold[RevisionContent](Legacy(id,revision))(epoch => Epoch(id,revision,epoch,r.getInt("message_count"),r.getLong("raw_bytes")))
     }
+  /** Raw callers join their revision identity and placement after authorizing, under their snapshot. Transcript
+    * readers continue to resolve only their layout and don't consult the byte placement. */
+  final case class RawRevision(content: RevisionContent,id: UUID,binding: Option[RootBinding])
+  def resolveRaw(c: Connection,id: UUID,revision: Int): Option[RawRevision] =
+    Sql.one(c,"SELECT epoch,message_count,raw_bytes,binding_id,files_binding FROM ch_revisions WHERE session_id=? AND revision=?",id,revision) { r =>
+      val content=Option(r.getObject("epoch",classOf[UUID])).fold[RevisionContent](Legacy(id,revision))(epoch =>
+        Epoch(id,revision,epoch,r.getInt("message_count"),r.getLong("raw_bytes")))
+      RawRevision(content,r.getObject("binding_id",classOf[UUID]),PostgresFileRows.decodeBinding(r.getBytes("files_binding")))
+    }
   private def snapshot(c: Connection,content: Legacy): IngestRequest =
     Sql.one(c,"SELECT snapshot FROM ch_revisions WHERE session_id=? AND revision=?",content.id,content.revision)(r => Wire.decode(IngestRequest.codecJson,Sql.json(r,"snapshot"))).get
   /** The envelope as a request without messages and files, and the revision's binding id. */
@@ -63,13 +73,19 @@ private[chronicle] object RevisionContent {
     messages.result()
   }
   /** The revision as it was ingested (after the display projection): envelope, messages and raw files. */
-  def request(c: Connection,content: RevisionContent): IngestRequest = content match {
-    case legacy: Legacy => snapshot(c,legacy)
-    case epoch: Epoch => envelope(c,epoch)._1.copy(messages=messages(c,epoch,PostgresArchive.claimedMessagesPerFetch),files=List(rawFile(c,epoch)))
+  def request(c: Connection,content: RevisionContent): IngestRequest = {
+    PostgresFileWrites.checkRevision(c,content.id,content.revision,None,())
+    content match {
+      case legacy: Legacy => snapshot(c,legacy)
+      case epoch: Epoch => envelope(c,epoch)._1.copy(messages=messages(c,epoch,PostgresArchive.claimedMessagesPerFetch),files=List(rawFile(c,epoch)))
+    }
   }
-  def files(c: Connection,content: RevisionContent): List[RawFile] = content match {
-    case legacy: Legacy => snapshot(c,legacy).files
-    case epoch: Epoch => List(rawFile(c,epoch))
+  def files(c: Connection,stored: RawRevision): List[RawFile] = {
+    PostgresFileRows.requireBinding(stored.binding,None)
+    stored.content match {
+      case legacy: Legacy => snapshot(c,legacy).files
+      case epoch: Epoch => List(rawFile(c,epoch))
+    }
   }
   /** The revision for indexing without decoding a message (ingest-limits spec §5.2.1): its envelope (no messages, no raw
     * files), binding id and message count. */

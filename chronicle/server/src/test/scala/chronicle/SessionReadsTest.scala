@@ -86,6 +86,23 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
       ("readMessageContext",(reader,id,budget) => s.reader.readMessageContext(reader,id,view,Span("m1",0,6),8,8,budget)))
   }
 
+  on(StorePart.Content)("readSession keeps its snapshot across a reentrant ingest by read admission") { withStore { s =>
+    val first=request(List("first revision")); val id=s.archive.ingest("a",first).sessionId
+    val before=s.reader.readSession("a",id,None)
+    val second=revised(first,1)(r => r.copy(metadata=r.metadata.copy(title="new head")))
+    val writer=s.opened()
+    var ingested=false
+    val admission=ReadBudget.admitted(new ReadAdmission {
+      def consume(bytes: Long): Unit = if(!ingested) {
+        ingested=true
+        assertEquals(writer.ingest("a",second).revision,2)
+      }
+    })
+    assertEquals(s.reader.readSession("a",id,None,admission),before)
+    assert(ingested)
+    assertEquals(s.reader.readSession("a",id,None).session.revision,2)
+  }}
+
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find,StorePart.Context)("Blackbox Atomic/GoodCommunication: an id the reader may not read is answered as an id that names no session, by every read, and nothing is charged for it") { withStore { s =>
     val (id,view,_)=published(s); val missing=UUID.randomUUID()
     reads(s,"a",id,view).foreach { (name,read) =>
@@ -478,7 +495,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.statuses("a",0,100).jobs.head.state,JobState.Failed)
     s.retry(out.jobId); assert(a.claim(Set(c.profile),ClaimScope.AllOwners,300).isDefined)
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("BG-GoodCommunication regression: repeated same-revision explicit rebuilds rotate work, preserve raw bytes, and retire only accepted obsolete pins") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.OwnerRebuild)("BG-GoodCommunication regression: repeated same-revision explicit rebuilds rotate work, preserve raw bytes, and retire only accepted obsolete pins") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot(); val out=a.ingest("a",original)
     assert(a.publish(a.claim(Set(c.profile),ClaimScope.AllOwners,300).get,Nil)); val first=a.session("a",out.sessionId).view
@@ -643,7 +660,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300,LargeJobs.Admitted).map(_.jobId),Some(large.jobId))
   }}
   // From OwnerProfilePostgresTest: its case of the same title, without the stored rows' bytes.
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("Blackbox Atomic/GoodCommunication: owner scope includes exhausted-lease cleanup and leaves the other owner's job as it is") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.OwnerRebuild)("Blackbox Atomic/GoodCommunication: owner scope includes exhausted-lease cleanup and leaves the other owner's job as it is") { withStore { s =>
     val a=s.archive; val catalog=s.catalog
     a.ingest("a",Fixtures.snapshot()); val other=a.ingest("b",Fixtures.snapshot())
     (1 to 5).foreach(_ => assert(a.claim(catalog.knownProfiles,ClaimScope.Owner("b"),0).isDefined))

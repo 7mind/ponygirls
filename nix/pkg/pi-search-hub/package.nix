@@ -9,12 +9,12 @@ let
 in
 buildNpmPackage {
   pname = "pi-search-hub";
-  version = "2.8.0-ponygirls.1";
+  version = "2.9.0-ponygirls.1";
   src = lib.cleanSourceWith {
     src = ./src;
     filter = path: _type: !(lib.hasSuffix "/node_modules" path);
   };
-  npmDepsHash = "sha256-5elDMmTt+jh2rSvZ0VlwBshkFyFzmz9jfhS3C7kW5Cs=";
+  npmDepsHash = "sha256-B97jWiT1r9+lOQd305+3KQIARLgwUo2bSfB7T8uRDLI=";
   npmFlags = [ "--legacy-peer-deps" "--ignore-scripts" ];
   dontNpmBuild = true;
   doCheck = true;

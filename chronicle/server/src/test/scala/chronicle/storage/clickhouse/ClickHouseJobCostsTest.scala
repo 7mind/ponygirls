@@ -44,7 +44,48 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
   private val vectors = CheckpointJson.vectors(List.tabulate(16)(piece => List.tabulate(1024)(dimension => (piece * 1024 + dimension + 1) / 16384.0)))
   private def rowsOf(fixture: ClickHouseFixture, slot: Long): Long = fixture.db.rows(s"SELECT count() AS rows FROM control WHERE seq = $slot AND kind != 'commit'").head.whole("rows")
 
-  test("what a claim and the operations of a claimed job cost: a poll that finds no job is a unit that only reads, of three statements, and sends no block; a claim that takes a job is that read with the job's rows and its revision's, and one unit; every operation of a claim reads its authority in one statement and writes one block; a value is staged before its unit") { ClickHouseFixture { fixture =>
+  test("one-owner claim scan at 892 and 8,920 queued heads, split evenly or concentrated in one owner") {
+    for (count <- List(892, 8920); concentrated <- List(false, true)) ClickHouseFixture { fixture =>
+      val wire = new java.util.concurrent.atomic.AtomicReference[CostedWire]()
+      val engine = fixture.over { inner => wire.set(new CostedWire(inner)); wire.get }
+      val storage = started(fixture, engine)
+      val now = store(storage).now.toEpochMilli
+      val jobs = (1 to count).toVector.map { i =>
+        ClaimPopulation.job(i, i, if (i % 2 == 1 && !concentrated || i < count && concentrated) "a" else "b", config.profile, now - 1000L).copy(until = Some(now + 3600000L))
+      }
+      ClaimPopulation.plant(storage, Fixtures.snapshot().copy(messages = Nil, files = Nil), jobs)
+      val winner = jobs.head
+      def measure[A](order: String, phase: String)(call: => A): A = {
+        import scala.jdk.CollectionConverters.*
+        val at = load
+        val before = slots(fixture)
+        wire.get.sent.clear(); wire.get.took.clear()
+        val (result, elapsed) = timed(call)
+        val sent = wire.get.sent.asScala.toList.zip(wire.get.took.asScala.toList)
+        val selections = sent.filter(_._1._1 == "statement: candidates")
+        assertEquals(selections.size, if (phase == "idle") 1 else 2)
+        assert(selections.forall(_._1._2 > 0), s"missing or empty candidate read_rows: $selections")
+        assertEquals(slots(fixture) - before, if (phase == "idle") 0L else 1L)
+        println(s"chronicle-clickhouse claim scan: heads=$count concentrated=$concentrated order=$order phase=$phase load=$at elapsed=$elapsed ms statements=${sent.size} rows=${sent.map(_._1._2).sum} bytes=${sent.map(_._1._3).sum}")
+        println(s"chronicle-clickhouse claim wire (name, read_rows, answer bytes, ms): ${sent.map { case ((name, rows, bytes), ms) => (name, rows, bytes, ms) }.mkString(", ")}")
+        result
+      }
+      for (waiting <- List(false, true)) {
+        val order = if (waiting) "waiting" else "today"
+        def claim(): Option[UUID] = if (!waiting) owned(storage).map(_.jobId) else storage.claimInLane(profiles, ClaimScope.Owner("a"), 300, ClaimLane.of(2, 1, 1)) match {
+          case ClaimOutcome.Claimed(taken) => Some(taken.jobId)
+          case ClaimOutcome.Idle => None
+          case ClaimOutcome.Contended => fail("the measured claim was contended")
+        }
+        assertEquals(measure(order, "idle")(claim()), None)
+        storage.writing(view => JobRows.put(view, winner.copy(until = None)))
+        assertEquals(measure(order, "take")(claim()), Some(winner.id))
+        storage.writing(view => JobRows.put(view, winner))
+      }
+    }
+  }
+
+  test("what a claim and the operations of a claimed job cost: a poll that finds no job is a unit that only reads, of four statements, and sends no block; a claim that takes a job is that read with the job's rows and its revision's, and one unit; every operation of a claim reads its authority in one statement and writes one block; a value is staged before its unit") { ClickHouseFixture { fixture =>
     val (storage, wire) = recorded(fixture)
     val view = store(storage)
     var statements = 0
@@ -61,7 +102,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     }
     val poll = reads ++ candidates
     cost("claim, a poll of all owners that finds no job", poll)(assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None))
-    cost("claimInLane, a lane's poll that finds no job", poll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle))
+    cost("claimInLane, a lane's poll that finds no job", poll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle))
     cost("claim, a poll of one owner that finds no job", poll)(assertEquals(owned(storage), None))
     val request = Fixtures.snapshot(); val receipt = storage.ingest("a", request)
     var claim: Claim = null
@@ -83,7 +124,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     cost("windowDecision, a window no run has decided", reads)(assertEquals(storage.windowDecision(claim, window, false), WindowDecision.Undecided))
     cost("reserveAnnotation", unit, blocks = 1, rows = 1)(assertEquals(storage.reserveAnnotation(claim, window), AnnotationReservation.Reserved(1)))
     cost("checkpoint, a window's decision accepted", staged ++ recording, blocks = 1, rows = 2)(storage.checkpoint(claim, window, decision))
-    cost("windowWork, an embedding part no run has accepted", reads)(assertEquals(storage.windowWork(claim, part), None))
+    cost("windowWork, an embedding part no run has accepted", reads)(assertEquals(storage.windowWork(claim, part.copy(contentHash = None)), None))
     cost("authorizeModelDispatch, before the embedding call", reads)(storage.authorizeModelDispatch(claim))
     cost("checkpoint, an embedding part of 16 pieces of 1,024 dimensions accepted", staged ++ recording, blocks = 1, rows = 2)(storage.checkpoint(claim, part, vectors))
     cost("progress", unit, blocks = 1, rows = 4)(assert(storage.progress(claim, 1, 3)))
@@ -122,7 +163,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     claim = owned(storage).get
     val head = storage.ingest("a", again(request, 1))
     view.advance(301.seconds)
-    val superseding = poll ++ List("several reads") ++ poll ++ List("several reads", "several reads", "block", "read-back") ++ poll ++ List("several reads", "key of ch.rev", "block", "read-back")
+    val superseding = poll ++ List("several reads", "key of ch.rev") ++ reads ++ List("statement: claim repairs", floor, "several reads", "statement: claim windows", floor, "block", "read-back") ++ poll ++ List("several reads", "block", "read-back")
     cost("claim, an older revision's job ended superseded and the head's job taken", superseding, blocks = 2, rows = 4) { claim = owned(storage).get }
     assertEquals((claim.jobId, jobOf(storage, receipt.jobId).error, view.chainMarkers(receipt.jobId)), (head.jobId, Some(Jobs.supersededRevision), Nil))
     // The head's run takes the first run's accepted decision of window 1 by reference: a read, and a unit that decides again.
@@ -137,6 +178,11 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
       assertEquals(storage.windowDecision(claim, decided, true), WindowDecision.Reused(decision))
     }
     cost("windowDecision, a reference of the run", reads ++ List("key of ch.ckpt") ++ valueRead)(assertEquals(storage.windowDecision(claim, decided, false), WindowDecision.Accepted(decision)))
+    val spent = storage.ingest("b", Fixtures.snapshot()).jobId
+    view.plant(spent)(row => row.copy(state = JobState.Running, attempts = Jobs.attemptLimit, until = Some(view.now.minusSeconds(60))))
+    val exhaustion = poll ++ poll ++ List("statement: claim repairs", floor, "several reads", "block", "read-back")
+    cost("claim, exhaustion without a take", exhaustion, blocks = 1, rows = 4)(assertEquals(owned(storage, "b"), None))
+    assertEquals(jobOf(storage, spent).error, Some("lease-exhausted"))
   }}
 
   test("what the read of a window's decision costs beside a registry of more profiles than one page holds: a statement more for each further page of the registry, a full last page costing the probe of the empty next one, in the read and again in the unit that records a reference; a second embedding space registered beyond the first page is found") { ClickHouseFixture { fixture =>
@@ -151,6 +197,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     val request = Fixtures.snapshot(); storage.ingest("a", request)
     val first = owned(storage).get
     storage.checkpoint(first, annotation(first, 0), decision)
+    storage.checkpoint(first, annotation(first, 6).copy(part = 1), decision)
     view.advance(301.seconds)
     storage.ingest("a", again(request, 1))
     val claim = owned(storage).get
@@ -178,9 +225,19 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     // A profile of the claim's annotation identity on another embedding space, registered beyond the first page.
     val second = IndexProfileCatalog.current(config.copy(embedding = config.embedding.copy(revision = "another-space"))).preferred
     val beyond = storage.reading(unit => unit.range(Registry.page).last.key)
-    storage.writing(_.put(ProfileRow.row(second.copy(profile = "zz-a-second-space-beyond-the-first-page"))))
+    val legacy = annotation(claim, 6)
+    assertEquals(storage.windowDecision(claim, legacy.copy(window = 9), true), WindowDecision.Reused(decision))
+    storage.writing { unit =>
+      unit.put(SpaceRow.row(second))
+      unit.put(ProfileRow.row(second.copy(profile = "zz-a-second-space-beyond-the-first-page")))
+    }
     assert(ProfileRow.kind.key("zz-a-second-space-beyond-the-first-page") > beyond && ProfileRow.kind.key(own.profile) < beyond, "the claim's profile is of the first page, the second space's of the second")
-    cost("windowDecision, refused by a second space of the registry's second page", reads ++ page)(intercept[NotBuilt](storage.windowDecision(claim, annotation(claim, 5), true)))
+    // A one-space lookup just took this hash's Annotation/1; only the second-space rule excludes it.
+    val before = slots(fixture)
+    cost("windowDecision, second-page registration excludes Annotation/1", reads ++ page ++ List("several reads", "several reads")) {
+      assertEquals(storage.windowDecision(claim, legacy, true), WindowDecision.Undecided)
+    }
+    assertEquals(slots(fixture), before)
   }}
 
   test("how long the units of a claimed job take, one after another and from several workers at once: the medians of a renewal, a progress report, a reservation, an accepted annotation, an accepted embedding part and a claim that takes a job, and how many renewals a second one queue carries") { ClickHouseFixture { fixture =>

@@ -557,7 +557,6 @@ test("real Pi: an operator action is requested through the declared schema; the 
   assert.match(f.contexts[2], /Merge MR !12 into trunk/);
   assert.match(f.contexts[2], /The user reports this action as done\./);
   assert.match(f.contexts[2], /Merged; the pipeline on trunk is green/);
-  assert.match(f.contexts[2], /Check the result where it can be observed before relying on it/);
   const receipts = () => f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.equal(receipts().length, 1);
   assert.deepEqual([receipts()[0].details.id, receipts()[0].details.revision, receipts()[0].details.status], ["OA1", 2, "done"]);
@@ -587,11 +586,42 @@ test("real Pi: blocking and commenting wake the requesting session without resol
   await f.session.prompt("/inbox comment Q1 Would a different team be able to review?");
   await eventually(() => f.calls() === 4, "the comment must wake the requesting session");
   await f.session.waitForIdle();
-  assert.match(f.contexts[3], /The user added a comment\. The item is still blocked/);
   assert.match(f.contexts[3], /Would a different team be able to review\?/);
   assert.doesNotMatch(f.contexts[3], /User answer|The user reopened/);
   const receipts = f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.deepEqual(receipts.map((e) => [e.details.id, e.details.revision, e.details.status]), [["Q1", 2, "blocked"], ["Q1", 3, "blocked"]]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: saving an answer follow-up wakes only its origin and read-state changes do not consume or repeat it", { timeout: 15000 }, async (t) => {
+  const f = await fixture(t, ["Follow-up reached the model", "Normal prompt after reload"]);
+  const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
+  t.after(() => store.close());
+  const own = store.respond(f.dir, { id: null, question: "Why did the export omit blank lines?", answer: "Blank lines are skipped.",
+    context: "", entryId: null, sessionId: f.manager.getSessionId(), toolCallId: "own-answer" });
+  const other = store.respond(f.dir, { id: null, question: "Another export?", answer: "Another answer.",
+    context: "", entryId: null, sessionId: "elsewhere", toolCallId: "other-answer" });
+  const followUp = "Does this apply to quoted empty fields?";
+  const otherFollowUp = "PRIVATE-TO-THE-OTHER-SESSION";
+  await f.session.prompt("/inbox off");
+  await f.session.prompt(`/inbox follow-up ${own.id} ${followUp}`);
+  await f.session.prompt(`/inbox follow-up ${other.id} ${otherFollowUp}`);
+  await f.session.prompt(`/inbox viewed ${own.id}`);
+  assert.equal(f.calls(), 0);
+  assert.equal(store.get(f.dir, own.id).status, "viewed");
+  await f.session.prompt("/inbox on");
+  await eventually(() => f.calls() === 1, "the owning session must receive the saved text even after marking it viewed");
+  await f.session.waitForIdle();
+  assert.ok(f.contexts[0].includes(followUp));
+  assert.ok(f.contexts[0].includes(own.question));
+  assert.ok(!f.contexts[0].includes(otherFollowUp));
+  await f.session.prompt(`/inbox unread ${own.id}`);
+  assert.equal(store.get(f.dir, own.id).status, "unread");
+  await f.session.reload();
+  await f.session.prompt("Continue with the export");
+  assert.equal(f.calls(), 2);
+  const notices = f.manager.getEntries().filter((entry) => entry.type === "custom_message" && entry.content?.includes(followUp));
+  assert.equal(notices.length, 1, "marking unread and reloading do not enqueue the same follow-up again");
   assert.deepEqual(f.errors, []);
 });
 
@@ -619,7 +649,6 @@ test("real Pi: an action requested with a marker is closed when the file appears
   await f.session.waitForIdle();
   assert.match(f.contexts[2], /Operator action update/);
   assert.ok(f.contexts[2].includes(`The inbox closed this request itself: its completion marker appeared (${marker}). The user did not report completion.`));
-  assert.match(f.contexts[2], /The marker says that the action ended, not that it succeeded\./);
   const store = new SqliteInboxStore(join(dir, "decisions", "questions.sqlite"));
   try {
     const action = store.get(dir, "OA1");

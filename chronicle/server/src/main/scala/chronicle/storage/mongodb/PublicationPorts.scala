@@ -25,11 +25,13 @@ import scala.concurrent.duration.FiniteDuration
 private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads with StorageUnits with ClaimUnits {
   /** What the units of the upkeep and of a retirement do ([[Retiring]]). */
   private[mongodb] lazy val retiring: Retiring = new Retiring(this)
+  private lazy val partRetiring = new PartRetiring(this)
   /** One bounded step of the removal of what ended jobs kept for their windows, and whether anything is left after
     * it: the jobs' concern (`CheckpointPorts.clearEnded`), which the upkeep calls. */
   private[mongodb] def clearEnded(): Boolean
+  private[mongodb] def purgedSources: PurgedSources
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, () => clearEnded())
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, partRetiring, purgedSources, () => clearEnded(), new UploadSweep(this))
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
@@ -62,7 +64,10 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
 
   private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int)] = unit(Units.PublishStart) { unit =>
     val found = standing(unit, claim)
-    if (found.current.nonEmpty) Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+    if (found.current.nonEmpty) {
+      Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+      if (parent.isEmpty) Publication.admitRetirement(unit, claim, limits.publications, limits.unit)
+    }
     val staged = StagedDocs.ofJob(unit, claim.jobId)
     Check(staged.size <= StagedDocs.OfJob, "internal", "a job with more staged generations than a start reads")
     Publication.start(unit, found, staged, parent, deployment.indexing.metadataHorizonWindows, limits.unit)
@@ -99,7 +104,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
         Publication.tooLarge(Publication.Beyond.CutBytes, s"the cut of a generation would measure $bytes bytes, and a generation of this store holds at most ${limits.publications.cutBytes}"))
       current = part(claim, current, Units.PublishPassages) { (unit, staging) =>
         refusing(told)
-        Publication.passages(unit, claim, staging, Publication.PassagePart(step, batch.flatMap(_.closed), spans, open, cut), limits.unit)
+        Publication.passages(unit, claim, staging, Publication.PassagePart(step, batch.flatMap(_.closed), spans, open, cut, batch.flatMap(_.opened), batch.flatMap(_.context)), limits.unit)
       }
       attempt.advance()
     }
@@ -115,7 +120,6 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
         placed((span.passageId, span.ordinal)) = known.getOrElse(span.passageId, throw DomainError("internal", "a publication's span without its passage"))
         batches.add(step, ProblemRows.Passages(Vector.empty, Vector.empty, Vector(span), Vector.empty))
       }
-      // A Context span is no row of this store; it counts in the part's measure as on the other stores.
       value.context.foreach(span => batches.add(step, ProblemRows.Passages(Vector.empty, Vector.empty, Vector.empty, Vector(span))))
     }
     record(batches.drain(), 0, Some((replayed.counts, replayed.cut)))
@@ -135,7 +139,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     var current = start
     val dimensions = deployment.embedding.dimensions
     def parentOf(unit: ReadUnit, parent: PublicationParent): StoredGeneration =
-      GenerationDocs.get(unit, parent.generation, None).filter(found => found.lineage == parent.lineage && found.version.contains(parent.version))
+      GenerationDocs.get(unit, parent.generation, None).filter(found => found.source == claim.sessionId && found.lineage == parent.lineage && found.version.contains(parent.version))
         .getOrElse(throw DomainError("internal", "a publication's parent is not the version of its lineage that the publication names"))
     val stored = new ProblemRows.Stored {
       private var finals = (0, Vector.empty[ProblemRows.Final])
@@ -187,15 +191,15 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     * that generation's revision and of the claim's, and the generation's cut. Some when the port's conditions hold:
     * the published generation is a version of a lineage with a cut under the configured horizon, of the claim's
     * profile, not retired and in a current format; its revision is not above the claim's, both are revisions of one
-    * epoch and the claim's holds at least its messages. No run of this store is a rebuild's, so no rebuild forbids a
-    * parent. */
+    * epoch and the claim's holds at least its messages. Rebuild runs and publications fulfilling a rebuild's pending
+    * retirement must start a root. */
   def publicationParent(claim: Claim): Option[PublicationParent] = if (!deployment.indexing.incrementalPublication) None else reading { unit =>
     for {
-      source <- Sources.get(unit, claim.sessionId) if !source.tombstone
-      published <- source.published
-      generation <- GenerationDocs.get(unit, published.generation, None)
-      version <- generation.version
-      if generation.profile == claim.profile && !generation.retired && generation.current && generation.revision <= claim.revision
+      source <- Sources.get(unit, claim.sessionId) if !source.tombstone && !Rebuilds.requiresRoot(unit, claim)
+      published <- source.published.collect { case point: PublishedGeneration.Lineage => point }
+      generation <- GenerationDocs.get(unit, published.id, None)
+      version <- generation.version if generation.source == claim.sessionId && generation.published && version == published.lineageVersion && generation.lineageId.contains(published.lineageId)
+      if generation.profile == claim.profile && !generation.retired && generation.current && generation.revision == published.contentRevision && generation.revision <= claim.revision
       extents = Content.extents(unit, source.id, List(generation.revision, claim.revision).distinct)
       of <- extents.get(generation.revision)
       claimed <- extents.get(claim.revision)
@@ -209,8 +213,11 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   /** What the switches of the claim's source left without a reader, in bounded units ([[Retiring]]): the search
     * entries and the tag counts of the lineages that a root's switch replaced, and the search entries of the pieces
     * that a version put pieces of its own in the place of. It may fail at any unit and be repeated; the maintenance
-    * completes what it leaves. The embedding parts of the claim's run are not removed on this store. */
-  def retire(claim: Claim): Unit = retiring.left(claim.sessionId, Retiring.switched)
+    * completes what it leaves. Accepted embedding parts are retired separately and only for this claim's ended run. */
+  def retire(claim: Claim): Unit = {
+    retiring.left(claim.sessionId, Retiring.switched)
+    partRetiring.claim(claim)
+  }
 
   /** A page of the passages of the view's generation, by their ordinals, with the count of the generation's
     * passages; a view without a generation has none. The frame of a session read ([[Reads]]): who may read, the
@@ -221,7 +228,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     Check.contentPage(offset, limit)
     val within = PublicationPorts.unbudgeted(this)
     Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, within)
+      val (_, selected, generation, _) = Reads.paged(unit, ownerIndexing(unit, _, within), reader, id, selector, ReadBudget.unrestricted, within)
       generation.fold(PassagesResult(selected, PassageFormat.Unindexed, Nil, 0L, offset)) { held =>
         PassagesResult(selected, PassageFormat.ContextAwareProblems, Generations.passages(unit, held, offset, limit, within).toList, held.passages.toLong, offset)
       }
@@ -234,7 +241,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     Check.contentPage(offset, limit)
     val within = PublicationPorts.unbudgeted(this)
     Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, within)
+      val (_, selected, generation, _) = Reads.paged(unit, ownerIndexing(unit, _, within), reader, id, selector, ReadBudget.unrestricted, within)
       val held = generation.getOrElse(throw DomainError("invalid", "passage spans require an indexed content view"))
       val passage = Generations.passage(unit, held, passageId, within).getOrElse(throw DomainError("not-found", "passage not found"))
       PassageSpansResult(selected, passageId, Generations.spans(unit, held, passage, offset, limit, within).toList, passage.spanCount, offset)

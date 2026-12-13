@@ -58,6 +58,7 @@ private[mongodb] object Attempts {
   def ofJob(job: UUID): Query = Query(Keys.under(Keys.id(job))).sorted(StoredKeys.ascending)
   /** What writing `stored` holds, as a new document or in the place of the document of its key. */
   def putting(stored: StoredAttempt): JobWrites = JobWrites(1L, collection.entries.toLong, unit => collection.in(unit).put(document(stored)))
+  def inserting(stored: StoredAttempt): JobWrites = JobWrites(1L, collection.entries.toLong, unit => collection.in(unit).insert(document(stored)))
 }
 
 /** The kept parts of a window's unfinished chain, as `continueAnnotation` stored them: what `loadPartial` returns of
@@ -65,14 +66,29 @@ private[mongodb] object Attempts {
 private[mongodb] final case class KeptPartial(profile: String, content: String, input: String, attempt: Int, windowFragments: Int, covered: Int, continuations: Int, stops: Vector[Int],
   chain: UUID, format: String, keptHash: String, chunks: Int)
 
-/** What the store keeps of a window of a run in a budget epoch: its partial answer, if it has one, and its chain
-  * marker, the chain whose partial answer may be resumed (None: no chain of the window may). */
-private[mongodb] final case class StoredWindow(job: UUID, run: UUID, epoch: Long, window: Int, partial: Option[KeptPartial], active: Option[UUID]) {
+private[mongodb] enum ChainMarker {
+  case Absent, Cleared
+  case Live(chain: UUID)
+
+  def active: Option[UUID] = this match {
+    case Live(chain) => Some(chain)
+    case _ => None
+  }
+}
+
+/** What the store keeps of a window: a partial, a marker, or both. An absent marker and a cleared marker both
+  * forbid resumption, but discard must not leave a marker in a window that never had one. */
+private[mongodb] final case class StoredWindow(job: UUID, run: UUID, epoch: Long, window: Int, partial: Option[KeptPartial], marker: ChainMarker) {
+  def active: Option[UUID] = marker.active
   def key: String = Windows.key(job, run, epoch, window)
   /** Where the kept parts of the window's partial answer are. */
   def place: Values.Place = Values.ofWindow(job, run, epoch, window)
   /** The chunks of the kept parts of the window's partial answer; none without one. */
   def chunks: Int = partial.fold(0)(_.chunks)
+}
+private[mongodb] object StoredWindow {
+  def apply(job: UUID, run: UUID, epoch: Long, window: Int, partial: Option[KeptPartial], active: Option[UUID]): StoredWindow =
+    StoredWindow(job, run, epoch, window, partial, active.fold(ChainMarker.Cleared)(ChainMarker.Live.apply))
 }
 
 /** The windows with an unfinished chain (`ch_windows`): a document a window, under
@@ -81,7 +97,7 @@ private[mongodb] final case class StoredWindow(job: UUID, run: UUID, epoch: Long
   * | Field | Type | Holds |
   * |---|---|---|
   * | `window` | int | the window, which the key holds too: what an acceptance selects the documents of a job by |
-  * | `active` | text or null | the chain whose partial answer may be resumed |
+  * | `active` | absent, text or null | the marker, when present: the chain whose partial answer may be resumed, or null once it was cleared |
   * | `partial` | document or null | the partial answer: `profile`, `content`, `input`, `chain`, `format`, `keptHash` text; `attempt`, `fragments`, `covered`, `continuations` int; `stops` array of int; `chunks` int, the chunks of its kept parts |
   *
   * The document is there from the window's first kept answer until the window is accepted or its job ends
@@ -96,11 +112,15 @@ private[mongodb] object Windows {
   private val Active = "active"
   private val Partial = "partial"
   def key(job: UUID, run: UUID, epoch: Long, window: Int): String = Keys.of(Keys.id(job), Keys.id(run), Keys.number(epoch), Keys.number(window))
-  def document(stored: StoredWindow): BsonDocument = Doc(Id -> Doc.text(stored.key), Window -> Doc.int(stored.window), Active -> Doc.optional(stored.active)(chain => Doc.text(chain.toString)),
-    Partial -> Doc.optional(stored.partial)(kept => Doc("profile" -> Doc.text(kept.profile), "content" -> Doc.text(kept.content), "input" -> Doc.text(kept.input),
+  def document(stored: StoredWindow): BsonDocument = {
+    val out = Doc(Id -> Doc.text(stored.key), Window -> Doc.int(stored.window))
+    if (stored.marker != ChainMarker.Absent) out.append(Active, Doc.optional(stored.active)(chain => Doc.text(chain.toString)))
+    else if (stored.partial.isEmpty) StoredKeys.broken(collection, Active)
+    out.append(Partial, Doc.optional(stored.partial)(kept => Doc("profile" -> Doc.text(kept.profile), "content" -> Doc.text(kept.content), "input" -> Doc.text(kept.input),
       "chain" -> Doc.text(kept.chain.toString), "format" -> Doc.text(kept.format), "keptHash" -> Doc.text(kept.keptHash), "attempt" -> Doc.int(kept.attempt),
       "fragments" -> Doc.int(kept.windowFragments), "covered" -> Doc.int(kept.covered), "continuations" -> Doc.int(kept.continuations), "stops" -> Doc.array(kept.stops.map(Doc.int)),
       "chunks" -> Doc.int(kept.chunks))))
+  }
   /** The window that a whole document of the collection holds. */
   def window(document: BsonDocument): StoredWindow = {
     val stored = Stored(collection.name, document)
@@ -116,8 +136,11 @@ private[mongodb] object Windows {
         Some(KeptPartial(kept.text("profile"), kept.text("content"), kept.text("input"), kept.int("attempt"), kept.int("fragments"), kept.int("covered"), kept.int("continuations"), stops,
           StoredKeys.id(collection, "chain", kept.text("chain")), kept.text("format"), kept.text("keptHash"), kept.int("chunks")))
     }
-    StoredWindow(StoredKeys.id(collection, Id, parts(0)), StoredKeys.id(collection, Id, parts(1)), StoredKeys.long(collection, Id, parts(2)), number, partial,
-      stored.textOption(Active).map(StoredKeys.id(collection, Active, _)))
+    val marker = if (document.containsKey(Active))
+      stored.textOption(Active).fold(ChainMarker.Cleared)(text => ChainMarker.Live(StoredKeys.id(collection, Active, text)))
+    else if (partial.nonEmpty) ChainMarker.Absent
+    else StoredKeys.broken(collection, Active)
+    StoredWindow(StoredKeys.id(collection, Id, parts(0)), StoredKeys.id(collection, Id, parts(1)), StoredKeys.long(collection, Id, parts(2)), number, partial, marker)
   }
   def get(unit: ReadUnit, job: UUID, run: UUID, epoch: Long, window: Int): Option[StoredWindow] = collection.in(unit).get(key(job, run, epoch, window)).map(this.window)
   /** Every window that the store keeps of a job, of every run and budget epoch, in the order of the keys. */
@@ -128,6 +151,7 @@ private[mongodb] object Windows {
   /** What writing `stored` holds, as a new document or in the place of the document of its key. The kept parts of
     * its partial answer are written beside it ([[Values.writing]]). */
   def putting(stored: StoredWindow): JobWrites = JobWrites(1L, collection.entries.toLong, unit => collection.in(unit).put(document(stored)))
+  def inserting(stored: StoredWindow): JobWrites = JobWrites(1L, collection.entries.toLong, unit => collection.in(unit).insert(document(stored)))
   /** What removing `windows` holds, windows that the unit read: each document, and the chunks of the kept parts of
     * its partial answer. */
   def removing(windows: Seq[StoredWindow]): JobWrites = windows.foldLeft(JobWrites.none) { (writes, stored) =>
@@ -216,7 +240,7 @@ private[mongodb] object Windows {
 }
 
 /** The jobs that one unit ended superseded and whose windows it left to remove: in the order of their keys, under
-  * the id of the job that was the first of them when the unit listed them. */
+  * the id of the job that was first when the unit listed them, or an opaque UUID if a purge erased that id. */
 private[mongodb] final case class StoredLeftover(first: UUID, jobs: Vector[UUID])
 
 /** What ended jobs kept for their windows and the unit that ended them did not remove (`ch_window_leftovers`): a
@@ -247,6 +271,19 @@ private[mongodb] object WindowLeftovers {
   }
   /** The first `limit` lists, in the order of their keys. */
   def first(unit: ReadUnit, limit: Int): Vector[StoredLeftover] = collection.in(unit).all(Query.all.sorted(StoredKeys.ascending).limited(limit)).map(leftover)
+  /** A retarget can reuse an ID. Unlink it from legacy job-wide tickets in the same commit, after planning its
+    * old windows by exact scope. A ticket whose key is the reused ID must also vacate that key. */
+  def detaching(unit: ReadUnit, reused: Set[UUID])(stage: JobWrites => Unit): Unit = if (reused.nonEmpty) {
+    val ids = reused.iterator.map(_.toString).toVector
+    val query = Query(Filters.or(Filters.in(Id, ids*), Filters.in(Jobs, ids*))).sorted(StoredKeys.ascending)
+    collection.in(unit).foreach(query) { doc =>
+      val entry = leftover(doc)
+      val rest = entry.jobs.filterNot(reused)
+      if (rest.isEmpty) stage(removing(entry))
+      else if (reused(entry.first)) stage(removing(entry).and(inserting(StoredLeftover(UUID.randomUUID(), rest))))
+      else stage(putting(entry.copy(jobs = rest)))
+    }
+  }
   /** What writing `stored` as a new list holds. */
   def inserting(stored: StoredLeftover): JobWrites = JobWrites(1L, collection.entries.toLong, unit => collection.in(unit).insert(document(stored)))
   /** What writing `stored` in the place of the list of its key holds. */
@@ -293,7 +330,7 @@ private[mongodb] object Ledger {
       case None =>
         val attempt = previous.size + 1
         val reserved = Attempts.putting(StoredAttempt(claim.jobId, claim.runId, epoch, key.window, attempt, key.inputHash, claim.fence, None, None, None, None))
-        val cleared = if (continuations && !prefix) window.filter(_.active.nonEmpty).fold(JobWrites.none)(stored => Windows.putting(stored.copy(active = None))) else JobWrites.none
+        val cleared = if (continuations && !prefix) window.filter(_.active.nonEmpty).fold(JobWrites.none)(stored => Windows.putting(stored.copy(marker = ChainMarker.Cleared))) else JobWrites.none
         AnnotationReservation.Reserved(attempt) -> reserved.and(cleared)
     }
   }
@@ -357,7 +394,8 @@ private[mongodb] object Ledger {
   def discard(key: CheckpointKey, window: => Option[StoredWindow]): JobWrites = {
     AnnotationAttempts.validate(key)
     window.filter(stored => stored.partial.nonEmpty || stored.active.nonEmpty).fold(JobWrites.none) { stored =>
-      Windows.putting(stored.copy(partial = None, active = None)).and(Values.removing(stored.place, stored.chunks))
+      if (stored.marker == ChainMarker.Absent) Windows.removing(Seq(stored))
+      else Windows.putting(stored.copy(partial = None, marker = ChainMarker.Cleared)).and(Values.removing(stored.place, stored.chunks))
     }
   }
   /** `loadPartial`, once the claim is current: the ledger's exhaustion, else the window's partial answer with what

@@ -1,0 +1,3 @@
+package chronicle.storage.clickhouse
+
+final class FsRawStoreClickHouseTest extends chronicle.RawStoreContract(ClickHouseFilesystemAdapter)

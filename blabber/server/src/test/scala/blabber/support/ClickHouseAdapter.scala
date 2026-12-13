@@ -9,6 +9,7 @@ import java.time.Clock
 import ponygirls.auth.IndexingPolicy
 import ponygirls.auth.clickhouse.AccountKinds
 import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, KeyRange, OwnedServer, RecordingWire, TestDatabase}
+import ponygirls.retrieval.EmbeddingSpace
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.runtime.AdmissionConfig
 import scala.concurrent.duration.*
@@ -35,6 +36,21 @@ import scala.concurrent.duration.*
 object ClickHouseAdapter extends StoreAdapter {
   val label = "clickhouse"
   override val bound: FiniteDuration = 5.minutes
+  /** The bound of the contract's case of 1 001 posts one after another
+    * ([[blabber.application.RoomListContract.UnreadCap]]) on this leg, and of no other case and no other leg. Owner
+    * decision Q604 (2026-12-12): a case of a ClickHouse leg that exceeds its limit in an otherwise passing run gets
+    * about three times its largest measured time, stated beside it with the measurements. What the case took against
+    * the leg's five minutes (a case is cut at its bound, so the two failures are lower limits of its time):
+    *
+    * {{{
+    * where run                                                              load of the host   seconds
+    * the lane on the host (blabber/README.md, "The storage on ClickHouse")  53 to 140          116 to 141
+    * the check blabber-clickhouse-jvm, first build of 2026-12-12's wave 16  not recorded       302.8: beyond 300, the check failed
+    * the check blabber-clickhouse-jvm, first build of 2026-12-12's wave 17  100 to 160         301.6: beyond 300, the check failed
+    * the same check rebuilt once in each wave                               20 to 40 (wave 17) passed (the time of a passing case is not printed)
+    * }}} */
+  val UnreadCapBound: FiniteDuration = 15.minutes
+  override val bounds: Map[String, FiniteDuration] = Map(blabber.application.RoomListContract.UnreadCap -> UnreadCapBound)
   val Shape: StoreShape = StoreShape(bucket = 16, participantPage = 5, messagePage = 7, expiryPart = 1,
     maxAnswerBytes = EngineConfig.ProductionAnswerBytes, bodyBytes = Fixtures.limits.bodyBytes)
 
@@ -65,6 +81,11 @@ object ClickHouseAdapter extends StoreAdapter {
   def migrated(indexing: IndexingPolicy, shape: StoreShape = Shape): Resource[IO, ClickHouseBlabberStorage] =
     database.flatMap(engine(_)).evalMap { engine => val built = storage(engine, NoAccounts, indexing, shape = shape); built.migrate.as(built) }
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = migrated(indexing).map(_.chat)
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    database.flatMap(engine(_)).evalMap { held =>
+      def opening(policy: IndexingPolicy) = ClickHouseBlabberStorage.opening(held, Fixtures.Projection, policy, NoAccounts, Shape, Admissions, StepHook.None)
+      opening(from).unprofiled.map(_ -> opening(to).profiled(space, _ => ()))
+    }
   /** The test store under the storage's steps and under every unit of work the case's service makes
     * ([[HeldSteps.held]]): the storage writes the acknowledgements of its pulls in steps, so a failure that a case
     * arms for a unit of work that may write meets a step, as on the legs of the test store. Nothing holds the

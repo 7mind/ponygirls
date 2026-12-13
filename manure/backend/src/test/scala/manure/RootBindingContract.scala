@@ -165,7 +165,7 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
         assertEquals(first,RootMigrationView(first.database,own,None,None))
         assertEquals(second,first); assertEquals(third,first)
         assert(first.database.oid > 0 && first.database.name.nonEmpty)
-        assertEquals((first.database.url,first.database.user),(deployment.config.database.jdbcUrl,deployment.config.database.user))
+        assertEquals((first.database.url,first.database.user),leg.expectedMigrationAddress(deployment.config))
       }
       foreign <- elsewhere.start(elsewhere.config).use(_ => IO.unit) *> elsewhere.store.migration(elsewhere.config).use(_.snapshot(identity))
       _ <- IO(assert((foreign.database.url,foreign.database.name,foreign.database.oid) != (first.database.url,first.database.name,first.database.oid)))

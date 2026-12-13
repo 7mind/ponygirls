@@ -181,7 +181,7 @@ object ProviderBackoffFixtures {
   /** One claim of `worker` in the configured order: today's iteration, or the first fresh lane of the waiting order. */
   def once(worker: Worker,config: Config): Boolean = ClaimOrderMode.of(config) match {
     case ClaimOrderMode.SourceId => worker.once.unsafeRunSync()
-    case ClaimOrderMode.Waiting(bulkLanes) => worker.onceInLane(ClaimLane.of(bulkLanes+1,bulkLanes)).unsafeRunSync()
+    case ClaimOrderMode.Waiting(largeLanes,bulkLanes) => worker.onceInLane(ClaimLane.of(largeLanes+bulkLanes,largeLanes,bulkLanes)).unsafeRunSync()
   }
   /** The stub and a model client for it; the client's transport deadline is above every case's call deadline, which
     * JsonHttp applies per call from the configuration. */

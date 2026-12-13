@@ -6,7 +6,7 @@ import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
 import java.time.Instant
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.contract.{Backend, BackendSuite}
+import ponygirls.retrieval.contract.{Backend, BackendSuite, ManifestCapabilities, ManifestCallerRows, ManifestFixture}
 import scala.concurrent.duration.*
 
 /** The accounts' indexing preferences as the cases keep them in the test's `control` table: the stand-in of the
@@ -33,6 +33,14 @@ private[clickhouse] object TestPreferences {
   * each unit of work. Every index of the backend shares the database's `control` table, as the namespaces of a service
   * do. */
 private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine) extends Backend {
+  def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
+  override def manifestFixture(profile: RetrievalProfile, window: Int, initial: ManifestCallerRows): ManifestFixture =
+    new ClickHouseManifestFixture(db, engine, profile, window, initial)
+  override def admissionManifest(namespace: String): RetrievalStore = {
+    val index = new ClickHouseRetrieval(namespace, None, CandidatePolicy.candidatesPerLeg, None, ponygirls.retrieval.RetrievalLayout.Manifest)
+    engine.createTables(index.tables).unsafeRunSync()
+    index.units(engine)
+  }
   private var created = Set.empty[StagedTable]
   private var opened = Set.empty[String]
   /** The namespaces that indexes were opened over since the last call. */
@@ -52,6 +60,23 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   def choose(policy: IndexingPolicy, owner: String, choice: IndexingChoice): Unit = engine.write(TestPreferences.choose(_, policy, owner, choice)).unsafeRunSync()
   def probe(namespace: String, profile: Option[RetrievalProfile], policy: Option[IndexingPolicy], clock: IO[Instant], deadline: FiniteDuration): IndexProbe =
     adapter(namespace, profile, CandidatePolicy.candidatesPerLeg, policy).probe(engine, clock, deadline)
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean = engine.write { view =>
+    view.get("retrieval.lex-rule",Names.base64(namespace)).filter(_.body==from).exists { row => view.put(row.copy(body=to)); true }
+  }.unsafeRunSync()
+  override def omitPublishedVector(namespace: String, source: String, ordinal: Int): Unit = {
+    val ns = Names.base64(namespace)
+    val id = Names.base64(source)
+    val publication = read(view => PublicationRow.of(view.get(Names.Publication, s"$ns/$id").get))
+    val tables = synchronized(created.filter(_.name.startsWith("retrieval_vectors_")))
+    val target = for {
+      table <- tables.toVector
+      stage <- publication.vectors
+      row <- db.rows(s"SELECT ordinal FROM ${table.name} WHERE namespace = '$ns' AND source = '$id' AND stage = '$stage' AND ordinal = $ordinal")
+    } yield (table, stage)
+    munit.Assertions.assertEquals(target.size, 1, "exactly one vector row must exist before the test fault")
+    val (table, stage) = target.head
+    db.command(s"ALTER TABLE ${table.name} DELETE WHERE namespace = '$ns' AND source = '$id' AND stage = '$stage' AND ordinal = $ordinal SETTINGS mutations_sync = 1")
+  }
   /** The head of the log and, at that state, every live row of the index's kinds under the namespace's keys: a unit
     * that wrote anything took a slot, and one that wrote a row of the namespace changed a row here. */
   def held(namespace: String): AnyRef = read(view => (view.head, ClickHouseRetrieval.Kinds.map(kind => ClickHouseBackend.all(view, kind, Names.base64(namespace) + "/"))))
@@ -105,6 +130,8 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   * was put under, and the row. */
 private[clickhouse] final case class QueueRow(source: String, profile: String, at: Long, due: DueRow)
 private[clickhouse] object ClickHouseBackend {
+  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = true,
+    e13 = true, raisedPieceLimit = true, collectionBacklog = true)
   private val Page = 10000
   private val PastMillis = 1000L
   private def rows(view: ReadView, kind: String, namespace: String): Vector[Row] = {
@@ -130,6 +157,8 @@ private[clickhouse] object ClickHouseBackend {
 /** The cases of a contract suite on ClickHouse: one database of the owned server and one engine for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[clickhouse] trait OnClickHouse extends BackendSuite {
+  override protected def admissionReadback: Boolean = true
+  override protected def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
   private var opened = Option.empty[(ClickHouseBackend, IO[Unit])]
   /** The suite's backend, opened by its first case. */
   protected def clickhouse: ClickHouseBackend = synchronized {
@@ -163,9 +192,8 @@ private[clickhouse] trait OnClickHouse extends BackendSuite {
   * `RetrievalContractTest`, "caller-owned page limits above 100", makes 805 units that write (201 projections, and for
   * each a claim, an acceptance and a publication, each a unit as a worker's are): 32 to 80 s before any load of the
   * host; measured 41 to 47 s, and 31.5 s with the server's data on a tmpfs. `AuthorizedCandidateTest`, "ACL and typed
-  * filters precede each candidate-window leg", makes 6 units, of which one projects 240 sources (240 synced staged
-  * INSERTs) and one claims, accepts and publishes them (240 more, and about 1 700 statements): measured 28 to 30 s.
-  * The longest case of every other contract suite takes under 5 s here. */
+  * filters precede each candidate-window leg", originally projected and published 240 sources in two units. The
+  * case now fills the exact source window with 90 sources; its suite retains the same hang guard. */
 private[clickhouse] trait ManyUnits extends OnClickHouse {
   override val munitTimeout: Duration = ManyUnits.CaseBound
 }

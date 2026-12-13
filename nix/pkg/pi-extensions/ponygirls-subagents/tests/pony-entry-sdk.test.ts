@@ -141,17 +141,22 @@ test("real Pi: an overview extension loaded beside it collects the entry; its ac
   }));
   await session.bindExtensions({ mode: "rpc", onError: (error) => errors.push(error) });
 
-  assert.deepEqual(await collect(), { state: { text: "none this session", state: "settled" }, facts: [[
-    { label: "State", value: [{ text: "none this session", state: "settled" }, { text: "the model starts them with spawn_agent" }] },
-  ]] });
+  const used = (summary: PonySummary) => summary.facts.flat().find(fact => fact.label === "Capacity")?.value.map(segment => Number(segment.text.match(/^(\d+)\//)?.[1]));
+  const empty = await collect();
+  assert.equal(empty.state.state, "settled");
+  assert.deepEqual(used(empty), [0, 0, 0]);
 
   await session.prompt("start the child");
   await within(childEntered.promise, "the child did not start its provider request");
-  assert.deepEqual(await collect(), { state: { text: "1 running", state: "running" }, facts: [[{ label: "Running", value: [{ text: "held-child" }] }]] });
+  const running = await collect();
+  assert.equal(running.state.state, "running");
+  assert.deepEqual(used(running), [1, 1, 1]);
 
   releaseChild.resolve();
   await within(governorResumed.promise, "the child's completion did not resume the governor");
   await within(session.waitForIdle(), "the resumed governor did not become idle");
-  assert.deepEqual(await collect(), { state: { text: "1 settled", state: "settled" }, facts: [[{ label: "Settled", value: [{ text: "1 done" }] }]] });
+  const settled = await collect();
+  assert.equal(settled.state.state, "settled");
+  assert.deepEqual(used(settled), [0, 1, 1], "a completed run releases its runnable slot, not the resident worker or identity");
   assert.equal(requests, 3, "reading the summaries started no turn of the governing model");
 });

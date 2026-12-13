@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.memory.MemoryAccountUnits
 import ponygirls.auth.{AccountFailure,AccountJson,AccountOrigin}
 
 /** Chronicle's credentials and the account units beneath them, on every store that has the accounts ([[Credentials]],

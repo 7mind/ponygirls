@@ -64,7 +64,7 @@ object ModelsMountCases extends munit.Assertions {
     Answer(response.statusCode,response.headers,response.body)
   }
   /** A port that was free a moment ago, for a server whose configured origin must name the port it listens on. */
-  def freePort(): Int = Using.resource(new java.net.ServerSocket(0))(_.getLocalPort)
+  def freePort(): Int = TestPorts.free()
   /** Runs `body` while another transaction holds `tables` against every reader, and answers what it answered. */
   def locked[A](db: Database,tables: String)(body: => A): A = {
     val (taken,release)=(new CountDownLatch(1),new CountDownLatch(1))
@@ -419,12 +419,12 @@ final class ModelsMountTest extends munit.FunSuite {
     val logger=logstage.IzLogger(Log.Level.Info,List(new izumi.logstage.api.logger.LogSink {
       def flush(entry: Log.Entry): Unit = { lines.add(entry.message.template.parts.zipAll(entry.message.args.map(arg => String.valueOf(arg.value)),"","").map(_+_).mkString); () }
     }))
-    val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+    val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
       make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config,db))
       make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
       make[logstage.IzLogger].fromValue(logger)
     }).overriddenBy(overrides)
-    ChronicleInjector().produceGet[A](module).use(use).unsafeRunSync()
+    PostgresTestGraph.produce[A](module).use(use).unsafeRunSync()
   }
   test("a process whose archive's start has not succeeded has no Models view to hold: `serve` is refused in its stage `models` before it listens, and nothing is written") { PostgresAdapter.database(Fixtures.config().copy(listenPort=0)) { store =>
     val lines=new ConcurrentLinkedQueue[String]()

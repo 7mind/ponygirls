@@ -5,6 +5,7 @@ import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
+import manure.storage.memory.MemoryChoices
 import munit.FunSuite
 import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,DerivationRequired,Derived,FastPasswordHasher,LoginAttempt,Password,Secrets,Totp}
 

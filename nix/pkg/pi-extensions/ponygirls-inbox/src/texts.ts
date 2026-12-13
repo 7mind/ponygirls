@@ -1,14 +1,14 @@
 /** Texts the model reads about an item; the pane has its own. */
 import { TOOL_NAME } from "./delivery.ts";
-import { awaitsMarker, blockerOf, currentActivity, type InboxItem } from "./store.ts";
+import { awaitsMarker, blockerOf, currentActivity, isOpen, type InboxItem } from "./store.ts";
 
 export const ACTIVITY_PAGE_SIZE = 5;
 
 const origin = (item: InboxItem, sessionId: string): string => (item.sessionId === sessionId ? "current session" : "other session");
 
-/** What an item is listed by: a question's question, an operator action's request. */
+/** What an item is listed by: a question's question, an operator action's request, the question an answer answers. */
 export function title(item: InboxItem): string {
-  return item.kind === "question" ? item.question : item.request;
+  return item.kind === "action" ? item.request : item.question;
 }
 
 export function summary(item: InboxItem, sessionId: string): string {
@@ -20,7 +20,7 @@ function recentActivity(item: InboxItem): string[] {
   const latestBlock = present.findLast((entry) => entry.kind === "block");
   const blocker = blockerOf(item);
   const lines = present.map((entry) => entry.kind === "unblock" ? "Blocker cleared."
-    : `${entry.kind === "comment" ? "User comment" : entry === latestBlock && blocker !== null ? "Current blocker" : "Earlier blocker"}:\n${entry.comment}`);
+    : `${entry.kind === "comment" ? "User follow-up" : entry === latestBlock && blocker !== null ? "Current blocker" : "Earlier blocker"}:\n${entry.comment}`);
   if (blocker !== null && latestBlock === undefined) lines.unshift(`Current blocker:\n${blocker}`);
   if (item.activity.length > present.length) lines.push(`Earlier activity is available with ${TOOL_NAME} get.`);
   return lines;
@@ -28,16 +28,24 @@ function recentActivity(item: InboxItem): string[] {
 
 /** The message the requesting session receives when its item changes. */
 export function notice(item: InboxItem, sessionId: string): string {
+  const activity = recentActivity(item);
+  if (item.kind === "answer") {
+    return [
+      `Inbox answer follow-up\nProject: ${item.project}\nID: ${item.id}\nOrigin: ${origin(item, sessionId)}`,
+      `Original question:\n${item.question}`, ...activity,
+      `Use ${TOOL_NAME} get ${item.id} for the original answer and context. This follow-up is already recorded. If it asks a further question, use ${TOOL_NAME} respond without an id for its answer; do not overwrite the original entry.`,
+    ].join("\n\n");
+  }
   const head = `${item.kind === "question" ? "Decision update" : "Operator action update"}\nProject: ${item.project}\nID: ${item.id}\nRevision: ${item.revision}\nStatus: ${item.status}\nOrigin: ${origin(item, sessionId)}`;
   const subject = item.kind === "question" ? `Question:\n${item.question}` : `Requested action:\n${item.request}`;
   const update = currentActivity(item);
-  const activity = recentActivity(item);
   if (update !== undefined) {
     const outcome = update.kind === "block" ? "The user marked this item blocked. It remains open."
       : update.kind === "unblock" ? "The user cleared the blocker. The item is pending."
-      : `The user added a comment. The item is still ${item.status}.`;
+      : `The user added a follow-up. The item is still ${item.status}.`;
+    const next = isOpen(item.status) ? "Continue only independent work." : `Use ${TOOL_NAME} get ${item.id} for the existing outcome.`;
     return [head, subject, outcome, ...activity,
-      "This update is not an answer, approval, or a completion report. Continue only independent work."].join("\n\n");
+      `This update is not an answer, approval, or a completion report. ${next}`].join("\n\n");
   }
   const discussion = activity.length === 0 ? [] : ["Recent discussion (not a resolution):", ...activity];
   if (item.kind === "question") {
@@ -63,6 +71,7 @@ export function notice(item: InboxItem, sessionId: string): string {
 
 /** Replaces a notice whose revision is no longer the item's current one. */
 export function superseded(item: InboxItem, historicalRevision: unknown): string {
+  if (item.kind === "answer") return `Inbox answer ${item.id}: follow-up at revision ${String(historicalRevision)} is superseded. Use ${TOOL_NAME} get ${item.id} for the latest discussion.`;
   const [name, response] = item.kind === "question" ? ["Decision", "answer"] : ["Operator action", "report"];
   const consequence = item.status === "blocked" ? "This item is open and blocked; the historical update is not approval."
     : item.status === "pending" ? currentActivity(item) === undefined ? `Any previous ${response} has been withdrawn; it is pending again.`
@@ -73,7 +82,13 @@ export function superseded(item: InboxItem, historicalRevision: unknown): string
 
 export const UNVERIFIED = `Inbox verification is unavailable. Historical answers and reports in this notification are not current evidence. Do not act on them until ${TOOL_NAME} get succeeds.`;
 
-export function created(item: InboxItem): string {
+/** `chatShowsCall`: the user's interface shows a respond call with its answer (the terminal interface does). */
+export function created(item: InboxItem, chatShowsCall: boolean): string {
+  if (item.kind === "answer") {
+    return chatShowsCall
+      ? `${item.id} saved (${item.status}). The user reads the answer in the inbox, and the chat shows this call with it: do not repeat the answer in your reply; name ${item.id} instead.`
+      : `${item.id} saved (${item.status}). This interface does not show the call to the user: give the answer in your reply as well.`;
+  }
   return item.kind === "question"
     ? `${item.id} created (${item.status}). The user can answer via /inbox or chat; record explicit chat responses with answer/dismiss. Continue independent work; this is not an answer or approval.`
     : !awaitsMarker(item)

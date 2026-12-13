@@ -1,0 +1,378 @@
+package chronicle.storage.files
+
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.{FileChannel, FileLock}
+import java.nio.file.{DirectoryIteratorException, FileAlreadyExistsException, FileSystems, Files, LinkOption, NoSuchFileException, OpenOption, Path, SecureDirectoryStream, StandardOpenOption}
+import java.nio.file.attribute.{BasicFileAttributeView, PosixFileAttributeView, PosixFileAttributes, PosixFilePermissions}
+import java.util.{Arrays, HexFormat, Locale}
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+
+private[files] enum DiskPoint {
+  case ReservationReady, BeforeInstall, AfterInstall, AfterUnlink, MarkerLinked
+  case AfterUnnamedFinal, AfterUnnamedTemporary, AfterUnnamedForce
+}
+private[files] enum ForceTarget {
+  case Inode, Marker, Shard, Objects, Root
+}
+private[files] trait ByteDiskIo {
+  def mountType(path: Path): String = Files.getFileStore(path).`type`()
+  def ancestry: ByteFileRoot.AncestryFacts = ByteFileRoot.LinuxAncestry
+  def point(point: DiskPoint): Unit = ()
+  def write(file: FileChannel, buffer: ByteBuffer): Int = file.write(buffer)
+  def read(file: FileChannel, buffer: ByteBuffer, offset: Long): Int = file.read(buffer, offset)
+  def force(file: FileChannel, target: ForceTarget): Unit = file.force(true)
+}
+private[files] object ByteDiskIo extends ByteDiskIo
+
+private[files] object ByteFileRoot {
+  type Dir = SecureDirectoryStream[Path]
+  final case class Physical(device: Long, inode: Long)
+  private val directoryMode = PosixFilePermissions.fromString("rwx------")
+  private val fileMode = PosixFilePermissions.fromString("rw-------")
+  private val nofollow = LinkOption.NOFOLLOW_LINKS
+  private val read = StandardOpenOption.READ
+  private val write = StandardOpenOption.WRITE
+  private val createNew = StandardOpenOption.CREATE_NEW
+  private val dot = Path.of(".")
+  private val Proc = Path.of("/proc")
+  private val Superuser = 0
+  private val GroupOrOtherWrite = Integer.parseInt("022", 8)
+  private val Sticky = Integer.parseInt("1000", 8)
+  private val rejectedMounts = Set("nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "smbfs", "9p", "ceph", "cephfs", "glusterfs", "lustre", "virtiofs")
+  private val ReservationPrefix = ".adopt-"
+  private val FixedFiles = Set(FileLayout.Marker, FileLayout.ServiceLock, FileLayout.MaintenanceLock) ++
+    (0 to 255).iterator.map(i => FileLayout.shardLock(Shard(i)))
+  private val MaxRootEntries = FixedFiles.size + 2 // objects and a single adoption reservation
+
+  // POSIX record locks can be released by closing ANY fd for the inode in that process.
+  // One owner per physical root ensures we never open a second channel for one lock inode.
+  private val owners = scala.collection.mutable.Set.empty[Physical]
+  def claim(physical: Physical): Unit = owners.synchronized {
+    if (!owners.add(physical)) throw ByteFailure.Busy("file root is already open in this process")
+  }
+  def release(physical: Physical): Unit = owners.synchronized { owners.remove(physical); () }
+
+  def io[A](operation: String)(body: => A): A = try body catch {
+    case e: IOException => throw ByteFailure.Io(operation, e)
+    case e: DirectoryIteratorException => throw ByteFailure.Io(operation, e.getCause)
+    case e: UnsupportedOperationException => throw ByteFailure.Binding(s"unsupported file root operation: $operation")
+  }
+  def absent[A](body: => A): Option[A] = try Some(body) catch { case _: NoSuchFileException => None }
+  def closeAll(resources: IterableOnce[AutoCloseable]): Unit = {
+    var failed: Throwable = null
+    resources.iterator.foreach { resource =>
+      try resource.close()
+      catch {
+        case scala.util.control.NonFatal(e) =>
+          if (failed == null) failed = e else if (failed ne e) failed.addSuppressed(e)
+      }
+    }
+    if (failed != null) throw failed
+  }
+
+  private def secure(path: Path): Dir = Files.newDirectoryStream(path) match {
+    case stream: SecureDirectoryStream[Path] => stream
+    case stream => stream.close(); throw ByteFailure.Binding("secure directory streams required")
+  }
+  def physical(path: Path): Physical = {
+    val attrs = Files.readAttributes(path, "unix:dev,ino", nofollow)
+    Physical(attrs.get("dev").asInstanceOf[java.lang.Number].longValue(), attrs.get("ino").asInstanceOf[java.lang.Number].longValue())
+  }
+  def rootPath(configured: Path): Path = {
+    if (configured.getFileSystem != FileSystems.getDefault || System.getProperty("os.name") != "Linux")
+      throw ByteFailure.Binding("the default Linux filesystem is required")
+    val path = configured.toAbsolutePath
+    if (path == path.getRoot || path != path.normalize()) throw ByteFailure.Binding("invalid file root path")
+    path
+  }
+  final case class DirectoryAccess(owner: Int, mode: Int)
+  trait AncestryFacts {
+    def processOwner(): Int
+    def access(directory: Path): DirectoryAccess
+  }
+  object LinuxAncestry extends AncestryFacts {
+    def processOwner(): Int = {
+      // Linux procfs reports the process owner, not a configurable Java user name. A hardened
+      // process whose proc entry is reported as root cannot thereby adopt a non-root-owned directory.
+      if (Files.getFileStore(Proc).`type`() != "proc") throw ByteFailure.Binding("Linux procfs is required to verify file root ownership")
+      Files.getAttribute(Proc.resolve("self"), "unix:uid").asInstanceOf[java.lang.Number].intValue()
+    }
+    def access(directory: Path): DirectoryAccess = {
+      val attrs = absent(Files.readAttributes(directory, "unix:isDirectory,uid,mode", nofollow))
+        .getOrElse(throw ByteFailure.Binding("file root ancestry is missing"))
+      if (attrs.get("isDirectory") != java.lang.Boolean.TRUE)
+        throw ByteFailure.Binding("file root ancestry is not a directory")
+      DirectoryAccess(attrs.get("uid").asInstanceOf[java.lang.Number].intValue(), attrs.get("mode").asInstanceOf[java.lang.Number].intValue())
+    }
+  }
+  private def checkAncestry(base: Path, path: Path, serviceOwner: Int, facts: AncestryFacts): Int = {
+    if (!path.startsWith(base)) throw ByteFailure.Binding("file directory is outside its ancestry base")
+    def checked(directory: Path): Int = {
+      val DirectoryAccess(owner, mode) = facts.access(directory)
+      // A sticky directory protects its next component only if BOTH owners are trusted.
+      // Otherwise an owner can replace the component (or change the parent's permissions).
+      if ((owner != serviceOwner && owner != Superuser) || ((mode & GroupOrOtherWrite) != 0 && (mode & Sticky) == 0))
+        throw ByteFailure.Binding("file root ancestry permits replacement by an untrusted user")
+      owner
+    }
+    var at = base
+    var owner = checked(at)
+    path.iterator().asScala.drop(base.getNameCount).foreach { segment => at = at.resolve(segment); owner = checked(at) }
+    owner
+  }
+  private def attributes(dir: Dir, leaf: Path): PosixFileAttributes = {
+    val view = dir.getFileAttributeView(leaf, classOf[PosixFileAttributeView], nofollow)
+    if (view == null) throw ByteFailure.Binding("POSIX file attributes required")
+    view.readAttributes()
+  }
+  private def self(dir: Dir): PosixFileAttributes = {
+    val view = dir.getFileAttributeView(classOf[PosixFileAttributeView])
+    if (view == null) throw ByteFailure.Binding("POSIX directory attributes required")
+    view.readAttributes()
+  }
+  private def key(dir: Dir): AnyRef = {
+    val value = self(dir).fileKey()
+    if (value == null) throw ByteFailure.Binding("file keys required")
+    value
+  }
+  private def requireDirectory(a: PosixFileAttributes): Unit = {
+    if (!a.isDirectory || a.permissions() != directoryMode) throw ByteFailure.Binding("expected a private directory")
+  }
+  private def requireFile(a: PosixFileAttributes, dir: Dir): Unit = {
+    if (!a.isRegularFile || a.permissions() != fileMode || a.owner() != self(dir).owner())
+      throw ByteFailure.Binding("expected a private regular file")
+  }
+  def regular(dir: Dir, name: String): Unit = requireFile(attributes(dir, Path.of(name)), dir)
+  def regularKey(dir: Dir, name: String): AnyRef = {
+    val attrs = attributes(dir, Path.of(name))
+    requireFile(attrs, dir)
+    Option(attrs.fileKey()).getOrElse(throw ByteFailure.Binding("file keys required"))
+  }
+  // Point-only, descriptor-relative and NOFOLLOW: a symlink, directory or special entry is still present.
+  def entryExists(dir: Dir, name: String): Boolean = absent(attributes(dir, Path.of(name))).nonEmpty
+  def child(dir: Dir, name: String): Dir = {
+    val leaf = Path.of(name)
+    val a = attributes(dir, leaf)
+    requireDirectory(a)
+    if (a.owner() != self(dir).owner()) throw ByteFailure.Binding("file directory owner mismatch")
+    val opened = dir.newDirectoryStream(leaf, nofollow)
+    try {
+      if (a.fileKey() != key(opened)) throw ByteFailure.Binding("file directory changed while opening")
+      opened
+    } catch { case e: Throwable => closeAfterFailure(opened, e) }
+  }
+  def closeAfterFailure(resource: AutoCloseable, failure: Throwable): Nothing = {
+    try resource.close() catch { case scala.util.control.NonFatal(e) if e ne failure => failure.addSuppressed(e) }
+    throw failure
+  }
+
+  def open(path: Path, disk: ByteDiskIo): ByteFileRoot = {
+    val absolute = rootPath(path)
+    openChecked(absolute.getRoot, absolute, disk)
+  }
+
+  // The caller vouches for the path above base. Base itself is still inspected.
+  def openFrom(base: Path, path: Path, disk: ByteDiskIo): ByteFileRoot = {
+    val absolute = rootPath(path)
+    if (base.getFileSystem != absolute.getFileSystem || !base.isAbsolute || base != base.normalize())
+      throw ByteFailure.Binding("invalid file root ancestry base")
+    openChecked(base, absolute, disk)
+  }
+
+  private def openChecked(base: Path, absolute: Path, disk: ByteDiskIo): ByteFileRoot = {
+    val facts = disk.ancestry
+    val serviceOwner = facts.processOwner()
+    if (checkAncestry(base, absolute, serviceOwner, facts) != serviceOwner) throw ByteFailure.Binding("file root is not service owned")
+    val dir = secure(absolute)
+    try {
+      requireDirectory(self(dir))
+      val root = new ByteFileRoot(absolute, dir, physical(absolute), base, serviceOwner, facts, disk)
+      root.confirmPath()
+      val kind = disk.mountType(absolute).toLowerCase(Locale.ROOT)
+      if (rejectedMounts(kind) || kind.startsWith("fuse")) throw ByteFailure.Binding("unsupported file root mount")
+      root
+    } catch { case e: Throwable => closeAfterFailure(dir, e) }
+  }
+
+  private def channel(dir: Dir, name: String, options: Set[OpenOption]): FileChannel =
+    dir.newByteChannel(Path.of(name), (options + nofollow).asJava, PosixFilePermissions.asFileAttribute(fileMode)) match {
+      case file: FileChannel => file
+      case other => other.close(); throw ByteFailure.Binding("file channel required")
+    }
+  private def create(dir: Dir, name: String, options: Set[OpenOption]): FileChannel = {
+    val file = channel(dir, name, options + createNew)
+    try { regular(dir, name); file }
+    catch { case e: Throwable => closeAfterFailure(file, e) }
+  }
+  def createFile(dir: Dir, name: String): FileChannel = create(dir, name, Set(write))
+  def readFile(dir: Dir, name: String): FileChannel = { regular(dir, name); channel(dir, name, Set(read)) }
+  private def openReservation(dir: Dir, name: String): FileChannel = {
+    try create(dir, name, Set(read, write))
+    catch {
+      case _: FileAlreadyExistsException =>
+        regular(dir, name)
+        channel(dir, name, Set(read, write))
+    }
+  }
+  private def reservationPrefix(file: FileChannel, expected: Array[Byte]): Int = {
+    val size = file.size()
+    if (size > expected.length) throw ByteFailure.Binding("oversized file root reservation")
+    val prefix = ByteBuffer.allocate(size.toInt)
+    while (prefix.hasRemaining) {
+      if (file.read(prefix) <= 0) throw ByteFailure.Binding("short file root reservation")
+    }
+    if (!Arrays.equals(prefix.array(), 0, prefix.capacity(), expected, 0, prefix.capacity()))
+      throw ByteFailure.Binding("foreign file root reservation contents")
+    prefix.capacity()
+  }
+  def lockFile(dir: Dir, name: String, mayCreate: Boolean): FileChannel = {
+    def existing(): FileChannel = { regular(dir, name); channel(dir, name, Set(read, write)) }
+    if (!mayCreate) existing()
+    else absent(existing()).getOrElse {
+      try create(dir, name, Set(read, write))
+      catch { case _: FileAlreadyExistsException => existing() }
+    }
+  }
+  def writeAll(file: FileChannel, buffer: ByteBuffer, disk: ByteDiskIo): Unit = {
+    while (buffer.hasRemaining) {
+      if (disk.write(file, buffer) <= 0) throw new IOException("no progress writing a regular file")
+    }
+  }
+  def unlink(dir: Dir, name: String): Unit = { regular(dir, name); dir.deleteFile(Path.of(name)) }
+  def lock(channel: FileChannel, shared: Boolean): Option[FileLock] = {
+    val acquired = Option(channel.tryLock(0L, Long.MaxValue, shared))
+    acquired.foreach { held =>
+      if (held.isShared != shared) {
+        held.release()
+        throw ByteFailure.Binding("requested file lock mode is unavailable")
+      }
+    }
+    acquired
+  }
+}
+
+private[files] final class ByteFileRoot private (
+    val path: Path, val dir: ByteFileRoot.Dir, val physical: ByteFileRoot.Physical, base: Path, serviceOwner: Int,
+    facts: ByteFileRoot.AncestryFacts, val disk: ByteDiskIo
+) extends AutoCloseable {
+  import ByteFileRoot.*
+
+  private def confirmDirectory(path: Path, opened: Dir): Unit = {
+    if (checkAncestry(base, path, serviceOwner, facts) != serviceOwner) throw ByteFailure.Binding("file directory is not service owned")
+    val a = Files.readAttributes(path, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
+    requireDirectory(a)
+    if (a.fileKey() != key(opened) || ByteFileRoot.physical(path).device != physical.device)
+      throw ByteFailure.Binding("file directory was replaced or crossed a filesystem boundary")
+  }
+  def confirmPath(): Unit = {
+    confirmDirectory(path, dir)
+    if (ByteFileRoot.physical(path) != physical) throw ByteFailure.Binding("file root was replaced")
+  }
+  def expectPhysical(binding: RootBinding): Unit = {
+    confirmPath()
+    if (binding.device != physical.device || binding.inode != physical.inode)
+      throw ByteFailure.Binding("file root physical binding mismatch")
+  }
+  def expectMarker(binding: RootBinding): Unit = {
+    expectPhysical(binding)
+    val actual = absent(Using.resource(readFile(dir, FileLayout.Marker)) { marker =>
+      val bytes = ByteBuffer.allocate(RootBinding.EncodedBytes)
+      if (marker.size() != bytes.capacity()) throw ByteFailure.Binding("malformed file root binding")
+      while (bytes.hasRemaining) {
+        if (marker.read(bytes) <= 0) throw ByteFailure.Binding("short file root binding")
+      }
+      RootBinding.decode(bytes.array())
+    })
+    if (!actual.contains(binding)) throw ByteFailure.Binding("file root marker binding mismatch")
+  }
+
+  def force(relative: Path, directory: Dir, target: ForceTarget): Unit = {
+    confirmPath()
+    val location = path.resolve(relative).normalize()
+    confirmDirectory(location, directory)
+    Using.resource(FileChannel.open(location, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))(disk.force(_, target))
+  }
+  def createDirectory(parent: Path, directory: Dir, name: String): Unit = {
+    confirmPath()
+    val at = path.resolve(parent).normalize()
+    confirmDirectory(at, directory)
+    try Files.createDirectory(at.resolve(name), PosixFilePermissions.asFileAttribute(directoryMode))
+    catch { case _: FileAlreadyExistsException => () }
+  }
+  def install(parent: Path, directory: Dir, temporary: String, destination: String): Unit = {
+    confirmPath()
+    val at = path.resolve(parent).normalize()
+    confirmDirectory(at, directory)
+    regular(directory, temporary)
+    Files.createLink(at.resolve(destination), at.resolve(temporary))
+  }
+  def checkChild(relative: Path, opened: Dir): Unit = confirmDirectory(path.resolve(relative), opened)
+
+  private def reservation(binding: RootBinding): String = ReservationPrefix + HexFormat.of().formatHex(binding.encode)
+  private def names(): Set[String] = Using.resource(dir.newDirectoryStream(dot, LinkOption.NOFOLLOW_LINKS)) { scan =>
+    val found = scan.iterator().asScala.take(MaxRootEntries + 1).map(_.getFileName.toString).toSet
+    if (found.size > MaxRootEntries) throw ByteFailure.Binding("unexpected entries in file root")
+    found
+  }
+  private def requireKnownEntries(found: Set[String], permitted: Set[String]): Unit = {
+    if (!found.subsetOf(permitted + FileLayout.Objects)) throw ByteFailure.Binding("unexpected entries in file root")
+    found.iterator.filterNot(_ == FileLayout.Objects).foreach(name => regular(dir, name))
+    if (found(FileLayout.Objects)) requireDirectory(attributes(dir, Path.of(FileLayout.Objects)))
+  }
+  def checkAdoptable(binding: RootBinding): Unit = {
+    expectPhysical(binding)
+    val namesHere = names()
+    val reserved = reservation(binding)
+    if (namesHere(FileLayout.Marker)) {
+      expectMarker(binding)
+      requireKnownEntries(namesHere, FixedFiles + reserved)
+    } else {
+      if (namesHere(FileLayout.Objects) && !namesHere(reserved))
+        throw ByteFailure.Binding("file root has objects without an adoption reservation")
+      requireKnownEntries(namesHere, Set(FileLayout.ServiceLock, reserved))
+    }
+    if (namesHere(reserved) && namesHere(FileLayout.Objects)) {
+      Using.resource(child(dir, FileLayout.Objects)) { objects =>
+        if (objects.iterator().hasNext) throw ByteFailure.Binding("an unfinished adoption cannot contain objects")
+      }
+    }
+  }
+  def checkServing(binding: RootBinding): Unit = {
+    expectMarker(binding)
+    requireKnownEntries(names(), FixedFiles)
+  }
+  def adopt(binding: RootBinding): Unit = {
+    checkAdoptable(binding)
+    val reserved = reservation(binding)
+    val markerPresent = absent(regular(dir, FileLayout.Marker)).isDefined
+    val encoded = binding.encode
+    if (!markerPresent) {
+      Using.resource(openReservation(dir, reserved)) { marker =>
+        val prefix = reservationPrefix(marker, encoded)
+        force(dot, dir, ForceTarget.Root)
+        disk.point(DiskPoint.ReservationReady)
+        writeAll(marker, ByteBuffer.wrap(encoded, prefix, encoded.length - prefix), disk)
+        disk.force(marker, ForceTarget.Marker)
+      }
+      createDirectory(dot, dir, FileLayout.Objects)
+      Using.resource(child(dir, FileLayout.Objects))(force(Path.of(FileLayout.Objects), _, ForceTarget.Objects))
+      force(dot, dir, ForceTarget.Root)
+      install(dot, dir, reserved, FileLayout.Marker)
+      disk.point(DiskPoint.MarkerLinked)
+    } else {
+      Using.resource(child(dir, FileLayout.Objects))(checkChild(Path.of(FileLayout.Objects), _))
+      absent(Using.resource(readFile(dir, reserved)) { pending =>
+        if (reservationPrefix(pending, encoded) != encoded.length)
+          throw ByteFailure.Binding("incomplete reservation for linked file root marker")
+      })
+    }
+    // The marker must be durable before removing the evidence of unfinished adoption.
+    force(dot, dir, ForceTarget.Root)
+    absent(unlink(dir, reserved))
+    force(dot, dir, ForceTarget.Root)
+  }
+
+  def close(): Unit = dir.close()
+}

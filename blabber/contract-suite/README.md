@@ -130,6 +130,13 @@ The accounts of a world (`ContractAccount`): `first`, `second`, `third` and `adm
 `@types/node` present; the check `blabber-contract-suite` (`nix/tests/blabber-contract-suite.nix`) does that,
 type-checks, and gates the JUnit reports of the two legs.
 
+To run the same real-server cases on MongoDB with a replica set owned by the fixture:
+
+```sh
+nix develop .#chronicle --command python3 nix/tests/with-owned-mongodb.py \
+  bash blabber/contract-suite/tests/run-real.sh --owned-mongodb
+```
+
 Against a real server: on demand, the JVM build, `nix develop .#backend --command bash
 blabber/contract-suite/tests/run-real.sh`; in the flake check `blabber-contract-native`
 (`nix/tests/blabber-contract-native.nix`, a member of `verify-blabber`), the package's native executable on the owned

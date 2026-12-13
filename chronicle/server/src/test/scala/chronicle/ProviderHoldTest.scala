@@ -115,7 +115,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       s.stub.chat=_ => 429
       val id=s.ingest("a")
       s.store.plant(id)(_.copy(waitingSince=Some(since),bulk=Some(true),total=Some(150)))
-      assert(s.worker().onceInLane(ClaimLane.of(0,1)).unsafeRunSync(),"lane 0 takes the sized job")
+      assert(s.worker().onceInLane(ClaimLane.of(0,1,1)).unsafeRunSync(),"lane 0 takes the sized job")
       assertHeld(s.row(id),0,"model-http","Annotation",1)
       val row=s.store.queueRow(id); assertEquals((row.waitingSince,row.bulk,row.total,row.completed),(Some(since),Some(true),None,0))
     }
@@ -124,7 +124,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     scenario(ClaimOrderSetting.Waiting) { s =>
       s.stub.chat=n => if(n==1) 429 else 200
       val id=s.ingest("a",ProviderSources.source((LargeJobs.windows+1)*ProblemPassages.maximumWindowFragments))
-      val w=s.worker(); val fresh=ClaimLane.of(2,1); val lane0=ClaimLane.of(0,1)
+      val w=s.worker(); val fresh=ClaimLane.of(2,1,1); val lane0=ClaimLane.of(0,1,1)
       def total: Option[Int] = s.store.queueRow(id).total
       assert(w.onceInLane(fresh).unsafeRunSync()); assertEquals((s.row(id).state,s.row(id).attempts),("Queued",0),"deferred, refunded")
       assert(total.exists(_>LargeJobs.windows),"sized")
@@ -133,6 +133,77 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       s.due(id)
       assert(w.onceInLane(fresh).unsafeRunSync()); assertEquals(s.row(id).state,"Queued"); assert(total.exists(_>LargeJobs.windows),"sized and deferred again")
       assertEquals(s.stub.chatCalls.get,1,"the deferral calls no model")
+    }
+  }
+  /** The position of the first message that an annotation request holds (64 messages of ProviderSources make a window). */
+  private def firstPosition(body: String): Int = {
+    val content=Wire.parse(body).hcursor.downField("messages").downN(1).get[String]("content").toOption.get
+    Wire.parse(content).hcursor.downField("fragments").downN(0).get[Int]("messagePosition").toOption.get
+  }
+  on(worked*)("Hold rows: with two large lanes, a large job that lane 0 runs and that is refused at its third window is held for every lane: before the hold ends the other large lane's claim takes nothing; after it a class lane sizes and defers the job with its age, and the other large lane takes it by its first step, before two younger sized jobs, while lane 0 is still in its cool-down; the job's next annotation request is that third window's") {
+    scenario(ClaimOrderSetting.Waiting,adjust=c => c.copy(indexing=c.indexing.copy(annotationSessions=4,largeLanes=2))) { s =>
+      import scala.jdk.CollectionConverters.*
+      val windows=LargeJobs.windows+1; val refused=2
+      // Chat: the windows before `refused` are answered and it is refused (the first hold); after the hold it is answered
+      // and the window after it refused, which ends the second attempt without its 98 further windows.
+      s.stub.chat=n => if(n==refused+1 || n==refused+3) 429 else 200
+      val asked=new java.util.concurrent.ConcurrentLinkedQueue[Int]()
+      s.stub.chatReply=body => { asked.add(firstPosition(body)); None }
+      val claims=new java.util.concurrent.ConcurrentLinkedQueue[(Int,Option[UUID])]()
+      val traced=new ForwardingArchive(s.archive) {
+        override def claimInLane(profiles: Set[String],scope: ClaimScope,lease: Int,lane: ClaimLane): ClaimOutcome = {
+          val outcome=super.claimInLane(profiles,scope,lease,lane)
+          claims.add((lane.index,outcome match { case ClaimOutcome.Claimed(claim) => Some(claim.jobId); case _ => None })); outcome
+        }
+      }
+      val id=s.ingest("a",ProviderSources.source(windows*ProblemPassages.maximumWindowFragments))
+      s.store.plant(id)(_.copy(waitingSince=Some(since),bulk=Some(false)))
+      // Lanes 0 and 1 are large, lane 2 prefers bulk work, lane 3 fresh work. A cool-down far longer than the case, given
+      // through the worker's constructor: lane 0, once paused, stays paused to the case's end. Ten minutes (the
+      // coordinator's ruling 6 of unit LL): the case's subject is an order of events, the other large lane has the job
+      // while the lane that ran it is still in its cool-down, and the case never waits for the cool-down's end. With
+      // 60 s here the whole case took 1.3 s in memory, 1.8 s on PostgreSQL, 3.9 s on the MongoDB leg and 27.2 s on
+      // the ClickHouse leg in its lane at a load of about 50: nearly half of the 60 s there, a margin that a loaded
+      // host could have taken alone. No run failed: the value is not made longer to obtain a pass. The production
+      // values of the cool-down are ProviderCoolDownStateTest's and are not touched.
+      val coolDown=Worker.CoolDown(10.minutes,2,10.minutes)
+      val w=workerWith(traced,s.config,s.client,s.log.logger,ModelAdmission.make(s.config.indexing).unsafeRunSync(),coolDown)
+      val otherLarge=new w.Lane(1); val fresh=new w.Lane(3)
+      def total: Option[Int] = s.store.queueRow(id).total
+      w.step(fresh).unsafeRunSync(); assertEquals(total,Some(windows),"a class lane sized the job")
+      val lane0=w.lane(0).start.unsafeRunSync()
+      try {
+        // Lane 0's pause, by the part of its line that tells it apart (`lines` matches a prefix).
+        val paused="indexing lane paused lane=0"
+        // The bound only ends a hung run: lane 0 counts the job and runs it to its refused window.
+        val bound=adapter.caseWait(1.minute,None).fromNow
+        while(s.lines(paused).isEmpty && bound.hasTimeLeft()) Thread.sleep(20)
+        val pausedAt=System.nanoTime()
+        assertEquals(s.lines(paused).size,1,"lane 0 ran the job to its refused window and paused")
+        assertHeld(s.row(id),0,"model-http","Annotation",1); assertEquals(total,None)
+        // The hold is the store's: while it lasts the other large lane's claim, through both of its steps, takes nothing.
+        val before=claims.size
+        w.step(otherLarge).unsafeRunSync()
+        assertEquals(claims.asScala.toList.drop(before),List((1,None)),"the other large lane's claim before the hold's end")
+        assertHeld(s.row(id),0,"model-http","Annotation",1)
+        // Two younger sized jobs wait beside it; then the hold's end comes.
+        val younger=List("b","c").zipWithIndex.map { (owner,i) =>
+          val job=s.ingest(owner); s.store.plant(job)(_.copy(waitingSince=Some(since.plusSeconds(60L*(i+1))),bulk=Some(false),total=Some(150))); job
+        }
+        s.due(id)
+        w.step(fresh).unsafeRunSync()
+        val sized=s.store.queueRow(id)
+        assertEquals((s.row(id).state,s.row(id).attempts,sized.total,sized.waitingSince,sized.bulk),("Queued",0,Some(windows),Some(since),Some(false)),"sized and deferred again by the class lane, its age and class kept")
+        assertEquals(s.stub.chatCalls.get,refused+1,"no model call since the refusal")
+        w.step(otherLarge).unsafeRunSync()
+        val taken=System.nanoTime()
+        assertEquals(s.lines(s"job claimed jobId=$id").map(_.split(' ').filter(f => f.startsWith("lane=") || f.startsWith("step=")).mkString(" ")),
+          List("lane=3 step=Preferred","lane=0 step=Preferred","lane=3 step=Preferred","lane=1 step=Preferred"),"a class lane sizes it, lane 0 runs it, a class lane sizes it again, lane 1 takes it")
+        assertEquals(claims.asScala.toList.filter(_._1==0),List((0,Some(id))),"lane 0 made no claim after the one that was refused")
+        assert((taken-pausedAt).nanos<coolDown.delay(1),s"lane 1 took the job ${(taken-pausedAt).nanos.toMillis} ms into lane 0's pause of ${coolDown.delay(1)}")
+        assertEquals(asked.asScala.toList,List(0,1,refused).map(_*ProblemPassages.maximumWindowFragments),"the answered annotation requests: the two windows before the refusal, then the refused window, not the job's first again")
+        assertEquals(younger.map(job => (s.row(job).state,s.row(job).attempts,s.store.queueRow(job).total)),List.fill(2)(("Queued",0,Some(150))),"the younger sized jobs wait")
+      } finally lane0.cancel.unsafeRunSync()
     }
   }
   // A job's place in its claim order (JobClaims): today's asks the owners in the order of their ids, the waiting order takes
@@ -448,7 +519,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     val row=s.store.queueRow(id); assert(row.bulk.contains(false) && row.waitingSince.exists(_.isAfter(since)),row.toString)
     assert(s.claim(s.worker())); assertEquals(s.row(id).state,"Complete")
   }}
-  on(worked++List(StorePart.Accounts)*)("Retry: \"retry failed\" retries a job Failed with a provider code and leaves a held job held") { scenario() { s =>
+  on(worked++List(StorePart.Accounts,StorePart.BulkRetry)*)("Retry: \"retry failed\" retries a job Failed with a provider code and leaves a held job held") { scenario() { s =>
     s.stub.chat=_ => 429
     val held=s.ingest("a"); assert(s.claim(s.worker())); val lease=s.store.job(held).until
     // The owner's other job at its last attempt, failed with a provider code through the port: its claims pass the held job by.

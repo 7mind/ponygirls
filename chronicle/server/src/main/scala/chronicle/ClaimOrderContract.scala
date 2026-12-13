@@ -5,18 +5,20 @@ import java.util.UUID
 
 /** The claim order a deployment runs (indexing-claim-order spec, `indexing.claimOrder`): `SourceId` is the order of
   * fe4f69f7 (owner, then source id, the large-job permit taken per iteration); `Waiting` orders candidates by
-  * `ch_jobs.waiting_since` within the lanes of their class (`bulkLanes` lanes prefer bulk work, lane 0 runs sized jobs).
+  * `ch_jobs.waiting_since` within the lanes of their class (`largeLanes` lanes run sized jobs, `bulkLanes` lanes prefer
+  * bulk work).
   * Whatever the mode, every write path maintains `waiting_since` and `bulk` (Jobs.successorOrder, Jobs.retry,
   * RetryFailedJobs, MassRetry, ReindexCohort): switching the mode never needs a reseed. */
 enum ClaimOrderMode {
   case SourceId
-  case Waiting(bulkLanes: Int)
+  case Waiting(largeLanes: Int,bulkLanes: Int)
 }
 object ClaimOrderMode {
-  /** The configured mode: `indexing.claimOrder` with `indexing.bulkLanes` (validated at start, IndexingCapacity.validate). */
+  /** The configured mode: `indexing.claimOrder` with `indexing.largeLanes` and `indexing.bulkLanes` (validated at start,
+    * IndexingCapacity.validate). */
   def of(config: Config): ClaimOrderMode = config.indexing.claimOrder match {
     case ClaimOrderSetting.SourceId => ClaimOrderMode.SourceId
-    case ClaimOrderSetting.Waiting => ClaimOrderMode.Waiting(config.indexing.bulkLanes)
+    case ClaimOrderSetting.Waiting => ClaimOrderMode.Waiting(config.indexing.largeLanes,config.indexing.bulkLanes)
   }
 }
 /** Which selection step of its lane a claim was taken by: the lane's preferred class, the other class (borrowed while the

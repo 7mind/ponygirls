@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.{ArchiveLifecycle, ClaimOrderReseed, IndexCheckpoints, JobClaims, SessionArchive}
-import ponygirls.mongodb.{ReadUnit, WriteUnit}
+import ponygirls.mongodb.WriteUnit
 
 /** Jobs (`StorePart.Jobs`): [[JobClaims]] and [[IndexCheckpoints]] whole, with the annotation ledger; of
   * [[SessionArchive]] the operations of a claimed job (`defer`, `renew`, `authorizeModelDispatch`, `progress`) and
@@ -18,19 +18,11 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   * ([[FailureRecords]]) and the queue's part of a start and of the renewal of the claim order ([[QueueStart]]). The
   * annotation ledger with the accepted work is [[CheckpointPorts]]. Both judge a claim by its authority
   * ([[Authority]], [[ClaimUnits]]). The rest of the storage names four things of the concern: this trait,
-  * [[startJobs]] with [[JobStart]], [[JobPorts.collections]] and [[JobLimits]]. */
+  * [[startJobs]], [[JobPorts.collections]] and [[JobLimits]]. */
 private[mongodb] trait JobPorts extends JobClaims with SessionArchive with ArchiveLifecycle with StorageUnits with ClaimUnits with ClaimPorts with ClaimOperations with FailureRecords
   with CheckpointPorts {
-  /** The jobs' step of a start's first phase, inside the phase's unit (`ArchiveLifecycle`, ''The first phase''): the
-    * unfinished jobs of revisions older than their source's head end superseded, whatever their lease; every
-    * unfinished job that lacks a time since which it waits, or a class, is given the missing one, from the unit's one
-    * time; the partial answers kept for the jobs that ended superseded are removed.
-    *
-    * The step is decided here, of the unit's state and before the phase has written anything, and it is written by
-    * the phase, once the phase has admitted everything that its unit writes ([[UnitBounds.admit]]): it answers what
-    * it would write, counted, the number of jobs whose claim-order values it fills, and its writes ([[JobStart]],
-    * [[QueueStart.start]]). */
-  private[mongodb] def startJobs(unit: ReadUnit): JobStart = QueueStart.start(unit, limits.jobs.checkpoints)
+  /** Repair obsolete unfinished jobs and fill missing claim-order values, in bounded units after installation. */
+  private[mongodb] def startJobs(at: java.time.Instant): Int = QueueStart.start(this, at)
 
   /** One unit ([[QueueStart.reseed]]); beyond the bounds of a unit it is refused before it writes. */
   def reseedClaimOrder(): ClaimOrderReseed = writing(QueueStart.reseed(_, limits.unit))
@@ -39,15 +31,6 @@ private[mongodb] object JobPorts {
   /** The collections of the concern, which a start makes with their indexes ([[Catalogue]]): the jobs
     * ([[JobDocs.collection]]), and those of the ledger and of accepted work ([[CheckpointPorts.collections]]). */
   val collections: Vector[Collection] = JobDocs.collection +: CheckpointPorts.collections
-}
-
-/** What the jobs' step of a start decided ([[JobPorts.startJobs]]): the documents and the index entries that its
-  * writes hold ([[UnitBounds]]), the number of jobs whose claim-order values it fills, and the writes themselves,
-  * which the first phase runs in its unit once it has admitted the unit whole. */
-private[mongodb] final case class JobStart(documents: Long, indexEntries: Long, filled: Int, write: WriteUnit => Unit)
-private[mongodb] object JobStart {
-  /** The step on a store without unfinished jobs. */
-  val none: JobStart = JobStart(0L, 0L, 0, _ => ())
 }
 
 /** What a unit is about to write of jobs, decided of the unit's state before the unit's first write: the documents

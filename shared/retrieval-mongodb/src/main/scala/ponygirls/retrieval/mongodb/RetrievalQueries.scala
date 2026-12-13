@@ -1,18 +1,7 @@
 package ponygirls.retrieval.mongodb
 
-import org.bson.{BsonDocument, BsonNull, BsonValue}
+import org.bson.{BsonBinary, BsonDocument, BsonNull, BsonValue}
 import ponygirls.mongodb.Doc
-
-/** The scope of a query as the statements take it: its principals, its filters as elements of a source's `attributes`
-  * ([[SourceDoc.attribute]]) and its time ([[Moment.code]]). */
-private[mongodb] final case class Scope(principals: Vector[String], filters: Vector[String], includeArchived: Boolean, now: String) {
-  private val labels = principals.toSet
-  /** Whether the source is in the scope: eligible, not archived unless the query includes archived sources, not
-    * expired at the query's time, with a principal of the query in its audience and an attribute equal to each
-    * filter. What [[RetrievalQueries.scope]] asks of the server, for one document that was read. */
-  def holds(source: SourceDoc): Boolean =
-    source.eligible && (includeArchived || !source.archived) && source.expires.forall(_ > now) && source.audience.exists(labels) && filters.forall(source.attributes.contains)
-}
 
 /** Which sets of owners allow indexing, at the state of one unit: the accounts whose preference documents decide
   * against the service's default, read once for a call that asks about many sources. */
@@ -23,19 +12,31 @@ private[mongodb] enum Allowance {
   case Unless(refusing: Vector[String])
   /** The service's default refuses: a set is allowed when it has an owner and every one of them is of `allowing`. */
   case Only(allowing: Vector[String])
+  private lazy val marked: Set[String] = this match {
+    case Everyone => Set.empty
+    case Unless(refusing) => refusing.toSet
+    case Only(allowing) => allowing.toSet
+  }
+  /** Reserve space for two copies in pending, the explicit set, predicate operands and the ranking pipeline. */
+  def embedded: Boolean = marked.iterator.map(key => Encoded.utf8(key).toLong + Allowance.EntryOverhead).sum <= Allowance.CommandBytes
   def allows(owners: Vector[String]): Boolean = this match {
     case Everyone => true
-    case Unless(refusing) => owners.nonEmpty && !owners.exists(refusing.contains)
-    case Only(allowing) => owners.nonEmpty && owners.forall(allowing.contains)
+    case Unless(_) => owners.nonEmpty && !owners.exists(marked)
+    case Only(_) => owners.nonEmpty && owners.forall(marked)
   }
+
+}
+
+private[mongodb] object Allowance {
+  private val EntryOverhead = 16
+  private val CommandBytes = 256L * 1024
 }
 
 /** The filters and pipelines of the index's statements over one namespace (`ns`: its key).
   *
-  * Every statement that selects sources begins with the namespace and reads the collection through one of its two
-  * indexes: `audience` for a scope, `queue` for a claim. A page of chunks or of vectors is read by its `_id` alone,
-  * which a stage computes from the source's document ([[chunkPages]], [[vectorPages]]). Scope and the owners'
-  * preferences are in the first stage of each statement, before any candidate is taken, counted or limited.
+  * Source queries begin with the namespace: principal queries can use `audience`, and claims use `queue`.
+  * A page of chunks or vectors is read by its `_id`, which a stage computes from the source
+  * ([[chunkPages]], [[vectorPages]]). Scope and indexing consent precede all ranking and counting.
   *
   * A filter is a list of clauses, joined by `$and` where it is sent: no two clauses share a document, so none can
   * replace another's operator. */
@@ -50,11 +51,6 @@ private[mongodb] final class RetrievalQueries(ns: String) {
 
   /** No expiry, or one after `now`: both are [[Moment.code]]s, which order as their numbers do. */
   def unexpired(now: String): BsonDocument = any(Doc("expires" -> BsonNull.VALUE), Doc("expires" -> Doc("$gt" -> Doc.text(now))))
-  /** The sources in a query's scope ([[Scope.holds]]). */
-  def scope(scope: Scope): Vector[BsonDocument] =
-    Vector(namespace, Doc("eligible" -> Doc.flag(true))) ++ Option.when(!scope.includeArchived)(Doc("archived" -> Doc.flag(false))) ++
-      Vector(Doc("audience" -> Doc("$in" -> Doc.texts(scope.principals)))) ++ Option.when(scope.filters.nonEmpty)(Doc("attributes" -> Doc("$all" -> Doc.texts(scope.filters)))) :+
-      unexpired(scope.now)
   /** The owners under `field` allow indexing ([[Allowance.allows]]): there is one, and each of them allows. */
   def allowed(field: String, allowance: Allowance): Vector[BsonDocument] = allowance match {
     case Allowance.Everyone => Vector.empty
@@ -67,8 +63,8 @@ private[mongodb] final class RetrievalQueries(ns: String) {
   val current: BsonDocument = Doc("$expr" -> op("$eq", Doc.text("$pub.version"), Doc.text("$version")))
   /** The sources in scope, allowed by their owners, whose head has no publication of its own version that `served`
     * would read: a semantic query's `pending`. */
-  def pending(scope: Scope, profile: String, allowance: Allowance): BsonDocument =
-    all(this.scope(scope) ++ allowed("owners", allowance) :+ Doc("$nor" -> Doc.array(List(all(served(profile, allowance) :+ current)))))
+  def pending(profile: String, allowance: Allowance): BsonDocument =
+    all(allowed("owners", allowance) :+ Doc("$nor" -> Doc.array(List(all(served(profile, allowance) :+ current)))))
 
   /** The jobs of `profile`'s queue that a claim may take, by the documents of their sources: not expired at `expiry`
     * (the caller's clock), allowed by their owners, and due. A queued job is due when its earliest retry is not after
@@ -94,18 +90,6 @@ private[mongodb] final class RetrievalQueries(ns: String) {
   private val vectorPages: BsonValue = Doc("$map" -> Doc(
     "input" -> op("$range", Doc.int(0), Doc.text("$pub.chunks.count"), Doc.int(MongoRetrieval.PageVectors)),
     "in" -> op("$concat", Doc.text("$pub.job"), Doc.text("/"), Doc("$toString" -> Doc.text("$$this")))))
-  /** The pieces of the joined pages of chunks, one a document, with what a match by words reads of each. */
-  private val pieces: List[BsonDocument] = List(
-    Doc("$project" -> Doc("_id" -> Doc.int(0), "pieces.n" -> Doc.int(1), "pieces.words" -> Doc.int(1), "pieces.counts" -> Doc.int(1))),
-    Doc("$unwind" -> Doc.text("$pieces")))
-  /** The score of a piece by words: how many of its words are words of the text, which it holds each. */
-  private def score(words: Vector[String]): BsonValue = Doc("$sum" -> Doc("$map" -> Doc(
-    "input" -> Doc.texts(words),
-    "in" -> op("$arrayElemAt", Doc.text("$pieces.counts"), op("$indexOfArray", Doc.text("$pieces.words"), Doc.text("$$this"))))))
-  /** The pieces that hold every word of `words`, each with its ordinal and its score. */
-  private def holding(words: Vector[String]): List[BsonDocument] = pieces ++ List(
-    Doc("$match" -> Doc("pieces.words" -> Doc("$all" -> Doc.texts(words)))),
-    Doc("$project" -> Doc("n" -> Doc.text("$pieces.n"), "score" -> score(words))))
   /** The cosine distance of a stored vector from `vector`, as the in-memory index computes it: one less the
     * similarity, which is cut to -1 and 1. */
   private def distance(vector: Array[Float]): BsonValue =
@@ -123,71 +107,59 @@ private[mongodb] final class RetrievalQueries(ns: String) {
   private def limit(count: Int): BsonDocument = Doc("$limit" -> Doc.int(count))
   private def unwind(field: String): BsonDocument = Doc("$unwind" -> Doc.text(field))
 
-  /** A query by words: of the sources `filter` selects, those with a chunk of `head` (`indexed` or `head`) that holds
-    * every word of `words`, each by its best chunk (the most words of the text; among equals the first of the
-    * source), ordered by score, then source. One answer: `total` counts every such source, `page` is the hits from
-    * `offset` on, at most `count`. */
-  def lexical(filter: BsonDocument, head: String, words: Vector[String], offset: Int, count: Int): Seq[BsonDocument] = Seq(
-    Doc("$match" -> filter),
-    set("pages", chunkPages(head)),
-    lookup(MongoRetrieval.Chunks, "pages", "best", None, holding(words) ++ List(sort("score" -> -1, "n" -> 1), limit(1))),
-    unwind("$best"),
-    keep(LexicalHit(head)),
-    Doc("$facet" -> Doc(
-      "total" -> Doc.array(List(Doc("$count" -> Doc.text("n")))),
-      "page" -> Doc.array(List(sort("best.score" -> -1, "_id" -> 1), Doc("$skip" -> Doc.int(offset)), limit(count))))))
-  /** What a hit by words takes of its source's document: the head's version and id, and the chunks that were read. */
-  def lexicalHit(head: String): BsonDocument = Doc(LexicalHit(head).filterNot(_ == "best").map(_ -> Doc.int(1))*)
-
-  /** The number of the page that holds the words of the chunk `n` (a path) among the pages `starts` begin (a path):
-    * the first that begins with it, or else the last that begins before it. */
-  private def pageOf(starts: String, n: String): BsonValue = Doc("$let" -> Doc(
-    "vars" -> Doc("first" -> op("$indexOfArray", Doc.text(starts), Doc.text(n))),
-    "in" -> op("$cond", op("$gte", Doc.text("$$first"), Doc.int(0)), Doc.text("$$first"),
-      op("$subtract", Doc("$size" -> Doc("$filter" -> Doc("input" -> Doc.text(starts), "cond" -> op("$lt", Doc.text("$$this"), Doc.text(n))))), Doc.int(1)))))
-
-  /** The semantic leg: of the sources `filter` selects (those in scope with a publication the query may read), each
-    * by its nearest chunk (among equals the first of the source), the nearest `window` in the order of their
-    * distances, then of their sources. With `words`, each candidate also carries the score by words of that chunk:
-    * 0 unless it holds every one of them. */
-  def nearest(filter: BsonDocument, vector: Array[Float], window: Int, words: Vector[String]): Seq[BsonDocument] = {
-    val scored = if (words.isEmpty) Nil else List(
-      set("page", op("$concat", Doc.text("$pub.chunks.id"), Doc.text("/"), Doc("$toString" -> pageOf("$pub.chunks.starts", "$best.n")))),
-      lookup(MongoRetrieval.Chunks, "page", "lexical", Some("n" -> "$best.n"), pieces ++ List(
-        Doc("$match" -> Doc("$expr" -> op("$eq", Doc.text("$pieces.n"), Doc.text("$$n")), "pieces.words" -> Exists)),
-        Doc("$project" -> Doc("score" -> op("$cond", op("$setIsSubset", Doc.texts(words), Doc.text("$pieces.words")), score(words), Doc.int(0)))))))
-    Seq(
-      Doc("$match" -> filter),
-      set("pages", vectorPages),
-      lookup(MongoRetrieval.Vectors, "pages", "best", None, List(
-        unwind("$held"),
-        Doc("$project" -> Doc("_id" -> Doc.int(0), "n" -> Doc.text("$held.n"), "d" -> distance(vector))),
-        sort("d" -> 1, "n" -> 1), limit(1))),
-      unwind("$best"),
-      sort("best.d" -> 1, "_id" -> 1), limit(window)) ++ scored :+ keep(Published ++ Seq("best", "lexical"))
+  /** Candidate identities only. For split keys, intersect each slice with the query's keys before collecting the
+    * union by ordinal. No negative predicate or final rank ever uses these digests. */
+  def wordCandidates(scope: Seq[BsonDocument], head: String, clauses: Vector[Vector[BsonBinary]], maximum: Int): Seq[BsonDocument] = {
+    val keyField = s"pieces.${LexicalPages.KeysField}"
+    val ordinal = "pieces.n"
+    val selected = if (clauses.isEmpty || clauses.exists(_.isEmpty)) List(
+      Doc("$match" -> Doc("pieces.id" -> Exists)), Doc("$project" -> Doc("_id" -> Doc.int(0), "n" -> Doc.text(s"$$$ordinal"))))
+    else {
+      val needles = Doc.array(clauses.flatten.distinct)
+      val withKeys = Doc("$match" -> Doc(keyField -> Doc("$in" -> needles)))
+      val required = any(clauses.map(keys => Doc("keys" -> Doc("$all" -> Doc.array(keys))))*)
+      List(withKeys,
+        Doc("$project" -> Doc("n" -> Doc.text(s"$$$ordinal"), "key" -> op("$setIntersection", Doc.text(s"$$$keyField"), needles))),
+        unwind("$key"),
+        Doc("$group" -> Doc("_id" -> Doc.text("$n"), "keys" -> Doc("$addToSet" -> Doc.text("$key")))),
+        Doc("$match" -> required), Doc("$project" -> Doc("_id" -> Doc.int(0), "n" -> Doc.text("$_id"))))
+    }
+    val pageCandidates = List(keep(Seq(ordinal, if (clauses.isEmpty || clauses.exists(_.isEmpty)) "pieces.id" else keyField)), unwind("$pieces")) ++
+      selected :+ limit(maximum)
+    scope ++ Seq(
+      set("pages", chunkPages(head)),
+      keep(Seq("pages")),
+      lookup(MongoRetrieval.Chunks, "pages", "found", None, pageCandidates),
+      Doc("$match" -> Doc("found.0" -> Exists)), limit(maximum), Doc("$project" -> Doc("ordinals" -> Doc.text("$found.n"))))
   }
 
-  /** The lexical leg of a hybrid query: of the publications `filter` selects, the chunks that hold every word of
-    * `words`, the best `window` by score, then source, then place in the source, each with its distance from
-    * `vector`. */
-  def matching(filter: BsonDocument, vector: Array[Float], window: Int, words: Vector[String]): Seq[BsonDocument] = Seq(
-    Doc("$match" -> filter),
-    set("pages", chunkPages("pub.chunks")),
-    lookup(MongoRetrieval.Chunks, "pages", "found", None, holding(words) ++ List(sort("score" -> -1, "n" -> 1), limit(window))),
-    unwind("$found"),
-    sort("found.score" -> -1, "_id" -> 1, "found.n" -> 1), limit(window),
-    set("page", op("$concat", Doc.text("$pub.job"), Doc.text("/"),
-      Doc("$toString" -> op("$subtract", Doc.text("$found.n"), op("$mod", Doc.text("$found.n"), Doc.int(MongoRetrieval.PageVectors)))))),
-    lookup(MongoRetrieval.Vectors, "page", "vector", Some("n" -> "$found.n"), List(
+  /** The nearest sources, each by its nearest chunk, with ties by source key and ordinal. */
+  def nearest(scope: Seq[BsonDocument], vector: Array[Float]): Seq[BsonDocument] = scope ++ Seq(
+    set("pages", vectorPages),
+    lookup(MongoRetrieval.Vectors, "pages", "best", None, List(
       unwind("$held"),
-      Doc("$match" -> Doc("$expr" -> op("$eq", Doc.text("$held.n"), Doc.text("$$n")))),
-      Doc("$project" -> Doc("_id" -> Doc.int(0), "d" -> distance(vector))))),
-    keep(Published ++ Seq("found", "vector")))
+      Doc("$project" -> Doc("_id" -> Doc.int(0), "n" -> Doc.text("$held.n"), "d" -> distance(vector))),
+      sort("d" -> 1, "n" -> 1), limit(1))),
+    unwind("$best"),
+    keep(Seq("best")))
 
-  /** The pieces of the pages `pages` whose ordinals are among `ordinals`: the chunks of a page of hits. */
-  def piecesOf(pages: Iterable[String], ordinals: Iterable[Int]): Seq[BsonDocument] = Seq(
-    Doc("$match" -> keyed(pages)),
-    Doc("$project" -> Doc("pieces" -> Doc("$filter" -> Doc("input" -> Doc.text("$pieces"), "cond" -> op("$in", Doc.text("$$this.n"), Doc.array(ordinals.map(Doc.int))))))))
+  def nearestWindow(rows: Seq[BsonDocument], window: Int): Seq[BsonDocument] = rows ++ Seq(sort("best.d" -> 1, "_id" -> 1), limit(window))
+  /** The distances of word-window candidates use the same cosine as the nearest leg. */
+  def distances(pages: Iterable[String], ordinals: Iterable[Int], vector: Array[Float]): Seq[BsonDocument] = Seq(
+    Doc("$match" -> keyed(pages)), unwind("$held"),
+    Doc("$match" -> Doc("held.n" -> Doc("$in" -> Doc.array(ordinals.map(Doc.int))))),
+    Doc("$project" -> Doc("n" -> Doc.text("$held.n"), "d" -> distance(vector))))
+
+  /** The pieces of the pages whose ordinals are asked for, without the keys and the payload not needed here. */
+  def piecesOf(pages: Vector[(String, Vector[Int])], analysis: Boolean): Seq[BsonDocument] = {
+    val fields = if (analysis) Seq("n", LexicalPages.Analysis)
+      else Seq("n", "id", "text", "field", "pointer", "start", "end", "explicit", LexicalPages.Segments)
+    val wanted = Doc("$switch" -> Doc("branches" -> Doc.array(pages.map { (id, ordinals) =>
+      Doc("case" -> op("$eq", Doc.text("$_id"), Doc.text(id)), "then" -> Doc.array(ordinals.map(Doc.int)))
+    }), "default" -> Doc.array(Vector.empty)))
+    Seq(Doc("$match" -> keyed(pages.map(_._1))), keep(fields.map("pieces." + _)),
+      Doc("$project" -> Doc("pieces" -> Doc("$filter" -> Doc("input" -> Doc.text("$pieces"), "cond" -> op("$in", Doc.text("$$this.n"), wanted))))))
+  }
   /** How many vectors the pages `pages` hold together. */
   def heldIn(pages: Iterable[String]): Seq[BsonDocument] = Seq(
     Doc("$match" -> keyed(pages)),
@@ -212,9 +184,4 @@ private[mongodb] object RetrievalQueries {
   private val Exists: BsonValue = Doc("$exists" -> Doc.flag(true))
   /** An operator of an expression over its arguments. */
   private def op(name: String, arguments: BsonValue*): BsonDocument = Doc(name -> Doc.array(arguments))
-  /** What the page of a query by words keeps of a source's document, and of its best chunk: the version, the head's
-    * id, and the chunks that were read (`head`, a path of the document: the head's own, or `indexed`). */
-  private def LexicalHit(head: String): Seq[String] = Seq("version", "best") ++ (if (head == "head") Seq("head") else Seq("head.id", head))
-  /** What a candidate of a semantic or hybrid query keeps of its source's publication. */
-  private val Published: Seq[String] = Seq("pub.id", "pub.version", "pub.space", "pub.chunks")
 }

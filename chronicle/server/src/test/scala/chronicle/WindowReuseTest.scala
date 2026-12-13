@@ -105,7 +105,7 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(read(store,first.sessionId),content)
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("a confirmed rebuild's run takes no other run's work: it asks the models for every window, also across its own resume; a retry of its Complete job asks the annotation model for none and embeds every piece again") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.OwnerRebuild)("a confirmed rebuild's run takes no other run's work: it asks the models for every window, also across its own resume; a retry of its Complete job asks the annotation model for none and embeds every piece again") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     val receipt=archive.ingest("a",request(messages(0,202)))
@@ -146,7 +146,7 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
   }}
 
   for(published <- List(true,false))
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)(s"two runs hold different outputs for one window input: ${if(published) "the published generation's is taken first, before a newer revision's" else "where neither run published, the newest revision's is taken"}") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.OwnerRebuild)(s"two runs hold different outputs for one window input: ${if(published) "the published generation's is taken first, before a newer revision's" else "where neither run published, the newest revision's is taken"}") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("first"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     // Revision 1 (windows of 64 and 6 messages): its run accepts window 0 as "first", and publishes or fails at its first

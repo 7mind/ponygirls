@@ -21,14 +21,17 @@ class MongoPurgeTest extends PurgeTest with OnMongo {
 }
 class MongoProjectedAgainTest extends ProjectedAgainTest with OnMongo
 class MongoIndexingPreferenceGateTest extends IndexingPreferenceGateTest with OnMongo {
+  protected def chunksPerCandidate: Int = 4
   /** What an index without account control reads by words: for each source the chunks that were indexed, which for a
     * parked head are those of the head before it. */
   protected def indexedBodies(namespace: String): Option[List[String]] = Some(mongo.sources(namespace).toList.flatMap((_, source) => source.indexed.toList.flatMap(mongo.bodies)))
 }
 class MongoAuthorizedCandidateTest extends AuthorizedCandidateTest with OnMongo {
+  protected def chunksPerCandidate: Int = 4
   protected def parkedHeads(namespace: String): Option[Set[String]] = Some(mongo.sources(namespace).collect { case (id, source) if source.parked => id }.toSet)
 }
 class MongoSemanticWindowTest extends SemanticWindowTest with OnMongo {
+  protected def chunksPerCandidate: Int = 4
   // The index ranks through the port only: its semantic leg is the exact scan, which the case states by itself.
   protected def ranking(f: IndexFixture, vector: List[Double]): Option[List[String]] = None
 }

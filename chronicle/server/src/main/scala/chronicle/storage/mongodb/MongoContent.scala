@@ -31,6 +31,7 @@ private[mongodb] final case class Written(collection: Collection, document: Bson
   * @param position the first position that `content` writes, and `raw` the first byte of each raw file that it
   *                 writes: the head's counts when the revision extends its head, else the start of everything */
 private[mongodb] final case class CutRevision(revision: StoredRevision, epoch: ContentEpoch, position: Int, raw: List[Long], content: () => Iterator[Written])
+private[mongodb] final case class IngestCut(native: CutRevision, transcript: () => Iterator[Written], deltas: () => Iterator[Array[Byte]])
 
 /** How a revision's content is laid out and cut into the documents that hold it.
   *
@@ -96,11 +97,14 @@ private[mongodb] object Cut {
   /** The last point at or before `at` at which the UTF-8 text `bytes` may be cut: its end, or before a byte that
     * begins a scalar. */
   private def boundary(bytes: Array[Byte], at: Int): Int = { var point = at; while (point < bytes.length && (bytes(point) & 0xC0) == 0x80) point -= 1; point }
+  /** The product read charge for one message, including the port's result wrapper. */
+  def messageCost(value: Json): Long = ReadBudget.bytes(Json.obj("value" -> value))
+
   /** The head of the stored message `message` at `position`, and the pieces of its text. */
   def message(position: Int, message: Message, limits: ContentLimits): (StoredHead, Vector[StoredPiece]) = {
     val bytes = message.text.getBytes(UTF_8)
     val idCost = Math.toIntExact(ReadBudget.bytes(Json.fromString(message.id)))
-    val head = StoredHead(position, message.id, message.role, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
+    val head = StoredHead(position, message.id, message.role, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, messageCost(Wire.encode(Message.codecJson, message)),
       bytes.length.toLong, limits.pieceBytes, idCost, Math.toIntExact(ReadBudget.bytes(Json.fromString(message.role))))
     val octets = (0L until bytes.length.toLong by limits.pieceBytes.toLong).map(from => new String(bytes, from.toInt, math.min(limits.pieceBytes.toLong, bytes.length - from).toInt, ISO_8859_1)).toVector
     val fold = TextFold.fold(message.text).getBytes(UTF_8)
@@ -115,10 +119,6 @@ private[mongodb] object Cut {
     val pieces = octets.zipAll(slices.result(), "", "").zipWithIndex.map { case ((held, slice), number) => StoredPiece(position, number, held, slice, idCost) }
     head -> pieces
   }
-  /** The strides of the file at `file` from its byte `from` on, which are `bytes`. */
-  def strides(file: Int, from: Long, bytes: Array[Byte], limits: ContentLimits): Iterator[StoredStride] =
-    (0L until bytes.length.toLong by limits.rawBytes.toLong).iterator.map(at => StoredStride(file, from + at, java.util.Arrays.copyOfRange(bytes, at.toInt, math.min(bytes.length.toLong, at + limits.rawBytes).toInt)))
-
   private def written(collection: Collection, document: BsonDocument): Written = Written(collection, document, ContentRows.size(document))
   private def tooLarge(state: String, what: String, bytes: Long): Nothing = throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(state),
     new IllegalArgumentException(s"$what would measure $bytes bytes, and one document of this store holds ${MongoStore.DocumentBytes} at the most"))
@@ -127,7 +127,10 @@ private[mongodb] object Cut {
     * the head it was decided against (None: the source's first revision), with the content that it adds. Nothing is
     * read and nothing is written. A request whose revision's document, or one of whose heads, would not fit one
     * document is refused here ([[RevisionRow]], [[MessageRow]]), before anything of it is cut. */
-  def revision(source: UUID, number: Int, head: Option[HeadLayout], snapshot: IngestRequest, limits: ContentLimits): CutRevision = {
+  def revision(source: UUID, number: Int, head: Option[HeadLayout], snapshot: IngestRequest, limits: ContentLimits): CutRevision =
+    separated(source, number, head, snapshot, limits).native
+
+  def separated(source: UUID, number: Int, head: Option[HeadLayout], snapshot: IngestRequest, limits: ContentLimits): IngestCut = {
     val extension = head.flatMap(known => extendedFrom(known, snapshot).map(known -> _))
     val extended = extension.map(_._1)
     val epoch = extended.fold(ContentEpoch(source, number))(_.extent.epoch)
@@ -149,18 +152,17 @@ private[mongodb] object Cut {
       }
     }
     val raw = extension.fold(snapshot.files.map(_ => 0L))(known => List(known._1.files.head.bytes))
-    def content(): Iterator[Written] = {
-      val messages = delta.iterator.zipWithIndex.flatMap { (message, index) =>
-        val (head, pieces) = this.message(position + index, message, limits)
-        Iterator.single(written(Heads.collection, Heads.document(epoch, head))) ++ pieces.iterator.map(piece => written(Pieces.collection, Pieces.document(epoch, piece)))
-      }
-      val strides = snapshot.files.iterator.zipWithIndex.flatMap { (file, index) =>
-        val added = extension.fold(file.content)(known => file.content.substring(known._2)).getBytes(UTF_8)
-        this.strides(index, raw(index), added, limits).map(stride => written(RawStrides.collection, RawStrides.document(epoch, stride)))
-      }
-      messages ++ strides
+    def transcript(): Iterator[Written] = delta.iterator.zipWithIndex.flatMap { (message, index) =>
+      val (head, pieces) = this.message(position + index, message, limits)
+      Iterator.single(written(Heads.collection, Heads.document(epoch, head))) ++ pieces.iterator.map(piece => written(Pieces.collection, Pieces.document(epoch, piece)))
     }
-    CutRevision(stored, epoch, position, raw, () => content())
+    def deltas(): Iterator[Array[Byte]] = snapshot.files.iterator.map { file =>
+      extension.fold(file.content)(known => file.content.substring(known._2)).getBytes(UTF_8)
+    }
+    def content(): Iterator[Written] = transcript() ++ deltas().zipWithIndex.flatMap { (added, index) =>
+      MongoFilePlacement.Native.writes(epoch, index, raw(index), added, limits.rawBytes)
+    }
+    IngestCut(CutRevision(stored, epoch, position, raw, () => content()), () => transcript(), () => deltas())
   }
 }
 
@@ -227,10 +229,20 @@ private[mongodb] object Content {
   /** The messages of the revision at the positions from `from` to below `until` (within its count), in their order,
     * each with the numbers that a read charges and cuts by: one statement over a range of keys, which answers nothing
     * of a message's content. `projection` when the store does not hold exactly these positions. */
-  def sizes(unit: ReadUnit, extent: RevisionExtent, from: Int, until: Int, within: Option[FiniteDuration]): Vector[SizedMessage] = {
+  def sizes(unit: ReadUnit, extent: RevisionExtent, from: Int, until: Int, within: Option[FiniteDuration]): Vector[SizedMessage] =
+    readSizes(unit, extent, from, until, within, None)
+
+  def archiveSizes(unit: ReadUnit, extent: RevisionExtent, from: Int, until: Int, inspect: Long => Unit): Vector[SizedMessage] =
+    readSizes(unit, extent, from, until, None, Some(inspect))
+
+  private def readSizes(unit: ReadUnit, extent: RevisionExtent, from: Int, until: Int, within: Option[FiniteDuration],
+    inspect: Option[Long => Unit]): Vector[SizedMessage] = {
     require(from >= 0 && from <= until && until <= extent.messages, "the positions of a revision's messages are below its count")
     val found = if (from == until) Vector.empty else
-      Heads.collection.in(unit).all(ContentRows.bounded(Query(Heads.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(sizeFields), within)).map(sized)
+      Heads.collection.in(unit).all(ContentRows.bounded(Query(Heads.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(sizeFields), within)).map { row =>
+        inspect.foreach(_(ContentRows.size(row)))
+        sized(row)
+      }
     if (found.map(_.position) != (from until until).toVector) missing
     found
   }
@@ -239,27 +251,61 @@ private[mongodb] object Content {
     * their octets and not their folds. `projection` when the store does not hold exactly these heads, or the pieces
     * of a message do not hold exactly the bytes that its head states; `stored-row` when those bytes are no UTF-8
     * ([[decoded]]). */
-  def values(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration]): Vector[Message] = if (messages.isEmpty) Vector.empty else {
+  def values(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration]): Vector[Message] =
+    readValues(unit, extent, messages, within, None)
+
+  /** A transfer admits the aggregate sizes before reconstructing and checks the independent head identity. */
+  def archiveValues(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], inspect: Long => Unit,
+    admitRest: Int => Unit): Vector[Message] = readValues(unit, extent, messages, None, Some(inspect -> admitRest))
+
+  private def readValues(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration],
+    archive: Option[(Long => Unit, Int => Unit)]): Vector[Message] = if (messages.isEmpty) Vector.empty else {
     val (from, until) = (messages.head.position, messages.last.position + 1)
     require(messages.map(_.position) == (from until until).toVector && until <= extent.messages, "the messages of one fetch are consecutive positions of the revision")
-    val rests = Heads.collection.in(unit).all(ContentRows.bounded(Query(Heads.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("rest")), within)).map { document =>
+    val fields = if (archive.isEmpty) ContentRows.only("rest", UploadCommit.RestBytes) else ContentRows.only("rest", UploadCommit.RestBytes, "id", "role")
+    val rests = Heads.collection.in(unit).all(ContentRows.bounded(Query(Heads.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(fields), within)).map { document =>
+      archive.foreach(_._1(ContentRows.size(document)))
       val stored = Stored(Heads.collection.name, document)
-      Heads.position(stored.id) -> stored.text("rest")
+      val position = Heads.position(stored.id)
+      val split = Option.when(document.containsKey(UploadCommit.RestBytes))(stored.int(UploadCommit.RestBytes))
+      val identity = archive.map { (_, admitRest) =>
+        if (position < from || position >= until || split.exists(_ <= 0)) missing
+        split.foreach(admitRest)
+        stored.text("id") -> stored.text("role")
+      }
+      (position, stored.text("rest"), split, identity)
     }
     if (rests.map(_._1) != messages.map(_.position)) missing
     val texts = messages.map(message => new java.io.ByteArrayOutputStream(Math.toIntExact(message.size)))
+    val extras = rests.map(_._3.map(size => new java.io.ByteArrayOutputStream(size)))
     var last = (from - 1, -1)
-    Pieces.collection.in(unit).foreach(ContentRows.bounded(Query(Pieces.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("octets")), within)) { document =>
+    Pieces.collection.in(unit).foreach(ContentRows.bounded(Query(Pieces.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("octets", UploadCommit.RestPiece)), within)) { document =>
+      archive.foreach(_._1(ContentRows.size(document)))
       val stored = Stored(Pieces.collection.name, document)
       val (position, number) = Pieces.named(stored.id)
       // The pieces of a message are numbered from 0 without a gap, and the server answers them in the keys' order.
       if (position < from || position >= until || number != (if (position == last._1) last._2 + 1 else 0)) missing
       last = (position, number)
-      texts(position - from).write(octets(stored))
+      val index = position - from
+      val text = octets(stored)
+      if (archive.nonEmpty && text.length > messages(index).size - texts(index).size()) missing
+      texts(index).write(text)
+      if (document.containsKey(UploadCommit.RestPiece)) {
+        val extra = extras(index).getOrElse(missing)
+        val bytes = stored.bytes(UploadCommit.RestPiece)
+        if (archive.nonEmpty && bytes.length > rests(index)._3.getOrElse(missing) - extra.size()) missing
+        extra.write(bytes)
+      }
     }
-    messages.lazyZip(rests).lazyZip(texts).map { (message, rest, text) =>
+    messages.lazyZip(rests).lazyZip(texts).lazyZip(extras).map { (message, rest, text, extra) =>
       if (text.size.toLong != message.size) missing
-      stored(rest._2).copy(text = decoded(text.toByteArray))
+      val fields = extra.fold(rest._2) { buffer =>
+        if (!rest._3.contains(buffer.size())) missing
+        decoded(buffer.toByteArray)
+      }
+      val decodedMessage = stored(fields).copy(text = decoded(text.toByteArray))
+      if (rest._4.exists(_ != (decodedMessage.id -> decodedMessage.role))) missing
+      decodedMessage
     }
   }
   /** The text whose UTF-8 form the stored octets `bytes` are: a whole text, or the part of one between two points at
@@ -293,7 +339,7 @@ private[mongodb] object Content {
   }
   /** The bytes of the raw file at `file` of the revision, which has `bytes` of them: its strides below that size, by
     * one statement over a range of keys. `projection` unless they follow one another from the file's first byte to
-    * its last. A caller's read of a whole file: the raw files' port, which reads windows, is not built on MongoDB. */
+    * its last. Used by the fixtures' whole-file snapshot projection. The raw port reads through [[FileBytes]]. */
   def raw(unit: ReadUnit, extent: RevisionExtent, file: Int, bytes: Long): Array[Byte] = {
     def missing: Nothing = throw DomainError("projection", "raw file projection missing")
     val whole = new java.io.ByteArrayOutputStream(Math.toIntExact(bytes))
@@ -324,15 +370,17 @@ private[mongodb] final case class SizedMessage(position: Int, cost: Long, size: 
   * measures of it (the bytes of its value as `jsonb` writes it), which is its stored cost less the eleven bytes of
   * the row around it.
   *
-  * The revision is immutable, so nothing of it is read again: a read is the revision's documents in the state of its
-  * own unit. A read that finds fewer messages than it asked for fails `stale-claim`, "indexing claim is no longer
-  * current", as PostgreSQL's does: nothing of this storage removes a revision's content, and that is where a
-  * source's removal would show. */
+  * The revision is immutable. Every fetch first checks the source in the same snapshot, including after a wait
+  * for large-decode admission. A purged source or a fetch missing its revision's messages fails `stale-claim`. */
 private[mongodb] final class ClaimedContent(storage: StorageUnits, extent: RevisionExtent) extends ClaimedMessages {
   val count: Int = extent.messages
   /** What the row `{"value"}` of a message costs beyond the value: its braces, the key, the colon and the space. */
   private val RowBytes = 11L
   private def current[A](read: => A): A = try read catch { case error: DomainError if error.code == "projection" => throw DomainError("stale-claim", "indexing claim is no longer current") }
+  private def live[A](read: ReadUnit => A): A = storage.reading { unit =>
+    if (!Sources.get(unit, extent.source).exists(source => !source.tombstone && source.head >= extent.revision)) Authority.stale
+    read(unit)
+  }
   def reader(fetch: MessageFetch): ProblemPassages.SourceMessages = new ProblemPassages.SourceMessages {
     private var sized = Vector.empty[SizedMessage]
     def count: Int = ClaimedContent.this.count
@@ -350,10 +398,10 @@ private[mongodb] final class ClaimedContent(storage: StorageUnits, extent: Revis
     def read(from: Int): Vector[Message] = {
       Check(from >= 0 && from < count, "internal", "stored message read outside the revision")
       // A large message waits for its admission with no unit open, and is read in a unit of its own once admitted.
-      def admitted(message: SizedMessage): Vector[Message] = fetch.large(storage.reading(unit => decoded(unit, Vector(message))))
+      def admitted(message: SizedMessage): Vector[Message] = fetch.large(live(unit => decoded(unit, Vector(message))))
       at(from) match {
-        case Some(message) => if (large(message)) admitted(message) else storage.reading(unit => run(unit, message))
-        case None => storage.reading { unit =>
+        case Some(message) => if (large(message)) admitted(message) else live(unit => run(unit, message))
+        case None => live { unit =>
           val batch = current(Content.sizes(unit, extent, from, math.min(count.toLong, from.toLong + StoredMessages.sizeBatch).toInt, None))
           batch.foreach { message =>
             Check(BigInt(bytes(message)) * IndexingBudget.messageDecodeFactor <= BigInt(fetch.budgetBytes), IndexingBudget.exceededCode,

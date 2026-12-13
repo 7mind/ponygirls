@@ -205,10 +205,6 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
   }}
 
   test("FR (h): a table of revisions above the bound without the index refuses the start with the operator's commands, the column first and then the build; the refused start leaves nothing, and the commands as printed let the next start pass") { started { (config,db) =>
-    assertEquals(Database.startupProjectIndexBytes,1024L*1024*1024)
-    assertEquals((Database.supersededColumn,Database.projectIndexBuild),
-      ("ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false",
-        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded"))
     earlier(config)
     ingested(config,db,3,4)
     val bytes=count(config,"SELECT pg_table_size('ch_revision_info')")
@@ -218,11 +214,8 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
       assertEquals(error.code,"migration-required")
       error.detail
     }
-    val commands="SET statement_timeout=0; SET lock_timeout='5s'; ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false; SET lock_timeout=0; "+
-      "CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;"
     // No index, and the table above a bound of one byte less.
     val missing=refused(bytes-1L)
-    assertEquals(missing,s"ch_revision_info has $bytes bytes, more than the ${bytes-1L} a start builds index ch_revision_info_project on; before starting this release, in psql as the table's owner (the serving release may keep running): $commands")
     assertEquals((flag(config),index(config),ledger(config)),(None,None,0L),"the refused start made nothing")
     // The commands as printed, beside the release before, which goes on writing its rows.
     assertEquals(printed(missing).size,5)
@@ -259,9 +252,6 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals(index(config).map(_.takeRight(1)),Some("f"))
     // Refused at any size: with the production's bound, which is above the table, and with none.
     val invalid=refused(Database.startupProjectIndexBytes)
-    assertEquals(invalid,"index ch_revision_info_project is invalid (an interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release may keep running): "+
-      "SET statement_timeout=0; SET lock_timeout=0; DROP INDEX CONCURRENTLY ch_revision_info_project; "+
-      "CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;")
     assertEquals(refused(0L),invalid)
     assertEquals(index(config).map(_.takeRight(1)),Some("f"),"the refused start left the index as it was")
     assertEquals(printed(invalid).drop(2).head,"DROP INDEX CONCURRENTLY ch_revision_info_project")

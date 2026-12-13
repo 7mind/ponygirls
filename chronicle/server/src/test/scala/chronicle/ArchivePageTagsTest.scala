@@ -625,6 +625,11 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((probes(s,selectOf(sent.head)),probes(s,selectOf(taggedSent.head))),(limit.toLong,limit.toLong),s"$what: built for the page, a tag list for each of its rows, in both reads")
       } else {
         val (statements,taggedStatements)=(sent.filter(_.sql.contains(pageRelation)),taggedSent.filter(_.sql.contains(pageRelation)))
+        // Each read sent its page statement. With a semantic leg it is no longer asserted that both send it equally often:
+        // PostgreSQL plans the first pass as a walk of the vector index or a sort of the vector table, at another estimate
+        // in each form, and a short walk sends it once more (.local/embedding-models-20261205/evidence/PT/REPORT-PT.md).
+        assert(statements.nonEmpty && taggedStatements.nonEmpty,what)
+        if(vectors(ArchiveExpression.parse(q.expression)).isEmpty) assertEquals(statements.size,taggedStatements.size,what)
         // How often each read executes its page statement, held for each read on its own.
         // The read without the field goes through the index first where it has a leg, and executes its page
         // statement once more, with the leg exact, only where its count shows that the first execution left a leg

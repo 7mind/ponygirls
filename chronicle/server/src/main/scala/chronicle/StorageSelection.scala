@@ -1,0 +1,27 @@
+package chronicle
+
+import io.circe.{Decoder,DecodingFailure,HCursor}
+import ponygirls.storage.Store
+
+private[chronicle] object StorageSelection {
+  private[chronicle] val invalid = s"storage must be one of: ${Store.words.keys.toList.sorted.mkString(", ")}"
+  private[chronicle] val clickhouse = "storage clickhouse is not built for serving: the archive index, embedding progress and session vector widths; second-space rules; checkpoint reuse precedence and cleanup of staged or obsolete rows; serving wiring"
+  private[chronicle] val mongo = "storage mongodb is not built for serving: the archive index; second-space rules; serving wiring"
+
+  val namedFailures: Set[String] = Set(invalid,clickhouse,mongo)
+
+  def read(cursor: HCursor): Decoder.Result[Store.AxisChoiceDef] = {
+    val key=cursor.downField("storage")
+    def refuse(message: String): Decoder.Result[Store.AxisChoiceDef] = Left(DecodingFailure(message,key.history))
+    key.focus match {
+      case None => Right(Store.Postgres)
+      case Some(value) => value.asString.flatMap(Store.choice) match {
+        case Some(Store.Postgres) => Right(Store.Postgres)
+        case Some(Store.Memory) => Right(Store.Memory)
+        case Some(Store.ClickHouse) => refuse(clickhouse)
+        case Some(Store.Mongo) => refuse(mongo)
+        case _ => refuse(invalid)
+      }
+    }
+  }
+}

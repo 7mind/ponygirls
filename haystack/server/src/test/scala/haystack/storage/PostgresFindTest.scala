@@ -8,7 +8,7 @@ import java.sql.Connection
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval, SemanticScan}
+import ponygirls.retrieval.postgres.{PostgresCandidatePolicy, PostgresRetrieval, SemanticScan}
 import ponygirls.runtime.JdbcFailure
 import scala.util.Try
 import TestSupport.*
@@ -41,7 +41,7 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
     val added = late.copy(rollback = (nearness(2) + nearness(3)) / 2, tags = Vector("ops"))
     run(postgres.use { store =>
       // The index of the storage, as `PostgresStorage` opens it over the same database.
-      val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
+      val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks))
       for {
         storage <- loaded(store, tagged)
         before <- storage.items.find(asked)
@@ -54,7 +54,9 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
         interrupted = (c: Connection) => {
           val reads = index.reads(c)
           new RetrievalReads {
-            export reads.{accepted, requireCurrent, visible, outstanding}
+            export reads.{accepted, requireCurrent, visible, outstanding, values, facets}
+            def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = throw new AssertionError("unexpected rank")
+            def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = throw new AssertionError("unexpected membership")
             def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
               val page = reads.search(query, vector)
               if (searches.incrementAndGet() == 1)
@@ -100,9 +102,13 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
       private def called: Nothing = throw new AssertionError("the index was called")
       def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = called
       def requireCurrent(claim: WorkClaim): Unit = called
+      def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = throw new AssertionError("unexpected rank")
+      def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = throw new AssertionError("unexpected membership")
       def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = called
       def visible(query: RetrievalQuery, id: String): Boolean = called
       def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = called
+      def values(query: ValuesQuery): List[ValueCount] = called
+      def facets(query: FacetsQuery): List[FacetValueCount] = called
       def outstanding(sources: Seq[SourceProjection]): Outstanding = called
     }
     val asked = Vector("type:fact", "", "mode:semantic type:fact", "mode:lexical deploy").map(input(_, evidence = true))

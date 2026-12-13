@@ -16,6 +16,10 @@
 # sbt's, and so is the one group that runs while no other does, before the others or after them: the group of the suite
 # with a case that comes near its bound beside them (chronicleClickHouseSerialSuites in build.sbt, with what was
 # measured). The servers of the groups that have ended stay, idle, until the lane ends.
+# Every run of the fixture gets lane_seconds as its bound on a command, in place of the fixture's default of an hour:
+# the bound is the guard against a lane that never ends, and the suites alone come near an hour once the account legs
+# run (11 December, host load 100 to 150, six groups: 8,843 s of suites beside the serial one, 2,506 s in the fullest
+# of the five side-by-side groups, then the serial suite's 958 to 1,283 s). Groups are filled by name, not by time.
 #
 # A server is one run of the fixture (nix/tests/with-owned-clickhouse.py): it starts the server, gives it to one command
 # and removes it when that command has ended, after it has stopped whatever the command left running. This script
@@ -63,14 +67,14 @@
 #   container that it cannot know to be its own (the fixture's limit: that container is left);
 #   the one SIGTERM to the run of group 0, inside the fixture's own window: the fixture looks for a recorded signal and
 #   then arms the wait for its command (two statements), and a signal that it handles between the two is only recorded.
-#   That run then goes on until its command has ended or the fixture's bound on a command (3,600 s) has passed; this
+#   That run then goes on until its command has ended or the lane's bound on a command (lane_seconds) has passed; this
 #   script sends it no second SIGTERM and waits for it;
 #   the SIGTERM to the run of group 0 names its process by its number, checked just before as this shell's child: a
 #   number that the system gave to another process between the two commands (the run ended and was reaped there, and
 #   its number was taken again at once) would get the signal;
 #   its own end by SIGKILL: then nobody waits. The holding runs end by their pipe and remove their servers; the run of
 #   group 0 goes on until sbt has ended or, where a group's file never comes (this script was killed while it started
-#   the runs, or a server did not start), until the fixture's bound on a command (3,600 s). Until then that sbt can
+#   the runs, or a server did not start), until the lane's bound on a command (lane_seconds). Until then that sbt can
 #   still write reports into this worktree (chronicle/target/test-reports), so a new run of this lane here is refused
 #   while that run lives (the lock below).
 # One run of this lane a worktree: a lock on chronicle/target/clickhouse-lane.lock, taken without waiting before the
@@ -84,6 +88,7 @@ owner=()
 if (( $# == 1 )) && [[ $1 == --docker ]]; then owner=(--docker); elif (( $# != 0 )); then echo "$usage" >&2; exit 2; fi
 if (( ${#owner[@]} == 0 )); then : "${CLICKHOUSE_BIN:?use the pinned shell (nix develop .#chronicle), or pass --docker}"; fi
 max_groups=6
+lane_seconds=7200
 if [[ -v CHRONICLE_CLICKHOUSE_TEST_GROUPS ]]; then
   groups=$CHRONICLE_CLICKHOUSE_TEST_GROUPS
 else
@@ -188,10 +193,10 @@ end_by() {
 start_run() {
   if [[ -n $signalled ]]; then trap - EXIT; exit 0; fi
   if (( $1 == 0 )); then
-    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" 0 "$groups" \
+    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "--child-timeout-seconds=$lane_seconds" "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" 0 "$groups" \
       bash scripts/backend-sbt.sh 'chronicleServer/ClickHouseSuites/testFull' >&"$log" 2>&1 {log}>&- {hold}>&- {held}<&-
   else
-    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" "$1" "$groups" \
+    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "--child-timeout-seconds=$lane_seconds" "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" "$1" "$groups" \
       <&"$held" >&"$log" 2>&1 {log}>&- {hold}>&- {held}<&- {lane}>&-
   fi
 }

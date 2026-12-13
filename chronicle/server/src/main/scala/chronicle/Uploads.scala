@@ -15,7 +15,7 @@ object UploadPolicy {
   val maxOpenBytes: Int = 64*1024
   /** An ordinary part, never admitted through the large-snapshot permit. */
   val maxPartBytes: Int = SnapshotAdmission.largeBodyBytes
-  /** Each metadata string and the raw path of a declaration, in UTF-8 bytes. */
+  /** The raw path and timestamps of a declaration, in UTF-8 bytes. */
   val maxDeclarationFieldBytes: Int = 4096
   private val mebibyte = 1024L*1024
   /** The raw size an upload may declare: the per-file bound of `/api/ingest`. */
@@ -76,8 +76,9 @@ object Uploads {
   /** The declaration as a store keeps it, and as an intent is bound to it: its display strings (title, producer,
     * project, the git fields, model, tags) in the form a direct ingest stores them, by the one projection of both
     * (SnapshotProjection, through `envelope`: a U+0000 as six characters, a backslash and `u0000`), and everything
-    * else as it was declared. The check of a declaration holds those strings to scalar Unicode and no more (`declared`), and a
-    * U+0000 is the one thing it passes that a store may be unable to keep as it is (PostgreSQL's `jsonb`). Applied
+    * else as it was declared. The check of a declaration holds those strings to scalar Unicode and the revision
+    * metadata limits (`declared`). A U+0000 is the one thing it passes that a store may be unable to keep as it is
+    * (PostgreSQL's `jsonb`). Applied
     * twice it changes nothing more, and a declaration without a U+0000 is its own stored form. */
   def stored(open: UploadOpen): UploadOpen = open.copy(metadata=envelope(open).metadata)
   /** What an intent is bound to: the digest of its whole declaration, which a store hands over as it keeps it
@@ -94,8 +95,7 @@ object Uploads {
     UploadValidation.source(open.source)
     UploadValidation.path(open.rawPath); bounded(open.rawPath)
     UploadValidation.metadata(open.metadata)
-    val m=open.metadata
-    (List(m.title,m.producer)++m.project++m.workdir++m.gitRemote++m.gitBranch++m.gitCommit++m.model++m.startedAt++m.endedAt).foreach(bounded)
+    (open.metadata.startedAt++open.metadata.endedAt).foreach(bounded)
     sha256(open.digest); sha256(open.messageChain)
     open.base.foreach { base =>
       sha256(base.digest); sha256(base.messageChain)

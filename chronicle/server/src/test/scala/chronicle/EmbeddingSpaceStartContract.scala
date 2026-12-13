@@ -87,6 +87,22 @@ abstract class EmbeddingSpaceStartContract(adapter: StoreAdapter) extends munit.
     * failure, no progress, and the place in the claim order. */
   private def queuedRow(since: Option[java.time.Instant],bulk: Option[Boolean]): QueueRow = QueueRow(JobState.Queued,0,0L,None,0L,since,bulk,None,0,None,0)
 
+  test("rolling back an owner purge restores the continued run") { store { s =>
+    val receipt=queued(s,"a")
+    val changed=s.under(space(s.config,"space-after-rollback"))
+    val before=changed.continuations
+    assert(before.values.exists(_._1==receipt.jobId))
+    final class Rollback extends RuntimeException
+    intercept[Rollback] {
+      changed.mutations.mutate("a") { unit =>
+        assert(unit.purge(receipt.sessionId))
+        throw new Rollback
+      }
+    }
+    assertEquals(changed.continuations,before)
+    assertEquals(changed.archive.session("a",receipt.sessionId).revision,1)
+  }}
+
   test("N30: a session published under the earlier target, rebuilt under another annotation identity, whose owner then switched back without backfill: its Complete job under the earlier target gets no job under the deployment's profile, nothing of it can be claimed, and the session waits and refuses nobody") { store { s =>
     val first=s.config; val other=annotated(first,"another-annotation-model"); val next=space(first,"space-2")
     val receipt=publishedSession(s,"a")

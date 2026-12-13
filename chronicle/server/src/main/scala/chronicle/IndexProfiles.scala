@@ -13,7 +13,8 @@ object EmbeddingSpaceDescriptor {
 final case class IndexProfile(profile: String,policy: IndexPolicy,embedding: EmbeddingSpaceDescriptor,descriptor: Json)
 final class IndexProfileCatalog private (val profiles: List[IndexProfile],val preferred: IndexProfile) {
   val knownProfiles: Set[String] = profiles.map(_.profile).toSet
-  def resolve(profile: String): IndexProfile = profiles.find(_.profile==profile).getOrElse(throw DomainError("unavailable","retained target profile is not executable by this deployment"))
+  private[chronicle] def find(profile: String): Option[IndexProfile] = profiles.find(_.profile==profile)
+  def resolve(profile: String): IndexProfile = find(profile).getOrElse(throw DomainError("unavailable","retained target profile is not executable by this deployment"))
   def register(c: Connection): Unit = profiles.foreach(IndexProfiles.register(c,_))
 }
 object IndexProfileCatalog {

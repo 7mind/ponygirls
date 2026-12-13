@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.{Check, Claim, DomainError, GenerationRows, ProblemPassages, ProblemRows, PublicationParent, PublicationRules, StagedPhase, StorageFailure, StorageFailureClass}
 import chronicle.api.{JobState, PassageFormat}
 import java.util.UUID
-import ponygirls.mongodb.WriteUnit
+import ponygirls.mongodb.{ReadUnit, WriteUnit}
 
 /** A publication as units of work (`SessionArchive.publishProblems`): what each unit decides of its own state and
   * writes. Every unit decides all its refusals, and counts what it is about to write against the bounds of a unit,
@@ -77,11 +77,10 @@ private[mongodb] object Publication {
     * exists, and the same publication made again is refused again. */
   def tooLarge(state: String, what: String): Nothing = throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(state), new IllegalStateException(what))
 
-  /** What a part's rows are read under: the run's staged generation `generation`, while the owner's indexing admits
-    * the claim, its job is Running under its fence and run with the lease not ended, and the staged generation is
+  /** What a part's rows are read under: the run's staged generation `generation`, while the claim is current and the staged generation is
     * not abandoned. */
   def owned(standing: Standing, staged: Option[StoredStaging], generation: UUID): StoredStaging =
-    (for { _ <- standing.leased if standing.admitted; staging <- staged if staging.generation == generation && !staging.abandoned } yield staging).getOrElse(throw new Stale)
+    (for { _ <- standing.current; staging <- staged if staging.generation == generation && !staging.abandoned } yield staging).getOrElse(throw new Stale)
   /** What a unit of a call writes under: [[owned]], while the document in the unit's state is the one that the call
     * holds, `call`, by its generation and its revision. */
   def held(standing: Standing, staged: Option[StoredStaging], call: StoredStaging): StoredStaging = {
@@ -92,7 +91,7 @@ private[mongodb] object Publication {
 
   /** The deletion of a staged generation: its document, its generation's document if that is written, and, where a
     * part wrote a row, the entry by which its rows are removed in bounded units ([[Leftover.Staged]]): three
-    * documents and four index entries at the most. The caller advances the security epoch by one for each. */
+    * documents and five index entries at the most. The caller advances the security epoch by one for each. */
   def deleted(unit: WriteUnit, staging: StoredStaging): Unit = {
     StagedDocs.delete(unit, staging)
     if (staging.described) GenerationDocs.delete(unit, staging.generation)
@@ -101,6 +100,30 @@ private[mongodb] object Publication {
   /** The most documents and index entries that [[deleted]] writes. */
   val DeletedDocuments = 3L
   val DeletedEntries: Long = (StagedDocs.collection.entries + GenerationDocs.collection.entries + Leftovers.collection.entries).toLong
+
+  private val SwitchDocuments = 5L
+  private def switchEntries: Long = GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries +
+    StagedDocs.collection.entries + JobDocs.collection.entries
+
+  /** A rebuilding switch is a root. Account for all its known retirements and reserve room for its ordinary writes,
+    * including the maximum tag changes, before accepting the rebuild. The worker checks the same budget before it
+    * can create a stage or remove an old one (which would advance the security epoch). */
+  def admitRetirement(unit: ReadUnit, claim: Claim, limits: PublicationLimits, bounds: UnitBounds): Unit = {
+    val retirement = Rebuilds.retirement(unit, claim)
+    admitRetirement(retirement.publications, retirement.members, limits, bounds)
+  }
+
+  /** The reservation for a root's switch that retires `older` earlier publications of its source and writes
+    * `members` members of the source's cohorts: each member one document, where a rebuild's source has one and a
+    * source that an owner's mass retry renewed again can have several that wait for one publication. One member
+    * and no earlier publication is an ordinary root's switch with a document more, and reserves nothing. */
+  def admitRetirement(older: Long, members: Long, limits: PublicationLimits, bounds: UnitBounds): Unit = {
+    if (older > 0 || members > 1) {
+      val rootEntries = switchEntries + members * Rebuilds.members.entries + Leftovers.collection.entries
+      val tagEntries = limits.tags.toLong * (TagCounts.counts.collection.entries + TagCounts.deltas.collection.entries)
+      bounds.admit(SwitchDocuments + 1L + members + 2L * limits.tags + 2L * older, rootEntries + tagEntries + older * Rebuilds.retirementEntries)
+    }
+  }
 
   /** The start, for a claim that is current: the run's staged generation that this publication continues
     * (`PublicationRules.continues`), or a new one, a root or the next version of the parent's lineage; every other
@@ -111,6 +134,7 @@ private[mongodb] object Publication {
   def start(unit: WriteUnit, standing: Standing, staged: Vector[StoredStaging], parent: Option[PublicationParent], horizon: Int, bounds: UnitBounds): Option[(StoredStaging, Int)] =
     standing.current.map { _ =>
       val claim = standing.claim
+      Check(parent.isEmpty || !Rebuilds.requiresRoot(unit, claim), "stale-claim", "an explicit rebuild requires a root publication")
       val continued = staged.find(staging => staging.run == claim.runId && !staging.abandoned && PublicationRules.continues(staging.point, parent, horizon))
       val gone = staged.filterNot(continued.contains)
       val created = Option.when(continued.isEmpty) {
@@ -131,7 +155,8 @@ private[mongodb] object Publication {
     * passage; the passages that are open after it, each with its ordinal; and with the last part the publication's
     * counts and its cut as JSON text. */
   final case class PassagePart(step: Int, closed: Vector[ProblemPassages.Passage], spans: Vector[(Int, ProblemPassages.SpanUpdate)], open: Vector[(UUID, Int)],
-    last: Option[(ProblemRows.Counts, Option[String])])
+    last: Option[(ProblemRows.Counts, Option[String])], opened: Vector[ProblemPassages.Passage] = Vector.empty,
+    context: Vector[(Long, ProblemPassages.SourceSpan)] = Vector.empty)
   /** The record of a part of the passages: the closed passages and the final spans above the last points that a
     * recorded part added are inserted, and the staged generation moves on; with the last part the generation's
     * document is written, staged, and the phase of the pieces begins. A part is 500 rows at the most (the port's
@@ -141,23 +166,45 @@ private[mongodb] object Publication {
     import scala.math.Ordering.Implicits.*
     Check(staging.phase == StagedPhase.Passages, "internal", "staged generation resume point not recorded")
     val closed = part.closed.filter(_.ordinal > staging.last.passage)
+    val opened = part.opened.filter(_.ordinal > staging.last.passage)
     val spans = part.spans.filter((passage, span) => (passage, span.ordinal) > staging.last.spanPoint)
+    val context = part.context.filter(_._1 > staging.last.context)
     val reached = spans.map((passage, span) => (passage, span.ordinal)).maxOption.getOrElse(staging.last.spanPoint)
-    val last = staging.last.copy(passage = closed.map(_.ordinal.toLong).maxOption.getOrElse(staging.last.passage), spanMajor = reached._1, span = reached._2)
-    val rows = staging.rows || closed.nonEmpty || spans.nonEmpty
+    val last = staging.last.copy(passage = closed.map(_.ordinal.toLong).maxOption.getOrElse(staging.last.passage), spanMajor = reached._1, span = reached._2,
+      context = context.map(_._1).maxOption.getOrElse(staging.last.context))
+    val rows = staging.rows || closed.nonEmpty || spans.nonEmpty || context.nonEmpty
+    val originals = scala.collection.mutable.Map.from(staging.openings.map(p => p.ordinal -> p))
+    opened.foreach { p =>
+      val before = originals.getOrElseUpdate(p.ordinal, PassageDocs.opening(p))
+      Check(before.id == p.id, "internal", "a replay changed the identity of an open passage")
+    }
+    val finalPassages = closed.map { p =>
+      val original = originals.remove(p.ordinal).fold(p.initialSummary) { before =>
+        Check(before.id == p.id, "internal", "a closed passage differs from its opening")
+        before.initial
+      }
+      PassageDocs.document(staging.generation, p.copy(initialSummary = original))
+    }
+    val openings = originals.valuesIterator.toVector.sortBy(_.ordinal)
     val described = part.last.map { (counts, cut) =>
       StoredGeneration(staging.generation, staging.source, claim.profile, if (staging.parent.isEmpty) PassageFormat.ContextAwareProblems.toString else GenerationRows.lineageFormat, staging.lineage,
         claim.runId, claim.jobId, claim.revision, counts.passages, counts.pieces, None, staging.parent, retired = false, None) -> cut
     }
     val next = part.last match {
-      case None => staging.copy(step = part.step, last = last, open = part.open, rows = rows)
-      case Some((counts, _)) => staging.copy(phase = StagedPhase.Pieces, step = 0, counts = Some(counts), last = last, open = Vector.empty, rows = rows, described = true)
+      case None => staging.copy(step = part.step, last = last, open = part.open, rows = rows, openings = openings)
+      case Some((counts, _)) =>
+        Check(openings.isEmpty, "internal", "a finished publication still has an open passage")
+        staging.copy(phase = StagedPhase.Pieces, step = 0, counts = Some(counts), last = last, open = Vector.empty, rows = rows, described = true, openings = Vector.empty)
     }
     if (next == staging) staging else {
-      bounds.admit(closed.size.toLong + spans.size + described.size + 1L, closed.size.toLong * PassageDocs.collection.entries + spans.size.toLong * SpanDocs.collection.entries +
+      val sourceSpans = spans.size.toLong + context.size
+      bounds.admit(closed.size.toLong + sourceSpans + described.size + 1L, closed.size.toLong * PassageDocs.collection.entries + sourceSpans * SpanDocs.collection.entries +
         described.size.toLong * GenerationDocs.collection.entries + StagedDocs.collection.entries)
-      PassageDocs.collection.in(unit).insertAll(closed.map(PassageDocs.document(staging.generation, _)))
-      SpanDocs.collection.in(unit).insertAll(spans.map((passage, span) => SpanDocs.document(staging.generation, passage, span)))
+      if (next.openings.nonEmpty && ContentRows.size(StagedDocs.document(next)) > ponygirls.mongodb.MongoStore.DocumentBytes)
+        tooLarge(Beyond.CutBytes, "the open passages do not fit their staged generation's document")
+      PassageDocs.collection.in(unit).insertAll(finalPassages)
+      SpanDocs.collection.in(unit).insertAll(spans.map((passage, span) => SpanDocs.document(staging.generation, passage, span)) ++
+        context.map((ordinal, span) => SpanDocs.contextDocument(staging.generation, ordinal, span)))
       described.foreach((generation, cut) => GenerationDocs.insert(unit, generation, cut))
       StagedDocs.advance(unit, next)
     }
@@ -297,29 +344,46 @@ private[mongodb] object Publication {
     *
     * '''What the unit writes.''' Five documents of its own (the generation, the source, the scope document, the
     * staged generation deleted, the job); for each changed tag its count and the staged change deleted, two
-    * documents, so 24 000 at production's bound of the tags; and an entry for what it leaves. All of it is decided,
+    * documents, so 24 000 at production's bound of the tags; and entries for what it leaves. A rebuild can also
+    * mark earlier generations retired and record their removals. All of it is decided,
     * counted and admitted under the bounds of a unit before the first write. The job is written last, and only
     * while its lease has not ended at that statement ([[switch]], ''The lease at the write''). */
   private def complete(unit: WriteUnit, claim: Claim, job: StoredJob, source: StoredSource, staging: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits,
     bounds: UnitBounds): Unit = {
     Check(staging.phase == StagedPhase.Pieces && !staging.invalid && staging.counts.exists(_.steps <= staging.step), "internal", "a switch to a generation whose parts are not all recorded")
-    val generation = GenerationDocs.get(unit, staging.generation, None).filter(_.version.isEmpty).getOrElse(throw DomainError("internal", "a switch to a generation that is not staged"))
+    val base = GenerationDocs.preparingSwitch(unit, staging.generation).getOrElse(throw DomainError("internal", "a switch without a generation"))
+    val generation = GenerationDocs.generation(base)
+    Check(!generation.published && generation.version.isEmpty, "internal", "a switch to a generation that is not staged")
     val version = parent.fold(0)(_.version + 1)
     val before = parent.map { of =>
       Check(GenerationDocs.latest(unit, of.lineage).exists(latest => latest.generation == of.generation && latest.version == of.version), "internal",
         "an incremental publication's parent is not its lineage's latest version")
-      val stored = GenerationDocs.get(unit, of.generation, None).getOrElse(throw DomainError("internal", "an incremental publication's parent is not in the store"))
+      val (stored, exact) = GenerationDocs.forSwitch(unit, of.generation).getOrElse(throw DomainError("internal", "an incremental publication's parent is not in the store"))
       val written = staging.rewritten.toSet
-      (stored, PublicationRules.ownRanges(of.cut, PublicationRules.rewriteWindows(of.cut).filter((lo, _) => written(lo)).toList))
+      (stored, PublicationRules.ownRanges(of.cut, PublicationRules.rewriteWindows(of.cut).filter((lo, _) => written(lo)).toList), exact)
     }
-    val held = before.fold(Runs.root(generation.id))((of, own) => Runs.next(of.holds, own, generation.id))
+    // Bind the retiring pointer in the switch's snapshot; the pointer alone does not authorize cleanup.
+    val replaced = source.published.map { point =>
+      val previous = before.map(_._1).orElse(GenerationDocs.get(unit, point.generation, None)).filter { stored =>
+        stored.published && stored.source == source.id && stored.id == point.generation && stored.revision == point.revision && (point match {
+          case PublishedGeneration.Lineage(_, _, lineage, version) => stored.lineageId.contains(lineage) && stored.version.contains(version)
+          case _: PublishedGeneration.Flat => stored.flat && stored.lineageId.isEmpty
+        })
+      }.getOrElse(PublicationRows.broken(Sources.collection, "published"))
+      point -> previous
+    }
+    val membership = before match {
+      case None => Some(PublicationMembership.root(generation.id))
+      case Some((_, own, active)) => active.map(PublicationMembership.next(_, own, generation.id, version))
+    }
+    val held = membership.map(_.held).getOrElse(before.fold(Runs.root(generation.id))((of, own, _) => Runs.next(of.holds, own, generation.id)))
     if (held.size > limits.runs) tooLarge(Beyond.Runs, s"a generation would hold ${held.size} runs, and one generation of this store holds at most ${limits.runs}")
 
     val staged = TagCounts.deltas.under(unit, generation.id, limits.tags + 1)
     def manyTags: Nothing = tooLarge(Beyond.Tags, s"a switch would change the counts of more than ${limits.tags} tags, the most that one switch of this store changes")
     if (staged.size > limits.tags) manyTags
     // The parent's pieces beyond the version's last one, which nothing takes the place of.
-    val beyond = before.toVector.flatMap { (of, _) =>
+    val beyond = before.toVector.flatMap { (of, _, _) =>
       (generation.pieces.toLong until of.pieces.toLong by limits.maintenanceRows.toLong).flatMap(from => Generations.tags(unit, of, from, math.min(of.pieces.toLong, from + limits.maintenanceRows)).values)
     }
     val by = (staged ++ TagCounts.counted(beyond).toVector.map((tag, count) => tag -> -count)).groupMapReduce(_._1)(_._2)(_ + _).filter(_._2 != 0L)
@@ -336,21 +400,28 @@ private[mongodb] object Publication {
     if (measured > limits.tagBytes) tooLarge(Beyond.TagBytes, s"the tags of a published generation would measure $measured bytes, and a scope document of this store holds at most ${limits.tagBytes}")
 
     val left: Vector[Leftover] = before match {
-      case Some((of, own)) =>
+      case Some((of, own, _)) =>
         val pieces = own.collectFirst { case (GenerationRows.Kind.Piece, ranges) => ranges }.getOrElse(throw DomainError("internal", "a version without its ranges of pieces"))
         Runs.superseded(of.holds.piece, pieces, of.pieces).map((origin, lo, hi) => Leftover.Range(source.id, origin, lo, lo, hi))
-      case None => source.published.filter(_.lineage != staging.lineage).map(previous => Leftover.Lineage(source.id, previous.lineage, 0)).toVector
+      case None => replaced.toVector.flatMap {
+        case (PublishedGeneration.Lineage(_, _, lineage, _), _) if lineage != staging.lineage => Vector(Leftover.Lineage(source.id, lineage, 0))
+        case (PublishedGeneration.Flat(id, _), previous) =>
+          Option.when(previous.pieces > 0)(Leftover.Range(source.id, id, 0L, 0L, previous.pieces.toLong)).toVector
+        case _ => Vector.empty
+      }
     }
-    bounds.admit(5L + counts.documents + staged.size + left.size, GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries + StagedDocs.collection.entries +
-      JobDocs.collection.entries + counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries)
+    val rebuilt = Rebuilds.published(unit, claim, parent.isEmpty, generation.id, replaced.map(_._2))
+    bounds.admit(SwitchDocuments + counts.documents + staged.size + left.size + rebuilt.documents, switchEntries +
+      counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries + rebuilt.indexEntries)
 
-    GenerationDocs.publish(unit, generation.id, version, held)
+    GenerationDocs.writeSwitch(unit, base, version, held, membership)
     Sources.publish(unit, source.id, Some(PublishedGeneration(generation.id, claim.revision, staging.lineage, version)))
     Published.put(unit, scope)
     counts.write(unit)
     if (staged.nonEmpty) TagCounts.deltas.collection.in(unit).deleteAll(Keys.under(Keys.id(generation.id)))
     left.foreach(Leftovers.put(unit, _))
     StagedDocs.delete(unit, staging)
+    rebuilt.write(unit)
     if (!JobDocs.putLeased(unit, job, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))) throw new Lapsed
   }
 }

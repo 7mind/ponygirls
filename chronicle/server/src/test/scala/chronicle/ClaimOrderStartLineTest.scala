@@ -26,12 +26,12 @@ final class ClaimOrderStartLineTest extends munit.FunSuite {
             if(line.startsWith("claim order ")) logged.complete(()).unsafeRunSync()
           }
         }))
-        module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+        module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
           make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config,db))
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           make[logstage.IzLogger].fromValue(logger)
         })
-        _ <- ChronicleInjector().produceGet[RuntimeServices](module).use { services =>
+        _ <- PostgresTestGraph.produce[RuntimeServices](module).use { services =>
           (Main.start(services.lifecycle,services.declaration,_ => (),StoreUnits.Repeats.production) *> Main.serve(config,services,false)).start.flatMap(server => logged.get.timeout(30.seconds).guarantee(server.cancel))
         }
       } yield ()).unsafeRunSync()
@@ -39,14 +39,14 @@ final class ClaimOrderStartLineTest extends munit.FunSuite {
     }
     lines
   }
-  test("the server logs `claim order mode=source-id lanes=L` once it serves under today's order") {
+  test("the server logs `claim order mode=source-id lanes=L largeLanes=N` once it serves under today's order") {
     val lines=served(IndexingCapacity.defaults)
     assertEquals(lines.map(_.takeWhile(_!=' ')),List("chronicle","claim"))
-    assertEquals(lines.last,"claim order mode=source-id lanes=4")
+    assertEquals(lines.last,"claim order mode=source-id lanes=4 largeLanes=1")
   }
-  test("the server logs `claim order mode=waiting bulkLanes=B lanes=L` once it serves under the waiting order") {
+  test("the server logs `claim order mode=waiting bulkLanes=B lanes=L largeLanes=N` once it serves under the waiting order") {
     val lines=served(IndexingCapacity.defaults.copy(annotationSessions=5,claimOrder=ClaimOrderSetting.Waiting,bulkLanes=2))
     assertEquals(lines.map(_.takeWhile(_!=' ')),List("chronicle","claim"))
-    assertEquals(lines.last,"claim order mode=waiting bulkLanes=2 lanes=5")
+    assertEquals(lines.last,"claim order mode=waiting bulkLanes=2 lanes=5 largeLanes=1")
   }
 }

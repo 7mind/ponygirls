@@ -136,7 +136,10 @@ class ArchiveProjectionTest extends munit.FunSuite {
     }
   }}
   test("BG GoodCommunication regression: initialize repairs obsolete and missing whole-field projections, then preserves bytes and GIN identity") { database { (config,db,archive) =>
-    val original=Fixtures.snapshot(); val text="aΣ"+"\u0301"*5000+"b İSTANBUL KELVIN %_\\"
+    val original=Fixtures.snapshot()
+    // Keep the following cased letter beyond the first fragment, with the title still admissible.
+    val accents=ArchiveProjection.fragmentBytes-ArchiveProjection.overlapScalars
+    val text="aΣ"+"\u0301"*accents+"b İSTANBUL KELVIN %_\\"
     val request=original.copy(metadata=original.metadata.copy(title=text),messages=original.messages.map(_.copy(text=text)))
     val receipt=archive.ingest("a",request)
     val missing=archive.ingest("a",request.copy(requestId=UUID.randomUUID(),source=request.source.copy(collectorNamespace="missing-"+UUID.randomUUID())))

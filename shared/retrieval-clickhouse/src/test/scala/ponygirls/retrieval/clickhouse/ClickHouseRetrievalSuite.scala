@@ -30,6 +30,17 @@ final class ClickHouseRetrievalSuite extends ServerSuite {
   private def semantic(store: RetrievalStore, wanted: List[Double]): IO[RetrievalPage] = store.read(_.search(query(RetrievalMode.Semantic), Some(wanted)))
   private def lexical(store: RetrievalStore): IO[RetrievalPage] = store.read(_.search(query(RetrievalMode.Lexical), None))
 
+  store.test("dropping the attempt that bound an empty namespace does not leave the next projection unbound") { db =>
+    val shared = index("binding-in-attempt")
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(shared.tables)).use { engine =>
+      engine.write { view =>
+        val unit = shared.on(view)
+        intercept[NoSuchElementException](view.attempt { unit.put(source("dropped", "alpha", Set("reader"))); throw new NoSuchElementException })
+        unit.put(source("kept", "alpha", Set("reader")))
+      } *> lexical(shared.units(engine)).map(page => assertEquals(page.hits.map(_.id), List("kept")))
+    })
+  }
+
   store.test("two engines on one database: of two units that read the same head the second to commit is refused conflict-with-writer, and nothing of it is visible although its chunks landed") { db =>
     val shared = index("two-writers")
     run(writers(db, shared).use { (first, second) =>
@@ -128,14 +139,19 @@ final class ClickHouseRetrievalSuite extends ServerSuite {
         // A newer head of a published source, its vector accepted and not published: its chunks and the earlier head's.
         _ <- here.unit(_.put(one.copy(version = "version-2", chunks = List(InputChunk("second", "alpha newer", provenance)))))
         newer <- here.unit { unit => val claim = unit.claim(30, Instant.now()).get; unit.accept(claim, 0, List(List(0.0, 0.0, 1.0))); claim }
-        // A unit that staged its chunks and then lost its slot: rows under a stage that nothing names.
-        lost <- here.unit { unit =>
-          unit.put(source("loser", "alpha loser", Set("reader")))
-          beside.unit(_.put(source("winner", "alpha winner", Set("reader")))).unsafeRunSync()
-        }.attempt
-        before <- answers(newer)
-        staged <- IO.blocking(count(db, Names.Chunks.name, "1"))
-        _ <- IO.sleep(8500.millis)
+        // Register the competitor and catch it up to the head outside the two-second race.
+        _ <- second.write(_ => ())
+        opened <- IO.deferred[Unit]
+        // The loser opens first. Stage in parallel, and let the winner commit before returning from the losing unit.
+        lost <- (opened.get *> beside.unit(_.put(source("winner", "alpha winner", Set("reader"))))).background.use { winner =>
+          here.unit { unit =>
+            opened.complete(()).unsafeRunSync()
+            unit.put(source("loser", "alpha loser", Set("reader")))
+            winner.flatMap(_.embed(IO.raiseError(new AssertionError("the competing writer was cancelled")))).unsafeRunSync()
+          }.attempt
+        }
+        observed <- IO.both(answers(newer).flatMap(before => IO.blocking(before -> count(db, Names.Chunks.name, "1"))), IO.sleep(8500.millis))
+        (before, staged) = observed._1
         done <- first.collect(shared.tables)
         after <- answers(newer)
         left <- IO.blocking(count(db, Names.Chunks.name, "1"))

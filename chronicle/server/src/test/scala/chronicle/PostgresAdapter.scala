@@ -21,6 +21,466 @@ object SpaceForm {
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
 object PostgresAdapter extends StoreAdapter {
+  /** The down scripts are public-schema programs. Give them a database newly created on the owned runner's cluster. */
+  private[chronicle] def placementDownDatabase(run: (Config,Database) => Unit): Unit = {
+    required()
+    val config=Fixtures.config()
+    val name="file_down_"+UUID.randomUUID().toString.replace("-","")
+    val url=config.jdbcUrl.take(config.jdbcUrl.lastIndexOf('/')+1)+name
+    def admin[A](at: String)(work: java.sql.Connection => A): A =
+      scala.util.Using.resource(java.sql.DriverManager.getConnection(at,config.databaseUser,Fixtures.databasePassword))(work)
+    admin(config.jdbcUrl)(c => Sql.exec(c,s"CREATE DATABASE $name"))
+    try {
+      admin(url) { c => Sql.exec(c,"CREATE EXTENSION vector"); Sql.exec(c,"CREATE EXTENSION pg_trgm") }
+      val copied=config.copy(jdbcUrl=url)
+      scala.util.Using.resource(new Database(copied,IndexProfileCatalog.current(copied))) { db =>
+        db.initialize()
+        run(copied,db)
+      }
+    } finally admin(config.jdbcUrl)(c => Sql.exec(c,s"DROP DATABASE $name WITH (FORCE)"))
+  }
+  private[chronicle] def placementDown(config: Config,script: String): CheckChild.Result = {
+    import scala.concurrent.duration.*
+    val psql=java.nio.file.Path.of(sys.env("POSTGRES_HOME"),"bin","psql").toString
+    val url=java.net.URI.create(config.jdbcUrl.stripPrefix("jdbc:"))
+    val database=url.getPath.stripPrefix("/")
+    val env=Map("PGHOST"->url.getHost,"PGPORT"->url.getPort.toString,"PGDATABASE"->database,
+      "PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGOPTIONS"->"-c search_path=down_nowhere")
+    CheckChild.run(List(psql,"-X","-q","-v","VERBOSITY=verbose","-v","mode=apply","-v","apply_irreversible=yes",
+      "-v",s"confirm_database=$database","-v",s"expect_plan=${UUID.randomUUID().toString.replace("-","")}",
+      "-v","backup_reference=test-copy:none","-f",s"scripts/$script"),sys.env,env,90.seconds)
+  }
+  private[chronicle] def placementDownCensus(c: java.sql.Connection): Vector[List[String]] =
+    Vector("ch_schema_migrations","ch_uploads","ch_epochs","ch_revisions","ch_file_sources","ch_file_epochs",
+      "ch_file_generations","ch_file_tails","ch_file_segments","ch_file_objects","ch_file_manifest").map { table =>
+      Sql.rows(c,s"SELECT to_jsonb(t)::text FROM $table t ORDER BY 1")(_.getString(1))
+    }
+  private[chronicle] def placementExternalUpload(c: java.sql.Connection,root: storage.files.RootBinding): UUID = {
+    val id=UUID.randomUUID()
+    Sql.exec(c,"""INSERT INTO ch_uploads(id,owner,source_key,request_id,attempt,session_id,declaration,declaration_digest,
+      epoch,append,base_count,base_raw_bytes,base_records,base_message_bytes,base_fragment_count,raw_state,message_chain,
+      phase,expires_at,files_binding) VALUES(?,'a',?,?,1,?,'{}'::jsonb,'synthetic',?,false,0,0,0,0,0,
+      decode(?,'hex'),decode(?,'hex'),'Open',clock_timestamp()+interval '1 hour',decode(?,'hex'))""",
+      id,id.toString,UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID(),PostgresFileRows.hex(ResumableSha256().state),
+      PostgresFileRows.hex(MessageChain.initial),PostgresFileRows.hex(root.encode))
+    id
+  }
+  private[chronicle] def placementRemoveUpload(c: java.sql.Connection,id: UUID): Unit = {
+    Sql.exec(c,"DELETE FROM ch_uploads WHERE id=?",id); ()
+  }
+
+  /** Placement tests already own an isolated schema via Fixtures.ownSchema; use an independent pool for peers. */
+  private[chronicle] def placementPeer(config: Config,schema: String,profiles: IndexProfileCatalog,
+      commitReply: Option[Boolean]=None): Database = {
+    val url=s"${config.jdbcUrl}?currentSchema=$schema,public"
+    admit(own,url)
+    val lose=new java.util.concurrent.atomic.AtomicBoolean(commitReply.isDefined)
+    Database.withFactory(config,profiles,new ponygirls.runtime.JdbcConnectionFactory {
+      def open(ignored: String,properties: java.util.Properties): java.sql.Connection = {
+        val actual=java.sql.DriverManager.getConnection(url,properties)
+        commitReply.fold(actual) { commit => java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,
+          Array[Class[?]](classOf[java.sql.Connection]),new java.lang.reflect.InvocationHandler {
+            def invoke(self: AnyRef,method: java.lang.reflect.Method,raw: Array[AnyRef]): AnyRef = {
+              if(method.getName=="commit" && lose.compareAndSet(true,false)) {
+                if(commit) actual.commit() else actual.rollback()
+                throw new java.sql.SQLException("lost commit reply","08006")
+              }
+              try method.invoke(actual,Option(raw).getOrElse(Array.empty[AnyRef])*)
+              catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+            }
+          }).asInstanceOf[java.sql.Connection] }
+      }
+    })
+  }
+  private[chronicle] def placementPid(c: java.sql.Connection): Int =
+    Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
+  private[chronicle] def placementRevision(c: java.sql.Connection,source: UUID,revision: Int,
+      root: storage.files.RootBinding,fileCount: Int,epoch: Option[(UUID,Long,Array[Byte])]=None): UUID = {
+    val binding=PostgresFileRows.hex(root.encode)
+    Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision) VALUES(?,'a',?,?) ON CONFLICT(id) DO UPDATE SET revision=EXCLUDED.revision",
+      source,source.toString,revision)
+    val key=UUID.randomUUID()
+    epoch match {
+      case None => Sql.exec(c,"""INSERT INTO ch_revisions(session_id,revision,binding_id,snapshot,files_binding,files_count)
+        VALUES(?,?,?,'{"messages":[]}'::jsonb,decode(?,'hex'),?)""",source,revision,key,binding,fileCount)
+      case Some((id,size,sha)) =>
+        Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path) VALUES(?,?,'external') ON CONFLICT(id) DO NOTHING",id,source)
+        Sql.exec(c,"""INSERT INTO ch_revisions(session_id,revision,binding_id,epoch,envelope,message_count,record_count,raw_bytes,
+          message_bytes,fragment_count,raw_state,message_chain,files_binding,files_count)
+          VALUES(?,?,?,?,'{}'::jsonb,0,0,?,0,0,decode(?,'hex'),decode(?,'hex'),decode(?,'hex'),?)""",
+          source,revision,key,id,size,PostgresFileRows.hex(sha),PostgresFileRows.hex(MessageChain.initial),binding,fileCount)
+    }
+    key
+  }
+  private[chronicle] def placementRevisionBinding(c: java.sql.Connection,source: UUID,revision: Int): Option[UUID] =
+    Sql.one(c,"SELECT binding_id FROM ch_revisions WHERE session_id=? AND revision=?",source,revision)(_.getObject(1,classOf[UUID]))
+  private[chronicle] def placementColumn(c: java.sql.Connection,source: UUID,revision: Int): Option[storage.files.RootBinding] =
+    Sql.one(c,"SELECT files_binding FROM ch_revisions WHERE session_id=? AND revision=?",source,revision)(r =>
+      PostgresFileRows.decodeBinding(r.getBytes(1))).flatten
+  private[chronicle] def placementInline(c: java.sql.Connection,source: UUID,revision: Int): (Boolean,Long,Option[Array[Byte]]) =
+    Sql.one(c,"""SELECT coalesce(snapshot ?? 'files',false), (SELECT count(*) FROM ch_epoch_raw WHERE epoch=r.epoch),raw_state
+      FROM ch_revisions r WHERE session_id=? AND revision=?""",source,revision)(r => (r.getBoolean(1),r.getLong(2),Option(r.getBytes(3)))).get
+  private[chronicle] def placementMoveManifest(c: java.sql.Connection,revision: UUID,view: storage.files.LogicalView): Unit = {
+    Sql.exec(c,"UPDATE ch_file_manifest SET epoch=?,committed_end=? WHERE revision_binding=? AND file_index=?",
+      view.epoch,view.committedEnd,revision,view.fileIndex); ()
+  }
+  private[chronicle] def placementDefiniteClaimFailure(c: java.sql.Connection): Unit = {
+    Sql.exec(c,"SELECT 1/0"); ()
+  }
+  private[chronicle] def placementMoveObject(c: java.sql.Connection,id: storage.files.ObjectId,start: Long): Unit = {
+    Sql.exec(c,"UPDATE ch_file_objects SET start_offset=? WHERE object_id=decode(?,'hex')",start,id.hex); ()
+  }
+  private[chronicle] def placementAnchorWork(c: java.sql.Connection,tail: UUID,offset: Long): Long = {
+    Sql.exec(c,"ANALYZE ch_file_objects")
+    val explain=Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+PostgresFileRows.anchorQuery,tail,offset)(r => Wire.parse(r.getString(1))).get
+    def observed(plan: io.circe.HCursor): Long = {
+      val here=plan.get[Long]("Actual Rows").toOption.get*plan.get[Long]("Actual Loops").toOption.get+
+        plan.get[Long]("Rows Removed by Filter").getOrElse(0L)
+      here+plan.downField("Plans").focus.flatMap(_.asArray).toVector.flatten.map(p => observed(p.hcursor)).sum
+    }
+    observed(explain.asArray.get.head.hcursor.downField("Plan").success.get)
+  }
+  private[chronicle] def placementEraseSchema(c: java.sql.Connection): Unit = {
+    Sql.exec(c,"DROP TABLE ch_file_manifest,ch_file_objects,ch_file_segments,ch_file_tails,ch_file_generations,ch_file_epochs,ch_file_sources")
+    Sql.exec(c,"DROP TRIGGER ch_immutable_files ON ch_revisions")
+    Sql.exec(c,"DROP TRIGGER ch_immutable_files ON ch_uploads")
+    Sql.exec(c,"ALTER TABLE ch_revisions DROP COLUMN files_binding,DROP COLUMN files_count")
+    Sql.exec(c,"ALTER TABLE ch_uploads DROP COLUMN files_binding")
+    Sql.exec(c,"DROP FUNCTION ch_immutable_files()")
+    Sql.exec(c,"DROP FUNCTION ch_has_external_file_placement()")
+    Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version IN (?,?)",PostgresLifecycle.filePlacementVersion,PostgresLifecycle.fileReservationsVersion)
+    ()
+  }
+  private[chronicle] final class FileIntegration(val config: Config,val schema: String,val db: Database,val gate: PostgresFilePlacement.Gate,
+      val root: storage.files.RootBinding,val diskPath: java.nio.file.Path,val bytes: storage.files.ObservedImmutableBytes) {
+    import storage.files.*
+    val selection=new PostgresFileWrites.External(root,bytes)
+    def archive(at: Database=db,setting: Config=config,selected: PostgresFileWrites.External=selection,writerGate: PostgresFilePlacement.Gate=gate): PostgresArchive =
+      selected.archive(at,setting,RevisionLayoutPolicy.Epochs,RawStream.Policy.production,logstage.IzLogger(),writerGate)
+    def uploads(at: Database=db,selected: PostgresFileWrites.External=selection): PostgresUploads =
+      selected.uploads(at,config,UploadPolicy.production,gate)
+    def peer[A](run: Database => A): A = scala.util.Using.resource(placementPeer(config,schema,db.profiles))(run)
+    def constructGateWith(limits: ponygirls.runtime.JdbcLimits): Unit =
+      scala.util.Using.resource(placementPeer(config.copy(databaseLimits=limits),schema,db.profiles)) { sessions =>
+        val _=new PostgresFilePlacement.Gate(sessions)
+      }
+    def connection[A](run: java.sql.Connection => A): A = {
+      val url=s"${config.jdbcUrl}?currentSchema=$schema,public"
+      admit(own,url)
+      scala.util.Using.resource(java.sql.DriverManager.getConnection(url,config.databaseUser,Fixtures.databasePassword))(run)
+    }
+    def controlled[A](run: (Database,FileConnectionStops) => A): A = controlledAt(config)(run)
+    private def controlledAt[A](settings: Config)(run: (Database,FileConnectionStops) => A): A = {
+      val url=s"${settings.jdbcUrl}?currentSchema=$schema,public"
+      admit(own,url)
+      val stops=new FileConnectionStops
+      scala.util.Using.resource(Database.withFactory(settings,db.profiles,new ponygirls.runtime.JdbcConnectionFactory {
+        def open(ignored: String,properties: java.util.Properties): java.sql.Connection =
+          stops.wrap(java.sql.DriverManager.getConnection(url,properties))
+      }))(run(_,stops))
+    }
+    def controlledGate[A](run: (PostgresFilePlacement.Gate,FileConnectionStops) => A): A =
+      controlledGateWith(config.databaseLimits)(run)
+    def controlledGateWith[A](limits: ponygirls.runtime.JdbcLimits)(run: (PostgresFilePlacement.Gate,FileConnectionStops) => A): A =
+      controlledAt(config.copy(databaseLimits=limits))((sessions,stop) => run(new PostgresFilePlacement.Gate(sessions),stop))
+    def purge(at: Database,id: UUID): Boolean = ownedPurge(at,id,Some(selection))
+    def draft(id: UUID): Option[PostgresFileRows.Tail] = db.transaction { c =>
+      Sql.one(c,"SELECT session_id FROM ch_uploads WHERE id=?",id)(_.getObject(1,classOf[UUID])).flatMap(source =>
+        PostgresFileRows.privateTail(c,ExtentOwner(OwnerIdentity(source,OwnerScope.Attempt,id),0)))
+    }
+    def attempt(id: UUID): (Boolean,Int,java.time.OffsetDateTime,Int,Option[UUID]) = db.transaction { c =>
+      Sql.one(c,"""SELECT u.cleaned,u.parts,u.expires_at,octet_length(u.raw_state),e.tail_upload
+        FROM ch_uploads u JOIN ch_epochs e ON e.id=u.epoch WHERE u.id=?""",id) { r =>
+        (r.getBoolean(1),r.getInt(2),r.getObject(3,classOf[java.time.OffsetDateTime]),r.getInt(4),Option(r.getObject(5,classOf[UUID])))
+      }.get
+    }
+    def named: Set[ObjectId] = db.transaction(c => Sql.rows(c,"SELECT object_id FROM ch_file_objects WHERE tail IS NOT NULL AND NOT erased")(
+      r => ObjectId.fromBytes(r.getBytes(1))).toSet)
+    def reserved: Set[ObjectId] = db.transaction(c => Sql.rows(c,"""SELECT object_id FROM ch_file_objects
+      WHERE tail IS NULL AND first_observed_at IS NULL AND ticket IS NULL AND NOT erased""")(
+      r => ObjectId.fromBytes(r.getBytes(1))).toSet)
+    def names(id: ObjectId): (Boolean,Boolean) = {
+      val dest=DiskByteFixture.finalPath(diskPath,id)
+      def exists(path: java.nio.file.Path): Boolean = java.nio.file.Files.exists(path,java.nio.file.LinkOption.NOFOLLOW_LINKS)
+      (exists(dest),exists(dest.resolveSibling(FileLayout.temporaryName(id))))
+    }
+    def committed(receipt: IngestReceipt): (Int,Int,Option[String]) = {
+      val sql=db.transaction { c =>
+        val refs=Sql.one(c,"""SELECT revision,(SELECT count(*) FROM ch_jobs j WHERE j.session_id=s.id AND j.id=? AND j.revision=s.revision),
+          (SELECT count(*) FROM ch_ingest_receipts r WHERE r.owner=s.owner AND r.source_key=s.source_key AND r.request_id=?)
+          FROM ch_sources s WHERE s.id=?""",receipt.jobId,receipt.requestId,receipt.sessionId)(r => (r.getInt(1),r.getInt(2),r.getInt(3))).get
+        assert(refs._3==1)
+        (refs._1,refs._2)
+      }
+      (sql._1,sql._2,db.searchUnits.read((_,_,heads) => heads.manifestHead(receipt.sessionId.toString).map(_.pin.version)))
+    }
+    def hidden(identity: SourceIdentity): Boolean = db.transaction(c => Sql.one(c,
+      "SELECT NOT EXISTS(SELECT 1 FROM ch_sources WHERE owner='a' AND source_key=?)",Uploads.sourceKey(identity))(_.getBoolean(1)).get)
+    def notPublished(id: UUID): Boolean = db.searchUnits.read { (_,_,heads) =>
+      heads.manifestHead(id.toString).isEmpty
+    }
+    def blockedBy(pid: Int): Boolean = sweepBlocks(db,pid)
+    def blockedSql(prefix: String): Boolean = db.transaction(c => Sql.one(c,
+      "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE ?)",
+      prefix+"%")(r => r.getBoolean(1)).get)
+    def nativeSweep(id: UUID): Boolean = db.transaction(c => PostgresUploads.sweep(c,id))
+    def maintenance(at: Database,selected: PostgresFileWrites.External=selection): StorageMaintenance =
+      PostgresMaintenance.external(at.maintenance,logstage.IzLogger(),java.time.Clock.systemUTC(),new PostgresFileWrites.Staging(selected,gate),armUnnamedReclaim=false)
+    def seedSource(owner: String,key: String,id: UUID): Unit = db.transaction { c =>
+      Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?)",id,owner,key); ()
+    }
+    def holdInventory[A](at: Database,source: UUID)(work: => A): A = at.transaction { c =>
+      assert(PostgresFileRows.source(c,source,lock=true).nonEmpty)
+      work
+    }
+    def tailFiles(tail: UUID): Vector[ObjectId] = db.transaction(c => Sql.rows(c,
+      "SELECT object_id FROM ch_file_objects WHERE tail=? ORDER BY start_offset",tail)(r => ObjectId.fromBytes(r.getBytes(1))).toVector)
+    def fileState(source: UUID): Vector[(ObjectId,Option[UUID],Boolean)] = db.transaction(c => Sql.rows(c,
+      "SELECT object_id,ticket,erased FROM ch_file_objects JOIN ch_file_tails USING(tail) WHERE source=? ORDER BY object_id",source)(r =>
+      (ObjectId.fromBytes(r.getBytes(1)),Option(r.getObject(2,classOf[UUID])),r.getBoolean(3))).toVector)
+    def ownedPurge(at: Database,source: UUID,selected: Option[PostgresFileWrites.External]): Boolean = {
+      val units=new PostgresAccountUnits(at)
+      val mutations=selected.fold(new PostgresOwnerMutations(units))(files => new PostgresOwnerMutations(units,Some(files)))
+      mutations.mutate("a")(_.purge(source))
+    }
+
+  }
+  private[chronicle] final class FileConnectionStops {
+    import java.sql.{Connection,PreparedStatement,ResultSet,SQLException}
+    import java.lang.reflect.{InvocationTargetException,Method,Proxy}
+    import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
+    private val fileRows=new AtomicReference[AtomicInteger]()
+    private val statementTrace=new AtomicReference[java.util.concurrent.ConcurrentLinkedQueue[String]]()
+    def traceSql[A](work: => A): (A,Vector[String]) = {
+      import scala.jdk.CollectionConverters.*
+      val commands=new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      assert(statementTrace.compareAndSet(null,commands))
+      try (work,commands.iterator().asScala.toVector) finally statementTrace.set(null)
+    }
+    private val afterQuery=new AtomicReference[(String,Connection => Unit)]()
+    def afterSql(prefix: String)(work: Connection => Unit): Unit = assert(afterQuery.compareAndSet(null,(prefix,work)))
+    private def afterStatement(statement: PreparedStatement,work: => Unit): PreparedStatement =
+      Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[PreparedStatement]),(_,method,args) => {
+        val result=called(statement,method,args)
+        if(method.getName=="executeQuery" || method.getName=="executeUpdate") work
+        result
+      }).asInstanceOf[PreparedStatement]
+    private val nextUpdate=new AtomicReference[(String,(Connection,() => Int) => Int)]()
+    def aroundUpdate(prefix: String)(work: (Connection,() => Int) => Int): Unit =
+      assert(nextUpdate.compareAndSet(null,(prefix,work)))
+    private def intercepted(p: PreparedStatement,c: Connection,work: (Connection,() => Int) => Int): PreparedStatement =
+      Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[PreparedStatement]),(_,method,args) => {
+        if(method.getName=="executeUpdate") Int.box(work(c,() => called(p,method,args).asInstanceOf[Int]))
+        else called(p,method,args)
+      }).asInstanceOf[PreparedStatement]
+    val aborted=new java.util.concurrent.ConcurrentLinkedQueue[Int]()
+    private val beforePurgeSwitch=new AtomicReference[() => Unit]()
+    def onPurgeSwitch(work: () => Unit): Unit = assert(beforePurgeSwitch.compareAndSet(null,work))
+    def countFileRows[A](work: => A): (A,Int) = {
+      val count=new AtomicInteger()
+      assert(fileRows.compareAndSet(null,count))
+      try (work,count.get()) finally fileRows.set(null)
+    }
+    private def called(value: AnyRef,method: Method,args: Array[AnyRef]): AnyRef =
+      try method.invoke(value,Option(args).getOrElse(Array.empty[AnyRef])*)
+      catch { case e: InvocationTargetException => throw e.getCause }
+    private def observed(statement: PreparedStatement,rows: AtomicInteger): PreparedStatement =
+      Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[PreparedStatement]),
+        (_,method,args) => called(statement,method,args) match {
+          case results: ResultSet if method.getName=="executeQuery" =>
+            Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[ResultSet]),(_,step,params) => {
+              val value=called(results,step,params)
+              if(step.getName=="next" && value==java.lang.Boolean.TRUE) rows.incrementAndGet()
+              value
+            })
+          case value => value
+        }).asInstanceOf[PreparedStatement]
+    private val nextCommit=new java.util.concurrent.atomic.AtomicReference[Connection => Unit]()
+    private val nextRollback=new java.util.concurrent.atomic.AtomicReference[Connection => Unit]()
+    private val beforeRenew=new java.util.concurrent.atomic.AtomicReference[Connection => Unit]()
+    def onCommit(f: Connection => Unit): Unit = assert(nextCommit.compareAndSet(null,f))
+    def loseReply(commits: Boolean): Unit = onCommit { c =>
+      if(commits) c.commit() else c.rollback()
+      throw new SQLException("lost fixture reply","08006")
+    }
+    def rollback(): Unit = onCommit { c => c.rollback(); throw new SQLException("fixture rejected commit","23514") }
+    def loseRollback(): Unit = assert(nextRollback.compareAndSet(null,c => {
+      c.close()
+      throw new SQLException("lost fixture rollback connection","08006")
+    }))
+    def expireAtRenewal(id: UUID): Unit = assert(beforeRenew.compareAndSet(null,c => {
+      Sql.exec(c,"UPDATE ch_uploads SET expires_at=clock_timestamp() WHERE id=?",id); ()
+    }))
+    def wrap(actual: Connection): Connection = java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,
+      Array[Class[?]](classOf[Connection]),new java.lang.reflect.InvocationHandler {
+        def invoke(self: AnyRef,method: java.lang.reflect.Method,args: Array[AnyRef]): AnyRef = {
+          val trace=statementTrace.get()
+          if(trace!=null) method.getName match {
+            case "prepareStatement" => trace.add(args(0).toString)
+            case "commit" => trace.add("COMMIT")
+            case _ => ()
+          }
+          if(method.getName=="abort") aborted.add(actual.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID)
+          if(method.getName=="commit") Option(nextCommit.getAndSet(null)).foreach(_(actual))
+          if(method.getName=="rollback" && (args==null || args.isEmpty)) Option(nextRollback.getAndSet(null)).foreach(_(actual))
+          if(method.getName=="prepareStatement" && args(0).toString.startsWith("UPDATE ch_uploads SET parts=parts+1"))
+            Option(beforeRenew.getAndSet(null)).foreach(_(actual))
+          if(method.getName=="prepareStatement" && args(0).toString.startsWith("UPDATE ch_sources SET tombstone=true"))
+            Option(beforePurgeSwitch.getAndSet(null)).foreach(_())
+          val result=called(actual,method,args)
+          if(method.getName=="prepareStatement") {
+            val sql=args(0).toString
+            val update=nextUpdate.get()
+            val measuring=fileRows.get()
+            val armed=afterQuery.get()
+            if(update!=null && sql.startsWith(update._1) && nextUpdate.compareAndSet(update,null))
+              intercepted(result.asInstanceOf[PreparedStatement],actual,update._2)
+            else if(armed!=null && sql.startsWith(armed._1) && afterQuery.compareAndSet(armed,null))
+              afterStatement(result.asInstanceOf[PreparedStatement],armed._2(actual))
+            else if(measuring!=null && List("FROM ch_file_manifest","FROM ch_file_epochs").exists(sql.contains(_)))
+              observed(result.asInstanceOf[PreparedStatement],measuring)
+            else result
+          } else result
+        }
+      }).asInstanceOf[Connection]
+  }
+  private[chronicle] def fileIntegration(run: FileIntegration => Unit): Unit = fileIntegrationWithGate(Fixtures.databaseLimits)(run)
+  private[chronicle] def fileIntegrationWithGate(limits: ponygirls.runtime.JdbcLimits)(run: FileIntegration => Unit): Unit =
+    fileIntegrationWithStops(limits)(_ => ())(run)
+  private[chronicle] def fileIntegrationWithStops(limits: ponygirls.runtime.JdbcLimits)
+      (before: storage.files.DiskByteFixture.InstallStep => Unit)(run: FileIntegration => Unit): Unit = {
+    required()
+    val config=Fixtures.config()
+    Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,db) =>
+      db.initialize()
+      import storage.files.DiskByteFixture
+      DiskByteFixture.bound { (disk,root) =>
+        scala.util.Using.resource(disk.openWithStops(root)(before)) { bytes =>
+          scala.util.Using.resource(placementPeer(config.copy(databaseLimits=limits),schema,db.profiles)) { sessions =>
+            run(new FileIntegration(config,schema,db,new PostgresFilePlacement.Gate(sessions),root,disk.path,DiskByteFixture.observed(bytes)))
+          }
+        }
+      }
+    }
+  }
+
+  private[chronicle] def unnamedReclaimFixture(before: storage.files.DiskByteFixture.ReclaimStep => Unit)
+      (run: (FileIntegration,storage.files.DiskByteFixture.Root,storage.files.DiskImmutableBytes) => Unit): Unit = {
+    required()
+    val config=Fixtures.config()
+    Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,db) =>
+      db.initialize()
+      val archive=db.transaction(c => Sql.one(c,"SELECT archive FROM ch_transfer_control")(_.getObject(1,classOf[UUID])).get)
+      import storage.files.DiskByteFixture
+      DiskByteFixture.unbound { disk =>
+        val root=disk.reserve(archive)
+        disk.adopt(root)
+        scala.util.Using.resource(disk.openForReclaim(root)(before)) { bytes =>
+          val limits=config.databaseLimits.copy(maxConnections=2,maxQueued=0)
+          scala.util.Using.resource(placementPeer(config.copy(databaseLimits=limits),schema,db.profiles)) { sessions =>
+            run(new FileIntegration(config,schema,db,new PostgresFilePlacement.Gate(sessions),root,disk.path,DiskByteFixture.observed(bytes)),disk,bytes)
+          }
+        }
+      }
+    }
+  }
+
+  // Pieces-sweep race and cost probes, only on the owned preparation fixture's database.
+  private[chronicle] def sweepBlocks(db: Database,pid: Int): Boolean = db.transaction(c =>
+    Sql.one(c,"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))",pid)(_.getBoolean(1)).get)
+
+  private[chronicle] def hasPiecesPrune(db: Database,session: java.util.UUID): Boolean = db.transaction(c =>
+    Sql.one(c,"SELECT 1 FROM ch_pieces_prune WHERE session_id=? LIMIT 1",session)(_ => true).nonEmpty)
+
+  private[chronicle] def withPruneReceiptLock[A](db: Database,key: PiecesPreparationJournal.Key,number: Int)(work: => A): A =
+    db.transaction { c =>
+      admit(own,c.getMetaData.getURL)
+      Check(Sql.one(c,"SELECT 1 FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=? FOR UPDATE",
+        key.session,key.candidate,number)(_ => true).nonEmpty,"internal","missing receipt to lock")
+      work
+    }
+
+  private[chronicle] def withPruneNoticeLock[A](db: Database,key: PiecesPreparationJournal.Key)(work: => A): A =
+    db.transaction { c =>
+      admit(own,c.getMetaData.getURL)
+      Check(Sql.one(c,"SELECT 1 FROM ch_pieces_prune WHERE session_id=? AND specific AND candidate=? FOR UPDATE",
+        key.session,key.candidate)(_ => true).nonEmpty,"internal","missing predecessor notice to lock")
+      work
+    }
+
+  private[chronicle] def baseSettlePurgedFill(db: Database,key: PiecesPreparationJournal.Key): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.one(c,"SELECT tombstone FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",key.session)(_.getBoolean(1)).contains(true) &&
+      PostgresPiecesFill.tryCheckpoint(c,key),"internal","missing base sweep authority")
+    val journal=new PostgresPiecesPreparation(c)
+    val last=journal.latest(key).get
+    val open=journal.lockOpen(PiecesSweep.Position.of(last)).get
+    Check(open.binding.origin==PiecesPreparationJournal.Origin.PublishedFill && open.description.isEmpty && open.stage.isEmpty,
+      "internal","expected an open tokenless fill checkpoint")
+    // The base sweeper's settle statement is unchanged; it makes this marker without the new lane's requeue.
+    journal.settle(open,true,false)
+  }
+
+  private[chronicle] def removePruneSchema(db: Database): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Sql.exec(c,"DROP TRIGGER ch_pieces_prune_notice ON ch_sources")
+    Sql.exec(c,"DROP FUNCTION ch_pieces_prune_notice()")
+    Sql.exec(c,"DROP INDEX ch_pieces_preparation_prunable")
+    Sql.exec(c,"DROP TABLE ch_pieces_prune,ch_pieces_prune_seed")
+    Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.piecesPruneVersion)
+    ()
+  }
+
+  private[chronicle] def seedRetainedPruneReceipts(db: Database,key: PiecesPreparationJournal.Key,count: Int): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.exec(c,"""WITH keys AS MATERIALIZED(SELECT gen_random_uuid() AS session,gen_random_uuid() AS generation FROM generate_series(1,?)),
+        template AS (SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND remaining_epoch IS NOT NULL),
+        sources AS (INSERT INTO ch_sources(id,owner,source_key,published,revision)
+          SELECT k.session,t.owner,k.session::text,k.generation,t.revision FROM keys k CROSS JOIN template t),
+        generations AS (INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,lineage,lineage_version)
+          SELECT k.generation,k.session,t.revision,t.profile,g.passage_format,k.generation,g.lineage_version
+          FROM keys k CROSS JOIN template t JOIN ch_generations g ON g.id=t.candidate)
+      INSERT INTO ch_pieces_preparation
+      SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(t)||jsonb_build_object('session_id',k.session,'candidate',k.generation))).*
+      FROM keys k CROSS JOIN template t""",count,key.session,key.candidate)==count,"internal","retained prune measurement receipts not seeded")
+    Sql.exec(c,"ANALYZE ch_pieces_preparation")
+    ()
+  }
+
+  private[chronicle] def hasPiecesAttempt(db: Database,key: PiecesPreparationJournal.Key,number: Int): Boolean = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Sql.one(c,"SELECT 1 FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=?",
+      key.session,key.candidate,number)(_ => true).nonEmpty
+  }
+
+  private[chronicle] def tombstoneBeforeSearchDetach(db: Database,id: UUID): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND NOT tombstone",id)==1,
+      "internal","missing live source for tombstone repair fixture")
+  }
+
+  private[chronicle] def seedRetainedPruneAnchors(db: Database,anchor: PiecesPreparationJournal.Attempt,count: Int): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation
+      SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(a)||jsonb_build_object(
+        'attempt',a.attempt+i+1,'version',a.candidate::text||'.'||lpad(to_hex(i),64,'0'),
+        'content_digest',lpad(to_hex(i),64,'0'),'stage_token',md5(i::text)))).*
+      FROM ch_pieces_preparation a CROSS JOIN generate_series(1,?) i
+      WHERE a.session_id=? AND a.candidate=? AND a.attempt=? AND a.state='abandoned' AND a.stage_token IS NOT NULL""",
+      count,anchor.key.session,anchor.key.candidate,anchor.number)==count,"internal","retained prune measurement anchors not seeded")
+    Sql.exec(c,"ANALYZE ch_pieces_preparation")
+    ()
+  }
+
+  private[chronicle] def seedSweepReceipts(db: Database,receipt: PiecesPreparationJournal.Key,count: Int): Unit = db.transaction { c =>
+    Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation
+      SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(a)||jsonb_build_object('candidate',gen_random_uuid()))).*
+      FROM ch_pieces_preparation a CROSS JOIN generate_series(1,?) WHERE a.session_id=? AND a.candidate=? AND a.remaining_epoch IS NOT NULL""",
+      count,receipt.session,receipt.candidate)==count,"internal","sweep measurement receipts not seeded")
+    Sql.exec(c,"ANALYZE ch_pieces_preparation")
+    ()
+  }
+
   /** The variable in which a runner names the JDBC URL of the database it owns. */
   private val runnerDatabase = "CHRONICLE_TEST_JDBC"
   /** How a runner shows which databases are its own, in the form of the ClickHouse fixture's interlock
@@ -107,9 +567,16 @@ object PostgresAdapter extends StoreAdapter {
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress,ch_model_minutes,ch_model_hours,ch_model_adoptions CASCADE")
+    Sql.exec(c,"TRUNCATE ch_pieces_prune,ch_pieces_prune_seed")
+    // Manifest incarnations have no Chronicle FK. Leave the namespace bindings, but reset data in this owned fixture.
+    Sql.exec(c,"""TRUNCATE pony_retrieval_mf_lives,pony_retrieval_mf_versions,pony_retrieval_mf_stages,pony_retrieval_mf_parts,
+      pony_retrieval_mf_verified,pony_retrieval_mf_descriptions,pony_retrieval_mf_pair_pages,pony_retrieval_mf_pairs,
+      pony_retrieval_mf_heads,pony_retrieval_mf_queue,pony_retrieval_mf_checkpoint,pony_retrieval_mf_ann_entries CASCADE""")
     unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     unregistered(c,config)
+    // Startup reconciled admission before this reset changed the directory.
+    db.searchUnits.reconcileAdmission(c)
   }
   /** Removes what starts under other configurations than `config` left for a start and a job of this one to act on:
     * every registered profile but `config`'s one, every embedding space but that profile's, and the records of a
@@ -323,7 +790,30 @@ object PostgresAdapter extends StoreAdapter {
     * unless the runner made that database. */
   private[chronicle] def database(config: Config,runner: Option[String],owned: String => Boolean)(run: PostgresStore => Unit): Unit = database(config,runner,owned,None)(run)
   /** `form`: the form of the configured space that the case states; None: the one a start registers it in. */
-  private def database(config: Config,runner: Option[String],owned: String => Boolean,form: Option[SpaceForm])(run: PostgresStore => Unit): Unit = {
+  private def database(config: Config,runner: Option[String],owned: String => Boolean,form: Option[SpaceForm])(run: PostgresStore => Unit): Unit =
+    database(config,runner,owned,form,None)(run)
+
+  private[chronicle] final case class FileProbe(writers: PostgresFileWrites.Staging,root: java.nio.file.Path) {
+    def held(id: storage.files.ObjectId): Boolean =
+      java.nio.file.Files.exists(storage.files.DiskByteFixture.finalPath(root,id),java.nio.file.LinkOption.NOFOLLOW_LINKS)
+  }
+  private[chronicle] def fileDatabase(config: Config,form: Option[SpaceForm])(run: PostgresStore => Unit): Unit = {
+    required()
+    val runner=named()
+    Check(runner.contains(config.jdbcUrl),"test",foreignDatabase)
+    admit(own,config.jdbcUrl)
+    scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config))) { sessions =>
+      val gate=new PostgresFilePlacement.Gate(sessions)
+      storage.files.DiskByteFixture.bound { (disk,root) =>
+        scala.util.Using.resource(disk.open(root)) { bytes =>
+          val writers=new PostgresFileWrites.Staging(new PostgresFileWrites.External(root,bytes),gate)
+          database(config,runner,own,form,Some(FileProbe(writers,disk.path)))(run)
+        }
+      }
+    }
+  }
+  private def database(config: Config,runner: Option[String],owned: String => Boolean,form: Option[SpaceForm],
+      files: Option[FileProbe])(run: PostgresStore => Unit): Unit = {
     Check(runner.contains(config.jdbcUrl),"test",foreignDatabase)
     admit(owned,config.jdbcUrl)
     val catalog=IndexProfileCatalog.current(config); val db=new Database(config,catalog)
@@ -332,7 +822,7 @@ object PostgresAdapter extends StoreAdapter {
       db.initialize(); empty(db,config)
       planting.foreach { stated => db.transaction(planted(_,config,stated)); db.initialize(); empty(db,config) }
       db.transaction(TextVectorInvariant.watch)
-      val store=new PostgresStore(config,catalog,db,form)
+      val store=new PostgresStore(config,catalog,db,new PostgresStore.Case(config,form,files))
       // A case of the accounts is taken back to what the database held before it ([[restore]]): not by [[forget]],
       // which deletes a user the case declared whether or not the database had it before. Every other case as before.
       try {
@@ -340,8 +830,10 @@ object PostgresAdapter extends StoreAdapter {
         // Invariant I1T when a case ends (SV.R5), of every space of the form `text` that the case left registered.
         if(!store.broke) { val broken=db.transaction(TextVectorInvariant.broken); if(broken.nonEmpty) throw new AssertionError(s"the case ended with invariant I1T of a text space broken: ${broken.mkString("; ")}") }
       } finally {
-        store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction { c => unchosen(c); registry(c,config); TextVectorInvariant.unwatch(c) }
-        planting.foreach { _ => empty(db,config); db.transaction(unplanted(_,config)) }
+        try {
+          store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction { c => unchosen(c); registry(c,config); TextVectorInvariant.unwatch(c) }
+          planting.foreach { _ => empty(db,config); db.transaction(unplanted(_,config)) }
+        } finally files.foreach(_ => db.transaction { c => Sql.exec(c,"TRUNCATE ch_file_sources CASCADE"); () })
       }
     } finally db.close()
   }
@@ -383,6 +875,18 @@ object PostgresAdapter extends StoreAdapter {
     * configuration alone. For a case that asked for neither the account units nor an `Auth`; one that did is taken
     * back by [[restore]]. */
   private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) empty(db,config)
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = {
+    required()
+    Check(named().contains(config.jdbcUrl),"test",foreignDatabase)
+    val catalog=IndexProfileCatalog.current(config)
+    Fixtures.ownSchema(config,catalog) { (schema,_) =>
+      // Do not fall back to public: the runner's database may already have another case's Chronicle tables there.
+      val isolated=config.copy(jdbcUrl=s"${config.jdbcUrl}?currentSchema=$schema")
+      scala.util.Using.resource(Fixtures.database(isolated,catalog)) { db =>
+        run(new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,None),_ => ()),new PostgresEpochs(db))
+      }
+    }
+  }
   def store(config: Config)(run: ContractStore => Unit): Unit = database(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = ActivitySchema.seeded(seed)(run)
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = HintSchema.seeded(seed)((provided,_) => run(provided))
@@ -400,6 +904,7 @@ object PostgresAdapter extends StoreAdapter {
   * a stated form, whichever form a start registers a space in. The Activity and the hint fixtures are the adapter's:
   * they hold no vector. */
 final class PostgresFormAdapter(stated: SpaceForm) extends StoreAdapter {
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = PostgresAdapter.unstarted(config)(run)
   override def form(config: Config): SpaceForm = stated
   def store(config: Config)(run: ContractStore => Unit): Unit = PostgresAdapter.database(config,stated)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = PostgresAdapter.activity(seed)(run)
@@ -410,14 +915,19 @@ extension (archive: PostgresArchive) {
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(archive,reader,id)
 }
 /** One emptied database for one case. `db` and `postgres` are for the cases that only PostgreSQL has. */
-final class PostgresStore private (val config: Config,val catalog: IndexProfileCatalog,val db: Database,shared: PostgresStore.Case) extends ContractStore {
+final class PostgresStore private[chronicle] (val config: Config,val catalog: IndexProfileCatalog,val db: Database,shared: PostgresStore.Case) extends ContractStore {
   /** The store of a case: the process of `config` on the case's database. */
   def this(config: Config,catalog: IndexProfileCatalog,db: Database) = this(config,catalog,db,new PostgresStore.Case(config,None))
   /** The same of a case that states the form of its store's spaces (PostgresAdapter.database with a form): the
     * configured space is of that form, and so is each space that a process beside the store, or a registration,
     * brings ([[under]], [[register]]). None: each space has the form in which a start registers one. */
   def this(config: Config,catalog: IndexProfileCatalog,db: Database,form: Option[SpaceForm]) = this(config,catalog,db,new PostgresStore.Case(config,form))
-  val postgres: PostgresArchive = new PostgresArchive(db,config)
+  private val fileProbe=shared.files
+  private val files=fileProbe.map(_.writers)
+  private def archiveOn(at: Database): PostgresArchive = files.fold(new PostgresArchive(at,config)) { writers =>
+    writers.selected.archive(at,config,RevisionLayoutPolicy.production,RawStream.Policy.production,logstage.IzLogger(),writers.gate)
+  }
+  val postgres: PostgresArchive = archiveOn(db)
   /** Whether the case said that it leaves invariant I1T of a space of the form `text` broken on purpose
     * ([[breaking]]), to this store or to one of a process beside it: the adapter then does not assert it when the
     * case ends. */
@@ -427,7 +937,7 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   def archive: SessionArchive & SessionReads = postgres
   /** The pool of the Lost faults, once a case asked for one: archives opened afterwards work on it. */
   private var lossy=Option.empty[(LossyConnections,Database)]
-  def opened(): SessionArchive = new PostgresArchive(lossy.fold(db)(_._2),config)
+  def opened(): SessionArchive = archiveOn(lossy.fold(db)(_._2))
   def failing(fault: StoreFault): FaultNames = synchronized {
     db.transaction(PostgresFaults.drop); lossy.foreach(_._1.disarm())
     fault.effect match {
@@ -516,7 +1026,8 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   }
   val epochs: AccessEpochs = new PostgresEpochs(db)
   /** As the server wires it: on the view of long background work. */
-  val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance,logstage.IzLogger())
+  val maintenance: StorageMaintenance = files.fold(new PostgresMaintenance(db.maintenance,logstage.IzLogger()))(writers =>
+    PostgresMaintenance.external(db.maintenance,logstage.IzLogger(),java.time.Clock.systemUTC(),writers,armUnnamedReclaim=false))
   /** Each call is a process's: its lifecycle is under the embedding identity the configuration declares, decided on
     * the adoption the ledger holds then, as a start reads it before it is built. */
   val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {
@@ -534,7 +1045,20 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
     shared.declared(declared)
     ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   }
-  def leftBehind(source: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get)
+  private def filesHeld(c: java.sql.Connection,where: String,id: UUID): Boolean = fileProbe.exists { probe =>
+    Sql.rows(c,s"SELECT object_id FROM ch_file_tails t JOIN ch_file_objects o USING(tail) WHERE $where",id)(
+      r => storage.files.ObjectId.fromBytes(r.getBytes(1))).exists(probe.held)
+  }
+  def leftBehind(source: UUID): Int = db.transaction { c =>
+    val epochs=Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get
+    if(epochs==0 && fileProbe.nonEmpty && Sql.one(c,"SELECT tombstone FROM ch_sources WHERE id=?",source)(_.getBoolean(1)).contains(true) &&
+      filesHeld(c,"t.source=?",source)) 1 else epochs
+  }
+  def changePiecesOriginVector(pin: ponygirls.retrieval.ManifestPin,components: String): Unit = db.transaction { c =>
+    Check(Sql.exec(c,"""UPDATE pony_retrieval_mf_pieces p SET embedding=?::vector FROM pony_retrieval_mf_ranges r
+      WHERE r.token=? AND r.first=0 AND p.namespace=r.namespace AND p.part=r.part AND p.slot=r.part_first""",components,pin.id)==1,
+      "test","the owned fixture could not locate the first installed origin")
+  }
   def retirements: Int = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_generation_retirements)+(SELECT count(*) FROM ch_lineage_retirements)+(SELECT count(*) FROM ch_search_retirements)")(_.getInt(1)).get)
   def searchRows: SearchRows = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_search_chunks),(SELECT count(*) FROM ch_lineage_tags)+(SELECT count(*) FROM ch_generation_tags t JOIN ch_generations g ON g.id=t.generation WHERE g.lineage IS NULL)")(r => SearchRows(r.getInt(1),r.getInt(2))).get)
   /** Of the search rows that hold a vector, the vector's width; and of those that have a reference in a registered
@@ -573,9 +1097,14 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   def accountsHeld: Option[PostgresAdapter.AccountsHeld] = synchronized(held.filter(_ => asked))
   private val units=new PostgresAccountUnits(db)
   def accounts: AccountUnits = { synchronized { baseline(); asked=true }; units }
-  def auth(declared: Config): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared) }
-  def auth(declared: Config,jobs: JobBudget): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared,jobs,java.time.Clock.systemUTC()) }
-  def mutations: OwnerMutations = { synchronized { baseline(); asked=true }; new PostgresOwnerMutations(units) }
+  private def authOn(declared: Config,jobs: JobBudget): Auth = {
+    val clock=java.time.Clock.systemUTC()
+    if(files.isEmpty) new Auth(db,declared,jobs,clock) else Auth.over(units,selectedMutations,declared,jobs,clock)
+  }
+  def auth(declared: Config): Auth = { synchronized { baseline(); asked=true }; authOn(declared,new JobBudget(JobLimits.production,java.time.Clock.systemUTC())) }
+  def auth(declared: Config,jobs: JobBudget): Auth = { synchronized { baseline(); asked=true }; authOn(declared,jobs) }
+  private def selectedMutations: PostgresOwnerMutations = new PostgresOwnerMutations(units,files.map(_.selected))
+  def mutations: OwnerMutations = { synchronized { baseline(); asked=true }; selectedMutations }
   def receipts(owner: String): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_mutations WHERE owner=?",owner)(_.getInt(1)).get)
   /** The fixture's own statement: the row's end becomes the `now()` of this transaction, which no later transaction's
     * `now()` precedes. */
@@ -590,12 +1119,17 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
     Sql.exec(c,"UPDATE ch_uploads SET expires_at=expires_at-?*interval '1 microsecond' WHERE phase='Open'",duration.toMicros)
     Sql.exec(c,"UPDATE ch_uploads SET terminal_at=terminal_at-?*interval '1 microsecond' WHERE terminal_at IS NOT NULL",duration.toMicros); ()
   }
-  def uploads(config: Config,policy: UploadPolicy): UploadStore = new PostgresUploads(db,config,policy)
+  def uploads(config: Config,policy: UploadPolicy): UploadStore = files.fold(new PostgresUploads(db,config,policy))(writers =>
+    writers.selected.uploads(db,config,policy,writers.gate))
   def uploadRecord(upload: UUID): Option[UploadRecord] =
     db.transaction(c => Sql.one(c,"SELECT attempt,phase,cleaned FROM ch_uploads WHERE id=?",upload)(r => UploadRecord(r.getInt(1),UploadPhase.parse(r.getString(2)).get,r.getBoolean(3))))
   /** The message rows past every committed count of the attempt's epoch, while the attempt owns them (`tail_upload`). */
-  def stagedMessages(upload: UUID): Int = db.transaction(c => Sql.one(c,"""SELECT count(*) FROM ch_uploads u JOIN ch_epochs e ON e.id=u.epoch AND e.tail_upload=u.id JOIN ch_epoch_messages m ON m.epoch=e.id
-      WHERE u.id=? AND m.position>=(SELECT coalesce(max(r.message_count),0) FROM ch_revisions r WHERE r.epoch=e.id)""",upload)(_.getInt(1)).get)
+  def stagedMessages(upload: UUID): Int = db.transaction { c =>
+    val messages=Sql.one(c,"""SELECT count(*) FROM ch_uploads u JOIN ch_epochs e ON e.id=u.epoch AND e.tail_upload=u.id JOIN ch_epoch_messages m ON m.epoch=e.id
+      WHERE u.id=? AND m.position>=(SELECT coalesce(max(r.message_count),0) FROM ch_revisions r WHERE r.epoch=e.id)""",upload)(_.getInt(1)).get
+    if(messages==0 && fileProbe.nonEmpty && Sql.one(c,"SELECT cleaned AND phase<>'Committed' FROM ch_uploads WHERE id=?",upload)(_.getBoolean(1)).contains(true) &&
+      filesHeld(c,"t.scope='Attempt' AND t.owner_id=?",upload)) 1 else messages
+  }
   def liveUploads(owner: String): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_uploads WHERE owner=? AND phase='Open' AND expires_at>clock_timestamp()",owner)(_.getInt(1)).get)
   /** The sessions of this database that wait for a lock. */
   private def lockWaits(like: String): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE ?",like)(_.getInt(1)).get)
@@ -681,14 +1215,28 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   /** The mutation the dashboard sends, in a browser session of the source's owner (the password of Fixtures.config's users). */
   def purge(id: UUID): Unit = {
     val owner=db.transaction(c => Sql.one(c,"SELECT owner FROM ch_sources WHERE id=?",id)(_.getString(1)).get)
-    val auth=new Auth(db,config); val identity=auth.browser(Fixtures.signIn(auth,LoginRequest(config.users.find(_.id==owner).get.login,"synthetic"))._2)
+    val auth=authOn(config,new JobBudget(JobLimits.production,java.time.Clock.systemUTC()))
+    val identity=auth.browser(Fixtures.signIn(auth,LoginRequest(config.users.find(_.id==owner).get.login,"synthetic"))._2)
     auth.mutate(identity,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))); ()
   }
   def retire(generation: UUID): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_generations SET retired=true WHERE id=?",generation); () }
   def leftover(generation: UUID)(body: => Unit): Unit = Fixtures.leftover(db,generation)(body)
-  def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(postgres,reader,id)
+  def headSnapshot(reader: String,id: UUID): IngestRequest = if(files.isEmpty) PostgresAdapter.headSnapshot(postgres,reader,id) else {
+    val (request,revision)=db.transaction { c =>
+      c.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ)
+      postgres.authorized(c,reader,id)
+      val head=Sql.one(c,"SELECT revision FROM ch_sources WHERE id=?",id)(_.getInt(1)).get
+      val stored=RevisionContent.resolve(c,id,head).get
+      val (envelope,_,_)=RevisionContent.claimed(c,stored)
+      val messages=stored.messages
+      val transcript=Sql.rows(c,s"SELECT m.value FROM ${messages.sql} m ORDER BY m.position",messages.args*)(r =>
+        Wire.decode(Message.codecJson,Sql.json(r,"value")))
+      (envelope.copy(messages=transcript),head)
+    }
+    request.copy(files=raw(reader,id,revision).files)
+  }
   def raw(reader: String,id: UUID,revision: Int): RawResult = postgres.raw(reader,id,Some(revision))
-  def raws(windowBytes: Int): RawStore = new PostgresRawStore(db,postgres,config,RawStream.Policy(windowBytes,windowBytes,RawStream.maxStreams))
+  def raws(windowBytes: Int): RawStore = new PostgresRawStore(db,postgres,config,RawStream.Policy(windowBytes,windowBytes,RawStream.maxStreams),files.map(_.selected))
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = postgres.messages(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = db.transaction { c =>
     Sql.one(c,"SELECT state,attempts,error,failure_stage,transient_failures,lease_until FROM ch_jobs WHERE id=?",id) { r =>
@@ -733,7 +1281,8 @@ object PostgresStore {
     * (ContractStore.under): the users that their declarations named beyond the configuration `own` of the case's
     * store, which the adapter takes back when the case ends; and what ends each of those processes (its faults, its
     * pool), run when the case's store is closed. */
-  private[chronicle] final class Case(own: Config,val stated: Option[SpaceForm]) {
+  private[chronicle] final class Case(own: Config,val stated: Option[SpaceForm],val files: Option[PostgresAdapter.FileProbe]) {
+    def this(own: Config,stated: Option[SpaceForm]) = this(own,stated,None)
     @volatile var broke=false
     private val beyond=scala.collection.mutable.Set.empty[String]
     private val endings=scala.collection.mutable.ListBuffer.empty[() => Unit]
@@ -936,7 +1485,9 @@ private object HintSchema {
       seed.shared.foreach { case (reader,owner) => setSharing(reader,owner,true) }
       seed.reports.foreach(r => putReport(r.owner,r.collector))
       val provided=new HintFixture {
-        val index: ExpressionHintIndex = new PostgresExpressionHintIndex(db,new PostgresArchive(db,scoped),Clock.fixed(now,ZoneOffset.UTC))
+        private val archive=new PostgresArchive(db,scoped)
+        val index: ExpressionHintIndex = new PostgresExpressionHintIndex(db,archive,Clock.fixed(now,ZoneOffset.UTC))
+        def ingest(owner: String,request: IngestRequest): IngestReceipt = archive.ingest(owner,request)
         def sharing(reader: String,owner: String,enabled: Boolean): Unit = setSharing(reader,owner,enabled)
         def enabled(user: String,value: Boolean): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_users SET enabled=? WHERE id=?",value,user); () })
         def purge(id: UUID): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",id); () })

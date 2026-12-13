@@ -20,7 +20,7 @@ final class ClaimRuleTest extends munit.FunSuite {
     Queue(jobs.groupBy(_.source).map((source,of) => source -> Source(source,owners.getOrElse(of.head.id.getLeastSignificantBits.toInt,"a"),of.map(_.revision).max,true)),jobs.toList,now)
   private def queue(jobs: Job*): Queue = queue(Map.empty[Int,String],jobs*)
   private val a=Pair("a",profile,0L,0L)
-  private val lane0=ClaimLane.of(0,1); private val bulkLane=ClaimLane.of(1,1); private val freshLane=ClaimLane.of(2,1)
+  private val lane0=ClaimLane.of(0,1,1); private val bulkLane=ClaimLane.of(1,1,1); private val freshLane=ClaimLane.of(2,1,1)
 
   test("claimable: a Queued job without a hold, or with a hold whose end the clock has reached; not before the end") {
     assert(claimable(job(1),0,now))

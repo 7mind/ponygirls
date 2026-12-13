@@ -281,10 +281,11 @@ final class SupersededRevisionsTest extends munit.FunSuite {
       def tune: IO[Unit] = step("tune",steps.tune)
       def sweepStaged: IO[Unit] = step("sweepStaged",steps.sweepStaged)
       def retire: IO[Unit] = step("retire",steps.retire)
+      def collectIndex: IO[Unit] = step("collectIndex",steps.collectIndex)
       def taken(): List[String] = Iterator.continually(ended.poll()).takeWhile(_!=null).toList
     }
     val steps=new Steps
-    val all=List("pruneCandidates","deletePurged","sweepUploads","tune","sweepStaged","retire")
+    val all=List("pruneCandidates","deletePurged","sweepUploads","tune","sweepStaged","retire","collectIndex")
     val interval=11.seconds
     val sleeps=Queue.unbounded[IO,(FiniteDuration,Deferred[IO,Unit])].unsafeRunSync()
     val (_,stop)=EpochMaintenance.resource(steps,f.log.logger,interval,duration => Deferred[IO,Unit].flatMap(gate => sleeps.offer(duration -> gate) *> gate.get)).allocated.unsafeRunSync()

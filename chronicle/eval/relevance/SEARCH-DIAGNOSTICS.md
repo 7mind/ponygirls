@@ -8,7 +8,10 @@ source directories. It reuses package-visible `PostgresSearch.statement` and
 
 Four positional arguments: `CONFIG REQUEST NEW_OUTPUT FIXTURE`.
 `CONFIG` is the actual owned-database server configuration (credential file
-references stay in that file). The helper never initializes/migrates the database,
+references stay in that file). The helper reads the statements of the session
+search of `search.index: legacy` (`PostgresSearch`), whatever `search.index` the
+configuration names; of a server that serves `search.index: shared` a capture
+does not describe the served search. The helper never initializes/migrates the database,
 starts a worker, ingests content or calls a model. Supply real 768-dimensional
 query embeddings generated separately using that configuration's actual model.
 
@@ -249,7 +252,8 @@ used. A capture whose rows carry `ordinal` is of the tool after this change.
 
 The report separates exhaustive full-cosine entity winners, exact full-cosine
 chunk-budget loss, exact normalized-halfvec selection followed by full reranking,
-and actual production ANN membership followed by full reranking. It also checks
+and actual production ANN membership (of the session search of
+`search.index: legacy`) followed by full reranking. It also checks
 the actual captured union formula independently and compares union simple cosine
 and a deliberately different membership-only RRF diagnostic. Current hybrid
 ranking grants vector RRF to every union candidate and lexical RRF when lex>0,
