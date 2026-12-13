@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as _, *}
 import chronicle.storage.files.*
 import java.nio.file.{Files, LinkOption}
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.HexFormat
 
 final class PostgresTransferRootTest extends munit.FunSuite {
@@ -104,6 +105,43 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       assertEquals(run(handoff(root,b,fence,t,retired)),h)
       t.complete(h); t.write()
       assertEquals(t.observe.asInstanceOf[TargetStanding.Complete].witness.handoff,Some(h))
+    }
+  }
+
+  // Baseline offline pre-freeze open checks the top level, not the contents of objects/.
+  private def inspecting[A](f: PostgresTransferFenceFixture.Fixture,root: DiskByteFixture.Root,b: RootBinding,
+    fence: PostgresTransferFence,asked: FreezeRequest)(work: IO[A]): IO[A] =
+    Resource.fromAutoCloseable(IO.blocking(root.openExclusive(b))).use(_ => work)
+
+  test("offline inspection vetoes unexplained names without erasing or freezing") {
+    installed { (f,root,b,fence) =>
+      val asked = request(Manifest.Placement.Files(b))
+      val objects = root.path.resolve(FileLayout.Objects)
+      val privateDir = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+      val privateFile = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+      val shard = Files.createDirectory(objects.resolve("42"),privateDir)
+      val id = ObjectId(0x4200000000000000L,7)
+      val raw = Array[Byte](63,1,11)
+      val freeze = inspecting(f,root,b,fence,asked)(fence.freeze(asked))
+      for ((at,entry) <- List(objects -> "foreign-shard",shard -> "bad-name",shard -> FileLayout.finalName(id),
+        shard -> FileLayout.temporaryName(id))) {
+        val p = Files.createFile(at.resolve(entry),privateFile)
+        Files.write(p,raw)
+        authority(freeze)
+        assertEquals(run(fence.rootStanding),(SourceStanding.Active(b.archive),None))
+        assertEquals(Files.readAllBytes(p).toVector,raw.toVector)
+        Files.delete(p)
+      }
+      // A permanent ID fence with the same spelling does not explain a surviving file.
+      f.db.transaction(c => Sql.exec(c,"""INSERT INTO ch_file_objects(object_id,generation,reservation_binding,reservation_source,
+        reservation_scope,reservation_owner,reservation_file,first_observed_at,ticket,erased)
+        VALUES(decode(?,'hex'),?,decode(?,'hex'),?,'Epoch',?,0,now(),?,true)""",id.hex,uuid(),HexFormat.of().formatHex(b.encode),uuid(),uuid(),uuid()))
+      val acknowledged = Files.createFile(shard.resolve(id.hex),privateFile)
+      Files.write(acknowledged,raw)
+      authority(freeze)
+      assertEquals(Files.readAllBytes(acknowledged).toVector,raw.toVector)
+      Files.delete(acknowledged)
+      assertEquals(run(freeze).request,asked)
     }
   }
 }
