@@ -1,4 +1,12 @@
-package chronicle.storage.clickhouse
+package ponygirls.clickhouse {
+  /** Test-only access to the runtime's caller-owned wire constructor. No listening endpoint is needed. */
+  object ChroniclePayloadPairEngine {
+    def over(wire: Wire, config: EngineConfig): cats.effect.Resource[cats.effect.IO, ClickHouseEngine] =
+      ClickHouseEngine.over(wire, config, Pace.system)
+  }
+}
+
+package chronicle.storage.clickhouse {
 
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
@@ -9,14 +17,12 @@ import chronicle.api.PassageSourceSpan
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.TransferPairSupport.*
-import com.sun.net.httpserver.HttpServer
-import java.net.{InetSocketAddress, URI, URLDecoder}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
-import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, Fault, HttpWire, ReadLimits, RuntimeInventory as Physical, Wire as NativeWire, WireAnswer, WireRequest}
+import ponygirls.clickhouse.{ChroniclePayloadPairEngine, ClickHouseEngine, EngineConfig, Engines, Fault, HttpWire, ReadLimits, RuntimeInventory as Physical, Wire as NativeWire, WireAnswer, WireRequest}
 
 final class PostgresToClickHousePublicationPayloadTest extends munit.FunSuite {
   override val munitTimeout = ClickHouseAdapter.LegBound
@@ -336,30 +342,6 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
   private def reportCounts(data: Slice): Unit = println(s"frozen slice (kind, rows, frame bytes): " +
     data.manifest.kinds.filter(_.count > 0).map(k => (k.kind, k.count, k.bytes)))
 
-  /** Meter the body at the real finite client budget. Only the endpoint changes between this engine and a
-    * direct one. Relay native status/query id/exception/summary, not an estimate from decoded rows. */
-  private def measuredEndpoint(cfg: EngineConfig, meter: ScanMeter): Resource[IO, URI] = Resource.make(IO.blocking {
-    val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
-    server.createContext("/", exchange => try {
-      def decoded(s: String) = URLDecoder.decode(s, UTF_8)
-      val query = Option(exchange.getRequestURI.getRawQuery).toList.flatMap(_.split('&')).map { field =>
-        val pair = field.split("=", 2)
-        decoded(pair(0)) -> decoded(pair(1))
-      }
-      val request = WireRequest(query, exchange.getRequestBody.readAllBytes(),
-        Option(exchange.getRequestHeaders.getFirst("Content-Type")), cfg.statements.deadline)
-      val answer = meter.send(request)
-      val headers = exchange.getResponseHeaders
-      answer.exceptionCode.foreach(headers.set("X-ClickHouse-Exception-Code", _))
-      answer.summary.foreach(headers.set("X-ClickHouse-Summary", _))
-      answer.queryId.foreach(headers.set("X-ClickHouse-Query-Id", _))
-      exchange.sendResponseHeaders(answer.status, if (answer.body.isEmpty) -1L else answer.body.length.toLong)
-      exchange.getResponseBody.write(answer.body)
-    } finally exchange.close())
-    server.start()
-    server
-  })(server => IO.blocking(server.stop(0))).map(s => URI.create(s"http://127.0.0.1:${s.getAddress.getPort}"))
-
   def joinedContext(): Unit = {
     val begin = System.nanoTime()
     println(s"real-parent Context: starting load $load")
@@ -386,8 +368,7 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
         val fixture = for {
           upstream <- Resource.fromAutoCloseable(IO.blocking(HttpWire(cfg.endpoint, cfg.connectTimeout, cap)))
           meter = new ScanMeter(upstream)
-          endpoint <- measuredEndpoint(cfg, meter)
-          open = ClickHouseEngine.resource(cfg.copy(endpoint = cfg.endpoint.copy(uri = endpoint)))
+          open = ChroniclePayloadPairEngine.over(meter, cfg)
           engine <- open
           target = joined.opened(engine)
           tmp <- directory
@@ -520,4 +501,5 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
     }
   }
 
+}
 }
