@@ -14,7 +14,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
 import java.util.UUID
 import org.http4s.ember.client.EmberClientBuilder
-import ponygirls.clickhouse.{Columns, FaultProxy, Row}
+import ponygirls.clickhouse.{ClickHouseFailure, Columns, FaultProxy, Row}
 import ponygirls.retrieval.ManifestSource
 import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
 import ponygirls.runtime.StartFailure.unstage
@@ -77,6 +77,29 @@ final class ClickHouseStoreProcessTest extends ClickHouseAdmissionLoad {
         assertEquals(fixture.db.rows("SELECT name FROM system.tables WHERE database = currentDatabase()"), Vector.empty)
       }
     }}
+  }
+
+  test("strict verification refuses a wrong Manifest vector table even on an empty archive, without changing the tables") {
+    ClickHouseFixture { fixture =>
+      val config = settings(Fixtures.config())
+      val db = fixture.db
+      prepare(config, db.endpoint)
+      file(config, db.endpoint, None) { path =>
+        serve(path).use(_ => IO.unit).unsafeRunSync()
+        assert(verify(path, _ => ()).unsafeRunSync())
+        val vectors = s"retrieval_manifest_vectors_${config.embedding.dimensions}"
+        db.command(s"DROP TABLE $vectors SYNC")
+        db.command(s"CREATE TABLE $vectors (unused UInt8) ENGINE = Memory")
+        def tables = db.rows("SELECT name, create_table_query FROM system.tables WHERE database = currentDatabase() ORDER BY name")
+          .map(row => row.text("name") -> row.text("create_table_query"))
+        val before = tables
+        refused(verify(path, _ => ()), "search-verify") {
+          case failure: ClickHouseFailure => assertEquals(failure.kind, ClickHouseFailure.Kind.Layout)
+          case other => fail(s"expected layout refusal, got $other")
+        }
+        assertEquals(tables, before)
+      }
+    }
   }
 
   test("a transfer reservation prevents selection without adopting a filesystem root") {
