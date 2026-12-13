@@ -7,7 +7,7 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.{Fixtures as Source}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, RuntimeInventory as Physical}
 
 final class ClickHouseTransferWorkAcceptedTest extends ClickHouseTransferFixture {
   import ClickHouseTransferWorkAcceptedParents as Parents
@@ -23,12 +23,15 @@ final class ClickHouseTransferWorkAcceptedTest extends ClickHouseTransferFixture
   private val refInput = Digest.hash(utf8("receiving input")).hex
   private val content = Digest.hash(utf8("content shared by two stages")).hex
   private val parent: Record.Job = Record.Job(job, RevisionId(session, 1), base.profile, now.run, JobState.Queued, 0, 7L,
-    None, None, None, 0, Some(10), 1L, 0, None, 0L, Some(java.time.Instant.ofEpochMilli(Source.now.toEpochMilli)), Some(false))
-  private val parents = Parents.archive("owner", Parents.empty(Product.snapshot()), session) :+ parent
+    None, None, None, 0, Some(10), 1L, 0, None, 0L, Some(Source.now), Some(false))
+  private val parents = Parents.emptyArchive("owner", Product.snapshot(), session) :+ parent
   private def open(f: ClickHouseFixture, engine: ClickHouseEngine, b: Bounds): Target = {
     val cfg = Engines.config(f.db, Engines.Units)
-    new Target(f, engine, Engines.Units, b, families = Vector(new ClickHouseTransferRegistryImport(deployment, cfg, b),
-      new Parents.Archive, new Parents.Work(cfg, b)))
+    val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
+    val parts = ClickHouseTransferParts.compose(Vector(new ClickHouseTransferRegistryImport(deployment, cfg, b),
+      new ClickHouseTransferArchiveImport(physical, cfg, b), new ClickHouseTransferWorkQueueImport(deployment, cfg, b),
+      new ClickHouseTransferWorkAccepted(cfg, b)))
+    new Target(f, engine, Engines.Units, b, families = parts)
   }
   private def checkpoint(run: Run, stage: Stage, window: Int, text: String, hash: Option[String]): Vector[Record] = {
     val id = CheckpointId(run, stage, window, 0)
