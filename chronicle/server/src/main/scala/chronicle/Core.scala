@@ -134,7 +134,8 @@ object EmbeddingBlock {
   * does not exist yet, and then what the embedding service would refuse of the block when it is acquired
   * (`HttpEmbeddingService.check`: a transport outside its bounds, a manifest URL that is no full HTTP URL or is not
   * of the embedding operation's origin), `config`, so that such a block is refused in the stage that reads the file. */
-final class ConfigFile private (val storage: Store.AxisChoiceDef,val search: SearchDoor.Settings,val embedding: EmbeddingBlock,settings: EmbeddingConfig => Config,val listenHost: String,val listenPort: Int,val jdbcConfig: JdbcConfig,val databaseLimits: JdbcLimits,val databaseStartWait: FiniteDuration) {
+final class ConfigFile private (val storage: Store.AxisChoiceDef,val search: SearchDoor.Settings,val embedding: EmbeddingBlock,settings: EmbeddingConfig => Config,val listenHost: String,val listenPort: Int,jdbc: Option[JdbcConfig],val databaseLimits: JdbcLimits,val databaseStartWait: FiniteDuration,val nativeStore: Option[NativeStoreSettings]) {
+  def jdbcConfig: JdbcConfig = jdbc.getOrElse(throw DomainError("config","JDBC is not available for this storage choice"))
   /** The configuration under `manifest`: this file's settings, and an `embedding` whose identity members are those of
     * the manifest's space. It is validated whole ([[Config.validate]]): every check that is made of a declared
     * identity where its file is read is made of a reported one here, by the same code and with the same failure,
@@ -153,8 +154,10 @@ object ConfigFile {
   private val unidentified: EmbeddingSpaceDescriptor = ponygirls.retrieval.EmbeddingSpace("","",0,false,"","","")
   /** The configuration `json` states: `config` with `invalid configuration` for a decoding failure, except one whose
     * message names its keys (never a value), and the failure of the validation otherwise. */
-  def parse(json: Json): ConfigFile = {
-    val stated=json.as(using Config.stated).fold(failure => throw Config.unreadable(failure),identity)
+  def parse(json: Json): ConfigFile = parseWith(json,StorageSelection.read)
+
+  private[chronicle] def parseWith(json: Json,admit: io.circe.HCursor => Decoder.Result[Store.AxisChoiceDef]): ConfigFile = {
+    val stated=json.as(using Config.statedWith(admit)).fold(failure => throw Config.unreadable(failure),identity)
     val checked=stated.block match {
       case EmbeddingBlock.Declared(embedding) => val config=stated.settings(embedding); config.validate(); config
       case EmbeddingBlock.Reported(reached,manifestUrl) =>
@@ -162,7 +165,7 @@ object ConfigFile {
         try HttpEmbeddingService.check(EmbeddingIdentity.transport(reached),manifestUrl) catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
         config
     }
-    new ConfigFile(stated.storage,checked.search,stated.block,stated.settings,checked.listenHost,checked.listenPort,checked.jdbcConfig,checked.databaseLimits,checked.databaseStartWait)
+    new ConfigFile(stated.storage,checked.search,stated.block,stated.settings,checked.listenHost,checked.listenPort,Option.when(checked.nativeStore.isEmpty)(checked.jdbcConfig),checked.databaseLimits,checked.databaseStartWait,checked.nativeStore)
   }
   /** The server's configuration file ([[parse]]). */
   def read(path: String): ConfigFile = parse(Wire.parse(Files.readString(Path.of(path))))
@@ -228,13 +231,16 @@ object IndexingCapacity {
   val publicationStatementTimeout: FiniteDuration = 5.minutes
   val maximumPublicationStatementTimeout: FiniteDuration = 1.hour
 }
-final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long=Config.defaultMaxRecordBytes,databaseStartWaitMs: Long=DatabaseWait.defaultBound.toMillis,databaseRequestConnections: Option[Int]=None,databaseBackgroundConnections: Option[Int]=None,indexingPolicy: IndexingPolicy=IndexingPolicy.defaults,search: SearchDoor.Settings=SearchDoor.LegacyIndex) {
+final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long,databaseStartWaitMs: Long,databaseRequestConnections: Option[Int],databaseBackgroundConnections: Option[Int],indexingPolicy: IndexingPolicy,search: SearchDoor.Settings,nativeStore: Option[NativeStoreSettings]) {
   def accountsEnabled: Boolean = accounts.exists(_.enabled)
   /** The browser session cookie's name, the only one read and written. With `secureCookies` (an `https:` origin) it has the
     * `__Host-` prefix, which browsers accept only from this exact host over HTTPS with `Secure`, `Path=/` and no `Domain`, so
     * no other origin of the site and no plain-HTTP response can plant it; the plain-HTTP modes cannot carry the prefix. */
   def sessionCookieName: String = if(secureCookies) Config.secureSessionCookieName else Config.plainSessionCookieName
-  def jdbcConfig: JdbcConfig = JdbcConfig(jdbcUrl,databaseUser,Path.of(databasePasswordFile),databaseLimits)
+  def jdbcConfig: JdbcConfig = {
+    Check(nativeStore.isEmpty,"config","JDBC is not available for this storage choice")
+    JdbcConfig(jdbcUrl,databaseUser,Path.of(databasePasswordFile),databaseLimits)
+  }
   def databaseStartWait: FiniteDuration = databaseStartWaitMs.millis
   /** The pool (restart-robustness spec §5) from `databaseLimits.requestConnections` and `backgroundConnections`. */
   def databasePool: JdbcPoolSizing =
@@ -252,9 +258,11 @@ final case class Config(listenHost: String, listenPort: Int, allowedOrigin: Stri
   private[chronicle] def validateSettings(): Unit = {
     indexing.validate()
     indexing.validatePublication(databaseLimits)
-    try jdbcConfig.validate() catch { case _: IllegalArgumentException => throw DomainError("config","invalid database configuration") }
-    Check(DatabaseWait.startWait(databaseStartWaitMs).nonEmpty,"config",s"databaseLimits.startWaitMs must be ${DatabaseWait.minimumBound.toMillis}..${DatabaseWait.maximumBound.toMillis}")
-    databasePool
+    if(nativeStore.isEmpty) {
+      try jdbcConfig.validate() catch { case _: IllegalArgumentException => throw DomainError("config","invalid database configuration") }
+      Check(DatabaseWait.startWait(databaseStartWaitMs).nonEmpty,"config",s"databaseLimits.startWaitMs must be ${DatabaseWait.minimumBound.toMillis}..${DatabaseWait.maximumBound.toMillis}")
+      databasePool
+    }
     DeclaredDirectoryRule(users.map(user => user.id -> user.login))
     accounts.foreach { a =>
       Check(a.enabled || !(a.signup.enabled || a.enrollment.enabled),"config","accounts.signup and accounts.enrollment require accounts.enabled")
@@ -284,6 +292,18 @@ final case class Config(listenHost: String, listenPort: Int, allowedOrigin: Stri
   }
 }
 object Config {
+  /** Compatibility constructor for legacy callers. The file decoder uses the primary constructor with an explicit selection. */
+  def apply(
+      listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String,
+      databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int,
+      maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig,
+      allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig], indexing: IndexingCapacity, databaseLimits: JdbcLimits, accounts: Option[AccountsConfig],
+      maxRawReadBytes: Long, maxIndexingBudgetBytes: Long, maxSmallJobBudgetBytes: Option[Long], maxRecordBytes: Long=Config.defaultMaxRecordBytes, databaseStartWaitMs: Long=DatabaseWait.defaultBound.toMillis,
+      databaseRequestConnections: Option[Int]=None, databaseBackgroundConnections: Option[Int]=None, indexingPolicy: IndexingPolicy=IndexingPolicy.defaults, search: SearchDoor.Settings=SearchDoor.LegacyIndex): Config =
+    new Config(listenHost,listenPort,allowedOrigin,secureCookies,jdbcUrl,databaseUser,databasePasswordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,
+      sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,databaseLimits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,
+      maxRecordBytes,databaseStartWaitMs,databaseRequestConnections,databaseBackgroundConnections,indexingPolicy,search,nativeStore=None)
+
   val maximumBodyBytes = 512*1024*1024
   /** GetRaw builds the raw in one database value and doubles it in its JSON response; PostgreSQL cannot build 1 GiB. */
   val maximumRawReadBytes: Long = 512L*1024*1024
@@ -439,14 +459,16 @@ object Config {
   /** What a file states: its `embedding` block as read, and the configuration it gives for an [[EmbeddingConfig]]
     * (the block's own for a declared block, a resolved one for a reported block: [[ConfigFile]]). */
   private[chronicle] final class Stated(val storage: Store.AxisChoiceDef,val block: EmbeddingBlock,val settings: EmbeddingConfig => Config)
-  private[chronicle] val stated: Decoder[Stated] = Decoder.instance { cursor => for {
-    storage <- StorageSelection.read(cursor)
+  private[chronicle] val stated: Decoder[Stated] = statedWith(StorageSelection.read)
+  private[chronicle] def statedWith(admit: io.circe.HCursor => Decoder.Result[Store.AxisChoiceDef]): Decoder[Stated] = Decoder.instance { cursor => for {
+    storage <- admit(cursor)
     search <- SearchDoor.read(cursor,storage)
+    native <- NativeStoreSettings.read(cursor,storage)
     listenHost <- cursor.get[String]("listenHost")
     listenPort <- cursor.get[Int]("listenPort")
     allowedOrigin <- cursor.get[String]("allowedOrigin")
     secureCookies <- cursor.get[Boolean]("secureCookies")
-    db <- database(cursor,storage)
+    db <- if(native.isDefined) Right(unusedDatabase) else database(cursor,storage)
     users <- cursor.get[List[UserConfig]]("users")
     staticTokens <- if(cursor.downField("staticTokens").focus.isEmpty) Right(Nil) else cursor.get[List[StaticTokenConfig]]("staticTokens")
     maxBodyBytes <- cursor.get[Int]("maxBodyBytes")
@@ -466,7 +488,7 @@ object Config {
     // Retired (ingest-limits spec §5.2.7): accepted and validated so existing configurations start, without effect.
     maxSmallJobBudgetBytes <- present[Long](cursor,"maxSmallJobBudgetBytes")
     maxRecordBytes <- optional(cursor,"maxRecordBytes",defaultMaxRecordBytes)
-  } yield new Stated(storage,block,embedding => Config(listenHost,listenPort,allowedOrigin,secureCookies,db.url,db.user,db.passwordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,db.limits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,db.waitMs,db.request,db.background,indexingPolicy,search)) }
+  } yield new Stated(storage,block,embedding => new Config(listenHost,listenPort,allowedOrigin,secureCookies,db.url,db.user,db.passwordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,db.limits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,db.waitMs,db.request,db.background,indexingPolicy,search,nativeStore=native)) }
   private val postgresRequired = "this configuration reader requires storage: postgresql"
   /** Legacy tools use the JDBC settings from `Config` directly. Only the server's `ConfigFile` keeps the store
     * choice, and only a start resolves a reported embedding block ([[EmbeddingBlock.unresolved]]). */
@@ -478,7 +500,7 @@ object Config {
     }
   }
   /** Decoding failures whose message names its keys (never a value), reported as they are. */
-  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures++StorageSelection.namedFailures++SearchDoor.namedFailures+postgresRequired
+  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures++StorageSelection.namedFailures++SearchDoor.namedFailures++NativeStoreSettings.namedFailures+postgresRequired
   /** The failure of a configuration that cannot be decoded: `invalid configuration`, except a failure that names its
     * keys. */
   private[chronicle] def unreadable(failure: io.circe.DecodingFailure): DomainError =

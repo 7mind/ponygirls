@@ -35,6 +35,16 @@ private[chronicle] object StoreModules {
     include(MemoryStore)
   }
 
+  def launch(file: ConfigFile,graph: Module,activation: Activation): Resource[IO,StoreLaunch] =
+    Resource.eval(IO.fromOption(file.nativeStore)(DomainError("config","a native storage choice is required"))).flatMap { selected =>
+      ChronicleInjector().produceGet[StoreLaunch](launchInputs(file,selected,graph),activation).toCats[IO]
+    }
+
+  private def launchInputs(file: ConfigFile,selected: NativeStoreSettings,graph: Module): Module = graph ++ new ModuleDef {
+    make[ConfigFile].fromValue(file)
+    make[NativeStoreSettings].fromValue(selected)
+  }
+
   def process(file: ConfigFile,graph: Module,activation: Activation): Resource[IO,StoreProcess] =
     ChronicleInjector().produceGet[StoreProcess](graph ++ new ModuleDef {
       make[ConfigFile].fromValue(file)
