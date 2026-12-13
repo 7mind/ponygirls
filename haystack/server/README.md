@@ -1825,9 +1825,9 @@ before cut-over.
 
 **Before.**
 
-1. The PostgreSQL service and account schemas must be current; use this version's `haystack-server migrate CONFIG.json`
-   (with `storage` absent or `"postgresql"`) if they need an upgrade. `migrate-store` does not upgrade the source:
-   retrieval can be uninstalled, or complete at its current or immediately preceding checksummed ledger. If the
+1. The PostgreSQL source needs a complete service ledger from this build or its pre-fence predecessor, and current
+   account tables. `migrate-store` does not upgrade the source: retrieval can be uninstalled or complete at the
+   checksummed backlog, Manifest ANN, or registered Direct ANN history. If the
    store ever held Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
    write envelope is refused by the command, as the server answers it `unavailable`.
 2. Create the ClickHouse database and leave it empty. Do not run `migrate` or `serve` with `"storage": "clickhouse"`
@@ -1835,7 +1835,10 @@ before cut-over.
 3. Give the configuration both sections (`database` as it is, `clickhouse` as "Selecting it" says) and keep every
    other key: the credential files, `auth.accounts.keyFile` (the sealed TOTP secrets open with that key only) and
    `auth.activityProjectId` (another project is refused). `haystack-server check-config CONFIG.json`.
-4. Stop the server, and keep it stopped until the configuration says `"storage": "clickhouse"`.
+4. Stop every writer, including workers, and keep them stopped until the configuration says `"storage": "clickhouse"`.
+   For a PostgreSQL serving upgrade, drain and stop every earlier process before the first fenced start. From then on
+   never start an earlier binary on that store. Roll back with a consistent pre-upgrade restore, accounting for writes
+   made since the backup; never remove a migration row.
 
 **The run.** `haystack-server migrate-store CONFIG.json` prints one line for each step to standard error and exits 0:
 
@@ -1854,7 +1857,7 @@ haystack migrate-store complete pieces=10
 |---|---|---|
 | `config` | the file, as for a server; both sections | `code=config` |
 | `database-wait`, `database` | waits for PostgreSQL, then for ClickHouse, as a start waits (`startWaitMs` of each section), and opens the pool (connections on use) and the engine | the codes of a start on each store |
-| `source` | opens the export: one `REPEATABLE READ, READ ONLY` transaction, which stays open until the last piece is copied. Checks the layout (Haystack's migrations, all of this binary's and no other; the account tables at the account library's versions) and the activity project. Reads everything once and counts and digests it by kind: the *content* of the run | `source-not-current` (run `migrate` with this binary first); `config` `activity namespace mismatch`; `source-retired` (the store was retired by a migration to another store than the file names, or holds other content than was carried: the line names that store; nothing is written anywhere); `source-unreadable` (a text outside the write envelope, a recorded outcome that is none); `source-inconsistent` (an item's revisions are not 1 to its current one, a revision without its item, an item without revisions, an item's row that is not its current revision's); `jdbc-<SQLSTATE>` |
+| `source` | opens the export: one `REPEATABLE READ, READ ONLY` transaction, which stays open until the last piece is copied. Checks the layout (the complete pre-fence or fenced service ledger with only its applicable retirement row; current account tables; a supported retrieval inventory) and the activity project. Reads everything once and counts and digests it by kind: the *content* of the run | `source-not-current` (run `migrate` with this binary first); `config` `activity namespace mismatch`; `source-retired` (the store was retired by a migration to another store than the file names, or holds other content than was carried: the line names that store; nothing is written anywhere); `source-unreadable` (a text outside the write envelope, a recorded outcome that is none); `source-inconsistent` (an item's revisions are not 1 to its current one, a revision without its item, an item without revisions, an item's row that is not its current revision's); `jdbc-<SQLSTATE>` |
 | `target` | asks the target in which state it is. Empty: its first unit records where the records come from (the source's cluster, database and first migration, and the content) and makes it a store in the middle of a migration. In the middle of a migration of this source with this content: goes on after the last piece it holds | `target-not-empty` (rows of another origin, a layout row of `migrate` among them: empty the database); `target-other-source` (an unfinished migration of another store, or the source changed since it began: empty the database); `target-complete` (a completed migration: nothing is done); `target-retired` (`revert-store` left it: "Going back"); `target-other-build` (its migration is under another build's layout), in three lines that each say what to do: with a retired source, "…finish the migration with the build that began it, or go back with revert-store" ("With which build"); for an earlier build's run that ended before `retire`, "…an unfinished migration under the layout of an earlier build of this server, and the source is not retired: this binary does not go on with it; empty the target store and run the command again, or finish the migration with the build that began it"; for a target under a later build's layout and a source that is not retired, "…laid out by a later build of this server, and the source is not retired: this binary cannot tell whether that build's migration ended; use the build that laid the target out, and empty the target store only if that build's run is known not to have completed" (`revert-store` has nothing to go back from there); the engine's codes |
 | `copy` | piece by piece: at most 256 records and 8 MiB of texts, each one unit of the engine (one block) with the progress in it | the engine's codes (`store-unavailable`, `conflict-with-writer` beside another writer, …); `duplicate-record`, `revisions-out-of-order`, `invalid-record` if the target's own rules refuse a piece |
 | `verify` | reads the target back through its own readers, at one state of it, and compares its content with the source's, kind by kind; compares what `items` answers on both stores (all current items, each item's history and every revision, the four value sets); exports the source once more, outside the first transaction, and compares its content | `target-changed` (another writer committed to the target while it was read back: nothing was compared); `verification-failed`; `source-changed` |
@@ -1908,15 +1911,16 @@ PostgreSQL (the ledger is read by a start alone: stop the server, step 4 of "Bef
 backup taken before the run, which has no such row; and the Node server that the Scala one replaced on 2026-11-03,
 which read no row it did not write.
 
-**With which build.** A retired store is *completed* by the build that retired it, and *taken back* by that build
-or a later one. A build of another age is never sent in a circle: each line below names what works with this
-binary, or the build to use. "Completed" is a run that ended; "killed" one that ended between `retire` and
+**With which build.** This tool can finish a transfer of an otherwise supported pre-fence or fenced source. A source
+retired under an older unsupported service or account layout cannot resume with this tool; it can still be taken back
+as described below. An incompatible target layout still requires the build that began the transfer. Each line below
+names what works with this binary, or the build to use. "Completed" is a run that ended; "killed" one that ended between `retire` and
 `complete`, so that neither store starts. Every line is `haystack failure stage=… code=…`, exit 1, and changes
 nothing, unless it says "goes back".
 
 | This build, compared with the one that ran `migrate-store` | State | `migrate` (and `serve`) on PostgreSQL | `migrate-store` | `revert-store` |
 |---|---|---|---|---|
-| later by a PostgreSQL migration or the account tables' version | completed | `stage=migrate code=config`, "the store was migrated to … and retired: start the server on that store, or go back with revert-store" | `stage=target code=target-complete`, "the target holds a completed migration: nothing was done" | goes back; `migrate` then brings PostgreSQL's layout up |
+| later than the source's supported PostgreSQL service or account layouts | completed | `stage=migrate code=config`, "the store was migrated to … and retired: start the server on that store, or go back with revert-store" | `stage=target code=target-complete`, "the target holds a completed migration: nothing was done" | goes back; `migrate` then brings PostgreSQL's layout up |
 | | killed | the same line (the target's own start then says that it is in the middle of a migration) | `stage=source code=source-retired`, "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it: finish the migration with the build that began it, or go back with revert-store" | goes back, as above |
 | later by the ClickHouse layout number alone | completed | the same line | `target-complete` | goes back: the target is left by this build's mark (`4/retired`) |
 | | killed | the same line; the ClickHouse store's own start prints `unknown database migration` for this build (its layout row is the earlier build's, `2/importing`): `revert-store`, or the build that began the run, is the way | `stage=target code=target-other-build`, "the target holds a migration under the layout of another build of this server: this binary does not go on with it; finish the migration with the build that began it, or go back with revert-store", before any copy | goes back, as above |

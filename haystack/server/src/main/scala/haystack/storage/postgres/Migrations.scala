@@ -18,10 +18,12 @@ final case class MigrationRefused(version: String, reason: String) extends Runti
 
 object Migrations {
   private val NodeReplayRetired = "0007-node-replay-retired"
-  private val versions = Vector("0001-initial", "0002-search", "0003-tags", "0004-scala-current", "0005-exact-numeric-query", "0006-tag-completion", NodeReplayRetired)
+  private[storage] val preFenceVersions = Vector("0001-initial", "0002-search", "0003-tags", "0004-scala-current", "0005-exact-numeric-query", "0006-tag-completion", NodeReplayRetired)
+  private val versions = preFenceVersions :+ "0008-direct-ann-compat"
+  private val transferVersions = Set(preFenceVersions.toSet,versions.toSet)
   /** A migration is named by its number and words, and so is every row of the ledger that a build's start wrote.
-    * Every build refuses a database whose ledger holds any other row (`unknown database migration`, below, since the
-    * first Scala server): that is what retires a store. */
+    * Every build refuses a database whose ledger holds any other row: an older build cannot serve a fenced
+    * store, and no build can serve a retired store. */
   private val Named = "[0-9]{4}-[a-z0-9-]+"
   require(versions.forall(_.matches(Named)), "invalid migration name")
   /** The row that retires a store ([[haystack.storage.StoreRetirement]]): the one row of the ledger that is no
@@ -33,10 +35,10 @@ object Migrations {
     require(retirement.valid, "invalid retirement")
     s"migrated-to=${retirement.successor} content=${retirement.content}"
   }
-  /** What the recorded versions say of a database: none when it is not one this binary reads without changing its
-    * layout (the migrations of this binary, all of them, and besides them nothing but the one row that retires it);
-    * otherwise for what it is retired, if it is. */
-  private[postgres] def laidOut(applied: Set[String]): Option[Option[Retirement]] = if (!versions.forall(applied)) None else known(applied)
+  /** Offline transfer reads either complete service history, with or without its retirement row. Earlier retired
+    * histories are still recognized by [[known]] for recovery, not for export. */
+  private[postgres] def laidOut(applied: Set[String]): Option[Option[Retirement]] =
+    if (transferVersions(applied.intersect(versions.toSet))) known(applied) else None
   /** The same of a database that this binary or an earlier build of it laid out: migrations of this binary, not
     * necessarily all of them, and besides them nothing but the one row that retires it. None when the ledger holds
     * any other row: a later build's migration, a second retirement, a row nobody knows. A database an earlier build
@@ -59,7 +61,8 @@ object Migrations {
     * not have, at least one, and no row of any other form. A later build laid the database out and retired it: this
     * binary neither starts on it nor exports it nor takes it back, and says so. A row of neither form, and a second
     * row of the retirement's form, are of no build: such a ledger stays unknown. */
-  private[postgres] def retiredByLater(applied: Set[String]): Option[Retirement] = (applied -- versions).toList.partition(_.matches(Named)) match {
+  private[postgres] def retiredByLater(applied: Set[String]): Option[Retirement] = laterRetirement(applied -- versions)
+  private def laterRetirement(unknown: Set[String]): Option[Retirement] = unknown.toList.partition(_.matches(Named)) match {
     case (later, List(Retired(successor, content))) if later.nonEmpty => Some(Retirement(successor, content))
     case _ => None
   }
@@ -86,16 +89,24 @@ object Migrations {
       case List(text @ Retired(successor, _)) =>
         Fault("config",s"the store was migrated to $successor at ${at(text)} and retired: start the server on that store, or go back with revert-store")
       // Retired by a later build ([[retiredByLater]]): told as that, with the row's time and the build to use.
-      case rows => retiredByLater(unknown ++ versions).flatMap(_ => rows.collectFirst { case text @ Retired(successor, _) => successor -> at(text) }) match {
+      case rows => laterRetirement(unknown).flatMap(_ => rows.collectFirst { case text @ Retired(successor, _) => successor -> at(text) }) match {
         case Some((successor, time)) => Fault("config",s"the store was migrated to $successor at $time and retired by a later build of this server than this binary: use that build or a later one")
         case None => Fault("config","unknown database migration")
       }
     }
   }
-  private def recorded(c: Connection): Set[String] = Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1)).toSet
+  private def recorded(c: Connection): Set[String] = recordedRows(c).toSet
+  private def recordedRows(c: Connection): Vector[String] = Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1))
+  /** The recorded names as an offline transfer reads them, or None when a name is recorded twice: the ledger has lost
+    * its uniqueness, and a set would show one retirement row for two. Neither export nor retirement accepts it. */
+  private[postgres] def recordedOnce(c: Connection): Option[Set[String]] = {
+    val rows = recordedRows(c)
+    Option.when(rows.distinct.size == rows.size)(rows.toSet)
+  }
   /** What a start refuses a database for: its ledger holds a row that is none of this binary's migrations (it was
     * retired, or another build laid it out). */
-  private def refuseUnknown(c: Connection, applied: Set[String]): Unit = if (!applied.subsetOf(versions.toSet)) throw refusal(c,applied -- versions)
+  private def refuseUnknown(c: Connection, applied: Set[String], declared: Vector[String]): Unit =
+    if (!applied.subsetOf(declared.toSet)) throw refusal(c,applied -- declared)
   /** A start's check of the ledger made again, in the transaction `c` in which a server opens its index: the database
     * is still a server's to write, or the transaction is refused with what [[initialize]] refuses such a database
     * with. It takes the schema lock, which [[retire]] and [[restore]] take and which lasts until the transaction
@@ -104,7 +115,7 @@ object Migrations {
     * After [[initialize]], whose tables it reads. */
   private[postgres] def serverOwned(c: Connection): Unit = {
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
-    refuseUnknown(c,recorded(c))
+    refuseUnknown(c,recorded(c),versions)
   }
   /** `migrate` alone may leave the index uninstalled. Otherwise its ledger must account for its visible relations. */
   private[postgres] def requireRetrievalLayout(c: Connection): Unit = RetrievalTables.transferLayout(c) match {
@@ -118,7 +129,7 @@ object Migrations {
     * digest) is refused before the database is asked anything. */
   def retire(database: JdbcDatabase, retirement: Retirement): IO[Unit] = IO(row(retirement)).flatMap(text => database.transaction { c =>
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
-    laidOut(recorded(c)) match {
+    recordedOnce(c).flatMap(laidOut) match {
       case Some(None) =>
         requireRetrievalLayout(c)
         Sql.update(c,"INSERT INTO schema_migrations(version) VALUES(?)",text)
@@ -153,13 +164,15 @@ object Migrations {
     if (others > 0) throw MigrationRefused(NodeReplayRetired,
       s"write_requests holds Node-era replay rows (digest_format other than ${OperationDigest.Format}; count $others); nothing was changed; delete them with the one-off legacy data retirement, then start again")
   }
-  def initialize(database: JdbcDatabase, activityProjectId: String): IO[Unit] = database.transaction { c =>
+  def initialize(database: JdbcDatabase, activityProjectId: String): IO[Unit] = initialize(database,activityProjectId,versions)
+
+  private[storage] def initialize(database: JdbcDatabase, activityProjectId: String, declared: Vector[String]): IO[Unit] = database.transaction { c =>
     QualifiedId.encodeComponent(activityProjectId)
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     val exists = Sql.rows(c,"SELECT to_regclass('schema_migrations') IS NOT NULL")(_.getBoolean(1)).head
     val applied = if (exists) Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1)).toSet else Set.empty[String]
-    refuseUnknown(c,applied)
-    versions.filterNot(applied).foreach { version =>
+    refuseUnknown(c,applied,declared)
+    declared.filterNot(applied).foreach { version =>
       val resource = Option(getClass.getResourceAsStream("/" + version + ".sql")).getOrElse(throw Fault("config","missing migration resource"))
       val sql = try new String(resource.readAllBytes(),StandardCharsets.UTF_8) finally resource.close()
       if(version==NodeReplayRetired) refuseNodeReplayRows(c)

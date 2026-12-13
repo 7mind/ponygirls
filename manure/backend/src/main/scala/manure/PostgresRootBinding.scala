@@ -38,7 +38,10 @@ private[manure] object PostgresRootBinding:
     val input = getClass.getResourceAsStream("/001_metadata.sql")
     Require(input != null, "unavailable")
     Using.resource(scala.io.Source.fromInputStream(input,"UTF-8"))(_.mkString)
-  def migrations: List[Migration] = List(Migration(1,"metadata-byte-exact",schema),Migration(2,"physical-root-binding","CREATE TABLE IF NOT EXISTS manure.root_owner(singleton boolean PRIMARY KEY CHECK(singleton),identity bytea NOT NULL)"),CatalogueProjection.migration,ExternalPasswords.migration,ArtifactMetadataProjection.migration,ArtifactValuesSchema.migration) ++ PostgresPayloads.migrations
+  def preFenceMigrations: List[Migration] = List(Migration(1,"metadata-byte-exact",schema),Migration(2,"physical-root-binding","CREATE TABLE IF NOT EXISTS manure.root_owner(singleton boolean PRIMARY KEY CHECK(singleton),identity bytea NOT NULL)"),CatalogueProjection.migration,ExternalPasswords.migration,ArtifactMetadataProjection.migration,ArtifactValuesSchema.migration) ++ PostgresPayloads.migrations
+  def migrations: List[Migration] =
+    val previous = preFenceMigrations
+    previous :+ Migration(previous.last.version + 1,"direct-ann-compat","SELECT 1;")
 
 private final class PostgresRootBindingUnit(c: Connection) extends RootBindingUnit:
   def adopt(binding: RootBinding): Unit = PostgresRootSql.adopt(c,binding.bytes)

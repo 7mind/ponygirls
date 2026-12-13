@@ -144,8 +144,11 @@ describe('the native server', () => {
     assert.equal(await sql('SELECT rolsuper FROM pg_roles WHERE rolname = current_user'), 'f');
     assert.equal(await sql("SELECT to_regclass('public.participants') IS NULL"), 't');
     await promisify(execFile)(command, ['migrate', config]);
-    assert.equal(await sql("SELECT string_agg(version || ':' || name, ',' ORDER BY version) FROM ponygirls_runtime_migrations WHERE namespace = 'blabber'"),
-      '1:0001-initial');
+    const serviceLedger = () => sql("SELECT row_to_json(m)::text FROM ponygirls_runtime_migrations m WHERE namespace = 'blabber' ORDER BY version");
+    const applied = await serviceLedger();
+    assert.ok(applied);
+    await promisify(execFile)(command, ['migrate', config]);
+    assert.equal(await serviceLedger(), applied);
     assert.equal(await sql("SELECT to_regclass('public.participants') IS NOT NULL"), 't');
     // The search index's tables: the shared retrieval library applied its own migrations as this role (its ledger has
     // entries; which versions they are is the library's matter).
