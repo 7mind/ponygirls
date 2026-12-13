@@ -415,7 +415,11 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     seam.left(Units.DeletePurged)
     more
   }, files.map(selection => () => new ClickHouseFileRecovery(this, selection.placement)))
-  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged).withUploadSweep(ClickHouseUploadMaintenance.sweep(this))
+  lazy val maintenance: chronicle.StorageMaintenance = {
+    val sweep = searchUnits.map(units => new ClickHousePiecesSweep(this, units))
+    new ClickHouseMaintenance(retiring, purged, sweep.fold(IO.unit)(_.run), () => IO.unit)
+      .withUploadSweep(ClickHouseUploadMaintenance.sweep(this))
+  }
 
   /** Physical upkeep, separately from `StorageMaintenance`: a failed or slow mutation must not stop logical
     * cleanup. Use the writer's engine for the floor's unit; the engine serializes passes. The scheduler calls again
