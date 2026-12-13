@@ -8,6 +8,6 @@ import chronicle.*
 // case that names no part; its other cases read the Activity index of a store that has Content and Jobs, and are
 // cases of this leg once `MongoAdapter.parts` holds both; four of them name Accounts as well.
 
-final class CollectorProgressMongoTest extends CollectorProgressContract(MongoAdapter)
+final class CollectorProgressMongoTest extends CollectorProgressContract(MongoSelectedFixture.CollectorAdapter)
 final class ActivityMongoTest extends ActivityContract(MongoAdapter)
 final class ActivityClaimOrderMongoTest extends ActivityClaimOrderContract(MongoAdapter)
