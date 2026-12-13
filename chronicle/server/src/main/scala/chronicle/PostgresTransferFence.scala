@@ -182,12 +182,12 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
   /** Bracket the independent sealed scan, not its individual read transactions. A heap rewrite
     * can preserve both the Frozen witness and every table OID while invalidating physical seeks.
     * Keep the identities from before the scan, then lock and compare through the decision. */
-  def retireSealed(reservation: Reservation, verified: Verified)(derive: => IO[SealedManifest]): IO[Retirement] =
+  def retireSealed(reservation: Reservation, verified: Verified, source: PostgresTransferExport): IO[Retirement] =
     standing.flatMap {
       case SourceStanding.Retired(prior) if prior.reservation == reservation && prior.verified == verified => IO.pure(prior)
       case SourceStanding.Frozen(f) if f == reservation.frozen && matchesVerified(reservation,verified) =>
         readFrozen(f)(s => new Schema(s.schema).sealFiles(s.connection)).flatMap { before =>
-          derive.flatMap(manifest => IO(reservation.matches(manifest))) *> decision { (c,schema,state) => state.standing match {
+          source.rederive(this,f).flatMap(manifest => IO(reservation.matches(manifest))) *> decision { (c,schema,state) => state.standing match {
             case SourceStanding.Retired(prior) if prior.reservation == reservation && prior.verified == verified => prior
             case SourceStanding.Frozen(now) if now == f && bindings.matches(f.header) =>
               check(schema.lockTables(c) == state.tables,Refusal.SourceLayout)

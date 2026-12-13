@@ -24,7 +24,13 @@ private[chronicle] final class PostgresTransferExport(fence: PostgresTransferFen
   def thaw(cancelling: Cancelling, disabled: Disabled, reclaim: Option[RootReclaim]): IO[SourceStanding] =
     fence.thaw(cancelling,disabled,reclaim)
   def retire(reservation: Reservation, verified: Verified): IO[Retirement] =
-    fence.retireSealed(reservation,verified)(withView(reservation.frozen,compareBounds)(ExportView.scan(_,compareBounds)))
+    fence.retireSealed(reservation,verified,this)
+
+  /** Called outside the decision transaction. Only the bound fence may use this scan, and the
+    * already exclusive root borrow outlives its final recheck and the ensuing database CAS. */
+  private[chronicle] def rederive(on: PostgresTransferFence, frozen: Frozen): IO[SealedManifest] =
+    if (fence ne on) refuse(Refusal.SourceChanged)
+    else withView(frozen,compareBounds)(ExportView.scan(_,compareBounds)).flatTap(_ => root.traverse_(_.requireUnchanged))
 
   def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = standing.flatMap {
     case SourceStanding.Frozen(frozen) => withView(frozen,bounds)(work)
