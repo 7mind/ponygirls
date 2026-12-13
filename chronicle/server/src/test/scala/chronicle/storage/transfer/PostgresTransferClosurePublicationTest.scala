@@ -343,7 +343,7 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     if (superseded) {
       val worker = ModelFixtures.worker(pg,scripted,embed,f.config,logstage.IzLogger())
       val contents = Vector.tabulate(76)(i => if (i%2 == 1) s"context $i" else s"the running $i")
-      pg.ingest("a",requestFor(contents :+ "the running replaced",PgFixtures.snapshot().source,1)); assert(run(worker.once))
+      pg.ingest("a",requestFor(contents :+ "the running replaced",pg.headSnapshot("a",h.session).source,1)); assert(run(worker.once))
     }
     val state = f.db.transaction(c => Sql.one(c,"""SELECT g.lineage_version IS NULL,g.retired,s.published=g.id FROM ch_generations g JOIN ch_sources s ON s.id=g.session_id
       WHERE g.id=?""",h.lineage)(r => (r.getBoolean(1),r.getBoolean(2),r.getBoolean(3))))
