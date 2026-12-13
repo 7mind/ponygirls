@@ -2,7 +2,7 @@ package chronicle.storage.transfer
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
-import chronicle.{Fixtures as _, *}
+import chronicle.{Admission as _, Fixtures as _, *}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.jdk.CollectionConverters.*
