@@ -5,7 +5,11 @@ import ponygirls.clickhouse.{ClickHouseFailure, ReadView}
 import ponygirls.retrieval.RetrievalUnit
 
 /** Each candidate page borrows a snapshot. Each checkpoint names index progress and its journal row in one unit. */
-private[clickhouse] final class ClickHousePiecesPreparation(storage: ClickHouseStorage, units: ClickHouseSearchUnits, catalog: IndexProfileCatalog) {
+private[clickhouse] final class ClickHousePiecesPreparation(storage: ClickHouseStorage, units: ClickHouseSearchUnits, catalog: IndexProfileCatalog,
+    observe: PiecesPreparation.CandidateLane => PiecesPreparation.CandidateLane) {
+  def this(storage: ClickHouseStorage, units: ClickHouseSearchUnits, catalog: IndexProfileCatalog) =
+    this(storage, units, catalog, identity)
+
   import ChronicleKinds.SGen
 
   def prepare(claim: Claim, staged: StoredStaging): Option[PiecesPreparationJournal.Attempt] = {
@@ -46,7 +50,7 @@ private[clickhouse] final class ClickHousePiecesPreparation(storage: ClickHouseS
         ()
       }
     }
-    PiecesPreparation.prepare(claim, staged.generation, lane, RetrievalUnit.MaxManifestPieces)
+    PiecesPreparation.prepare(claim, staged.generation, observe(lane), RetrievalUnit.MaxManifestPieces)
   }
 }
 
