@@ -525,6 +525,9 @@ of the vector index for each distinct text of an owner, as Chronicle's text vect
 services extends to Haystack, Manure and Blabber.
 
 **What a page costs.** Measured on 2026-12-12 in two synthetic runs of a harness that is not committed (unit XS).
+The runs were of the page statement as it stood at the commits named here; the statement has been rewritten since
+(the same exact semantic leg, with another order among equal distances; another word leg, another rerank and read
+of the payload, and a check of the index's lexical rule), and nothing here was measured on the rewritten statement.
 A figure here is the time of the index's page statement in its transaction, and it is not a request's latency: the
 query's embedding, the read of each hit after a page, the service's other statements (a find's around its pages)
 and HTTP are not in it. Timed is the library's own `search` in a unit of work of the services' engine
@@ -606,8 +609,9 @@ began and 62 when it ended):
 *What follows, to the end of this section, was measured under the adaptive scan*, the setting this storage selected
 until 2026-12-12: a bounded count before every semantic page, and above 20 000 published chunks in a query's scope
 the approximate scan of the HNSW index. It stays as that setting's measured history. Its exact pages (a scope within
-that bound) are the statement that every page is now, without the count before it; its approximate pages, and what
-such pages return, describe a path this storage no longer takes.
+that bound) rank as every page does now, without the count before it; the rest of the page statement has been
+rewritten since these runs. Its approximate pages, and what such pages return, describe a path this storage no
+longer takes.
 
 **Measured** twice on 2026-12-05, by harnesses that are not committed: through the port (`storage.items.find` and
 `search`, so without HTTP and without the query embedding), an owned PostgreSQL 18.7 with pgvector 0.8.7 and

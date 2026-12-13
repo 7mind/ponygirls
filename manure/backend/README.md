@@ -666,7 +666,10 @@ search across the services extends to Haystack, Manure and Blabber.
 
 **What a page costs** was measured on 2026-12-12 in two synthetic runs on the shared index; the conditions, the
 tables and what was not measured are in `haystack/server/README.md`, "The unified search on PostgreSQL", "What a
-page costs". A figure is the time of the index's page statement in its transaction and not a request's latency,
+page costs". The runs were of the page statement as it stood at the commits named there; the statement has been
+rewritten since (the same exact semantic leg, with another order among equal distances; another word leg, another
+rerank and read of the payload, and a check of the index's lexical rule), and nothing here was measured on the
+rewritten statement. A figure is the time of the index's page statement in its transaction and not a request's latency,
 and none is this service's own cost: 43 844 is the number of published chunks its index held that day (read by a
 count statement), and the runs have that many chunks. In the synthetic run at 256 dimensions, the dimension of the
 model that both services are deployed with since 8 December 2026 (the embedding-models campaign's record of the
