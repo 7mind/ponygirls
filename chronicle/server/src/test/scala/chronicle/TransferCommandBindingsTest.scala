@@ -148,6 +148,19 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
     }
   }
 
+  test("refuse a validated scratch leaf that no longer grants write access") {
+    scratch { dir =>
+      checkedScratchWithin(dir, dir)
+      val original = Files.getPosixFilePermissions(dir)
+      try {
+        Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("r-x------"))
+        assert(!Files.isWritable(dir))
+        // Model write access being revoked after the descriptor walk has checked the mode.
+        intercept[Invalid](checkScratchLeafAccess(dir))
+      } finally Files.setPosixFilePermissions(dir, original)
+    }
+  }
+
   test("reject a scratch directory with a replaceable name") {
     scratch { dir =>
       val parent = Files.createDirectory(dir.resolve("shared"))

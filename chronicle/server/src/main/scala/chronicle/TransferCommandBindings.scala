@@ -345,9 +345,7 @@ private[chronicle] object TransferCommandBindings {
           Using.resource(dir.newDirectoryStream(segment, LinkOption.NOFOLLOW_LINKS))(descend(_, name.resolve(segment), tail))
         case Nil =>
           need(owner == uid && (mode & UnixModeBits) == PrivateDirectoryMode)
-          val fs = Files.getFileStore(name)
-          val mount = fs.`type`().toLowerCase(java.util.Locale.ROOT)
-          need(!fs.isReadOnly && !UnsafeMounts(mount) && !mount.startsWith("fuse"))
+          checkScratchLeafAccess(name)
       }
     }
     val rest = if (base == path) Nil else base.relativize(path).iterator().asScala.toList
@@ -356,5 +354,11 @@ private[chronicle] object TransferCommandBindings {
       case _ => need(false)
     }
     path
+  }
+
+  private[chronicle] def checkScratchLeafAccess(leaf: Path): Unit = configured(ScratchMember) {
+    val fs = Files.getFileStore(leaf)
+    val mount = fs.`type`().toLowerCase(java.util.Locale.ROOT)
+    if (fs.isReadOnly || UnsafeMounts(mount) || mount.startsWith("fuse")) throw Invalid(ScratchMember)
   }
 }
