@@ -2,7 +2,7 @@ package chronicle
 
 import chronicle.api.*
 import java.util.UUID
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -126,7 +126,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
   test("N7: the searches of a space of the form piece send the statements of the release before the unit, but for one: the legs of Search, and of an Archive operand without a restriction, through the index and exactly, the counts, the hybrid legs, the oracle, and the settings of a scan; under a restriction the Archive's list counts first since unit LC: it sends no leg through the index, its count behind the gate has no pinned text and is not compared, and its page with the operand ranked exactly is the pinned one") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
-    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",CandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
+    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
     val visible=(0 until 2).toList.map(session => publish(store,"a","main",spread(s"main $session",5,0.3+0.02*session,0.31+0.02*session)))
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     val recorded=new RecordedStatements
@@ -175,7 +175,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
   test("unit NF, ruling 7: in a space of the form text a list request whose operand's first pass came back short sends the pass through the space's index, the count and the page once more with the operand ranked exactly, and that last statement is the pinned text, whole: the search rows of the admitted sessions, session by session, a passing row's reference and its vector each by its key, and the owner's indexing asked of the session") { text { (store,space) =>
     // N7's fixture in the other form: twice a batch of the index's scan of pieces that the reader may not read,
     // nearest to the query, so that a first pass that ends after one batch is short; ten pieces of the reader's own.
-    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",CandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
+    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
     (0 until 2).foreach(session => publish(store,"a","main",spread(s"main $session",5,0.3+0.02*session,0.31+0.02*session)))
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     val recorded=new RecordedStatements
@@ -430,23 +430,39 @@ final class TextVectorSearchTest extends munit.FunSuite {
     }
   }}
 
-  test("SV.R13, SV.R15: a search of a space of the form text sets the scan as one of a space of the form piece does, and a query's vector that is refused sends no statement of a leg") { text { (store,space) =>
-    publish(store,"a","main",spread("main",5,0.1,0.5))
-    val recorded=new RecordedStatements
-    Using.resource(Database.withFactory(store.config,IndexProfileCatalog.current(store.config),recorded)) { db =>
-      val archive=new PostgresArchive(db,store.config)
-      val search=new PostgresSearch(db,archive,store.config,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50),LexicalRanking.production)
-      recorded.taken()
-      assertEquals(search.search("a",semantic,Some(east)).total,1)
-      val sent=vectorStatements(recorded.taken())
-      assertEquals(sent.filter(_.contains("hnsw.")),PieceSearchStatements.sent.filter(_.contains("hnsw.")))
-      assert(sent.exists(_.contains(space.vectors)),sent.toString)
-      List(List(1.0,0.0),List(0.0,0.0,0.0),List(Double.NaN,0.0,0.0),List(1e39,0.0,0.0)).foreach { refused =>
-        assertEquals(intercept[DomainError](search.search("a",semantic,Some(refused))).code,"invalid",refused.toString)
-        assertEquals(vectorStatements(recorded.taken()).filter(statement => statement.contains(space.vectors) || statement.contains("ch_search_chunks")),Nil,refused.toString)
+  test("SV.R13, SV.R15: a search of a space of the form text sets the scan as one of a space of the form piece does, and a query's vector that is refused sends no statement of a leg") {
+    /** One session of reader a in `store` and a search by meaning of it, under a first pass of one tuple, on a pool
+      * that records: what the search sent ([[vectorStatements]]). `after` goes on with that search on that pool. */
+    def searched(store: PostgresStore)(after: (PostgresSearch,RecordedStatements) => Unit): List[String] = {
+      publish(store,"a","main",spread("main",5,0.1,0.5))
+      val recorded=new RecordedStatements
+      Using.resource(Database.withFactory(store.config,IndexProfileCatalog.current(store.config),recorded)) { db =>
+        val search=new PostgresSearch(db,new PostgresArchive(db,store.config),store.config,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50),LexicalRanking.production)
+        recorded.taken()
+        assertEquals(search.search("a",semantic,Some(east)).total,1)
+        val sent=vectorStatements(recorded.taken())
+        after(search,recorded)
+        sent
       }
     }
-  }}
+    /** The settings of the index's scan among `sent`. */
+    def scan(sent: List[String]): List[String] = sent.filter(_.contains("hnsw."))
+    var ofText=List.empty[String]
+    text { (store,space) =>
+      ofText=searched(store) { (search,recorded) =>
+        List(List(1.0,0.0),List(0.0,0.0,0.0),List(Double.NaN,0.0,0.0),List(1e39,0.0,0.0)).foreach { refused =>
+          assertEquals(intercept[DomainError](search.search("a",semantic,Some(refused))).code,"invalid",refused.toString)
+          assertEquals(vectorStatements(recorded.taken()).filter(statement => statement.contains(space.vectors) || statement.contains("ch_search_chunks")),Nil,refused.toString)
+        }
+      }
+      assert(ofText.exists(_.contains(space.vectors)),ofText.toString)
+    }
+    // The same session and the same search in a space of the form piece.
+    var ofPiece=List.empty[String]
+    PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece)(store => ofPiece=searched(store)((_,_) => ()))
+    assert(scan(ofPiece).nonEmpty,s"a search of a space of the form piece sets the scan: $ofPiece")
+    assertEquals(scan(ofText),scan(ofPiece))
+  }
 
   test("SV.R10, SV.R15: an Archive operand's distance is the cosine distance between the stored 2-byte vector and the query's vector as the server converts it, through the index and in the exact pass, and its sessions are ranked by it") { text { (store,space) =>
     // Stored vectors whose direction a 2-byte unit vector holds exactly (A14), each in a session of its own; a query

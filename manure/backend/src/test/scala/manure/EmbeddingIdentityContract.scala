@@ -103,6 +103,7 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
       def transaction[A](body: SearchTxn => A): IO[A] = counted(underlying.transaction(body))
       override def read[A](body: SearchReads => A): IO[A] = counted(underlying.read(body))
       def indexing: RetrievalStore = underlying.indexing
+      override def prepareIndex(): IO[Unit] = underlying.prepareIndex()
       def adopted(): IO[Option[AdoptedManifest]] = counted(underlying.adopted())
       def opening(opening: Option[IndexOpening]): IO[Unit] = underlying.opening(opening)
       def reproject(): IO[Unit] = counted(underlying.reproject())
@@ -505,7 +506,7 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
     ControlledEmbedding.serving(refused).use { held => for
       elsewhere <- IO.blocking(Files.createDirectory(sc.config.dataDir.getParent.resolve("another-root")))
       question <- sc.held(held)
-      first <- sc.start(sc.reported(held).copy(dataDir=elsewhere),patient).use(_ => IO.unit).attempt.start
+      first <- sc.start(sc.reported(held).copy(payloadDirectory=Some(elsewhere)),patient).use(_ => IO.unit).attempt.start
       _ <- question._1
       // The other start's services are wired by hand: a process has one pool of the production graph, which the
       // first start holds.
@@ -773,6 +774,12 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
   // index's expression. It shows that the kinds told apart here are those of the approximate path as the library
   // sends it, so that the service's sending is compared with one it must differ from. Nothing of what the second
   // read returned is asserted.
+  // The two sendings are also compared in what they send through the index's chunks, which is every statement that
+  // names their table (the index's rule gate names it in each statement of the index, the read of a hit too):
+  // beside its path the control sends what the service sends beside its one ranked page, statement for statement,
+  // each taken once. The control is therefore the index's part of `Search.query` in one unit of work: the page,
+  // then the read of each hit; the hits are those of an exact read of the same question through the service's own
+  // constructor, made before the recording.
   test("a semantic and a hybrid search of the started service read the index's chunks by one ranked page each: no count chooses a scan, and no setting and no statement is of the vector index") { recording { recorder => scene { sc =>
     val served = manifest("v1",3)
     val walked = Vector("count","setting","setting","setting","setting","index")
@@ -786,14 +793,22 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
       now <- IO.realTimeInstant
       // The query of `Search.query` for the reader's search, and the one vector the controlled service gives every text.
       asked = (mode: RetrievalMode) => RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),keyword,mode,Vector.empty,false,0,20,EpochSeconds.fromInstant(now))
-      overTheIndex <- List(RetrievalMode.Semantic,RetrievalMode.Hybrid).traverse(mode => sent(sql(sc)(c => adaptive.reads(c).search(asked(mode),Some(List(1.0,0.0,0.0))))))
+      vector = Some(List(1.0,0.0,0.0))
+      exact = PostgresSearch.retrieval(sc.config.indexingPolicy,Some(SearchProjection.profile(served)))
+      overTheIndex <- List(RetrievalMode.Semantic,RetrievalMode.Hybrid).traverse(mode => sql(sc)(c => exact.reads(c).search(asked(mode),vector).hits).flatMap(hits =>
+        sent(sql(sc) { c => val view = adaptive.reads(c); (view.search(asked(mode),vector),hits.map(view.visible(asked(mode),_))) })))
       _ <- IO {
-        found.foreach { (page,statements) =>
+        /** Those of `statements` that name the table of the index's chunks. */
+        def chunks(statements: Vector[String]): Vector[String] = statements.filter(_.contains("pony_retrieval_chunks"))
+        overTheIndex.foreach((_,statements) => assertEquals(approximate(statements),walked,"the control: the adaptive scan above its bound"))
+        found.zip(overTheIndex).foreach { case ((page,statements),(_,control)) =>
           expect(page,ids,Some(served.id),0L)
           assertEquals(approximate(statements),Vector.empty,"the statements of the index's approximate path")
-          assertEquals(statements.count(_.contains("pony_retrieval_chunks")),1,"the statements that read the index's chunks: the ranked page")
+          val beside = chunks(control).filter(sql => approximate(Vector(sql)).isEmpty)
+          val (shared,own) = chunks(statements).partition(beside.contains)
+          assertEquals(own.size,1,"the statements through the index's chunks that the control does not send beside its path: a read by meaning sends one ranked page")
+          assertEquals(shared.toSet,beside.toSet,"the statements through the index's chunks beside the ranked page: those the control sends beside its path")
         }
-        overTheIndex.foreach((_,statements) => assertEquals(approximate(statements),walked,"the control: the adaptive scan above its bound"))
       }
     yield () } }
   }}}

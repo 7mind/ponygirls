@@ -38,7 +38,7 @@ object EmbeddingLedger {
   private val ledger=new PostgresManifestLedger(table,namespace)
   /** What `work` raises of the shared ledger's and the decision's refusals, as this server's error of the same code
     * (their details are fixed texts). */
-  private[chronicle] def translated[A](work: => A): A = try work catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
+  private def translated[A](work: => A): A = try work catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
   /** The adoption saved last, in the caller's transaction: none before the first, and none where no start of this
     * release applied migration 037 yet. The ledger is looked for in the schema where a start makes its relations (the
     * first of the connection's search path, as `CREATE TABLE IF NOT EXISTS` looks), not along the path: a table of
@@ -177,17 +177,13 @@ object EmbeddingIdentity {
   /** A reported identity, resolved: the configuration under its manifest, what the archive's start is told, and
     * whether the service reported the manifest just now. */
   final case class Resolved(config: Config,resolution: EmbeddingResolution,verified: Boolean)
-  /** Resolves the identity of `file`, whose block is reported, before anything is built from it: reads the adoption
-    * saved last ([[EmbeddingLedger.saved]]) on `connection`, the connection on which the start's wait for the database
-    * was answered, which is open for that read alone; then, with it closed, so with no transaction open and no session
-    * of the database held, asks `service` what it serves, bounded by the watch's deadline; decides (`Adoption.decide`:
-    * the reported manifest, or the saved one while the service cannot be asked; with neither,
-    * `model-identity-unknown`); and gives the configuration under the decided manifest ([[ConfigFile.resolved]]). It
-    * writes nothing: the archive's start records the decision ([[EmbeddingLedger.record]]). */
-  def resolve(file: ConfigFile,connection: Resource[IO,Connection],service: EmbeddingService): IO[Resolved] = for {
-    saved <- connection.use(open => IO.blocking(EmbeddingLedger.saved(open,file.databaseLimits)))
+  /** Resolves a reported identity before anything is built. `read` gives the saved adoption and releases any
+    * store resources it used before the service is asked. With neither an adoption nor an answer, the identity
+    * is unknown. This writes nothing; the archive's start records the decision. */
+  def resolve(file: ConfigFile,read: IO[Option[AdoptedManifest]],service: EmbeddingService): IO[Resolved] = for {
+    saved <- read
     answer <- asked(service)
-    adoption <- IO(EmbeddingLedger.translated(Adoption.decide(saved,answer)))
+    adoption <- IO(Adoption.decide(saved,answer)).adaptError(failure)
     config <- IO(file.resolved(adoption.manifest))
   } yield Resolved(config,EmbeddingResolution(saved,adoption,ManifestSource.Reported),adoption.verified)
   /** Binds `service` to the resolved manifest for the life of the resource (`EmbeddingService.bind`: the binding

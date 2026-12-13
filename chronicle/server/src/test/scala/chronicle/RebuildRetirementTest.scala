@@ -6,13 +6,15 @@ import java.util.UUID
 abstract class RebuildRetirementContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   protected def withArchive(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  /** A case that needs parts of the archive: it is a case of the stores that have them. */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   private def publish(archive: SessionArchive): Claim = {
     val claim=archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get
     val chunks=Fragments.split(claim.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=claim.sessionId,summary="synthetic problem"),List(1.0,0.0,0.0)))
     assert(archive.publishProblems(claim,TestPublications.from(claim,chunks))); claim
   }
   // Regression-origin: supersession is not permission to retain old payload forever or to delete all future history.
-  test("GoodCommunication: superseded captured revision fulfills retirement once, preserving later ordinary current-policy history") { withArchive { f =>
+  on(StorePart.OwnerRebuild)("GoodCommunication: superseded captured revision fulfills retirement once, preserving later ordinary current-policy history") { withArchive { f =>
     val request=Fixtures.snapshot(); val receipt=f.archive.ingest("a",request)
     publish(f.archive); val original=f.archive.session("a",receipt.sessionId).view
     val plan=f.reindex.preview("a"); val id=UUID.randomUUID()
@@ -29,7 +31,7 @@ abstract class RebuildRetirementContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals((retired,preserved),(Some("indexed-view-retired"),true))
     assertEquals(f.reindex.status("a",id),ReindexStatusResult(id,plan.targetProfile,1,0,1,0,0))
   }}
-  test("MR.R7 (A3.1): an owner's mass retry and a renewed job that fails retire nothing: the published generation of the renewed session, the generation before it and those of another session of the owner read by their pins, and nothing is left for retirement; the publication by the renewed job's run then retires every earlier generation of its session and none of the other session's; a later publication of the session retires nothing more") { withArchive { f =>
+  on(StorePart.UnchangedEpochCohort,StorePart.BulkRetry,StorePart.OwnerRebuild)("MR.R7 (A3.1): an owner's mass retry and a renewed job that fails retire nothing: the published generation of the renewed session, the generation before it and those of another session of the owner read by their pins, and nothing is left for retirement; the publication by the renewed job's run then retires every earlier generation of its session and none of the other session's; a later publication of the session retires nothing more") { withArchive { f =>
     def pinned(session: UUID,view: ContentView): Either[String,Boolean] = scala.util.Try(f.chunks("a",session,view)).fold({ case error: DomainError => Left(error.code); case other => throw other },read => Right(read.chunks.nonEmpty))
     // Another session of the owner, published.
     val other=f.archive.ingest("a",Fixtures.snapshot())
@@ -88,7 +90,7 @@ abstract class RebuildRetirementContract(adapter: StoreAdapter) extends munit.Fu
   }
   private def status(f: ContractStore,applied: MassRetryResult): ReindexStatusResult = f.reindex.status("a",applied.requestId)
 
-  test("MR.R7, MR.R15 (A3.1), two members of one session at one target epoch, the first fulfilled: a session whose renewed job published, and whose job of a later revision then fails as the renewed kind fails, is renewed again by a second mass retry under the owner's unchanged target; the second apply retires nothing and leaves the first request as it was; the publication by the second member's own run completes that member, retires the generation that the first member's run published and none of another session, and leaves the first member complete; a later publication of the session retires nothing more") { withArchive { f =>
+  on(StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("MR.R7, MR.R15 (A3.1), two members of one session at one target epoch, the first fulfilled: a session whose renewed job published, and whose job of a later revision then fails as the renewed kind fails, is renewed again by a second mass retry under the owner's unchanged target; the second apply retires nothing and leaves the first request as it was; the publication by the second member's own run completes that member, retires the generation that the first member's run published and none of another session, and leaves the first member complete; a later publication of the session retires nothing more") { withArchive { f =>
     val other=f.archive.ingest("a",Fixtures.snapshot())
     publish(f.archive); val otherView=f.archive.session("a",other.sessionId).view
     val request=Fixtures.snapshot(); val receipt=f.archive.ingest("a",request)
@@ -119,7 +121,7 @@ abstract class RebuildRetirementContract(adapter: StoreAdapter) extends munit.Fu
     assert(further!=latest)
     assertEquals((List(latest,further).map(pin(f,receipt.sessionId,_)),pin(f,other.sessionId,otherView),status(f,second),status(f,first)),(List(reads,reads),reads,member(second,"complete"),member(first,"complete")))
   }}
-  test("MR.R7, MR.R15 (A3.1), two members of one session at one target epoch, neither fulfilled: a session whose renewed job still waits gets a later revision, whose job fails as the renewed kind fails and is renewed by a second mass retry under the owner's unchanged target; the first request counts its member superseded, and the second apply retires nothing; the publication by the second member's own run completes that member, leaves the first superseded and retires every earlier generation of the session and none of another session, which fulfils the retirement of both members: a later publication of the session retires nothing more") { withArchive { f =>
+  on(StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("MR.R7, MR.R15 (A3.1), two members of one session at one target epoch, neither fulfilled: a session whose renewed job still waits gets a later revision, whose job fails as the renewed kind fails and is renewed by a second mass retry under the owner's unchanged target; the first request counts its member superseded, and the second apply retires nothing; the publication by the second member's own run completes that member, leaves the first superseded and retires every earlier generation of the session and none of another session, which fulfils the retirement of both members: a later publication of the session retires nothing more") { withArchive { f =>
     val other=f.archive.ingest("a",Fixtures.snapshot())
     publish(f.archive); val otherView=f.archive.session("a",other.sessionId).view
     // The session: published twice, the second time by a run that the owner's retry began.

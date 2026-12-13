@@ -3,9 +3,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import register, { registerRecallWith } from '../index.ts';
+import { Check } from 'typebox/value';
+import { PONY_CHANNEL } from '@ponygirls/pi-ui';
 import { DEFAULT_BOUNDS } from '../src/call.ts';
-import { ARCHIVE_TOOL } from '../src/archive.ts';
-import { HISTORIAN_TOOL } from '../src/historian.ts';
+import { RECALL_COMMAND } from '../src/pane-command.ts';
+import { RECALL_MODES, RECALL_SCOPES } from '../src/source.ts';
 import { SOURCES } from '../src/sources.ts';
 import { RecallStatistics } from '../src/statistics.ts';
 import { DEFAULT_LIMIT, MAX_LIMIT, RECALL_TOOL, queryOf, recallTool } from '../src/tool.ts';
@@ -21,13 +23,12 @@ function fixture() {
   return { tool, seen, call: (params, signal) => tool.execute('call', params, signal, undefined, ctx) };
 }
 
-test('a query with nothing chosen: the project, no dates, no mode, three hits a source, every source', () => {
+test('a query with nothing chosen: the project, no dates, no mode, the default number of hits a source, every source', () => {
   assert.deepEqual(queryOf({ query: 'gateway' }, sources), { query: 'gateway', sources: null, scope: 'project', after: null, before: null, mode: null, limit: DEFAULT_LIMIT });
-  assert.equal(DEFAULT_LIMIT, 3);
   // A null is an argument left out.
   assert.deepEqual(queryOf({ query: 'gateway', sources: null, scope: null, after: null, before: null, mode: null, limit: null }, sources), queryOf({ query: 'gateway' }, sources));
   assert.deepEqual(queryOf({ query: 'gateway', sources: ['b'], scope: 'all', after: '2026-12-01', before: '2026-12-06T10:00:00+01:00', mode: 'literal', limit: MAX_LIMIT }, sources),
-    { query: 'gateway', sources: ['b'], scope: 'all', after: '2026-12-01', before: '2026-12-06T10:00:00+01:00', mode: 'literal', limit: 10 });
+    { query: 'gateway', sources: ['b'], scope: 'all', after: '2026-12-01', before: '2026-12-06T10:00:00+01:00', mode: 'literal', limit: MAX_LIMIT });
 });
 
 test('what is wrong with a call refuses it, and an unknown source id names the known ones', async () => {
@@ -36,10 +37,10 @@ test('what is wrong with a call refuses it, and an unknown source id names the k
     [{ query: 'q', sources: ['a', 'haystack', 'nowhere'] }, /^Error: Unknown source "haystack", "nowhere"; the sources are: a, b$/],
     [{ query: 'q', sources: [] }, /^Error: sources must name at least one of: a, b$/],
     [{ query: '  \n' }, /^Error: query must hold something to look for$/],
-    [{ query: 'q', scope: 'world' }, /^Error: scope must be one of: project, all$/],
-    [{ query: 'q', mode: 'words' }, /^Error: mode must be one of: lexical, semantic, hybrid, literal$/],
-    [{ query: 'q', limit: 0 }, /^Error: limit must be a whole number from 1 to 10$/],
-    [{ query: 'q', limit: 11 }, /^Error: limit must be a whole number from 1 to 10$/],
+    [{ query: 'q', scope: 'world' }, new RegExp(`^Error: scope must be one of: ${RECALL_SCOPES.join(', ')}$`)],
+    [{ query: 'q', mode: 'words' }, new RegExp(`^Error: mode must be one of: ${RECALL_MODES.join(', ')}$`)],
+    [{ query: 'q', limit: 0 }, new RegExp(`^Error: limit must be a whole number from 1 to ${MAX_LIMIT}$`)],
+    [{ query: 'q', limit: MAX_LIMIT + 1 }, new RegExp(`^Error: limit must be a whole number from 1 to ${MAX_LIMIT}$`)],
     [{ query: 'q', after: 'yesterday' }, /^Error: after must be a date as YYYY-MM-DD, or a date and time with its zone as 2026-12-06T10:00:00Z$/],
     [{ query: 'q', before: '2026-13-41' }, /^Error: before must be a date as /],
     [{ query: 'q', after: '2026-02-31' }, /^Error: after must be a date as /],
@@ -65,19 +66,18 @@ test('a call asks each source through executeTool with its own signal, and answe
   assert.equal(result.isError, undefined, 'a call is no error');
 });
 
-test('the tool is declared to the model only, reads only, and names the tools a call may reach', () => {
+test('the tool is named recall, reads only, and names the tools a call may reach', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
-  assert.equal(tool.name, RECALL_TOOL);
   assert.equal(tool.name, 'recall');
-  assert.equal(tool.exposure, 'model-only');
   assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-  const every = ['mcp__haystack__retrieve', 'mcp__haystack__get', HISTORIAN_TOOL, 'session_recall', 'mcp__chronicle__search_sessions', 'mcp__chronicle__read_message_context', ARCHIVE_TOOL, 'mcp__manure__search', 'mcp__manure__get_artifact', 'blabber'];
-  assert.deepEqual(tool.reachesTools({ query: 'q' }), every);
-  assert.deepEqual(tool.reachesTools({ query: 'q', sources: null }), every);
-  assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive'] }), [ARCHIVE_TOOL]);
-  assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive', 'nowhere'] }), [ARCHIVE_TOOL]);
-  assert.equal(tool.parameters.additionalProperties, false);
-  assert.deepEqual(Object.keys(tool.parameters.properties), ['query', 'read', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
+  // What a search may reach, of sources of the test's own, one of them with two tools: every tool of every source, or of the sources it names.
+  const reaching = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: [scriptedSource('a'), scriptedSource('b', { tools: ['b_tool', 'b_other'] })], timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
+  assert.deepEqual(reaching.reachesTools({ query: 'q' }), ['a_tool', 'b_tool', 'b_other']);
+  assert.deepEqual(reaching.reachesTools({ query: 'q', sources: null }), ['a_tool', 'b_tool', 'b_other']);
+  assert.deepEqual(reaching.reachesTools({ query: 'q', sources: ['b'] }), ['b_tool', 'b_other']);
+  assert.deepEqual(reaching.reachesTools({ query: 'q', sources: ['b', 'nowhere'] }), ['b_tool', 'b_other']);
+  // The schema takes no argument that it does not name.
+  assert.deepEqual([Check(tool.parameters, { query: 'q' }), Check(tool.parameters, { query: 'q', querry: 'q' })], [true, false]);
   // Neither is required by the schema: a call has exactly one of query and read, which the tool holds it to.
   assert.deepEqual(tool.parameters.required ?? [], []);
 });
@@ -86,16 +86,19 @@ test('the texts a model reads name every source, every status and every mode tha
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
   for (const source of SOURCES) assert.ok(tool.description.includes(`${source.id} (${source.holds})`), source.id);
   for (const status of ['"empty"', 'failed', 'timed out', 'unavailable', 'not installed', 'not applicable to this query']) assert.ok(tool.description.includes(status), status);
-  // Where an answer names a source without hits, as the layout has it.
-  assert.ok(tool.description.includes(' A source that failed or timed out is named first, before the groups; the others without hits are listed after the groups, each with its status. Only "empty" means that it was searched and found nothing, '));
-  const { properties } = tool.parameters;
-  assert.equal(properties.sources.description, 'Ask only these sources, of: haystack, historian, sessions, chronicle, archive, manure, blabber (default: every one)');
-  // What each source can apply is in the texts as it is in the code: a mode or a date that no source has says so.
-  assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; haystack, historian, sessions, chronicle, archive, manure, blabber), semantic (by meaning; haystack, chronicle, manure, blabber), ' +
-    "hybrid (by words and meaning; haystack, historian, sessions, chronicle, manure, blabber), literal (the exact text; historian, sessions, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
-  assert.ok(properties.after.description.endsWith('A source that cannot apply a date is not searched; those that can: sessions, chronicle'));
-  assert.equal(properties.scope.description, 'project (default) or all: applied by the sources that know a project (haystack, sessions, chronicle, manure); every heading says what was searched');
-  assert.equal(properties.limit.description, 'Hits a source (default 3, at most 10)');
+  // The numbers that the text of limit names are the default and the most.
+  assert.deepEqual(tool.parameters.properties.limit.description.match(/\d+/g).map(Number).sort((a, b) => a - b), [DEFAULT_LIMIT, MAX_LIMIT].sort((a, b) => a - b));
+  // What each source can apply is in the texts as it is in the code: of two sources that differ in it, each is named where it can and nowhere else.
+  const none = { lexical: null, semantic: null, hybrid: null, literal: null };
+  const able = [scriptedSource('kestrel', { abilities: { modes: { ...none, lexical: 'w', literal: 'x' }, project: true, dates: false, longestQuery: null } }),
+    scriptedSource('osprey', { abilities: { modes: { ...none, lexical: 'w', hybrid: 'h' }, project: false, dates: true, longestQuery: null } })];
+  const { properties } = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: able, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) }).parameters;
+  const named = text => able.map(source => source.id).filter(id => text.includes(id));
+  assert.deepEqual([named(properties.sources.description), named(properties.scope.description), named(properties.after.description)], [['kestrel', 'osprey'], ['kestrel'], ['osprey']]);
+  // A mode is followed by what it means and the sources that have it, in brackets; no source has the mode semantic.
+  for (const [mode, having] of [['lexical', ['kestrel', 'osprey']], ['semantic', []], ['hybrid', ['osprey']], ['literal', ['kestrel']]]) {
+    assert.deepEqual(named(new RegExp(`\\b${mode} \\(([^)]*)\\)`).exec(properties.mode.description)[1]), having, mode);
+  }
   const scripted = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
   assert.ok(scripted.parameters.properties.after.description.endsWith('those that can: a, b'));
 });
@@ -108,8 +111,8 @@ test('registering the extension registers the one tool, the command of its pane 
     throw new Error(`the extension reached for pi.${String(name)}`);
   } });
   register(pi);
-  assert.deepEqual(registered.map(tool => [tool.name, tool.exposure]), [['recall', 'model-only']]);
-  assert.deepEqual([commands, channels], [['recall'], ['ponygirls-pony:entries-v1']]);
+  assert.deepEqual(registered.map(tool => tool.name), [RECALL_TOOL]);
+  assert.deepEqual([commands, channels], [[RECALL_COMMAND], [PONY_CHANNEL]]);
   registerRecallWith(pi, { sources, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics(['a', 'b']) });
   assert.equal(registered.length, 2);
 });

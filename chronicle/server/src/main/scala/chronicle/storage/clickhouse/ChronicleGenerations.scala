@@ -70,7 +70,8 @@ private[clickhouse] object Generations {
   }
   object Held {
     def version(owner: String, generation: StoredGeneration, kind: Kind): Held =
-      Held(owner, generation.source, generation.lineage, kind, Some(generation.version.getOrElse(Stored.broken(ChronicleKinds.Gen))), None)
+      if (generation.flat) Held(owner, generation.source, generation.id, kind, None, Some(generation.id))
+      else Held(owner, generation.source, generation.lineage, kind, Some(generation.version.getOrElse(Stored.broken(ChronicleKinds.Gen))), None)
     def version(owner: String, source: UUID, lineage: UUID, version: Int, kind: Kind): Held = Held(owner, source, lineage, kind, Some(version), None)
     def own(owner: String, staging: StoredStaging, kind: Kind): Held = Held(owner, staging.source, staging.lineage, kind, None, Some(staging.generation))
   }
@@ -95,12 +96,12 @@ private[clickhouse] object Generations {
 
   // Passages and their spans.
   def passages(view: ReadView, held: Held, from: Long, until: Long): Vector[PassageInfo] =
-    dense(view, held, from, until, "r.value AS value", None)(record => Wire.decode(PassageInfo.codecJson, Wire.parse(record.text("value"))))
+    dense(view, held, from, until, "r.value AS value", None)(record => closedValue(record.text("value"))._1)
   /** The passage of the id `id` that the generation holds: its description. One statement over the ids of the
     * generation's passages, which grows with them. */
   def passage(view: ReadView, held: Held, id: UUID): Option[PassageInfo] = {
     val found = view.select(held.query("r.value AS value", (0, 0L), Points.Open, 2L, "r.ordinal ASC", " AND r.passage_id = {passage:String}", List("passage" -> Parameter.Text(id.toString))))(record =>
-      Wire.decode(PassageInfo.codecJson, Wire.parse(record.text("value"))))
+      closedValue(record.text("value"))._1)
     if (found.size > 1) missing
     found.headOption
   }
@@ -115,7 +116,7 @@ private[clickhouse] object Generations {
   // What a publication reads back of what is staged and of its parent (`ProblemRows.Stored`).
   /** The final summary and tags of the passages from ordinal `from` on, at most `limit`: of a staged generation's own. */
   def finals(view: ReadView, held: Held, from: Int, limit: Int): Vector[ProblemRows.Final] =
-    ordinals(view, held, from.toLong, from.toLong + limit, "r.value AS value", None)(record => Wire.decode(PassageInfo.codecJson, Wire.parse(record.text("value")))).zipWithIndex
+    ordinals(view, held, from.toLong, from.toLong + limit, "r.value AS value", None)(record => closedValue(record.text("value"))._1).zipWithIndex
       .takeWhile { case ((ordinal, _), index) => ordinal == from.toLong + index }.map { case ((_, info), _) => ProblemRows.Final(info.summary, info.tags) }
   private def linked(text: String): (Int, Int) = text.split(' ') match {
     case Array(passage, position) => (passage.toIntOption.getOrElse(missing), position.toIntOption.getOrElse(missing))
@@ -161,8 +162,24 @@ private[clickhouse] object Generations {
     * column `words` of `ch_pieces` holds and its text index splits again into the same words. */
   def words(chunk: Chunk): String = chronicle.SearchWords.of(chronicle.SearchWords.document(chunk)).mkString(" ")
   private def text(value: String): StagedValue = StagedValue.Text(value)
-  def passageRow(passage: ProblemPassages.Passage): StagedRow =
-    StagedRow(passage.ordinal.toLong, List(text(passage.id.toString), text(Wire.encode(PassageInfo.codecJson, PassageStorage.info(passage)).noSpaces)))
+  /** The closed description and its accompanying opening bytes. Native publication takes the opening from
+    * its closing notification; import supplies the opening independently. Older rows serve only the description. */
+  def closedValue(value: String): (PassageInfo, Option[String]) = {
+    val json = Wire.parse(value)
+    val fields = json.asObject.getOrElse(missing)
+    if (!fields.contains("opening") && !fields.contains("closed")) Wire.decode(PassageInfo.codecJson, json) -> None
+    else {
+      val opening = fields("opening").flatMap(_.asString).getOrElse(missing)
+      val closed = fields("closed").getOrElse(missing)
+      val info = Wire.decode(PassageInfo.codecJson, closed)
+      if (fields.size != 2 || Wire.encode(PassageInfo.codecJson, info) != closed) missing
+      info -> Some(opening)
+    }
+  }
+  def closedRow(info: PassageInfo, opening: String): StagedRow =
+    StagedRow(info.ordinal.toLong, List(text(info.id.toString), text(Json.obj("opening" -> Json.fromString(opening),
+      "closed" -> Wire.encode(PassageInfo.codecJson, info)).noSpaces)))
+  def passageRow(passage: ProblemPassages.Passage): StagedRow = closedRow(PassageStorage.info(passage), passage.initialSummary)
   def spanRow(index: Int, passage: Int, span: ProblemPassages.SpanUpdate): StagedRow = StagedRow(index.toLong, List(text(span.passageId.toString), text(passage.toString), text(span.ordinal.toString),
     text(Wire.encode(PassageSourceSpan.codecJson, PassageSourceSpan(span.span.messageId, span.span.messagePosition, span.span.start, span.span.end)).noSpaces)))
   def contextRow(ordinal: Long, span: ProblemPassages.SourceSpan): StagedRow = StagedRow(ordinal, List(text(

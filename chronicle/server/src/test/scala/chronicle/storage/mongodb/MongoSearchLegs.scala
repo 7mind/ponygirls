@@ -7,11 +7,8 @@ import chronicle.*
 //
 // ExpressionHintsContract: seven cases name no part of the adapter and need the adapter's seeded hints
 // (`MongoHintSeed`), which this concern builds over the documents of content, of jobs, of the collectors and of the
-// publications; its case of the published tags names Publications and Search; three more name Accounts, which is
-// not built on MongoDB.
-//
-// SearchIndexContract: 26 cases name Content, Jobs, Publications and Search, the part that this concern states; the
-// others name Accounts as well. The leg defines a case once `MongoAdapter.parts` holds those four.
+// publications; its case of the published tags names Publications and Search; three more name Accounts.
+// SearchIndexContract also has cases for Archive and StoredForm, which this leg does not have.
 
 final class ExpressionHintsMongoTest extends ExpressionHintsContract(MongoAdapter)
 final class SearchIndexMongoTest extends SearchIndexContract(MongoAdapter)

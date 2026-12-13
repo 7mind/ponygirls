@@ -38,8 +38,8 @@ final class MongoContentRowsTest extends munit.FunSuite {
     assert(ContentPorts.collections.forall(Catalogue.all.contains))
     assertEquals(ContentPorts.collections.map(_.indexes.map(index => (index.name, index.keys.toBsonDocument, index.unique))), Vector(
       Vector(("keyed", Doc("owner" -> Doc.int(1), "key" -> Doc.int(1)), true), ("produced", Doc("owner" -> Doc.int(1), "producer" -> Doc.int(1)), false)),
-      Vector.empty, Vector.empty, Vector(("named", Doc("epoch" -> Doc.int(1), "id" -> Doc.int(1)), false)), Vector.empty, Vector.empty, Vector.empty))
-    assertEquals(ContentPorts.collections.map(_.entries), Vector(3, 1, 1, 2, 1, 1, 1))
+      Vector.empty, Vector.empty, Vector(("named", Doc("epoch" -> Doc.int(1), "id" -> Doc.int(1)), false), ("sizes", Doc("_id" -> Doc.int(1), "bytes" -> Doc.int(1)), false)), Vector.empty, Vector.empty, Vector.empty))
+    assertEquals(ContentPorts.collections.map(_.entries), Vector(3, 1, 1, 3, 1, 1, 1))
     assertEquals(FindPorts.collections, Vector.empty)
   }
 
@@ -76,7 +76,10 @@ final class MongoContentRowsTest extends munit.FunSuite {
 
     val epoch = ContentEpoch(id, 3)
     val head = StoredHead(11, "m/11", "user", """{"id":"m/11"}""", 1L << 33, 1L << 32, 65536, 6, 6)
-    assertEquals(Heads.document(epoch, head), Doc("_id" -> text(s"$id/0000000003/0000000011"), "epoch" -> text(s"$id/0000000003"), "id" -> text("m/11"), "role" -> text("user"), "rest" -> text("""{"id":"m/11"}"""),
+    val row = Heads.document(epoch, head)
+    assertEquals(row.getInt64("bytes").getValue, new org.bson.RawBsonDocument(row, new org.bson.codecs.BsonDocumentCodec).getByteBuffer.remaining.toLong, "a head holds its size in BSON")
+    row.remove("bytes")
+    assertEquals(row, Doc("_id" -> text(s"$id/0000000003/0000000011"), "epoch" -> text(s"$id/0000000003"), "id" -> text("m/11"), "role" -> text("user"), "rest" -> text("""{"id":"m/11"}"""),
       "cost" -> Doc.long(1L << 33), "size" -> Doc.long(1L << 32), "step" -> Doc.int(65536), "idCost" -> Doc.int(6), "roleCost" -> Doc.int(6)))
     assertEquals(Heads.head(Heads.document(epoch, head)), head)
     val piece = StoredPiece(11, 4, "\u0000\u007f\u0080\u00ff", "fold \ud83d\ude42", 6)
@@ -315,6 +318,7 @@ final class MongoContentRowsTest extends munit.FunSuite {
     storage.writing { unit =>
       written.groupBy(_.collection).foreach((collection, documents) => collection.in(unit).insertAll(documents.map(_.document)))
       Revisions.insert(unit, cut.revision)
+      MongoPlanting.source(unit, id, "a", cut.revision.revision, snapshot, tombstone = false, None)
     }
     val extent = cut.revision.extent
     val pieces = fixture.db.rows("ch_message_pieces").map(Pieces.piece)

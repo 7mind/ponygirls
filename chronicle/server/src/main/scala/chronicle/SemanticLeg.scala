@@ -1,7 +1,7 @@
 package chronicle
 
 import java.sql.Connection
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 import ponygirls.runtime.ServerTimeout
 
 /** Budgets of a semantic (ANN) leg, of the exact ranking that stands in its place or completes it, and of the second
@@ -23,7 +23,7 @@ final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,sec
 }
 object SemanticLegBudget {
   /** The pieces up to which a visible set is ranked exactly and not walked (owner decision Q556 of 2026-12-09).
-    * Chronicle's own: Haystack and Manure choose their scan by the shared `CandidatePolicy.exactScanChunks`. Under a
+    * Chronicle's own: Haystack and Manure name `SemanticScan.Exact`, rank exactly at every size and read no bound. Under a
     * filter a walk needs about 1,000 times the archive's pieces over the filter's to fill a window with an evenly
     * spread text, and the second pass cannot complete what the filter left short. Measured on production that day,
     * read-only, with the product's statements: under a project of 99,905 pieces the walk refused two texts of four
@@ -67,7 +67,7 @@ object SemanticLegBudget {
     * completes ≈ 600,000 rejected entries ahead of the visible ones; under a filter whose sessions' recorded
     * pieces sum to more than `gatePieces` the set is ranked exactly before a walk up to the shared exact bound, as
     * it was; a leg that the second pass leaves short is ranked exactly up to `completedScanChunks`. */
-  val production: SemanticLegBudget = SemanticLegBudget(CandidatePolicy.maxScanTuples,exactPieces,1000000,64,5000,gatePieces,CandidatePolicy.exactScanChunks,completedPieces)
+  val production: SemanticLegBudget = SemanticLegBudget(PostgresCandidatePolicy.maxScanTuples,exactPieces,1000000,64,5000,gatePieces,PostgresCandidatePolicy.exactScanChunks,completedPieces)
 }
 
 /** How one execution evaluates a leg: through the HNSW index (the first pass, or the second pass's iterative scan under

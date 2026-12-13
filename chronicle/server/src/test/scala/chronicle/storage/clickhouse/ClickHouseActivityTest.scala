@@ -13,25 +13,29 @@ private[clickhouse] object ActivityPlanting {
   /** `sources` sources of `owner`, each with `revisions` revisions and a job of `profile` for every one of them: the
     * head's Queued, the older ones' ended superseded. In units of about `perUnit` jobs. Returns the jobs' ids. */
   def plant(storage: ClickHouseStorage, owner: String, profile: String, sources: Int, revisions: Int, perUnit: Int): Vector[UUID] = {
+    withSources(storage, owner, profile, sources, revisions, perUnit).flatMap(_._2)
+  }
+  def withSources(storage: ClickHouseStorage, owner: String, profile: String, sources: Int, revisions: Int, perUnit: Int): Vector[(UUID, Vector[UUID])] = {
     val base = Fixtures.snapshot()
-    val jobs = Vector.newBuilder[UUID]
+    val planted = Vector.newBuilder[(UUID, Vector[UUID])]
     (0 until sources).grouped(math.max(1, perUnit / revisions)).foreach(group => storage.writing { view =>
       group.foreach { number =>
         val (source, epoch) = (UUID.randomUUID(), UUID.randomUUID())
-        (1 to revisions).foreach { revision =>
+        val jobs = (1 to revisions).map { revision =>
           val request = base.copy(source = SourceIdentity(s"collector-${number % 7}/host", "native", SourceFormat.Pi, source.toString, None),
             metadata = base.metadata.copy(title = f"session $number%06d revision $revision"), messages = Nil, files = Nil)
           view.put(RevRow.row(StoredRevision(source, revision, UUID.randomUUID(), epoch, 0, 0, 0, 0L, 0L, Nil, "0" * 64, None, None, RevRow.described(request), chronicle.Wire.parse(EpochWriter.envelope(request)))))
           val (job, head) = (UUID.randomUUID(), revision == revisions)
-          jobs += job
           JobRows.put(view, StoredJob(job, source, owner, revision, profile, if (head) JobState.Queued else JobState.Failed, if (head) 1L else 2L, UUID.randomUUID(), 0, None,
             if (head) None else Some(Jobs.supersededRevision), None, 0, None, 0L, 0L, if (head) Some(view.stamp) else None, if (head) Some(false) else None, 0))
-        }
+          job
+        }.toVector
+        planted += source -> jobs
         view.put(SrcRow.row(StoredSource(source, owner, s"planted-$source", revisions, epoch, None, false)))
         view.put(SrcByRow.row(HeadDescription(owner, source, revisions, 0, None, "")))
       }
     })
-    jobs.result()
+    planted.result()
   }
 }
 
@@ -41,24 +45,25 @@ private[clickhouse] object ActivityPlanting {
   * has of Activity is ActivityContract's and ActivityClaimOrderContract's, whose ClickHouse legs run the cases this
   * storage has the parts for. */
 final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContentFixtures {
+  import ActivityReadWire.{Collectors as SelectedCollectors, Directory, Hints as SelectedHints, Jobs as SelectedJobs, Published, Queue as QueueCounts}
   override val munitTimeout: Duration = ClickHouseAdapter.LegBound
   private val catalog = IndexProfileCatalog.current(config)
   private val user = UserInfo("a", "a", List(Scope.Read))
   private def activity(storage: ClickHouseStorage, clock: Clock = Clock.systemUTC()): ClickHouseActivity = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView.of(config), clock)
   private def jobs(limit: Int, cursor: Option[String] = None, sort: ActivityJobSort = ActivityJobSort.JobId): ActivityJobsQuery = ActivityJobsQuery(None, ActivityJobScope.All, "", sort, SortDirection.Asc, cursor, limit)
   private val collectors = ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 100)
-  private def measured(fixture: ClickHouseFixture, limits: StorageLimits): (ClickHouseStorage, MeasuredWire) = {
-    var wire: MeasuredWire = null
-    val storage = fixture.storage(fixture.over(inner => { wire = new MeasuredWire(inner); wire }), config, limits)
+  private def measured(fixture: ClickHouseFixture, limits: StorageLimits): (ClickHouseStorage, ActivityReadWire) = {
+    var wire: ActivityReadWire = null
+    val storage = fixture.storage(fixture.over(inner => { wire = new ActivityReadWire(inner); wire }), config, limits)
     storage.start(declared(), _ => ())
     storage -> wire
   }
-  private def statements(wire: MeasuredWire)(read: => Any): List[MeasuredWire#Sent] = { val before = wire.sent.size; read; wire.sent.drop(before) }
+  private def statements(wire: ActivityReadWire)(read: => Any): List[ActivityReadWire.Sent] = { val before = wire.sent.size; read; wire.sent.drop(before) }
   /** The engine's statement after each statement of the storage's own: the recorded floor against the unit's head. */
   private val floor = ClickHouseFixture.Floor
   private def tried[A](body: => A): Either[StorageFailureClass, A] = try Right(body) catch { case error: Throwable if StorageFailure.classOf(error).nonEmpty => Left(StorageFailure.classOf(error).get) }
 
-  test("an Activity read reads all of an owner's rows in statements that each answer within a bound, however many the owner has: with 300 jobs of 150 sources and pages of at most 20,000 bytes, the heads and the jobs come page after page by key and the revisions' rows by key in two statements; the page, the total, the cursor and the counts are those of all of them") { ClickHouseFixture { fixture =>
+  test("a page of 100 jobs keeps exact totals and keysets across all 300 jobs without returning archive rows for the unselected jobs") { ClickHouseFixture { fixture =>
     val limits = fixture.limits.copy(answerBytes = 120000)
     assert(limits.rowBytes > 15000 && limits.rowBytes <= 20000, s"a page's bytes: ${limits.rowBytes}")
     val (storage, wire) = measured(fixture, limits)
@@ -67,11 +72,11 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     var first: ActivityJobsResult = null
     val sent = statements(wire) { first = index.jobs("a", jobs(100)) }
     assertEquals((first.total, first.jobs.size, first.jobs.map(_.job.id), first.nextCursor.nonEmpty), (300L, 100, planted.sortBy(_.toString).take(100).toList, true))
-    val pages = sent.filter(_.name == "statement: a page of rows")
-    assert(pages.size >= 10 && pages.forall(_.answered <= 2 * limits.rowBytes), s"the pages of rows: ${pages.map(_.answered)}")
-    // The engine's statement follows each page: as many as there are pages.
-    assertEquals(sent.map(_.name).filterNot(_ == "statement: a page of rows"),
-      List("opening read", "several reads", "key of ch.profile", "range of ch.collector") ++ List.fill(pages.size)(floor) ++ List("several reads", "several reads"))
+    val selected = sent.filter(_.name == SelectedJobs)
+    assertEquals(selected.map(_.answers), List(101L), "one key for each result and its lookahead, no envelopes")
+    assert(selected.forall(_.answered <= 3 * limits.rowBytes), s"the key selection: ${selected.map(_.answered)}")
+    assertEquals(sent.map(_.name).filterNot(name => name == "several reads" || name.startsWith("key of ch.") && name != "key of ch.profile"),
+      List("opening read", "key of ch.profile", Directory, floor, "range of ch.collector", SelectedJobs, floor, "opening read"))
     // An engine that answers 600 KiB at the most: the 256 revisions' rows of one statement measure more than a sixth
     // of that, so they are read one by one, and no statement of the read is beyond what the engine answers.
     val (small, bounds) = fixture.configured(_.copy(maxAnswerBytes = 600L * 1024))
@@ -132,7 +137,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     val other = started(fixture)
     @volatile var meanwhile: () => Unit = () => ()
     val engine = fixture.over(inner => new Wire {
-      def send(request: WireRequest): WireAnswer = { if (ClickHouseFixture.named(request) == "statement: a page of rows") { val work = meanwhile; meanwhile = () => (); work() }; inner.send(request) }
+      def send(request: WireRequest): WireAnswer = { if (ActivityReadWire.named(request) == SelectedJobs) { val work = meanwhile; meanwhile = () => (); work() }; inner.send(request) }
     })
     val storage = started(fixture, engine)
     val first = storage.ingest("a", Fixtures.snapshot())
@@ -183,9 +188,8 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       println(s"chronicle-clickhouse cost: $what: ${sent.size}: ${sent.map(_.name).mkString(", ")}; answered ${sent.map(_.answered).sum} bytes; $millis ms (one run; load ${java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')})")
       assertEquals(sent.map(_.name), expected, what)
     }
-    val page = "statement: a page of rows"
-    cost("ExpressionHintStore.read, the archive's projects", List("opening read", "key of ch.user", page, floor, "several reads"))(values("a", archive, HintField.Project))
-    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", "range of ch.collector", page, floor, page, floor, "several reads"))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
+    cost("ExpressionHintStore.read, the archive's projects", List("opening read", "several reads", SelectedHints, floor))(values("a", archive, HintField.Project))
+    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", Directory, floor, "range of ch.collector", SelectedHints, floor))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
     cost("ExpressionHintStore.read, no field", List("opening read", "key of ch.user"))(assertEquals(hints.read("a", archive, None, "", 20), HintValues(at, Nil, false)))
     // A value too long to be offered is left out, and the read tells that it left one out.
     val long = of("gamma", "host/two")
@@ -198,37 +202,67 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       () => hints.read("nobody", jobs(ActivityJobScope.All), Some(HintField.Reason), "", 20)).foreach(read => assertEquals(intercept[DomainError](read()).code, "unauthorized"))
   }}
 
-  test("a hint's own statements end after 5 seconds, whatever else bounds the read: the pages of rows of a hint's read travel with the bound of an admitted read's statement and the engine's reads of it with the engine's 20 seconds, where the pages of an Activity read have no bound of their own; a hint whose page the server ended at its bound fails `DeadlineExceeded`, as PostgreSQL's hint store fails by its cancelled statement, and an Activity read whose page the server ended fails `Unavailable`") { ClickHouseFixture { fixture =>
+  test("Activity metadata hints survive an unrelated indexing change; indexed Activity and archive tags do not") { ClickHouseFixture { fixture =>
+    import ponygirls.auth.{IndexingChoice, IndexingService}
+    val writer = started(fixture)
+    @volatile var changeAt = Option.empty[String]
+    var enabled = true
+    val engine = fixture.over(inner => new Wire {
+      def send(request: WireRequest): WireAnswer = {
+        if (changeAt.contains(ActivityReadWire.named(request))) {
+          changeAt = None
+          enabled = !enabled
+          writer.accounts.write(_.accounts.indexing(IndexingService.Chronicle, config.indexingPolicy).setChoice("b",
+            if (enabled) IndexingChoice.Enable else IndexingChoice.Disable))
+        }
+        inner.send(request)
+      }
+    })
+    val storage = fixture.storage(engine, config)
+    val clock = Clock.systemUTC()
+    val index = activity(storage, clock)
+    val hints = new ClickHouseExpressionHints(storage, index, clock)
+    writer.ingest("a", Fixtures.snapshot())
+    val collectorHints = ExpressionHintTarget.ActivityCollectors()
+    val jobHints = ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None)
+    def hint(target: ExpressionHintTarget, field: HintField) = hints.read("a", target, Some(field), "", 20).values
+    val collectorIds = hint(collectorHints, HintField.Collector)
+    assert(collectorIds.nonEmpty)
+    changeAt = Some(SelectedHints)
+    assertEquals(hint(collectorHints, HintField.Collector), collectorIds)
+    changeAt = Some(SelectedHints)
+    assertEquals(hint(jobHints, HintField.Profile), List(config.profile))
+    changeAt = Some(SelectedJobs)
+    assertEquals(intercept[DomainError](index.jobs("a", jobs(10))).code, "unavailable")
+    changeAt = Some(Published)
+    assertEquals(intercept[DomainError](hint(ExpressionHintTarget.Archive(), HintField.Tag)).code, "unavailable")
+    assertEquals(changeAt, None)
+  }}
+
+  test("time bounds apply to hint-owned SQL, while runtime-owned reads and ordinary Activity retain the engine deadline and failure class") { ClickHouseFixture { fixture =>
     val (storage, wire) = measured(fixture, fixture.limits)
-    assertEquals(fixture.limits.admittedStatement, 5.seconds)
     val clock = Clock.fixed(Instant.parse("2026-10-26T12:00:00Z"), ZoneOffset.UTC)
     val index = activity(storage, clock)
     val hints = new ClickHouseExpressionHints(storage, index, clock)
     (0 until 2).foreach(_ => storage.ingest("a", Fixtures.snapshot()))
-    val (engines, own, page) = (BigDecimal(20), BigDecimal(5), "statement: a page of rows")
-    def bounds(what: String, expected: List[(String, BigDecimal)])(read: => Any): Unit = {
-      val sent = statements(wire)(read)
-      println(s"chronicle-clickhouse cost: $what: ${sent.map(statement => s"${statement.name} under ${statement.bound} s").mkString(", ")}")
-      assertEquals(sent.map(statement => statement.name -> statement.bound), expected, what)
-    }
+    val engineBound = BigDecimal(20)
+    val steps = List(Directory, SelectedHints)
     val archive: () => Any = () => hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Project), "", 20)
     val listed: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), Some(HintField.Reason), "", 20)
     val reported: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityCollectors(), Some(HintField.Collector), "", 20)
     val list: () => Any = () => index.jobs("a", jobs(10))
-    // The engine's statement after each page travels under the engine's bound, whatever the page's own.
-    bounds("ExpressionHintStore.read, a field of the archive", List("opening read" -> engines, "key of ch.user" -> engines, page -> own, floor -> engines, "several reads" -> engines))(archive())
-    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, floor -> engines, page -> own, floor -> engines, "several reads" -> engines)
-    bounds("ExpressionHintStore.read, a field of the job list", ofActivity)(listed())
-    bounds("ExpressionHintStore.read, the collectors", ofActivity)(reported())
-    // The same pages in an Activity read have the engine's bound, as every statement that states none.
-    bounds("ActivityIndex.jobs", List("opening read" -> engines, "several reads" -> engines, "key of ch.profile" -> engines, "range of ch.collector" -> engines, page -> engines, floor -> engines, page -> engines, floor -> engines, "several reads" -> engines))(list())
-    // A page that the server ended: at a hint's own bound the read has run too long; at the engine's the store is unavailable.
-    List("a field of the archive" -> archive, "a field of the job list" -> listed, "the collectors" -> reported).foreach { (what, read) =>
-      wire.ending = Some(page)
-      assertEquals((tried(read()), wire.ending), (Left(StorageFailureClass.DeadlineExceeded), None), what)
+    List(archive, listed, reported).foreach { read =>
+      val sent = statements(wire)(read())
+      assert(sent.exists(_.name == SelectedHints))
+      assert(sent.filter(s => steps.contains(s.name)).forall(s => s.bound > 0 && s.bound <= 5 && s.bound < engineBound))
+      assert(sent.filterNot(s => steps.contains(s.name)).forall(_.bound == engineBound))
+      wire.ending = Some(SelectedHints)
+      assertEquals((tried(read()), wire.ending), (Left(StorageFailureClass.DeadlineExceeded), None))
     }
-    wire.ending = Some(page)
-    assertEquals((tried(list()), wire.ending), (Left(StorageFailureClass.Unavailable), None), "an Activity read")
+    val ordinary = statements(wire)(list())
+    assert(ordinary.exists(_.name == SelectedJobs) && ordinary.forall(_.bound == engineBound))
+    wire.ending = Some(SelectedJobs)
+    assertEquals((tried(list()), wire.ending), (Left(StorageFailureClass.Unavailable), None))
   }}
 
   test("the claim-order reads answer for an owner whose target is a profile that the store has registered and this deployment does not execute: over a storage of a rotated configuration on the same database, which no start of its own prepared, the owner's jobs read ProfileNotRun without a rank and the queue counts them, and the job list and the summary are refused `unavailable`; a target whose profile no start registered is `unavailable` to every read") { ClickHouseFixture { fixture =>
@@ -281,27 +315,121 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     assertEquals(large, sized.map((owner, job) => owner -> Option(claimed.indexOf(Some(job)).toLong)), "an owner's largeAhead is the place of its sized job among the claims")
     // The suites' own reading of this store's queue (the fixture's snapshot, over which ClickHouseClaimRuleTest asks the
     // rule what a claim will do) has the owners as the store's claim asks them.
-    assertEquals(store(storage).queue.pairs(profiles, ClaimScope.AllOwners), storage.reading(Claims.pairs(_, profiles, ClaimScope.AllOwners, storage.ownersIndexing)), "the owners of the fixture's snapshot, in the claim's order")
+    assertEquals(store(storage).queue.pairs(profiles, ClaimScope.AllOwners), storage.reading(Claims.pairs(_, profiles, ClaimScope.AllOwners, storage.indexingPolicy)), "the owners of the fixture's snapshot, in the claim's order")
   }}
 
-  test("what Activity's reads cost: the viewer and its target, the row of the target's profile, its collectors, a page of its heads and one of its jobs, and the revisions' rows by key; a claim-order read adds the owners, the queue's index and the rows of the other owners' unfinished jobs and of their sources") { ClickHouseFixture { fixture =>
+  test("Activity transfers compact counts and at most one page of keys; claims read admitted directories and project only the viewer's ranks") { ClickHouseFixture { fixture =>
     val (storage, wire) = measured(fixture, fixture.limits)
     (0 until 5).foreach(_ => storage.ingest("a", Fixtures.snapshot())); (0 until 3).foreach(_ => storage.ingest("b", Fixtures.snapshot()))
     new ClickHouseCollectorProgress(storage).update("a", CollectorProgressUpdate("collector", 1, UUID.randomUUID(), CollectorPhase.Uploading, Instant.now().toString, CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None), Instant.now())
     val index = activity(storage)
-    val page = "statement: a page of rows"
-    val ordinary = List("opening read", "several reads", "key of ch.profile", "range of ch.collector", page, floor, page, floor, "several reads")
-    def cost(what: String, expected: List[String])(read: => Any): Unit = {
-      val sent = statements(wire)(read)
-      val started = System.nanoTime(); read; val millis = (System.nanoTime() - started) / 1000000
-      println(s"chronicle-clickhouse cost: $what: ${sent.size}: ${sent.map(_.name).mkString(", ")}; answered ${sent.map(_.answered).sum} bytes; $millis ms (one run; load ${java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')})")
-      assertEquals(sent.map(_.name), expected, what)
+    val viewer = List("opening read", "several reads", "key of ch.profile")
+    val reports = List(Directory, floor, "range of ch.collector")
+    def cost(expected: List[String])(read: => Any): Unit = assertEquals(statements(wire)(read).map(_.name), expected)
+    cost(viewer ++ reports ++ List(SelectedJobs, floor, "several reads", "opening read"))(assertEquals(index.jobs("a", jobs(50)).total, 5L))
+    cost(viewer ++ reports ++ List(SelectedCollectors, floor, "opening read"))(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
+    cost(viewer ++ List(Directory, floor, QueueCounts, floor, "opening read"))(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
+    cost(viewer ++ reports ++ List(SelectedJobs, floor, "several reads", "opening read"))(assertEquals(index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(50), None)).jobs.size, 5))
+  }}
+
+  test("a directory at its data-byte threshold serves the whole claim read and one byte over refuses before selection") { ClickHouseFixture { fixture =>
+    val (writer, _) = measured(fixture, fixture.limits)
+    val planted = ActivityPlanting.plant(writer, "a", config.profile, 3, 1, 3)
+    val extra = StoredUser("large-directory-user", "directory", enabled = true, admin = false, credential = "q" * 2048)
+    writer.writing { view => view.put(UserRow.row(extra)); view.put(TargetRow.row(extra.id -> OwnerTarget(config.profile, 1L))) }
+    import ChronicleKinds.{Collector, Target, User}
+    val charged = writer.reading { view =>
+      val rows = view.getAll(Nil, Vector(User.page()(None, 10), Target.page()(None, 10), OwnerAccess.preferenceRows(None), Collector.page("a")(None, 10))).ranges
+      rows.flatten.iterator.map(Measure.of).sum
     }
-    cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary)(assertEquals(index.jobs("a", jobs(50)).total, 5L))
-    cost("ActivityIndex.summary, an owner's collectors", ordinary)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
-    val queue = ordinary ++ List("range of ch.target", "range of ch.user", page, floor, "several reads", "several reads")
-    cost("ActivityIndex.claimOrderSummary", queue)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
-    cost("ActivityIndex.claimOrderJobs", queue)(assertEquals(index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(50), None)).jobs.size, 5))
+    val limits = fixture.limits.copy(answerBytes = 6L * (charged + 1L) + Measure.HeaderBytes)
+    var wire: ActivityReadWire = null
+    val read = fixture.storage(fixture.over(inner => { wire = new ActivityReadWire(inner); wire }), config, limits)
+    val listed = activity(read)
+    val q = ActivityClaimOrderJobsQuery(jobs(3), None)
+    def ids = listed.claimOrderJobs("a", q).jobs.map(_.jobId).toSet
+    assertEquals(ids, planted.toSet) // below by one byte
+    writer.writing(_.put(UserRow.row(extra.copy(credential = extra.credential + "q"))))
+    assertEquals(ids, planted.toSet) // exactly at the budget
+    writer.writing(_.put(UserRow.row(extra.copy(credential = extra.credential + "qq"))))
+    val sent = statements(wire)(assertEquals(intercept[DomainError](ids).code, "read-budget"))
+    assertEquals(sent.map(_.name).takeRight(2), List(Directory, floor))
+    assert(!sent.exists(_.name == SelectedJobs))
+  }}
+
+  test("ordinary and claim-order pages keep exact totals and ranks while returning only one bounded selection over thousands of archive rows") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture, fixture.limits)
+    val bySource = ActivityPlanting.withSources(storage, "a", config.profile, 2400, 2, 300)
+    val planted = bySource.flatMap(_._2)
+    // Owner a precedes b; with one lane, every queued head is ranked by its source's UUID, not its job id.
+    val inClaimOrder = bySource.sortBy(_._1.toString).map(_._2.last)
+    val ranksByJob = inClaimOrder.zipWithIndex.toMap
+    ActivityPlanting.plant(storage, "b", config.profile, 10, 2, 100)
+    val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), Clock.systemUTC())
+    def checkCost(run: => Any): Unit = {
+      val sent = statements(wire)(run)
+      val selected = sent.filter(_.name == SelectedJobs)
+      assertEquals(selected.map(_.answers), List(11L))
+      assert(selected.forall(s => s.examined > planted.size && s.examined < 150000L), selected.toString)
+      assert(sent.size <= 12 && sent.map(_.answered).sum < 32L * 1024L)
+    }
+    checkCost {
+      val page = index.jobs("a", jobs(10))
+      assertEquals((page.total, page.jobs.map(_.job.id)), (planted.size.toLong, planted.sortBy(_.toString).take(10).toList))
+    }
+    checkCost {
+      val page = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10).copy(scope = ActivityJobScope.Current), None))
+      val expected = inClaimOrder.sortBy(_.toString).take(10).toList
+      assertEquals(page.page.total, inClaimOrder.size.toLong)
+      assertEquals(page.page.jobs.map(_.job.id), expected)
+      assertEquals(page.jobs.map(job => job.jobId -> job.ahead), expected.map(job => job -> Some(ranksByJob(job).toLong)))
+    }
+  }}
+
+  test("another owner's completed archive leaves the claim-order answers unchanged and adds examined rows a live head, within the measured band") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture, fixture.limits)
+    val receipt = storage.ingest("a", Fixtures.snapshot())
+    val beforeClock = Clock.fixed(Instant.now(), ZoneOffset.UTC)
+    val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), beforeClock)
+    def measure(): ((ActivityReadWire.Sent, ActivityReadWire.Sent), (ActivityClaimOrderSummaryResult, ActivityClaimOrderJobsResult)) = {
+      var summary: ActivityClaimOrderSummaryResult = null
+      var page: ActivityClaimOrderJobsResult = null
+      val summaryWork = statements(wire) { summary = index.claimOrderSummary(user) }.find(_.name == QueueCounts).get
+      val pageWork = statements(wire) { page = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10), None)) }.find(_.name == SelectedJobs).get
+      assertEquals(summary.queue.fresh.claimable, 1L)
+      assertEquals(page.page.jobs.map(_.job.id), List(receipt.jobId))
+      assertEquals(page.jobs.map(job => job.jobId -> job.ahead), List(receipt.jobId -> Some(0L)))
+      (summaryWork -> pageWork) -> (summary -> page)
+    }
+    val before = measure()
+    val base = Fixtures.snapshot()
+    def addCompleted(from: Int, through: Int): Unit = (from to through).grouped(300).foreach { batch => storage.writing { view => batch.foreach { n =>
+      val source = new UUID(6L, n.toLong)
+      val job = new UUID(7L, n.toLong)
+      val request = base.copy(source = base.source.copy(producerSessionId = source.toString), messages = Nil, files = Nil)
+      view.put(RevRow.row(StoredRevision(source, 1, new UUID(8L, n.toLong), source, 0, 0, 0, 0L, 0L, Nil,
+        "0" * 64, None, None, RevRow.described(request), chronicle.Wire.parse(EpochWriter.envelope(request)))))
+      view.put(SrcRow.row(StoredSource(source, "b", source.toString, 1, source, None, false)))
+      view.put(SrcByRow.row(HeadDescription("b", source, 1, 0, None, "")))
+      // Install an already-completed job: no queue row or obsolete queue version is planted.
+      JobRows.rows(StoredJob(job, source, "b", 1, config.profile, JobState.Complete, 1L, job,
+        1, None, None, None, 0, None, 0L, 0L, None, None, 0)).foreach(view.put)
+    }}}
+    val counts = List(12000, 24000)
+    addCompleted(1, counts.head)
+    val middle = measure()
+    addCompleted(counts.head + 1, counts.last)
+    val after = measure()
+    val load = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+    for ((heads, ((summary, page), answers)) <- counts.zip(List(middle, after))) {
+      assertEquals(answers, before._2)
+      val (smallSummary, smallPage) = before._1
+      val perHead = ((summary.examined - smallSummary.examined).toDouble / heads, (page.examined - smallPage.examined).toDouble / heads)
+      println(s"chronicle-clickhouse completed-history isolation: $heads extra completed heads, summary/page $summary / $page vs ${before._1}; incremental rows per head $perHead, load $load")
+      // The guard is linear in live heads, including across part/granule boundaries, not in just the one unfinished row.
+      def inBand(rows: Double): Boolean = rows >= 5.0 && rows <= 12.0
+      assert(inBand(perHead._1) && inBand(perHead._2), s"$heads extra live heads: examined rows per head $perHead")
+    }
   }}
 }
 
@@ -314,8 +442,8 @@ object ActivityMeasurement {
   def main(arguments: Array[String]): Unit = arguments.toList.map(_.toInt).foreach(size => ClickHouseFixture { fixture =>
     val config = Fixtures.config()
     val catalog = IndexProfileCatalog.current(config)
-    var wire: MeasuredWire = null
-    val storage = fixture.storage(fixture.over(inner => { wire = new MeasuredWire(inner); wire }), config, fixture.limits)
+    var wire: ActivityReadWire = null
+    val storage = fixture.storage(fixture.over(inner => { wire = new ActivityReadWire(inner); wire }), config, fixture.limits)
     storage.start(ArchiveDeclaration.of(config, catalog), _ => ())
     def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
     val planting = System.nanoTime()

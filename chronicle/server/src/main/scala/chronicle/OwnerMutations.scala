@@ -77,14 +77,32 @@ import java.util.UUID
   * '''The views of a unit''', '''no unit inside a unit''', '''the order of what a unit takes''' and '''the failures
   * of the store''' are as [[AccountUnits]] states them: a unit of this port is a unit of those.
   *
-  * '''The stores.''' PostgreSQL has the port ([[PostgresOwnerMutations]]), and so has the in-memory archive of the
-  * contract suites: every member, with its contract cases on both. Chronicle's storage on ClickHouse and its storage
-  * on MongoDB build no owner's mutations at all, so they have none of the members: of the two that the mass retry
-  * added, neither its plan ([[massRetryPlan]]) nor its apply ([[OwnerUnit.massRetry]]), as they have neither the plan
-  * nor the apply of the retry of failed jobs. On ClickHouse the port comes with the account plane (slice A5 of that
-  * storage's design); the storage on MongoDB answers `NotBuilt` for the port and names no unit that would build it
-  * (`storage.mongodb.UnbuiltPorts.mutations`). The contract cases of the port are cases of the stores that have the
-  * account plane, and no case of those two stores. */
+  * '''The stores.''' The two members of the owner's mass retry, its plan ([[massRetryPlan]]) and its apply
+  * ([[OwnerUnit.massRetry]]), are built on PostgreSQL ([[PostgresOwnerMutations]]), in the in-memory archive, which
+  * the contract suites run on and which `storage: memory` selects, and on Chronicle's storage on MongoDB
+  * (`storage.mongodb.MongoOwnerMutations`), with their contract cases on the three.
+  *  - The storage on MongoDB keeps the cohort of a mass retry in the documents of a rebuild's cohort, a request
+  *    and a member for each renewed job at the owner's target profile and epoch as they stand
+  *    (`storage.mongodb.Rebuilds.renewed`). Its worker and its publication ask for a cohort's member at every
+  *    target epoch, 0 too, where an owner stands whose target nothing has moved, and they read every member of a
+  *    session at the claim's target, where a session has at most one of a rebuild and one more for each mass
+  *    retry that renewed a job of it (`Rebuilds.exact`, `Rebuilds.requiresRoot`, `Rebuilds.published`). That
+  *    storage bounds the apply as it bounds the owner's other operations ([[OwnerUnit.massRetry]]). What a store
+  *    does where a second embedding space is registered is not built there (`StorePart.SecondSpace` of the
+  *    contract suites), so the three cases of the mass retry that need it are no cases of that storage, the case
+  *    of the whole order of the apply's refusals among them.
+  *  - Chronicle's storage on ClickHouse (`storage.clickhouse.ClickHouseOwnerMutations`) has the port and answers
+  *    its `NotBuilt` for the two members. It has neither of the two operations that the mass retry is made of: the
+  *    plan and the apply of the retry of failed jobs and of the rebuild answer `NotBuilt` there (slice A5 of that
+  *    storage's design), and so do the two members of the mass retry.
+  * Of the contract cases of the mass retry, those of the contract suites that have a leg on MongoDB or on
+  * ClickHouse, and that reach one of the two members, name what they need of a store
+  * (`StorePart.UnchangedEpochCohort` of the contract suites): they are cases of the stores that have it, the
+  * in-memory archive, PostgreSQL and MongoDB, and are not defined on ClickHouse, as every case is that needs a part
+  * which its store does not have. The part gates no other case of the mass retry: not those of the contract suites
+  * that have a leg in memory and on PostgreSQL alone, not those of the contract of the bounds of an owner's
+  * operations, whose one leg is MongoDB's, and not the case of an apply that `Auth` refuses by its credential
+  * before the operation is dispatched, which reaches neither member. */
 trait OwnerMutations {
   /** One unit of work of `owner` that may write. It has taken the owner's mutation mutex when `work` begins. */
   def mutate[A](owner: String)(work: OwnerUnit => A): A
@@ -200,7 +218,9 @@ trait OwnerUnit extends AccountUnit {
   def accepted(invitation: UUID,group: UUID): Unit
   /** `user` no member of the group; nothing when it was none. */
   def removed(group: UUID,user: String): Unit
-  /** The group gone, with its memberships and its invitations. */
+  /** The group gone, with its memberships and its invitations. A store may bound this operation by what
+    * one unit of its work holds (for MongoDB, documents and index entries); beyond that bound it is refused
+    * `unit-too-large` and nothing is written. */
   def deleted(group: UUID): Unit
 
   // ---- the owner's jobs and sources: each one operation of the archive, in the unit of its receipt ----
@@ -209,13 +229,17 @@ trait OwnerUnit extends AccountUnit {
     * budget, a completed one as a new run. Refused `unauthorized` for an owner that is not enabled, `unavailable`
     * for an owner whose target profile this deployment does not execute, `forbidden` while the owner's indexing is
     * off, `not-found` for a job that is not of a source of the owner's or whose source is purged, and `conflict` for
-    * a job of an older revision than its source's head or of another profile than the owner's target. */
+    * a job of an older revision than its source's head or of another profile than the owner's target.
+    * A store may bound this operation by what one unit of its work holds (for MongoDB, documents and index entries);
+    * beyond that bound it is refused `unit-too-large` and nothing is written. */
   def retryJob(job: UUID): Unit
   /** The owner's retry of every failed job of a current revision at the owner's target profile, when `selectionHash`
     * is the hash of that selection now and `targetProfile` the target, as [[OwnerMutations.retryFailedPlan]] names
     * them: the jobs queued again as [[retryJob]] queues one, and the counts the plan would have. Refused `invalid`
     * without `confirm` or with a text that is no hash; as [[retryJob]] for the owner, its target and its indexing;
-    * and `conflict` when the selection is another, which is the refusal to [[attempt]]. */
+    * and `conflict` when the selection is another, which is the refusal to [[attempt]]. A store may bound this operation
+    * by what one unit of its work holds (for MongoDB, documents and index entries); beyond that bound it is refused
+    * `unit-too-large` and nothing is written. */
   def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
   /** The owner's mass retry of its failed jobs, when `selectionHash` is the hash of [[OwnerMutations.massRetryPlan]]'s
     * selection now and `targetProfile` the owner's target. Every selected job is queued again as [[retryFailed]]
@@ -233,7 +257,12 @@ trait OwnerUnit extends AccountUnit {
     * plan would have. Refused, in this order: `unauthorized` for an owner that is not enabled; `unavailable` for an
     * owner whose target profile this deployment does not execute; `invalid` without `confirm` or with a text that
     * is no hash; `forbidden` while the owner's indexing is off; and `conflict` when the selection is another, which
-    * is the refusal to [[attempt]]. */
+    * is the refusal to [[attempt]]. A store may bound this operation by what one unit of its work holds (for MongoDB,
+    * documents and index entries), and by the retirement that a renewed job's first publication makes: the earlier
+    * publications of the job's source, and the members of the source that wait for that publication beside the
+    * job's own. Beyond either bound it is refused `unit-too-large` and nothing is written. Where that publication
+    * retires nothing and writes the job's own member alone, it is an ordinary publication's unit with one document
+    * more: nothing is reserved for it, and it is checked at its switch as every publication is. */
   def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult
   /** The owner's rebuild of its sources at `targetProfile`, when `selectionHash` is the hash of
     * [[OwnerMutations.reindexPlan]]'s selection now: the owner's target moves to the profile at its next epoch,
@@ -241,18 +270,23 @@ trait OwnerUnit extends AccountUnit {
     * PostgreSQL and in the in-memory archive a job's row that exists already is written again under another run
     * with its retry number 0, so that a retry that took the job before does not count for its session's class
     * ([[SearchIndex.embeddingProgress]], `pending`); the storages on ClickHouse and on MongoDB answer no such
-    * progress, so no reader there is classed by that number. Judged in
+    * progress, so no reader there is classed by that number. The rebuild of the storage on MongoDB writes such a
+    * job again under another run too and keeps its retry number (MongoOwnerReindex.rebuild): no reader can tell
+    * today, for that reason and because no configuration selects that storage. Judged in
     * this order: refused `invalid` without `confirm` or with a text that is no hash; `unauthorized` for an owner
     * that is not enabled; a request id that began a rebuild answers that rebuild's outcome again and changes
     * nothing, whatever the owner's indexing is by then, and is refused `conflict` when that rebuild was of another
     * selection; then, for a request id that began none, `forbidden` while the owner's indexing is off, and
-    * `conflict` when the selection is another. Either `conflict` is the refusal to [[attempt]]. */
+    * `conflict` when the selection is another. Either `conflict` is the refusal to [[attempt]]. A store may bound this
+    * operation by what one unit of its work holds (for MongoDB, documents and index entries); beyond that bound it is
+    * refused `unit-too-large` and nothing is written. */
   def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome
   /** The owner's target moved to the profile that `request` names, at its next epoch, when the request's selection
     * is [[OwnerMutations.profileSwitchPlan]]'s now; the owner's unfinished jobs of other profiles end. Refused
     * `conflict` when the selection is another or the target is that profile already, `unavailable` when the two
     * profiles are not of one embedding space. A store that has no model of the profile switch refuses the call,
-    * and changes nothing. */
+    * and changes nothing. A store may bound this operation by what one unit of its work holds (for MongoDB, documents
+    * and index entries); beyond that bound it is refused `unit-too-large` and nothing is written. */
   def profileSwitch(request: OwnerProfileSwitch.Apply): Unit
   /** The owner's purge of a source: whether `source` is a source of the owner's. If it is, it is purged in the unit:
     * unreadable for every reader and claim, its live upload ended, its revisions, generations and jobs gone

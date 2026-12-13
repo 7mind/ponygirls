@@ -18,6 +18,10 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
 abstract class ClaimOrderLargeContinuationContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ClaimOrderFixtures.{freshLane,lane0}
   override val munitTimeout=adapter.caseBound(5.minutes)
+  /** The bound that a leg declares for this contract's case in the place of the suite's (None: the suite's). The wait
+    * for the first lane's worker takes it through the adapter (`StoreAdapter.caseWait`), as `ClaimOrderLargeContract`'s
+    * waits do: a run that is only slow is failed by the case's bound on its leg, and by no wait inside it. */
+  protected def resumedBound: Option[FiniteDuration] = None
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
@@ -75,7 +79,7 @@ abstract class ClaimOrderLargeContinuationContract(adapter: StoreAdapter) extend
     // Lane 0 claims it, accepts windows 0-49, keeps window 50 at (10,0) and is killed while the rest is asked.
     val blocked=Deferred.unsafe[IO,Unit]; val first=new Model(Some(stopWindow*size+stop),blocked)
     val fiber=worker(first,logs(0)).onceInLane(lane0).start.unsafeRunSync()
-    blocked.get.timeout(2.minutes).guarantee(fiber.cancel.timeout(30.seconds)).unsafeRunSync()
+    blocked.get.timeout(adapter.caseWait(2.minutes,resumedBound)).guarantee(fiber.cancel.timeout(30.seconds)).unsafeRunSync()
     assertEquals(first.seen,(0 to stopWindow).map(w => (w*size,size)).toList:+(stopWindow*size+stop,size-stop))
     assertEquals(retained(id),List((stopWindow,stop,1)))
     assertEquals(attempts(id),("Running",1,Some(total),since))
@@ -154,4 +158,8 @@ final class ClaimOrderLargeContinuationClickHouseTest extends ClaimOrderLargeCon
     * window is 24 statements on this store. Nothing of the case is changed; the in-memory and the PostgreSQL leg keep
     * the suite's bound. */
   override val munitTimeout: scala.concurrent.duration.Duration = chronicle.storage.clickhouse.ClickHouseAdapter.caseBound(scala.concurrent.duration.FiniteDuration(15,java.util.concurrent.TimeUnit.MINUTES))
+  /** The same bound for the wait inside the case (the first lane's 50 windows): two whole lanes of this leg on a host
+    * at a 1-minute load of 77 to 150 (11 and 12 December 2026, six and sixteen groups) ended that wait at its two
+    * minutes, 123.9 s and 126.6 s into the case, where the case passes in 500 to 660 s at lower loads. */
+  override protected def resumedBound: Option[scala.concurrent.duration.FiniteDuration] = Some(scala.concurrent.duration.FiniteDuration(15,java.util.concurrent.TimeUnit.MINUTES))
 }

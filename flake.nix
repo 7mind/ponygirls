@@ -1000,6 +1000,10 @@
           yolo-token-registrations-eval = import ./nix/tests/yolo-token-registrations-eval.nix {
             inherit pkgs nixpkgs;
           };
+          yolo-profile-config-eval = import ./nix/tests/yolo-profile-config-eval.nix {
+            inherit pkgs nixpkgs;
+            yoloHmModule = import ./nix/hm/yolo.nix { inherit inputs; };
+          };
           yolo-mounts-eval = import ./nix/tests/yolo-mounts-eval.nix {
             inherit pkgs nixpkgs;
             yoloHmModule = import ./nix/hm/yolo.nix { inherit inputs; };
@@ -1016,10 +1020,11 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
-            blabber-clickhouse-jvm manure-clickhouse-jvm shared-jvm
+            chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-mongodb-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
+            chronicle-postgres-mongodb-jvm chronicle-postgres-clickhouse-jvm
+            blabber-clickhouse-jvm blabber-mongodb-jvm manure-clickhouse-jvm manure-mongodb-jvm shared-jvm
             clickhouse-runtime-jvm mongodb-runtime-jvm
-            service-auth-clickhouse-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
+            service-auth-clickhouse-jvm service-auth-mongodb-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
@@ -1157,6 +1162,7 @@
                 chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm
                 # The shared Models view, which all four dashboards mount (shared/models-web).
                 models-web-browser
+                chronicle-postgres-mongodb-jvm chronicle-postgres-clickhouse-jvm
                 # Chronicle's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
                 chronicle-clickhouse-jvm clickhouse-runtime-jvm
@@ -1165,7 +1171,7 @@
                 chronicle-mongodb-jvm mongodb-runtime-jvm;
               inherit (packages) chronicle-cli;
               # The shared retrieval index on the MongoDB runtime (shared/retrieval-mongodb), which no service is wired to.
-              inherit (checks) retrieval-mongodb-jvm;
+              inherit (checks) retrieval-mongodb-jvm service-auth-mongodb-jvm;
             };
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
@@ -1176,7 +1182,7 @@
                 # (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
                 haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
                 # The same storage as the restricted user of a database the managed ClickHouse provider made (nix/clickhouse).
-                haystack-clickhouse-provisioned-jvm
+                haystack-clickhouse-provisioned-jvm haystack-mongodb-jvm
                 # The native executable serving its HTTP API on ClickHouse: haystack-native's suites on that store.
                 haystack-clickhouse-native
                 # The migration from PostgreSQL to ClickHouse (haystack-server migrate-store) on both owned stores: the
@@ -1191,14 +1197,16 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser models-web-browser
                 # Manure's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
-                manure-clickhouse-jvm clickhouse-runtime-jvm;
+                manure-clickhouse-jvm clickhouse-runtime-jvm
+                manure-mongodb-jvm mongodb-runtime-jvm service-auth-mongodb-jvm retrieval-mongodb-jvm;
             };
             blabber = {
               inherit (checks) blabber blabber-jvm blabber-native blabber-contract-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy
                 ponygirls-blabber shared-jvm account-web-browser models-web-browser
                 # Blabber's ClickHouse storage, which no configuration selects yet, and the engine and the two shared
                 # adapters it is built on (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
-                blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
+                blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
+                blabber-mongodb-jvm mongodb-runtime-jvm service-auth-mongodb-jvm retrieval-mongodb-jvm;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules

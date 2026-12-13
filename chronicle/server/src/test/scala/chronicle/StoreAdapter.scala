@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.memory.*
 import java.time.{Clock,Instant,ZoneId,ZoneOffset}
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
@@ -29,29 +30,9 @@ final case class JobRecord(state: JobState,attempts: Int,error: Option[String],s
   * has run: a case compares the counts when nothing is staged and no retirement is left. */
 final case class SearchRows(entries: Int,tags: Int)
 
-/** An operation of the archive's ports that a case can make its store fail. */
-enum StoreOperation {
-  /** `claim` and `claimInLane`. */
-  case Claim
-  /** `fail`: the record of an attempt's failure. */
-  case Fail
-  /** `reserveAnnotation`: the authorization of a window's call. */
-  case ReserveAnnotation
-  /** `rejectAnnotation`: the record of a rejected answer. */
-  case RejectAnnotation
-  /** `holdTransient`: the record of an attempt's transient failure, a hold or the terminal one. */
-  case HoldTransient
-  /** `holdProvider`: the record of an attempt's provider failure, a hold or a terminal one. */
-  case HoldProvider
-  /** `publishProblems`: the part that stages the passage of this ordinal (as it opens or as it closes). */
-  case StagePassages(passage: Int)
-  /** `publishProblems`: the part that stages the piece of this ordinal. */
-  case StagePieces(piece: Int)
-  /** `publishProblems`: the part of its last phase that makes the staged piece of this ordinal searchable. */
-  case SearchEntries(piece: Int)
-}
+type StoreOperation = chronicle.storage.memory.MemoryWrite
 object StoreOperation {
-  /** A part of a publication: a store refuses it whole (FaultEffect.Refused), and has kept the parts before it. */
+  export chronicle.storage.memory.MemoryWrite.*
   def staged(operation: StoreOperation): Boolean = operation match {
     case StagePassages(_) | StagePieces(_) | SearchEntries(_) => true
     case _ => false
@@ -226,10 +207,8 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
     * the store's account units. It starts nothing: what the store holds is what its starts left
     * (`lifecycle.start(declaration(declared))` is a start of that process). PostgreSQL: `new Auth` on the store's
     * database. In memory: an `Auth` over the archive's units on the store's clock, which answers everything the
-    * credentials answer and the owner's mutations but the profile switch, and refuses what is PostgreSQL's own
-    * until it has its port (a credential judged on a connection). Of the profile switch the in-memory archive has
-    * no model: its plan and its apply are refused there with an UnsupportedOperationException
-    * (MemoryAccountUnits.noProfileSwitch). What a case leaves through it, the store takes back when the case ends:
+    * credentials and the owner's mutations answer, and refuses what is PostgreSQL's own until it has its port (a
+    * credential judged on a connection). What a case leaves through it, the store takes back when the case ends:
     * its sessions and tokens, the declarations it started, the imperative accounts it made, its receipts, groups and
     * invitations. Its budget of job operations by tokens is the production one, on the store's clock in memory and
     * on the system's on PostgreSQL. */
@@ -282,7 +261,7 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
     * the same archive. The start is one of what `declared` declares ([[declaration]]); a start that is refused fails
     * the call. PostgreSQL: a second store on the same database, on a pool of its own that is closed with the case;
     * the store it was asked of stays the process of its own configuration, beside it. In memory the archive is one
-    * process at a time: from that start on it executes the profiles that `declared` declares, for every store object
+    * process at a time: from that start it uses the profiles and indexing default of `declared` for every store object
     * of the case, and the returned one names them (`config`, `catalog`). So a case asks the returned store for what
     * the process under `declared` does, and an earlier one only for what a process of another configuration can
     * still try (a write under a claim it took). */
@@ -385,8 +364,20 @@ enum StorePart {
     * steps over them (A3). */
   case Publications
   /** The account plane and the owner's mutations: sharing, an owner's indexing choice, sessions and tokens, purge,
-    * retry, the mass retry, rebuild and the profile switch (A5). */
+    * retry, rebuild and the profile switch (A5). The owner's mass retry is a part of its own
+    * (as are [[BulkRetry]], [[OwnerRebuild]] and [[OwnerProfileSwitch]]; `Accounts` alone covers the owner's
+    * single-job retry, not an owner-wide retry). The part of the mass retry is named below
+    * ([[UnchangedEpochCohort]]). */
   case Accounts
+  /** The owner's retry of its failed jobs in bulk: the plan (`OwnerMutations.retryFailedPlan`) and its apply
+    * (`OwnerUnit.retryFailed`, also exercised through `ContractStore.retryFailed`). */
+  case BulkRetry
+  /** The owner's rebuild: `OwnerMutations.reindexPlan`, `OwnerUnit.reindex`, the cohort's status
+    * (`OwnerMutations.reindexStatus`), and the direct port `OwnerReindex` (preview, apply, completion and status). */
+  case OwnerRebuild
+  /** The owner's switch of target profile without a rebuild: `OwnerMutations.profileSwitchPlan` and
+    * `OwnerUnit.profileSwitch`. */
+  case OwnerProfileSwitch
   /** Part uploads: the uploads' port with its hooks (ContractStore.uploads, uploadRecord, stagedMessages, held) and
     * the maintenance's sweep of ended attempts (A6). */
   case Uploads
@@ -401,8 +392,9 @@ enum StorePart {
   /** The raw files: the raw store's port (ContractStore.raws), a revision's files whole and in byte windows to a
     * browser session (A6). */
   case Raw
-  /** The archive index: `browse`, `sourceSearch`, the lookup by a producer's session id and the ranking's name
-    * (A4b-2). The search index is built before it (A4b-1), so a case that reads both names both. */
+  /** The archive index: `browse`, `sourceSearch`, the lookup by a producer's session id and the names of its two
+    * rankings, `ranking` and `searchRanking` (A4b-2). The search index is built before it (A4b-1), so a case that
+    * reads both names both. */
   case Archive
   /** The removal of the embedding parts of ended runs by the archive's and the maintenance's retirement
     * (IndexCheckpoints, ''What is kept''; `SessionArchive.retire`, `StorageMaintenance.retire`). A case whose
@@ -423,6 +415,18 @@ enum StorePart {
     * text of an owner. A case of a space of the form `text` needs it. The in-memory and the PostgreSQL store have
     * it; the store on ClickHouse has none, and that specification builds nothing there (SV.R24). */
   case StoredForm
+  /** A cohort whose members stand at their owner's unchanged target epoch: the owner's mass retry of its failed
+    * jobs (OwnerMutations.massRetryPlan, OwnerUnit.massRetry), which makes the jobs that it renews members of a
+    * rebuild's cohort and moves neither the owner's target profile nor its epoch. A case that reaches one of the
+    * two members names it, in the contracts that register their cases by parts; a case whose apply of a mass retry
+    * is refused by its credential before the operation is dispatched reaches neither, and does not name it. The
+    * in-memory store, the PostgreSQL store and the store on MongoDB have it: the last finds a cohort's member at
+    * every target epoch, 0 too, and reads every member of a session at a claim's target (`storage.mongodb.Rebuilds`,
+    * MongoOwnerReindex.scala), and a case that needs a second embedding space as well ([[SecondSpace]]) is no case
+    * of it. The store on ClickHouse answers `NotBuilt` for the two members: it has neither of the two operations
+    * that the mass retry is made of, and the plan and the apply of the retry of failed jobs and of the rebuild
+    * answer `NotBuilt` there (its slice A5). */
+  case UnchangedEpochCohort
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
@@ -430,6 +434,11 @@ enum StorePart {
   * for each case, whatever ran before it. The two seeded entries plant rows that no port writes (jobs in a given state,
   * revisions without content, collector reports) for the suites of the indexes that read them. */
 trait StoreAdapter {
+  def searchIndex(store: ContractStore): SearchIndex = store.search
+  /** The memory pieces reader cannot open a new joined unit inside its callback. */
+  def refusesNestedSearchWrite: Boolean = false
+  /** The scaled write capacities used by the bounded owner-operation contract. Unbounded stores have no such leg. */
+  def ownerOperationBound: Option[OwnerOperationBound] = None
   /** The parts of the archive this backend has: all of them, unless the backend says otherwise. */
   def parts: Set[StorePart] = StorePart.values.toSet
   /** Whether a case that needs `needed` is a case of this backend. */
@@ -463,6 +472,8 @@ trait StoreAdapter {
     * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the
     * resume hint) are defined for the stores that have it, and are no cases of the others. */
   def lastPhase: Boolean = true
+  /** A fresh store with its engine available but with no Chronicle start or migrations. */
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit
   def store(config: Config)(run: ContractStore => Unit): Unit
   /** An Activity index over `seed`, observed at the seed's instant. */
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit
@@ -470,16 +481,21 @@ trait StoreAdapter {
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit
 }
 
-/** The in-memory doubles: [[DummyArchive]] for the archive's ports, the doubles of the other ports beside it. */
+/** The in-memory store with [[DummyArchive]] hooks for planting rows and observing units in cases. */
 object MemoryAdapter extends StoreAdapter {
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = {
+    val archive=new chronicle.storage.memory.MemoryArchive(config,IndexProfileCatalog.current(config),new StoreClock(MemoryStore.start),chronicle.storage.memory.MemoryVectorForm.Piece)
+    run(archive,archive)
+  }
   def store(config: Config)(run: ContractStore => Unit): Unit = run(new MemoryStore(config))
-  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = run(new DummyActivity(seed,Clock.fixed(seed.observedAt,ZoneOffset.UTC)))
-  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = run(new DummyHints(seed))
+  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MemoryActivitySeeds.activity(seed)(run)
+  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = MemoryActivitySeeds.hints(seed)(run)
 }
 /** [[MemoryAdapter]] with the spaces of every store in the form `stated`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26): the in-memory leg of a contract
   * suite on a stated form, whichever form a start registers a space in. */
 final class MemoryFormAdapter(stated: SpaceForm) extends StoreAdapter {
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = MemoryAdapter.unstarted(config)(run)
   override def form(config: Config): SpaceForm = stated
   def store(config: Config)(run: ContractStore => Unit): Unit = run(new MemoryStore(config,stated))
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MemoryAdapter.activity(seed)(run)
@@ -488,22 +504,24 @@ final class MemoryFormAdapter(stated: SpaceForm) extends StoreAdapter {
 /** A store object of one in-memory archive: `value`, with its clock and its collector reports. The archive is built
   * as the first start of a configuration left it; a store object of another configuration over the same archive is
   * the process that started under that one ([[ContractStore.under]]). */
-final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive,val collectors: CollectorProgressStore) extends ContractStore {
-  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form),new DummyCollectorProgressStore)
+final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive) extends ContractStore {
+  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form))
   /** An empty archive as the first start of `config` left it, its spaces of the form in which a start registers one. */
   def this(config: Config) = this(config,new StoreClock(MemoryStore.start),SpaceForm.registered(config))
   /** The same with the spaces of the archive in `form`. */
   def this(config: Config,form: SpaceForm) = this(config,new StoreClock(MemoryStore.start),form)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
-  def archive: SessionArchive & SessionReads = value
-  def opened(): SessionArchive = value
-  def reindex: OwnerReindex = value
-  def search: SearchIndex = value
-  def archiveIndex: ArchiveIndex = value
+  private[chronicle] val storage=new MemoryStorage(value,config,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
+  def collectors: CollectorProgressStore = storage.collectors
+  def archive: SessionArchive & SessionReads = storage.archive
+  def opened(): SessionArchive = storage.archive
+  def reindex: OwnerReindex = storage.reindex
+  def search: SearchIndex = storage.search
+  def archiveIndex: ArchiveIndex = storage.archiveIndex
   def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit = value.storePublication(claim,chunks)
-  def epochs: AccessEpochs = value
-  def maintenance: StorageMaintenance = value
-  def lifecycle: ArchiveLifecycle = value
+  def epochs: AccessEpochs = storage.epochs
+  def maintenance: StorageMaintenance = storage.maintenance
+  def lifecycle: ArchiveLifecycle = storage.lifecycle
   def declaration(declared: Config): ArchiveDeclaration = ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   def leftBehind(source: UUID): Int = value.leftBehind(source)
   def retirements: Int = value.pendingRetirements
@@ -511,8 +529,8 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def vectorWidths(session: UUID): Set[Int] = value.vectorWidths(session)
   def form: SpaceForm = value.form
   def textVectors: Set[(String,String)] = value.textVectors
-  def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = new MemoryActivity(value,collectors,catalog,view,observed)
-  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
+  def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = storage.activityFor(catalog,view,observed)
+  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => storage.activityFor(executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
   /** Ends every sharing the store holds, at once: each membership is removed as [[revokeSharing]] removes it and
@@ -521,16 +539,16 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
     * which PostgreSQL's leg arranges by a statement of its own (RunAuthorizationTest). */
   def revokeAllSharing(): Unit = value.revokeAllSharing()
   def disable(user: String): Unit = value.setEnabled(user,false)
-  def accounts: AccountUnits = value.accounts
+  def accounts: AccountUnits = storage.accounts
   def auth(declared: Config): Auth = auth(declared,new JobBudget(JobLimits.production,clock))
-  def auth(declared: Config,jobs: JobBudget): Auth = Auth.over(value.accounts,value.accounts,declared,jobs,clock)
+  def auth(declared: Config,jobs: JobBudget): Auth = storage.authFor(declared,jobs)
   /** The run authority of a process on this store ([[MemoryRunAuthorization]]): `auth` is that process's `Auth`
     * over this store ([[auth]]). This store's alone: PostgreSQL's is production's (PostgresRunAuthorization). */
-  def authorization(auth: Auth): RunAuthorization = new MemoryRunAuthorization(value,auth,value)
+  def authorization(auth: Auth): RunAuthorization = storage.authorize(auth,storage.epochs)
   /** [[authorization]], with the security epoch read through `epochs`: a view of this store's epochs ([[epochs]])
     * through which a case observes the reading. */
-  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = new MemoryRunAuthorization(value,auth,epochs)
-  def mutations: OwnerMutations = value.accounts
+  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = storage.authorize(auth,epochs)
+  def mutations: OwnerMutations = storage.mutations
   def receipts(owner: String): Int = value.receiptsOf(owner)
   def endInvitation(invitation: UUID): Unit = {
     val left=java.time.Duration.between(clock.instant(),value.invitationEnd(invitation))
@@ -541,7 +559,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def retry(job: UUID): Unit = value.retryJob(job)
   def retarget(owner: String,profile: String): Unit = value.retainTarget(owner,profile)
   def under(declared: Config): ContractStore = {
-    val process=new MemoryStore(declared,clock,value,collectors)
+    val process=new MemoryStore(declared,clock,value)
     process.lifecycle.start(process.declaration(declared),_ => ())
     process
   }
@@ -550,12 +568,16 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def continuations: Map[(UUID,UUID),(UUID,UUID)] = value.continuationRecords
   def spaceChanges: List[EmbeddingSpaceChange.Record] = value.spaceChangeRecords
   def queueRow(job: UUID): QueueRow = value.queueRow(job)
-  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = value.synchronized(value.plant(job,change(value.queueRow(job))))
+  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = value.locked(value.plant(job,change(value.queueRow(job))))
   def queue: QueueSnapshot = value.queueSnapshot
   def targetEpoch(owner: String,epoch: Long): Unit = value.setTargetEpoch(owner,epoch)
   def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = value.setIndexing(owner,allowed,epoch)
-  def chooseIndexing(owner: String,on: Boolean): Unit = value.chooseIndexing(owner,on)
-  def uploads(config: Config,policy: UploadPolicy): UploadStore = value.uploads(config,policy)
+  def chooseIndexing(owner: String,on: Boolean): Unit = accounts.write { unit =>
+    import ponygirls.auth.{IndexingChoice,IndexingService}
+    unit.accounts.indexing(IndexingService.Chronicle,config.indexingPolicy).setChoice(owner,if(on) IndexingChoice.Enable else IndexingChoice.Disable)
+    ()
+  }
+  def uploads(config: Config,policy: UploadPolicy): UploadStore = storage.uploadsFor(config,policy)
   def uploadRecord(upload: UUID): Option[UploadRecord] = value.uploadRecord(upload)
   def stagedMessages(upload: UUID): Int = value.stagedMessages(upload)
   def liveUploads(owner: String): Int = value.liveUploads(owner)
@@ -572,9 +594,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   }
   def arriving[A](unit: => A): Arrival[A] = {
     val (thread,task)=UploadHooks.started("memory-store-arriving")(unit)
-    val threads=java.lang.management.ManagementFactory.getThreadMXBean
-    // Blocked at this archive's monitor, and at no other lock.
-    def waiting: Boolean = Option(threads.getThreadInfo(thread.threadId())).exists(info => info.getThreadState==Thread.State.BLOCKED && Option(info.getLockInfo).exists(_.getIdentityHashCode==System.identityHashCode(value)))
+    def waiting: Boolean = value.waitingForLock(thread)
     Check(UploadHooks.await(waiting || task.isDone) && waiting,"test","the arriving unit does not wait for the unit in flight")
     new Arrival(task)
   }
@@ -592,7 +612,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
   def ingestLegacy(owner: String,request: IngestRequest): IngestReceipt = value.ingestLegacy(owner,request)
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
-  def raws(windowBytes: Int): RawStore = value.raws(windowBytes)
+  def raws(windowBytes: Int): RawStore = storage.rawsWithWindow(windowBytes)
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = value.messagesWithin(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = value.jobRecord(id)
   def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)
@@ -608,6 +628,11 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
 }
 object MemoryStore {
+  def withPlacement(config: Config,form: SpaceForm,placement: chronicle.storage.memory.MemoryFilePlacement.Selection): (MemoryStore,DummyArchive) = {
+    val clock=new StoreClock(start)
+    val archive=new DummyArchive(config,IndexProfileCatalog.current(config),clock,form,placement)
+    (new MemoryStore(config,clock,archive),archive)
+  }
   /** Where an in-memory store's clock starts: an instant of its own, so that no case reads it as this process's time, and
     * one after every time the suites plant as a past one (since when a job waits), as PostgreSQL's clock is. */
   val start: Instant = Instant.parse("2030-01-01T00:00:00Z")

@@ -125,7 +125,7 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * the run's own checkpoint or of the checkpoint that its reference names. */
   def checkpoint(claim: Claim, key: CheckpointKey): Option[Json] = reading { unit =>
     authorized(standing(unit, claim), prefix = false)
-    Work.accepted(unit, key, Work.get(unit, Coordinates.of(claim, key)))
+    new DecisionLookup(unit, claim).accepted(key)
   }
   /** One unit keeps the value if the coordinates hold none and compares it if they hold one. An annotation window's
     * also removes what the store keeps of the window. Committed, it is progress of the attempt. */
@@ -140,68 +140,52 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     MongoAttempt.of(claim).advance()
   }
 
-  /** What a unit of [[taken]] finds for a window: the claim's job, and the run's accepted work at the key's
-    * coordinates (`Accepted`), or nothing to take (None), or the checkpoint of another run to take. A claim that is
-    * not current is refused before anything else is judged. Then, for a decision: a key that is no decision's is an
-    * `internal` fault, and where a profile of the claim's annotation identity is registered on another embedding
-    * space than the claim's the read is refused, [[NotBuilt]]: this storage does not have the rule of that state,
-    * and the answer of the state with one space would be a wrong answer there. A unit that refuses has written
-    * nothing. The candidates are read for a key with a content hash alone, and the published lineage is asked only
-    * between several candidates. */
-  private def finding(unit: ReadUnit, claim: Claim, key: CheckpointKey, decision: Boolean): (StoredJob, Either[Option[WindowWork], StoredCheckpoint]) = {
+  /** Authorization, exact work and cohort membership come before any search for a donor. `decision` carries
+    * the caller's published-content flag for windowDecision only; windowWork keeps its bounded lookup. */
+  private def finding(unit: ReadUnit, claim: Claim, key: CheckpointKey, decision: Option[Boolean]): (StoredJob, Either[WindowDecision, StoredCheckpoint]) = {
     val claimed = standing(unit, claim)
     val job = authorized(claimed, prefix = false)
-    if (decision) {
-      Check(key.stage == IndexingStage.Annotation && key.part == 0, "internal", "a window's decision is read by a decision's key")
-      if (CheckpointPorts.secondSpace(Registry.all(unit), claim.profile))
-        throw new NotBuilt("IndexCheckpoints.windowDecision where a second embedding space of the claim's annotation identity is registered", None)
+    if (decision.nonEmpty) Check(key.stage == IndexingStage.Annotation && key.part == 0, "internal", "a window's decision is read by a decision's key")
+    val lookup = new DecisionLookup(unit, claim)
+    val second = decision.nonEmpty && lookup.secondSpace
+    val found = lookup.accepted(key) match {
+      case Some(value) => Left(WindowDecision.Accepted(value))
+      case None if second =>
+        if (Rebuilds.exact(unit, claim)) Left(WindowDecision.Undecided)
+        else lookup.elsewhere(claimed.source.flatMap(_.published), key, decision.contains(true), bounds.candidates)
+      case None =>
+        Check(key.stage != IndexingStage.Embedding || key.contentHash.isEmpty, "internal", "an embedding part is never taken from another run")
+        key.contentHash.filterNot(_ => Rebuilds.exact(unit, claim)).flatMap(content => Work.reusable(claim, key,
+          Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
+          CheckpointPorts.lineage(unit, claimed.source, key.stage))).toRight(WindowDecision.Undecided)
     }
-    job -> (Work.accepted(unit, key, Work.get(unit, Coordinates.of(claim, key))) match {
-      case Some(value) => Left(Some(WindowWork.Accepted(value)))
-      case None => key.contentHash.flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
-        CheckpointPorts.lineage(unit, claimed.source, key.stage))).toRight(None)
-    })
+    job -> found
   }
-  /** The two reads of a window's work, `windowWork` and, with `decision`, `windowDecision`, which differ in what
-    * [[finding]] reads and refuses and in the name of the unit, and in nothing else.
-    *
-    * A read first: the run's own work, or a miss, is answered from one state and writes nothing. Where the read
-    * finds another run's work for the key's content hash, one unit decides again in its own state and records the
-    * run's reference to it, one document; the value it answers was read before the unit when the checkpoint that
-    * the unit names is the one the read found (a checkpoint's value is the value of its output's hash), and inside
-    * it otherwise. So every answer is of one unit's state: the read's, where nothing is written, and else the
-    * unit's, with what it wrote. */
-  private def taken(claim: Claim, key: CheckpointKey, decision: Boolean): Option[WindowWork] =
-    reading(unit => finding(unit, claim, key, decision)._2.map(candidate => candidate -> Work.value(unit, candidate))) match {
+  /** Own work and a miss are read-only. Reuse reauthorizes and reselects in the ordered writer's snapshot: both
+    * registration and the published pointer may have changed since the first read. Only the writer's winner
+    * has its payload checked; the tentative reference is given up if the lease has since ended. */
+  private def taken(claim: Claim, key: CheckpointKey, decision: Option[Boolean]): WindowDecision =
+    reading(unit => finding(unit, claim, key, decision)._2) match {
       case Left(answer) => answer
-      case Right((read, value)) => unit(if (decision) Units.WindowDecision else Units.WindowWork) { unit =>
+      case Right(_) => unit(if (decision.nonEmpty) Units.WindowDecision else Units.WindowWork) { unit =>
         val (job, again) = finding(unit, claim, key, decision)
         again match {
           case Left(answer) => answer
           case Right(candidate) =>
-            val reused = if (candidate == read) value else Work.value(unit, candidate)
+            val reused = Work.value(unit, candidate)
             written(unit, Work.inserting(StoredReference(Coordinates.of(claim, key), key.inputHash, candidate.output, job.source, job.profile, job.revision, candidate.at)))
-            Some(WindowWork.Reused(reused))
+            if (!JobDocs.stillLeased(unit, job)) Authority.stale
+            WindowDecision.Reused(reused)
         }
       }
     }
-  /** A read, and a unit where the read finds another run's work ([[taken]]). */
-  def windowWork(claim: Claim, key: CheckpointKey): Option[WindowWork] = taken(claim, key, decision = false)
-  /** The port's read of a window's decision, as far as this storage has it: the state in which no profile of the
-    * claim's annotation identity is registered on another embedding space than the claim's. There it is `windowWork`
-    * and nothing else, whatever `published` says, which is not read: the same documents read and the same reference
-    * recorded, in a unit of its own name ([[Units.WindowDecision]]). Beside them one question is asked, whether a
-    * second space is registered, of the registry's documents, one statement.
-    *
-    * '''Where a second space is registered the read is refused''', [[NotBuilt]], as on ClickHouse: by the read, and
-    * by the unit in its own state when a start registered the space between the two; nothing is written. A key that
-    * is no decision's is an `internal` fault in either state, and a claim that is not current is refused before
-    * both. */
-  def windowDecision(claim: Claim, key: CheckpointKey, published: Boolean): WindowDecision = taken(claim, key, decision = true) match {
-    case Some(WindowWork.Accepted(value)) => WindowDecision.Accepted(value)
-    case Some(WindowWork.Reused(value)) => WindowDecision.Reused(value)
-    case None => WindowDecision.Undecided
+  def windowWork(claim: Claim, key: CheckpointKey): Option[WindowWork] = taken(claim, key, None) match {
+    case WindowDecision.Accepted(value) => Some(WindowWork.Accepted(value))
+    case WindowDecision.Reused(value) => Some(WindowWork.Reused(value))
+    case WindowDecision.Undecided => None
+    case WindowDecision.Unmatched(_) => throw DomainError("internal", "windowWork made a published decision comparison")
   }
+  def windowDecision(claim: Claim, key: CheckpointKey, published: Boolean): WindowDecision = taken(claim, key, Some(published))
   /** A read of one unit, under the claim's authority; it writes nothing. The claim's source names its published
     * generation with that generation's revision; None where it has published nothing, or the claim's profile is not
     * registered. Else the generation's document gives its profile: None unless that profile and the claim's are
@@ -213,17 +197,16 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * messages), and not otherwise.
     *
     * It answers the same where a second embedding space of the claim's annotation identity is registered: the rule
-    * does not ask on which space the generation's profile is. No run of this storage is a confirmed owner rebuild's,
-    * so the port's None for such a run has nothing to read. */
+    * does not ask on which space the generation's profile is. A confirmed rebuild's own run sees no prior publication. */
   def publishedContent(claim: Claim): Option[PublishedContent] = reading { unit =>
     val claimed = standing(unit, claim)
     authorized(claimed, prefix = false)
     for {
-      published <- claimed.source.flatMap(_.published)
+      published <- claimed.source.flatMap(_.published) if !Rebuilds.exact(unit, claim)
       own <- Registry.get(unit, claim.profile)
-      generation <- Generations.get(unit, published.generation)
+      generation <- Generations.get(unit, published.generation) if generation.source == claim.sessionId && generation.revision == published.revision
       held <- if (generation.profile == claim.profile) Some(own) else Registry.get(unit, generation.profile)
-      if CheckpointPorts.identifies(own, held)
+      if Registry.identifies(own, held)
       messages <- if (published.revision == claim.revision) Some(claim.messages.count) else {
         val extents = Content.extents(unit, claim.sessionId, List(published.revision, claim.revision))
         for { of <- extents.get(published.revision); mine <- extents.get(claim.revision) if mine.continues(of) } yield of.messages
@@ -277,12 +260,13 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * A call that fails left what its unit left: nothing. Of two calls at once in two processes one may be refused
     * `conflict-with-writer`; the call made again does what is left. */
   private[mongodb] def clearEnded(): Boolean =
-    if (reading(unit => WindowLeftovers.first(unit, 1).isEmpty)) false
-    else unit(CheckpointPorts.ClearEnded) { unit =>
+    if (reading(unit => WindowLeftovers.first(unit, 1).nonEmpty)) unit(CheckpointPorts.ClearEnded) { unit =>
       val (writes, left) = Windows.clearing(unit, cleared)
       written(unit, writes)
-      left
+      left || EndedWindows.present(unit)
     }
+    else if (reading(EndedWindows.present)) unit(CheckpointPorts.ClearEnded)(EndedWindows.step(_, cleared, limits.unit))
+    else false
   /** The documents of windows that one step of [[clearEnded]] removes at the most: the storage's bound of what a
     * unit removes of ended jobs, and no more than the documents and the index entries of a unit less the one of the
     * list's write, a window's document and each chunk being a document and an index entry. */
@@ -292,7 +276,7 @@ private[mongodb] object CheckpointPorts {
   /** The collections of the ledger, of the windows' partial answers and of accepted work with its values, and the
     * lists of what ended jobs left, which a start makes with their indexes ([[Catalogue]], through
     * [[JobPorts.collections]]). */
-  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, WindowLeftovers.collection)
+  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, WindowLeftovers.collection, EndedWindows.collection)
   /** The name of the unit of [[CheckpointPorts.clearEnded]], as a case's seam is told it ([[UnitSeam]]). */
   val ClearEnded = "clearEnded"
   /** What a unit that ends `jobs` superseded does with what the store keeps for their windows, the partial answers
@@ -307,14 +291,6 @@ private[mongodb] object CheckpointPorts {
     * `bounds.superseded` + 1 documents and as many index entries, however many jobs it ends and whatever they kept:
     * 4097 of each in production. Every unit that ends a job superseded asks here, through [[JobDocs.superseding]]. */
   def superseding(unit: ReadUnit, jobs: Seq[UUID], bounds: CheckpointLimits): JobWrites = Windows.superseding(unit, jobs, bounds.superseded)
-  /** Whether two registered profiles are of one annotation identity: of one policy and one descriptor, the
-    * descriptors compared as JSON values, as a registration compares them. */
-  def identifies(one: StoredProfile, other: StoredProfile): Boolean = one.policy == other.policy && one.descriptor == other.descriptor
-  /** Whether a profile of `profile`'s annotation identity is among `registered` on another embedding space than
-    * `profile`'s. A second profile of the identity on the same space is none, and a profile that is not registered
-    * has none. */
-  def secondSpace(registered: Vector[StoredProfile], profile: String): Boolean =
-    registered.find(_.profile == profile).exists(own => registered.exists(other => identifies(own, other) && other.space != own.space))
   /** Which of the candidates of a reuse the published lineage of `source` accepted (`IndexCheckpoints.windowWork`):
     * one that the run of a version of the lineage accepted, of the versions up to the published one, or one that
     * the run of the lineage's root took by reference: the candidate at the coordinates that a reference of the
@@ -325,10 +301,12 @@ private[mongodb] object CheckpointPorts {
   def lineage(unit: ReadUnit, source: Option[StoredSource], stage: IndexingStage)(candidates: Vector[StoredCheckpoint]): StoredCheckpoint => Boolean =
     source.flatMap(_.published).filter(_ => candidates.size > 1) match {
       case None => _ => false
-      case Some(published) =>
-        val versions = Generations.versions(unit, published.lineage, published.version)
-        val runs = versions.map(_.run).toSet
-        val taken = versions.headOption.filter(_.version == 0).fold(Set.empty[Coordinates])(root => Work.naming(unit, root.job, root.run, stage, candidates.map(_.at)).map(_.named).toSet)
+      case Some(flat: PublishedGeneration.Flat) => DecisionLookup.flatWork(unit, source.get.id, flat, stage, candidates)
+      case Some(published: PublishedGeneration.Lineage) =>
+        val versions = Generations.versions(unit, published.lineageId, published.lineageVersion)
+        val runs = versions.flatMap(_.publishingRun).toSet
+        val taken = versions.headOption.filter(_.version == 0).flatMap(DecisionLookup.versionCoordinates(unit, _)).fold(Set.empty[Coordinates])((job, run) =>
+          Work.naming(unit, job, run, stage, candidates.map(_.at)).map(_.named).toSet)
         candidate => runs(candidate.at.run) || taken(candidate.at)
     }
   /** What discarded embedding parts undo of the staged generation of a run, in the unit that discards them

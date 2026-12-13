@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Run a bounded test command against ONLY a new disposable MongoDB server.
 No connection argument accepted: fixtures can never select a live server.
-Usage: with-owned-mongodb.py [--child-timeout-seconds=N] [--data-root=DIR] COMMAND [ARG...]; the command is stopped
-after N seconds (default CHILD_TIMEOUT_SECONDS, at most MAX_CHILD_TIMEOUT_SECONDS) with exit EXIT_TIMEOUT. --data-root
-puts the server's private directory under DIR (an absolute directory of this user) instead of under TMPDIR.
+Usage: with-owned-mongodb.py [--child-timeout-seconds=N] [--data-root=DIR] [--three-members] COMMAND [ARG...]
+The command is stopped after N seconds (default CHILD_TIMEOUT_SECONDS, at most MAX_CHILD_TIMEOUT_SECONDS) with exit
+EXIT_TIMEOUT. --data-root puts the private directory under DIR (an absolute directory of this user) instead of TMPDIR.
 
 The server is a process of the binary named by MONGODB_BIN (`mongod` of the flake's nixpkgs: Nix checks and the pinned
-shell): one member of a replica set of its own, because MongoDB has transactions on replica sets only; a loopback port
+shell): a replica set of its own (one member by default, three with --three-members). Each member uses a loopback port
 chosen here, no Unix socket, no authentication, data and log in a private temporary directory, ended and removed with
-the command. The replica set is initiated here, by one command over the server's wire protocol (the standard library
-alone: the shell of the suites has no MongoDB client), and the command starts once the server answers as the primary.
+the command. The replica set is initiated here over the server's wire protocol (the standard library alone), and the
+command starts once the set has a primary and the other members are secondaries.
 
 The command gets:
-  MONGODB_TEST_URL              mongodb://127.0.0.1:<port>/?replicaSet=<name>
+  MONGODB_TEST_URL              mongodb://<loopback members>/?replicaSet=<name>
   PONYGIRLS_OWNED_MONGODB_ROOT  the private directory; its file .owned-test-only names the marker and the URL
 """
 import contextlib
@@ -32,6 +32,7 @@ CHILD_TIMEOUT_SECONDS=3600
 MAX_CHILD_TIMEOUT_SECONDS=86400
 CHILD_TIMEOUT_OPTION='--child-timeout-seconds'
 DATA_ROOT_OPTION='--data-root'
+THREE_MEMBERS_OPTION='--three-members'
 EXIT_USAGE=2
 CHILD_STOP_SECONDS=15
 SERVER_START_SECONDS=120
@@ -93,7 +94,7 @@ def process_state(pid):
 
 
 def live_descendants(excluded):
-    """Live (non-zombie) processes below this one, from /proc, without `excluded` (the server) and what is below it."""
+    """Live (non-zombie) processes below this one, from /proc, without the server PIDs in `excluded` and their descendants."""
     parents={}
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit(): continue
@@ -101,7 +102,7 @@ def live_descendants(excluded):
         if state is not None and state[0]!='Z': parents[int(entry.name)]=state[1]
     found,frontier=set(),{os.getpid()}
     while frontier:
-        frontier={pid for pid,parent in parents.items() if parent in frontier and pid!=excluded}-found
+        frontier={pid for pid,parent in parents.items() if parent in frontier and pid not in excluded}-found
         found|=frontier
     return found
 
@@ -117,28 +118,29 @@ def signal_descendant(pid,tree,signum):
     finally: os.close(descriptor)
 
 
-def stop_workload(child,server):
-    """Stops every process below the wrapper but the server: TERM, then KILL after CHILD_STOP_SECONDS. As child
+def stop_workload(child,servers):
+    """Stops every process below the wrapper but the servers: TERM, then KILL after CHILD_STOP_SECONDS. As child
     subreaper the wrapper inherits orphans, so commands that leave the child's process group or session and those
     whose parent already exited are found too. Returns when none is left."""
+    server_pids={server.pid for server in servers}
     for signum in (signal.SIGTERM,signal.SIGKILL):
         signalled=set()
         deadline=time.monotonic()+CHILD_STOP_SECONDS
         while time.monotonic()<deadline:
             child.poll()
-            remaining=live_descendants(server.pid)
+            remaining=live_descendants(server_pids)
             if not remaining: return
             for pid in remaining-signalled: signal_descendant(pid,remaining,signum)
             signalled|=remaining
-            reap_orphans(child,server)
+            reap_orphans(child,server_pids)
             time.sleep(POLL_SECONDS)
-    raise RuntimeError(f'processes survived SIGKILL: {sorted(live_descendants(server.pid))}')
+    raise RuntimeError(f'processes survived SIGKILL: {sorted(live_descendants(server_pids))}')
 
 
-def reap_orphans(child,server):
-    """Inherited orphans are children of the wrapper once they exit; the child and the server are left to Popen."""
+def reap_orphans(child,server_pids):
+    """Inherited orphans are children of the wrapper once they exit; the child and servers are left to Popen."""
     for entry in Path('/proc').iterdir():
-        if not entry.name.isdigit() or int(entry.name) in (child.pid,server.pid): continue
+        if not entry.name.isdigit() or int(entry.name) in server_pids|{child.pid}: continue
         if process_state(entry.name)==('Z',os.getpid()):
             try: os.waitpid(int(entry.name),os.WNOHANG)
             except ChildProcessError: pass
@@ -149,25 +151,27 @@ class Usage(Exception):
 
 
 def parse_arguments(arguments):
-    """(child timeout in seconds, data root or None, command). Each option at most once, before the command; a timeout
+    """(child timeout in seconds, data root or None, member count, command). Each option at most once; a timeout
     outside 1..MAX_CHILD_TIMEOUT_SECONDS, a data root that is not an absolute directory of this user, or no command is
     refused."""
     timeout,data_root,seen=CHILD_TIMEOUT_SECONDS,None,set()
-    while arguments and arguments[0].startswith((CHILD_TIMEOUT_OPTION+'=',DATA_ROOT_OPTION+'=')):
-        option,value=arguments[0].split('=',1)
+    members=1
+    while arguments and (arguments[0]==THREE_MEMBERS_OPTION or arguments[0].startswith((CHILD_TIMEOUT_OPTION+'=',DATA_ROOT_OPTION+'='))):
+        option,_,value=arguments[0].partition('=')
         if option in seen: raise Usage(f'{option} given twice')
         seen.add(option)
         if option==CHILD_TIMEOUT_OPTION:
             if not (value.isascii() and value.isdecimal()) or not 1<=int(value)<=MAX_CHILD_TIMEOUT_SECONDS:
                 raise Usage(f'{CHILD_TIMEOUT_OPTION}=N needs an integer N in 1..{MAX_CHILD_TIMEOUT_SECONDS}, got {value!r}')
             timeout=int(value)
+        elif option==THREE_MEMBERS_OPTION: members=3
         else:
             data_root=Path(value)
             if not data_root.is_absolute() or not data_root.is_dir() or data_root.stat().st_uid!=os.getuid():
                 raise Usage(f'{DATA_ROOT_OPTION}=DIR needs an existing absolute directory owned by this user, got {value!r}')
         arguments=arguments[1:]
     if not arguments: raise Usage('a command is required')
-    return timeout,data_root,arguments
+    return timeout,data_root,members,arguments
 
 
 def bson_element(name,value):
@@ -234,32 +238,38 @@ def command(port,fields):
     return bson_fields(answer[5:])
 
 
-def start_server(binary,root,port,name,termination):
-    """The server process, answering as the primary of its replica set. Its launch is not interruptible, so that a
-    process that was started is always the one the caller stops."""
+def start_server(binary,root,port,name,test_commands):
+    """Launch one owned member. Its launch is not interruptible, so the caller can always stop it."""
     (root/'data').mkdir()
     # What the process prints before it opens its log (a refused option, an abort at its start) is kept beside the log.
+    extra=['--setParameter','enableTestCommands=1'] if test_commands else []
     with open(root/SERVER_OUTPUT,'wb') as output:
-        server=subprocess.Popen([binary,'--dbpath',str(root/'data'),'--port',str(port),'--bind_ip','127.0.0.1','--nounixsocket',
+        return subprocess.Popen([binary,'--dbpath',str(root/'data'),'--port',str(port),'--bind_ip','127.0.0.1','--nounixsocket',
             '--replSet',name,'--logpath',str(root/SERVER_LOG),'--wiredTigerCacheSizeGB',CACHE_GIB,'--oplogSize',OPLOG_MIB,
-            '--setParameter','diagnosticDataCollectionEnabled=false'],stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
-    try:
-        deadline=time.monotonic()+SERVER_START_SECONDS
-        initiated=False
-        while True:
-            with termination.interruptible(): time.sleep(POLL_SECONDS)
+            '--setParameter','diagnosticDataCollectionEnabled=false',*extra],stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
+
+
+def await_set(servers,roots,ports,name,termination):
+    deadline=time.monotonic()+SERVER_START_SECONDS
+    initiated=False
+    while True:
+        with termination.interruptible(): time.sleep(POLL_SECONDS)
+        for server,root in zip(servers,roots):
             if server.poll() is not None: raise RuntimeError('the server ended while starting:\n'+log_end(root))
-            if time.monotonic()>deadline: raise RuntimeError('the server did not answer as a primary in time:\n'+log_end(root))
-            try:
-                if not initiated:
-                    answer=command(port,{'replSetInitiate': {'_id': name,'members': [{'_id': 0,'host': f'127.0.0.1:{port}'}]}})
-                    if answer.get('ok')!=1.0: raise RuntimeError(f'the replica set was not initiated: {answer}')
-                    initiated=True
-                if command(port,{'hello': 1}).get('isWritablePrimary'): return server
-            except (ConnectionError,OSError): pass
-    except BaseException:
-        stop_server(server)
-        raise
+        if time.monotonic()>deadline: raise RuntimeError('the set did not become ready in time:\n'+'\n'.join(map(log_end,roots)))
+        try:
+            if not initiated:
+                if len(ports)>1:
+                    # replSetInitiate needs every proposed member to be listening.
+                    for port in ports: command(port,{'hello': 1})
+                members=[{'_id': i,'host': f'127.0.0.1:{port}'} for i,port in enumerate(ports)]
+                answer=command(ports[0],{'replSetInitiate': {'_id': name,'members': members}})
+                if answer.get('ok')!=1.0: raise RuntimeError(f'the replica set was not initiated: {answer}')
+                initiated=True
+            states=[command(port,{'hello': 1}) for port in ports]
+            if sum(bool(state.get('isWritablePrimary')) for state in states)==1 and sum(bool(state.get('secondary')) for state in states)==len(ports)-1:
+                return
+        except (ConnectionError,OSError): pass
 
 
 def log_end(root):
@@ -279,19 +289,31 @@ def stop_server(server):
             server.wait()
 
 
-def main(termination,child_timeout,data_root,command_line):
+def main(termination,child_timeout,data_root,members,command_line):
     os.umask(0o077)
     binary=os.environ.get('MONGODB_BIN')
     if not binary: raise Usage('MONGODB_BIN names no mongod: use the pinned shell (nix develop .#backend or .#chronicle)')
     with tempfile.TemporaryDirectory(prefix='ponygirls-owned-mongodb-',dir=data_root) as directory:
         root=Path(directory)
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+        with contextlib.ExitStack() as reservations:
+            ports=[]
+            for _ in range(members):
+                sock=reservations.enter_context(socket.socket())
+                sock.bind(('127.0.0.1',0)); ports.append(sock.getsockname()[1])
         name='owned'+secrets.token_hex(4)
-        url=f'mongodb://127.0.0.1:{port}/?replicaSet={name}'
+        seeds=','.join(f'127.0.0.1:{port}' for port in ports)
+        url=f'mongodb://{seeds}/?replicaSet={name}'
         (root/'.owned-test-only').write_text(f'{MARKER} {url}\n')
-        server=start_server(binary,root,port,name,termination)
-        try:
+        with contextlib.ExitStack() as cleanup:
+            servers,roots=[],[]
+            for index,port in enumerate(ports):
+                member_root=root if members==1 else root/f'member-{index}'
+                if members!=1: member_root.mkdir()
+                server=start_server(binary,member_root,port,name,test_commands=members==3)
+                cleanup.callback(stop_server,server)
+                servers.append(server)
+                roots.append(member_root)
+            await_set(servers,roots,ports,name,termination)
             env=dict(os.environ,MONGODB_TEST_URL=url,PONYGIRLS_OWNED_MONGODB_ROOT=str(root))
             if ctypes.CDLL(None,use_errno=True).prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0)!=0:
                 raise OSError(ctypes.get_errno(),'prctl(PR_SET_CHILD_SUBREAPER)')
@@ -301,19 +323,17 @@ def main(termination,child_timeout,data_root,command_line):
                     try: return child.wait(timeout=child_timeout)
                     except subprocess.TimeoutExpired: return EXIT_TIMEOUT
             finally:
-                # Also after a normal exit: nothing of the workload may outlive the server.
-                stop_workload(child,server)
-        finally:
-            stop_server(server)
+                # Also after a normal exit: nothing of the workload may outlive the servers.
+                stop_workload(child,servers)
 
 if __name__=='__main__':
-    try: child_timeout,data_root,command_line=parse_arguments(sys.argv[1:])
+    try: child_timeout,data_root,members,command_line=parse_arguments(sys.argv[1:])
     except Usage as usage:
         print(f'with-owned-mongodb: {usage}',file=sys.stderr)
         sys.exit(EXIT_USAGE)
     termination=Termination()
     try:
-        status=main(termination,child_timeout,data_root,command_line)
+        status=main(termination,child_timeout,data_root,members,command_line)
         termination.check()
     except Usage as usage:
         print(f'with-owned-mongodb: {usage}',file=sys.stderr)

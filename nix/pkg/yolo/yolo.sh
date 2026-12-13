@@ -21,8 +21,13 @@
 #                              one 0600 file, bound once, and sourced inside the sandbox (never via argv)
 #   YOLO_SANDBOX_BIN         - bin dir of a buildEnv of extra packages (smind.hm.dev.llm.yolo.packages)
 #                              to prepend onto PATH inside the sandbox; empty means none
-#   YOLO_SESSION_VARS        - newline-separated NAME=VALUE list (smind.hm.dev.llm.yolo.sessionVariables)
-#                              of env vars to set inside the sandbox; empty means none
+#   YOLO_SESSION_VARS        - newline-separated NAME=VALUE list shared by every sandbox profile
+#   YOLO_PROFILE_CONFIG_JSON - declared profile name -> its complete { mounts, prompts, secretVars,
+#                              validatedVars, sessionVars } (empty key for the unnamed profile);
+#                              a declared profile's entry replaces the shared inputs above
+#   YOLO_TOKEN_CAPTURE_KEYS  - newline-separated keys (NAME_TOKEN / NAME_TOKEN_FILE) of the runtime
+#                              tokens every declared profile registers; scrubbed from the environment
+#                              before the flags are parsed
 #   YOLO_PROMPT_JSON         - JSON array of { target, tags, prompt } objects (smind.hm.dev.llm.yolo.
 #                              promptExtensions); yolo.sh composes each agent's --append-system-prompt
 #                              with jq, dropping objects whose tags hit the --disable set
@@ -47,19 +52,62 @@ end_credential_section() {
 }
 
 # Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
-# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Before anything else runs, the
-# caller's NAME_TOKEN and NAME_TOKEN_FILE of every registration are captured
-# into arrays (bash never exports an array) and removed from the launcher's
-# environment, so no host-side child of the launcher sees them. Two
-# registrations of one base name are refused.
+# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Which registrations apply
+# depends on the selected profile, which is known only after the flags are
+# parsed, and no host-side child of the launcher may see a registered token's
+# environment. So before anything else runs, the caller's NAME_TOKEN and
+# NAME_TOKEN_FILE of every key any profile registers — the profile-wide
+# YOLO_VALIDATED_VARS lines and YOLO_TOKEN_CAPTURE_KEYS, the keys of every
+# declared profile's own registrations — are captured into arrays (bash never
+# exports an array) and removed from the launcher's environment.
+# select_registered_tokens later keeps the registrations of the selected profile.
 TOKEN_NAMES=()
 TOKEN_KEYS=()
 TOKEN_FALLBACKS=()
 TOKEN_LITERALS=()
 TOKEN_FILES=()
-capture_registered_tokens() {
+CAPTURED_NAMES=()
+CAPTURED_LITERALS=()
+CAPTURED_FILES=()
+capture_token_environment() {
   credential_section
-  local +x line key base partner i
+  local +x line key base partner i seen
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    key="${line%%=*}"
+    if [[ ! "$key" =~ ^[A-Z_][A-Z0-9_]*_TOKEN(_FILE)?$ ]]; then
+      echo "yolo: invalid registered token variable '$key'" >&2
+      exit 3
+    fi
+    base="${key%_FILE}"
+    partner="${base}_FILE"
+    seen=0
+    for i in "${!CAPTURED_NAMES[@]}"; do
+      [[ "${CAPTURED_NAMES[i]}" == "$base" ]] && seen=1
+    done
+    [[ $seen -eq 1 ]] && continue
+    CAPTURED_NAMES+=("$base")
+    CAPTURED_LITERALS+=("${!base:-}")
+    CAPTURED_FILES+=("${!partner:-}")
+  done <<< "${YOLO_VALIDATED_VARS:-}"$'\n'"${YOLO_TOKEN_CAPTURE_KEYS:-}"
+  for base in "${CAPTURED_NAMES[@]}"; do
+    unset "$base" "${base}_FILE"
+  done
+  end_credential_section
+}
+capture_token_environment
+unset YOLO_TOKEN_CAPTURE_KEYS
+
+# The registrations of the selected profile, read from YOLO_VALIDATED_VARS as
+# select_profile_config left it (a declared profile's complete list, else the
+# profile-wide one). Two registrations of one base name are refused. A base
+# name only another profile registers is not a token in this launch, and its
+# captured values are dropped. A key the capture above did not see — a caller
+# that supplies YOLO_PROFILE_CONFIG_JSON without YOLO_TOKEN_CAPTURE_KEYS — is
+# read from the environment here.
+select_registered_tokens() {
+  credential_section
+  local +x line key base partner i found
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     key="${line%%=*}"
@@ -78,15 +126,23 @@ capture_registered_tokens() {
     TOKEN_NAMES+=("$base")
     TOKEN_KEYS+=("$key")
     TOKEN_FALLBACKS+=("${line#*=}")
-    TOKEN_LITERALS+=("${!base:-}")
-    TOKEN_FILES+=("${!partner:-}")
+    found=0
+    for i in "${!CAPTURED_NAMES[@]}"; do
+      if [[ "${CAPTURED_NAMES[i]}" == "$base" ]]; then
+        TOKEN_LITERALS+=("${CAPTURED_LITERALS[i]}")
+        TOKEN_FILES+=("${CAPTURED_FILES[i]}")
+        found=1
+        break
+      fi
+    done
+    if [[ $found -eq 0 ]]; then
+      TOKEN_LITERALS+=("${!base:-}")
+      TOKEN_FILES+=("${!partner:-}")
+    fi
   done <<< "${YOLO_VALIDATED_VARS:-}"
-  for base in "${TOKEN_NAMES[@]}"; do
-    unset "$base" "${base}_FILE"
-  done
+  unset CAPTURED_NAMES CAPTURED_LITERALS CAPTURED_FILES
   end_credential_section
 }
-capture_registered_tokens
 
 : "${YOLO_LLM_SANDBOX:?must be set}"
 : "${YOLO_SANDBOX_ENTRYPOINT:?must be set}"
@@ -304,7 +360,7 @@ add_adhoc_remap() {
 
 # With tokens registered, an argument may carry one (it is refused below):
 # the flags are parsed untraced.
-[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || credential_section
+[[ ${#CAPTURED_NAMES[@]} -eq 0 ]] || credential_section
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile|-p)
@@ -381,7 +437,7 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
-[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || end_credential_section
+[[ ${#CAPTURED_NAMES[@]} -eq 0 ]] || end_credential_section
 
 # True if TAG is in the --disable set.
 is_disabled() {
@@ -636,6 +692,35 @@ case "$1" in
   *) usage_error "unknown command '$1' (expected claude, codex, pi, shell or cmd)" ;;
 esac
 
+# A declared profile (YOLO_PROFILE_CONFIG_JSON, keyed by profile name; the
+# empty name is the launch without --profile) carries its complete settings:
+# the profile-wide ones with its own entries layered on top. Replace the
+# profile-wide inputs with the selected profile's; an undeclared name keeps
+# them.
+select_profile_config() {
+  credential_section
+  local +x selected missing
+  if [[ -n "${YOLO_PROFILE_CONFIG_JSON:-}" ]]; then
+    selected="$("$YOLO_JQ" -c --arg profile "$PROFILE" '.[$profile] // empty' <<< "$YOLO_PROFILE_CONFIG_JSON")" || exit 1
+    if [[ -n "$selected" ]]; then
+      missing="$("$YOLO_JQ" -r '["mounts", "prompts", "secretVars", "validatedVars", "sessionVars"] - keys | join(", ")' <<< "$selected")" || exit 1
+      if [[ -n "$missing" ]]; then
+        echo "yolo: the configuration of profile '$PROFILE' lacks: $missing" >&2
+        exit 1
+      fi
+      YOLO_MOUNTS_JSON="$("$YOLO_JQ" -c '.mounts' <<< "$selected")" || exit 1
+      YOLO_PROMPT_JSON="$("$YOLO_JQ" -c '.prompts' <<< "$selected")" || exit 1
+      YOLO_SECRET_VARS="$("$YOLO_JQ" -r '.secretVars | to_entries[] | "\(.key)=\(.value)"' <<< "$selected")" || exit 1
+      YOLO_VALIDATED_VARS="$("$YOLO_JQ" -r '.validatedVars[]' <<< "$selected")" || exit 1
+      YOLO_SESSION_VARS="$("$YOLO_JQ" -r '.sessionVars | to_entries[] | "\(.key)=\(.value)"' <<< "$selected")" || exit 1
+    fi
+  fi
+  end_credential_section
+}
+select_profile_config
+unset YOLO_PROFILE_CONFIG_JSON
+select_registered_tokens
+
 # Registered runtime tokens captured at the start: their sources are checked
 # here, early and in every mode (--cowboy-ride included); the token files are
 # read after the host pre-start hooks (one may create them), just before the
@@ -874,7 +959,7 @@ SUBCMD="$1"; shift
 CMD_ARGS=("$@")
 
 # Host-side resources removed on exit (composed credential and hook files, the
-# token copies, the synthesized ssh_config, the clipboard broker,
+# token copies, the SSH config overlays, the clipboard broker,
 # --auth-override placeholders). When credential files will be written, the
 # cleanup is installed here, before the first of them exists, and fatal
 # signals exit through it (an untrapped TERM/HUP/INT would skip the EXIT trap).
@@ -882,10 +967,12 @@ STAGING_DIR=""
 SECRET_TMPFILE=""
 SANDBOX_HOOKS_TMPFILE=""
 SSH_CONFIG_TMPFILE=""
+SSH_CONFIG_DROPINS=""
 CLIP_BROKER_PID=""
 CLIP_PROXY_DIR=""
 _yolo_cleanup() {
   rm -f "$SANDBOX_HOOKS_TMPFILE" "$SSH_CONFIG_TMPFILE"
+  [[ -n "$SSH_CONFIG_DROPINS" ]] && rm -rf -- "$SSH_CONFIG_DROPINS"
   [[ -n "$STAGING_DIR" ]] && rm -rf -- "$STAGING_DIR"
   local _placeholder
   for _placeholder in "${AUTH_PLACEHOLDERS[@]}"; do
@@ -1221,6 +1308,33 @@ EOF
     SSH_CONFIG_ARGS+=(--ro-bind "$SSH_CONFIG_TMPFILE,${_ssh_cfg_dest}")
   fi
   unset _ssh_cfg_dest
+elif [[ -d /etc/ssh/ssh_config.d && ! -L /etc/ssh/ssh_config.d && -r /etc/ssh/ssh_config ]] \
+   && grep -iqE '^[[:space:]]*Include[[:space:]]+/etc/ssh/ssh_config\.d/\*\.conf([[:space:]]*(#.*)?)?$' /etc/ssh/ssh_config; then
+  # Debian-style system config includes regular root-owned drop-ins. Preserve
+  # their settings and include order; only replace the unmapped ownership.
+  read -r _ssh_uid _ssh_mode <<< "$(stat -c '%u %a' /etc/ssh/ssh_config.d)"
+  if [[ $_ssh_uid == 0 && -n $_ssh_mode ]] && (( (8#$_ssh_mode & 8#022) == 0 )); then
+    for _ssh_dropin in /etc/ssh/ssh_config.d/*.conf; do
+      [[ -f $_ssh_dropin && ! -L $_ssh_dropin && -r $_ssh_dropin ]] || continue
+      read -r _ssh_uid _ssh_mode <<< "$(stat -c '%u %a' -- "$_ssh_dropin")"
+      [[ $_ssh_uid == 0 && -n $_ssh_mode ]] && (( (8#$_ssh_mode & 8#022) == 0 )) || continue
+      if [[ ${_ssh_dropin##*/} == *,* ]]; then
+        echo "yolo: cannot overlay SSH drop-in with a comma in its name: $_ssh_dropin" >&2
+        exit 1
+      fi
+      if [[ -z "$SSH_CONFIG_DROPINS" ]]; then
+        SSH_CONFIG_DROPINS="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/yolo-ssh-dropins.XXXXXX")" || exit 1
+        trap '_yolo_cleanup' EXIT
+        trap 'exit 143' TERM
+        trap 'exit 130' INT
+        trap 'exit 129' HUP
+      fi
+      _ssh_copy="$SSH_CONFIG_DROPINS/${_ssh_dropin##*/}"
+      install -m 0600 -- "$_ssh_dropin" "$_ssh_copy" || exit 1
+      SSH_CONFIG_ARGS+=(--ro-bind "$_ssh_copy,$_ssh_dropin")
+    done
+  fi
+  unset _ssh_uid _ssh_mode _ssh_dropin _ssh_copy
 fi
 
 # Extra packages exposed only inside the sandbox (smind.hm.dev.llm.yolo.packages
@@ -1243,10 +1357,8 @@ if [[ "$_sandbox_path" != "$PATH" ]]; then
   SANDBOX_PKG_ARGS+=(--env "PATH=$_sandbox_path")
 fi
 
-# Declarative session env vars set inside the sandbox (smind.hm.dev.llm.yolo.
-# sessionVariables -> YOLO_SESSION_VARS, one NAME=VALUE per line). Applied
-# before the CLI `--env` flags (ENV_ARGS) so an explicit `--env` overrides a
-# declarative default for the same name.
+# Declarative sandbox env in precedence order: shared, selected profile,
+# then the CLI `--env` flags (ENV_ARGS) in BASE_ARGS.
 SESSION_VAR_ARGS=()
 if [[ -n "${YOLO_SESSION_VARS:-}" ]]; then
   while IFS= read -r _v; do
@@ -1930,7 +2042,7 @@ _yolo_entrypoint="$YOLO_SANDBOX_ENTRYPOINT"
 # the foreground behind a trap rather than exec'ing when any of them is active.
 # The entrypoint layer is added only when secrets/hooks are in play — the
 # ssh_config bind and clipboard broker socket are plain binds.
-if [[ -n "$STAGING_DIR" || -n "$SANDBOX_HOOKS_TMPFILE" || -n "$SSH_CONFIG_TMPFILE" || -n "$CLIP_BROKER_PID" || ${#AUTH_PLACEHOLDERS[@]} -gt 0 ]]; then
+if [[ -n "$STAGING_DIR" || -n "$SANDBOX_HOOKS_TMPFILE" || -n "$SSH_CONFIG_TMPFILE" || -n "$SSH_CONFIG_DROPINS" || -n "$CLIP_BROKER_PID" || ${#AUTH_PLACEHOLDERS[@]} -gt 0 ]]; then
   trap '_yolo_cleanup' EXIT
   # Fatal signals must also pass through cleanup (an untrapped TERM/INT/HUP
   # would skip the EXIT trap). A trapped signal only interrupts a `wait`

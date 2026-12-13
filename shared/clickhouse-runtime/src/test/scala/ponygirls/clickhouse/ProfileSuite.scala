@@ -336,6 +336,18 @@ final class ProfileSuite extends ServerSuite {
     })
   }
 
+  store.test("kind presence reads a pending key beyond the session's JSON object limit") { db =>
+    val wire = session(db, "input_format_json_max_object_size" -> "1000")
+    val key = "x" * 2000
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      engine.write { unit =>
+        unit.put(row("item", key, "pending"))
+        assertEquals(unit.range(all("item")).map(_.key), Vector(key))
+        assert(unit.hasAnyKind(Set("item")))
+      }
+    })
+  }
+
   store.test("deduplicate_insert = 'disable' in a session of the server: a slot still takes one block, and of two writers at one head one commits") { db =>
     val wires = List.fill(2)(session(db, "deduplicate_insert" -> "'disable'"))
     run((Engines.over(db, Engines.Units, wires(0), Pace.system), Engines.over(db, Engines.Units, wires(1), Pace.system)).tupled.use { (first, second) =>

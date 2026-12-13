@@ -95,7 +95,9 @@ object ProviderStub {
         else Response[IO](Status.fromInt(status).toOption.get).withEntity("{}")
       if(holder.get.stall(path,call)) IO.sleep(holder.get.stallFor).as(response) else IO.pure(response)
     }}
-    EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpApp(app).build.map { server =>
+    // The shutdown bound: a case's client is released before the stub, and an answer that the client abandoned (the
+    // oversized one, cut off at the response bound) would otherwise hold the release for the server's default 30 s.
+    EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpApp(app).withShutdownTimeout(scala.concurrent.duration.DurationInt(1).second).build.map { server =>
       val stub=new ProviderStub(s"http://127.0.0.1:${server.address.getPort}"); holder.set(stub); stub
     }
   })

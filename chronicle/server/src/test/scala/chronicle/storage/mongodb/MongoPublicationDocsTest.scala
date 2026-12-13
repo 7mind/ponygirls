@@ -53,12 +53,12 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
   }
   private def write(storage: MongoStorage, generation: UUID, pieces: Seq[ProblemRows.Piece]): Unit = storage.writing(PieceWrite.insert(_, pieces.map(PieceWrite.of("a", session, generation, _))))
 
-  test("the catalogue holds the eleven collections of publications, each under its name and with its indexes: the generations by a lineage's versions, the passages by a passage's id, the words by an owner's words, the scope documents by their owner") {
+  test("the catalogue holds the eleven collections of publications, each under its name and with its indexes: the generations by a lineage's versions and by source, the passages by a passage's id, the words by an owner's words, the scope documents by their owner") {
     assertEquals(PublicationPorts.collections.map(_.name), Vector("ch_staged", "ch_generations", "ch_passages", "ch_spans", "ch_pieces", "ch_tag_deltas", "ch_tag_counts", "ch_leftovers", "ch_words",
       "ch_vectors", "ch_published"))
     assert(PublicationPorts.collections.forall(Catalogue.all.contains))
     assertEquals(PublicationPorts.collections.map(_.indexes.map(index => (index.name, index.keys.toBsonDocument, index.unique))), Vector(Vector.empty,
-      Vector(("lineage", Doc("lineage" -> Doc.int(1), "version" -> Doc.int(1)), false)), Vector(("byId", Doc("pid" -> Doc.int(1)), false)), Vector.empty, Vector.empty, Vector.empty, Vector.empty, Vector.empty,
+      Vector(("lineage", Doc("lineage" -> Doc.int(1), "version" -> Doc.int(1)), false), ("source", Doc("source" -> Doc.int(1), "_id" -> Doc.int(1)), false)), Vector(("byId", Doc("pid" -> Doc.int(1)), false)), Vector.empty, Vector.empty, Vector.empty, Vector.empty, Vector.empty,
       Vector(("owned", Doc("owner" -> Doc.int(1), "w" -> Doc.int(1)), false)), Vector.empty, Vector(("owner", Doc("owner" -> Doc.int(1)), false))))
     assertEquals(PublicationLimits.production, PublicationLimits(maintenanceRows = 500, runs = 16384, tags = 12000, tagBytes = 8388608L, cutBytes = 4194304L))
     intercept[IllegalArgumentException](PublicationLimits.production.copy(maintenanceRows = 0))
@@ -85,9 +85,9 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     storage.writing { unit => StagedDocs.insert(unit, bare); StagedDocs.insert(unit, whole); StagedDocs.insert(unit, elsewhere) }
     assertEquals(storage.reading(unit => (StagedDocs.get(unit, job, run), StagedDocs.get(unit, job, other), StagedDocs.get(unit, run, job))), (Some(bare), Some(whole), None))
     assertEquals(storage.reading(StagedDocs.ofJob(_, job)).toSet, Set(bare, whole))
-    assertEquals(storage.reading(StagedDocs.page(_, None, 10)).map(found => StagedDocs.key(found.job, found.run)), Vector(bare, whole, elsewhere).map(found => StagedDocs.key(found.job, found.run)).sorted)
-    val first = storage.reading(StagedDocs.page(_, None, 1))
-    assertEquals(storage.reading(StagedDocs.page(_, first.lastOption.map(found => StagedDocs.key(found.job, found.run)), 10)).size, 2)
+    assertEquals(storage.reading(StagedDocs.sweepPage(_, None, 10)).map(found => StagedDocs.key(found.job, found.run)), Vector(bare, whole, elsewhere).map(found => StagedDocs.key(found.job, found.run)).sorted)
+    val first = storage.reading(StagedDocs.sweepPage(_, None, 1))
+    assertEquals(storage.reading(StagedDocs.sweepPage(_, first.lastOption.map(found => StagedDocs.key(found.job, found.run)), 10)).size, 2)
     assertEquals(whole.point, StagedGeneration(whole.generation, StagedPhase.Pieces, 7, Some(ProblemRows.Counts(9, 4, 250)), invalid = true, lineageTags = false, Some(parent), Some(2)))
     assert(bare.point.lineageTags)
     // A unit that changes the document writes it whole under its next revision.
@@ -219,7 +219,7 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     assertEquals(rows(fixture, PieceDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000003"), "value" -> text(encoded.noSpaces), "cost" -> Doc.long(ReadBudget.bytes(Json.obj("value" -> encoded))),
       "passage" -> Doc.int(2), "position" -> Doc.int(9))))
     val info = PassageInfo(pid, 2, "passage 2", List("p", "t2"), PassagePoint("m1", 0, 0), PassagePoint("m2", 1, 7), 70L, 4L, 3L)
-    assertEquals(rows(fixture, PassageDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000002"), "pid" -> text(pid.toString), "value" -> text(Wire.encode(PassageInfo.codecJson, info).noSpaces))))
+    assertEquals(rows(fixture, PassageDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000002"), "pid" -> text(pid.toString), "initial" -> text(closed.initialSummary), "value" -> text(Wire.encode(PassageInfo.codecJson, info).noSpaces))))
     assertEquals(rows(fixture, SpanDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000002/0000000000000000012"),
       "value" -> text(Wire.encode(PassageSourceSpan.codecJson, PassageSourceSpan("m7", 5, 100, 164)).noSpaces))))
     val stored = rows(fixture, PieceDocs.collection).map(Stored(PieceDocs.collection.name, _)).head

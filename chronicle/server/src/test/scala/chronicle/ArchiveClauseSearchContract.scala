@@ -123,11 +123,14 @@ private[chronicle] trait ClauseSearchFixtures { self: munit.FunSuite =>
   * without the words has too, hold of both backends. The words of the cases are single words in small letters that
   * no stemmer changes and no stop list holds.
   *
-  * `ranking`: the name by which the backend's cursors of the route name their rule. `flat`: the score of a session
-  * that only a metadata value of its head selected, as the backend's cursor carries it. */
-abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String,flat: String) extends munit.FunSuite with ClauseSearchFixtures {
+  * `flat`: the score of a session that only a metadata value of its head selected, as the backend's cursor carries
+  * it. */
+abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,flat: String) extends munit.FunSuite with ClauseSearchFixtures {
   override val munitTimeout=adapter.caseBound(2.minutes)
   private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
+  /** The name by which the backend's cursors of the route name their rule, as the port gives it
+    * (ArchiveIndex.searchRanking). */
+  private def ranking(s: ContractStore): String = s.archiveIndex.searchRanking.name.getOrElse(fail("the ranking of a search by clauses has no name"))
   private def search(s: ContractStore,q: ArchiveQuery,reader: String="a",vectors: Map[String,List[Double]]=Map.empty,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult =
     searched(s.archiveIndex,q,reader,vectors,budget)
   private def list(s: ContractStore,q: ArchiveQuery,reader: String="a"): ArchiveResult = listed(s.archiveIndex,q,reader)
@@ -223,7 +226,7 @@ abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String
     assertEquals(places(found,short),List(piece(published(s,short),"m0",17,"copper")))
     val first=search(s,card("copper",limit=1))
     assertEquals((ids(first),first.page.total),(List(long),2L))
-    assertEquals((position(first.page.nextCursor).ranking,position(first.page.nextCursor).id),(Some(ranking),long.toString))
+    assertEquals((position(first.page.nextCursor).ranking,position(first.page.nextCursor).id),(Some(ranking(s)),long.toString))
     assertEquals(ids(search(s,card("copper",limit=1,cursor=first.page.nextCursor))),List(short))
   }}
 
@@ -273,7 +276,7 @@ abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String
     assertEquals((ids(first),ids(second)),(expected.take(10),expected.drop(10)))
     assertEquals((first.page.total,second.page.total,second.page.nextCursor),(12L,12L,None))
     val cursor=cursorJson(first.page.nextCursor.getOrElse(fail("the first page has a next"))).hcursor
-    assertEquals((cursor.get[Int]("version"),cursor.get[String]("ranking")),(Right(ArchiveRanking.namedCursorVersion),Right(ranking)))
+    assertEquals((cursor.get[Int]("version"),cursor.get[String]("ranking")),(Right(ArchiveRanking.namedCursorVersion),Right(ranking(s))))
     assertEquals((cursor.get[String]("query"),cursor.get[String]("owner"),cursor.get[String]("sort"),cursor.get[String]("direction")),
       (Right(Wire.hash(q.expression)),Right(Wire.hash("a")),Right(ArchiveSort.LastTimestamp.toString),Right(SortDirection.Desc.toString)))
     val last=position(first.page.nextCursor)
@@ -353,7 +356,7 @@ abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String
     val second=publish(s,"a",head("harbour log",List("another unrelated passage"),time=Some("2026-01-15T00:00:00Z")),_ => far)
     val one=search(s,card("harbour",limit=1))
     assertEquals((ids(one),one.page.total),(List(titled),3L))
-    assertEquals(position(one.page.nextCursor),Position(Some(ranking),flat,ArchiveRows.key(ArchiveSort.LastTimestamp,one.page.rows.head).map(_.text),titled.toString))
+    assertEquals(position(one.page.nextCursor),Position(Some(ranking(s)),flat,ArchiveRows.key(ArchiveSort.LastTimestamp,one.page.rows.head).map(_.text),titled.toString))
     assertEquals(ids(search(s,card("harbour",limit=1,cursor=one.page.nextCursor))),List(second))
   }}
 
@@ -385,7 +388,7 @@ abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String
       assert(chain.size<expected.size,"the chain ends with the last session")
       val one=search(s,card("harbour",limit=1,cursor=cursor))
       assertEquals(one.page.total,5L); chain++=ids(one); cursor=one.page.nextCursor; more=cursor.nonEmpty
-      if(more) assertEquals((position(cursor).ranking,position(cursor).score,position(cursor).id),(Some(ranking),flat,chain.last.toString))
+      if(more) assertEquals((position(cursor).ranking,position(cursor).score,position(cursor).id),(Some(ranking(s)),flat,chain.last.toString))
     }
     assertEquals(chain,expected)
   }}
@@ -482,9 +485,9 @@ abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String
     assertEquals(intercept[DomainError](search(s,card("copper"))).code,"indexed-view-retired")
   }}
 }
-final class ArchiveClauseSearchDummyTest extends ArchiveClauseSearchContract(MemoryAdapter,"chronicle-memory/clauses/v1","0.01639344262295082")
-final class ArchiveClauseSearchPostgresTest extends ArchiveClauseSearchContract(PostgresAdapter,"postgres-clauses-1","0.01639344262295081967")
+final class ArchiveClauseSearchDummyTest extends ArchiveClauseSearchContract(MemoryAdapter,"0.01639344262295082")
+final class ArchiveClauseSearchPostgresTest extends ArchiveClauseSearchContract(PostgresAdapter,"0.01639344262295081967")
 // The same cases with the configured embedding space in the form `piece`
 // (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26), as ArchiveIndexContract has them.
-final class ArchiveClauseSearchDummyPieceTest extends ArchiveClauseSearchContract(new MemoryFormAdapter(SpaceForm.Piece),"chronicle-memory/clauses/v1","0.01639344262295082")
-final class ArchiveClauseSearchPostgresPieceTest extends ArchiveClauseSearchContract(new PostgresFormAdapter(SpaceForm.Piece),"postgres-clauses-1","0.01639344262295081967")
+final class ArchiveClauseSearchDummyPieceTest extends ArchiveClauseSearchContract(new MemoryFormAdapter(SpaceForm.Piece),"0.01639344262295082")
+final class ArchiveClauseSearchPostgresPieceTest extends ArchiveClauseSearchContract(new PostgresFormAdapter(SpaceForm.Piece),"0.01639344262295081967")

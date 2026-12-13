@@ -1,14 +1,15 @@
 package blabber.application
 
+import blabber.storage.TransferRefused
 import cats.effect.IO
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** What the service knows of a unit of work that its store failed ([[blabber.storage.ChatStore]], "Failures of the
-  * store"): the class of the failure and nothing else. A failure without a class (every failure of the PostgreSQL
-  * store) says nothing of the unit: its outcome is unknown. */
+  * store"): its failure class or the specific retirement refusal. Other failures without a class say nothing of the
+  * unit: its outcome is unknown. */
 object StoreFailures {
-  /** Nothing of the unit exists: the store refused it for another writer, or as too long or too large. */
-  def nothingExists(error: Throwable): Boolean = StorageFailure.classOf(error).exists(_ != StorageFailureClass.OutcomeUnknown)
+  /** Nothing of the unit exists: the store is retired, or refused it for another writer or a bound. */
+  def nothingExists(error: Throwable): Boolean = error == TransferRefused.RetiredWrite || StorageFailure.classOf(error).exists(_ != StorageFailureClass.OutcomeUnknown)
   /** The store refused the unit because another writer committed first: nothing of it exists, and made again from its
     * first read it can succeed. Not a fault of the store or of the service. */
   def refusedForWriter(error: Throwable): Boolean = StorageFailure.classOf(error).contains(StorageFailureClass.ConflictWithWriter)
@@ -24,5 +25,8 @@ object StoreFailures {
   }
   /** What a log line names of a failure: the store's code of a classified failure, otherwise the class of the error;
     * never its text. */
-  def name(error: Throwable): String = StorageFailure.code(error).getOrElse(error.getClass.getSimpleName)
+  def name(error: Throwable): String = error match {
+    case TransferRefused.RetiredWrite => TransferRefused.RetiredWrite.code
+    case _ => StorageFailure.code(error).getOrElse(error.getClass.getSimpleName)
+  }
 }

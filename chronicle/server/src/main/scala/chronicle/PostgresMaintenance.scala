@@ -2,6 +2,7 @@ package chronicle
 
 import cats.effect.IO
 import cats.syntax.all.*
+import java.time.Clock
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -61,13 +62,34 @@ import scala.concurrent.duration.FiniteDuration
   * start locks none of those tables exclusively but in the transaction that creates them (migration 044 the queue
   * and, at its first application alone, `ch_embedding_spaces`; the start that registers a space its two tables), so a
   * unit's order of tables crosses no order of a start's. */
-final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int) extends StorageMaintenance {
-  /** The production bounds of the marking of superseded revisions. */
+final class PostgresMaintenance private[chronicle] (db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int,indexCollection: PiecesCollection,indexSweep: PiecesSweep,
+    files: Option[PostgresFileWrites.Staging],armUnnamedReclaim: Boolean) extends StorageMaintenance {
+  /** The production bounds of the marking of superseded revisions; the store placement of file bytes. */
+  private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection,indexSweep: PiecesSweep) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,PostgresMaintenance.rowsPerStatement,PostgresMaintenance.markStatementsPerPass,indexCollection,indexSweep,None,false)
+  
+  private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,indexCollection,
+      PostgresMaintenance.sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass))
+  /** The bounds of the marking as given, and the production collection and sweep of the search index. */
+  def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,marksPerStatement,markStatementsPerPass,
+      PostgresMaintenance.collection(db.searchUnits,PiecesCollection.stepsPerNamespace,Clock.systemUTC()),
+      PostgresMaintenance.sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass),None,false)
+  private[chronicle] def this(db: Database,logger: logstage.IzLogger,stepsPerNamespace: Int,clock: Clock) =
+    this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,
+      TextVectorErasure.vectorLockWait,PostgresMaintenance.collection(db.searchUnits,stepsPerNamespace,clock))
   def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) =
-    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,PostgresMaintenance.rowsPerStatement,PostgresMaintenance.markStatementsPerPass)
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,
+      PostgresMaintenance.collection(db.searchUnits,PiecesCollection.stepsPerNamespace,Clock.systemUTC()))
   /** The production bounds of the removal of embedding parts and of the erasure of unreferenced vectors. */
-  def this(db: Database,logger: logstage.IzLogger) = this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait)
+  def this(db: Database,logger: logstage.IzLogger,clock: Clock) = this(db,logger,PiecesCollection.stepsPerNamespace,clock)
+  def this(db: Database,logger: logstage.IzLogger) = this(db,logger,Clock.systemUTC())
   import PostgresMaintenance.rowsPerStatement
+  private val fileCleanup=files.map(new PostgresFileCleanup(db,_,armUnnamedReclaim))
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))
   private def repeatWhile(step: IO[Boolean]): IO[Unit] = step.flatMap(more => if(more) repeatWhile(step) else IO.unit)
 
@@ -160,6 +182,8 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
       transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn))) *>
       eraseVectors *>
       removeEndedParts
+  def collectIndex: IO[Unit] = PiecesSweep.beforeCollection(indexSweep.run(logger),indexCollection.run(logger))
+
   private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_(value => IO(PassageStorage.warn(logger,value,None)))
   /** The vectors of the spaces of the form `text` to which no reference is left
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R19, SV.R20): the first work of `deletePurged`,
@@ -217,9 +241,17 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
   /** The erasure, then the purged sources' epochs. The epochs are deleted whether or not the erasure failed, and the
     * step then fails with the erasure's failure, or with the deletion's own where that failed
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A18). */
-  def deletePurged: IO[Unit] =
-    eraseVectors.attempt.flatMap(erased => transaction(c => Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
-      .flatMap(_.traverse_(deleteEpoch)) *> IO.fromEither(erased))
+  def deletePurged: IO[Unit] = eraseVectors.attempt.flatMap(erased =>
+    fileCleanup.fold(deleteNativePurged)(_.deletePurged(deleteEpoch)) *> IO.fromEither(erased))
+  private def deleteNativePurged: IO[Unit] = transaction { c =>
+    // Keep epoch-first relation admission while refusing even a bound legacy tombstone with no epoch.
+    Sql.rows(c,"""SELECT e.id,s.owner,s.source_key,f.binding FROM ch_epochs e RIGHT JOIN ch_sources s ON s.id=e.session_id
+      LEFT JOIN ch_file_sources f ON f.source=s.id WHERE s.tombstone AND (e.id IS NOT NULL OR f.source IS NOT NULL)
+      ORDER BY e.id""") { r =>
+      PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(4)),None)
+      Option(r.getObject(1,classOf[UUID])).map((_,r.getString(2),r.getString(3)))
+    }.flatten
+  }.flatMap(_.traverse_(deleteEpoch))
   /** Purge deleted the source's revisions, so the delete guard allows every row. Each statement runs under the source's
     * ingest lock, and the epoch is skipped for this pass while an ingest holds it (one that started before the purge and
     * still writes into the epoch fails at its switch). */
@@ -231,23 +263,36 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     }
   })
 
-  def sweepUploads: IO[Unit] =
+  def sweepUploads: IO[Unit] = fileCleanup.fold(sweepNativeUploads)(_.sweepUploads) *> deleteRetired *> fileCleanup.traverse_(_.reclaimUnnamed)
+  private def sweepNativeUploads: IO[Unit] =
     transaction(c => Sql.rows(c,"SELECT id,owner,source_key FROM ch_uploads WHERE (phase='Open' AND expires_at<=clock_timestamp()) OR (phase<>'Open' AND NOT cleaned) ORDER BY id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
-      .flatMap(_.traverse_ { case (id,owner,key) => repeatWhile(transaction(c => PostgresMaintenance.ingestLock(c,owner,key) && PostgresUploads.sweep(c,id))) }) *>
-      deleteRetired
+      .flatMap(_.traverse_ { case (id,owner,key) => repeatWhile(transaction(c => PostgresMaintenance.ingestLock(c,owner,key) && PostgresUploads.sweep(c,id))) })
   /** Ended attempts past the retention: their part receipts and pending parents first, then the attempts that have none
     * left, each statement bounded (one attempt may have thousands of receipts). Committed attempts are never retired. */
   private def deleteRetired: IO[Unit] = {
-    val retired=s"u.cleaned AND u.phase IN('Aborted','Expired','Failed') AND u.terminal_at<clock_timestamp()-?::bigint*interval '1 second'"
-    val seconds=Uploads.retention.toSeconds
+    val old="u.cleaned AND u.phase IN('Aborted','Expired','Failed') AND u.terminal_at<clock_timestamp()-?::bigint*interval '1 second'"
+    val chosen=files.fold("u.files_binding IS NULL")(_ => "u.files_binding IS NOT DISTINCT FROM decode(?,'hex')")
+    val args=Seq[Sql.Param](Uploads.retention.toSeconds) ++ files.map(_.selected.tag)
+    val retired=s"$old AND ($chosen)"
+    val bound=transaction(c => PostgresFileRows.requireMeta(Sql.one(c,
+      s"SELECT NOT EXISTS(SELECT 1 FROM ch_uploads u WHERE $old AND NOT ($chosen))",args*)(_.getBoolean(1)).contains(true),"upload file root mismatch"))
     def drain(table: String,key: String): IO[Unit] = repeatWhile(transaction(c =>
-      Sql.exec(c,s"DELETE FROM $table t USING (SELECT r.upload,r.$key FROM $table r JOIN ch_uploads u ON u.id=r.upload WHERE $retired LIMIT $rowsPerStatement) x WHERE t.upload=x.upload AND t.$key=x.$key",seconds)==rowsPerStatement))
-    drain("ch_upload_parts","ordinal") *> drain("ch_upload_parents","parent_key") *> repeatWhile(transaction(c =>
+      Sql.exec(c,s"DELETE FROM $table t USING (SELECT r.upload,r.$key FROM $table r JOIN ch_uploads u ON u.id=r.upload WHERE $retired LIMIT $rowsPerStatement) x WHERE t.upload=x.upload AND t.$key=x.$key",args*)==rowsPerStatement))
+    bound *> drain("ch_upload_parts","ordinal") *> drain("ch_upload_parents","parent_key") *> repeatWhile(transaction(c =>
       Sql.exec(c,s"""DELETE FROM ch_uploads WHERE id IN(SELECT u.id FROM ch_uploads u WHERE $retired AND NOT EXISTS(SELECT 1 FROM ch_upload_parts p WHERE p.upload=u.id)
-        AND NOT EXISTS(SELECT 1 FROM ch_upload_parents p WHERE p.upload=u.id) LIMIT $rowsPerStatement)""",seconds)==rowsPerStatement))
+        AND NOT EXISTS(SELECT 1 FROM ch_upload_parents p WHERE p.upload=u.id) LIMIT $rowsPerStatement)""",args*)==rowsPerStatement))
   }
 }
 object PostgresMaintenance {
+  private[chronicle] def external(db: Database,logger: logstage.IzLogger,clock: Clock,files: PostgresFileWrites.Staging,armUnnamedReclaim: Boolean): PostgresMaintenance =
+    new PostgresMaintenance(db,logger,partsPerStatement,statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait,
+      rowsPerStatement,markStatementsPerPass,collection(db.searchUnits,PiecesCollection.stepsPerNamespace,clock),sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass),Some(files),armUnnamedReclaim)
+
+  private[chronicle] def sweep(db: Database,units: PostgresSearchUnits,budget: Int): PiecesSweep =
+    new PiecesSweep(new PostgresPiecesSweep(db,units),budget)
+
+  private[chronicle] def collection(seam: PostgresSearchUnits,steps: Int,clock: Clock): PiecesCollection =
+    new PiecesCollection(steps,clock,ns => IO.blocking(seam.collectIndexStep(ns)),ns => IO.blocking(seam.collectionBacklog(ns)))
   /** Rows per statement: 10,000 fragment candidates take ≈ 114 ms and 45 MB of WAL on the archive copy. */
   val rowsPerStatement = 10000
   /** Embedding parts per removal statement. A part of 16 vectors of 768 components is about 170 KB as stored, out of

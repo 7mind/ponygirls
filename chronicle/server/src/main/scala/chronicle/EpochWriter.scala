@@ -1,6 +1,8 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.files.{LogicalView,Sha256,WriterToken}
+import chronicle.PostgresFilePlacement.View
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.sql.{Connection,PreparedStatement,Types}
@@ -22,7 +24,7 @@ object RevisionLayoutPolicy {
   * and the epoch writer, which appends only the delta to the head's epoch or writes the whole revision into a new epoch. */
 object EpochWriter {
   /** The head's epoch before the switch and the written revision's epoch; None is the legacy layout. */
-  final case class Written(previous: Option[UUID],epoch: Option[UUID])
+  final case class Written(previous: Option[UUID],epoch: Option[UUID],lastTimestamp: Option[Instant],finishFiles: () => Unit = () => ())
   /** An epoch revision: its epoch's raw path, its digest, counts, raw SHA-256 midstate and message chain. */
   private[chronicle] final case class Head(epoch: UUID,rawPath: String,digest: String,rawBytes: Long,messages: Int,records: Int,messageBytes: Long,fragments: Long,rawState: Array[Byte],chain: Array[Byte],messageTime: Option[Instant])
   /** What `append` wrote: the UTF-8 bytes of the message values, their fragment bound and the raw records. */
@@ -46,13 +48,30 @@ object EpochWriter {
 
   /** `head` is the revision the ingest read without a lock; a purge that committed since deleted it, and `recheckSource`,
     * the ingest's own source check, then fails with `gone`. */
-  def write(c: Connection,layout: RevisionLayoutPolicy,id: UUID,head: Int,next: Int,snapshot: IngestRequest,recheckSource: () => Unit): Written = {
-    val current=if(head==0) None else this.head(c,id,head,recheckSource)
+  def write(c: Connection,layout: RevisionLayoutPolicy,id: UUID,head: Int,next: Int,snapshot: IngestRequest,recheckSource: () => Unit,
+      external: Option[(PostgresFileWrites.External,WriterToken)]): Written = {
+    val current=if(head==0) None else this.head(c,id,head,recheckSource,external.map(_._1))
     val previous=current.map(_.epoch)
     if(layout==RevisionLayoutPolicy.Legacy || !epochSafe(snapshot)) {
-      Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) VALUES(?,?,?::jsonb)",id,next,Wire.encode(IngestRequest.codecJson,snapshot).noSpaces)
+      val finish=external match {
+        case None =>
+          Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) VALUES(?,?,?::jsonb)",id,next,Wire.encode(IngestRequest.codecJson,snapshot).noSpaces)
+          () => ()
+        case Some((files,token)) =>
+          val key=UUID.randomUUID()
+          val stored=Wire.encode(IngestRequest.codecJson,snapshot.copy(files=Nil)).mapObject(_.remove("files")).noSpaces
+          Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,binding_id,snapshot,files_binding,files_count) VALUES(?,?,?,?::jsonb,decode(?,'hex'),?)",
+            id,next,key,stored,files.tag,snapshot.files.size)
+          () => {
+            // Legacy files never continue a prior revision. Their epoch is the immutable revision binding.
+            val manifest=snapshot.files.iterator.zipWithIndex.map { (file,index) =>
+              files.whole(c,token,LogicalView(id,key,index,0L),file.content,0,PostgresFileWrites.size(file.content,0),file.path,Sha256(file.sha256))
+            }.toVector
+            files.placement.installManifest(c,id,key,manifest)
+          }
+      }
       ArchiveProjection.persist(c,id,next,snapshot)
-      Written(previous,None)
+      Written(previous,None,ArchiveProjection.latest(snapshot.metadata,snapshot.messages.iterator),finish)
     } else {
       val file=snapshot.files.head
       val base=current.flatMap(head => prefixEnd(head,file,snapshot.messages).map(head -> _))
@@ -61,15 +80,16 @@ object EpochWriter {
         Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path) VALUES(?,?,?)",epoch,id,file.path)
         epoch
       }(_._1.epoch)
-      epochRevision(c,id,next,epoch,snapshot,base)
-      Written(previous,Some(epoch))
+      val (time,finish)=epochRevision(c,id,next,epoch,snapshot,base,external)
+      Written(previous,Some(epoch),time,finish)
     }
   }
   /** The stored revision `revision` of source `id`: an epoch revision, or None for a legacy one. The caller read the
     * revision without a lock; a purge that committed since deleted it, and `recheckSource`, the caller's own source check,
     * then fails with `gone`. */
-  private[chronicle] def head(c: Connection,id: UUID,revision: Int,recheckSource: () => Unit): Option[Head] =
-    Sql.one(c,"SELECT r.epoch,e.raw_path,r.envelope->>'digest',r.raw_bytes,r.message_count,r.record_count,r.message_bytes,r.fragment_count,r.raw_state,r.message_chain,r.message_time FROM ch_revisions r LEFT JOIN ch_epochs e ON e.id=r.epoch WHERE r.session_id=? AND r.revision=?",id,revision) { r =>
+  private[chronicle] def head(c: Connection,id: UUID,revision: Int,recheckSource: () => Unit,files: Option[PostgresFileWrites.External]): Option[Head] =
+    Sql.one(c,"SELECT r.epoch,e.raw_path,r.envelope->>'digest',r.raw_bytes,r.message_count,r.record_count,r.message_bytes,r.fragment_count,r.raw_state,r.message_chain,r.message_time,r.files_binding FROM ch_revisions r LEFT JOIN ch_epochs e ON e.id=r.epoch WHERE r.session_id=? AND r.revision=?",id,revision) { r =>
+      PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(12)),PostgresFileWrites.binding(files))
       Option(r.getObject(1,classOf[UUID])).map(epoch => Head(epoch,r.getString(2),r.getString(3),r.getLong(4),r.getInt(5),r.getInt(6),r.getLong(7),r.getLong(8),r.getBytes(9),r.getBytes(10),Option(r.getString(11)).map(Instant.parse)))
     }.getOrElse { recheckSource(); throw DomainError("internal","head revision of a live source is missing") }
   /** An epoch revision's envelope: the request without messages and files. */
@@ -104,30 +124,50 @@ object EpochWriter {
 
   /** Writes the messages, raw lines and record keys past the base (the head in the same epoch, or nothing in a new epoch),
     * their fragments, and the revision row with its counts, raw SHA-256 midstate and message chain. */
-  private def epochRevision(c: Connection,id: UUID,next: Int,epoch: UUID,snapshot: IngestRequest,base: Option[(Head,Int)]): Unit = {
+  private def epochRevision(c: Connection,id: UUID,next: Int,epoch: UUID,snapshot: IngestRequest,base: Option[(Head,Int)],
+      external: Option[(PostgresFileWrites.External,WriterToken)]): (Option[Instant],() => Unit) = {
     val head=base.map(_._1)
     val firstPosition=head.fold(0)(_.messages)
     val delta=snapshot.messages.drop(firstPosition)
-    val digest=head.fold(ResumableSha256())(h => ResumableSha256.resume(h.rawState))
-    val appended=append(c,epoch,firstPosition,delta,snapshot.files.head.content,base.fold(0)(_._2),head.fold(0L)(_.rawBytes),head.fold(0)(_.records),digest)
+    val file=snapshot.files.head
+    val from=base.fold(0)(_._2)
+    val prefix=LogicalView(id,epoch,0,head.fold(0L)(_.rawBytes))
+    val digest=head.fold(ResumableSha256()) { h => external.fold(ResumableSha256.resume(h.rawState)) { (files,_) =>
+      files.placement.resumeSha(c,View.Committed(prefix),h.rawState)
+    }}
+    val appended=append(c,epoch,firstPosition,delta,file.content,from,prefix.committedEnd,head.fold(0)(_.records),digest,external.isEmpty)
     // Self-check of the stored state: the head's midstate continued over the delta reproduces the validated digest.
     Check(hex(digest.digest)==snapshot.digest,"internal","stored raw digest state does not reproduce the request digest")
     val messageTime=(delta.iterator.flatMap(message => ArchiveProjection.parsedTime(message.timestamp))++head.flatMap(_.messageTime)).maxOption
-    Using.resource(c.prepareStatement("INSERT INTO ch_revisions(session_id,revision,epoch,envelope,message_count,record_count,raw_bytes,message_bytes,fragment_count,raw_state,message_chain,message_time) VALUES(?,?,?,?::jsonb,?,?,?,?,?,?,?,?)")) { s =>
+    val key=external.map(_ => UUID.randomUUID())
+    val columns="session_id,revision,epoch,envelope,message_count,record_count,raw_bytes,message_bytes,fragment_count,raw_state,message_chain,message_time"
+    val values="?,?,?,?::jsonb,?,?,?,?,?,?,?,?"
+    val insert=external.fold(s"INSERT INTO ch_revisions($columns) VALUES($values)")(_ =>
+      s"INSERT INTO ch_revisions($columns,binding_id,files_binding,files_count) VALUES($values,?,decode(?,'hex'),1)")
+    Using.resource(c.prepareStatement(insert)) { s =>
       s.setObject(1,id); s.setInt(2,next); s.setObject(3,epoch); s.setString(4,envelope(snapshot))
       s.setInt(5,snapshot.messages.size); s.setInt(6,head.fold(0)(_.records)+appended.records); s.setLong(7,digest.length)
       s.setLong(8,head.fold(0L)(_.messageBytes)+appended.messageBytes); s.setLong(9,head.fold(0L)(_.fragments)+appended.fragments)
-      s.setBytes(10,digest.state); s.setBytes(11,MessageChain.extend(head.fold(MessageChain.initial)(_.chain),delta))
+      s.setBytes(10,external.fold(digest.state)(_._1.placement.storedSha(digest))); s.setBytes(11,MessageChain.extend(head.fold(MessageChain.initial)(_.chain),delta))
       messageTime.fold(s.setNull(12,Types.VARCHAR))(time => s.setString(12,time.toString))
+      external.foreach { (files,_) => s.setObject(13,key.get); s.setString(14,files.tag) }
       s.executeUpdate()
     }
     ArchiveProjection.persistEpoch(c,id,next,snapshot,snapshot.messages.size,messageTime)
+    val finish=external.fold[() => Unit](() => ()) { (files,token) => () => {
+      val named=files.whole(c,token,prefix,file.content,from,digest.length-prefix.committedEnd,file.path,Sha256(file.sha256))
+      files.placement.installManifest(c,id,key.get,Vector(named))
+    }}
+    (lastTimestamp(snapshot.metadata,messageTime),finish)
   }
+  private[chronicle] def lastTimestamp(metadata: Metadata,messageTime: Option[Instant]): Option[Instant] =
+    messageTime.orElse(ArchiveProjection.parsedTime(metadata.endedAt)).orElse(ArchiveProjection.parsedTime(metadata.startedAt))
+
   /** Writes into `epoch` past its rows: `messages` at positions from `firstPosition`, the lines of `content` from
     * character `from` as raw segments at byte offset `offset` (`digest` continues over their bytes), the SHA-256 keys of
     * their records' `id`/`uuid` strings from record index `firstRecord`, and of each written message the fragments of its
     * text's case fold (ArchiveProjection; PostgreSQL's `lower` under pg_unicode_fast is TextFold.fold in SQL). */
-  private[chronicle] def append(c: Connection,epoch: UUID,firstPosition: Int,messages: List[Message],content: String,from: Int,offset: Long,firstRecord: Int,digest: ResumableSha256): Appended = {
+  private[chronicle] def append(c: Connection,epoch: UUID,firstPosition: Int,messages: List[Message],content: String,from: Int,offset: Long,firstRecord: Int,digest: ResumableSha256,keepRaw: Boolean = true): Appended = {
     var messageBytes=0L
     var fragmentCount=0L
     Using.resource(new Batch(c,"INSERT INTO ch_epoch_messages(epoch,position,message_id,value) VALUES(?,?,?,?::jsonb)")) { rows =>
@@ -141,14 +181,14 @@ object EpochWriter {
     }
     var records=0
     Using.resource(new Batch(c,"INSERT INTO ch_epoch_records(epoch,record_index,record_key) VALUES(?,?,?)")) { keys =>
-      Using.resource(c.prepareStatement("INSERT INTO ch_epoch_raw(epoch,byte_offset,content) VALUES(?,?,?)")) { raw =>
+      def writeRecords(raw: Option[PreparedStatement]): Unit = {
         val keyDigest=MessageDigest.getInstance("SHA-256")
         var segmentOffset=offset
         var start=from
         var end=start
         var size=0L
         def segment(): Unit = if(end>start) {
-          raw.setObject(1,epoch); raw.setLong(2,segmentOffset); raw.setString(3,content.substring(start,end)); raw.executeUpdate()
+          raw.foreach { s => s.setObject(1,epoch); s.setLong(2,segmentOffset); s.setString(3,content.substring(start,end)); s.executeUpdate() }
           segmentOffset+=size; start=end; size=0L
         }
         while(end<content.length) {
@@ -171,6 +211,8 @@ object EpochWriter {
         }
         segment()
       }
+      if(keepRaw) Using.resource(c.prepareStatement("INSERT INTO ch_epoch_raw(epoch,byte_offset,content) VALUES(?,?,?)"))(raw => writeRecords(Some(raw)))
+      else writeRecords(None)
       keys.flush()
     }
     // The written messages are read back through the key's range, not by reading the whole epoch (each S1 append and

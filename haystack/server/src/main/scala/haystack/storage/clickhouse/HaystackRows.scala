@@ -56,7 +56,9 @@ object HaystackKinds {
     * the weights. Layout 1 was these kinds without the weight rows: the storage wrote it before any server could
     * select it, so no store of it has to be carried on, and this code refuses one as it refuses any layout it does
     * not know (`migrate`), instead of failing each of its reads afterwards. */
-  val LayoutVersion = 3
+  // Layout 4 marks stores that can be collected. An older serving binary must not open one.
+  val LayoutVersion = 4
+  val BeforeCollection = 3
   /** The layout before this one, which `migrate` brings to this one: its number is raised in the unit that lays out
     * the first of the index's jobs, and the index's own layout row says when all of them are. */
   val PreviousLayout = 2
@@ -84,7 +86,7 @@ object HaystackKinds {
 
 private[clickhouse] object Keys {
   private def digest(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)).map(b => f"${b & 255}%02x").mkString
-  def revision(item: String, revision: Long): String = f"$item/$revision%010d"
+  def revision(item: String, revision: Long): String = item + "/" + "%010d".formatLocal(java.util.Locale.ROOT, revision)
   def revisions(item: String): String = item + "/"
   /** The identity of a write: the user and the token of its principal and its request id, as one unambiguous text (a
     * JSON array), digested. [[WriteRow]] keeps the three as they are and is compared with them when it is read. */

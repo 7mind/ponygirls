@@ -186,11 +186,11 @@ final class PoolWiringTest extends munit.FunSuite {
       // maxConnections 8: B 3 = a background admission of 2 + the renewal permit.
       val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(queueTimeout=1.second))
       val receipt=archive.ingest("a",Fixtures.snapshot())
-      val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+      val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
       })
-      ChronicleInjector().produceGet[RuntimeServices](module).use(services => IO.blocking {
+      PostgresTestGraph.produce[PostgresTestServices](module).use(services => IO.blocking {
         val executor=Executors.newCachedThreadPool(); val release=new CountDownLatch(1)
         try {
           latched(executor,release,2)(f => services.database.background.transaction(f))
@@ -209,9 +209,9 @@ final class PoolWiringTest extends munit.FunSuite {
       val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(maxConnections=12,statementTimeout=1.second),indexing=fixture.indexing.copy(publicationStatementTimeout=Some(1.second)))
       assertEquals((Database.publicationPermits(config.databasePool),config.indexing.publicationTimeout(config.databaseLimits)),(3,1.second))
       Using.resource(Database.service(config,IndexProfileCatalog.current(config))) { db =>
-        // The server's graph on this pool: the pass is the one that the plugin binds, whatever view it gives it.
-        val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef { make[Config].fromValue(config); make[Database].fromValue(db) })
-        ChronicleInjector().produceGet[StorageMaintenance](module).use(pass => IO.blocking {
+        // The server's graph on this pool: the pass is the one that the PostgreSQL store's module binds, whatever view it gives it.
+        val module=PostgresTestGraph.module.overriddenBy(new ModuleDef { make[Config].fromValue(config); make[Database].fromValue(db) })
+        PostgresTestGraph.produce[StorageMaintenance](module).use(pass => IO.blocking {
           val executor=Executors.newCachedThreadPool(); val release=new CountDownLatch(1)
           try {
             // Every permit of the gate is held, by transactions of the gated view; with them three of the four
@@ -239,7 +239,7 @@ final class PoolWiringTest extends munit.FunSuite {
 
   test("D9 database unavailable (a lost connection, a fenced role, a saturated admission): REST and the account plane 503 unavailable with Retry-After 5, WS error unavailable, MCP 503 in the bearer phase or tool error unavailable in 200; recovered, 200") {
     CurrentIndexDatabase.withDatabase { (fixture,_,_) =>
-      val port=Using.resource(new java.net.ServerSocket(0))(_.getLocalPort)
+      val port=TestPorts.free()
       // Two connections, one admission (a probe runtime); queue 1 s; connect 2 s: a fenced borrow waits its whole 2 s
       // budget, and the pool's login back-off sleep then in progress is at most 1.28 s (PoolSuite D4).
       val config=fixture.copy(listenPort=port,allowedOrigin=s"http://127.0.0.1:$port",
@@ -268,14 +268,14 @@ final class PoolWiringTest extends munit.FunSuite {
         val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
         def token(scope: Scope): String = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(s"pool-$scope",List(scope)))).asInstanceOf[Result.Token].result.secret.get
         val (ingest,read)=(token(Scope.Ingest),token(Scope.Read))
-        val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+        val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
           make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
           make[Database].fromValue(db)
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           // No session recheck during the test: a WS operation's own answer is observed.
           make[Http.SocketLiveness].fromValue(Http.SocketLiveness(10.seconds,60.seconds,10.seconds,60.seconds))
         })
-        ChronicleInjector().produceGet[RuntimeServices](module).use(services => (for {
+        PostgresTestGraph.produce[PostgresTestServices](module).use(services => (for {
           plane <- services.http.accountPlane
           _ <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(port).get).withHttpWebSocketApp(ws => services.http.routes(ws,plane).orNotFound).build
           client <- cats.effect.Resource.make(IO(JClient.newHttpClient()))(c => IO.blocking(c.close()))

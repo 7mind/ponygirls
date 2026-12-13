@@ -4,6 +4,10 @@
 
 Chronicle is separate from Haystack and Manure. The server is Linux-native; the collector CLI supports Linux/macOS discovery, but the managed collector daemon is currently Linux/systemd-user only. Nothing collects sessions until explicitly enabled.
 
+PostgreSQL remains the default. For a disposable simulation with a hand-written server configuration, see
+[Selecting a store](../README.md#selecting-a-store). Memory loses all process state on restart and has no Models
+view or one-shot maintenance commands. The NixOS and Home Manager modules do not render `storage`.
+
 ```bash
 nix develop .#chronicle
 nix build .#chronicle .#chronicle-collector
@@ -178,7 +182,10 @@ connection pool), each statement of 500 rows committed.
   it the previous release fails the publication of a job whose run staged a generation (its chunk ids are the staged
   ones) until the source's next revision. Generations published by this release are ordinary rows to the previous one;
   jobs too large for its estimate end `index-budget-exceeded` again there. Before an older rollback (part uploads,
-  epoch layout) run this script first, then `down-025`, then `down-024`.
+  epoch layout) run this script first, then `down-025`, then `down-024`. The offline purge in `down-024` refuses
+  before making any change if a selected source still has a live manifest incarnation. On
+  `DOWN024.result|refused-live-incarnations|sources=N`, start this release and use the owner purge for those
+  sessions. Stop the server again and repeat the rollback sequence, taking a fresh preflight plan at each step.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
@@ -1027,7 +1034,8 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   - *Memory.* A lexical search gives its own transaction at least 64 MB of `work_mem` before its first statement that
     reads the lists, whatever the role has; a session that has more keeps it, and nothing outside that transaction
     changes. A hybrid search of the operation `Search` (the MCP tool `search_sessions`, the command-line client's
-    `search`) does not take these statements: its lexical leg reads at most 10001 matching passages
+    `search`; here and below the session search of `search.index: legacy`, the default) does not take these
+    statements: its lexical leg reads at most 10001 matching passages
     (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
     indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
     the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
@@ -1415,6 +1423,9 @@ project. From this release on a row has a flag, `superseded`, and the table has 
 `ch_revision_info_project`: the first 257 characters of the project of a row's metadata
 (`left(metadata->>'project',257)`), its session and its revision, over the rows that are not marked.
 
+The searches that this section speaks of, the operations `Search` and `Facets` and the tag catalog, are those of the
+session search of `search.index: legacy` (the default).
+
 **Which statements read the flag.** Under a filter (a project, a branch, a start after or before a time, a tag) two
 relations of the search of the operations `Search` and `Facets` and of the tag catalog (the MCP tools `search_sessions`,
 `list_facets` and `search_tags`) take the row of a session's published revision only where it is not marked (`AND NOT
@@ -1499,9 +1510,11 @@ the rows that are not marked, by no key. Nothing of this section has been tried 
   has the sessions' rows in the two relations again, and the passes after it mark again whatever may be marked. Say what
   was found to whoever maintains the service: the state is one that no release was seen to reach.
 - **The index's first key, and why it is bounded.** The key is the first 257 characters of a row's project and not
-  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest asks of a project
-  only that it has an exact UTF-8 encoding, the declaration of an upload also that it has at most 4,096 bytes, and
-  PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB. With the whole text as the key, one
+  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest and the
+  declaration of an upload take a project of at most 8,192 bytes of UTF-8, and a release before that bound asked of a
+  whole ingest's project only that it has an exact UTF-8 encoding and of a declaration's at most 4,096 bytes, so a
+  stored project can be longer; and PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB.
+  With the whole text as the key, one
   row whose project is long and does not compress would stop the build of the index, and after the build every insert
   of such a row, the release before's too (`index row size … exceeds btree version 4 maximum 2704 for index
   "ch_revision_info_project"`). 257 characters are at most 1,028 bytes, so the index takes every row. They are
@@ -2256,8 +2269,9 @@ largeLanes=N`, or `claim order mode=source-id lanes=L largeLanes=N`.
   other work, so it does not stand idle; a large lane that finds one runs it for as long as its windows take, and
   the other work has the other lanes. Under `source-id` no lane is set aside: the setting bounds how many
   lanes run such a job at once.
-- **Memory, as measured** on 2026-12-11: scripted models that answer at once; a scratch archive made to production's
-  sizes of a window, with eight conversations of 518 to 1,531 windows; the claim order `waiting`; 1, 2, 3, 4 and 6
+- **Memory, as measured** on 2026-12-11, on the PostgreSQL storage: scripted models that answer at once; a scratch
+  archive made to production's sizes of a window, with eight conversations of 518 to 1,531 windows; the claim order
+  `waiting`; 1, 2, 3, 4 and 6
   large lanes; a server bounded as the production pod is (8 GiB, a heap of at most 6,553 MiB). What the server held
   after a full collection did not grow with a job's windows (0.0001 to 0.0023 MiB a window) and was at most 23.4 MiB
   with one large lane, 34.3 with two, 46.9 with three, 60.5 with four and 64.3 with six; its resident size was 67 to
@@ -3260,13 +3274,17 @@ retargeting's own statement and with a job's own read of a published decision, o
   - *The two treatments.* A job that failed with any other code than `annotation-decision-unmatched` is *re-queued*
     exactly as **Retry failed** queues it: it keeps its run, its error and its failure stage, and takes what the
     run had accepted. A job that failed `annotation-decision-unmatched` is *renewed*: it gets another run and no
-    error, and is a member of a cohort under the request's id (`ch_reindex_requests`, `ch_reindex_members`, the
-    rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A member's run takes no work
-    of another run and nothing of the publication: the annotation model is asked for every window of the session,
-    every piece is embedded again, and a whole generation is published. Where this text says of an owner's rebuild
-    what its members do (no other run's work, a root, the retirement of the earlier generations), the same is true
-    of a renewed job. The embedding parts of the run that had failed go as those of any ended run
-    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)).
+    error, and is a member of a cohort under the request's id (on the PostgreSQL storage `ch_reindex_requests` and
+    `ch_reindex_members`, the rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A
+    member's run takes no work of another run and nothing of the publication: the annotation model is asked for
+    every window of the session, every piece is embedded again, and a whole generation is published. Where this
+    text says of an owner's rebuild what its members do (no other run's work, a root, the retirement of the earlier
+    generations), the same is true of a renewed job. On the PostgreSQL storage the embedding parts of the run that
+    had failed go as those of any ended run
+    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)). The MongoDB storage, which no
+    configuration selects, has no such removal: neither its worker's retirement nor its maintenance's retirement
+    removes the embedding parts of an ended run while its source stands. The purge of a source removes them with
+    it.
   - *What ends.* Nothing of a published generation changes at the apply, while a job waits or runs, or when it
     fails. The first publication of a renewed session under the unchanged target profile and epoch, at the member's
     revision or a later one, retires every other generation of that session, once, and their exact pins then
@@ -3304,9 +3322,12 @@ retargeting's own statement and with a job's own read of a published decision, o
     is `not-found`, and the page tracks and asks nothing for it; where the page still shows an earlier mass retry's
     status, that stays, under its own request id, and is read on while it has pending sessions. The re-queued jobs
     have no status of the request:
-    they are jobs in **Activity**. In the database a request with renewed jobs is the row of `ch_reindex_requests`
-    under its owner and its id (two owners can use one id), its members are the rows of `ch_reindex_members`, and
-    the receipt of the mass retry itself is the row of `ch_mutations` under the same owner and id. The members
+    they are jobs in **Activity**. In the database of the PostgreSQL storage, which is the one a deployment runs
+    on, a request with renewed jobs is the row of `ch_reindex_requests` under its owner and its id (two owners can
+    use one id), its members are the rows of `ch_reindex_members`, and the receipt of the mass retry itself is the
+    row of `ch_mutations` under the same owner and id. (The MongoDB storage, which no configuration selects, keeps
+    the same in documents: the request in `ch_rebuilds`, its members in `ch_rebuild_members`, where a member that
+    its own job has published has `completed` true, and the receipt in `ch_mutations`.) On PostgreSQL, the members
     that their own job has published, and all members:
 
     ```sql
@@ -4089,8 +4110,9 @@ run" or "a run" without one of the two names is of an earlier run.
     ranking of the same pieces such an answer held 7.70 in the `text` space and 7.67 in the `piece` space, at the mean
     of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
     which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
-  - *A filter that leaves too few pieces for a first pass.* A first pass that returns fewer than 1,000 pieces has its
-    leg's visible set counted, up to 125,001 pieces. Where the pass has returned as many pieces as the set holds, the
+  - *A filter that leaves too few pieces for a first pass.* A first pass (here and below of the session search of
+    `search.index: legacy`, the default) that returns fewer than 1,000 pieces has its leg's visible set counted, up
+    to 125,001 pieces. Where the pass has returned as many pieces as the set holds, the
     answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 125,000 pieces, the
     statement is run again with an exact ranking of the set; where the set is larger, it is run again through the
     index under the wider budget, as for the one search of the `piece` space above. A leg that is still short after
@@ -4159,8 +4181,9 @@ run" or "a run" without one of the two names is of an earlier run.
     answered by clauses) without a required field is as described here: it is walked first and counted after a
     short pass.
     Under a required field, in a mode that is not Lexical, the operands of the archive search are counted first,
-    as a filter of `search_sessions` is; this is of the PostgreSQL store, the one that a deployment serves from
-    (the Lexical mode ranks nothing by meaning and sends no count).
+    as a filter of `search_sessions` is; this is of the PostgreSQL storage, the default (a server on the
+    in-memory store, `storage: memory`, ranks every qualifying piece and counts nothing; the Lexical mode ranks
+    nothing by meaning and sends no count).
     A required field is a top-level conjunct of the expression that holds no text (`project:x text`,
     `NOT tag:y text`, `(project:x OR project:z) text`); a field inside a group that holds a text
     (`(project:x text) OR other`) is none, and the operands of such an expression are walked first. All operands of

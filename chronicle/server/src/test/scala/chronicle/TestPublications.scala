@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.memory.{ProblemPieceLink,ProblemSourceSpan}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 

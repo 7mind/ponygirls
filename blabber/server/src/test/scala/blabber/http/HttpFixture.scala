@@ -116,7 +116,7 @@ trait Backend {
 }
 object Backend {
   /** The in-memory composition, on the routes' clock: every account's messages found. */
-  val memory: Backend = (clock, standing) => Resource.eval(IO(new MemoryBlabberStorage(clock, _ => true, standing)))
+  val memory: Backend = (clock, standing) => Resource.eval(IO(MemoryBlabberStorage.indexing(clock, _ => true, standing)))
   /** The PostgreSQL composition on an owned, migrated database, as `Main` builds it: the shared tables, the record of
     * declared ids, the caller judged from the account reads of the chat transaction's connection. `index`: the index
     * its chat transactions write. */

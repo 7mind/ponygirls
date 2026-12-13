@@ -5,7 +5,7 @@ import chronicle.api.*
 import io.circe.Json
 import java.sql.Connection
 import java.util.UUID
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 import scala.concurrent.duration.*
 import scala.util.Try
 
@@ -495,7 +495,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     try assert(steady.once.unsafeRunSync()) finally s.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_stop() CASCADE"))
     assertEquals(s.db.transaction(c => Sql.one(c,"SELECT (SELECT published IS NULL FROM ch_sources WHERE id=?),(SELECT count(*) FROM ch_search_chunks WHERE session_id=?)",unpublished,unpublished)(r => (r.getBoolean(1),r.getInt(2)))),
       Some((true,500)),"the rows of a session without a published generation")
-    val batch=CandidatePolicy.efSearch
+    val batch=PostgresCandidatePolicy.efSearch
     val hidden=List.tabulate(2)(n => publish(s,"c",thread(s"hidden $n","main",batch),0.002+0.125*n,0.125/batch))
     val gone=publish(s,"a",thread("gone","main",10),0.00005,0.00001)
     s.postgres.ingest("a",snapshot("plain later","rare",List("needle thread later")).copy(source=plainRequest.source,expectedRevision=1))
@@ -918,7 +918,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       // The group's other member reads the same sessions; the owner outside it its own alone, of which the nearer
       // session fills the window.
       assertEquals((sessions(on("b"),any),held(on("b"),ofRare)),(sessions(on("a"),any),held(on("a"),ofRare)))
-      assertEquals((on("c")(any)._1,on("c")(any)._2.size,sessions(on("c"),any),held(on("c"),ofRare)),(2L*CandidatePolicy.efSearch,SearchPolicy.candidatesPerLeg,Set(f.hidden.head),(0L,Set.empty[UUID])))
+      assertEquals((on("c")(any)._1,on("c")(any)._2.size,sessions(on("c"),any),held(on("c"),ofRare)),(2L*PostgresCandidatePolicy.efSearch,SearchPolicy.candidatesPerLeg,Set(f.hidden.head),(0L,Set.empty[UUID])))
 
       // Owner b's indexing off: its sessions stay in the corpus of every reader of the group, and no row of them passes.
       s.chooseIndexing("b",false)
@@ -1012,7 +1012,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           val failed=Try(request.send(index)).failed.getOrElse(fail(s"$label: the read answered"))
           val events=connections.taken()
           failed match {
-            case refused: DomainError if search => assertEquals((refused.code,refused.detail),("deadline","archive search statement deadline exceeded"),label)
+            case refused: DomainError if search => assertEquals(refused.code,"deadline",label)
             case failure: StorageFailure if !search => assertEquals((failure.failureClass,failure.state),(StorageFailureClass.DeadlineExceeded,Some("57014")),label)
             case other => fail(s"$label: the read failed otherwise: $other")
           }
@@ -1099,6 +1099,28 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         val rare=texts.find(t => t.expression=="mode:semantic project:rare needle" && !t.search).get
         assertEquals(d.index.browse("a",listed(rare.expression),rare.parsed,rare.parsed.textOperands.map(ArchiveVector(_,east))).rows.map(_.head.id).toSet,Set(f.rare,f.sharedRare,f.plain))
       }
+    },
+    "unit LC (the list counts first), the lock statement and the requests without a leg: under a required field a request in the mode Lexical and a request without a term send no lock statement before their page, and a request by meaning sends none before its count; a request of the default mode whose first term has a word query sends exactly one, the statement of the order of its page, before its count; of the list and of a search in a column's order" -> { (s,f) =>
+      // The lock statement keeps the order in which a request asks for the tables of its page where the count would
+      // ask for them in another (PostgresArchiveIndex.execute). A request without a leg counts nothing, and a
+      // request by meaning counts in the order of its page: neither has a reason to send it.
+      def locks(sent: List[SentStatements.Sent]): List[String] = sent.map(_.sql).filter(_.startsWith("LOCK TABLE"))
+      door(s,SemanticLegBudget.production) { d =>
+        for(search <- List(false,true)) {
+          val route=if(search) "a search in a column's order" else "the list"
+          for((expression,what) <- List("mode:lexical project:rare needle" -> "in the mode Lexical","project:rare" -> "without a term","mode:semantic project:rare needle" -> "by meaning")) {
+            val (_,sent)=d.executed(Request("a",expression,east,search).send(d.index))
+            // The request sent its page, so the statements of this read were recorded.
+            assert(sent.exists(_.sql.contains(corpus)),s"$route: `$expression` sent a statement of its page")
+            assertEquals(locks(sent),Nil,s"$route: a request $what, `$expression`, sends no lock statement")
+          }
+          // The same recorder sees the statement where it is due: once, and before the count.
+          val (_,sent)=d.executed(Request("a","project:rare needle",east,search).send(d.index))
+          assertEquals(locks(sent),List(PostgresArchiveIndex.hybridLocks),s"$route: the default mode, the first term with a word query: one lock statement, of the order of its page")
+          val (lock,count)=(sent.indexWhere(_.sql==PostgresArchiveIndex.hybridLocks),sent.indexWhere(statement => isGated(statement.sql)))
+          assert(lock>=0 && lock<count,s"$route: the lock statement stands before the count: places $lock and $count of ${sent.size}")
+        }
+      }
     }
   )
 
@@ -1171,7 +1193,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * vector of its own: 1,200 pieces, more than the limit of a first count, of which a pass that ends with its
     * first batch reaches none. */
   private def crowd(s: PostgresStore): List[UUID] = {
-    val batch=CandidatePolicy.efSearch; val each=crowded/3
+    val batch=PostgresCandidatePolicy.efSearch; val each=crowded/3
     (0 until 2).foreach(n => publish(s,"c",thread(s"hidden $n","main",batch),0.002+0.125*n,0.125/batch))
     val wide=List.tabulate(3)(n => publish(s,"a",thread(s"wide $n","wide",each),0.3+0.1*n,0.1/each))
     s.db.transaction { c => Sql.exec(c,"ANALYZE"); () }

@@ -71,6 +71,21 @@ in {
     runner = "env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-mongodb.sh";
     reports = [ "chronicle/target/test-reports" ];
   };
+  # The pair lanes exercise the frozen PostgreSQL reader and the target importer in one run.
+  chronicle-postgres-mongodb-jvm = suite {
+    name = "chronicle-postgres-mongodb-jvm";
+    source = sources.chroniclePostgresMongodbJvmTests;
+    nativeBuildInputs = [ pkgs.util-linux ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-postgres-mongodb.sh";
+    reports = [ "chronicle/target/test-reports" ];
+  };
+  chronicle-postgres-clickhouse-jvm = suite {
+    name = "chronicle-postgres-clickhouse-jvm";
+    source = sources.chroniclePostgresClickhouseJvmTests;
+    nativeBuildInputs = [ pkgs.util-linux ];
+    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-postgres-clickhouse.sh";
+    reports = [ "chronicle/target/test-reports" ];
+  };
   haystack-jvm = suite {
     name = "haystack-jvm";
     source = sources.haystackJvmTests;
@@ -86,6 +101,14 @@ in {
     source = sources.haystackClickhouseJvmTests;
     nativeBuildInputs = [ ];
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash haystack/scripts/test-clickhouse.sh";
+    reports = [ "haystack/server/target/test-reports" ];
+  };
+  # The MongoDB contract legs and transfer from PostgreSQL; the runner owns both fixtures.
+  haystack-mongodb-jvm = suite {
+    name = "haystack-mongodb-jvm";
+    source = sources.haystackMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash haystack/scripts/test-mongodb.sh";
     reports = [ "haystack/server/target/test-reports" ];
   };
   # Haystack's migration from PostgreSQL to ClickHouse (the configuration BothStoresSuites of haystackServer): the
@@ -124,7 +147,15 @@ in {
     name = "blabber-clickhouse-jvm";
     source = sources.blabberClickhouseJvmTests;
     nativeBuildInputs = [ ];
-    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash blabber/scripts/test-clickhouse.sh";
+    runner = "${withOwnedPostgres} env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash blabber/scripts/test-clickhouse.sh";
+    reports = [ "blabber/server/target/test-reports" ];
+  };
+  # Blabber's MongoDB contract legs against a replica set owned by the runner.
+  blabber-mongodb-jvm = suite {
+    name = "blabber-mongodb-jvm";
+    source = sources.blabberMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "${withOwnedPostgres} env MONGODB_BIN=${ownedMongod} bash blabber/scripts/test-mongodb.sh";
     reports = [ "blabber/server/target/test-reports" ];
   };
   # Manure's storage on ClickHouse: the ClickHouse legs of the backend's contract suites and what only that store has
@@ -134,7 +165,14 @@ in {
     name = "manure-clickhouse-jvm";
     source = sources.manureClickhouseJvmTests;
     nativeBuildInputs = [ ];
-    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse MANURE_POSIX_LIBRARY=${manurePosix.shared}/lib/libmanure_posix.so bash manure/scripts/test-clickhouse.sh";
+    runner = "${withOwnedPostgres} env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse MANURE_POSIX_LIBRARY=${manurePosix.shared}/lib/libmanure_posix.so bash manure/scripts/test-clickhouse.sh";
+    reports = [ "manure/backend/target/test-reports" ];
+  };
+  manure-mongodb-jvm = suite {
+    name = "manure-mongodb-jvm";
+    source = sources.manureMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "${withOwnedPostgres} env MONGODB_BIN=${ownedMongod} MANURE_POSIX_LIBRARY=${manurePosix.shared}/lib/libmanure_posix.so bash manure/scripts/test-mongodb.sh";
     reports = [ "manure/backend/target/test-reports" ];
   };
   shared-jvm = suite {
@@ -154,6 +192,14 @@ in {
     nativeBuildInputs = [ ];
     runner = "env MONGODB_BIN=${ownedMongod} bash shared/mongodb-runtime/scripts/test-mongodb.sh";
     reports = [ "shared/mongodb-runtime/target/test-reports" ];
+  };
+  # The account contracts and PostgreSQL-to-MongoDB transfer against fixtures this lane owns.
+  service-auth-mongodb-jvm = suite {
+    name = "service-auth-mongodb-jvm";
+    source = sources.serviceAuthMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash shared/service-auth-mongodb/scripts/test-mongodb.sh";
+    reports = [ "shared/service-auth-mongodb/target/test-reports" ];
   };
   # The retrieval index on the MongoDB runtime: the contract suites of the index on MongoDB and what only that store
   # has, against a MongoDB server the runner owns, started as mongodb-runtime-jvm starts its own.

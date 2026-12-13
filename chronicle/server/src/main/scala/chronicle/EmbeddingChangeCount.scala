@@ -274,14 +274,6 @@ object EmbeddingChangeCount {
   val readOnly = "a unit of the count before a change of the embedding space is a read-only transaction at REPEATABLE READ"
   /** The refusal of a database below migration 033, in the words of the reseed of the claim order (ClaimOrderSeed). */
   val migrationRequired = "migration 033 is not applied; start this release (or run migrate) first"
-  /** The candidates of the command's arguments: each a profile id of 64 lower-case hexadecimal digits, and none
-    * given twice; `invalid` otherwise. Nothing is read to tell: the command judges its arguments before it reads
-    * its configuration or the database. */
-  def candidates(arguments: List[String]): List[String] = {
-    Check(arguments.forall(_.matches("[0-9a-f]{64}")),"invalid","a candidate is a profile id of 64 lower-case hexadecimal digits")
-    Check(arguments.distinct.size==arguments.size,"invalid","a candidate is given once")
-    arguments
-  }
   /** The command's admission of a large message's decode: at once, inside the unit. */
   private val admitted=new LargeDecodes { def apply[A](decode: => A): A = decode }
   /** The profile that the counted change moves owners to, by its four values, the descriptor as its JSON text;

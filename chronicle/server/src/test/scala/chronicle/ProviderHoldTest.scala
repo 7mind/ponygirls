@@ -519,7 +519,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     val row=s.store.queueRow(id); assert(row.bulk.contains(false) && row.waitingSince.exists(_.isAfter(since)),row.toString)
     assert(s.claim(s.worker())); assertEquals(s.row(id).state,"Complete")
   }}
-  on(worked++List(StorePart.Accounts)*)("Retry: \"retry failed\" retries a job Failed with a provider code and leaves a held job held") { scenario() { s =>
+  on(worked++List(StorePart.Accounts,StorePart.BulkRetry)*)("Retry: \"retry failed\" retries a job Failed with a provider code and leaves a held job held") { scenario() { s =>
     s.stub.chat=_ => 429
     val held=s.ingest("a"); assert(s.claim(s.worker())); val lease=s.store.job(held).until
     // The owner's other job at its last attempt, failed with a provider code through the port: its claims pass the held job by.

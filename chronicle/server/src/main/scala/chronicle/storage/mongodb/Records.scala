@@ -45,10 +45,11 @@ private[mongodb] object Records {
           ()
       }
     }
-  /** A record of the claim's attempt with `code` that committed although its caller did not learn so: the job still
+  /** A record of the claim's attempt with `code` that committed although its caller did not learn so: the source
+    * is still live and the job still
     * stands under the claim's fence and run as the record left it, held (`held`: its count of failures and the
     * hold's end) or Failed (`failed`: its count), so the record is answered, not written again. */
-  private def recorded[A](standing: Standing, code: String)(held: (Int, Instant) => A, failed: Int => A): Option[A] = standing.standing.filter(_.error.contains(code)).flatMap { job =>
+  private def recorded[A](standing: Standing, code: String)(held: (Int, Instant) => A, failed: Int => A): Option[A] = standing.head.flatMap(_ => standing.standing.filter(_.error.contains(code))).flatMap { job =>
     (job.state, job.until) match {
       case (JobState.Queued, Some(end)) => Some(held(job.consecutive, end))
       case (JobState.Failed, _) => Some(failed(job.consecutive))

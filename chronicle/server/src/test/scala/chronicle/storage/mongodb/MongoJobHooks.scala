@@ -1,7 +1,8 @@
 package chronicle.storage.mongodb
 
-import chronicle.{IndexingStage, JobRecord, QueueRow, QueueSnapshot, StorePart}
+import chronicle.{DomainError, IndexingStage, JobRecord, QueueRow, QueueSnapshot, StorePart}
 import java.util.UUID
+import chronicle.api.UploadPhase
 import ponygirls.mongodb.{Query, ReadUnit}
 import scala.concurrent.duration.FiniteDuration
 
@@ -43,6 +44,12 @@ trait MongoJobHooks extends MongoCheckpointHooks {
   /** The server's clock runs on by itself and cannot be moved: every stored end of a lease or a hold moves back by
     * `duration` instead, as on PostgreSQL, in one unit. No key of an index holds such an end. */
   def advance(duration: FiniteDuration): Unit = storage.writing { unit =>
+    UploadRows.attempts.in(unit).all(Query.all).foreach { row =>
+      val id = UUID.fromString(row.getString("_id").getValue)
+      val a = UploadRows.get(unit, id).getOrElse(throw DomainError("test", "no such upload attempt"))
+      UploadRows.put(unit, a.copy(expires = if (a.phase == UploadPhase.Open) a.expires.minusNanos(duration.toNanos) else a.expires,
+        ended = a.ended.map(_.minusNanos(duration.toNanos))))
+    }
     JobDocs.read(unit, Query.all).filter(_.until.nonEmpty).foreach(job => JobDocs.put(unit, job.copy(until = job.until.map(_.minusNanos(duration.toNanos)))))
   }
 }

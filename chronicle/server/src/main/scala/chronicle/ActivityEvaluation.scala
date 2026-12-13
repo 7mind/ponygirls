@@ -15,6 +15,7 @@ private[chronicle] abstract class ActivityEvaluation(clock: Clock) extends Activ
   protected enum Value { case Text(value: String); case Number(value: BigDecimal) }
   /** The owner's rows at `now`; `unauthorized` unless the owner exists and is enabled. */
   protected def rows(owner: String,now: Instant): ActivityRows
+  protected def evaluateRows[A](owner: String, now: Instant)(evaluate: ActivityRows => A): A = evaluate(rows(owner, now))
   /** The collector a head's namespace maps to (`heads` of ActivityMetadataCorpus): the longest of the owner's reported
     * collectors that is the namespace or a prefix of it at a '/', else the namespace itself. */
   protected def collector(namespace: String,reports: List[(CollectorProgressUpdate,Instant)]): String =
@@ -153,20 +154,23 @@ private[chronicle] abstract class ActivityEvaluation(clock: Clock) extends Activ
     ActivityCursor.page(q.limit)
     val expression=ActivityExpression.collectors(q.expression); val order=collectorOrder(q.sort)
     val after=ActivityCursor.collector(q,user.id,order)
-    val now=clock.instant(); val read=rows(user.id,now); val heads=read.heads; val jobs=read.jobs; val reports=read.reports
-    val current=jobs.filter(_.classification==ActivityJobClass.Current); val historical=jobs.filterNot(_.classification==ActivityJobClass.Current)
-    val names=(heads.map(_._2)++reports.map(_._1.collectorId)).distinct
-    val collectors=names.map { name =>
-      val ownHeads=heads.filter(_._2==name); val ownJobs=jobs.filter(_.collectorId==name)
-      ActivityCollector(name,reports.find(_._1.collectorId==name).map((value,received) => CollectorStatus(value,received.toString,now.isAfter(received.plusSeconds(CollectorProgress.staleSeconds)))),ownHeads.size.toLong,ownHeads.count(h => !current.exists(_.job.sessionId==h._1)).toLong,counts(ownJobs.filter(_.classification==ActivityJobClass.Current)),counts(ownJobs.filterNot(_.classification==ActivityJobClass.Current)))
-    }.filter(c => expression.evaluate(value => collectorText(c,value),p => collectorPredicate(c,p))).sortWith { (a,b) =>
-      val compared=compare(collectorKey(a,q.sort),collectorKey(b,q.sort),q.direction)
-      compared<0 || (compared==0 && compareText(a.collectorId,b.collectorId)<0)
+    val now = clock.instant()
+    evaluateRows(user.id, now) { read =>
+      val heads=read.heads; val jobs=read.jobs; val reports=read.reports
+      val current=jobs.filter(_.classification==ActivityJobClass.Current); val historical=jobs.filterNot(_.classification==ActivityJobClass.Current)
+      val names=(heads.map(_._2)++reports.map(_._1.collectorId)).distinct
+      val collectors=names.map { name =>
+        val ownHeads=heads.filter(_._2==name); val ownJobs=jobs.filter(_.collectorId==name)
+        ActivityCollector(name,reports.find(_._1.collectorId==name).map((value,received) => CollectorStatus(value,received.toString,now.isAfter(received.plusSeconds(CollectorProgress.staleSeconds)))),ownHeads.size.toLong,ownHeads.count(h => !current.exists(_.job.sessionId==h._1)).toLong,counts(ownJobs.filter(_.classification==ActivityJobClass.Current)),counts(ownJobs.filterNot(_.classification==ActivityJobClass.Current)))
+      }.filter(c => expression.evaluate(value => collectorText(c,value),p => collectorPredicate(c,p))).sortWith { (a,b) =>
+        val compared=compare(collectorKey(a,q.sort),collectorKey(b,q.sort),q.direction)
+        compared<0 || (compared==0 && compareText(a.collectorId,b.collectorId)<0)
+      }
+      val remaining=collectors.filter(c => after.forall { p => val compared=compare(collectorKey(c,q.sort),position(p,order.kind),q.direction); compared>0 || (compared==0 && compareText(c.collectorId,p.id)>0) })
+      val selected=remaining.take(q.limit)
+      val next=if(remaining.size>q.limit) Some(ActivityCursor.encodeCollector(q,user.id,order,ActivityPosition(wire(collectorKey(selected.last,q.sort)),selected.last.collectorId))) else None
+      ActivityResult(now.toString,user,heads.size.toLong,heads.count(h => !current.exists(_.job.sessionId==h._1)).toLong,counts(current),counts(historical),selected,collectors.size.toLong,names.size.toLong,next)
     }
-    val remaining=collectors.filter(c => after.forall { p => val compared=compare(collectorKey(c,q.sort),position(p,order.kind),q.direction); compared>0 || (compared==0 && compareText(c.collectorId,p.id)>0) })
-    val selected=remaining.take(q.limit)
-    val next=if(remaining.size>q.limit) Some(ActivityCursor.encodeCollector(q,user.id,order,ActivityPosition(wire(collectorKey(selected.last,q.sort)),selected.last.collectorId))) else None
-    ActivityResult(now.toString,user,heads.size.toLong,heads.count(h => !current.exists(_.job.sessionId==h._1)).toLong,counts(current),counts(historical),selected,collectors.size.toLong,names.size.toLong,next)
   }
   /** A job query's checks before its owner is read (PostgresActivity.jobs, claimOrderJobs): its bounds, its collector and
     * its expression. */
@@ -177,7 +181,7 @@ private[chronicle] abstract class ActivityEvaluation(clock: Clock) extends Activ
   // As PostgresActivity.jobs: the owner is read (its authority) before the cursor is.
   def jobs(owner: String,q: ActivityJobsQuery): ActivityJobsResult = {
     val expression=parsed(q); val now=clock.instant()
-    jobPage(owner,q,expression,now,rows(owner,now).jobs,None,None)
+    evaluateRows(owner, now)(read => jobPage(owner,q,expression,now,read.jobs,None,None))
   }
   /** One page of `all`, the owner's jobs as the job list shows them at `now` (PostgresActivity.jobPage): those of the
     * query's scope, collector and expression, in the query's sort with ascending job-id ties, after the query's cursor.

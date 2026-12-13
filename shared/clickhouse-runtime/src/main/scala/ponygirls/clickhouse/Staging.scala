@@ -7,6 +7,8 @@ import scala.concurrent.duration.*
 /** A value of a staged row, for the column at the same position in its table. */
 enum StagedValue {
   case Text(value: String)
+  case Texts(value: scala.collection.immutable.Vector[String])
+  case Wholes(value: scala.collection.immutable.Vector[Long])
   case Vector(value: scala.collection.immutable.Vector[Float])
 }
 
@@ -102,11 +104,11 @@ object Stage {
     * bytes as their clocks do. */
   private[clickhouse] def id(opened: Long, unique: String): String = {
     require(opened >= 0 && opened <= Rows.Forever, "a stage is opened at a supported instant")
-    f"$opened%013d-$unique"
+    "%013d".formatLocal(java.util.Locale.ROOT, opened) + "-" + unique
   }
   /** The text that every id of a stage whose stamp is before `instant`, and no id of one stamped at it or later, is
     * below. */
-  private[clickhouse] def before(instant: Long): String = f"${instant.max(0L).min(Rows.Forever)}%013d-"
+  private[clickhouse] def before(instant: Long): String = "%013d-".formatLocal(java.util.Locale.ROOT, instant.max(0L).min(Rows.Forever))
   /** Where the first `-` of an id with a clock is: an id an engine made before stages had clocks (a UUID) has it
     * elsewhere, and a pass leaves the rows of such a stage alone. */
   private[clickhouse] val ClockDash = 14
@@ -117,6 +119,10 @@ object Stage {
     val values = stage.table.columns.zip(row.values).map {
       case (StagedColumn.Text(name), StagedValue.Text(value)) => Rows.requireText(value); name -> Json.fromString(value)
       case (StagedColumn.SearchableText(name), StagedValue.Text(value)) => Rows.requireText(value); name -> Json.fromString(value)
+      case (StagedColumn.Texts(name, _), StagedValue.Texts(values)) =>
+        values.foreach(Rows.requireText); name -> Json.fromValues(values.map(Json.fromString))
+      case (StagedColumn.Wholes(name), StagedValue.Wholes(values)) =>
+        require(values.forall(_ >= 0), "negative value of an unsigned column"); name -> Json.fromValues(values.map(Json.fromLong))
       case (StagedColumn.Vector(name, dimension), StagedValue.Vector(value)) =>
         require(value.size == dimension, "a vector has the column's dimension")
         name -> Json.fromValues(value.map(item => Json.fromFloat(item).getOrElse(throw new IllegalArgumentException("a vector holds finite numbers"))))

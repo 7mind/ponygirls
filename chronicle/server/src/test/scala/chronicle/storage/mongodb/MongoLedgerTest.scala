@@ -39,13 +39,16 @@ final class MongoLedgerTest extends MongoCheckpointCases {
     case other => fail(s"a reservation was to be made: $other")
   }
 
-  test("the collections of the ledger and of accepted work are the catalogue's: the ledger, the windows, the values and the lists of what ended jobs left with no index beside the key's, and the accepted work with the index of content hashes, by content hash, source and key") { MongoFixture { fixture =>
+  test("the collections of the ledger and of accepted work are the catalogue's: the ledger, the windows, the values and the lists of what ended jobs left with no index beside the key's, and the accepted work retains lookup by content hash, source and key alongside the retirement indexes") { MongoFixture { fixture =>
     started(fixture)
-    assertEquals(CheckpointPorts.collections.map(_.name), Vector("ch_ledger", "ch_windows", "ch_work", "ch_values", "ch_window_leftovers"))
+    assertEquals(CheckpointPorts.collections.map(_.name), Vector("ch_ledger", "ch_windows", "ch_work", "ch_values", "ch_window_leftovers", "ch_ended_windows"))
     assert(CheckpointPorts.collections.forall(collection => Catalogue.all.contains(collection) && JobPorts.collections.contains(collection)))
-    assertEquals(List("ch_ledger", "ch_windows", "ch_values", "ch_window_leftovers").map(fixture.indexes), List.fill(4)(Set.empty[(String, BsonDocument, Boolean)]))
-    assertEquals(fixture.indexes("ch_work"), Set(("content", Doc("content" -> Doc.int(1), "source" -> Doc.int(1), "_id" -> Doc.int(1)), false)))
-    assertEquals(CheckpointPorts.collections.map(_.entries), Vector(1, 1, 2, 1, 1))
+    assertEquals(List("ch_ledger", "ch_windows", "ch_values", "ch_window_leftovers", "ch_ended_windows").map(fixture.indexes), List.fill(5)(Set.empty[(String, BsonDocument, Boolean)]))
+    val content = ("content", Doc("content" -> Doc.int(1), "source" -> Doc.int(1), "_id" -> Doc.int(1)), false)
+    val retirement = Set(Work.EmbeddingOwn, Work.NamedKey).map(index => (index.name, index.keys.toBsonDocument, index.unique))
+    val installed = fixture.indexes("ch_work")
+    assertEquals(installed, retirement + content)
+    assertEquals(CheckpointPorts.collections.map(_.entries), Vector(1, 1, 1 + installed.size, 1, 1, 1))
   }}
 
   test("a ledger's document holds one authorization under <job>/<run>/<budget epoch>/<window>/<attempt>, each value with the type the layout names and what it lacks as null: as it was reserved, with a rejection's reason, with a kept answer's hash and chain, and with the kept answers before its acceptance; read back it is the authorization") { MongoFixture { fixture =>
@@ -111,8 +114,10 @@ final class MongoLedgerTest extends MongoCheckpointCases {
 
     val whole = StoredWindow(job, run, 2L, 7, Some(KeptPartial(profile, "content", "input", 4, 8, 6, 2, Vector(2, 6), chain, "annotation-partial-v1", "hash", 3)), Some(chain))
     val window = Windows.document(whole)
-    assertEquals((Windows.window(window), Windows.window(Windows.document(whole.copy(partial = None, active = None)))), (whole, whole.copy(partial = None, active = None)))
-    List("window", "active", "partial").foreach(field => unreadable(Windows.window(changed(window)(_.remove(field)))))
+    val cleared = whole.copy(partial = None, marker = ChainMarker.Cleared)
+    assertEquals((Windows.window(window), Windows.window(Windows.document(cleared))), (whole, cleared))
+    List("window", "partial").foreach(field => unreadable(Windows.window(changed(window)(_.remove(field)))))
+    unreadable(Windows.window(changed(Windows.document(cleared))(_.remove("active"))))
     List("profile", "content", "input", "chain", "format", "keptHash", "attempt", "fragments", "covered", "continuations", "stops", "chunks")
       .foreach(field => unreadable(Windows.window(changed(window)(_.getDocument("partial").remove(field)))))
     List[BsonDocument => Any](_.put("window", Doc.int(8)), _.put("active", Doc.text("no id")), _.put("partial", Doc.text("kept")), _.getDocument("partial").put("stops", Doc.array(List(Doc.long(2L)))),

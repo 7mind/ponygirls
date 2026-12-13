@@ -36,7 +36,7 @@ final class WideAudienceAuditSuite extends FunSuite:
     _ <- IO { assertEquals(config.embedding,None); assertEquals(s.search.modes,List(wire.SearchMode.Lexical)) }
     worked <- s.worker.once()
     _ <- IO(assertEquals(worked,false))
-    _ <- s.database.transaction { c =>
+    _ <- s.postgresDiagnostics.get.database.transaction { c =>
       val restricted=Jdbc.rows(c,"SELECT NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls AND current_user<>(SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()) FROM pg_roles WHERE rolname=current_user")(_.getBoolean(1)).head
       assert(restricted,"runtime must not be administrator or database owner")
       val modelRows=Jdbc.rows(c,"SELECT (SELECT count(*) FROM pony_retrieval_jobs)+(SELECT count(*) FROM pony_retrieval_accepted)+(SELECT count(*) FROM pony_retrieval_generations)+(SELECT count(*) FROM pony_retrieval_chunks)")(_.getLong(1)).head
@@ -46,7 +46,7 @@ final class WideAudienceAuditSuite extends FunSuite:
   private def publish(s: RuntimeServices,identity: Identity): IO[Artifact] = for
     initialized <- s.artifacts.init(identity,InitUpload("audienceprobe",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
     result <- s.artifacts.finish(identity,initialized.artifact.id).attempt
-    state <- s.database.transaction(c => Jdbc.rows(c,"SELECT state FROM manure.artifacts WHERE id=?",Exact.utf8(initialized.artifact.id))(r => Exact.string(r.getBytes(1))).head)
+    state <- s.postgresDiagnostics.get.database.transaction(c => Jdbc.rows(c,"SELECT state FROM manure.artifacts WHERE id=?",Exact.utf8(initialized.artifact.id))(r => Exact.string(r.getBytes(1))).head)
     _ <- IO(println("WIDE_AUDIENCE_PUBLICATION "+status(result)+" persistedState="+state))
     ready <- IO.fromEither(result)
     _ <- IO(assertEquals(ready.state,UploadState.Ready))
@@ -68,13 +68,13 @@ final class WideAudienceAuditSuite extends FunSuite:
       val expected=Exact.utf8(CurrentWire.encode(wire.Artifact.codecJson,s.projection.snapshot(a)).noSpaces)
       assert(java.util.Arrays.equals(actual,expected),"public pinned snapshot bytes changed")
     }
-    _ <- s.database.transaction { c =>
+    _ <- s.postgresDiagnostics.get.database.transaction { c =>
       val raw=Jdbc.rows(c,"SELECT created_by_user FROM manure.artifacts WHERE id=?",Exact.utf8(a.id))(_.getBytes(1)).head
       assert(java.util.Arrays.equals(raw,Exact.utf8(a.createdByUser)),"raw UTF-8 creator bytes changed")
     }
   yield ()
   private case class Snapshot(heads: Vector[Vector[String]],pinned: Vector[(Vector[Byte],Vector[Byte])])
-  private def snapshot(s: RuntimeServices): IO[Snapshot] = s.database.transaction { c =>
+  private def snapshot(s: RuntimeServices): IO[Snapshot] = s.postgresDiagnostics.get.database.transaction { c =>
     val heads=Jdbc.rows(c,"SELECT version,input_digest,target_profile,epoch::text,head_generation,coalesce(published,'') FROM pony_retrieval_sources ORDER BY namespace,id")(r => (1 to 6).map(r.getString).toVector)
     val pinned=Jdbc.rows(c,"SELECT version,metadata FROM manure.search_versions ORDER BY artifact_id,version")(r => (r.getBytes(1).toVector,r.getBytes(2).toVector))
     Snapshot(heads,pinned)
@@ -127,7 +127,7 @@ final class WideAudienceAuditSuite extends FunSuite:
           before <- snapshot(s)
           // Owned historical fixture: legacy audience used Base64(raw UTF-8).
           // Only ACL rows change; never edit source/version/vector/snapshot bytes.
-          _ <- s.database.transaction { c =>
+          _ <- s.postgresDiagnostics.get.database.transaction { c =>
             Jdbc.exec(c,"DELETE FROM pony_retrieval_audience WHERE namespace=? AND source_id=?",encoded("manure"),encoded(ready.id))
             normal.users.foreach(u => Jdbc.exec(c,"INSERT INTO pony_retrieval_audience VALUES(?,?,?)",encoded("manure"),encoded(ready.id),encoded(u.id)))
           }
@@ -139,7 +139,7 @@ final class WideAudienceAuditSuite extends FunSuite:
           // manager's query. No publication/mutation may repair ACLs for it.
           _ <- visible(s,config,wideIdentity,saved._1)
           _ <- visible(s,config,identity,saved._1)
-          audience <- s.database.transaction(c => Jdbc.rows(c,"SELECT principal FROM pony_retrieval_audience WHERE namespace=? AND source_id=?",encoded("manure"),encoded(saved._1.id))(_.getString(1)))
+          audience <- s.postgresDiagnostics.get.database.transaction(c => Jdbc.rows(c,"SELECT principal FROM pony_retrieval_audience WHERE namespace=? AND source_id=?",encoded("manure"),encoded(saved._1.id))(_.getString(1)))
           _ <- IO(assertEquals(audience,Vector(encoded(ManagementSearchPrincipal.all.value)))) // Backfill replaced the per-user legacy rows with the constant audience.
           after <- snapshot(s)
           _ <- IO(assert(after==saved._2,"startup ACL backfill changed source version/generation or pinned metadata bytes"))

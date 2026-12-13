@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import ponygirls.retrieval.postgres.{PostgresRetrieval, SemanticScan}
 import ponygirls.runtime.JdbcFailure
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
@@ -59,7 +59,9 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
         interrupted = (c: Connection) => {
           val reads = index.reads(c)
           new RetrievalReads {
-            export reads.{accepted, requireCurrent, visible, outstanding}
+            export reads.{accepted, requireCurrent, visible, outstanding, values, facets}
+            def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = throw new AssertionError("unexpected rank")
+            def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = throw new AssertionError("unexpected membership")
             def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
               val page = reads.search(query, vector)
               if (searches.incrementAndGet() == 1)
@@ -142,6 +144,12 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
   // here are those of the approximate path as the library sends it, so that the first sending is compared with one
   // it must differ from. Nothing of what the second read returned is asserted. Each read is one page of the index:
   // the bounds are production's, and five records are fewer than a page.
+  // The two sendings are also compared in what they send through the index's chunks, which is every statement that
+  // names their table (the index's rule gate names it in each statement of the index, the reads after a page
+  // too): beside its path the control sends what the first sending sends beside its one ranked page, statement for
+  // statement, each taken once. For a find that is nothing; for a retrieve it is the read of each hit after the page.
+  // The retrieve's control is therefore the index's part of `HaystackRetrieval.search`, asked of the adaptive index
+  // in one unit of work: its query, then that read for each hit of the storage's page.
   check("X3: a find and a retrieve by meaning through the storage read the index's chunks by one ranked page each: no count chooses a scan, and no setting and no statement is of the vector index") {
     val indexing = IndexingPolicy.defaults
     val asking = new EmbeddingClient {
@@ -156,28 +164,34 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
       /** `read`, with the statements prepared from its beginning to its end. */
       def sent[A](read: IO[A]): IO[(A, Vector[String])] = IO(recorder.statements.clear()) *> read.map(_ -> recorder.statements.asScala.toVector)
       val adaptive = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(0))
-      val below = adaptive.units(new RetrievalTransactions {
-        def transaction[A](run: Connection => A): IO[A] = store.sql(run)
-      })
+      /** Those of `statements` that name the table of the index's chunks. */
+      def chunks(statements: Vector[String]): Vector[String] = statements.filter(_.contains("pony_retrieval_chunks"))
       for {
         storage <- loaded(store, tagged)
         retrieval = new HaystackRetrieval(policy, profile, storage.index, storage.background, Some(asking), 4)
-        control = new HaystackRetrieval(policy, profile, below, below, Some(asking), 4)
         found <- finds.traverse(asked => sent(storage.items.find(asked)))
         retrieved <- modes.traverse(mode => sent(retrieval.search("deploy", mode, None, false, 0, 10)))
         foundOverTheIndex <- finds.traverse(asked => sent(atOneState(store)(c => PostgresFind.find(c, asked, Some(adaptive.reads(c)), Some(indexing)))))
-        retrievedOverTheIndex <- modes.traverse(mode => sent(control.search("deploy", mode, None, false, 0, 10)))
+        now <- IO.realTimeInstant
+        retrievedOverTheIndex <- modes.zip(retrieved).traverse { case (mode, (page, _)) =>
+          val query = RetrievalQuery(Principals.one("authenticated"), "deploy", mode, Vector.empty, false, 0, 10, EpochSeconds.fromInstant(now))
+          sent(store.sql { c => val view = adaptive.reads(c); (view.search(query, Some(Rollback)), page.hits.map(view.visible(query, _))) })
+        }
       } yield {
         assertEquals(found.map((page, _) => scored(page)), Vector(five.zipWithIndex.map((key, index) => key -> sum(index + 1)), five.zipWithIndex.map((key, index) => key -> sum(1, index + 1))))
         assertEquals(retrieved.map((page, _) => page.total), Vector(5L, 5L))
         // Semantic: nearest first. Hybrid: the five titles hold the word alike, so the order of the five is the index's own.
         assertEquals(retrieved(0)._1.hits.map(_.id), five.toList)
         assertEquals(retrieved(1)._1.hits.map(_.id).sorted, five.sorted.toList)
-        for (statements <- found.map(_._2) ++ retrieved.map(_._2)) {
+        val overTheIndex = foundOverTheIndex.map(_._2) ++ retrievedOverTheIndex.map(_._2)
+        for (statements <- overTheIndex) assertEquals(approximate(statements), walked, "the control: the adaptive scan above its bound")
+        for ((statements, control) <- (found.map(_._2) ++ retrieved.map(_._2)).zip(overTheIndex)) {
           assertEquals(approximate(statements), Vector.empty, "the statements of the index's approximate path")
-          assertEquals(statements.count(_.contains("pony_retrieval_chunks")), 1, "the statements that read the index's chunks: the ranked page")
+          val beside = chunks(control).filter(sql => approximate(Vector(sql)).isEmpty)
+          val (shared, own) = chunks(statements).partition(beside.contains)
+          assertEquals(own.size, 1, "the statements through the index's chunks that the control does not send beside its path: a read by meaning sends one ranked page")
+          assertEquals(shared.toSet, beside.toSet, "the statements through the index's chunks beside the ranked page: those the control sends beside its path")
         }
-        for (statements <- foundOverTheIndex.map(_._2) ++ retrievedOverTheIndex.map(_._2)) assertEquals(approximate(statements), walked, "the control: the adaptive scan above its bound")
       }
     })
   }
@@ -186,9 +200,13 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
       private def called: Nothing = throw new AssertionError("the index was called")
       def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = called
       def requireCurrent(claim: WorkClaim): Unit = called
+      def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = throw new AssertionError("unexpected rank")
+      def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = throw new AssertionError("unexpected membership")
       def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = called
       def visible(query: RetrievalQuery, id: String): Boolean = called
       def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = called
+      def values(query: ValuesQuery): List[ValueCount] = called
+      def facets(query: FacetsQuery): List[FacetValueCount] = called
       def outstanding(sources: Seq[SourceProjection]): Outstanding = called
     }
     val asked = Vector("type:fact", "", "mode:semantic type:fact", "mode:lexical deploy").map(input(_, evidence = true))

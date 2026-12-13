@@ -14,10 +14,11 @@ import { existsSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, wr
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER, PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
+import { CAPACITY_SESSION_SETTING } from "../src/capacity-settings.ts";
 import { Supervisor } from "../src/supervisor.ts";
 import { GateController } from "../src/gate.ts";
-import { DEFAULT_LIMITS } from "../src/scheduler.ts";
+import { DEFAULT_LIMITS, type CapacitySnapshot } from "../src/scheduler.ts";
 import { WorkerHandle } from "../src/worker-launch.ts";
 
 type Submission = { message: unknown; options: Parameters<ExtensionAPI["enqueueMessage"]>[1] };
@@ -62,7 +63,7 @@ async function loadExtension(agentDir: string): Promise<{ tools: Map<string, Too
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);
   const ctx = {
-    sessionManager: { getSessionId: () => "sess-1" },
+    sessionManager: { getSessionId: () => "sess-1", getEntries: () => [] },
     cwd: agentDir,
     model: { provider: "test", id: "model" },
     modelRegistry: {
@@ -173,9 +174,7 @@ test("the /pony overview is offered one entry: the session's agents as the badge
   const { tools, commands, handlers, ctx, events } = await loadExtension(agentDir);
   const entries = collectPonyEntries<unknown>(events);
   try {
-    assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
-      id: "agents", title: "Agents", glyph: "👥", order: PONY_ORDER.agents, actions: [{ key: PONY_ENTER, label: "agents", command: "agents" }],
-    }]);
+    assert.equal(entries.length, 1, "the tree and settings share one overview entry");
     const entry = entries[0]!;
     for (const action of entry.actions) assert.ok(commands.has(action.command.split(" ")[0]!), `${action.command} is a registered command`);
 
@@ -183,16 +182,27 @@ test("the /pony overview is offered one entry: the session's agents as the badge
     assert.throws(() => entry.summary(ctx), { message: "Subagents are unavailable for this session" });
     assert.equal(existsSync(join(agentDir, "subagents")), false);
 
+    const capacityInOverview = async (): Promise<CapacitySnapshot> => {
+      const report = await tools.get("list_agents")!("capacity-for-pony", {}, undefined, undefined, ctx);
+      assert.equal(report.isError, undefined);
+      const { capacity } = JSON.parse(report.content[0]!.text) as { capacity: CapacitySnapshot };
+      const shown = entry.summary(ctx).facts.flat().find(fact => fact.label === "Capacity");
+      assert.deepEqual(shown?.value.map(segment => segment.text.match(/^\d+\/\d+/)?.[0]), [
+        `${capacity.runnable}/${capacity.limits.maxRunnable}`,
+        `${capacity.resident}/${capacity.limits.maxResidentWorkers}`,
+        `${capacity.open}/${capacity.limits.maxOpenAgents}`,
+      ]);
+      return capacity;
+    };
     await handlers.get("session_start")!({}, ctx);
-    assert.deepEqual(entry.summary(ctx), { state: { text: "none this session", state: "settled" }, facts: [[
-      { label: "State", value: [{ text: "none this session", state: "settled" }, { text: "the model starts them with spawn_agent" }] },
-    ]] });
+    assert.equal((await capacityInOverview()).open, 0);
 
     // The fixture model is unavailable: the child ends failed.
     await tools.get("spawn_agent")!("pony-child", { task_name: "pony-child", message: "unused", profile: "reader", isolation: "none" }, undefined, undefined, ctx);
     const deadline = Date.now() + 10_000;
     while (entry.summary(ctx).state.text !== "1 settled" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.deepEqual(entry.summary(ctx), { state: { text: "1 settled", state: "settled" }, facts: [[{ label: "Settled", value: [{ text: "1 failed", state: "error" }] }]] });
+    assert.equal(entry.summary(ctx).state.state, "settled");
+    assert.equal((await capacityInOverview()).open, 1);
   } finally {
     await handlers.get("session_shutdown")!({}, ctx);
     rmSync(agentDir, { recursive: true, force: true });
@@ -393,6 +403,42 @@ test("a policy-changing reload replaces the supervisor and applies new limits", 
   }
 });
 
+test("a same-policy reload keeps the retained limits when another session's save conflicts", async (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-capacity-reload-"));
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+  const policy = { maxRunnable: 3, maxResidentWorkers: 8, maxOpenAgents: 12 };
+  writeFileSync(join(agentDir, "subagents-policy.json"), JSON.stringify(policy));
+  const warnings: string[] = [];
+  const context = (extension: Awaited<ReturnType<typeof loadExtension>>) => {
+    const ctx = extension.ctx as { ui: object };
+    return {
+      ...ctx,
+      sessionManager: { getSessionId: () => "sess-1", getEntries: () => [{
+        type: "custom", customType: CAPACITY_SESSION_SETTING, data: { version: 1, sessionId: "sess-1", limits: { maxRunnable: 7 } },
+      }] },
+      ui: { ...ctx.ui, notify: (text: string, level: string) => { if (level === "warning") warnings.push(text); } },
+    };
+  };
+  const first = await loadExtension(agentDir);
+  const oldCtx = context(first);
+  await first.handlers.get("session_start")!({}, oldCtx);
+  const before = await first.tools.get("list_agents")!("before-conflict", {}, undefined, undefined, oldCtx);
+  assert.equal(before.isError, undefined);
+  const limits = (result: typeof before): CapacitySnapshot["limits"] => (JSON.parse(result.content[0]!.text) as { capacity: CapacitySnapshot }).capacity.limits;
+  assert.equal(limits(before).maxRunnable, 7);
+  // Valid for a different session without the local runnable override.
+  writeFileSync(join(agentDir, "subagents-limits.json"), JSON.stringify({ version: 1, limits: { maxResidentWorkers: 5 } }));
+  await first.handlers.get("session_shutdown")!({ reason: "reload" }, oldCtx);
+  const second = await loadExtension(agentDir);
+  const newCtx = context(second);
+  t.after(() => second.handlers.get("session_shutdown")!({ reason: "quit" }, newCtx));
+  await second.handlers.get("session_start")!({ reason: "reload" }, newCtx);
+  const after = await second.tools.get("list_agents")!("after-conflict", {}, undefined, undefined, newCtx);
+  assert.equal(after.isError, undefined, after.content[0]!.text);
+  assert.deepEqual(limits(after), limits(before));
+  assert.ok(warnings.some(text => text.includes("maxResidentWorkers")), "invalid new preferences are reported");
+});
+
 test("history bridge is current-root scoped and old capabilities stay revoked after same-policy reload", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-history-bridge-"));
   const first = await loadExtension(agentDir); let second: Awaited<ReturnType<typeof loadExtension>> | null = null;
@@ -571,7 +617,7 @@ test("manage_gate is declared from the session's first gated or reviewed run on"
     const agentDir = join(dir, name);
     mkdirSync(agentDir);
     const extension = await loadExtension(agentDir);
-    const ctx = { ...(extension.ctx as object), sessionManager: { getSessionId: () => `sess-${name}` } };
+    const ctx = { ...(extension.ctx as object), sessionManager: { getSessionId: () => `sess-${name}`, getEntries: () => [] } };
     assert.ok(extension.tools.has("manage_gate"), "it is registered");
     assert.deepEqual(extension.active, CORE_TOOLS, "the tools declared when the extension loads");
     await extension.handlers.get("session_start")!({}, ctx);

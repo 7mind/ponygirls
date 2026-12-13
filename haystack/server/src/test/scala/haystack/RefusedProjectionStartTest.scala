@@ -40,6 +40,7 @@ abstract class RefusedProjectionStart(label: String) extends munit.FunSuite {
   protected trait Held {
     /** `json` as a configuration that selects this store. */
     def selected(json: Json): Json
+    def lexicalOutput: String
     /** The storage of the store as a server with this corpus policy and no embedding endpoint opens it. */
     def storage(policy: ProjectionPolicy): Resource[IO, HaystackStorage]
   }
@@ -103,8 +104,8 @@ abstract class RefusedProjectionStart(label: String) extends munit.FunSuite {
         _ <- storage.index.unit { view => view.purge("p:unsorted"); view.put(left) }
       } yield () }.unsafeRunSync()
 
-      // Under the policy that projected the item a start ends so, and prints nothing else; `migrate` projects nothing.
-      assertEquals(child(dir, Vector.empty, ExitBound, "serve", configuration(First)._1.toString), (1, List(Refused), ""))
+      // Under the same policy the projection refuses after lexical maintenance; `migrate` projects nothing.
+      assertEquals(child(dir, Vector.empty, ExitBound, "serve", configuration(First)._1.toString), (1, List(Refused), store.lexicalOutput))
       assertEquals(child(dir, Vector.empty, ExitBound, "migrate", configuration(First)._1.toString), (0, Nil, ""))
       /** A server whose corpus policy has the name `name` answers a word of each item with its hit: the key, the
         * revision, the pointer, the text and the policy, `policy`. */
@@ -129,6 +130,7 @@ final class PostgresRefusedProjectionStartTest extends RefusedProjectionStart("p
       // The smallest start wait passes a healthy database without a wait line.
       def selected(json: Json): Json = Vector("database/jdbcUrl" -> Json.fromString(config.jdbcUrl), "database/user" -> Json.fromString(config.user),
         "database/passwordFile" -> Json.fromString(config.passwordFile.toString), "database/limits/startWaitMs" -> Json.fromInt(1000)).foldLeft(json) { case (json, (member, value)) => set(json, member, value) }
+      val lexicalOutput = "haystack lexical rebuild: no chunks to rebuild\n"
       def storage(policy: ProjectionPolicy): Resource[IO, HaystackStorage] = Resource.pure(PostgresStorage(database, policy, None, IndexingPolicy.defaults))
     }
   }
@@ -142,6 +144,7 @@ final class ClickHouseRefusedProjectionStartTest extends RefusedProjectionStart(
     new Held {
       def selected(json: Json): Json = onClickHouse(json.mapObject(_.remove("database")),
         clickhouse(db.server.uri.toString, db.name, db.server.user, db.server.passwordFile.map(file => "passwordFile" -> Json.fromString(file.toString)).toVector*))
+      val lexicalOutput = ""
       def storage(policy: ProjectionPolicy): Resource[IO, HaystackStorage] =
         ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).map(engine => ClickHouseStorage(engine, policy, None, IndexingPolicy.defaults))
     }

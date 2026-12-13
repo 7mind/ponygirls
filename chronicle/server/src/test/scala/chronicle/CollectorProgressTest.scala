@@ -20,6 +20,16 @@ abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(s.update("a",r.copy(sequence=r.sequence+1),now.plusSeconds(121)),CollectorProgressAck(r.sequence+1,true))
     assertEquals(s.update("b",report("overflow",1),now),CollectorProgressAck(1,true))
   }}
+  test("specified: a disabled or unknown owner cannot leave a collector report") {
+    adapter.store(Fixtures.config()) { store =>
+      store.disable("a")
+      val collectors=store.collectors
+      List("a","unknown").foreach { owner =>
+        assertEquals(intercept[DomainError](collectors.update(owner,report("collector",1),now)).code,"unauthorized")
+        assertEquals(collectors.status(owner),Nil)
+      }
+    }
+  }
   test("specified: validation denies malformed counters/identifiers/timestamps but allows prior pending uploads") { withStore { storage =>
     val s=new CollectorProgress(storage,Clock.fixed(now,ZoneOffset.UTC))
     val ingest=Identity(UserInfo("a","a",List(Scope.Ingest)),false,"")
@@ -55,14 +65,3 @@ class CollectorProgressPostgresTest extends CollectorProgressContract(PostgresAd
 }
 /** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseCollectorProgress). */
 class CollectorProgressClickHouseTest extends CollectorProgressContract(chronicle.storage.clickhouse.ClickHouseAdapter)
-final class DummyCollectorProgressStore extends CollectorProgressStore {
-  private var values=Map.empty[(String,String),(CollectorProgressUpdate,Instant)]
-  def update(owner: String,r: CollectorProgressUpdate,now: Instant): CollectorProgressAck = synchronized {
-    val old=values.get(owner->r.collectorId)
-    Check(old.nonEmpty || values.keys.count(_._1==owner)<100,"invalid","collector identity limit")
-    val accepted=old.forall(_._1.sequence<r.sequence)
-    if(accepted) values=values.updated(owner->r.collectorId,(r,now))
-    CollectorProgressAck(values(owner->r.collectorId)._1.sequence,accepted)
-  }
-  def status(owner: String): List[(CollectorProgressUpdate,Instant)] = synchronized { values.toList.filter(_._1._1==owner).sortBy(_._1._2).map(_._2) }
-}

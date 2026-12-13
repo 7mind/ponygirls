@@ -28,7 +28,7 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
   private final case class Serving(config: Config,files: RootDirectories,store: ClickHouseDeployment,engine: ClickHouseEngine,storage: ClickHouseStorage):
     def own: PhysicalRootBinding = RootBinding.physical(files.payload)
   private def storage(config: Config,files: RootDirectories,engine: ClickHouseEngine): ClickHouseStorage =
-    new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(config,None),java.time.Clock.systemUTC())
+    new ClickHouseStorage(engine,files.lease,config,java.time.Clock.systemUTC())
   private val serving: Resource[IO,Serving] = for
     owned <- ClickHouseLeg.owned
     files <- RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared)
@@ -61,6 +61,107 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
       .map(_._2.map(row => row.text("kind") + "/" + row.text("key")))
   private def write(s: Serving,key: String): IO[Unit] = s.storage.units.transaction(_.rows.put(Row(Password,key,"written",Columns.empty)))
 
+  private val FirstDimension = 3
+  private val OtherDimension = 4
+  private def reported(dimension: Int): IndexOpening =
+    import ponygirls.retrieval.*
+    val manifest = EmbeddingManifest(EmbeddingSpace("fixture","v1",dimension,false,"","","cosine"),None)
+    IndexOpening(None,Adoption.Adopted(manifest,None),ManifestSource.Reported,java.time.Instant.now())
+
+  private def lexical(s: Serving): IO[Long] =
+    import ponygirls.retrieval.*
+    val query = RetrievalQuery(Principals.one("fixture"),"fixture",RetrievalMode.Lexical,Vector.empty,false,0,1,EpochSeconds.fromDouble(0.0))
+    s.storage.search.read(_.index.search(query,None).total)
+
+  test("pre-opening ledger preparation does not commit after the observed receipt changes") {
+    serving.use { s =>
+      val bare = new ClickHouseRootBinding(s.engine,s.files.lease)
+      for
+        _ <- s.storage.binding.migrate() *> bare.initialize(_.adopt(s.own)) *> s.storage.binding.observe()
+        _ <- begin(s)
+        before <- IO.blocking(blocks(s))
+        refused <- failed(s.storage.search.adopted())
+        after <- IO.blocking(blocks(s))
+      yield assertEquals((refused,after),(changed,before))
+    }.unsafeRunSync()
+  }
+
+  test("pre-opening ledger preparation does not commit on a replaced root") {
+    serving.use { s =>
+      val path = s.config.dataDir
+      val aside = path.resolveSibling("payloads-moved")
+      for
+        _ <- s.storage.binding.observe() *> s.storage.binding.migrate()
+        before <- IO.blocking(blocks(s))
+        _ <- IO.blocking { Files.move(path,aside); Files.createDirectory(path) }
+        refused <- failed(s.storage.search.adopted()).guarantee(IO.blocking { Files.delete(path); Files.move(aside,path); () })
+        after <- IO.blocking(blocks(s))
+      yield
+        assert(refused.isInstanceOf[RootReplaced])
+        assertEquals(after,before)
+    }.unsafeRunSync()
+  }
+
+  test("refusing a reported binding leaves only an empty dimension table; a later start can reuse it or choose another") {
+    def vectorTable(dimension: Int): String = s"retrieval_vectors_$dimension"
+    def counts(s: Serving): Map[String,Long] = tables(s).map { table =>
+      table -> s.store.database.rows(s"SELECT count() AS rows FROM $table").head.whole("rows")
+    }.toMap
+    List(FirstDimension,OtherDimension).traverse_ { dimension => serving.use { s =>
+      val retry = reported(dimension)
+      for
+        _ <- s.storage.binding.migrate() *> s.storage.search.opening(Some(reported(FirstDimension)))
+        before <- IO.blocking(counts(s))
+        refused <- failed(s.storage.binding.initialize { unit => unit.adopt(s.own); throw DomainError("fixture-refusal") })
+        after <- IO.blocking(counts(s))
+        state <- s.storage.binding.observe()
+        history <- s.store.manifests
+        closed <- failed(lexical(s))
+        _ <- IO {
+          assertEquals(refused,DomainError("fixture-refusal"))
+          assertEquals(after,before.updated(vectorTable(FirstDimension),0L))
+          assertEquals(state.binding,None)
+          assertEquals(history,Nil)
+          assert(closed.isInstanceOf[IllegalStateException])
+        }
+        _ <- s.storage.search.opening(Some(retry)) *> s.storage.binding.initialize(_.adopt(s.own))
+        prepared <- IO.blocking(tables(s).toSet)
+        bound <- s.storage.binding.observe()
+        saved <- s.store.manifests
+      yield
+        assertEquals(prepared,after.keySet + vectorTable(dimension))
+        assertEquals(bound.binding,Some(s.own): Option[RootBinding])
+        assertEquals(saved,List(retry.adopted))
+    }}.unsafeRunSync()
+  }
+
+  test("a search read and a metadata transaction on a lexical-only store leave its tables unchanged") {
+    serving.use { s =>
+      for
+        _ <- s.storage.binding.migrate() *> s.storage.search.opening(None) *> s.storage.binding.initialize(_.adopt(s.own))
+        before <- IO.blocking(tables(s))
+        _ <- lexical(s).map(assertEquals(_,0L))
+        _ <- s.storage.metadata.transaction { tx =>
+          tx.put(Artifact("a" * 32,"lexical fixture",ArtifactKind.Directory,Visibility.Internal,"owner","token","",0.0,None,None,
+            UploadState.Uploading,0,0,0,None,0.0,"[]",Vector.empty,None,None))
+        }
+        after <- IO.blocking(tables(s))
+      yield assertEquals(after,before)
+    }.unsafeRunSync()
+  }
+
+  test("repeating initialize without another decision reuses the accepted profile without adopting again") {
+    serving.use { s =>
+      val opening = reported(FirstDimension)
+      for
+        _ <- s.storage.binding.migrate() *> s.storage.search.opening(Some(opening))
+        _ <- s.storage.binding.initialize(_.adopt(s.own))
+        _ <- s.storage.binding.initialize(_ => ())
+        history <- s.store.manifests
+      yield assertEquals(history,List(opening.adopted))
+    }.unsafeRunSync()
+  }
+
   test("migrate lays the store out and then makes the index's staged tables, and the unit of the binding writes the layouts of the account kinds and of the index with the binding and the mark in one block; made again, migrate writes nothing and the unit the mark alone") {
     serving.use { s =>
       for
@@ -70,8 +171,8 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
         _ <- s.storage.binding.migrate() *> s.storage.binding.initialize(_ => ())
         after <- IO.blocking((tables(s),blocks(s).drop(1).map(_.map(_.takeWhile(_ != '/')))))
       yield
-        assertEquals(made,(Vector("control","incarnation","retrieval_chunks","retrieval_parked"),Vector(Vector("manure.layout/version","manure.store/identity"))))
-        assertEquals(after,(made._1,Vector(Vector("account.layout","manure.root","manure.store","retrieval.layout"),Vector("manure.store"))))
+        assertEquals(made,(Vector("control","incarnation","retrieval_chunks_v3","retrieval_parked_v3"),Vector(Vector("manure.layout/version","manure.store/identity"))))
+        assertEquals(after,(made._1,Vector(Vector("account.layout","manure.root","manure.store","retrieval.layout","retrieval.lex-rule"),Vector("manure.store"))))
     }.unsafeRunSync()
   }
 
@@ -162,7 +263,7 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
   // lease was given back, since the validation follows them either way (the second review's
   // startup-preparation-lease-not-pinned). A body of the exclusive lease runs under the lease's own monitor: whether
   // the thread of the unit holds it is asked at each statement of the preparations, whatever is validated afterwards.
-  test("what the start-up port adds to the unit of the binding runs inside the root lease: with the exclusive lease, the thread of the unit holds the lease when it reads the receipt, the layout of the accounts and the layout of the index, and has given it back when the unit's block is sent") {
+  test("what the start-up port adds to the unit of the binding runs inside the root lease: with the exclusive lease, the thread of the unit holds the lease when it reads the receipt, the account layout, the lexical rule and the queue layout, and has given it back when the unit's block is sent") {
     val lease = new AtomicReference[AnyRef](null)
     val sent = new CopyOnWriteArrayList[(String,Boolean)]
     /** The point reads of the unit by their kinds, and its block, each with whether its thread holds the lease. */
@@ -177,7 +278,8 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
         _ <- s.storage.binding.migrate()
         _ <- IO(lease.set(s.files.lease))
         _ <- s.storage.binding.initialize(_.adopt(s.own)).guarantee(IO(lease.set(null)))
-      yield assertEquals(sent.asScala.toList,List("manure.root" -> true,"account.layout" -> true,"retrieval.layout" -> true,"the block" -> false))
+      // The first queue-layout read rules out an unmarked old layout, the second is for queue initialization.
+      yield assertEquals(sent.asScala.toList,List("manure.root" -> true,"account.layout" -> true,"retrieval.lex-rule" -> true,"retrieval.layout" -> true,"retrieval.layout" -> true,"the block" -> false))
     }.unsafeRunSync()
   }
 
@@ -210,19 +312,20 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  test("an index whose jobs of the layout before the queue are more than the unit of the binding lays out is a store that another layout wrote: the unit is refused by the storage's own failure, store-layout-unknown, and neither the binding it adopted, nor a layout's row, nor a mark is written") {
-    serving.use { s =>
-      // The index's keys begin with its namespace in base64, and a unit lays out a page of 1 000 jobs. No build has
-      // written such rows for Manure: these are jobs, in no state the index writes, without the layout's row.
-      val namespace = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString("manure".getBytes("UTF-8"))
-      val jobs = Vector.tabulate(1000)(index => Row("retrieval.job",namespace + f"/$index%04d","{\"queue\":0}",Columns.empty))
+  test("an earlier index layout is refused as store-layout-unknown in pre-opening and in the binding unit, without any committed layout, binding, mark or adoption") {
+    val namespace = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString("manure".getBytes("UTF-8"))
+    val job = Row("retrieval.job",namespace + "/aXRlbQ","{}",Columns.empty)
+    val layout = Row("retrieval.layout",namespace,"2",Columns.empty)
+    List(List(job),List(job,layout)).traverse_ { earlier => serving.use { s =>
       for
-        _ <- s.storage.binding.migrate() *> s.store.own.write(view => jobs.foreach(view.put))
-        log <- IO.blocking(blocks(s).size)
+        _ <- s.storage.binding.migrate() *> s.store.own.write(view => earlier.foreach(view.put))
+        log <- IO.blocking(blocks(s))
+        preOpening <- failed(s.storage.search.adopted())
+        _ <- s.storage.search.opening(Some(reported(FirstDimension)))
         refused <- failed(s.storage.binding.initialize(_.adopt(s.own)))
-        after <- (IO.blocking(blocks(s).size),s.storage.binding.observe()).tupled
+        after <- (IO.blocking(blocks(s)),s.storage.binding.observe(),s.store.manifests).tupled
       yield
-        assertEquals(refused,StoreRefusal(StoreRefusal.Reason.OtherLayout))
-        assertEquals((refused.getMessage,after._1,after._2.binding),("store-layout-unknown",log,None))
-    }.unsafeRunSync()
+        assertEquals((preOpening,refused),(StoreRefusal(StoreRefusal.Reason.OtherLayout),StoreRefusal(StoreRefusal.Reason.OtherLayout)))
+        assertEquals((refused.getMessage,after._1,after._2.binding,after._3),("store-layout-unknown",log,None,Nil))
+    }}.unsafeRunSync()
   }

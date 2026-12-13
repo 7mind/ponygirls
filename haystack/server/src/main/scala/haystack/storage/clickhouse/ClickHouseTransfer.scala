@@ -60,6 +60,8 @@ private[clickhouse] final class ClickHouseExport(engine: ClickHouseEngine, bound
     work(view)
   }
 
+  override def requireUnchanged: IO[Unit] = at(_ => ())
+
   def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]] = at { view =>
     val before = after.map(position(_, 3)).map(at => (text(at(0)), at(1).asNumber.flatMap(_.toLong).getOrElse(invalidPosition()), at(2).asBoolean.getOrElse(invalidPosition())))
     val out = Vector.newBuilder[RevisionSnapshot]

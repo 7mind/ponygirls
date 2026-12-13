@@ -1,6 +1,10 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.PostgresFilePlacement.{ManifestFile,View}
+import chronicle.RevisionContent.RawRevision
+import chronicle.storage.files.{ImmutableBytes,Sha256}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.Connection
 import java.util.UUID
 import scala.util.Using
@@ -8,10 +12,11 @@ import scala.util.Using
 /** [[RawStore]] on PostgreSQL. A call is one short repeatable-read transaction of `db`, whose snapshot is the call's
   * state. In it the visibility is `archive`'s statement ([[PostgresArchive.authorized]]) and the revision is resolved
   * to where its content is stored ([[RevisionContent]]): an epoch revision is the prefix of its epoch's raw segments
-  * below its size and has one file; a legacy revision has its files in its snapshot.
+  * below its size and has one file; a legacy revision has ordered files. Native bytes stay in SQL; a bound
+  * revision instead resolves its immutable manifest and verified extents under the same authorization snapshot.
   *
   * How the port's guarantees are kept here. ''One state'': the snapshot, which PostgreSQL takes at the transaction's
-  * first statement; every byte of an answer is read in it, so nothing is read in steps after it. ''The session'': the
+  * first statement; the bytes are read before leaving it, so nothing is read in steps after it. ''The session'': the
   * judgement runs first, on a view of the call's transaction that only reads and has no call that writes
   * ([[PostgresAccountUnits.reading]]), so that its statements open the snapshot the source is then read in. ''A window'': the pinned revision must resolve again to
   * what the pin holds (the same layout, epoch and counts); an epoch revision's window is cut from the segments in the
@@ -23,9 +28,9 @@ import scala.util.Using
   * cursor, no lock, and no transaction spans two windows. A pin is bound to the adapter that answered it: `window`
   * refuses any other pin before it opens its transaction, a pin of another adapter over the same database among them.
   *
-  * The statements are those that `PostgresArchive.raw` and `RawStream` sent on their own transactions before the raw
-  * files had a port, each text, order and unit as it was. */
-private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresArchive,config: Config,policy: RawStream.Policy) extends RawStore {
+  * Native windows keep their SQL slicing statements. An external window assembles bounded, verified seeks and
+  * returns no prefix if a later extent fails. */
+private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresArchive,config: Config,policy: RawStream.Policy,files: Option[PostgresFileWrites.External] = None) extends RawStore {
   import PostgresRawStore.*
   // The port's sentence of a pin's size: a window holds at least one byte.
   require(policy.epochWindowBytes>=1 && policy.legacyWindowBytes>=1,"the size of a raw window is at least one byte")
@@ -42,49 +47,110 @@ private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresAr
     archive.authorized(c,reader,id)
     read(c)
   }
-  private def content(c: Connection,id: UUID,revision: Int): RevisionContent =
-    RevisionContent.resolve(c,id,revision).getOrElse(throw DomainError("not-found","content view not found"))
-
+  private def content(c: Connection,id: UUID,revision: Int): RawRevision = {
+    val stored=RevisionContent.resolveRaw(c,id,revision).getOrElse(throw DomainError("not-found","content view not found"))
+    PostgresFileRows.requireBinding(stored.binding,PostgresFileWrites.binding(files))
+    stored
+  }
+  private def checkLegacyFrontier(c: Connection,stored: RawRevision,file: ManifestFile): Unit = stored.content match {
+    case _: RevisionContent.Legacy =>
+      // Unlike an epoch, every legacy file belongs exclusively to this revision's binding id.
+      PostgresFileRows.requireMeta(file.view.epoch==stored.id && PostgresFileRows.epoch(c,PostgresFileRows.key(file.view))
+        .exists(e => e.published && e.frontier==file.view.committedEnd),"legacy raw manifest differs from its revision")
+    case _: RevisionContent.Epoch => () // The placement also checks the authoritative epoch and frontier.
+  }
+  private def externalFiles(c: Connection,stored: RawRevision): Option[Vector[ManifestFile]] = files.map { chosen =>
+    val manifest=chosen.placement.manifest(c,stored.content.id,stored.id)
+    manifest.foreach(checkLegacyFrontier(c,stored,_))
+    manifest
+  }
+  private def locate(c: Connection,stored: RawRevision,file: Int): (RawFileInfo,Option[ManifestFile]) = {
+    def absent: Nothing = throw DomainError("not-found","raw file not found")
+    externalFiles(c,stored) match {
+      case Some(remote) =>
+        val selected=remote.lift(file).getOrElse(absent)
+        (info(selected),Some(selected))
+      case None => (rawFiles(c,stored.content).find(_.index==file).getOrElse(absent),None)
+    }
+  }
   def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = state { c =>
     archive.authorized(c,reader,id)
     val selected=revision.getOrElse(Sql.one(c,"SELECT revision FROM ch_sources WHERE id=?",id)(_.getInt(1)).get)
     Check(selected>0,"invalid","content revision must be positive")
     val stored=content(c,id,selected)
-    val size=rawBytes(c,stored)
+    val remote=externalFiles(c,stored)
+    val size=remote.fold(rawBytes(c,stored.content))(_.foldLeft(0L)((n,f) => PostgresFileRows.end(n,f.view.committedEnd)))
     Check(size<=config.maxRawReadBytes,"too-large",s"raw revision of $size bytes exceeds the raw read bound of ${config.maxRawReadBytes} bytes")
-    RawResult(RevisionContent.files(c,stored),selected)
+    val result=remote.fold(RevisionContent.files(c,stored))(_.iterator.map { f =>
+      val answer=externalWindow(c,files.get,f,0L,f.view.committedEnd,allowEmpty=true)
+      PostgresFileRows.requireMeta(Sha256.fromBytes(PostgresFileRows.hash().digest(answer))==f.digest,"raw file digest does not match the manifest")
+      RawFile(f.path,f.digest.hex,new String(answer,UTF_8))
+    }.toList)
+    RawResult(result,selected)
   }
   def manifest(reader: String,judged: AccountReading => Unit,id: UUID,revision: Option[Int]): RawManifest = authorized(reader,judged,id) { c =>
     val selected=revision.getOrElse(Sql.one(c,"SELECT revision FROM ch_sources WHERE id=?",id)(_.getInt(1)).get)
-    RawManifest(id,selected,rawFiles(c,content(c,id,selected)))
+    val stored=content(c,id,selected)
+    RawManifest(id,selected,externalFiles(c,stored).fold(rawFiles(c,stored.content))(_.map(info).toList))
   }
   def pin(reader: String,judged: AccountReading => Unit,id: UUID,revision: Int,file: Int): RawStore.Pin = authorized(reader,judged,id) { c =>
     val stored=content(c,id,revision)
-    val found=rawFiles(c,stored).find(_.index==file).getOrElse(throw DomainError("not-found","raw file not found"))
-    Pinned(this,stored,found,stored match { case _: RevisionContent.Epoch => policy.epochWindowBytes; case _: RevisionContent.Legacy => policy.legacyWindowBytes })
+    val (found,remote)=locate(c,stored,file)
+    Pinned(this,stored,found,remote,stored.content match { case _: RevisionContent.Epoch => policy.epochWindowBytes; case _: RevisionContent.Legacy => policy.legacyWindowBytes })
   }
-  /** Each window holds exactly its bytes or fails: the caller's response then ends short of its length, never with other bytes. */
+  /** Each window holds exactly its bytes or fails. PostgreSQL MVCC preserves the authorized metadata, not
+    * the external objects of an old snapshot: a concurrent erase can cause a typed failure, never a partial window. */
   def window(reader: String,judged: AccountReading => Unit,pin: RawStore.Pin,from: Long,until: Long): Array[Byte] = {
     val pinned=pin match {
       case own: Pinned if own.store eq this => own
       case _ => throw new IllegalArgumentException("a raw window of a pin that this store did not answer")
     }
-    authorized(reader,judged,pinned.content.id) { c =>
-      Check(RevisionContent.resolve(c,pinned.content.id,pinned.content.revision).contains(pinned.content),"not-found","content view not found")
-      pinned.content match {
-        case epoch: RevisionContent.Epoch => epochWindow(c,epoch,from,until)
-        case legacy: RevisionContent.Legacy => legacyWindow(c,legacy,pinned.file.index,from,until)
+    authorized(reader,judged,pinned.id) { c =>
+      val stored=content(c,pinned.id,pinned.revision)
+      Check(stored==pinned.stored,"not-found","content view not found")
+      pinned.remote match {
+        case Some(f) =>
+          val selected=files.get
+          val now=selected.placement.manifestFile(c,stored.content.id,stored.id,pinned.file.index)
+          now.foreach(checkLegacyFrontier(c,stored,_))
+          Check(now.contains(f),"not-found","raw file view not found")
+          externalWindow(c,selected,f,from,until,allowEmpty=false)
+        case None => stored.content match {
+          case epoch: RevisionContent.Epoch => epochWindow(c,epoch,from,until)
+          case legacy: RevisionContent.Legacy => legacyWindow(c,legacy,pinned.file.index,from,until)
+        }
       }
     }
   }
+
 }
 
 private[chronicle] object PostgresRawStore {
   /** PostgreSQL's pin: where the pinned revision's content is stored, as the pin's call resolved it, and the adapter
     * that answered it, whose windows alone it is good for (another adapter over the same database states other sizes). */
-  private final case class Pinned(store: PostgresRawStore,content: RevisionContent,file: RawFileInfo,windowBytes: Int) extends RawStore.Pin {
-    def id: UUID = content.id
-    def revision: Int = content.revision
+  private final case class Pinned(store: PostgresRawStore,stored: RawRevision,file: RawFileInfo,
+      remote: Option[ManifestFile],windowBytes: Int) extends RawStore.Pin {
+    def id: UUID = stored.content.id
+    def revision: Int = stored.content.revision
+  }
+  private def info(f: ManifestFile): RawFileInfo = RawFileInfo(f.view.fileIndex,f.path,f.digest.hex,f.view.committedEnd)
+  private def externalWindow(c: Connection,files: PostgresFileWrites.External,f: ManifestFile,from: Long,until: Long,
+      allowEmpty: Boolean): Array[Byte] = {
+    Check(0<=from && (if(allowEmpty) from<=until else from<until) && until<=f.view.committedEnd && until-from<=Int.MaxValue,
+      "internal","raw window out of range")
+    val view=View.Committed(f.view)
+    if(until-from<=ImmutableBytes.MaxReadBytes) files.placement.window(c,view,from,until)
+    else {
+      val answer=new Array[Byte]((until-from).toInt)
+      var at=from
+      while(at<until) {
+        val end=at+math.min(until-at,ImmutableBytes.MaxReadBytes.toLong)
+        val chunk=files.placement.window(c,view,at,end)
+        System.arraycopy(chunk,0,answer,(at-from).toInt,chunk.length)
+        at=end
+      }
+      answer
+    }
   }
   /** The UTF-8 bytes of the revision's raw files, known before any of them is built. */
   private def rawBytes(c: Connection,content: RevisionContent): Long = content match {
