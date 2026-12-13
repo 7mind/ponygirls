@@ -7,6 +7,7 @@ import chronicle.storage.files.*
 import java.nio.file.{Files, LinkOption}
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.HexFormat
+import DiskByteFixture.TransferStep
 
 final class PostgresTransferRootTest extends munit.FunSuite {
   import PostgresTransferFenceFixture.*
@@ -54,6 +55,9 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       v
     }
     def observe: TargetStanding = f.db.transaction { c =>
+      // Do not mistake the old MVCC snapshot for standing if a previous client lost its
+      // guards with a decision already in the server. Observe in a fresh statement after it.
+      Sql.exec(c,s"LOCK TABLE $t IN SHARE MODE")
       Sql.one(c,s"SELECT binding,seal,read_gen,read_token,verified_gen,verified_token,retired,handoff,complete_gen,complete_token FROM $t") { row =>
         val r = Reservation(frozen,Manifest.Digest.parse(row.getString(2)))
         demand(row.getString(1) == r.binding.hex,Refusal.WrongReservation)
@@ -75,6 +79,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
         r.transition,h.transition,r.reservation.binding.hex,v.readHead.generation,HexFormat.of().formatHex(v.readHead.token.toArray),
         v.verifiedHead.generation,HexFormat.of().formatHex(v.verifiedHead.token.toArray)) == 1,Refusal.TargetChanged)
     }
+    def completedAt: NativeHead = f.db.transaction(c => Sql.one(c,s"SELECT complete_gen,complete_token FROM $t WHERE retired IS NOT NULL")(r => head(r.getLong(1),r.getString(2))).get)
     def write(): Unit = f.db.transaction(c => demand(Sql.exec(c,s"UPDATE $t SET live_gen=live_gen+1 WHERE retired IS NOT NULL") == 1,Refusal.NotReady))
   }
 
@@ -82,8 +87,10 @@ final class PostgresTransferRootTest extends munit.FunSuite {
     def standing(id: FreezeId) = observe
     def disable(c: Cancelling) = IO.raiseError(new AssertionError("unexpected cancellation"))
   }
+  private def port(location: DiskImmutableBytes.Location,b: RootBinding,db: Database,t: IO[TargetStanding]) =
+    PostgresTransferRoot.offline(location,b,db,stored.copy(placement=Manifest.Placement.Files(b)),reader(t))
   private def handoff(root: DiskByteFixture.Root,b: RootBinding,fence: PostgresTransferFence,t: Target,r: Retirement): IO[RootHandoff] =
-    PostgresTransferRoot.offline(root.location,b,t.f.db,stored.copy(placement=Manifest.Placement.Files(b)),reader(IO.blocking(t.observe)))
+    port(root.location,b,t.f.db,IO.blocking(t.observe))
       .flatMap(_.exclusively(r.reservation.frozen.request)(_.handoff(r)))
 
   test("a hand-off receipt survives reopen as a second name for the binding inode, not just a source intent") {
@@ -145,6 +152,94 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       assertEquals(Files.readAllBytes(acknowledged).toVector,raw.toVector)
       Files.delete(acknowledged)
       assertEquals(run(freeze).request,asked)
+    }
+  }
+
+  private def retired(body: (PostgresTransferFenceFixture.Fixture,DiskByteFixture.Root,RootBinding,PostgresTransferFence,Target,Retirement) => Unit): Unit =
+    installed { (f,root,b,fence) =>
+      val frozen = run(fence.freeze(request(Manifest.Placement.Files(b))))
+      val t = new Target(f,frozen)
+      val r = Reservation(frozen,digest("retained seal")); val retired = run(fence.retire(r,t.verify(r)))
+      body(f,root,b,fence,t,retired)
+    }
+
+  test("neither failed force grants a completion, including on an existing exact link") {
+    retired { (f,root,b,fence,t,r) =>
+      import TransferStep.*
+      var forcedInode = false
+      for (stop <- Vector(BeforeInodeForce,BeforeDirectoryForce)) {
+        forcedInode = false
+        val location = root.locationAt { at =>
+          if (at == InodeForced) forcedInode = true
+          if (at == BeforeDirectoryForce) assert(forcedInode)
+          if (at == stop) throw new java.io.IOException("injected force failure")
+        }
+        val claim = port(location,b,f.db,IO.blocking(t.observe)).flatMap(_.exclusively(r.reservation.frozen.request)(_.handoff(r)))
+        intercept[ByteFailure.Io](run(claim.flatMap(h => IO.blocking(t.complete(h)))))
+        assertEquals(t.observe,TargetStanding.Verified(r.verified))
+        authority(serving(root,b,f.db).use(_ => IO.unit))
+        val stamp = root.path.resolve(".handoff-v1-"+RootAuthority.handoffDigest(b,r).hex)
+        assert(Files.isSameFile(stamp,root.path.resolve(FileLayout.Marker)))
+      }
+      val h = run(handoff(root,b,fence,t,r)); t.complete(h)
+      assertEquals(t.observe.asInstanceOf[TargetStanding.Complete].witness.handoff,Some(h))
+    }
+  }
+
+  test("successor admission uses the local historical completion and never repairs a rewound root") {
+    retired { (f,root,b,fence,t,r) =>
+      val req = r.reservation.frozen.request; val digest = RootAuthority.handoffDigest(b,r).hex
+      val stamp = root.path.resolve(".handoff-v1-"+digest); val marker = root.path.resolve(FileLayout.Marker)
+      def open(observe: IO[PostgresTransferRoot.Successor]) = PostgresTransferRoot.successor(root.location,b,observe)
+      val h = run(handoff(root,b,fence,t,r))
+      authority(open(IO(PostgresTransferRoot.Successor(req.successor,b,t.observe,r.verified.verifiedHead))).use(_ => IO.unit))
+      t.complete(h) // reply lost, but its event is durable
+      val local = IO.blocking(PostgresTransferRoot.Successor(req.successor,b,t.observe,t.completedAt))
+      val actual = run(local); val c = actual.standing.asInstanceOf[TargetStanding.Complete].witness
+      authority(port(root.location,b,f.db,IO.blocking(t.observe)).flatMap(_.exclusively(req)(_.handoff(r))))
+      authority(serving(root,b,f.db).use(_ => IO.unit))
+      run(open(local).use(_ => IO.blocking(t.write())))
+      run(open(local).use(_ => IO.blocking(t.write())))
+      assertEquals(run(local),actual)
+      for (wrong <- Vector(actual.copy(actual=req.successor.copy(instance=uuid())),actual.copy(actual=req.successor.copy(database="other")),
+        actual.copy(actual=req.successor.copy(backend=Backend.ClickHouse)),actual.copy(imported=b.copy(nonce=uuid())),
+        actual.copy(completionEvent=c.head.copy(token=Vector(0.toByte))),actual.copy(standing=TargetStanding.Complete(c.copy(handoff=Some(h.copy(transition=uuid()))))))) {
+        authority(open(IO.pure(wrong)).use(_ => IO.blocking(t.write())))
+      }
+      def neither(): Unit = {
+        authority(open(local).use(_ => IO.blocking(t.write())))
+        authority(serving(root,b,f.db).use(_ => IO.unit))
+        authority(port(root.location,b,f.db,IO.blocking(t.observe)).flatMap(_.exclusively(req)(_.handoff(r))))
+      }
+      val extra = root.path.resolve(".handoff-v1-"+(if (digest.head == 'a') "b" else "a")+digest.tail)
+      Files.createLink(extra,marker); neither(); assert(Files.isSameFile(extra,marker)); Files.delete(extra)
+      Files.delete(stamp); neither(); assert(!Files.exists(stamp,LinkOption.NOFOLLOW_LINKS))
+      Files.copy(marker,stamp,java.nio.file.StandardCopyOption.COPY_ATTRIBUTES); neither(); assert(!Files.isSameFile(stamp,marker))
+      Files.delete(stamp); Files.createSymbolicLink(stamp,marker); neither(); assert(Files.isSymbolicLink(stamp))
+    }
+  }
+
+  test("the exclusive read borrow expires even at EOF and cannot stage or erase") {
+    installed { (f,root,b,fence) =>
+      val token = WriterToken(OwnerIdentity(uuid(),OwnerScope.Writer,uuid()),WriterGeneration(uuid()),Shard(19))
+      val raw = Array[Byte](5,2,7)
+      val obj = run(serving(root,b,f.db).use(disk => IO.blocking(disk.withStaging(token)(disk.put(token,BoundedBlocks(raw.length,None,Iterator(raw)))))))
+      val asked = request(Manifest.Placement.Files(b)); run(fence.freeze(asked))
+      val head = NativeHead(asked.successor,0,Vector(0.toByte))
+      val empty = TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1))))
+      val roots = run(port(root.location,b,f.db,IO.pure(empty)))
+      val leaked = run(roots.exclusively(asked) { _ => roots.borrowing { held => IO.blocking {
+        val bytes = held.root.bytes
+        assertEquals(bytes.read(obj.id,0,raw.length).toVector,raw.toVector)
+        assertEquals(bytes.read(obj.id,raw.length,0).length,0)
+        assertEquals(intercept[TransferFailure](bytes.withStaging(token)(())).code,Refusal.RootAuthority)
+        assertEquals(intercept[TransferFailure](bytes.erase(obj.id)).code,Refusal.RootAuthority)
+        held
+      }}})
+      authority(leaked.requireUnchanged)
+      authority(IO.blocking(leaked.root.bytes.read(obj.id,0,1)))
+      authority(IO.blocking(leaked.root.bytes.read(obj.id,raw.length,0)))
+      assertEquals(Files.readAllBytes(DiskByteFixture.finalPath(root.path,obj.id)).toVector,raw.toVector)
     }
   }
 }
