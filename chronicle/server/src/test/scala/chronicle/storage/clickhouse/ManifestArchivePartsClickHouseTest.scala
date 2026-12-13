@@ -38,6 +38,8 @@ final class ManifestArchivePartsClickHouseTest extends munit.FunSuite with Click
       def send(req: WireRequest): WireAnswer = {
         val measured = ClickHouseFixture.text(req).contains("archive_facts")
         val answer = wire.send(if (measured) req.copy(query = req.query :+ ("send_progress_in_http_headers" -> "1")) else req)
+        if (measured && answer.exceptionCode.nonEmpty)
+          println(s"Archive mixed native exception ${answer.exceptionCode}: ${new String(answer.body, java.nio.charset.StandardCharsets.UTF_8).take(1000)}")
         if (measured) for {
           summary <- answer.summary
           json <- io.circe.parser.parse(summary).toOption
@@ -106,7 +108,7 @@ final class ManifestArchivePartsClickHouseTest extends munit.FunSuite with Click
     val excluded = w.raw("a", "E-excluded", "fallback")
     w.share("b", "a")
     store(w.store).chooseIndexing("b", false)
-    val text = "mode:lexical (copper AND NOT zinc) OR project:keep OR (project:fallback AND NOT zinc)"
+    val text = "mode:lexical ((copper AND NOT zinc) OR project:keep OR (project:fallback AND NOT zinc))"
     val q = query(text)
     val parsed = ArchiveExpression.parse(text)
     val copper = parsed.terms.indexWhere(_.text == "copper")
@@ -143,7 +145,7 @@ final class ManifestArchivePartsClickHouseTest extends munit.FunSuite with Click
     val pub = w.publish(w.claim("a"), 1)
     val metadata = w.raw("a", "metadata", "west")
     val wrong = w.raw("a", "not qualified", "west")
-    val q = query("mode:hybrid (copper AND project:west) OR (silver AND project:east)", relevance = true)
+    val q = query("mode:hybrid ((copper AND project:west) OR (silver AND project:east))", relevance = true)
     val flat = ManifestArchiveRules.flatScore.doubleValue()
     val primary = pub.rank(1, 0, flat)
     val losing = pub.rank(0, 0, Math.nextDown(flat))
