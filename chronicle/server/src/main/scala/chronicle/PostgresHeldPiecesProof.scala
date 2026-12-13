@@ -101,6 +101,10 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
       if(after>=postingsStart) admittedPostings(b,after-postingsStart,limit)
       else membership(b,after,limit).orElse(Some(postingsStart))
 
+    private def selectedAt(slot: String) = s"""coalesce((SELECT m.origin=s.generation AND m.lo<=$slot FROM ch_lineage_segments m
+            WHERE m.lineage=? AND m.kind='piece' AND m.since IS NOT NULL AND m.until IS NULL
+            AND (m.hi_major,m.hi)>(0,$slot) ORDER BY m.hi_major,m.hi LIMIT 1),false)"""
+
     /** Check every posting GenerationRows.piece admits against actual storage membership. The
       * preceding membership walk proved disjoint current intervals, including the open end, and ruled
       * out a closed interval with a future end. Thus the first open upper bound past an ordinal is
@@ -113,9 +117,6 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
       val (rankColumn,admitted,invalid,params)=b.source.lineage.filter(_.version>0) match {
         case None => ("","s.generation=?","ch.generation IS DISTINCT FROM ? OR ch.ordinal<0 OR ch.ordinal>=?",List[Sql.Param](g,g,b.count))
         case Some(pin) =>
-          def selectedAt(slot: String) = s"""coalesce((SELECT m.origin=s.generation AND m.lo<=$slot FROM ch_lineage_segments m
-            WHERE m.lineage=? AND m.kind='piece' AND m.since IS NOT NULL AND m.until IS NULL
-            AND (m.hi_major,m.hi)>(0,$slot) ORDER BY m.hi_major,m.hi LIMIT 1),false)"""
           // Search admits own postings even with a NULL tie, inherited ones by the posting's tie.
           // Independently, the ID's *chunk* must occupy a selected slot of its own labelled origin.
           (",ordinal",s"(CASE WHEN s.generation=? THEN true ELSE ${selectedAt("s.ordinal")} END)",
@@ -223,6 +224,13 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
         case Some(pin) => ("m.origin","""JOIN LATERAL (SELECT origin,lo FROM ch_lineage_segments WHERE lineage=? AND kind='piece'
           AND since IS NOT NULL AND until IS NULL AND (hi_major,hi)>(0,o) ORDER BY hi_major,hi LIMIT 1) m ON m.lo<=o""",List[Sql.Param](first,end-1,pin.id))
       }
+      // Restore prep keeps an explicit tie even when NULL. The verifier additionally checks forward
+      // legacy admission: an inherited posting at a NULL (or outside its origin at the tie) was not
+      // searchable. Own postings are admitted even at NULL. Intervals were already proved above.
+      val (admission,postingArgs)=b.source.lineage.filter(p => verifying && p.version>0) match {
+        case Some(pin) => (s", (s.generation=? OR ${selectedAt("s.ordinal")})",List[Sql.Param](b.source.generation,pin.id))
+        case None => ("",Nil)
+      }
       val stored=b.form match {
         case ManifestVectorForm.Float32 => StoredVector.Piece
         case ManifestVectorForm.Float16 => StoredVector.Text(b.profile.embedding.id,b.profile.embedding.dimensions)
@@ -240,7 +248,7 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
         SELECT o,ch.id,s.id,s.generation,s.session_id,s.profile,s.revision,g.revision,s.ordinal,
           ch.value->>'id',ch.value->>'sessionId',$vector,$refFields,slots.origin,slots.matches,
           CASE WHEN sized.fits THEN ch.value->>'text' END,CASE WHEN sized.fits THEN ch.value->>'summary' END,
-          CASE WHEN sized.fits THEN ch.value->'tags' END, sized.fits
+          CASE WHEN sized.fits THEN ch.value->'tags' END, sized.fits$admission
         FROM bounded slots JOIN ch_chunks ch ON ch.id=slots.id JOIN ch_generations g ON g.id=slots.origin
         LEFT JOIN ch_search_chunks s ON s.id=ch.id $refs
         CROSS JOIN LATERAL(SELECT CASE WHEN jsonb_typeof(ch.value->'text') IS DISTINCT FROM 'string'
@@ -248,9 +256,10 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
           WHEN slots.bytes<=? THEN true ELSE
           2::bigint*octet_length(ch.value->>'text')+octet_length(ch.value->>'summary')+
           (SELECT coalesce(sum(octet_length(t)::bigint),0)+greatest(count(*)-1,0) FROM jsonb_array_elements_text(ch.value->'tags') t)<=? END AS fits) sized ORDER BY o""",
-        (args++List[Sql.Param](b.profile.embedding.dimensions*4+256,pageBytes,first,pageBytes,manifestLeafBytes))*) { r =>
+        (args++List[Sql.Param](b.profile.embedding.dimensions*4+256,pageBytes,first)++postingArgs++List[Sql.Param](pageBytes,manifestLeafBytes))*) { r =>
         requireFact(r.getInt(17)==1,Reason.Coverage)
         requireFact(uuid(r,3).nonEmpty && uuid(r,4)==uuid(r,16) && uuid(r,5).contains(id) && r.getString(6)==b.profile.profile && r.getInt(7)==r.getInt(8),Reason.Posting)
+        requireFact(admission.isEmpty || r.getBoolean(22),Reason.Posting)
         requireFact(r.getBoolean(21),Reason.Piece)
         val rowId=uuid(r,2).get
         requireFact(rowId.toString.equalsIgnoreCase(r.getString(10)) && id.toString.equalsIgnoreCase(r.getString(11)),Reason.Identity)
