@@ -12,20 +12,23 @@ private[chronicle] object MongoCommandEndpoint {
 
   private val NamespaceNotFound = 26
 
+  private[chronicle] def awaitInventory[A](waitFor: FiniteDuration, limits: MongoLimits)(read: MongoLimits => IO[A]): IO[A] =
+    read(limits).timeout(waitFor)
+
   def inspect(endpoint: MongoEndpoint, waitFor: FiniteDuration, request: NativeRequest): Resource[IO, ObservedTarget] = {
     val limits = MongoLimits.production
     val expected = request.authority.bindings
     val deployment = MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), expected.deployment,
       expected.accountKeyIdentity, expected.adoption, expected.policy, request.authority.declaration.users,
       request.authority.keyId, request.authority.defaultIndexing.enabled, request.authority.declaration.profiles)
-    def inventory = IO.interruptibleMany(MongoInventory.read(endpoint, limits)).adaptError {
+    def inventory(budgets: MongoLimits) = IO.interruptibleMany(MongoInventory.read(endpoint, budgets)).adaptError {
       case e: MongoFailure if e.server.contains(NamespaceNotFound) => TransferFailure(Refusal.TargetChanged)
     }
     def identity(found: MongoInventory.Database): Option[TargetId] =
       found.runtime.flatMap(_.uuid).map(TargetId(_, endpoint.database, Backend.MongoDB))
     for {
       // Do not install even a genesis at a replacement database named by a resumed invocation.
-      before <- Resource.eval(sanitized(inventory.timeout(waitFor)))
+      before <- Resource.eval(sanitized(awaitInventory(waitFor, limits)(inventory)))
       _ <- Resource.eval(IO(request.frozen.foreach { f =>
         if (!identity(before).contains(f.request.successor)) throw TransferFailure(Refusal.TargetChanged)
       }))
@@ -33,7 +36,7 @@ private[chronicle] object MongoCommandEndpoint {
       result <- Resource.eval(sanitized(for {
         standing <- importer.standing(Some(request.freeze))
         // Observe the collection incarnation from the actual catalogue, not a stored reservation or the URI.
-        found <- inventory
+        found <- inventory(limits)
         id <- IO(identity(found).getOrElse(throw TransferFailure(Refusal.TargetOccupied)))
         seen <- IO(observedTarget(request, id, Backend.MongoDB, endpoint.database, standing))
         opened <- importer.targetId

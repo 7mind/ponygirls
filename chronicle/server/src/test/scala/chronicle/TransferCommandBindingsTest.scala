@@ -91,6 +91,28 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
     }
   }
 
+  test("MongoDB readiness reobserves an unavailable primary, not a permanent refusal") {
+    import chronicle.storage.mongodb.MongoCommandEndpoint
+    import ponygirls.mongodb.{MongoFailure, MongoLimits}
+    import scala.concurrent.duration.*
+    val waited = scala.collection.mutable.ListBuffer.empty[MongoFailure.Kind]
+    val ready = run(MongoCommandEndpoint.awaitInventory(3.seconds, MongoLimits.production)(_ => IO {
+      if (waited.isEmpty) {
+        waited += MongoFailure.Kind.Unavailable
+        throw MongoFailure(MongoFailure.Kind.Unavailable)
+      }
+      "primary"
+    }))
+    assertEquals(ready, "primary")
+    var attempts = 0
+    val fault = run(MongoCommandEndpoint.awaitInventory(3.seconds, MongoLimits.production)(_ => IO {
+      attempts += 1
+      throw MongoFailure(MongoFailure.Kind.Fault)
+    }).attempt)
+    assert(fault.swap.exists { case e: MongoFailure => e.kind == MongoFailure.Kind.Fault; case _ => false })
+    assertEquals(attempts, 1)
+  }
+
   test("reject misspelled indexing policy before acquisition but accept provider extensions") {
     val id = FreezeId(archive())
     val raw = settings(PgFixtures.config(), archive(), path.resolve("absent"))
