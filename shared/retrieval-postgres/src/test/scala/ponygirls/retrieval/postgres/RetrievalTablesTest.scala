@@ -125,4 +125,28 @@ final class RetrievalTablesTest extends munit.FunSuite {
       Jdbc.exec(c, s"DROP SCHEMA $schema CASCADE")
     }
   }
+
+  test("a populated converted layout refuses a mismatched digest or fence relation kind") {
+    import Jdbc.*
+    import RetrievalTables.TransferLayout.*
+    DirectAnnFixture.withPredecessor { s =>
+      s.plantMixed(); s.upgrade()
+      val fence=DirectAnnMutation.FenceTable
+      s.tx { c =>
+        val prior=SchemaSnapshot.read(c,Set(DirectAnnFixture.Mixed.namespace,DirectAnnFixture.Mixed.other))
+        val boundary=c.setSavepoint()
+        exec(c,s"ALTER TABLE $fence RENAME TO displaced_fence")
+        exec(c,s"CREATE VIEW $fence AS SELECT * FROM displaced_fence")
+        assertEquals(RetrievalTables.transferLayout(c),Unsupported)
+        c.rollback(boundary)
+        val (version,sql)=DirectAnnMigration.step
+        exec(c,"UPDATE pony_retrieval_migrations SET digest=? WHERE version=?",RetrievalChecks.hash(sql+sql),version)
+        assertEquals(RetrievalTables.transferLayout(c),Unsupported)
+        assertEquals(intercept[ponygirls.retrieval.RetrievalError](DirectAnnMigration(c)).code,"config")
+        c.rollback(boundary)
+        assertEquals(SchemaSnapshot.read(c,Set(DirectAnnFixture.Mixed.namespace,DirectAnnFixture.Mixed.other)),prior)
+        assert(RetrievalTables.transferLayout(c).isInstanceOf[Installed])
+      }
+    }
+  }
 }
