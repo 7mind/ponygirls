@@ -81,6 +81,8 @@ private[chronicle] final class DiskImmutableBytes private (
     finally synchronized { active -= 1 }
   }
   private def usingRoot[A](operation: String)(body: => A): A = withActive { io(operation)(body) }
+  def confirmOrdinaryRoot(): Unit = throw ByteFailure.Binding("ordinary root confirmation unavailable")
+
   private def checkBoundRoot(): Unit = {
     if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
     try root.expectMarker(binding)
@@ -369,6 +371,11 @@ private[chronicle] object DiskImmutableBytes {
       RootBinding(FileLayout.Version, archive, UUID.randomUUID(), root.physical.device, root.physical.inode)
     }
   }
+
+  def checkAdoptable(path: Path, binding: RootBinding): Unit =
+    throw ByteFailure.Binding("file root eligibility check unavailable")
+  private[files] def checkAdoptableFrom(base: Path, path: Path, binding: RootBinding): Unit =
+    throw ByteFailure.Binding("file root eligibility check unavailable")
 
   def adopt(path: Path, binding: RootBinding): Unit = adoptOpened(binding)(ByteFileRoot.open(path, ByteDiskIo))
   private[files] def adoptFrom(base: Path, path: Path, binding: RootBinding, disk: ByteDiskIo): Unit =

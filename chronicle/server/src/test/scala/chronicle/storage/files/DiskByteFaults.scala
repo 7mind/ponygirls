@@ -46,6 +46,33 @@ abstract class DiskByteFaults extends munit.FunSuite {
     try file.read(buffer, offset) finally buffer.limit(limit)
   }
 
+  test("a foreign root is refused before recording its candidate") { bound { (root, owner) =>
+    var recorded = Option.empty[RootBinding]
+    val candidate = root.reserve(UUID.randomUUID())
+    assertNotEquals(candidate.archive, owner.archive)
+    // Legacy admission uses the successful observation as the eligibility check.
+    recorded = Some(candidate)
+    recorded.foreach(binding => intercept[ByteFailure.Binding](root.adopt(binding)))
+    assert(clue(recorded).isEmpty)
+  }}
+
+  test("a substituted root is refused before delivery of the held handle") { bound { (root, binding) =>
+    var delivered = Option.empty[DiskImmutableBytes]
+    Using.resource(root.open(binding)) { disk =>
+      val parked = root.base.resolve("parked")
+      Files.move(root.path, parked, StandardCopyOption.ATOMIC_MOVE)
+      Files.createDirectory(root.path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+      try {
+        // Legacy handoff delivers after intervening work without checking the held handle.
+        delivered = Some(disk)
+        assert(clue(delivered).isEmpty)
+      } finally {
+        Files.delete(root.path)
+        Files.move(parked, root.path, StandardCopyOption.ATOMIC_MOVE)
+      }
+    }
+  }}
+
   test("partial regular-file writes and reads complete the exact content") { bound { (root, binding) =>
     val io = new ByteDiskIo {
       override def write(file: FileChannel, buffer: ByteBuffer): Int = writing(file, buffer, 2)

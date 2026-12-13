@@ -35,6 +35,9 @@ private[chronicle] object DiskByteFixture {
     })
     def reserve(): RootBinding = DiskImmutableBytes.reserveFrom(base, path, UUID.randomUUID())
     def reserve(archive: UUID): RootBinding = DiskImmutableBytes.reserveFrom(base, path, archive)
+    def checkAdoptable(binding: RootBinding): Unit = DiskImmutableBytes.checkAdoptableFrom(base, path, binding)
+    def publishHandoff(binding: RootBinding, digest: Sha256): Unit =
+      throw ByteFailure.Binding("fixture hand-off publication unavailable")
     def adopt(binding: RootBinding): Unit = adopt(binding, ByteDiskIo)
     private[files] def adopt(binding: RootBinding, io: ByteDiskIo): Unit = DiskImmutableBytes.adoptFrom(base, path, binding, io)
     def open(binding: RootBinding): DiskImmutableBytes = open(binding, ByteDiskIo)
