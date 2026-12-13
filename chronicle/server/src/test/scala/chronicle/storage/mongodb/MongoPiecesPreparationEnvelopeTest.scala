@@ -34,8 +34,10 @@ final class MongoPiecesPreparationEnvelopeTest extends munit.FunSuite {
     def pointers = f.readIndex((pieces, heads) => pieces.manifestHead(id.toString) -> heads.manifestHead(id.toString))
     val before = images
     val prior = pointers
-    val debit = 14 // five native switch documents, one retired lineage, one journal row and seven reserved Manifest documents
-    val entries = 31 // the receipt replaces both the open-attempt key and the replacement anchor
+    // five native switch documents, one retired lineage, one journal row, seven reserved Manifest documents, and the
+    // prune notice that the switch enqueues for the generation it replaces
+    val debit = 15
+    val entries = 32 // the receipt replaces both the open-attempt key and the replacement anchor; the notice adds its one key
     val limited = f.opened(config, catalog, UnitBounds(debit - 1, entries))
     val failure = intercept[Throwable](limited.publishProblems(second, payload))
     assertEquals(StorageFailure.classOf(failure), Some(StorageFailureClass.UnitTooLarge))
