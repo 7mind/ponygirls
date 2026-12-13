@@ -3,6 +3,7 @@ package chronicle.storage.transfer
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
+import chronicle.api.{Chunk, Span}
 import java.nio.file.{Files, Path}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -20,6 +21,19 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   private val WrongOffset = "a carried append cannot substitute another logical offset while its donor survives"
   private val StandaloneLife = "a pieces life can carry without creating an installation or omission"
   private val MissingDonor = "an unsealed child still requires its predecessor's retained mapping"
+  private val LostInstallation = "a current publication's installed receipt requires its serving head, version and life"
+  private val ForgedDonor = "a child cannot name a nonexistent donor to evade its donor's surviving mapping"
+  private val UnexplainedInstalled = "an installed registry row without its stage needs an explanation outside itself"
+  private val AbandonedCollected = "an abandoned and collected uninstalled version stays closed"
+  private val HiddenDescription = "a serving pieces description keeps the publication's visibility header"
+  private val MissingReceipt = "a retired child's carried range at zero cannot lose its receipt"
+  private val SubSlice = "a child's first carried sub-slice commits to the same slots as its end"
+  private val ForgedBinding = "a forged wrapper is not the immutable binding of an ordinary stage"
+  private val ForeignRequest = "a stage cannot name a description request that backs another root"
+  private val EightInstallations = "eight installations that each fit their budget alone close"
+  private val FakeInitial = "a stored life equal to the never-seen sentinel is not initial absence"
+  private val ThreeInstalls = "a three-step carried history closes after its predecessors are collected"
+  private val Detach = "a detach of an installed publication by a terminal omission closes"
   // Q619, seconds. First closure suite load 66.16 (admission), 81.20..68.48 (wrapper); limit probe
   // 68.72..77.30. ExtraSlot reproduction 13.891 at 65.84 admission / 78.11 start.
   //              first suite   limit probe    ceiling (3x largest completed, rounded up to 15 s)
@@ -31,7 +45,11 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   // Collected timed out at 31.038 on the first suite, completed at 24.460 on the probe and
   // at 35.209 outside munit with the same case at load 65.44..64.03 -> 120 s.
   private val limits: Map[String,FiniteDuration] = Map(ExtraSlot -> 45.seconds,HeldAndOmitted -> 60.seconds,
-    StandaloneLife -> 45.seconds,Collected -> 120.seconds,WrongOffset -> 75.seconds,MissingDonor -> 75.seconds)
+    StandaloneLife -> 45.seconds,Collected -> 120.seconds,WrongOffset -> 75.seconds,MissingDonor -> 75.seconds,
+    // provisional while the round-2 cases are measured
+    LostInstallation -> 120.seconds,ForgedDonor -> 120.seconds,UnexplainedInstalled -> 120.seconds,AbandonedCollected -> 120.seconds,
+    HiddenDescription -> 120.seconds,MissingReceipt -> 120.seconds,SubSlice -> 120.seconds,ForgedBinding -> 120.seconds,
+    ForeignRequest -> 120.seconds,EightInstallations -> 600.seconds,FakeInitial -> 120.seconds,ThreeInstalls -> 300.seconds,Detach -> 120.seconds)
   private var running = Option.empty[String]
   override def munitTimeout: Duration = running.flatMap(limits.get).getOrElse(super.munitTimeout)
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
@@ -253,7 +271,7 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   }
 
   private final case class Carry(source: java.util.UUID,donor: String,child: String)
-  private def carry(f: PostgresTransferFenceFixture.Fixture, pinDonor: Boolean): Carry = {
+  private def carry(f: PostgresTransferFenceFixture.Fixture, pinDonor: Boolean, third: Boolean = false): Carry = {
     val settings = f.config.copy(indexing=f.config.indexing.copy(incrementalPublication=true,metadataHorizonWindows=PiecesCarryFixture.Horizon))
     val trace = new PiecesCarryFixture.Trace(1)
     val archive = new PostgresArchive(f.db,settings) {
@@ -274,6 +292,12 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
     val parent = archive.publicationParent(next).get
     assert(archive.publishProblems(next,new PiecesCarryFixture.Rows(next,Some(parent),30,Vector(0,18,27),Vector(4 until 8,12 until 16,20 until 30),vector,horizon,true)))
     val child = token
+    if (third) {
+      archive.ingest("a",PublicationFixtures.request(PublicationFixtures.dense(36),Some(root.source),2))
+      val last = claim()
+      val grandparent = archive.publicationParent(last).get
+      assert(archive.publishProblems(last,new PiecesCarryFixture.Rows(last,Some(grandparent),36,Vector(0,18,27),Vector(27 until 36),vector,horizon,true)))
+    }
     val proper = f.db.transaction(c => Sql.one(c,s"""SELECT true FROM ${Library.Ranges} r JOIN ${Library.Parts} p
       ON (r.namespace,r.part)=(p.namespace,p.part) WHERE r.token=? AND r.carry_digest IS NOT NULL AND r.count<p.count LIMIT 1""",
       child)(_.getBoolean(1)))
@@ -339,6 +363,212 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
         }
         refuse(Refusal.MissingLink)(checked(f,fence,frozen,p))
       }
+    }
+  }
+
+  private val piecesKey = encoded(SessionProjection.piecesNamespace)
+  private def pieceHead(f: PostgresTransferFenceFixture.Fixture,session: java.util.UUID): String = f.db.transaction(c =>
+    Sql.one(c,s"SELECT token FROM ${Library.Heads} WHERE namespace=? AND raw_source=pg_catalog.convert_to(?,'UTF8')",
+      piecesKey,session.toString)(_.getString(1))).get
+  private def update(f: PostgresTransferFenceFixture.Fixture,sql: String,args: Sql.Param*): Unit =
+    assertEquals(f.db.transaction(c => Sql.exec(c,sql,args*)),1)
+
+  test(LostInstallation) {
+    owned { f =>
+      f.db.initialize()
+      val p = publication(f)
+      val token = pieceHead(f,p.session)
+      assertEquals(f.db.transaction(c => Sql.exec(c,s"DELETE FROM ${Library.Heads} WHERE namespace=? AND token=?",piecesKey,token)),1)
+      update(f,s"UPDATE ${Library.Versions} SET installed=false WHERE namespace=? AND latest=?",piecesKey,token)
+      refuse(Refusal.MissingLink)(closure(f))
+    }
+  }
+
+  test(Detach) {
+    owned { f =>
+      f.db.initialize()
+      val archive = new PostgresArchive(f.db,f.config)
+      val text = "one publication piece"
+      val message = PublicationFixtures.message("m0",0,text)
+      val first = PublicationFixtures.request(List(message))
+      val session = archive.ingest("a",first).sessionId
+      def publish(a: PostgresArchive): Unit = {
+        val claim = a.claim(Set(f.config.profile),ClaimScope.Owner("a"),300).get
+        val chunk = Chunk(java.util.UUID.randomUUID(),session,text,"one piece",List("one"),List(Span(message.id,0,text.length)),0.0)
+        assert(a.publish(claim,List(IndexedChunk(chunk,components))))
+      }
+      publish(archive)
+      assert(f.db.transaction(c => Sql.one(c,s"SELECT true FROM ${Library.Heads} WHERE namespace=?",piecesKey)(_.getBoolean(1))).nonEmpty)
+      archive.ingest("a",PublicationFixtures.request(List(message),Some(first.source),1))
+      publish(new PostgresArchive(f.db,f.config) { override protected def piecesCountLimit: Int = 0 })
+      assertEquals(f.db.transaction(c => Sql.one(c,s"SELECT true FROM ${Library.Heads} WHERE namespace=?",piecesKey)(_.getBoolean(1))),None)
+      closure(f)
+    }
+  }
+
+  test(ForgedDonor) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=false)
+      val fake = uuid().toString
+      update(f,s"""UPDATE ${Library.Stages} SET spec=pg_catalog.convert_to(jsonb_set(jsonb_set(pg_catalog.convert_from(spec,'UTF8')::jsonb,
+        '{3,0,1}',to_jsonb(?::text)),'{8,1}',to_jsonb(?::text))::text,'UTF8') WHERE token=?""",fake,fake,state.child)
+      update(f,"""UPDATE pony_retrieval_mf_carried_appends SET parent_first=parent_first+1 WHERE (namespace,token,first)=(SELECT namespace,token,first
+        FROM pony_retrieval_mf_carried_appends WHERE token=? ORDER BY first LIMIT 1)""",state.child)
+      refuse(Refusal.MissingLink)(closure(f))
+    }
+  }
+
+  private def abandonedScratch(f: PostgresTransferFenceFixture.Fixture): ponygirls.retrieval.StageToken = {
+    val s = openScratch(f,publication(f).session)
+    f.db.searchUnits.writeJoined((_,_,p,_) => p.abandonStage(s))
+    collectPieces(f)
+    s
+  }
+
+  test(UnexplainedInstalled) {
+    owned { f =>
+      f.db.initialize()
+      val s = abandonedScratch(f)
+      update(f,s"UPDATE ${Library.Versions} SET installed=true WHERE namespace=? AND latest=?",piecesKey,s.id)
+      refuse(Refusal.MissingLink)(closure(f))
+    }
+  }
+
+  test(AbandonedCollected) {
+    owned { f =>
+      f.db.initialize()
+      val s = abandonedScratch(f)
+      assertEquals(f.db.transaction(c => Sql.one(c,s"SELECT installed FROM ${Library.Versions} WHERE latest=?",s.id)(_.getBoolean(1))),Some(false))
+      closure(f)
+    }
+  }
+
+  test(ThreeInstalls) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=false,third=true)
+      collectPieces(f)
+      f.db.transaction { c =>
+        assertEquals(Sql.one(c,s"SELECT true FROM ${Library.Stages} WHERE token=?",state.donor)(_.getBoolean(1)),None)
+        assertEquals(Sql.one(c,s"SELECT true FROM ${Library.Stages} WHERE token=?",state.child)(_.getBoolean(1)),None)
+        assertEquals(Sql.one(c,s"SELECT count(*) FROM ${Library.Versions} WHERE namespace=? AND installed",piecesKey)(_.getInt(1)),Some(3))
+      }
+      closure(f)
+    }
+  }
+
+  test(HiddenDescription) {
+    owned { f =>
+      f.db.initialize()
+      val p = publication(f)
+      assertEquals(f.db.transaction(c => Sql.exec(c,s"""UPDATE ${Library.Descriptions} d SET eligible=false FROM ${Library.Heads} h
+        WHERE (d.namespace,d.root)=(h.namespace,h.root) AND h.namespace=?""",piecesKey)),1)
+      assertEquals(pieceHead(f,p.session).nonEmpty,true)
+      refuse(Refusal.ManifestMismatch)(closure(f))
+    }
+  }
+
+  private def openCarrying(f: PostgresTransferFenceFixture.Fixture,session: java.util.UUID,count: Int,parentFirst: Int): ponygirls.retrieval.StageToken =
+    f.db.searchUnits.writeJoined { (_,_,p,_) =>
+      import ponygirls.retrieval.*
+      val raw = session.toString
+      val current = p.manifestRecords(None,8).find(_.source == raw).get
+      val version = s"${uuid()}.${StageProgress.Empty.digest}"
+      val authority = ManifestAuthority("fixture unfinished carrying child",None)
+      val owners = Set("a")
+      val d = p.beginDescription(DescriptionSpec(raw,current.incarnation,DescriptionTarget.Install(version,Some(current.head),owners),
+        uuid().toString,ManifestDescription(Vector.empty,Set.empty,true,false,None),0))
+      val stage = p.beginStage(StageSpec(raw,current.incarnation,version,Some(current.head),authority,ponygirls.retrieval.lexical.LexicalRule.id,
+        current.mode,count,d,owners,Some("a"),Some(current.head.pin),StageProgress.Empty.digest,None))(Some(authority))
+      p.stagePart(stage,StagePart.Carried(0,count,parentFirst))(Some(authority))
+      stage
+    }
+
+  test(MissingReceipt) {
+    owned { f =>
+      f.db.initialize()
+      val s = openCarrying(f,publication(f).session,1,0)
+      f.db.searchUnits.writeJoined((_,_,p,_) => p.abandonStage(s))
+      update(f,"DELETE FROM pony_retrieval_mf_carried_appends WHERE token=?",s.id)
+      refuse(Refusal.MissingLink)(closure(f))
+    }
+  }
+
+  test(SubSlice) {
+    owned { f =>
+      f.db.initialize()
+      val state = carry(f,pinDonor=false)
+      // The donor's range [4,8) is one origin range of four slots; parent slot 5 is its second slot.
+      val s = openCarrying(f,state.source,1,5)
+      update(f,s"UPDATE ${Library.Ranges} SET carry_digest=? WHERE token=? AND first=0",ponygirls.retrieval.RetrievalChecks.hash("a different commitment"),s.id)
+      refuse(Refusal.ManifestMismatch)(closure(f))
+    }
+  }
+
+  test(ForgedBinding) {
+    owned { f =>
+      f.db.initialize()
+      val s = openScratch(f,publication(f).session)
+      update(f,s"""UPDATE ${Library.Versions} SET binding=pg_catalog.convert_to(
+        jsonb_build_array(pg_catalog.convert_from(binding,'UTF8')::jsonb,null)::text,'UTF8') WHERE namespace=? AND latest=?""",piecesKey,s.id)
+      refuse(Refusal.ManifestMismatch)(closure(f))
+    }
+  }
+
+  test(ForeignRequest) {
+    owned { f =>
+      f.db.initialize()
+      val s = openScratch(f,publication(f).session)
+      update(f,s"""UPDATE ${Library.Stages} SET spec=pg_catalog.convert_to(jsonb_set(pg_catalog.convert_from(spec,'UTF8')::jsonb,
+        '{6,3}',to_jsonb(?::text))::text,'UTF8') WHERE namespace=? AND token=?""",uuid().toString,piecesKey,s.id)
+      refuse(Refusal.MissingLink)(closure(f))
+    }
+  }
+
+  test(EightInstallations) {
+    owned { f =>
+      f.db.initialize()
+      val archive = new PostgresArchive(f.db,f.config)
+      // A passage holds at most 16 tags, so 132 passages carry 2,112 distinct tags: one installation's description
+      // alone needs about 2 * 2,112 statement visits; eight of them exceed the 32,768 of one checked unit.
+      (0 until 8).foreach { _ =>
+        val messages = List.tabulate(132)(i => PublicationFixtures.message(s"m$i",i,s"piece $i"))
+        val receipt = archive.ingest("a",PublicationFixtures.request(messages))
+        val claim = archive.claim(Set(f.config.profile),ClaimScope.Owner("a"),300).get
+        val chunks = messages.zipWithIndex.map { (m,i) =>
+          IndexedChunk(Chunk(java.util.UUID.randomUUID(),receipt.sessionId,m.text,"one piece",List.tabulate(16)(j => s"t${i*16+j}"),
+            List(Span(m.id,0,m.text.length)),0.0),components)
+        }
+        assert(archive.publish(claim,chunks))
+      }
+      assertEquals(f.db.transaction(c => Sql.one(c,s"SELECT count(*) FROM ${Library.Heads} WHERE namespace=?",piecesKey)(_.getInt(1))),Some(8))
+      val production = Bounds.Production
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      withBase { base =>
+        run(opened(f,fence,frozen,base).use(_.prepareForSeal(production,production)))
+          f.reopened { reopened =>
+          run(opened(f,reopened,frozen,base).use(p => PostgresTransferClosureSearch.check(reopened,frozen,p,None,production,f.db.profiles,f.config.indexingPolicy.defaultEnabled)))
+        }
+        }
+    }
+  }
+
+  test(FakeInitial) {
+    owned { f =>
+      f.db.initialize()
+      val archive = new PostgresArchive(f.db,f.config) {
+        override protected def piecesPreparationLane(l: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = PiecesFillFixture.noPreparation(l)
+        override protected def installPreparedPieces(work: => Unit): Unit = ()
+      }
+      val (source,_) = PublicationPiecesContract.publishOne(archive,f.config,components)
+      f.db.searchUnits.writeJoined { (_,_,p,_) =>
+        val raw = source.session.toString
+        p.createIncarnation(raw,p.incarnation(raw))(true)
+      }
+      update(f,s"UPDATE ${Library.Lives} SET epoch=0,live=false WHERE namespace=? AND source_id=?",piecesKey,encoded(source.session.toString))
+      refuse(Refusal.ManifestMismatch)(closure(f))
     }
   }
 }
