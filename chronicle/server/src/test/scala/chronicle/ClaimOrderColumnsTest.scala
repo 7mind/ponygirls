@@ -159,7 +159,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     }
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T3 r5: one bulk retry-failed apply queues all its jobs at its transaction's now() as bulk work; others keep theirs") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.BulkRetry)("T3 r5: one bulk retry-failed apply queues all its jobs at its transaction's now() as bulk work; others keep theirs") { store { s =>
     val failed=List.fill(3)(new Source(s.archive,"a").ingest().jobId)
     failed.zipWithIndex.foreach { (id,n) => s.plant(id)(exhausted); plant(s,id,bulk=n==0) }
     val other=new Source(s.archive,"a").ingest().jobId; val kept=plant(s,other,bulk=false)
@@ -168,7 +168,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(order(s,other),kept)
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T3 r5: one owner rebuild queues its jobs at its transaction's now() as bulk work") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.OwnerRebuild)("T3 r5: one owner rebuild queues its jobs at its transaction's now() as bulk work") { store { s =>
     // Both heads have a job of the rebuild's profile, one of them ended: the rebuild queues these jobs again.
     val x=new Source(s.archive,"a").ingest().jobId; s.plant(x)(exhausted); plant(s,x,bulk=false)
     val y=new Source(s.archive,"a").ingest().jobId; plant(s,y,bulk=true)

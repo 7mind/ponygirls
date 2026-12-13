@@ -18,6 +18,13 @@ def _write_json(path: pathlib.Path, payload: object) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _write_mount_point_placeholder(path: pathlib.Path) -> None:
+    """What bwrap leaves where yolo re-shares a Pi asset into a profile home."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    path.chmod(0o444)
+
+
 def _build_home(root: pathlib.Path) -> None:
     _write_json(
         root / ".codex" / "auth.json",
@@ -173,6 +180,32 @@ class DiscoveryTests(unittest.TestCase):
         targets = discover_targets(self.home, self.environ)
         kimi_rows = [t for t in targets if t.provider == "kimi-coding"]
         self.assertEqual(len(kimi_rows), 2)
+
+    def test_mount_point_placeholder_models_json_counts_as_absent(self):
+        placeholder = self.home / ".config" / "yolo" / "work" / "pi" / "home" / "agent" / "models.json"
+        _write_mount_point_placeholder(placeholder)
+        with_placeholder = discover_targets(self.home, self.environ)
+        placeholder.unlink()
+        self.assertEqual(with_placeholder, discover_targets(self.home, self.environ))
+
+    def test_empty_writable_models_json_still_raises(self):
+        (self.home / ".pi" / "agent" / "models.json").write_text("", encoding="utf-8")
+        with self.assertRaises(DiscoveryError):
+            discover_targets(self.home, self.environ)
+
+    def test_readonly_models_json_with_content_still_raises(self):
+        models = self.home / ".pi" / "agent" / "models.json"
+        models.write_text("{not json", encoding="utf-8")
+        models.chmod(0o444)
+        with self.assertRaises(DiscoveryError):
+            discover_targets(self.home, self.environ)
+
+    def test_empty_readonly_auth_json_still_raises(self):
+        auth = self.home / ".pi" / "agent" / "auth.json"
+        auth.write_text("", encoding="utf-8")
+        auth.chmod(0o444)
+        with self.assertRaises(DiscoveryError):
+            discover_targets(self.home, self.environ)
 
     def test_unreadable_json_raises_discovery_error(self):
         broken = self.home / ".codex" / "auth.json"

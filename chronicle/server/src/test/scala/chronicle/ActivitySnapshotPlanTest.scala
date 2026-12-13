@@ -112,7 +112,7 @@ final class ActivitySnapshotPlanTest extends munit.FunSuite {
         "reports" -> Bound(None,Some(reports),"base: a head's collector is the longest of the owner's collector report ids that prefixes its namespace, looked up per head in the owner's reports (one row per collector report)"),
         "heads" -> Bound(Some(targets),None,"base: `jobs` joins `heads` to ch_owner_targets, which the planner may drive, scanning `heads` once per owner-target row"),
         "claimed" -> Bound(None,Some(capturing.profiles.knownProfiles.size.toLong),"the profiles this deployment runs, tested per owner target (`eligible`) and per job (`queue`) where not hashed"))
-      for(view <- List(ActivityClaimOrderView.default,ActivityClaimOrderView(ClaimOrderMode.Waiting(1),4))) {
+      for(view <- List(ActivityClaimOrderView.default,ActivityClaimOrderView(ClaimOrderMode.Waiting(1,1),4))) {
         val activity=new PostgresActivity(capturing,Clock.fixed(now,ZoneOffset.UTC),view)
         reads(activity).foreach { (label,read) =>
           read()

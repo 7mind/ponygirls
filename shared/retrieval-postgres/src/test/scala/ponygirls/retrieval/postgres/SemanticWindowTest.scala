@@ -4,6 +4,7 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.*
 
 class MemorySemanticWindowTest extends SemanticWindowTest with OnMemory {
+  protected def chunksPerCandidate: Int = 4
   // The in-memory index ranks through the port only.
   protected def ranking(f: IndexFixture,vector: List[Double]): Option[List[String]] = None
 }
@@ -12,6 +13,7 @@ class MemorySemanticWindowTest extends SemanticWindowTest with OnMemory {
   * has its own dimension count: an HNSW index is partial per dimension count and shared by every namespace of the
   * database. */
 class PostgresSemanticWindowTest extends SemanticWindowTest with OnPostgres {
+  protected def chunksPerCandidate: Int = PostgresCandidatePolicy.annChunksPerCandidate
   import ControlledFixtures.*
   /** Oracle: every published source by its best chunk's cosine distance. */
   private def exactRanking(namespace: String,vector: List[Double]): List[String] = PostgresBackend.tx { c =>
@@ -59,6 +61,18 @@ class PostgresSemanticWindowTest extends SemanticWindowTest with OnPostgres {
     // each, an internal of pgvector 0.8), so the index usually loses most targets of this corpus.
     val lost=ranked.collect { case (id,_,_,viaIndex) if !viaIndex.headOption.contains(id) => id }
     println(s"ANN-1 diagnostic: the HNSW index does not rank ${lost.size}/${targets.size} targets first")
+  }
+  test("ANN retrieval reranks returned chunks at original precision before either source cut") {
+    val f=new PgFixture(Some(profile),1,0) // force the approximate branch; all three chunks fit the four-row fetch
+    def leaning(y: Double)=List(1.0,y,0.0)
+    publish(f.store,List(sourceWith("A",2)))(_ => List(leaning(1.0001),leaning(1.0)))
+    def winners=List(RetrievalMode.Semantic,RetrievalMode.Hybrid).map { mode =>
+      f.store.search(query(mode).copy(text="")).hits.map(h => h.id -> h.chunk.id)
+    }
+    // The normalized halfvecs tie, but ordinal one is closer. A subsequent, still closer source sorts later by id.
+    assertEquals(winners,List.fill(2)(List("A" -> "chunk-1")))
+    publish(f.store,List(sourceWith("B",1)))(_ => List(leaning(0.9999)))
+    assertEquals(winners,List.fill(2)(List("B" -> "chunk-0")))
   }
   test("ANN-2: the exact scan holds up to and including the threshold; one more published chunk selects the HNSW index") {
     val dimensions=5; val threshold=3

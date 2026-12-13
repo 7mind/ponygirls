@@ -3,7 +3,7 @@ package manure
 import cats.effect.{IO, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
-import manure.storage.{ConfinedDirectory, ConfinedFile, RootLease}
+import manure.storage.RootLease
 import java.io.IOException
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 
@@ -45,6 +45,13 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     val a = get(tx,id); a.requireLive(clock.now); a
   private def owned(tx: MetadataReads, user: String, id: String): Artifact =
     val a = live(tx,id); a.requireOwner(user); a
+  private def checkStoredReceipts(tx: MetadataReads,a: Artifact,additional: Int): Unit =
+    metadata.uploadReceiptCapacity.foreach { capacity =>
+      Require(tx.receiptCount(a) <= capacity - additional, Artifacts.RestartUploadRequired)
+    }
+  private def checkRecoveryCapacity(a: Artifact): IO[Unit] =
+    if metadata.uploadReceiptCapacity.isEmpty then IO.unit
+    else metadata.read(tx => checkStoredReceipts(tx,a,0))
   /** A start's recovery: the root's own directories, then [[reconcile]], whose answer it hands on. */
   def initialize(): IO[Int] = blocking(payloads.initialize()) *> reconcile()
   def init(identity: Identity, request: InitUpload): IO[Initialized] = mutating {
@@ -191,6 +198,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       val receipt = Receipt(id,path,offset,bytes.length,SecretCodec.sha256(bytes))
       val existing = tx.receipts(id,path).find(_.offset == offset)
       existing.foreach(r => Require(r.length == receipt.length && r.sha256 == receipt.sha256, "chunk-conflict"))
+      checkStoredReceipts(tx,a,if existing.isEmpty then 1 else 0)
       if !existing.exists(payloads.receiptValid(a,_)) then
         payloads.write(a,path,offset,bytes)
         faults("after_chunk_fsync")
@@ -199,32 +207,76 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       UploadRules.ranges(tx.receipts(id,path),e.size).map((s,e) => e-s).sum
     } // IO result exists only after durable transaction COMMIT.
   }
-  private def repair(tx: MetadataTxn,a: Artifact): Unit =
+  private def validRange(e: ManifestEntry,r: Receipt): Boolean =
+    r.offset >= 0 && r.length > 0 && r.offset <= e.size && r.length <= e.size-r.offset
+
+  private def repairInsideUnit(tx: MetadataTxn,a: Artifact): Unit =
     payloads.stage(a)
     a.manifest.filterNot(_.directory).foreach { e =>
       tx.receipts(a.id,e.path).foreach { r =>
-        val inFile = r.offset >= 0 && r.length > 0 && r.offset <= e.size && r.length <= e.size-r.offset
-        if !inFile || !payloads.receiptValid(a,r) then tx.deleteReceipt(a.id,e.path,r.offset)
+        if !validRange(e,r) || !payloads.receiptValid(a,r) then tx.deleteReceipt(a.id,e.path,r.offset)
       }
       val end = tx.receipts(a.id,e.path).map(r => r.offset+r.length).maxOption.getOrElse(0L)
       payloads.truncateTo(a,e.path,math.min(e.size,end))
     }
+
+  private def verifyBetweenUnits: Boolean = payloads.isInstanceOf[PayloadExecution.VerifyBetweenUnits]
+  private def guardedPayload[A](work: => A): IO[A] = IO.interruptible(root.run(work))
+  private def checkPayload(a: Artifact,live: Boolean): IO[Boolean] =
+    if verifyBetweenUnits then guardedPayload(payloads.complete(a,live)) else blocking(payloads.complete(a,live))
+
+  private def repair[A](select: MetadataReads => Artifact, checkInsideUnit: Boolean)(commit: (MetadataTxn,Artifact) => A): IO[A] =
+    if !verifyBetweenUnits then metadata.transaction { tx =>
+      val current = select(tx)
+      if checkInsideUnit then checkStoredReceipts(tx,current,0)
+      repairInsideUnit(tx,current)
+      commit(tx,current)
+    }
+    else
+      def receipts(tx: MetadataReads,a: Artifact): Vector[(ManifestEntry,Vector[Receipt])] =
+        a.manifest.filterNot(_.directory).map(e => (e,tx.receipts(a.id,e.path)))
+      read { tx =>
+        val current = select(tx)
+        checkStoredReceipts(tx,current,0)
+        (current,receipts(tx,current))
+      }.flatMap { (snapshot,ranges) =>
+        guardedPayload {
+          payloads.stage(snapshot)
+          ranges.flatMap { (e,stored) =>
+            val (keep,drop) = stored.partition { r =>
+              if Thread.currentThread().isInterrupted then throw new InterruptedException
+              validRange(e,r) && payloads.receiptValid(snapshot,r)
+            }
+            // As before, shorten only to the last verified range, and force it before committing receipt changes.
+            val end = keep.map(r => r.offset+r.length).maxOption.getOrElse(0L)
+            payloads.truncateTo(snapshot,e.path,end)
+            drop
+          }
+        }.flatMap { dropped => metadata.transaction { tx =>
+          val current = select(tx)
+          checkStoredReceipts(tx,current,0)
+          Require(current == snapshot && receipts(tx,current) == ranges,"state-conflict")
+          dropped.foreach(r => tx.deleteReceipt(current.id,r.path,r.offset))
+          commit(tx,current)
+        }}
+      }
   private def ready(a: Artifact,successfulPublish: Boolean = false): IO[Artifact] = metadata.transaction { tx =>
     val current = get(tx,a.id)
-    Require(current.state != UploadState.Ready || payloads.complete(current,true), "unavailable")
+    if current.state == UploadState.Ready then
+      // For a store with a writer guard the same live tree was verified or published under this gate.
+      val verified = if verifyBetweenUnits then current.manifestJson == a.manifestJson else payloads.complete(current,true)
+      Require(verified,"unavailable")
     // Only a successful user publish advances activity. A durable P2 mark or
     // startup/crash recovery is not a successful request (§6 activity allowlist).
     val out = current.copy(state=UploadState.Ready,lastActivityAt=if successfulPublish then clock.now else current.lastActivityAt)
     tx.put(out); tx.clearReceipts(a.id); faults("ready_commit"); out
   }.flatTap(a => blocking(payloads.cleanupStage(a)))
   private def recover(a: Artifact): IO[Artifact] =
-    blocking(payloads.complete(a,true)).flatMap { completeLive =>
+    checkPayload(a,true).flatMap { completeLive =>
       if completeLive then blocking(payloads.forceLive(a,faults.apply)) *> ready(a)
-      else blocking(payloads.complete(a,false)).flatMap { completeStage =>
+      else checkPayload(a,false).flatMap { completeStage =>
         if completeStage then blocking(payloads.publish(a,faults.apply)) *> ready(a)
-        else metadata.transaction { tx =>
-          val current = get(tx,a.id)
-          repair(tx,current)
+        else repair(tx => get(tx,a.id),checkInsideUnit=false) { (tx,current) =>
           val out = current.copy(state=UploadState.Uploading); tx.put(out); out
         }
       }
@@ -244,6 +296,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     * between its two units of work. This finish recovers it and does not answer it. What it answers says what became
     * of the recovery:
     *
+    *  - `restart-upload-required` before recovery, if the store cannot clear the existing receipts in one unit.
     *  - `state-conflict` when the recovery succeeded. The conflict is real: this finish found another publication's
     *    work and completed it (or, where no tree of the artifact was whole, took it back to `uploading`). The finish
     *    made again answers the artifact as it is then.
@@ -262,7 +315,10 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     */
   def finish(identity: Identity,id: String): IO[Artifact] = mutating {
     read { tx =>
-      Require(auth.live(tx,identity), "unauthorized"); owned(tx,identity.userId,id)
+      Require(auth.live(tx,identity), "unauthorized")
+      val current = owned(tx,identity.userId,id)
+      if current.state == UploadState.Publishing then checkStoredReceipts(tx,current,0)
+      current
     }.flatMap { a =>
       a.state match
         case UploadState.Ready => IO.pure(a)
@@ -271,17 +327,37 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
           case _ => IO.raiseError(DomainError("state-conflict"))
         }
         case UploadState.Uploading =>
-          metadata.transaction { tx =>
-            Require(auth.live(tx,identity), "unauthorized")
+          def select(tx: MetadataReads): Artifact =
+            Require(auth.live(tx,identity),"unauthorized")
             val current = owned(tx,identity.userId,id)
-            if !payloads.complete(current,false) then
-              // Repair commits before reporting failure, not rolled back by it.
-              val code = if payloads.structureComplete(current,false) then "hash-mismatch" else "incomplete-upload"
-              repair(tx,current); Left(DomainError(code))
+            if verifyBetweenUnits then Require(current == a,"state-conflict")
+            current
+          def mark(tx: MetadataTxn,current: Artifact): Either[DomainError,Artifact] =
+            val publishing = current.copy(state=UploadState.Publishing)
+            tx.put(publishing); faults("publishing_commit"); Right(publishing)
+          def incomplete(structured: Boolean): DomainError =
+            DomainError(if structured then "hash-mismatch" else "incomplete-upload")
+          val outcome = if verifyBetweenUnits then
+            checkPayload(a,false).flatMap {
+              case true => metadata.transaction { tx =>
+                val current = select(tx)
+                checkStoredReceipts(tx,current,0)
+                mark(tx,current)
+              }
+              case false => guardedPayload(payloads.structureComplete(a,false)).flatMap { structured =>
+                // Repair commits before reporting failure, not rolled back by it.
+                repair(select,checkInsideUnit=true)((_,_) => Left(incomplete(structured)): Either[DomainError,Artifact])
+              }
+            }
+          else metadata.transaction { tx =>
+            val current = select(tx)
+            checkStoredReceipts(tx,current,0)
+            if payloads.complete(current,false) then mark(tx,current)
             else
-              val publishing = current.copy(state=UploadState.Publishing)
-              tx.put(publishing); faults("publishing_commit"); Right(publishing)
-          }.flatMap {
+              val code = incomplete(payloads.structureComplete(current,false))
+              repairInsideUnit(tx,current); Left(code)
+          }
+          outcome.flatMap {
             case Left(error) => IO.raiseError(error)
             case Right(publishing) =>
               blocking(faults("after_publishing_commit")) *>
@@ -305,11 +381,11 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     def batch(after: Option[String],left: Int): IO[Int] = metadata.read(_.artifacts(after,limits.sweepBatch)).flatMap { rows =>
       rows.traverse { a => mutating {
         (a.state match
-          case UploadState.Publishing => recover(a).void
+          case UploadState.Publishing => checkRecoveryCapacity(a) *> recover(a).void
           case UploadState.Uploading =>
-            blocking(payloads.complete(a,true)).flatMap { completeLive =>
-              if completeLive then blocking(payloads.forceLive(a,faults.apply)) *> ready(a).void
-              else metadata.transaction { tx => repair(tx,get(tx,a.id)) }
+            checkPayload(a,true).flatMap { completeLive =>
+              if completeLive then checkRecoveryCapacity(a) *> blocking(payloads.forceLive(a,faults.apply)) *> ready(a).void
+              else repair(tx => get(tx,a.id),checkInsideUnit=true)((_,_) => ())
             }
           case UploadState.Ready => blocking(payloads.cleanupStage(a))
         ).as(0).handleErrorWith {
@@ -322,7 +398,10 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         if rows.size == limits.sweepBatch then batch(Some(rows.last.id),total) else IO.pure(total)
       }
     }
-    batch(None,0).flatTap(_ => cleanupOrphans(metadata))
+    def finishOrphanScan(): IO[Unit] = cleanupOrphans(metadata).recoverWith {
+      case _: PayloadExecution.CleanupIncomplete => IO.defer(finishOrphanScan())
+    }
+    batch(None,0).flatTap(_ => finishOrphanScan())
   /** The cleaner writes nothing to the store and is a unit of work that may write all the same: it removes from the
     * root every tree that no stored artifact names, so it has to be ordered after every unit that could have named
     * one, which a unit that only reads is not promised to be. It asks for the ids and nothing else of the artifacts. */
@@ -453,13 +532,13 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   })
   def contentInfo(id: String,grant: Option[String],password: Option[String],identity: Option[Identity]): IO[Artifact] =
     reading(read(tx => authorized(tx,id,grant,password,identity)))
-  def openContent(id: String,path: String,grant: Option[String],password: Option[String],identity: Option[Identity]): Resource[IO,(Artifact,ConfinedFile)] =
+  def openContent(id: String,path: String,grant: Option[String],password: Option[String],identity: Option[Identity]): Resource[IO,(Artifact,OpenedPayload)] =
     // The pinned file keeps ownership after the process gate is released for
     // streaming. The enclosing service lease outlives HTTP resource drainage.
     // Authorization is checked at each new open.
-    Resource.eval(IO(new java.util.concurrent.atomic.AtomicReference[ConfinedFile](null))).flatMap { acquired =>
+    Resource.eval(IO(new java.util.concurrent.atomic.AtomicReference[OpenedPayload](null))).flatMap { acquired =>
       def cleanup: IO[Unit] = IO.blocking(Option(acquired.getAndSet(null)).foreach(_.close()))
-      Resource.makeFull[IO,(Artifact,ConfinedFile)] { poll =>
+      Resource.makeFull[IO,(Artifact,OpenedPayload)] { poll =>
         val acquire = reading(read { tx =>
           val a = authorized(tx,id,grant,password,identity)
           val file = payloads.open(a,path)
@@ -559,6 +638,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     }
   }
 object Artifacts:
+  private[manure] val RestartUploadRequired = "restart-upload-required"
   /** The refusals of a store's admission, by their codes (`ponygirls.runtime.RuntimeFailure`): the queue of its
     * units was full, a unit waited for its turn too long, or the store is closing. The unit did not begin, and
     * nothing of it exists. PostgreSQL's pool raises them, and so do the writers' queue and the readers' admission

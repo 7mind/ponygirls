@@ -351,7 +351,7 @@ class TestRealServer(unittest.TestCase):
                         # In-process CLI so the patched resolver applies.
                         code = _cli.main(["fetch", up2_obj["content_url"],
                                           os.path.join(td, "d2"),
-                                          "--password", pw2])
+                                          "--password=" + pw2])
                     finally:
                         os.environ.clear()
                         os.environ.update(old)

@@ -14,10 +14,10 @@ import scala.concurrent.duration.*
   * `...DummyTest` and a PostgreSQL leg): they arrange and read the queue through the store's hooks (QueueHooks). The
   * ones over a Database serve the suites and cases that only PostgreSQL has (locks, statements, plans, columns). */
 private[chronicle] object ClaimOrderFixtures extends munit.Assertions {
-  val lane0: ClaimLane = ClaimLane.of(0,1)
-  val bulkLane: ClaimLane = ClaimLane.of(1,1)
-  val freshLane: ClaimLane = ClaimLane.of(2,1)
-  val freshLane2: ClaimLane = ClaimLane.of(3,1)
+  val lane0: ClaimLane = ClaimLane.of(0,1,1)
+  val bulkLane: ClaimLane = ClaimLane.of(1,1,1)
+  val freshLane: ClaimLane = ClaimLane.of(2,1,1)
+  val freshLane2: ClaimLane = ClaimLane.of(3,1,1)
   val owners: List[String] = List("a","b","c")
   /** `config` with the waiting order on `lanes` lanes, one of them bulk-preferring (the default bulkLanes). */
   def waiting(config: Config,lanes: Int = 4): Config =

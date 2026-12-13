@@ -15,6 +15,7 @@ Claude Code on Linux stores its OAuth token in ``~/.claude/.credentials.json``
 from __future__ import annotations
 
 import json
+import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -39,6 +40,7 @@ YOLO_CONFIG_ROOT = Path(".config") / "yolo"
 DEFAULT_PROFILE = "default"
 OPENAI_COMPLETIONS_API = "openai-completions"
 MODELS_JSON_NO_CREDENTIAL = "models.json provider without stored credential"
+BWRAP_MOUNT_POINT_MODE = 0o444
 
 # Environment variables pi resolves API keys from, mapped to pi provider ids
 # (see pi docs/providers.md).  Only providers with a plausible quota/plan
@@ -89,6 +91,22 @@ def _read_json(path: Path) -> Mapping[str, Any] | None:
     if not isinstance(parsed, dict):
         raise DiscoveryError(f"{path}: expected a JSON object")
     return parsed
+
+
+def _is_mount_point_placeholder(path: Path) -> bool:
+    """True for what bwrap leaves where yolo re-shares a Pi asset into a named
+    profile's backing agent dir: a missing ``--ro-bind`` destination is created
+    in the underlying host directory as an empty, read-only file.  Such a file
+    is a mount point for the main profile's asset, not configuration."""
+    try:
+        status = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(status.st_mode)
+        and status.st_size == 0
+        and stat.S_IMODE(status.st_mode) == BWRAP_MOUNT_POINT_MODE
+    )
 
 
 def _shorten(path: Path, home: Path) -> str:
@@ -145,7 +163,8 @@ def _pi_targets(pi_root: Path, profile: str, home: Path) -> list[Target]:
         if not agent_dir.is_dir():
             continue
         auth = _read_json(agent_dir / "auth.json")
-        models = _read_json(agent_dir / "models.json")
+        models_path = agent_dir / "models.json"
+        models = None if _is_mount_point_placeholder(models_path) else _read_json(models_path)
         label = _shorten(agent_dir, home)
         if auth is not None:
             for provider_id in sorted(auth.keys()):

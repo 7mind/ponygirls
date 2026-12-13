@@ -49,10 +49,17 @@ object PersistentCookie {
 
 object Secrets {
   private val encoder = Base64.getUrlEncoder.withoutPadding()
-  def generate(): String = {
+  /** Generate a secret without a leading dash, which a command-line parser could mistake for an option. */
+  def generate(): String = generate(new SecureRandom())
+  private[auth] def generate(random: SecureRandom): String = {
     val bytes = new Array[Byte](32)
-    new SecureRandom().nextBytes(bytes)
-    encoder.encodeToString(bytes)
+    @scala.annotation.tailrec
+    def draw(): String = {
+      random.nextBytes(bytes)
+      val secret = encoder.encodeToString(bytes)
+      if (secret.startsWith("-")) draw() else secret
+    }
+    draw()
   }
   def canonical(value: String): Boolean = value.matches("[A-Za-z0-9_-]{43}") && scala.util.Try {
     val bytes = Base64.getUrlDecoder.decode(value)

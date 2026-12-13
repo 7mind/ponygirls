@@ -9,8 +9,11 @@ import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, Archiv
   ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
+import java.time.Clock
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
+import ponygirls.auth.{AccountFailure, ManagedToken}
+import ponygirls.auth.clickhouse.{ClickHouseAccountLifecycle, ClickHouseAccounts}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Collected, CollectionNotPermitted, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
@@ -20,8 +23,8 @@ import scala.concurrent.duration.*
   * builds it. No configuration can select this store, so no deployment reaches one. */
 final class NotBuilt(what: String, slice: String) extends UnsupportedOperationException(s"$what is not built on ClickHouse yet (slice $slice of the design)")
 
-/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself. The two
-  * values of the engine are the engine's own, or the storage keeps what its engine cannot read and bounds what its
+/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself. The
+  * limits must match the engine's, or the storage keeps what its engine cannot read and bounds what its
   * engine refuses: a wiring states them from the configuration it opens the engine with ([[StorageLimits.of]]), and
   * no storage has limits that nobody stated (the engine does not tell an adapter its configuration).
   *
@@ -39,6 +42,8 @@ final class NotBuilt(what: String, slice: String) extends UnsupportedOperationEx
   * @param stagedRowBytes the most bytes of one staged row as it travels, a JSON object: the server takes none beyond
   *                       536 870 912 (`input_format_json_max_object_size`, which a staged `INSERT` leaves at the
   *                       server's value); the bound here leaves 4 KiB for the row's own columns and names
+  * @param unitRows the engine's maximum total rows in a block, including its commit header
+  * @param unitBytes the engine's maximum measured bytes in a block, including its commit header
   * @param maintenanceRows the most rows of recorded parts that one unit of a retirement, of the sweep of staged
   *                        generations or of the removal of discarded pieces changes ([[Retiring]]): 500 in
   *                        production; a case gives a small number
@@ -46,9 +51,12 @@ final class NotBuilt(what: String, slice: String) extends UnsupportedOperationEx
   *                        ([[Publication.openSegments]]): 16 384 in production. A switch that would meet more is
   *                        refused `unit-too-large` (state `lineage-segments`) and nothing of it exists: each such
   *                        segment is a row or three of the switch's block */
-final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long, maintenanceRows: Int = StorageLimits.MaintenanceRows,
-  lineageSegments: Int = StorageLimits.LineageSegments) {
-  require(answerBytes >= 4096 && stagedRowBytes >= 4096 && maintenanceRows >= 1 && lineageSegments >= 1, "invalid storage limits")
+final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long, unitRows: Int, unitBytes: Long,
+  maintenanceRows: Int = StorageLimits.MaintenanceRows,
+  lineageSegments: Int = StorageLimits.LineageSegments, rawIngestBytes: Long = RawFiles.MaxIngestBytes,
+  rawUnitRowJson: Int = ponygirls.clickhouse.UnitLimits.MaxRowJson) {
+  require(rawIngestBytes > 0 && rawIngestBytes <= RawFiles.MaxIngestBytes, "invalid ClickHouse raw ingest bound")
+  require(answerBytes >= 4096 && stagedRowBytes >= 4096 && unitRows >= 2 && unitBytes >= 1 && maintenanceRows >= 1 && lineageSegments >= 1, "invalid storage limits")
   require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of an admitted read's statement is whole milliseconds")
   require(admittedStatement <= statement,
     s"a statement of an admitted read would be bounded at ${admittedStatement.toMillis} ms, and the engine lets a statement's own bound be ${statement.toMillis} ms at the most")
@@ -75,10 +83,10 @@ object StorageLimits {
     * end of the statement to arrive. The engine decides so where a unit runs a statement (`SnapshotQuery.within`); its
     * rule is private to it and stated again here, and `ClickHouseSessionReadsTest` holds the two equal. */
   def statementBound(statements: StatementLimits): FiniteDuration = statements.serverSeconds.seconds.min(statements.deadline - StatementLimits.AnswerMargin).max(Duration.Zero)
-  /** The limits of a storage on an engine opened with the configuration `engine`: the engine's answer bound and its
-    * bound of a statement, with the ports' two bounds. Refused, with an `IllegalArgumentException`, for an engine that
+  /** The limits of a storage on an engine opened with `engine`: its answer, statement and commit block bounds,
+    * with the ports' own bounds. Refused, with an `IllegalArgumentException`, for an engine that
     * lets no statement run as long as an admitted read's ([[AdmittedStatement]]). */
-  def of(engine: EngineConfig): StorageLimits = StorageLimits(engine.maxAnswerBytes, statementBound(engine.statements), AdmittedStatement, StagedRowBytes)
+  def of(engine: EngineConfig): StorageLimits = StorageLimits(engine.maxAnswerBytes, statementBound(engine.statements), AdmittedStatement, StagedRowBytes, engine.units.rows, engine.units.bytes, rawUnitRowJson = engine.units.rowJson)
 }
 
 /** How the engine's failures reach a caller of Chronicle's ports, which decides on the class of a
@@ -132,10 +140,14 @@ private[clickhouse] object Epochs {
     * made that the epoch counts. Without one nothing is put. */
   def secure(view: WriteView, current: Long, changes: Int): Unit =
     if (changes > 0) view.put(EpochRow.row(ChronicleKinds.SecurityKey, Math.addExact(current, changes.toLong)))
+  def indexingChanged(view: WriteView): Unit = {
+    val next = Math.incrementExact(indexing(view))
+    secure(view, security(view), 1)
+    view.put(EpochRow.row(ChronicleKinds.IndexingKey, next))
+  }
 }
 
-/** The users of the store ([[ChronicleKinds.User]]) with the row of each one's login ([[ChronicleKinds.Login]]): what a
-  * start reconciles, and what a later slice's credential store builds on. */
+/** Chronicle's projection of the account directory, with a unique row for each retained login. */
 private[clickhouse] object Users {
   /** Rows of a page: a user's row is a few hundred bytes, so a page stays far below an answer's bound. */
   val PageRows = 1000
@@ -149,6 +161,7 @@ private[clickhouse] object Users {
     }
     rows.result()
   }
+  def get(view: ReadView, id: String): Option[StoredUser] = Option.when(Keys.fits(id))(view.get(UserRow.kind.name, UserRow.kind.key(id))).flatten.map(UserRow.value)
   def all(view: ReadView): Vector[StoredUser] = rest(view, UserRow.kind, view.range(UserRow.kind.page()(None, PageRows))).map(UserRow.value)
   /** Writes `user` in place of `known`, the user's row in the unit's state (None: the store does not know the user):
     * its row, when it differs. Returns whether that is a change the security epoch counts: another login, credential
@@ -202,6 +215,7 @@ private[clickhouse] object Units {
   /** A unit of a retirement, and of the sweep of the staged generations. */
   val Retire = "retire"
   val SweepStaged = "sweepStaged"
+  val DeletePurged = "deletePurged"
 }
 /** A case's place around the units of a claimed job's operations (tests; production's changes nothing). `unit` is
   * given the work of the unit that an operation is about to make, under the operation's name ([[Units]]), and
@@ -226,8 +240,7 @@ object UnitSeam {
   * deployment. */
 private[clickhouse] trait StorageUnits {
   def knownProfiles: Set[String]
-  /** Every owner's indexing as a unit finds it: until an owner can choose (slice A5), the configuration's, in epoch 0. */
-  private[clickhouse] def ownersIndexing: Ingest.Indexing
+  private[clickhouse] def indexingPolicy: ponygirls.auth.IndexingPolicy
   /** A unit that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A
   /** The unit of an operation of a claimed job, under the operation's name ([[Units]]): a unit that may write, which
@@ -253,15 +266,12 @@ private[clickhouse] trait StorageUnits {
   * ([[PublicationPorts]]: `publishProblems`, `publicationParent`, `retire`), of [[SessionReads]] the description of a
   * session, its messages, its chunks, its passages and their spans, where a message stands, Find within a session,
   * the context of a message and the status page, the upkeep of what publications leave ([[maintenance]]), and the
-  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). What
-  * a job reads of its source's publication and a window's decision ([[CheckpointPorts]], slice A3-3) are built for
-  * the state in which one embedding space of a claim's annotation identity is registered: where a second one is,
-  * `windowDecision` raises [[NotBuilt]] (slice A3-4). A start registers the profile that it declares, and a start
-  * under another embedding space retargets nobody here yet, so after such a start a job of that annotation identity
-  * that reaches an annotation window ends at the read of its first window's decision, until that slice; a job
-  * without windows (an empty source) reads no decision and does not meet the refusal. Beside it one member of
-  * those ports raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3), and so do the
-  * two counts of imperative accounts of [[ArchiveLifecycle]], until slice A5. No configuration selects it.
+  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). Registration
+  * and window decisions use persisted profiles without retargeting any owner. A start under another embedding space
+  * still does not retarget; predecessor reuse and ended embedding-part retirement are not built. Beside them one
+  * member raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3). The account
+  * units and run authority share the archive snapshot and writes with the shared account store. No configuration
+  * selects it.
   *
   * '''One state.''' Every operation of a port is one unit of `engine`: its reads are of the state at the head it
   * opened at, and what it writes is one block of the log or nothing. An operation that only reads is a unit that only
@@ -301,47 +311,187 @@ private[clickhouse] trait StorageUnits {
   * @param limits what the storage has to know of `engine` and of the ports' bounds: `StorageLimits.of` the configuration
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
-final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
-  seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
+final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
+  seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: Option[() => Unit]) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
   with PublicationPorts with SearchPorts {
+  def this(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
+    seam: UnitSeam = UnitSeam.none, files: Option[ClickHouseFilePlacement.Selection] = None) =
+    this(engine, config, catalog, runtime, limits, seam, files, None)
+
+  private[clickhouse] lazy val searchUnits: Option[ClickHouseSearchUnits] = afterHeadWrite.map(_ => new ClickHouseSearchUnits(this, catalog.preferred))
+  private[clickhouse] def nameHead(view: WriteView, owner: String, revision: StoredRevision, last: Option[String]): Unit =
+    searchUnits.zip(afterHeadWrite).foreach { (units, installed) => ClickHouseHeadWrite.install(units, view, owner, revision, last)(installed) }
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
-  private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(work))
+  private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(view => work(LiveSources.reading(view))))
+  /** Acknowledged, committed proof of a serving layout on this handle; the boolean says whether a transfer
+    * completed here. A reservation can only win at the pristine head, so a proved serving layout cannot acquire
+    * one. Replacing the physical database under a running process is not supported. */
+  private val serving = new java.util.concurrent.atomic.AtomicReference[Option[Boolean]](None)
+  private val transferKey = ClickHouseTransferRows.State -> ClickHouseTransferRows.Archive
+  private val layoutKey = ChronicleKinds.Layout.name -> ChronicleKinds.LayoutKey
+  private def admitted(state: Option[Row]): Boolean = state.exists { row =>
+    ClickHouseTransferRows.check(row.columns.s1 == ClickHouseTransferRows.Serving, chronicle.storage.transfer.Refusal.NotReady)
+    true
+  }
+  private def guarded[A](work: WriteView => A)(await: IO[(A, Option[Boolean])] => IO[(A, Option[Boolean])]): IO[A] = {
+    val unit = engine.write { view =>
+      if (serving.get().nonEmpty) work(view) -> None
+      else {
+        val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+        val imported = admitted(found(0))
+        val checked = new TransferChanges(view, () => {
+          ClickHouseTransferRows.check(found(1).nonEmpty, chronicle.storage.transfer.Refusal.NotReady)
+          preparedLayout(found(1))
+        })
+        val result = work(checked)
+        result -> Option.when(checked.changed && checked.servingLayout(found(1)))(imported)
+      }
+    }
+    await(unit).map { case (result, proof) =>
+      proof.foreach(_ => serving.compareAndSet(None, proof))
+      result
+    }
+  }
   /** A unit of this storage that may write. */
-  private[clickhouse] def writing[A](work: WriteView => A): A = run(engine.write(work))
+  private[clickhouse] def writing[A](work: WriteView => A): A = run(guarded(view => work(LiveSources.writing(view)))(identity))
+  private def preparedLayout(row: Option[Row]): Unit = checkLayout(row.getOrElse(
+    throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
   private[clickhouse] def unit[A](name: String)(work: WriteView => A): A = {
-    val answer = run(engine.write(seam.unit(name, work)))
+    val answer = writing(seam.unit(name, work))
     seam.left(name)
+    answer
+  }
+  private[clickhouse] def filesystemUploads: Boolean = files.nonEmpty
+  private[clickhouse] def publishUploadFile[A](work: WriteView => A): Either[Throwable, A] = {
+    val name = ClickHouseUploads.PartUnit
+    val commit = seam.unit(name, work)
+    // The reservation used the ordinary guarded unit and committed on this handle before the byte put.
+    val answer = try Right(engine.writeHolding { raw =>
+      try {
+        if (serving.get().isEmpty) ClickHouseTransferRows.check(false, chronicle.storage.transfer.Refusal.NotReady)
+        commit(LiveSources.writing(raw))
+      } catch { case scala.util.control.NonFatal(error) => throw new ClickHouseFilePlacement.Unsubmitted(error) }
+    }.unsafeRunSync()(using runtime)) catch {
+      case error: ClickHouseFilePlacement.Unsubmitted => Left(error.error)
+      case scala.util.control.NonFatal(error) if ClickHouseFilePlacement.refused(error) => Left(error)
+      case scala.util.control.NonFatal(error) => throw Failures.ofStore(error)
+    }
+    answer.foreach(_ => seam.left(name))
     answer
   }
   private[clickhouse] def within[A](deadline: Deadline, name: String)(work: WriteView => A): A = {
     def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some("deadline"), new java.util.concurrent.TimeoutException(text))
     if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
-    val answer = run(engine.write(seam.unit(name, work)).timeoutTo(deadline.timeLeft, IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline"))))
+    val entered = seam.unit(name, work)
+    val answer = run(guarded(raw => entered(LiveSources.writing(raw)))(_.timeoutTo(deadline.timeLeft,
+      IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline")))))
     seam.left(name)
     answer
   }
-  private[clickhouse] def staging[A](work: Staging => A): A = run(engine.staging(work))
+  private[clickhouse] def staging[A](work: Staging => A): A = {
+    // Out-of-unit staging cannot rely on an Empty read. Once the layout exists, a reservation has already lost.
+    if (serving.get().isEmpty) run(engine.read { view =>
+      val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+      admitted(found(0))
+      preparedLayout(found(1))
+    })
+    run(engine.staging(work))
+  }
   protected def deployment: Config = config
   protected def executable: IndexProfileCatalog = catalog
   protected def storageLimits: StorageLimits = limits
   private[clickhouse] def refusing(part: StagedPart): Unit = seam.part(part)
-  private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows)
-  /** The store's upkeep of what publications leave ([[ClickHouseMaintenance]]). */
-  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring)
+  private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows, limits.rowBytes)
+  private val purged = new PurgedSources(limits, step => {
+    // Erasure is the one consumer of the hidden rows, not a read of the live projection.
+    val more = run(guarded(seam.unit(Units.DeletePurged, step))(identity))
+    seam.left(Units.DeletePurged)
+    more
+  }, files.map(selection => () => new ClickHouseFileRecovery(this, selection.placement)))
+  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged).withUploadSweep(ClickHouseUploadMaintenance.sweep(this))
+
+  /** Physical upkeep, separately from `StorageMaintenance`: a failed or slow mutation must not stop logical
+    * cleanup. Use the writer's engine for the floor's unit; the engine serializes passes. The scheduler calls again
+    * at the next interval after a failure (including a writer's first rejection after a server restart). */
+  def collect(logger: logstage.IzLogger): IO[Collected] = (for {
+    tables <- engine.read { view =>
+      import ChronicleKinds.Space
+      val imported = serving.get() match {
+        case Some(proof) => preparedLayout(view.get(layoutKey._1, layoutKey._2)); proof
+        case None =>
+          val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+          val imported = admitted(found(0))
+          preparedLayout(found(1))
+          imported
+      }
+      val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows)))
+      val ordinary = ChronicleCollectionTables.in(view, spaces.map(SpaceRow.dimensions))
+      val productTables = {
+      if (imported) ordinary :+ ClickHouseTransferRows.AuthorityTable else ordinary
+      }
+      if (imported) productTables :+ ClickHouseTransferRows.FamilyTable else productTables
+    }
+    result <- engine.collect(tables)
+    _ <- IO {
+      val line = result.line
+      if (result.ended.nonEmpty || result.unfinished.nonEmpty) logger.warn(s"ClickHouse collection incomplete: $line")
+      else logger.info(s"ClickHouse collection: $line")
+    }
+  } yield result).adaptError { case scala.util.control.NonFatal(error) => Failures.ofStore(error) }.onError {
+    case denied: CollectionNotPermitted => IO {
+      val missing = denied.missing.mkString(", ")
+      logger.error(s"ClickHouse collection failed: class=CollectionNotPermitted missing=$missing")
+    }
+    case error => IO {
+      val failureClass = StorageFailure.classOf(error).fold(error.getClass.getSimpleName)(_.toString)
+      logger.error(s"ClickHouse collection failed: class=$failureClass")
+    }
+  }
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
-  /** Every owner's indexing until an owner can choose (slice A5). */
-  private val owners = Ingest.Indexing(config.indexingPolicy.defaultEnabled, 0L)
-  private[clickhouse] def ownersIndexing: Ingest.Indexing = owners
+  private[clickhouse] def indexingPolicy: ponygirls.auth.IndexingPolicy = config.indexingPolicy
+  private[clickhouse] val accountUnits = new ClickHouseAccountUnits(this, Clock.systemUTC(), () => catalog.preferred.profile)
+  def accounts: chronicle.AccountUnits = accountUnits
+  private[clickhouse] val rebuilds = new ClickHouseOwnerReindex(catalog, indexingPolicy, CohortRetirement)
+  val mutations: chronicle.OwnerMutations = new ClickHouseOwnerMutations(this, catalog)
+  val reindex: chronicle.OwnerReindex = new chronicle.OwnerReindex {
+    import chronicle.{OwnerReindexOutcome, OwnerReindexPreview}
+    import chronicle.api.ReindexStatusResult
+    def preview(owner: String): OwnerReindexPreview = reading(rebuilds.plan(_, owner))
+    def apply(owner: String, request: UUID, profile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome =
+      writing(rebuilds.apply(_, owner, request, profile, selectionHash, confirm))
+    def completed(owner: String): Boolean = reading(rebuilds.completed(_, owner))
+    def status(owner: String, request: UUID): ReindexStatusResult = reading(rebuilds.status(_, owner, request))
+  }
+  def authorization(auth: chronicle.Auth): chronicle.RunAuthorization = new ClickHouseRunAuthorization(this, (unit, identity) => auth.currentBrowser(unit, identity))
+  private[clickhouse] def filePlacement: Option[ClickHouseFilePlacement] = files.map(_.placement)
+  private[clickhouse] def rawStore(windowBytes: Int): chronicle.RawStore = new RawFiles.Store(this, config.maxRawReadBytes, windowBytes)
+  private[clickhouse] def publishFiles[A](work: WriteView => A): A = {
+    val name = ClickHouseFilePlacement.PublishUnit
+    val commit = seam.unit(name, work)
+    // Only the engine's own answer is judged here: a hook after the commit (`left`) cannot unsettle or settle an ID.
+    val answer = try engine.writeHolding { raw =>
+      try commit(LiveSources.writing(raw)) catch { case scala.util.control.NonFatal(error) => throw new ClickHouseFilePlacement.Unsubmitted(error) }
+    }.unsafeRunSync()(using runtime) catch {
+      case error: ClickHouseFilePlacement.Unsubmitted => throw error
+      case scala.util.control.NonFatal(error) if ClickHouseFilePlacement.refused(error) => throw new ClickHouseFilePlacement.Unsubmitted(error)
+      case scala.util.control.NonFatal(error) => throw Failures.ofStore(error)
+    }
+    seam.left(name)
+    answer
+  }
+  private[clickhouse] def uploadStore(policy: chronicle.UploadPolicy): chronicle.UploadStore = uploadStore(config, policy, _ => ())
+  private[clickhouse] def uploadStore(configuration: Config, policy: chronicle.UploadPolicy, decided: String => Unit): chronicle.UploadStore =
+    new ClickHouseUploads(this, configuration, catalog, policy, decided)
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
     * but for a case's ingest of a start that only an earlier release admitted (`ContractStore.ingestLegacy`). */
   private[clickhouse] def ingest(owner: String, request: IngestRequest, judged: IngestRequest): IngestReceipt = ingest(owner, request, judged, _ => ())
   /** [[ingest]], with `staged` told what was staged before the unit that names it begins: a case's place between the
-    * two. Three steps ([[Ingest]]): a unit that only reads decides the request against the head that is there; the
-    * rows of the new revision are staged for that head, outside the writers' queue; one unit decides again at its own
+    * two. Three steps ([[Ingest]]): a no-change unit on the writer's queue decides the request against the head there;
+    * the rows of the new revision are staged for that head, outside the writers' queue; one unit decides again at its own
     * head and writes the new head whole. A request that is refused or replayed in the first step stages nothing. */
   private[clickhouse] def ingest(owner: String, request: IngestRequest, judged: IngestRequest, staged: StagedRevision => Unit): IngestReceipt = {
     SnapshotValidation.validate(judged, config)
@@ -350,12 +500,26 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
     val snapshot = SnapshotProjection(request)
-    reading(Ingest.read(_, catalog, owners, limits, owner, key, request, snapshot, digest, None, revision = true, jobs = false)) match {
-      case Ingested.Replayed(receipt) => receipt
-      case Ingested.Admitted(_, source, head, described, _) =>
-        val rows = run(engine.staging(Content.stage(_, owner, source.fold(UUID.randomUUID())(_.id), head, described, snapshot, limits.stagedRowBytes)))
-        staged(rows)
-        writing(Ingest.commit(_, catalog, owners, limits, owner, key, request, snapshot, digest, rows))
+    val admitted = writing { view =>
+      Ingest.read(view, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, None, revision = true) match {
+        case Ingested.Replayed(receipt) => Left(receipt)
+        case ready: Ingested.Admitted =>
+          val source = ready.source.fold(UUID.randomUUID())(_.id)
+          Right((ready, source, Ingest.rawBudget(view, limits, owner, key, request, snapshot, digest, ready, source)))
+      }
+    }
+    admitted match {
+      case Left(receipt) => receipt
+      case Right((ready, source, preflight)) =>
+        filePlacement match {
+          case None =>
+            ClickHouseFileRows.checkPlacement(ready.placement, None)
+            val rows = staging(Content.stage(_, owner, source, ready.head, ready.described, snapshot, limits, preflight.native))
+            staged(rows)
+            writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows)(nameHead))
+          case Some(placement) =>
+            placement.ingest(this, catalog, owner, key, request, snapshot, digest, ready, source, preflight, staged)
+        }
     }
   }
 
@@ -379,11 +543,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * the indexing epoch of the unit's state, in the port's order: whether the reader may read the source, by one
     * statement that answers nothing of a revision; the session's view charged; the view refused. What the read then
     * needs of the view's revision it asks afterwards: its extent ([[paged]]) or, for a description alone, its row. */
-  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Option[StoredGeneration], Long) = {
-    val (source, epoch) = Reads.source(view, reader, id)
-    budget.admit(Reads.viewCharge(source, owners.allowed))
-    val (selected, generation) = Reads.selected(view, source, selector, owners.allowed)
-    (source, selected, generation, epoch)
+  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Option[StoredGeneration], Long, Boolean) = {
+    val (source, epoch, allowed) = Reads.source(view, reader, id, indexingPolicy)
+    budget.admit(Reads.viewCharge(source, allowed))
+    val (selected, generation) = Reads.selected(view, source, selector, allowed)
+    (source, selected, generation, epoch, allowed)
   }
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by one statement over
     * the typed columns of the revision's row. The row itself, whose body holds the envelope, is megabytes that no
@@ -393,7 +557,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   /** [[paged]] with `statement` for the time bound of the extent's statement: a read that bounds its statements
     * whatever its budget (Find) bounds this one too. */
   private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, statement: Option[FiniteDuration]): (StoredSource, ContentView, Option[StoredGeneration], RevisionExtent, Long) = {
-    val (source, selected, generation, epoch) = viewed(view, reader, id, selector, budget)
+    val (source, selected, generation, epoch, _) = viewed(view, reader, id, selector, budget)
     (source, selected, generation, Reads.extent(view, id, selected.revision, statement), epoch)
   }
   /** A page of the chunks of `generation`, at the ordinals from `offset`, at most `limit` and no further than its
@@ -409,18 +573,18 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
         (charge, stored.pieces, () => Generations.chunks(view, held, offset.toLong, until, bound(budget)).toList)
     }
   def session(reader: String, id: UUID): SessionInfo = answered(indexed = true) { view =>
-    val (source, selected, _, epoch) = viewed(view, reader, id, None, ReadBudget.unrestricted)
-    Reads.info(source, selected, Reads.revision(view, id, selected.revision), owners.allowed) -> epoch
+    val (source, selected, _, epoch, allowed) = viewed(view, reader, id, None, ReadBudget.unrestricted)
+    Reads.info(source, selected, Reads.revision(view, id, selected.revision), allowed) -> epoch
   }
   /** The description of the view and the first page of its chunks. The revision's row, with the envelope, and the
     * chunks are fetched last: once the reader may read the source and, in an admitted read, once the description,
     * by its stored cost, and the chunks, by theirs, are charged in one charge (statements that answer no body). */
   def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = answered(indexed = true) { view =>
-    val (source, selected, generation, epoch) = viewed(view, reader, id, selector, budget)
+    val (source, selected, generation, epoch, allowed) = viewed(view, reader, id, selector, budget)
     val (charge, _, chunks) = chunkPage(view, source, generation, 0, 100, budget)
     if (budget != ReadBudget.Unrestricted) budget.admit(Math.addExact(charge,
-      RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, Reads.published(source, owners.allowed).map(_.revision))))
-    SessionResult(Reads.info(source, selected, Reads.revision(view, id, selected.revision), owners.allowed), chunks()) -> epoch
+      RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, Reads.published(source, allowed).map(_.revision))))
+    SessionResult(Reads.info(source, selected, Reads.revision(view, id, selected.revision), allowed), chunks()) -> epoch
   }
   def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): MessagesResult =
     messages(reader, id, offset, limit, selector, budget, SessionReads.messagePageBytes)
@@ -523,23 +687,26 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       Find.context(view, Content.Held(source.owner, revision), id, selected, anchor, beforeBytes, afterBytes, bounded, Some(limits.admittedStatement)) -> epoch
     })
   }
-  /** The jobs of the reader's own sources, while the reader is an enabled user (the sources of the owners that share a
-    * group with the reader come with groups, slice A5), each as the store keeps it, but a Running job that its
+  /** The jobs of the enabled reader's own and directly shared sources, each as the store keeps it, but a Running job that its
     * owner's indexing no longer admits, which is shown parked ([[Statuses]]). One statement gives the count and the
     * page; an admitted read takes the page's costs first, each of the job as the page shows it, charges, and fetches
     * the jobs by a second statement. */
   def statuses(reader: String, offset: Int, limit: Int, budget: ReadBudget): StatusResult = {
     Check.page(offset, limit)
     answered(indexed = true) { view =>
-      val found = if (Keys.fits(reader)) Reads.all(view, Vector(ChronicleKinds.User.name -> ChronicleKinds.User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey)).rows
-        else Vector(None, view.get(ChronicleKinds.Epoch.name, ChronicleKinds.IndexingKey))
-      val epoch = found(1).map(EpochRow.value).getOrElse(Epochs.indexing(view))
-      val readable = if (found(0).map(UserRow.value).exists(_.enabled)) List(reader) else Nil
+      val found = if (Keys.fits(reader)) Some(Reads.all(view, Vector(ChronicleKinds.User.name -> ChronicleKinds.User.key(reader),
+        ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey, OwnerAccess.preference(reader)), Vector(OwnerAccess.firstGroups(reader)))) else None
+      val epoch = found.flatMap(_.rows(1)).map(EpochRow.value).getOrElse(Epochs.indexing(view))
+      val relation = found.filter(_.rows(0).map(UserRow.value).exists(_.enabled)).map { rows =>
+        OwnerAccess.Relation(reader, rows.ranges(0).nonEmpty, OwnerAccess.indexing(rows.rows(2), indexingPolicy), indexingPolicy)
+      }
       val unrestricted = budget == ReadBudget.Unrestricted
-      val (total, page) = if (readable.isEmpty) (0, Vector.empty) else Statuses.page(view, readable, owners, offset, limit, fetched = unrestricted, bound(budget))
+      val (total, page) = relation.fold((0, Vector.empty[ListedJob]))(access => Statuses.page(view, access, offset, limit, fetched = unrestricted, bound(budget)))
       budget.admit(Math.addExact(count("count", total), page.iterator.map(_.cost).foldLeft(0L)(Math.addExact)))
-      val jobs = if (unrestricted || page.isEmpty) page else Statuses.page(view, readable, owners, offset, limit, fetched = true, bound(budget))._2
-      StatusResult(jobs.map(listed => Statuses.shown(listed.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)), owners)).toList, total) -> epoch
+      val jobs = if (unrestricted || page.isEmpty) page else Statuses.page(view, relation.get, offset, limit, fetched = true, bound(budget))._2
+      val visible = jobs.map(_.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)))
+      val preferences = if (relation.exists(_.shared)) OwnerAccess.preferences(view, visible.map(_.owner).distinct, indexingPolicy) else Map.empty
+      StatusResult(visible.map(job => Statuses.shown(job, preferences.getOrElse(job.owner, relation.get.own))).toList, total) -> epoch
     }
   }
   /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source. */
@@ -550,36 +717,76 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def security(): Long = reading(Epochs.security)
   def indexing(): Long = reading(Epochs.indexing)
 
-  // ArchiveLifecycle.
-  /** The tables, by repeatable statements that leave an existing table as it is (several statements, not atomic: what
-    * a failed call created stays and the next call uses it); then the first phase, one unit ([[firstPhase]]). This
-    * store has no later phase: no earlier release wrote one. A second process that commits between this unit's opening
-    * read and its block makes it fail `conflict-with-writer`; nothing of it exists then, and the start made again
-    * reads what the other wrote. `report` gets the fill's line once the unit has committed. */
-  def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
-    run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
-    val filled = writing(firstPhase(_, declaration))
-    report(ArchiveLifecycle.startFillLine(filled))
+  /** Register immutable declarations, without projecting accounts, moving targets, repairing jobs or changing the
+    * executable catalogue. Only an already prepared store can register; width provisioning is repeatable DDL. */
+  private[clickhouse] def registerProfiles(profiles: List[IndexProfile]): Unit = {
+    import ChronicleKinds.*
+    def prepared(view: ReadView): Unit = checkLayout(view.get(Layout.name, LayoutKey).getOrElse(
+      throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
+    val keys = ChronicleRegistry.keys(profiles)
+    reading(prepared)
+    run(engine.createTables(profiles.map(_.embedding.dimensions).distinct.map(ChronicleTables.vectors)))
+    writing { view =>
+      prepared(view)
+      val held = keys.grouped(ReadLimits.MaxKeys).flatMap(batch => batch.zip(Reads.all(view, batch).rows)).collect { case (key, Some(row)) => key -> row }.toMap
+      ChronicleRegistry.install(view, profiles, held)
+    }
   }
 
-  /** The first phase of a start, in the port's order, as far as this storage keeps what the phase works on; it returns
-    * the number of jobs whose claim-order values it filled.
+  // ArchiveLifecycle.
+  /** The tables, by repeatable statements that leave an existing table as it is (several statements, not atomic: what
+    * a failed call created stays and the next call uses it); then the first phase, one unit ([[prepare]], [[project]]). This
+    * store has no later phase: no earlier release wrote one. A second process that commits between this unit's opening
+    * read and its block makes it fail `conflict-with-writer`; nothing of it exists then, and the start made again
+    * reads what the other wrote. `report` gets the fill and latest space change once the unit has committed. */
+  def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
+    if (serving.get().isEmpty) run(engine.laidOut.flatMap { tables =>
+      if (tables.control && tables.incarnation) engine.read(view => admitted(view.get(transferKey._1, transferKey._2))).void else IO.unit
+    })
+    run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
+    val (filled, changed) = writing { view =>
+      val profiles = declaration.profiles
+      val prepared = prepare(view, profiles)
+      val writes = new AccountWrites(view)
+      lazy val targets = Users.rest(view, ChronicleKinds.Target, prepared.targets).map(TargetRow.value).toMap
+      val declared = declaration.users
+      DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
+      val directory = chronicle.DeclaredUsers.directoryOf(declared)
+      val enabled = declaration.accountsEnabled
+      val managed = declaration.tokens.map(token => ManagedToken(token.id.toString, token.owner, token.hash, token.name,
+        chronicle.ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
+      try {
+        ClickHouseAccounts.initialize(view)
+        ClickHouseAccounts.writing(writes, Clock.systemUTC(), identity, chronicle.ChronicleAccounts.rules,
+          writes.effects(() => project(view, prepared, targets, profiles.preferred.profile, declared, enabled)))(
+          _.install(enabled, directory, directory.users, Some(managed)))
+        writes.usable()
+      } catch { case failure: AccountFailure => throw DomainError(failure.code, chronicle.PostgresLifecycle.installationRefused) }
+      // Capture the ordinary repair inputs before changing any job's state or run. The switch classifies jobs
+      // from that same before-image; ordinary supersession must not first turn an unfinished job into Failed.
+      val queue = if (prepared.hasQueue) QueueStart.unfinished(view, limits.rowBytes) else Vector.empty
+      val retarget = ClickHouseSpaceRetarget.plan(view, profiles.preferred.profile, targets, prepared.latest)
+      retarget.install(view)
+      QueueStart.start(view, queue.filterNot((job, _) => retarget.jobs(job.id))) -> retarget.latest
+    }
+    report(ArchiveLifecycle.startFillLine(filled))
+    changed.foreach(record => report(record.line))
+  }
+
+  private final case class Prepared(users: Vector[Row], logins: Vector[Row], targets: Vector[Row], security: Long, hasQueue: Boolean,
+    latest: Option[(Long, chronicle.EmbeddingSpaceChange.Record)])
+
+  /** The start's layout, queue and profile steps, before the account declaration is read.
     *
-    * Reads: one statement gives the layout's row, the two counters, the rows of the declaration's profiles and spaces
-    * and the first page of the users, of the logins, of the targets and of the queue's index (a page of each more for
-    * every [[Users.PageRows]] rows beyond it). The declaration is read inside the unit, each part where its step needs it:
-    * one that cannot be read refuses the unit, which then sends no block.
+    * Reads: one statement gives the layout's row, the two counters, the rows of the declaration's profiles and spaces,
+    * the latest space change, and the first page of the users, logins, targets and queue. A declaration that cannot
+    * be read refuses the unit, which then sends no block.
     *
-    * Writes, all in the unit's one block, and only the rows that differ from the state read: a second start with the
-    * same declaration puts nothing and sends no block.
+    * Writes are all in the unit's one block. The archive projection writes only differing rows; the shared installer
+    * can also update fingerprints, tokens or sessions. An unchanged state and declaration send no block.
     *
     *  1. The layout. A store without the layout's row is laid out: the row with [[ChronicleKinds.LayoutVersion]] and
     *     both counters at 0. A store of another number is refused, `migration-required`, before any other row is read.
-    *  1. Jobs ([[QueueStart.start]]): the unfinished jobs of revisions older than their source's head end superseded,
-    *     whatever their lease, with the partial answers kept for them; every unfinished job that lacks a time since
-    *     which it waits, or a class, is given the missing one. The queue's index names the unfinished jobs: its first
-    *     page is read with the rows above, and each job's row and its source's by further statements (none on a
-    *     store without unfinished jobs).
     *  1. The declaration's profiles are registered: a space and a profile that the store does not know are written;
     *     one it knows must be described the same, or the start is refused, `config`.
     *  1. The users. Every user the store knows is disabled, then each declared user is written in the declaration's
@@ -587,16 +794,19 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     *     or not, is refused by the store: a storage failure of the class `Fault`. Each user whose login, credential or
     *     `enabled` differs in the end from what the store held advances the security epoch by one; a new user and a
     *     user written as it was advance nothing.
-    *  1. The switch of the imperative accounts and the configured tokens are read, so that a declaration that cannot
-    *     give them refuses the start here; neither is kept yet (the credential store, slice A5), and no session is
-    *     deleted.
-    *  1. Every user without a target gets the declaration's preferred profile at epoch 0. */
-  private def firstPhase(view: WriteView, declaration: ArchiveDeclaration): Int = {
+    *  1. An active imperative account is projected enabled only while the imperative plane is on. The shared
+    *     installer checks imperative name collisions before this projection step, and reconciles fingerprints,
+    *     configured tokens and sessions in the same unit. Each session removed advances the security epoch.
+    *  1. Every user without a target gets the declaration's preferred profile at epoch 0.
+    *  1. Retarget owners from another embedding space of the same stored annotation identity, then repair the jobs
+    *     that the switch did not write ([[QueueStart.start]]). */
+  private def prepare(view: WriteView, catalog: IndexProfileCatalog): Prepared = {
     import ChronicleKinds.*
-    val profiles = declaration.profiles.profiles
-    val registry = (profiles.map(profile => Space.name -> SpaceRow.kind.key(profile.embedding.id)) ++ profiles.map(profile => Profile.name -> ProfileRow.kind.key(profile.profile))).distinct
-    val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey)
-    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, Users.PageRows))
+    val profiles = catalog.profiles
+    val registry = ChronicleRegistry.keys(profiles)
+    val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey, FileRoot.name -> ClickHouseFileRows.RootKey)
+    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows),
+      JobQ.page()(None, 1), SpaceChangeRow.latest)
     val asked = own ++ registry.take(ReadLimits.MaxKeys - own.size)
     val found = view.getAll(asked, pages)
     val stored = (asked.zip(found.rows) ++ registry.drop(asked.size - own.size).map(key => key -> view.get(key._1, key._2))).collect { case (key, Some(row)) => key -> row }.toMap
@@ -606,59 +816,60 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       case None =>
         view.put(LayoutRow.row(LayoutVersion))
         List(SecurityKey, IndexingKey).foreach(key => if (!stored.contains(Epoch.name -> key)) view.put(EpochRow.row(key, 0L)))
-      case Some(row) => if (!LayoutRow.version(row).contains(LayoutVersion)) throw DomainError("migration-required",
-        s"this ClickHouse store is of layout ${row.body}, and this release reads and writes layout $LayoutVersion: start the release that wrote it")
+      case Some(row) => checkLayout(row)
+    }
+    val root = stored.get(FileRoot.name -> ClickHouseFileRows.RootKey).map(ClickHouseFileRows.root)
+    files match {
+      case None => if (root.nonEmpty) ClickHouseFileRows.bindingFailure()
+      case Some(selection) => selection.start(view, root, unprepared = !stored.contains(Layout.name -> LayoutKey) && !stored.contains(Epoch.name -> SecurityKey) && !stored.contains(Epoch.name -> IndexingKey))
     }
     // The security epoch as the unit holds it: 0 in a store this unit lays out. A laid-out store without it is
     // inconsistent, and no counter is ever started again.
     val security = stored.get(Epoch.name -> SecurityKey).map(EpochRow.value)
       .getOrElse(if (stored.contains(Layout.name -> LayoutKey)) throw DomainError("security-state", Epochs.SecurityUnavailable) else 0L)
 
-    // 2. Jobs: the unfinished ones of older revisions end superseded, and the claim-order values that are missing are filled.
-    val filled = QueueStart.start(view, found.ranges(3))
+    // The registry of profiles.
+    ChronicleRegistry.install(view, profiles, stored)
 
-    // 3. The registry of profiles.
-    profiles.foreach { (profile: IndexProfile) =>
-      Check(Keys.fits(profile.profile) && Keys.fits(profile.embedding.id), "config", "the name of an index profile or of an embedding space is too long for a key of this store")
-      stored.get(Space.name -> SpaceRow.kind.key(profile.embedding.id)) match {
-        case None => view.put(SpaceRow.row(profile))
-        case Some(row) => if (!SpaceRow.same(row, profile)) throw DomainError("config", "immutable embedding space descriptor mismatch")
-      }
-      stored.get(Profile.name -> ProfileRow.kind.key(profile.profile)) match {
-        case None => view.put(ProfileRow.row(profile))
-        case Some(row) => if (!ProfileRow.same(row, profile)) throw DomainError("config", "immutable index profile descriptor mismatch")
-      }
-    }
+    Prepared(found.ranges(0), found.ranges(1), found.ranges(2), security, found.ranges(3).nonEmpty,
+      found.ranges(4).headOption.map(SpaceChangeRow.value))
+  }
 
+  /** The projection after the shared installer has ruled out imperative login collisions, and before it changes
+    * any fingerprint, session or token. */
+  private def project(view: WriteView, prepared: Prepared, targets: Map[String, OwnerTarget], profile: String,
+    declaredUsers: List[DeclaredUser], accountsEnabled: Boolean): Unit = {
+    import ChronicleKinds.*
     // 4. The users: all disabled, then the declared ones written, over the users as the unit read them.
-    val known = Users.rest(view, User, found.ranges(0)).map(UserRow.value).map(user => user.id -> user).toMap
+    val known = Users.rest(view, User, prepared.users).map(UserRow.value).map(user => user.id -> user).toMap
     val users = mutable.Map.from(known.view.mapValues(_.copy(enabled = false)))
-    val declaredUsers = declaration.users
-    // The declaration's rule, of every store's start: refused `config` before a user is written (DeclaredDirectoryRule).
-    DeclaredDirectoryRule(declaredUsers.map(user => user.id -> user.login))
     declaredUsers.foreach { (declared: DeclaredUser) =>
       Check(Keys.fits(declared.id) && Keys.fits(declared.login), "config", "a user's id or login is too long for a key of this store")
       if (users.exists((id, user) => id != declared.id && user.login == declared.login))
         throw StorageFailure(StorageFailureClass.Fault, Some("login-held"), new IllegalStateException("a login is held by one user of the store"))
       users(declared.id) = StoredUser(declared.id, declared.login, declared.enabled, declared.admin, declared.credential)
     }
+    if (accountsEnabled) ClickHouseAccountLifecycle.activeProjections(view).foreach { active =>
+      val knownUser = known.getOrElse(active.id, throw DomainError("internal", "active imperative account without a user row"))
+      users(active.id) = knownUser.copy(enabled = true, credential = active.passwordHash)
+    }
     val changed = users.valuesIterator.count(user => Users.put(view, known.get(user.id), user))
     // The logins' rows, as the users hold them in the end: a row for each, none for a login nobody holds any more.
-    val logins = Users.rest(view, Login, found.ranges(1)).map(LoginRow.value).toMap
+    val logins = Users.rest(view, Login, prepared.logins).map(LoginRow.value).toMap
     val held = users.valuesIterator.map(user => user.login -> user.id).toMap
     logins.keysIterator.filterNot(held.contains).foreach(login => view.delete(Login.name, Login.key(login)))
     held.foreach((login, id) => if (!logins.get(login).contains(id)) view.put(LoginRow.row(login -> id)))
-    Epochs.secure(view, security, changed)
-
-    // 5. Read for their refusals; kept by the credential store, which is not built.
-    declaration.accountsEnabled
-    declaration.tokens
+    Epochs.secure(view, prepared.security, changed)
 
     // 6. The targets.
-    val targets = Users.rest(view, Target, found.ranges(2)).map(TargetRow.value).toMap
-    val preferred = OwnerTarget(declaration.profiles.preferred.profile, 0L)
+    val preferred = OwnerTarget(profile, 0L)
     users.keysIterator.filterNot(targets.contains).foreach(owner => view.put(TargetRow.row(owner -> preferred)))
-    filled
+  }
+
+  private def checkLayout(row: Row): Unit = {
+    val version = ChronicleKinds.LayoutVersion
+    if (!LayoutRow.version(row).contains(version)) throw DomainError("migration-required",
+      s"this ClickHouse store is of layout ${row.body}, and this release reads and writes layout $version: start the release that wrote it")
   }
 
   /** One unit over the unfinished jobs: the queue's index, then each job's row. On a store that no start has laid out
@@ -666,8 +877,19 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def reseedClaimOrder(): ClaimOrderReseed = writing { view =>
     if (!view.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey).flatMap(LayoutRow.version).contains(ChronicleKinds.LayoutVersion))
       throw DomainError("migration-required", "this ClickHouse store is not laid out for this release; start this release first")
-    QueueStart.reseed(view)
+    QueueStart.reseed(view, limits.rowBytes)
   }
-  def activeImperativeAccounts(): Int = throw new NotBuilt("ArchiveLifecycle.activeImperativeAccounts", "A5")
-  def imperativeAccountsSealedByAnotherKey(keyId: String): Int = throw new NotBuilt("ArchiveLifecycle.imperativeAccountsSealedByAnotherKey", "A5")
+  def activeImperativeAccounts(): Int = accountUnits.read(_.accounts.activeImperativeUsers())
+  def imperativeAccountsSealedByAnotherKey(keyId: String): Int = reading(ClickHouseAccountLifecycle.imperativeAccountsSealedByAnotherKey(_, keyId))
+}
+
+object ClickHouseStorage {
+  /** Dark construction only. The caller must bind the real Manifest layout before ingest. */
+  private[clickhouse] def withHeadWrites(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
+    seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: () => Unit): ClickHouseStorage =
+    new ClickHouseStorage(engine, config, catalog, runtime, limits, seam, files, Some(afterHeadWrite))
+
+  /** One slot horizon, or ten production epoch-maintenance intervals. Mutations can rewrite large parts, so do not
+    * start a collection on each logical cleanup tick. */
+  val collectionInterval: FiniteDuration = ponygirls.clickhouse.CollectionLimits.production.horizon
 }

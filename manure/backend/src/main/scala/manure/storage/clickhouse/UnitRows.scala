@@ -153,3 +153,4 @@ private[clickhouse] object UnitRows:
   /** The rows of a unit that may write, which is judged by what the start accepted.
     * @throws IllegalStateException in a storage whose start has not ended its unit of the binding */
   def writing(view: WriteView,fence: RootFence): UnitRows = new UnitRows(view,Some(view),Some(fence -> fence.started))
+  def importing(view: WriteView): UnitRows = new UnitRows(view,Some(view),None)

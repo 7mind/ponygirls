@@ -1,5 +1,6 @@
 package haystack.storage
 
+import haystack.storage.memory.MemoryItemRepository
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*

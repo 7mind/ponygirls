@@ -6,9 +6,13 @@ import cats.effect.IO
 
 /** The behavioural contract of the service, written once and run against every [[StoreAdapter]]: the hand-written
   * in-memory store and the production PostgreSQL store. */
-abstract class ContractBase(adapter: StoreAdapter) extends ChatSuite {
+abstract class ContractBase(protected val adapter: StoreAdapter) extends ChatSuite {
   /** The bound of a case is the leg's (owner decision Q297). */
   override protected def bound: scala.concurrent.duration.FiniteDuration = adapter.bound
+  /** A case that the leg declares a bound for has that bound: the test whose name is that case's with this leg's
+    * label, and no other. Every other case has the leg's. */
+  override protected def boundOf(name: String): scala.concurrent.duration.FiniteDuration =
+    adapter.bounds.collectFirst { case (declared, own) if name == s"$declared [${adapter.label}]" => own }.getOrElse(adapter.bound)
   def check(name: String)(body: World => IO[Unit]): Unit = checkWith(name, Fixtures.limits)(body)
   def checkWith(name: String, limits: Limits)(body: World => IO[Unit]): Unit =
     test(s"$name [${adapter.label}]") { run(adapter.store.use(store => World.create(store, limits).flatMap(body))) }

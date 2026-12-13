@@ -2,6 +2,7 @@ package ponygirls.auth
 
 import io.circe.Json
 import java.nio.file.Files
+import java.security.SecureRandom
 import java.util.Base64
 
 final class AccountBoundarySuite extends munit.FunSuite {
@@ -69,9 +70,21 @@ final class AccountBoundarySuite extends munit.FunSuite {
     }
     assertEquals(intercept[AccountFailure](AccountJson.parseUtf8(Array(0xc3.toByte, 0x28.toByte))).code, "invalid")
   }
+  test("secret generation redraws when the first encoding begins with a dash") {
+    val random = new SecureRandom() {
+      private val draws = Iterator(0xf8.toByte, 0.toByte)
+      override def nextBytes(bytes: Array[Byte]): Unit = {
+        java.util.Arrays.fill(bytes, 0.toByte)
+        bytes(0) = draws.next()
+      }
+    }
+    assertEquals(Secrets.generate(random), "A" * 43)
+  }
   test("BA specified: generated secrets are canonical and cookie retention is not a server TTL") {
     val secret = Secrets.generate()
     assert(Secrets.canonical(secret))
+    assertEquals(secret.length, 43)
+    assert(Secrets.canonical("-" + "A" * 42))
     assertEquals(Secrets.digest(secret).length, 64)
     assert(!Secrets.canonical("not-a-token"))
     assertEquals(PersistentCookie.maxAgeSeconds, 34560000L)

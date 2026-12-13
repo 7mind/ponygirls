@@ -14,6 +14,16 @@ final class TotpSuite extends munit.FunSuite {
     assertEquals(Totp.code(secret, Totp.stepAt(at(1111111109L))), "081804")
   }
 
+  test("codes use ASCII digits whatever the process's format locale") {
+    import java.util.Locale
+    val original = Locale.getDefault(Locale.Category.FORMAT)
+    try {
+      Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"))
+      assertEquals(String.format("%d", Integer.valueOf(7)), "\u0667")
+      assertEquals(Totp.code(secret, Totp.stepAt(at(59))), "287082")
+    } finally Locale.setDefault(Locale.Category.FORMAT, original)
+  }
+
   test("window accepts T-1, T, T+1 and rejects T-2, T+2") {
     val now = at(1111111109L)
     val step = Totp.stepAt(now)

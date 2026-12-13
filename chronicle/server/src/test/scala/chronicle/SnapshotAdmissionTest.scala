@@ -13,7 +13,7 @@ import org.typelevel.ci.CIString
 import java.util.UUID
 import scala.concurrent.duration.*
 
-final class SnapshotAdmissionGraph(val services: RuntimeServices,val admission: SnapshotAdmission)
+final class SnapshotAdmissionGraph(val services: PostgresTestServices,val admission: SnapshotAdmission)
 
 final class SnapshotAdmissionTest extends munit.FunSuite {
   test("Effectual GoodCommunication: large ingests and indexing claims decode one snapshot at a time while smaller ingests pass") {
@@ -59,12 +59,12 @@ final class SnapshotAdmissionTest extends munit.FunSuite {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config().copy(maxBodyBytes=2*SnapshotAdmission.largeBodyBytes); @volatile var read=false
     SnapshotAdmission.resource(logstage.IzLogger(Log.Level.Info,Nil),100.millis).use { admission =>
-      val production: Module=_root_.chronicle.plugins.ChroniclePlugin
+      val production: Module=PostgresTestGraph.module
       val module=production.overriddenBy(new ModuleDef {
         make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c)); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
         make[SnapshotAdmission].fromValue(admission); make[SnapshotAdmissionGraph]
       })
-      ChronicleInjector().produceGet[SnapshotAdmissionGraph](module).use { graph => for {
+      PostgresTestGraph.produce[SnapshotAdmissionGraph](module).use { graph => for {
         token <- IO.blocking {
           graph.services.database.initialize()
           graph.services.database.transaction(x => { Sql.exec(x,"TRUNCATE ponygirls_account_tokens,ch_mutations CASCADE"); () })

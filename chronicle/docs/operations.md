@@ -4,6 +4,10 @@
 
 Chronicle is separate from Haystack and Manure. The server is Linux-native; the collector CLI supports Linux/macOS discovery, but the managed collector daemon is currently Linux/systemd-user only. Nothing collects sessions until explicitly enabled.
 
+PostgreSQL remains the default. For a disposable simulation with a hand-written server configuration, see
+[Selecting a store](../README.md#selecting-a-store). Memory loses all process state on restart and has no Models
+view or one-shot maintenance commands. The NixOS and Home Manager modules do not render `storage`.
+
 ```bash
 nix develop .#chronicle
 nix build .#chronicle .#chronicle-collector
@@ -178,7 +182,10 @@ connection pool), each statement of 500 rows committed.
   it the previous release fails the publication of a job whose run staged a generation (its chunk ids are the staged
   ones) until the source's next revision. Generations published by this release are ordinary rows to the previous one;
   jobs too large for its estimate end `index-budget-exceeded` again there. Before an older rollback (part uploads,
-  epoch layout) run this script first, then `down-025`, then `down-024`.
+  epoch layout) run this script first, then `down-025`, then `down-024`. The offline purge in `down-024` refuses
+  before making any change if a selected source still has a live manifest incarnation. On
+  `DOWN024.result|refused-live-incarnations|sources=N`, start this release and use the owner purge for those
+  sessions. Stop the server again and repeat the rollback sequence, taking a fresh preflight plan at each step.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
@@ -1027,7 +1034,8 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   - *Memory.* A lexical search gives its own transaction at least 64 MB of `work_mem` before its first statement that
     reads the lists, whatever the role has; a session that has more keeps it, and nothing outside that transaction
     changes. A hybrid search of the operation `Search` (the MCP tool `search_sessions`, the command-line client's
-    `search`) does not take these statements: its lexical leg reads at most 10001 matching passages
+    `search`; here and below the session search of `search.index: legacy`, the default) does not take these
+    statements: its lexical leg reads at most 10001 matching passages
     (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
     indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
     the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
@@ -1415,6 +1423,9 @@ project. From this release on a row has a flag, `superseded`, and the table has 
 `ch_revision_info_project`: the first 257 characters of the project of a row's metadata
 (`left(metadata->>'project',257)`), its session and its revision, over the rows that are not marked.
 
+The searches that this section speaks of, the operations `Search` and `Facets` and the tag catalog, are those of the
+session search of `search.index: legacy` (the default).
+
 **Which statements read the flag.** Under a filter (a project, a branch, a start after or before a time, a tag) two
 relations of the search of the operations `Search` and `Facets` and of the tag catalog (the MCP tools `search_sessions`,
 `list_facets` and `search_tags`) take the row of a session's published revision only where it is not marked (`AND NOT
@@ -1499,9 +1510,11 @@ the rows that are not marked, by no key. Nothing of this section has been tried 
   has the sessions' rows in the two relations again, and the passes after it mark again whatever may be marked. Say what
   was found to whoever maintains the service: the state is one that no release was seen to reach.
 - **The index's first key, and why it is bounded.** The key is the first 257 characters of a row's project and not
-  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest asks of a project
-  only that it has an exact UTF-8 encoding, the declaration of an upload also that it has at most 4,096 bytes, and
-  PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB. With the whole text as the key, one
+  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest and the
+  declaration of an upload take a project of at most 8,192 bytes of UTF-8, and a release before that bound asked of a
+  whole ingest's project only that it has an exact UTF-8 encoding and of a declaration's at most 4,096 bytes, so a
+  stored project can be longer; and PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB.
+  With the whole text as the key, one
   row whose project is long and does not compress would stop the build of the index, and after the build every insert
   of such a row, the release before's too (`index row size … exceeds btree version 4 maximum 2704 for index
   "ch_revision_info_project"`). 257 characters are at most 1,028 bytes, so the index takes every row. They are
@@ -2194,6 +2207,11 @@ run can still present a claim.
   the attempt charged. Held = Queued with `lease_until` 1, 2, 4, 8, then 15 minutes ahead by `transient_failures`, the
   count of failures in a row without saved progress shared with database holds; `error` keeps the provider code and
   `failure_stage` its stage; `waiting_since` and `bulk` are kept, so the job returns at its place in the waiting order.
+  A job of more than 100 windows returns without its window count: the lane that takes it next counts it again, and
+  defers it again unless it is a lane that runs such jobs (`waiting`: a large lane; `source-id`: a lane holding a
+  large-job permit). Under `waiting` that next lane is a class lane, one that prefers the job's class or one of the
+  other class that borrows it, or a large lane that finds no sized job available at its claim; until the job is
+  sized again a large lane prefers any sized job that is available to it, a younger one too.
   RetryJob clears a hold; Retry failed and the mass retry do not touch held (Queued) jobs. Other statuses are
   recorded as before.
 - **Record outcomes and their lines** (logstage renders each field as `name=argument=value`; the native server, e.g.
@@ -2209,8 +2227,9 @@ run can still present a claim.
   `model provider configuration alert …`.
 - **The lane cool-down.** After such a failure the lane that ran the job waits 1, 2, 4, 8, then 15 minutes before its next
   claim (`indexing lane paused lane=… upstream=… level=… pauseSeconds=…`); a completed answer of the upstream that failed
-  resets it (`indexing lane cool-down reset …`). In memory only: a restart clears it. Under the waiting order lane 0 keeps
-  the large-job permit while paused. Other lanes are not delayed.
+  resets it (`indexing lane cool-down reset …`). In memory only: a restart clears it. Under the waiting order a large
+  lane keeps its large-job permit while paused. Other lanes are not delayed: another large lane may take the held job
+  once its hold has ended.
 - **Switching it off** with jobs held: they stay Queued until their `lease_until`, then are claimed and recorded as before;
   the shared count and refunded attempts stay as they are. The Activity page reads every held row (database holds too)
   `Hold ends HH:MM (back-off)` with `Prior: <error>`. Rolling back only the image needs no order: an older release ignores
@@ -2219,6 +2238,76 @@ run can still present a claim.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
+
+## Large lanes (`indexing.largeLanes`)
+
+**The setting.** `indexing.largeLanes` in the server configuration (`server.json`; NixOS
+`smind.services.chronicle.indexing.largeLanes`), an integer, default 1: the lanes that run jobs indexing more than 100
+windows, and so the jobs of that size that run at once in one server. It is read once at start: a change takes effect
+only after a restart. It is not part of the index profile (no rebuild, no reuse change), and the NixOS module writes it
+into the file only when it is not 1. The server's start line names it: `claim order mode=waiting bulkLanes=B lanes=L
+largeLanes=N`, or `claim order mode=source-id lanes=L largeLanes=N`.
+
+- **What a large lane is.** Under `indexing.claimOrder` `waiting` the first `largeLanes` lanes are large. At each
+  claim a large lane prefers the oldest sized job that is available to it (sized: a class lane counted it at more
+  than 100 windows and deferred it; available: claimable, and not locked at that moment by another transaction,
+  another lane's claim for one) and, where no sized job is available, takes the oldest available job of all,
+  whatever its class or size. The next `indexing.bulkLanes` lanes prefer bulk work and the rest fresh work: these
+  are the class lanes. Each takes the other class's work where none of its own is available, and none of them runs
+  a job that indexes more than 100 windows: it counts such a job and defers it. The large lanes' preference is for
+  sized jobs: a job of more than 100 windows that no lane has counted yet, or none again since its last hold, is
+  not preferred to an available sized job, a younger one too. It is a preference of each claim, not an order
+  between two jobs. Under `source-id` the setting is the number of large-job permits: that many lanes at once,
+  whichever they are, run such a job.
+- **The bounds**, each refused at start with `config: indexing.largeLanes must be …`: at least 1; under `waiting`
+  `largeLanes + bulkLanes` at most `annotationSessions - 1`, so that one lane at least prefers fresh work (with 8
+  sessions and 1 bulk lane: 1 to 6); under `source-id` at most `annotationSessions`; an integer. The NixOS module
+  refuses the same values at evaluation. There is no other bound.
+- **What a large lane costs.** The lanes are `indexing.annotationSessions`, and the setting adds none. Under `waiting`
+  each large lane beyond the first is one lane fewer that prefers fresh work (8 sessions and 1 bulk lane: two large
+  lanes leave five such lanes, four leave three, six leave one). A large lane that finds no sized job available takes
+  other work, so it does not stand idle; a large lane that finds one runs it for as long as its windows take, and
+  the other work has the other lanes. Under `source-id` no lane is set aside: the setting bounds how many
+  lanes run such a job at once.
+- **Memory, as measured** on 2026-12-11, on the PostgreSQL storage: scripted models that answer at once; a scratch
+  archive made to production's sizes of a window, with eight conversations of 518 to 1,531 windows; the claim order
+  `waiting`; 1, 2, 3, 4 and 6
+  large lanes; a server bounded as the production pod is (8 GiB, a heap of at most 6,553 MiB). What the server held
+  after a full collection did not grow with a job's windows (0.0001 to 0.0023 MiB a window) and was at most 23.4 MiB
+  with one large lane, 34.3 with two, 46.9 with three, 60.5 with four and 64.3 with six; its resident size was 67 to
+  108 MiB at the median and at most 237 MiB (271 MiB in a run with six lanes and refusals of the scripted provider).
+  What is held goes with the jobs of more than 100 windows that publish at once (19 to 24 MiB at the median with
+  one, 28 to 32 with two, 35 to 43 with three, 39 to 46 with four) and, by about 2 MiB each, with those in their
+  windows. **Not measured:** more than four such publications at once (five were seen for 44 s, six never); small
+  work beside the large jobs; `source-id`; a provider that answers as a real one does (the scripted models answer at
+  once, so the server collected far more often than it does on production); anything beyond minutes.
+- **Holds and cool-downs** ("Provider back-off"): a held job is held for every lane. After its hold a job of more
+  than 100 windows has no window count. Under `waiting` a class lane counts it and defers it again, one that prefers
+  its class or one of the other class that borrows it, or a large lane that finds no sized job available at its
+  claim takes it as it takes any job then, the oldest available first. Once the job is sized again any large lane
+  may take it, also while the lane that ran it is still in its cool-down; until then a large lane prefers any sized
+  job that is available to it, a younger one too.
+- **A restart while such a job publishes.** A restart can meet a publication of a job of more than 100 windows, and
+  with several large lanes several can be in flight at once. A publication is one call of the worker that a stop does
+  not interrupt (read from the code), so the server ends when the publications in flight have ended, or is ended by
+  its supervisor at the stop's time limit (60 s in the NixOS unit). **Measured** on 2026-12-11, in the runs of the
+  memory measurement above (scripted models, the scratch archive; nine servers stopped by SIGTERM): with no
+  publication in flight the server ended within 2 s; in two stops with one in flight it ended at about the time
+  that publication was due to end, 7 s and 65 s after the stop was asked; in four stops with one to three in flight
+  it had not ended after 120 s and was killed. **Not measured:** whether a publication so waited for was switched,
+  and a stop with several in flight waited for to its end. What follows is read from the code and from the sections
+  named, and was not tried for this setting; it holds with the job's eligibility for a claim and its owner's
+  indexing epoch unchanged (the job still the current one of its conversation and profile, its owner still indexed,
+  the owner's indexing settings as they were). A job whose publication was cut is Running until its lease ends
+  (300 s after its last renewal) and may then be claimed again, unless the cut attempt was the last of its five:
+  the next claim then ends that job Failed (`lease-exhausted`), and a retry queues it again. The publication of a
+  job that is claimed again goes on from a staged generation of that run if one was committed and is still
+  compatible (the same publication parent, the same `indexing.metadataHorizonWindows`); otherwise it starts from
+  its beginning ("Upgrading to streamed indexing", "Publication after a database restart").
+- **Before a deployment sets it above 1**, the deployment's rollout tool must know the key.
+- **Rolling back.** Rolling back only the image needs no order: a release before the setting ignores the key and runs
+  one large lane. Rolling back the NixOS module itself needs the option removed from the host configuration before or
+  with it (an older module has no such option).
 
 ## Models
 
@@ -2852,9 +2941,9 @@ retargeting's own statement and with a job's own read of a published decision, o
   annotation request, at any attempt. For content beyond the publication (a head ahead of its publication, a session
   never published) it takes what a run of the session had accepted and not published, from the run it continues or by
   the content's hash across the profiles of its annotation identity, and asks the annotation model for a window for
-  which it finds no such decision. A job that indexes more than 100 windows is deferred to the large-job lane
-  (`waiting`) or permit (`source-id`) and runs there one at a time, so the sessions of more than 100 windows are
-  embedded again one after another.
+  which it finds no such decision. A job that indexes more than 100 windows is deferred to the large-job lanes
+  (`waiting`) or permits (`source-id`) and runs there, `indexing.largeLanes` at a time (one unless it is set: "Large
+  lanes"), so the sessions of more than 100 windows are embedded again that many at a time.
 - **A session that gets a new revision meanwhile.** The new head's job is queued under the new profile with the
   waiting time and the class of the queued job that it replaces, so the appended content of a session that waits as
   bulk work waits in the same place. It continues no run; for its windows of published content it takes the
@@ -3081,8 +3170,8 @@ retargeting's own statement and with a job's own read of a published decision, o
   known until one is. A reader who can read most of the archive is refused for about as long as the change takes.
   What bounds it: the embedding server's rate (one request for each `indexing.embeddingBatchSize` pieces of a
   window, at most 16); an insertion into the vector index for every piece of a `piece` space and, in a `text`
-  space, for every text that is new to its owner; the large-job lane, which takes the
-  sessions of more than 100 windows one after another; new sessions, which the lanes that prefer fresh work take
+  space, for every text that is new to its owner; the large-job lanes (`indexing.largeLanes`, one unless it is
+  set), which take the sessions of more than 100 windows that many at a time; new sessions, which the lanes that prefer fresh work take
   first under `waiting`; a hold, or the back-off of a failing model server; and, after each job that fails, its
   lane's wait of 2 s before the next claim. The sessions of the earlier revision format are the slow ones: where a
   published head is stored without an epoch (a whole snapshot, from before the epoch layout of migration 024), the
@@ -3185,13 +3274,17 @@ retargeting's own statement and with a job's own read of a published decision, o
   - *The two treatments.* A job that failed with any other code than `annotation-decision-unmatched` is *re-queued*
     exactly as **Retry failed** queues it: it keeps its run, its error and its failure stage, and takes what the
     run had accepted. A job that failed `annotation-decision-unmatched` is *renewed*: it gets another run and no
-    error, and is a member of a cohort under the request's id (`ch_reindex_requests`, `ch_reindex_members`, the
-    rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A member's run takes no work
-    of another run and nothing of the publication: the annotation model is asked for every window of the session,
-    every piece is embedded again, and a whole generation is published. Where this text says of an owner's rebuild
-    what its members do (no other run's work, a root, the retirement of the earlier generations), the same is true
-    of a renewed job. The embedding parts of the run that had failed go as those of any ended run
-    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)).
+    error, and is a member of a cohort under the request's id (on the PostgreSQL storage `ch_reindex_requests` and
+    `ch_reindex_members`, the rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A
+    member's run takes no work of another run and nothing of the publication: the annotation model is asked for
+    every window of the session, every piece is embedded again, and a whole generation is published. Where this
+    text says of an owner's rebuild what its members do (no other run's work, a root, the retirement of the earlier
+    generations), the same is true of a renewed job. On the PostgreSQL storage the embedding parts of the run that
+    had failed go as those of any ended run
+    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)). The MongoDB storage, which no
+    configuration selects, has no such removal: neither its worker's retirement nor its maintenance's retirement
+    removes the embedding parts of an ended run while its source stands. The purge of a source removes them with
+    it.
   - *What ends.* Nothing of a published generation changes at the apply, while a job waits or runs, or when it
     fails. The first publication of a renewed session under the unchanged target profile and epoch, at the member's
     revision or a later one, retires every other generation of that session, once, and their exact pins then
@@ -3208,14 +3301,14 @@ retargeting's own statement and with a job's own read of a published decision, o
   - *What it costs.* A renewed session costs at least one annotation request for each window that its job indexes
     (a rejected answer is asked again, within the five rejections of a window), and the embedding of every piece.
     The confirmation shows the windows that the failed jobs had recorded; a job without a recorded count (a carried
-    failure) is counted apart, and the number is then a known part. A session of more than 100 windows runs on the
-    large-job lane, one at a time ("The job of a session" above). On the team's production on 2026-12-09 the
+    failure) is counted apart, and the number is then a known part. A session of more than 100 windows runs on a
+    large-job lane, `indexing.largeLanes` of them at a time, one unless it is set ("The job of a session" above). On the team's production on 2026-12-09 the
     selection was 1,348 sessions to renew, of 6,919 windows, one of them above 100 windows, and 49 jobs to
     re-queue. At about 35 s a window while the annotation provider answers, as read there, that is about 67 hours
     on one lane, and about ten hours at the least under the claim order `waiting` with that deployment's lanes (one
     that takes bulk work first, and six that take it when no fresh work waits). Neither figure is measured on a
     mass retry. The time depends on the lanes and the claim order, on the fresh work that arrives meanwhile, on the
-    large-job lane, on rejected answers and on the provider's back-off.
+    large-job lanes, on rejected answers and on the provider's back-off.
   - *Failing again, and repeating.* A renewed job cannot fail `annotation-decision-unmatched`. One that fails with
     another code stays the member that it is: a later mass retry, **Retry failed** and **Retry indexing** queue
     it with its run, and it resumes from the windows that the run accepted. A re-queued job whose window of
@@ -3229,9 +3322,12 @@ retargeting's own statement and with a job's own read of a published decision, o
     is `not-found`, and the page tracks and asks nothing for it; where the page still shows an earlier mass retry's
     status, that stays, under its own request id, and is read on while it has pending sessions. The re-queued jobs
     have no status of the request:
-    they are jobs in **Activity**. In the database a request with renewed jobs is the row of `ch_reindex_requests`
-    under its owner and its id (two owners can use one id), its members are the rows of `ch_reindex_members`, and
-    the receipt of the mass retry itself is the row of `ch_mutations` under the same owner and id. The members
+    they are jobs in **Activity**. In the database of the PostgreSQL storage, which is the one a deployment runs
+    on, a request with renewed jobs is the row of `ch_reindex_requests` under its owner and its id (two owners can
+    use one id), its members are the rows of `ch_reindex_members`, and the receipt of the mass retry itself is the
+    row of `ch_mutations` under the same owner and id. (The MongoDB storage, which no configuration selects, keeps
+    the same in documents: the request in `ch_rebuilds`, its members in `ch_rebuild_members`, where a member that
+    its own job has published has `completed` true, and the receipt in `ch_mutations`.) On PostgreSQL, the members
     that their own job has published, and all members:
 
     ```sql
@@ -4014,8 +4110,9 @@ run" or "a run" without one of the two names is of an earlier run.
     ranking of the same pieces such an answer held 7.70 in the `text` space and 7.67 in the `piece` space, at the mean
     of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
     which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
-  - *A filter that leaves too few pieces for a first pass.* A first pass that returns fewer than 1,000 pieces has its
-    leg's visible set counted, up to 125,001 pieces. Where the pass has returned as many pieces as the set holds, the
+  - *A filter that leaves too few pieces for a first pass.* A first pass (here and below of the session search of
+    `search.index: legacy`, the default) that returns fewer than 1,000 pieces has its leg's visible set counted, up
+    to 125,001 pieces. Where the pass has returned as many pieces as the set holds, the
     answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 125,000 pieces, the
     statement is run again with an exact ranking of the set; where the set is larger, it is run again through the
     index under the wider budget, as for the one search of the `piece` space above. A leg that is still short after

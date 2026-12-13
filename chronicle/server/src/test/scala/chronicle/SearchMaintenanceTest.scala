@@ -158,7 +158,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
     retired(second,List(("a",version),("a",first.sessionId)))
   }}
 
-  on(maintained++List(StorePart.Accounts)*)("an explicit rebuild's publication retires the source's earlier generations, and once its retirement has run the store keeps nothing of them for search: not of a version of a lineage, not of a generation stored without one; the retirement changes no answer of the indexes") { store { s =>
+  on(maintained++List(StorePart.Accounts,StorePart.OwnerRebuild)*)("an explicit rebuild's publication retires the source's earlier generations, and once its retirement has run the store keeps nothing of them for search: not of a version of a lineage, not of a generation stored without one; the retirement changes no answer of the indexes") { store { s =>
     val lineage=publish(s,"a",List("question one","alpha"),List("first"))
     s.archive.retire(lineage)
     val planted=s.archive.ingest("a",Fixtures.snapshot()).sessionId

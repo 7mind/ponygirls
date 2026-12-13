@@ -7,7 +7,7 @@ import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { VStack, CURSOR_MARKER, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { InboxPane } from "../src/pane.ts";
-import { MemoryInboxStore, type DiscussionUpdate, type InboxItem, type OperatorAction, type Question, type Resolution } from "../src/store.ts";
+import { MemoryInboxStore, type Answer, type DiscussionUpdate, type InboxItem, type OperatorAction, type Question, type Resolution } from "../src/store.ts";
 
 const ENTER = "\r", ESC = "\x1b", TAB = "\t", UP = "\x1b[A", DOWN = "\x1b[B";
 const SAVE = "\x13", REBASE = "\x12", PGUP = "\x1b[5~", PGDOWN = "\x1b[6~", END = "\x1b[F", HOME = "\x1b[H";
@@ -42,9 +42,19 @@ function action(number: number, overrides: Partial<OperatorAction> = {}): Operat
   };
 }
 
+function answer(number: number, overrides: Partial<Answer> = {}): Answer {
+  return {
+    kind: "answer", id: `A${number}`, number, project: "/projects/pony/.git", question: `Why ${number}?`, answer: `Because ${number}.`,
+    context: "Pushed the branch.", entryId: `entry-${number}`, status: "unread",
+    revision: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", sessionId: "current", toolCallId: `respond-${number}`, activity: [],
+    ...overrides,
+  };
+}
+
 /** What a store does with a resolution, without its validation. */
 function resolved(item: InboxItem, resolution: Resolution): InboxItem {
   const revision = item.revision + 1;
+  if (item.kind === "answer") return { ...item, revision, status: resolution.status as Answer["status"] };
   if (item.kind === "question") {
     return { ...item, revision, status: resolution.status as Question["status"], answer: resolution.status === "answered" ? resolution.answer : null };
   }
@@ -57,7 +67,9 @@ function open(items: InboxItem[] = [decision(1)], initialId: string | null = nul
   let records = structuredClone(items), height = 40, closed = false, renders = 0;
   let loadError: Error | null = null, saveError: Error | null = null, reloadError: Error | null = null;
   let loaded: InboxItem[] | null = null;
+  let revealOutcome: string | null = "Cannot scroll here.";
   const writes: Write[] = [];
+  const reveals: string[] = [];
   const tui = { terminal: { get rows() { return height; } }, requestRender: () => { renders++; } } as unknown as TUI;
   const pane = new InboxPane(theme, {
     tui,
@@ -80,17 +92,19 @@ function open(items: InboxItem[] = [decision(1)], initialId: string | null = nul
       records = records.map((item) => item.id === saved.id ? saved : item);
       loaded = null;
     },
+    reveal: (item) => { reveals.push(item.id); if (revealOutcome === null) closed = true; return revealOutcome; },
     requestRender: () => { renders++; }, close: () => { closed = true; },
   }, projectName, initialId, () => height, "current");
   const press = (...keys: string[]) => { for (const key of keys) pane.handleInput(key); };
   const screen = (width = 100) => plain(pane.render(width).join("\n"));
   /** The highlighted tab label in the title rule. */
-  const activeTab = (width = 100) => new RegExp(`${SELECTED_BG.replace("[", "\\[")}${fgCode("text").replace("[", "\\[")} (pending \\d+|all) `).exec(pane.render(width)[0])?.[1];
+  const activeTab = (width = 100) => new RegExp(`${SELECTED_BG.replace("[", "\\[")}${fgCode("text").replace("[", "\\[")} (pending \\d+|all)(?: \\d+)? `).exec(pane.render(width)[0])?.[1];
   return {
     pane, press, screen, activeTab, writes, records: () => records, setRecords: (value: InboxItem[]) => { records = structuredClone(value); loaded = null; },
     resize: (rows: number) => { height = rows; }, closed: () => closed, renders: () => renders,
     reloadFails: (error: Error) => { reloadError = error; },
     loadFails: (error: Error | null) => { loadError = error; }, saveFails: (error: Error | null) => { saveError = error; },
+    reveals, revealsWith: (outcome: string | null) => { revealOutcome = outcome; },
   };
 }
 
@@ -107,7 +121,8 @@ test("creation and modification ages are visible in inbox, history and detail an
   h.press(TAB);
   assert.match(h.screen(), /Modified\n\s+just now/);
   h.press(ESC);
-  assert.match(h.screen().split("\n")[1]!, /modified just now/);
+  // Below the all tab's search line.
+  assert.match(h.screen().split("\n")[2]!, /modified just now/);
 });
 
 test("long questions retain both ages at narrow and wide terminal widths", (t) => {
@@ -186,7 +201,8 @@ test("automatic close checks pending questions even in the all tab", () => {
   const h = open([decision(1), decision(2)]);
   h.press(TAB, "1", SAVE);
   assert.equal(h.closed(), false);
-  h.press(DOWN, "1", SAVE);
+  // The all tab lists the newer Q2 above Q1.
+  h.press(UP, "1", SAVE);
   assert.equal(h.closed(), true);
 });
 
@@ -236,10 +252,16 @@ test("shortcut hints and notices use the shared key vocabulary across interactio
 test("narrow inbox retains discussion hints for open items and reopen for history", () => {
   const h = open();
   h.resize(14);
-  assert.match(h.screen(48), /c\s+comment.*b\s+mark blocked/);
+  const hints = (screen: string) => {
+    const rows = screen.split("\n");
+    return rows.slice(rows.findLastIndex((row) => /^─+$/.test(row)) + 1).flatMap((row) => row.split(/ {2,}/).map((part) => part.split(" ")[0]));
+  };
+  const openKeys = hints(h.screen(48));
+  assert.ok(openKeys.includes("c") && openKeys.includes("b"));
   const history = open([decision(1, { status: "dismissed" })], "Q1");
   history.resize(14);
-  assert.match(history.screen(48), /u\s+reopen/);
+  const historyKeys = hints(history.screen(48));
+  assert.ok(historyKeys.includes("c") && historyKeys.includes("u") && !historyKeys.includes("b"));
 });
 
 /** The option that carries the selection band, as the plain text of its first line. */
@@ -560,7 +582,7 @@ test("framed inbox: tabs and repository name in the title rule, status glyphs, f
   const width = 90;
   const raw = h.pane.render(width);
   const lines = raw.map(plain);
-  assert.match(lines[0]!, /^── Inbox\s+pending 2\s+all\s+─+ pony ──$/);
+  assert.match(lines[0]!, /^── Inbox\s+pending 2\s+all 4\s+─+ pony ──$/);
   assert.equal(visibleWidth(raw[0]!), width);
   assert.ok(raw[0]!.includes(fgCode("dim") + "pony"), "project name is dim on the right");
   assert.doesNotMatch(lines.join("\n"), /\.git|\/projects\//, "the raw project path is never printed");
@@ -577,10 +599,7 @@ test("framed inbox: tabs and repository name in the title rule, status glyphs, f
   assert.doesNotMatch(lines.join("\n"), /###/);
   assert.match(lines.join("\n"), /\nContext\n {2}Useful context\.\s*\nOptions\n {4}1\. First option\s*\n {4}2\. Second option\s*\nRecommendation\n {2}Prefer the second option\./);
   const rule = lines.findLastIndex((line) => /^─+$/.test(line));
-  assert.deepEqual(lines.slice(rule + 1), [
-    "↑↓ select  ⏎ detail  tab pending/all  PgUp/PgDn scroll detail  esc close",
-    "1–9 choose an option  a/e write an answer  d dismiss  c comment  b mark blocked",
-  ]);
+  assert.equal(lines.slice(rule + 1).length, 2, "navigation and item actions fit on separate lines at this width");
   assert.ok(raw[rule + 1]!.includes(fgCode("muted") + "select"), "hint actions are muted");
   h.press(TAB);
   const history = h.pane.render(width);
@@ -604,23 +623,27 @@ test("operator actions are listed beside questions with their own glyph, section
   let lines = h.pane.render(width).map(plain);
   assert.match(lines[1]!, /^▌ Q1 {4}\? pending\s+Question 1\?/);
   assert.match(lines[2]!, /^ {2}OA1 {3}! pending\s+Merge request 1\s+created .* · modified .*$/);
-  assert.equal(lines.at(-1), "1–9 choose an option  a/e write an answer  d dismiss  c comment  b mark blocked");
+  const questionHints = lines.at(-1)!;
   h.press(DOWN);
   const raw = h.pane.render(width);
   lines = raw.map(plain);
   assert.ok(raw[2]!.includes(fgCode("warning") + "! pending"));
-  assert.equal(lines.at(-1), "x done  d dismiss  c comment  b mark blocked", "the second hint line is the selected item's");
+  const actionHints = lines.at(-1)!;
+  assert.match(questionHints, /\ba\/e /); assert.doesNotMatch(actionHints, /\ba\/e /);
+  assert.match(actionHints, /\bx /); assert.doesNotMatch(questionHints, /\bx /);
   assert.match(lines.join("\n"), /\nAction\n {2}Merge request 1\s*\nInstructions\n {2}1\. Open it\.\s*\n {2}2\. Press Merge\.\s*\nContext\n {2}The next part waits on it\.\s*\nCreated\n[^\n]*\nModified\n[^\n]*\nOriginating session\n {2}session/);
   assert.doesNotMatch(lines.join("\n"), /Question\n|Options|Recommendation|User's note/);
   h.press(TAB);
   const history = h.pane.render(width);
   assert.ok(history.some((line) => line.includes(fgCode("success") + "✓ done")));
   assert.ok(history.some((line) => line.includes(fgCode("muted") + "– dismissed")));
-  h.press(DOWN);
+  // The all tab lists newest first: the selected OA1 is last, OA2 above it.
+  h.press(UP);
   assert.match(h.screen(width), /▌ OA2\s+✓ done[\s\S]*\nModified\n[^\n]*\nUser's note\n {2}Merged at 09:10\.\s*\nOriginating session/);
   h.press(ENTER);
   assert.match(h.screen(width), /^[^\n]*\nOA2 {3}✓ done\nAction\n {2}Merge request 2/);
-  assert.equal(h.pane.render(width).map(plain).at(-1), "x done  d dismiss  u reopen");
+  const closedHints = h.pane.render(width).map(plain).at(-1)!;
+  assert.match(closedHints, /\bu /); assert.doesNotMatch(closedHints, /\bb /);
   for (const cols of [20, 40, 80]) assert.ok(h.pane.render(cols).every((line) => visibleWidth(line) <= cols));
 });
 
@@ -644,14 +667,14 @@ test("comment, block, and unblock use explicit saves and keep either kind in Pen
     assert.equal(current().revision, 2);
     h.press("c", SAVE);
     assert.equal(current().status, "blocked");
-    assert.match(h.screen(), /\nComment\n +Asked for an estimate/);
+    assert.match(h.screen(), /Asked for an estimate/);
     h.press("u", ENTER);
     assert.match(h.screen(), /Unblock this (question|operator action)\?/);
     assert.equal(current().status, "blocked");
     h.press(SAVE);
     assert.equal(current().status, "pending");
     assert.doesNotMatch(h.screen(), /\nBlocker\n/);
-    assert.match(h.screen(), /\nMarked blocked\n +Waiting on review[\s\S]*\nComment\n +Asked for an estimate/);
+    assert.match(h.screen(), /Waiting on review[\s\S]*Asked for an estimate/);
     assert.equal(h.activeTab(), "pending 1");
     assert.equal(h.closed(), false);
   }
@@ -675,8 +698,37 @@ test("a discussion draft retained after an external update keeps its text and or
   assert.match(h.screen(), /Save failed; draft retained/);
   assert.deepEqual(store.get(item.project, item.id), external);
   h.press(REBASE, SAVE);
-  assert.match(h.screen(), /Comment saved/);
   assert.deepEqual(store.get(item.project, item.id).activity.map((entry) => entry.kind === "comment" ? entry.comment : entry.kind), ["Bob is out.", "Can Alice review this?"]);
+  store.close();
+});
+
+test("the same editor saves and shows a follow-up on any resolved item without putting it in Pending", () => {
+  const store = new MemoryInboxStore();
+  const q = decision(1), a = action(1);
+  const question = store.ask(q.project, q), operatorAction = store.request(a.project, a);
+  const unread = store.respond(q.project, { id: null, question: "Why was it removed?", answer: "No longer needed.", context: "", entryId: "removed", sessionId: "current", toolCallId: "respond" });
+  const items = [
+    store.resolve(q.project, question.id, question.revision, { status: "answered", answer: "Keep the current option." }),
+    store.resolve(a.project, operatorAction.id, operatorAction.revision, { status: "dismissed", note: "No longer needed." }),
+    store.resolve(q.project, unread.id, unread.revision, { status: "viewed" }),
+  ];
+  for (const item of items) {
+    const h = open([item], item.id, "pony", (base, update) => store.discuss(base.project, base.id, base.revision, update));
+    const text = `Can we revisit ${item.id} next week?`;
+    h.press("b", SAVE);
+    assert.deepEqual(store.get(item.project, item.id), item, "there is no blocker editor for a closed item");
+    h.press("c", text, ENTER);
+    assert.deepEqual(store.get(item.project, item.id), item, "typing and Enter do not save");
+    h.press(SAVE);
+    const saved = store.get(item.project, item.id);
+    assert.equal(saved.status, item.status);
+    assert.equal(saved.activity.at(-1)?.kind, "comment");
+    assert.ok(h.screen().includes(text), "the saved text is readable in item detail");
+    assert.equal(h.activeTab(), "all");
+    assert.equal(h.closed(), false);
+    h.press(TAB);
+    assert.equal(h.activeTab(), "pending 0");
+  }
   store.close();
 });
 
@@ -743,9 +795,9 @@ test("the note of a reported or dismissed action can be written again; a note ke
   h.press(" Pipeline #7 is green.", SAVE);
   assert.deepEqual([h.writes[0]!.status, h.writes[0]!.note, h.writes[0]!.base.revision], ["done", "Merged. Pipeline #7 is green.", 1]);
   assert.equal(h.closed(), false, "a revised report completes nothing new");
-  h.press(DOWN, "d");
+  h.press(UP, "d"); // The all tab lists newest first: OA2 is above OA1.
   assert.match(h.screen(), /Dismiss as not done: reason[^\n]*\n─+\nLater\./);
-  h.press(ESC, DOWN, "x", "half a note", ESC, ESC, "d");
+  h.press(ESC, UP, "x", "half a note", ESC, ESC, "d");
   assert.doesNotMatch(h.screen().split("Dismiss as not done")[1]!, /half a note/, "a note for done is not a reason for a dismissal");
   h.press(ESC, "x");
   assert.match(h.screen(), /Mark done: note[^\n]*\n─+\nhalf a note/, "and it is still there for done");
@@ -998,13 +1050,14 @@ test("a frame draws at most the rows a list can show, however many questions the
   });
   const pane = new InboxPane(theme, {
     tui: { terminal: { rows: 40 }, requestRender() {} } as unknown as TUI, retainedDrafts: new Map(),
-    load: () => stored, resolve() { assert.fail("read-only"); }, discuss() { assert.fail("read-only"); }, requestRender() {}, close() {},
+    load: () => stored, resolve() { assert.fail("read-only"); }, discuss() { assert.fail("read-only"); }, reveal() { return assert.fail("read-only"); }, requestRender() {}, close() {},
   }, "pony", null, () => 36, "current");
   const frame = () => renderLayoutFrame(pane, 120, 40, () => {}).lines.map(plain);
   const listed = (lines: string[]) => lines.filter((line) => /^[▌ ] Q\d+ /.test(line)).map((line) => /Q\d+/.exec(line)![0]);
   pane.handleInput(TAB);
   frame();
-  for (const [key, selected] of [[DOWN, "Q2"], [DOWN, "Q3"], [PGDOWN, "Q3"], [DOWN, "Q4"], [DOWN, "Q5"], [DOWN, "Q6"], [UP, "Q5"]] as const) {
+  // The all tab lists newest first; created at one instant, the higher numbers first.
+  for (const [key, selected] of [[DOWN, "Q1999"], [DOWN, "Q1998"], [PGDOWN, "Q1998"], [DOWN, "Q1997"], [DOWN, "Q1996"], [DOWN, "Q1995"], [UP, "Q1996"]] as const) {
     drawn.clear();
     pane.handleInput(key);
     const lines = frame();
@@ -1017,7 +1070,7 @@ test("a frame draws at most the rows a list can show, however many questions the
   // Where rows wrap, the widest window is drawn before its rows' heights are known: at most eight, of 2,000.
   const short = new InboxPane(theme, {
     tui: { terminal: { rows: 28 }, requestRender() {} } as unknown as TUI, retainedDrafts: new Map(),
-    load: () => stored, resolve() { assert.fail("read-only"); }, discuss() { assert.fail("read-only"); }, requestRender() {}, close() {},
+    load: () => stored, resolve() { assert.fail("read-only"); }, discuss() { assert.fail("read-only"); }, reveal() { return assert.fail("read-only"); }, requestRender() {}, close() {},
   }, "pony", null, () => 24, "current");
   short.handleInput(TAB);
   renderLayoutFrame(short, 20, 28, () => {});
@@ -1053,4 +1106,95 @@ test("wide intrinsic previews preserve the detail scroll and root resize regrows
   const short = h.pane.bodyScroll.viewportHeight;
   renderLayoutFrame(root, 100, 24, () => {});
   assert.ok(h.pane.bodyScroll.viewportHeight > short);
+});
+
+test("an answer shows the question, the answer and what came before; v marks it viewed, u unread, g goes to the question", () => {
+  const h = open([answer(1), answer(2, { status: "asked", answer: null, entryId: null, createdAt: "2026-01-02T00:00:00.000Z" }), decision(1, { status: "answered", answer: "Yes" })]);
+  assert.equal(h.activeTab(), "pending 2", "answers asked and unread wait for the user");
+  let screen = h.screen(110);
+  assert.match(screen, /▌ A1\s+✉ unread\s+\[this session\]\s+Why 1\?/);
+  assert.match(screen, /\n {2}A2\s+◌ asked\s+\[this session\]\s+Why 2\?/);
+  assert.match(screen, /\nYour question\n {2}Why 1\?\s*\nAnswer\n {2}Because 1\.\s*\nBefore the question, the assistant said\n {2}Pushed the branch\.[\s\S]*\nOriginating session\n {2}current/);
+  assert.match(screen, /v mark viewed {2}g go to question in chat$/);
+  for (const key of ["d", "b", "x", "1", "a"]) h.press(key);
+  assert.equal(h.writes.length, 0, "keys of questions and actions do nothing to an answer");
+  h.press("g");
+  assert.deepEqual(h.reveals, ["A1"]);
+  assert.match(h.screen(110), /Cannot scroll here\./, "the reason is shown and the pane stays");
+  assert.equal(h.closed(), false);
+  h.press("v");
+  assert.deepEqual(h.writes.map((write) => [write.base.id, write.status]), [["A1", "viewed"]]);
+  assert.equal(h.closed(), false, "A2 still waits");
+  assert.equal(h.activeTab(), "pending 1");
+  screen = h.screen(110);
+  assert.match(screen, /▌ A2\s+◌ asked/);
+  assert.match(screen, /\nAnswer\n {2}Not answered yet\./);
+  assert.match(screen, /v set aside unanswered$/);
+  assert.doesNotMatch(screen, /go to question/, "no message to go to before the answer");
+  h.press("g");
+  assert.deepEqual(h.reveals, ["A1", "A2"], "g still says why it cannot");
+  h.press(TAB);
+  h.press(DOWN, DOWN);
+  assert.match(h.screen(110), /▌ A1\s+✓ viewed[\s\S]*u mark unread {2}g go to question in chat$/);
+  h.press("u");
+  assert.equal(h.writes.at(-1)!.status, "unread");
+  h.revealsWith(null);
+  h.press("g");
+  assert.equal(h.closed(), true, "the pane closes when the chat scrolled to the question");
+});
+
+test("marking an answer viewed in its detail returns to the list, not to the detail of the next answer", () => {
+  const h = open([answer(1), answer(2)], "A1");
+  assert.match(h.screen(110), /^[^\n]*\nA1 {3}✉ unread/);
+  h.press("v");
+  assert.match(h.screen(110), /\n▌ A2\s+✉ unread/);
+  h.press("v");
+  assert.equal(h.writes.length, 2);
+});
+
+test("viewing the last waiting answer closes the inbox", () => {
+  const h = open([answer(1)]);
+  h.press("v");
+  assert.equal(h.closed(), true);
+});
+
+test("the all tab searches every word in all the item says, and sorts by creation or modification in both directions", () => {
+  const h = open([
+    decision(1, { createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-05T00:00:00.000Z", context: "About the badge." }),
+    action(1, { createdAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z", instructions: "Restart the badge service." }),
+    answer(1, { createdAt: "2026-01-03T00:00:00.000Z", updatedAt: "2026-01-04T00:00:00.000Z", answer: "The badge flickers on resize." }),
+    decision(2, { createdAt: "2026-01-04T00:00:00.000Z", updatedAt: "2026-01-04T12:00:00.000Z", status: "answered", answer: "Never." }),
+  ]);
+  const rows = () => Array.from(h.screen(110).matchAll(/^[▌ ] (Q\d+|OA\d+|A\d+) /gm), (match) => match[1]);
+  h.press(TAB);
+  assert.deepEqual(rows(), ["Q2", "A1", "OA1", "Q1"], "newest first by creation");
+  assert.match(h.screen(110), /\n \/ search\s+4 items · sort: created ↓ \(s\)\n/);
+  h.press("s");
+  assert.deepEqual(rows(), ["Q1", "Q2", "A1", "OA1"], "modified ↓");
+  h.press("s");
+  assert.deepEqual(rows(), ["Q1", "OA1", "A1", "Q2"], "created ↑");
+  h.press("s");
+  assert.deepEqual(rows(), ["OA1", "A1", "Q2", "Q1"], "modified ↑");
+  h.press("s");
+  h.press("/", "B", "A", "D", "G", "E");
+  assert.deepEqual(rows(), ["A1", "OA1", "Q1"], "context, instructions and answers are searched, case aside");
+  assert.match(h.screen(110), /search: BADGE▏\s+3 of 4 · sort: created ↓/);
+  assert.match(h.screen(110), /type filter {2}⏎\/↓ done typing {2}esc clear search$/);
+  h.press(" ", "r", "e", "s");
+  assert.deepEqual(rows(), ["A1", "OA1"], "every word must be there");
+  h.press("\x7f", "\x7f", "\x7f", "\x7f", "x", "y", "z");
+  assert.match(h.screen(110), /No item holds every word of the search\./);
+  h.press("\x7f", "\x7f", "\x7f", ENTER);
+  assert.deepEqual(rows(), ["A1", "OA1", "Q1"], "Enter keeps the search and leaves typing");
+  h.press(DOWN);
+  assert.match(h.screen(110), /▌ OA1/, "keys move the selection again");
+  h.press(ESC);
+  assert.deepEqual(rows(), ["Q2", "A1", "OA1", "Q1"], "Escape clears the search first");
+  assert.equal(h.closed(), false);
+  h.press(TAB, "/", "n", "e", "v", "e", "r");
+  assert.equal(h.activeTab(), "all", "/ from the pending tab searches all");
+  assert.deepEqual(rows(), ["Q2"]);
+  h.press(ESC);
+  assert.deepEqual(rows(), ["Q2", "A1", "OA1", "Q1"], "Escape while typing clears the search");
+  assert.equal(h.writes.length, 0, "typing saved nothing");
 });

@@ -77,9 +77,9 @@ class ModelAdmissionTest extends munit.FunSuite {
       val omitted=load(None)
       assertEquals((omitted.indexing.claimOrder,omitted.indexing.bulkLanes,ClaimOrderMode.of(omitted)),(ClaimOrderSetting.SourceId,1,ClaimOrderMode.SourceId))
       assertEquals(ClaimOrder.maxProbes,8)
-      assertEquals(ClaimOrderMode.of(load(Some(Json.obj("claimOrder"->Json.fromString("waiting"))))),ClaimOrderMode.Waiting(1))
-      assertEquals(ClaimOrderMode.of(load(Some(Json.obj("claimOrder"->Json.fromString("waiting"),"annotationSessions"->Json.fromInt(5),"bulkLanes"->Json.fromInt(3))))),ClaimOrderMode.Waiting(3))
-      assertEquals(ClaimOrderMode.of(load(Some(Json.obj("claimOrder"->Json.fromString("waiting"),"annotationSessions"->Json.fromInt(3))))),ClaimOrderMode.Waiting(1))
+      assertEquals(ClaimOrderMode.of(load(Some(Json.obj("claimOrder"->Json.fromString("waiting"))))),ClaimOrderMode.Waiting(1,1))
+      assertEquals(ClaimOrderMode.of(load(Some(Json.obj("claimOrder"->Json.fromString("waiting"),"annotationSessions"->Json.fromInt(5),"bulkLanes"->Json.fromInt(3))))),ClaimOrderMode.Waiting(1,3))
+      assertEquals(ClaimOrderMode.of(load(Some(Json.obj("claimOrder"->Json.fromString("waiting"),"annotationSessions"->Json.fromInt(3))))),ClaimOrderMode.Waiting(1,1))
       // Under today's order the bulk lanes are not used: any positive count starts, also with fewer than 3 lanes.
       assertEquals(ClaimOrderMode.of(load(Some(Json.obj("claimOrder"->Json.fromString("source-id"),"annotationSessions"->Json.fromInt(2),"bulkLanes"->Json.fromInt(5))))),ClaimOrderMode.SourceId)
       List(Json.fromString("fifo"),Json.fromString("Waiting"),Json.fromInt(1),Json.Null).foreach { value =>
@@ -101,10 +101,47 @@ class ModelAdmissionTest extends munit.FunSuite {
       List(waiting(3,1),waiting(4,2),waiting(8,6)).foreach(indexing => load(Some(indexing)))
     } finally { Files.deleteIfExists(file); Files.delete(directory) }
   }
+  test("large lanes: indexing.largeLanes from the server's loader: 0, more than the lanes leave beside the bulk lanes and one fresh lane (waiting) or more than the lanes (source-id), and a value that is no integer refuse the start naming the key; the largest value each order admits starts; the worker's admission refuses the same capacities") {
+    val example=Wire.parse(Files.readString(Path.of("config.example.json"))).asObject.get
+    val directory=Files.createTempDirectory("chronicle-config"); val file=directory.resolve("server.json")
+    def load(indexing: Json): Config = {
+      Files.writeString(file,Json.fromJsonObject(example.add("indexing",indexing)).noSpaces)
+      Config.load(file.toString)
+    }
+    def waiting(sessions: Int,bulk: Int,large: Int) =
+      Json.obj("claimOrder"->Json.fromString("waiting"),"annotationSessions"->Json.fromInt(sessions),"bulkLanes"->Json.fromInt(bulk),"largeLanes"->Json.fromInt(large))
+    def sourceId(sessions: Int,large: Int) = Json.obj("claimOrder"->Json.fromString("source-id"),"annotationSessions"->Json.fromInt(sessions),"largeLanes"->Json.fromInt(large))
+    try {
+      // Outside the bounds: no large lane; under the waiting order no lane left that prefers fresh work; under today's
+      // order more permits than lanes. The largest Int too, under either order: with one bulk lane its sum with the bulk
+      // lanes is no Int.
+      List(Json.obj("largeLanes"->Json.fromInt(0)),waiting(8,1,0),waiting(8,1,7),waiting(4,2,2),waiting(3,1,2),waiting(5,1,Int.MaxValue),sourceId(2,3),sourceId(8,9),sourceId(8,Int.MaxValue)).foreach { indexing =>
+        val failure=intercept[DomainError](load(indexing))
+        assertEquals(failure.code,"config",indexing.noSpaces)
+        assert(failure.detail.startsWith("indexing.largeLanes"),s"${indexing.noSpaces}: ${failure.detail}")
+      }
+      List(Json.fromString("2"),Json.fromDoubleOrNull(1.5),Json.Null).foreach { value =>
+        val failure=intercept[DomainError](load(Json.obj("largeLanes"->value)))
+        assertEquals((failure.code,failure.detail),("config",IndexingCapacity.largeLanesInvalid),value.noSpaces)
+      }
+      // The largest value of each order starts, and the loader gives it to the claim order.
+      assertEquals(ClaimOrderMode.of(load(waiting(8,1,6))),ClaimOrderMode.Waiting(6,1))
+      assertEquals(ClaimOrderMode.of(load(waiting(4,2,1))),ClaimOrderMode.Waiting(1,2))
+      assertEquals(ClaimOrderMode.of(load(waiting(3,1,1))),ClaimOrderMode.Waiting(1,1))
+      // Under today's order the value is the permits of the worker's admission: two are held at once, a third is not given.
+      val permits=ModelAdmission.make(load(sourceId(2,2)).indexing).unsafeRunSync()
+      assertEquals(permits.largeJob.use(first => permits.largeJob.use(second => permits.largeJob.use(third => IO.pure((first,second,third))))).unsafeRunSync(),(true,true,false))
+      // The worker's admission validates the same capacity.
+      List(IndexingCapacity.defaults.copy(largeLanes=0),IndexingCapacity.defaults.copy(annotationSessions=4,claimOrder=ClaimOrderSetting.Waiting,largeLanes=3),IndexingCapacity.defaults.copy(annotationSessions=2,largeLanes=3)).foreach { capacity =>
+        assert(ModelAdmission.make(capacity).attempt.unsafeRunSync().isLeft,capacity.toString)
+      }
+      ModelAdmission.make(IndexingCapacity.defaults.copy(annotationSessions=4,claimOrder=ClaimOrderSetting.Waiting,largeLanes=2)).unsafeRunSync()
+    } finally { Files.deleteIfExists(file); Files.delete(directory) }
+  }
   test("claim order: lane 0 is the large lane, lanes 1..bulkLanes prefer bulk work, the rest fresh work") {
-    assertEquals(List.tabulate(4)(ClaimLane.of(_,1).kind),List(ClaimLane.Kind.Large,ClaimLane.Kind.Bulk,ClaimLane.Kind.Fresh,ClaimLane.Kind.Fresh))
-    assertEquals(List.tabulate(5)(ClaimLane.of(_,3).kind),List(ClaimLane.Kind.Large,ClaimLane.Kind.Bulk,ClaimLane.Kind.Bulk,ClaimLane.Kind.Bulk,ClaimLane.Kind.Fresh))
-    assertEquals(List.tabulate(3)(ClaimLane.of(_,1).large),List(LargeJobs.Admitted,LargeJobs.Skipped,LargeJobs.Skipped))
+    assertEquals(List.tabulate(4)(ClaimLane.of(_,1,1).kind),List(ClaimLane.Kind.Large,ClaimLane.Kind.Bulk,ClaimLane.Kind.Fresh,ClaimLane.Kind.Fresh))
+    assertEquals(List.tabulate(5)(ClaimLane.of(_,1,3).kind),List(ClaimLane.Kind.Large,ClaimLane.Kind.Bulk,ClaimLane.Kind.Bulk,ClaimLane.Kind.Bulk,ClaimLane.Kind.Fresh))
+    assertEquals(List.tabulate(3)(ClaimLane.of(_,1,1).large),List(LargeJobs.Admitted,LargeJobs.Skipped,LargeJobs.Skipped))
   }
   test("BA specified: session and annotation HTTP permits are distinct, not a recursive gate") {
     (for {

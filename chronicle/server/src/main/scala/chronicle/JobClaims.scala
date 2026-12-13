@@ -1,14 +1,17 @@
 package chronicle
 
-/** A worker lane of the waiting claim order (indexing-claim-order spec §5.3, `indexing.claimOrder` "waiting"): lane 0 owns
-  * the large-job permit and takes sized jobs first; lanes 1..`bulkLanes` prefer bulk work, the others fresh work. */
+/** A worker lane of the waiting claim order (indexing-claim-order spec §5.3, `indexing.claimOrder` "waiting"): the first
+  * `largeLanes` lanes each own a large-job permit and take sized jobs first; the next `bulkLanes` lanes prefer bulk work,
+  * the others fresh work. */
 final case class ClaimLane(index: Int,kind: ClaimLane.Kind) {
   def large: LargeJobs = if(kind==ClaimLane.Kind.Large) LargeJobs.Admitted else LargeJobs.Skipped
 }
 object ClaimLane {
   enum Kind { case Large,Bulk,Fresh }
-  def of(index: Int,bulkLanes: Int): ClaimLane =
-    ClaimLane(index,if(index==0) Kind.Large else if(index<=bulkLanes) Kind.Bulk else Kind.Fresh)
+  /** The lane table (`indexing.largeLanes`, `indexing.bulkLanes`): lanes 0 to `largeLanes`-1 are large, the next
+    * `bulkLanes` bulk, the rest fresh. */
+  def of(index: Int,largeLanes: Int,bulkLanes: Int): ClaimLane =
+    ClaimLane(index,if(index<largeLanes) Kind.Large else if(index<largeLanes+bulkLanes) Kind.Bulk else Kind.Fresh)
 }
 /** A claim of the waiting order: a claimed job, no candidate, or candidates that kept changing under the claim's probes
   * (ClaimOrder.maxProbes); the lane waits after the last two alike. */
@@ -110,9 +113,9 @@ trait JobClaims {
   /** A claim of the waiting order (`indexing.claimOrder` "waiting") for `lane`. The candidates of all asked owners make
     * one queue, in the order of the time since which each waits, a job without one last, and within one time in the
     * order of the sources' ids (ClaimRule.waitingOrder): no owner comes before another. The lane asks its steps in turn
-    * (ClaimRule.steps): lane 0 the sized candidates (Queued with a window count: deferred to it), then any candidate; a
-    * bulk lane the unsized candidates of the bulk class, then the unsized fresh ones; a fresh lane the unsized fresh
-    * ones, then the unsized bulk ones. A class lane takes no sized candidate. Of a step the claim takes the first
+    * (ClaimRule.steps): a large lane the sized candidates (Queued with a window count: deferred to the large lanes),
+    * then any candidate; a bulk lane the unsized candidates of the bulk class, then the unsized fresh ones; a fresh lane
+    * the unsized fresh ones, then the unsized bulk ones. A class lane takes no sized candidate. Of a step the claim takes the first
     * candidate that is free when it asks; one it passes is left out for the rest of the claim and the step is asked
     * again; the next step is asked only when the step has no candidate left.
     *  - `Claimed`: the job, Running under a new fence and leased for `leaseSeconds`, with the `facts` of what the claim

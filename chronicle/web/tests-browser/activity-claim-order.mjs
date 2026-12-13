@@ -101,7 +101,7 @@ try {
     await idle(page, 'jobs'); await rows(page, 'jobs').first().waitFor();
     assert.match(await text(why(page, 'fresh')), /^Queued · 3 ahead¹ in the fresh queue Claimable · a free fresh lane takes the oldest first$/);
     assert.match(await text(why(page, 'bulk')), /^Queued · 41 ahead¹ in the bulk queue Claimable · bulk lane first; fresh lanes borrow when idle$/);
-    assert.match(await text(why(page, 'large')), /^Waiting for the large-job lane · 2 large jobs ahead¹ Sized 1,013 windows · runs only on the large-job lane$/);
+    assert.match(await text(why(page, 'large')), /^Waiting for a large-job lane · 2 large jobs ahead¹ Sized 1,013 windows · runs only on a large-job lane$/);
     assert.match(await text(why(page, 'expired')), /^Lease ended \d\d:\d\d · 1 ahead¹ in the fresh queue Worker stopped renewing · any lane may reclaim it$/);
     assert.equal(await text(cell(page, 'jobs', ROWS.expired, 'State')), 'Lease expired — waiting to be reclaimed');
     assert.equal(await cell(page, 'jobs', ROWS.expired, 'State').locator('.status-run').count(), 0, 'an ended lease is never shown as running');
@@ -127,7 +127,7 @@ try {
     assert.equal(await mark.getAttribute('tabindex'), '0', 'the explanation is reachable from the keyboard');
     const notes = region(page, 'Jobs').getByRole('region', { name: 'Claim-order notes', exact: true });
     assert.match(await text(notes), /“N ahead” counts the jobs, of all owners, that will be claimed before this one in its order — an order, not a time estimate; .* Other owners' jobs are counted, never named\./);
-    assert.match(await text(notes), /fresh uploads and individual retries bulk retry-all, mass retry and rebuild unclassified queued before the claim order was installed; the next server start classifies it while it is unfinished Large-job lane the one lane that runs jobs indexing more than 100 windows Waiting since when the job joined its order \(upload, retry, retry-all apply, mass retry apply, rebuild\); kept through claim, sizing, back-off and reclaim/);
+    assert.match(await text(notes), /fresh uploads and individual retries bulk retry-all, mass retry and rebuild unclassified queued before the claim order was installed; the next server start classifies it while it is unfinished Large-job lanes the lanes that run jobs indexing more than 100 windows Waiting since when the job joined its order \(upload, retry, retry-all apply, mass retry apply, rebuild\); kept through claim, sizing, back-off and reclaim/);
     // The footnote mark shows the note in place: the route stays the job list (B5), from a row and from the strip.
     for (const mark of [why(page, 'fresh').getByRole('button', { name: 'About ahead counts', exact: true }), main(page).getByRole('region', { name: 'Your jobs in the claim order', exact: true }).getByRole('button', { name: 'About ahead counts', exact: true })]) {
       await page.evaluate(() => { document.activeElement?.blur(); window.scrollTo(0, 0); });
@@ -138,11 +138,11 @@ try {
       assert.equal(await notes.locator('#claim-order-ahead').evaluate(element => { const box = element.getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; }), true, 'the note is in view');
     }
     await button(row(page, 'jobs', ROWS.large), 'Details').click(); await detail(page, 'jobs', ROWS.large).waitFor();
-    assert.match(await text(detail(page, 'jobs', ROWS.large)), /Claim order Large-job lane · oldest waiting since first, then source ID · 2 large jobs ahead \(all owners; not named\) Waiting since .* Class bulk: retry-all, mass retry and rebuild/);
+    assert.match(await text(detail(page, 'jobs', ROWS.large)), /Claim order Large-job lanes · oldest waiting since first, then source ID · 2 large jobs ahead \(all owners; not named\) Waiting since .* Class bulk: retry-all, mass retry and rebuild/);
     await context.close();
   });
 
-  await rig.run('the strip counts the owner’s own jobs per class and the large-job lane from the claim-order summary', async () => {
+  await rig.run('the strip counts the owner’s own jobs per class and the large-job lanes from the claim-order summary', async () => {
     // One job, two snapshots: its lease ended between the Activity read (one active lease: Session E) and the claim-order read,
     // which counts it awaiting reclaim (fresh 1 → 2) and running 0. The strip shows the claim-order snapshot only: never both.
     const { context, page, fixture } = await claimScene({ running: 0n, freshReclaim: 2n });
@@ -157,7 +157,7 @@ try {
     assert.match(oldest[0], /^\S.* · 5 h$/); assert.match(oldest[1], /^\S.* · 2 h 40 min$/); assert.equal(oldest[2], '—');
     assert.equal(await strip.locator('td.claim-oldest .waited-for').first().isVisible(), true);
     assert.equal(await unclipped(strip.locator('td.claim-oldest .waited-for')), true, 'the waiting duration is not cut off');
-    assert.match(await text(strip), /Order Oldest waiting first within each class Running None of your jobs Large-job lane 1 of your jobs waits for it · 2 large jobs ahead¹ Not counted Running jobs with a valid lease; superseded and obsolete jobs \(History\)/);
+    assert.match(await text(strip), /Order Oldest waiting first within each class Running None of your jobs Large-job lanes 1 of your jobs waits for one · 2 large jobs ahead¹ Not counted Running jobs with a valid lease; superseded and obsolete jobs \(History\)/);
     // Every number of the strip, the running count too, is the claim-order summary's (its own operation, one snapshot).
     assert.ok(fixture.calls.some(call => call.operation instanceof api.Operation_ActivityClaimOrderSummary));
     await context.close();
@@ -167,8 +167,8 @@ try {
     const { context, page } = await claimScene({ order: api.ActivityClaimOrder.SourceId });
     const strip = main(page).getByRole('region', { name: 'Your jobs in the claim order', exact: true });
     await strip.waitFor(); await idle(page, 'jobs'); await rows(page, 'jobs').first().waitFor();
-    assert.match(await text(strip), /Order Owner, then source ID \(today's order\)/); assert.match(await text(strip), /1 of your jobs waits for it · 2 ahead¹/);
-    assert.match(await text(why(page, 'large')), /^Waiting for the large-job permit · 2 ahead¹ Sized 1,013 windows · only the permit lane takes it$/);
+    assert.match(await text(strip), /Order Owner, then source ID \(today's order\)/); assert.match(await text(strip), /1 of your jobs waits for one · 2 ahead¹/);
+    assert.match(await text(why(page, 'large')), /^Waiting for a large-job permit · 2 ahead¹ Sized 1,013 windows · only a permit lane takes it$/);
     assert.match(await text(why(page, 'fresh')), /^Queued · 3 ahead¹ in the claim order Claimable · owner, then source order$/);
     assert.match(await text(why(page, 'unclassified')), /^Queued · 7 ahead¹ in the claim order/);
     assert.equal(await unclipped(table(page, 'jobs').locator('td[data-column-id="Waiting"] .why-main, td[data-column-id="Waiting"] .cell-sub > span')), true, 'every reason is shown whole at 1440 px');
@@ -203,7 +203,7 @@ try {
     await idle(page, 'jobs'); await rows(page, 'jobs').first().waitFor();
     assert.match(await text(why(page, 'fresh')), /^Queued · 3 ahead¹ in the fresh queue/);
     await button(row(page, 'jobs', ROWS.large), 'Details').click(); await detail(page, 'jobs', ROWS.large).waitFor();
-    assert.match(await text(detail(page, 'jobs', ROWS.large)), /Claim order Large-job lane · oldest waiting since first/);
+    assert.match(await text(detail(page, 'jobs', ROWS.large)), /Claim order Large-job lanes · oldest waiting since first/);
     await context.close();
   });
 

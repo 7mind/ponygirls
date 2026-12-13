@@ -1,0 +1,7 @@
+package chronicle.storage.clickhouse
+
+import chronicle.*
+
+final class PassagePersistenceClickHouseTest extends PassagePersistenceContract(ClickHouseAdapter)
+final class PassageWorkerClickHouseTest extends PassageWorkerContract(ClickHouseAdapter)
+final class ContextWorkerRecoveryClickHouseTest extends ContextWorkerRecoveryContract(ClickHouseAdapter)

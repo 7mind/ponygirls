@@ -71,6 +71,11 @@ private[clickhouse] object Publication {
   import ChronicleKinds.*
   import GenerationRows.Kind as RowKind
   import Points.Point
+  val PrepareUnit = "publishPrepareRetirement"
+  enum Preparation {
+    case Unneeded, Refused
+    case Ticket(value: CohortRetirement.Prepared)
+  }
   /** The claim's run no longer owns the staged generation, or its job is no longer Running under the claim with a
     * lease that has not ended, or the staged generation is no longer the row that the call holds: the publication
     * stops at the part and answers false. */
@@ -105,9 +110,13 @@ private[clickhouse] object Publication {
     * staged generation of the job (of its other runs, an abandoned one, the run's own over another parent or under
     * another horizon) is deleted. Returns the staged generation and how many it deleted; None for a claim that is
     * no longer current. */
-  def start(view: WriteView, standing: Standing, staged: Vector[Row], security: Option[Row], parent: Option[PublicationParent], horizon: Int): Option[(StoredStaging, Int)] =
+  def start(view: WriteView, standing: Standing, staged: Vector[Row], security: Option[Row], parent: Option[PublicationParent], horizon: Int,
+    run: Option[Row], hasTarget: Boolean): Option[(StoredStaging, Int, Boolean)] =
     standing.current.map { (job, _) =>
       val claim = standing.claim
+      val retirement = CohortRetirement.plan(view, claim, run, hasTarget)
+      retirement.requireRoot(parent.nonEmpty)
+      retirement.requireFits(view.unitLimits)
       val all = staged.map(SGenRow.value)
       val continued = all.find(staging => staging.run == claim.runId && !staging.abandoned && PublicationRules.continues(staging.point, parent, horizon))
       val gone = all.filterNot(continued.contains)
@@ -122,7 +131,7 @@ private[clickhouse] object Publication {
         created
       }
       if (gone.nonEmpty || continued.isEmpty) Authority.rely(view, job)
-      (staging, gone.size)
+      (staging, gone.size, retirement.needsPrepare)
     }
 
   /** The stages of a part of the passages: of the closed passages, of the spans and of the Context spans, each
@@ -243,6 +252,36 @@ private[clickhouse] object Publication {
       ranges.foreach((from, until) => view.put(LSegRow.row(Segment(parent.lineage, kind, next, from, until, staging.generation, Segment.Open))))
     }
   }
+  private def whole(staging: StoredStaging): Boolean =
+    staging.phase == StagedPhase.Pieces && !staging.invalid && staging.counts.exists(_.steps <= staging.step)
+
+  /** The preparation is disposable until the switch writes publishedBy, and only the switch holding this
+    * exact preparation can do so. The prior source pointer is retained by the call, never reconstructed
+    * after it has lost the result of a unit. */
+  def prepare(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], call: StoredStaging,
+    run: Option[Row], hasTarget: Boolean): Preparation = {
+    val claim = standing.claim
+    val published = standing.source.flatMap(_.published)
+    (for {
+      (job, _) <- standing.current if !published.exists(_.revision > claim.revision)
+      staging <- staged if SGenRow.same(staging, call) && !staging.abandoned && whole(staging)
+      row <- described if !row.published
+    } yield {
+      Check(staging.parent.isEmpty && staging.lineage == staging.generation && row.parent.isEmpty && row.lineage == staging.generation &&
+        row.source == claim.sessionId && row.id == staging.generation && row.revision == claim.revision && row.profile == claim.profile &&
+        row.job == claim.jobId && row.run == claim.runId && row.version.isEmpty && !row.retired && row.retiredBy.isEmpty && row.publishedBy.isEmpty,
+        "internal", "a retirement requires the recorded staged root")
+      val plan = CohortRetirement.plan(view, claim, run, hasTarget)
+      if (!plan.needsPrepare) Preparation.Refused else {
+        Authority.rely(view, job)
+        Preparation.Ticket(CohortRetirement.prepare(view, claim, staging, row, published, plan))
+      }
+    }).getOrElse(Preparation.Refused)
+  }
+
+  def priorKeys(source: UUID, id: UUID): Vector[(String, String)] =
+    Vector(Gen.name -> GenRow.key(source, id), PinRetirement.name -> PinRetirement.key(source, id))
+
   /** The switch: what `PublicationRules.switch` says of the claim's authority, the source's published generation and
     * the publication's parent, all read at the unit's head. `staged`: the run's staged generation at the unit's
     * head; `call`: the row of it that the call holds; `described`: the row of its generation. The staged generation
@@ -253,12 +292,26 @@ private[clickhouse] object Publication {
     * its parent's, the source's published generation, the job Complete, and deletes the staged generation; a root
     * that replaces a published generation of another lineage leaves that lineage's retirement. */
   def switch(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], call: StoredStaging, parent: Option[PublicationParent],
-    segments: Int, counts: => Vector[(String, String, Long)]): Boolean = {
+    run: Option[Row], hasTarget: Boolean, preparation: Preparation, segments: Int, counts: => Vector[(String, String, Long)],
+    parentRows: Vector[Option[Row]]): Boolean = {
     val claim = standing.claim
     val current = standing.current
     val published = standing.source.flatMap(_.published)
     val generation = call.generation
     val own = staged.filter(staging => !staging.abandoned && SGenRow.same(staging, call))
+    // A prior pointer confers authority over its batch namespace, so bind it at THIS head.
+    // Retirement ends pin/parent authority, not the source's ability to replace that exact pin
+    // with a root. Only a proposed parent needs its conditional retirement marker checked.
+    if (current.nonEmpty) published.foreach { p =>
+      val source = claim.sessionId
+      val continuing = parent.filter(_.generation == p.generation)
+      val previous = if (continuing.nonEmpty) parentRows(0) else view.get(Gen.name, GenRow.key(source, p.generation))
+      val gen = previous.map(GenRow.value).filter(g => g.published && g.source == source && g.pointer == p).getOrElse(Stored.broken(Gen))
+      continuing.foreach { expected =>
+        if (!gen.current || gen.retired || !gen.version.contains(expected.version) || gen.lineage != expected.lineage) Stored.broken(Gen)
+        if (parentRows(1).map(PinRetirementRow.value).exists(mark => CohortRetirement.active(view, source, mark.witness))) Stored.broken(Gen)
+      }
+    }
     PublicationRules.switch(current.nonEmpty, current.nonEmpty && published.exists(_.revision > claim.revision), published.map(_.generation), parent) match {
       case PublicationRules.Switch.Refused => false
       case PublicationRules.Switch.Superseded =>
@@ -267,25 +320,44 @@ private[clickhouse] object Publication {
       case PublicationRules.Switch.Abandoned =>
         for ((job, _) <- current; staging <- own) { Authority.rely(view, job); view.put(SGenRow.row(staging.copy(abandoned = true))) }
         false
-      case PublicationRules.Switch.Complete => (for { (job, _) <- current; staging <- own; row <- described if !row.published; source <- standing.source } yield {
-        Check(staging.phase == StagedPhase.Pieces && !staging.invalid && staging.counts.exists(_.steps <= staging.step), "internal", "a switch to a generation whose parts are not all recorded")
-        val version = parent.fold(0)(_.version + 1)
-        parent match {
-          case None =>
-            Points.kinds.foreach(kind => view.put(LSegRow.row(Segment(generation, kind, 0, (0, 0L), Points.Open, generation, Segment.Open))))
-            published.filter(_.lineage != generation).foreach(previous => view.put(RetireRow.row(Retirement(source.id, RetireRow.Lineage, previous.lineage, previous.lineage))))
-          case Some(value) => incremental(view, staging, value, version, segments)
+      case PublicationRules.Switch.Complete => (for { (job, _) <- current; staging <- own; row <- described if !row.published; source <- standing.source } yield
+        (job, staging, row, source)).exists { (job, staging, row, source) =>
+        Check(whole(staging), "internal", "a switch to a generation whose parts are not all recorded")
+        val retirement = CohortRetirement.plan(view, claim, run, hasTarget)
+        retirement.requireRoot(parent.nonEmpty)
+        val accepted: Option[Option[UUID]] = preparation match {
+          case Preparation.Unneeded if !retirement.needsPrepare =>
+            Some(None)
+          case Preparation.Ticket(held) if CohortRetirement.installed(view, claim, staging, row, published, retirement, held) =>
+            Some(Some(held.binding.witness.ticket))
+          case _ => None
         }
-        view.put(LVerRow.row(StoredVersion(staging.lineage, version, generation, claim.runId, claim.jobId)))
-        val switched = row.copy(version = Some(version), published = true)
-        PublishedRows.publish(view, claim, switched, TagCounts.fold(view, staging.lineage, version, counts), segments)
-        view.put(GenRow.row(switched))
-        view.put(SrcRow.row(source.copy(published = Some(PublishedGeneration(generation, claim.revision, staging.lineage, version)))))
-        view.delete(SGen.name, SGenRow.key(staging.job, staging.run))
-        JobRows.put(view, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))
-        Authority.rely(view, job)
-        true
-      }).getOrElse(false)
+        accepted.foreach { publishingTicket =>
+          if (publishingTicket.isEmpty) retirement.inline(view, generation)
+          val version = parent.fold(0)(_.version + 1)
+          parent match {
+            case None =>
+              Points.kinds.foreach(kind => view.put(LSegRow.row(Segment(generation, kind, 0, (0, 0L), Points.Open, generation, Segment.Open))))
+              // The existing vector-name retirement works on a private flat namespace too. Content
+              // batches stay named and the replaced flat therefore remains pinnable.
+              source.published.collect { case f: PublishedGeneration.Flat => f }.foreach { flat =>
+                view.put(RetireRow.row(Retirement(source.id, RetireRow.Lineage, flat.generation, flat.generation)))
+              }
+              val published = source.published.collect { case p: PublishedGeneration.Lineage => p }
+              published.filter(_.lineage != generation).foreach(previous => view.put(RetireRow.row(Retirement(source.id, RetireRow.Lineage, previous.lineage, previous.lineage))))
+            case Some(value) => incremental(view, staging, value, version, segments)
+          }
+          view.put(LVerRow.row(StoredVersion(staging.lineage, version, generation, claim.runId, claim.jobId)))
+          val switched = row.copy(version = Some(version), published = true, publishedBy = publishingTicket)
+          PublishedRows.publish(view, claim, switched, TagCounts.fold(view, staging.lineage, version, counts), segments)
+          view.put(GenRow.row(switched))
+          view.put(SrcRow.row(source.copy(published = Some(PublishedGeneration(generation, claim.revision, staging.lineage, version)))))
+          view.delete(SGen.name, SGenRow.key(staging.job, staging.run))
+          JobRows.put(view, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))
+          Authority.rely(view, job)
+        }
+        accepted.nonEmpty
+      }
     }
   }
 }
@@ -310,7 +382,7 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
   def publishProblems(claim: Claim, rows: ProblemRows): Boolean = try {
     start(claim, rows.parent) match {
       case None => false
-      case Some((staging, deleted)) =>
+      case Some((staging, deleted, needsPrepare)) =>
         // What the start deleted of the job's earlier staged generations: their recorded parts, in bounded units.
         if (deleted > 0) retiring.left(claim.sessionId, RetireRow.Staged)
         val written = if (staging.phase == StagedPhase.Passages) writePassages(claim, staging, rows) else staging
@@ -323,19 +395,27 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
         // the publication's steps (the last part, which alone sets it there, is never recorded after the stop),
         // which a completed switch refuses (`internal`) before it puts a row.
         val whole = if (valid.step < counts.steps) writePieces(claim, valid, counts, rows) else valid
+        val selected = Vector(staged(claim), Gen.name -> GenRow.key(claim.sessionId, whole.generation)) ++ CohortRetirement.runKeys(claim)
+        val target = CohortRetirement.targetProbe(claim)
+        val preparation = if (!needsPrepare) Publication.Preparation.Unneeded else leased[Publication.Preparation](Publication.Preparation.Refused)(unit(Publication.PrepareUnit) { view =>
+          val (found, read, ranges) = standing(view, claim, selected, target)
+          Publication.prepare(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, read.lift(2).flatten, ranges.exists(_.nonEmpty))
+        })
         leased(false)(unit(Units.PublishSwitch) { view =>
-          val (found, read, ranges) = standing(view, claim, Vector(staged(claim), Gen.name -> GenRow.key(claim.sessionId, whole.generation)), Vector(TagCounts.page(GCount, whole.generation)))
-          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, storageLimits.lineageSegments,
-            TagCounts.rest(view, GCount, whole.generation, ranges(0)))
+          val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
+          val (found, read, ranges) = standing(view, claim, selected ++ prior, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
+          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
+            ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size))
         })
     }
   } catch { case _: Publication.Stale => false }
 
-  private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int)] = leased(Option.empty[(StoredStaging, Int)])(unit(Units.PublishStart) { view =>
-    val (found, read, ranges) = standing(view, claim, Vector(Epoch.name -> SecurityKey), Vector(SGenRow.ofJob(claim.jobId)))
+  private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int, Boolean)] = leased(Option.empty[(StoredStaging, Int, Boolean)])(unit(Units.PublishStart) { view =>
+    val (found, read, ranges) = standing(view, claim, Vector(Epoch.name -> SecurityKey) ++ CohortRetirement.runKeys(claim),
+      Vector(SGenRow.ofJob(claim.jobId)) ++ CohortRetirement.targetProbe(claim))
     if (found.current.nonEmpty) Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
     Check(ranges(0).size < SGenRow.OfJob, "internal", "a job with more staged generations than a start reads")
-    Publication.start(view, found, ranges(0), read(0), parent, deployment.indexing.metadataHorizonWindows)
+    Publication.start(view, found, ranges(0), read(0), parent, deployment.indexing.metadataHorizonWindows, read.lift(1).flatten, ranges.drop(1).exists(_.nonEmpty))
   })
 
   /** A unit of the call that holds the staged generation as `call`: the claim's authority and the run's staged
@@ -472,15 +552,19 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
     * that generation's revision and of the claim's. Some when the port's conditions hold (`PostgresArchive.
     * publicationParent`): the published generation is a version of a lineage with a cut under the configured
     * horizon, of the claim's profile, not retired and in a current format; its revision is not above the claim's,
-    * both are revisions of one epoch and the claim's holds at least its messages. No run of this store is a rebuild's
-    * yet (slice A5), so no rebuild forbids a parent. */
+    * both are revisions of one epoch and the claim's holds at least its messages. An exact rebuild/renewal run or
+    * a qualifying unfulfilled retirement must publish a root. */
   def publicationParent(claim: Claim): Option[PublicationParent] = if (!deployment.indexing.incrementalPublication) None else reading { view =>
+    val read = Reads.all(view, Vector(Src.name -> Src.key(claim.sessionId)) ++ CohortRetirement.runKeys(claim), CohortRetirement.targetProbe(claim))
     for {
-      source <- view.get(Src.name, Src.key(claim.sessionId)).map(SrcRow.value) if !source.tombstone
+      source <- read.rows.head.map(SrcRow.value) if !source.tombstone
       published <- source.published
+      if !CohortRetirement.requiresRoot(view, claim, read.rows.lift(1).flatten, read.ranges.exists(_.nonEmpty))
       generation <- view.get(Gen.name, GenRow.key(source.id, published.generation)).map(GenRow.value)
+      if generation.published && generation.pointer == published
       cut <- generation.cut
       version <- generation.version
+      if !CohortRetirement.retired(view, generation)
       if generation.published && generation.profile == claim.profile && !generation.retired && generation.current && generation.revision <= claim.revision
       extents = Reads.extents(view, source.id, List(generation.revision, claim.revision).distinct)
       of <- extents.get(generation.revision)
@@ -494,5 +578,9 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
   /** What the switches of the claim's source left without a reader, in bounded units ([[Retiring]]): the names of the
     * vectors' stages of the lineages that a root's switch replaced. It may fail at any unit and be repeated; the
     * maintenance completes what it leaves. */
-  def retire(claim: Claim): Unit = retiring.left(claim.sessionId, RetireRow.Lineage)
+  def retire(claim: Claim): Unit = {
+    retiring.left(claim.sessionId, RetireRow.Lineage)
+    retiring.cohorts(Some(claim.sessionId))
+    retiring.embeddingParts(Some(claim))
+  }
 }

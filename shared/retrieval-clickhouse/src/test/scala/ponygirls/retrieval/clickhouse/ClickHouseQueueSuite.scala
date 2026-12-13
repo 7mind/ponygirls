@@ -176,9 +176,9 @@ final class ClickHouseQueueSuite extends ServerSuite with SentStatements {
     }
     val small = measured(10, 0)
     // After each statement over declared tables the engine reads the recorded floor of collection: every read checks it.
-    assertEquals(small._1, List("opening read", key(Names.Layout), s"statement over ${Names.Job}", Floor, s"statement over ${Names.Due}", Floor), "the first claim of an index over a namespace without a layout row")
-    assertEquals(small._2, List("opening read", s"statement over ${Names.Due}", Floor))
-    assertEquals(small._3, List("opening read", s"statement over ${Names.Due}", Floor, s"keys of ${Names.Job},${Names.Source}", "block", "read-back"))
+    assertEquals(small._1, List("opening read", key(Names.Rule), key(Names.Layout), s"statement over ${Names.Job}", Floor, s"statement over ${Names.Due}", Floor), "the first claim of an index over a namespace without a layout row")
+    assertEquals(small._2, List("opening read", key(Names.Rule), s"statement over ${Names.Due}", Floor))
+    assertEquals(small._3, List("opening read", key(Names.Rule), s"statement over ${Names.Due}", Floor, s"keys of ${Names.Job},${Names.Source}", "block", "read-back"))
     assertEquals(measured(10000, 0), small)
     assertEquals(measured(10, 100), small)
   }
@@ -332,7 +332,7 @@ final class ClickHouseQueueSuite extends ServerSuite with SentStatements {
       assertEquals(backend.queue("upgraded").map(row => (row.source, row.due)), before)
       assertEquals(before.collect { case (id, due) if !id.startsWith("z") => id -> due.state }, Vector("a-queued" -> Queued, "b-claimed" -> Running, "c-returned" -> Queued))
       // Again: one read of the layout's row, and nothing written.
-      assertEquals(sent(wire)(fresh.migrate(engine)).unsafeRunSync(), List("opening read", key(Names.Layout)))
+      assertEquals(sent(wire)(fresh.migrate(engine)).unsafeRunSync(), List("opening read", key(Names.Rule), key(Names.Layout)))
 
       // The claim that was held when the binary changed is still the job's; once its lease has ended the jobs are claimed by id.
       val upgraded = fresh.units(engine)

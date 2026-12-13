@@ -6,8 +6,10 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import ponygirls.clickhouse.{KeyRange, ReadView, StagedRow, StagedTable, StagedValue, WriteView}
+import ponygirls.clickhouse.{Columns, KeyRange, ReadView, Record, RequestLimits, Row, SnapshotQuery, SnapshotTable, StagedRow, StagedTable, StagedValue, WriteView}
 import ponygirls.retrieval.*
+import ManifestWire.given
+import ponygirls.retrieval.lexical.{LexicalRule, Predicate, TermPlan}
 import scala.concurrent.duration.FiniteDuration
 
 /** Single-precision vectors, as the index keeps them. */
@@ -48,8 +50,212 @@ private[clickhouse] final case class Projecting(source: SourceProjection, key: S
 /** The calls of the index that write nothing, over a view of the engine that reads: one state for all of them, the
   * state at the head the view's unit opened at. */
 private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadView) extends RetrievalReads {
+  override def layout: RetrievalLayout = index.layout
+  override def admissionAccounts(after: Option[String], limit: Int): AdmissionPage[String] =
+    AdmissionRead.accounts(view, statements.prefix, after, limit)
+  override def admissionMemberships(after: Option[AdmissionEdge], limit: Int): AdmissionPage[AdmissionEdge] =
+    AdmissionRead.memberships(view, statements.prefix, after, limit)
+  protected lazy val manifestState = new ManifestState(index, view)
+  protected def manifestLayout(): Unit = {
+    RetrievalChecks(index.manifest, "config", "operation requires the Manifest layout")
+    checkRule()
+  }
+  protected def directLayout(): Unit = RetrievalChecks(!index.manifest, "config", "operation requires the Direct layout")
+  override def incarnation(id: String): Incarnation = { manifestLayout(); manifestState.fence(id) }
+  override def manifestHead(id: String): Option[ManifestHead] = { manifestLayout(); manifestState.current(id) }
+  override def stageStatus(token: StageToken): StageStatus = { manifestLayout(); manifestState.status(token) }
+  override def collectionCheckpoint: Long = { manifestLayout(); manifestState.checkpoint }
+  override def collectionBacklog: CollectionBacklog = { manifestLayout(); manifestState.backlog }
+  override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = { manifestLayout(); manifestState.records(after, limit) }
+  override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = {
+    RetrievalChecks(index.manifest, "config", "operation requires the Manifest layout")
+    val read = new RankRead(view, deadline, index.rankReadLimits)
+    read.bounded {
+      val budget = (view.maxAnswerBytes.min(ManifestWire.PublishedVectorBytes) - ManifestWire.HeldReplyFraming).min(read.frameBytes)
+      ManifestWire.requireRoom(budget >= 0L)
+      checkSelectionRule(read.select[Boolean], statements.ruleBinding)
+      manifestState.published(id, pin, first, count, read, proof, budget)
+    }
+  }
+  override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = {
+    manifestLayout(); manifestState.sample(id, pin, first, count)
+  }
+
+  def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = {
+    val read = new RankRead(view, request.deadline, index.rankReadLimits)
+    read.bounded {
+      val limit = RankRequest.rankingLimit(request.mode, index.candidatesPerLeg)
+      request.checkWithRestriction(limit)
+      val lexical = request.mode == RetrievalMode.Lexical
+      val checked = Scope.checked(request.scope)
+      val wanted = Option.unless(lexical) {
+        val profile = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+        Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), profile.space.dimensions)
+      }
+      val plan = request.plan.filter(_ => request.mode != RetrievalMode.Semantic)
+      val exclusions = request.excluded.filter(_.plan.effective).distinctBy(_.plan.predicate)
+      checkSelectionRule(read.select[Boolean], statements.scopedRuleBinding(ScopeSql(checked, statements.prefix)))
+      val scope = request.restriction match {
+        case None => selectionIds(checked, request.scope.among, read)
+        case Some(ids) => restrictedSelectionIds(checked, request.scope.among, ids, read)
+      }
+      val sql = new RankSql(index, scope, lexical, request.sourceOrder)
+      val refs = List.newBuilder[RankedRef]
+      var resume = 0L
+      var more = true
+      var total = 0L
+      var leg = 0L
+      var program = RankWords.compile(plan, Vector.empty, score = true)
+      var vetoes = Option.empty[Array[Byte]]
+      def readFrame(): RankRead.Frame = read.frameWithin(wanted.fold(sql.lexical(request, program, resume, read.frameBytes))(
+        sql.vectorRank(request, program, _, resume, read.frameBytes, vetoes)))
+      def first(): RankRead.Frame = try {
+        if (exclusions.nonEmpty) program = RankWords.compile(plan, exclusions, score = true)
+        readFrame()
+      } catch {
+        case error if exclusions.nonEmpty && RankRead.requestBound(error) =>
+          var candidateCount = Option.empty[Long]
+          def collect(batch: Vector[TermPlan]): Unit = {
+            var after = 0L
+            var remaining = true
+            try {
+              val compiled = RankWords.compile(plan, batch, score = true)
+              while (remaining) {
+                val frame = read.frameWithin(sql.vectorVetoes(request, compiled, wanted.get, after, read.frameBytes))
+                if (candidateCount.exists(_ != frame.total)) throw Bodies.unreadable(Names.Publication)
+                candidateCount = Some(frame.total)
+                if (frame.payload.nonEmpty && vetoes.isEmpty) vetoes = Some(RankRead.capacity(sql.vetoMask(frame.total)))
+                frame.payload.foreach { payload =>
+                  read.check()
+                  val position = RankRead.position(payload) - 1L
+                  if (position < 0L || position >= frame.total) throw Bodies.unreadable(Names.Publication)
+                  val mask = vetoes.get
+                  val byte = (position / java.lang.Byte.SIZE).toInt
+                  mask(byte) = (mask(byte) | (1 << (position % java.lang.Byte.SIZE).toInt)).toByte
+                }
+                after = frame.next
+                remaining = frame.more
+              }
+            } catch {
+              // Only preflight refusals split; never run a failed store read again.
+              case refused if after == 0L && batch.size > 1 && RankRead.requestBound(refused) =>
+                val (first, rest) = batch.splitAt(batch.size / 2)
+                collect(first)
+                collect(rest)
+            }
+          }
+          collect(exclusions)
+          program = RankWords.compile(plan, Vector.empty, score = true)
+          readFrame()
+      }
+      while (more) {
+        val frame = if (resume == 0) first() else readFrame()
+        if (request.scan == RankRequest.SemanticScan.Completed && !lexical) {
+          if (frame.expected != frame.stored) throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+          request.scan.requireComplete(frame.expected, frame.leg, index.candidatesPerLeg)
+        }
+        if (resume != 0L && (total != frame.total || leg != frame.leg)) throw Bodies.unreadable(Names.Publication)
+        total = frame.total
+        leg = frame.leg
+        frame.payload.foreach(ref => refs += RankRead.rankRef(ref))
+        resume = frame.next
+        more = frame.more
+      }
+      Ranked(refs.result(), total, if (lexical) CountScope.ExactMatches else CountScope.CandidateWindow,
+        Option.unless(lexical)(limit), Option.unless(lexical)(leg))
+    }
+  }
+
+  def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = {
+    val read = new RankRead(view, request.deadline, index.rankReadLimits)
+    read.run {
+      request.check()
+      val heads = request.corpus == ValueCorpus.Heads
+      val checked = Scope.checked(request.scope)
+      val feeds = read.bounded {
+        val base = ScopeSql(checked, statements.prefix)
+        val clauses = request.clauses.zipWithIndex.collect { case (clause, ordinal) if clause.plan.plan.effective =>
+          val scope = checked.copy(filters = AttributeFilter.compile(request.scope.filters ++ clause.filters))
+          (scope, ScopeSql(scope, statements.prefix), clause, ordinal)
+        }
+        // Admission and table prefixes are common to all clauses. Only the bound fields change the layout
+        // request's size, so the largest clause admits all their scopes with one request preflight.
+        val largest = (base +: clauses.map(_._2)).maxBy(_.parameterBytes)
+        checkSelectionRule(read.select[Boolean], statements.scopedRuleBinding(largest))
+        clauses.map { (scope, _, clause, ordinal) =>
+          val sql = new RankSql(index, selectionIds(scope, request.scope.among, read), heads, request.sourceOrder)
+          MemberFeed(sql, clause, ordinal, heads, request.sourceOrder, read)
+        }
+      }
+      def least() = read.bounded(feeds.iterator.filter(_.hasNext).map(_.head).minByOption(_._1))
+      var result = initial
+      var next = least()
+      while (next.nonEmpty) {
+        read.check()
+        val (key, chosen) = next.get
+        val coinciding = read.bounded(feeds.collect { case feed if feed.hasNext && feed.head._1 == key => feed.next()._2 })
+        if (!coinciding.forall(r => r.source == chosen.source && r.version == chosen.version && r.publication == chosen.publication))
+          throw Bodies.unreadable(if (heads) Names.Source else Names.Publication)
+        result = read.run(append(result, chosen.copy(matches = coinciding.flatMap(_.matches))))
+        next = least()
+      }
+      result
+    }
+  }
+
+  private def selectionIds(checked: Scope, among: Option[SourceIds], read: RankRead): Scope =
+    withIds(checked, among, statement => read.selectWithin(statement)(_.text("generation")), admitted = true)
+
+  private def restrictedSelectionIds(scope: Scope, among: Option[SourceIds], restriction: RankRestriction, read: RankRead): Scope = {
+    val ids = among.fold(restriction.values)(explicit => explicit.values.intersect(restriction.values))
+    val batchLimit = (view.maxAnswerBytes / RetrievalStatements.HeadNameAnswerRowBytes).min(Int.MaxValue.toLong).toInt
+    if (ids.nonEmpty && batchLimit == 0) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+    val encoded = ids.iterator.map { id => read.check(); Names.base64(id) }
+    var packedBytes = -1L // no separator after the last generation
+    val admitted = resolveHeads(scope, encoded, statement => {
+      val found = read.selectWithin(statement)(_.text("generation"))
+      packedBytes += found.iterator.map(_.length.toLong + 1L).sum
+      ScopeParameters.checkBytes(packedBytes, RequestLimits.server.lineBytes.toLong)
+      found
+    }, targeted = false, batchLimit = batchLimit)
+    // These are current heads admitted by the full scope in this view. The global cuts still check the
+    // selected corpus's consent and compatibility, but no longer need current attribute pages for scope.
+    scope.copy(filters = AttributeFilter.compile(Vector.empty), among = Some(IdScope.PackedAdmittedGenerations(admitted)))
+  }
+
   protected val statements: RetrievalStatements = index.statements
   protected val controls: Boolean = index.controlsIndexing
+
+  // Check once per operation, not per view: even another view's marker at this snapshot can be an
+  // uncommitted write which the caller of WriteView.attempt is about to drop.
+  protected def checkRule(): Boolean = checkRule(view.get(Names.Rule, index.namespaceKey))
+  private def checkCompatibility(compatible: Boolean): Unit = RetrievalChecks(compatible, "config",
+    s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
+  private def checkUnmarked(hasLayout: Boolean, hasData: => Boolean): Unit = {
+    RetrievalChecks(!hasLayout, "config", ClickHouseRetrieval.OtherLayout)
+    RetrievalChecks(!hasData, "config", s"missing lexical rule in ${index.namespace}: rebuild the retrieval namespace")
+  }
+  protected def checkRule(binding: Option[Row]): Boolean = binding match {
+    case Some(row) =>
+      checkCompatibility(row.body == statements.ruleDigest && row.columns.n1 == ClickHouseRetrieval.Layout)
+      true
+    case None =>
+      checkUnmarked(view.get(Names.Layout, index.namespaceKey).nonEmpty,
+        statements.dataKinds.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty && statements.bindsLayout(kind)))
+      false
+  }
+  private def checkPageRule(read: ValueRead): Unit = if (!read.timed) checkRule() else checkSelectionRule(read.select[Boolean], statements.ruleBinding)
+  private def checkSelectionRule(select: SnapshotQuery => (Record => Boolean) => Vector[Boolean], binding: SnapshotQuery): Unit = {
+    def found(query: SnapshotQuery): Boolean = statements.answer(select(query)(_.whole("found") == 1L))
+    select(binding)(_.whole("compatible") == 1L) match {
+      case Vector(compatible) => checkCompatibility(compatible)
+      case Vector() => checkUnmarked(found(statements.hasLayout), found(statements.hasUnmarkedData))
+      case _ => throw new IllegalStateException("retrieval invariant: more than one lexical binding")
+    }
+  }
+  protected def bindRule(write: WriteView): Unit = if (!checkRule()) writeRule(write)
+  protected def writeRule(write: WriteView): Unit = write.put(Row(Names.Rule, index.namespaceKey, statements.ruleDigest,
+    Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
 
   protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
   /** A source id that a caller names: within its bound ([[RetrievalChecks.sourceId]]) and encodable, else `invalid`,
@@ -164,7 +370,9 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * lease has not ended on the server's clock, nor has the source expired there. */
   protected def current(claim: WorkClaim): Option[(String, SourceRow, JobRow)] = {
     sourceId(claim.sourceId); encodable(claim.version)
+    checkRule()
     val key = keyOf(claim.sourceId)
+    if (index.manifest) return None
     current(claim, source(key), job(key)).map((held, taken) => (key, held, taken))
   }
   /** [[current]] over the rows of the claim's source as they were read. */
@@ -233,6 +441,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * is kept for the index ([[learned]]). */
   protected def queueHead(leaseSeconds: Int, now: Instant): Option[QueueHead] = {
     lease(leaseSeconds)
+    checkRule()
+    if (index.manifest) return None
     index.profile.map { _ =>
       // Back-off is kept to the microsecond and `now` read to the nearest one; the source's expiry is compared exactly.
       val retry = micros(if (now.getNano % RetrievalWrites.NanosPerMicro >= RetrievalWrites.NanosPerMicro / 2) now.plusNanos(RetrievalWrites.NanosPerMicro.toLong) else now)
@@ -254,7 +464,9 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * ([[RetrievalStatements.state]]), with `within` as its own bound where one is given. `config` for an index
     * without a profile. Nothing is written. */
   private[clickhouse] def indexState(now: Instant, within: Option[FiniteDuration]): IndexState = {
+    directLayout()
     RetrievalChecks(index.profile.nonEmpty, "config", IndexState.NoProfile)
+    checkRule()
     val (statement, decode) = statements.state(Moment.code(EpochSeconds.fromInstant(now)), within)
     val (sources, embedded, failed) = statements.answer(view.select(statement)(decode))
     IndexState(sources, embedded, sources - embedded - failed, failed)
@@ -271,7 +483,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   protected def projecting(source: SourceProjection, held: String => Option[SourceRow]): Projecting = {
     RetrievalChecks.sourceId(source.id)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
-    RetrievalChecks(source.attributes.map(_.key).distinct.size == source.attributes.size, "invalid", "duplicate projection attribute")
+    val pairs = ProjectionAttribute.canonical(source.attributes)
+    source.admissionOwner.foreach(SourceAdmission.checkKey)
     val expires = source.expiresAt.fold("")(Moment.code)
     val owners = if (controls) source.owners else Set.empty[String]
     (List(source.id, source.version) ++ owners).foreach(encodable)
@@ -285,12 +498,29 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       RetrievalChecks(!controls || row.version != source.version || row.owners.isEmpty || row.owners == keys, "conflict", "source version reused with different indexing owners")
     }
     val changed = old.forall(row => row.version != source.version || row.target != target || row.generation.isEmpty)
-    (source.attributes.map(_.value.value) ++ source.audience).foreach(encodable)
-    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer).foreach(encodable))
-    val terms = (source.audience.toVector.map(SourceRow.principal) ++ source.attributes.map(attribute => SourceRow.attribute(attribute.key.value, attribute.value.value))).distinct.sorted
+    source.audience.foreach(encodable)
+    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer ++ chunk.segments).foreach(encodable))
+    val terms = SourceRow.scopeTerms(source.audience, pairs) ++ source.admissionOwner.map(account => SourceRow.admissionTerm(Names.base64(account)))
     val projected = old.getOrElse(SourceRow(source.version, digest, target, 0L, "", eligible = true, archived = false, "", Vector.empty, parked = false, Vector.empty, None, None))
       .copy(eligible = source.eligible, archived = source.archived, expires = expires, owners = keys, terms = terms)
     Projecting(source, key, keys, target, digest, old, changed, projected)
+  }
+
+  private def readCapacity[A](work: => A): A = if (index.manifest) ManifestWire.bounded(work) else work
+
+  def values(query: ValuesQuery): List[ValueCount] = readCapacity {
+    val read = new ValueRead(view, query.budget)
+    valuePage(Scope.checked(query.scope), query.scope.among, query.corpus, ValueSelection.values(query), read).map(row => ValueCount(row.value, row.count)).toList
+  }
+  def facets(query: FacetsQuery): List[FacetValueCount] = readCapacity {
+    val read = new ValueRead(view, query.budget)
+    valuePage(Scope.checked(query.scope), query.scope.among, query.corpus, ValueSelection.facets(query), read).toList
+  }
+  private def valuePage(checked: Scope, among: Option[SourceIds], corpus: ValueCorpus, selection: ValueSelection, read: ValueRead): Vector[FacetValueCount] = {
+    checkPageRule(read)
+    val scope = withIds(checked, among, statement => read.selectWithin(statement)(_.text("generation")), admitted = false)
+    val statement = statements.valuePage(scope, corpus, selection)
+    ValueSelection.answer(statement, selection.facets, read)
   }
 
   /** The sources' rows by ranges of keys ([[held]]) and `put`'s own checks over them ([[projecting]]); then, for the
@@ -300,6 +530,10 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
     // A text that can name no source (beyond the bound of an id, or not encodable) has no key: `put` would refuse it,
     // so it is outstanding, and nothing is read for it.
+    checkRule()
+    if (index.manifest) return Outstanding(sources.iterator.filter { p =>
+      try manifestState.differs(p) catch { case e: RetrievalError if e.code == "invalid" || e.code == "conflict" => true }
+    }.map(_.id).toSet, Set.empty)
     val keys = sources.map(source => Option.when(names(source.id))(keyOf(source.id)))
     val rows = held(Names.Source, keys.flatten)
     val asked = sources.map(source => try Some(projecting(source, key => rows.get(key).map(SourceRow.of))) catch { case _: RetrievalError => None })
@@ -332,56 +566,101 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     }
   }
 
-  /** The checks of a query's principals, time and filters that precede every read, and its scope as the statements
-    * take it. */
-  private def scopeOf(query: RetrievalQuery): Scope = {
-    Principals.check(query.principals)
-    val now = Moment.code(query.now)
-    query.principals.values.foreach(encodable)
-    query.filters.foreach { case AttributeFilter.Equal(_, value) => encodable(value.value) }
-    Scope(query.principals.values.toVector.map(SourceRow.principal).sorted, query.filters.map { case AttributeFilter.Equal(key, value) => SourceRow.attribute(key.value, value.value) }.distinct.sorted,
-      query.includeArchived, now)
+  /** Direct ids fit one parameter in the common case. Otherwise resolve exact ids in transport batches and
+    * apply all resulting head identities together, before the one ranking or grouping. No batch selects candidates. */
+  private def withIds(scope: Scope, among: Option[SourceIds], readNames: SnapshotQuery => Vector[String], admitted: Boolean): Scope = {
+    val restricted = among.map { ids =>
+      val encoded = ids.values.toVector.map(Names.base64).sorted
+      if (!admitted && encoded.iterator.map(idArrayWeight).sum <= idArrayBytes) IdScope.Keys(encoded)
+      else {
+        val selected = resolveHeads(scope, encoded.iterator, readNames, targeted = !admitted, batchLimit = SnapshotTable.MaxPrefixes)
+        if (admitted) IdScope.AdmittedGenerations(selected) else IdScope.Generations(selected)
+      }
+    }
+    scope.copy(among = restricted)
   }
-  private def inScope(scope: Scope, held: SourceRow): Boolean =
-    held.eligible && (scope.includeArchived || !held.archived) && (held.expires.isEmpty || held.expires > scope.now) &&
-      held.terms.exists(scope.principals.contains) && scope.filters.forall(held.terms.contains)
 
-  def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
-    Principals.check(query.principals)
-    RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1 && query.filters.size <= RetrievalUnit.MaxFilters, "invalid", "invalid retrieval query")
+  private def idArrayWeight(id: String): Long = id.length + RetrievalViews.IdArrayItemBytes
+  private def idArrayBytes: Long = RequestLimits.server.valueBytes - RetrievalViews.IdArrayBoundaryBytes
+
+  private def resolveHeads(scope: Scope, encoded: Iterator[String], readNames: SnapshotQuery => Vector[String], targeted: Boolean,
+    batchLimit: Int): Vector[String] = {
+    val found = Vector.newBuilder[String]
+    def resolve(batch: Vector[String]): Unit = ScopeParameters.bounded {
+      try { found ++= readNames(statements.headNames(scope, batch, targeted)); () }
+      catch {
+        case error: IllegalArgumentException if batch.size > 1 && ScopeParameters.exceedsRequestBound(error) =>
+          val (first, rest) = batch.splitAt(batch.size / 2)
+          resolve(first)
+          resolve(rest)
+      }
+    }
+    var batch = Vector.empty[String]
+    var bytes = 0L
+    encoded.foreach { id =>
+      val cost = idArrayWeight(id)
+      if (batch.size == batchLimit || bytes + cost > idArrayBytes) {
+        resolve(batch)
+        batch = Vector.empty
+        bytes = 0L
+      }
+      batch :+= id
+      bytes += cost
+    }
+    if (batch.nonEmpty) resolve(batch)
+    found.result().sorted
+  }
+
+  private def headNames(statement: SnapshotQuery): Vector[String] = view.select(statement)(_.text("generation"))
+
+  private def candidatePage(under: Vector[String])(prepare: Vector[String] => (SnapshotQuery, Record => FoundPage)): FoundPage = ScopeParameters.bounded {
+    def run(beginnings: Vector[String]): FoundPage = {
+      val (statement, decode) = prepare(beginnings)
+      statements.answer(view.select(statement)(decode))
+    }
+    try run(under)
+    catch {
+      case error: IllegalArgumentException if under.nonEmpty && ScopeParameters.exceedsRequestBound(error) => run(Vector.empty)
+    }
+  }
+
+  def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = readCapacity {
+    RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
-    val scope = scopeOf(query)
+    val checked = Scope.checked(query.scope)
     // As the in-memory index: NUL is no part of a text a query holds, and is met after the checks of the mode.
-    def words: Vector[String] = {
-      RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
-      Words.of(query.text).distinct
-    }
-    def chunk(found: Found): InputChunk = ChunkRows.chunk(found.chunkId, found.text, found.provenance)
+    def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
     if (!semantic) {
-      val needles = words
+      checkText()
+      checkRule()
+      val plan = LexicalRule.compileWeb(query.text)
       // A text without a word matches no chunk; an empty text matches every chunk, with score 0.
-      if (query.text.nonEmpty && needles.isEmpty) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
+      if (plan.predicate == Predicate.NoChunks) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
       else {
         // The sources' rows are read under the query's id prefixes where it gives some that fit the statement.
-        val (statement, decode) = statements.lexical(scope, Option.when(query.text.nonEmpty)(needles), query.offset, query.limit, statements.beginnings(query.under, kinds = 1))
-        val page = statements.answer(view.select(statement)(decode))
-        RetrievalPage(page.hits.toList.map { found =>
+        val scope = withIds(checked, query.among, headNames, admitted = false)
+        val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = if (index.manifest) 2 else 1)
+        val page = candidatePage(under)(statements.lexical(scope, plan, query.offset, query.limit, _))
+        RetrievalPage(page.hits.map { (found, score) =>
           val head = Bodies.parse(Names.Source, found.named)
-          RetrievalHit(Names.text(found.source), Bodies.string(head, "version"), Bodies.string(head, "generation"), None, None, chunk(found), found.score)
+          RetrievalHit(Names.text(found.source), Bodies.string(head, "version"), Bodies.string(head, "generation"), None, None, found.chunk, score)
         }, page.total, CountScope.ExactMatches, None, 0L)
       }
     } else {
       val configured = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
       val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), configured.space.dimensions)
-      val needles = words
+      checkText()
+      checkRule()
       val hybrid = query.mode == RetrievalMode.Hybrid
       // The sources' rows and the publications, two kinds, are read under the query's id prefixes.
-      val (statement, decode) = statements.ranked(scope, wanted.toList, hybrid, if (hybrid) needles else Vector.empty, query.offset, query.limit, statements.beginnings(query.under, kinds = 2))
-      val page = statements.answer(view.select(statement)(decode))
-      RetrievalPage(page.hits.toList.map { found =>
+      val scope = withIds(checked, query.among, headNames, admitted = false)
+      val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = 2)
+      val plan = Option.when(hybrid)(LexicalRule.compileWeb(query.text))
+      val page = candidatePage(under)(statements.ranked(scope, wanted.toList, plan, query.offset, query.limit, _))
+      RetrievalPage(page.hits.map { (found, score) =>
         val named = PublicationRow.named(found.named)
-        RetrievalHit(Names.text(found.source), named.version, named.id, Some(configured.id), Some(named.space), chunk(found), found.score)
+        RetrievalHit(Names.text(found.source), named.version, named.id, Some(configured.id), Some(named.space), found.chunk, score)
       }, page.total, CountScope.CandidateWindow, Some(index.rankingLimit(query.mode)), page.pending)
     }
   }
@@ -389,17 +668,43 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   def visible(query: RetrievalQuery, id: String): Boolean = visibleSource(query, id, None)
   def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visibleSource(query, hit.id, Some(hit))
   private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
-    val scope = scopeOf(query)
-    def scoped(found: (String, SourceRow) => Boolean): Boolean = {
+    val scope = Scope.checked(query.scope)
+    if (index.manifest) {
+      SourceAdmission.checkKey(id)
+      hit.foreach(h => ManifestWire.pin(ManifestPin(h.version, h.generation)))
+      checkRule()
+      val configured = index.profile
+      return !query.among.exists(ids => !ids.values(id)) && (query.mode == RetrievalMode.Lexical || configured.nonEmpty) &&
+        manifestState.installed(id).exists { row =>
+          val mode = ManifestWire.get[ManifestMode](row, "mode")
+          val binding = mode match {
+            case ManifestMode.Vectors(p, _) => configured.contains(p) && hit.forall(h => h.profile.contains(p.id) && h.embeddingSpace.contains(p.space.id))
+            case _ => false
+          }
+          (if (query.mode == RetrievalMode.Lexical) hit.forall(h => h.profile.isEmpty && h.embeddingSpace.isEmpty) else binding) &&
+            allowed(row.columns.a2) && hit.forall(manifestState.matches(row, _)) &&
+            ManifestWire.bounded(statements.answer(view.select(statements.visible(scope, keyOf(id)))(_.whole("visible") == 1L)))
+        }
+    }
+    def scoped(found: (String, () => SourceRow) => Boolean): Boolean = {
       sourceId(id)
+      checkRule()
       val key = keyOf(id)
-      source(key).filter(inScope(scope, _)).exists(found(key, _))
+      if (query.among.exists(ids => !ids.values(id))) false
+      else if (scope.simple) source(key).filter(scope.local).exists(held => found(key, () => held))
+      else {
+        val admitted = ScopeParameters.bounded(statements.answer(view.select(statements.visible(scope, key))(_.whole("visible") == 1L)))
+        admitted && found(key, () => source(key).getOrElse(throw new IllegalStateException("retrieval invariant: scoped source not found")))
+      }
     }
     def pinned(): Unit = hit.foreach(named => encodable(named.version))
     if (!controls) scoped((_, _) => true)
     else if (query.mode == RetrievalMode.Lexical) {
       pinned()
-      scoped((_, held) => allowed(held.owners) && hit.forall(named => held.version == named.version && held.generation == named.generation))
+      scoped { (_, load) =>
+        val held = load()
+        allowed(held.owners) && hit.forall(named => held.version == named.version && held.generation == named.generation)
+      }
     } else index.profile.exists { configured =>
       pinned()
       scoped((key, _) => publication(key).exists { published =>
@@ -411,18 +716,101 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 private[clickhouse] object RetrievalViews {
   /** Rows of one read of a range of `control`. */
   val RowsPerRead = 1000
+  /** Two percent-encoded quotes and a percent-encoded separator in an array parameter. */
+  val IdArrayItemBytes = 9L
+  val IdArrayBoundaryBytes = 6L
   /** Owners whose preferences one statement is asked for: their keys travel in the request line, 64 characters each. */
   val OwnersPerStatement = 1000
   /** Rows of one read of a stage, and of one `INSERT` under one: chunks of any size up to the engine's answer bound. */
   val ChunksPerStatement = 500
-  /** The text one staged `INSERT` of chunks carries at the most, in UTF-16 units, unless one chunk alone has more. */
-  val ChunkTextPerStatement = 2 * 1024 * 1024
+  /** The text one staged `INSERT` of chunks carries at the most, in UTF-8 bytes plus the packed integers and array boundaries, unless one chunk alone has more. */
+  val ChunkBytesPerStatement = 2 * 1024 * 1024
   /** Components of the vectors one staged `INSERT` carries at the most, unless one vector alone has more. */
   val ComponentsPerStatement = 256 * 1024
 }
 
 /** The whole index over a view of the engine that may write. */
-private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view: WriteView) extends RetrievalViews(index, view) with RetrievalUnit {
+private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view: WriteView,
+  reserve: ManifestSwitch => Unit = _ => throw RetrievalError("config", "manifest switch requires a joint scope")) extends RetrievalViews(index, view) with RetrievalUnit {
+  private lazy val staged = new ManifestWrites(index, view, reserve)
+  def createIncarnation(id: String, expected: Incarnation)(authorized: => Boolean): Incarnation = {
+    manifestLayout(); staged.create(id, expected, authorized, () => bindRule(view))
+  }
+  def beginStage(spec: StageSpec)(authority: => Option[ManifestAuthority]): StageToken = {
+    manifestLayout(); staged.begin(spec, authority)
+  }
+  def stagePart(token: StageToken, part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = {
+    manifestLayout(); staged.append(token, part, authority)
+  }
+  def sealStage(token: StageToken, expected: StageProgress, checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = {
+    manifestLayout(); staged.seal(token, expected, checked, authority, None)
+  }
+  def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = {
+    manifestLayout(); staged.install(token, authority, None)
+  }
+  override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority], proof: HeldProof): RestoreToken = {
+    manifestLayout(); ManifestWire.bounded(staged.beginRestore(spec, authority, proof))
+  }
+  override def restorePart(token: RestoreToken, part: RestorePart)(authority: => Option[ManifestAuthority], proof: HeldProof): StageProgress = {
+    manifestLayout(); ManifestWire.bounded(staged.appendRestore(token, part, authority, proof))
+  }
+  override def sealRestore(token: RestoreToken, expected: StageProgress, checked: Int)(authority: => Option[ManifestAuthority], proof: HeldProof): SealProgress = {
+    manifestLayout(); ManifestWire.bounded(staged.seal(token.stage, expected, checked, authority, Some(proof)))
+  }
+  override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority], proof: HeldProof): ManifestPin = {
+    manifestLayout(); ManifestWire.bounded(staged.install(token.stage, authority, Some(proof)))
+  }
+  def describeManifest(id: String, expected: ManifestHead, description: ManifestDescription): Unit = {
+    manifestLayout(); staged.describe(id, expected.pin.version, Some(expected), description)
+  }
+  def beginDescription(spec: DescriptionSpec): DescriptionToken = { manifestLayout(); staged.beginDescription(spec) }
+  def appendDescription(token: DescriptionToken, first: Int, pairs: Vector[ProjectionAttribute]): Int = {
+    manifestLayout(); staged.appendDescription(token, first, pairs)
+  }
+  def applyDescription(token: DescriptionToken): ManifestHead = { manifestLayout(); staged.applyDescription(token) }
+  def abandonDescription(token: DescriptionToken): Unit = { manifestLayout(); staged.abandonDescription(token) }
+  def abandonStage(token: StageToken): Unit = { manifestLayout(); staged.abandonStage(token) }
+  def collectManifest(cursor: Long): ManifestCollection = { manifestLayout(); staged.collect(cursor) }
+  def purgeManifest(id: String, expected: Incarnation): Unit = { manifestLayout(); staged.purge(id, expected) }
+
+  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit = {
+    if (index.manifest) {
+      manifestLayout()
+      return staged.describe(id, expectedVersion, None, ManifestDescription(attributes, audience, eligible, archived, expiresAt))
+    }
+    sourceId(id)
+    RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty, "invalid", "invalid source description")
+    encodable(expectedVersion)
+    val pairs = ProjectionAttribute.canonical(attributes)
+    audience.foreach(encodable)
+    val expires = expiresAt.fold("")(Moment.code)
+    checkRule()
+    val key = keyOf(id)
+    source(key).filter(_.generation.nonEmpty).foreach { held =>
+      RetrievalChecks(held.version == expectedVersion, "conflict", "source head version changed")
+      val terms = SourceRow.scopeTerms(audience, pairs) ++ held.terms.filter(_.startsWith(SourceRow.AdmissionTerm))
+      val described = held.copy(eligible = eligible, archived = archived, expires = expires, terms = terms)
+      if (described != held) view.put(described.row(key))
+      if (eligible != held.eligible || expires != held.expires)
+        job(key).filter(_.unfinished).foreach(settle(key, _, Some(described)))
+    }
+  }
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = {
+    SourceAdmission.checkKey(account)
+    val encoded = Names.base64(account)
+    setAdmissionFact(Names.AdmissionEnabled, statements.key(encoded), Columns.empty.copy(s1 = encoded), enabled)
+  }
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = {
+    SourceAdmission.checkKey(account)
+    SourceAdmission.checkKey(group)
+    val (encoded, in) = (Names.base64(account), Names.base64(group))
+    setAdmissionFact(Names.AdmissionMembership, statements.key(encoded + "/" + in), Columns.empty.copy(s1 = encoded, s2 = in), member)
+  }
+  private def setAdmissionFact(kind: String, key: String, columns: Columns, present: Boolean): Unit = {
+    val held = view.get(kind, key).nonEmpty
+    if (present && !held) view.put(Row(kind, key, "", columns))
+    else if (!present && held) view.delete(kind, key)
+  }
   private def newId(): String = UUID.randomUUID().toString
 
   /** Stages `rows` under a stage of their own and records it for the row that will name it. */
@@ -445,28 +833,45 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     if (count > 0) out += run.result()
     out.result()
   }
-  private def chunkRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ChunksPerStatement, RetrievalViews.ChunkTextPerStatement.toLong,
-    _.values.map { case StagedValue.Text(value) => value.length.toLong; case StagedValue.Vector(value) => value.size.toLong }.sum)
+  private def chunkRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ChunksPerStatement, RetrievalViews.ChunkBytesPerStatement.toLong,
+    _.values.iterator.map {
+      case StagedValue.Text(value) => value.getBytes(UTF_8).length.toLong
+      case StagedValue.Texts(values) => values.iterator.map(v => v.getBytes(UTF_8).length.toLong + 1).sum
+      case StagedValue.Wholes(values) => values.size.toLong * java.lang.Long.BYTES
+      case _ => throw Bodies.unreadable(Names.Chunks.name)
+    }.sum)
   private def vectorRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ComponentsPerStatement, RetrievalViews.ComponentsPerStatement.toLong,
-    _.values.map { case StagedValue.Vector(value) => value.size.toLong; case StagedValue.Text(value) => value.length.toLong }.sum)
+    _.values.map { case StagedValue.Vector(value) => value.size.toLong; case _ => throw Bodies.unreadable(vectorTable.name) }.sum)
 
   /** The rows of a head's chunks under their stage, in the order of the source. */
   private def stagedChunks(table: StagedTable, source: String, staged: Option[Staged]): Vector[StagedRow] = staged.fold(Vector.empty[StagedRow]) { held =>
     val found = Vector.newBuilder[StagedRow]
-    var from = 0L
-    var more = true
-    while (more) {
-      val page = view.staged(table, index.namespaceKey, source, held.stage, from, RetrievalViews.ChunksPerStatement)
-      found ++= page
-      from = page.lastOption.fold(from)(_.ordinal + 1)
-      more = page.size == RetrievalViews.ChunksPerStatement
+    var ordinal = 0L
+    var offset = 0
+    var partial = Array.emptyByteArray
+    val frame = RetrievalStatements.ChunkFrameBytes
+    while (ordinal < held.count) {
+      val query = statements.chunkPage(table, source, held.stage, ordinal, offset)
+      val page = view.select(query)(r => (r.whole("ordinal"), Math.toIntExact(r.whole("width")), ChunkWire.bytes(r.text("fragment"))))
+      if (page.isEmpty) throw Bodies.unreadable(table.name)
+      page.foreach { (n, width, fragment) =>
+        if (n != ordinal || n >= held.count || width <= offset || fragment.length != frame.min(width - offset)) throw Bodies.unreadable(table.name)
+        if (offset > 0 || fragment.length < width) {
+          if (offset == 0) partial = new Array[Byte](width)
+          if (partial.length != width) throw Bodies.unreadable(table.name)
+          System.arraycopy(fragment, 0, partial, offset, fragment.length)
+        }
+        offset += fragment.length
+        if (offset == width) {
+          found += new ChunkWire.Reader(if (partial.isEmpty) fragment else partial).staged(ordinal)
+          ordinal += 1; offset = 0; partial = Array.emptyByteArray
+        }
+      }
     }
-    val rows = found.result()
-    if (rows.size != held.count) throw new IllegalStateException("retrieval invariant: a stage holds another number of chunks than its row names")
-    rows
+    found.result()
   }
   private def chunksOf(rows: Vector[StagedRow]): List[InputChunk] = rows.toList.map {
-    case StagedRow(_, List(StagedValue.Text(id), StagedValue.Text(text), StagedValue.Text(provenance), StagedValue.Text(_))) => ChunkRows.chunk(id, text, provenance)
+    case StagedRow(_, List(StagedValue.Text(id), StagedValue.Text(text), StagedValue.Text(provenance), StagedValue.Texts(segments), _, _, _, _, _)) => ChunkRows.chunk(id, text, provenance, segments)
     case _ => throw Bodies.unreadable(Names.Chunks.name)
   }
   private def inputTable(held: SourceRow): StagedTable = if (held.parked) Names.Parked else Names.Chunks
@@ -499,24 +904,31 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   /** The job's row is deleted or gives way to another job's: its row of the queue goes with it. */
   private def unqueue(key: String, job: JobRow): Unit = { settled = true; job.queue.foreach { at => unqueued = true; view.delete(Names.Due, queueKey(job, at, key)) } }
 
-  def put(source: SourceProjection): Unit = write(projecting(source, this.source), allowed, job)
+  def put(source: SourceProjection): Unit = {
+    directLayout()
+    write(projecting(source, key => { bindRule(view); this.source(key) }), allowed, job)
+  }
 
   /** `put` of each, with what the projections read of the store read together: the sources' rows by ranges of keys
     * ([[held]]), then, for the new heads, the owners' preferences in one statement and the jobs they replace by ranges
     * of keys. Each new head still stages its chunks in a statement of its own, and reads the rows of its earlier
     * job's accepted vectors where the index has a profile. A source given twice is projected the second time over
     * what the first left: such a call is made source by source. */
-  def putAll(sources: Seq[SourceProjection]): Unit =
+  def putAll(sources: Seq[SourceProjection]): Unit = {
+    directLayout()
     if (sources.size < 2 || sources.map(_.id).distinct.size != sources.size) sources.foreach(put)
     else {
       // The rows of the sources whose ids can name one: `put`'s checks refuse the others below, in the order of `sources`.
       val rows = held(Names.Source, sources.collect { case source if names(source.id) => keyOf(source.id) })
+      bindRule(view)
       val asked = sources.map(projecting(_, key => rows.get(key).map(SourceRow.of)))
       val allows = allowing(asked.filter(one => one.changed || one.projected.parked).map(_.owners))
       // Without a profile a new head supersedes the unfinished job of any earlier head; with one it replaces the job of the head before it.
       val jobs = held(Names.Job, asked.filter(one => (one.changed && (index.profile.isEmpty || one.old.nonEmpty)) || one.requeues(index.profile.nonEmpty)).map(_.key))
       asked.foreach(write(_, allows, key => jobs.get(key).map(JobRow.of)))
     }
+
+  }
 
   /** What `put` writes for a projection that passed its checks. `allowed`: whether the owners under these keys each
     * allow indexing; `job`: the job under a source's key. */
@@ -526,7 +938,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
       // A head whose owners do not all allow indexing is parked: its chunks go where no index holds them, and what was
       // indexed before stays beside it.
       val parked = !allowed(asked.owners)
-      val rows = source.chunks.toVector.zipWithIndex.map((chunk, ordinal) => StagedRow(ordinal.toLong, ChunkRows.values(chunk).map(StagedValue.Text(_))))
+      val rows = source.chunks.toVector.zipWithIndex.map((chunk, ordinal) => StagedRow(ordinal.toLong, ChunkRows.values(chunk)))
       val staged = stage(if (parked) Names.Parked else Names.Chunks, statements.source(key), rows, chunkRuns)
       val head = projected.copy(version = source.version, digest = asked.digest, target = asked.target, epoch = projected.epoch + 1, generation = newId(), parked = parked, input = staged,
         indexed = if (parked) projected.indexed else staged)
@@ -546,8 +958,11 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     }
   }
 
-  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if (controls) {
+  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = {
+    directLayout()
+    if (controls) {
     sourceId(id)
+    checkRule()
     val key = keyOf(id)
     for {
       held <- source(key)
@@ -570,8 +985,12 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     }
   }
 
+  }
+
   def remove(id: String): Unit = {
+    directLayout()
     sourceId(id)
+    checkRule()
     val key = keyOf(id)
     source(key).foreach { held =>
       val removed = held.copy(eligible = false, epoch = held.epoch + 1, generation = "", parked = false, terms = held.terms.filter(SourceRow.isAttribute), input = None, indexed = None)
@@ -588,7 +1007,9 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   }
 
   def purge(id: String): Unit = {
+    directLayout()
     sourceId(id)
+    checkRule()
     val key = keyOf(id)
     List(Names.Source, Names.Job, Names.Publication).foreach(kind => view.get(kind, key).foreach(row => purged(kind, key, row)))
     deleteAccepted(key)
@@ -601,9 +1022,11 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     * other rows separate from the one before it costs one range more of a kind at the most. What a range returns of a
     * source that is not named is not deleted. An id given twice is one source. */
   def purgeAll(ids: Seq[String]): Unit = {
+    directLayout()
     ids.foreach(sourceId)
     val keys = ids.map(keyOf).distinct
     if (keys.nonEmpty) {
+      checkRule()
       val rows = List(Names.Source, Names.Job, Names.Publication).map(kind => kind -> held(kind, keys))
       val accepted = acceptedOf(keys)
       keys.foreach { key =>
@@ -644,7 +1067,11 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     * row. Returns the key the next unit goes on beyond; None once the namespace is laid out. A job that a unit of
     * this binary wrote has the field and is passed over, so the step may be made again from the beginning after
     * any interruption, beside units that write the namespace. */
-  private[clickhouse] def layOut(beyond: Option[String]): Option[String] = view.get(Names.Layout, index.namespaceKey).map(_.body) match {
+  private[clickhouse] def layOut(beyond: Option[String]): Option[String] = {
+    bindRule(view)
+    if (index.manifest) None else queueLayout(beyond)
+  }
+  private def queueLayout(beyond: Option[String]): Option[String] = view.get(Names.Layout, index.namespaceKey).map(_.body) match {
     case Some(number) => if (number == ClickHouseRetrieval.Layout.toString) None else throw RetrievalError("config", ClickHouseRetrieval.OtherLayout)
     case None =>
       val page = view.range(KeyRange(Names.Job, statements.prefix, beyond, RetrievalViews.RowsPerRead, reverse = false))
@@ -689,7 +1116,9 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   }
 
   def publish(claim: WorkClaim): String = {
+    if (index.manifest) { claimed(claim); throw stale }
     sourceId(claim.sourceId); encodable(claim.version)
+    checkRule()
     val key = keyOf(claim.sourceId)
     val (read, queued) = (source(key), job(key))
     // The same claim again, while nothing has changed since its publication: the same id.

@@ -1774,7 +1774,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       // The product's count: the space, by which the gate tests a session's publication; a gate of 125,000 recorded
       // pieces; the space, by which the count tests a row; the limit within the gate past the exact bound of
       // 125,000 pieces, the limit above it today's 20,001.
-      assertEquals(retrieval(s).count(wide,form).args.takeRight(5),List[Sql.Param](space,125000,space,125001,ponygirls.retrieval.CandidatePolicy.exactScanChunks+1))
+      assertEquals(retrieval(s).count(wide,form).args.takeRight(5),List[Sql.Param](space,125000,space,125001,ponygirls.retrieval.postgres.PostgresCandidatePolicy.exactScanChunks+1))
       // The archive is planted without a recorded number, and a session without one adds nothing to the gate's sum
       // (the case of a missing figure, below). Here each of the reader's 96 sessions has the number that its
       // publication would have recorded: its 300 pieces.
@@ -2719,7 +2719,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val needed=SemanticLegBudget.production.exactScanChunks/said+1+1
       assertEquals((admittedRows(s,built).size,needed),(smallSessions,127),"the fixture")
       recording(s,f,said) {
-        assertEquals(countRow(s,module.count(built,form)),(ponygirls.retrieval.CandidatePolicy.exactScanChunks+1L,false),"the count's row under the product's budget")
+        assertEquals(countRow(s,module.count(built,form)),(ponygirls.retrieval.postgres.PostgresCandidatePolicy.exactScanChunks+1L,false),"the count's row under the product's budget")
         val (sent,leg)=reads.sent(SemanticLegBudget.production,built,semantic)
         assertEquals((sent,leg.map(_.size)),(List("count","Index"),Right(window)))
         for((generic,memory) <- kinds) {

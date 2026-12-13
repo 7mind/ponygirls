@@ -1,0 +1,307 @@
+diff --git a/packages/coding-agent/src/core/extensions/index.ts b/packages/coding-agent/src/core/extensions/index.ts
+index 64cd69f..b2d3fcb 100644
+--- a/packages/coding-agent/src/core/extensions/index.ts
++++ b/packages/coding-agent/src/core/extensions/index.ts
+@@ -99,6 +99,7 @@ export type {
+ 	ExtensionUIDialogOptions,
+ 	ExtensionVirtualModel,
+ 	ExtensionWidgetOptions,
++	RevealEntryResult,
+ 	FindToolCallEvent,
+ 	FindToolResultEvent,
+ 	GetActiveToolsHandler,
+diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+index 95d7ab7..0727c47 100644
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -356,6 +356,7 @@ const noOpUIContext: ExtensionUIContext = {
+ 	setWidget: () => {},
+ 	setFooter: () => {},
+ 	setFooterOptions: () => {},
++	revealEntry: () => "unsupported",
+ 	setHeader: () => {},
+ 	setTitle: () => {},
+ 	custom: async () => undefined as never,
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index 0fd88f4..e37241e 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -163,6 +163,9 @@ export interface ExtensionWidgetOptions {
+ export type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
+ 
+ /** Built-in footer display configuration. */
++/** What `revealEntry` did. */
++export type RevealEntryResult = "revealed" | "not-rendered" | "unsupported";
++
+ export interface FooterOptions {
+ 	/** Render pwd and stats on a single row instead of two. */
+ 	compact?: boolean;
+@@ -245,6 +248,13 @@ export interface ExtensionUIContext {
+ 		options?: ExtensionWidgetOptions,
+ 	): void;
+ 
++	/**
++	 * Scroll the transcript so that the user message of session entry `entryId` is at the top. Only fullscreen mode
++	 * can ("unsupported" elsewhere: regular mode leaves scrollback to the terminal); "not-rendered" when the message
++	 * is not in the transcript (another branch, compacted away, not a user message).
++	 */
++	revealEntry(entryId: string): RevealEntryResult;
++
+ 	/** Configure the built-in footer (compact rows, model suffix). Omit the argument to restore the defaults. Has no effect while a custom footer is installed. */
+ 	setFooterOptions(options?: FooterOptions): void;
+ 
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index 3c33773..2a9aec2 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -118,6 +118,7 @@ export type {
+ 	ExtensionUIDialogOptions,
+ 	ExtensionVirtualModel,
+ 	ExtensionWidgetOptions,
++	RevealEntryResult,
+ 	FindToolCallEvent,
+ 	GrepToolCallEvent,
+ 	InlineExtension,
+diff --git a/packages/coding-agent/src/modes/interactive/components/user-message.ts b/packages/coding-agent/src/modes/interactive/components/user-message.ts
+index 6f01f1d..2419c55 100644
+--- a/packages/coding-agent/src/modes/interactive/components/user-message.ts
++++ b/packages/coding-agent/src/modes/interactive/components/user-message.ts
+@@ -18,6 +18,8 @@ export class UserMessageComponent extends Container {
+ 	private messageId?: string;
+ 	private timestamp?: string;
+ 	private zoneLines?: { source: readonly string[]; lines: string[] };
++	/** The message this component shows, when the transcript knows it; a message rendered live has no entry id yet. */
++	shownMessage?: unknown;
+ 
+ 	constructor(
+ 		text: string,
+@@ -37,6 +39,11 @@ export class UserMessageComponent extends Container {
+ 		this.rebuild();
+ 	}
+ 
++	/** The session entry whose message this component shows, when it was rendered from the session. */
++	get entryId(): string | undefined {
++		return this.messageId;
++	}
++
+ 	setOutputPad(padding: number): void {
+ 		this.outputPad = padding;
+ 		this.rebuild();
+diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+index 934f263..8d19dc6 100644
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -102,6 +102,7 @@ import type {
+ 	ExtensionWidgetOptions,
+ 	MarkdownTransformer,
+ 	ProjectTrustContext,
++	RevealEntryResult,
+ 	UserBashEventResult,
+ 	WidgetPlacement,
+ 	WorkingIndicatorOptions,
+@@ -3041,6 +3042,7 @@ export class InteractiveMode {
+ 				this.footer.setFooterOptions(options);
+ 				this.ui.requestRender();
+ 			},
++			revealEntry: (entryId) => this.revealEntry(entryId),
+ 			setHeader: (factory) => this.setExtensionHeader(factory),
+ 			setTitle: (title) => this.ui.terminal.setTitle(title),
+ 			custom: (factory, options) => this.showExtensionCustom(factory, options),
+@@ -4337,6 +4339,26 @@ export class InteractiveMode {
+ 		this.chatContainer.addChild(component);
+ 	}
+ 
++	/**
++	 * Scrolls the fullscreen transcript to the user message of a session entry. A message rendered live has no entry
++	 * id yet: it is the entry's own message object, which the session stores as it was emitted.
++	 */
++	private revealEntry(entryId: string): RevealEntryResult {
++		if (this.renderer.mode !== "fullscreen" || this.transcriptScrollView === undefined) return "unsupported";
++		const entry = this.sessionManager.getEntry(entryId);
++		const message = entry?.type === "message" ? entry.message : undefined;
++		const component = this.chatContainer.children.find(
++			(child) =>
++				child instanceof UserMessageComponent &&
++				(child.entryId === entryId || (message !== undefined && child.shownMessage === message)),
++		);
++		const row = component === undefined ? undefined : this.documentContainer.lineOffsetOf(component);
++		if (row === undefined) return "not-rendered";
++		this.transcriptScrollView.scrollTo(row);
++		this.ui.requestRender();
++		return "revealed";
++	}
++
+ 	private addMessageToChat(
+ 		message: AgentMessage,
+ 		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string },
+@@ -4440,6 +4462,7 @@ export class InteractiveMode {
+ 								options?.messageId,
+ 								options?.timestamp,
+ 							);
++							userComponent.shownMessage = message;
+ 							this.chatContainer.addChild(userComponent);
+ 						}
+ 					} else {
+@@ -4451,6 +4474,7 @@ export class InteractiveMode {
+ 							options?.messageId,
+ 							options?.timestamp,
+ 						);
++						userComponent.shownMessage = message;
+ 						this.chatContainer.addChild(userComponent);
+ 					}
+ 					if (options?.populateHistory) {
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index 95569ef..329b81c 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -217,6 +217,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
+ 			// Built-in footer configuration not supported in RPC mode
+ 		},
+ 
++		revealEntry(): "unsupported" {
++			// The transcript is the client's in RPC mode
++			return "unsupported";
++		},
++
+ 		setFooter(_factory: unknown): void {
+ 			// Custom footer not supported in RPC mode - requires TUI access
+ 		},
+diff --git a/packages/coding-agent/test/reveal-entry.test.ts b/packages/coding-agent/test/reveal-entry.test.ts
+new file mode 100644
+index 0000000..dba3ccf
+--- /dev/null
++++ b/packages/coding-agent/test/reveal-entry.test.ts
+@@ -0,0 +1,92 @@
++import { beforeAll, describe, expect, test, vi } from "vitest";
++import { Container, Text } from "../../tui/src/index.ts";
++import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
++import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
++import { initTheme } from "../src/modes/interactive/theme/theme.ts";
++
++const WIDTH = 40;
++
++beforeAll(() => {
++	initTheme("dark");
++});
++
++describe("Container.lineOffsetOf", () => {
++	test("finds a nested descendant at the line where its last output starts", () => {
++		const outer = new Container();
++		const header = new Text("one\ntwo", 0, 0);
++		const inner = new Container();
++		const first = new Text("three", 0, 0);
++		const target = new Text("four", 0, 0);
++		inner.addChild(first);
++		inner.addChild(target);
++		outer.addChild(header);
++		outer.addChild(inner);
++		expect(outer.lineOffsetOf(target)).toBeUndefined();
++		const lines = outer.render(WIDTH);
++		const offset = outer.lineOffsetOf(target);
++		expect(offset).toBe(3);
++		expect(lines[offset!]).toContain("four");
++		expect(outer.lineOffsetOf(new Text("absent", 0, 0))).toBeUndefined();
++	});
++});
++
++/** InteractiveMode's state that revealEntry reads, around a rendered transcript. */
++function transcript(mode: "fullscreen" | "regular") {
++	const documentContainer = new Container();
++	const chatContainer = new Container();
++	documentContainer.addChild(new Text("header\nlines", 0, 0));
++	documentContainer.addChild(chatContainer);
++	const earlier = { role: "user", content: "earlier question", timestamp: 1 };
++	const live = { role: "user", content: "live question", timestamp: 2 };
++	const add = (message: typeof earlier, messageId: string | undefined) => {
++		const component = new UserMessageComponent(message.content, undefined, 1, [], messageId);
++		component.shownMessage = message;
++		chatContainer.addChild(new Text("assistant\ntext", 0, 0));
++		chatContainer.addChild(component);
++		return component;
++	};
++	const earlierComponent = add(earlier, "e1");
++	// Rendered from message_start: the entry id is not known yet, the message object is the entry's.
++	const liveComponent = add(live, undefined);
++	documentContainer.render(WIDTH);
++	const entries = new Map<string, unknown>([
++		["e1", { type: "message", id: "e1", message: earlier }],
++		["e2", { type: "message", id: "e2", message: live }],
++		["e3", { type: "message", id: "e3", message: { role: "user", content: "other branch", timestamp: 3 } }],
++	]);
++	const scrollTo = vi.fn();
++	const requestRender = vi.fn();
++	const fake = {
++		renderer: { mode },
++		transcriptScrollView: { scrollTo },
++		sessionManager: { getEntry: (id: string) => entries.get(id) },
++		chatContainer,
++		documentContainer,
++		ui: { requestRender },
++	};
++	const reveal = (id: string): string => (InteractiveMode as any).prototype.revealEntry.call(fake, id);
++	return { reveal, scrollTo, requestRender, documentContainer, earlierComponent, liveComponent };
++}
++
++describe("InteractiveMode.revealEntry", () => {
++	test("scrolls the fullscreen transcript to a message rendered from the session, and to one rendered live", () => {
++		const view = transcript("fullscreen");
++		expect(view.reveal("e1")).toBe("revealed");
++		expect(view.scrollTo).toHaveBeenLastCalledWith(view.documentContainer.lineOffsetOf(view.earlierComponent));
++		expect(view.reveal("e2")).toBe("revealed");
++		const liveRow = view.documentContainer.lineOffsetOf(view.liveComponent)!;
++		expect(view.scrollTo).toHaveBeenLastCalledWith(liveRow);
++		expect(view.documentContainer.render(WIDTH).slice(liveRow).join("\n")).toContain("live question");
++		expect(view.requestRender).toHaveBeenCalledTimes(2);
++	});
++
++	test("says what it could not do and scrolls nothing", () => {
++		const view = transcript("fullscreen");
++		expect(view.reveal("e3")).toBe("not-rendered");
++		expect(view.reveal("missing")).toBe("not-rendered");
++		const regular = transcript("regular");
++		expect(regular.reveal("e1")).toBe("unsupported");
++		expect(view.scrollTo).not.toHaveBeenCalled();
++		expect(regular.scrollTo).not.toHaveBeenCalled();
++	});
++});
+diff --git a/packages/coding-agent/test/suite/harness.ts b/packages/coding-agent/test/suite/harness.ts
+index f03ff65..f669547 100644
+--- a/packages/coding-agent/test/suite/harness.ts
++++ b/packages/coding-agent/test/suite/harness.ts
+@@ -87,6 +87,7 @@ export function createTestUiContext(overrides: Partial<ExtensionUIContext> = {})
+ 		setWidget: () => {},
+ 		setFooter: () => {},
+ 		setFooterOptions: () => {},
++		revealEntry: () => "unsupported",
+ 		setHeader: () => {},
+ 		setTitle: () => {},
+ 		custom: async <T>() => undefined as T,
+diff --git a/packages/tui/src/tui.ts b/packages/tui/src/tui.ts
+index c7f9704..079d7e4 100644
+--- a/packages/tui/src/tui.ts
++++ b/packages/tui/src/tui.ts
+@@ -599,6 +599,24 @@ export class Container implements Component {
+ 		return result;
+ 	}
+ 
++	/**
++	 * The line at which `descendant` starts in this container's last rendered output, or undefined when it is not
++	 * among the components that render rendered. Containers nested in this one are searched as well.
++	 */
++	lineOffsetOf(descendant: Component): number | undefined {
++		if (!this.childLines) return undefined;
++		let offset = 0;
++		for (const [index, child] of this.childLines.children.entries()) {
++			if (child === descendant) return offset;
++			if (child instanceof Container) {
++				const inner = child.lineOffsetOf(descendant);
++				if (inner !== undefined) return offset + inner;
++			}
++			offset += this.childLines.parts[index]?.length ?? 0;
++		}
++		return undefined;
++	}
++
+ 	render(width: number): readonly string[] {
+ 		this.childLines = renderChildLines(this.children, width, this.childLines);
+ 		this.mouseLayout = updateChildMouseLayout(this.childLines, this.mouseLayout, (child) =>

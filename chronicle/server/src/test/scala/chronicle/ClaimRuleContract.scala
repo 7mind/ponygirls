@@ -16,7 +16,7 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   override val munitTimeout=adapter.caseBound(5.minutes)
   private val lease=300
-  private val lanes=Vector(ClaimLane.of(0,1),ClaimLane.of(1,1),ClaimLane.of(2,1),ClaimLane.of(3,1))
+  private val lanes=Vector(ClaimLane.of(0,1,1),ClaimLane.of(1,1,1),ClaimLane.of(2,1,1),ClaimLane.of(3,1,1))
   private val owners=List("a","b","c")
   private def withStore(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
 
@@ -176,7 +176,7 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(inLane(s,lane0).map(claim => (claim.jobId,claim.facts.map(_.step))),Some((sizedSmall,Some(ClaimStep.Preferred))),"sized whatever the count")
     assertEquals(inLane(s,lane0),None)
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("MR.R14: the jobs that an owner's mass retry queues, the renewed one and the re-queued one alike, are bulk work that waits from the apply's one time: in the waiting order the bulk lane takes one of them before a fresh job, a fresh lane takes the fresh job before the other, though that one waits longer, and takes it once no fresh job waits") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.UnchangedEpochCohort)("MR.R14: the jobs that an owner's mass retry queues, the renewed one and the re-queued one alike, are bulk work that waits from the apply's one time: in the waiting order the bulk lane takes one of them before a fresh job, a fresh lane takes the fresh job before the other, though that one waits longer, and takes it once no fresh job waits") { withStore { s =>
     val failed=List(UnmatchedDecision.code,"model-http").map { code =>
       val job=s.archive.ingest("a",Fixtures.snapshot()).jobId
       s.plant(job)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(code)))

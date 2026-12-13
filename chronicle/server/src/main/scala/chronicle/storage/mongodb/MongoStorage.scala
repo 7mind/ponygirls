@@ -1,31 +1,30 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Config, IndexProfileCatalog, StorageFailure, StorageFailureClass}
+import cats.effect.IO
+import chronicle.{AccountUnits, Check, Config, Credentials, Identity, IndexProfileCatalog, RawStore, RunAuthority, RunAuthorization, StorageFailure, StorageFailureClass, UploadPolicy, UploadStore}
+import java.time.Clock
 import java.util.concurrent.{ExecutionException, FutureTask, TimeUnit, TimeoutException}
+import ponygirls.auth.IndexingService
+import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Direct, MongoStore, ReadUnit, WriteUnit}
-import scala.concurrent.duration.Deadline
+import scala.concurrent.duration.{Deadline, FiniteDuration}
 import scala.util.control.NonFatal
 
-/** A member of a port that Chronicle's storage on MongoDB does not have. `unit`: the unit of the storage's build that
-  * is to bring the member (C1 content with Find and the context of a message, C3 jobs, C4 publications, C5 the search
-  * index and the expression hints, C7 Activity and the collectors); None for what this storage is not to have, which
-  * is what the storage on ClickHouse does not have either ([[UnbuiltPorts]]). No configuration can select this store,
-  * so no deployment reaches one. */
+/** A member of a port that Chronicle's MongoDB storage has not implemented. */
 final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOperationException(
   unit.fold(s"$what is not built on MongoDB")(of => s"$what is not built on MongoDB yet (unit $of)"))
 
 /** Chronicle's storage in one database of a MongoDB replica set, on one store of units of work
-  * (`shared/mongodb-runtime`): the one object that implements Chronicle's storage ports as far as the storage on
-  * ClickHouse has them, over the collections that its concerns declare ([[Catalogue]]). Each concern is a trait in a
+  * (`shared/mongodb-runtime`), over the collections that its concerns declare ([[Catalogue]]) and the shared
+  * account adapter's collections. Each archive concern is a trait in a
   * file of its own, mixed in here: the start and the epochs ([[LifecyclePorts]]), content ([[ContentPorts]]), Find and
   * the context of a message ([[FindPorts]]), jobs ([[JobPorts]]), publications ([[PublicationPorts]]), the search
   * index and the expression hints ([[SearchPorts]]), Activity and the collectors ([[ActivityPorts]]), and what this
-  * storage does not have ([[UnbuiltPorts]]). Built: [[chronicle.AccessEpochs]] and the first phase of
-  * [[chronicle.ArchiveLifecycle.start]]; the six parts of the archive that the storage on ClickHouse has, which are
-  * content, the context of a message, Find, jobs, publications and search; Activity, the collectors and the hints of
-  * an expression. What answers [[NotBuilt]] is what this storage is not to have: the members of [[UnbuiltPorts]]
-  * (`UnbuiltPorts.scala`), and `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
-  * annotation identity is registered ([[CheckpointPorts]]). No configuration selects this storage.
+  * storage does not have ([[UnbuiltPorts]]). Account units and owner mutations are [[MongoAccountUnits]] and
+  * [[MongoOwnerMutations]], and run authorization judges
+  * the credential and reads the security epoch in one snapshot. [[MongoUploads]] and [[MongoRawStore]] serve the
+  * file ports. [[LifecyclePorts]] installs a second embedding space and [[CheckpointPorts]] reads a continued
+  * annotation decision. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]. No configuration selects this storage.
   *
   * '''One state.''' Every operation of a port is made of units of `store`. A unit that only reads reads one state,
   * whatever commits meanwhile, and waits for no unit that writes, of this process or another. A unit that may write
@@ -56,17 +55,45 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * @param limits the bounds that the storage's units keep; [[Limits.production]] in a process that serves. What a unit
   *   may write by them is no more than a unit of `store` may write by its own limits: other limits are refused here,
   *   `IllegalArgumentException` ([[Limits]])
-  * @param seam a case's place around the named units ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
-final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam) extends StorageUnits
-  with LifecyclePorts with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts {
+  * @param seam a case's place around the units it exercises ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
+final class MongoStorage private[mongodb] (store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam,
+    override private[mongodb] val files: MongoFilePlacement, searchHooks: Option[MongoSearchUnits.Hooks]) extends StorageUnits
+  with LifecyclePorts(seam) with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
+  private[mongodb] def this(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam, files: MongoFilePlacement) =
+    this(store, config, catalog, limits, seam, files, None)
+
+  def this(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam) =
+    this(store, config, catalog, limits, seam, MongoFilePlacement.Native)
+
   require(limits.unit.documents <= store.limits.unitDocuments, s"a unit of this storage may write ${limits.unit.documents} documents, and a unit of its store ${store.limits.unitDocuments}")
   require(limits.unit.indexEntries <= store.limits.unitIndexEntries,
     s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")
+  // Manifest writes debit the native unit directly, so a separate smaller Chronicle bound is not enforceable.
+  if (searchHooks.nonEmpty) require(limits.unit == UnitBounds(store.limits.unitDocuments, store.limits.unitIndexEntries),
+    "joined search requires matching Chronicle and MongoDB runtime unit bounds")
   private def classified[A](work: => A): A = try work catch { case NonFatal(error) => throw Failures.ofStore(error) }
   private[mongodb] def reading[A](work: ReadUnit => A): A = classified(store.read(work))
-  private[mongodb] def writing[A](work: WriteUnit => A): A = classified(store.write(work))
+  @volatile private var provedServingLayout = false
+
+  /** A reservation requires a pristine runtime head and commits through that head. Once a guarded, majority-acknowledged
+    * unit of this handle has seen or installed the serving layout, that database can never become a reservable target.
+    * Keep the proof on this handle only; replacing or restoring a database under a running process is outside the fence. */
+  private def admitted[A](work: => WriteUnit => A): A = classified {
+    val body = work
+    if (provedServingLayout) store.write(body)
+    else {
+      val (answer, serving) = store.write { unit =>
+        MongoTransferJournal.guard(unit)
+        val answer = body(unit)
+        (answer, Layout.held(unit).contains(Layout.Number.toString))
+      }
+      if (serving) provedServingLayout = true
+      answer
+    }
+  }
+  private[mongodb] def writing[A](work: WriteUnit => A): A = admitted(work)
   private[mongodb] def unit[A](name: String)(work: WriteUnit => A): A = {
-    val answer = classified(store.write(seam.unit(name, work)))
+    val answer = admitted(seam.unit(name, work))
     seam.left(name)
     answer
   }
@@ -74,7 +101,7 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
     def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some(MongoStorage.DeadlineState), new TimeoutException(text))
     if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
     val guarded = seam.unit(name, work)
-    val task = new FutureTask[A](() => classified(store.write(guarded)))
+    val task = new FutureTask[A](() => admitted(guarded))
     val thread = new Thread(task, MongoStorage.TryThread)
     thread.setDaemon(true)
     thread.start()
@@ -92,10 +119,58 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
   private[mongodb] def refusing(part: StagedPart): Unit = seam.part(part)
   protected def deployment: Config = config
   protected def executable: IndexProfileCatalog = catalog
-  private[mongodb] def ownersIndexing: Indexing = Indexing(config.indexingPolicy.defaultEnabled, 0L)
+  private[mongodb] def prepareAccounts(): Unit = classified(MongoAccounts.prepareCollections(store))
+  private[mongodb] val accountClock: Clock = Clock.systemUTC()
+  private[mongodb] val accountUnits = new MongoAccountUnits(this, accountClock, () => catalog.preferred.profile)
+  def accounts: AccountUnits = accountUnits
+  private[mongodb] val purgedSources = new PurgedSources(this)
+  private val ownerReindex = new MongoOwnerReindex(this, catalog)
+  def reindex: chronicle.OwnerReindex = ownerReindex
+  val mutations: chronicle.OwnerMutations = new MongoOwnerMutations(this, accountUnits, new OwnerRetry(this, catalog), purgedSources, ownerReindex)
+  private lazy val credentials = new Credentials(accountUnits, config, accountClock)
+
+  private val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
+  private[mongodb] lazy val searchUnits: Option[MongoSearchUnits] = searchHooks.map(hooks =>
+    new MongoSearchUnits(this, accountUnits, chronicle.SearchUnits.profile(catalog.preferred), preferences, hooks))
+  override private[mongodb] def namingSearchUnits: Option[MongoSearchUnits] = searchUnits
+  override private[mongodb] def searchAdmission: Option[MongoSearchAdmission] = searchUnits.map(_.admission)
+  private[mongodb] lazy val embeddingStanding: MongoEmbeddingStanding = {
+    val timing = chronicle.ModelsTiming.production
+    new MongoEmbeddingStanding(this, catalog.preferred, preferences, timing.probeDeadline, timing.readDeadline, MongoStandingRows.production, _ => ())
+  }
+  private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing =
+    IndexingDocuments.read(unit, preferences, owner, within)
+  def capture(identity: Identity): IO[RunAuthority] = IO.blocking {
+    identity.requireBrowser()
+    identity.requireScope(chronicle.api.Scope.Read)
+    reading { view =>
+      accountUnits.joinReading(view) { joined =>
+        val current = credentials.current(joined, identity)
+        RunAuthority(current, Epochs.security(view))
+      }
+    }
+  }
+  def verify(authority: RunAuthority): IO[Identity] = capture(authority.identity).map { current =>
+    Check(current.revision == authority.revision, "authorization-changed", "access changed; run data is no longer available")
+    current.identity
+  }
+  private[mongodb] def uploadTarget(unit: ReadUnit, owner: String): chronicle.OwnerTarget = {
+    val target = Targets.get(unit, owner).getOrElse(throw chronicle.DomainError("internal", "missing owner target profile"))
+    if (Registry.get(unit, target.profile).isEmpty || (!catalog.knownProfiles(target.profile) && ownerIndexing(unit, owner, None).allowed))
+      throw chronicle.DomainError("unavailable", "owner target profile is not available")
+    target
+  }
+  private[mongodb] def uploadPartChecked(): Unit = seam.uploadPartChecked()
+  def uploads(config: Config, policy: UploadPolicy): UploadStore = new MongoUploads(this, config, policy)
+  def raws(windowBytes: Int): RawStore = new MongoRawStore(this, files, config.maxRawReadBytes, windowBytes)
   def knownProfiles: Set[String] = catalog.knownProfiles
 }
 object MongoStorage {
+  /** Dark assembly on an already prepared runtime and retrieval layout. Opens no units and installs nothing. */
+  private[mongodb] def withSearchUnits(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam,
+      hooks: MongoSearchUnits.Hooks, files: MongoFilePlacement): MongoStorage =
+    new MongoStorage(store, config, catalog, limits, seam, files, Some(hooks))
+
   /** The state of a storage failure that the deadline of a try raised ([[StorageUnits.within]]). */
   val DeadlineState = "deadline"
   /** The name of the thread that the unit of a try with a deadline runs on. */

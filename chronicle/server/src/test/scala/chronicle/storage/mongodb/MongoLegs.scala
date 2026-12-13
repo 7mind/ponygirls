@@ -16,7 +16,7 @@ import chronicle.*
 // whose first cases need no part.
 //
 // The other contracts have no leg here, as on ClickHouse: their cases wait for a part that is not built on MongoDB
-// (accounts, uploads, the raw files, the archive index, a second embedding space, the removal of embedding parts), or
+// (uploads, the raw files, the archive index, a second embedding space, the removal of embedding parts), or
 // name no part and need one of those.
 
 final class AccessEpochsMongoTest extends AccessEpochsContract(MongoAdapter)

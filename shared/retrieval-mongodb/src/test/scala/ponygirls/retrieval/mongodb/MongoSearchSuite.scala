@@ -3,12 +3,13 @@ package ponygirls.retrieval.mongodb
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.Base64
+import ponygirls.auth.{IndexingChoice, IndexingPolicy}
 import ponygirls.mongodb.{ServerSuite, TestDatabase}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{Claiming, ControlledFixtures, IndexUnderTest}
 import scala.util.Random
 
-/** The search rules of this store, against the owned server: its words (`words-v1`) and its ranking, held against the
+/** The search rules of this store, against the owned server: the shared word rule and its ranking, held against the
   * in-memory index, which fuses by `Fusion.rank`, on the corpora the ClickHouse index is held on; and its own order
   * of equal candidates. Each case has a database of its own. */
 final class MongoSearchSuite extends ServerSuite {
@@ -38,7 +39,7 @@ final class MongoSearchSuite extends ServerSuite {
   private def told(page: RetrievalPage): (List[(String, String, InputChunk, Option[String], Option[String])], Long, CountScope, Option[Int], Long) =
     (page.hits.map(hit => (hit.id, hit.version, hit.chunk, hit.profile, hit.embeddingSpace)), page.total, page.countScope, page.rankingLimit, page.pending)
 
-  database.test("words-v1: every word of the text, folded as letters of any script, no stemming, no syntax; the score is the number of a chunk's words that are words of the text; all of it as the in-memory index has it") { db =>
+  database.test("shared lexical rule: whole words, English stems, phrases, disjunction and negation; exact occurrence credit") { db =>
     val texts = List(
       "plain" -> List("Alpha beta gamma"), "repeated" -> List("alpha ALPHA Alpha beta", "alpha"), "cyrillic" -> List("Привет, МИР! Ёж"), "accented" -> List("ÄRGER über Öl"),
       "running" -> List("running runs runner"), "joined" -> List("alpha-beta_gamma/delta"), "digits" -> List("x1y2 2024 v2"), "quoted" -> List("\"alpha beta\" or -gamma"),
@@ -53,18 +54,122 @@ final class MongoSearchSuite extends ServerSuite {
         val page = index.search(query(RetrievalMode.Lexical).copy(text = text))
         (page.hits.map(hit => (hit.id, hit.chunk, hit.score)), page.total)
       }
+      pair.each { index =>
+        def ids(text: String): List[(String, Double)] = found(index, text)._1.map(hit => (hit._1, hit._3))
+        assertEquals(ids("ALPHA"), List("repeated" -> 3.0, "best" -> 2.0, "joined" -> 1.0, "nul" -> 1.0, "plain" -> 1.0, "quoted" -> 1.0))
+        assertEquals(found(index, "alpha")._1.collectFirst { case ("best", chunk, _) => chunk.id }, Some("c1"), "of equal chunks the first of the source")
+        assertEquals(ids("привет МИР"), List("cyrillic" -> 2.0))
+        assertEquals(ids("run"), List("running" -> 2.0))
+        assertEquals(ids("\"alpha beta\""), List("repeated" -> 4.0, "best" -> 3.0, "joined" -> 2.0, "nul" -> 2.0, "plain" -> 2.0, "quoted" -> 2.0))
+        assertEquals(ids("alpha or gamma"), List("repeated" -> 3.0, "best" -> 2.0, "joined" -> 1.0, "nul" -> 1.0, "plain" -> 1.0, "quoted" -> 1.0))
+        assertEquals(ids("-gamma"), List("cyrillic", "accented", "best", "greek", "digits", "nul", "repeated", "running", "wordless").map(_ -> 0.0))
+        assertEquals(ids("or"), Nil)
+        assertEquals(ids("alphabeta"), Nil)
+        assertEquals(ids("!!!"), Nil)
+        assertEquals(ids("").map(_._2).distinct, List(0.0))
+        assertEquals(ids("").size, texts.size)
+        assertEquals(intercept[RetrievalError](index.search(query(RetrievalMode.Lexical).copy(text = "alpha\u0000beta"))).code, "invalid")
+      }
       asked.foreach(text => assertEquals(found(pair.mongo, text), found(pair.memory, text), text))
-      // The rule itself, stated once beside the comparison.
-      def ids(text: String): List[(String, Double)] = found(pair.mongo, text)._1.map(hit => (hit._1, hit._3))
-      assertEquals(ids("ALPHA"), List("repeated" -> 3.0, "best" -> 2.0, "joined" -> 1.0, "nul" -> 1.0, "plain" -> 1.0, "quoted" -> 1.0))
-      assertEquals(found(pair.mongo, "alpha")._1.collectFirst { case ("best", chunk, _) => chunk.id }, Some("c1"), "of equal chunks the first of the source")
-      assertEquals(ids("привет МИР"), List("cyrillic" -> 2.0))
-      assertEquals(ids("run"), Nil)
-      assertEquals(ids("alphabeta"), Nil)
-      assertEquals(ids("!!!"), Nil)
-      assertEquals(ids("").map(_._2).distinct, List(0.0))
-      assertEquals(ids("").size, texts.size)
-      assertEquals(intercept[RetrievalError](pair.mongo.search(query(RetrievalMode.Lexical).copy(text = "alpha\u0000beta"))).code, "invalid")
+    }
+  }
+
+  database.test("a 4,500-byte term is found and negated exactly, including in an all-negative query") { db =>
+    val prefix = "界" * 1499
+    val term = prefix + "界"
+    paired(db, None, CandidatePolicy.candidatesPerLeg) { pair =>
+      pair.each { index =>
+        index.put(source("exact", s"$term $term", Set("reader")))
+        index.put(source("different", prefix + "海", Set("reader")))
+        index.put(source("termless", "...", Set("reader")))
+        def found(text: String): List[(String, Double)] = index.search(query(RetrievalMode.Lexical).copy(text = text)).hits.map(hit => hit.id -> hit.score)
+        assertEquals(found(term), List("exact" -> 2.0))
+        assertEquals(found(prefix), Nil)
+        assertEquals(found(s"-$term"), List("different" -> 0.0, "termless" -> 0.0))
+      }
+    }
+  }
+
+  test("the production lexical search limits are 32,768 inspected candidates and 64 MiB of returned BSON") {
+    assertEquals(SearchLimits.production, SearchLimits(32768, 64L * 1024 * 1024))
+  }
+
+  database.test("search refuses beyond the candidate or read-byte limit instead of paging a partial answer") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "search-bounds"
+    val normal = backend.adapter(namespace, Some(ControlledFixtures.profile), 1, None)
+    val index = new IndexUnderTest(normal.units(backend.store))
+    def bounded(limits: SearchLimits): IndexUnderTest = new IndexUnderTest(
+      new MongoRetrieval(namespace, normal.profile, 1, None, RetrievalLimits.production, limits).units(backend.store))
+    val capped = bounded(SearchLimits.production.copy(candidates = 2))
+    def lexical(text: String): RetrievalQuery = query(RetrievalMode.Lexical).copy(text = text, limit = 1)
+    List("red", "blue").foreach(id => index.put(source(id, id, Set("reader"))))
+    index.put(source("hidden", "red blue", Set("other")))
+    assertEquals(capped.search(lexical("-fox")).total, 2L)
+    index.put(source("third", "green", Set("reader")))
+    assertEquals(capped.search(lexical("red")).total, 1L)
+    def refused(work: => RetrievalPage): Unit = assertEquals(intercept[RetrievalError](work).code, "unavailable")
+    refused(capped.search(lexical("-fox")))
+    refused(capped.search(lexical("")))
+    index.publishAll()
+    val hybrid = query(RetrievalMode.Hybrid).copy(text = "red or blue or green", limit = 1)
+    refused(capped.search(hybrid))
+    assertEquals(capped.search(hybrid.copy(mode = RetrievalMode.Semantic)).hits.size, 1)
+    val body = "alpha " + "!" * 4000
+    index.put(source("body", body, Set("reader")))
+    val byteCapped = bounded(SearchLimits.production.copy(bytes = 2048L))
+    assertEquals(byteCapped.search(lexical("red")).total, 1L)
+    refused(byteCapped.search(lexical("alpha")))
+  }
+
+  database.test("a listing of many chunks of a long-id source budgets compact references and refuses oversized hit payloads") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "long-id"
+    val normal = backend.adapter(namespace, None, CandidatePolicy.candidatesPerLeg, None)
+    val index = new IndexUnderTest(normal.units(backend.store))
+    val byteLimit = 256 * 1024
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, None, CandidatePolicy.candidatesPerLeg, None,
+      RetrievalLimits.production, SearchLimits.production.copy(bytes = byteLimit.toLong)).units(backend.store))
+    val id = "x" * RetrievalChecks.MaxSourceIdBytes
+    val chunks = List.tabulate(1000)(n => InputChunk(s"c$n", "alpha", provenance))
+    val projection = source(id, "", Set("reader")).copy(chunks = chunks)
+    val listing = query(RetrievalMode.Lexical).copy(text = "", limit = 1)
+    index.put(projection)
+    assertEquals(capped.search(listing).hits.map(hit => hit.id -> hit.chunk), List(id -> chunks.head))
+    index.put(projection.copy(version = "v" * byteLimit))
+    assertEquals(intercept[RetrievalError](capped.search(listing)).code, "unavailable")
+    index.put(projection.copy(version = "large-body", chunks = InputChunk("c0", "alpha " + "!" * byteLimit, provenance) :: chunks.tail))
+    assertEquals(capped.search(listing.copy(text = "missing")).hits, Nil)
+    assertEquals(intercept[RetrievalError](capped.search(listing)).code, "unavailable")
+  }
+
+  database.test("delivery reads just the requested ordinal on each page, not another page's requested ordinal") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "hit-pages"
+    val window = CandidatePolicy.candidatesPerLeg
+    backend.adapter(namespace, None, window, None)
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, None, window, None, RetrievalLimits.production,
+      SearchLimits.production.copy(bytes = 4096L)).units(backend.store))
+    val hit = InputChunk("hit", "needle", provenance)
+    val other = InputChunk("other", "!" * 8192, provenance)
+    val a = source("a", "", Set("reader")).copy(chunks = List(hit, other))
+    val b = source("b", "", Set("reader")).copy(chunks = List(other, hit))
+    capped.put(a); capped.put(b)
+    val found = capped.search(query(RetrievalMode.Lexical).copy(text = "needle"))
+    assertEquals((found.total, found.hits.map(result => result.id -> result.chunk)), (2L, List("a" -> hit, "b" -> hit)))
+  }
+
+  database.test("search charges preferences agreeing with the default even when no source is in scope") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
+    val namespace = "preference-budget"
+    backend.adapter(namespace, Some(ControlledFixtures.profile), CandidatePolicy.candidatesPerLeg, Some(policy))
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, Some(ControlledFixtures.profile), CandidatePolicy.candidatesPerLeg,
+      Some(TestPreferences.documents(policy)), RetrievalLimits.production, SearchLimits.production.copy(bytes = 512L)).units(backend.store))
+    List(RetrievalMode.Lexical, RetrievalMode.Hybrid, RetrievalMode.Semantic).foreach(mode => assertEquals(capped.search(query(mode)).total, 0L))
+    (0 until 8).foreach(n => backend.choose(policy, s"owner-$n", IndexingChoice.Enable))
+    List(RetrievalMode.Lexical, RetrievalMode.Hybrid, RetrievalMode.Semantic).foreach { mode =>
+      assertEquals(intercept[RetrievalError](capped.search(query(mode))).code, "unavailable")
     }
   }
 

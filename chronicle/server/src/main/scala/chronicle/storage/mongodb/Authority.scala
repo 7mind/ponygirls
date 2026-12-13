@@ -13,7 +13,7 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   * the claim was handed. So the source stands for the revision, whose document holds the revision's envelope and
   * would travel with every renewal. That the claim itself is of that revision is its binding's own comparison.
   *
-  * @param indexing the owner's indexing as the unit finds it ([[StorageUnits.ownersIndexing]])
+  * @param indexing the owner's indexing as the unit finds it ([[StorageUnits.ownerIndexing]])
   * @param executed whether this deployment executes the claim's profile */
 private[mongodb] final case class Standing(claim: Claim, job: Option[StoredJob], source: Option[StoredSource], user: Option[StoredUser], target: Option[OwnerTarget],
   indexing: Indexing, executed: Boolean, judged: Instant) {
@@ -64,7 +64,7 @@ private[mongodb] object Authority {
 private[mongodb] trait ClaimUnits extends StorageUnits {
   /** The claim's standing in the unit's state ([[Authority.read]]), under every owner's indexing and the profiles
     * this deployment executes. */
-  private[mongodb] def standing(unit: ReadUnit, claim: Claim): Standing = Authority.read(unit, claim, ownersIndexing, executable.knownProfiles)
+  private[mongodb] def standing(unit: ReadUnit, claim: Claim): Standing = Authority.read(unit, claim, ownerIndexing(unit, claim.owner, None), executable.knownProfiles)
   /** The job of a claim that may write the ledger or accepted work: the claim is current and, with `prefix` (the
     * window has committed kept parts), its revision is its source's head; `stale-claim` otherwise. A claim whose
     * attempt this storage did not hand out is `internal`, whatever else it says ([[MongoAttempt.of]]), and so is one

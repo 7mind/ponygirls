@@ -20,7 +20,7 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
     def header(name: String): Option[String]=headers.get(CIString(name)).map(_.head.value)
     def cookie: String=header("Set-Cookie").get.takeWhile(_!=';')
   }
-  private final case class Fixture(config: Config,services: RuntimeServices,client: Client[IO],base: String) {
+  private final case class Fixture(config: Config,services: PostgresTestServices,client: Client[IO],base: String) {
     def post(path: String,headers: List[(String,String)],body: String): IO[Reply] = {
       val request=Request[IO](Method.POST,Uri.unsafeFromString(base+path)).withEntity(body).putHeaders(headers.map { case (k,v) => Header.Raw(CIString(k),v) }*)
       client.run(request).use(r => r.as[String].map(text => Reply(r.status,text,r.headers))).timeout(10.seconds)
@@ -37,8 +37,8 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
     config <- Resource.eval(IO(Fixtures.config().copy(sessionTtlSeconds=ttl,secureCookies=secure,allowedOrigin=if(secure) "https://chronicle.invalid" else "http://127.0.0.1:8448",allowInsecureHttp= !secure)))
     runtimeClient <- EmberClientBuilder.default[IO].build
     services <- {
-      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[Client[IO]].fromValue(runtimeClient) }
-      ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
+      val module=new ModuleDef { include(PostgresTestGraph.module); make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[Client[IO]].fromValue(runtimeClient) }
+      PostgresTestGraph.produce[PostgresTestServices](module).toCats[IO]
     }
     _ <- Resource.eval(IO.blocking { services.database.initialize(); services.database.transaction(c => Sql.exec(c,"DELETE FROM ponygirls_account_sessions")) })
     plane <- services.http.accountPlane

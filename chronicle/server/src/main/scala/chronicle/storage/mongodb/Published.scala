@@ -28,6 +28,8 @@ private[mongodb] object SearchDocs {
   val vectors: Collection = Collection("ch_vectors", Vector.empty)
   /** The field of a document of `ch_vectors` that holds the piece's vector. */
   val Embedding = "v"
+  val Rank = "rank"
+  val HasVector = "hasVector"
   private def owned(key: String, owner: String, source: UUID, generation: UUID, ordinal: Int): List[(String, org.bson.BsonValue)] = List("_id" -> Doc.text(key), SearchEntry.Owner -> Doc.text(owner),
     SearchEntry.Source -> Doc.text(source.toString), SearchEntry.Generation -> Doc.text(generation.toString), SearchEntry.Ordinal -> Doc.int(ordinal))
   /** The document of `ch_words` of the piece at `ordinal` of `generation`, a generation of `source`, whose owner is
@@ -42,9 +44,69 @@ private[mongodb] object SearchDocs {
     * index of the words one for each word, or one where it has none. What `SearchEntry.entries` counts of the
     * document before it is written. */
   def wordEntries(words: Int): Int = 1 + math.max(1, words)
-  val vectorFields: Bson = ContentRows.only(Embedding)
+  val vectorFields: Bson = ContentRows.only(Embedding, Rank)
   /** The vector of a document that holds [[vectorFields]]. */
-  def vector(stored: Stored): Seq[Double] = stored.vector(Embedding).iterator.map(_.toDouble).toVector
+  def vector(stored: Stored): Seq[Double] = PieceDocs.readVector(stored, Embedding).iterator.map(_.toDouble).toVector
+
+  import chronicle.storage.transfer.{Refusal, TransferFailure}
+  import chronicle.storage.transfer.Manifest.*
+  import org.bson.BsonValue
+
+  def floats(bits: VectorBits, width: Int, key: Key): Option[Array[Float]] = bits match {
+    case VectorBits.Absent => None
+    case VectorBits.Present(n, words) =>
+      requireEvidence(n == width && words.size == width, Refusal.InvalidRecord, key)
+      val values = words.iterator.map(java.lang.Float.intBitsToFloat).toArray
+      requireEvidence(values.forall(java.lang.Float.isFinite), Refusal.InvalidRecord, key)
+      Some(values)
+  }
+  def bits(values: Option[Array[Float]], width: Int, key: Key): VectorBits = values.fold[VectorBits](VectorBits.Absent) { array =>
+    requireEvidence(array.length == width && array.forall(java.lang.Float.isFinite), Refusal.InvalidRecord, key)
+    VectorBits.Present(width, array.iterator.map(java.lang.Float.floatToRawIntBits).toVector)
+  }
+  private def requireEvidence(ok: Boolean, code: Refusal, key: Key): Unit =
+    if (!ok) throw TransferFailure(code, Some(key.kind), Some(rangeOf(key)))
+
+  private def rankField(rank: Option[Int]): BsonValue = Doc.optional(rank)(Doc.int)
+  def legacyWord(owner: String, source: UUID, id: PieceId, entry: SearchEntry, rank: Option[Int], vector: Boolean): BsonDocument =
+    word(owner, source, id.origin, id.ordinal, entry).append(Rank, rankField(rank)).append(HasVector, Doc.flag(vector))
+  def legacyVector(owner: String, source: UUID, id: PieceId, values: Array[Float], rank: Option[Int]): BsonDocument =
+    Doc((owned(PieceDocs.key(id.origin, id.ordinal), owner, source, id.origin, id.ordinal) ++
+      List(Embedding -> Doc.vector(values), Rank -> rankField(rank), SearchEntry.Id -> Doc.text(id.id.toString)))*)
+
+  def posting(owner: String, source: UUID, id: PieceId, entry: SearchEntry): PostingEvidence =
+    PostingEvidence.fromWords(owner, source, IndexSubject.Publication(id.origin), id.id.toString,
+      entry.counted.map((term, count) => CountedWord(term, count.toLong)))
+
+  /** The portable digest is over the actual stored rows. There is no digest or word list copied from the wire. */
+  def evidence(owner: String, source: UUID, id: PieceId, width: Int, word: Option[Stored], vector: Option[Stored]): Option[LegacySearch] = {
+    val key = Key(Kind.Piece, Vector(Part.Id(id.origin), Part.Num(id.ordinal), Part.Id(id.id)))
+    def check(ok: Boolean): Unit = requireEvidence(ok, Refusal.InvalidPosting, key)
+    def owns(row: Stored): Unit = check(row.id == PieceDocs.key(id.origin, id.ordinal) && row.text(SearchEntry.Owner) == owner &&
+      row.text(SearchEntry.Source) == source.toString && row.text(SearchEntry.Generation) == id.origin.toString && row.int(SearchEntry.Ordinal) == id.ordinal)
+    def rank(row: Stored): Option[Int] = if (row.document.containsKey(Rank)) row.intOption(Rank) else Some(row.int(SearchEntry.Ordinal))
+    check(word.nonEmpty || vector.isEmpty)
+    word.map { row =>
+      owns(row)
+      check(row.text(SearchEntry.Id) == id.id.toString)
+      val explicit = row.document.containsKey(Rank)
+      check(explicit == row.document.containsKey(HasVector) && vector.nonEmpty == (!explicit || row.flag(HasVector)))
+      val ordinal = rank(row)
+      val embedding = vector.map { v =>
+        owns(v)
+        check(v.document.containsKey(Rank) == explicit && rank(v) == ordinal)
+        if (explicit) check(v.text(SearchEntry.Id) == id.id.toString)
+        PieceDocs.readVector(v, Embedding)
+      }
+      val terms = row.texts(SearchEntry.Words)
+      val counts = row.nested(SearchEntry.Counts)
+      check(terms.distinct.size == terms.size && terms.size == counts.document.size && terms.forall(term => term.nonEmpty && counts.document.containsKey(term)))
+      val actual = terms.map(term => CountedWord(term, counts.int(term).toLong))
+      check(actual.forall(_.count > 0))
+      LegacySearch(ordinal, bits(embedding, width, key), PostingEvidence.fromWords(row.text(SearchEntry.Owner),
+        UUID.fromString(row.text(SearchEntry.Source)), IndexSubject.Publication(UUID.fromString(row.text(SearchEntry.Generation))), row.text(SearchEntry.Id), actual))
+    }
+  }
 }
 
 /** What a unit writes of one piece: the piece's document, the two that make it searchable, and what the three add
@@ -52,7 +114,26 @@ private[mongodb] object SearchDocs {
   * words' document one for each word that differs: `SearchEntry.entries`). A piece of the largest size that the
   * profile admits adds 1 710 entries. */
 private[mongodb] final case class PieceWrite(ordinal: Int, tags: List[String], piece: BsonDocument, words: BsonDocument, vector: BsonDocument, indexEntries: Int)
+    extends PieceWrite.Plan {
+  def wordDocument: Option[BsonDocument] = Some(words)
+  def vectorDocument: Option[BsonDocument] = Some(vector)
+}
 private[mongodb] object PieceWrite {
+  import chronicle.storage.transfer.{Refusal, TransferFailure}
+  import chronicle.storage.transfer.Manifest.*
+
+  sealed trait Plan {
+    def piece: BsonDocument
+    def wordDocument: Option[BsonDocument]
+    def vectorDocument: Option[BsonDocument]
+    def indexEntries: Int
+    def documents: Int = 1 + wordDocument.size + vectorDocument.size
+    def bsonBytes: Long = ContentRows.size(piece) + wordDocument.iterator.map(ContentRows.size).sum + vectorDocument.iterator.map(ContentRows.size).sum
+    def largestDocument: Long = (Iterator.single(piece) ++ wordDocument.iterator ++ vectorDocument.iterator).map(ContentRows.size).max
+  }
+  final class Checked private[PieceWrite](val piece: BsonDocument, val wordDocument: Option[BsonDocument], val vectorDocument: Option[BsonDocument], val indexEntries: Int)
+      extends Plan
+
   val Documents = 3
   def of(owner: String, source: UUID, generation: UUID, piece: ProblemRows.Piece): PieceWrite = {
     val entry = SearchEntry.of(piece.chunk)
@@ -61,12 +142,53 @@ private[mongodb] object PieceWrite {
       SearchDocs.vector(owner, source, generation, piece.ordinal, piece.vector.getOrElse(throw DomainError("internal", "a piece without its vector"))),
       PieceDocs.collection.entries + entry.entries + SearchDocs.vectors.entries)
   }
-  /** The documents of `pieces`, inserted: one statement a collection. The unit has read that none of them is there:
-    * a piece is written above the last point that a recorded part of its generation added. */
-  def insert(unit: WriteUnit, pieces: Seq[PieceWrite]): Unit = {
+  /** The caller resolves the message position against this generation's bound revision and supplies its
+    * registered space's width (not the width of today's deployment). Blocks must have been closed first. */
+  def checked(owner: String, generation: StoredGeneration, width: Int, record: Record.Piece, payload: io.circe.Json,
+    link: Option[Record.PieceLink], messagePosition: Int): Checked = {
+    val key = chronicle.storage.transfer.Manifest.key(record)
+    def demand(ok: Boolean, code: Refusal): Unit = if (!ok) throw TransferFailure(code, Some(key.kind), Some(rangeOf(key)))
+    val id = record.id
+    demand(generation.id == id.origin && generation.published && !generation.retired && id.ordinal >= 0 && messagePosition >= 0 &&
+      width > 0 && width <= ponygirls.retrieval.Vectors.maxDimensions, Refusal.InvalidRecord)
+    demand(PieceDocs.physicalOwns(generation, id.ordinal), Refusal.InvalidDensity)
+    demand(link.forall(l => l.origin == id.origin && l.id == id.id && l.position == id.ordinal && l.passageOrdinal >= 0) &&
+      (link.nonEmpty || !generation.current), Refusal.MissingLink)
+    val chunk = chronicle.api.Chunk.codecJson.decode(chronicle.Wire.ctx, payload).toOption.getOrElse(throw TransferFailure(Refusal.InvalidRecord, Some(key.kind), Some(rangeOf(key))))
+    demand(chunk.id == id.id && chunk.sessionId == generation.source && chunk.spans.size == 1 && java.lang.Double.isFinite(chunk.score), Refusal.InvalidRecord)
+    demand(chunk.spans.forall(PieceDocs.validSpan), Refusal.InvalidBytes)
+    val encoded = chronicle.Wire.encode(chronicle.api.Chunk.codecJson, chunk)
+    demand(encoded == payload, Refusal.InvalidRecord)
+    val normalized = encoded.noSpaces
+    try chronicle.PostgresTransferFrozenBudget.preflight(key.kind, normalized, window = false)
+    catch { case r: TransferFailure if r.range.isEmpty => throw TransferFailure(r.code, Some(key.kind), Some(rangeOf(key))) }
+    val bytes = canonicalJson(encoded)
+    record.payload match {
+      case Value.SemanticJson(expected) => demand(bytes.size <= BlockBytes && expected == encoded, Refusal.InvalidBytes)
+      case Value.Blocked(ValueForm.SemanticJson, ref) => demand(bytes.size > BlockBytes && bytes.size.toLong == ref.length && Digest.hash(bytes) == ref.sha256, Refusal.InvalidBytes)
+      case _ => demand(false, Refusal.InvalidBytes)
+    }
+    val archive = SearchDocs.floats(record.vector, width, key)
+    val legacy = record.legacySearch.map { evidence =>
+      val terms = SearchEntry.of(chunk)
+      demand(SearchDocs.posting(owner, generation.source, id, terms) == evidence.postings, Refusal.InvalidPosting)
+      val vector = SearchDocs.floats(evidence.vector, width, key)
+      (SearchDocs.legacyWord(owner, generation.source, id, terms, evidence.rank, vector.nonEmpty),
+        vector.map(SearchDocs.legacyVector(owner, generation.source, id, _, evidence.rank)), terms.entries)
+    }
+    val doc = PieceDocs.document(id, chunk, link.map(_.passageOrdinal), messagePosition, archive)
+    val result = new Checked(doc, legacy.map(_._1), legacy.flatMap(_._2), PieceDocs.collection.entries + legacy.fold(0)(_._3) +
+      legacy.flatMap(_._2).size * SearchDocs.vectors.entries)
+    demand(result.largestDocument <= ponygirls.mongodb.MongoStore.DocumentBytes && result.bsonBytes <= Bounds.Production.bytes &&
+      result.indexEntries <= ponygirls.mongodb.MongoStore.UnitIndexEntries, Refusal.Limit)
+    result
+  }
+
+  /** The documents of `pieces`, inserted: one statement per nonempty collection. */
+  def insert(unit: WriteUnit, pieces: Seq[Plan]): Unit = {
     PieceDocs.collection.in(unit).insertAll(pieces.map(_.piece))
-    SearchDocs.words.in(unit).insertAll(pieces.map(_.words))
-    SearchDocs.vectors.in(unit).insertAll(pieces.map(_.vector))
+    SearchDocs.words.in(unit).insertAll(pieces.flatMap(_.wordDocument))
+    SearchDocs.vectors.in(unit).insertAll(pieces.flatMap(_.vectorDocument))
   }
 }
 
@@ -92,17 +214,29 @@ private[mongodb] object TagCounts {
   def change(added: Iterable[List[String]], taken: Iterable[List[String]]): Map[String, Long] =
     (counted(added).toVector ++ counted(taken).toVector.map((tag, count) => tag -> -count)).groupMapReduce(_._1)(_._2)(_ + _).filter(_._2 != 0L)
 
-  /** One of the two collections: its declaration and the field that holds a count. */
-  final case class Counted(collection: Collection, field: String) {
+  /** One of the two collections: a lineage count is positive; a retained delta can be signed or zero. */
+  final case class Counted(collection: Collection, field: String, signed: Boolean) {
     def key(of: UUID, tag: String): String = Keys.of(Keys.id(of), Keys.text(digest(tag)))
-    def document(of: UUID, tag: String, count: Long): BsonDocument = Doc("_id" -> Doc.text(key(of, tag)), Tag -> Doc.text(tag), field -> Doc.long(count))
-    private def read(document: BsonDocument): (String, Long) = { val stored = Stored(collection.name, document); stored.text(Tag) -> stored.long(field) }
+    def document(of: UUID, tag: String, count: Long): BsonDocument = {
+      require(signed || count > 0L, "a lineage tag count is positive")
+      require(valid(tag), "a tag is Unicode text")
+      Doc("_id" -> Doc.text(key(of, tag)), Tag -> Doc.text(tag), field -> Doc.long(count))
+    }
+    def checked(of: UUID, document: BsonDocument): (String, Long) = {
+      val stored = Stored(collection.name, document)
+      val tag = stored.text(Tag)
+      val count = stored.long(field)
+      if (!valid(tag)) PublicationRows.broken(collection, Tag)
+      if (stored.id != key(of, tag)) PublicationRows.broken(collection, "_id")
+      if (!signed && count <= 0L) PublicationRows.broken(collection, field)
+      tag -> count
+    }
     /** Every tag under `of` with its count, at most `limit` of them, in the order of their keys. */
     def under(unit: ReadUnit, of: UUID, limit: Int): Vector[(String, Long)] =
-      collection.in(unit).all(Query(Keys.under(Keys.id(of))).sorted(ContentRows.ascending).limited(limit)).map(read)
+      collection.in(unit).all(Query(Keys.under(Keys.id(of))).sorted(ContentRows.ascending).limited(limit)).map(checked(of, _))
     /** The counts under `of` of those of `tags` that have one: by their keys, [[KeysAsked]] a statement. */
     def of(unit: ReadUnit, of: UUID, tags: Iterable[String]): Map[String, Long] =
-      tags.toVector.distinct.map(key(of, _)).grouped(KeysAsked).flatMap(keys => collection.in(unit).all(Query(Filters.in("_id", keys.asJava))).map(read)).toMap
+      tags.toVector.distinct.map(key(of, _)).grouped(KeysAsked).flatMap(keys => collection.in(unit).all(Query(Filters.in("_id", keys.asJava))).map(checked(of, _))).toMap
     /** What changing the counts under `of` by `by` writes, decided of the unit's state before the unit's first
       * write: `by` names each tag whose count changes, and by how much. */
     def changing(unit: ReadUnit, of: UUID, by: Map[String, Long]): TagWrites = {
@@ -110,8 +244,9 @@ private[mongodb] object TagCounts {
       TagWrites(this, of, moved, this.of(unit, of, moved.keys))
     }
   }
-  val deltas: Counted = Counted(Collection("ch_tag_deltas", Vector.empty), "d")
-  val counts: Counted = Counted(Collection("ch_tag_counts", Vector.empty), "n")
+  def valid(tag: String): Boolean = !tag.codePoints().anyMatch(cp => cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE)
+  val deltas: Counted = Counted(Collection("ch_tag_deltas", Vector.empty), "d", signed = true)
+  val counts: Counted = Counted(Collection("ch_tag_counts", Vector.empty), "n", signed = false)
 
   /** A change of the counts under `of`, as a unit is about to write it: `by`, the tags whose counts change with the
     * amounts, none of them 0, and `held`, the counts that those tags have in the unit's state. A tag is written by
@@ -230,13 +365,37 @@ private[mongodb] object Published {
     PublishedScope(generation.source, claim.owner, generation.id, generation.lineage, generation.profile, generation.revision, version, generation.current, generation.retired,
       Revisions.described(claim.snapshot), described.startedAt.flatMap(SearchPolicy.microsecond), described.project, described.gitBranch, runs(holds.piece, generation.pieces), own, others)
   }
+  /** A flat compatibility scope binds the exact generated set to its own revision, not the current head
+    * envelope. An exact empty set wins over the own-origin inverse just like a nonempty one. */
+  def ofFlat(owner: String, document: BsonDocument, revision: DescribedRevision, derived: => Set[String], limits: PublicationLimits): PublishedScope = {
+    import chronicle.storage.transfer.{Manifest, Refusal, TransferFailure}
+    import Manifest.{Kind, Key, Part, rangeOf}
+    val gen = GenerationDocs.generation(document)
+    val kind = Kind.PublicationTag
+    def fail(code: Refusal): Nothing = throw TransferFailure(code, Some(kind), Some(rangeOf(Key(kind, Vector(Part.Id(gen.id))))))
+    if (!gen.flat || gen.lineageId.nonEmpty || gen.retired || revision.source != gen.source || revision.revision != gen.revision) fail(Refusal.InvalidRecord)
+    val request = revision.request
+    val description = request.metadata
+    val exact = GenerationDocs.publicationTags(document)
+    val generated = if (exact.isDefined) exact.get else {
+      val tags = derived
+      if (tags.size > GenerationDocs.PublicationTagRows) fail(Refusal.Limit)
+      if (!tags.forall(TagCounts.valid)) fail(Refusal.InvalidRecord)
+      tags
+    }
+    val (own, others) = tagged(generated, description.tags)
+    val scope = PublishedScope(gen.source, owner, gen.id, gen.id, gen.profile, gen.revision, 0, gen.current, retired = false,
+      Revisions.described(request), description.startedAt.flatMap(SearchPolicy.microsecond), description.project, description.gitBranch, runs(gen.holds.piece, gen.pieces), own, others)
+    if (tagBytes(scope) > limits.tagBytes || ContentRows.size(Published.document(scope)) > ponygirls.mongodb.MongoStore.DocumentBytes) fail(Refusal.Limit)
+    scope
+  }
   /** What the three arrays of tags of `scope` measure in its document, in bytes. */
   def tagBytes(scope: PublishedScope): Long = ContentRows.size(Doc(tags(scope)*))
   /** The marks of a published generation written again, `generation` as it is to be: on its own document and,
     * where it is what its source has published, on the scope document's two flags, in one unit. The one place that
     * changes them: an explicit rebuild's publication would retire the source's earlier generations through it. */
   def relabel(unit: WriteUnit, generation: StoredGeneration): Unit = {
-    GenerationDocs.mark(unit, generation.id, generation.format, generation.retired)
+    GenerationDocs.mark(unit, generation.id, generation.formatLabel, generation.retired)
     if (get(unit, generation.source).exists(_.generation == generation.id)) {
       collection.in(unit).update(Filters.eq("_id", generation.source.toString), Doc("$set" -> Doc(Field.Current -> Doc.flag(generation.current), Field.Retired -> Doc.flag(generation.retired))))
       ()

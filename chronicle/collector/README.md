@@ -303,7 +303,7 @@ A session that cannot be uploaded as it is gets its own code. `--status` names t
 | `upload-content-mismatch` | (`parts`) a replacement's content differed from its declaration at commit (a collector bug or a file that keeps changing); stopped |
 | `source-prefix-changed` | (`parts`) not a failure: the file no longer begins with the bytes of its acknowledged head (an in-place edit, a rewrite); pass 1 read the whole file and the change is uploaded as a replacement. Shown in the scan that found it |
 
-The first three are quarantine diagnostics, recomputed every scan; a file over `maxMessages` or `maxPayloadBytes` is therefore read again every scan. A `server-payload-too-large` upload is stopped after one attempt, is not retried automatically and blocks its source until `--retry` or `--drop`, like other stopped uploads. Other 4xx responses remain `protocol-rejected`. `record-over-limit`, `admission-evidence-limit` and `invalid-identifier-unicode` are not recomputed every scan where noted: see their sections.
+The first three are quarantine diagnostics, recomputed every scan; a file over `maxMessages` or `maxPayloadBytes` is therefore read again every scan. A `server-payload-too-large` upload is stopped after one attempt, is not retried automatically and blocks its source until `--retry` or `--drop`, like other stopped uploads. Other 4xx responses remain `protocol-rejected`. A server `invalid` refusal, including a revision metadata field over 8,192 UTF-8 bytes, stops a `whole` ingest or a `parts` upload open as `protocol-rejected`; neither retries automatically. `record-over-limit`, `admission-evidence-limit` and `invalid-identifier-unicode` are not recomputed every scan where noted: see their sections.
 
 ## Part uploads
 

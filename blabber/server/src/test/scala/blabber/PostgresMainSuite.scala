@@ -25,6 +25,7 @@ final class PostgresMainSuite extends munit.FunSuite {
   /** The bound of a case of this lane, as every suite on PostgreSQL has it (owner decision Q297): the case as a whole,
     * its two child JVMs included. Each wait of the case ends when that bound has passed since the case began. */
   override val munitTimeout = ChatSuite.Bound
+  private val LexicalDone = "blabber lexical rebuild: no chunks to rebuild"
   private val Serving = MainChild.KnownJvmNotices ++ MainChild.BoundListenerNotices
   private val temp = new blabber.support.TempPaths
   override def afterEach(context: AfterEach): Unit = try temp.release() finally super.afterEach(context)
@@ -59,13 +60,13 @@ final class PostgresMainSuite extends munit.FunSuite {
       // A start that asked the section would connect here and, unanswered, end within the section's own second.
       val path = configuration(dir, Json.obj("url" -> Json.fromString(s"http://127.0.0.1:${listener.getLocalPort}"), "database" -> Json.fromString("blabber_synthetic"),
         "user" -> Json.fromString("synthetic"), "startWaitMs" -> Json.fromInt(1000)))
-      assertEquals(MainChild.run(dir, left, "migrate", path), (0, Nil, ""))
+      assertEquals(MainChild.run(dir, left, "migrate", path), (0, Nil, LexicalDone + "\n"))
       val server = MainChild.start(dir, "serve", path)
       try {
         while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
         assert(server.alive && server.output.linesIterator.contains("blabber: ready"), "the server did not come to its ready line: " + server.errors.mkString(" | "))
         server.terminate()
-        assertEquals((server.exited(left), server.errors(Serving), server.output.linesIterator.toList), (Some(0), Nil, List("blabber: ready")))
+        assertEquals((server.exited(left), server.errors(Serving), server.output.linesIterator.toList), (Some(0), Nil, List(LexicalDone,"blabber: ready")))
       } finally server.close()
       intercept[java.net.SocketTimeoutException](listener.accept())
     }
@@ -92,11 +93,11 @@ final class PostgresMainSuite extends munit.FunSuite {
       (1, List("blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: retrieval.embedding.manifestUrl\""), ""))
     val path = embedding(dir, freePort(), ManifestServer.reporting(operationUrl, manifestUrl, credential(dir)))
     assertEquals(MainChild.run(dir, left, "check-config", path), (0, Nil, ""))
-    assertEquals(MainChild.run(dir, left, "migrate", path), (0, Nil, ""))
+    assertEquals(MainChild.run(dir, left, "migrate", path), (0, Nil, LexicalDone + "\n"))
     // The HTTP client of the embedding service logs through SLF4J, whose notices are the JVM's (`Serving`).
     val refused = MainChild.start(dir, "serve", path)
     try assertEquals((refused.exited(left), refused.errors(Serving), refused.output), (Some(1), List("blabber failure stage=manifest code=model-identity-unknown " +
-      "error=RetrievalError message=\"the embedding service did not report its manifest (model-transport) and none is saved\""), ""))
+      "error=RetrievalError message=\"the embedding service did not report its manifest (model-transport) and none is saved\""), LexicalDone + "\n"))
     finally refused.close()
   }
 
@@ -149,7 +150,7 @@ final class PostgresMainSuite extends munit.FunSuite {
         ready(first, deadline)
         embedded(port, deadline)
         first.terminate()
-        assertEquals((first.exited(left), first.errors(Serving), said(first)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready")))
+        assertEquals((first.exited(left), first.errors(Serving), said(first)), (Some(0), Nil, List(LexicalDone,"blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready")))
       } finally first.close()
       val sent = service.received(ManifestServer.DocumentPrefix).unsafeRunSync()
       assertEquals(sent, Vector(Body))
@@ -158,7 +159,7 @@ final class PostgresMainSuite extends munit.FunSuite {
         ready(second, deadline)
         assertEquals(found(port), (200, List(Body), 0L))
         second.terminate()
-        assertEquals((second.exited(left), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: " + ManifestEvent.Kept(manifest.id).line, "blabber: ready")))
+        assertEquals((second.exited(left), second.errors(Serving), said(second)), (Some(0), Nil, List(LexicalDone,"blabber: " + ManifestEvent.Kept(manifest.id).line, "blabber: ready")))
         assertEquals(service.received(ManifestServer.DocumentPrefix).unsafeRunSync(), sent)
       } finally second.close()
     } finally release.unsafeRunSync()
@@ -196,7 +197,7 @@ final class PostgresMainSuite extends munit.FunSuite {
         val paths = List("/api/models/v1", "/api/models/v1/history/1h")
         assertEquals((paths.map(refused(port, _, None)).distinct, paths.map(refused(port, _, Some(token))).distinct), (List((401, "unauthorized")), List((403, "forbidden"))))
         server.terminate()
-        assertEquals((server.exited(left), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready")))
+        assertEquals((server.exited(left), server.errors(Serving), said(server)), (Some(0), Nil, List(LexicalDone,"blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready")))
       } finally server.close()
       val (writers, sums) = readings()
       // The message's body is one chunk, sent once; the searches are as many as the case asked until the message was found.
@@ -238,7 +239,7 @@ final class PostgresMainSuite extends munit.FunSuite {
         val lexical = search(port, api.SearchMode.Lexical)
         assertEquals((lexical._1, Wire.decode(api.SearchResult.codecJson, lexical._2).hits.map(_.message.body)), (200, List(Body)))
         server.terminate()
-        assertEquals((server.exited(left), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready", changed)))
+        assertEquals((server.exited(left), server.errors(Serving), said(server)), (Some(0), Nil, List(LexicalDone,"blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready", changed)))
       } finally server.close()
     } finally release.unsafeRunSync()
   }

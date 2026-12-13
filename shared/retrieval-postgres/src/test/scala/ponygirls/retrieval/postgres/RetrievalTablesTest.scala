@@ -1,0 +1,83 @@
+package ponygirls.retrieval.postgres
+
+import java.sql.Connection
+import java.util.UUID
+import ponygirls.retrieval.RetrievalChecks
+import scala.util.Using
+
+final class RetrievalTablesTest extends munit.FunSuite {
+  test("offline layout follows the exact checksummed current or preceding migration ledger") {
+    import RetrievalTables.TransferLayout.*
+    val schema = "retrieval_transfer_" + UUID.randomUUID().toString.replace("-", "")
+    PostgresBackend.tx { c =>
+      val current = Schema.migrations
+      val predecessor = current.init
+      val (version, ddl) = predecessor.last
+      def install(migrations: List[(Int, String)]): Unit = {
+        Jdbc.exec(c, s"SET LOCAL search_path TO $schema,public")
+        migrations.foreach { (v, sql) =>
+          Using.resource(c.createStatement())(_.execute(sql))
+          Jdbc.exec(c, "INSERT INTO pony_retrieval_migrations(version,digest) VALUES(?,?)", v, RetrievalChecks.hash(sql))
+        }
+        Jdbc.exec(c, s"SET LOCAL search_path TO $schema")
+      }
+      Jdbc.exec(c, "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+      Jdbc.exec(c, s"CREATE SCHEMA $schema")
+      Jdbc.exec(c, s"SET LOCAL search_path TO $schema")
+      assertEquals(RetrievalTables.transferLayout(c), Uninstalled)
+      Jdbc.exec(c, "CREATE TABLE pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
+      install(predecessor.init)
+      assertEquals(RetrievalTables.transferLayout(c), Unsupported)
+      install(List(predecessor.last))
+      val inventory = RetrievalTables.transferLayout(c) match {
+        case Installed(found) => found
+        case other => fail(s"complete predecessor is not exportable: $other")
+      }
+      val catalog = Jdbc.rows(c, """SELECT relname,relkind FROM pg_catalog.pg_class WHERE relnamespace=current_schema()::regnamespace
+        AND relkind IN ('r','p','v')""")(r => r.getString(1) -> r.getString(2))
+      assertEquals(inventory.tables, catalog.collect { case (name, "r" | "p") => name }.toSet)
+      assertEquals(inventory.views, catalog.collect { case (name, "v") => name }.toSet)
+      Jdbc.exec(c, "CREATE VIEW " + ManifestAnn.Entries + " AS SELECT 1")
+      assertEquals(RetrievalTables.transferLayout(c), Unsupported)
+      Jdbc.exec(c, "DROP VIEW " + ManifestAnn.Entries)
+      Jdbc.exec(c, "UPDATE pony_retrieval_migrations SET digest='foreign' WHERE version=?", version)
+      assertEquals(RetrievalTables.transferLayout(c), Unsupported)
+      Jdbc.exec(c, "UPDATE pony_retrieval_migrations SET digest=? WHERE version=?", RetrievalChecks.hash(ddl), version)
+      val wholeVersions = c.setSavepoint()
+      Jdbc.exec(c, "ALTER TABLE pony_retrieval_migrations ALTER COLUMN version TYPE numeric")
+      Jdbc.exec(c, "UPDATE pony_retrieval_migrations SET version=version+0.5 WHERE version=?", version)
+      assertEquals(RetrievalTables.transferLayout(c), Unsupported)
+      c.rollback(wholeVersions)
+      install(current.drop(predecessor.size))
+      assert(RetrievalTables.transferLayout(c).isInstanceOf[Installed])
+      Jdbc.exec(c, "INSERT INTO pony_retrieval_migrations(version,digest) VALUES(?,?)", current.last._1 + 1, "foreign")
+      assertEquals(RetrievalTables.transferLayout(c), Unsupported)
+      Jdbc.exec(c, "DELETE FROM pony_retrieval_migrations WHERE version>?", current.last._1)
+      Jdbc.exec(c, "ALTER TABLE " + ManifestAnn.Entries + " RENAME TO hidden_ann_entries")
+      assertEquals(RetrievalTables.transferLayout(c), Unsupported)
+      Jdbc.exec(c, s"DROP SCHEMA $schema CASCADE")
+    }
+  }
+
+  test("the inventory is exactly the tables and views that retrieval migrations create on the service's search path") {
+    val schema = "retrieval_inventory_" + UUID.randomUUID().toString.replace("-", "")
+    def relations(c: Connection): Set[(String, String, String)] = Jdbc.rows(c, """SELECT n.nspname, r.relname,
+      CASE WHEN r.relkind='p' THEN 'r' ELSE r.relkind END
+      FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace
+      WHERE r.relkind IN ('r','p','f','v','m') AND n.nspname <> 'information_schema' AND left(n.nspname,3) <> 'pg_'""") { r =>
+      (r.getString(1), r.getString(2), r.getString(3))
+    }.toSet
+
+    PostgresBackend.tx { c =>
+      Jdbc.exec(c, "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+      Jdbc.exec(c, s"CREATE SCHEMA $schema")
+      Jdbc.exec(c, s"SET LOCAL search_path TO $schema,public")
+      val before = relations(c)
+      PostgresRetrieval.migrate(c)
+      assertEquals(relations(c) -- before,
+        RetrievalTables.tables.map(name => (schema, name, "r")) ++ RetrievalTables.views.map(name => (schema, name, "v")))
+      assertEquals(RetrievalTables.visible(c), RetrievalTables.names)
+      Jdbc.exec(c, s"DROP SCHEMA $schema CASCADE")
+    }
+  }
+}

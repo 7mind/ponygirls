@@ -5,15 +5,15 @@ import blabber.domain.*
 import blabber.http.LiveCommits
 import blabber.retrieval.{MessageIndexer, PartBounds, ProjectionPolicy}
 import blabber.auth.Standing
-import blabber.storage.{ChatReads, ChatStore, ChatTransaction, MemoryBlabberStorage, PostgresBlabberStorage, PostgresChatStore, RoomSummary}
+import blabber.storage.{BlabberStorage, ChatReads, ChatStore, ChatTransaction, MemoryBlabberStorage, MemorySearchRestart, PostgresBlabberStorage, PostgresChatStore, RoomSummary}
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 import java.nio.file.Path
 import java.time.{Duration, Instant}
 import java.util.concurrent.atomic.AtomicLong
 import ponygirls.auth.IndexingPolicy
-import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, RetrievalMode, RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
+import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, EmbeddingSpace, RetrievalMode, RetrievalStore}
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables, RetrievalTransactions}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -148,11 +148,16 @@ trait StoreAdapter {
   /** How long one case on this leg may run (owner decision Q297): [[ChatSuite.Bound]] unless the leg states another
     * with its cost. */
   def bound: FiniteDuration = ChatSuite.Bound
+  /** The bound of a single case where this leg declares one, by the contract's name of the case, with its cost beside
+    * it (owner decisions Q327 and Q604); every other case of the leg has [[bound]]. */
+  def bounds: Map[String, FiniteDuration] = Map.empty
   /** A store whose index follows `indexing` with no account's preference set: every account's messages found when its
     * default is on, none when it is off. */
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore]
   /** The example configuration's policy: every account's messages found. */
   def store: Resource[IO, ChatStore] = store(IndexingPolicy.defaults)
+  /** A lexical start and the next open over the same data, with a new indexing policy and an embedding profile. */
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])]
   /** For a case that puts a test store of its own on the adapter's (`inside`: one that fails where the case says):
     * the store the case's service or pulls get, and that test store. Where the adapter's store is itself a store
     * around another, `inside` goes under it, so that what it does meets the units the outer store makes. */
@@ -166,8 +171,10 @@ object MemoryAdapter extends StoreAdapter {
   val label = "memory"
   /** The in-memory composition of a test without an account system: its chat store judges nobody. */
   def storage(indexing: IndexingPolicy): MemoryBlabberStorage =
-    new MemoryBlabberStorage(java.time.Clock.systemUTC(), _ => indexing.defaultEnabled, NoAccounts)
+    MemoryBlabberStorage.indexing(java.time.Clock.systemUTC(), _ => indexing.defaultEnabled, NoAccounts)
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = Resource.eval(IO(storage(indexing).chat))
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    MemorySearchRestart.open(from, to, space)
 }
 /** The production adapter on an owned synthetic database. Without the environment of `blabber/scripts/test-postgres.sh`
   * its cases fail: they never skip. */
@@ -206,16 +213,17 @@ object PostgresAdapter extends StoreAdapter {
         // The shared account tables: sessions, tokens, the declared directory, imperative accounts, the preferences.
         statement.execute("""TRUNCATE ponygirls_imperative_users, ponygirls_imperative_enrollments, ponygirls_account_users, ponygirls_account_sessions,
           ponygirls_account_tokens, ponygirls_indexing_preferences""")
-        // Every table of the library but its migration ledger, from the catalogue: a table a later migration adds too.
-        val tables = statement.executeQuery("""SELECT string_agg(quote_ident(c.relname), ',') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-          WHERE n.nspname=current_schema() AND c.relkind='r' AND c.relname LIKE 'pony\_retrieval\_%' AND c.relname<>'pony_retrieval_migrations'""")
-        tables.next()
-        val names = tables.getString(1)
-        tables.close()
-        statement.execute("TRUNCATE " + names)
+        // Views have no rows of their own; the adapter's migration ledger stays intact.
+        val tables = RetrievalTables.tables - "pony_retrieval_migrations"
+        statement.execute("TRUNCATE " + tables.toVector.sorted.mkString(","))
       } finally statement.close()
       ()
     })
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    database(config).map { db =>
+      val next = PostgresBlabberStorage.index(Fixtures.Projection, Some(space), to)
+      (storage(db, PostgresBlabberStorage.index(Fixtures.Projection, None, from)), registered(next)(db).as(storage(db, next)))
+    }
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] =
     database(config).map(chatStore(_, PostgresBlabberStorage.index(Fixtures.Projection, None, indexing)))
 }

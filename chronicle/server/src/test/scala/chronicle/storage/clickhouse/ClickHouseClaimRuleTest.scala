@@ -18,7 +18,7 @@ final class ClickHouseClaimRuleTest extends munit.FunSuite with ClickHouseConten
     * of 0369f8f9e, at a 1-minute load of 41 at the lane's start. */
   override val munitTimeout: Duration = ClickHouseAdapter.LegBound
   private val lease = 300
-  private val lanes = Vector(ClaimLane.of(0, 1), ClaimLane.of(1, 1), ClaimLane.of(2, 1), ClaimLane.of(3, 1))
+  private val lanes = Vector(ClaimLane.of(0, 1, 1), ClaimLane.of(1, 1, 1), ClaimLane.of(2, 1, 1), ClaimLane.of(3, 1, 1))
   private val owners = List("a", "b", "c")
 
   /** A queue of every kind of row the rule tells apart, for three owners, `b` in a target epoch of its own. */

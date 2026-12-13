@@ -1,5 +1,5 @@
 import { JournalTail, type JournalSource } from "@ponygirls/pi-settings";
-import { currentActivity, isOpen, type InboxItem, type ItemStatus } from "./store.ts";
+import { currentActivity, isOpen, type DecisionItem, type InboxItem, type ItemStatus } from "./store.ts";
 import { currentSessionFirst } from "./order.ts";
 
 export const INDEX_ROW_LIMIT = 5;
@@ -20,8 +20,11 @@ export const LEGACY_INDEX_TYPE = "decisions-context";
 
 /** The session entry that records what the first request to carry a notice sent in its place. */
 export const OUTCOME_TYPE = "inbox-notice-outcome";
+// Earlier extensions reject A ids in the decision receipt format. They ignore these two journal types.
+export const ANSWER_NOTICE_TYPE = "inbox-answer-follow-up";
+export const ANSWER_OUTCOME_TYPE = "inbox-answer-follow-up-outcome";
 
-export const isNoticeType = (customType: unknown): boolean => customType === NOTICE_TYPE || customType === LEGACY_NOTICE_TYPE;
+export const isNoticeType = (customType: unknown): boolean => customType === NOTICE_TYPE || customType === LEGACY_NOTICE_TYPE || customType === ANSWER_NOTICE_TYPE;
 export const isIndexType = (customType: unknown): boolean => customType === INDEX_TYPE || customType === LEGACY_INDEX_TYPE;
 
 export interface ItemVersion {
@@ -92,11 +95,14 @@ function object(value: unknown): Record<string, unknown> | null {
 
 const QUESTION_STATUSES: readonly unknown[] = ["pending", "blocked", "answered", "dismissed"];
 const ACTION_STATUSES: readonly unknown[] = ["pending", "blocked", "done", "dismissed"];
+const ANSWER_STATUSES: readonly unknown[] = ["asked", "unread", "viewed"];
+const ANSWER_ID = /^A[1-9]\d*$/;
 
 export function itemVersion(value: unknown): ItemVersion | null {
   const row = object(value);
   if (row === null || typeof row.id !== "string" || typeof row.revision !== "number" || !Number.isSafeInteger(row.revision) || row.revision < 1) return null;
-  const statuses = /^Q[1-9]\d*$/.test(row.id) ? QUESTION_STATUSES : /^OA[1-9]\d*$/.test(row.id) ? ACTION_STATUSES : null;
+  const statuses = /^Q[1-9]\d*$/.test(row.id) ? QUESTION_STATUSES : /^OA[1-9]\d*$/.test(row.id) ? ACTION_STATUSES
+    : ANSWER_ID.test(row.id) ? ANSWER_STATUSES : null;
   if (statuses === null || !statuses.includes(row.status) || (row.hasActivity !== undefined && row.hasActivity !== true)) return null;
   return { id: row.id, revision: row.revision, status: row.status as ItemStatus, ...activityFlag(row.hasActivity === true) };
 }
@@ -105,8 +111,15 @@ function activityFlag(included: boolean): Pick<ItemVersion, "hasActivity"> {
   return included ? { hasActivity: true } : {};
 }
 
-export function versionOf(item: InboxItem): ItemVersion {
+function versionOf(item: DecisionItem): ItemVersion {
   return { id: item.id, revision: item.revision, status: item.status, ...activityFlag(item.activity.length > 0) };
+}
+
+/** An answer's read state or the arrival of its original reply must neither consume nor repeat a follow-up. */
+export function deliveryVersionOf(item: InboxItem): ItemVersion | null {
+  if (item.kind !== "answer") return versionOf(item);
+  const latest = item.activity.at(-1);
+  return latest === undefined ? null : { id: item.id, revision: latest.revision, status: item.status, hasActivity: true };
 }
 
 export function versionKey(record: Pick<ItemVersion, "id" | "revision" | "hasActivity">): string {
@@ -120,8 +133,9 @@ export function receipt(project: string, sessionId: string, kind: DeliveryReceip
 /** The item version a notice is about, as its details name it; null when they name none. */
 export function noticeVersion(details: unknown): Pick<ItemVersion, "id" | "revision" | "hasActivity"> | null {
   const row = object(details);
-  if (row === null || typeof row.id !== "string" || !/^(Q|OA)[1-9]\d*$/.test(row.id) || typeof row.revision !== "number" ||
+  if (row === null || typeof row.id !== "string" || typeof row.revision !== "number" ||
       !Number.isSafeInteger(row.revision) || row.revision < 1 || (row.hasActivity !== undefined && row.hasActivity !== true)) return null;
+  if (!/^(Q|OA)[1-9]\d*$/.test(row.id) && !(ANSWER_ID.test(row.id) && row.hasActivity === true && row.revision > 1)) return null;
   return { id: row.id, revision: row.revision, ...activityFlag(row.hasActivity === true) };
 }
 
@@ -144,7 +158,7 @@ function recordedOutcome(row: Record<string, unknown>): { key: string; outcome: 
   return { key: versionKey(version), outcome: { kind, ...(row.content === undefined ? {} : { content: row.content }) } };
 }
 
-/** The item version a tool result showed the model in full: the complete JSON of a question or an operator action. */
+/** The delivered version a complete item result showed the model, including its latest activity page. */
 export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, project: string): ItemVersion | null {
   if (message.role !== "toolResult" || (message.toolName !== TOOL_NAME && message.toolName !== LEGACY_TOOL_NAME) || message.isError === true || !Array.isArray(message.content)) return null;
   const text = message.content.map(part => {
@@ -156,10 +170,18 @@ export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, p
     if (row === null || row.project !== project || !Object.hasOwn(row, "context") || (row.activityOffset !== undefined && row.activityOffset !== 0)) return null;
     const question = typeof row.question === "string" && Object.hasOwn(row, "answer");
     const action = typeof row.request === "string" && Object.hasOwn(row, "note");
-    const version = question || action ? itemVersion(row) : null;
+    const version = itemVersion(row);
+    if (version === null) return null;
+    const activity = Array.isArray(row.activity) ? row.activity : [];
+    if (ANSWER_ID.test(version.id)) {
+      const latest = object(activity.at(-1));
+      if (!question || row.kind !== "answer" || latest === null || latest.kind !== "comment" || typeof latest.comment !== "string" ||
+          typeof latest.revision !== "number" || !Number.isSafeInteger(latest.revision) || latest.revision < 2 || latest.revision > version.revision) return null;
+      return { ...version, revision: latest.revision, hasActivity: true };
+    }
     // A question's JSON under an action's id, or the reverse, is not what the store returns.
-    return version !== null && version.id.startsWith("Q") === question
-      ? { ...version, ...activityFlag(Array.isArray(row.activity) && row.activity.length > 0) } : null;
+    return (version.id.startsWith("Q") ? question : action && !question)
+      ? { ...version, ...activityFlag(activity.length > 0) } : null;
   } catch { return null; }
 }
 
@@ -208,7 +230,7 @@ function fold(history: DeliveryHistory, entries: readonly JournalEntry[], projec
     if (full) history.full.add(versionKey(record));
   };
   for (const entry of entries) {
-    if (entry.type === "custom" && entry.customType === OUTCOME_TYPE) {
+    if (entry.type === "custom" && (entry.customType === OUTCOME_TYPE || entry.customType === ANSWER_OUTCOME_TYPE)) {
       const data = object(entry.data);
       // A fork decides its inherited notices itself, as it counts no receipt of the session it came from.
       if (data === null || data.project !== project || data.recipientSessionId !== sessionId) continue;
@@ -248,16 +270,16 @@ function fold(history: DeliveryHistory, entries: readonly JournalEntry[], projec
   }
 }
 
-function pendingFirst(a: InboxItem, b: InboxItem): number {
+function pendingFirst(a: DecisionItem, b: DecisionItem): number {
   const aOpen = isOpen(a.status), bOpen = isOpen(b.status);
   if (aOpen !== bOpen) return aOpen ? -1 : 1;
   const time = aOpen ? a.createdAt.localeCompare(b.createdAt) : b.updatedAt.localeCompare(a.updatedAt);
   return time || a.number - b.number;
 }
 
-function changeText(item: InboxItem, previous: ItemVersion | undefined): string {
+function changeText(item: DecisionItem, previous: ItemVersion | undefined): string {
   const activity = currentActivity(item);
-  if (activity?.kind === "comment") return `comment added; still ${item.status}`;
+  if (activity?.kind === "comment") return `follow-up added; still ${item.status}`;
   if (activity?.kind === "unblock") return "unblocked; pending";
   if (item.status === "blocked") return "blocked; not approval";
   if (item.kind === "question") {
@@ -281,7 +303,7 @@ function changeText(item: InboxItem, previous: ItemVersion | undefined): string 
   return "pending";
 }
 
-const SNAPSHOT_GROUPS: ReadonlyArray<{ label: string; own: boolean; includes: (item: InboxItem) => boolean }> = [
+const SNAPSHOT_GROUPS: ReadonlyArray<{ label: string; own: boolean; includes: (item: DecisionItem) => boolean }> = [
   { label: "Unanswered questions in current session", own: true, includes: item => item.kind === "question" && item.status === "pending" },
   { label: "Pending operator actions in current session", own: true, includes: item => item.kind === "action" && item.status === "pending" },
   { label: "Blocked in current session", own: true, includes: item => item.status === "blocked" },
@@ -293,7 +315,7 @@ const SNAPSHOT_GROUPS: ReadonlyArray<{ label: string; own: boolean; includes: (i
   { label: "Dismissed in other sessions", own: false, includes: item => item.status === "dismissed" },
 ];
 
-export function indexMessage(items: readonly InboxItem[], sessionId: string, history: DeliveryHistory): IndexMessage | null {
+export function indexMessage(items: readonly DecisionItem[], sessionId: string, history: DeliveryHistory): IndexMessage | null {
   const changed = items.filter(item => {
     const previous = history.versions.get(item.id);
     return (previous === undefined || previous.revision < item.revision ||

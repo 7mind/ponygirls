@@ -96,10 +96,8 @@ async function realSession(t, prepare, { ownInIndex = false } = {}) {
 
 test('with the switch off, which is the default: no tool is offered, no process is started, and the index\'s directory is not made', async t => {
   const f = await realSession(t, (agentDir) => {
-    const corpus = { agentDirectory: agentDir };
     mkdirSync(join(agentDir, 'sessions', '--p--'), { recursive: true });
     write(join(agentDir, 'sessions', '--p--', '2026-12-01T10-00-00-000Z_one.jsonl'), [{ type: 'session', version: 3, id: 'one', timestamp: '2026-12-01T10:00:00.000Z', cwd: agentDir }, user(1, `${MARKER} a prompt`)]);
-    assert.ok(corpus.agentDirectory);
   });
   const before = children();
   f.replies.push('Nothing to do.');

@@ -73,7 +73,7 @@ private[clickhouse] object Rows {
 
   def slotKey(slot: Long): String = {
     require(slot >= 0, "invalid slot")
-    f"$slot%020d"
+    "%020d".formatLocal(java.util.Locale.ROOT, slot)
   }
   def token(slot: Long): String = s"slot-$slot"
   def voidId(commitId: String): String = commitId + "/void"
@@ -84,7 +84,7 @@ private[clickhouse] object Rows {
   def instant(value: Long, perSecond: Long): String = {
     require(value >= 0 && value / perSecond <= MaxSeconds, "instant is outside the supported range")
     val fraction = perSecond.toString.length - 1
-    String.format("%010d.%0" + fraction + "d", java.lang.Long.valueOf(value / perSecond), java.lang.Long.valueOf(value % perSecond))
+    String.format(java.util.Locale.ROOT, "%010d.%0" + fraction + "d", java.lang.Long.valueOf(value / perSecond), java.lang.Long.valueOf(value % perSecond))
   }
 
   private def utf8(text: String): Long = text.getBytes(StandardCharsets.UTF_8).length.toLong
@@ -145,6 +145,18 @@ private[clickhouse] object Rows {
       case Change.Delete(kind, key) => bounded(line(header, kind, key, deleted = true, "", Columns.empty), header.slot, most)
     }
     lines.map(_ + "\n").mkString.getBytes(StandardCharsets.UTF_8)
+  }
+
+  /** All requested kinds' own versions, without bodies or columns: only a key and its deletion flag affect presence. */
+  def presenceOverlay(changes: Vector[Change]): ExternalTable = {
+    val lines = changes.iterator.map { change =>
+      val deleted = change match {
+        case Change.Put(_) => 0
+        case Change.Delete(_, _) => 1
+      }
+      Json.obj("kind" -> Json.fromString(change.kind), "key" -> Json.fromString(change.key), "deleted" -> Json.fromInt(deleted)).noSpaces + "\n"
+    }.mkString.getBytes(StandardCharsets.UTF_8)
+    ExternalTable("overlay", "kind String, key String, deleted UInt8", lines)
   }
 
   /** The unit's own row versions of one kind, as the table a set read takes beside `control` (design 5.5).

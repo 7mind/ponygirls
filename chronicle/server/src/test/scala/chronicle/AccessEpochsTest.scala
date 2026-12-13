@@ -41,6 +41,24 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     * (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
 
+  on(StorePart.Accounts)("epochs cannot report an uncommitted group membership to an owner unit callback") { store { s =>
+    val before=epochs(s)
+    final class Rollback extends RuntimeException
+    intercept[Rollback] {
+      s.mutations.mutate("a") { unit =>
+        unit.created(UUID.randomUUID(),"uncommitted group")
+        def committedOrRefused(read: () => Long,expected: Long): Unit = {
+          val got=try Some(read()) catch { case _: IllegalStateException => None }
+          got.foreach(n => assertEquals(n,expected))
+        }
+        committedOrRefused(s.epochs.security,before._1)
+        committedOrRefused(s.epochs.indexing,before._2)
+        throw new Rollback
+      }
+    }
+    assertEquals(epochs(s),before)
+  }}
+
   on(StorePart.Accounts)("sharing, its revocation and sharing restored each advance the security epoch; a share that is there and a revocation of none advance neither") { store { s =>
     secures(s,"a share")(s.share("a","b"))
     leaves(s,"a share that is there")(s.share("a","b"))
@@ -72,6 +90,86 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     switches(s,"on again")(s.chooseIndexing("a",true))
     leaves(s,"on while it is on, after a switch")(s.chooseIndexing("a",true))
     switches(s,"another owner's choice")(s.chooseIndexing("b",false))
+  }}
+  on(StorePart.Accounts)("the live indexing account unit commits both choices and their effective epochs, and rolls them all back on failure") {
+    import ponygirls.auth.{Derived,IndexingChoice,IndexingPolicy,IndexingPreference,IndexingPreferences}
+    import IndexingChoice.*
+    val config=Fixtures.config().copy(indexingPolicy=IndexingPolicy(defaultEnabled=false,allowOptIn=true,allowOptOut=true))
+    adapter.store(config) { s =>
+      val auth=s.auth(config)
+      AccountPlane.resource(auth.accounts,auth.declared,auth.clock).use { plane =>
+        cats.effect.IO {
+          def preferences[A](work: IndexingPreferences => A): A = auth.indexing(plane).run(Derived.none)((_,prefs) => work(prefs)).unsafeRunSync()
+          def eligibility = { val owner=s.queue.owners("a"); (owner.allowed,owner.indexingEpoch) }
+          assertEquals(preferences(_.get("a")),IndexingPreference.inherited)
+          assertEquals(eligibility,(false,0L))
+          switches(s,"a choice that overrides the default")(preferences(_.setChoice("a",Enable)))
+          leaves(s,"an override that keeps the choice effective")(preferences(_.setOverride("a",Enable)))
+          leaves(s,"a choice masked by the override")(preferences(_.setChoice("a",Disable)))
+          val masked=IndexingPreference(Disable,Enable,1L)
+          final class Abandoned extends RuntimeException
+          leaves(s,"a rolled-back override") {
+            intercept[Abandoned] {
+              preferences { prefs =>
+                assertEquals(prefs.setOverride("a",Inherit),IndexingPreference(Disable,Inherit,2L))
+                assertEquals(prefs.get("a"),IndexingPreference(Disable,Inherit,2L))
+                throw new Abandoned
+              }
+            }
+          }
+          assertEquals(preferences(_.get("a")),masked)
+          assertEquals(eligibility,(true,1L))
+          switches(s,"clearing the override")(preferences(_.setOverride("a",Inherit)))
+          assertEquals(eligibility,(false,2L))
+        }
+      }.unsafeRunSync()
+    }
+  }
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.Publications)("separate archive reads and claims do not see an indexing change inside an account write that rolls back") { store { s =>
+    import ponygirls.auth.{IndexingChoice,IndexingService}
+    val archive=s.archive
+    val published=archive.ingest("a",revision(source(),0,question))
+    val indexed=ArchiveStateFixtures.published(s,claim(s,"a"))
+    assert(indexed.generationId.nonEmpty)
+    val queued=archive.ingest("a",revision(source(),0,question))
+    s.chooseIndexing("a",false)
+    val plain=ContentView(indexed.revision,None)
+    val before=(epochs(s),s.queueRow(queued.jobId))
+    def seen[A](work: => A): Option[A] = try Some(work) catch { case _: IllegalStateException => None }
+    def take() = archive.claim(s.catalog.knownProfiles,ClaimScope.Owner("a"),300)
+    assertEquals((archive.session("a",published.sessionId).view,take()),(plain,None))
+    final class Abandoned extends RuntimeException
+    intercept[Abandoned] {
+      s.accounts.write { unit =>
+        unit.accounts.indexing(IndexingService.Chronicle,s.config.indexingPolicy).setChoice("a",IndexingChoice.Enable)
+        val read=seen(archive.session("a",published.sessionId).view)
+        val selected=seen(archive.readSession("a",published.sessionId,None).session.view)
+        val taken=seen(take().map(_.jobId))
+        assert(read.forall(_==plain) && selected.forall(_==plain) && taken.forall(_.isEmpty),s"observed pending writes: $read, $selected, $taken")
+        throw new Abandoned
+      }
+    }
+    assertEquals((epochs(s),s.queueRow(queued.jobId)),before)
+    assertEquals((archive.session("a",published.sessionId).view,take()),(plain,None))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.Publications)("after deploying a new default, indexing writes and claims agree with that default and its preference epochs") { store { seed =>
+    val published=seed.archive.ingest("a",revision(source(),0,question))
+    val indexed=ArchiveStateFixtures.published(seed,claim(seed,"a"))
+    assert(indexed.generationId.nonEmpty)
+    val queued=seed.archive.ingest("a",revision(source(),0,question))
+    val next=seed.config.copy(indexingPolicy=seed.config.indexingPolicy.copy(defaultEnabled=false))
+    val s=seed.under(next)
+    def eligibility = { val owner=s.queue.owners("a"); (owner.allowed,owner.indexingEpoch) }
+    def take() = s.archive.claim(s.catalog.knownProfiles,ClaimScope.Owner("a"),300)
+    assertEquals(eligibility,(false,0L))
+    assertEquals(take(),None)
+    assertEquals(s.archive.session("a",published.sessionId).view,ContentView(indexed.revision,None))
+    leaves(s,"an explicit choice identical to the new default")(s.chooseIndexing("a",false))
+    assertEquals(eligibility,(false,0L))
+    switches(s,"a choice that changes the new default")(s.chooseIndexing("a",true))
+    assertEquals(eligibility,(true,1L))
+    assertEquals(s.archive.session("a",published.sessionId).view,indexed)
+    assertEquals(take().map(c => (c.jobId,c.indexingEpoch)),Some((queued.jobId,1L)))
   }}
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a staged generation that the maintenance removes advances the security epoch and leaves the indexing epoch") { store { s =>
     val archive=s.archive
@@ -225,6 +323,15 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(auth.browser(signIn(auth,"a")).user,identity.user)
   }}
 }
-final class AccessEpochsDummyTest extends AccessEpochsContract(MemoryAdapter)
+final class AccessEpochsDummyTest extends AccessEpochsContract(MemoryAdapter) {
+  test("both epoch reads refuse a nested memory account unit") {
+    MemoryAdapter.store(Fixtures.config()) { s =>
+      s.accounts.read { _ =>
+        intercept[IllegalStateException](s.epochs.security())
+        intercept[IllegalStateException](s.epochs.indexing())
+      }
+    }
+  }
+}
 final class AccessEpochsPostgresTest extends AccessEpochsContract(PostgresAdapter)
 final class AccessEpochsClickHouseTest extends AccessEpochsContract(chronicle.storage.clickhouse.ClickHouseAdapter)

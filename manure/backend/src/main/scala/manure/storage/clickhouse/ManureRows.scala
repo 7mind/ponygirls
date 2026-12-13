@@ -26,7 +26,7 @@ import ponygirls.clickhouse.{Columns,Row}
   *    `applied`, `s2` the plan's hash again. The row repeats what the plan says of itself so that a row that does
   *    not agree with its plan is told, as PostgreSQL's table tells it by its columns.
   *  - `manure.root` / `destination`: a JSON object of `id`, `root` and `source` (texts) and `writesStarted` (true or
-  *    false): the record an offline import left. This build writes none.
+  *    false): the record an offline import left, written here only by a store transfer.
   */
 private[manure] object ManureRows:
   import ManureKinds.*
@@ -64,6 +64,10 @@ private[manure] object ManureRows:
   def binding(row: Row): Array[Byte] =
     Require(unused(row.columns) && row.body.matches("(?:[0-9a-f]{2})*"),"root-binding-invalid")
     hex.parseHex(row.body)
+
+  def destination(value: ImportedDestination): Row = Row(Root,DestinationKey,Json.obj(
+    "id" -> Json.fromString(value.id),"root" -> Json.fromString(value.root),"source" -> Json.fromString(value.source),
+    "writesStarted" -> Json.fromBoolean(value.writesStarted)).noSpaces,Columns.empty)
 
   /** @throws DomainError `migration-required` when the body is not a destination record, or a column holds
     *   anything: the store carries the state of an offline import without one */

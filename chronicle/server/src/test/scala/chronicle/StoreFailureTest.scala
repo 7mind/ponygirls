@@ -217,7 +217,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     val before=(f.queue.rows,f.epochs.security(),f.epochs.indexing(),f.written(job))
     // Nothing is claimable: the one job is Running under a valid lease.
     assertEquals(f.archive.claim(f.archive.knownProfiles,ClaimScope.AllOwners,300),None)
-    assertEquals(f.archive.claimInLane(f.archive.knownProfiles,ClaimScope.AllOwners,300,ClaimLane.of(0,1)),ClaimOutcome.Idle)
+    assertEquals(f.archive.claimInLane(f.archive.knownProfiles,ClaimScope.AllOwners,300,ClaimLane.of(0,1,1)),ClaimOutcome.Idle)
     assertEquals((f.queue.rows,f.epochs.security(),f.epochs.indexing(),f.written(job)),before)
     assert(f.archive.renew(claim,300),"the claim is still current")
   }}

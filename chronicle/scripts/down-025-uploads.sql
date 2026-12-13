@@ -42,6 +42,16 @@ SELECT :'mode' IN ('preflight', 'dry-run', 'apply') AS d_known, :'mode' = 'prefl
 DO $$ BEGIN RAISE EXCEPTION 'down-025 refused: mode is preflight, dry-run or apply'; END $$;
 \endif
 \echo DOWN025.database|:d_database
+-- The service is stopped. Check even if the native upload tables are already absent: external work must not
+-- be mistaken for an empty native archive before the operator proceeds to the epoch down-script.
+SELECT to_regprocedure('public.ch_has_external_file_placement()') IS NOT NULL AS d_check_file_placement \gset
+\if :d_check_file_placement
+SELECT public.ch_has_external_file_placement() AS d_external_files \gset
+\if :d_external_files
+\echo DOWN025.result|refused-external-file-placement
+DO $$ BEGIN RAISE EXCEPTION 'native downgrade cannot carry externally placed file bytes' USING ERRCODE='CH0FP'; END $$;
+\endif
+\endif
 \if :d_present
 \else
 \echo DOWN025.result|absent
