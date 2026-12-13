@@ -12,16 +12,17 @@ private[mongodb] object MongoTransferPublicationImportCore {
 
   private val Empty = Held(Vector.empty, Vector.empty, Vector.empty)
 
-  def generation(row: Record.Generation, cut: Option[String], membership: Option[PublicationMembership.Slice], flatPieces: Int = 0): BsonDocument = checked(row) {
+  def generation(row: Record.Generation, cut: Option[String], membership: Option[PublicationMembership.Slice], flatPieces: Option[Int]): BsonDocument = checked(row) {
     need(row.revision > 0 && row.passageCount >= 0L && row.passageCount <= Int.MaxValue, row, Refusal.InvalidRecord)
     val l = row.lineage
+    need(flatPieces.isDefined == (l.isEmpty && !row.retired) && flatPieces.forall(_ >= 0), row, Refusal.InvalidDensity)
     l.foreach { v =>
       need(v.version >= 0 && v.pieces >= 0L && v.pieces <= Int.MaxValue && v.lastWindow.forall(_ >= 0), row, Refusal.InvalidRecord)
       need(if (v.version == 0) v.id == row.id.id && v.parent.isEmpty else v.id != row.id.id && v.parent.nonEmpty, row, Refusal.InvalidInterval)
     }
     val holds = Some(if (l.isEmpty) Runs.root(row.id.id) else membership.fold(Empty)(_.held))
     val stored = StoredGeneration(row.id.id, row.id.session, row.profile, row.format.orNull, l.map(_.id), row.run, None,
-      row.revision, row.passageCount.toInt, l.fold(flatPieces)(_.pieces.toInt), l.map(_.version), l.flatMap(_.parent), row.retired, holds)
+      row.revision, row.passageCount.toInt, l.fold(flatPieces.getOrElse(0))(_.pieces.toInt), l.map(_.version), l.flatMap(_.parent), row.retired, holds)
     val limits = PublicationLimits.production
     need(cut.forall(utf8(_).size <= limits.cutBytes), row, Refusal.Limit)
     val document = GenerationDocs.withLastWindow(GenerationDocs.document(stored, cut), row.id.session, row.id.id, l.flatMap(_.lastWindow))

@@ -15,7 +15,7 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
   import MongoTransferSearchHeadsRows.{description, fail, located, need}
   import MongoTransferSearchPiecesRows.*
   import MongoTransferSearchPiecesPolicy.*
-  import MongoTransferArchiveNative.{Meter, revision, source}
+  import MongoTransferArchiveNative.{Meter, point, revision, source}
 
   private val consent = Consent(deploy.indexingDefault, false, false)
   private val active = SearchUnits.profile(deploy.profiles.preferred)
@@ -28,7 +28,7 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
       .fold(IndexPolicy.Install)(IndexPolicy.MetadataOnly.apply)
 
   private final case class Source(owner: String, published: Option[UUID])
-  private final case class Publication(profile: String, current: Boolean, count: Long)
+  private final case class Publication(profile: String, current: Boolean, count: Long, flat: Boolean)
   private final case class Census(accounts: Map[String, Boolean], preferences: MemoryAccountStorage,
     sources: Map[UUID, Source], publications: Map[GenerationId, Publication], installations: Set[IndexId], reasons: Map[(UUID, UUID), Omission])
   private var last = Option.empty[(java.lang.ref.WeakReference[ExportView], Census)]
@@ -42,6 +42,7 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
         val sources = scala.collection.mutable.Map.empty[UUID, Source]
         val publications = scala.collection.mutable.Map.empty[GenerationId, Publication]
         val installed = scala.collection.mutable.Set.empty[IndexId]
+        val flat = scala.collection.mutable.Map.empty[UUID, GenerationId]
         var held = 0L
         def charge(bytes: Long): Unit = {
           held += bytes
@@ -62,10 +63,20 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
         } *> walk(Kind.Generation) {
           case r: Record.Generation if sources.get(r.id.session).exists(_.published.contains(r.id.id)) =>
             charge(128L + utf8(r.profile).size)
-            publications(r.id) = Publication(r.profile, !r.retired && r.lineage.nonEmpty && r.format.exists(GenerationRows.formats.contains),
-              r.lineage.fold(0L)(_.pieces))
+            if (r.lineage.isEmpty) flat(r.id.id) = r.id
+            publications(r.id) = Publication(r.profile, !r.retired && r.format.exists(GenerationRows.formats.contains),
+              r.lineage.fold(0L)(_.pieces), r.lineage.isEmpty)
           case _: Record.Generation => ()
           case _ => fail(at, Refusal.InvalidRecord)
+        } *> IO.defer {
+          if (flat.isEmpty) IO.unit else walk(Kind.Piece) {
+            case p: Record.Piece => flat.get(p.id.origin).foreach { id =>
+              val pub = publications(id)
+              need(pub.count == p.id.ordinal, key(p), Refusal.InvalidDensity)
+              publications(id) = pub.copy(count = pub.count + 1L)
+            }
+            case _ => fail(at, Refusal.InvalidRecord)
+          }
         } *> walk(Kind.IndexInstallation) {
           case r: Record.IndexInstallation if r.id.namespace == namespace =>
             charge(128L + utf8(r.id.version).size)
@@ -96,6 +107,9 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
         case None => fail(at, Refusal.UnrepresentableStaging)
         case Some(g) =>
           val pub = data.publications.getOrElse(GenerationId(r.session, g), fail(at, Refusal.MissingLink))
+          // A flat archive pin does not supply the lineage binding used by the shared installation
+          // or omission codecs. A held expectation alone is not write authority for either.
+          need(!pub.flat || (r.installation.isEmpty && omission.isEmpty), at, Refusal.UnrepresentableStaging)
           val allowed = data.preferences.preference(IndexingService.Chronicle, s.owner).enabled(consent)
           val derived = decision(pub.profile, pub.current, data.accounts.getOrElse(s.owner, fail(at, Refusal.MissingLink)), allowed,
             pub.count, omission)
@@ -110,10 +124,24 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
     val s = source(unit, id, meter)
     s.published.map { p =>
       need(!s.tombstone, at, Refusal.ManifestMismatch)
-      val g = Generations.get(unit, p.generation).getOrElse(fail(at, Refusal.MissingLink))
-      need(g.source == id && g.revision == p.revision && g.published && !g.flat, at, Refusal.ManifestMismatch)
+      val flatDocument = p match {
+        case PublishedGeneration.Flat(_, _) => Some(point(unit, GenerationDocs.collection, p.generation.toString, meter))
+        case _: PublishedGeneration.Lineage => None
+      }
+      val g = flatDocument.fold(Generations.get(unit, p.generation).getOrElse(fail(at, Refusal.MissingLink)))(GenerationDocs.generation)
+      val points = p match {
+        case PublishedGeneration.Flat(_, _) => g.flat && g.lineageId.isEmpty
+        case PublishedGeneration.Lineage(_, _, lineage, version) => g.lineageId.contains(lineage) && g.version.contains(version)
+      }
+      need(g.source == id && g.revision == p.revision && g.published && !g.retired && points, at, Refusal.ManifestMismatch)
       val rev = revision(unit, RevisionId(id, g.revision), meter)
-      val scope = Published.get(unit, id).getOrElse(fail(at, Refusal.MissingLink))
+      val scope = if (flatDocument.nonEmpty) Published.scope(point(unit, Published.collection, id.toString, meter))
+        else Published.get(unit, id).getOrElse(fail(at, Refusal.MissingLink))
+      flatDocument.foreach { doc =>
+        val described = DescribedRevision(rev.source, rev.revision, rev.request, None)
+        val expected = Published.ofFlat(s.owner, doc, described, fail(at, Refusal.ManifestMismatch), PublicationLimits.production)
+        need(scope == expected, at, Refusal.ManifestMismatch)
+      }
       need(scope.generation == g.id && scope.revision == g.revision && scope.owner == s.owner && scope.profile == g.profile, at, Refusal.ManifestMismatch)
       val d = description(ManifestDescription(project(g.id, g.revision, rev.request.metadata, scope.generated), Set.empty, true, false, None))
       val enabled = Users.get(unit, s.owner).exists(_.enabled)

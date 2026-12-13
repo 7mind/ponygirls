@@ -46,6 +46,9 @@ private[mongodb] object MongoTransferPublicationImportPieces {
   final class Frozen private[MongoTransferPublicationImportPieces] (pins: Map[UUID, Pin], links: Map[UUID, Links],
     revisions: Map[RevisionId, Revision], messages: Map[ArchiveOrigin, Option[Key]],
     sources: Map[UUID, Long], transitions: Map[UUID, ReadCost], passages: Map[UUID, Option[Key]], stageBytes: Record => Long) {
+    def flatCount(r: Record.Generation): Option[Int] = Option.when(r.lineage.isEmpty && !r.retired) {
+      pins.get(r.id.id).fold(0)(_.gen.pieces)
+    }
     // The parent walk asks pieces in (origin, ordinal, id) order, their links in (origin, id) order.
     // Retain at most the single origin whose locator census the actual reader has admitted.
     private var current = Option.empty[(UUID, LinkJoin)]
@@ -114,6 +117,8 @@ private[mongodb] object MongoTransferPublicationImportPieces {
   def census(source: ExportView, bounds: Bounds, core: Intervals, stageBytes: Record => Long): IO[Frozen] = IO.defer {
     val links = mutable.HashMap.empty[UUID, Links]
     val sizes = mutable.LinkedHashMap.empty[UUID, PiecesBefore]
+    val flat = core.pointers.valuesIterator.collect { case PublishedGeneration.Flat(id, _) => id }.toSet
+    val pieceStagePeak = mutable.HashMap.empty[UUID, Long]
     val revisions = mutable.HashMap.empty[RevisionId, Revision]
     val wantedRev = mutable.HashSet.empty[RevisionId]
     val owners = mutable.HashMap.empty[UUID, Record.Source]
@@ -145,6 +150,10 @@ private[mongodb] object MongoTransferPublicationImportPieces {
       case r: Record.Piece =>
         val origin = r.id.origin
         val prev = sizes.getOrElse(origin, { allocate(r, 64L); PiecesBefore(0L, 0L, r.id) })
+        if (flat(origin)) {
+          need(prev.count == r.id.ordinal && prev.count < Int.MaxValue, r, Refusal.InvalidDensity)
+          pieceStagePeak(origin) = pieceStagePeak.getOrElse(origin, 0L).max(stageBytes(r))
+        }
         val before = links.get(origin).forall(r.id.ordinal < _.firstOrdinal)
         sizes(origin) = prev.copy(count = prev.count + 1L, beforeFirstLink = prev.beforeFirstLink + (if (before) 1L else 0L))
       case other => fail(other, Refusal.InvalidRecord)
@@ -153,11 +162,15 @@ private[mongodb] object MongoTransferPublicationImportPieces {
       else {
         def generationBindings: IO[Unit] = walk(source, Kind.Generation, bounds) {
           case r: Record.Generation if sizes.contains(r.id.id) =>
-            val lineage = r.lineage.getOrElse(fail(r, Refusal.UnrepresentableStaging))
             need(!r.retired, r, Refusal.InvalidRecord)
-            val history = core.byParent.getOrElse(lineage.id, Vector.empty)
-            val metadata = r.copy(lineage = Some(lineage.copy(cut = None)))
-            val document = MongoTransferPublicationImportCore.generation(metadata, None, MongoTransferPublicationImportCore.membership(metadata, history))
+            val history = r.lineage.toVector.flatMap(l => core.byParent.getOrElse(l.id, Vector.empty))
+            val metadata = r.copy(lineage = r.lineage.map(_.copy(cut = None)))
+            val count = Option.when(flat(r.id.id)) {
+              need(stageBytes(r) + pieceStagePeak(r.id.id) <= bounds.bytes, r, Refusal.Limit)
+              sizes(r.id.id).count.toInt
+            }
+            val document = MongoTransferPublicationImportCore.generation(metadata, None,
+              MongoTransferPublicationImportCore.membership(metadata, history), count)
             val stored = GenerationDocs.generation(document)
             val owner = owners.getOrElse(r.id.session, fail(r, Refusal.MissingLink))
             val profile = profiles.getOrElse(r.profile, fail(r, Refusal.MissingLink))
@@ -192,9 +205,7 @@ private[mongodb] object MongoTransferPublicationImportPieces {
               core.materialize(source, r, bounds).map { data => checked(r) {
                 val request = Revisions.request(data(ValueField.Envelope))
                 val row = owners(r.id.session)
-                // Only BSON width matters here: all admitted live pointers are versioned, and all
-                // UUID and version fields of that shape have fixed width.
-                val pointer = row.published.map(id => PublishedGeneration.Lineage(id, r.id.revision, id, 0))
+                val pointer = core.pointers.get(row.session)
                 sources(row.session) = ContentRows.size(Sources.document(StoredSource(row.session, row.owner, row.sourceKey, row.revision,
                   row.tombstone, request.source.producerSessionId, request.source.subagentId, pointer)))
               } }
