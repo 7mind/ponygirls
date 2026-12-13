@@ -6,6 +6,11 @@ import ManifestArchiveInterfaces.*
 import ManifestArchiveMongoMeasurement.{door, east, published, query}
 
 final class ManifestArchiveMongoStoreTest extends ManifestArchiveStoreContract {
+  // A limit of this leg (owner decision Q604): the contract case "distinct per-window restrictions are replayable
+  // complete ids, including present-empty and more than a thousand" completed in 29.061 s at a host load of 40.56,
+  // 26.153 s at 33.64 and 22.107 s at 34.70, within a tenth of the 30 seconds it had. About three times the largest:
+  // 90 seconds. Set by the coordinator, not by the unit.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(90, java.util.concurrent.TimeUnit.SECONDS)
   protected def withFixture(config: Config)(work: ManifestArchiveStoreContract.Fixture => Unit): Unit =
     ManifestArchiveMongoFixture(config)(work)
 
