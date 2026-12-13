@@ -162,6 +162,48 @@ final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(Postgr
     }
   }
 
+  test("a stored range before slot zero is a surplus, not an overlap") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      storedRanges(p,HeldSearchVerify.Result.RangeSurplus) { (c,ns,token,n) =>
+        assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
+          SELECT namespace,token,-1,1,part,part_first,end_digest FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0""",ns,token),1)
+      }
+    }
+  }
+  test("a stored range beyond the declared count of an ordinary installation is reported") {
+    import PiecesPreparationContract.{Owner,claim,request,rows}
+    PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
+      val id=f.archive.ingest(Owner,request(3,None,0)).sessionId; val c=claim(f,config)
+      assert(f.archive.publishProblems(c,rows(c,2,components)))
+      val record=f.readIndex((pieces,_) => pieces.manifestRecords(None,8).head)
+      val where=Address.Publication(id.toString,None,Some(record.chunkCount))
+      assertEquals(run(f.archive),(true,List(Finding(where,HeldSearchVerify.Result.OrdinaryInstalled))))
+      val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      db(f.archive).transaction { c =>
+        assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
+          SELECT namespace,token,?,1,part,part_first,end_digest FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0""",
+          record.chunkCount,ns,record.head.pin.id),1)
+      }
+      assertEquals(run(f.archive),(false,List(Finding(where,HeldSearchVerify.Result.RangeSurplus))))
+    }
+  }
+  test("an orphan that takes the seek key of the installed head cannot hide behind it") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      p.install()
+      val orphan=new UUID(0L,0L)
+      p.f.verifyWrite((pieces,_) => HeadDualWrite.install(pieces,PiecesPreparationContract.Owner,orphan,1,PiecesPreparationContract.request(1,None,0),None))
+      val encoding=java.util.Base64.getUrlEncoder.withoutPadding
+      val ns=encoding.encodeToString(SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      db(p.a).transaction { c =>
+        assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_heads SET raw_source=convert_to(?,'UTF8') WHERE namespace=? AND source_id=?",
+          p.id.toString,ns,encoding.encodeToString(orphan.toString.getBytes(java.nio.charset.StandardCharsets.UTF_8))),1)
+      }
+      val (clean,observed)=run(p.a)
+      assert(!clean)
+      assert(observed.exists(f => f.address==Address.Manifest(None) && (f.result match { case Unproved(Step.ManifestSeek,_) => true; case _ => false })),observed.toString)
+    }
+  }
+
   for(admitted <- List(true,false)) test(s"a carried posting is ${if(admitted) "admitted at its non-slot tie" else "not admitted at a NULL tie"}") {
     PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
       val line=new PiecesCarryFixture.Line(f,config,components,Vector(4,6),true)

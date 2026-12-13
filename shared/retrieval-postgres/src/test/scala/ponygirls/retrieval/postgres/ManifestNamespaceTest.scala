@@ -132,4 +132,22 @@ final class ManifestNamespaceTest extends munit.FunSuite {
     assertEquals(tx(c => index.reads(c).manifestRecords(None,1).map(_.source)),ids.take(1))
     refused(Some(ids(2)),1); refused(Some(ids.head),8)
   }
+
+  test("manifestRecords refuses a head that shares its seek key with another head, whatever the page limit") {
+    val index=manifest(); bind(index)
+    val ids=List("2a000000-0000-0000-0000-000000000001","3a000000-0000-0000-0000-000000000001","4a000000-0000-0000-0000-000000000001")
+    tx(c => ids.foreach(id => install(c,index,UUID.fromString(id))))
+    val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(index.namespace.getBytes("UTF-8"))
+    // The seek index is not unique: the middle head takes the first head's key, and its tuple follows the first one's.
+    assertEquals(tx(c => exec(c,"UPDATE pony_retrieval_mf_heads SET raw_source=convert_to(?,'UTF8') WHERE namespace=? AND raw_source=convert_to(?,'UTF8')",
+      ids.head,ns,ids(1))),1)
+    def walk(after: Option[String],limit: Int): List[ManifestRecord] = tx { c =>
+      Vector("enable_seqscan","enable_bitmapscan","enable_sort").foreach(setting => exec(c,s"SET LOCAL $setting=off"))
+      index.reads(c).manifestRecords(after,limit)
+    }
+    for(limit <- List(1,2,8)) {
+      val refusal=intercept[RetrievalError](walk(None,limit))
+      assertEquals((refusal.code,refusal.reason),("unavailable",Some(UnavailableReason.Incomplete)))
+    }
+  }
 }
