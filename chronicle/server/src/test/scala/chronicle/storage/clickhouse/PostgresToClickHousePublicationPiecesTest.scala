@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{DomainError, GenerationRows, ModelFixtures, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, PublicationFixtures, PublicationPieces, ReadBudget, SessionProjection, SessionScope, Wire}
+import chronicle.{DomainError, GenerationRows, ModelFixtures, PostgresArchive, PostgresTransferFence, PostgresTransferPreparation, PublicationFixtures, PublicationPieces, ReadBudget, SessionProjection, SessionScope, Sql, Wire}
 import chronicle.api.{Chunk, ContentView, SearchFilter, SearchMode, SearchQuery}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -12,7 +12,7 @@ import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
-import ponygirls.clickhouse.{Engines, Fault, FaultProxy}
+import ponygirls.clickhouse.{EngineConfig, Engines, Fault, FaultProxy}
 
 final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
   // Completed measurements of the suite's largest case (six authored pieces through a lost INSERT reply and a
@@ -20,9 +20,7 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
   // tenth of the leg's 5 minutes. About three times the largest completed time: 15 minutes (owner decision Q604;
   // set by the coordinator, not by the unit). The second case completed in 149.43.
   override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(15, java.util.concurrent.TimeUnit.MINUTES)
-  private val registry = Set(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget)
-  private val transferred = Authority.toSet ++ registry ++ ClickHouseTransferPublicationPiecesParents.archiveKinds ++ ClickHouseTransferPublicationPiecesParents.kinds ++
-    ClickHouseTransferPublicationPayloadRows.kinds ++ ClickHouseTransferPublicationPiecesRows.kinds
+  private val transferred = Logical.values.iterator.filterNot(k => k.family == Family.Search && k != Logical.ValueBlock).toSet
   private def folder: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-pieces-pair"))) { p =>
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
   }
@@ -32,6 +30,7 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
       def requireUnchanged = read.requireUnchanged
       def validateClosure = requireUnchanged
       def fileWindow(file: FileId, offset: Long, length: Int) = read.fileWindow(file, offset, length)
+      // Shared-index import is a separate leg; no archive, work or publication stream is masked.
       def page(k: Logical, after: Option[Cursor]): IO[Page] =
         if (transferred(k)) read.page(k, after, bounds) else IO.pure(Page(Vector.empty, None))
     }
@@ -40,14 +39,13 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
     }
     def drain(k: Logical, a: Option[Cursor], seen: Int): IO[Vector[Record]] = {
       require(seen < 128)
-      val page = if (k == Logical.Job) read.page(k, a, Wide) else view(Wide).page(k, a)
-      page.flatMap { p =>
+      view(Wide).page(k, a).flatMap { p =>
         p.check(k, a, view(Wide).witness.snapshot, Wide)
         p.next.fold(IO.pure(p.records))(c => drain(k, Some(c), seen + 1).map(p.records ++ _))
       }
     }
     for {
-      rows <- (transferred + Logical.Job).toVector.sortBy(_.id).traverse(k => drain(k, None, 0).map(k -> _)).map(_.toMap)
+      rows <- transferred.toVector.sortBy(_.id).traverse(k => drain(k, None, 0).map(k -> _)).map(_.toMap)
       m <- source.exporting(Wide)(ExportView.scan(_, Wide))
     } yield Slice(source, m, Reservation(read.frozen, m.root), rows)
   }
@@ -71,6 +69,13 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
   }
   private def disk(f: ClickHouseFixture): Long = f.db.rows(
     "SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database=currentDatabase() AND active").head.whole("bytes")
+  private def charges(f: ClickHouseFixture): IO[String] = f.engine().read { view =>
+    import ClickHouseTransferRows.{given, *}
+    val priced = unpack[Map[String, Peak]](lookup(view, State, Capacity).body)
+    val step = priced.maxBy(_._2.bytes)
+    val read = priced.maxBy(_._2.readBytes)
+    s"frozen charges: ${step._1} ${step._2.bytes} bytes/step, ${read._1} ${read._2.readBytes} bytes/restored read"
+  }
 
   test("a product root and carried child preserve both posting evidence and raw vector bits across a lost INSERT reply and reopen") {
     roundTrip(continuedPassage = false)
@@ -173,7 +178,6 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
       assertEquals(native, expected.map { case (p, (passage, message)) =>
         (p.slot.toLong, p.value.pin.location.origin.toString, p.id.toString, s"$passage $message")
       })
-      // This pair has no real tags part, so an empty counter prefix cannot establish tag parity.
     }}
   }
 
@@ -199,13 +203,14 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
       val beforeRoot = pg.pageChunks("a", id, 0, 100, Some(root))
       val beforeChild = pg.pageChunks("a", id, 0, 100, Some(child))
       assert(beforeRoot.chunks.map(_.id).toSet.intersect(beforeChild.chunks.map(_.id).toSet).nonEmpty)
+      db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
       val in = inputs(config, db)
       val later = config.copy(embedding = config.embedding.copy(revision = "later space of the same width"))
       val declaration = chronicle.ArchiveDeclaration.of(later, chronicle.IndexProfileCatalog.current(later))
       val binding = in.binding.copy(deployment = ClickHouseTransfer.deploymentWitness(declaration))
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
-        val default = ClickHouseTransfer.resource(cfg, declaration, binding.placement, binding.accountKeyIdentity,
+        def enter(of: EngineConfig) = ClickHouseTransfer.resource(of, declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, Wide)
         val fence = new PostgresTransferFence(db, binding)
         def pin(target: StoreImport, slice: Slice) = target.exporting(Wide)(ReadbackWitness.scan(slice.manifest, _, Wide))
@@ -219,21 +224,23 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
           }}
         val sealedSource = (for {
           temp <- folder
-          empty <- Resource.eval(default.use(pristine))
+          empty <- Resource.eval(enter(cfg).use(pristine))
           frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
           read <- PostgresTransferPreparation.open(fence, frozen, temp, db.profiles, config.indexingPolicy.defaultEnabled, None)
         } yield read).use { read => for {
           _ <- read.prepareForSeal(Wide, Single)
-          got <- captured(read)
-          jobs = got.rows(Logical.Job).collect { case j: Record.Job => j.revision -> j }.toMap
-          slice = got.copy(rows = got.rows - Logical.Job)
-          parents = (ClickHouseTransferPublicationPiecesParents.kinds ++ ClickHouseTransferPublicationPiecesParents.archiveKinds).toVector.flatMap(slice.rows)
-          enter = (of: ponygirls.clickhouse.EngineConfig) =>
-            ClickHouseTransferPublicationPiecesParents.entrance(f, of, declaration, binding, Wide, parents, jobs)
+          slice <- captured(read)
+          jobs = slice.rows(Logical.Job).collect { case j: Record.Job => j.revision -> j }.toMap
           pieces = slice.rows(Logical.Piece).collect { case p: Record.Piece => p }
           links = slice.rows(Logical.PieceLink).collect { case l: Record.PieceLink => l }
           equal = links.filter(l => l.origin == root.generationId.get && l.position < 2).sortBy(_.position)
           _ <- IO {
+            val published = slice.rows(Logical.Generation).collect { case g: Record.Generation if !g.retired => g }
+            assertEquals(published.map(_.id.id).toSet, Set(root.generationId.get, child.generationId.get))
+            published.foreach { g =>
+              val job = jobs(RevisionId(g.id.session, g.revision))
+              assertEquals((job.state, Some(job.run)), (JobState.Complete, g.run))
+            }
             assertEquals(pieces.size, ClickHouseTransferPublicationPiecesProof.MaxPieces)
             assertEquals(equal.size, 2)
             assert(pieces.exists(p => p.id.origin == root.generationId.get && p.vector == VectorBits.Absent))
@@ -269,11 +276,14 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
           staged <- enter(cfg).use(copy(_, slice, Wide))
           afterCopy <- IO.monotonic
           stagedBytes <- IO(disk(f))
-          interrupted <- Resource.fromAutoCloseable(IO(new FaultProxy(f.db.server.uri))).use { proxy =>
+          charge <- charges(f)
+          fault <- Resource.fromAutoCloseable(IO(new FaultProxy(f.db.server.uri))).use { proxy =>
             val routed = cfg.copy(endpoint = cfg.endpoint.copy(uri = proxy.uri))
             enter(routed).use(target => IO.blocking {
               val table = ChronicleTables.vectors(config.embedding.dimensions).name
-              proxy.arm(call => call.parameter("query").exists(_.startsWith(s"INSERT INTO $table ")), Fault.DropAnswer(() => ()))
+              def vectorInsert(call: ponygirls.clickhouse.WireCall): Boolean =
+                call.parameter("query").exists(_.startsWith(s"INSERT INTO $table "))
+              proxy.arm(vectorInsert, Fault.DropAnswer(() => ()))
               var at = staged
               var lost = false
               while (!lost && at.phase != Phase.Ready) target.fill(slice.reservation, at, Wide).attempt.unsafeRunSync() match {
@@ -282,13 +292,32 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
                 case Left(e) => throw e
               }
               assert(lost)
-              at
+              val call = proxy.calls.find(vectorInsert).get
+              val stage = io.circe.parser.parse(call.text.linesIterator.next()).toOption.get.hcursor.get[String]("stage").toOption.get
+              assert(ClickHouseTransferSources.stageName(stage))
+              at -> stage
             })
           }
+          (interrupted, unnamed) = fault
           failedBytes <- IO(disk(f))
-          _ <- enter(cfg).use(t => t.committed(slice.reservation, interrupted.sequence).flatMap { receipt =>
-            IO(assertEquals(receipt, None)) *> fill(t, slice.reservation, Wide, interrupted)
-          })
+          _ <- enter(cfg).use { target => for {
+            absent <- target.committed(slice.reservation, interrupted.sequence)
+            _ <- IO(assertEquals(absent, None))
+            recovered <- target.fill(slice.reservation, interrupted, Wide)
+            saved <- target.committed(slice.reservation, interrupted.sequence)
+            _ <- IO {
+              assertEquals(saved, Some(recovered))
+              assertEquals(recovered.expected, interrupted)
+              val evidence = recovered.evidence.asInstanceOf[CommitEvidence.ClickHouse]
+              assertEquals(evidence.stages.size, 2)
+              assert(!evidence.stages.exists(_.stage == utf8(unnamed)))
+              val count = f.db.rows(s"SELECT count() AS n FROM ${ChronicleTables.vectors(config.embedding.dimensions).name} " +
+                s"WHERE namespace='a' AND source='$id' AND stage='$unnamed'").head.whole("n")
+              assertEquals(count, 1L) // the lost stage really was delivered; only the new one can be named
+              println(s"pieces recovery: sequence ${interrupted.sequence.value}, charged ${evidence.cost.chargedBytes} bytes")
+            }
+            _ <- fill(target, slice.reservation, Wide, recovered.next)
+          } yield () }
           fillTime <- IO.monotonic
           filledBytes <- IO(disk(f))
           first <- enter(cfg).use(_.exporting(Single)(_.page(Logical.Piece, None)))
@@ -296,19 +325,18 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
           _ <- IO(assertEquals((first.records ++ second.records).map(encode), slice.rows(Logical.Piece).take(2).map(encode)))
           _ <- enter(cfg).use { target =>
             val p = pieces.find(_.legacySearch.exists(_.postings.terms > 1)).get
-            val origin = p.id.origin.toString
-            val ordinal = p.id.ordinal
-            val named = f.db.rows(s"SELECT s1,s2 FROM control WHERE kind='${ChronicleKinds.Batch.name}' AND a2[1]='$origin' " +
-              s"AND a1[2]='$ordinal' AND s2!='' ORDER BY seq DESC LIMIT 1").head
-            val pieceStage = named.text("s1")
-            val vectorStage = named.text("s2")
+            val g = slice.rows(Logical.Generation).collectFirst { case g: Record.Generation if g.id.id == p.id.origin => g }.get
+            val batch = BatchRow.kind.key(g.lineage.get.id, GenerationRows.Kind.Piece.sql, p.id.origin, p.id.ordinal)
+            val named = f.engine().read(v => BatchRow.value(v.get(BatchRow.kind.name, batch).get)).unsafeRunSync()
+            val pieceStage = named.stage
+            val vectorStage = named.second
             require(Vector(pieceStage, vectorStage).forall(ClickHouseTransferSources.stageName))
             val pieceTable = ChronicleTables.Pieces.name
             val vectorTable = ChronicleTables.vectors(config.embedding.dimensions).name
-            val original = f.db.rows(s"SELECT hex(words) AS words FROM $pieceTable WHERE stage='$pieceStage'").head.text("words")
+            val original = f.db.rows(s"SELECT hex(words) AS words FROM $pieceTable WHERE namespace='a' AND source='$id' AND stage='$pieceStage'").head.text("words")
             require(original.forall(c => c >= '0' && c <= '9' || c >= 'A' && c <= 'F'))
             def set(table: String, stage: String, assignment: String): IO[Unit] = IO.blocking {
-              f.db.command(s"ALTER TABLE $table UPDATE $assignment WHERE stage='$stage' SETTINGS mutations_sync=2")
+              f.db.command(s"ALTER TABLE $table UPDATE $assignment WHERE namespace='a' AND source='$id' AND stage='$stage' SETTINGS mutations_sync=2")
             }
             def contradicted: IO[Unit] = pin(target, slice).attempt.map {
               case Left(e: TransferFailure) => assertEquals((e.code, e.kind), (Refusal.ManifestMismatch, Some(Logical.Piece)))
@@ -333,6 +361,9 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
           } yield () }
           _ <- IO {
             val copied = slice.rows.valuesIterator.map(_.size).sum
+            val keys = slice.rows(Logical.RecordKey).size
+            val raw = slice.rows(Logical.File).collect { case f: Record.File => f.length.length }.sum
+            println(s"pieces archive: $keys keyed rows, $raw raw bytes, ${jobs.size} transferred jobs; $charge")
             val stageSeconds = (afterCopy - start).toMillis / 1000.0
             val fillSeconds = (fillTime - afterCopy).toMillis / 1000.0
             println(f"publication pieces pair: ${pieces.size}%d pieces, ${links.size}%d links, $copied%d data rows; copy ${copied / stageSeconds}%.2f rows/s, validate/promote ${copied / fillSeconds}%.2f rows/s; sampled active scratch+products ${stagedBytes.max(failedBytes).max(filledBytes)}%d bytes")
