@@ -366,4 +366,20 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends ArchiveIndexC
     assertEquals((selected(s,window,"obsidian"),selected(s,window,"pumice")),(Map(id -> Option(published)),Map.empty[UUID,Option[ContentView]]))
     assertEquals((selected(s,window,"mode:lexical pumice"),selected(s,window,"mode:lexical obsidian")),(Map(id -> Option(ContentView(2,None))),Map.empty[UUID,Option[ContentView]]))
   }}
+
+  // Legacy readers only: the hit is in the text of a session that was never published (owner decision Q633; D8).
+  test("Antigravity CLI revisions share one source and the format filter separates it from another producer") { withStore { s =>
+    val initial=snapshot(List("common synthetic agy prompt"))
+    val agy=initial.copy(source=initial.source.copy(format=SourceFormat.AntigravityCli))
+    val first=s.archive.ingest("a",agy)
+    val other=s.archive.ingest("a",initial.copy(requestId=UUID.randomUUID()))
+    assertNotEquals(first.sessionId,other.sessionId)
+    val revised=snapshot(List("revised synthetic agy prompt")).copy(source=agy.source,expectedRevision=1)
+    val update=s.archive.ingest("a",revised)
+    assertEquals(update.sessionId,first.sessionId)
+    val found=cards(s,"a",card("mode:lexical format:antigravitycli revised"))
+    assertEquals(found.page.rows.map(row => (row.head.id,row.head.revision,row.head.source)),List((first.sessionId,2,agy.source)))
+    assertEquals(found.evidence.flatMap(_.matches).map(_.span.messageId),revised.messages.map(_.id))
+    assertEquals(browse(s,"a",query("format:pi",ArchiveSort.Title,SortDirection.Asc,None,10)).rows.map(_.head.id),List(other.sessionId))
+  }}
 }
