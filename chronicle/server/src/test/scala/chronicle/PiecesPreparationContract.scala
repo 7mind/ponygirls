@@ -9,6 +9,16 @@ import ponygirls.retrieval.*
 
 /** Judge the call inside the fixture, then also check that the fixture propagated its outcome. */
 private[chronicle] object ProductCall extends munit.Assertions {
+  def originates(error: Throwable, supplied: Throwable): Boolean = {
+    val visited=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap[Throwable,java.lang.Boolean]())
+    Iterator.iterate(error)(_.getCause).takeWhile(cause => cause!=null && visited.add(cause)).exists(_ eq supplied)
+  }
+
+  def switchRace(error: Throwable): Boolean = error match {
+    case failure: StorageFailure => failure.origin.isInstanceOf[PiecesSwitch.Raced]
+    case _ => false
+  }
+
   def failed[E <: Throwable: scala.reflect.ClassTag](wrap: (() => Boolean) => Any)(work: => Any)(witness: => Unit): E = {
     var observed=Option.empty[E]
     var calls=0
@@ -309,6 +319,10 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       for((step,nth) <- List((Step.Record,1),(Step.Pairs,1),(Step.Begin,1),(Step.Leaf,2),(Step.Seal,2))) {
         val error=ProductCall.failed[StorageFailure](run => f.interrupted(step,nth)(run()))(f.archive.publishProblems(current,offered))(())
         assertEquals(error.failureClass,StorageFailureClass.DeadlineExceeded)
+        error.origin match {
+          case RetrievalError("unavailable",_,Some(UnavailableReason.DeadlineExceeded)) => ()
+          case _ => fail("the classified input was not the selected retrieval deadline")
+        }
         key=Some(Key(current.sessionId,f.staged(current)))
         assertEquals(f.job(current.jobId),JobState.Running)
         if(step==Step.Begin) {
@@ -448,6 +462,8 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val source=f.archive.ingest(Owner,request(1,None,0))
       val current=claim(f,config)
       if(fault==ReaderFault.OverCount) {
+        // Both the integrity check and a substituted reader error can surface DomainError("internal", …).
+        // readWithFault(fault)(work) exposes no reader callback to witness the returned count.
         val error=ProductCall.failed[DomainError](run => f.readWithFault(fault)(run()))(f.archive.publishProblems(current,rows(current,1,List(1.0,0.0,0.0))))(())
         assertEquals(error.code,"internal")
         assertEquals(f.job(current.jobId),JobState.Running)
@@ -642,6 +658,8 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       assertEquals(gap.revision,2)
       var committed=0
       val lost=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost headless gap response"))
+      // atSwitch can swallow the callback: an acknowledged commit has the same Boolean, receipt, job and pointer.
+      // Recovery reads through the product's own unit, not a fixture read exposed by atSwitch(stop)(action)(work).
       val published=ProductCall.returned[Boolean](run => f.limitCount(0) {
         if(upgrade) f.atSwitch(SwitchStop.Committed)(() => { committed+=1; throw lost })(run()) else run()
       })(publish(gap))(if(upgrade) assertEquals(committed,1))
@@ -698,6 +716,8 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       assertEquals(attempt.reason,Some(Reason.Vector))
       val corrupt=attempt.copy(reason=Some(Reason.Count))
       f.joined((journal,_) => journal.record(corrupt,None))
+      // Both the integrity check and a substituted reader error can surface DomainError("internal", …).
+      // readWithFault(fault)(work) exposes no reader callback to witness the damaged vector.
       val failure=ProductCall.failed[DomainError](run => f.readWithFault(ReaderFault.NonFinite)(run()))(publish(c))(())
       assertEquals(failure.code,"internal")
       assertEquals(f.archive.session(Owner,id).view,previous)
@@ -728,11 +748,16 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("simulated lost switch response"))
       val disconnected=StorageFailure(StorageFailureClass.Unavailable,Some("08006"),new RuntimeException("simulated disconnect after commit"))
       var events=0
-      def failure(stop: SwitchStop,error: Throwable): StorageFailure =
-        ProductCall.failed[StorageFailure](run => f.atSwitch(stop)(() => { events+=1; throw error })(run()))(publish(c))(assertEquals(events,1))
+      def failure(stop: SwitchStop,error: RetrievalError): StorageFailure = {
+        val failed=ProductCall.failed[StorageFailure](run => f.atSwitch(stop)(() => { events+=1; throw error })(run()))(publish(c))(assertEquals(events,1))
+        assert(ProductCall.originates(failed,error))
+        failed
+      }
       var prepared=Option.empty[Attempt]
       assertEquals(fault match {
         case "final lease" => ProductCall.returned[Boolean](run => f.expireAtCompletion(c)(run()))(publish(c))(())
+        // atSwitch can swallow the callback: an acknowledged commit has the same Boolean, receipt, job and pointer.
+        // Recovery reads through the product's own unit, not a fixture read exposed by atSwitch(stop)(action)(work).
         case "lost commit" => ProductCall.returned[Boolean](run => f.atSwitch(SwitchStop.Committed)(() => { events+=1; throw disconnected }) {
           f.afterCommit(() => {
             val key=Key(c.sessionId,f.staged(c))
@@ -766,13 +791,15 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           false
         case "caught stale refusal" =>
           var continued=false
+          val supplied=RetrievalError("stale-claim","refusal after index mutation")
           val refused=ProductCall.failed[StorageFailure](run => f.catchInsideSwitch(() => continued=true) {
-            f.atSwitch(SwitchStop.Written)(() => { events+=1; throw RetrievalError("stale-claim","refusal after index mutation") })(run())
+            f.atSwitch(SwitchStop.Written)(() => { events+=1; throw supplied })(run())
           })(publish(c)) {
             assertEquals(events,1)
             assert(continued,"the switch must reach final completion after catching the refusal inside its scope")
           }
           assertEquals(refused.failureClass,StorageFailureClass.Fault)
+          assert(ProductCall.originates(refused,supplied))
           false
         case _ =>
           assertEquals(failure(SwitchStop.Written,RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)).failureClass,StorageFailureClass.DeadlineExceeded); false
@@ -849,6 +876,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       if(Set("W","incarnation","metadata")(change)) {
         val failed=ProductCall.failed[StorageFailure](duringPublish)(publish)(assert(jobAfterChange.nonEmpty))
         assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+        assert(ProductCall.switchRace(failed))
       } else assert(!ProductCall.returned[Boolean](duringPublish)(publish)(assert(jobAfterChange.nonEmpty)))
       val at=prepared.get
       assertEquals(history(f,at.key).last,at)
@@ -989,6 +1017,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       if(change=="W") {
         val failed=ProductCall.failed[StorageFailure](duringPreparation)(publish)(assert(held.nonEmpty))
         assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+        assert(ProductCall.switchRace(failed))
       } else assert(!ProductCall.returned[Boolean](duringPreparation)(publish)(assert(held.nonEmpty)))
       val earlier=held.get
       assertEquals(earlier.state,State.Preparing)
