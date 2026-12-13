@@ -156,9 +156,9 @@ final class ClickHouseTransferSearchHeadsTest extends ClickHouseTransferFixture 
     assertEquals(run(checker.journal(r)), at)
     assertEquals(run(checker.committed(r, at.sequence)), None)
     assertEquals(f.db.rows("SELECT count() AS n FROM control WHERE kind='retrieval.stage-range'").head.whole("n"), 0L)
-    // The attempt's intent (and the state row that names it) is persisted before its INSERT; nothing else of the
-    // control moved and no head is named.
-    assertEquals(f.db.rows(s"SELECT DISTINCT kind FROM control WHERE seq > $headBefore").map(_.text("kind")).toSet,
+    // The attempt's intent (and the state row that names it) is persisted before its INSERT, in a unit with its
+    // header row ('commit'); nothing else of the control moved and no head is named.
+    assertEquals(f.db.rows(s"SELECT DISTINCT kind FROM control WHERE seq > $headBefore AND kind != 'commit'").map(_.text("kind")).toSet,
       Set(ClickHouseTransferRows.Intent, ClickHouseTransferRows.State))
     assertEquals(run(checkEngine.read(v => heads.adapter.reads(v).manifestHead(id.session.toString))), None)
     val spent = f.db.rows(s"SELECT DISTINCT stage FROM $table").map(_.text("stage")).toSet
