@@ -882,6 +882,7 @@ private[chronicle] object ClickHouseTransfer {
     new ClickHouseTransferPublicationCoreImport(config, bounds),
     new ClickHouseTransferPublicationTags(config, bounds),
     new ClickHouseTransferPublicationPayload(config, bounds),
+    new ClickHouseTransferPublicationPieces(declaration, config, bounds),
   ))
 
   /** Open the engine and its offline reader at one configured endpoint. */
