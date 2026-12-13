@@ -720,4 +720,9 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
       assertEquals(gate.tryUnnamedReclaim(shard,f.root)(2),Some(2))
     }
   }}
+
+  test("the standing is not read on a connection outside a transaction") { fixture { lab =>
+    val f=lab.f
+    f.connection(c => assertEquals(intercept[DomainError](PostgresTransferFence.unnamedReclaimActive(c,f.root)).code,"internal"))
+  }}
 }
