@@ -13,6 +13,7 @@ chronicle.ArchiveExpressionTest
 chronicle.ArchiveIndexDummyPieceTest
 chronicle.ArchiveIndexDummyTest
 chronicle.ArchiveLifecycleDummyTest
+chronicle.ArchiveSharedApplicationMemoryTest
 chronicle.ClaimFactsTest
 chronicle.ClaimOrderAnnotationContinuationDummyTest
 chronicle.ClaimOrderColumnsDummyTest
