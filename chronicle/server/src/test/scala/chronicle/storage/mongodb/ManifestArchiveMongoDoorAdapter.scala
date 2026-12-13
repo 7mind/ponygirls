@@ -3,6 +3,8 @@ package chronicle.storage.mongodb
 import chronicle.*
 import java.util.UUID
 import ponygirls.auth.{IndexingChoice, IndexingService}
+import ponygirls.auth.mongodb.MongoAccounts
+import ponygirls.mongodb.{Doc, Query}
 import ponygirls.retrieval.RetrievalUnit
 
 /** Equip only the joined MongoDB fixture with the dark Archive door. */
@@ -16,12 +18,18 @@ private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MongoAdapter.activity(seed)(run)
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = MongoAdapter.hints(seed)(run)
 
+  def registeredWidths(s: ContractStore): Set[Int] = s.asInstanceOf[Equipped].archive.reading { unit =>
+    Registry.spaces.in(unit).all(Query.all).map(row => Registry.decodeSpace(row)._2.dimensions).toSet
+  }
+
   private final class Equipped(db: MongoFixture, settings: Config) extends ContractStore {
     private val catalogNow = IndexProfileCatalog.current(settings)
     private val publication = new MongoPiecesFixture.Case(db, settings, catalogNow)
     private val base = publication.legacyStore
     export base.{archive as _, archiveIndex as _, opened as _, search as _, epochs as _, lifecycle as _, maintenance as _, mutations as _, accounts as _,
-      reindex as _, auth as _, purge as _, under as _, disable as _, enable as _, storePublication as _, share as _, revokeSharing as _, chooseIndexing as _, *}
+      reindex as _, auth as _, purge as _, under as _, disable as _, enable as _, storePublication as _, share as _, revokeSharing as _,
+      chooseIndexing as _, indexing as _, form as _, *}
+    def form: SpaceForm = SpaceForm.Piece
     def archive: MongoStorage = publication.archive
     val archiveIndex: ArchiveIndex = door(archive, settings, catalogNow.preferred)
     def under(declared: Config): ContractStore = new Equipped(db, declared)
@@ -44,6 +52,16 @@ private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
       unit.accounts.indexing(IndexingService.Chronicle, config.indexingPolicy)
         .setChoice(owner, if (on) IndexingChoice.Enable else IndexingChoice.Disable)
       ()
+    }
+
+    // A preference with a different epoch but the same effective choice cannot be made through setChoice.
+    // Plant it beside the charged read, including the two counters that a real preference change advances.
+    override def indexing(owner: String, allowed: Boolean, epoch: Long): Unit = archive.writing { unit =>
+      val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
+      val before = archive.ownerIndexing(unit, owner, None)
+      unit.in(preferences.collection).put(Doc("_id" -> Doc.text(preferences.prefix + preferences.key(owner)),
+        "choice" -> Doc.flag(allowed), "override" -> Doc.optional(Option.empty[Boolean])(Doc.flag), "epoch" -> Doc.long(epoch)))
+      if (before != archive.ownerIndexing(unit, owner, None)) Epochs.indexingChanged(unit)
     }
 
     def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = {
