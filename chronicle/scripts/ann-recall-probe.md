@@ -39,8 +39,8 @@ exceeded:
   the lock's, the transaction's, the idle one. Where it does so in a leg or in a block range of a `text` space, the
   message says how far the run was. **Once the last statement has returned, the result no longer depends on the
   session**: every row of it was read, in the one snapshot, and the probe computes with the transaction still open.
-  Where the server ends the session then (the idle limit, `--idle-seconds` after the last statement, or the
-  transaction's), the run is not aborted: it reports and writes its file as usual.
+  Where the server ends the session then (the idle limit, at most `--idle-seconds` after the last statement, or
+  the transaction's), the run is not aborted: it reports and writes its file as usual.
 
 In a `text` space a reader whose owners have no vector in the space yet is refused the same way, before any scan
 ("Stored form" below).
