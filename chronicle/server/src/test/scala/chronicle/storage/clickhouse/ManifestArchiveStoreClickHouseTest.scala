@@ -41,6 +41,7 @@ final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContr
         // The large contract case just ingested 1,000 normal heads for a and one rare head for a.
         // They all carry PublicationFixtures' producer id. No separate set of fake head rows.
         val producer = Fixtures.snapshot().source.producerSessionId
+        assertEquals(f.door.producerSessions("c", producer, ReadBudget.unrestricted).map(_.owner), List("c"))
         assertEquals(intercept[DomainError](f.door.producerSessions("a", producer, ReadBudget.unrestricted)).code, "invalid")
       }
     }
