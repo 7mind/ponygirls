@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import cats.effect.{IO, Resource}
 import cats.effect.std.Hotswap
 import cats.effect.unsafe.implicits.global
-import chronicle.{Fixtures as Product, *}
+import chronicle.{Fixtures as Product, Wire as ProductWire, *}
 import chronicle.api.{CollectorCounters, CollectorPhase, CollectorProgressUpdate, JobState as ProductState}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
@@ -249,7 +249,7 @@ private[mongodb] object MongoTransferWorkImportFixtures {
       val revision = RevisionId(source, 1)
       val result = chronicle.api.IngestReceipt(request.requestId, source, revision.revision, F.id(job))
       val rows = Vector(Record.Source(source, owner, sourceKey, revision.revision, None, false),
-        Record.IngestReceipt(owner, sourceKey, request.requestId, Wire.hash(Wire.canonical(Wire.encode(chronicle.api.IngestRequest.codecJson, request))),
+        Record.IngestReceipt(owner, sourceKey, request.requestId, ProductWire.hash(ProductWire.canonical(ProductWire.encode(chronicle.api.IngestRequest.codecJson, request))),
           Value.SemanticJson(chronicle.Wire.encode(chronicle.api.IngestReceipt.codecJson, result)))) ++
         MongoTransferPublicationImportInput.legacy(revision, UUID.randomUUID(), request)
       Record.Job(new UUID(0L, job), RevisionId(source, 1), profile, UUID.randomUUID(), JobState.Queued, 1, 7L,
