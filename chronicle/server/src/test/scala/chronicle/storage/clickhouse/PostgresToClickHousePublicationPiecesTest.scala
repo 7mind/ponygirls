@@ -15,7 +15,11 @@ import scala.util.Using
 import ponygirls.clickhouse.{Engines, Fault, FaultProxy}
 
 final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Completed measurements of the suite's largest case (six authored pieces through a lost INSERT reply and a
+  // reopen), seconds: 206.00 at a host load of about 40 to 60, 217.10, and 280.79 at a load of 69 to 98, within a
+  // tenth of the leg's 5 minutes. About three times the largest completed time: 15 minutes (owner decision Q604;
+  // set by the coordinator, not by the unit). The second case completed in 149.43.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(15, java.util.concurrent.TimeUnit.MINUTES)
   private val registry = Set(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget)
   private val transferred = Authority.toSet ++ registry ++ ClickHouseTransferPublicationPiecesParents.archiveKinds ++ ClickHouseTransferPublicationPiecesParents.kinds ++
     ClickHouseTransferPublicationPayloadRows.kinds ++ ClickHouseTransferPublicationPiecesRows.kinds
