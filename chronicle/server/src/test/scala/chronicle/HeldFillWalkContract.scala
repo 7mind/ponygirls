@@ -1,0 +1,93 @@
+package chronicle
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import java.util.UUID
+import scala.collection.mutable.ListBuffer
+import ponygirls.retrieval.*
+import PiecesPreparationContract.{Fixture as ArchiveFixture,Owner,claim,request,rows}
+
+private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
+  import HeldFillWalk.Result
+  protected def lane(a: SessionArchive): HeldFillWalk.Lane
+  private val config=PiecesCarryFixture.config
+  private val next=config.copy(embedding=config.embedding.copy(revision="walk-other-space"))
+  private def publish(f: ArchiveFixture,n: Int,ordinary: Boolean=false): (UUID,Claim) = {
+    val id=f.archive.ingest(Owner,request(n,None,0)).sessionId; val c=claim(f,config)
+    def finish=f.archive.publishProblems(c,rows(c,2,List(3d,4d,0d)))
+    assert(if(ordinary) finish else f.withoutPreparation(finish)); (id,c)
+  }
+  private def scan(l: HeldFillWalk.Lane,steps: Int=128,revisits: Int=1): Map[UUID,Result] = {
+    val out=ListBuffer.empty[(UUID,Result)]
+    HeldFillWalk.run(l,1,steps,revisits)((id,result) => {out+=id->result; ()}).unsafeRunSync()
+    assertEquals(out.map(_._1).distinct.size,out.size); out.toMap
+  }
+  private def verify(l: HeldFillWalk.Lane): (Boolean,List[HeldSearchVerify.Result]) = {
+    val out=ListBuffer.empty[HeldSearchVerify.Result]
+    val clean=new HeldSearchVerify(l.reading,IO.unit,2).run(f => {out+=f.result; ()}).unsafeRunSync()
+    clean -> out.toList
+  }
+  for(n <- List(0,4)) test(s"restores $n earlier-space pieces and replays both kinds of receipt without changing either publication") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,c)=publish(f,n); val (ordinary,other)=publish(f,2,true)
+      val pending=f.archive.ingest(Owner,request(3,Some(c.snapshot.source),1))
+      val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      def legacy=(List(c.jobId,other.jobId,pending.jobId).map(f.transitionJob),f.archive.session(Owner,id),f.legacy(id,PiecesPreparationContract.Marker))
+      val before=legacy
+      assert(!verify(l)._1)
+      assertEquals(scan(l),Map(id->Result.Installed,ordinary->Result.OrdinaryCurrent))
+      val committed=l.switch.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString),v.source.checkpoint()))
+      assert(verify(l)._1); assertEquals(scan(l),Map(id->Result.RestoredCurrent,ordinary->Result.OrdinaryCurrent))
+      assertEquals(l.switch.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString),v.source.checkpoint())),committed)
+      assertEquals(legacy,before)
+    }
+  }
+  for(stop <- List("proof","description","append","seal")) test(s"reopens the durable $stop checkpoint without a process cursor") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,_)=publish(f,4); val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      val writer=new HeldRestoreWriter(l.switch.preparation)
+      var out=writer.open(id)
+      def reached=out match {
+        case HeldRestorePreparation.Outcome.More(HeldRestorePreparation.Cursor.Proof(at)) => stop=="proof" && at.sequence>0
+        case HeldRestorePreparation.Outcome.More(HeldRestorePreparation.Cursor.Preparing(_)) => l.switch.read(id,None)(v => v.journal.current.exists(r =>
+          stop=="description" && r.description.nonEmpty && r.stage.isEmpty || stop=="append" && r.stage.nonEmpty && r.appended.next>0))
+        case _: HeldRestorePreparation.Outcome.Prepared => stop=="seal"
+        case _ => false
+      }
+      var remaining=80
+      while(!reached && remaining>0) {out=writer.advance(out.asInstanceOf[HeldRestorePreparation.Outcome.More].cursor,2); remaining-=1}
+      assert(reached)
+      val attempt=l.switch.read(id,None)(_.source.checkpoint().get.cursor.attempt)
+      assertEquals(scan(lane(a))(id),Result.Installed)
+      assertEquals(l.switch.read(id,None)(_.journal.current.get.receipt.get.at.attempt),attempt)
+      assert(verify(l)._1)
+    }
+  }
+  test("an ordinary omission settles without installation; an unreadable pointer stays incomplete while other sources finish") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,_)=publish(f,3); assertEquals(f.fill(id,0),PiecesFill.Outcome.NotIndexed(PiecesPreparationJournal.Reason.Count))
+      val g=f.archive.session(Owner,id).view.generationId.get
+      val (other,_)=publish(f,1); val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      assertEquals(scan(l)(id),Result.OrdinaryOmission(PiecesPreparationJournal.Reason.Count))
+      val (clean,findings)=verify(l); assert(!clean); assert(findings.contains(HeldSearchVerify.Result.OrdinaryOmission(PiecesPreparationJournal.Reason.Count)))
+      f.retireFilled(g)
+      assertEquals(scan(l),Map(id->Result.Unreadable(PiecesPreparationJournal.Key(id,g)),other->Result.RestoredCurrent))
+    }
+  }
+  test("an installed ordinary generation in a different life does not authorize an unrelated head") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,_)=publish(f,1,true); val source=id.toString
+      f.verifyWrite { (i,_) => PiecesPurge.detach(i,source); HeadDualWrite.install(i,Owner,id,1,request(1,None,0),None) }
+      val before=f.readIndex((i,_) => PiecesSwitch.point(i,source))
+      assertEquals(scan(lane(f.archive))(id),Result.ConflictingPoint); assertEquals(f.readIndex((i,_) => PiecesSwitch.point(i,source)),before)
+    }
+  }
+  test("bounded turns yield durable progress and let the next id proceed") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val ids=List(publish(f,3)._1,publish(f,2)._1); val a=f.startTransitionProfile(next)._1
+      val l=lane(a); assertEquals(scan(l,steps=1,revisits=0),ids.map(_->Result.MoreWork).toMap)
+      assert(ids.forall(id => f.readIndex((i,_) => i.incarnation(id.toString).live)))
+      assertEquals(scan(lane(a)),ids.map(_->Result.Installed).toMap); assert(verify(l)._1)
+    }
+  }
+}
