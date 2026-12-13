@@ -1,4 +1,12 @@
-package chronicle.storage.clickhouse
+package ponygirls.clickhouse {
+  /** Test-only access to the runtime's caller-owned wire constructor. No listening endpoint is needed. */
+  object ChroniclePayloadPairEngine {
+    def over(wire: Wire, config: EngineConfig): cats.effect.Resource[cats.effect.IO, ClickHouseEngine] =
+      ClickHouseEngine.over(wire, config, Pace.system)
+  }
+}
+
+package chronicle.storage.clickhouse {
 
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
@@ -14,13 +22,21 @@ import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
-import ponygirls.clickhouse.{Engines, Fault, RuntimeInventory as Physical, Wire as NativeWire, WireAnswer, WireRequest}
+import ponygirls.clickhouse.{ChroniclePayloadPairEngine, ClickHouseEngine, EngineConfig, Engines, Fault, HttpWire, ReadLimits, RuntimeInventory as Physical, Wire as NativeWire, WireAnswer, WireRequest}
 
 final class PostgresToClickHousePublicationPayloadTest extends munit.FunSuite {
   override val munitTimeout = ClickHouseAdapter.LegBound
 
   test("an owned product-written slice keeps historical passages, Context and opening windows across native recovery") {
-    ClickHouseTransferPublicationPayloadPair.run(ClickHouseTransferPublicationPayloadPair.Small)
+    ClickHouseTransferPublicationPayloadPair.joinedHistory()
+  }
+
+  test("a Context-only publication reopens on its real parents within a finite native answer budget") {
+    ClickHouseTransferPublicationPayloadPair.joinedContext()
+  }
+
+  test("a ninth keyed archive record refuses the whole manifest before reservation") {
+    ClickHouseTransferPublicationPayloadPair.excessKeys()
   }
 
   test("a Context-only publication reaches Ready with a small native answer budget") {
@@ -36,7 +52,7 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
   val Small = Shape(beforeCut, beforeCut ++ List(message("w6-second", 6, "appended"), context(7)), 14)
   val Cap = Shape(long(93, 16), long(95, 16), ClickHouseTransferPublicationPayloadProof.CensusRows)
   private val payloadKinds = ClickHouseTransferPublicationPayloadRows.lanes.map(_._1)
-  private val kinds = Authority ++ Vector(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget,
+  private val isolatedKinds = Authority ++ Vector(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget,
     Logical.Source, Logical.Revision, Logical.Origin, Logical.Job, Logical.Generation, Logical.Interval) ++ payloadKinds :+ Logical.ValueBlock
   private def directory: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-payload-pair"))) { p =>
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
@@ -62,13 +78,52 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
         if (included.contains(kind)) read.page(kind, after, bounds) else IO.pure(Page(Vector.empty, None))
     })
   }
+  private final class Joined(source: Inputs, cfg: EngineConfig, physical: Physical) {
+    private val binding = source.binding
+    private val archive = new ClickHouseTransferArchiveImport(physical, cfg, Wide)
+    private val extensions = Vector(new ClickHouseTransferRegistryImport(source.declaration, cfg, Wide), archive,
+      new ClickHouseTransferUploadsImport(cfg, Wide), new ClickHouseTransferWorkQueueImport(source.declaration, cfg, Wide),
+      new ClickHouseTransferPublicationCoreImport(cfg, Wide), new ClickHouseTransferPublicationPayload(cfg, Wide))
+    val included: Vector[Logical] = (Authority ++ extensions.flatMap(_.kinds) :+ Logical.ValueBlock).distinct.sortBy(_.id)
+    def opened(engine: ClickHouseEngine): ClickHouseTransfer = new ClickHouseTransfer(engine, physical, cfg, source.declaration,
+      binding.placement, binding.accountKeyIdentity, binding.adoption, binding.policy, Wide, extensions)
+    def reportArchive(data: Slice): Unit = {
+      val keyed = data.rows(Logical.RecordKey).collect { case k: Record.RecordKey => k }
+      val byOrigin = keyed.groupBy(_.origin)
+      val groupFrames = byOrigin.values.map(_.iterator.map(k => ClickHouseTransferStage.prepare(k, data.reservation.binding, _ => archive).frameBytes).sum)
+      val raw = data.rows(Logical.Origin).collect { case o: Record.Origin => o.recordEnd -> byOrigin.getOrElse(o.id, Vector.empty).size }
+      val fileBytes = data.rows(Logical.File).collect { case file: Record.File => file.length.length }.sum
+      println(s"real Archive: (raw frontier, keyed group) $raw, peak group frame bytes ${groupFrames.maxOption.getOrElse(0L)}, raw file bytes $fileBytes")
+    }
+  }
+  private def capture(read: PostgresTransferPreparation, included: Vector[Logical]): IO[Slice] = for {
+    _ <- read.prepareForSeal(Wide, Single)
+    view = slice(read, included)
+    rows <- view.exporting(Single)(v => included.traverse(k => drain(v, k, Single).map(k -> _)).map(_.toMap))
+    manifest <- view.exporting(Wide)(ExportView.scan(_, Wide))
+  } yield Slice(view, manifest, Reservation(read.frozen, manifest.root), rows)
+
+  private def reportCapacity(engine: ClickHouseEngine): IO[Unit] = engine.read { view =>
+    import ClickHouseTransferRows.{given, *}
+    val row = lookup(view, State, Capacity)
+    val capacity = unpack[Map[String, Peak]](row.body)
+    val peaks = capacity.toVector.sortBy(_._1)
+    println(s"admission charges: capacity row ${Measure.of(row)} bytes, " +
+      s"max step ${peaks.maxBy(_._2.bytes)._1} ${peaks.map(_._2.bytes).max} bytes, " +
+      s"max read ${peaks.maxBy(_._2.readBytes)._1} ${peaks.map(_._2.readBytes).max} bytes, " +
+      s"Archive inserts ${capacity.get(Logical.Revision.toString).toVector.flatMap(_.tables.toVector.sortBy(_._1)).map { (name, b) => (name, b.rows, b.bytes, b.largest, b.intent) }}")
+  }
+
   private def elapsed(from: Long): Double = (System.nanoTime() - from) / 1e9
   private def load: String = Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.takeWhile(_ != ' '))
   private final class ScanMeter(inner: NativeWire) extends NativeWire {
     private var peaks = Map.empty[String, (Long, Long)]
+    private var peakAnswer = 0
     def seen: Map[String, (Long, Long)] = synchronized(peaks)
+    def answerBytes: Int = synchronized(peakAnswer)
     def send(request: WireRequest): WireAnswer = {
       val answer = inner.send(request)
+      synchronized { peakAnswer = peakAnswer.max(answer.body.length) }
       val sql = ClickHouseFixture.text(request)
       val name = if (sql.contains(" AS p_stage")) Some("named physical") else if (sql.contains(" AS pkey")) Some("control inventory") else None
       for (label <- name; header <- answer.summary; json <- io.circe.parser.parse(header).toOption) {
@@ -83,7 +138,11 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
   }
   private def footprint(f: ClickHouseFixture): Long = f.db.rows("SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database=currentDatabase() AND active").head.whole("bytes")
 
-  def run(shape: Shape): Unit = {
+  def joinedHistory(): Unit = run(Small, withRealParents = true)
+  // The runMain census probe measures Payload in isolation, above the joined Archive envelope.
+  def run(shape: Shape): Unit = run(shape, withRealParents = false)
+
+  private def run(shape: Shape, withRealParents: Boolean): Unit = {
     val startedAt = System.nanoTime()
     println(s"payload pair: ${shape.payloadRows} rows, starting load $load")
     postgres { initial =>
@@ -145,9 +204,13 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
         ClickHouseFixture { f =>
           val cfg = Engines.config(f.db, Engines.Units)
           val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
-          val extensions = Vector(new ClickHouseTransferRegistryImport(source.declaration, cfg, Wide)) ++ ClickHouseTransferPublicationPayloadParents(cfg, Wide)
-          def opened(engine: ponygirls.clickhouse.ClickHouseEngine): StoreImport = new ClickHouseTransfer(engine, physical, cfg, source.declaration,
-            binding.placement, binding.accountKeyIdentity, binding.adoption, binding.policy, Wide, extensions)
+          val joined = new Joined(source, cfg, physical)
+          def opened(engine: ClickHouseEngine): StoreImport = if (withRealParents) joined.opened(engine) else {
+            val extensions = Vector(new ClickHouseTransferRegistryImport(source.declaration, cfg, Wide)) ++ ClickHouseTransferPublicationPayloadParents(cfg, Wide)
+            new ClickHouseTransfer(engine, physical, cfg, source.declaration, binding.placement,
+              binding.accountKeyIdentity, binding.adoption, binding.policy, Wide, extensions)
+          }
+          val included = if (withRealParents) joined.included else isolatedKinds
           val fence = new PostgresTransferFence(db, binding)
           val fixture = for {
             tmp <- directory
@@ -156,9 +219,8 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
             read <- PostgresTransferPreparation.open(fence, frozen, tmp, db.profiles, config.indexingPolicy.defaultEnabled, None)
           } yield read
           fixture.use { read => for {
-            _ <- read.prepareForSeal(Wide, Single)
-            view = slice(read, kinds)
-            rows <- view.exporting(Single)(v => kinds.traverse(k => drain(v, k, Single).map(k -> _)).map(_.toMap))
+            captured <- capture(read, included)
+            rows = captured.rows
             payload = payloadKinds.flatMap(rows)
             blocks = rows(Logical.ValueBlock).map(_.asInstanceOf[Record.ValueBlock])
             _ <- IO {
@@ -172,12 +234,20 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
               assertNotEquals(root.head.passage, firstPassage)
               assertEquals(root.last.passage, firstPassage)
             }
-            manifest <- view.exporting(Wide)(ExportView.scan(_, Wide))
-            captured = Slice(view, manifest, Reservation(read.frozen, manifest.root), rows)
+            _ <- IO {
+              if (withRealParents) {
+                joined.reportArchive(captured)
+                reportCounts(captured)
+              }
+            }
+            copyMeter <- IO(new ScanMeter(f.db.wire()))
+            copyEngine <- IO(f.over(_ => copyMeter))
             t0 <- IO(System.nanoTime())
-            copied <- copy(opened(f.engine()), captured, Wide)
+            copied <- copy(opened(copyEngine), captured, Wide)
             staged <- IO(footprint(f))
-            _ <- IO(println(f"payload copy: ${payload.size / elapsed(t0)}%.2f rows/s, staged active bytes $staged, load $load"))
+            _ <- IO(println(f"payload copy: ${payload.size / elapsed(t0)}%.2f rows/s, staged active bytes $staged, " +
+              s"peak observed HTTP answer body ${copyMeter.answerBytes} bytes, load $load"))
+            _ <- if (withRealParents) reportCapacity(f.engine()) else IO.unit
             interrupted <- IO.blocking {
               locally {
                 val (engine, proxy) = f.proxied()
@@ -212,7 +282,8 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
                 (p, inserted.head, elapsed(start) - validation.get)
               }
             }
-            target <- IO(opened(f.engine()))
+            resumeMeter <- IO(new ScanMeter(f.db.wire()))
+            target <- IO(opened(f.over(_ => resumeMeter)))
             saved <- target.journal(captured.reservation)
             _ <- IO(assertEquals(saved, interrupted._1))
             start <- IO(System.nanoTime())
@@ -244,7 +315,7 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
               }
             } yield () }
             verified <- verify(reopened, captured, Wide)
-            _ <- IO(println(f"payload Ready readback: ${elapsed(reopenedAt)}%.2f s, max physical (rows, bytes): ${recorder.get.seen}, load $load"))
+            _ <- IO(println(f"payload Ready readback: ${elapsed(reopenedAt)}%.2f s, max physical (rows, bytes): ${recorder.get.seen}, peak observed HTTP answer bodies: resume ${resumeMeter.answerBytes}, readback ${recorder.get.answerBytes} bytes, load $load"))
             completeAt <- IO(System.nanoTime())
             retired <- fence.retire(captured.reservation, verified)
             _ <- reopened.complete(verified, retired, None)
@@ -266,6 +337,127 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
       }
     }
     println(f"payload pair completed: ${elapsed(startedAt)}%.2f s, load $load")
+  }
+
+  private def reportCounts(data: Slice): Unit = println(s"frozen slice (kind, rows, frame bytes): " +
+    data.manifest.kinds.filter(_.count > 0).map(k => (k.kind, k.count, k.bytes)))
+
+  def joinedContext(): Unit = {
+    val begin = System.nanoTime()
+    println(s"real-parent Context: starting load $load")
+    postgres { config => started(config) { db =>
+      val pg = new PostgresArchive(db, config, RevisionLayoutPolicy.Epochs)
+      val message = context(0)
+      val req = request(List(message))
+      val file = req.files.head
+      val raw = file.content.stripSuffix("}\n") + ",\"uuid\":\"raw-alias\"}\n{}\n{}\n"
+      val hash = chronicle.Wire.hash(raw)
+      pg.ingest("a", req.copy(files = List(file.copy(content = raw, sha256 = hash)), digest = hash))
+      assert(ModelFixtures.worker(pg, new Scripted, new Vectors, config, new WorkerLog().logger).once.unsafeRunSync())
+      db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
+      val source = inputs(config, db)
+      val fence = new PostgresTransferFence(db, source.binding)
+      ClickHouseFixture { f =>
+        // Archive's Source census needs 1,065,216 bytes. Registry needs 513 measured row headers plus the
+        // actual locator keys after the runtime's one-sixth answer conversion. Leave bounded room for those
+        // keys and the remaining joined reads without changing the engine's default or the 120 KiB case.
+        val cap = 2000000L
+        val cfg = Engines.config(f.db, Engines.Units).copy(maxAnswerBytes = cap)
+        val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
+        val joined = new Joined(source, cfg, physical)
+        val fixture = for {
+          upstream <- Resource.fromAutoCloseable(IO.blocking(HttpWire(cfg.endpoint, cfg.connectTimeout, cap)))
+          meter = new ScanMeter(upstream)
+          open = ChroniclePayloadPairEngine.over(meter, cfg)
+          engine <- open
+          target = joined.opened(engine)
+          tmp <- directory
+          empty <- Resource.eval(pristine(target))
+          frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
+          read <- PostgresTransferPreparation.open(fence, frozen, tmp, db.profiles, config.indexingPolicy.defaultEnabled, None)
+        } yield (target, open, meter, read)
+        fixture.use { (target, open, meter, read) => for {
+          data <- capture(read, joined.included)
+          expected = SpanBytes(message.id, 0, 0, message.text.getBytes(UTF_8).length)
+          _ <- IO {
+            assertEquals(data.rows(Logical.Passage), Vector.empty)
+            assertEquals(data.rows(Logical.Span), Vector.empty)
+            assertEquals(data.rows(Logical.Context).collect { case r: Record.Context => r.bytes }, Vector(expected))
+            reportCounts(data)
+            joined.reportArchive(data)
+            val sourceFloor = ClickHouseTransferSources.minimumAnswerBytes(ClickHouseTransferArchiveImportPlan.limits)
+            val registryKinds = (ClickHouseTransferRegistry.kinds - Logical.Adoption + Logical.User).toVector.sortBy(_.id)
+            val locatorBytes = registryKinds.map(k => k -> data.rows(k).iterator.map(r =>
+              utf8(ClickHouseTransferRegistry.address(key(r)).key).size.toLong).sum)
+            val registryCharge = (ClickHouseTransferRegistry.CensusRows + 1L) * Measure.HeaderBytes + locatorBytes.map(_._2).max
+            println(s"real-parent Context: cap $cap, source floor $sourceFloor, registry charge $registryCharge " +
+              s"with locator bytes $locatorBytes, runtime measured room ${ReadLimits.of(cap).answerBytes}")
+          }
+          copied <- copy(target, data, Wide)
+          _ <- reportCapacity(f.engine())
+          _ <- fill(target, data.reservation, Wide, copied)
+          _ <- open.use { reopened =>
+            val fresh = joined.opened(reopened)
+            fresh.exporting(Single) { view => for {
+              contexts <- drain(view, Logical.Context, Single)
+              keys <- drain(view, Logical.RecordKey, Single)
+              origins <- drain(view, Logical.Origin, Single)
+              _ <- IO {
+                assertEquals(contexts.map(encode), data.rows(Logical.Context).map(encode))
+                val hashes = Vector(message.id, "raw-alias").map(id => Digest.hash(utf8(id))).sortBy(_.hex)
+                assertEquals(keys.collect { case r: Record.RecordKey => r.index -> r.digest }, hashes.map(0 -> _))
+                assertEquals(origins.collect { case r: Record.Origin => r.recordEnd }, Vector(3))
+                val spans = contexts.collect { case r: Record.Context => r.bytes }
+                assertEquals(spans, Vector(expected))
+                println(s"real-parent Context at reopen: $spans")
+              }
+            } yield () } *> verify(fresh, data, Single).void
+          }
+          _ <- IO(println(s"real-parent Context: peak observed HTTP answer body ${meter.answerBytes} bytes; measured scans ${meter.seen}"))
+        } yield () }.unsafeRunSync()
+      }
+    }}
+    println(f"real-parent Context completed: ${elapsed(begin)}%.2f s, load $load")
+  }
+
+  def excessKeys(): Unit = {
+    val begin = System.nanoTime()
+    println(s"whole-manifest RecordKey refusal: starting load $load")
+    postgres { config => started(config) { db =>
+      val pg = new PostgresArchive(db, config, RevisionLayoutPolicy.Epochs)
+      pg.ingest("a", request(List.tabulate(5)(context)))
+      pg.ingest("a", request(List.tabulate(4)(context)))
+      db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since)"))
+      val source = inputs(config, db)
+      val fence = new PostgresTransferFence(db, source.binding)
+      ClickHouseFixture { f =>
+        val cfg = Engines.config(f.db, Engines.Units)
+        val joined = new Joined(source, cfg, new Physical(f.db.direct, f.db.name, Engines.Units))
+        val target = joined.opened(f.engine())
+        val fixture = for {
+          tmp <- directory
+          empty <- Resource.eval(pristine(target))
+          frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
+          read <- PostgresTransferPreparation.open(fence, frozen, tmp, db.profiles, config.indexingPolicy.defaultEnabled, None)
+        } yield (empty, read)
+        fixture.use { (empty, read) => for {
+          diskBefore <- IO(footprint(f))
+          data <- capture(read, joined.included)
+          result <- data.source.exporting(Wide)(target.preflight(data.reservation, data.manifest, _)).attempt
+          after <- pristine(target)
+          diskAfter <- IO(footprint(f))
+          _ <- IO {
+            val keys = data.rows(Logical.RecordKey).collect { case k: Record.RecordKey => k }
+            assertEquals(keys.groupBy(_.origin).values.map(_.size).toVector.sorted, Vector(4, 5))
+            assertEquals(result.left.toOption, Some(TransferFailure(Refusal.Limit, Some(Logical.RecordKey), Some(rangeOf(key(keys.last))))))
+            assertEquals(after, empty)
+            assertEquals(diskAfter, diskBefore)
+            println(s"whole-manifest RecordKey refusal: ${keys.size} keys, range ${rangeOf(key(keys.last))}, identical empty inventory; active bytes $diskBefore/$diskAfter")
+          }
+        } yield () }.unsafeRunSync()
+      }
+    }}
+    println(f"whole-manifest RecordKey refusal completed: ${elapsed(begin)}%.2f s, load $load")
   }
 
   def smallAnswer(): Unit = postgres { config =>
@@ -309,4 +501,5 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
     }
   }
 
+}
 }
