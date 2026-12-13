@@ -38,6 +38,15 @@ private[chronicle] object PostgresTransferRootObligations {
     requireOrders(s,orders)
     val b = HexFormat.of().formatHex(root.encode)
     val o = s.table(Objects); val t = s.table(Tails); val src = s.table(Sources)
+    // A unique seek order alone need not cover NULL: a null key beyond a full page never
+    // satisfies key > last. Require the two driving keys to be the non-null primary keys.
+    val covered = Sql.one(s.connection,"""SELECT NOT EXISTS (
+      SELECT FROM (VALUES (?::pg_catalog.regclass,'object_id'),(?::pg_catalog.regclass,'tail')) AS k(rel,col)
+      WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a
+        ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+        WHERE i.indrelid=k.rel AND i.indisprimary AND i.indisvalid AND i.indisready AND i.indnkeyatts=1
+          AND a.attname=k.col::pg_catalog.name AND a.attnotnull AND NOT a.attisdropped))""",o,t)(_.getBoolean(1))
+    if (!covered.contains(true)) throw TransferFailure(Refusal.SourceLayout)
     def walk[A](page: Option[A] => List[A]): Unit = {
       var after = Option.empty[A]
       var done = false
