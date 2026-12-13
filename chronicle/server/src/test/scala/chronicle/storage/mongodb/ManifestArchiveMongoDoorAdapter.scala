@@ -7,7 +7,7 @@ import ponygirls.mongodb.Query
 import ponygirls.retrieval.RetrievalUnit
 
 /** Equip only the joined MongoDB fixture with the dark Archive door. */
-private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
+private[mongodb] class ManifestArchiveMongoDoorAdapter(historicalPublications: Boolean) extends StoreAdapter {
   override val parts: Set[StorePart] = MongoManifestSearchFixture.parts + StorePart.Archive
   override val lastPhase: Boolean = MongoAdapter.lastPhase
   override def form(config: Config): SpaceForm = SpaceForm.Piece
@@ -27,10 +27,10 @@ private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
     private val base = publication.legacyStore
     export base.{archive as _, archiveIndex as _, opened as _, search as _, epochs as _, lifecycle as _, maintenance as _, mutations as _, accounts as _,
       reindex as _, auth as _, purge as _, under as _, disable as _, enable as _, storePublication as _, share as _, revokeSharing as _,
-      chooseIndexing as _, form as _, *}
+      chooseIndexing as _, indexing as _, searchRows as _, form as _, *}
     def form: SpaceForm = SpaceForm.Piece
     def archive: MongoStorage = publication.archive
-    val archiveIndex: ArchiveIndex = door(archive, settings, catalogNow.preferred)
+    val archiveIndex: ArchiveIndex = ManifestArchiveMongoDoorAdapter.door(archive, settings, catalogNow.preferred)
     def under(declared: Config): ContractStore = new Equipped(db, declared)
     def opened(): SessionArchive = publication.opened(config, catalog)
     def search: SearchIndex = publication.shared
@@ -53,14 +53,32 @@ private[mongodb] object ManifestArchiveMongoDoorAdapter extends StoreAdapter {
       ()
     }
 
-    def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = {
-      // Preserve the native publication, filling unchecked spans through the real jobless lane and leaving zero-piece decision fixtures unfilled.
-      base.storePublication(claim, chunks)
-      if (chunks.nonEmpty)
-        Check(publication.fill(claim.sessionId, RetrievalUnit.MaxManifestPieces) == PiecesFill.Outcome.Installed,
-          "test", "the stored publication fixture did not fill")
-    }
+    private lazy val preferenceWriter = publication.opened(config, catalog)
+    def indexing(owner: String, allowed: Boolean, epoch: Long): Unit =
+      if (historicalPublications) MongoMaintenancePlant.indexing(preferenceWriter, config, owner, allowed, epoch)
+      else base.indexing(owner, allowed, epoch)
+
+    def searchRows: SearchRows = if (historicalPublications) MongoMaintenancePlant.searchRows(archive) else base.searchRows
+
+    def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit =
+      if (historicalPublications) {
+        val generation = MongoMaintenancePlant.flat(archive, claim, chunks)
+        val outcome = publication.fill(claim.sessionId, RetrievalUnit.MaxManifestPieces)
+        MongoMaintenancePlant.assertEquals(outcome, PiecesFill.Outcome.Installed, "jobless fill of the flat predecessor")
+        MongoMaintenancePlant.searchable(archive, search, claim, generation)
+      } else {
+        // Preserve the native publication, filling unchecked spans through the real jobless lane and leaving zero-piece decision fixtures unfilled.
+        base.storePublication(claim, chunks)
+        if (chunks.nonEmpty)
+          Check(publication.fill(claim.sessionId, RetrievalUnit.MaxManifestPieces) == PiecesFill.Outcome.Installed,
+            "test", "the stored publication fixture did not fill")
+      }
   }
+}
+
+private[mongodb] object ManifestArchiveMongoDoorAdapter extends ManifestArchiveMongoDoorAdapter(historicalPublications = false) {
+  // Only maintenance asks to fill and rebuild a historical flat publication rather than an ordinary root.
+  val maintenance: StoreAdapter = new ManifestArchiveMongoDoorAdapter(historicalPublications = true)
 
   def door(storage: MongoStorage, config: Config, profile: IndexProfile): ArchiveIndex =
     ManifestArchiveMongoDoor(storage, config, profile, ManifestArchiveMongoFixture.options, ManifestSearchAdapter.clock)
