@@ -10,6 +10,26 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
   }
   def tiedMessages=List("n1","n0")
   def aggregateFence(t: Plant,change: () => Unit)=(t.door,ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit=change() }))
+  def observeBodies[A](t: Plant)(work: (ManifestArchiveInterfaces.Joined,() => Int,() => Int) => A): A = {
+    val source=new SourceProbe
+    java.sql.DriverManager.registerDriver(source)
+    try {
+      val traced=t.deployed.copy(jdbcUrl=source.url(t.deployed.jdbcUrl))
+      scala.util.Using.resource(Fixtures.database(traced,IndexProfileCatalog.current(t.deployed))) { db =>
+        val settings=SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,SearchDoor.Scan.Exact)
+        val joined=ManifestArchiveRanks.postgres(new PostgresArchive(db,t.deployed),t.deployed.indexingPolicy,settings,ManifestSearchAdapter.clock)
+        def bodies()=source.observations.count {
+          case SourceEvent.Payload(sql,"value") => sql.contains("FROM ch_chunks") || sql.contains("JOIN ch_chunks")
+          case _ => false
+        }
+        def bound()=source.observations.count {
+          case SourceEvent.Query(_,columns) => columns.contains("posting_id") && columns.contains("tie_ordinal")
+          case _ => false
+        }
+        work(joined,()=>bodies(),()=>bound())
+      }
+    } finally java.sql.DriverManager.deregisterDriver(source)
+  }
   def damage(archive: SessionArchive,id: java.util.UUID,wrong: Boolean): Unit = archive.asInstanceOf[PostgresArchive].db.transaction { c =>
     val sql=if(wrong) "UPDATE ch_search_chunks SET revision=revision+1 WHERE id=?" else "DELETE FROM ch_search_chunks WHERE id=?"
     assertEquals(Sql.exec(c,sql,id),1)

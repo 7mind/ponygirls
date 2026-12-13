@@ -14,6 +14,7 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
   protected def tiedMessages: List[String]
   protected def seed(archive: SessionArchive,generation: java.util.UUID): Unit = ()
   protected def damage(archive: SessionArchive,id: UUID,wrong: Boolean): Unit
+  protected def observeBodies[A](t: Plant)(work: (Joined,() => Int,() => Int) => A): A
   protected def claimCarried(archive: SessionArchive,id: UUID,child: UUID): Unit
   protected val config=PiecesCarryFixture.config
   protected final case class Plant(f: PiecesPreparationContract.Fixture,active: SessionArchive,deployed: Config,door: SearchIndex,joined: Joined,l: HeldRestoreSwitch.Lane,p: Outcome.Prepared) {
@@ -54,8 +55,8 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
       s.journal.save(installed.copy(receipt=None))
     }
 
-  private def totals(door: SearchIndex,reader: String) = {
-    val tail=door.search(reader,q,SessionScope.none,None,ReadBudget.unrestricted)
+  private def totals(door: SearchIndex,reader: String,offset: Int = 1) = {
+    val tail=door.search(reader,q.copy(offset=offset),SessionScope.none,None,ReadBudget.unrestricted)
     assertEquals(tail.hits,Nil)
     val fs=door.facets(reader,filter,SessionScope.none,ReadBudget.unrestricted)
     val tags=door.tags(reader,TagSearchQuery("tag0",filter,None,10,SessionScope.none),ReadBudget.unrestricted)
@@ -74,6 +75,42 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
     t.f.verifyOwners.mutate(Owner)(_.removed(group,"b")); assertEquals(totals(t.door,"b"),empty)
     t.f.indexing(false); assertEquals(totals(t.door,Owner),empty); assertEquals(totals(t.door,"b"),empty)
     t.f.indexing(true); assertEquals(totals(t.door,Owner),own); assertEquals(hit(t.door).hits.map(_.session.view),List(t.view))
+  }}
+  test("disabling the reader account removes shared held and ordinary aggregates without revoking sharing") { plant(false,SpaceForm.Piece) { t =>
+    println(s"RR load shared USER disablement: ${java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage}")
+    val member="b"; val control="c"
+    def share(owner: String): Unit = {
+      val group=UUID.randomUUID(); val invitation=UUID.randomUUID()
+      t.f.verifyOwners.mutate(owner) { u => u.created(group,"held and ordinary"); u.invited(invitation,group,member) }
+      t.f.verifyOwners.mutate(member)(_.accepted(invitation,group))
+    }
+    share(Owner)
+    def seen(door: SearchIndex,reader: String)=totals(door,reader,2)
+    val held=seen(t.door,member)
+    assertEquals(held,seen(t.door,Owner))
+    assertEquals(held._1,1); assertEquals(held._2.projects.map(_.count),List(1)); assertEquals(held._3,List(Facet("tag0",1)))
+
+    share(control)
+    val ordinary=t.active.ingest(control,request(1,None,0)).sessionId
+    val c=t.active.claim(Set(t.deployed.profile),ClaimScope.Owner(control),300).get
+    assertEquals(c.sessionId,ordinary)
+    assert(t.active.publishProblems(c,rows(c,2,List(0d,0d,1d))))
+    val ordinaryOnly=seen(t.door,control)
+    assertEquals(ordinaryOnly,held)
+    val both=seen(t.door,member)
+    assertEquals(both._1,2); assertEquals(both._2.projects,held._2.projects.map(_.copy(count=2)))
+    assertEquals(both._3,List(Facet("tag0",2)))
+
+    def start(enabled: Boolean): SearchIndex = {
+      val declared=t.deployed.copy(users=t.deployed.users.map(u => if(u.id==member) u.copy(enabled=enabled) else u))
+      val active=t.f.startTransitionProfile(declared)._1
+      readers(t.f,active,declared)._1
+    }
+    val disabled=start(false)
+    assertEquals(seen(disabled,member),(0,FacetsResult(Nil,Nil,Nil),List.empty[Facet]))
+    assertEquals(seen(disabled,Owner),held)
+    assertEquals(seen(disabled,control),ordinaryOnly)
+    assertEquals(seen(start(true),member),both)
   }}
   test("corrupt state: a lost receipt refuses the hit; unbound aggregate shapes retain the index counts") { restored { t =>
     val own=totals(t.door,Owner); assertEquals(own._1,1)
@@ -116,11 +153,28 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
   }}
   for(wrong <- List(false,true)) test(s"damaged posting (misattributed=$wrong) refuses a restored witness on all doors") { restored { t =>
     val chunk=hit(t.door).hits.head.chunks.head
-    damage(t.f.archive,chunk.id,wrong)
-    val noMaterialization=ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit=fail("unbound MCP reference admitted") })
-    assertEquals(intercept[DomainError](t.door.search(Owner,q.copy(offset=0),SessionScope.none,None,noMaterialization)).code,"projection")
-    assertEquals(intercept[DomainError](t.archive.planBrowse(Owner,word).execute(Owner,Nil)).code,"projection")
-    assertEquals(intercept[DomainError](t.archive.planSearch(Owner,word,ReadBudget.unrestricted).execute(Owner,Nil)).code,"projection")
+    observeBodies(t) { (joined,delivered,validated) =>
+      val archive=new ManifestArchiveDoor(joined,(_,_,_) => fail("no producer lookup"))
+      def table=archive.planBrowse(Owner,word).execute(Owner,Nil)
+      def cards=archive.planSearch(Owner,word,ReadBudget.unrestricted).execute(Owner,Nil)
+      def bodyReads[A](expected: Int)(request: => A): A = {
+        val before=delivered()
+        val result=request
+        assertEquals(delivered()-before,expected)
+        result
+      }
+      // Table validates the selected publication locator without fetching its body. The
+      // posting-only fault below must reach this same validation, not just hide the row.
+      val beforeTable=validated()
+      assertEquals(bodyReads(0)(table).rows.map(_.matchedView),List(Some(t.view)))
+      assert(validated()>beforeTable)
+      assertEquals(bodyReads(1)(cards).evidence.flatMap(_.matches.map(_.view)),List(t.view))
+      damage(t.f.archive,chunk.id,wrong)
+      val noMaterialization=ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit=fail("unbound MCP reference admitted") })
+      assertEquals(intercept[DomainError](t.door.search(Owner,q.copy(offset=0),SessionScope.none,None,noMaterialization)).code,"projection")
+      assertEquals(bodyReads(0)(intercept[DomainError](table)).code,"projection")
+      assertEquals(bodyReads(0)(intercept[DomainError](cards)).code,"projection")
+    }
   }}
   for(form <- List(SpaceForm.Text,SpaceForm.Piece)) test(s"returning to A admits A's original $form vector; equal width under B did not") { plant(true,form) { t =>
     val direction=List(3d,4d,0d)
@@ -177,6 +231,12 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
     val installed=t.l.read(id,None)(_.journal.current.get.receipt.get)
     val a=Address(ValueCorpus.Publications,id,installed.head.pin.version,Some(installed.head.pin.id),installed.life,0,chunk.id.toString)
     val bound=t.joined.joined(Owner,page,ReadBudget.unrestricted)(_.hydration.bind(a))
+    def table=t.archive.planBrowse(Owner,word).execute(Owner,Nil)
+    def cards=t.archive.planSearch(Owner,word,ReadBudget.unrestricted).execute(Owner,Nil)
+    val beforeTable=table; val beforeCards=cards
+    assertEquals(beforeTable.total,1L); assertEquals(beforeTable.rows.map(_.matchedView),List(Some(t.view)))
+    assertEquals(beforeCards.page.total,1L); assertEquals(beforeCards.page.rows.map(_.matchedView),List(Some(t.view)))
+    assertEquals(beforeCards.evidence.flatMap(_.matches.map(_.view)),List(t.view))
     if(purge) {
       t.f.purgeFilled(id)
       val next=t.f.verifyWrite { (i,_) => val absent=i.incarnation(id.toString); i.createIncarnation(id.toString,absent)(!absent.live) }
@@ -188,6 +248,9 @@ private[chronicle] abstract class HeldServingContract(backend: PiecesPreparation
       assertEquals(fresh.hits.map(_.session.view.revision),List(2))
     }
     assertEquals(hit(t.door).total,0)
+    val afterTable=table; val afterCards=cards
+    assertEquals((afterTable.rows,afterTable.total),(Nil,0L))
+    assertEquals((afterCards.page.rows,afterCards.page.total,afterCards.evidence),(Nil,0L,Nil))
     assertEquals(intercept[DomainError](t.joined.joined(Owner,page,ReadBudget.unrestricted)(_.hydration.piece(bound))).code,"projection")
   }}
   test("a carried slot belongs to its original writer but is delivered as the installed child") { backend.use(config,SpaceForm.Piece) { f =>
