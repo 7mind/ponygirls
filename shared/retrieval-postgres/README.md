@@ -550,6 +550,39 @@ Restore the pre-upgrade database and deploy the old binary; if writes were accep
 replay those authoritative changes under the old layout, or use a separately rehearsed rebuild of the old schema and
 lexical evidence. Switching executables or removing the rule marker does not restore the old index.
 
+### Offline conversion of populated Direct stores
+
+Stop and drain all older servers, indexing workers and transfers touching the database, and take a tested
+backup. The conversion uses the caller's transaction and unchanged deadlines. It locks the physical chunks,
+retires only verified historical chunk HNSW indexes in that table's schema, and links every stored vector
+by namespace, profile, space, digest and exact wire bytes. A conflicting graph definition refuses with
+`config`; do not drop an unrecognized object to get past the refusal. Manifest graphs are not retired. The old
+binaries must not be restarted on a converted database. Until a Ready entry graph is provisioned and Adaptive
+is explicitly enabled, serve Exact.
+
+The following are **library invocations through COMMIT**, not service starts or an outage estimate. The
+owned, durable PostgreSQL 18.7 plants used 768 dimensions, groups of 400 equal vectors (other vectors distinct),
+no lexical backlog, 30 s statement / 5 s lock / 30 s idle-in-transaction deadlines, and no competing writers.
+The graph-present cells began with an old chunk HNSW that the conversion dropped inside its transaction.
+
+| Physical chunks | Old graph | Lock to commit (s) | Entire conversion (s) | Worst statement (s) | WAL / sampled peak temp (MiB) | Load start → end |
+|---:|:---|---:|---:|---:|---:|---:|
+| 6,564 | Absent | 1.118 | 1.129 | 0.402 | 20.1 / 20.4 | 33.95 → 33.95 |
+| 6,564 | Retired | 1.104 | 1.104 | 0.446 | 20.1 / 20.4 | 34.96 → 34.96 |
+| 43,844 | Absent | 7.553 | 7.554 | 2.598 | 134.0 / 143.6 | 30.26 → 29.92 |
+| 43,844 | Retired | 9.083 | 9.083 | 3.605 | 162.5 / 143.6 | 23.92 → 23.27 |
+| 50,000 | Absent | 9.586 | 9.586 | 3.792 | 152.0 / 163.8 | 27.11 → 27.02 |
+| 50,000 | Retired | 8.446 | 8.446 | 3.627 | 152.0 / 163.8 | 66.77 → 79.56 |
+
+The library timings exclude drain, service configuration and remaining startup, including any lexical rebuild.
+Size and load affect the work; these are neither a PostgreSQL size cap nor evidence that a different store fits
+its start deadline. Rehearse on an isolated copy with the real service configuration and role before scheduling
+an upgrade. Check the PostgreSQL error and resolve a blocker or deadline failure before trying again. An
+uncommitted failure rolls back the rows, graphs, lexical constraint and ledger together. If COMMIT's outcome
+is unknown, reconnect under the migration lock and inspect both the recorded digest and the physical links
+and constraints; resume the new build only after identifying the complete or predecessor state. Do not rewind
+the ledger. Any outstanding lexical rebuild still has to finish before readiness.
+
 ## The bound of a source id
 
 The port bounds a source id at 8 192 bytes of UTF-8 (`RetrievalChecks.MaxSourceIdBytes`, owner decision Q307; the sentences are in `RetrievalUnit`'s Scaladoc). A call that looks a source up or writes one by an id refuses a longer one as `invalid` before any statement: `put`, `putAll`, `remove`, `purge`, `purgeAll`, both `visible`, every call with a claim, and `backfillPublishedOwners` where the index is account-controlled (without account control that call sends nothing for any id). `outstanding` names such a source as one that `put` would refuse and sends no statement for it. `Jdbc.sourceKey` is where an id of a caller becomes its key, after the check. For an id within the bound every statement is the one the adapter sent before the bound: this is the only change of behaviour, and only for ids no service builds (Manure 32 bytes, Blabber 69, Haystack at most 4 609).
