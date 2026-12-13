@@ -41,7 +41,7 @@ final class ManifestArchiveMongoStoreTest extends ManifestArchiveStoreContract {
     }
   }
 
-  test("revocation during caller admission withholds shared cards") {
+  test("revocation during caller admission delivers snapshot cards but hides them on the next read") {
     ManifestArchiveMongoFixture(Fixtures.config()) { f =>
       val (id, chunk) = published(f, "shared", "project")
       val group = java.util.UUID.randomUUID()
@@ -60,9 +60,15 @@ final class ManifestArchiveMongoStoreTest extends ManifestArchiveStoreContract {
           revoked = true
         }
       })
-      val refused = intercept[DomainError](index.planSearch("b", q, caller).execute("b", Nil))
-      assertEquals(refused.code, "authorization-changed")
+      val delivered = index.planSearch("b", q, caller).execute("b", Nil)
       assert(revoked)
+      assertEquals(delivered, visible)
+      val fetched = f.fetchedPieces
+      val next = index.planSearch("b", q, ReadBudget.unrestricted).execute("b", Nil)
+      assertEquals(next.page.total, 0L)
+      assertEquals(next.page.rows, Nil)
+      assertEquals(next.evidence, Nil)
+      assertEquals(f.fetchedPieces, fetched)
     }
   }
 
