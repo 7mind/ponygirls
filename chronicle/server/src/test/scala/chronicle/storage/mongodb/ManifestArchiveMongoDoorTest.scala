@@ -115,6 +115,20 @@ final class ManifestArchiveMongoDoorTest extends munit.FunSuite with ClauseSearc
     }
   }
 
+  test("retiring the still-named publication keeps semantic standing but refuses its witness") {
+    ManifestArchiveMongoDoorAdapter.store(Fixtures.config()) { s =>
+      val storage = s.archive.asInstanceOf[MongoStorage]
+      val id = publish(s, "a", head("bearing", List("copper latch")), _ => east)
+      val view = s.archive.session("a", id).view
+      val q = card("mode:semantic copper")
+      val standing = storage.embeddingStanding.visible("a")
+      assertEquals(places(searched(s.archiveIndex, q), id), List(piece(view, "m0", 12, "copper")))
+      s.retire(view.generationId.get)
+      assertEquals(storage.embeddingStanding.visible("a"), standing)
+      assertEquals(intercept[DomainError](searched(s.archiveIndex, q)).code, "indexed-view-retired")
+    }
+  }
+
   test("producer names shadow before the lookup bound and do not depend on publication or indexing consent") {
     ManifestArchiveMongoDoorAdapter.store(Fixtures.config()) { s =>
       val archive = s.archive.asInstanceOf[MongoStorage]
