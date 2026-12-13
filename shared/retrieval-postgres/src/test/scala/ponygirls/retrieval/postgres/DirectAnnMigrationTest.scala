@@ -33,7 +33,7 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
       fails("25001")(atIsolation(s,Connection.TRANSACTION_REPEATABLE_READ)(DirectAnnMigration.apply))
       assertEquals(snapshot(s),old)
       s.tx(c => exec(c,s"ALTER TABLE $chunks VALIDATE CONSTRAINT ${check(c)._2}")); val constraint=s.tx(check)
-      s.upgrade(); assertEquals(s.tx(check),constraint)
+      s.tx { c => exec(c,"SET LOCAL quote_all_identifiers=on"); DirectAnnMigration(c) }; assertEquals(s.tx(check),constraint)
       val converted=snapshot(s); atIsolation(s,Connection.TRANSACTION_REPEATABLE_READ)(DirectAnnMigration.apply)
       assertEquals(snapshot(s),converted)
     }
@@ -99,6 +99,38 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
   broken("stored vector has wrong dimensions")(c => exec(c,s"UPDATE $chunks SET embedding='[1,2]'::vector WHERE profile=?",Mixed.legacyProfile))
   broken("lookup digest exists but belongs to different wire bytes")(c => exec(c,s"""INSERT INTO $Entries(namespace,profile,space,digest,embedding)
     VALUES(?,?,?,sha256(vector_send('[1,0,0]'::vector)),'[0,1,0]'::vector)""",key(Mixed.namespace),Mixed.profile.id,Mixed.profile.space.id))
+
+  // Re-key the whole binding, not just the descriptor: a checksum or binding mismatch must not
+  // account for the refusal. Both formats' shape checks apply to otherwise consistent publications.
+  List[(String,Boolean,Int,Json)](("current string dimension",false,3,Json.fromString("3")),
+    ("retired string dimension",true,4,Json.fromString("3")),("retired invalid endpoint digest",true,1,Json.fromString("invalid")),
+    ("current nonboolean dimension flag",false,4,Json.fromString("false"))).foreach { (name,retired,pos,value) =>
+    broken(name) { c =>
+      val ns=key(Mixed.namespace); val p=if(retired) Mixed.retired else Mixed.profile
+      val oldId=if(retired) Mixed.legacyProfile else p.id
+      val original=if(retired) Mixed.legacyDescriptor else p.space.json
+      val descriptor=Json.fromValues(original.asArray.get.updated(pos,value)).noSpaces
+      val space=RetrievalChecks.hash(descriptor)
+      val id=RetrievalChecks.hash(Json.arr(Json.fromString("retrieval-profile-v1"),Json.fromString(space),Json.fromString(p.policy)).noSpaces)
+      exec(c,"UPDATE pony_retrieval_profiles SET id=?,space=?,descriptor=? WHERE namespace=? AND id=?",id,space,descriptor,ns,oldId)
+      exec(c,"UPDATE pony_retrieval_generations SET profile=?,space=? WHERE namespace=? AND profile=?",id,space,ns,oldId)
+      exec(c,s"UPDATE $chunks SET profile=? WHERE namespace=? AND profile=?",id,ns,oldId)
+      exec(c,"UPDATE pony_retrieval_sources SET target_profile=? WHERE namespace=? AND target_profile=?",id,ns,oldId)
+      exec(c,"UPDATE pony_retrieval_jobs SET profile=? WHERE namespace=? AND profile=?",id,ns,oldId)
+      ()
+    }
+  }
+
+  test("matching foreign checks on chunks and heads cannot authorize a lexical-backlog conversion") {
+    DirectAnnFixture.withLexicalBacklog { s =>
+      s.tx { c => List(chunks,"pony_retrieval_head_chunks").foreach { t =>
+        exec(c,s"ALTER TABLE $t DROP CONSTRAINT ${t}_check, ADD CONSTRAINT ${t}_check CHECK(true) NOT VALID")
+      }}
+      val old=snapshot(s); val oldCheck=s.tx(check); config(s.upgrade())
+      assertEquals(snapshot(s),old); assertEquals(s.tx(check),oldCheck)
+      assert(!s.tx(c => one(c,s"SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='$chunks'::regclass AND attname=?)",EntryId)(_.getBoolean(1)).get))
+    }
+  }
 
   test("registered JVM policy digests survive the database JSON encoder's control-character differences") {
     withPredecessor { s =>
