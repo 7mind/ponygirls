@@ -36,6 +36,10 @@ private[mongodb] final class MongoSearchUnits(storage: StorageUnits, accounts: M
   def readForFill[A](work: (SearchNative.Reading, AccountReading, RetrievalReads, RetrievalReads) => A): A =
     storage.reading(readOn(_)(work))
 
+  /** The verifier also needs the archive's raw read unit for its authority and publication reader. */
+  def readForVerify[A](work: (ReadUnit, SearchNative.Reading, RetrievalReads, RetrievalReads) => A): A =
+    storage.reading(unit => readOn(unit)((native, _, pieces, heads) => work(unit, native, pieces, heads)))
+
   private def readOn[A](unit: ReadUnit)(work: (SearchNative.Reading, AccountReading, RetrievalReads, RetrievalReads) => A): A =
     accounts.joinReading(unit) { account =>
       SearchUnitsViews.scoped { scope =>
