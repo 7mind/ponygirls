@@ -114,6 +114,58 @@ final class ClickHouseTransferSearchHeadsTest extends ClickHouseTransferFixture 
   private def line(req: WireRequest, kind: String): Boolean = ClickHouseFixture.named(req) == "block" &&
     new String(req.body, UTF_8).contains(s"\"kind\":\"$kind\"")
 
+  test("a same-width substituted stage is refused at the importer's acknowledgement and the correct batch then completes") { timed("substituted stage") { ClickHouseFixture { f =>
+    val cfg = Engines.config(f.db, Engines.Units)
+    val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
+    val heads = new ClickHouseTransferSearchHeadsPromotion(cfg, defaultIndexing = false)
+    val table = heads.tables.head.name
+    val input = fixture(snapshotRequest())
+    val source = new FrozenMemory(TargetId(physical.identity(), f.db.name, Backend.ClickHouse), authority ++ input.archive ++ input.search)
+    val r = source.reservation
+    val begun = new AtomicBoolean(false)
+    val armed = new AtomicBoolean(false)
+    val substituted = new AtomicBoolean(false)
+    val posting = "\"posting_data\":[".getBytes(UTF_8)
+    // The stored row keeps the width of the row the importer sent: the last digit of the first posting changes.
+    def substitute(body: Array[Byte]): Array[Byte] = {
+      val at = Iterator.from(0).takeWhile(i => i + posting.length < body.length).find(i =>
+        body.startsWith(posting, i) && body(i + posting.length) >= '0'.toByte && body(i + posting.length) <= '9'.toByte).get + posting.length
+      val last = Iterator.from(at).takeWhile(i => body(i) >= '0'.toByte && body(i) <= '9'.toByte).max
+      body.updated(last, (if (body(last) == '9'.toByte) '8' else (body(last) + 1).toChar).toByte)
+    }
+    val t = new ClickHouseTransfer(f.over(inner => req => {
+      val send = if (ClickHouseFixture.text(req).startsWith(s"INSERT INTO $table ") && armed.get() && substituted.compareAndSet(false, true)) req.copy(body = substitute(req.body)) else req
+      if (line(req, "retrieval.stage-pair-page") && line(req, "retrieval.stage-attempt")) begun.set(true)
+      inner.send(send)
+    }), physical, cfg, deployment, Placement.Store, digest, digest, digest, batches,
+      Vector(new ClickHouseTransferArchiveImport(physical, cfg, batches), new ClickHouseTransferSearchHeads(cfg, batches, false)))
+    run(t.reserve(source.admit(t)))
+    var at = copyTo(t, source, !_.phase.isInstanceOf[Phase.Copy])
+    while (!begun.get()) {
+      assertNotEquals(at.phase, Phase.Ready)
+      at = run(t.fill(r, at, batches)).next
+    }
+    val headBefore = head(f)
+    armed.set(true)
+    refused(Refusal.InvalidBytes)(run(t.fill(r, at, batches)))
+    assert(substituted.get())
+    val checker = new ClickHouseTransfer(f.engine(), physical, cfg, deployment, Placement.Store, digest, digest, digest, batches,
+      Vector(new ClickHouseTransferArchiveImport(physical, cfg, batches), new ClickHouseTransferSearchHeads(cfg, batches, false)))
+    assertEquals(run(checker.journal(r)), at)
+    assertEquals(run(checker.committed(r, at.sequence)), None)
+    assertEquals(f.db.rows("SELECT count() AS n FROM control WHERE kind='retrieval.stage-range'").head.whole("n"), 0L)
+    assertEquals(head(f), headBefore)
+    val spent = f.db.rows(s"SELECT DISTINCT stage FROM $table").map(_.text("stage")).toSet
+    assertEquals(spent.size, 1)
+
+    val landed = run(t.fill(r, at, batches))
+    val named = landed.evidence.asInstanceOf[CommitEvidence.ClickHouse].stages
+    assertEquals(named.size, 1)
+    assert(!spent.contains(new String(named.head.stage.toArray, UTF_8)))
+    assertEquals(fill(t, source, landed.next).phase, Phase.Ready)
+    run(t.exporting(batches)(ReadbackWitness.scan(source.manifest, _, batches)))
+  }}}
+
   test("unacknowledged and expired payloads and a pending naming reply do not advance the transfer") { timed("append faults") { ClickHouseFixture { f =>
     val cfg = Engines.config(f.db, Engines.Units)
     val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
