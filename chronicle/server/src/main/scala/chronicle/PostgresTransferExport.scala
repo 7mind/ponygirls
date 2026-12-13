@@ -54,6 +54,8 @@ private[chronicle] final class PostgresTransferExport(fence: PostgresTransferFen
           case None => IO.race(end.get,IO.defer(op)).flatMap(_.fold(_ => refuse(Refusal.SourceChanged),IO.pure))
         }
       }
+      // The runner probes the witness before its seal walk. Don't open/recover scratch on
+      // that probe: inventory must precede preparation, with one handle for all four closures.
       def open: IO[PostgresTransferPreparation] = IO.defer(borrowed match {
         case Some(p) => IO.pure(p)
         case None => slot.swap(PostgresTransferPreparation.open(fence,frozen,directory,catalog,defaultIndexing,root))

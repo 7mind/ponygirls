@@ -15,13 +15,13 @@ final class PostgresTransferExportTest extends munit.FunSuite {
   private val Decision = "a dependency rewrite or a winning cancellation between rescan and decision cannot retire"
   private val ClosureFault = "the search closure refuses a surplus native position before touching a pristine target"
   private val VerifiedResume = "reopened PostgreSQL bytes and standalone life reach Verified; only the real re-sealed retirement completes"
-  // Q619, seconds. Owned PostgreSQL runs at starting loads 28.06 and 28.33,
-  // respectively (JUnit; the second run also timed each body through its successful return).
-  //                     28.06    28.33 (body)       3x largest completion rounded up to 15s
-  // InventedRoot        11.343   10.975 (10.955)     45s
-  // Decision            26.170   22.345 (22.343)     90s
-  // ClosureFault        12.562   12.017 (12.015)     45s
-  // VerifiedResume      82.438*  85.668* (85.664)   270s  (* default 30s timeout)
+  // Q619, seconds; columns are the three owned PostgreSQL runs' starting loads.
+  //                        28.06     28.33 (successful body)     31.52      limit (3x max, next 15s)
+  // InventedRoot           11.343    10.975 (10.955)             11.718†     45s
+  // Decision               26.170    22.345 (22.343)             23.861      90s
+  // ClosureFault           12.562    12.017 (12.015)             11.756      45s
+  // VerifiedResume         82.438*   85.668* (85.664)            86.813     270s
+  // * JUnit rejected the default 30s limit. † Deliberate 1ms probe of the per-case limit.
   private val limits = Map(InventedRoot -> 45.seconds,Decision -> 90.seconds,ClosureFault -> 45.seconds,VerifiedResume -> 270.seconds)
   @volatile private var running = Option.empty[String]
   override def munitTimeout: Duration = running.flatMap(limits.get).getOrElse(super.munitTimeout)
@@ -216,6 +216,9 @@ final class PostgresTransferExportTest extends munit.FunSuite {
           assertEquals(run(again.standing),SourceStanding.Retired(c.retirement))
           val noScratch = source(f,fence,Files.createTempFile(base,"not-a-directory",null))
           assertEquals(run(noScratch.retire(v.reservation,v)),c.retirement)
+          val otherRoot = v.reservation.copy(root=digest("not the retired root"))
+          refuses(Refusal.WrongRetirement)(noScratch.retire(otherRoot,v.copy(reservation=otherRoot)))
+          refuses(Refusal.WrongRetirement)(noScratch.retire(stale,proof(stale)))
           refuses(Refusal.WrongRetirement)(noScratch.retire(v.reservation,v.copy(readHead=v.readHead.copy(token=Vector.empty))))
           refuses(Refusal.WrongRetirement)(noScratch.retire(v.reservation,v.copy(verifiedHead=v.verifiedHead.copy(token=Vector.empty))))
           refuses(Refusal.SourceChanged)(again.beginCancel(req.id))
