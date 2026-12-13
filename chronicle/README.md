@@ -5680,6 +5680,9 @@ its remaining pieces. It has no lineage. The ordinary rebuild can replace it and
 A flat pin does not import a shared-pieces installation or omission receipt. An unpointed live flat,
 a queued flat stage (40) or nonempty tag deltas (50) still refuse `UnrepresentableStaging` before
 reservation. Refusals identify the kind and manifest range; keep the frozen source.
+The one-piece Store rehearsal wrote 1,285 BSON bytes in the generation and scope; its journaled
+promotion charged 6 documents, 11 index entries, and 7,138 BSON bytes. This is a sample, not a
+maximum flat archive size.
 
 Import keeps the existing native limits. The publication view measured 10,000 intervals in one lane
 at 1,229,955 BSON bytes and 1,480,750 charged directory bytes, and refused 10,001. It measured 100,000
