@@ -102,22 +102,29 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
 
   // Re-key the whole binding, not just the descriptor: a checksum or binding mismatch must not
   // account for the refusal. Both formats' shape checks apply to otherwise consistent publications.
+  private def rekey(c: Connection,p: RetrievalProfile,oldId: String,descriptor: String): Unit = {
+    val ns=key(Mixed.namespace)
+    val space=RetrievalChecks.hash(descriptor)
+    val id=RetrievalChecks.hash(Json.arr(Json.fromString("retrieval-profile-v1"),Json.fromString(space),Json.fromString(p.policy)).noSpaces)
+    exec(c,"UPDATE pony_retrieval_profiles SET id=?,space=?,descriptor=? WHERE namespace=? AND id=?",id,space,descriptor,ns,oldId)
+    exec(c,"UPDATE pony_retrieval_generations SET profile=?,space=? WHERE namespace=? AND profile=?",id,space,ns,oldId)
+    exec(c,s"UPDATE $chunks SET profile=? WHERE namespace=? AND profile=?",id,ns,oldId)
+    exec(c,"UPDATE pony_retrieval_sources SET target_profile=? WHERE namespace=? AND target_profile=?",id,ns,oldId)
+    exec(c,"UPDATE pony_retrieval_jobs SET profile=? WHERE namespace=? AND profile=?",id,ns,oldId)
+    ()
+  }
+  broken("a descriptor re-keyed from text with a leading space is not the library's verified binding") { c =>
+    val p=Mixed.profile; rekey(c,p,p.id," "+p.space.json.noSpaces)
+  }
   List[(String,Boolean,Int,Json)](("current string dimension",false,3,Json.fromString("3")),
     ("retired string dimension",true,4,Json.fromString("3")),("retired invalid endpoint digest",true,1,Json.fromString("invalid")),
     ("current nonboolean dimension flag",false,4,Json.fromString("false"))).foreach { (name,retired,pos,value) =>
     broken(name) { c =>
-      val ns=key(Mixed.namespace); val p=if(retired) Mixed.retired else Mixed.profile
+      val p=if(retired) Mixed.retired else Mixed.profile
       val oldId=if(retired) Mixed.legacyProfile else p.id
       val original=if(retired) Mixed.legacyDescriptor else p.space.json
       val descriptor=Json.fromValues(original.asArray.get.updated(pos,value)).noSpaces
-      val space=RetrievalChecks.hash(descriptor)
-      val id=RetrievalChecks.hash(Json.arr(Json.fromString("retrieval-profile-v1"),Json.fromString(space),Json.fromString(p.policy)).noSpaces)
-      exec(c,"UPDATE pony_retrieval_profiles SET id=?,space=?,descriptor=? WHERE namespace=? AND id=?",id,space,descriptor,ns,oldId)
-      exec(c,"UPDATE pony_retrieval_generations SET profile=?,space=? WHERE namespace=? AND profile=?",id,space,ns,oldId)
-      exec(c,s"UPDATE $chunks SET profile=? WHERE namespace=? AND profile=?",id,ns,oldId)
-      exec(c,"UPDATE pony_retrieval_sources SET target_profile=? WHERE namespace=? AND target_profile=?",id,ns,oldId)
-      exec(c,"UPDATE pony_retrieval_jobs SET profile=? WHERE namespace=? AND profile=?",id,ns,oldId)
-      ()
+      rekey(c,p,oldId,descriptor)
     }
   }
 
