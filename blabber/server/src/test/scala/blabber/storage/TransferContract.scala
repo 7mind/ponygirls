@@ -1,16 +1,18 @@
 package blabber.storage
 
+import blabber.application.PostLimiter
 import blabber.domain.{Activity, ConfigFault}
 import blabber.retrieval.SearchIndex
-import blabber.support.{Fixtures, ManifestServer, PostgresAdapter, World}
+import blabber.support.{Fixtures, ManifestServer, PostgresAdapter, SearchSetup, World}
 import cats.effect.{IO, Ref, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import io.circe.Json
 import java.nio.file.{Files, Path}
+import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
-import ponygirls.retrieval.ManifestSource
+import ponygirls.retrieval.{ManifestSource,RetrievalUnit}
 import ponygirls.retrieval.postgres.{BlabberLegacyCutoverCorpus as Historical, PostgresManifestLedger, RetrievalTables}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcFailure}
 import scala.concurrent.duration.*
@@ -202,15 +204,37 @@ abstract class TransferContract extends munit.FunSuite {
   }
 
   private def checkHistoricalTransfer(historyName: String,install: java.sql.Connection => Unit): Unit = test(s"the $historyName retrieval schema exports, retires and resumes without an intervening serving start") {
-    def move(history: Option[java.sql.Connection => Unit]): IO[(Long, Set[TransferRecord], Int)] =
+    def move(history: Option[java.sql.Connection => Unit],start: Instant): IO[(Long, Set[TransferRecord], Int)] =
       (TransferPostgres.opened(history), target).tupled.use { case ((db, storage), to) =>
         val source = new PostgresTransfer(db)
         val ledger = db.transaction(c => Sql.rows(c, "SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2)))
+        val writer=PostgresBlabberStorage.index(Projection,Some(ManifestData.space),ponygirls.auth.IndexingPolicy.defaults)
+        val active=if(history.isEmpty) PostgresAdapter.storage(db,writer) else storage
+        val body="retained message"
         for {
-          world <- World.create(storage.chat, limits)
+          _ <- IO.whenA(history.isEmpty)(PostgresAdapter.registered(writer)(db))
+          world <- World.create(active.chat,active.background,limits,PostLimiter.Capacity,true,SearchSetup.lexical,start)
           _ <- world.attach(Alice, "pi:alice", "main")
-          _ <- world.post(Alice, "pi:alice", "retained message", requestId = Replay)
-          _ <- IO.whenA(history.isEmpty)(db.transaction(Historical.linkPublications))
+          posted <- world.post(Alice, "pi:alice", body, requestId = Replay)
+          _ <- IO.whenA(history.isEmpty) {
+            for {
+              published <- active.index.get.unit { u =>
+                val work=u.claim(RetrievalUnit.MaxLeaseSeconds,start).get
+                assertEquals(work.sourceId,SearchSource.id(MainRoom,posted.seq))
+                assertEquals(work.chunks.map(_.text).mkString,body)
+                u.accept(work,0,List.fill(work.chunks.size)(List.fill(ManifestData.space.dimensions)(1.0)))
+                u.publish(work) -> work.chunks.indices.toVector
+              }
+              (pin,expected)=published
+              _ <- db.transaction(Historical.linkPublications)
+              linked <- db.transaction(c => Sql.rows(c,"""SELECT ch.ordinal FROM pony_retrieval_chunks ch
+                JOIN pony_retrieval_mf_ann_entries e ON e.namespace=ch.namespace AND e.id=ch.ann_entry_id
+                WHERE ch.generation=? AND ch.profile=e.profile AND e.space=? AND vector_send(e.embedding)=vector_send(ch.embedding)
+                ORDER BY ch.ordinal""",pin,ManifestData.space.id)(_.getInt(1)))
+              _ = assertEquals(linked,expected)
+            } yield ()
+          }
+          exported <- records(source)
           before <- ledger
           tables <- db.transaction(c => Sql.rows(c, """SELECT quote_ident(tablename) FROM pg_tables
             WHERE schemaname=current_schema() AND starts_with(tablename,'pony_retrieval_')""")(_.getString(1)))
@@ -230,11 +254,14 @@ abstract class TransferContract extends munit.FunSuite {
           after <- ledger
           _ = assertEquals(after, before)
           imported <- records(to.transfer)
-        } yield (imported._1, imported._2.toSet, imported._2.size)
+          _ = assertEquals((imported._1,imported._2.toSet,imported._2.size),(exported._1,exported._2.toSet,exported._2.size))
+        } yield (exported._1,exported._2.toSet,exported._2.size)
       }
     (for {
-      current <- move(None)
-      predecessor <- move(Some(install))
+      // A shared instant keeps the neutral records identical and the message live for publication.
+      start <- IO.realTimeInstant.map(_.truncatedTo(java.time.temporal.ChronoUnit.SECONDS))
+      current <- move(None,start)
+      predecessor <- move(Some(install),start)
       _ = assertEquals(predecessor,current)
     } yield ()).unsafeToFuture()
   }
