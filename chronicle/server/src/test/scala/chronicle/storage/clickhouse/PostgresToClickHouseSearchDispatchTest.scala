@@ -22,6 +22,11 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFixture {
+  // PROVISIONAL for one measurement, per the coordinator's 13 December ruling under Q600.
+  // At merge the coordinator replaces it with three times the completed time, rounded up to 15 s.
+  // Earlier runs: 287.0 s not completed; 332.4 s reported after the inherited 300 s timeout.
+  override val munitTimeout: Duration = 20.minutes
+
   private val wide = Pair.Wide
   private val heads = SessionProjection.headsNamespace
   private val pieces = SessionProjection.piecesNamespace
