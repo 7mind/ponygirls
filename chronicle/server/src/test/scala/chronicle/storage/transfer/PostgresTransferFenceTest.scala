@@ -38,6 +38,7 @@ private[transfer] object PostgresTransferFenceFixture {
     val database = s"fence_db_$suffix"
     val schema = s"fence_$suffix"
     val outside = s"Behind $suffix"
+    val quiet = s"quiet $suffix"
     val jdbcUrl = initial.jdbcUrl.take(initial.jdbcUrl.lastIndexOf('/')+1) + database
     def asAdmin[A](url: String)(run: Connection => A): A = Using.resource(DriverManager.getConnection(url,initial.databaseUser,PgFixtures.databasePassword))(run)
     def admin[A](run: Connection => A): A = asAdmin(initial.jdbcUrl)(run)
@@ -50,6 +51,20 @@ private[transfer] object PostgresTransferFenceFixture {
           Sql.exec(c,"CREATE EXTENSION pg_trgm")
           Sql.exec(c,s"CREATE SCHEMA ${quote(schema)} AUTHORIZATION $role")
           Sql.exec(c,s"CREATE SCHEMA ${quote(outside)} AUTHORIZATION $role")
+          // No table of this database is visited by automatic ANALYZE or VACUUM: a visit holds SHARE UPDATE EXCLUSIVE on the
+          // table, and a freeze that meets it for longer than its 250 ms is refused as busy. Every ordinary table the case or
+          // the product creates, at any time, gets the option when its CREATE TABLE ends. The function lives in a schema of
+          // the administrator, outside the archive's schema and the role's search path; the event trigger is no relation.
+          Sql.exec(c,s"CREATE SCHEMA ${quote(quiet)}")
+          Sql.exec(c,"CREATE FUNCTION " + quote(quiet) + """.no_autovacuum() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+            DECLARE created oid;
+            BEGIN
+              FOR created IN SELECT d.objid FROM pg_event_trigger_ddl_commands() d JOIN pg_class r ON r.oid = d.objid
+                WHERE d.classid = 'pg_class'::regclass AND NOT d.in_extension AND r.relkind = 'r' AND r.relpersistence <> 't'
+              LOOP EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)', created::regclass);
+              END LOOP;
+            END $$""")
+          Sql.exec(c,"CREATE EVENT TRIGGER no_autovacuum ON ddl_command_end WHEN TAG IN ('CREATE TABLE','CREATE TABLE AS','SELECT INTO') EXECUTE FUNCTION " + quote(quiet) + ".no_autovacuum()")
           Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET search_path TO ${quote(schema)},${quote(outside)},public")
           Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET statement_timeout TO '1000ms'")
           Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET lock_timeout TO '250ms'")
