@@ -5,8 +5,8 @@ import cats.effect.unsafe.IORuntime
 import chronicle.{MessageContextPolicy, MessageSearchCursors, SessionMessageSearchPolicy, TextFold}
 import chronicle.api.{MessageContextResult, MessageSearchHit, SessionMessageSearchResult, Span}
 import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, ArchiveDeclaration, ArchiveLifecycle, Check, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome,
-  ClaimScope, Config, DeclaredDirectoryRule, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
-  ProblemRows, ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
+  ClaimScope, Config, DeclaredDirectoryRule, DeclaredUser, DomainError, EmbeddingProgress, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
+  ProblemRows, ReadBudget, SearchIndex, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
 import java.time.Clock
@@ -14,6 +14,7 @@ import java.util.UUID
 import ponygirls.auth.{AccountFailure, ManagedToken}
 import ponygirls.auth.clickhouse.{ClickHouseAccountLifecycle, ClickHouseAccounts}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Collected, CollectionNotPermitted, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
+import ponygirls.retrieval.RetrievalUnit
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
@@ -313,18 +314,34 @@ private[clickhouse] trait StorageUnits {
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
 final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
   seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: Option[() => Unit],
-  upkeepSettings: => ClickHousePiecesUpkeep.Settings) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
+  upkeepSettings: => ClickHousePiecesUpkeep.Settings) extends ArchiveLifecycle with AccessEpochs with SessionArchive with SessionReads with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
   with PublicationPorts with SearchPorts {
   def this(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
     seam: UnitSeam = UnitSeam.none, files: Option[ClickHouseFilePlacement.Selection] = None) =
     this(engine, config, catalog, runtime, limits, seam, files, None, ClickHousePiecesUpkeep.Settings.production)
 
   private[clickhouse] lazy val searchUnits: Option[ClickHouseSearchUnits] = afterHeadWrite.map(_ => new ClickHouseSearchUnits(this, catalog.preferred))
+  private lazy val embeddingStanding = new ClickHouseEmbeddingStanding(this, catalog.preferred)
+  def embeddingProgress(reader: String): EmbeddingProgress = embeddingStanding.visible(reader).sessions
+
+  /** A dark reader over an already prepared joined layout. Verification does not prepare tables or write a marker.
+    * Standing borrows exactly the snapshot of rank, ACL, native names and payload proofs. */
+  private[clickhouse] def manifestSearch(deployed: IndexProfile, within: FiniteDuration, clock: Clock, fetched: String => Unit): SearchIndex = {
+    val units = searchUnits.getOrElse(throw DomainError("config", "pieces search requires the Manifest binding"))
+    Check(deployed == catalog.preferred, "config", "pieces reader deployment differs from the store")
+    run(engine.verifyCollectionTables(units.tables))
+    new ClickHouseManifestSearch(this, units, deployed, embeddingStanding.on, within, clock, fetched)
+  }
+
   /** Dark opt-in to candidate checkpointing and the joined completion. The port still publishes legacy rows only. */
-  private[clickhouse] def publishWithPieces(claim: Claim, rows: ProblemRows): Boolean = {
+  private[clickhouse] def publishWithPieces(claim: Claim, rows: ProblemRows): Boolean =
+    publishWithPieces(claim, rows, RetrievalUnit.MaxManifestPieces)
+
+  private[clickhouse] def publishWithPieces(claim: Claim, rows: ProblemRows, countLimit: Int): Boolean = {
+    Check(countLimit >= 0 && countLimit <= RetrievalUnit.MaxManifestPieces, "invalid", "invalid candidate pieces count limit")
     val units = searchUnits.getOrElse(throw DomainError("config", "pieces publication requires the Manifest binding"))
     val preparation = new ClickHousePiecesPreparation(this, units, catalog)
-    new ClickHousePiecesSwitch(this, units).publish(claim, rows)(preparation.prepare(claim, _))
+    new ClickHousePiecesSwitch(this, units).publish(claim, rows)(staged => preparation.prepare(claim, staged, countLimit))
   }
   private[clickhouse] def nameHead(view: WriteView, owner: String, revision: StoredRevision, last: Option[String]): Unit =
     searchUnits.zip(afterHeadWrite).foreach { (units, installed) => ClickHouseHeadWrite.install(units, view, owner, revision, last)(installed) }

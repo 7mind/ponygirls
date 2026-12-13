@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Claim, IndexProfileCatalog, PiecesPreparation, PiecesPreparationJournal, PublicationPieces}
+import chronicle.{Check, Claim, IndexProfileCatalog, PiecesPreparation, PiecesPreparationJournal, PublicationPieces}
 import ponygirls.clickhouse.{ClickHouseFailure, ReadView}
 import ponygirls.retrieval.RetrievalUnit
 
@@ -12,7 +12,11 @@ private[clickhouse] final class ClickHousePiecesPreparation(storage: ClickHouseS
 
   import ChronicleKinds.SGen
 
-  def prepare(claim: Claim, staged: StoredStaging): Option[PiecesPreparationJournal.Attempt] = {
+  def prepare(claim: Claim, staged: StoredStaging): Option[PiecesPreparationJournal.Attempt] =
+    prepare(claim, staged, RetrievalUnit.MaxManifestPieces)
+
+  def prepare(claim: Claim, staged: StoredStaging, countLimit: Int): Option[PiecesPreparationJournal.Attempt] = {
+    Check(countLimit >= 0 && countLimit <= RetrievalUnit.MaxManifestPieces, "invalid", "invalid candidate pieces count limit")
     val key = Vector(SGen.name -> SGenRow.key(claim.jobId, claim.runId))
     def standing(view: ReadView) = Authority.read(view, claim, storage.indexingPolicy, storage.knownProfiles, key)
     def reader(view: ReadView): PublicationPieces = new ClickHousePublicationPieces(view, storage.indexingPolicy, storage.knownProfiles)
@@ -50,7 +54,7 @@ private[clickhouse] final class ClickHousePiecesPreparation(storage: ClickHouseS
         ()
       }
     }
-    PiecesPreparation.prepare(claim, staged.generation, observe(lane), RetrievalUnit.MaxManifestPieces)
+    PiecesPreparation.prepare(claim, staged.generation, observe(lane), countLimit)
   }
 }
 
