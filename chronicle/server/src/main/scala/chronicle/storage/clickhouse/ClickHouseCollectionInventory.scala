@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import chronicle.{IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection}
-import chronicle.storage.transfer.{Backend, FreezeId, Reservation, TargetId, TransferFailure}
+import chronicle.storage.transfer.{Backend, FreezeId, Reservation, TargetId}
 import chronicle.storage.transfer.Manifest.{Digest, Placement, utf8}
 import java.util.UUID
 import ponygirls.clickhouse.*
@@ -98,8 +98,10 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     new Snapshot(target, view.head, view.stamp, placement, imported.map(_._1), staged)
   }
 
+  /** Checks the retained widths against the reservation binding also carried by the authority seal and checks that
+    * the run row and seal were written in the same block. It does not validate the importer's own run identity,
+    * which only the importer can judge when reopening a run. */
   private def retainedWidths(view: ReadView, physical: RuntimeInventory, saved: Reservation, run: Row, seal: Row): Vector[Int] = {
-    try Digest.parse(run.body) catch { case _: TransferFailure => refuse(Reason.TransferStanding) }
     val stored = run.columns.a1
     if (stored.size > ClickHouseTransferRegistry.CensusRows) refuse(Reason.TransferStanding)
     val widths = stored.map(text => text.toIntOption.filter(n => n > 0 && n <= Vectors.maxDimensions && n.toString == text)
@@ -107,9 +109,6 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     val binding = Digest.hash(utf8(saved.binding.hex + ":" + stored.mkString(","))).hex
     if (widths != widths.distinct.sorted || run.columns != Columns.empty.copy(s1 = binding, a1 = stored) ||
         seal.columns.s1 != saved.binding.hex) refuse(Reason.TransferStanding)
-    // Validate the historical run identity by provenance, not by hashing today's deployment. The transfer
-    // reservation writes the run and its immutable authority seal in one block. The physical witnesses
-    // are both bounded by this view's head; the final catalog reads below also check this view's floor.
     try {
       if (physical.event(run.kind, run.key, view.head) != physical.event(seal.kind, seal.key, view.head)) refuse(Reason.TransferStanding)
     } catch { case error: ClickHouseFailure if error.kind == ClickHouseFailure.Kind.Layout => refuse(Reason.TransferStanding) }
