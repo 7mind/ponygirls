@@ -120,19 +120,22 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
       w.check(anchors.size <= 1,Refusal.SourceLayout)
       anchors.headOption
     }
+    val spec = i.stage.spec
+    val attempt = Option.when(spec.authority.claim.isEmpty && spec.authority.build.startsWith(RestoreAuthorityPrefix)) {
+      spec.authority.build.stripPrefix(RestoreAuthorityPrefix)
+    }.flatMap(raw => scala.util.Try(UUID.fromString(raw)).toOption.filter(_.toString == raw))
     val size = probe(RestoreSizing,Vector(h.pin.version,h.pin.id))(r => (r.getBoolean(1),r.getLong(2),Option(r.getString(3))))
-    size.exists { (matches,stored,compression) => matches && {
+    size.exists { (matches,stored,compression) => matches && attempt.exists { expectedAttempt =>
       w.check(stored > 0 && stored <= PostgresTransferDatumRenderer.NativeCap,Refusal.Limit)
-      val expanded = compression match {
-        case None => stored + java.lang.Integer.BYTES
-        case Some("lz4" | "pglz") =>
-          // As in the datum renderer: detoast this one sized JSONB without rendering it as text.
-          w.need(probe("SELECT pg_catalog.pg_column_size(checkpoint OPERATOR(pg_catalog.#>) '{}'::pg_catalog.text[])::bigint",
-            Vector.empty)(_.getLong(1)),Refusal.SourceChanged)
+      val withHeader = stored + java.lang.Integer.BYTES
+      // Neither size field detoasts. Admit the codec's worst case before any extraction, even the first JSON path.
+      val upper = compression match {
+        case None => withHeader
+        case Some("lz4" | "pglz") => withHeader * RestoreToastExpansion
         case _ => throw TransferFailure(Refusal.Limit,Some(w.kind))
       }
-      w.check(expanded > 0 && expanded <= PostgresTransferDatumRenderer.NativeCap,Refusal.Limit)
-      w.budget.allocate(stored + expanded * RestoreWitnessCopies)
+      w.check(upper <= PostgresTransferDatumRenderer.NativeCap,Refusal.Limit)
+      w.budget.allocate(stored + upper * RestoreWitnessCopies)
       i.stage.mode match {
         case held: ManifestMode.Vectors =>
           // Compact positional fields of PostgresHeldRestoreJournal's codec. A refresh moves the head's
@@ -146,7 +149,6 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
           val source = Json.arr(session,str(w.revisionBinding(RevisionId(i.id.session,1)).toString),str(i.source.owner),
             str(g.id.toString),num(g.revision),str(w.revisionBinding(RevisionId(i.id.session,g.revision)).toString),
             g.lineage.fold(Json.Null)((id,v) => Json.arr(str(id.toString),num(v))))
-          val spec = i.stage.spec
           val expected = Json.obj(
             "source" -> source,
             "phase" -> str(HeldRestoreJournal.Phase.Sealed.toString),
@@ -160,18 +162,33 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
             "content" -> str(h.digest),
             "appended" -> Json.arr(num(i.stage.appended.next),str(i.stage.appended.digest)),
             "verification" -> Json.arr(num(i.stage.checked.next),Json.fromBoolean(i.stage.sealedVersion)))
-          probe("""SELECT (checkpoint->'attempt'=pg_catalog.to_jsonb(attempt)
-              AND checkpoint#>'{profile,0}'=pg_catalog.to_jsonb(?::text)
-              AND checkpoint#>'{profile,2}'=pg_catalog.to_jsonb(?::text)
+          val receipt = w.need(probe("""SELECT (attempt=? AND checkpoint->'attempt'=pg_catalog.to_jsonb(attempt)
+              AND pg_catalog.jsonb_typeof(checkpoint->'profile')='array'
               AND checkpoint#>'{fence,5}'=?::jsonb
               AND NOT EXISTS (SELECT 1 FROM pg_catalog.jsonb_each(?::jsonb) AS expected(key,value)
                 WHERE checkpoint->expected.key IS DISTINCT FROM expected.value)) IS TRUE""",
-            Vector(g.profile,held.profile.space.id,life.noSpaces,expected.noSpaces))(_.getBoolean(1)).getOrElse {
-              throw TransferFailure(Refusal.SourceChanged,Some(w.kind))
-            }
+            Vector(expectedAttempt,life.noSpaces,expected.noSpaces))(_.getBoolean(1)),Refusal.SourceChanged)
+          receipt && verifiedRestoreProfile(w,PostgresFrozenTransferRead.Query(
+            s"$seek SELECT checkpoint->'profile' FROM anchor",point ++ point),g,held)
         case _ => false
       }
     }}
+  }
+  private def verifiedRestoreProfile(w: Read,datum: PostgresFrozenTransferRead.Query,g: Generation,held: ManifestMode.Vectors): Boolean = {
+    // The parent JSONB was charged before extraction. Only the bounded profile field crosses JDBC,
+    // with the renderer's own text/depth checks. Verify the descriptor hashes as the held writer does.
+    w.budget.visit(RestoreAnchorRows * RestoreProfileReads)
+    val profile = PostgresTransferDatumRenderer.admit(w.s,w.kind,datum)
+    val n = profile.nativeCharge
+    w.budget.allocate(n.storedBytes + n.expandedBytes * 24 + n.textBytes * 8)
+    profile.prove().json.asArray.exists {
+      case Vector(name,policy,space,embedding,annotation) if name.asString.contains(g.profile) && space.asString.contains(held.profile.space.id) =>
+        policy.asString.exists { p =>
+          try SearchUnits.profile(HeldPiecesWork.profile(g.profile,held.profile.space.id,embedding,p,annotation)) == held.profile
+          catch { case _: HeldPiecesWork.Invalid => false }
+        }
+      case _ => false
+    }
   }
   private def pin(w: Read,session: UUID,version: String): LogicalPin = {
     val id = version.split("\\.",-1) match {
@@ -414,7 +431,10 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
 private[chronicle] object PostgresFrozenTransferSearchEvidence {
   private val RestoreJournal = "ch_held_restore_preparation"
   private val RestoreAnchorRows = 2 // Include an equal-key lookahead; ambiguity is a layout refusal.
-  // Allow for detoasting and intermediate copies of each compact field comparison in the backend.
+  private val RestoreAuthorityPrefix = "held/" // HeldPiecesWork.seal binds the attempt into the native build authority.
+  private val RestoreToastExpansion = 256L // Each LZ4/PGLZ match expands by less than this ratio, including length bytes.
+  private val RestoreProfileReads = 4 // Renderer: stored size, optional expansion size, numeric bounds, text.
+  // Allow for detoasting and intermediate copies of the scalar comparisons and repeated profile extraction.
   private val RestoreWitnessCopies = 32L
   private[chronicle] val RestoreSizing = """SELECT version COLLATE pg_catalog."C"=? AND stage_id COLLATE pg_catalog."C"=?,
     pg_catalog.pg_column_size(checkpoint)::bigint,pg_catalog.pg_column_compression(checkpoint)"""

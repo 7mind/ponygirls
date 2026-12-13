@@ -279,6 +279,7 @@ reports `UnrepresentableStaging` on the index installation before any target is 
 on PostgreSQL; there is no supported source-side remedy today. Held proofs and sealed but uninstalled
 preparations do not block preparation. The receipt probe compares only the current installation's keyed
 checkpoint, with the exporter's 2 MiB native JSONB bound; a checkpoint over that bound reports `Limit`.
+For a compressed checkpoint this check uses the codec's worst-case expansion, before expanding the value.
 
 ### PostgreSQL transfer source fence (internal)
 
