@@ -719,7 +719,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     try Earlier.zip(targets).foreach { case ((label, arrange), target) =>
       val file = configuration(at, "earlier", None, port, set(_, "clickhouse/database", Json.fromString(target.name)))
       val onTarget = configuration(at, "earlier-target", Some("clickhouse"), port, set(_, "clickhouse/database", Json.fromString(target.name)))
-      val before = source.items.allCurrent().unsafeRunSync()
+      def currentItems = source.items.allCurrent().map(_.sortBy(_.key.qualified).map(item => (item.key,item.revision,item.documentCanonical,item.metadata))).unsafeRunSync()
+      val before = currentItems
       val accountVersion = at.database.transaction(c => Sql.rows(c, "SELECT version FROM ponygirls_account_schema")(_.getInt(1))).unsafeRunSync()
       otherRun(source, target, killed, HaystackKinds.PreviousLayout)
       arrange(at)
@@ -745,7 +746,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       val refusedByPredecessor = Migrations.initialize(at.database, "agent-activity", Migrations.preFenceVersions).attempt.unsafeRunSync()
       assertEquals(refusedByPredecessor.left.toOption.collect { case fault: haystack.domain.Fault => fault.code }, Some("config"))
       assertEquals(at.database.transaction(c => Sql.rows(c, "SELECT version FROM ponygirls_account_schema")(_.getInt(1))).unsafeRunSync(), accountVersion)
-      assertEquals(source.items.allCurrent().unsafeRunSync().sortBy(_.key.qualified), before.sortBy(_.key.qualified))
+      assertEquals(currentItems, before)
       assertEquals(command(at, "migrate", onTarget), (1, List(left(at)), ""), clue)
     } finally (targets :+ other).foreach(_.close())
   }

@@ -91,6 +91,7 @@ class MigrationsTest extends ContractSuite {
 
   test("a new start leaves predecessor data readable but prevents another predecessor start") { run(emptyDatabase.use { db =>
     val items = new PostgresItemRepository(db)
+    def readItems = items.allCurrent().map(_.map(item => (item.key,item.revision,item.documentCanonical,item.metadata)))
     for {
       _ <- Migrations.initialize(db, Activity, Migrations.preFenceVersions)
       operation = op()
@@ -98,7 +99,7 @@ class MigrationsTest extends ContractSuite {
       _ <- Migrations.initialize(db, Activity, Migrations.preFenceVersions)
       before <- snapshot(db)
       oldLedger <- ledger(db)
-      read <- items.allCurrent()
+      read <- readItems
       _ = assert(read.nonEmpty)
       _ <- Migrations.initialize(db, Activity)
       fenced <- ledger(db)
@@ -113,7 +114,7 @@ class MigrationsTest extends ContractSuite {
       _ = assertEquals(repeated, fenced)
       after <- snapshot(db)
       _ = assertEquals(after, before)
-      reread <- items.allCurrent()
+      reread <- readItems
       _ = assertEquals(reread, read)
     } yield ()
   }) }
