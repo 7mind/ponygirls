@@ -60,6 +60,7 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
           val id = source.toString
           PiecesPurge.detach(pieces, id)
           PiecesPurge.detach(heads, id)
+          ClickHousePiecesSweepNotices.purged(view, source)
         }
       } catch { case error: RetrievalError => throw PiecesPreparation.storageFailure(error) }
     }

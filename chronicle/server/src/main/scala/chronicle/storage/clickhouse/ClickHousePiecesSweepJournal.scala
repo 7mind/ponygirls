@@ -2,6 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.{PiecesSweep, StorageFailure, StorageFailureClass}
 import chronicle.PiecesPreparationJournal.{Attempt, Key, Origin}
+import java.util.UUID
 import ponygirls.clickhouse.{ClickHouseFailure, Parameter, ReadView, SnapshotQuery, SnapshotTable}
 import ponygirls.retrieval.StageToken
 
@@ -19,6 +20,7 @@ private[clickhouse] object ClickHousePiecesSweepJournal {
   /** A key from the open-pointer walk, not authority to change its checkpoint. Keep the physical key even
     * when malformed so the next pass can move past a refused pointer instead of pinning the lane. */
   final case class Pointer private[ClickHousePiecesSweepJournal] (key: String) {
+    def session: String = scala.util.Try(UUID.fromString(key.takeWhile(_ != '/'))).fold(_ => "unknown", _.toString)
     private[ClickHousePiecesSweepJournal] def position: PiecesSweep.Position = {
       val p = Stored.parts(Rows.seek, key)
       val k = Key(Stored.id(Rows.seek, p(0)), Stored.id(Rows.seek, p(1)))
@@ -28,7 +30,7 @@ private[clickhouse] object ClickHousePiecesSweepJournal {
     }
   }
 
-  private def readKeys(view: ReadView, kind: Kind, prefix: String, tail: String, parameters: List[(String, Parameter)]): Vector[String] =
+  def readKeys(view: ReadView, kind: Kind, prefix: String, tail: String, parameters: List[(String, Parameter)]): Vector[String] =
     try view.select(SnapshotQuery(s"SELECT key FROM held $tail$Settings", List(SnapshotTable("held", kind.name, prefix)), parameters))(_.text("key"))
     catch {
       case e: ClickHouseFailure if e.exception.exists(ReadLimitCodes) =>
@@ -49,7 +51,52 @@ private[clickhouse] object ClickHousePiecesSweepJournal {
       .map(Pointer.apply)
   }
 
+  final case class Next[A](key: String, value: A, more: Boolean)
+  private val Lookahead = 2
+  private val AnchorMarker = Keys.text("replace/")
+
   final class Writing(view: ClickHouseSearchUnits.ArchiveWrite) {
+    private def next[A](kind: Kind, prefix: String, after: Option[String], condition: String, parameters: List[(String, Parameter)])
+        (read: String => A): Option[Next[A]] = {
+      val lower = after.fold("")(_ => " AND key > {after:String}")
+      val page = readKeys(view, kind, prefix, s"WHERE $condition$lower ORDER BY key LIMIT $Lookahead",
+        parameters ++ after.map(key => "after" -> Parameter.Text(key)))
+      page.headOption.map(key => Next(key, read(key), page.size == Lookahead))
+    }
+
+    /** Candidate history has a (session,candidate) prefix. A tombstone walks the whole session's history. */
+    def history(session: UUID, candidate: Option[UUID], after: Option[String]): Option[Next[Attempt]] = {
+      val prefix = candidate.fold(Rows.kind.prefix(session))(id => Rows.kind.prefix(session, id))
+      next(Rows.kind, prefix, after, "1", Nil)(attempt)
+    }
+
+    /** Replacement seeks are session-wide, including for a candidate notice. The marker test is total even
+      * if pushed down to an unrelated key. Read the selected backlink and its attempt by their exact keys. */
+    def anchors(session: UUID, after: Option[String]): Option[Next[Attempt]] =
+      next(Rows.seek, Rows.seek.prefix(session), after, "startsWith(splitByChar('/', key)[3], {marker:String})",
+        List("marker" -> Parameter.Text(AnchorMarker))) { key =>
+        val pointer = view.get(Rows.seek.name, key).getOrElse(Stored.broken(Rows.seek))
+        val a = attempt(pointer.body)
+        if (a.key.session != session || pointer != Rows.pointer(key, a) || !Rows.lookup(a)(key)) Stored.broken(Rows.seek)
+        a
+      }
+
+    def hasOpen(session: UUID, candidate: Option[UUID]): Boolean = {
+      val prefix = candidate.fold(Rows.seek.prefix(session))(id => Rows.seek.prefix(session, id, Rows.Open))
+      readKeys(view, Rows.seek, prefix, "WHERE splitByChar('/', key)[3] = {marker:String} LIMIT 1",
+        List("marker" -> Parameter.Text(Keys.text(Rows.Open)))).nonEmpty
+    }
+
+    /** Logical control changes only. Check each exact backlink before removing it. */
+    def prune(a: Attempt, keepOrdinal: Boolean): Unit = {
+      val backlinks = Rows.lookup(a).toVector.sorted
+      if (backlinks.nonEmpty) {
+        val seen = view.getAll(backlinks.map(key => Rows.seek.name -> key), Nil).rows
+        if (!seen.zip(backlinks).forall((row, key) => row.contains(Rows.pointer(key, a)))) Stored.broken(Rows.seek)
+      }
+      settle(a, keepOrdinal, anchor = false)
+    }
+
     private def attempt(key: String): Attempt = view.get(Rows.kind.name, key).map(Rows.value).getOrElse(Stored.broken(Rows.kind))
 
     /** Exact open-pointer key and exact journal backlink, both from the writer. A pointer that disappeared
