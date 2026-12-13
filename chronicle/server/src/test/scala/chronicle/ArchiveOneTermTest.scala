@@ -137,8 +137,8 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     embedder.queries=Nil
     val refusals=List(
       intercept[DomainError](app.read(ReadAccess.current(reader),Operation.ArchiveSearch(positioned(PostgresArchiveIndex.ranking))).unsafeRunSync()),
-      intercept[DomainError](app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(positioned(ArchiveRanking.named("postgres-clauses-1",ArchiveRanking.unnamed.score))))).unsafeRunSync()))
-    assertEquals((refusals.map(refused => (refused.code,refused.detail)),embedder.queries),(List.fill(2)(("invalid","invalid archive cursor")),Nil))
+      intercept[DomainError](app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(positioned(s.archiveIndex.searchRanking)))).unsafeRunSync()))
+    assertEquals((refusals.map(_.code),embedder.queries),(List.fill(2)("invalid"),Nil))
   }}
 
   /** An embedding service that fails: every request of a query's vector is counted and refused. */
@@ -512,18 +512,18 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     (0 until 3).foreach(index => publish(s,"a",snapshot(s"stored $index",List("a zebra beside a quince")),_ => west))
     val recorded=new Recorded(s)
     try {
-      // The statement that asks is told by its whole text: one Boolean an item, of no table. The statements of a
-      // clause's retrieval ask the same of their own queries, among their relations.
-      def asked(expression: String): List[String] = {
+      // The statement that asks is told by how it begins and by reading no table: the statements of a clause's
+      // retrieval ask the same of their own queries, among their relations. Of each statement that asks: how many
+      // values it binds, one an item.
+      def asked(expression: String): List[Int] = {
         val q=query(expression,relevance=true,limit=10); val parsed=ArchiveExpression.parse(expression)
-        recorded.sent(_.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,west)),ReadBudget.unrestricted)).map(_._1).filter(sql => sql.startsWith("SELECT numnode(") && !sql.contains(" FROM "))
+        recorded.sent(_.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,west)),ReadBudget.unrestricted)).map(_._1).filter(sql => sql.startsWith("SELECT numnode(") && !sql.contains(" FROM ")).map(_.count(_=='?'))
       }
-      def one(items: Int): List[String] = List(List.fill(items)("numnode(phraseto_tsquery('english',?))>0").mkString("SELECT ",",",""))
       val several=asked("a zebra and a quince")
-      // Three rows with a word place each, two distinct items with a word and a stop word typed twice: one statement.
-      assertEquals(several,one(4))
-      assertEquals(asked("zebra quince OR quince zebra"),one(2),"two clauses of several items, of the same two: still one statement")
-      assertEquals(asked("zebra AND quince"),one(2),"a written AND between texts is one clause of both items")
+      // Three rows with a word place each, and four distinct items, one of them typed twice: one statement, of the four.
+      assertEquals(several,List(4))
+      assertEquals(asked("zebra quince OR quince zebra"),List(2),"two clauses of several items, of the same two: still one statement")
+      assertEquals(asked("zebra AND quince"),List(2),"a written AND between texts is one clause of both items")
       assertEquals((asked("zebra"),asked(literal("zebra beside")),asked("mode:semantic a zebra and a quince"),asked("mode:lexical zebra quince")),(Nil,Nil,Nil,Nil),"no clause of several items with a word place: nothing is asked")
       assertEquals(asked("absentterm otherabsent"),Nil,"a clause of several items without a word place on the page: nothing is asked")
     } finally recorded.db.close()

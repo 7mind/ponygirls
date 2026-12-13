@@ -179,7 +179,7 @@ object Database {
   /** The operator's build of [[projectIndex]] beside a serving release (psql, autocommit), after [[supersededColumn]].
     * The migration's file states the same index, with the number of [[projectKeyCharacters]] written out (a
     * migration is SQL that a start sends as it is): SupersededRevisionsMigrationTest compares what the catalog
-    * prints after each with one text. */
+    * prints of the index after this build with what it printed after the migration's file made it. */
   val projectIndexBuild = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $projectIndex ON ch_revision_info(left(metadata->>'project',$projectKeyCharacters),session_id,revision) WHERE NOT superseded"
   /** The largest ch_revision_info, as `pg_table_size` measures it (the heap and the out-of-line values, without the
     * indexes), on which a start builds [[projectIndex]] inside its transaction, by the rule of

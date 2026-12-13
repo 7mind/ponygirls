@@ -32,6 +32,15 @@ object PostgresAdapter extends StoreAdapter {
     admin(config.jdbcUrl)(c => Sql.exec(c,s"CREATE DATABASE $name"))
     try {
       admin(url) { c => Sql.exec(c,"CREATE EXTENSION vector"); Sql.exec(c,"CREATE EXTENSION pg_trgm") }
+      // No automatic ANALYZE or VACUUM of a table of this database (it would hold SHARE UPDATE EXCLUSIVE against a freeze's
+      // 250 ms): each ordinary table gets autovacuum_enabled=false as its CREATE TABLE ends. The function lives in a schema of its own.
+      admin(url) { c =>
+        Sql.exec(c,s"CREATE SCHEMA quiet_$name")
+        Sql.exec(c,s"CREATE FUNCTION quiet_$name.no_autovacuum() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS "+"""$$ DECLARE created oid; BEGIN
+          FOR created IN SELECT d.objid FROM pg_event_trigger_ddl_commands() d JOIN pg_class r ON r.oid = d.objid WHERE d.classid = 'pg_class'::regclass AND NOT d.in_extension AND r.relkind = 'r' AND r.relpersistence <> 't'
+          LOOP EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)', created::regclass); END LOOP; END $$""")
+        Sql.exec(c,s"CREATE EVENT TRIGGER no_autovacuum ON ddl_command_end WHEN TAG IN ('CREATE TABLE','CREATE TABLE AS','SELECT INTO') EXECUTE FUNCTION quiet_$name.no_autovacuum()")
+      }
       val copied=config.copy(jdbcUrl=url)
       scala.util.Using.resource(new Database(copied,IndexProfileCatalog.current(copied))) { db =>
         db.initialize()

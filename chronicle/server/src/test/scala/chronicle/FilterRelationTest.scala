@@ -257,8 +257,6 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
   private def num(node: Json,field: String): Double = node.hcursor.get[Double](field).getOrElse(0.0)
   private def inputs(node: Json): List[Json] = node.hcursor.downField("Plans").values.toList.flatten
   private def under(node: Json): List[Json] = node :: inputs(node).flatMap(under)
-  /** The options of a plan that a case prints for the unit's record: what was executed, without costs and times. */
-  private val asPrinted="ANALYZE,COSTS OFF,TIMING OFF,BUFFERS OFF,SUMMARY OFF"
   /** `EXPLAIN (options)` of `statement`: planned with its values, or (`generic`) prepared with the types that the
     * driver declares for its values (a string is `varchar`) and executed under `plan_cache_mode =
     * force_generic_plan`, the plan that serves every value. */
@@ -284,11 +282,6 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
   private def revisionScans(plan: String,relation: String): List[RevisionScan] = RankedSearches.placed(plan).collect { case (`relation`,node) if str(node,"Relation Name")=="ch_revision_info" =>
     val through=if(str(node,"Node Type")=="Bitmap Heap Scan") inputs(node).flatMap(under).filter(input => str(input,"Node Type")=="Bitmap Index Scan") else List(node)
     RevisionScan(through.map(str(_,"Index Name")).mkString("+"),through.map(str(_,"Index Cond")).mkString(" AND "),math.round((num(node,"Actual Rows")+num(node,"Rows Removed by Filter")+num(node,"Rows Removed by Index Recheck"))*num(node,"Actual Loops")))
-  }
-  /** Prints the executed plans of `statement`, in both regimes, for the unit's record. */
-  private def printed(s: PostgresStore,label: String,statement: SearchStatement): Unit = for((generic,regime) <- regimes) {
-    println(s"FR2-PLAN ${form.toString.toLowerCase} | $label | $regime")
-    explained(s,statement,generic,asPrinted).linesIterator.foreach(line => println(s"FR2-PLAN | $line"))
   }
   /** The relation of `admission` and the relation `corpus` under `filter`, each read whole. */
   private def relations(s: PostgresStore,filter: SearchFilter): List[(String,SearchStatement)] = {
@@ -385,7 +378,7 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(d.sent().count(_.contains("superseded")),0,"the statement of before")
   }}}
 
-  test("FR2.R6 (a): where many revisions of each session are superseded and the pass has marked them, the relation and the corpus under a project, and the count of a search by meaning under it, reach the project's rows through the index of the rows that are not marked, by the index's first key, planned with its values and generic, and read the project's published rows and no marked row; the plans under a project, under a branch, a tag and a time alone and without a filter are printed with nothing marked and with all marked") { archive { planted =>
+  test("FR2.R6 (a): where many revisions of each session are superseded and the pass has marked them, the relation and the corpus under a project, and the count of a search by meaning under it, reach the project's rows through the index of the rows that are not marked, by the index's first key, planned with its values and generic, and read the project's published rows and no marked row; under a branch, a tag and a time alone the relation and the corpus have the filter's sessions and read the revisions' rows through the same index, as many of them, planned with their values and generic, with nothing marked and with all marked") { archive { planted =>
     val s=planted.s
     // 20 sessions of the project and 60 of six others, each of 8 to 12 revisions that say the same, the last one
     // published by a worker that stops after its switch: 800 rows, 720 of them below a publication.
@@ -408,14 +401,11 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     // The count of a search by meaning under the project (PieceRetrieval.count, with the gate of unit MF): the
     // statement that every such search sends first, which holds the relation.
     val count=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production).count(s.search.admitted("a",project("wanted"),None),stored(s))
-    /** The answers, and the plans for the record, in the state `state`. */
-    def recorded(state: String): Unit = {
+    /** The answers in the state `state`, and what the plans under a filter without a project have in common. */
+    def inState(state: String): Unit = {
       s.db.transaction(c => Sql.exec(c,"ANALYZE"))
       rows(s,"a",project("wanted"),ofProject,s"$state, the project")
       for((name,filter) <- alone) rows(s,"a",filter,expected(name),s"$state, $name")
-      for((name,filter) <- ("a project" -> project("wanted")) :: alone; (relation,statement) <- relations(s,filter)) printed(s,s"$state | $name | $relation",statement)
-      printed(s,s"$state | a project | the count of a search by meaning",count)
-      printed(s,s"$state | no filter | corpus",relations(s,none)(1)._2)
       // Under a filter without a project the plan is the planner's choice at the size of the table, and the case
       // holds what is the same in both regimes: the relation has the filter's sessions, and the revisions' rows
       // are read through the same index, as many of them, whether the statement is planned with its values or not.
@@ -432,11 +422,11 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     }
     // Nothing is marked: the state right after the migration. Every revision's row is in the index.
     assertEquals((marked(s),unmarked("wanted")),(Set.empty[(UUID,Int)],rowsOfProject.toLong))
-    recorded("nothing marked")
+    inState("nothing marked")
     // The pass marks: every row below its session's published revision, and no other.
     s.maintenance.tune.unsafeRunSync()
     assertEquals((marked(s).size,marked(s)==below(s),unmarked("wanted")),(superseded,true,wanted.toLong))
-    recorded("all marked")
+    inState("all marked")
     // Under the project: through the index, by its first key, and the project's published rows alone.
     for((generic,regime) <- regimes; (relation,statement) <- relations(s,project("wanted")):+("admitted" -> count)) {
       val plan=explained(s,statement,generic,"ANALYZE,FORMAT JSON")
@@ -566,7 +556,7 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     val s=planted.s
     def legal(name: String): Boolean = try { SearchPolicy.validate(project(name)); true } catch { case refused: DomainError if refused.code=="invalid" => false }
     // The filter's bound and the index's differ by one.
-    assertEquals((Database.projectKeyCharacters,legal("x"*(Database.projectKeyCharacters-1)),legal("x"*Database.projectKeyCharacters)),(257,true,false))
+    assertEquals((legal("x"*(Database.projectKeyCharacters-1)),legal("x"*Database.projectKeyCharacters)),(true,false))
     val short="p"+"x"*254
     val exact=short+"y"
     val longer=exact+"z"

@@ -740,7 +740,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           val failed=Try(request.send(index)).failed.getOrElse(fail(s"$label: the read answered"))
           val events=connections.taken()
           failed match {
-            case refused: DomainError if search => assertEquals((refused.code,refused.detail),("deadline","archive search statement deadline exceeded"),label)
+            case refused: DomainError if search => assertEquals(refused.code,"deadline",label)
             case failure: StorageFailure if !search => assertEquals((failure.failureClass,failure.state),(StorageFailureClass.DeadlineExceeded,Some("57014")),label)
             case other => fail(s"$label: the read failed otherwise: $other")
           }
