@@ -18,6 +18,7 @@ private[transfer] object RootDiskFixture {
   // event row retains both historical heads; ordinary writes advance only its separate live head.
   final class Target(val f: PostgresTransferFenceFixture.Fixture) {
     private val t = s"${quote(f.outside)}.successor"
+    private val events = s"${quote(f.outside)}.completion_event"
     private val identity = s"${quote(f.outside)}.endpoint"
     private def head(id: TargetId,generation: Long, token: String): NativeHead = NativeHead(id,generation,HexFormat.of().parseHex(token).toVector)
     // Installer input is independent of the reservation. The fixture's actual database name is
@@ -34,6 +35,7 @@ private[transfer] object RootDiskFixture {
           RootBinding.decode(HexFormat.of().parseHex(r.getString(4)))).get)
     def verify(r: Reservation): Verified = f.db.transaction { c =>
       Sql.exec(c,"SET LOCAL synchronous_commit TO on")
+      Sql.exec(c,s"CREATE TABLE $events(singleton boolean PRIMARY KEY CHECK(singleton), generation bigint NOT NULL, token text NOT NULL)")
       Sql.exec(c,s"""CREATE TABLE $t(binding text NOT NULL, seal text NOT NULL, read_gen bigint NOT NULL,
         read_token text NOT NULL, verified_gen bigint NOT NULL, verified_token text NOT NULL, live_gen bigint NOT NULL,
         retired uuid, handoff uuid, complete_gen bigint, complete_token text)""")
@@ -74,16 +76,20 @@ private[transfer] object RootDiskFixture {
     def complete(h: RootHandoff): Unit = f.db.transaction { c =>
       val r = h.retirement; val v = r.verified
       Sql.exec(c,"SET LOCAL synchronous_commit TO on")
-      demand(h == RootAuthority.handoff(h.root,r) && Sql.exec(c,s"""UPDATE $t SET retired=?,handoff=?,
-        complete_gen=verified_gen+1,complete_token=encode(uuid_send(gen_random_uuid()),'hex'),live_gen=verified_gen+1
+      demand(h == RootAuthority.handoff(h.root,r),Refusal.RootAuthority)
+      val (generation,token) = Sql.one(c,s"""INSERT INTO $events SELECT true,live_gen+1,encode(uuid_send(gen_random_uuid()),'hex')
+        FROM $t WHERE retired IS NULL AND live_gen=verified_gen RETURNING generation,token""")(row => row.getLong(1) -> row.getString(2))
+        .getOrElse(throw TransferFailure(Refusal.TargetChanged))
+      demand(Sql.exec(c,s"""UPDATE $t SET retired=?,handoff=?,complete_gen=?,complete_token=?,live_gen=?
         WHERE binding=? AND read_gen=? AND read_token=? AND verified_gen=? AND verified_token=? AND retired IS NULL AND live_gen=verified_gen""",
-        r.transition,h.transition,r.reservation.binding.hex,v.readHead.generation,HexFormat.of().formatHex(v.readHead.token.toArray),
-        v.verifiedHead.generation,HexFormat.of().formatHex(v.verifiedHead.token.toArray)) == 1,Refusal.TargetChanged)
+        r.transition,h.transition,generation,token,generation,r.reservation.binding.hex,v.readHead.generation,
+        HexFormat.of().formatHex(v.readHead.token.toArray),v.verifiedHead.generation,HexFormat.of().formatHex(v.verifiedHead.token.toArray)) == 1,Refusal.TargetChanged)
     }
     def local: IO[PostgresTransferRoot.Successor] = IO.blocking {
       val (actual,b) = installed
       val done = observe
-      val event = f.db.transaction(c => Sql.one(c,s"SELECT complete_gen,complete_token FROM $t WHERE retired IS NOT NULL")(r => head(actual,r.getLong(1),r.getString(2))).get)
+      val event = f.db.transaction(c => Sql.one(c,s"SELECT generation,token FROM $events WHERE singleton")(r => head(actual,r.getLong(1),r.getString(2))))
+        .getOrElse(throw TransferFailure(Refusal.RootAuthority))
       PostgresTransferRoot.Successor(actual,b,done,event)
     }
     def write(): Unit = f.db.transaction(c => demand(Sql.exec(c,s"UPDATE $t SET live_gen=live_gen+1 WHERE retired IS NOT NULL") == 1,Refusal.NotReady))
