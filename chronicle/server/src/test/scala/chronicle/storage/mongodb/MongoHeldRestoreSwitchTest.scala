@@ -171,7 +171,7 @@ final class MongoHeldRestoreSwitchTest extends munit.FunSuite {
       val receipt = new HeldRestoreSwitch(l).install(h)
       val heads = unaffected(c)._4
       val next = successor(c.storage, first, 3, 1)
-      assert(publish(c.storage, next, rows(next, 2, vector)))
+      assert(publish(c.storage, next, rows(next, 2, successorVector)))
       val generation = pointer(c.storage, c.id)
       assertNotEquals(generation, c.key)
       val after = head(c)

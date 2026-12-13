@@ -27,7 +27,7 @@ final class MongoHeldOmissionTest extends munit.FunSuite {
         val heads = unaffected(c)._4
         assert(heads.nonEmpty)
         val next = successor(other.storage, first, 1, 1)
-        assert(publish(other.storage, next, rows(next, 1, vector)))
+        assert(publish(other.storage, next, rows(next, 1, successorVector)))
         val generation = pointer(c.storage, c.id)
         val key = Key(c.id, generation)
         assertNotEquals(generation, receipt.binding.source.generation)
@@ -43,7 +43,7 @@ final class MongoHeldOmissionTest extends munit.FunSuite {
         assertEquals(other.reconcile.settle(key), settled)
         assertEquals(other.reconcile.settle(key), settled)
         val fitting = successor(c.storage, first, 1, 2)
-        assert(publish(c.storage, fitting, rows(fitting, 1, vector)))
+        assert(publish(c.storage, fitting, rows(fitting, 1, successorVector)))
         assertEquals(other.reconcile.settle(key), Outcome.StalePublication)
         val last = pointer(c.storage, c.id)
         assertEquals(attempt(c, Key(c.id, last)).receipt, head(c).map(x => Receipt.Installed(x.pin)))
@@ -78,7 +78,7 @@ final class MongoHeldOmissionTest extends munit.FunSuite {
         }
         val damaged = row(l, c.id)
         val next = successor(other.storage, first, 1, 1)
-        val error = intercept[Throwable](publish(other.storage, next, rows(next, 1, vector)))
+        val error = intercept[Throwable](publish(other.storage, next, rows(next, 1, successorVector)))
         assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.ConflictWithWriter))
         val refusal = StorageFailure.reported(error).asInstanceOf[Refusal]
         assertEquals(refusal.problem, if (fault == "missing receipt") ReceiptProblem.Missing else ReceiptProblem.Conflicting)
@@ -95,7 +95,7 @@ final class MongoHeldOmissionTest extends munit.FunSuite {
         val l = lane(c)
         val h = prepared(l, c.id)
         val next = successor(other.storage, first, 1, 1)
-        assert(publish(other.storage, next, rows(next, 1, vector)))
+        assert(publish(other.storage, next, rows(next, 1, successorVector)))
         assertEquals(intercept[DomainError](new HeldRestoreSwitch(l).install(h)).code, "stale-publication")
         val recorded = attempt(c, Key(c.id, pointer(c.storage, c.id)))
         assertEquals(recorded.receipt, Some(Receipt.NotIndexed(None, h.token.stage.incarnation)))
@@ -114,7 +114,7 @@ final class MongoHeldOmissionTest extends munit.FunSuite {
         val before = (state(c, next), row(l, c.id), head(c))
         if (commit) {
           seam.lose = true
-          assert(publish(other.storage, next, rows(next, 1, vector)))
+          assert(publish(other.storage, next, rows(next, 1, successorVector)))
           assertEquals(state(c, next)._1, JobState.Complete)
           assertNotEquals(state(c, next)._2, receipt.binding.source.generation)
           assertEquals(head(c), None)
@@ -122,7 +122,7 @@ final class MongoHeldOmissionTest extends munit.FunSuite {
             Some(Some(Detached(receipt.life, Some(receipt.head.pin)))))
         } else {
           seam.rollback = true
-          val error = intercept[Throwable](publish(other.storage, next, rows(next, 1, vector)))
+          val error = intercept[Throwable](publish(other.storage, next, rows(next, 1, successorVector)))
           assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.ConflictWithWriter))
           assert(StorageFailure.reported(error) eq seam.failure)
           assertEquals((state(c, next), row(l, c.id), head(c)), before)
@@ -140,7 +140,7 @@ final class MongoHeldOmissionTest extends munit.FunSuite {
         val next = successor(other.storage, first, 1, 1)
         seam.lose = true
         seam.after = () => damage(c)(_.copy(receipt = None))
-        val error = intercept[Throwable](publish(other.storage, next, rows(next, 1, vector)))
+        val error = intercept[Throwable](publish(other.storage, next, rows(next, 1, successorVector)))
         assert(error eq seam.failure)
         assertEquals(state(c, next)._1, JobState.Complete)
       }

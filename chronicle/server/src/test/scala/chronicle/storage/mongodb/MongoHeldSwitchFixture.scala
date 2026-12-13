@@ -125,6 +125,9 @@ private[mongodb] object MongoHeldSwitchFixture extends munit.Assertions {
     assertEquals(next.revision, previous + 1)
     next
   }
+  /** The newer space has four dimensions. */
+  val successorVector: List[Double] = List(3d, 4d, 0d, 0d)
+
   /** The ordinary publication of a successor; a refusal is told with its detail, then passed on as it is. */
   def publish(storage: MongoStorage, claim: Claim, vectors: ProblemRows): Boolean =
     try storage.publishProblems(claim, vectors) catch {
