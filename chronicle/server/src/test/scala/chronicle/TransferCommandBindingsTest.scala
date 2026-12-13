@@ -144,7 +144,7 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
   test("reject scratch mode bits invisible to the POSIX permissions view") {
     scratch { dir =>
       Files.setAttribute(dir, "unix:mode", Integer.parseInt("2700", 8))
-      intercept[Invalid](checkedScratch(dir))
+      intercept[Invalid](checkedScratchWithin(dir, dir))
     }
   }
 
@@ -154,6 +154,7 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
       val leaf = Files.createDirectory(parent.resolve("scratch"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
       try {
         Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("rwxrwxrwx"))
+        intercept[Invalid](checkedScratchWithin(dir, leaf))
         intercept[Invalid](checkedScratch(leaf))
       } finally { Files.delete(leaf); Files.delete(parent) }
     }
@@ -164,10 +165,10 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
       val link = dir.resolve("alias")
       Files.createSymbolicLink(link, dir)
       try {
-        assertEquals(checkedScratch(dir), dir)
-        intercept[Invalid](checkedScratch(link))
+        assertEquals(checkedScratchWithin(dir, dir), dir)
+        intercept[Invalid](checkedScratchWithin(dir, link))
         val missing = dir.resolve("missing")
-        intercept[Invalid](checkedScratch(missing))
+        intercept[Invalid](checkedScratchWithin(dir, missing))
         assert(!Files.exists(missing))
         assert(Files.isSymbolicLink(link))
       } finally Files.delete(link)

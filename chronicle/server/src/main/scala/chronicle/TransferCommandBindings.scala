@@ -7,7 +7,7 @@ import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
 import java.nio.file.{Files, LinkOption, Path, SecureDirectoryStream}
-import java.nio.file.attribute.{PosixFileAttributes, PosixFilePermission}
+import java.nio.file.attribute.BasicFileAttributeView
 import java.sql.Connection
 import java.util.UUID
 import ponygirls.auth.TotpVault
@@ -310,25 +310,49 @@ private[chronicle] object TransferCommandBindings {
     check(!exists(s"SELECT 1 FROM ONLY $tokens WHERE managed AND NOT revoked AND NOT (?::jsonb ?? id)", tokenIds), Refusal.Deployment)
   }
 
-  private[chronicle] def checkedScratch(path: Path): Path = configured("transfer.scratchDirectory") {
+  private val UnixModeBits = Integer.parseInt("7777", 8)
+  private val PrivateDirectoryMode = Integer.parseInt("700", 8)
+  private val SharedWrite = Integer.parseInt("22", 8)
+  private val Sticky = Integer.parseInt("1000", 8)
+  private val Superuser = 0
+  private val ScratchMember = "transfer.scratchDirectory"
+  private val UnsafeMounts = Set("tmpfs", "ramfs", "nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "9p", "ceph", "lustre", "glusterfs", "virtiofs")
+
+  private[chronicle] def checkedScratch(path: Path): Path = {
+    if (!path.isAbsolute || path.normalize() != path || path == path.getRoot) throw Invalid(ScratchMember)
+    checkedScratchWithin(path.getRoot, path)
+  }
+
+  /** Verify each name from an already trusted ancestor (the filesystem root at the command boundary). */
+  private[chronicle] def checkedScratchWithin(base: Path, path: Path): Path = configured(ScratchMember) {
     val proc = Path.of("/proc")
-    val privateDirectory = Set(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE)
-    val unsafeMounts = Set("tmpfs", "ramfs", "nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "9p", "ceph", "lustre", "glusterfs", "virtiofs")
-    def need(ok: Boolean): Unit = if (!ok) throw Invalid("transfer.scratchDirectory")
-    need(path.isAbsolute && path.normalize() == path && path != path.getRoot && Files.getFileStore(proc).`type`() == "proc")
-    val uid = Files.getAttribute(proc.resolve("self"), "unix:uid")
-    val owner = Files.getAttribute(path, "unix:uid", LinkOption.NOFOLLOW_LINKS)
-    val mount = Files.getFileStore(path).`type`().toLowerCase(java.util.Locale.ROOT)
-    need(owner == uid && !unsafeMounts(mount) && !mount.startsWith("fuse"))
-    def descend(dir: SecureDirectoryStream[Path], rest: List[Path]): Unit = rest match {
-      case segment :: tail => Using.resource(dir.newDirectoryStream(segment, LinkOption.NOFOLLOW_LINKS))(descend(_, tail))
-      case Nil =>
-        val here = dir.getFileAttributeView(classOf[java.nio.file.attribute.PosixFileAttributeView]).readAttributes()
-        val named = Files.readAttributes(path, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
-        need(here.isDirectory && here.permissions().asScala.toSet == privateDirectory && here.fileKey() != null && here.fileKey() == named.fileKey())
+    def need(ok: Boolean): Unit = if (!ok) throw Invalid(ScratchMember)
+    need(base.isAbsolute && base.normalize() == base && path.startsWith(base) && path.normalize() == path)
+    need(Files.getFileStore(proc).`type`() == "proc")
+    val uid = Files.getAttribute(proc.resolve("self"), "unix:uid").asInstanceOf[java.lang.Number].intValue()
+
+    def descend(dir: SecureDirectoryStream[Path], name: Path, rest: List[Path]): Unit = {
+      val held = dir.getFileAttributeView(classOf[BasicFileAttributeView]).readAttributes()
+      val named = Files.readAttributes(name, "unix:fileKey,uid,mode,isDirectory", LinkOption.NOFOLLOW_LINKS)
+      def number(key: String): Int = named.get(key).asInstanceOf[java.lang.Number].intValue()
+      val owner = number("uid")
+      val mode = number("mode")
+      need(held.isDirectory && named.get("isDirectory") == java.lang.Boolean.TRUE && held.fileKey() != null && held.fileKey() == named.get("fileKey"))
+      rest match {
+        case segment :: tail =>
+          // A sticky directory protects the next entry only if both owners are trusted.
+          need((owner == Superuser || owner == uid) && ((mode & SharedWrite) == 0 || (mode & Sticky) != 0))
+          Using.resource(dir.newDirectoryStream(segment, LinkOption.NOFOLLOW_LINKS))(descend(_, name.resolve(segment), tail))
+        case Nil =>
+          need(owner == uid && (mode & UnixModeBits) == PrivateDirectoryMode)
+          val fs = Files.getFileStore(name)
+          val mount = fs.`type`().toLowerCase(java.util.Locale.ROOT)
+          need(!fs.isReadOnly && !UnsafeMounts(mount) && !mount.startsWith("fuse"))
+      }
     }
-    Using.resource(Files.newDirectoryStream(path.getRoot)) {
-      case dir: SecureDirectoryStream[Path] => descend(dir, path.iterator().asScala.toList)
+    val rest = if (base == path) Nil else base.relativize(path).iterator().asScala.toList
+    Using.resource(Files.newDirectoryStream(base)) {
+      case dir: SecureDirectoryStream[Path] => descend(dir, base, rest)
       case _ => need(false)
     }
     path
