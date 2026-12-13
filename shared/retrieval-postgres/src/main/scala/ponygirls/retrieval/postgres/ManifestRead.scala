@@ -48,7 +48,7 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
   }
   private def selectedRecords(select: String,args: List[Value],seeked: Boolean = false): List[ManifestRecord] = read(RetrievalPlan(s"""WITH chosen AS MATERIALIZED($select)
     SELECT h.*,d.eligible,d.archived,d.expires_at,array_to_string(d.audience,',') AS labels,''=ANY(d.audience) AS empty_label,
-    t.spec,attrs.pairs,attrs.actual,d.pair_count FROM chosen h
+    t.spec,attrs.pairs,attrs.actual,d.pair_count,${if(seeked) "EXISTS(SELECT 1 FROM pony_retrieval_mf_heads o WHERE o.namespace=h.namespace AND o.raw_source=h.raw_source AND o.source_id<>h.source_id)" else "false"} AS tied FROM chosen h
     LEFT JOIN pony_retrieval_mf_descriptions d ON d.namespace=h.namespace AND d.root=h.root
     LEFT JOIN pony_retrieval_mf_stages t ON t.namespace=h.namespace AND t.token=h.token
     CROSS JOIN LATERAL(SELECT coalesce(json_agg(json_build_array(p.key,encode(p.value,'hex')) ORDER BY p.ordinal),'[]')::text AS pairs,count(*) AS actual
@@ -57,8 +57,9 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
     Option(r.getString("source_id")).map { _ =>
       if(r.getString("labels")==null || r.getBytes("spec")==null || r.getLong("actual")!=r.getLong("pair_count")) incomplete
       // The seek reads order and continue by raw_source but report source_id: a caller that continues after the reported id
-      // would skip every head between the two positions. Refuse before the page exists rather than return the row.
-      if(seeked && !java.util.Arrays.equals(r.getBytes("raw_source"),bytes(unkey(r.getString("source_id"))))) incomplete
+      // would skip every head between the two positions. The seek index is not unique, so a head that shares its key with another
+      // one is as ambiguous: the strict seek after it would skip the twin. Refuse before the page exists rather than return the row.
+      if(seeked && (r.getBoolean("tied") || !java.util.Arrays.equals(r.getBytes("raw_source"),bytes(unkey(r.getString("source_id")))))) incomplete
       decode(r)
     }
   }
