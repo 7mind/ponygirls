@@ -39,7 +39,8 @@ final class MongoTransferArchiveExtentsTest extends munit.FunSuite with MongoCon
     def cut(receipt: IngestReceipt, epoch: Option[UUID] = None): RevisionCut = db.read { r =>
       val id = RevisionId(receipt.sessionId, receipt.revision)
       val revision = Revisions.revision(Revisions.collection.in(r).get(Revisions.key(id.session, id.revision)).get)
-      RevisionCut(id, owner, revision.binding, epoch.fold[ArchiveOrigin](ArchiveOrigin.Legacy(id))(ArchiveOrigin.Epoch.apply))
+      RevisionCut(id, owner, revision.binding, epoch.fold[ArchiveOrigin](ArchiveOrigin.Legacy(id))(ArchiveOrigin.Epoch.apply),
+        revision.files.iterator.map(f => ValueRef(f.bytes, Digest.parse(f.sha256))).toVector)
     }
     def plan(cuts: Vector[RevisionCut], on: MongoStore = db): Prepared =
       prepare(on, seen, held, cuts, budget)
@@ -140,13 +141,16 @@ final class MongoTransferArchiveExtentsTest extends munit.FunSuite with MongoCon
     val before = s.cut(first, Some(portable))
     val latest = s.cut(last, Some(portable))
     val authorized = Vector(extent(s, before, 0, prefixObject, 0, base.raw.getBytes(UTF_8).toVector))
+    assertEquals(s.read(s.plan(Vector(before))).records, authorized)
     assertEquals(s.read(s.plan(Vector(before, latest))).records.size, 2)
+    val count = s.reads.size
     s.db.write { w =>
       val rows = Revisions.collection.in(w)
       def get(id: RevisionId) = Revisions.revision(rows.get(Revisions.key(id.session, id.revision)).get)
       rows.put(Revisions.document(get(before.id).copy(files = get(latest.id).files)))
     }
-    assertEquals(s.read(s.plan(Vector(before))).records, authorized)
+    refusal(Refusal.TargetChanged)(s.plan(Vector(before)))
+    assertEquals(s.reads.size, count)
   }}
 
   test("continuations and empty EOF reads require the witnessed archive and a live matching root borrow") { using { s =>
@@ -221,7 +225,9 @@ final class MongoTransferArchiveExtentsTest extends munit.FunSuite with MongoCon
       val saved = Revisions.revision(rows.get(id).get)
       rows.put(Revisions.document(saved.copy(files = saved.files.map(f => f.copy(bytes = f.bytes - 1L)))))
     }
-    refusal(Refusal.InvalidDensity)(s.plan(Vector(cut)))
+    // The caller authorizes the shortened cut here: the segment still runs past it and is refused by its own rows.
+    refusal(Refusal.InvalidDensity)(s.plan(Vector(cut.copy(files = cut.files.map(f => f.copy(length = f.length - 1L))))))
+    refusal(Refusal.TargetChanged)(s.plan(Vector(cut)))
     assertEquals(s.reads, Vector.empty)
   }}
 
@@ -229,7 +235,8 @@ final class MongoTransferArchiveExtentsTest extends munit.FunSuite with MongoCon
     val fs = List(file("a.jsonl", List(header)), file("b.jsonl", List(header)))
     val req = revision(identity(), 0, Nil).copy(files = fs, digest = Wire.hash(fs.map(_.content).mkString))
     val cut = s.cut(s.product.archive.ingest(owner, req))
-    val expected = s.read(s.plan(Vector(cut))).records
+    assertEquals(s.read(s.plan(Vector(cut))).records.size, 2)
+    val count = s.reads.size
     s.db.write { w =>
       val segments = MongoExtentRows.Segments.in(w)
       val tails = MongoExtentRows.Tails.in(w)
@@ -246,7 +253,8 @@ final class MongoTransferArchiveExtentsTest extends munit.FunSuite with MongoCon
         segments.put(rows(i))
       }
     }
-    assertEquals(s.read(s.plan(Vector(cut))).records, expected)
+    refusal(Refusal.MissingLink)(s.plan(Vector(cut)))
+    assertEquals(s.reads.size, count)
   }}
 
   test("one bounded multi-block verification completes; a one-byte larger object refuses the whole page") { using { s =>

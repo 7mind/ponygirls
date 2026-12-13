@@ -19,9 +19,13 @@ private[mongodb] object MongoTransferArchiveExtents {
 
   /** The offline caller resolves its archive identity/phase and native head in the SAME snapshot as each call.
     * It vouches for the revision selections and, for local epochs without a portable identity, their origin IDs.
-    * A revision binding or a database generation on its own does not authorize an offline read. */
+    * A revision binding or a database generation on its own does not authorize an offline read.
+    * `files` is the exact file cut of the revision as the caller authorizes it (length and digest of every file,
+    * in file order), taken from the archive's own records and not from the native revision row: the binding
+    * survives a rewritten descriptor, so a descriptor that differs from this cut is refused before any of its
+    * frontiers is used. */
   final case class Witness(archive: Digest, head: Long, root: RootBinding)
-  final case class RevisionCut(id: RevisionId, owner: String, binding: UUID, origin: ArchiveOrigin)
+  final case class RevisionCut(id: RevisionId, owner: String, binding: UUID, origin: ArchiveOrigin, files: Vector[ValueRef])
 
   /** Caller-lifetime borrow with a live authority check even when there is no object to read. The caller must
     * hold the root offline against mutation/reclaim; callbacks must use that held root, not reopen a pathname. */
@@ -125,6 +129,9 @@ private[mongodb] object MongoTransferArchiveExtents {
         sourceIds += owner.id
         val native = revision(r, cut.id, meter)
         ok(native.binding == cut.binding, Refusal.TargetChanged)
+        ok(native.files.size == cut.files.size && native.files.iterator.zip(cut.files.iterator).forall { (file, authorized) =>
+          file.bytes == authorized.length && Digest.parse(file.sha256) == authorized.sha256
+        }, Refusal.TargetChanged)
         val epochId = native.extent.epoch
         cut.origin match {
           case ArchiveOrigin.Legacy(id) => ok(id == cut.id && !native.extendable && native.base == native.revision, Refusal.MissingLink)
@@ -191,6 +198,11 @@ private[mongodb] object MongoTransferArchiveExtents {
         }
         owned.foreach { t =>
           ok(t.clean == t.base && t.end <= e.end && ends(t.base), Refusal.InvalidDensity)
+          // Tail, segment and object rows name each other and share one writer token for every file of an ingest,
+          // so none of them proves which file a tail belongs to. The owner's slot was written by the reservation
+          // of this very file and still selects the tail it published: a tail moved to another ordinal is not it.
+          ok(bytesChecked(Refusal.InvalidRecord)(pointer(at.root, t.owner, point(r, Slots, slot(t.owner), meter))) == t.id,
+            Refusal.MissingLink)
           fence(r, at, t, t.generation, meter)
           if (t.end == t.base && t.end <= end) ok(nextObject(r, t, None, meter).isEmpty, Refusal.InvalidDensity)
         }
