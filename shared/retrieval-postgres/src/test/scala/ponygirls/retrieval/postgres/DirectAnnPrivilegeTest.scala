@@ -55,7 +55,9 @@ final class DirectAnnPrivilegeTest extends munit.FunSuite {
         None
       } catch { case error: RetrievalError => Some(error) }
       refused match {
-        case Some(error) => assertEquals(error.code, "config")
+        case Some(error) =>
+          assertEquals(error.code, "config")
+          assert(error.getCause.isInstanceOf[MissingTemporaryPrivilege], clues(error.getCause))
         case None =>
           c.commit()
           val source = ControlledFixtures.source("first", "text", Set("reader"))

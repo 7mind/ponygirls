@@ -175,6 +175,13 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     transaction(c)
     if(controlsIndexing) IndexingPreferenceSql.initialize(c)
     Schema.migrate(c)
+    // Exact changes the read plan, not the Direct publisher's temporary relation.
+    if(!isManifest && !one(c,s"SELECT has_database_privilege(current_user, current_database(), '${MissingTemporaryPrivilege.privilege}')")(_.getBoolean(1)).contains(true)) {
+      val cause=new MissingTemporaryPrivilege()
+      val refusal=RetrievalError("config",cause.getMessage)
+      refusal.initCause(cause)
+      throw refusal
+    }
     if(profile.nonEmpty) bindRule(c) else checkRule(c,false)
     profile.foreach { p =>
       exec(c,"INSERT INTO pony_retrieval_profiles(namespace,id,space,descriptor,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",ns,p.id,p.space.id,p.space.json.noSpaces,bytes(p.policy))
