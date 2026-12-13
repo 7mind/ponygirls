@@ -74,11 +74,14 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
     }
     val goneBefore = readIndex(w, gone)
     assert(goneBefore._1.head.isEmpty && goneBefore._2.head.isEmpty && goneBefore._1.life.live && goneBefore._2.life.live)
+    val endedAt = "2026-01-02T00:00:00Z"
+    val successor = w.request(1, Some(a.source), 1, "new title")
+    val update = successor.copy(metadata = successor.metadata.copy(startedAt = Some("2026-01-01T00:00:00Z"), endedAt = Some(endedAt)))
     val moves = ArrayBuffer.empty[UUID]
     val lane = new ClickHouseSearchFillWalk(w.storage, w.catalog, None, Limit, SearchFill.Retries, SearchFill.RetryPause) {
       override protected def beforeWrite(id: UUID): IO[Unit] = IO.blocking {
         moves += id
-        if (id == first) w.storage.ingest(Owner, w.request(1, Some(a.source), 1, "new title"))
+        if (id == first) w.storage.ingest(Owner, update)
         if (id == gone) markPurged(w, gone)
       }
     }
@@ -93,7 +96,12 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
     assert(run(lane, lines))
     assertEquals(moves.toList, Vector(first, gone, far).sortBy(_.toString).toList)
     assertEquals(w.storage.session(Owner, first).metadata.title, "new title")
-    assertEquals(readIndex(w, first)._2.head.map(_.pin.version), Some("2"))
+    val head = w.independent.readSnapshot { (_, _, _, heads) =>
+      heads.manifestRecords(None, 4).find(_.source == first.toString).get
+    }
+    assertEquals(head.head.pin.version, "2")
+    assert(head.description.attributes.contains(SessionProjection.Keys.project.pair("new title")))
+    assert(head.description.attributes.contains(ProjectionAttribute(SessionProjection.Keys.time, InstantAttribute.value(Instant.parse(endedAt)))))
     val after = readIndex(w, gone)
     for ((point, before) <- List(after._1 -> goneBefore._1, after._2 -> goneBefore._2)) {
       assertEquals(point.life, Incarnation(before.life.epoch + 1L, false))
