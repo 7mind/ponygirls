@@ -194,11 +194,16 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
   private val archiveKinds = Set(Kind.Revision, Kind.Origin, Kind.Message, Kind.RecordKey, Kind.RevisionFile,
     Kind.File, Kind.FileBlock, Kind.IngestReceipt)
 
-  /** A conservative initial receiving envelope from the owned probes. The late-seek population is
+  // A raw record advances the origin's frontier even if it supplies zero keys; it can also supply more than one.
+  // The historical Payload pair carries eight raw records in one origin and eight keyed rows across its manifest.
+  private val RawRecordsPerOrigin = 8
+  private val KeyedRecordsPerManifest = 8L
+
+  /** A conservative receiving envelope from the owned probes. The late-seek population is
     * not a full-cut proof: keep the per-origin limit at the separately checked 256-message shape. */
-  val measuredPopulation: PopulationCaps = PopulationCaps(40960L, 96L * BlockBytes, 256, 5,
+  val measuredPopulation: PopulationCaps = PopulationCaps(40960L, 96L * BlockBytes, 256, RawRecordsPerOrigin,
     BlockBytes.toLong + 1024L, 2L * BlockBytes + 1024L, BlockBytes.toLong + 1024L)
-  private val companionRows = Map(Kind.Revision -> 319L, Kind.Origin -> 319L, Kind.RecordKey -> 4L,
+  private val companionRows = Map(Kind.Revision -> 319L, Kind.Origin -> 319L, Kind.RecordKey -> KeyedRecordsPerManifest,
     Kind.RevisionFile -> 319L, Kind.File -> 319L, Kind.FileBlock -> 162L, Kind.IngestReceipt -> 319L)
 
   def admitMeasuredManifest(manifest: SealedManifest): Unit = admitManifest(manifest, measuredPopulation, companionRows)
@@ -245,9 +250,9 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
       record match {
         case r: Record.Origin =>
           val messages = Key(Kind.Message, Vector(Part.Archive(r.id), Part.Num(r.messageEnd.toLong)))
-          val keys = Key(Kind.RecordKey, Vector(Part.Archive(r.id), Part.Num(r.recordEnd.toLong), Part.Hash(MessageCut.empty.chain)))
+          val rawFrontier = Key(Kind.RecordKey, Vector(Part.Archive(r.id), Part.Num(r.recordEnd.toLong), Part.Hash(MessageCut.empty.chain)))
           check(messages, r.messageEnd >= 0 && r.messageEnd <= caps.originMessages, Refusal.Limit)
-          check(keys, r.recordEnd >= 0 && r.recordEnd <= caps.originRecords, Refusal.Limit)
+          check(rawFrontier, r.recordEnd >= 0 && r.recordEnd <= caps.originRecords, Refusal.Limit)
         case r: Record.Revision =>
           check(key, r.digest.nonEmpty)
           r.prefix.foreach(p => check(key, p.rawBytes <= caps.originRawBytes, Refusal.Limit))

@@ -20,10 +20,14 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
     Logical.RevisionFile, Logical.File, Logical.FileBlock, Logical.IngestReceipt)
   private val Zero = Cost(0, 0, 0, 0, 0, Vector.empty, 0, Set.empty, 0)
 
+  // One staged RecordKey group reads the whole origin prefix. This is neither the raw frontier
+  // nor the manifest-wide census: the historical Payload pair consumes eight keys in this prefix.
+  private val StagedRecordKeysPerOrigin = 8
+
   def groups(bounds: Bounds): Map[Logical, GroupLimit] = {
     def rule(parts: Int, rows: Int): GroupLimit = GroupLimit(parts, rows, bounds.bytes)
     Map(Logical.Source -> rule(1, 1), Logical.Revision -> rule(1, 319), Logical.Origin -> rule(1, 1),
-      Logical.Message -> rule(1, measuredPopulation.originMessages), Logical.RecordKey -> rule(1, 4),
+      Logical.Message -> rule(1, measuredPopulation.originMessages), Logical.RecordKey -> rule(1, StagedRecordKeysPerOrigin),
       Logical.RevisionFile -> rule(2, 319), Logical.File -> rule(1, 319), Logical.FileBlock -> rule(2, 162),
       Logical.IngestReceipt -> rule(2, 319))
   }
