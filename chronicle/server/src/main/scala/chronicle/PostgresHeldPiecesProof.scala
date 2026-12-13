@@ -8,7 +8,7 @@ import ponygirls.retrieval.lexical.LexicalRule
 import HeldPiecesProof.*
 import HeldPiecesWork.*
 
-private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Store {
+private[chronicle] final class PostgresHeldPiecesProof(db: Database,forwardAdmission: Boolean = false) extends Store {
   def producer: HeldPiecesProof = new HeldPiecesProducer(this)
   def unit[A](session: UUID,writing: Boolean)(work: View => A): A = db.searchUnits.writeJoined { (c,_,pieces,_) =>
     val journal=new PostgresHeldPiecesJournal(c,session)
@@ -84,7 +84,12 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
             index.incarnation(id.toString),index.manifestHead(id.toString))
           val metadata=Metadata.codecJson.decode(Wire.ctx,Sql.json(r,"metadata")).fold(_ => throw new Invalid(Reason.Attributes),identity)
           // A child checkpoint from the own-postings-only walk did not prove inherited admissions.
-          val inventory=if(version.exists(_>0)) "/inherited-postings" else ""
+          val inventory=if(version.exists(_>0)) {
+            // Never resume an inherited prefix proved only in the reverse direction. A verifier
+            // observes the checkpoint's actual rule; it does not confer the stronger rule on it.
+            val checked=forwardAdmission || (verifying && journal.get().exists(_.basis.endsWith(HeldRestorePreparation.ForwardBasis)))
+            "/inherited-postings"+(if(checked) HeldRestorePreparation.ForwardBasis else "")
+          } else ""
           Subject.Ready(Binding(source,registered,form,LexicalRule.id,count.toInt,fence),fixed(source,metadata),
             s"${r.getString(23)}/${line.fold("")(_.toString)}/${parent.fold("")(_.toString)}$inventory")
         }
@@ -224,10 +229,10 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
         case Some(pin) => ("m.origin","""JOIN LATERAL (SELECT origin,lo FROM ch_lineage_segments WHERE lineage=? AND kind='piece'
           AND since IS NOT NULL AND until IS NULL AND (hi_major,hi)>(0,o) ORDER BY hi_major,hi LIMIT 1) m ON m.lo<=o""",List[Sql.Param](first,end-1,pin.id))
       }
-      // Restore prep keeps an explicit tie even when NULL. The verifier additionally checks forward
+      // Non-walk restore keeps an explicit tie even when NULL. The verifier and walk check forward
       // legacy admission: an inherited posting at a NULL (or outside its origin at the tie) was not
       // searchable. Own postings are admitted even at NULL. Intervals were already proved above.
-      val (admission,postingArgs)=b.source.lineage.filter(p => verifying && p.version>0) match {
+      val (admission,postingArgs)=b.source.lineage.filter(p => (verifying || forwardAdmission) && p.version>0) match {
         case Some(pin) => (s", (s.generation=? OR ${selectedAt("s.ordinal")})",List[Sql.Param](b.source.generation,pin.id))
         case None => ("",Nil)
       }

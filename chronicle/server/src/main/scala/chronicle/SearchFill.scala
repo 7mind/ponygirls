@@ -80,21 +80,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
   }
 
   private def write(walked: Source): HeadOutcome = db.searchUnits.writeJoined { (c,_,pieces,heads) =>
-    tightenRepairLock(c)
-    // Take the startup-sensitive relation locks before any row or advisory locks; do not queue behind DDL.
-    Sql.exec(c,"LOCK TABLE ch_jobs IN ROW EXCLUSIVE MODE NOWAIT")
-    Sql.exec(c,"LOCK TABLE ch_revision_info, ponygirls_indexing_preferences IN ACCESS SHARE MODE NOWAIT")
-    Sql.exec(c,"LOCK TABLE ch_users, ch_uploads, ch_owner_targets, ch_sources IN ROW SHARE MODE NOWAIT")
-    Check(Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? FOR SHARE NOWAIT",walked.owner)(_ => true).nonEmpty,"internal","missing source owner")
-    if(!PostgresMaintenance.ingestLock(c,walked.owner,walked.key)) throw new Busy
-    Sql.one(c,"SELECT 1 FROM ch_uploads WHERE owner=? AND source_key=? AND phase='Open' FOR UPDATE NOWAIT",walked.owner,walked.key)(_ => ())
-    // A rebuild can hold the target and source over its entire cohort. Yield rather than block the ingest mutex.
-    Check(Sql.one(c,"SELECT 1 FROM ch_owner_targets WHERE owner=? FOR SHARE NOWAIT",walked.owner)(_ => true).nonEmpty,"internal","missing owner target profile")
-    if(!IndexingPreferenceSql.tryLockRead(c,IndexingService.Chronicle,List(IndexingPreferenceSql.ownerKey(walked.owner))))
-      throw new Busy
-    val row=Sql.one(c,s"SELECT $SourceColumns FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",walked.id)(source)
-      .getOrElse(throw DomainError("internal","missing walked source"))
-    Check(row.owner==walked.owner && row.key==walked.key,"internal","source identity changed")
+    val row=lockWalked(c,walked)
     val id=row.id.toString
     if(row.tombstone) {
       val detachedPieces=PiecesPurge.detach(pieces,id)
@@ -147,6 +133,32 @@ private[chronicle] object SearchFill {
   private val RetrievalVersions = ponygirls.retrieval.postgres.PostgresRetrieval.migrationVersions.toSet
   private val MissingSchemaState = Set("42P01","42703")
   private val startFirst = "start the server or run migrate under this configuration first"
+  // Both tombstone paths use the ingest guard order and reread the tombstone under the source lock.
+  // The held walk must not perform an ordinary head repair if that observation moved.
+  private def lockWalked(c: Connection,walked: Source): Source = {
+    tightenRepairLock(c)
+    // Take the startup-sensitive relation locks before any row or advisory locks; do not queue behind DDL.
+    Sql.exec(c,"LOCK TABLE ch_jobs IN ROW EXCLUSIVE MODE NOWAIT")
+    Sql.exec(c,"LOCK TABLE ch_revision_info, ponygirls_indexing_preferences IN ACCESS SHARE MODE NOWAIT")
+    Sql.exec(c,"LOCK TABLE ch_users, ch_uploads, ch_owner_targets, ch_sources IN ROW SHARE MODE NOWAIT")
+    Check(Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? FOR SHARE NOWAIT",walked.owner)(_ => true).nonEmpty,"internal","missing source owner")
+    if(!PostgresMaintenance.ingestLock(c,walked.owner,walked.key)) throw new Busy
+    Sql.one(c,"SELECT 1 FROM ch_uploads WHERE owner=? AND source_key=? AND phase='Open' FOR UPDATE NOWAIT",walked.owner,walked.key)(_ => ())
+    // A rebuild can hold the target and source over its entire cohort. Yield rather than block the ingest mutex.
+    Check(Sql.one(c,"SELECT 1 FROM ch_owner_targets WHERE owner=? FOR SHARE NOWAIT",walked.owner)(_ => true).nonEmpty,"internal","missing owner target profile")
+    if(!IndexingPreferenceSql.tryLockRead(c,IndexingService.Chronicle,List(IndexingPreferenceSql.ownerKey(walked.owner))))
+      throw new Busy
+    val row=Sql.one(c,s"SELECT $SourceColumns FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",walked.id)(source)
+      .getOrElse(throw DomainError("internal","missing walked source"))
+    Check(row.owner==walked.owner && row.key==walked.key,"internal","source identity changed")
+    row
+  }
+  private[chronicle] def detachWalked(db: Database,walked: Source,point: PiecesSwitch.IndexPoint): Unit = try db.searchUnits.writeJoined { (c,_,pieces,heads) =>
+    val row=lockWalked(c,walked)
+    if(row!=walked || !row.tombstone || PiecesSwitch.point(pieces,row.id.toString)!=point) PublicationPieces.stale()
+    PiecesPurge.detach(pieces,row.id.toString); PiecesPurge.detach(heads,row.id.toString); ()
+  } catch { case e if busy(e) => throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,e) }
+
   private val SourceColumns = "id,owner,source_key,revision,tombstone,published"
 
   private[chronicle] def readSources(c: Connection,after: Option[UUID]): List[Source] =

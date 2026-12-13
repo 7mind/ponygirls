@@ -99,7 +99,7 @@ private[chronicle] object SearchFillWalk {
     val origin=StorageFailure.reported(error)
     (origin eq error) || cleanRefusal(origin)
   }
-  private def piecesBusy(error: Throwable): Boolean = StorageFailure.classOf(error).exists {
+  private[chronicle] def piecesBusy(error: Throwable): Boolean = StorageFailure.classOf(error).exists {
     case StorageFailureClass.ConflictWithWriter | StorageFailureClass.LockTimeout => cleanRefusal(error)
     case _ => false
   }

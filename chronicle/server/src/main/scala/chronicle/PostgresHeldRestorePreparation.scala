@@ -4,7 +4,7 @@ import java.util.UUID
 import java.sql.{Connection,SQLException}
 import ponygirls.retrieval.RetrievalUnit
 
-private[chronicle] final class PostgresHeldRestorePreparation(db: Database) extends HeldRestoreWork.Lane {
+private[chronicle] final class PostgresHeldRestorePreparation(db: Database,forwardAdmission: Boolean = false) extends HeldRestoreWork.Lane {
   def writer: HeldRestorePreparation = new HeldRestoreWriter(this)
   def unit[A](id: UUID,proofWrite: Boolean)(work: HeldRestoreWork.Scope => A): A = db.searchUnits.writeJoined((c,_,pieces,_) => joined(c,id,pieces,proofWrite)(work))
   /** Caller starts the joined writer and takes no retrieval guards before this entrance. */
@@ -21,7 +21,7 @@ private[chronicle] final class PostgresHeldRestorePreparation(db: Database) exte
     } catch { case e: SQLException if PostgresFailures.lockTimeout(e) => throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,e) }
     val held=new PostgresHeldPiecesJournal(c,id); held.lock()
     val history=new PostgresPiecesPreparation(c); val restore=new PostgresHeldRestoreJournal(c,id,() => { pieces.layout; () })
-    new PostgresHeldPiecesProof(db).joinedRestoreView(c,id,pieces,held,proofWrite) { v =>
+    new PostgresHeldPiecesProof(db,forwardAdmission).joinedRestoreView(c,id,pieces,held,proofWrite) { v =>
       val seeks=new HeldRestoreWork.TagSeek {
         def relation(b: HeldPiecesProof.Binding)=b.source.lineage.fold(("ch_generation_tags","generation",b.source.generation))(p => ("ch_lineage_tags","lineage",p.id))
         def locate(b: HeldPiecesProof.Binding,tag: String): String = {

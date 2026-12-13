@@ -140,6 +140,14 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
   }
 
+  /** A source may be gone even from the archive directory. Both journals keep their own
+    * ordered roots on the same joint store as their checkpoints, not a scan of all keys. */
+  private[memory] def heldWorkIds(after: Option[java.util.UUID],limit: Int): List[java.util.UUID] = rows.unit { joint =>
+    def page[A](root: scala.collection.immutable.TreeMap[java.util.UUID,A]) =
+      after.fold(root.keysIterator)(k => root.keysIteratorFrom(k).dropWhile(_==k)).take(limit).toList
+    page(joint.get(state.heldProof)) ++ page(joint.get(state.heldRestore).latest)
+  }
+
   /** Archive admission and handle selection enclose this read. No policy refresh in observation. */
   private[memory] def observeHeldRestore[A](id: java.util.UUID)(work: (RetrievalReads,PiecesPreparationJournal.Journal,MemoryHeldPiecesJournal,MemoryHeldRestoreJournal) => A): A = scopedRows { (joint,scope) =>
     val index=scope.reads(piecesView(joint)); val check=() => { index.layout; () }
@@ -227,7 +235,7 @@ private[chronicle] object MemorySearchUnits {
     import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
     private[MemorySearchUnits] val rows=new MemoryRetrieval.Rows
     private[MemorySearchUnits] val preparation=rows.cell(MemoryPiecesPreparation.State.empty)
-    private[MemorySearchUnits] val heldProof=rows.cell(Map.empty[java.util.UUID,(HeldPiecesWork.Row,Set[java.util.UUID])])
+    private[MemorySearchUnits] val heldProof=rows.cell(scala.collection.immutable.TreeMap.empty[java.util.UUID,(HeldPiecesWork.Row,Set[java.util.UUID])](using MemoryHeldRestoreJournal.keyOrder))
     private[MemorySearchUnits] val heldRestore=rows.cell(MemoryHeldRestoreJournal.empty)
     // Derived from the archive's preferences under its lock, at entry and on preference writes. Enablement
     // and groups are admission facts, not inputs to Manifest's consent check.

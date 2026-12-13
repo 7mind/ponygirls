@@ -1763,7 +1763,13 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
 
   private[memory] def searchVerifySource(id: UUID): Option[SearchFill.Source] =
-    searchVerifyIds.get(id.toString).map(searchVerifyRow)
+    searchVerifyIds.get(id.toString).filter(sources.contains).map(searchVerifyRow)
+
+  /** The source-directory leg; heldWorkIds supplies independent proof/restore keys. */
+  private[memory] def heldFillIds(after: Option[UUID],limit: Int): List[UUID] = {
+    val keys=after.fold(searchVerifyIds.keysIterator)(id => searchVerifyIds.keysIteratorFrom(id.toString).dropWhile(_==id.toString))
+    keys.take(limit).map(UUID.fromString).toList
+  }
 
   private[memory] def searchVerifySources(after: Option[UUID]): List[SearchFill.Source] = {
     val rows=after.fold(searchVerifyIds.iterator)(id => searchVerifyIds.iteratorFrom(id.toString).dropWhile(_._1==id.toString))
