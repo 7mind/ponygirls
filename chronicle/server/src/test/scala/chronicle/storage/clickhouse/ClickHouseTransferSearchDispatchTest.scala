@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{SessionProjection, UploadFixtures, EpochWriter, Wire}
+import chronicle.{ArchiveProjection, SessionProjection, UploadFixtures, EpochWriter, Uploads, Wire}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.ImportClosure.BlockObligation
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -9,6 +9,7 @@ import java.util.UUID
 import ponygirls.clickhouse.Engines
 import ponygirls.retrieval.{Incarnation, RetrievalLayout}
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+import ponygirls.retrieval.lexical.LexicalRule
 
 final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixture {
   private val sid = UUID.randomUUID()
@@ -73,7 +74,7 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
       val before = run(TransferPairSupport.pristine(t.importer))
       val request = UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1))
       val id = RevisionId(sid, 1)
-      val src = Record.Source(sid, "owner", "recorded-source", id.revision, None, false)
+      val src = Record.Source(sid, "owner", Uploads.sourceKey(request.source), id.revision, None, false)
       val rev = new Record.Revision(id, UUID.randomUUID(), ArchiveOrigin.Legacy(id), Some(request.digest),
         Value.SemanticJson(Wire.parse(EpochWriter.envelope(request))), None, 0, 0)
       val absent = new FrozenMemory(t.id, authority ++ facts ++ Vector(src, rev))
@@ -91,6 +92,54 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
       val edge = Record.AdmissionMember(pieces, "reserved", group.toString)
       val missing = new FrozenMemory(t.id, authority ++ facts.filterNot(_ == edge))
       assertAt(Refusal.MissingLink, key(edge))(missing.admit(t.importer))
+      assertEquals(run(TransferPairSupport.pristine(t.importer)), before)
+    }}
+  }
+
+  test("equal UUID coverage frontiers are distinct across sweeps and cannot cross a binding") {
+    elapsed("coverage positions") { ClickHouseFixture { f =>
+      val cfg = Engines.config(f.db, Engines.Units)
+      def reopened = new ClickHouseTransferSearchDispatch(deployment, false, cfg, batches)
+      val source = Record.Source(sid, "owner", "retired-source", 1, None, true)
+      def stage(at: Digest) = new ClickHouseTransferKindSeam.StageView {
+        val binding = at
+        val bounds = batches
+        def get(target: Link): Option[Record] = None
+        def next(kind: Logical, prefix: Vector[Part], after: Option[Key]): Option[Record] = {
+          assertEquals(kind, Logical.Source)
+          assertEquals(prefix, Vector.empty[Part])
+          if (after.isDefined) assertEquals(after, Some(key(source)))
+          Option.when(after.isEmpty)(source)
+        }
+        def group(kind: Logical, prefix: Vector[Part]): Vector[Record] = fail("unexpected group")
+        def block(parent: Key, field: ValueField, offset: Long): Record.ValueBlock = fail("unexpected value window")
+      }
+      val v = stage(digest)
+      val lastHead = reopened.coverage(v, None)
+      val startPieces = reopened.coverage(v, lastHead)
+      val lastPiece = reopened.coverage(v, startPieces)
+      assert(lastPiece.nonEmpty && lastPiece != lastHead)
+      assertEquals(reopened.coverage(v, lastPiece), None)
+      refused(Refusal.InvalidCursor)(reopened.coverage(stage(Digest.hash(utf8("another reservation"))), lastHead))
+      refused(Refusal.InvalidCursor)(reopened.coverage(v, lastHead.map(b => b.updated(b.size - 1, (b.last ^ 1).toByte))))
+    }}
+  }
+
+  test("one head slot beyond the measured ordinary append refuses the whole composed entrance") {
+    elapsed("over-limit preflight") { ClickHouseFixture { f =>
+      import ClickHouseTransferSearchHeadsRows.{PartSlots, description, index, progress, projected}
+      val t = targetWithSearch(f)
+      val request = UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1))
+      val base = request.copy(metadata = request.metadata.copy(tags = Nil))
+      val slots = PartSlots + 1 - ArchiveProjection.metadataValues(base.metadata, base.source).size
+      val large = base.copy(metadata = base.metadata.copy(tags = List.tabulate(slots)(n => s"indexed-tag-$n")))
+      val projection = projected(sid, 1, "owner", Uploads.sourceKey(large.source), large, None, key(h))
+      val i = Record.IndexInstallation(index(sid, 1), h.incarnation, None, None, Vector("owner"), Some("owner"),
+        InstallationState.Installed, projection.chunks.size, Digest.parse(progress(projection).digest), description(projection), None, LexicalRule.id, None)
+      assertEquals(projection.chunks.size, PartSlots + 1)
+      val input = new FrozenMemory(t.id, authority ++ facts :+ i)
+      val before = run(TransferPairSupport.pristine(t.importer))
+      assertAt(Refusal.Limit, key(i))(input.admit(t.importer))
       assertEquals(run(TransferPairSupport.pristine(t.importer)), before)
     }}
   }

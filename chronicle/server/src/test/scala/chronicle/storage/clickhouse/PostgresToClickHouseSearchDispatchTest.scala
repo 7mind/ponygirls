@@ -79,23 +79,24 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
     try Pair.postgres { conf => Pair.started(conf) { db =>
       val enabled = conf.copy(indexingPolicy = conf.indexingPolicy.copy(defaultEnabled = true))
       val disabled = enabled.copy(indexingPolicy = enabled.indexingPolicy.copy(defaultEnabled = false))
-      val owner = PiecesPreparationContract.Owner
-      val other = conf.users.find(u => u.id != owner && u.enabled).get.id
+      val archive = new PostgresArchive(db, enabled)
+      val small = new PostgresArchive(db, enabled) { override protected def piecesCountLimit: Int = 1 }
+      val ids = Vector(PiecesPreparationContract.Owner, conf.users.find(u => u.id != PiecesPreparationContract.Owner && u.enabled).get.id)
+      val sources = ids.map { id =>
+        id -> archive.ingest(id, PiecesPreparationContract.request(1, None, 0)).sessionId
+      }.sortBy(_._2.toString)
+      val (other, omitted) = sources.head
+      val (owner, heldId) = sources.last
       db.transaction(c => IndexingPreferenceSql.store(c, IndexingService.Chronicle, enabled.indexingPolicy).setChoice(other, IndexingChoice.Enable))
       val auth = new Auth(db, enabled)
       val (_, actor) = AccountFixtures.session(auth, owner)
       val g = auth.mutate(actor, ClientEnvelope(UUID.randomUUID(), Operation.CreateGroup("transfer dispatch")))
         .asInstanceOf[Result.Mutation].receipt.entityId.get
-      val archive = new PostgresArchive(db, enabled)
-      val small = new PostgresArchive(db, enabled) { override protected def piecesCountLimit: Int = 1 }
       def publish(a: PostgresArchive, user: String): Unit = {
         val claim = a.claim(Set(enabled.profile), ClaimScope.Owner(user), Worker.Leases.production.lease.toSeconds.toInt).get
         assert(a.publishProblems(claim, PiecesPreparationContract.rows(claim, 2, List(-0.0, -0.5, 0.875))))
       }
-      val heldId = archive.ingest(owner, PiecesPreparationContract.request(1, None, 0)).sessionId
       publish(archive, owner)
-      val base = PiecesPreparationContract.request(1, None, 0)
-      val omitted = archive.ingest(other, base).sessionId
       // Publish a terminal omission without manufacturing a receipt; there is no previous native pin to detach.
       publish(small, other)
       val in = Pair.inputs(disabled, db)
@@ -155,6 +156,7 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
             val kind = Logical.IndexInstallation
             val (first, rest) = slice.rows(kind).span(row => key(row).parts.head == Part.Text(heads))
             val one = Pair.Single
+            assertEquals(key(first.last).parts(1), key(rest.head).parts(1))
             def headEnd(view: ExportView, after: Option[Cursor], remaining: Vector[Record]): IO[Cursor] =
               view.page(kind, after).flatMap { page =>
                 assertEquals(page.records.map(encode), remaining.take(1).map(encode))
@@ -172,7 +174,9 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
             _ <- IO {
               assertEquals(installed.collect { case i if i.id.namespace == pieces => (i.id.session, i.state) }, Vector(heldId -> InstallationState.Held))
               assert(expected.contains(ClickHouseTransferSearchHeadsRows.expectationKey(heldId)))
-              assert(slice.rows(Logical.IndexOmission).exists { case o: Record.IndexOmission => o.session == omitted; case _ => false })
+              val omission = slice.rows(Logical.IndexOmission).collectFirst { case o: Record.IndexOmission if o.session == omitted => o }.get
+              val part = new ClickHouseTransferSearchDispatch(in.declaration, false, cfg, wide)
+              refused(Refusal.InvalidRecord, Some(Logical.IndexOmission))(part.stage(omission.copy(namespace = heads)))
               assert(slice.rows(Logical.AdmissionMember).contains(membership))
             }
             _ <- open(true).use { mismatch =>
