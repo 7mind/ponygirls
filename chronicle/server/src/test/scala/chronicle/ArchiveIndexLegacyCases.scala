@@ -99,6 +99,14 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends ArchiveIndexC
     assertEquals(s.archive.messages("a",out.sessionId,0,100,hybrid.matchedView).messages.head.text,"antecedent")
   }}
 
+  test("of two clauses of one text, the legacy readers place the piece by the first clause") { withStore { s =>
+    val id=publish(s,"a",source(List("copper bridge","zinc then copper","copper zinc")))
+    val published=s.archive.session("a",id).view
+    val twice=cards(s,"a",card("(copper zinc) OR \"copper zinc\"")).evidence.find(_.sessionId==id).get.matches
+    def place(position: Int,start: Int,end: Int): ArchiveSourceMatch = ArchiveSourceMatch(published,Span(s"m$position",start,end),ArchiveMatchKind.Literal,"copper zinc",None)
+    assertEquals(twice.toSet,Set(place(1,10,16),place(2,0,6)))
+  }}
+
   test("positive literal evidence is query-local exact original UTF8, including expansion, contextual sigma and huge late matches") { withStore { s =>
     val text="x"*(2*ArchiveProjection.fragmentBytes)+"🙂İΣΑ ΟΣ K e\u0301 late-needle %_\\ end"
     val out=s.archive.ingest("a",source(List(text)))
