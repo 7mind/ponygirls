@@ -98,6 +98,100 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
     PostgresAdapter.database(Fixtures.config())(s => deployment(s)(run))
   }
 
+  /** A separate plant: no ordinary piece install for the publication the replay must restore. */
+  object HeldArchiveReplay extends munit.Assertions {
+    import storage.memory.{ManifestArchiveJoined,MemoryHeldRestoreSwitch,MemoryPublications,MemorySearchVerify}
+    import PiecesPreparationContract.{Fixture,Owner,claim,request,rows}
+    import scala.concurrent.duration.*
+    final case class Piece(id: UUID,message: String,tie: Option[Int])
+    final case class Earlier(id: UUID,source: SourceIdentity,published: ContentView,pieces: List[Piece],oldWord: String)
+    val direction=List(3d,4d,0d)
+    private val clock=ManifestSearchAdapter.clock
+    private val settings=SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact)
+
+    def plant(f: Fixture,a: Config): Earlier = f.archive match {
+      case pg: PostgresArchive =>
+        val first=request(2,None,0)
+        val id=f.archive.ingest(Owner,first).sessionId
+        val c=claim(f,a)
+        assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,direction))))
+        val view=f.archive.session(Owner,id).view; val generation=view.generationId.get
+        val ids=f.archive.readSession(Owner,id,Some(view)).chunks.map(_.id)
+        assertEquals(ids.size,2)
+        pg.db.transaction { conn =>
+          assertEquals(Sql.exec(conn,"UPDATE ch_search_chunks SET ordinal=NULL WHERE id=? AND generation=? AND ordinal=0",ids.head,generation),1)
+          assertEquals(Sql.exec(conn,"UPDATE ch_search_chunks SET ordinal=37 WHERE id=? AND generation=? AND ordinal=1",ids(1),generation),1)
+        }
+        Earlier(id,first.source,view,List(Piece(ids.head,"n0",None),Piece(ids(1),"n1",Some(37))),PiecesPreparationContract.Marker)
+      case _: MemoryArchive =>
+        val line=new PiecesCarryFixture.Line(f,a,direction,Vector(4,6),true)
+        val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
+        val parent=f.archive.readSession(Owner,line.session,Some(line.view)).chunks.map(_.id)
+        val child=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,6,Vector.empty,Vector.empty))))
+        val view=line.view
+        val chunks=f.archive.readSession(Owner,line.session,Some(view)).chunks
+        assertEquals(chunks.size,6)
+        assertEquals(chunks.head.id,parent.head)
+        assert(chunks.exists(chunk=> !parent.contains(chunk.id)))
+        val pieces=chunks.zipWithIndex.map((chunk,i)=>Piece(chunk.id,chunk.spans.head.messageId,Some(i)))
+        Earlier(line.session,child.snapshot.source,view,pieces,"\"dense finding 0\"")
+    }
+
+    def ordinary(f: Fixture,active: SessionArchive,a: Config): UUID = {
+      val who="b"; val group=UUID.randomUUID(); val invitation=UUID.randomUUID()
+      f.verifyOwners.mutate(who) { u => u.created(group,"rollback control"); u.invited(invitation,group,Owner) }
+      f.verifyOwners.mutate(Owner)(_.accepted(invitation,group))
+      val control=request(1,None,0)
+      val id=active.ingest(who,control.copy(metadata=control.metadata.copy(title="Z ordinary"))).sessionId
+      val c=active.claim(Set(a.profile),ClaimScope.Owner(who),300).get
+      assertEquals(c.sessionId,id)
+      assert(active.publishProblems(c,rows(c,2,List(1d,0d,0d))))
+      id
+    }
+
+    def lane(active: SessionArchive): HeldRestoreSwitch.Lane = active match {
+      case pg: PostgresArchive => new PostgresHeldRestoreSwitch(pg.db)
+      case mem: MemoryArchive => new MemoryHeldRestoreSwitch(mem)
+    }
+    def prepare(l: HeldRestoreSwitch.Lane,id: UUID): HeldRestorePreparation.Outcome.Prepared = {
+      import HeldRestorePreparation.Outcome
+      val writer=new HeldRestoreWriter(l.preparation)
+      var out=writer.open(id); var steps=0
+      while(out.isInstanceOf[Outcome.More] && steps<100) {
+        out=writer.advance(out.asInstanceOf[Outcome.More].cursor,8); steps+=1
+      }
+      out match { case p: Outcome.Prepared => p; case other => fail(s"held writer did not prepare: $other") }
+    }
+    def verifier(active: SessionArchive): HeldSearchVerify.Lane = active match {
+      case pg: PostgresArchive => PostgresSearchVerify.held(pg.db)
+      case mem: MemoryArchive => new MemorySearchVerify(mem).heldLane
+    }
+    def legacyIndex(active: SessionArchive,c: Config): ArchiveIndex = active match {
+      case pg: PostgresArchive => new PostgresArchiveIndex(pg.db,new PostgresArchive(pg.db,c),c)
+      case mem: MemoryArchive => mem // The request adapter is reopened, not the owning in-memory state.
+    }
+    def joined(active: SessionArchive,c: Config): ManifestArchiveInterfaces.Joined = active match {
+      case pg: PostgresArchive => ManifestArchiveRanks.postgres(pg,c.indexingPolicy,settings,clock)
+      case mem: MemoryArchive => new ManifestArchiveJoined(mem.publicationSearchUnits,clock,()=>System.nanoTime(),ManifestArchiveRanks.rank,settings.within)
+    }
+    def legacyState(active: SessionArchive,p: Earlier): Any = active match {
+      case pg: PostgresArchive => pg.db.transaction { conn =>
+        val generation=p.published.generationId.get
+        val chunks=Sql.rows(conn,"SELECT to_jsonb(ch)::text FROM ch_chunks ch WHERE generation=? ORDER BY ordinal,id",generation)(_.getString(1))
+        val postings=Sql.rows(conn,"SELECT to_jsonb(s)::text FROM ch_search_chunks s WHERE session_id=? ORDER BY id",p.id)(_.getString(1))
+        val counts=Sql.rows(conn,"SELECT tag,pieces FROM ch_lineage_tags WHERE lineage=? ORDER BY tag",generation)(r=>(r.getString(1),r.getLong(2)))
+        (chunks,postings,counts)
+      }
+      case mem: MemoryArchive => mem.locked {
+        val stored=classOf[MemoryArchive].getDeclaredMethod("generations").invoke(mem).asInstanceOf[scala.collection.mutable.Map[UUID,Product]]
+        val publications=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(mem).asInstanceOf[MemoryPublications]
+        val entries=p.pieces.map(x=>publications.entries(x.id))
+        val generations=(p.published.generationId.toList++entries.map(_.origin)).distinct
+        (generations.map(stored),entries,generations.map(publications.generatedTags))
+      }
+    }
+  }
+
   /** Fixed source roles; IDs and generation pins come back from the real writes. Never read them from an Archive page. */
   final class Corpus(val backend: Backend) {
     private val byRole = scala.collection.mutable.LinkedHashMap.empty[String,Plant]

@@ -11,6 +11,28 @@ final class MemoryHeldServingTest extends HeldServingContract(MemoryPiecesPrepar
       RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
     (new MemoryManifestSearch(store,ManifestSearchAdapter.contractDeadline,clock) { override protected def beforeFence(): Unit=change() },ReadBudget.unrestricted)
   }
+  def observeBodies[A](t: Plant,chunk: java.util.UUID)(work: (ManifestArchiveInterfaces.Joined,() => Int,() => Int) => A): A = {
+    import ManifestArchiveInterfaces.*
+    var bodies=0; var validated=0
+    val joined=new ManifestArchiveJoined(t.active.asInstanceOf[MemoryArchive].publicationSearchUnits,
+      ManifestSearchAdapter.clock,()=>System.nanoTime(),ManifestArchiveRanks.rank) {
+      override protected def fetchedPiece(id: java.util.UUID): Unit={ bodies+=1 }
+      override protected def read[B](reader: String,page: Page,budget: ReadBudget)(use: ReadUnit => B): B =
+        super.read(reader,page,budget) { unit => use(new ReadUnit {
+          export unit.{hydration,now,remaining,members,rank,semantic}
+          val fields: Fields=new Fields {
+            private val underlying=unit.fields
+            export underlying.{browse,qualifyingIds,finishClauses}
+            def finishList(facts: Facts): Selection = {
+              val selection=underlying.finishList(facts)
+              validated+=selection.places.valuesIterator.flatten.count(_.ref.address.corpus==ponygirls.retrieval.ValueCorpus.Publications)
+              selection
+            }
+          }
+        }) }
+    }
+    work(joined,()=>bodies,()=>validated)
+  }
   def damage(archive: SessionArchive,id: java.util.UUID,wrong: Boolean): Unit = archive.asInstanceOf[MemoryArchive].locked {
     val p=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(archive).asInstanceOf[MemoryPublications]
     if(wrong) p.entries.update(id,p.entries(id).copy(origin=java.util.UUID.randomUUID())) else assert(p.entries.remove(id).nonEmpty)
