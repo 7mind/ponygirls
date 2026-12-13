@@ -682,6 +682,12 @@ def checked():
         refused('a statement limit of a millisecond ends the run with nothing measured', run, DATA / 'statement-bound.json', 'ABORTED', 'timeout')
         run, statements, result = measure(log, 'budget', READER, 'on', '--queries-from', str(DATA / 'baseline.json'), '--max-seconds', '0.6')
         refused('a budget of 0.6 s ends the run with nothing measured', run, DATA / 'budget.json', 'ABORTED')
+        # A limit below a millisecond would be sent as 0, which PostgreSQL reads as no limit.
+        for option in ('--max-seconds', '--statement-seconds', '--lock-seconds', '--idle-seconds'):
+            run, statements, result = measure(log, 'no-limit', READER, 'on', '--trial', '--queries', '20', option, '0.0005')
+            check(f'{option} 0.0005, which would be sent as 0 and read as no limit, is refused in one sentence before anything is sent',
+                  run.returncode == 1 and option in run.stderr and len(run.stderr.strip().splitlines()) == 1 and result is None and not statements,
+                  f'status {run.returncode}, {len(statements)} statements: {run.stderr.strip()[-200:]!r}')
         # A lock that a statement waits for: the vector index's, held as a rebuild of the index holds it (here by the
         # index's move to the tablespace that it is in, which moves nothing and is rolled back). The first statement
         # that is planned over the vector table waits for it.

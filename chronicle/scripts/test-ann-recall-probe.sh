@@ -46,7 +46,9 @@
 #                   limit of a millisecond and a budget of 0.6 s end a run the same way, and so does a lock that a
 #                   statement waits for (a second connection holds the vector index's; the run has --lock-seconds 1
 #                   and does not end before the second has passed; the default of 5 s is asserted apart, of a run
-#                   that names none); an account without a vector in the space is refused before any scan;
+#                   that names none); a limit below a millisecond, which would be sent as 0 and read as no limit,
+#                   is refused before anything is sent, for each of the four limits; an account without a vector in
+#                   the space is refused before any scan;
 #   what is shown   nothing that a run printed holds a UUID, a vector, a word or a key of a planted text, or an
 #                   account other than its reader;
 #   what is logged  the cluster logs every statement of the probe's role, without the values of its parameters: no
