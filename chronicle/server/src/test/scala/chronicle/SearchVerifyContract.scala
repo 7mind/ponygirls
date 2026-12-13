@@ -118,7 +118,8 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     val (id,original)=ingest(f)
     assertEquals(f.archive.ingest(Owner,request(2,Some(original.source),1)).sessionId,id)
     withHeads(f) { h => drop(h,id); f.verifyPlantHead(h,Owner,id,1,original) }
-    onlySession(verify(f,false),HeadOutdated,id)
+    // The finding names the stale revision the fixture installed, whichever writer a store's fixture uses for it.
+    only(verify(f,false),HeadOutdated,s"""session=$id revision=2 installed="1"""")
   }}
 
   test("pieces-missing: an eligible published generation has not entered the index") { fixture { f =>
@@ -342,7 +343,8 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
       }
     })
     assert(displaced)
-    onlySession(report,Orphan,last)
+    // The orphan is the planted HEAD: a fixture that plants it elsewhere must not satisfy this case.
+    only(report,Orphan,s"session=$last namespace=${SearchVerify.Namespace.Heads.label}")
   }}
 
   test("a receipt finding displaced by a new installed record is still confirmed") { fixture { f =>
