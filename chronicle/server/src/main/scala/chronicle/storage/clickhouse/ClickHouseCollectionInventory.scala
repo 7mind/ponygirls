@@ -106,13 +106,22 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     if (stored.size > ClickHouseTransferRegistry.CensusRows) refuse(Reason.TransferStanding)
     val widths = stored.map(text => text.toIntOption.filter(n => n > 0 && n <= Vectors.maxDimensions && n.toString == text)
       .getOrElse(refuse(Reason.TransferStanding)))
-    val binding = Digest.hash(utf8(saved.binding.hex + ":" + stored.mkString(","))).hex
-    if (widths != widths.distinct.sorted || run.columns != Columns.empty.copy(s1 = binding, a1 = stored) ||
+    if (widths != widths.distinct.sorted || !widthColumnsMatch(saved, run.columns) ||
         seal.columns.s1 != saved.binding.hex) refuse(Reason.TransferStanding)
     try {
       if (physical.event(run.kind, run.key, view.head) != physical.event(seal.kind, seal.key, view.head)) refuse(Reason.TransferStanding)
     } catch { case error: ClickHouseFailure if error.kind == ClickHouseFailure.Kind.Layout => refuse(Reason.TransferStanding) }
     widths
+  }
+
+  private def widthColumnsMatch(saved: Reservation, columns: Columns): Boolean = {
+    // ClickHouseTransfer.runRow writes a binding when the registry extension is installed or retained widths exist.
+    val stored = columns.a1
+    if (stored.isEmpty && columns.s1.isEmpty) columns == Columns.empty
+    else {
+      val binding = Digest.hash(utf8(saved.binding.hex + ":" + stored.mkString(","))).hex
+      columns == Columns.empty.copy(s1 = binding, a1 = stored)
+    }
   }
 
   private def catalogNames(view: ReadView, target: TargetId, names: List[String]): Vector[String] = {
