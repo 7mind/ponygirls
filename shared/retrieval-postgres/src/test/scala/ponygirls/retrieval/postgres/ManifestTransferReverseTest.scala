@@ -365,6 +365,71 @@ final class ManifestTransferReverseTest extends munit.FunSuite {
     }
   }
 
+  test("an exact donor address reads the stored slice, not its preceding prefix or another namespace") {
+    fixture { f =>
+      val p = setup(f)
+      val token = UUID.randomUUID().toString
+      val count = 384
+      val slice = 3
+      val grid = 4
+      val offset = 1
+      val commitment = RetrievalChecks.hash("the donor slice's stored commitment")
+      f.write {
+        val ns = key(Primary)
+        assertEquals(exec(f.c,s"UPDATE $Parts SET count=? WHERE namespace=? AND part=?",offset+slice,ns,p.originalPart),1)
+        assertEquals(exec(f.c,s"""INSERT INTO $Ranges
+          SELECT ?,?,i*?, ?,?,?,?,? FROM generate_series(0,?) AS i""",
+          ns,token,grid,slice,p.originalPart,offset,One.digest,commitment,count-1),count)
+      }
+      f.read {
+        List("early" -> 0,"middle" -> ((count/2)*grid+1),"late" -> ((count-1)*grid+slice-1)).foreach { (label,ordinal) =>
+          val (result,plan) = measured(f,s"address/$label",LogicalStatement)(_.rangeAt(Primary,token,ordinal))
+          val row = result.get
+          assertEquals((row.at.key,row.part,row.partFirst,row.count,row.endDigest,row.carryDigest),
+            (ordinal/grid*grid,p.originalPart,offset,slice,One.digest,Some(commitment)))
+          assertEquals(plan.size,2)
+          assert(plan.forall(p => Set("Index Scan","Index Only Scan")(p.kind) && p.visits == 1L))
+        }
+        val r = f.reader()
+        assertEquals(r.rangeAt(Primary,token,slice),None)
+        assertEquals(r.rangeAt(Primary,token,count*grid),None)
+        assertEquals(r.rangeAt(Foreign,token,0),None)
+      }
+    }
+  }
+
+  test("exact registry, restore and request facts read one stored row by its full key") {
+    fixture { f =>
+      val p = setup(f)
+      f.write(assertEquals(exec(f.c,s"UPDATE $Stages SET restore_binding=? WHERE namespace=? AND token=?",SyntheticBinding.toArray,key(Primary),Late),1))
+      f.read {
+        val source = UUID.fromString(p.old.spec.source)
+        val reads = List[(String,Reader => Any)](
+          "version" -> (_.versionAt(Primary,source,p.sourceEpoch,p.old.spec.version)),
+          "restore" -> (_.restoreBound(Primary,p.old.pin.id)),
+          "request" -> (_.requestKey(Primary,p.old.root)))
+        reads.foreach { (label,read) =>
+          val (_,plan) = measured(f,s"point/$label",_.contains("FROM ONLY"))(read)
+          assertEquals(plan.size,2)
+          assert(plan.forall(l => Set("Index Scan","Index Only Scan")(l.kind) && l.visits == 1L))
+        }
+        val r = f.reader()
+        assertEquals(r.versionAt(Primary,source,p.sourceEpoch,p.old.spec.version).map(x => (x.latest,x.installed)),Some((p.old.pin.id,true)))
+        assertEquals(r.versionAt(Primary,source,p.sourceEpoch,"uninstalled"),None)
+        assertEquals(r.versionAt(Primary,source,p.sourceEpoch+1,p.old.spec.version),None)
+        assertEquals(r.versionAt(Foreign,source,p.sourceEpoch,p.old.spec.version),None)
+        assertEquals(r.restoreBound(Primary,p.old.pin.id),Some(false))
+        assertEquals(r.restoreBound(Primary,Late),Some(true))
+        assertEquals(r.restoreBound(Primary,Unnamed),None)
+        assertEquals(r.restoreBound(Foreign,p.old.pin.id),None)
+        assertEquals(r.requestKey(Primary,p.old.root),Some(Some(RetrievalChecks.hash("description-old"))))
+        assertEquals(r.requestKey(Primary,Late),Some(None))
+        assertEquals(r.requestKey(Primary,Unnamed),None)
+        assertEquals(r.requestKey(Foreign,p.old.root),None)
+      }
+    }
+  }
+
   test("layout, malformed encoding and a late byte refusal never turn into short pages") {
     fixture { f =>
       val p = setup(f)
