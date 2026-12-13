@@ -179,7 +179,7 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
     def delay(interval: FiniteDuration): IO[Unit] = Deferred[IO, Unit].flatMap(gate => waiting.offer(gate) *> gate.get)
     def atDelay: IO[Deferred[IO, Unit]] = waiting.take
     def pending: IO[Option[Deferred[IO, Unit]]] = waiting.tryTake
-    def tick: IO[Unit] = pending.flatMap(_.traverse_(_.complete(())))
+    def tick: IO[Boolean] = pending.flatMap(_.fold(IO.pure(false))(_.complete(())))
   }
   private def pace: IO[Pace] = Queue.unbounded[IO, Deferred[IO, Unit]].map(new Pace(_))
 
@@ -203,7 +203,7 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
           first <- clock.atDelay
           _ <- runs.get.flatMap(n => IO(assertEquals(n, 0)))
           _ <- first.complete(()) *> entered.get
-          _ <- clock.tick
+          _ <- clock.tick.flatMap(ticked => IO(assert(!ticked)))
           _ <- runs.get.flatMap(n => IO(assertEquals(n, 1)))
           cancel <- (closing.complete(()) *> stop).start
           _ <- closing.get

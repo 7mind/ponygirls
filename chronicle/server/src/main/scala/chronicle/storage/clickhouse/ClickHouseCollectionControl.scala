@@ -73,13 +73,13 @@ private[chronicle] object ClickHouseCollectionControl {
           log(s"Chronicle physical collection code=$code ${summary(report)}")
         case Left(error) => log(StartFailure.line("chronicle", CommandName, StartFailure.classify(error, known), None))
       }
-      Resource.make(turn.foreverM[Unit].start)(_.cancel).void
+      Resource.make(turn.foreverM.start)(_.cancel).void
     }
 
-  // Once admitted, the pass stays inside its owning resource until it gives a definite report or a typed failure.
-  // The cancelable delay and reporting are outside this section; cancellation does not turn a late reply into success.
-  private def once(owner: Owner): IO[Collected] = IO.uncancelable { _ =>
-    owner.inventory.read.flatMap(snapshot => IO.defer(owner.pass.run(snapshot)))
+  // Once the capability starts, keep its owning resource through the answer. Inventory and the acknowledgment
+  // remain cancelable; a canceled wait for the next turn or inventory does not submit a pass.
+  private def once(owner: Owner): IO[Collected] = owner.inventory.read.flatMap { snapshot =>
+    IO.uncancelable(_ => IO.defer(owner.pass.run(snapshot)))
   }
 
   private def resultReason(report: Collected): Option[Reason] =

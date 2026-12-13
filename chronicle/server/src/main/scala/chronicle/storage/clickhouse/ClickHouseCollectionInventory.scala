@@ -29,7 +29,7 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
         id <- IO.blocking {
           catalogAccess(client, endpoint.database)
           physical.requireUnfilteredControl()
-          physical.identity()
+          try physical.identity() catch { case _: IllegalArgumentException => refuse(Reason.Catalogue) }
         }
         runtimeTables <- engine.laidOut
         _ <- IO.raiseUnless(runtimeTables.control && runtimeTables.incarnation)(Refused(Reason.Unprepared))
@@ -42,7 +42,7 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
 
   private def inventory(view: ReadView, target: TargetId): Snapshot = {
     import ChronicleKinds.{Epoch, FileRoot, IndexingKey, Layout, LayoutKey, LayoutVersion, Profile, SecurityKey, Space}
-    import ClickHouseTransferRows.{given, *}
+    import ClickHouseTransferRows.{refuse as _, given, *}
     val state = view.getAll(Vector(State -> Archive, VerifiedEvent -> Archive, CompleteEvent -> Archive, State -> RunKey,
       Layout.name -> LayoutKey, FileRoot.name -> ClickHouseFileRows.RootKey,
       Epoch.name -> SecurityKey, Epoch.name -> IndexingKey, Profile.name -> Profile.key(deployed.profile),
@@ -88,14 +88,14 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
 
   private def catalogNames(view: ReadView, target: TargetId, names: List[String]): Vector[String] = {
     val query = anchored(
-      "SELECT currentDatabase() AS database, currentUser() AS principal, " +
+      "SELECT currentDatabase() AS db_name, currentUser() AS principal, " +
         "(SELECT groupArray(toString(uuid)) FROM system.databases WHERE name = currentDatabase() AND engine = 'Atomic') AS identity, " +
         "(SELECT groupArray(name) FROM system.tables WHERE database = currentDatabase() " +
         "AND has(splitByChar(',', {targets:String}), name)) AS present, " +
         "(SELECT count() FROM system.detached_tables WHERE database = currentDatabase()) AS detached " +
         "FROM collection_layout WHERE key = {layout_key:String}", List("targets" -> Parameter.Text(names.mkString(","))))
     view.select(query) { row =>
-      (row.text("database"), row.text("principal"), row.texts("identity"), row.texts("present"), row.whole("detached"))
+      (row.text("db_name"), row.text("principal"), row.texts("identity"), row.texts("present"), row.whole("detached"))
     } match {
       case Vector((database, user, Vector(uuid), present, 0L)) if database == target.database && user == endpoint.user &&
           uuid == target.instance.toString && present.distinct == present && present.forall(names.contains) => present

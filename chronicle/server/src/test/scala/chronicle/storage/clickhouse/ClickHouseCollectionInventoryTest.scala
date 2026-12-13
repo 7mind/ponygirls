@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import cats.effect.IO
+import cats.effect.{Deferred, IO, Ref}
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.storage.transfer.{Backend, FreezeId, FreezeRequest, Frozen, NativeHead, Reservation, TargetId}
@@ -126,7 +126,7 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     assertEquals(head(fixture) -> floor(fixture), before)
   }}
 
-  test("a privilege-hidden earlier width cannot be mistaken for an empty catalogue entry") { ClickHouseFixture { fixture =>
+  test("a privilege-hidden earlier width refuses the inventory and the non-deleting schedule names the missing grant") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
     prepare(fixture, engine)
     engine.createTables(List(olderChronicle)).unsafeRunSync()
@@ -144,7 +144,20 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
         for {
           visible <- restricted.read(ChronicleCollectionTables.in(_, List(profile.space.dimensions)))
           _ <- IO(assert(!visible.contains(olderChronicle)))
-          refused <- new ClickHouseCollectionInventory(restricted, settings, catalog, Placement.Store).read.attempt
+          inventory = new ClickHouseCollectionInventory(restricted, settings, catalog, Placement.Store)
+          refused <- inventory.read.attempt
+          first <- Ref.of[IO, Boolean](true)
+          report <- Deferred[IO, String]
+          guard = new ClickHouseCollectionControl.GuardedPass {
+            def run(snapshot: ClickHouseCollectionInventory.Snapshot): IO[Collected] = IO(fail("partial catalogue reached a pass"))
+          }
+          line <- ClickHouseCollectionControl.serving(Some(new ClickHouseCollectionControl.Owner(inventory, guard)),
+            _ => first.getAndSet(false).flatMap(open => if (open) IO.unit else IO.never), message => report.complete(message).void).use(_ => report.get)
+          _ <- IO {
+            assert(line.contains("code=collection-not-permitted "))
+            assert(line.contains(s"SHOW TABLES ON ${db.name}.*"))
+            assert(!line.contains(db.endpoint.uri.toString))
+          }
         } yield refused.swap.toOption.get.asInstanceOf[MissingPrivileges]
       }.unsafeRunSync()
       assertEquals(denied.missing, List(s"SHOW TABLES ON ${db.name}.*"))
