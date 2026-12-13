@@ -92,9 +92,7 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
   test("a completed held restore refuses source preparation before sealing or target admission") {
     earlierSpace { (archive,config,id,_) =>
       val receipt = install(new PostgresHeldRestoreSwitch(archive.db),id)
-      val generation = receipt.binding.source.generation
-      val key = Key(Kind.IndexInstallation,Vector(Part.Text(SessionProjection.piecesNamespace),Part.Id(id),
-        Part.Subject(IndexSubject.Publication(generation)),Part.Text(receipt.head.pin.version)))
+      val key = installKey(receipt)
       val fence = current(archive.db)
       val active = run(fence.standing).asInstanceOf[SourceStanding.Active]
       withBase { base =>
@@ -127,6 +125,175 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
           } yield ()
         })
       }
+    }
+  }
+
+  private def preparedInstallations(archive: PostgresArchive,config: Config): Vector[Record.IndexInstallation] = {
+    val fence = current(archive.db)
+    val frozen = run(fence.freeze(PostgresTransferFenceFixture.request()))
+    withBase { base =>
+      run(PostgresTransferPreparation.open(fence,frozen,base,archive.db.profiles,config.indexingPolicy.defaultEnabled,None).use { p =>
+        def read(after: Option[Cursor]): IO[Vector[Record.IndexInstallation]] = p.page(Kind.IndexInstallation,after,bounds).flatMap { page =>
+          val rows = page.records.collect { case i: Record.IndexInstallation if i.id.namespace == SessionProjection.piecesNamespace => i }
+          page.next.fold(IO.pure(rows))(cursor => read(Some(cursor)).map(rows ++ _))
+        }
+        p.prepareForSeal(bounds,bounds) *> read(None)
+      })
+    }
+  }
+
+  private def installKey(receipt: HeldRestoreJournal.Receipt): Key = {
+    val source = receipt.binding.source
+    Key(Kind.IndexInstallation,Vector(Part.Text(SessionProjection.piecesNamespace),Part.Id(source.session),
+      Part.Subject(IndexSubject.Publication(source.generation)),Part.Text(receipt.head.pin.version)))
+  }
+
+  private enum Damage { case MissingReceipt, NullReceipt, DifferentPin, DifferentRoot, DifferentPhysicalStage }
+  for (damage <- Damage.values) test(s"$damage is not evidence of a completed held restore") {
+    earlierSpace { (archive,config,id,_) =>
+      val receipt = install(new PostgresHeldRestoreSwitch(archive.db),id)
+      val (edit,args): (String,List[Sql.Param]) = damage match {
+        case Damage.MissingReceipt => ("checkpoint=checkpoint - 'receipt'",Nil)
+        case Damage.NullReceipt => ("checkpoint=jsonb_set(checkpoint,'{receipt}','null'::jsonb)",Nil)
+        case Damage.DifferentPin => ("checkpoint=jsonb_set(checkpoint,'{receipt,1,1}',to_jsonb(?::text))",List(uuid().toString))
+        case Damage.DifferentRoot => ("checkpoint=jsonb_set(checkpoint,'{receipt,1,2}',to_jsonb(?::text))",List(uuid().toString))
+        case Damage.DifferentPhysicalStage => ("stage_id=?",List(uuid().toString))
+      }
+      archive.db.transaction { c =>
+        assertEquals(Sql.exec(c,s"UPDATE ch_held_restore_preparation SET $edit WHERE session_id=? AND attempt=?",
+          (args ++ List(id,receipt.at.attempt))*),1)
+      }
+      assertEquals(intercept[TransferFailure](preparedInstallations(archive,config)),TransferFailure(Refusal.MissingLink,Some(Kind.IndexInstallation)))
+    }
+  }
+
+  for (sealedStage <- List(false,true)) test(s"uninstalled restore work does not veto preparation (sealed=$sealedStage)") {
+    earlierSpace { (archive,config,id,_) =>
+      val lane = new PostgresHeldRestoreSwitch(archive.db)
+      val writer = new HeldRestoreWriter(lane.preparation)
+      if (sealedStage) {
+        val h = seal(writer,id)
+        lane.read(id,None) { view =>
+          assertEquals(view.journal.current,Some(h.row))
+          assertEquals(view.index.stageStatus(h.token.stage).installed,None)
+        }
+      } else {
+        var result = writer.open(id)
+        var steps = 0
+        while (result.isInstanceOf[Outcome.More] && !atProof(result) && steps < 100) {
+          result = writer.advance(result.asInstanceOf[Outcome.More].cursor,8)
+          steps += 1
+        }
+        assert(atProof(result))
+        lane.read(id,None) { view =>
+          assert(view.source.checkpoint().exists(_.done))
+          assertEquals(view.journal.current,None)
+        }
+      }
+      assertEquals(preparedInstallations(archive,config),Vector.empty)
+    }
+  }
+
+  private def atProof(out: Outcome): Boolean = out match {
+    case Outcome.More(HeldRestorePreparation.Cursor.Start(_)) => true
+    case _ => false
+  }
+
+  test("the anchor seeks one keyed row with or without a long restore history") {
+    earlierSpace { (archive,_,id,_) =>
+      import PostgresFrozenTransferSearchEvidence.{restoreAnchor,RestoreSizing}
+      val receipt = install(new PostgresHeldRestoreSwitch(archive.db),id)
+      val table = "ch_held_restore_preparation"
+      val version = receipt.head.pin.version
+      val point: Vector[Sql.Param] = Vector(id,receipt.life.epoch,version)
+      val history = 4096
+      archive.db.transaction { c =>
+        Sql.exec(c,"SET LOCAL enable_seqscan=off")
+        Sql.exec(c,"SET LOCAL enable_bitmapscan=off")
+        def measure(older: Int): Unit = {
+          Sql.exec(c,s"ANALYZE $table")
+          val plan = Sql.one(c,s"EXPLAIN (ANALYZE,FORMAT JSON) ${restoreAnchor(table)} $RestoreSizing FROM anchor",
+            (point ++ point ++ Vector(version,receipt.head.pin.id))*)(r => Wire.parse(r.getString(1))).get
+          def nodes(j: io.circe.Json): Vector[io.circe.Json] =
+            j +: j.hcursor.get[Vector[io.circe.Json]]("Plans").getOrElse(Vector.empty).flatMap(nodes)
+          val visits = nodes(plan.asArray.get.head.hcursor.downField("Plan").focus.get)
+            .filter(_.hcursor.get[String]("Relation Name").toOption.contains(table))
+          assertEquals(visits.size,1)
+          val scan = visits.head.hcursor
+          assertEquals(scan.get[String]("Index Name").toOption,Some("ch_held_restore_anchor"))
+          val condition = scan.get[String]("Index Cond").toOption.get
+          assert(Vector("session_id","epoch","version").forall(condition.contains))
+          assertEquals(scan.get[Int]("Actual Loops").toOption,Some(1))
+          assertEquals(scan.get[Int]("Actual Rows").toOption,Some(1))
+          assertEquals(scan.get[Int]("Rows Removed by Filter").getOrElse(0),0)
+          println(s"held restore anchor: history=$older $condition rows=1 filters=0")
+        }
+        measure(0)
+        // Both prior unassigned rows at this version and assigned rows for other versions share the session.
+        assertEquals(Sql.exec(c,s"""INSERT INTO $table (session_id,attempt,ordinal,epoch,version,stage_id,checkpoint)
+          SELECT ?,gen_random_uuid(),n+1,?,CASE WHEN n%2=0 THEN ? ELSE 'old-'||n::text END,
+            CASE WHEN n%2=0 THEN NULL ELSE 'stage-'||n::text END,'{}'::jsonb FROM generate_series(1,?) n""",
+          id,receipt.life.epoch,version,history),history)
+        measure(history)
+      }
+    }
+  }
+
+  test("an oversized compressed restore checkpoint refuses with the read limit") {
+    earlierSpace { (archive,config,id,_) =>
+      val receipt = install(new PostgresHeldRestoreSwitch(archive.db),id)
+      archive.db.transaction { c =>
+        assertEquals(Sql.exec(c,"""UPDATE ch_held_restore_preparation SET checkpoint=
+          jsonb_set(checkpoint,'{padding}',to_jsonb(repeat('x',?))) WHERE session_id=? AND attempt=?""",
+          3 * BlockBytes,id,receipt.at.attempt),1)
+        assert(Sql.one(c,"""SELECT pg_column_compression(checkpoint) IS NOT NULL AND pg_column_size(checkpoint)<?
+          FROM ch_held_restore_preparation WHERE session_id=? AND attempt=?""",BlockBytes,id,receipt.at.attempt)(_.getBoolean(1)).contains(true))
+      }
+      assertEquals(intercept[TransferFailure](preparedInstallations(archive,config)),TransferFailure(Refusal.Limit,Some(Kind.IndexInstallation)))
+    }
+  }
+
+  test("a product description refresh leaves the original restore receipt authoritative") {
+    earlierSpace { (archive,config,id,_) =>
+      import ponygirls.retrieval.{DescriptionSpec, DescriptionTarget, ManifestDescription}
+      val receipt = install(new PostgresHeldRestoreSwitch(archive.db),id)
+      val now = archive.db.searchUnits.writeJoined { (_,_,pieces,_) =>
+        val spec = DescriptionSpec(id.toString,receipt.life,DescriptionTarget.Refresh(receipt.head),"held-transfer-refresh",
+          ManifestDescription(Vector.empty,Set.empty,true,false,None),0)
+        pieces.applyDescription(pieces.beginDescription(spec))
+      }
+      assertEquals(now.pin,receipt.head.pin)
+      assertNotEquals(now.metadataRevision,receipt.head.metadataRevision)
+      assertEquals(intercept[TransferFailure](preparedInstallations(archive,config)),
+        TransferFailure(Refusal.UnrepresentableStaging,Some(Kind.IndexInstallation),Some(rangeOf(installKey(receipt)))))
+    }
+  }
+
+  test("a retained held receipt does not veto the ordinary installation after a detach") {
+    earlierSpace { (archive,config,id,source) =>
+      val lane = new PostgresHeldRestoreSwitch(archive.db)
+      def claim(): Claim = archive.claim(Set(config.profile),ClaimScope.Owner(Owner),300).get
+      archive.ingest(Owner,input(1,Some(source.source),1))
+      val receipt = install(lane,id)
+      val omitted = claim()
+      val small = new PostgresArchive(archive.db,config) { override protected def piecesCountLimit: Int = 0 }
+      assert(small.publishProblems(omitted,rows(omitted,1,direction)))
+      val omittedKey = PiecesPreparationJournal.Key(id,archive.session(Owner,id).view.generationId.get)
+      val reconcile = new PostgresHeldOmissionReconcile(archive.db)
+      assert(reconcile.settle(omittedKey).isInstanceOf[HeldOmissionReconcile.Outcome.Settled])
+      archive.ingest(Owner,input(1,Some(omitted.snapshot.source),omitted.revision))
+      val successor = claim()
+      assert(archive.publishProblems(successor,rows(successor,1,direction)))
+      val generation = archive.session(Owner,id).view.generationId.get
+      val pin = lane.read(id,None) { view =>
+        assertEquals(view.journal.current.flatMap(_.receipt),Some(receipt))
+        val pin = view.index.manifestHead(id.toString).get.pin
+        assertNotEquals(pin,receipt.head.pin)
+        assertEquals(view.ordinary(PiecesPreparationJournal.Key(id,generation)).last.receipt,Some(PiecesPreparationJournal.Receipt.Installed(pin)))
+        pin
+      }
+      val installations = preparedInstallations(archive,config)
+      assertEquals(installations.map(_.id),Vector(IndexId(SessionProjection.piecesNamespace,id,IndexSubject.Publication(generation),pin.version)))
     }
   }
 }

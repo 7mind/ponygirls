@@ -54,6 +54,8 @@ private[chronicle] object PostgresTransferClosureInventory {
       ponygirls_account_schema ponygirls_imperative_schema""",
     // ch_held_restore_preparation is the journal of a held publication's restore preparation (migration 070):
     // like the held proof beside it, private working state of this store, classified here and not carried.
+    // Not carried does not mean scratch for a completed restore: its receipt is installation evidence
+    // used by frozen source preparation to refuse export.
     PrivateStage -> """ch_upload_parents ch_file_generations ch_held_pieces_proof ch_held_restore_preparation
       pony_retrieval_mf_verified""",
     UnusedDirect -> """pony_retrieval_jobs pony_retrieval_accepted pony_retrieval_generations pony_retrieval_chunks

@@ -274,6 +274,12 @@ Transfer verification compares the stored vector bits and actual posting words, 
 lexical and known-vector searches are only smoke checks: different query-vector conversions can order exact ties
 when comparing stores, even when the stored vectors agree.
 
+PostgreSQL transfer does not support a source with a current completed held restore. Source preparation
+reports `UnrepresentableStaging` on the index installation before any target is reserved. Leave the archive
+on PostgreSQL; there is no supported source-side remedy today. Held proofs and sealed but uninstalled
+preparations do not block preparation. The receipt probe compares only the current installation's keyed
+checkpoint, with the exporter's 2 MiB native JSONB bound; a checkpoint over that bound reports `Limit`.
+
 ### PostgreSQL transfer source fence (internal)
 
 This is the source decision only: there is no transfer command, exporter, or supported cutover yet. Before a

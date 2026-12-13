@@ -90,7 +90,9 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
     w.rows(s"SELECT session_id,candidate,attempt ${this.where(w)} $where ORDER BY session_id,candidate,attempt LIMIT ?",
       after.toVector.flatMap((s,c,i) => Vector[Sql.Param](s,c,i)) :+ limit,limit)(r => (uuid(r,"session_id"),uuid(r,"candidate"),r.getInt(3)))
   }
-  private def installationAttempt(w: Read,id: IndexId,g: Generation,head: Library.Head): Attempt = {
+  private def installationAttempt(w: Read,i: Installed,g: Generation): Attempt = {
+    val id = i.id
+    val head = i.head
     w.nativeIndex(Attempts,"ch_pieces_preparation_replacement",Vector("session_id","candidate","binding_kind","version","incarnation","attempt"),
       Some("(stage_token IS NOT NULL)"),descendingLast=true)
     val seek = s"""${where(w)} WHERE session_id=? AND candidate=? AND binding_kind=? AND version=?
@@ -98,8 +100,78 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
     val found = Vector("claimed","published-fill").flatMap { mode =>
       w.sized(seek,List(id.session,g.id,mode,head.pin.version,head.incarnation.epoch),1,attemptSize(w),attemptColumns)(attempt(w,_,id.session,g.id))
     }.filter(a => a.stage.contains(head.pin.id) && a.installed.contains(head.pin.id))
+    if (found.isEmpty && hasRestoreReceipt(w,i,g))
+      throw TransferFailure(Refusal.UnrepresentableStaging,Some(w.kind),Some(rangeOf(indexKey(w.kind,id))))
     w.check(found.size == 1,Refusal.MissingLink)
     found.head
+  }
+
+  /** The partial anchor addresses the exact installed version, not the latest attempt for this session.
+    * Only an install receipt can classify the already-checked native head as an unsupported restore. */
+  private def hasRestoreReceipt(w: Read,i: Installed,g: Generation): Boolean = {
+    val h = i.head
+    val table = w.s.table(RestoreJournal)
+    w.nativeIndex(RestoreJournal,"ch_held_restore_anchor",Vector("session_id","epoch","version"),Some("(stage_id IS NOT NULL)"))
+    w.physicalOrder()
+    val point: Vector[Sql.Param] = Vector(i.id.session,h.incarnation.epoch,h.pin.version)
+    val seek = restoreAnchor(table)
+    def probe[A](select: String,extra: Vector[Sql.Param])(decode: ResultSet => A): Option[A] = {
+      val anchors = w.rows(s"$seek $select FROM anchor",point ++ point ++ extra,RestoreAnchorRows)(decode)
+      w.check(anchors.size <= 1,Refusal.SourceLayout)
+      anchors.headOption
+    }
+    val size = probe(RestoreSizing,Vector(h.pin.version,h.pin.id))(r => (r.getBoolean(1),r.getLong(2),Option(r.getString(3))))
+    size.exists { (matches,stored,compression) => matches && {
+      w.check(stored > 0 && stored <= PostgresTransferDatumRenderer.NativeCap,Refusal.Limit)
+      val expanded = compression match {
+        case None => stored + java.lang.Integer.BYTES
+        case Some("lz4" | "pglz") =>
+          // As in the datum renderer: detoast this one sized JSONB without rendering it as text.
+          w.need(probe("SELECT pg_catalog.pg_column_size(checkpoint OPERATOR(pg_catalog.#>) '{}'::pg_catalog.text[])::bigint",
+            Vector.empty)(_.getLong(1)),Refusal.SourceChanged)
+        case _ => throw TransferFailure(Refusal.Limit,Some(w.kind))
+      }
+      w.check(expanded > 0 && expanded <= PostgresTransferDatumRenderer.NativeCap,Refusal.Limit)
+      w.budget.allocate(stored + expanded * RestoreWitnessCopies)
+      i.stage.mode match {
+        case held: ManifestMode.Vectors =>
+          // Compact positional fields of PostgresHeldRestoreJournal's codec. A refresh moves the head's
+          // metadata root, not the original installation root written into the receipt by the switch.
+          def str(s: String): Json = Json.fromString(s)
+          def num(n: Long): Json = Json.fromLong(n)
+          val session = str(i.id.session.toString)
+          val version = str(h.pin.version)
+          val token = str(h.pin.id)
+          val life = Json.arr(num(h.incarnation.epoch),Json.fromBoolean(h.incarnation.live))
+          val source = Json.arr(session,str(w.revisionBinding(RevisionId(i.id.session,1)).toString),str(i.source.owner),
+            str(g.id.toString),num(g.revision),str(w.revisionBinding(RevisionId(i.id.session,g.revision)).toString),
+            g.lineage.fold(Json.Null)((id,v) => Json.arr(str(id.toString),num(v))))
+          val spec = i.stage.spec
+          val expected = Json.obj(
+            "source" -> source,
+            "phase" -> str(HeldRestoreJournal.Phase.Sealed.toString),
+            "stage" -> Json.arr(str(i.id.namespace),session,life,version,token),
+            "target" -> Json.arr(session,version,str(spec.authority.build),spec.authority.claim.fold(Json.Null)(str),
+              str(spec.description.namespace),str(spec.description.request)),
+            "receipt" -> Json.arr(life,Json.arr(version,token,str(i.stage.root))),
+            "rule" -> Json.arr(str(spec.rule.name),num(spec.rule.revision),str(spec.rule.specSha256)),
+            "form" -> str(held.form.toString),
+            "count" -> num(h.count),
+            "content" -> str(h.digest),
+            "appended" -> Json.arr(num(i.stage.appended.next),str(i.stage.appended.digest)),
+            "verification" -> Json.arr(num(i.stage.checked.next),Json.fromBoolean(i.stage.sealedVersion)))
+          probe("""SELECT (checkpoint->'attempt'=pg_catalog.to_jsonb(attempt)
+              AND checkpoint#>'{profile,0}'=pg_catalog.to_jsonb(?::text)
+              AND checkpoint#>'{profile,2}'=pg_catalog.to_jsonb(?::text)
+              AND checkpoint#>'{fence,5}'=?::jsonb
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.jsonb_each(?::jsonb) AS expected(key,value)
+                WHERE checkpoint->expected.key IS DISTINCT FROM expected.value)) IS TRUE""",
+            Vector(g.profile,held.profile.space.id,life.noSpaces,expected.noSpaces))(_.getBoolean(1)).getOrElse {
+              throw TransferFailure(Refusal.SourceChanged,Some(w.kind))
+            }
+        case _ => false
+      }
+    }}
   }
   private def pin(w: Read,session: UUID,version: String): LogicalPin = {
     val id = version.split("\\.",-1) match {
@@ -194,7 +266,7 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
     val k = indexKey(Kind.IndexInstallation,i.id)
     val d = description(w,i)
     val headProjection = Option.when(i.g.isEmpty)(w.headProjection(i.source))
-    val attempt = i.g.map(g => installationAttempt(w,i.id,g,i.head))
+    val attempt = i.g.map(g => installationAttempt(w,i,g))
     val original = i.head.root == i.stage.root
     val prepared = Option.when(original)(attempt.flatMap(_.binding.indexed).map(x => x.pairCount -> x.pairDigest)).flatten
     val refreshed = i.g.filterNot(_ => original)
@@ -340,6 +412,18 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
 }
 
 private[chronicle] object PostgresFrozenTransferSearchEvidence {
+  private val RestoreJournal = "ch_held_restore_preparation"
+  private val RestoreAnchorRows = 2 // Include an equal-key lookahead; ambiguity is a layout refusal.
+  // Allow for detoasting and intermediate copies of each compact field comparison in the backend.
+  private val RestoreWitnessCopies = 32L
+  private[chronicle] val RestoreSizing = """SELECT version COLLATE pg_catalog."C"=? AND stage_id COLLATE pg_catalog."C"=?,
+    pg_catalog.pg_column_size(checkpoint)::bigint,pg_catalog.pg_column_compression(checkpoint)"""
+  private[chronicle] def restoreAnchor(table: String): String = s"""WITH anchor AS MATERIALIZED (
+    SELECT attempt,version,stage_id,checkpoint FROM ONLY $table
+    WHERE stage_id IS NOT NULL AND (session_id,epoch,version)>=(?::uuid,?::bigint,?::text)
+      AND (session_id,epoch,version)<=(?::uuid,?::bigint,?::text)
+    ORDER BY session_id,epoch,version LIMIT $RestoreAnchorRows)"""
+
   final case class Attempt(number: Int,state: String,binding: OmissionBinding,reason: Option[Omission],receipt: Option[OmissionReceipt],
     stage: Option[String],installed: Option[String],appended: Int,appendedDigest: Digest,checked: Int) {
     override def toString: String = "SearchAttempt(<redacted>)"
