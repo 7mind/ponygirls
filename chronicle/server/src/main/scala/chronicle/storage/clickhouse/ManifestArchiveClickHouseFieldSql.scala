@@ -70,11 +70,13 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
 
   /** Only submitted fact ids cross this gate, not a census of owners. The shared path reads the
     * heads kind and ACL prefixes; the private path reads just the reader's head prefix. */
-  def indexedIds(access: OwnerAccess.Relation, ids: Vector[String]): SnapshotQuery = {
+  def indexedIds(access: OwnerAccess.Relation, ids: Vector[String], maxBytes: Long): SnapshotQuery = {
     val args = new ActivitySelection.Params("archive_id")
     val packed = arrays(ids.map(Json.fromString), "Array(String)", args)
-    SnapshotQuery(s"SELECT substring(key,-36) AS id FROM indexed_heads WHERE ${access.admission("key", indexed = true)} " +
-      s"AND id IN (SELECT arrayJoin($packed))",
+    SnapshotQuery(s"SELECT if(admitted, id, '') AS indexed_id, admitted FROM " +
+      s"(SELECT substring(key,-36) AS id, toUInt8(count() OVER () * 64 <= $maxBytes) AS admitted, row_number() OVER () AS frame_row " +
+      s"FROM indexed_heads WHERE ${access.admission("key", indexed = true)} AND id IN (SELECT arrayJoin($packed))) " +
+      "WHERE admitted OR frame_row = 1",
       access.table("indexed_heads", SrcBy) :: access.tables(indexed = true), access.parameters ++ args.parameters)
   }
 

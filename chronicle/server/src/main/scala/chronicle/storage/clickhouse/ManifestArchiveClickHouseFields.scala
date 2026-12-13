@@ -9,7 +9,7 @@ import java.net.URLEncoder
 import java.util.UUID
 import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.auth.IndexingPolicy
-import ponygirls.retrieval.ValueCorpus
+import ponygirls.retrieval.{MemberRef, RankedRef, ValueCorpus}
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Columns, Parameter, ReadView, Record, RequestLimits, Row, SnapshotQuery, SnapshotTable}
 import scala.concurrent.duration.FiniteDuration
 
@@ -144,7 +144,14 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     val idOf: String => UUID = ManifestArchiveClickHouseHydration.uuid
     val termCount = clauses.fold(page.parsed.terms.size)(_.size)
     val ids = factIds(input, termCount, clauses.nonEmpty)
-    val eligible = if (ids.isEmpty) { access; Set.empty[String] } else select(indexedIds(access, ids))(_.text("id")).toSet
+    val eligible = if (ids.isEmpty) { access; Set.empty[String] } else {
+      val found = select(indexedIds(access, ids, replyBytes)) { row =>
+        if (row.whole("admitted") == 0L) budget()
+        row.text("indexed_id")
+      }
+      if (found.distinct.size != found.size || !found.toSet.subsetOf(ids.toSet)) projection()
+      found.toSet
+    }
     val facts = Facts(input.words.filter(w => eligible(w.source)), input.candidates.filter(c => eligible(c.ref.source)))
     val ranked = clauses.nonEmpty || ArchiveExpression.relevanceOrdered(query, page.parsed)
     val cursor = position(admission)
@@ -279,16 +286,29 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
 private[clickhouse] object ManifestArchiveClickHouseFields {
   val FactRows = 2048
   private val FactTextBytes = 512L * 1024
-  private def factIds(facts: Facts, terms: Int, clauses: Boolean): Vector[String] = {
-    if (facts.words.size.toLong + facts.candidates.size > FactRows) budget()
-    var room = FactTextBytes
-    def text(s: String): Unit = {
+  /** The joined unit can share one meter across each membership fold and rank window, before
+    * handing refs to the neutral consumer. Finishing also checks the fully numbered facts. */
+  final class FactAdmission {
+    private var rows = 0
+    private var room = FactTextBytes
+    private def text(s: String): Unit = {
       if (s.length.toLong > room) budget()
       room -= s.getBytes(UTF_8).length.toLong
       if (room < 0L) budget()
     }
-    def check(i: Int, source: String, version: String, publication: Option[String], id: String): String = {
+    private[ManifestArchiveClickHouseFields] def one(source: String, version: String, publication: Option[String], id: String): Unit = {
+      if (rows == FactRows) budget()
+      rows += 1
       text(source); text(version); publication.foreach(text); text(id)
+    }
+    def member(ref: MemberRef): Unit = ref.matches.foreach(m => one(ref.source, ref.version, ref.publication, m.chunkId))
+    def ranked(ref: RankedRef): Unit = one(ref.source, ref.version, ref.publication, ref.chunkId)
+  }
+  private def factIds(facts: Facts, terms: Int, clauses: Boolean): Vector[String] = {
+    if (facts.words.size.toLong + facts.candidates.size > FactRows) budget()
+    val admitted = new FactAdmission
+    def check(i: Int, source: String, version: String, publication: Option[String], id: String): String = {
+      admitted.one(source, version, publication, id)
       if (i < 0 || i >= terms) projection()
       ManifestArchiveClickHouseHydration.uuid(source).toString
     }

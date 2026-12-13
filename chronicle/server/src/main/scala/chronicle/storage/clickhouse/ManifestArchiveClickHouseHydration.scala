@@ -134,17 +134,19 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   private def tie(at: Publication, slot: ClickHouseManifestPayload.Slot): Option[Int] = {
     val key = PubRow.key(at.source.owner, at.source.id)
     val q = SnapshotQuery(s"SELECT s1, s2, n2, a1[${PubRow.Lineage}] AS lineage, a1[${PubRow.Version}] AS version, " +
-      "length(a2) % 4 AS incomplete, arrayFilter(i -> toInt64(a2[i+2]) <= {slot:Int64} AND toInt64(a2[i+3]) > {slot:Int64}, " +
-      "arrayMap(i -> 4*i + 1, range(toUInt32(intDiv(length(a2),4))))) AS covering, " +
-      "arrayMap(i -> a2[i], covering) AS stages, arrayMap(i -> a2[i+1], covering) AS vectors FROM rank_runs WHERE key={key:String}",
+      "length(a2) % 4 AS incomplete, arrayMap(i -> 4*i + 1, range(toUInt32(intDiv(length(a2),4)))) AS runs, " +
+      "arrayAll(i -> ifNull(toInt64OrNull(a2[i+2]) >= 0 AND toInt64OrNull(a2[i+2]) < toInt64OrNull(a2[i+3]),0), runs) AS valid, " +
+      "arrayFilter(i -> toInt64OrZero(a2[i+2]) <= {slot:Int64} AND toInt64OrZero(a2[i+3]) > {slot:Int64}, runs) AS covering, " +
+      "length(covering) AS claims, if(claims = 1, a2[covering[1]], '') AS stage, " +
+      "if(claims = 1, a2[covering[1]+1], '') AS vectors FROM rank_runs WHERE key={key:String}",
       List(SnapshotTable("rank_runs", Pub.name, key)), List("key" -> Parameter.Text(key), "slot" -> Parameter.Whole(slot.ordinal.toLong)))
     one(work.read(q) { r =>
       val g = at.gen
       requireProof(r.text("s1") == g.id.toString && r.text("s2") == g.profile && r.whole("n2") == g.revision &&
-        r.text("lineage") == g.lineage.toString && g.version.forall(v => r.text("version") == v.toString) && r.whole("incomplete") == 0L)
-      (r.texts("stages"), r.texts("vectors")) match {
-        case (Vector(stage), Vector(vectors)) if stage == slot.batch.stage && vectors == slot.batch.second => Some(slot.ordinal)
-        case (Vector(), Vector()) => None
+        r.text("lineage") == g.lineage.toString && g.version.forall(v => r.text("version") == v.toString) && r.whole("incomplete") == 0L && r.whole("valid") == 1L)
+      r.whole("claims") match {
+        case 1L if r.text("stage") == slot.batch.stage && r.text("vectors") == slot.batch.second => Some(slot.ordinal)
+        case 0L => None
         case _ => mismatch()
       }
     })
