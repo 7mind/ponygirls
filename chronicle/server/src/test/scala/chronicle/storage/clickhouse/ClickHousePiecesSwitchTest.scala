@@ -19,7 +19,16 @@ import scala.jdk.CollectionConverters.*
   * reads back it reads through a handle of another engine. */
 final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseContentFixtures {
   import ChronicleKinds.{Job, Src, SGen}
-  override val munitTimeout: scala.concurrent.duration.Duration = ClickHouseAdapter.LegBound
+  private val reclaimCase = "a worker whose switch is still unresolved cannot record failure; after the lease expires the reclaimed job installs once"
+  // Completed in 16.323 s at load 27.04 and 14.493 s at load 39.21 (1 ms timeout check).
+  // Three times the largest measurement, rounded up to the next 15-second increment (Q619).
+  private val reclaimBound = 60.seconds
+  private var runningReclaim = false
+  override def munitTimeout: Duration = if (runningReclaim) reclaimBound else ClickHouseAdapter.LegBound
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("the reclaim case's own measured bound", test =>
+      if (test.name != reclaimCase) test
+      else test.withBody { () => runningReclaim = true; try test.body() finally runningReclaim = false })
   private val catalog = IndexProfileCatalog.current(config)
   private val owner = "a"
 
@@ -398,7 +407,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     }
   }
 
-  test("a worker whose switch is still unresolved cannot record failure; after the lease expires the reclaimed job installs once") {
+  test(reclaimCase) {
     measured("worker reclaim after unknown switch") { fixture =>
       val w = world(fixture)
       val queued = w.storage.ingest(owner, PublicationFixtures.request(PublicationFixtures.passages(1), Some(identity())))
