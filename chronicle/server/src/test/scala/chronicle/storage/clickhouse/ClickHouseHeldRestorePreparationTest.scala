@@ -204,14 +204,16 @@ final class ClickHouseHeldRestorePreparationTest extends munit.FunSuite with Cli
         work(cls.cast(Proxy.newProxyInstance(cls.getClassLoader, Array(cls), (_, method, args) => {
           val in = Option(args).getOrElse(Array.empty[AnyRef])
           if (method.getName == "put" && in(0).asInstanceOf[NativeRow].kind == ChronicleKinds.HeldRestore.name) {
-            assert(realAppend.get()); throw failed
+            // Do not take MUnit's assertion monitor on the engine's writer thread.
+            require(realAppend.get()); throw failed
           }
           try method.invoke(raw, in*) catch { case e: InvocationTargetException => throw e.getCause }
         })))
       }
     }
     val on = e.lane(e.handle(f.engine(), seam), (_, op) => if (op == "restorePart") realAppend.set(true))
-    assert(intercept[IllegalStateException](on.advance(Cursor.Preparing(row.cursor), 128)) eq failed)
+    val thrown = intercept[IllegalStateException](on.advance(Cursor.Preparing(row.cursor), 128))
+    assert(thrown eq failed)
     assertEquals((slots(f), e.row(id), e.status(t)), prior)
     assertEquals(count(f, vectorTable), priorVectors + row.seal.binding.count.toLong)
     assertEquals(e.anchor(id, t), Some(t))
