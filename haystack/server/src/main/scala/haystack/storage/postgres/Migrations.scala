@@ -95,7 +95,14 @@ object Migrations {
       }
     }
   }
-  private def recorded(c: Connection): Set[String] = Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1)).toSet
+  private def recorded(c: Connection): Set[String] = recordedRows(c).toSet
+  private def recordedRows(c: Connection): Vector[String] = Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1))
+  /** The recorded names as an offline transfer reads them, or None when a name is recorded twice: the ledger has lost
+    * its uniqueness, and a set would show one retirement row for two. Neither export nor retirement accepts it. */
+  private[postgres] def recordedOnce(c: Connection): Option[Set[String]] = {
+    val rows = recordedRows(c)
+    Option.when(rows.distinct.size == rows.size)(rows.toSet)
+  }
   /** What a start refuses a database for: its ledger holds a row that is none of this binary's migrations (it was
     * retired, or another build laid it out). */
   private def refuseUnknown(c: Connection, applied: Set[String], declared: Vector[String]): Unit =
@@ -122,7 +129,7 @@ object Migrations {
     * digest) is refused before the database is asked anything. */
   def retire(database: JdbcDatabase, retirement: Retirement): IO[Unit] = IO(row(retirement)).flatMap(text => database.transaction { c =>
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
-    laidOut(recorded(c)) match {
+    recordedOnce(c).flatMap(laidOut) match {
       case Some(None) =>
         requireRetrievalLayout(c)
         Sql.update(c,"INSERT INTO schema_migrations(version) VALUES(?)",text)
