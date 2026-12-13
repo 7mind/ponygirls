@@ -22,7 +22,8 @@ private[chronicle] object MongoCommandEndpoint {
         val remaining = deadline - now
         if (remaining < DatabaseWait.minimumAttempt) IO.sleep(remaining.max(Duration.Zero)) *> expired
         else {
-          val budgets = limits.copy(connect = limits.connect.min(remaining), selection = limits.selection.min(remaining))
+          val wholeMillis = remaining.toMillis.millis
+          val budgets = limits.copy(connect = limits.connect.min(wholeMillis), selection = limits.selection.min(wholeMillis))
           read(budgets).timeoutTo(remaining, expired).attempt.flatMap {
             case Right(value) => IO.monotonic.flatMap(at => if (at <= deadline) IO.pure(value) else expired)
             case Left(e: MongoFailure) if e.kind == MongoFailure.Kind.Unavailable =>
