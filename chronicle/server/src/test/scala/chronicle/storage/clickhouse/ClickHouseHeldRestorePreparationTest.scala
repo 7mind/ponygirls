@@ -275,15 +275,17 @@ final class ClickHouseHeldRestorePreparationTest extends munit.FunSuite with Cli
     val before = (e.row(id), e.status(t))
     scala.util.Using.resource(new FaultProxy(f.db.server.uri)) { proxy =>
       val clock = new ManualPace
-      val limits = Engines.Units.copy(duration = 2.seconds)
-      // Let the real payload and control requests run first; then expire the native caller's
-      // budget with the naming request held. Host load cannot spend that budget before the fault.
+      val limits = Engines.Units
+      // Only the client's clock reaches the production deadline before it answers. The server's
+      // real clock is still inside its snapshot deadline and can accept the INSERT we held.
+      // This is a late delivery after an unknown reply, not server-side expiration.
       Engines.over(f.db, limits, f.db.wire(proxy.uri), clock).use { engine => IO.blocking {
         val offers = new AtomicInteger(0)
         val client = e.lane(e.handle(engine), (_, op) => if (op == "restorePart") { offers.incrementAndGet(); () })
         val held = new HeldRequest; val parked = new CountDownLatch(1); val release = new CountDownLatch(1)
         proxy.arm(FaultProxy.commit, Fault.Hold(held))
         (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
+        val start = clock.nanos()
         val (_, result) = UploadHooks.started("held-restore-late-naming")(Try(client.advance(Cursor.Preparing(row.cursor), 128)).failed.get)
         def expect(latch: CountDownLatch, name: String): Unit = try Engines.await(latch) catch {
           case e: AssertionError if result.isDone =>
@@ -293,9 +295,10 @@ final class ClickHouseHeldRestorePreparationTest extends munit.FunSuite with Cli
         }
         try {
           expect(held.arrived, "original submission")
-          assert(!result.isDone)
-          clock.advance(limits.duration)
           expect(parked, "native repeat")
+          assert(!result.isDone)
+          clock.advance(limits.duration - (clock.nanos() - start).nanos)
+          assertEquals(clock.nanos() - start, limits.duration.toNanos)
           assertEquals(StorageFailure.classOf(result.get(60, TimeUnit.SECONDS)), Some(StorageFailureClass.OutcomeUnknown))
           assertEquals((e.row(id), e.status(t)), before)
           assertEquals(offers.get(), 1)
