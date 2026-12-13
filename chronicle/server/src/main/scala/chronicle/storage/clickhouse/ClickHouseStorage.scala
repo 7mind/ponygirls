@@ -458,7 +458,7 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
   private[clickhouse] def indexingPolicy: ponygirls.auth.IndexingPolicy = config.indexingPolicy
-  private[clickhouse] val accountUnits = new ClickHouseAccountUnits(this, Clock.systemUTC(), () => catalog.preferred.profile)
+  private[clickhouse] val accountUnits = new ClickHouseAccountUnits(this, Clock.systemUTC(), () => catalog.preferred.profile, () => searchUnits)
   def accounts: chronicle.AccountUnits = accountUnits
   private[clickhouse] val rebuilds = new ClickHouseOwnerReindex(catalog, indexingPolicy, CohortRetirement)
   val mutations: chronicle.OwnerMutations = new ClickHouseOwnerMutations(this, catalog)
@@ -749,11 +749,11 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     if (serving.get().isEmpty) run(engine.laidOut.flatMap { tables =>
       if (tables.control && tables.incarnation) engine.read(view => admitted(view.get(transferKey._1, transferKey._2))).void else IO.unit
     })
-    run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
+    val search = searchUnits
+    run(engine.createTables((ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions)) ++ search.toList.flatMap(_.tables)).distinct))
     val (filled, changed) = writing { view =>
       val profiles = declaration.profiles
       val prepared = prepare(view, profiles)
-      val writes = new AccountWrites(view)
       lazy val targets = Users.rest(view, ChronicleKinds.Target, prepared.targets).map(TargetRow.value).toMap
       val declared = declaration.users
       DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
@@ -761,13 +761,16 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
       val enabled = declaration.accountsEnabled
       val managed = declaration.tokens.map(token => ManagedToken(token.id.toString, token.owner, token.hash, token.name,
         chronicle.ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
-      try {
-        ClickHouseAccounts.initialize(view)
-        ClickHouseAccounts.writing(writes, Clock.systemUTC(), identity, chronicle.ChronicleAccounts.rules,
-          writes.effects(() => project(view, prepared, targets, profiles.preferred.profile, declared, enabled)))(
-          _.install(enabled, directory, directory.users, Some(managed)))
-        writes.usable()
-      } catch { case failure: AccountFailure => throw DomainError(failure.code, chronicle.PostgresLifecycle.installationRefused) }
+      accountUnits.installingAdmission(view, declared.size) { accountView =>
+        val writes = new AccountWrites(accountView)
+        try {
+          ClickHouseAccounts.initialize(accountView)
+          ClickHouseAccounts.writing(writes, Clock.systemUTC(), identity, chronicle.ChronicleAccounts.rules,
+            writes.effects(() => project(accountView, prepared, targets, profiles.preferred.profile, declared, enabled)))(
+            _.install(enabled, directory, directory.users, Some(managed)))
+          writes.usable()
+        } catch { case failure: AccountFailure => throw DomainError(failure.code, chronicle.PostgresLifecycle.installationRefused) }
+      }
       // Capture the ordinary repair inputs before changing any job's state or run. The switch classifies jobs
       // from that same before-image; ordinary supersession must not first turn an unfinished job into Failed.
       val queue = if (prepared.hasQueue) QueueStart.unfinished(view, limits.rowBytes) else Vector.empty

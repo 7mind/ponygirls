@@ -78,15 +78,27 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
     ClickHouseRetrieval.joint(raw) { joint =>
       SearchUnitsViews.scoped { scope =>
         borrowed { check =>
-          storage.accountUnits.joining(raw) { (archive, account) =>
-            def index(backend: ClickHouseRetrieval): RetrievalUnit = {
-              val unit = joint.view(backend)
-              new BoundWrites(scope.writes(unit, _ => ()), unit, check, scope, backend.namespace, pagedHeads && backend == heads)
-            }
-            work(new BorrowedWrite({ check(); archive }), scope.writeAccount(account), index(pieces), index(heads))
+          def index(backend: ClickHouseRetrieval): RetrievalUnit = {
+            val unit = joint.view(backend)
+            val scoped = scope.writes(unit, storage.accountUnits.afterAdmissionMutation(backend.namespace, _))
+            new BoundWrites(scoped, unit, check, scope, backend.namespace, pagedHeads && backend == heads)
+          }
+          val pieceIndex = index(pieces)
+          val headIndex = index(heads)
+          storage.accountUnits.joiningOn(raw, pieceIndex, headIndex) { (archive, account) =>
+            work(new BorrowedWrite({ check(); archive }), scope.writeAccount(account), pieceIndex, headIndex)
           }
         }
       }
+    }
+  }
+
+  /** A fact batch borrows both namespaces without exposing any Manifest switch or opening another writer. */
+  def admissionOn(raw: WriteView, facts: ClickHouseSearchAdmission.Batch): Unit = ClickHouseRetrieval.joint(raw) { joint =>
+    SearchUnitsViews.scoped { scope =>
+      def index(backend: ClickHouseRetrieval): RetrievalUnit =
+        scope.writes(joint.view(backend), storage.accountUnits.afterAdmissionMutation(backend.namespace, _))
+      facts.write(index(pieces), index(heads))
     }
   }
 

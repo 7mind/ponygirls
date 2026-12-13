@@ -207,16 +207,19 @@ private[clickhouse] object Sharing {
     Row(MemberOf.name, MemberOf.key(user, group), "", Columns.empty))
   def add(view: AccountWrites, group: UUID, user: String): Unit = if (view.get(Member.name, Member.key(group, user)).isEmpty) changed(view, 1) {
     transferredMember(group, user).foreach(view.put)
+    view.admissionMembership(user, group, true)
   }
   def remove(view: AccountWrites, group: UUID, user: String): Unit = if (Keys.fits(user) && view.get(Member.name, Member.key(group, user)).nonEmpty) changed(view, 1) {
     view.delete(Member.name, Member.key(group, user))
     view.delete(MemberOf.name, MemberOf.key(user, group))
+    view.admissionMembership(user, group, false)
   }
   def delete(view: AccountWrites, group: UUID): Unit = {
     val users = members(view, group).toVector
     changed(view, users.size) {
       users.foreach { user =>
         view.delete(Member.name, Member.key(group, user)); view.delete(MemberOf.name, MemberOf.key(user, group))
+        view.admissionMembership(user, group, false)
       }
       invites(view, InviteByGroup, group).foreach { invite =>
         view.delete(Invite.name, Invite.key(invite.id))
