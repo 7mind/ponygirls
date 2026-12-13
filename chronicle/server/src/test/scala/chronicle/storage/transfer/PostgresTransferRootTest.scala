@@ -2,6 +2,7 @@ package chronicle.storage.transfer
 
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import chronicle.{Fixtures as _, *}
 import chronicle.storage.files.*
 import java.nio.file.{Files, LinkOption, Path}
@@ -175,7 +176,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
     }
   }
 
-  private def handoff(root: DiskByteFixture.Root,b: RootBinding,fence: PostgresTransferFence,t: Target,r: Retirement): IO[RootHandoff] =
+  private def handoff(root: DiskByteFixture.Root,b: RootBinding,t: Target,r: Retirement): IO[RootHandoff] =
     port(root.location,b,t.f.db,IO.blocking(t.observe))
       .flatMap(_.exclusively(r.reservation.frozen.request)(_.handoff(r)))
 
@@ -188,21 +189,21 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val lock = root.path.resolve(FileLayout.ServiceLock)
       def key(p: java.nio.file.Path) = Files.readAttributes(p,classOf[java.nio.file.attribute.BasicFileAttributes],LinkOption.NOFOLLOW_LINKS).fileKey()
       val original = key(lock)
-      val h = run(handoff(root,b,fence,t,retired))
+      val h = run(handoff(root,b,t,retired))
       assertEquals(run(fence.rootStanding),(SourceStanding.Retired(retired),Some(RootReceipt.Handoff(h))))
       val stamp = root.path.resolve(".handoff-v1-"+RootAuthority.handoffDigest(b,retired).hex)
       assert(Files.exists(stamp,LinkOption.NOFOLLOW_LINKS))
       assertEquals(key(stamp),key(root.path.resolve(FileLayout.Marker)))
       assertEquals(Files.readAllBytes(stamp).toVector,b.encode.toVector)
       assertEquals(key(lock),original)
-      assertEquals(run(handoff(root,b,fence,t,retired)),h)
+      assertEquals(run(handoff(root,b,t,retired)),h)
       t.complete(h); t.write()
       assertEquals(t.observe.asInstanceOf[TargetStanding.Complete].witness.handoff,Some(h))
     }
   }
 
   private def inspecting[A](f: PostgresTransferFenceFixture.Fixture,root: DiskByteFixture.Root,b: RootBinding,
-    fence: PostgresTransferFence,asked: FreezeRequest)(work: IO[A]): IO[A] = {
+    asked: FreezeRequest)(work: IO[A]): IO[A] = {
     val head = NativeHead(asked.successor,0,Vector(0.toByte))
     val empty = TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1))))
     PostgresTransferRoot.offline(root.location,b,f.db,stored.copy(placement=Manifest.Placement.Files(b)),new PostgresTransferRoot.Target {
@@ -221,7 +222,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val shard = Files.createDirectory(objects.resolve("42"),privateDir)
       val id = ObjectId(0x4200000000000000L,7)
       val raw = Array[Byte](63,1,11)
-      val freeze = inspecting(f,root,b,fence,asked)(fence.freeze(asked))
+      val freeze = inspecting(f,root,b,asked)(fence.freeze(asked))
       for ((at,entry) <- List(objects -> "foreign-shard",shard -> "bad-name",shard -> FileLayout.finalName(id),
         shard -> FileLayout.temporaryName(id))) {
         val p = Files.createFile(at.resolve(entry),privateFile)
@@ -270,7 +271,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
         val stamp = root.path.resolve(".handoff-v1-"+RootAuthority.handoffDigest(b,r).hex)
         assert(Files.isSameFile(stamp,root.path.resolve(FileLayout.Marker)))
       }
-      val h = run(handoff(root,b,fence,t,r)); t.complete(h)
+      val h = run(handoff(root,b,t,r)); t.complete(h)
       assertEquals(t.observe.asInstanceOf[TargetStanding.Complete].witness.handoff,Some(h))
     }
   }
@@ -280,14 +281,18 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val req = r.reservation.frozen.request; val digest = RootAuthority.handoffDigest(b,r).hex
       val stamp = root.path.resolve(".handoff-v1-"+digest); val marker = root.path.resolve(FileLayout.Marker)
       def open(observe: IO[PostgresTransferRoot.Successor]) = PostgresTransferRoot.successor(root.location,b,observe)
-      val h = run(handoff(root,b,fence,t,r))
+      val h = run(handoff(root,b,t,r))
       authority(open(IO(PostgresTransferRoot.Successor(req.successor,b,t.observe,r.verified.verifiedHead))).use(_ => IO.unit))
       t.complete(h) // reply lost, but its event is durable
       val local = t.local
       val actual = run(local); val c = actual.standing.asInstanceOf[TargetStanding.Complete].witness
       authority(port(root.location,b,f.db,IO.blocking(t.observe)).flatMap(_.exclusively(req)(_.handoff(r))))
       authority(serving(root,b,f.db).use(_ => IO.unit))
-      run(open(local).use(_ => IO.blocking(t.write())))
+      Using.resource(f.connection()) { unavailable =>
+        unavailable.setAutoCommit(false)
+        Sql.exec(unavailable,"LOCK TABLE ch_transfer_control IN ACCESS EXCLUSIVE MODE")
+        try run(open(local).use(_ => IO.blocking(t.write()))) finally unavailable.rollback()
+      }
       run(open(local).use(_ => IO.blocking(t.write())))
       assertEquals(run(local),actual)
       for (wrong <- Vector(actual.copy(actual=req.successor.copy(instance=uuid())),actual.copy(actual=req.successor.copy(database="other")),
@@ -341,9 +346,9 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val name = DiskByteFixture.finalPath(root.path,obj)
       val temp = name.resolveSibling(FileLayout.temporaryName(obj))
       Files.createLink(temp,name)
-      authority(inspecting(f,root,b,fence,asked)(fence.freeze(asked)))
+      authority(inspecting(f,root,b,asked)(fence.freeze(asked)))
       assert(Files.isSameFile(temp,name)); Files.delete(temp)
-      run(inspecting(f,root,b,fence,asked)(fence.freeze(asked)))
+      run(inspecting(f,root,b,asked)(fence.freeze(asked)))
       val head = NativeHead(asked.successor,0,Vector(0.toByte))
       val empty = TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1))))
       val roots = run(port(root.location,b,f.db,IO.pure(empty)))
@@ -360,6 +365,13 @@ final class PostgresTransferRootTest extends munit.FunSuite {
         assertEquals(intercept[TransferFailure](bytes.erase(obj)).code,Refusal.RootAuthority)
         held
       }}})
+      val exit = run(cats.effect.Deferred[IO,Unit]); val started = run(cats.effect.Deferred[IO,Unit])
+      val escaped = run(roots.exclusively(asked) { _ =>
+        roots.borrowing { held => (held.requireUnchanged *> started.complete(()) *> IO.never[Unit]).guarantee(exit.complete(()).void) }
+          .attempt.start.flatTap(_ => started.get)
+      })
+      assertEquals(run(exit.tryGet),Some(()))
+      assertEquals(run(escaped.joinWithNever).left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.RootAuthority))
       authority(leaked.requireUnchanged)
       authority(IO.blocking(leaked.root.bytes.read(obj,0,1)))
       authority(IO.blocking(leaked.root.bytes.read(obj,raw.length,0)))
@@ -422,7 +434,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val fixture = Frozen(req,stored.copy(placement=req.placement).header(PostgresLifecycle.searchFillSchema._2,b.archive,req.id,java.time.Instant.now()))
       def probe(cmd: String) = IO.blocking(child(f,root,b,fixture,cmd))
       assertEquals(run(serving(root,b,f.db).use(_ => probe("probe-active-offline"))),PostgresTransferRootChild.Busy)
-      assertEquals(run(inspecting(f,root,b,fence,req)(probe("probe-source"))),PostgresTransferRootChild.Busy)
+      assertEquals(run(inspecting(f,root,b,req)(probe("probe-source"))),PostgresTransferRootChild.Busy)
       assertEquals(run(probe("probe-source")),0)
     }
   }
@@ -453,7 +465,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
         Sql.exec(blocker,"SELECT pg_advisory_lock(?)",key)
         val future = new java.util.concurrent.FutureTask[Frozen](() => run(fence.freeze(asked)))
         try {
-          run(inspecting(f,root,b,fence,asked)(IO.blocking {
+          run(inspecting(f,root,b,asked)(IO.blocking {
             Thread.ofPlatform().daemon().start(future)
             def inside = Sql.one(blocker,"SELECT NOT pg_try_advisory_xact_lock(?)",entered)(_.getBoolean(1)).get
             val until = System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
@@ -477,13 +489,13 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val stamp = root.path.resolve(".handoff-v1-"+RootAuthority.handoffDigest(b,r).hex)
       val marker = root.path.resolve(FileLayout.Marker)
       Files.createLink(stamp,marker)
-      authority(handoff(root,b,fence,t,r))
+      authority(handoff(root,b,t,r))
       assertEquals(run(fence.rootStanding),(SourceStanding.Retired(r),None))
       assert(Files.isSameFile(stamp,marker))
       Files.delete(stamp)
       run(fence.recordHandoff(b,r))
       Files.copy(marker,stamp,java.nio.file.StandardCopyOption.COPY_ATTRIBUTES)
-      authority(handoff(root,b,fence,t,r)); assert(!Files.isSameFile(stamp,marker))
+      authority(handoff(root,b,t,r)); assert(!Files.isSameFile(stamp,marker))
       Files.delete(stamp)
       // A detached Verified with only the post-Verified head substituted does not grant disk authority.
       val wrong = r.verified.copy(verifiedHead=r.verified.verifiedHead.copy(token=Vector(77.toByte)))
@@ -551,7 +563,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
 
   for (successorHoldsRoot <- List(false,true)) test(s"retired retry rechecks after stale Verified, serving=$successorHoldsRoot") {
     retired { (f,root,b,fence,t,r) =>
-      val h = run(handoff(root,b,fence,t,r)); val asked = r.reservation.frozen.request
+      val h = run(handoff(root,b,t,r)); val asked = r.reservation.frozen.request
       val captured = new java.util.concurrent.CountDownLatch(1); val proceed = new java.util.concurrent.CountDownLatch(1)
       val once = new java.util.concurrent.atomic.AtomicBoolean(true)
       val old = IO.blocking {

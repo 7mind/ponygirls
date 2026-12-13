@@ -1,25 +1,27 @@
 package chronicle.storage.transfer
 
-import cats.effect.{IO, IOLocal, Resource}
-import cats.effect.std.Mutex
+import cats.effect.{IO, IOLocal, Outcome, Resource}
+import cats.effect.std.{Mutex, Supervisor}
 import cats.syntax.all.*
-import chronicle.{Database, PostgresFrozenTransferArchiveFiles, PostgresTransferFence, PostgresTransferPreparation, Sql}
+import chronicle.{Database, PostgresFrozenTransferArchiveFiles, PostgresTransferFence, Sql}
 import chronicle.storage.files.*
 import chronicle.storage.files.DiskImmutableBytes.{Location, Offline}
 import chronicle.storage.transfer.Manifest.Placement
 import java.util.HexFormat
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import chronicle.PostgresTransferPreparation.RootBorrow
 
 /** Offline authority, not a way to select Files or to adopt a root. Both exporters borrow from
   * this invocation; neither opens another channel for the service lock. */
 private[chronicle] final class PostgresTransferRoot private (location: Location, selected: RootBinding, db: Database,
-  bindings: PostgresTransferFence.Bindings, target: PostgresTransferRoot.Target, local: IOLocal[Option[PostgresTransferPreparation.RootBorrow]])
+  bindings: PostgresTransferFence.Bindings, target: PostgresTransferRoot.Target, local: IOLocal[Option[PostgresTransferRoot.Lender]])
     extends StoreRootTransfer {
   import PostgresTransferRoot.*
   private val fence = new PostgresTransferFence(db,bindings)
 
   /** The command supplies this borrow to the checked source and target export views. */
-  def borrowing[A](use: PostgresTransferPreparation.RootBorrow => IO[A]): IO[A] = local.get.flatMap {
-    case Some(held) => held.requireUnchanged *> IO.defer(use(held))
+  def borrowing[A](use: RootBorrow => IO[A]): IO[A] = local.get.flatMap {
+    case Some(lender) => lender.lend(use)
     case None => denied
   }
 
@@ -54,10 +56,10 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
         (s,stamp)
       }
     }
-    def use(disk: Offline): IO[A] = Mutex[IO].flatMap { mutex =>
-      val live = new java.util.concurrent.atomic.AtomicBoolean(true)
+    def use(disk: Offline): IO[A] = (Supervisor[IO],Resource.eval(Mutex[IO])).tupled.use { (supervisor,mutex) =>
+      val live = new AtomicBoolean(true)
       var forced = Option.empty[Sha256] // only the mutex owner records a completed force
-      val expected = new java.util.concurrent.atomic.AtomicReference[Option[Sha256]](None)
+      val expected = new AtomicReference[Option[Sha256]](None)
       def held[B](act: => IO[B]): IO[B] = mutex.lock.surround(IO.defer(if (live.get()) act else denied))
       def now = observed.flatTap { (_,stamp) => physical {
         val present = disk.check(stamp)
@@ -97,7 +99,24 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
           } yield q
         }
       }
-      val borrow = PostgresTransferPreparation.RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(selected,readOnly(disk,() => { requireAuthority(live.get()); disk.check(expected.get()); () })),view.requireUnchanged)
+      val lender = new Lender {
+        def lend[B](consume: RootBorrow => IO[B]): IO[B] = {
+          val scoped = Resource.make(IO(new AtomicBoolean(true)))(lent => IO(lent.set(false))).use { lent =>
+            val checked = ensure(lent.get()) *> view.requireUnchanged
+            val bytes = readOnly(disk,() => {
+              requireAuthority(lent.get() && live.get()); disk.check(expected.get()); ()
+            })
+            checked *> IO.defer(consume(RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(selected,bytes),checked))) <* checked
+          }
+          // A borrower may run on another fiber. Cancel and join it before closing the root,
+          // including a checked EOF unit which never calls ImmutableBytes.read.
+          ensure(live.get()) *> Resource.make(supervisor.supervise(scoped))(_.cancel).use(_.join.flatMap {
+            case Outcome.Succeeded(result) => result
+            case Outcome.Errored(e) => IO.raiseError(e)
+            case Outcome.Canceled() => denied
+          })
+        }
+      }
       val admitted = for {
         first <- now
         _ <- first._1 match {
@@ -107,7 +126,7 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
         again <- now
         _ <- ensure(first == again)
       } yield ()
-      admitted *> Resource.make(local.get.flatTap(_ => local.set(Some(borrow))))(prior =>
+      admitted *> Resource.make(local.get.flatTap(_ => local.set(Some(lender))))(prior =>
         mutex.lock.surround(IO(live.set(false))) *> local.set(prior)).use(_ => IO.defer(work(view)))
     }
     ensure(request.placement == Placement.Files(selected)) *> observed.flatMap { (_,stamp) =>
@@ -117,6 +136,8 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
 }
 
 private[chronicle] object PostgresTransferRoot {
+  private trait Lender { def lend[B](use: RootBorrow => IO[B]): IO[B] }
+
   // Only the role checker can construct either opening. In particular a caller with a path,
   // binding and digest cannot use Location to open an unchecked writable stamped root.
   final class OfflineOpening private[PostgresTransferRoot](val binding: RootBinding,val allowed: Option[Sha256])
@@ -130,7 +151,7 @@ private[chronicle] object PostgresTransferRoot {
   }
   def offline(location: Location, selected: RootBinding, db: Database, bindings: PostgresTransferFence.Bindings,
     target: Target): IO[PostgresTransferRoot] = ensure(bindings.placement == Placement.Files(selected)) *>
-    IOLocal(Option.empty[PostgresTransferPreparation.RootBorrow]).map(new PostgresTransferRoot(location,selected,db,bindings,target,_))
+    IOLocal(Option.empty[Lender]).map(new PostgresTransferRoot(location,selected,db,bindings,target,_))
 
   private def reject(): Nothing = throw TransferFailure(Refusal.RootAuthority)
   private def requireAuthority(ok: Boolean): Unit = if (!ok) reject()
