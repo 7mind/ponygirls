@@ -27,6 +27,7 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
         if (ingest.nonEmpty) Ingests.delete(view, owner, source.key)
         queue.in(view).insert(Doc("_id" -> Doc.text(id.toString), "owner" -> Doc.text(owner)))
         Epochs.secure(view, 1)
+        changes.purgeIndex(id)
       }
       true
     }

@@ -201,6 +201,14 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     }
   }
 
+  private[mongodb] def resolveSearchScope(unit: ReadUnit, id: String, scope: SessionScope, within: Option[FiniteDuration]): Set[UUID] =
+    scoped(unit, reader(unit, id, within), scope, within).fold(Set.empty[UUID])(_.toSet)
+
+  private[mongodb] def requireCurrentSearchPublications(unit: ReadUnit, id: String, within: Option[FiniteDuration]): Unit = {
+    val of = reader(unit, id, within)
+    if (of.reads) current(SearchStatements.facts(of.owners).in(unit, within))
+  }
+
   def search(reader: String, q: SearchQuery, scope: SessionScope, vector: Option[List[Double]], readBudget: ReadBudget): SearchResult = {
     SearchPolicy.validateQuery(q, false)
     val leg = q.mode != SearchMode.Lexical

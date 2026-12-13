@@ -1,0 +1,5 @@
+package chronicle.storage.mongodb
+
+import chronicle.EmbeddingSpaceStartContract
+
+final class MongoEmbeddingSpaceStartTest extends EmbeddingSpaceStartContract(MongoManifestSearchFixture)
