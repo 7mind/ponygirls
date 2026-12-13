@@ -216,6 +216,30 @@ final class ClickHousePiecesPreparationTest extends munit.FunSuite with ClickHou
     println(s"chronicle-clickhouse time: fresh publication of $parentRows pieces: $elapsed ms, largest checkpoint $envelope row versions including header; same seal page refused at $bound rows after $refusedIn ms (load $load)")
   }}
 
+  test("invalidating the sealed candidate before the switch conflicts without consuming it") { ClickHouseFixture { fixture =>
+    val w = new World(fixture, fixture.engine())
+    val claim = w.claim(1)
+    val replay = new SyntheticRows(claim, 1, 1, settings.embedding.dimensions)
+    var sealedBefore = Option.empty[Seen]
+    w.seam.before = name => if (name == Units.PublishSwitch) {
+      val key = w.stagedKey(claim)
+      val before = w.observe(key, claim)
+      assertEquals(before.job, JobState.Running)
+      assertEquals(before.attempt.map(_.state), Some(State.Sealed))
+      assertEquals(before.attempt.flatMap(_.receipt), None)
+      sealedBefore = Some(before)
+      assertEquals(w.writer.discardCheckpoints(claim, IndexingStage.Embedding, 0), 0)
+      assertEquals(w.stagedKey(claim), key)
+    }
+    val verdict = scala.util.Try(w.publish(claim, replay)).toEither.left.map(StorageFailure.classOf)
+    assertEquals(verdict, Left(Some(StorageFailureClass.ConflictWithWriter)))
+    val key = w.stagedKey(claim)
+    val before = sealedBefore.get
+    assertEquals(w.observe(key, claim), before)
+    val terminal = before.attempt.get
+    assertEquals(w.status(terminal.stage.get), StageStatus(terminal.appended, Some(SealProgress(terminal.checked, true)), None))
+  }}
+
   test("a parent metadata change after preflight leaves neither a candidate checkpoint nor a switch") { ClickHouseFixture { fixture =>
     val w = new World(fixture, fixture.engine())
     val root = w.claim(2)
