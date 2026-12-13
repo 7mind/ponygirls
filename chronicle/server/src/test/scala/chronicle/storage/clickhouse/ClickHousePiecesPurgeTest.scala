@@ -163,7 +163,7 @@ final class ClickHousePiecesPurgeTest extends munit.FunSuite with ClickHouseCont
     val refusal = envelope(second)
     val secondImage = image(after, second)
     val beforeRefusal = (slots(fixture), state(fixture), limitedWire.commits.size)
-    val error = intercept[Throwable](purge(limited, refusal, owner))
+    val error = intercept[ponygirls.storage.StorageFailure](purge(limited, refusal, owner))
     assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.UnitTooLarge))
     val reopened = w.reopen()
     assertEquals((slots(fixture), state(fixture), limitedWire.commits.size), beforeRefusal)

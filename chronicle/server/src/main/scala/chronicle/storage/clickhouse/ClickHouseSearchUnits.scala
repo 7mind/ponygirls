@@ -62,6 +62,10 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
   /** The caller makes its final authority check before returning. No refusal is caught on the way out to commit. */
   def writeJoined[A](work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = storage.writing(writeOn(_, pagedHeads = false)(work))
 
+  /** Both namespace views of the caller's block; they share one Manifest switch budget. */
+  def writeIndexesOn[A](raw: WriteView)(work: (RetrievalUnit, RetrievalUnit) => A): A =
+    writeOn(raw, pagedHeads = false)((_, _, pieces, heads) => work(pieces, heads))
+
   /** A borrow inside the caller's naming unit, not a second engine writer. */
   def writeHeadsOn[A](raw: WriteView)(work: RetrievalUnit => A): A =
     writeOn(raw, pagedHeads = true)((_, _, _, heads) => work(heads))
