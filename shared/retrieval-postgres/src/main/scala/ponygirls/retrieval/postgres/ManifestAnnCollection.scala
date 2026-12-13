@@ -22,8 +22,9 @@ private[postgres] object ManifestAnnCollection {
     if(!ManifestAnn.trySweepGate(c,ns)) false
     else {
       // A new READ COMMITTED statement sees any references committed by the previous gate holders.
-      exec(c,s"""DELETE FROM $Entries e WHERE e.namespace=? AND e.id=ANY(?::bigint[]) AND NOT EXISTS (
-        SELECT 1 FROM pony_retrieval_mf_pieces p WHERE p.namespace=e.namespace AND p.$EntryId=e.id)""",ns,entryIds)
+      val dead=DirectAnnContracts.deletable(RetrievalPlan(
+        s"SELECT ?::text AS namespace,$EntryId FROM unnest(?::bigint[]) AS ids($EntryId)",List(ns,entryIds)))
+      exec(c,s"DELETE FROM $Entries e USING (${dead.sql}) d WHERE e.namespace=d.namespace AND e.id=d.$EntryId",dead.args*)
       true
     }
   }

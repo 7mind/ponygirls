@@ -88,7 +88,14 @@ class PostgresPurgeTest extends PurgeTest with OnPostgres {
     referring.foreach(table => assert(derived(table).nonEmpty,s"no row of the purged source in $table"))
     history.index.purge("purged")
     val after=snapshot(namespaces)
-    assertEquals(after.rows,before.rows.map((table,rows) => table -> (rows--derived(table))))
+    def parentKey(row: Json,entry: String)=(row.hcursor.get[String]("namespace").toOption.get,row.hcursor.get[Long](entry).toOption)
+    val links=List("pony_retrieval_chunks","pony_retrieval_mf_pieces")
+    def refs(rows: Set[Json])=rows.map(parentKey(_,ManifestAnn.EntryId)).filter(_._2.nonEmpty)
+    val detached=links.flatMap(table => refs(derived(table))).toSet
+    val retained=links.flatMap(table => refs(before.rows(table)--derived(table))).toSet
+    val dead=before.rows(ManifestAnn.Entries).filter(row => (detached--retained)(parentKey(row,"id")))
+    val purged=derived.updated(ManifestAnn.Entries,derived(ManifestAnn.Entries)++dead)
+    assertEquals(after.rows,before.rows.map((table,rows) => table -> (rows--purged(table))))
     assertEquals(after.mentioning(history.index.namespace,"purged"),Map.empty[String,Set[Json]])
     // Idempotent; a source that never existed is a no-op.
     history.index.purge("purged"); history.index.purge("never-projected")
