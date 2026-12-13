@@ -27,7 +27,7 @@ private[mongodb] object MongoTransferPublicationImportInput {
   private val suffix = SpanBytes(transcript(1).id, 1, 0, 4)
   private val end = Position(chronicle.GenerationRows.openMajor, chronicle.GenerationRows.openEnd)
 
-  def fixture(liveFlat: Boolean, blockedSummary: Boolean = false, tokenHeavyCut: Boolean = false): F.Seed = {
+  def fixture(liveFlat: Boolean, blockedSummary: Boolean = false, tokenHeavyCut: Boolean = false, snapshot: IngestRequest = request): F.Seed = {
     val base = MongoTransferRegistryImportFixtures.basic(config)
     val registered = MongoTransferRegistryImportFixtures.profile(config)
     val profile = registered.profile
@@ -60,7 +60,7 @@ private[mongodb] object MongoTransferPublicationImportInput {
     val summaryBlocks = if (!blockedSummary) Vector.empty else initial.grouped(BlockBytes).zipWithIndex.map { (bytes, i) =>
       Record.ValueBlock(key(pass), ValueField.Summary, i.toLong * BlockBytes, bytes)
     }.toVector
-    base.copy(records = base.records ++ Vector(source) ++ legacy(revision, F.id(431), request) ++
+    base.copy(records = base.records ++ Vector(source) ++ legacy(revision, F.id(431), snapshot) ++
       live ++ Vector(old) ++ history ++ intervals ++ Vector(pass, Record.Span(root, passId, 0L, window),
         Record.Context(root, 0L, window), Record.Context(child, 1L, suffix), piece, Record.PieceLink(root, chunk.id, 0, 0)) ++
       summaryBlocks ++ chunk.tags.flatMap(tag => Vector(Record.PublicationTag(root, tag), Record.LineageTag(root, tag, 1L))))
@@ -79,8 +79,8 @@ private[mongodb] object MongoTransferPublicationImportInput {
     Vector(Record.Revision(id, binding, origin, Some(request.digest), Value.SemanticJson(Wire.parse(Revisions.envelope(request))),
       None, messages.size, request.files.size), Record.Origin(origin, id.session, None, messages.size, 0)) ++ messages ++ files
   }
-  def pointed(tags: Vector[String], blockedSummary: Boolean): F.Seed = {
-    val base = fixture(liveFlat = true, blockedSummary = blockedSummary)
+  def pointed(tags: Vector[String], blockedSummary: Boolean, snapshot: IngestRequest = request): F.Seed = {
+    val base = fixture(liveFlat = true, blockedSummary = blockedSummary, snapshot = snapshot)
     base.copy(records = base.records.flatMap {
       case r: Record.Source => Vector(r.copy(published = Some(flat)))
       case r: Record.Generation if r.id.id == flat => Vector(r.copy(passageCount = 1L, format = Some(PassageFormat.ContextAwareProblems.toString)))
@@ -284,8 +284,12 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
   database.test("flat generation and scope over a shared unit budget refuse together before reserve") { db =>
     timed("flat combined budget") {
       val bounds = Bounds(256, 96 * 1024)
-      val tag = "x" * (bounds.bytes.toInt / 3)
-      val seed = pointed(Vector(tag), blockedSummary = false)
+      // Many small keys fit the staged tag group. Metadata belongs only to the scope; together the
+      // scope and generation (with its separate generated tags) exceed the promotion budget.
+      val tags = Vector.tabulate(8)(n => s"$n-" + "x" * 1200)
+      val metadata = List.tabulate(37)(n => s"$n-" + "m" * 1024)
+      val snapshot = request.copy(metadata = request.metadata.copy(tags = metadata))
+      val seed = pointed(tags, blockedSummary = false, snapshot = snapshot)
       val gen = seed.records.collectFirst { case r: Record.Generation => r }.get
       F.memory(seed, F.Options()).use { pair =>
         open(db, seed, bounds).use { t => for {
