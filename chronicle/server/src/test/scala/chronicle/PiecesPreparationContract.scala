@@ -184,7 +184,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
   import PiecesPreparationJournal.*
   override val munitTimeout=2.minutes
 
-  private def lostPreparation[E <: Throwable: scala.reflect.ClassTag](f: Fixture,supplied: E)(publish: => Boolean): Unit = {
+  private def lostPreparation[E <: Throwable: scala.reflect.ClassTag](f: PiecesPreparationContract.Fixture,supplied: E)(publish: => Boolean): Unit = {
     var events=0
     val failed=ProductCall.failed[E](run => f.afterCommit(() => { events+=1; throw supplied })(run()))(publish)(assertEquals(events,1))
     assert(failed eq supplied)
