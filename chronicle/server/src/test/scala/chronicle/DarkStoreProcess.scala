@@ -38,12 +38,16 @@ private[chronicle] object DarkStoreProcess extends DarkStoreProcess {
   }
 
   def serve[A: Tag](path: String,plugins: Module,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,
-      inspect: Set[DIKey] => IO[Unit]): Resource[IO,Running[A]] = for {
+      inspect: Set[DIKey] => IO[Unit]): Resource[IO,Running[A]] =
+    observe[A](path,plugins,workersEnabled,watch,inspect,_ => IO.unit)
+
+  def observe[A: Tag](path: String,plugins: Module,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,
+      inspect: Set[DIKey] => IO[Unit],admitted: InetSocketAddress => IO[Unit]): Resource[IO,Running[A]] = for {
     file <- Resource.eval(stage("config",IO.blocking(read(path))))
     ready <- Resource.eval(Deferred[IO,Running[A]])
     ended <- Resource.eval(Deferred[IO,Outcome[IO,Throwable,ExitCode]])
     serve = Main.servedOwned[A](file,workersEnabled,watch,StoreModules.production ++ plugins,inspect,
-      (address,root) => ready.complete(new Running(address,root,ended.get)).void)
+      (address,root) => admitted(address) *> ready.complete(new Running(address,root,ended.get)).void)
       .redeem[Outcome[IO,Throwable,ExitCode]](error => Outcome.errored(error),code => Outcome.succeeded(IO.pure(code)))
       .flatMap(ended.complete(_).void).onCancel(ended.complete(Outcome.canceled).void)
     _ <- Resource.make(serve.start)(_.cancel)

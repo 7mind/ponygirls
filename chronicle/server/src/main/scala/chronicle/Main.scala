@@ -217,12 +217,14 @@ object Main extends IOApp {
       val inputPlan=PlannerInput(graph,Roots(DIKey[Selected[A]]),activation)
       val reviewed=IO.fromEither(injector.plan(inputPlan).left.map(_ => DomainError("internal","the selected serving graph cannot be planned")))
         .flatMap(planned => inspect(planned.keys.toSet))
-      reviewed *> selected.start.adaptError(StartFailure.staged("migrate")).use { started =>
+      reviewed *> selected.start.adaptError(StartFailure.staged("migrate")).use { started => Deferred[IO,Throwable].flatMap { failed =>
         val wired=Resource.eval(ready.complete(started.value)) *> injector.produceGet[Selected[A]](graph,activation).toCats[IO]
-        untilFault(started.faulted.adaptError { case error => OwnedStoreFault(error) }) {
-          wired.use(result => run(new Built(result.runtime,Some(started.lines),result.root)))
-        }
-      }
+        def unfailed(work: => IO[Nothing]): IO[Nothing] = failed.tryGet.flatMap(_.fold(work)(IO.raiseError[Nothing]))
+        val fault=started.faulted.adaptError { case error => OwnedStoreFault(error) }.onError { case error => failed.complete(error).void }
+        /** A fault raised during graph acquisition takes effect when the in-flight step returns: acquired resources are
+          * released without admitting the listener and serving fails with the store's own error. */
+        untilFault(fault)(unfailed(wired.use(result => unfailed(run(new Built(result.runtime,Some(started.lines),result.root))))))
+      } }
     }
     held(serving)
   }

@@ -268,16 +268,19 @@ final class StoreLaunchTest extends munit.FunSuite {
             IO.blocking {
               val reply=client.send(loginRequest(port),HttpResponse.BodyHandlers.discarding())
               assertEquals(reply.statusCode(),200)
-              val cookie=reply.headers().firstValue("Set-Cookie").orElseThrow().takeWhile(_!=';')
-              HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/raw/${UUID.randomUUID()}"))
-                .header("Cookie",cookie).GET().build()
-            }.flatMap { request =>
-              val read=IO.fromCompletableFuture(IO(client.sendAsync(request,HttpResponse.BodyHandlers.discarding()))).attempt
-              Resource.make(read.start)(fiber => finishRead.complete(()) *> fiber.cancel).use { _ =>
-                reading.get *> fired.complete(fatal) *> running.ended.flatMap {
+              reply.headers().firstValue("Set-Cookie").orElseThrow().takeWhile(_!=';')
+            }.flatMap { cookie =>
+              // Use the configured Host with the ephemeral listener's actual TCP port.
+              Resource.fromAutoCloseable(IO(new Socket)).use { socket =>
+                val request=s"GET /api/raw/${UUID.randomUUID()} HTTP/1.1\r\nHost: ${URI.create(config.allowedOrigin).getAuthority}\r\nCookie: $cookie\r\nConnection: close\r\n\r\n"
+                val send=IO.blocking {
+                  socket.connect(running.address)
+                  socket.getOutputStream.write(request.getBytes(java.nio.charset.StandardCharsets.US_ASCII))
+                }
+                (send *> reading.get *> fired.complete(fatal) *> running.ended.flatMap {
                   case Outcome.Errored(error) => IO(assert(error eq fatal))
                   case other => IO(fail(s"expected a store failure, got $other"))
-                } *> closed(running.address) *> IO(released(fixture))
+                } *> closed(running.address) *> IO(released(fixture))).guarantee(finishRead.complete(()).void)
               }
             }
           }
@@ -286,29 +289,53 @@ final class StoreLaunchTest extends munit.FunSuite {
     }
   }
 
-  test("a fatal store fault interrupts graph acquisition before the listener binds") {
+  test("an already raised store fault fails acquisition without admitting the listener") {
+    val fixture=new Fixture(Store.Mongo)
+    val fatal=DomainError("internal","fixture store fault before wiring")
+    written(mongoFile()) { path =>
+      runFaultCase(for {
+        fired <- Deferred[IO,Throwable]
+        _ <- IO {
+          fixture.onOpen=fired.complete(fatal).void
+          fixture.faulted=fired.get.flatMap(IO.raiseError[Nothing])
+        }
+        result <- beforeListening(path,fixture)
+        _ <- IO(failedBeforeListening(result,fatal,fixture))
+      } yield ())
+    }
+  }
+
+  test("a fatal store fault during graph acquisition takes effect after the in-flight step returns") {
     val fixture=new Fixture(Store.Mongo)
     val fatal=DomainError("internal","fixture store fault during wiring")
     written(mongoFile()) { path =>
       runFaultCase(for {
         wiring <- Deferred[IO,Unit]
         unblock <- Deferred[IO,Unit]
-        unwound <- Deferred[IO,Int]
+        fired <- Deferred[IO,Throwable]
+        faultEnded <- Deferred[IO,Throwable]
         _ <- IO {
-          fixture.onWiring=(wiring.complete(()) *> unblock.get).onCancel(IO(fixture.owners.get).flatMap(unwound.complete).void)
-          fixture.faulted=wiring.get *> IO.raiseError(fatal)
-        }
-        serve=DarkStoreProcess.serve[Roots](path,fixture.module,false,watch,_ => IO.unit)
-          .use(_ => IO.unit).attempt
-        result <- Resource.make(serve.start)(fiber => unblock.complete(()) *> fiber.cancel).use(_.joinWithNever)
-        _ <- IO {
-          result match {
-            case Left(error) => assert(error eq fatal)
-            case Right(_) => fail("the process returned without the store failure")
+          fixture.onWiring=wiring.complete(()).void *> unblock.get
+          fixture.faulted=fired.get.flatMap(IO.raiseError[Nothing]).guaranteeCase {
+            case Outcome.Errored(error) => faultEnded.complete(error).void
+            case _ => IO.unit
           }
-          released(fixture)
         }
-        _ <- unwound.tryGet.map(answer => assertEquals(answer,Some(1)))
+        result <- Resource.make(beforeListening(path,fixture).start)(fiber => unblock.complete(()) *> fiber.cancel).use { process =>
+          for {
+            _ <- wiring.get
+            _ <- IO(assertEquals((fixture.models.acquired.get,fixture.root.acquired.get),(1,0)))
+            _ <- fired.complete(fatal)
+            observed <- faultEnded.get
+            _ <- IO(assert(observed eq fatal))
+            _ <- unblock.complete(())
+            result <- process.joinWithNever
+          } yield result
+        }
+        _ <- IO {
+          failedBeforeListening(result,fatal,fixture)
+          assertEquals((fixture.models.acquired.get,fixture.root.acquired.get),(1,1))
+        }
       } yield ())
     }
   }
@@ -336,7 +363,24 @@ final class StoreLaunchTest extends munit.FunSuite {
 
   private def caseWait: FiniteDuration = FiniteDuration(munitTimeout.toNanos,NANOSECONDS)
   private def runFaultCase(test: IO[Unit]): Unit = test.timeout(caseWait).unsafeRunSync()
-  private def released(fixture: Fixture): Unit = assertEquals((fixture.owners.get,fixture.releases.get),(0,1))
+  private def beforeListening(path: String,fixture: Fixture): IO[Either[Throwable,Unit]] =
+    DarkStoreProcess.observe[Roots](path,fixture.module,false,watch,_ => IO.unit,_ => IO(fixture.admissions.incrementAndGet()).void)
+      .use(_ => IO.unit).attempt
+  private def failedBeforeListening(result: Either[Throwable,Unit],fatal: Throwable,fixture: Fixture): Unit = {
+    result match {
+      case Left(error) => assert(error eq fatal)
+      case Right(_) => fail("the process returned without the store failure")
+    }
+    assertEquals(fixture.admissions.get,0)
+    released(fixture)
+  }
+  private def released(fixture: Fixture): Unit = {
+    assertEquals((fixture.owners.get,fixture.releases.get),(0,1))
+    List(fixture.models,fixture.root).foreach { step =>
+      assertEquals(step.released.get,step.acquired.get)
+      assertEquals(step.releasedWhileOwned.get,step.released.get)
+    }
+  }
   private def closed(address: InetSocketAddress): IO[Unit] =
     Resource.fromAutoCloseable(IO(new Socket)).use { socket => IO.blocking {
       intercept[ConnectException](socket.connect(address))
@@ -368,6 +412,9 @@ final class StoreLaunchTest extends munit.FunSuite {
     val reads=new AtomicInteger(0)
     val starts=new AtomicInteger(0)
     val releases=new AtomicInteger(0)
+    val models=new WiringStep
+    val root=new WiringStep
+    val admissions=new AtomicInteger(0)
     val strictOpens=new AtomicInteger(0)
     @volatile var onWait: IO[Unit]=IO.unit
     @volatile var onOpen: IO[Unit]=IO.unit
@@ -378,6 +425,17 @@ final class StoreLaunchTest extends munit.FunSuite {
 
     private def count(counter: AtomicInteger): Resource[IO,Unit] =
       Resource.make(IO(counter.incrementAndGet()).void)(_ => IO(counter.decrementAndGet()).void)
+    final class WiringStep {
+      val acquired=new AtomicInteger(0)
+      val released=new AtomicInteger(0)
+      val releasedWhileOwned=new AtomicInteger(0)
+      def hold[A](acquire: IO[A]): Lifecycle[IO,A] =
+        Lifecycle.make(acquire.flatTap(_ => IO(acquired.incrementAndGet()).void)) { _ => IO {
+          if(owners.get==1) releasedWhileOwned.incrementAndGet()
+          released.incrementAndGet()
+          ()
+        }}
+    }
     private def current(observed: Int): IO[Unit] = IO {
       Check(ledger.get._1==observed,"conflict","the observed occurrence was replaced")
     }
@@ -421,7 +479,10 @@ final class StoreLaunchTest extends munit.FunSuite {
     val module: Module = new ModuleDef {
       tag(choice)
       make[StoreLaunch].from((settings: NativeStoreSettings) => launch(settings))
-      make[Roots].from { (archive: SessionArchive,ready: Ready,process: StoreLaunch) => new Roots(archive,ready,process) }
+      // This is the last resource in the graph: the already acquired runtime is a dependency of the held step.
+      make[Roots].fromResource { (_runtime: RuntimeServices,archive: SessionArchive,ready: Ready,process: StoreLaunch) =>
+        root.hold(IO.defer(onWiring).as(new Roots(archive,ready,process)))
+      }
       make[ArchiveLifecycle].from((ready: Ready) => ready.lifecycle)
       make[SessionArchive].from((ready: Ready) => ready.storage.archive: SessionArchive)
       make[SessionReads].from((ready: Ready) => ready.storage.sessionReads)
@@ -447,7 +508,7 @@ final class StoreLaunchTest extends munit.FunSuite {
       make[ActivityIndex].from((ready: Ready) => ready.storage.activity)
       make[CollectorProgressStore].from((ready: Ready) => ready.storage.collectors)
       make[StorageMaintenance].from((ready: Ready) => ready.storage.maintenance)
-      make[ModelsMount].fromEffect((_: Ready) => onWiring.as(ModelsMount.Absent("fixture"): ModelsMount))
+      make[ModelsMount].fromResource((_: Ready) => models.hold(IO.pure(ModelsMount.Absent("fixture"): ModelsMount)))
       make[ExpressionHintIndex].from((ready: Ready) => ready.storage.hints)
     }
   }
