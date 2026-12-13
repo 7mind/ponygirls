@@ -60,7 +60,18 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
       val live = new AtomicBoolean(true)
       var forced = Option.empty[Sha256] // only the mutex owner records a completed force
       val expected = new AtomicReference[Option[Sha256]](None)
-      def held[B](act: => IO[B]): IO[B] = mutex.lock.surround(IO.defer(if (live.get()) act else denied))
+      // Every operation that can retain the decision mutex belongs to the lease supervisor.
+      // Shutdown revokes admission, then cancels and joins its work before closing the disk;
+      // taking the mutex to revoke admission would wait on the very read we must cancel.
+      def supervised[B](act: IO[B]): IO[B] = {
+        val start = supervisor.supervise(act).handleErrorWith(e => if (live.get()) IO.raiseError(e) else denied)
+        ensure(live.get()) *> Resource.make(start)(_.cancel).use(_.join.flatMap {
+          case Outcome.Succeeded(result) => result
+          case Outcome.Errored(e) => IO.raiseError(e)
+          case Outcome.Canceled() => denied
+        })
+      }
+      def held[B](act: => IO[B]): IO[B] = supervised(mutex.lock.surround(IO.defer(if (live.get()) act else denied)))
       def now = observed.flatTap { (_,stamp) => physical {
         val present = disk.check(stamp)
         requireAuthority(forced.forall(d => stamp.contains(d) && present))
@@ -110,11 +121,7 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
           }
           // A borrower may run on another fiber. Cancel and join it before closing the root,
           // including a checked EOF unit which never calls ImmutableBytes.read.
-          ensure(live.get()) *> Resource.make(supervisor.supervise(scoped))(_.cancel).use(_.join.flatMap {
-            case Outcome.Succeeded(result) => result
-            case Outcome.Errored(e) => IO.raiseError(e)
-            case Outcome.Canceled() => denied
-          })
+          supervised(scoped)
         }
       }
       val admitted = for {
@@ -127,7 +134,7 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
         _ <- ensure(first == again)
       } yield ()
       admitted *> Resource.make(local.get.flatTap(_ => local.set(Some(lender))))(prior =>
-        mutex.lock.surround(IO(live.set(false))) *> local.set(prior)).use(_ => IO.defer(work(view)))
+        IO(live.set(false)) *> local.set(prior)).use(_ => IO.defer(work(view)))
     }
     ensure(request.placement == Placement.Files(selected)) *> observed.flatMap { (_,stamp) =>
       Resource.fromAutoCloseable(physical(location.offline(new OfflineOpening(selected,stamp)))).use(use)
