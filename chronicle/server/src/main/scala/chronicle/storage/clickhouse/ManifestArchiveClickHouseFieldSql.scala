@@ -2,6 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.*
 import chronicle.api.*
+import io.circe.Json
 import java.util.UUID
 import ponygirls.clickhouse.{Parameter, SnapshotQuery, SnapshotTable}
 
@@ -45,6 +46,28 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
       "arrayMap(x -> x.1, if(hints_fit, points, [])) AS keys, arrayMap(x -> toString(x.2), if(hints_fit, points, [])) AS revisions FROM " +
       s"(SELECT count() AS n, sum(length(key)+length(body)) AS bytes, groupArray($ExactPrefixes)(tuple(key,n1)) AS points " +
       s"FROM field_heads WHERE ${access.admission("key", indexed = false)})", table :: access.tables(indexed = false), access.parameters)
+  }
+
+  // Facts carry no fields or bodies. Split the parameter pack by size as well as bounding the
+  // whole request at dispatch. Each JSON parameter is decoded as a typed, narrow relation.
+  final case class Flag(id: String, terms: Vector[Int], head: Boolean, piece: Boolean, score: Int) {
+    def encoded: Json = Json.arr(Json.fromString(id), Json.fromValues(terms.map(Json.fromInt)),
+      Json.fromInt(if (head) 1 else 0), Json.fromInt(if (piece) 1 else 0), Json.fromInt(score))
+  }
+  private val FactPackRows = 128
+  private def arrays(rows: Vector[Json], shape: String, args: ActivitySelection.Params): String = {
+    val packs = rows.grouped(FactPackRows).map(pack => s"JSONExtract(${args.text(Json.fromValues(pack).noSpaces)}, '$shape')").toList
+    if (packs.isEmpty) s"CAST([], '$shape')" else packs.mkString("arrayConcat(", ",", ")")
+  }
+
+  /** Only submitted fact ids cross this gate, not a census of owners. The shared path reads the
+    * heads kind and ACL prefixes; the private path reads just the reader's head prefix. */
+  def indexedIds(access: OwnerAccess.Relation, ids: Vector[String]): SnapshotQuery = {
+    val args = new ActivitySelection.Params("archive_id")
+    val packed = arrays(ids.map(Json.fromString), "Array(String)", args)
+    SnapshotQuery(s"SELECT substring(key,-36) AS id FROM indexed_heads WHERE ${access.admission("key", indexed = true)} " +
+      s"AND id IN (SELECT arrayJoin($packed))",
+      access.table("indexed_heads", SrcBy) :: access.tables(indexed = true), access.parameters ++ args.parameters)
   }
 
   final class Corpus(access: OwnerAccess.Relation, exact: Vector[Head], needs: Needs) {
@@ -151,6 +174,13 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
       }
       def predicate(tree: ArchiveExpression): String = ActivitySelection.expression(tree,
         _ => throw DomainError("internal", "Archive field statement received a text operand"), field)
+      def predicate(tree: ArchiveExpression, term: String => String): String = ActivitySelection.expression(tree, term, field)
+      def scoreSeek(sort: ArchiveSort, direction: SortDirection, cursor: Option[ArchiveCursor], score: Option[Int]): String = {
+        val columnSeek = seek(sort, direction, cursor)
+        score.fold(columnSeek)(at => s"(relevance < $at OR (relevance = $at AND ($columnSeek)))")
+      }
+      def facts(rows: Vector[Flag]): String = arrays(rows.map(_.encoded), "Array(Tuple(String, Array(UInt32), UInt8, UInt8, UInt32))", args)
+      def statement(select: String, withFacts: String): SnapshotQuery = statementWith(select, List(withFacts))
       def seek(sort: ArchiveSort, direction: SortDirection, cursor: Option[ArchiveCursor]): String = cursor.fold("1") { p =>
         val tie = s"id > ${param(p.id.toString)}"
         p.last.fold(s"isNull(sort_key) AND $tie") { last =>
@@ -162,12 +192,13 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
           s"isNull(sort_key) OR ifNull(sort_key $op $key OR (sort_key = $key AND $tie), 0)"
         }
       }
-      def statement(select: String): SnapshotQuery = {
+      def statement(select: String): SnapshotQuery = statementWith(select, Nil)
+      private def statementWith(select: String, local: List[String]): SnapshotQuery = {
         val fold = select.contains(Folded)
         val time = select.contains(InstantOrder)
         val aliases = Option.when(fold)(ActivityFoldSql.definitions).toList ++ Option.when(time)(ActivityTimeSql.definitions)
         val parameters = args.parameters ++ (if (fold) ActivityFoldSql.parameters else Nil) ++ (if (time) ActivityTimeSql.parameters else Nil)
-        query(select, parameters, aliases)
+        query(select, parameters, aliases ++ local)
       }
     }
     def ids(tree: ArchiveExpression, maxBytes: Long): SnapshotQuery = {
@@ -185,6 +216,42 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
         s"ORDER BY later DESC, sort_key $dir NULLS LAST, id ASC LIMIT ${q.limit + 1}) " +
         s"ORDER BY later DESC, sort_key $dir NULLS LAST, id ASC")
     }
+    /** Scores are ordinals of exact decimals (including the cursor), not rounded or recomputed
+      * values. Only the cursor encoder outside the store statement uses their original spelling. */
+    def mixed(page: chronicle.ManifestArchiveInterfaces.Page, clauses: Option[List[ArchiveClause]], flags: Vector[Flag],
+        ranked: Boolean, zero: Int, flat: Int, cursor: Option[ArchiveCursor], cursorScore: Option[Int], maxBytes: Long): SnapshotQuery = {
+      val e = new Expression
+      val q = page.query
+      val formula = page.parsed.expression
+      val packed = e.facts(flags)
+      val facts = s"archive_facts AS (SELECT f.1 AS id, f.2 AS terms, f.3 AS head_hit, f.4 AS piece_hit, f.5 AS score FROM (SELECT arrayJoin($packed) AS f))"
+      val sort = if (ranked) ArchiveSort.LastTimestamp else q.sort
+      val direction = if (ranked) SortDirection.Desc else q.direction
+      val dir = if (direction == SortDirection.Asc) "ASC" else "DESC"
+      val order = s"later DESC, relevance DESC, sort_key $dir NULLS LAST, id ASC"
+      val matched = clauses match {
+        case None =>
+          val full = e.predicate(formula, name => s"has(f.terms, ${page.parsed.termIndex(name)})")
+          val baseline = e.predicate(formula, _ => "0")
+          s"SELECT h.id AS id, head_key, revision, ${e.column(sort)} AS sort_key, " +
+            s"if(f.id = '', $zero, f.score) AS relevance, f.head_hit AS head_hit, f.piece_hit AS piece_hit, [] AS clause_flags " +
+            "FROM field_input h ALL LEFT JOIN archive_facts f ON h.id = f.id " +
+            s"WHERE if(f.id = '', ($baseline), ($full))"
+        case Some(cs) =>
+          val qualifying = cs.zipWithIndex.map { (c, i) => s"if(has(f.terms, $i) AND (${e.predicate(c.filter)}), [$i], [])" }
+          val flags = qualifying.mkString("arrayConcat(CAST([], 'Array(UInt32)'),", ",", ")")
+          s"SELECT h.id AS id, head_key, revision, ${e.column(sort)} AS sort_key, " +
+            s"$flags AS clause_flags, toUInt8(notEmpty(clause_flags)) AS head_hit, f.piece_hit AS piece_hit, " +
+            s"if(head_hit, if(piece_hit, greatest(f.score, $flat), $flat), f.score) AS relevance " +
+            "FROM field_input h ALL INNER JOIN archive_facts f ON h.id = f.id WHERE h.consent AND (head_hit OR piece_hit)"
+      }
+      val seek = e.scoreSeek(sort, direction, cursor, cursorScore)
+      e.statement(s"SELECT if(admitted AND later, head_key, '') AS address, revision, total, later, relevance, head_hit, piece_hit, clause_flags, " +
+        s"toUInt8(sum(160 + 12 * length(clause_flags) + if(later, 6 * length(head_key), 0)) OVER () <= $maxBytes) AS admitted FROM " +
+        s"(SELECT *, count() OVER () AS total, toUInt8($seek) AS later FROM ($matched) " +
+        s"ORDER BY $order LIMIT ${q.limit + 1}) ORDER BY $order", facts)
+    }
+
     def selected(maxBytes: Long): SnapshotQuery = {
       val e = new Expression
       val shown = s"arraySlice($sortedTags, 1, ${ArchiveRows.shownTags})"
