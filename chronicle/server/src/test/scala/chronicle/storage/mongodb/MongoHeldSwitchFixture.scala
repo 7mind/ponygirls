@@ -137,4 +137,16 @@ private[mongodb] object MongoHeldSwitchFixture extends munit.Assertions {
       b.source.generation, "", 0L, StageProgress(b.count, r.seal.request.held.contentDigest), r.seal.pairs, "", 0, true, None))
     r.copy(seal = seal, effective = seal.request.copy(target = seal.request.target.copy(replaces = r.effective.target.replaces)))
   }
+
+  /** The ordinary publication's switch unit, lost after it was rolled back (`rollback`) or after it committed (`lose`). */
+  final class SwitchSeam extends UnitSeam {
+    var rollback = false
+    var lose = false
+    var after: () => Unit = () => ()
+    val failure: Throwable = StorageFailure(StorageFailureClass.OutcomeUnknown, None, new RuntimeException("lost ordinary switch reply"))
+    def unit[A](name: String, work: ponygirls.mongodb.WriteUnit => A): ponygirls.mongodb.WriteUnit => A =
+      if (name == Units.PublishSwitch && rollback) unit => { val _ = work(unit); rollback = false; throw failure } else work
+    def left(name: String): Unit = if (name == Units.PublishSwitch && lose) { lose = false; after(); throw failure }
+    def part(part: StagedPart): Unit = ()
+  }
 }

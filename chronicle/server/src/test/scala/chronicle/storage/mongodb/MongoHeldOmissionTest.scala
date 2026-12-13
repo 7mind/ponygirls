@@ -103,4 +103,47 @@ final class MongoHeldOmissionTest extends munit.FunSuite {
       }
     }
   }
+
+  for (commit <- List(false, true)) test(s"a lost ordinary omission reply over restored pieces, committed=$commit, is observed through the fence") {
+    planted(s"omission lost reply $commit", 1) { (c, first) =>
+      val seam = new SwitchSeam
+      handle(c, seam, omitting) { other =>
+        val l = lane(c)
+        val receipt = new HeldRestoreSwitch(l).install(prepared(l, c.id))
+        val next = successor(other.storage, first, 1, 1)
+        val before = (state(c, next), row(l, c.id), head(c))
+        if (commit) {
+          seam.lose = true
+          assert(other.storage.publishProblems(next, rows(next, 1, vector)))
+          assertEquals(state(c, next)._1, JobState.Complete)
+          assertNotEquals(state(c, next)._2, receipt.binding.source.generation)
+          assertEquals(head(c), None)
+          assertEquals(attempt(c, Key(c.id, pointer(c.storage, c.id))).receipt.collect { case n: Receipt.NotIndexed => n.detached },
+            Some(Some(Detached(receipt.life, Some(receipt.head.pin)))))
+        } else {
+          seam.rollback = true
+          val error = intercept[Throwable](other.storage.publishProblems(next, rows(next, 1, vector)))
+          assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.ConflictWithWriter))
+          assert(StorageFailure.reported(error) eq seam.failure)
+          assertEquals((state(c, next), row(l, c.id), head(c)), before)
+        }
+      }
+    }
+  }
+
+  test("a changed held receipt before the fresh observation does not confirm the omission") {
+    planted("omission changed receipt", 1) { (c, first) =>
+      val seam = new SwitchSeam
+      handle(c, seam, omitting) { other =>
+        val l = lane(c)
+        new HeldRestoreSwitch(l).install(prepared(l, c.id))
+        val next = successor(other.storage, first, 1, 1)
+        seam.lose = true
+        seam.after = () => damage(c)(_.copy(receipt = None))
+        val error = intercept[Throwable](other.storage.publishProblems(next, rows(next, 1, vector)))
+        assert(error eq seam.failure)
+        assertEquals(state(c, next)._1, JobState.Complete)
+      }
+    }
+  }
 }
