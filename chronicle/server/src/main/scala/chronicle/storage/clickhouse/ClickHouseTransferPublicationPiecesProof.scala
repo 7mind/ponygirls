@@ -43,6 +43,27 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesProof {
     }
   }
 
+  /** Work cap for the whole Generation sweep at empty child EOF. Charge canonical frames and
+    * locators, but keep no generation or cut in the piece plan. */
+  final class EmptyGenerationCensus(limit: Long) {
+    private var room = BytesCap.min(limit)
+    private var rows = 0
+
+    def observe(row: Record): Unit = row match {
+      case g: Record.Generation =>
+        val k = key(g)
+        check(k, rows < ParentRows, Refusal.Limit)
+        val bytes = encode(g).size.toLong + encodeKey(k).size
+        check(k, bytes <= room, Refusal.Limit)
+        room -= bytes
+        rows += 1
+        // Retired pins need not have payload. Flat pins carry no count on the wire;
+        // Core checks their own piece/link streams independently.
+        check(k, g.retired || g.lineage.forall(_.pieces == 0L), Refusal.InvalidDensity)
+      case other => refuse(key(other), Refusal.InvalidRecord)
+    }
+  }
+
   def binding(k: Key, chunk: Chunk, passage: Record.Passage, spans: Vector[Record.Span]): Int = {
     val source = chunk.spans.head
     val covering = spans.filter(s => s.passage == passage.id &&
