@@ -8,6 +8,7 @@ import chronicle.api.{PassageFormat, SearchFilter}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.TransferPairSupport.*
+import java.lang.management.ManagementFactory
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.concurrent.duration.*
@@ -26,6 +27,19 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       runningCase = Some(test.name)
       try test.body() finally runningCase = None
     })
+  private val os = ManagementFactory.getOperatingSystemMXBean
+  private var caseLoad = 0.0
+  override def beforeEach(context: munit.BeforeEach): Unit = {
+    super.beforeEach(context)
+    caseLoad = os.getSystemLoadAverage
+  }
+  override def afterEach(context: munit.AfterEach): Unit = try {
+    println(f"tag pair '${context.test.name}': load $caseLoad%.2f -> ${os.getSystemLoadAverage}%.2f (1 min)")
+  } finally super.afterEach(context)
+
+  private def elapsed(label: String, start: FiniteDuration, end: FiniteDuration): IO[Unit] =
+    IO(println(f"tag recovery $label: ${(end - start).toMillis / 1000.0}%.3f s"))
+
   import ClickHouseTransferPublicationTagsScenario.*
   private val registry = ClickHouseTransferRegistry.kinds
   private val tags = ClickHouseTransferPublicationTagsFacts.kinds
@@ -104,6 +118,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
           read <- PostgresTransferPreparation.open(fence, frozen, root, db.profiles, config.indexingPolicy.defaultEnabled, None)
         } yield read
         setup.use { read => for {
+          preparing <- IO.monotonic
           _ <- read.prepareForSeal(Wide, Single)
           original <- captured(prepared(read, all.toSet), all, read.frozen)
           missing <- captured(prepared(read, all.toSet - Logical.PublicationTag), all, read.frozen)
@@ -128,8 +143,10 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
               Set(written.root.revision, written.child.revision))
           }
           started <- IO.monotonic
+          _ <- elapsed("source preparation and missing-membership refusal", preparing, started)
           staged <- enter(cfg).use(copy(_, original, Wide))
           afterCopy <- IO.monotonic
+          _ <- elapsed("admission, reservation and copy", started, afterCopy)
           charge <- charges(f)
           afterFault <- Resource.fromAutoCloseable(IO(new FaultProxy(f.db.server.uri))).use { proxy =>
             val routed = cfg.copy(endpoint = cfg.endpoint.copy(uri = proxy.uri))
@@ -139,8 +156,13 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
                   call.text.contains(s"\"kind\":\"${ChronicleKinds.LTag.name}\"")
               proxy.arm(firstCount, Fault.DropAnswer(() => ()))
               var at = staged
+              var longest = (staged.sequence, 0L)
               while (proxy.unused != 0 && at.phase != Phase.Ready) {
-                target.fill(original.reservation, at, Wide).attempt.unsafeRunSync() match {
+                val start = System.nanoTime()
+                val out = target.fill(original.reservation, at, Wide).attempt.unsafeRunSync()
+                val nanos = System.nanoTime() - start
+                if (nanos > longest._2) longest = at.sequence -> nanos
+                out match {
                   case Right(entry) if proxy.unused != 0 => at = entry.next
                   case Right(_) => ()
                   case Left(e: TransferFailure) if e.code == Refusal.Interrupted && proxy.unused == 0 => ()
@@ -148,6 +170,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
                 }
               }
               assertEquals(proxy.unused, 0)
+              println(f"tag recovery slowest maintenance call before reopen: sequence ${longest._1.value}, ${longest._2 / 1e9}%.3f s")
               import ClickHouseTransferRows.{given, *}
               val journal = proxy.calls.find(firstCount).get.text.linesIterator
                 .map(line => io.circe.parser.parse(line).toOption.get.hcursor)
@@ -172,11 +195,14 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
           } yield () }
           ready <- IO(disk(f))
           afterFill <- IO.monotonic
+          _ <- elapsed("validate/promote through Ready", afterCopy, afterFill)
           first <- enter(cfg).use(_.exporting(Single)(_.page(Logical.LineageTag, None)))
           _ <- IO(assert(first.next.nonEmpty))
           second <- enter(cfg).use(_.exporting(Single)(_.page(Logical.LineageTag, first.next)))
           _ <- IO(assertEquals(first.records ++ second.records, original.rows(Logical.LineageTag).take(2)))
           proof <- enter(cfg).use(verify(_, original, Single))
+          verifiedAt <- IO.monotonic
+          _ <- elapsed("readback and verify", afterFill, verifiedAt)
           _ <- enter(cfg).use { target => for {
             p <- target.standing(Some(original.reservation.id))
             _ <- IO(assertEquals(p, TargetStanding.Verified(proof)))
