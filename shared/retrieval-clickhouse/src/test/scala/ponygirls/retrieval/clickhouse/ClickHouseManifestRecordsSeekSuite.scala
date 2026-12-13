@@ -63,12 +63,30 @@ final class ClickHouseManifestRecordsSeekSuite extends ServerSuite {
       engine.write(_.put(original.copy(key = wideKey, body = wideBody))).unsafeRunSync()
       refusal()
 
-      // A different canonical key below the cursor must not hide a head whose body names another source.
+      // The body is read where a page reaches its key's position, never by the statement: a head of a well-formed
+      // key below the cursor whose body names another source is not visited again, and is refused when reached.
       engine.write { view =>
         view.delete(ManifestRows.Head, wideKey)
         view.put(original.copy(key = index.statements.key(Names.base64("a"))))
       }.unsafeRunSync()
-      refusal()
+      assertEquals(own.read(_.manifestRecords(Some(cursor), 1)).unsafeRunSync(), Nil)
+      assertEquals(intercept[RetrievalError](own.read(_.manifestRecords(None, 1)).unsafeRunSync()).reason, Some(UnavailableReason.Incomplete))
+    } })
+  }
+
+  store.test("a head whose body the engine's JSON reader cannot parse still has the position of its key") { db =>
+    val index = new ClickHouseRetrieval("seek-json", None, 1, None, RetrievalLayout.Manifest)
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(index.tables)).use { engine => IO.blocking {
+      val own = index.units(engine)
+      own.unit(install(_, "a")).unsafeRunSync()
+      val key = index.statements.key(Names.base64("a"))
+      val original = engine.read(_.get(ManifestRows.Head, key).get).unsafeRunSync()
+      // A well-formed expiry of 20 digits: within the bound of EpochSeconds, beyond the 64 bits of the engine's parser.
+      val expiry = io.circe.Json.fromBigInt(BigInt("18446744073709551617"))
+      val body = io.circe.parser.parse(original.body).toOption.get.hcursor.downField("metadata").downField("expiresAt").set(expiry).top.get.noSpaces
+      engine.write(_.put(original.copy(body = body))).unsafeRunSync()
+      assertEquals(own.read(_.manifestRecords(None, 1).map(_.source)).unsafeRunSync(), List("a"))
+      assertEquals(own.read(_.manifestRecords(Some("a"), 1)).unsafeRunSync(), Nil)
     } })
   }
 }
