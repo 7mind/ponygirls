@@ -69,6 +69,8 @@ private[clickhouse] abstract class ClickHousePiecesUpkeepFixture(database: Click
   def close(): Unit = disconnect()
   private def native: ClickHouseStorage = active.get._3
   private def search: ClickHouseSearchUnits = native.searchUnits.get
+  protected final def owningEngine: ClickHouseEngine = active.get._1
+  protected final def owningStorage: ClickHouseStorage = native
   def maintenance: StorageMaintenance = native.maintenance
   def backlog(namespace: Namespace): CollectionBacklog = readIndex((p, h) => (if (namespace == Namespace.Pieces) p else h).collectionBacklog)
 
