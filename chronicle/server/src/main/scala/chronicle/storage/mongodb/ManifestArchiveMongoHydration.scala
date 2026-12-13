@@ -91,9 +91,10 @@ private[mongodb] final class ManifestArchiveMongoHydration(unit: ReadUnit, state
       val exact = Vector(selected.location)
       val cost = SearchStatements.costs(unit, exact, statements.within).getOrElse(selected.location, mismatch())
       budget.admit(cost)
-      val chunk = SearchStatements.chunks(unit, exact, statements.within).getOrElse(selected.location, mismatch())
+      val within = statements.within
+      fetched(UUID.fromString(ref.address.id))
+      val chunk = SearchStatements.chunks(unit, exact, within).getOrElse(selected.location, mismatch())
       if (chunk.id.toString != ref.address.id || chunk.sessionId != ref.address.session) mismatch()
-      fetched(chunk.id)
       PieceRead.Available(chunk)
     }
   }

@@ -29,6 +29,10 @@ final class ManifestArchiveMongoStoreTest extends ManifestArchiveStoreContract {
       assertEquals(cards.page.rows.map(_.head.id), List(id))
       assertEquals(cards.page.rows.head.matchedView, Some(f.store.archive.session("a", id).view))
       assertEquals(f.fetchedPieces, Vector(chunk.id))
+      f.replaceInstallWithoutReceipt(id)
+      val lexical = index.planSearch("a", query("mode:lexical copper"), ReadBudget.unrestricted)
+      assertEquals(intercept[DomainError](lexical.execute("a", Nil)).code, "projection")
+      assertEquals(f.fetchedPieces, Vector(chunk.id))
     }
   }
 

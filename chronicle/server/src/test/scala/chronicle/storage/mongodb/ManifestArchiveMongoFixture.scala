@@ -18,7 +18,7 @@ private[mongodb] object ManifestArchiveMongoFixture {
 
 private[mongodb] final class ManifestArchiveMongoFixture(owned: ContractStore) extends ManifestArchiveStoreContract.Fixture {
   private val archive = owned.archive.asInstanceOf[MongoStorage]
-  private val units = MongoManifestSearchFixture.units(owned)
+  private val units = archive.searchUnits.get
   // The legacy forwarding fixture's preference hook uses a second, unjoined writer. All preference changes here
   // go through the real joined account mutation so admission and the fresh-epoch veto observe the same authority.
   val store: ContractStore = new ContractStore {

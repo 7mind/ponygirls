@@ -87,7 +87,7 @@ private[mongodb] final class ManifestArchiveMongoFields(statements: ManifestArch
     check(); if(parsed.expression.containsText) mismatch()
     list(Facts(Vector.empty,Vector.empty)).page
   }
-  def finishList(facts: Facts): Selection = { check(); confirm(facts); list(facts) }
+  def finishList(facts: Facts): Selection = { check(); list(facts) }
   private def list(facts: Facts): Selection = {
     if(page.route!=ClauseRoute.Statements) mismatch()
     val words=facts.words.groupBy(_.source); val cut=facts.candidates.groupBy(_.ref.source)
@@ -97,7 +97,9 @@ private[mongodb] final class ManifestArchiveMongoFields(statements: ManifestArch
     val order=if(ranked) ArchiveSort.LastTimestamp else q.sort
     val baseline=withoutText(parsed.expression)
     val candidatesOnly=Option.when(baseline==False)(words.keySet++cut.keySet)
-    val matched=statements.comparisons(shape(predicates(parsed.expression),Some(order)),candidatesOnly).flatMap { row =>
+    val projected=statements.comparisons(shape(predicates(parsed.expression),Some(order)),candidatesOnly)
+    confirm(facts)
+    val matched=projected.flatMap { row =>
       val key=row.head.id.toString
       val hasFacts=words.contains(key) || cut.contains(key)
       if(!hasFacts && !qualifies(baseline,row)) None
@@ -152,11 +154,12 @@ private[mongodb] final class ManifestArchiveMongoFields(statements: ManifestArch
   }
   def finishClauses(facts: Facts): Selection = {
     check()
-    confirm(facts)
     val clauses=page.route match { case ClauseRoute.Clauses(cs) => cs; case _ => mismatch() }
     val words=facts.words.groupBy(_.source); val candidates=facts.candidates.groupBy(_.ref.source)
     val fields=shape(clauses.flatMap(c=>predicates(c.filter)),Some(ArchiveSort.LastTimestamp))
-    val heads=statements.comparisons(fields,Some(words.keySet++candidates.keySet)).flatMap { row =>
+    val projected=statements.comparisons(fields,Some(words.keySet++candidates.keySet))
+    confirm(facts)
+    val heads=projected.flatMap { row =>
       val id=row.head.id.toString
       val accepted=words.getOrElse(id,Vector.empty).filter(_=>statements.indexing(row.head.ownerId).allowed).filter { w =>
         if(w.corpus!=ValueCorpus.Heads) mismatch()
