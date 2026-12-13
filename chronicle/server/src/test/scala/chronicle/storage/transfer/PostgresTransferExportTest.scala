@@ -5,11 +5,31 @@ import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as PgFixtures, *}
 import chronicle.storage.files.DiskByteFixture
 import java.nio.file.{Files,Path}
+import scala.concurrent.duration.*
 import Manifest.*
 import PostgresTransferFenceFixture.*
 import StoreMigration.{Notice,Result,Step}
 
 final class PostgresTransferExportTest extends munit.FunSuite {
+  private val InventedRoot = "a caller cannot retire a real Frozen archive with a self-consistent Verified for an invented root"
+  private val Decision = "a dependency rewrite or a winning cancellation between rescan and decision cannot retire"
+  private val ClosureFault = "the search closure refuses a surplus native position before touching a pristine target"
+  private val VerifiedResume = "reopened PostgreSQL bytes and standalone life reach Verified; only the real re-sealed retirement completes"
+  // Q619, seconds. Owned PostgreSQL runs at starting loads 28.06 and 28.33,
+  // respectively (JUnit; the second run also timed each body through its successful return).
+  //                     28.06    28.33 (body)       3x largest completion rounded up to 15s
+  // InventedRoot        11.343   10.975 (10.955)     45s
+  // Decision            26.170   22.345 (22.343)     90s
+  // ClosureFault        12.562   12.017 (12.015)     45s
+  // VerifiedResume      82.438*  85.668* (85.664)   270s  (* default 30s timeout)
+  private val limits = Map(InventedRoot -> 45.seconds,Decision -> 90.seconds,ClosureFault -> 45.seconds,VerifiedResume -> 270.seconds)
+  @volatile private var running = Option.empty[String]
+  override def munitTimeout: Duration = running.flatMap(limits.get).getOrElse(super.munitTimeout)
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("bound of the running export case",t => t.withBody { () =>
+      running = Some(t.name); try t.body() finally running = None
+    })
+
   private val wide = Bounds.Production
   private val one = Bounds(1,wide.bytes)
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
@@ -31,7 +51,7 @@ final class PostgresTransferExportTest extends munit.FunSuite {
   private def rows(v: ExportView, kind: Kind, after: Option[Cursor]): IO[Vector[Record]] =
     v.page(kind,after).flatMap(p => p.next.fold(IO.pure(p.records))(c => rows(v,kind,Some(c)).map(p.records ++ _)))
 
-  test("a caller cannot retire a real Frozen archive with a self-consistent Verified for an invented root") {
+  test(InventedRoot) {
     owned { f => DiskByteFixture.fresh { base =>
       f.db.initialize(); val src = source(f,current(f.db),base)
       val frozen = run(src.freeze(request()))
@@ -65,7 +85,7 @@ final class PostgresTransferExportTest extends munit.FunSuite {
     }
   }
 
-  test("a dependency rewrite or a winning cancellation between rescan and decision cannot retire") {
+  test(Decision) {
     owned { f => DiskByteFixture.fresh { base =>
       import scala.util.Using
       f.db.initialize()
@@ -91,7 +111,7 @@ final class PostgresTransferExportTest extends munit.FunSuite {
     }}
   }
 
-  test("the search closure refuses a surplus native position before touching a pristine target") {
+  test(ClosureFault) {
     import ponygirls.retrieval.postgres.ManifestTransferSearch as Library
     owned { f => DiskByteFixture.fresh { base =>
       f.db.initialize(); val (published,_) = PublicationPiecesContract.publishOne(new PostgresArchive(f.db,f.config),f.config,List(0.125,-0.5,0.875))
@@ -112,7 +132,7 @@ final class PostgresTransferExportTest extends munit.FunSuite {
     }}
   }
 
-  test("reopened PostgreSQL bytes and standalone life reach Verified; only the real re-sealed retirement completes") {
+  test(VerifiedResume) {
     owned { f => DiskByteFixture.fresh { base =>
       f.db.initialize()
       val archive = new PostgresArchive(f.db,f.config) {
