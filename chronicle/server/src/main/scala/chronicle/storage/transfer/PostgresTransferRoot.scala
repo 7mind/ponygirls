@@ -12,9 +12,10 @@ import java.util.HexFormat
 /** Offline authority, not a way to select Files or to adopt a root. Both exporters borrow from
   * this invocation; neither opens another channel for the service lock. */
 private[chronicle] final class PostgresTransferRoot private (location: Location, selected: RootBinding, db: Database,
-  fence: PostgresTransferFence, target: PostgresTransferRoot.Target, local: IOLocal[Option[PostgresTransferPreparation.RootBorrow]])
+  bindings: PostgresTransferFence.Bindings, target: PostgresTransferRoot.Target, local: IOLocal[Option[PostgresTransferPreparation.RootBorrow]])
     extends StoreRootTransfer {
   import PostgresTransferRoot.*
+  private val fence = new PostgresTransferFence(db,bindings)
 
   /** The command supplies this borrow to the checked source and target export views. */
   def borrowing[A](use: PostgresTransferPreparation.RootBorrow => IO[A]): IO[A] = local.get.flatMap {
@@ -25,7 +26,7 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
   def exclusively[A](request: FreezeRequest)(work: RootTransferView => IO[A]): IO[A] = {
     def observed: IO[(SourceStanding,Option[Sha256])] = fence.rootStanding.flatMap { (s,receipt) =>
       target.standing(request.id).map { t =>
-        def frozen(f: Frozen): Boolean = f.request == request && f.header.archive == selected.archive
+        def frozen(f: Frozen): Boolean = f.request == request && f.header.archive == selected.archive && bindings.matches(f.header)
         def attached(f: Frozen,cancelling: Boolean): Boolean = t match {
           case TargetStanding.Empty(i) => i.requireEmpty(); i.head.target == request.successor
           case TargetStanding.Reserved(r,_) => r.frozen == f
@@ -129,7 +130,7 @@ private[chronicle] object PostgresTransferRoot {
   }
   def offline(location: Location, selected: RootBinding, db: Database, bindings: PostgresTransferFence.Bindings,
     target: Target): IO[PostgresTransferRoot] = ensure(bindings.placement == Placement.Files(selected)) *>
-    IOLocal(Option.empty[PostgresTransferPreparation.RootBorrow]).map(new PostgresTransferRoot(location,selected,db,new PostgresTransferFence(db,bindings),target,_))
+    IOLocal(Option.empty[PostgresTransferPreparation.RootBorrow]).map(new PostgresTransferRoot(location,selected,db,bindings,target,_))
 
   private def reject(): Nothing = throw TransferFailure(Refusal.RootAuthority)
   private def requireAuthority(ok: Boolean): Unit = if (!ok) reject()
@@ -187,10 +188,14 @@ private[chronicle] object PostgresTransferRoot {
       def table(name: String) = "\"" + schema.replace("\"","\"\"") + "\"." + name
       val ids = entries.map(_.id.hex).distinct
       val args = ids.map(_ => "pg_catalog.decode(?,'hex')").mkString(",")
+      // A takeover changes the tail's writer, not the generation which named an accepted
+      // object. Consult the permanent generation entry for that object, not today's tail token.
       val rows = Sql.rows(c,s"""SELECT pg_catalog.encode(o.object_id,'hex'),o.tail IS NULL FROM ONLY ${table("ch_file_objects")} o
-        LEFT JOIN ONLY ${table("ch_file_tails")} t ON o.tail=t.tail AND o.generation=t.generation
+        LEFT JOIN ONLY ${table("ch_file_tails")} t ON o.tail=t.tail
         LEFT JOIN ONLY ${table("ch_file_sources")} s ON t.source=s.source
-        WHERE o.object_id IN ($args) AND NOT o.erased AND
+        LEFT JOIN ONLY ${table("ch_file_generations")} g ON g.source=t.source AND g.scope=t.scope AND g.owner_id=t.owner_id
+          AND g.file_index=t.file_index AND g.generation=o.generation
+        WHERE o.object_id IN ($args) AND NOT o.erased AND (o.tail IS NULL OR g.shard=pg_catalog.get_byte(o.object_id,0)) AND
         (CASE WHEN o.tail IS NULL THEN o.reservation_binding ELSE s.binding END)=pg_catalog.decode(?,'hex')""",(ids :+ binding)*) { row =>
         row.getString(1) -> row.getBoolean(2)
       }
