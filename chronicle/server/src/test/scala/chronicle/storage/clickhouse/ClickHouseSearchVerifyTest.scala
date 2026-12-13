@@ -234,6 +234,52 @@ final class ClickHouseSearchVerifyTest extends munit.FunSuite with ClickHouseCon
     }
   }
 
+  test("plain verification refuses a native count that disagrees with a matching Manifest and receipt") {
+    measured("plain native count") { f =>
+      val w = new World(f)
+      val key = w.publish(1)
+      val pin = w.install(key)
+      val original = w.receipt(key).get
+      w.storage.writing { view =>
+        val gen = GenRow.value(view.get(Gen.name, Gen.key(key.session, key.candidate)).get)
+        view.put(GenRow.row(gen.copy(pieces = 2)))
+      }
+      assertEquals(w.witness(key)._1.count, 2)
+      val installed = w.units.read((_, index, _) => index.manifestRecords(None, 1).head)
+      assertEquals((installed.head.pin, installed.chunkCount), (pin, original.binding.count))
+      assertEquals(w.receipt(key), Some(original))
+      incomplete(w.report(sample = false)) match {
+        case error: DomainError => assertEquals(error.code, "search-verify-unproved")
+        case other => fail(s"wrong refusal type: ${other.getClass.getName}")
+      }
+    }
+  }
+
+  test("a terminal omission can await a switch, but an impossible omission receipt is incomplete") {
+    measured("omission receipt lifecycle") { f =>
+      val w = new World(f)
+      val key = w.publish(1)
+      val (_, binding) = w.witness(key)
+      val omission = pending(key, 1, binding).notIndexable(Reason.Count)
+      w.units.writeJoined((archive, _, _, _) => ClickHousePiecesJournal.write(archive).record(omission, None))
+      assertEquals(w.receipt(key), Some(omission))
+      val beforeSwitch = w.report(sample = true)
+      findings(beforeSwitch)
+      assertEquals(beforeSwitch.count("not-indexable-count"), 1L)
+      w.units.writeJoined { (archive, _, index, _) =>
+        ClickHousePiecesJournal.write(archive).switched(omission, Receipt.NotIndexed(None, index.incarnation(key.session.toString)))
+      }
+      findings(w.report(sample = true))
+      val bad = w.receipt(key).get.copy(receipt = Some(Receipt.NotIndexed(None, Incarnation(-1L, false))))
+      w.storage.writing(_.put(ClickHousePiecesJournalRows.row(bad)))
+      assertEquals(w.receipt(key), Some(bad))
+      incomplete(w.report(sample = true)) match {
+        case error: DomainError => assertEquals(error.code, "search-verify-unproved")
+        case other => fail(s"wrong refusal type: ${other.getClass.getName}")
+      }
+    }
+  }
+
   test("a missing native version witness under an unchanged source pointer is incomplete, not movement") {
     measured("unproved native publication") { f =>
       val w = new World(f)
