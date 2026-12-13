@@ -64,7 +64,9 @@ final class StoreFaults extends UnitSeam {
   }
   def unit[A](unit: String, work: ponygirls.clickhouse.WriteView => A): ponygirls.clickhouse.WriteView => A = view => {
     val counted = new CountingView(view)
-    val result = work(counted)
+    // A claim reads the job queue through the live-source guard, which knows the store's own view only
+    // (LiveSources.capture): its work gets that view itself. A claim's effect is read from its result below.
+    val result = work(if (unit == Units.Claim) view else counted)
     val took = result match { case claimed: Option[?] if unit == Units.Claim => claimed.nonEmpty; case _ => counted.changes > 0 }
     if (took) taken(unit).foreach(fault => if (fault.effect == FaultEffect.Refused) throw failure(fault) else { lost.add(unit -> fault); () })
     result
