@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.unsafe.implicits.global
-import chronicle.{ArchiveDeclaration, Claim, OwnerUnit, PiecesCollection, PiecesFill, StorageFailure, StorageFailureClass}
+import chronicle.{ArchiveDeclaration, Claim, OwnerUnit, PiecesCollection, PiecesFill, StorageFailure, StorageFailureClass, UploadHooks}
 import chronicle.PiecesPreparationJournal.{Key, Origin, claimed}
 import chronicle.api.{MutationReceipt, Result}
 import io.circe.Json
