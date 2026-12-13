@@ -20,6 +20,11 @@
 # the bound is the guard against a lane that never ends, and the suites alone come near an hour once the account legs
 # run (11 December, host load 100 to 150, six groups: 8,843 s of suites beside the serial one, 2,506 s in the fullest
 # of the five side-by-side groups, then the serial suite's 958 to 1,283 s). Groups are filled by name, not by time.
+# Ten groups since 13 December (six before): the lane had grown from 114 to about 150 suites. With six groups it took
+# 78 minutes at 114 suites (12,262 s of suites beside the serial one, 1,119 s for the serial suite), and the first 51
+# suites of the larger lane ran 1.3 times slower beside the other checks of a verification: about 125 minutes were
+# to be expected against lane_seconds. Nine side-by-side groups bring the fullest group back to under an hour; the
+# bound is unchanged.
 #
 # A server is one run of the fixture (nix/tests/with-owned-clickhouse.py): it starts the server, gives it to one command
 # and removes it when that command has ended, after it has stopped whatever the command left running. This script
@@ -87,7 +92,7 @@ usage='Usage: chronicle/scripts/test-clickhouse.sh [--docker]'
 owner=()
 if (( $# == 1 )) && [[ $1 == --docker ]]; then owner=(--docker); elif (( $# != 0 )); then echo "$usage" >&2; exit 2; fi
 if (( ${#owner[@]} == 0 )); then : "${CLICKHOUSE_BIN:?use the pinned shell (nix develop .#chronicle), or pass --docker}"; fi
-max_groups=6
+max_groups=10
 lane_seconds=7200
 if [[ -v CHRONICLE_CLICKHOUSE_TEST_GROUPS ]]; then
   groups=$CHRONICLE_CLICKHOUSE_TEST_GROUPS
