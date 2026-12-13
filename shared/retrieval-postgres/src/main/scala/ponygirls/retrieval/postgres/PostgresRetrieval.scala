@@ -467,35 +467,52 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       RetrievalChecks(one(c,"SELECT digest=? FROM pony_retrieval_accepted WHERE namespace=? AND job_id=? AND ordinal=?",hash,ns,claim.jobId,firstOrdinal+i)(_.getBoolean(1)).contains(true),"conflict","accepted embedding batch changed")
     }
   }
+  // This identity probe does not take a source lock or use the lexical guard (which inspects chunks).
+  private def completedClaim(c: Connection,claim: WorkClaim,id: String): Boolean =
+    one(c,"""SELECT 1 FROM pony_retrieval_jobs WHERE namespace=? AND id=? AND source_id=? AND epoch=? AND profile=?
+      AND fence=? AND run_id=? AND state='Complete'""",ns,claim.jobId,id,claim.epoch,claim.profile,claim.fence,claim.run)(_ => true).contains(true)
   def publish(c: Connection,claim: WorkClaim): String = {
     if(isManifest) requireCurrent(c,claim)
     transaction(c)
     val id=sourceKey(claim.sourceId)
-    // This probe cannot lock the source or consult the lexical guard (which inspects chunks). After
-    // choosing replay, recheck under the usual authority locks, and never fall through to fencing.
-    val completed=one(c,"""SELECT 1 FROM pony_retrieval_jobs WHERE namespace=? AND id=? AND source_id=? AND epoch=? AND profile=?
-      AND fence=? AND run_id=? AND state='Complete'""",ns,claim.jobId,id,claim.epoch,claim.profile,claim.fence,claim.run)(_ => true).contains(true)
-    if(completed) replay(c,claim,id)
-    else DirectAnnMutation.fenced(c,ns) { links =>
-      requireCurrent(c,claim)
-      val p=profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
-      RetrievalChecks(one(c,"SELECT count(*) FROM pony_retrieval_accepted WHERE namespace=? AND job_id=?",ns,claim.jobId)(_.getInt(1)).contains(claim.chunks.size),"incomplete-generation","cannot publish partial retrieval generation")
-      val savepoint=c.setSavepoint()
-      try {
-        val generation=UUID.randomUUID().toString
-        if(controlsIndexing) materializeParked(c,id)
-        exec(c,"""INSERT INTO pony_retrieval_generations(namespace,id,source_id,version,profile,space,policy,owner_keys)
-          SELECT namespace,?,id,version,?,?,?,owner_keys FROM pony_retrieval_sources WHERE namespace=? AND id=?""",generation,p.id,p.space.id,bytes(p.policy),ns,id)
-        links.replace(id,DirectAnnMutation.Fresh(claim.jobId,p,generation,claim.chunks.size))
-        // Recheck deadline after potentially large insert. Roll back even if caller catches the error.
-        RetrievalChecks(current(c,claim),"stale-claim","retrieval claim expired during publication")
-        exec(c,"UPDATE pony_retrieval_sources SET published=? WHERE namespace=? AND id=?",generation,ns,id)
-        exec(c,"UPDATE pony_retrieval_jobs SET state='Complete',lease_until=NULL WHERE namespace=? AND id=?",ns,claim.jobId)
-        c.releaseSavepoint(savepoint)
-        generation
-      } catch {
-        case scala.util.control.NonFatal(error) => c.rollback(savepoint); c.releaseSavepoint(savepoint); throw error
+    if(completedClaim(c,claim,id)) replay(c,claim,id)
+    else {
+      val beforeFence=c.setSavepoint()
+      val published=DirectAnnMutation.fenced(c,ns) { links =>
+        if(completedClaim(c,claim,id)) None
+        else {
+          c.releaseSavepoint(beforeFence)
+          Some(publishFresh(c,claim,id,links))
+        }
       }
+      published.getOrElse {
+        // The identical job completed while acquisition waited. Discard only the speculative update,
+        // after closing the link-changing scope and before replay takes any authority locks.
+        c.rollback(beforeFence)
+        c.releaseSavepoint(beforeFence)
+        replay(c,claim,id)
+      }
+    }
+  }
+  private def publishFresh(c: Connection,claim: WorkClaim,id: String,links: DirectAnnMutation.Links): String = {
+    requireCurrent(c,claim)
+    val p=profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
+    RetrievalChecks(one(c,"SELECT count(*) FROM pony_retrieval_accepted WHERE namespace=? AND job_id=?",ns,claim.jobId)(_.getInt(1)).contains(claim.chunks.size),"incomplete-generation","cannot publish partial retrieval generation")
+    val savepoint=c.setSavepoint()
+    try {
+      val generation=UUID.randomUUID().toString
+      if(controlsIndexing) materializeParked(c,id)
+      exec(c,"""INSERT INTO pony_retrieval_generations(namespace,id,source_id,version,profile,space,policy,owner_keys)
+        SELECT namespace,?,id,version,?,?,?,owner_keys FROM pony_retrieval_sources WHERE namespace=? AND id=?""",generation,p.id,p.space.id,bytes(p.policy),ns,id)
+      links.replace(id,DirectAnnMutation.Fresh(claim.jobId,p,generation,claim.chunks.size))
+      // Recheck deadline after potentially large insert. Roll back even if caller catches the error.
+      RetrievalChecks(current(c,claim),"stale-claim","retrieval claim expired during publication")
+      exec(c,"UPDATE pony_retrieval_sources SET published=? WHERE namespace=? AND id=?",generation,ns,id)
+      exec(c,"UPDATE pony_retrieval_jobs SET state='Complete',lease_until=NULL WHERE namespace=? AND id=?",ns,claim.jobId)
+      c.releaseSavepoint(savepoint)
+      generation
+    } catch {
+      case scala.util.control.NonFatal(error) => c.rollback(savepoint); c.releaseSavepoint(savepoint); throw error
     }
   }
   private def replay(c: Connection,claim: WorkClaim,id: String): String = {

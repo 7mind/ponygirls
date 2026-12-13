@@ -52,6 +52,15 @@ final class DirectAnnPublicationTest extends munit.FunSuite {
   private def physical(s: Store)=s.tx(c => snapshot(c,"chunks","mf_ann_entries"))
   private def parents(s: Store): List[Long]=s.tx(c => rows(c,s"SELECT $EntryId FROM pony_retrieval_chunks ORDER BY ordinal")(_.getLong(1)))
   private def fenceVersion(c: Connection)=one(c,s"SELECT xmin::text,ctid::text FROM ${DirectAnnMutation.FenceTable} WHERE namespace=?",ns)(r => r.getString(1)->r.getString(2))
+  private def replayWithoutDml(s: Store,index: PostgresRetrieval,job: WorkClaim): String=s.tx { c =>
+    exec(c,"CREATE FUNCTION pg_temp.reject_replay_dml() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='replay attempted DML'; END $$")
+    RetrievalTables.tables.toList.sorted.foreach { table =>
+      exec(c,s"CREATE TRIGGER reject_replay_dml BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON $table FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.reject_replay_dml()")
+    }
+    val generation=index.publish(c,job)
+    c.rollback()
+    generation
+  }
   private def stale(run: => Any): Unit=assertEquals(intercept[RetrievalError](run).code,"stale-claim")
 
   test("Exact publication owns ordinal links, replays without a fence write, and replaces held bytes after opt-in") {
@@ -74,7 +83,7 @@ final class DirectAnnPublicationTest extends munit.FunSuite {
       verify(old,generation,first)
       val before=state(s); val linked=physical(s); val prior=parents(s); val fence=s.tx(fenceVersion)
       assert(fence.nonEmpty)
-      assertEquals(s.tx(c => index.publish(c,first)),generation)
+      assertEquals(replayWithoutDml(s,index,first),generation)
       assertEquals((state(s),s.tx(fenceVersion)),(before,fence))
       choice(s,IndexingChoice.Disable)
       stale(s.tx(c => index.publish(c,first)))
@@ -172,6 +181,26 @@ final class DirectAnnPublicationTest extends munit.FunSuite {
         assertEquals(state(s),before); assertEquals(pin(s,index),generation)
         assertEquals(s.tx(c => one(c,"SELECT 1 FROM pony_retrieval_enabled_accounts WHERE namespace=? AND account=?",ns,bytes("caller-prefix"))(_.getInt(1))),Some(1))
       } }
+    }
+  }
+
+  test("an identical claim completing while a duplicate waits returns the committed pin without a new row version") {
+    fixture { (s,index) =>
+      val job=stage(s,index,old)
+      val (expected,heldFence,actual)=open(s) { holder => open(s) { waiter =>
+        val hp=pid(holder); val wp=pid(waiter)
+        val generation=index.publish(holder,job); val fence=fenceVersion(holder)
+        val task=start {
+          val result=try Right(index.publish(waiter,job)) catch { case e: RetrievalError => Left(e.code) }
+          waiter.commit()
+          result
+        }
+        try blocked(s,task,hp,wp) finally holder.commit()
+        (generation,fence,result(task))
+      } }
+      assertEquals(actual,Right(expected))
+      assertEquals(s.tx(fenceVersion),heldFence)
+      assertEquals(pin(s,index),expected)
     }
   }
 
