@@ -4,6 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import chronicle.{Config, NativeStoreSettings}
 import chronicle.plugins.StoreLaunch
+import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.clickhouse.{ClickHouseFailure, Collected, CollectionInterrupted, CollectionNotPermitted}
 import ponygirls.runtime.StartFailure
 import scala.concurrent.duration.FiniteDuration
@@ -19,6 +20,7 @@ private[chronicle] object ClickHouseCollectionControl {
     case WrongStore extends Reason("config", "collect-store requires ClickHouse")
     case Arguments extends Reason("invalid", "collect-store takes no arguments")
     case Busy extends Reason("collection-busy", "the archive is owned by a serving or transfer process")
+    case AlreadyScheduled extends Reason("collection-already-scheduled", "this owning handle already has a collection schedule")
     case GuardLost extends Reason("collection-guard-lost", "the pass lost its collection guard")
     case Incomplete extends Reason("collection-incomplete", "the pass did not finish and settle every deletion")
   }
@@ -34,7 +36,12 @@ private[chronicle] object ClickHouseCollectionControl {
 
   /** Construct only inside a resource holding the native database (and confirmed root for filesystem placement).
     * The serving plugin scopes the scheduler *inside* that resource, before releasing the owning handle. */
-  final class Owner(val inventory: ClickHouseCollectionInventory, val pass: GuardedPass)
+  final class Owner(val inventory: ClickHouseCollectionInventory, val pass: GuardedPass) {
+    // Local scheduling only. Construct one Owner per owning handle; this gives no database authority.
+    private val scheduled = new AtomicBoolean(false)
+    private[ClickHouseCollectionControl] def schedule: Resource[IO, Unit] =
+      Resource.make(IO { if (!scheduled.compareAndSet(false, true)) throw Refused(Reason.AlreadyScheduled) })(_ => IO(scheduled.set(false)))
+  }
 
   trait Offline {
     /** Try exclusive authority for this database, shared with serve, writable standby and transfer. Never start or
@@ -67,13 +74,19 @@ private[chronicle] object ClickHouseCollectionControl {
 
   private[clickhouse] def serving(owner: Option[Owner], delay: FiniteDuration => IO[Unit], log: String => IO[Unit]): Resource[IO, Unit] =
     Resource.eval(IO.fromOption(owner)(Refused(Reason.Unavailable))).flatMap { current =>
-      val turn = IO.defer(delay(ClickHouseStorage.collectionInterval)) *> once(current).attempt.flatMap {
-        case Right(report) =>
-          val code = resultReason(report).fold("ok")(_.code)
-          log(s"Chronicle physical collection code=$code ${summary(report)}")
-        case Left(error) => log(StartFailure.line("chronicle", CommandName, StartFailure.classify(error, known), None))
+      val turn = IO.defer(delay(ClickHouseStorage.collectionInterval)) *> once(current).attempt.flatMap { answer =>
+        // A sink failure is neither a pass result nor a reason to run the same turn again.
+        IO.defer {
+          val line = answer match {
+            case Right(report) =>
+              val code = resultReason(report).fold("ok")(_.code)
+              s"Chronicle physical collection code=$code ${summary(report)}"
+            case Left(error) => StartFailure.line("chronicle", CommandName, StartFailure.classify(error, known), None)
+          }
+          log(line)
+        }.attempt.void
       }
-      Resource.make(turn.foreverM.start)(_.cancel).void
+      current.schedule *> Resource.make(turn.foreverM.start)(_.cancel).void
     }
 
   // Once the capability starts, keep its owning resource through the answer. Inventory and the acknowledgment

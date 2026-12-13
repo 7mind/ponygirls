@@ -74,7 +74,7 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
   test("dark strict command runs one non-deleting simulated pass and does not acknowledge simulated loss or incompleteness") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
     prepare(fixture, engine).ingest("a", Fixtures.snapshot())
-    val before = (head(fixture), floor(fixture), messages(fixture))
+    val before = (head(fixture), control(fixture), messages(fixture))
     val runs = new AtomicInteger
     val opened = new AtomicInteger
     val probes = new AtomicInteger
@@ -104,18 +104,18 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
     assertEquals(partialSummary, Nil)
     assertEquals(runs.get, 3)
     assertEquals(probes.get, 3)
-    assertEquals((head(fixture), floor(fixture), messages(fixture)), before)
+    assertEquals((head(fixture), control(fixture), messages(fixture)), before)
   }}
 
   test("dark strict command with no non-deleting capability refuses before probing a prepared graph") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
     prepare(fixture, engine).ingest("a", Fixtures.snapshot())
-    val before = (head(fixture), floor(fixture), messages(fixture))
+    val before = (head(fixture), control(fixture), messages(fixture))
     val probes = new AtomicInteger
     val error = strict(fixture, None, None, probes, request, _ => fail("reported success")).swap.toOption.get
     refused(error, Reason.Unavailable.code)
     assertEquals(probes.get, 0)
-    assertEquals((head(fixture), floor(fixture), messages(fixture)), before)
+    assertEquals((head(fixture), control(fixture), messages(fixture)), before)
     assertEquals(intercept[Refused](serving(None, _ => IO.unit).use(_ => IO.unit).unsafeRunSync()).reason, Reason.Unavailable)
   }}
 
@@ -132,11 +132,11 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
   test("dark strict command refuses simulated serving ownership, a reserved target and a wrong placement without a non-deleting pass") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
     prepare(fixture, engine).ingest("a", Fixtures.snapshot())
-    val before = (head(fixture), floor(fixture), messages(fixture))
+    val before = (head(fixture), control(fixture), messages(fixture))
     val busy = offline(Resource.eval(IO.raiseError[Owner](Refused(Reason.Busy)))) // simulated authority conflict
     val probes = new AtomicInteger
     refused(strict(fixture, Some(busy), None, probes, request, _ => fail("reported success")).swap.toOption.get, Reason.Busy.code)
-    assertEquals((head(fixture), floor(fixture), messages(fixture)), before)
+    assertEquals((head(fixture), control(fixture), messages(fixture)), before)
     val root = Files.createTempDirectory("chronicle-collection-placement-")
     val sentinel = root.resolve("sentinel")
     try {
@@ -148,15 +148,15 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
       assertEquals(Files.readString(sentinel), "directory owner bytes")
       val listed = Files.list(root)
       try assertEquals(listed.toArray.toList, List(sentinel)) finally listed.close()
-      assertEquals((head(fixture), floor(fixture), messages(fixture)), before)
+      assertEquals((head(fixture), control(fixture), messages(fixture)), before)
     } finally { Files.deleteIfExists(sentinel); Files.delete(root) }
     val r = reservation(fixture)
     engine.write(_.put(ClickHouseTransferRows.state(r, serving = false))).unsafeRunSync()
-    val reserved = (head(fixture), floor(fixture), messages(fixture))
+    val reserved = (head(fixture), control(fixture), messages(fixture))
     val held = new Owner(inventory(fixture, engine, Placement.Store), capability(_ => IO(fail("reserved pass"))))
     refused(strict(fixture, Some(offline(Resource.pure(held))), None, probes, request, _ => fail("reported success")).swap.toOption.get,
       ClickHouseCollectionInventory.Reason.TransferReserved.code)
-    assertEquals((head(fixture), floor(fixture), messages(fixture)), reserved)
+    assertEquals((head(fixture), control(fixture), messages(fixture)), reserved)
   }}
 
   test("a missing required Manifest binding never reaches the non-deleting strict capability") { ClickHouseFixture { fixture =>
@@ -166,14 +166,42 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
     pieces.migrate(engine).unsafeRunSync()
     val beforeHeads = head(fixture)
     heads.migrate(engine).unsafeRunSync()
-    val rule = fixture.db.rows(s"SELECT key FROM control WHERE kind = '$ruleKind' AND seq > $beforeHeads").map(_.text("key")).head
-    engine.write(_.delete(ruleKind, rule)).unsafeRunSync()
-    val before = (head(fixture), floor(fixture), messages(fixture))
+    // Manifest migration writes one lexical binding with a body; the engine's header has none.
+    val Vector(rule) = fixture.db.rows(s"SELECT kind, key FROM control WHERE seq > $beforeHeads AND body != ''"): @unchecked
+    engine.write(_.delete(rule.text("kind"), rule.text("key"))).unsafeRunSync()
+    val before = (head(fixture), control(fixture), messages(fixture))
     val owner = new Owner(inventory(fixture, engine, Placement.Store), capability(_ => IO(fail("partial Manifest inventory"))))
     refused(strict(fixture, Some(offline(Resource.pure(owner))), None, new AtomicInteger, request, _ => fail("reported success")).swap.toOption.get,
       ClickHouseCollectionInventory.Reason.ManifestBinding.code)
-    assertEquals((head(fixture), floor(fixture), messages(fixture)), before)
+    assertEquals((head(fixture), control(fixture), messages(fixture)), before)
   }}
+
+  test("a filesystem file still named after loss of its root row refuses non-deleting strict collection as Store") {
+    ClickHouseFilesystemAdapter.withDisk { (fixture, root) =>
+      scala.util.Using.resource(ClickHouseFilesystemAdapter.diskSelection(root)) { selection =>
+        val engine = fixture.engine()
+        val storage = ClickHouseFilesystemAdapter.open(engine, fixture.limits, config, selection, UnitSeam.none)
+        engine.createTables(pieces.tables ++ heads.tables).unsafeRunSync()
+        engine.write { view => pieces.migrate(view, None); heads.migrate(view, None); () }.unsafeRunSync()
+        val input = Fixtures.snapshot()
+        val source = storage.ingest("a", input).sessionId
+        val binding = storage.filePlacement.get.binding
+        val fileKind = ChronicleKinds.FileObject
+        val files = engine.read(_.range(fileKind.page()(None, 1))).unsafeRunSync()
+        assertEquals(ClickHouseFileRows.entry(binding, files.head).disposition, ClickHouseFileRows.Disposition.Named)
+        assertEquals(storage.rawStore(64).raw("a", source, None).files, input.files)
+        engine.write(_.delete(ChronicleKinds.FileRoot.name, ClickHouseFileRows.RootKey)).unsafeRunSync()
+        val before = (control(fixture), messages(fixture))
+        val owner = new Owner(inventory(fixture, engine, Placement.Store), capability(snapshot => IO.pure(simulated(snapshot, false, Nil))))
+        val result = strict(fixture, Some(offline(Resource.pure(owner))), None, new AtomicInteger, request, _ => ())
+        assertEquals((control(fixture), messages(fixture)), before)
+        result match {
+          case Left(error) => refused(error, ClickHouseCollectionInventory.Reason.PlacementMismatch.code)
+          case Right(answer) => fail(s"expected wrong-placement refusal, got $answer")
+        }
+      }
+    }
+  }
 
   private final class Pace(waiting: Queue[IO, Deferred[IO, Unit]]) {
     def delay(interval: FiniteDuration): IO[Unit] = Deferred[IO, Unit].flatMap(gate => waiting.offer(gate) *> gate.get)
@@ -217,6 +245,68 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
       }
     } yield ()).unsafeRunSync()
   }}
+
+  test("one owner refuses a second non-deleting schedule while its first turn is held") { ClickHouseFixture { fixture =>
+    val engine = fixture.engine()
+    prepare(fixture, engine)
+    (for {
+      clock <- pace
+      entered <- Deferred[IO, Unit]
+      resolve <- Deferred[IO, Unit]
+      owner = new Owner(inventory(fixture, engine, Placement.Store), capability(snapshot =>
+        entered.complete(()) *> resolve.get.as(simulated(snapshot, false, Nil))))
+      scope = serving(Some(owner), clock.delay, _ => IO.unit)
+      _ <- scope.use { _ =>
+        (for {
+          tick <- clock.atDelay
+          _ <- tick.complete(()) *> entered.get
+          duplicate <- scope.use(_ => IO.unit).attempt
+          _ <- IO(duplicate match {
+            case Left(Refused(reason)) => assertEquals(reason, Reason.AlreadyScheduled)
+            case other => fail(s"expected duplicate schedule refusal, got $other")
+          })
+        } yield ()).guarantee(resolve.complete(()).void)
+      }
+      _ <- scope.use(_ => IO.unit)
+    } yield ()).unsafeRunSync()
+  }}
+
+  test("a failing log sink does not retry the non-deleting pass or stop its next interval") {
+    Resource.make(IO.blocking(new ClickHouseFixture))(fixture => IO.blocking(fixture.close())).use { fixture =>
+      for {
+        engine <- IO.blocking { val engine = fixture.engine(); prepare(fixture, engine); engine }
+        clock <- pace
+        events <- Queue.unbounded[IO, String]
+        runs <- Ref.of[IO, Int](0)
+        recorded <- Ref.of[IO, Int](0)
+        owner = new Owner(inventory(fixture, engine, Placement.Store), capability(snapshot => runs.getAndUpdate(_ + 1).flatMap {
+          case 0 => IO.raiseError(new IllegalStateException("simulated pass failure"))
+          case 1 => IO.pure(simulated(snapshot, false, Nil))
+          case _ => IO(fail("unexpected extra turn"))
+        }))
+        log = (line: String) => recorded.getAndUpdate(_ + 1).flatMap {
+          case 0 => events.offer(line) *> IO.raiseError(new IllegalStateException("simulated log failure"))
+          case _ => events.offer(line)
+        }
+        _ <- serving(Some(owner), clock.delay, log).use { _ =>
+          for {
+            first <- clock.atDelay
+            _ <- first.complete(())
+            failed <- events.take
+            _ <- IO(assert(failed.contains("code=internal ")))
+            second <- clock.atDelay
+            prior <- runs.get
+            _ <- IO(assertEquals(prior, 1))
+            _ <- second.complete(())
+            completed <- events.take
+            _ <- IO(assert(completed.contains("code=ok ")))
+            total <- runs.get
+            _ <- IO(assertEquals(total, 2))
+          } yield ()
+        }
+      } yield ()
+    }.unsafeToFuture()
+  }
 
   test("non-deleting turns distinguish simulated lost and incomplete results, and a failure leaves the next interval") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
