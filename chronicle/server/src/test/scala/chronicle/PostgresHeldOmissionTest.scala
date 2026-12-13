@@ -52,4 +52,13 @@ final class PostgresHeldOmissionTest extends HeldOmissionContract(PostgresPieces
     }))
     assert(error eq original); assertEquals(l.read(c.sessionId,None)(_.index.manifestHead(c.sessionId.toString)),Some(installed.head))
   }}
+  test("a proof-only reader cannot veto ordinary omission of a sealed but uninstalled predecessor") { plant { (f,a,c,h) =>
+    val db=a.asInstanceOf[PostgresArchive].db; val id=c.sessionId
+    // This actual proof transaction holds its checkpoint, not the source's publication lock.
+    new PostgresHeldPiecesProof(db).unit(id,false) { v =>
+      require(v.checkpoint().exists(_.cursor.attempt==h.row.seal.attempt))
+      assert(omitted(f,a,c))
+    }
+    assertEquals(f.transitionJob(c.jobId).state,chronicle.api.JobState.Complete)
+  }}
 }
