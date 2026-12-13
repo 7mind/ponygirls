@@ -140,4 +140,81 @@ private[clickhouse] object ClickHouseManifestPayload {
     case error: StorageFailure if error.failureClass == StorageFailureClass.Fault && error.state.contains("stored-row") => mismatch()
   }
   private def decode[A](read: => A): A = try read catch { case scala.util.control.NonFatal(_) => mismatch() }
+
+  // The Archive groups exact evidence requests before any of their bodies. One row per requested
+  // identity is still required: two rows are enough to disprove an address, never to answer it.
+  private def complete[K, V](rows: Vector[(K, V)], keys: Set[K]): Map[K, V] = {
+    val got = rows.toMap
+    requireProof(got.size == rows.size && got.keySet == keys)
+    got
+  }
+  private def packed(values: Iterable[Json]): Parameter = Parameter.Text(Json.fromValues(values).noSpaces)
+  private def numbered(slots: Iterable[Int]): String = slots.mkString("[", ",", "]")
+
+  final case class RevisionKey(source: UUID, revision: Int) {
+    def key: String = RevRow.key(source, revision)
+  }
+  def revisions(work: Work, keys: Vector[RevisionKey]): Map[String, String] = {
+    val names = keys.map(_.key).distinct
+    val q = SnapshotQuery("SELECT key, JSONExtractString(body,'binding') AS binding, n2 AS cost, length(body) AS bytes " +
+      "FROM revisions WHERE has(JSONExtract({keys:String},'Array(String)'), key)",
+      List(SnapshotTable.under("revisions", Rev.name, names.toList)), List("keys" -> packed(names.map(Json.fromString))))
+    complete(work.read(q) { r => requireProof(r.whole("cost") > 0L); r.text("key") -> r.text("binding") }, names.toSet)
+  }
+
+  def slots(view: ReadView, work: Work, source: StoredSource, gen: StoredGeneration, refs: Vector[ManifestSearch.Ref]): Map[Int, Slot] = {
+    val asked = refs.map(_.slot).toSet
+    requireProof(refs.size == asked.size && asked.nonEmpty && asked.size <= SnapshotTable.MaxPrefixes)
+    val covered = Covers.replace("{slot:Int64}", "request.slot")
+    val origins = gen.version.fold(refs.map(_.slot -> gen.id).toMap) { version =>
+      val q = SnapshotQuery(s"SELECT request.slot AS wanted, key,s1,n1,n2,a1 FROM segments CROSS JOIN " +
+        s"(SELECT arrayJoin(CAST(${numbered(asked)},'Array(Int64)')) AS slot) request WHERE n1 <= {version:Int64} " +
+        s"AND n2 > {version:Int64} AND $covered LIMIT 2 BY wanted",
+        List(SnapshotTable("segments", LSeg.name, LSeg.prefix(gen.lineage, Lane.sql))), List("version" -> Parameter.Whole(version.toLong)))
+      complete(work.read(q) { r =>
+        val segment = decode(LSegRow.value(Row(LSeg.name, r.text("key"), "", Columns.empty.copy(s1 = r.text("s1"), n1 = r.whole("n1"), n2 = r.whole("n2"), a1 = r.texts("a1")))))
+        requireProof(segment.lineage == gen.lineage && segment.kind == Lane && segment.lo._1 == 0 &&
+          (segment.hi == Points.Open || segment.hi._1 == 0) && (version != 0 || segment.origin == gen.id))
+        r.whole("wanted").toInt -> segment.origin
+      }, asked)
+    }
+    origins.toVector.filter(_._2 != gen.id).groupMap(_._2)(_._1).foreach { (from, slots) =>
+      val ancestor = evidence(CohortRetirement.generation(view, gen.source, from)).getOrElse(mismatch())
+      requireProof(ancestor.id == from && ancestor.source == gen.source && ancestor.published && ancestor.lineage == gen.lineage &&
+        ancestor.profile == gen.profile && !ancestor.retired && ancestor.revision <= gen.revision && slots.max < ancestor.pieces &&
+        ancestor.version.exists(v => v >= 0 && gen.version.exists(_ > v)))
+      lineage(view, ancestor)
+    }
+    val prefixes = origins.map((at, id) => at -> BatchRow.of(gen.lineage, Lane, id))
+    val q = SnapshotQuery(s"SELECT request.slot AS wanted, key,body,s1,s2,a1,a2 FROM batches CROSS JOIN " +
+      "(SELECT pair.1 AS slot,pair.2 AS prefix FROM (SELECT arrayJoin(JSONExtract({choices:String},'Array(Tuple(Int64,String))')) AS pair)) request " +
+      s"WHERE startsWith(key,request.prefix) AND $covered LIMIT 2 BY wanted",
+      List(SnapshotTable.under("batches", Batch.name, prefixes.valuesIterator.toList.distinct)),
+      List("choices" -> packed(prefixes.map((at, prefix) => Json.arr(Json.fromInt(at), Json.fromString(prefix))))))
+    val batches = complete(work.read(q) { r =>
+      val at = r.whole("wanted").toInt
+      val row = Row(Batch.name, r.text("key"), r.text("body"), Columns.empty.copy(s1 = r.text("s1"), s2 = r.text("s2"), a1 = r.texts("a1"), a2 = r.texts("a2")))
+      val b = decode(BatchRow.value(row))
+      requireProof(BatchRow.row(b) == row && b.lineage == gen.lineage && b.kind == Lane && b.origin == origins(at) &&
+        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && b.rows == b.hi._2 - b.lo._2 &&
+        ClickHouseTransferSources.stageName(b.stage) && ClickHouseTransferSources.stageName(b.second))
+      at -> b
+    }, asked)
+    val intended = refs.map(r => r.slot -> r.chunk.toString).toMap
+    // Pin each staged read to its proved source and stage; LIMIT BY only bounds contradictory replies.
+    val pieces = SnapshotQuery(s"SELECT ordinal AS wanted, JSONExtractString(value,'id') AS id, JSONExtractString(value,'sessionId') AS session, " +
+      s"toInt64OrNull(cost) AS measured, length(value) AS bytes FROM ${ChronicleTables.Pieces.name} " +
+      "WHERE namespace={owner:String} AND source={source:String} AND (ordinal,stage) IN " +
+      "(SELECT arrayJoin(JSONExtract({choices:String},'Array(Tuple(UInt32,String))'))) AND stage IN (SELECT s1 FROM named_batches) LIMIT 2 BY wanted",
+      List(SnapshotTable.under("named_batches", Batch.name, batches.valuesIterator.map(b => BatchRow.row(b).key).toList.distinct)),
+      List("owner" -> Parameter.Text(source.owner), "source" -> Parameter.Text(source.id.toString),
+        "choices" -> packed(batches.map((at, b) => Json.arr(Json.fromInt(at), Json.fromString(b.stage))))))
+    complete(work.read(pieces) { r =>
+      val at = r.whole("wanted").toInt
+      requireProof(intended.get(at).contains(r.text("id")) && r.text("session") == source.id.toString)
+      val cost = decode(r.whole("measured"))
+      requireProof(cost > 0L)
+      at -> Slot(batches(at), at, cost, r.whole("bytes"))
+    }, asked)
+  }
 }

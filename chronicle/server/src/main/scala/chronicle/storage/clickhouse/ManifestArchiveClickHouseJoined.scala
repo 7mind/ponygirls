@@ -132,8 +132,8 @@ private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHo
             private val fieldsOps = new Fields {
               def browse() = allowance.checked(nativeFields.browse())
               def qualifyingIds(expression: ArchiveExpression) = allowance.checked(nativeFields.qualifyingIds(expression))
-              def finishList(facts: Facts) = allowance.checked(nativeFields.finishList(facts))
-              def finishClauses(facts: Facts) = allowance.checked(nativeFields.finishClauses(facts))
+              def finishList(facts: Facts) = allowance.checked(nativeHydration.proving(nativeFields.finishList(facts)))
+              def finishClauses(facts: Facts) = allowance.checked(nativeHydration.proving(nativeFields.finishClauses(facts)))
             }
             private val hydrationOps = new Hydration {
               def bind(address: Address) = allowance.checked(nativeHydration.bind(address))
