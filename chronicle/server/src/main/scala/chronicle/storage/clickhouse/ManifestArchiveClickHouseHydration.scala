@@ -15,7 +15,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     pieces: RetrievalReads, heads: RetrievalReads, remaining: () => Option[FiniteDuration], budget: ReadBudget,
     fetched: UUID => Unit) extends Hydration {
   import ChronicleKinds.*
-  import ClickHouseManifestPayload.{evidence, one, requireProof}
+  import ClickHouseManifestPayload.{evidence, one, requireProof, RevisionKey, Slot}
   import ManifestArchiveClickHouseHydration.{mismatch, uuid}
   import PiecesPreparationJournal.{Key, Origin, Receipt, State}
 
@@ -49,6 +49,31 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   private val lifetimes = scala.collection.mutable.Map.empty[(ValueCorpus, UUID), Incarnation]
   private val locations = scala.collection.mutable.Map.empty[Address, Located]
   private val reserved = scala.collection.mutable.Map.empty[Bound, Int]
+  private var collecting = false
+  private val revisions = scala.collection.mutable.LinkedHashMap.empty[RevisionKey, String]
+  private val slots = scala.collection.mutable.LinkedHashMap.empty[UUID, Vector[Address]]
+
+  // Fields supply all eligible confirmations before their mixed statement and all addresses of a
+  // returned row before binding that row. Nothing escapes if even a deferred revision proof fails.
+  def proving[A](select: => A): A = {
+    check()
+    require(!collecting)
+    collecting = true
+    try { val result = select; proveRevisions(); result }
+    finally {
+      revisions.keysIterator.foreach(key => installed.remove(key.source))
+      revisions.clear()
+      slots.clear()
+      collecting = false
+    }
+  }
+  private def proveRevisions(): Unit = {
+    revisions.toVector.grouped(SnapshotTable.MaxPrefixes).foreach { batch =>
+      val held = ClickHouseManifestPayload.revisions(work, batch.map(_._1))
+      batch.foreach((key, digest) => requireProof(held.get(key.key).contains(digest)))
+    }
+    revisions.clear()
+  }
   private val boundHeads = scala.collection.mutable.Map.empty[Address, Bound]
   private def index(corpus: ValueCorpus): RetrievalReads = if (corpus == ValueCorpus.Heads) heads else pieces
   private def lifetime(corpus: ValueCorpus, session: UUID): Incarnation =
@@ -64,7 +89,10 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   }
   def address(corpus: ValueCorpus, session: UUID, version: String, publication: Option[String], slot: Int, id: String): Address = {
     check()
-    Address(corpus, session, version, publication, lifetime(corpus, session), slot, id)
+    val address = Address(corpus, session, version, publication, lifetime(corpus, session), slot, id)
+    if (collecting && corpus == ValueCorpus.Publications && !locations.contains(address))
+      slots(session) = slots.getOrElse(session, Vector.empty) :+ address
+    address
   }
 
   /** Confirmation for identities that enter the mixed statement, even before seek. The journal prefix
@@ -80,7 +108,6 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
       val life = lifetime(ValueCorpus.Publications, id)
       val pin = point(pieces.manifestHead(id.toString)).getOrElse(mismatch()).pin
       requireProof(life.live && life.epoch >= 0 && pin.version == version && publication.contains(pin.id))
-      val revision = ClickHouseManifestPayload.revision(work, id, g.revision)
       val key = Key(id, g.id)
       val attempt = evidence(journal.latest(key)).getOrElse(mismatch())
       val binding = attempt.binding
@@ -93,7 +120,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
       }
       requireProof(attempt.key == key && attempt.state == State.Sealed && attempt.reason.isEmpty && origin &&
         binding.owner == s.owner && binding.count == g.pieces && binding.revision == g.revision && binding.profile == g.profile &&
-        revision.binding == binding.revisionBinding.toString && indexed.incarnation == life && indexed.form == ManifestVectorForm.Float32 &&
+        indexed.incarnation == life && indexed.form == ManifestVectorForm.Float32 &&
         attempt.receipt.contains(Receipt.Installed(pin)) && attempt.version.contains(pin.version) && attempt.stage.contains(token) &&
         attempt.description.contains(DescriptionToken(token.namespace, token.source, life, attempt.request)) &&
         attempt.pairs == indexed.pairCount && attempt.appended == progress && attempt.checked == g.pieces)
@@ -102,6 +129,10 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
       ClickHouseManifestPayload.lineage(native, g)
       val retired = evidence(CohortRetirement.retired(native, g))
       requireProof(g.current || retired)
+      val revision = RevisionKey(id, g.revision)
+      val digest = binding.revisionBinding.toString
+      if (collecting) revisions(revision) = digest
+      else requireProof(ClickHouseManifestPayload.revision(work, id, g.revision).binding == digest)
       Publication(s, g, life, pin, retired)
     })
     requireProof(at.pin.version == version && publication.contains(at.pin.id))
@@ -131,38 +162,57 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
 
   // Pub is the independent legacy-ranking directory (exact owner/session key). A covering run
   // must name both physical stages. The returned ordinal comes from the proved native slot, not the hit.
-  private def tie(at: Publication, slot: ClickHouseManifestPayload.Slot): Option[Int] = {
+  private def ties(at: Publication, slots: Map[Int, Slot]): Map[Int, Option[Int]] = {
     val key = PubRow.key(at.source.owner, at.source.id)
-    val q = SnapshotQuery(s"SELECT s1, s2, n2, a1[${PubRow.Lineage}] AS lineage, a1[${PubRow.Version}] AS version, " +
+    val asked = slots.keysIterator.mkString("[", ",", "]")
+    val q = SnapshotQuery(s"SELECT wanted, s1, s2, n2, a1[${PubRow.Lineage}] AS lineage, a1[${PubRow.Version}] AS version, " +
       "length(a2) % 4 AS incomplete, arrayMap(i -> 4*i + 1, range(toUInt32(intDiv(length(a2),4)))) AS runs, " +
       "arrayAll(i -> ifNull(toInt64OrNull(a2[i+2]) >= 0 AND toInt64OrNull(a2[i+2]) < toInt64OrNull(a2[i+3]),0), runs) AS valid, " +
-      "arrayFilter(i -> toInt64OrZero(a2[i+2]) <= {slot:Int64} AND toInt64OrZero(a2[i+3]) > {slot:Int64}, runs) AS covering, " +
+      "arrayFilter(i -> toInt64OrZero(a2[i+2]) <= wanted AND toInt64OrZero(a2[i+3]) > wanted, runs) AS covering, " +
       "length(covering) AS claims, if(claims = 1, a2[covering[1]], '') AS stage, " +
-      "if(claims = 1, a2[covering[1]+1], '') AS vectors FROM rank_runs WHERE key={key:String}",
-      List(SnapshotTable("rank_runs", Pub.name, key)), List("key" -> Parameter.Text(key), "slot" -> Parameter.Whole(slot.ordinal.toLong)))
-    one(work.read(q) { r =>
+      s"if(claims = 1, a2[covering[1]+1], '') AS vectors FROM (SELECT *, arrayJoin(CAST($asked,'Array(Int64)')) AS wanted FROM rank_runs WHERE key={key:String})",
+      List(SnapshotTable("rank_runs", Pub.name, key)), List("key" -> Parameter.Text(key)))
+    val rows = work.read(q) { r =>
+      val slot = slots.getOrElse(r.whole("wanted").toInt, mismatch())
       val g = at.gen
       requireProof(r.text("s1") == g.id.toString && r.text("s2") == g.profile && r.whole("n2") == g.revision &&
         r.text("lineage") == g.lineage.toString && g.version.forall(v => r.text("version") == v.toString) && r.whole("incomplete") == 0L && r.whole("valid") == 1L)
-      r.whole("claims") match {
+      slot.ordinal -> (r.whole("claims") match {
         case 1L if r.text("stage") == slot.batch.stage && r.text("vectors") == slot.batch.second => Some(slot.ordinal)
         case 0L => None
         case _ => mismatch()
-      }
-    })
+      })
+    }
+    val result = rows.toMap
+    requireProof(result.keySet == slots.keySet && result.size == rows.size)
+    result
   }
-  private def locate(a: Address): Located = locations.getOrElseUpdate(a, {
+  private def locate(a: Address): Located = locations.get(a).getOrElse {
     val at = selected(a.session, a.version, a.publication)
+    proveRevisions()
     val g = at.gen
-    requireProof(a.incarnation == at.life && a.slot >= 0 && a.slot < g.pieces)
-    val chunk = uuid(a.id)
-    val slot = ClickHouseManifestPayload.slot(native, work, at.source, g, ManifestSearch.Ref(a.session, at.content, chunk, a.slot, 0.0))
-    val observed = Address(ValueCorpus.Publications, g.source, at.pin.version, Some(at.pin.id), at.life, slot.ordinal, chunk.toString)
-    Located(ManifestArchiveRules.bind(a, Authority(observed, at.content, Some(at.pin), Some(at.pin), tie(at, slot), true)), slot)
-  })
+    val requested = (slots.remove(a.session).getOrElse(Vector.empty) :+ a).distinct
+    requested.foreach { address =>
+      requireProof(address.version == at.pin.version && address.publication.contains(at.pin.id) &&
+        address.incarnation == at.life && address.slot >= 0 && address.slot < g.pieces)
+    }
+    requested.grouped(SnapshotTable.MaxPrefixes).foreach { batch =>
+      val refs = batch.map(address => ManifestSearch.Ref(a.session, at.content, uuid(address.id), address.slot, 0.0))
+      val measured = if (refs.size == 1) Map(refs.head.slot -> ClickHouseManifestPayload.slot(native, work, at.source, g, refs.head))
+        else ClickHouseManifestPayload.slots(native, work, at.source, g, refs)
+      val tied = ties(at, measured)
+      batch.zip(refs).foreach { (address, ref) =>
+        val slot = measured(ref.slot)
+        val observed = Address(ValueCorpus.Publications, g.source, at.pin.version, Some(at.pin.id), at.life, slot.ordinal, ref.chunk.toString)
+        val bound = ManifestArchiveRules.bind(address, Authority(observed, at.content, Some(at.pin), Some(at.pin), tied(slot.ordinal), true))
+        locations(address) = Located(bound, slot)
+      }
+    }
+    locations(a)
+  }
   def bind(a: Address): Bound = {
     check()
-    if (a.corpus == ValueCorpus.Heads) bindHead(a) else locate(a).bound
+    if (a.corpus == ValueCorpus.Heads) { proveRevisions(); bindHead(a) } else locate(a).bound
   }
   /** The row projection may hide a retired publication. Only an independently bound ref
     * can name it for error delivery by piece(). */
