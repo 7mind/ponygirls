@@ -282,7 +282,7 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val stamp = root.path.resolve(".handoff-v1-"+digest); val marker = root.path.resolve(FileLayout.Marker)
       def open(observe: IO[PostgresTransferRoot.Successor]) = PostgresTransferRoot.successor(root.location,b,observe)
       val h = run(handoff(root,b,t,r))
-      authority(open(IO(PostgresTransferRoot.Successor(req.successor,b,t.observe,r.verified.verifiedHead))).use(_ => IO.unit))
+      authority(open(t.local).use(_ => IO.unit))
       t.complete(h) // reply lost, but its event is durable
       val local = t.local
       val actual = run(local); val c = actual.standing.asInstanceOf[TargetStanding.Complete].witness
@@ -584,6 +584,47 @@ final class PostgresTransferRootTest extends munit.FunSuite {
           }
         } else assertEquals(run(finish).left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.RootAuthority))
       } finally proceed.countDown()
+    }
+  }
+
+  test("pre-lock inspection requires distinct marker and service-lock keys even with a single-link count") {
+    DiskByteFixture.bound { (dir,b) =>
+      dir.inspectSingleLink(b)
+      val lock = dir.path.resolve(FileLayout.ServiceLock); val marker = dir.path.resolve(FileLayout.Marker)
+      Files.delete(lock); Files.createLink(lock,marker)
+      intercept[ByteFailure.Binding](dir.inspectSingleLink(b))
+      assert(Files.isSameFile(lock,marker))
+    }
+  }
+  test("root shutdown cancels a borrowed standing read while it owns the decision mutex") {
+    installed { (f,root,b,fence) =>
+      val asked = request(Manifest.Placement.Files(b)); run(fence.freeze(asked))
+      val native = NativeHead(asked.successor,0,Vector(0.toByte))
+      val empty = TargetStanding.Empty(RuntimeInventory(native,native,Vector(RuntimeObject.RequiredHead("fixture",1))))
+      val armed = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val entered = run(cats.effect.Deferred[IO,Unit]); val release = run(cats.effect.Deferred[IO,Unit]); val cancelled = run(cats.effect.Deferred[IO,Unit])
+      val standing = IO.defer {
+        if (armed.compareAndSet(true,false)) (entered.complete(()) *> release.get).onCancel(cancelled.complete(()).void)
+        else IO.unit
+      }.as(empty)
+      val roots = run(port(root.location,b,f.db,standing))
+      val scope = new java.util.concurrent.FutureTask(() => run(roots.exclusively(asked) { _ =>
+        roots.borrowing(held => IO(armed.set(true)) *> held.requireUnchanged).attempt.start.flatTap(_ => entered.get)
+      }))
+      Thread.ofPlatform().daemon().start(scope)
+      try {
+        val borrower = scope.get(5,TimeUnit.SECONDS)
+        assertEquals(run(cancelled.tryGet),Some(()))
+        assertEquals(run(borrower.joinWithNever).left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.RootAuthority))
+      } finally { run(release.complete(())); scope.get(5,TimeUnit.SECONDS) }
+      run(roots.exclusively(asked)(_.requireUnchanged))
+    }
+  }
+  test("a changed receipt head cannot substitute for the historical native completion event") {
+    retired { (f,root,b,_,t,r) =>
+      val h = run(handoff(root,b,t,r)); t.complete(h); t.write()
+      f.db.transaction(c => Sql.exec(c,s"UPDATE ${quote(f.outside)}.successor SET complete_token=encode(uuid_send(gen_random_uuid()),'hex')"))
+      authority(PostgresTransferRoot.successor(root.location,b,t.local).use(_ => IO.blocking(t.write())))
     }
   }
 }

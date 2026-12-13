@@ -17,6 +17,7 @@ private[files] enum ForceTarget {
   case Inode, Marker, Shard, Objects, Root
 }
 private[files] trait ByteDiskIo {
+  def linkCount(path: Path): Int = Files.getAttribute(path,"unix:nlink",LinkOption.NOFOLLOW_LINKS).asInstanceOf[java.lang.Integer].intValue()
   def mountType(path: Path): String = Files.getFileStore(path).`type`()
   def ancestry: ByteFileRoot.AncestryFacts = ByteFileRoot.LinuxAncestry
   def point(point: DiskPoint): Unit = ()
@@ -349,7 +350,7 @@ private[files] final class ByteFileRoot private (
   def checkTransfer(binding: RootBinding, allowed: Option[Sha256]): Boolean = {
     expectPhysical(binding)
     val service = path.resolve(FileLayout.ServiceLock)
-    if (!absent(Files.getAttribute(service, "unix:nlink", LinkOption.NOFOLLOW_LINKS)).contains(java.lang.Integer.valueOf(1)))
+    if (!absent(disk.linkCount(service)).contains(1))
       throw ByteFailure.Binding("expected an unaliased service lock")
     val here = names()
     val name = allowed.map(stampName)
