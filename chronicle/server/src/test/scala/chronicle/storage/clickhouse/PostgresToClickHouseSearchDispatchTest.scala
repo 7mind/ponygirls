@@ -83,7 +83,7 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
       val small = new PostgresArchive(db, enabled) { override protected def piecesCountLimit: Int = 1 }
       val ids = Vector(PiecesPreparationContract.Owner, conf.users.find(u => u.id != PiecesPreparationContract.Owner && u.enabled).get.id)
       val sources = ids.map { id =>
-        id -> archive.ingest(id, PiecesPreparationContract.request(1, None, 0)).sessionId
+        id -> archive.ingest(id, PiecesPreparationContract.request(2, None, 0)).sessionId
       }.sortBy(_._2.toString)
       val (other, omitted) = sources.head
       val (owner, heldId) = sources.last
