@@ -6,7 +6,7 @@ import haystack.api
 import haystack.auth.{AuthFixtures, MainFixtures}
 import haystack.http.Wire
 import haystack.storage.clickhouse.{ClickHouseStorage, HaystackKinds}
-import haystack.storage.postgres.{PostgresStorage, Sql}
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresStorage, Sql}
 import io.circe.Json
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
@@ -224,7 +224,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     val (answered, cookie, issued, source) = filled(at, onPostgres, first)
     assertEquals(answered.map(_._1), Vector(200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 409, 404, 400))
     val before = physical(at)
-    assertEquals(before.map(_._2), Vector(6L, 10L, 13L, 1L, 7L, 2L, 1L, 1L, 0L, 0L, 0L))
+    assertEquals(before.filterNot(_._1 == "schema_migrations").map(_._2), Vector(6L, 10L, 13L, 1L, 2L, 1L, 1L, 0L, 0L, 0L))
     at.database.transaction(Historical.scopedStore).unsafeRunSync()
     val notCurrent = failure("source", "source-not-current", "TransferRefused", "the source is not laid out as this binary reads it: run migrate on it with this binary first")
     assertEquals(command(at, "migrate-store", onPostgres), (1, List(notCurrent), ""))
@@ -518,6 +518,45 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
   checkHistoricalTransfer("manifest entries", Historical.manifestAnnStore)
   checkHistoricalTransfer("linked Direct", Historical.linkPublications)
 
+  stores.test("a complete pre-fence service history transfers to ClickHouse and resumes without a serving migration") { at =>
+    val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
+    val targetName = name(at.clickhouse)
+    val operation = TestSupport.op()
+    Migrations.initialize(at.database, TestSupport.Activity, Migrations.preFenceVersions).unsafeRunSync()
+    val written = new PostgresItemRepository(at.database).commit(operation, TestSupport.Alice, TestSupport.Now).unsafeRunSync()
+    val before = physical(at)
+    val origin = source.standing.unsafeRunSync().origin
+    ClickHouseEngine.resource(Engines.config(at.clickhouse, UnitLimits.production)).use { engine =>
+      val target = ClickHouseStorage(engine, TransferSupport.policy, None, TransferSupport.indexing)
+      def move(stop: StoreMigration.Step => IO[Unit]) = new StoreMigration(source, target, targetName, TestSupport.Activity,
+        PieceBounds.production, _ => IO.unit, stop, IO.pure(false)).run
+      for {
+        interrupted <- move(step => IO.raiseWhen(step == StoreMigration.Step.Retired)(Dies)).attempt
+        _ = assertEquals(interrupted.left.toOption.map(StartFailure.unstage(_)._3), Some(Dies))
+        retired <- source.standing
+        held <- target.importState
+        row <- at.database.transaction(c => Sql.rows(c, "SELECT version FROM schema_migrations WHERE version LIKE 'migrated-to=%'")(_.getString(1)).head)
+        suffix = row.takeWhile(_ != ' ') + " content=" + ("0" * 64)
+        alter = (from: String, to: String) => at.database.transaction(c => Sql.update(c,
+          "UPDATE schema_migrations SET version=? WHERE version=?",to,from)).void
+        _ <- cats.effect.Resource.make(alter(row,suffix))(_ => alter(suffix,row)).use { _ => for {
+          rejected <- move(_ => IO(fail("incompatible retirement reached a transfer step"))).attempt
+          _ = assertEquals(rejected.left.toOption.map(StartFailure.unstage(_)._3),
+            Some(StoreMigrationRefused(StoreMigrationRefusal.SourceRetired(targetName))))
+          state <- target.importState
+          _ = assertEquals(state,held)
+        } yield () }
+        completed <- move(_ => IO.unit)
+        _ = assertEquals(retired.origin, origin)
+        _ = assertEquals(retired.retirement, Some(Retirement.of(targetName, completed.content.text)))
+        replayed <- target.items.commit(operation, TestSupport.Alice, TestSupport.Later)
+        _ = assertEquals(replayed, written.copy(replayed = true))
+      } yield ()
+    }.unsafeRunSync()
+    onlyRetired(before, physical(at))
+    assert(at.database.transaction(c => Sql.rows(c,"SELECT to_regclass('pony_retrieval_migrations') IS NULL")(_.getBoolean(1)).head).unsafeRunSync())
+  }
+
   stores.test("the current ledger without the ANN table and an unsupported held-layout ledger both prevent export and retirement") { at =>
     val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
     val mark = Retirement.of(name(at.clickhouse), "fixture")
@@ -637,12 +676,13 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(layout(at.clickhouse), HaystackKinds.LayoutVersion.toString)
   }
 
-  /** The PostgreSQL store as a build before this one left it, by one step of its layout: after the arrangement this
-    * build is the later one. The ledger without this build's last migration, with what that migration made taken
-    * back (`migrate` applies it again); and the account tables at the version before this build's. */
+  /** Unsupported predecessor layouts: before the replay cutover and the service fence, and before the current
+    * account version. Both retain the original retirement so they can be taken back, but not resumed. */
   private val Earlier: Vector[(String, Stores => Unit)] = Vector(
-    "the ledger short of the last migration" -> (at => at.database.transaction { c =>
-      Sql.update(c, "DELETE FROM schema_migrations WHERE version='0007-node-replay-retired'")
+    "the service layout before replay retirement" -> (at => at.database.transaction { c =>
+      val earlier = Migrations.preFenceVersions.init
+      Sql.update(c, s"DELETE FROM schema_migrations WHERE version ~ '^[0-9]{4}-' AND version NOT IN (${earlier.map(_ => "?").mkString(",")})", earlier*)
+      Sql.update(c, "ALTER TABLE write_requests ALTER COLUMN digest_format SET DEFAULT 'haystack-op-v1'")
       Sql.update(c, "ALTER TABLE write_requests DROP CONSTRAINT write_requests_current_digest_format_check")
       Sql.update(c, "DELETE FROM haystack_contract_cutovers WHERE contract='haystack.replay/node-retired'")
       ()
@@ -679,6 +719,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     try Earlier.zip(targets).foreach { case ((label, arrange), target) =>
       val file = configuration(at, "earlier", None, port, set(_, "clickhouse/database", Json.fromString(target.name)))
       val onTarget = configuration(at, "earlier-target", Some("clickhouse"), port, set(_, "clickhouse/database", Json.fromString(target.name)))
+      val before = source.items.allCurrent().unsafeRunSync()
+      val accountVersion = at.database.transaction(c => Sql.rows(c, "SELECT version FROM ponygirls_account_schema")(_.getInt(1))).unsafeRunSync()
       otherRun(source, target, killed, HaystackKinds.PreviousLayout)
       arrange(at)
       val refused = retired(at, name(target))
@@ -700,7 +742,10 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       assertEquals(layout(target), HaystackKinds.RetiredLayout)
       // The source is taken back as the earlier build left it: migrate brings its layout up, and it starts.
       assertEquals(command(at, "migrate", file), (0, Nil, ""), clue)
-      assertEquals(at.database.transaction(c => Sql.rows(c, "SELECT (SELECT count(*) FROM schema_migrations),(SELECT version FROM ponygirls_account_schema)")(r => r.getLong(1) -> r.getInt(2)).head).unsafeRunSync(), (7L, 2))
+      val refusedByPredecessor = Migrations.initialize(at.database, "agent-activity", Migrations.preFenceVersions).attempt.unsafeRunSync()
+      assertEquals(refusedByPredecessor.left.toOption.collect { case fault: haystack.domain.Fault => fault.code }, Some("config"))
+      assertEquals(at.database.transaction(c => Sql.rows(c, "SELECT version FROM ponygirls_account_schema")(_.getInt(1))).unsafeRunSync(), accountVersion)
+      assertEquals(source.items.allCurrent().unsafeRunSync().sortBy(_.key.qualified), before.sortBy(_.key.qualified))
       assertEquals(command(at, "migrate", onTarget), (1, List(left(at)), ""), clue)
     } finally (targets :+ other).foreach(_.close())
   }

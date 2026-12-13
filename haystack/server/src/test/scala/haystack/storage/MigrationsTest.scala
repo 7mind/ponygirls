@@ -86,10 +86,45 @@ class MigrationsTest extends ContractSuite {
       table -> Sql.rows(c, s"SELECT row_to_json(t)::text FROM $table t ORDER BY row_to_json(t)::text")(_.getString(1))
     }.toMap
   }
+  private def ledger(db: JdbcDatabase) = db.transaction(c => Sql.rows(c,
+    "SELECT version,applied_at FROM schema_migrations ORDER BY version")(r => r.getString(1) -> r.getTimestamp(2).toInstant))
+
+  test("a new start leaves predecessor data readable but prevents another predecessor start") { run(emptyDatabase.use { db =>
+    val items = new PostgresItemRepository(db)
+    for {
+      _ <- Migrations.initialize(db, Activity, Migrations.preFenceVersions)
+      operation = op()
+      _ <- items.commit(operation, Alice, Now)
+      _ <- Migrations.initialize(db, Activity, Migrations.preFenceVersions)
+      before <- snapshot(db)
+      oldLedger <- ledger(db)
+      read <- items.allCurrent()
+      _ = assert(read.nonEmpty)
+      _ <- Migrations.initialize(db, Activity)
+      fenced <- ledger(db)
+      _ <- expectFault(Migrations.initialize(db, Activity, Migrations.preFenceVersions), "config")
+      refusedLedger <- ledger(db)
+      refusedData <- snapshot(db)
+      _ = assertEquals(refusedLedger, fenced)
+      _ = assertEquals(refusedData, before)
+      _ = assertEquals(fenced.filter(row => oldLedger.exists(_._1 == row._1)), oldLedger)
+      _ <- Migrations.initialize(db, Activity)
+      repeated <- ledger(db)
+      _ = assertEquals(repeated, fenced)
+      after <- snapshot(db)
+      _ = assertEquals(after, before)
+      reread <- items.allCurrent()
+      _ = assertEquals(reread, read)
+    } yield ()
+  }) }
+
   test("eight concurrent startup migrations on an empty database converge once") { run(emptyDatabase.use { db => for {
     _ <- Vector.fill(8)(Migrations.initialize(db, Activity)).parSequence_
-    versions <- db.transaction(c => Sql.rows(c, "SELECT version FROM schema_migrations ORDER BY version")(_.getString(1)))
-    _ = assertEquals(versions, Vector("0001-initial", "0002-search", "0003-tags", "0004-scala-current", "0005-exact-numeric-query", "0006-tag-completion", "0007-node-replay-retired"))
+    recorded <- ledger(db)
+    _ <- expectFault(Migrations.initialize(db, Activity, Migrations.preFenceVersions), "config")
+    _ <- Migrations.initialize(db, Activity)
+    reopened <- ledger(db)
+    _ = assertEquals(reopened, recorded)
     metadata <- db.transaction(c => Sql.rows(c, "SELECT activity_project_id FROM store_metadata")(_.getString(1)))
     _ = assertEquals(metadata, Vector(Activity))
     cutovers <- db.transaction(c => Sql.rows(c, "SELECT contract FROM haystack_contract_cutovers ORDER BY contract")(_.getString(1)))
