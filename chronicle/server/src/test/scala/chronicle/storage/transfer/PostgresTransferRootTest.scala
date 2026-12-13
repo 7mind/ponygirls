@@ -529,4 +529,18 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       assertEquals(entries,original)
     }
   }
+
+  test("a frozen borrow is not issued for a different configured source deployment") {
+    installed { (f,root,b,fence) =>
+      val req = request(Manifest.Placement.Files(b)); run(fence.freeze(req))
+      val native = NativeHead(req.successor,0,Vector(0.toByte))
+      val peer = new PostgresTransferRoot.Target {
+        def standing(id: FreezeId) = IO.pure(TargetStanding.Empty(RuntimeInventory(native,native,Vector(RuntimeObject.RequiredHead("fixture",1)))))
+        def disable(c: Cancelling) = IO.raiseError(new AssertionError("unexpected cancellation"))
+      }
+      val mismatched = stored.copy(placement=req.placement,deployment=digest("other deployment"))
+      val roots = run(PostgresTransferRoot.offline(root.location,b,f.db,mismatched,peer))
+      authority(roots.exclusively(req)(_ => roots.borrowing(_.requireUnchanged)))
+    }
+  }
 }
