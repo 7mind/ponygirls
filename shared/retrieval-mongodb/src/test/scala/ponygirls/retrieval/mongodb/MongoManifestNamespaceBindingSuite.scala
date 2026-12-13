@@ -3,7 +3,7 @@ package ponygirls.retrieval.mongodb
 import java.lang.management.ManagementFactory
 import ponygirls.mongodb.{ReadUnit, ServerSuite, TestDatabase, WriteUnit}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
-import ponygirls.retrieval.{Incarnation, RetrievalError, RetrievalLayout}
+import ponygirls.retrieval.{Incarnation, RetrievalError, RetrievalLayout, UnavailableReason}
 
 final class MongoManifestNamespaceBindingSuite extends ServerSuite {
   private def index(name: String): MongoRetrieval =
@@ -92,4 +92,21 @@ final class MongoManifestNamespaceBindingSuite extends ServerSuite {
     assertEquals(StorageFailure.classOf(failure), Some(StorageFailureClass.UnitTooLarge))
     assertEquals(store.read(_.head) -> db.rows(MongoRetrieval.Layouts), before)
   }
+
+  measured("binding obeys the index byte budget, but replay spends no bytes") { db =>
+    val store = db.store()
+    MongoRetrieval.prepare(store)
+    val value = index("byte-budget")
+    val limited = new MongoRetrieval(value.namespace, None, MongoRetrieval.CandidatesPerLeg, None,
+      RetrievalLimits.production.copy(unitBytes = 1), RetrievalLayout.Manifest)
+    val before = store.read(_.head) -> db.rows(MongoRetrieval.Layouts)
+    val refused = intercept[RetrievalError](store.write(bind(_, limited)))
+    assertEquals(refused.reason, Some(UnavailableReason.CapacityExceeded))
+    assertEquals(store.read(_.head) -> db.rows(MongoRetrieval.Layouts), before)
+    store.write(bind(_, value))
+    val installed = store.read(_.head) -> db.rows(MongoRetrieval.Layouts)
+    store.write(bind(_, limited))
+    assertEquals(store.read(_.head) -> db.rows(MongoRetrieval.Layouts), installed)
+  }
+
 }
