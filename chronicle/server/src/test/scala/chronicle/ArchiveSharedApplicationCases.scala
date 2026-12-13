@@ -38,7 +38,10 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
     val storage=if(db.isEmpty) original.mapObject(_.add("storage",Json.fromString("memory"))) else original
     val file=ConfigFile.parse(selection.fold(storage)(SearchSelectionCases.selected(storage,_)))
     val settings=file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None))
-    val shared=file.search.choice==SearchDoor.Shared
+    // The expectation comes from what the case REQUESTED; the parser's answer is asserted against it, so a parser that
+    // ignored an explicit selection fails here instead of quietly running the legacy expectations.
+    val shared=selection.contains(SearchSelectionCases.shared)
+    assertEquals(file.search.choice,if(shared) SearchDoor.Shared else SearchDoor.Legacy)
     val provider=new Provider
     val overrides=new ModuleDef {
       make[Embedder].fromValue(provider: Embedder)
