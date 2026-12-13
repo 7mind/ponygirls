@@ -43,8 +43,8 @@ final class MongoPiecesFillTest extends munit.FunSuite {
     assertEquals(head(f, id), None)
     (at, c)
   }
-  private def query(f: Fixture, reader: String, id: UUID, mode: SearchMode, vector: Option[List[Double]]) =
-    f.shared.search(reader, SearchQuery("firstwinner", mode, SearchFilter(None, None, None, None, Nil), 10, 0),
+  private def query(f: Fixture, reader: String, id: UUID, mode: SearchMode, vector: Option[List[Double]], project: Option[String] = None) =
+    f.shared.search(reader, SearchQuery("firstwinner", mode, SearchFilter(project, None, None, None, Nil), 10, 0),
       SessionScope(List(id), Nil), vector, ReadBudget.unrestricted).hits
 
   private class Around(base: PiecesFill.Lane) extends PiecesFill.Lane {
@@ -68,6 +68,8 @@ final class MongoPiecesFillTest extends munit.FunSuite {
       val hits = query(f, Owner, id, mode, vector)
       assertEquals(hits.flatMap(hit => hit.chunks.map(chunk => hit.session.view -> chunk.id)), visible)
       assertEquals(hits.map(_.session.metadata), List(c.snapshot.metadata))
+      assertEquals(query(f, Owner, id, mode, vector, c.snapshot.metadata.project).map(_.session.view), hits.map(_.session.view))
+      assertEquals(query(f, Owner, id, mode, vector, newer.metadata.project), Nil)
       // A broad search bypasses neither the index's admission nor the archive's publication check.
       val broad = SearchQuery("firstwinner", mode, SearchFilter(None, None, None, None, Nil), 10, 0)
       assertEquals(f.shared.search("b", broad, SessionScope(Nil, Nil), vector, ReadBudget.unrestricted).hits, Nil)
