@@ -27,7 +27,7 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
   test("one complete restore seal page and a vector statement preserve raw bits and null legacy ties") { elapsed("measured page") { ClickHouseFixture { f =>
     val (engine, wire) = f.answered()
     val deployed = chronicle.SearchUnits.profile(profile.preferred)
-    val mode = ManifestMode.Vectors(deployed, ManifestVectorForm.Float32)
+    val mode: ManifestMode.Vectors = ManifestMode.Vectors(deployed, ManifestVectorForm.Float32)
     val index = new ClickHouseRetrieval(namespace, Some(deployed), 1, None, RetrievalLayout.Manifest)
     run(engine.createTables(index.tables))
     val source = java.util.UUID.randomUUID().toString
@@ -86,7 +86,7 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
     val p = chronicle.SearchUnits.profile(profile.preferred)
     val d = Digest.hash(utf8("oversized restore fixture"))
     val i = Record.IndexInstallation(index(id, g, s"$g.${d.hex}"), Incarnation.Initial.epoch, Some(p.id), Some(p.space.id),
-      Vector("owner"), Some("owner"), InstallationState.Installed, PieceLimit + 1, d, description(Header), None, LexicalRule.id,
+      Vector("owner"), Some("owner"), InstallationState.Installed, PieceLimit + 1, d, description(ClickHouseTransferSearchPiecesRows.Header), None, LexicalRule.id,
       Some(HeldVectorForm.Float32))
     // Synthetic size boundary only: it is refused at the installation header before loading any parents or slots.
     val frozen = new FrozenMemory(t.id, authority :+ i)
@@ -99,5 +99,15 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
     val error = refused(Refusal.Limit, Some(Kind.IndexInstallation))(run(t.importer.preflight(Reservation(frozen.frozen, seal.root), seal, view)))
     assertEquals(error.range, Some(rangeOf(key(i))))
     assertEquals(run(TransferPairSupport.pristine(t.importer)), initial)
+    run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { ordinary =>
+      ordinary.preflight(Reservation(frozen.frozen, seal.root), seal, view).attempt.flatMap { result =>
+        cats.effect.IO {
+          result match {
+            case Left(e: TransferFailure) => assertEquals((e.code, e.kind), (Refusal.InvalidRecord, Some(Kind.IndexInstallation)))
+            case _ => fail("the default entrance did not refuse nonempty pieces evidence")
+          }
+        } *> TransferPairSupport.pristine(ordinary).map(after => assertEquals(after, initial))
+      }
+    })
   }}}
 }
