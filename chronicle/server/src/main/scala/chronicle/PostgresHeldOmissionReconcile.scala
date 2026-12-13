@@ -19,16 +19,24 @@ private[chronicle] object PostgresHeldOmissionReconcile {
     val stored=new PostgresHeldRestoreJournal(c,id,() => { index.layout; () })
     val bound=new HeldRestoreJournal.Reader {
       def anchor(life: Incarnation,version: String)=stored.anchor(life,version)
-      def current=stored.current.map { row =>
-        // The serialized checkpoint is not its physical attempt or replacement anchor. Compare
-        // to the very latest row; a match in some historical attempt is not evidence for this one.
-        row.receipt.foreach { v =>
-          val t=v.token.stage
-          if(!Sql.one(c,"""SELECT attempt=? AND epoch=? AND version=? AND stage_id=? FROM ch_held_restore_preparation
-            WHERE session_id=? ORDER BY ordinal DESC LIMIT 1""",row.cursor.attempt,t.incarnation.epoch,t.version,t.id,id)(_.getBoolean(1)).contains(true))
+      def current={
+        val decoded=try stored.current catch {
+          // A receipt in a row without its assigned token (or another missing serialized field)
+          // is contradictory evidence. Do not classify a database read failure as a bad receipt.
+          case _: NoSuchElementException | _: IllegalArgumentException | _: ArithmeticException | _: HeldPiecesWork.Invalid =>
             HeldOmissionReconcile.refuse(HeldOmissionReconcile.ReceiptProblem.Conflicting)
         }
-        row
+        decoded.map { row =>
+          // The serialized checkpoint is not its physical attempt or replacement anchor. Compare
+          // to the very latest row; a match in some historical attempt is not evidence for this one.
+          row.receipt.foreach { v =>
+            val t=v.token.stage
+            if(!Sql.one(c,"""SELECT attempt=? AND epoch=? AND version=? AND stage_id=? FROM ch_held_restore_preparation
+              WHERE session_id=? ORDER BY ordinal DESC LIMIT 1""",row.cursor.attempt,t.incarnation.epoch,t.version,t.id,id)(_.getBoolean(1)).contains(true))
+              HeldOmissionReconcile.refuse(HeldOmissionReconcile.ReceiptProblem.Conflicting)
+          }
+          row
+        }
       }
     }
     Reader(bound,() => publication(c,id))
