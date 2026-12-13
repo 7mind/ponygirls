@@ -117,8 +117,9 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
   test("head-outdated: an installed head names an older revision") { fixture { f =>
     val (id,original)=ingest(f)
     assertEquals(f.archive.ingest(Owner,request(2,Some(original.source),1)).sessionId,id)
-    withHeads(f) { h => drop(h,id); HeadDualWrite.install(h,Owner,id,1,original,None) }
-    onlySession(verify(f,false),HeadOutdated,id)
+    withHeads(f) { h => drop(h,id); f.verifyPlantHead(h,Owner,id,1,original) }
+    // The finding names the stale revision the fixture installed, whichever writer a store's fixture uses for it.
+    only(verify(f,false),HeadOutdated,s"""session=$id revision=2 installed="1"""")
   }}
 
   test("pieces-missing: an eligible published generation has not entered the index") { fixture { f =>
@@ -146,7 +147,7 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
 
   test("receipt-mismatch: replacing an installation leaves the receipt for the old version, pin and count") { fixture { f =>
     val key=publish(f,1,true)
-    f.joined { (_,unit) => drop(unit,key.session); plant(unit,key,Vector.empty,None) }
+    f.verifyJoined { (_,unit) => drop(unit,key.session); plant(unit,key,Vector.empty,None) }
     onlySession(verify(f,true),ReceiptMismatch,key.session)
   }}
 
@@ -154,7 +155,7 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     val key=publish(f,0,true)
     val old=f.readIndex((unit,_) => unit.manifestHead(key.session.toString).get.pin)
     f.indexing(false)
-    val (_,replacement,_,_)=f.joined { (_,unit) => drop(unit,key.session); plant(unit,key,Vector.empty,None) }
+    val (_,replacement,_,_)=f.verifyJoined { (_,unit) => drop(unit,key.session); plant(unit,key,Vector.empty,None) }
     assertEquals(replacement.version,old.version)
     assertNotEquals(replacement.id,old.id)
     val report=verify(f,true)
@@ -164,7 +165,7 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
 
   test("orphan: an installed head has no Chronicle session") { fixture { f =>
     val id=UUID.randomUUID()
-    withHeads(f)(h => HeadDualWrite.install(h,Owner,id,1,request(1,None,0),None))
+    withHeads(f)(h => f.verifyPlantHead(h,Owner,id,1,request(1,None,0)))
     onlySession(verify(f,false),Orphan,id)
   }}
 
@@ -204,10 +205,13 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     }
     f.joined { (journal,unit) =>
       val profile=SearchUnits.profile(IndexProfileCatalog.current(config).preferred)
-      val (token,pin,desc,progress)=plant(unit,key,projection,Some(ManifestMode.Vectors(profile,form)))
       val binding=Binding(Origin.PublishedFill,Owner,0L,0L,config.profile,plan.publication.revision,UUID.randomUUID(),
-        Some(key.candidate),plan.count,Some(Indexed(token.incarnation,None,form,progress.digest,0,Wire.hash(""),None)))
-      val attempt=pending(key,1,binding).copy(state=State.Sealed,description=Some(desc),stage=Some(token),appended=progress,checked=plan.count)
+        Some(key.candidate),plan.count,None)
+      val opening=pending(key,1,binding)
+      val (token,pin,desc,progress)=plant(unit,key,projection,Some(ManifestMode.Vectors(profile,form)),f.verifyDescriptionRequest(opening))
+      val indexed=Indexed(token.incarnation,None,form,progress.digest,0,Wire.hash(""),None)
+      val attempt=opening.copy(binding=binding.copy(indexed=Some(indexed)),state=State.Sealed,description=Some(desc),stage=Some(token),
+        appended=progress,checked=plan.count)
       journal.beforeNewFill(key)
       journal.record(attempt,None)
       journal.switched(attempt,Receipt.Installed(pin))
@@ -330,7 +334,7 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     val last=UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
     val recordPage=SearchVerify.RecordPage
     (1 until recordPage).foreach(_ => ingest(f))
-    withHeads(f)(h => HeadDualWrite.install(h,Owner,last,1,request(1,None,0),None))
+    withHeads(f)(h => f.verifyPlantHead(h,Owner,last,1,request(1,None,0)))
     var displaced=false
     val report=run(lane(f),false,IO {
       if(!displaced) {
@@ -339,14 +343,15 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
       }
     })
     assert(displaced)
-    onlySession(report,Orphan,last)
+    // The orphan is the planted HEAD: a fixture that plants it elsewhere must not satisfy this case.
+    only(report,Orphan,s"session=$last namespace=${SearchVerify.Namespace.Heads.label}")
   }}
 
   test("a receipt finding displaced by a new installed record is still confirmed") { fixture { f =>
     val recordPage=SearchVerify.RecordPage
     val published=List.fill(recordPage)(publish(f,0,true))
     val last=published.maxBy(_.session.toString)
-    f.joined { (_,unit) => drop(unit,last.session); plant(unit,Key(last.session,last.candidate),Vector.empty,None) }
+    f.verifyJoined { (_,unit) => drop(unit,last.session); plant(unit,Key(last.session,last.candidate),Vector.empty,None) }
     val earlier=UUID.fromString("00000000-0000-0000-0000-000000000000")
     var displaced=false
     val report=run(lane(f),false,IO {
@@ -376,7 +381,8 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     only(report,AdmissionExtra,s"namespace=${SessionProjection.piecesNamespace} account=\"$Owner\" fact=membership group=\"$extra\"")
   }}
 
-  private def plant(unit: RetrievalUnit,key: Key,pieces: Vector[(InputChunk,Option[List[Double]])],mode: Option[ManifestMode]):
+  private def plant(unit: RetrievalUnit,key: Key,pieces: Vector[(InputChunk,Option[List[Double]])],mode: Option[ManifestMode],
+    descriptionRequest: => String = UUID.randomUUID().toString):
     (StageToken,ManifestPin,DescriptionToken,StageProgress) = {
     val id=key.session.toString
     val life=unit.createIncarnation(id,unit.incarnation(id))(true)
@@ -385,7 +391,7 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     val version=s"${key.candidate}.${progress.digest}"
     val authority=ManifestAuthority("verify-contract",None)
     val owners=Set(Owner)
-    val desc=unit.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,held,owners),UUID.randomUUID().toString,
+    val desc=unit.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,held,owners),descriptionRequest,
       ManifestDescription(Vector.empty,Set.empty,true,false,None),0))
     val token=unit.beginStage(StageSpec(id,life,version,held,authority,LexicalRule.id,mode.getOrElse(ManifestMode.WordsOnly),
       pieces.size,desc,owners,Some(Owner),None,progress.digest,None))(Some(authority))

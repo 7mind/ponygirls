@@ -40,28 +40,7 @@ private[mongodb] final class MongoPiecesFill(storage: MongoStorage, catalog: Ind
     }
   }
 
-  private def live(unit: ReadUnit): Option[PiecesFill.Publication] = for {
-    source <- Sources.get(unit, session).filterNot(_.tombstone)
-    pointer <- source.published
-  } yield {
-    val generation = Generations.get(unit, pointer.generation).getOrElse(throw DomainError("internal", "missing published generation"))
-    val matches = pointer match {
-      case PublishedGeneration.Lineage(_, _, lineage, version) => generation.lineageId.contains(lineage) && generation.version.contains(version)
-      case _: PublishedGeneration.Flat => generation.flat
-    }
-    Check(matches && generation.source == session && generation.revision == pointer.revision && generation.published,
-      "internal", "published generation disagrees with source pointer")
-    val owner = source.owner
-    val target = Users.get(unit, owner).filter(_.enabled).map { _ =>
-      val current = Targets.get(unit, owner).getOrElse(throw DomainError("internal", "missing owner target profile"))
-      Check(Registry.get(unit, current.profile).nonEmpty, "internal", "owner target profile is not registered")
-      current
-    }
-    val indexing = storage.ownerIndexing(unit, owner, None)
-    val binding = MongoPublicationPieces.binding(unit, session, pointer.revision)
-    PiecesFill.Publication(owner, generation.id, pointer.revision, binding, generation.profile,
-      generation.current && !generation.retired, target, ChronicleIndexing.Eligibility(indexing.allowed, indexing.epoch))
-  }
+  private def live(unit: ReadUnit): Option[PiecesFill.Publication] = MongoPublishedPiecesAuthority.read(storage, unit, session)
 
   // The revision's envelope and binding are immutable together. Later borrows recheck the binding,
   // not the source's ingest head, which may have moved on while this publication is still current.
@@ -90,4 +69,30 @@ private[mongodb] final class MongoPiecesFill(storage: MongoStorage, catalog: Ind
 private[mongodb] object MongoPiecesFill {
   val Checkpoint = "piecesFillCheckpoint"
   val Finish = "piecesFillFinish"
+}
+
+/** Read publication authority from the caller's snapshot, without entering the fill lane. */
+private[mongodb] object MongoPublishedPiecesAuthority {
+  def read(storage: StorageUnits, unit: ReadUnit, session: UUID): Option[PiecesFill.Publication] = for {
+    source <- Sources.get(unit, session).filterNot(_.tombstone)
+    pointer <- source.published
+  } yield {
+    val generation = Generations.get(unit, pointer.generation).getOrElse(throw DomainError("internal", "missing published generation"))
+    val matches = pointer match {
+      case PublishedGeneration.Lineage(_, _, lineage, version) => generation.lineageId.contains(lineage) && generation.version.contains(version)
+      case _: PublishedGeneration.Flat => generation.flat
+    }
+    Check(matches && generation.source == session && generation.revision == pointer.revision && generation.published,
+      "internal", "published generation disagrees with source pointer")
+    val owner = source.owner
+    val target = Users.get(unit, owner).filter(_.enabled).map { _ =>
+      val current = Targets.get(unit, owner).getOrElse(throw DomainError("internal", "missing owner target profile"))
+      Check(Registry.get(unit, current.profile).nonEmpty, "internal", "owner target profile is not registered")
+      current
+    }
+    val indexing = storage.ownerIndexing(unit, owner, None)
+    val binding = MongoPublicationPieces.binding(unit, session, pointer.revision)
+    PiecesFill.Publication(owner, generation.id, pointer.revision, binding, generation.profile,
+      generation.current && !generation.retired, target, ChronicleIndexing.Eligibility(indexing.allowed, indexing.epoch))
+  }
 }
