@@ -31,6 +31,29 @@ final class ClickHouseScheduledPiecesSweepTest extends munit.FunSuite {
       } yield ()
     }
 
+  test("joined epoch maintenance advances the durable heads checkpoint") { ClickHouseFixture { fixture =>
+    val engine = fixture.engine()
+    val store = opened(fixture, engine, UnitSeam.none)
+    initialize(store, engine)
+    val first = PiecesPreparationContract.request(1, None, 0)
+    store.ingest(owner, first)
+    store.ingest(owner, PiecesPreparationContract.request(2, Some(first.source), 1))
+    def checkpoint = store.searchUnits.get.readSnapshot((_, _, _, heads) => heads.collectionCheckpoint)
+    val before = checkpoint
+    (for {
+      sleeps <- Queue.unbounded[IO, Tick]
+      _ <- EpochMaintenance.resource(store.maintenance, silent, interval, waitForTick(sleeps)).use { _ =>
+        for {
+          tick <- sleeps.take
+          _ <- IO.blocking(assertEquals(checkpoint, before))
+          _ <- tick.elapsed.complete(())
+          _ <- sleeps.take
+          _ <- IO.blocking(assert(checkpoint > before, "the joined tick did not advance the queued head"))
+        } yield ()
+      }
+    } yield ()).unsafeRunSync()
+  }}
+
   test("dark maintenance settles only on a tick and stops on release") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
     val store = opened(fixture, engine, UnitSeam.none)
