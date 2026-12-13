@@ -137,22 +137,27 @@ final class MongoPiecesSweepNoticesTest extends munit.FunSuite {
     }
   }
 
+  private def busyFirstNotice(f: MongoPiecesUpkeepFixture): (MongoPiecesSweep, Attempt, Attempt) = {
+    val ordered = Vector.fill(2)(publishAndReplace(f)).sortBy(_.key.session.toString)
+    val first = ordered.head
+    val second = ordered.last
+    f.restart()
+    val sweep = new MongoPiecesSweep(f.archive, 1)
+    val busy = StorageFailure(StorageFailureClass.ConflictWithWriter, None, new IllegalStateException("notice writer busy"))
+    f.beforeCommit = (name, _) => if (name == MongoPiecesSweepNotices.PruneUnit) throw busy
+    try sweep.pass(f.log.logger) finally f.beforeCommit = (_, _) => ()
+    assertEquals(f.latest(first.key), Some(first))
+    assertEquals(f.latest(second.key), Some(second))
+    sweep.pass(f.log.logger)
+    assertEquals(f.latest(first.key), Some(first))
+    assertEquals(f.latest(second.key), None)
+    (sweep, first, second)
+  }
+
   test("a busy first notice after reopen gives its neighbor a turn, and late retirement requeues its marker") {
     timed("fairness and late retirement") { database =>
       val f = new MongoPiecesUpkeepFixture(database, config)
-      val ordered = Vector.fill(2)(publishAndReplace(f)).sortBy(_.key.session.toString)
-      val first = ordered.head
-      val second = ordered.last
-      f.restart()
-      val sweep = new MongoPiecesSweep(f.archive, 1)
-      val busy = StorageFailure(StorageFailureClass.ConflictWithWriter, None, new IllegalStateException("notice writer busy"))
-      f.beforeCommit = (name, _) => if (name == MongoPiecesSweepNotices.PruneUnit) throw busy
-      try sweep.pass(f.log.logger) finally f.beforeCommit = (_, _) => ()
-      assertEquals(f.latest(first.key), Some(first))
-      assertEquals(f.latest(second.key), Some(second))
-      sweep.pass(f.log.logger)
-      assertEquals(f.latest(first.key), Some(first))
-      assertEquals(f.latest(second.key), None)
+      val (sweep, first, _) = busyFirstNotice(f)
       sweep.pass(f.log.logger)
       assertEquals(f.latest(first.key), None)
       sweep.pass(f.log.logger)
@@ -171,24 +176,29 @@ final class MongoPiecesSweepNoticesTest extends munit.FunSuite {
     }
   }
 
+  private def pendingAnchor(f: MongoPiecesUpkeepFixture): (Claim, Attempt) = {
+    val original = request(2, None, 0)
+    f.archive.ingest(Owner, original)
+    val first = f.claim()
+    assert(f.archive.publishProblems(first, rows(first, 1, vector)))
+    f.archive.ingest(Owner, request(3, Some(original.source), 1))
+    val second = f.claim()
+    assert(f.legacyPublication(f.archive.publishProblems(second, rows(second, 1, vector))))
+    f.archive.ingest(Owner, request(4, Some(original.source), 2))
+    val third = f.claim()
+    val a = seal(f, third)
+    f.archive.fail(third, IndexingBudget.exceededCode, IndexingStage.Publication)
+    new MongoPiecesSweep(f.archive, 1).pass(f.log.logger)
+    assertEquals(f.latest(a.key), Some(a.retired(true)))
+    (third, a)
+  }
+
   test("a moved anchor walk strips only older incarnations and keeps the retry's latest ordinal") {
     timed("detached retry anchor") { database =>
       val f = new MongoPiecesUpkeepFixture(database, config)
-      val original = request(2, None, 0)
-      val id = f.archive.ingest(Owner, original).sessionId
-      val first = f.claim()
-      assert(f.archive.publishProblems(first, rows(first, 1, vector)))
-      f.archive.ingest(Owner, request(3, Some(original.source), 1))
-      val second = f.claim()
-      assert(f.legacyPublication(f.archive.publishProblems(second, rows(second, 1, vector))))
-      f.archive.ingest(Owner, request(4, Some(original.source), 2))
-      val third = f.claim()
-      val a = seal(f, third)
+      val (third, a) = pendingAnchor(f)
+      val id = third.sessionId
       val token = a.stage.get
-      f.archive.fail(third, IndexingBudget.exceededCode, IndexingStage.Publication)
-      val sweep = new MongoPiecesSweep(f.archive, 1)
-      sweep.pass(f.log.logger)
-      assertEquals(f.latest(a.key), Some(a.retired(true)))
       val nextLife = f.search.writeJoined(MongoSearchUnits.Switches(1, 0)) { (_, _, p, _) =>
         p.purgeManifest(token.source, token.incarnation)
         p.createIncarnation(token.source, p.incarnation(token.source))(true)
@@ -205,6 +215,52 @@ final class MongoPiecesSweepNoticesTest extends munit.FunSuite {
       val installed = f.latest(a.key).get
       assertEquals(installed.number, a.number + 1)
       assert(installed.receipt.nonEmpty)
+    }
+  }
+
+  test("a persistently over-budget receipt does not starve a later one-document acknowledgement") {
+    timed("persistent notice refusal") { database =>
+      val f = new MongoPiecesUpkeepFixture(database, config)
+      val (_, first, second) = busyFirstNotice(f)
+      def saved = (notices(database), f.journalRows, f.indexRows)
+      val firstId = first.key.session.toString + "/" + first.key.candidate.toString
+      val secondId = second.key.session.toString + "/" + second.key.candidate.toString
+      assertEquals(noticeIds(database), Set(firstId, secondId))
+      val entries = MongoPiecesJournalDocs.collection.entries + MongoPiecesSweepNotices.collection.entries
+      f.restart(UnitBounds(1, entries))
+      val sweep = new MongoPiecesSweep(f.archive, 1)
+      def refuse(): Unit = {
+        val before = saved
+        val error = intercept[Throwable](sweep.pass(f.log.logger))
+        assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.UnitTooLarge))
+        assertEquals(saved, before)
+      }
+      refuse()
+      sweep.pass(f.log.logger)
+      assertEquals(noticeIds(database), Set(firstId))
+      assertEquals(f.latest(first.key), Some(first))
+      refuse()
+    }
+  }
+
+  test("overlapping purge and switch notices do not strand a marker behind the purge frontier") {
+    timed("overlapping purge notices") { database =>
+      val f = new MongoPiecesUpkeepFixture(database, config)
+      val (third, a) = pendingAnchor(f)
+      f.purge(third.sessionId)
+      assertEquals(notices(database).size, 2)
+      f.restart()
+      val before = f.indexRows
+      val sweep = new MongoPiecesSweep(f.archive, 1)
+      val busy = StorageFailure(StorageFailureClass.ConflictWithWriter, None, new IllegalStateException("anchor writer busy"))
+      f.beforeCommit = (name, _) => if (name == MongoPiecesSweepNotices.AnchorUnit) throw busy
+      try sweep.pass(f.log.logger) finally f.beforeCommit = (_, _) => ()
+      assertEquals(f.latest(a.key), Some(a.retired(true)))
+      // Each walk visits the narrow notice before wrapping, then checks the ends of the two walks.
+      (1 to 4).foreach(_ => sweep.pass(f.log.logger))
+      assertEquals(notices(database).size, 0)
+      assertEquals(f.latest(a.key), None)
+      assertEquals(f.indexRows, before)
     }
   }
 
