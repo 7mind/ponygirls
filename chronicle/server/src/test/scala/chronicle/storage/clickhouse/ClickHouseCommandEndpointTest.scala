@@ -7,7 +7,7 @@ import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import java.time.Instant
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseClient, Payload, ServerSuite, Statement}
+import ponygirls.clickhouse.{ClickHouseClient, Payload, ServerSuite, Statement, execute}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
 import scala.concurrent.duration.*
 
