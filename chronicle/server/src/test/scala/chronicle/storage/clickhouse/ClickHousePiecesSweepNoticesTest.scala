@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.unsafe.implicits.global
-import chronicle.{ArchiveDeclaration, Claim, OwnerUnit, PiecesCollection, PiecesFill, StorageFailure, StorageFailureClass, UploadHooks}
+import chronicle.{ArchiveDeclaration, Claim, OwnerUnit, PiecesCollection, PiecesFill, StorageFailure, StorageFailureClass, UploadHooks, WorkerLog}
 import chronicle.PiecesPreparationJournal.{Key, Origin, claimed}
 import chronicle.api.{MutationReceipt, Result}
 import io.circe.Json
@@ -303,30 +303,51 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     assert(w.storage.publishProblems(b, work(w, b)))
     val notice = ClickHousePiecesSweepNotices.Subject.Candidate(key)
     val before = w.seen(key) -> noticeRow(w.storage, notice)
-    val (short, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
-    val gate = new UnitGate
-    val calls = new AtomicInteger(0)
-    val parked = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    gate.before = name => if (name == ClickHousePiecesSweepNotices.ReceiptUnit && calls.incrementAndGet() == 1) {
-      proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
-      proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
+    def loseReply(unit: String, session: UUID)(unchanged: => Unit): ClickHousePiecesSweep = {
+      val (short, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
+      val gate = new UnitGate
+      val calls = new AtomicInteger(0)
+      val parked = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      gate.before = name => if (name == unit && calls.incrementAndGet() == 1) {
+        proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
+        proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
+      }
+      val joined = joinedOn(w, short, gate, f.limits)
+      val log = new WorkerLog
+      val sweep = new ClickHousePiecesSweep(joined, joined.searchUnits.get, 1, log.logger)
+      val (_, answer) = UploadHooks.started(s"$unit-in-flight") {
+        StorageFailure.classOf(intercept[RuntimeException](sweep.pass()))
+      }
+      try {
+        Engines.await(parked)
+        assertEquals(answer.get(60, TimeUnit.SECONDS), Some(StorageFailureClass.OutcomeUnknown))
+        assertEquals(calls.get(), 1)
+        unchanged
+        val definitive = "\\b(refused|busy|pruned|acknowledged|retired|removed)=(\\d+)".r
+        assertEquals(log.lines.flatMap(definitive.findAllMatchIn(_).map(_.group(2).toInt)).sum, 0)
+        val reported = log.lines.filter(_.contains(s"session=$session"))
+        assert(reported.exists(_.contains(s"class=${StorageFailureClass.OutcomeUnknown}")))
+        assert(!reported.exists(_.contains(" refused ")))
+      } finally release.countDown()
+      sweep
     }
-    val joined = joinedOn(w, short, gate, f.limits)
-    val sweep = new ClickHousePiecesSweep(joined, joined.searchUnits.get, 1, ClickHouseSweepFixture.silent)
-    val (_, answer) = UploadHooks.started("prune-in-flight") {
-      StorageFailure.classOf(intercept[RuntimeException](sweep.pass()))
-    }
-    try {
-      Engines.await(parked)
-      assertEquals(answer.get(60, TimeUnit.SECONDS), Some(StorageFailureClass.OutcomeUnknown))
-      assertEquals(calls.get(), 1)
+    val sweep = loseReply(ClickHousePiecesSweepNotices.ReceiptUnit, key.session) {
       assertEquals(w.seen(key) -> noticeRow(w.storage, notice), before)
-    } finally release.countDown()
+    }
     // Later writer admission, not the unchanged observation above, is what allows another pass.
     sweep.pass()
     assertEquals(w.seen(key).history, Vector.empty)
     assertEquals(w.seen(key).point, before._1.point)
+
+    val open = ClickHouseSweepFixture.pendingFill(Key(UUID.randomUUID(), UUID.randomUUID()), 1)
+    val wide = joinedOn(w, engine, UnitSeam.none, f.limits)
+    ClickHouseSweepFixture.seed(wide, open)
+    val settlement = loseReply(ClickHousePiecesSweep.SettleUnit, open.key.session) {
+      assertEquals(w.seen(open.key).history, Vector(open))
+    }
+    settlement.pass()
+    assertEquals(w.seen(open.key).history, Vector(open.retired(false)))
   }
 
   check("budget one acknowledges a harmless hint and a moving session does not hide a waiting anchor") { f =>
