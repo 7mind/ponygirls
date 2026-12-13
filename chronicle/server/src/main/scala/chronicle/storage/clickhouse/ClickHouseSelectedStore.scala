@@ -9,7 +9,7 @@ import chronicle.plugins.StoreLaunch
 import chronicle.storage.files.DiskImmutableBytes
 import chronicle.storage.transfer.Refusal
 import java.time.Clock
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseWait, EngineConfig, ReadView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ClickHouseWait, EngineConfig, ReadView}
 import ponygirls.retrieval.AdoptedManifest
 import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
 import ponygirls.runtime.StartFailure.stage
@@ -19,7 +19,11 @@ private[chronicle] final class ClickHouseSelectedStore private (private[clickhou
     config: Config, catalog: IndexProfileCatalog) {
   val archive: SessionArchive = new ClickHouseSelectedArchive(native)
   def reads: SessionReads = native
-  def lifecycle: ArchiveLifecycle = native
+  val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {
+    export native.{activeImperativeAccounts, imperativeAccountsSealedByAnotherKey, reseedClaimOrder}
+    def start(declaration: ArchiveDeclaration, report: String => Unit): Unit =
+      throw DomainError("unavailable", "a selected ClickHouse archive must be started by its launcher")
+  }
   def epochs: AccessEpochs = native
   def raw(policy: RawStream.Policy): RawStore = native.rawStore(policy.epochWindowBytes)
   def uploads(policy: UploadPolicy): UploadStore = native.uploadStore(policy)
@@ -113,7 +117,7 @@ private[chronicle] object ClickHouseSelectedStore {
     } yield started)
 
   private def finish(store: ClickHouseSelectedStore, lines: List[String], engine: ClickHouseEngine): StoreLaunch.Started[ClickHouseSelectedStore] =
-    new StoreLaunch.Started(store, lines)
+    new StoreLaunch.Started(store, lines, engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault)))
 
   private def strict(engineConfig: EngineConfig, selected: Placement, config: Config, confirm: ReadView => Unit,
       operation: StoreLaunch.Command, print: String => Unit): Resource[IO, IO[Boolean]] = for {

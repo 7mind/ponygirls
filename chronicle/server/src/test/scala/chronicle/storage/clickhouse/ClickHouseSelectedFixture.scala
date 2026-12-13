@@ -4,7 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
-import chronicle.plugins.{ClickHouseStore as Plugin, StoreLaunch}
+import chronicle.plugins.{ClickHouseStore as Plugin, StoreLaunch, StoreModules}
 import distage.{DIKey, Module, ModuleDef}
 import io.circe.Json
 import java.nio.file.{Files, Path}
@@ -12,7 +12,9 @@ import java.util.UUID
 import org.http4s.{Header, Method, Request, Status, Uri}
 import org.http4s.client.Client
 import org.typelevel.ci.CIString
-import ponygirls.clickhouse.{ClickHouseEngine, Endpoint, EngineConfig}
+import ponygirls.clickhouse.{ClickHouseEngine, Endpoint, EngineConfig, TestDatabase}
+import ponygirls.retrieval.EmbeddingManifest
+import ponygirls.storage.Store
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -40,15 +42,22 @@ private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
 
   def settings(config: Config): Config = config.copy(listenPort = 0, allowedOrigin = Origin, jdbcUrl = "jdbc:poison:unused")
 
-  def directory[A](use: Path => A): A = {
-    // sbt forks from the Chronicle project, not the worktree root.
-    val root = Iterator.iterate(Path.of("").toAbsolutePath)(_.getParent).takeWhile(_ != null)
-      .find(path => Files.isRegularFile(path.resolve("build.sbt"))).getOrElse(fail("repository root not found"))
-    val dir = Files.createTempDirectory(Files.createDirectories(root.resolve(".local")), "sel3-owned-")
+  private def directory[A](parent: Path)(use: Path => A): A = {
+    val dir = Files.createTempDirectory(parent, "sel3-owned-")
     try use(dir) finally Using.resource(Files.walk(dir))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
   }
 
-  def file[A](config: Config, endpoint: Endpoint, disk: Option[Path])(use: String => A): A = directory { dir =>
+  /** Application data, under the owned server's private root. A checkout can have group-writable ancestors. */
+  def filesRoot[A](db: TestDatabase)(use: Path => A): A = directory(db.server.control.getParent)(use)
+
+  private def scratch: Path = {
+    // sbt forks from the Chronicle project, not the worktree root.
+    val root = Iterator.iterate(Path.of("").toAbsolutePath)(_.getParent).takeWhile(_ != null)
+      .find(path => Files.isRegularFile(path.resolve("build.sbt"))).getOrElse(fail("repository root not found"))
+    Files.createDirectories(root.resolve(".local"))
+  }
+
+  def file[A](config: Config, endpoint: Endpoint, disk: Option[Path])(use: String => A): A = directory(scratch) { dir =>
     val section = Json.obj("url" -> Json.fromString(endpoint.uri.toString), "database" -> Json.fromString(endpoint.database),
       "user" -> Json.fromString(endpoint.user))
     val secret = endpoint.passwordFile.fold(section)(path => section.mapObject(_.add("passwordFile", Json.fromString(path.toString))))
@@ -78,6 +87,19 @@ private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
 
   def verify(path: String, print: String => Unit): IO[Boolean] = DarkStoreProcess.command(path, module, Verify, watch, print)
 
+  def started(path: String): Resource[IO, StoreLaunch.Started[?]] = Resource.eval(IO.blocking(DarkStoreProcess.read(path))).flatMap { parsed =>
+    StoreModules.launch(parsed, module, Store.activation(parsed.storage)).flatMap { launch =>
+      Resource.eval(launch.waited.use(identity)).flatMap { observed =>
+        val config = parsed.embedding match {
+          case EmbeddingBlock.Declared(embedding) => parsed.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding), None))
+          case _: EmbeddingBlock.Reported => fail("the fault fixture requires declared identity")
+        }
+        val resolution = EmbeddingResolution.declared(config, observed.saved)
+        observed.resolve(resolution).serving(config, EmbeddingIdentity.declared(resolution, _ => ())).start
+      }
+    }
+  }
+
   def withRunning(config: Config)(use: Running => IO[Unit]): Unit = ClickHouseFixture { fixture =>
     val deployed = settings(config)
     prepare(deployed, fixture.db.endpoint)
@@ -87,7 +109,8 @@ private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
   final class Listener(running: Running, client: Client[IO]) {
     def request(method: Method, path: String, body: Option[Json], fields: (String, String)*): IO[(Status, String, String)] = {
       val uri = Uri.unsafeFromString(s"http://127.0.0.1:${running.address.getPort}$path")
-      val headers = List("Origin" -> Origin, "Host" -> "127.0.0.1", "Content-Type" -> "application/json") ++ fields
+      // This client spans restarts; don't retain an idle connection to a listener we're about to release.
+      val headers = List("Origin" -> Origin, "Host" -> "127.0.0.1", "Content-Type" -> "application/json", "Connection" -> "close") ++ fields
       val request = Request[IO](method, uri)
       client.run(body.fold(request)(json => request.withEntity(json.noSpaces)).putHeaders(headers.map { (key, value) =>
         Header.Raw(CIString(key), value)

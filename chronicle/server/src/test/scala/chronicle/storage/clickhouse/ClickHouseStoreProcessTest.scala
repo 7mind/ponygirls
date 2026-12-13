@@ -10,6 +10,7 @@ import io.circe.Json
 import java.net.{InetAddress, ServerSocket}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
 import java.util.UUID
 import org.http4s.ember.client.EmberClientBuilder
@@ -25,7 +26,7 @@ final class ClickHouseStoreProcessTest extends munit.FunSuite {
   private def refused(io: IO[Any], stage: String)(check: Throwable => Unit): Unit = io.attempt.unsafeRunSync() match {
     case Left(error) =>
       val (where, _, cause) = unstage(error)
-      assertEquals(where, stage)
+      assertEquals(where, stage, cause.toString)
       check(cause)
     case Right(_) => fail(s"$stage unexpectedly succeeded")
   }
@@ -43,7 +44,7 @@ final class ClickHouseStoreProcessTest extends munit.FunSuite {
       val engine = fixture.engine()
       val ledger = new ClickHouseManifestLedger(EmbeddingLedger.namespace)
       prepare(config, fixture.db.endpoint)
-      directory { root => file(config, fixture.db.endpoint, Some(root)) { path =>
+      filesRoot(fixture.db) { root => file(config, fixture.db.endpoint, Some(root)) { path =>
         val planted = engine.write(view => ledger.on(view).adopt(IdentityCases.manifest(config), ManifestSource.Declared, Instant.EPOCH))
           .flatMap(adopted => engine.read(_.head).map(head => (adopted, head)))
         var before = Option.empty[(ponygirls.retrieval.AdoptedManifest, Long)]
@@ -79,7 +80,7 @@ final class ClickHouseStoreProcessTest extends munit.FunSuite {
   }
 
   test("a transfer reservation prevents selection without adopting a filesystem root") {
-    ClickHouseFixture { fixture => directory { root =>
+    ClickHouseFixture { fixture => filesRoot(fixture.db) { root =>
       val config = settings(Fixtures.config())
       prepare(config, fixture.db.endpoint)
       val engine = fixture.engine()
@@ -162,8 +163,9 @@ final class ClickHouseStoreProcessTest extends munit.FunSuite {
   }
 
   test("disk placement: failed bind releases the root; a replacement cannot serve and restoring it preserves uploaded bytes") {
-    ClickHouseFixture { fixture => directory { parent =>
-      val root = Files.createDirectory(parent.resolve("raw"))
+    ClickHouseFixture { fixture => filesRoot(fixture.db) { parent =>
+      val privateAccess = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+      val root = Files.createDirectory(parent.resolve("raw"), privateAccess)
       val away = parent.resolve("held")
       val config = settings(Fixtures.config())
       prepare(config, fixture.db.endpoint)
@@ -191,7 +193,7 @@ final class ClickHouseStoreProcessTest extends munit.FunSuite {
           }.flatMap { receipt =>
             IO.blocking {
               Files.move(root, away)
-              Files.createDirectory(root)
+              Files.createDirectory(root, privateAccess)
             } *> IO.blocking(refused(serve(path).use(_ => IO.unit), "migrate")(unbound)).guarantee(IO.blocking {
               assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
               Files.delete(root)
