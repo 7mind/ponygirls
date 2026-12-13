@@ -382,4 +382,100 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
       val orphan=DirectAnnContracts.deletable(plan); assertEquals(rows(c,orphan.sql,orphan.args*)(_.getLong(EntryId)),Nil)
     }}
   }
+
+  private val legacyDim=Mixed.profile.space.dimensions
+  private def graphName(d: Int)=s"pony_retrieval_hnsw_d$d"
+  private def graphCatalog(c: Connection,schemas: String*): List[List[String]] = rows(c,s"""SELECT n.nspname,idx.relname,idx.oid,
+    idx.relkind,pg_get_indexdef(i.indexrelid),i.indisvalid,i.indisready,i.indislive,idx.reloptions::text
+    FROM pg_class idx JOIN pg_namespace n ON n.oid=idx.relnamespace LEFT JOIN pg_index i ON i.indexrelid=idx.oid
+    WHERE n.nspname IN (${schemas.map(_ => "?").mkString(",")}) AND (i.indexrelid IS NOT NULL OR starts_with(idx.relname::text,'pony_retrieval_hnsw_d'))
+    ORDER BY n.nspname,idx.relname""",schemas*)(r => (1 to 9).map(r.getString).toList)
+
+  test("retirement recognizes an unused dimension and leaves Manifest and other schemas' indexes untouched") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val second=DirectAnnFixture.Window.profile
+      val other=s"${s.schema}_shadow"
+      s.tx { c =>
+        LegacyCutoverCorpus.registerProfile(c,key("unused"),second)
+        exec(c,"DELETE FROM pony_retrieval_profiles WHERE namespace=?",key("unused"))
+        exec(c,ManifestAnnIndex.createSql(legacyDim)); exec(c,s"CREATE SCHEMA $other")
+        exec(c,s"CREATE TABLE $other.unrelated(id integer)")
+        exec(c,s"CREATE INDEX ${graphName(legacyDim)} ON $other.unrelated(id)")
+      }
+      try {
+        val before=s.tx(c => graphCatalog(c,s.schema,other))
+        val retired=Set(graphName(legacyDim),graphName(second.space.dimensions))
+        val removable=before.filter(r => r.head==s.schema && retired(r(1)))
+        assertEquals(removable.map(_(1)).toSet,retired)
+        s.tx { c => exec(c,s"SET LOCAL search_path TO ${s.schema},$other,public"); exec(c,"SET LOCAL quote_all_identifiers=on"); DirectAnnMigration(c) }
+        val after=s.tx(c => graphCatalog(c,s.schema,other))
+        val predecessorObjects=before.map(_(2)).toSet
+        assertEquals(after.filter(r => predecessorObjects(r(2))),before.filterNot(removable.toSet))
+        assert(!after.exists(r => r.head==s.schema && retired(r(1))))
+        s.upgrade(); assertEquals(s.tx(c => graphCatalog(c,s.schema,other)),after)
+      } finally s.tx { c => exec(c,s"DROP SCHEMA $other CASCADE"); () }
+    }
+  }
+
+  List(
+    "table with the reserved name" -> "CREATE TABLE NAME(id integer)",
+    "wrong parent" -> "CREATE INDEX NAME ON pony_retrieval_sources(id)",
+    "wrong opclass" -> s"CREATE INDEX NAME ON $chunks USING hnsw ((l2_normalize(embedding)::halfvec($legacyDim)) halfvec_l2_ops) WHERE vector_dims(embedding)=$legacyDim",
+    "options" -> s"CREATE INDEX NAME ON $chunks USING hnsw ((l2_normalize(embedding)::halfvec($legacyDim)) halfvec_cosine_ops) WITH (m=8) WHERE vector_dims(embedding)=$legacyDim",
+    "lookalike function" -> s"CREATE INDEX NAME ON $chunks USING hnsw ((l2_normalize(embedding)::halfvec($legacyDim)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$legacyDim"
+  ).foreach { (kind,replacement) => test(s"refuse graph $kind without collateral retirement") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val authentic=Mixed.profile.copy(space=Mixed.profile.space.copy(dimensions=legacyDim-1))
+      s.tx { c =>
+        LegacyCutoverCorpus.registerProfile(c,key("unused"),authentic)
+        exec(c,s"DROP INDEX ${graphName(legacyDim)}")
+        if(kind=="lookalike function") exec(c,"""CREATE FUNCTION l2_normalize(public.vector) RETURNS public.vector
+          LANGUAGE sql IMMUTABLE STRICT AS 'SELECT public.l2_normalize($1)'""")
+        exec(c,replacement.replace("NAME",graphName(legacyDim)))
+      }
+      val prior=snapshot(s); val catalog=s.tx(c => graphCatalog(c,s.schema))
+      config(s.upgrade()); assertEquals(snapshot(s),prior); assertEquals(s.tx(c => graphCatalog(c,s.schema)),catalog)
+    }
+  }}
+
+  test("an active concurrent builder blocks retirement; its abandoned authenticated index is recoverable") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val g=graphName(legacyDim)
+      s.tx(c => exec(c,s"DROP INDEX $g"))
+      val peer=new CompletableFuture[Int]()
+      val task=new FutureTask[Unit](() => Using.resource(DriverManager.getConnection(PostgresBackend.url,"postgres","")) { c =>
+        exec(c,s"SET search_path TO ${s.schema},public"); peer.complete(backend(c))
+        exec(c,s"""CREATE INDEX CONCURRENTLY $g ON $chunks USING hnsw ((l2_normalize(embedding)::halfvec($legacyDim)) halfvec_cosine_ops)
+          WHERE vector_dims(embedding)=$legacyDim"""); ()
+      })
+      atIsolation(s,Connection.TRANSACTION_REPEATABLE_READ) { holder =>
+        val blocker=backend(holder)
+        assert(one(holder,s"SELECT count(*)>0 FROM $chunks")(_.getBoolean(1)).contains(true))
+        val thread=new Thread(task,"predecessor-concurrent-index-builder"); thread.setDaemon(true); thread.start()
+        val builder=peer.get(waitBound.length,waitBound.unit)
+        s.tx { c =>
+          val until=waitBound.fromNow
+          def blocked(): Boolean=one(c,"""SELECT ?=ANY(pg_blocking_pids(?)) AND EXISTS (SELECT FROM pg_stat_progress_create_index
+            WHERE pid=? AND phase='waiting for old snapshots')""",blocker,builder,builder)(_.getBoolean(1)).get
+          var seen=blocked()
+          while(!seen && !task.isDone && until.hasTimeLeft()) { exec(c,"SELECT pg_stat_clear_snapshot()"); seen=blocked() }
+          if(task.isDone) result(task)
+          assert(seen)
+          try fails("55P03")(s.tx { migrator => exec(migrator,"SET LOCAL lock_timeout='150ms'"); DirectAnnMigration(migrator) })
+          finally if(!task.isDone) assert(one(c,"SELECT pg_cancel_backend(?)",builder)(_.getBoolean(1)).contains(true))
+          fails("57014")(result(task))
+        }
+      }
+      val prior=snapshot(s); val abandoned=s.tx(c => graphCatalog(c,s.schema)).find(_(1)==g).get
+      assertEquals(abandoned.drop(5).take(3),List("f","t","t"))
+      s.upgrade()
+      assert(!s.tx(c => graphCatalog(c,s.schema)).exists(_(1)==g))
+      val after=snapshot(s)
+      assertEquals(after.rows(SchemaSnapshot.SourcesTable),prior.rows(SchemaSnapshot.SourcesTable))
+      s.upgrade(); assertEquals(snapshot(s),after)
+    }
+  }
 }
