@@ -268,6 +268,23 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
       source.reservation
     }
 
+    def completeRegistry(fixture: ClickHouseFixture, engine: ClickHouseEngine, retained: Vector[EmbeddingSpaceDescriptor]): Reservation = {
+      import chronicle.storage.transfer.Manifest.{Record, Value}
+      val current = profile.preferred
+      val settings = Engines.config(fixture.db, Engines.Units)
+      val registry = new ClickHouseTransferRegistryImport(deployment, settings, batches)
+      val target = new Target(fixture, engine, Engines.Units, families = Vector(registry))
+      val spaces = (current.embedding +: retained).map(s => Record.Space(s.id, s.dimensions, Value.SemanticJson(s.json)))
+      val rows = authority ++ spaces ++ Vector(
+        Record.Profile(current.profile, current.embedding.id, current.policy.toString, Value.SemanticJson(current.descriptor))) ++
+        deployment.users.map(u => Record.OwnerTarget(u.id, current.profile, 0L))
+      val source = new FrozenMemory(target.id, rows)
+      run(target.importer.reserve(source.admit(target.importer)))
+      val verified = verify(target.importer, source)
+      run(target.importer.complete(verified, retire(verified), None))
+      source.reservation
+    }
+
     def reserve(fixture: ClickHouseFixture, engine: ClickHouseEngine): (Reservation, EmbeddingSpaceDescriptor) = {
       import chronicle.storage.transfer.Manifest.{Record, Value}
       val current = profile.preferred
@@ -338,6 +355,21 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     assertEquals(found.imported, Some(r.id))
     assertEquals(found.staged.filter(t => t == AuthorityTable || t == FamilyTable), List(AuthorityTable, FamilyTable))
     assertEquals(head(fixture) -> control(fixture), before)
+  }}
+
+  test("a completed registry transfer with no retained widths still requires its width binding") { ClickHouseFixture { fixture =>
+    import ClickHouseTransferRows.{RunKey, State}
+    val engine = fixture.engine()
+    val r = TransferRun.completeRegistry(fixture, engine, Vector.empty)
+    prepare(fixture, engine)
+    val read = inventory(fixture, engine, Placement.Store).read
+    assertEquals(read.unsafeRunSync().imported, Some(r.id))
+    def runRow = engine.read(_.get(State, RunKey).get).unsafeRunSync()
+    val original = runRow
+    assert(original.columns.a1.isEmpty && original.columns.s1.nonEmpty)
+    fixture.db.command(s"ALTER TABLE control UPDATE s1 = '' WHERE kind = '$State' AND key = '$RunKey' SETTINGS mutations_sync = 2")
+    assertEquals(runRow, original.copy(columns = original.columns.copy(s1 = "")))
+    assertEquals(intercept[Refused](read.unsafeRunSync()).reason, Reason.TransferStanding)
   }}
 
   test("the importer's run identity body is not an input of the completed archive inventory") { ClickHouseFixture { fixture =>
