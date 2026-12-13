@@ -46,6 +46,7 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
     reading { unit =>
       MongoTransferJournal.guard(unit)
       Check(Layout.held(unit).contains(Layout.Number.toString), MongoSearchStartup.BareLayoutRequired, MongoSearchStartup.StartBareFirst)
+      MongoSearchStartup.requireNativePlacement(unit)
     }
     direct(_ => verifyBare())
     direct(Catalogue.ensureJoined)
