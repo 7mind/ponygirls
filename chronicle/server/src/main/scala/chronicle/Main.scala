@@ -1,11 +1,13 @@
 package chronicle
-import cats.effect.{IO,IOApp,ExitCode,Resource}
+import cats.effect.{Deferred,IO,IOApp,ExitCode,Resource}
 import cats.effect.std.Queue
-import chronicle.plugins.{CommandArchive,StoreModules,StoreProcess}
+import chronicle.plugins.{CommandArchive,StoreLaunch,StoreModules,StoreProcess}
 import cats.syntax.all.*
 import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.{Host,Port}
 import distage.*
+import izumi.distage.model.plan.Roots
+import java.net.InetSocketAddress
 import ponygirls.retrieval.{AdoptedManifest,EmbeddingManifest,ManifestEvent,RetrievalError}
 import ponygirls.runtime.StartFailure
 import ponygirls.runtime.StartFailure.{stage,unstage}
@@ -116,30 +118,57 @@ object Main extends IOApp {
   /** What the stages before anything is built give: the resolved configuration, what the archive's start is told of
     * the embedding identity, and the identity of a process that serves, bound for the life of the resource (`told`:
     * [[EmbeddingIdentity]]). */
-  private final class Identified(val config: Config,val resolution: EmbeddingResolution,val bound: (String => Unit) => Resource[IO,EmbeddingIdentity])
+  private final class Identified[A](val config: Config,val resolution: EmbeddingResolution,val bound: (String => Unit) => Resource[IO,EmbeddingIdentity],val opened: A)
   /** Waits for the store and reads its last adoption before building the archive. A declared identity comes from
     * the configuration; a reported one asks its service (acquired in `config`) after the store's probe is closed.
     * With neither a saved adoption nor an answer it fails `model-identity-unknown`. */
-  private def identified(file: ConfigFile,store: StoreProcess,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified] = {
+  private def identified(file: ConfigFile,store: StoreProcess,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified[Unit]] = {
     file.embedding match {
       case EmbeddingBlock.Declared(embedding) => Resource.eval(store.waited.use(read => stage("identity",IO.blocking {
         // Once resolution starts, finish the identity step before honoring cancellation and closing the probe.
         val config=file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None))
         val resolution=EmbeddingResolution.declared(config,read())
-        new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)))
+        new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)),())
       })))
       case reported: EmbeddingBlock.Reported =>
-        val read=store.waited.use(read => IO.blocking(read()))
-        def withProvider(saved: IO[Option[AdoptedManifest]]): Resource[IO,Identified] =
-          EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>
-            stage("identity",EmbeddingIdentity.resolve(file,saved,service)).map { resolved =>
-              new Identified(resolved.config,resolved.resolution,told => EmbeddingIdentity.bound(resolved,service,told).adaptError(StartFailure.staged("identity")))
-            }
-          }
-        if(file.storage==Store.Postgres) Resource.eval(stage("identity",read)).flatMap(saved => withProvider(IO.pure(saved)))
-        else withProvider(read)
+        resolveReported(file,reported,watch,events,store.waited.use(read => IO.blocking(read())),file.storage==Store.Postgres)(identity,(_,_) => ())
     }
   }
+
+  private def identifyLaunch(file: ConfigFile,store: StoreLaunch,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified[StoreLaunch.Open]] = {
+    val read=store.waited.use(identity)
+    file.embedding match {
+      case EmbeddingBlock.Declared(embedding) => Resource.eval(stage("identity",read.flatMap { observed => IO.blocking {
+        val config=file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None))
+        val resolution=EmbeddingResolution.declared(config,observed.saved)
+        new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)),observed.resolve(resolution))
+      }}))
+      case reported: EmbeddingBlock.Reported =>
+        resolveReported(file,reported,watch,events,read,true)(_.saved,(observed,resolution) => observed.resolve(resolution))
+    }
+  }
+
+  private def resolveReported[S,A](file: ConfigFile,reported: EmbeddingBlock.Reported,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit],
+      read: IO[S],waitFirst: Boolean)(saved: S => Option[AdoptedManifest],open: (S,EmbeddingResolution) => A): Resource[IO,Identified[A]] = {
+    def withProvider(observation: IO[S]): Resource[IO,Identified[A]] =
+      EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>
+        stage("identity",observation.flatMap { found =>
+          EmbeddingIdentity.resolve(file,IO.pure(saved(found)),service).map { resolved =>
+            new Identified(resolved.config,resolved.resolution,told => EmbeddingIdentity.bound(resolved,service,told).adaptError(StartFailure.staged("identity")),open(found,resolved.resolution))
+          }
+        })
+      }
+    if(waitFirst) Resource.eval(stage("identity",read)).flatMap(found => withProvider(IO.pure(found)))
+    else withProvider(read)
+  }
+
+  private[chronicle] def strict(file: ConfigFile,graph: Module,operation: StoreLaunch.Command,watch: EmbeddingIdentity.Watch,told: String => Unit): IO[Boolean] =
+    StoreModules.launch(file,graph,Store.activation(file.storage)).flatMap { store =>
+      Resource.eval(stage(operation.name,IO.defer(store.admit(operation)))) *>
+        identifyLaunch(file,store,watch,_ => IO.unit).flatMap { found =>
+          Resource.suspend(IO(found.opened.strict(found.config,operation,told))).adaptError(StartFailure.staged(operation.name))
+        }
+    }.use(run => stage(operation.name,run))
   private[chronicle] def servingActivation(file: ConfigFile): Activation =
     Store.activation(file.storage) ++ SearchDoor.activation(file.search)
 
@@ -153,15 +182,58 @@ object Main extends IOApp {
     * be asked, reports the bound manifest again) are logged from the end of the start on, one line each as they
     * happen; those before it are logged then ([[transitionQueue]]). */
   private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
+    runServing[Unit,Unit](file,workersEnabled,graph)(
+      (activation,events) => StoreModules.process(file,graph,activation).flatMap(store => identified(file,store,watch,events)),
+      (input,activation,_,_) => ChronicleInjector().produceGet[RuntimeServices](input,activation).toCats[IO].map(new Built(_,None,())),
+      (_,_) => IO.unit)
+
+  private final class Built[A](val runtime: RuntimeServices,val started: Option[List[String]],val root: A)
+  private final class Selected[A](val runtime: RuntimeServices,val root: A)
+
+  private[chronicle] def servedOwned[A: Tag](file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module,
+      inspect: Set[DIKey] => IO[Unit],listening: (InetSocketAddress,A) => IO[Unit]): IO[ExitCode] =
+    stage("config",IO(listener(file.listenHost,file.listenPort))) *> runServing[(StoreLaunch,StoreLaunch.Open),A](file,workersEnabled,graph)(
+      (activation,events) => StoreModules.launch(file,graph,activation).flatMap { store =>
+        identifyLaunch(file,store,watch,events).map(found => new Identified(found.config,found.resolution,found.bound,(store,found.opened)))
+      },
+      (input,activation,found,identity) => {
+        val (store,open)=found.opened
+        val selected = input.overriddenBy(new ModuleDef { make[StoreLaunch].fromValue(store) }) ++ new ModuleDef {
+          make[Selected[A]].from { (runtime: RuntimeServices,root: A) => new Selected(runtime,root) }
+        }
+        nativeGraph[A](selected,activation,open.serving(found.config,identity),inspect)
+      },listening)
+
+  private def nativeGraph[A: Tag](input: Module,activation: Activation,serving: StoreLaunch.Serving[?],
+      inspect: Set[DIKey] => IO[Unit]): Resource[IO,Built[A]] = {
+    def held[S](selected: StoreLaunch.Serving[S]): Resource[IO,Built[A]] = Resource.eval(Deferred[IO,S]).flatMap { ready =>
+      val graph=input ++ selected.binding(ready.get)
+      val injector=ChronicleInjector()
+      val inputPlan=PlannerInput(graph,Roots(DIKey[Selected[A]]),activation)
+      val reviewed=IO.fromEither(injector.plan(inputPlan).left.map(_ => DomainError("internal","the selected serving graph cannot be planned")))
+        .flatMap(planned => inspect(planned.keys.toSet))
+      Resource.eval(reviewed) *> selected.start.adaptError(StartFailure.staged("migrate")).flatMap { started =>
+        Resource.eval(ready.complete(started.value)) *> injector.produceGet[Selected[A]](graph,activation).toCats[IO]
+          .map(result => new Built(result.runtime,Some(started.lines),result.root))
+      }
+    }
+    held(serving)
+  }
+
+  private def runServing[S,A](file: ConfigFile,workersEnabled: Boolean,graph: Module)(
+      prepare: (Activation,ManifestEvent => IO[Unit]) => Resource[IO,Identified[S]],
+      build: (Module,Activation,Identified[S],EmbeddingIdentity) => Resource[IO,Built[A]],
+      listening: (InetSocketAddress,A) => IO[Unit]): IO[ExitCode] =
     transitionQueue.flatMap { events =>
       val activation=servingActivation(file)
       val started=new java.util.concurrent.ConcurrentLinkedQueue[String]()
       val line: String => Unit = text => { started.add(text); () }
-      StoreModules.process(file,graph,activation).flatMap(store => identified(file,store,watch,events.offer)).use { found => found.bound(line).use { identity =>
+      prepare(activation,events.offer).use { found => found.bound(line).use { identity =>
         val config=found.config
         stage("wiring",ModelHttp.client(config).use { client =>
-          ChronicleInjector().produceGet[RuntimeServices](servingGraph(graph,config,client,identity),activation).use { services =>
-            val initialize=start(services.lifecycle,services.declaration,line)
+          build(servingGraph(graph,config,client,identity),activation,found,identity).use { built =>
+            val services=built.runtime
+            val initialize=built.started.fold(start(services.lifecycle,services.declaration,line))(reports => IO(reports.foreach(line)))
             val checked=config.search match {
               case SearchDoor.LegacyIndex => initialize
               case settings: SearchDoor.SharedIndex =>
@@ -172,7 +244,8 @@ object Main extends IOApp {
                 initialize.adaptError(sharedIndexStartFailure) *> preflight *> IO(line(settings.startLine))
             }
             checked *>
-              transitions(events,services.logger).background.surround(IO.defer(serve(config,services,workersEnabled,started.toArray(Array.empty[String]).toList)))
+              transitions(events,services.logger).background.surround(IO.defer(serveListening(config,services,workersEnabled,started.toArray(Array.empty[String]).toList,
+                address => listening(address,built.root))))
           }
         })
       } }
@@ -214,7 +287,10 @@ object Main extends IOApp {
       IO(if(sealedByAnotherKey>0) s.logger.warn(s"imperative accounts whose TOTP secret another key sealed need an administrator reset; $sealedByAnotherKey"))
     }
   }
-  private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
+  private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] =
+    serveListening(config,s,workersEnabled,startLines,_ => IO.unit)
+
+  private def serveListening(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String],listening: InetSocketAddress => IO[Unit]): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
     _ <- reportAccounts(s,accounts)
     (host,port) = listener(config.listenHost,config.listenPort)
     // The loop of the models' readings (ModelsMount.recording), from here to the listener's end: it stops after the
@@ -225,7 +301,7 @@ object Main extends IOApp {
         // The configured claim order, once serving (a failed start prints only its failure line): the evidence of the mode.
         IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(ClaimOrder.startLine(config)))) *>
         IO(ProviderBackoff.startLine(config).foreach(line => s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(line)))) *>
-        stage("serve",background(workersEnabled,s.worker.run))
+        listening(server.address) *> stage("serve",background(workersEnabled,s.worker.run))
     },Some(config.listenPort))))
     never <- IO.never[Nothing]
   } yield never })

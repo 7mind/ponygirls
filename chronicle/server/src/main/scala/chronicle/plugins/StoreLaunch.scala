@@ -2,7 +2,7 @@ package chronicle.plugins
 
 import cats.effect.{IO,Resource}
 import chronicle.{Config,EmbeddingIdentity,EmbeddingResolution}
-import distage.Tag
+import distage.{Module,ModuleDef,Tag}
 import ponygirls.retrieval.AdoptedManifest
 
 /** Native process binding, tagged with the store choice. Its input is the selected NativeStoreSettings.
@@ -22,7 +22,9 @@ private[chronicle] object StoreLaunch {
 
   /** The module consumes `A` as the binding for its opened store, which the composition root owns. The binding
     * has a plan before `start` runs. Every native port is built from this one ready value, not a second opener. */
-  final class Serving[A: Tag](val start: Resource[IO,Started[A]])
+  final class Serving[A: Tag](val start: Resource[IO,Started[A]]) {
+    private[chronicle] def binding(ready: IO[A]): Module = new ModuleDef { make[A].fromEffect(() => ready) }
+  }
 
   /** Acquisition has already started the archive. Keep the successful reports for the listener, not for printing
     * during acquisition. `value` can also carry the backend's own private start witness. */
