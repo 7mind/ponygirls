@@ -53,6 +53,7 @@ private[chronicle] object TransferCommandConfig {
   def load(args: List[String]): IO[Spec] = IO.blocking {
     val invocation = arguments(args)
     val json = at("CONFIG.json") {
+      require(Files.isRegularFile(invocation.config), "CONFIG.json")
       new io.circe.jawn.JawnParser(None, false).parse(Files.readString(invocation.config)).fold(_ => invalid("CONFIG.json"), identity)
     }
     parse(invocation, json)
@@ -114,8 +115,36 @@ private[chronicle] object TransferCommandConfig {
     Target.ClickHouse(endpoint, waitFor(c, ClickHouse, ClickHouseWait.defaultBound, ClickHouseWait.startWait))
   }
 
+  // Serving readers are deliberately tolerant of extra members. An offline command must not
+  // turn a misspelled setting into a default. Only owned structural objects are enumerated.
+  private def checkSourceMembers(root: JsonObject): Unit = {
+    def section(parent: JsonObject, key: String, name: String, allowed: Set[String]): Option[JsonObject] =
+      parent(key).map(objectOf(_, name, allowed))
+    def array(key: String, allowed: Set[String]): Unit = root(key).foreach { json =>
+      json.asArray.getOrElse(invalid(key)).foreach(objectOf(_, key, allowed))
+    }
+    val transport = Set("endpoint", "credentialFile", "timeoutSeconds", "maxResponseBytes")
+    section(root, "embedding", "embedding", transport ++ EmbeddingBlock.identityKeys + EmbeddingBlock.reportedKey)
+    section(root, "annotation", "annotation", transport ++ Set("model", "revision", "requestPolicy")).foreach { annotation =>
+      section(annotation, "requestPolicy", "annotation.requestPolicy", Set("identity", "responseTokens", "body"))
+    }
+    section(root, "databaseLimits", "databaseLimits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs",
+      "statementTimeoutMs", "lockTimeoutMs", "idleTransactionTimeoutMs", "socketTimeoutMs", "startWaitMs", "requestConnections", "backgroundConnections"))
+    section(root, "indexing", "indexing", Set("annotationSessions", "embeddingRequests", "embeddingBatchSize", "incrementalPublication",
+      "metadataHorizonWindows", "publicationStatementTimeoutMs", "annotationContinuations", "claimOrder", "bulkLanes", "providerBackoff",
+      "largeLanes", "defaultEnabled", "allowOptIn", "allowOptOut"))
+    section(root, "search", "search", Set("index", "indexDeadlineMs", "indexScan"))
+    section(root, "accounts", "accounts", Set("enabled", "keyFile", "signup", "enrollment", "issuer", "reservedUsernames")).foreach { accounts =>
+      section(accounts, "signup", "accounts.signup", Set("enabled", "requireApproval", "maxUsers"))
+      section(accounts, "enrollment", "accounts.enrollment", Set("enabled", "ttlSeconds"))
+    }
+    array("users", Set("id", "login", "passwordHashFile", "enabled", "admin"))
+    array("staticTokens", Set("id", "userId", "name", "scopes", "tokenFile"))
+  }
+
   def parse(invocation: Invocation, json: Json): Spec = {
     val root = objectOf(json, "CONFIG.json", SourceMembers ++ CommandMembers)
+    checkSourceMembers(root)
     val present = Targets.filter(root.contains)
     val selected = root("storage") match {
       case None => present.toList match { case name :: Nil => name; case _ => invalid("storage") }
