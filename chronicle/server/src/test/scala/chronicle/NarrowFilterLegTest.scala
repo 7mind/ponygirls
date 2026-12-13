@@ -294,11 +294,12 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     case refused: StorageFailure => throw new AssertionError(s"$what: the store failed, ${refused.failureClass}, SQLSTATE ${refused.state.getOrElse("none")}",refused)
   }
   /** The cases of one fixture: each runs on the fixture's store when the first of them is run, in the order given,
-    * and is reported under its own name (PieceRetrievalTest's `cases`). */
-  private def cases[F](fixture: String,made: PostgresStore => F)(checks: (String,(PostgresStore,F) => Unit)*): Unit = {
+    * and is reported under its own name (PieceRetrievalTest's `cases`). `users`: the users that the fixture's store
+    * has beside a, b and c. */
+  private def cases[F](fixture: String,made: PostgresStore => F,users: List[String]=Nil)(checks: (String,(PostgresStore,F) => Unit)*): Unit = {
     lazy val outcomes: Try[Map[String,Try[Unit]]] = Try {
       var results=Map.empty[String,Try[Unit]]
-      PostgresAdapter.database(Fixtures.config(),form) { s =>
+      PostgresAdapter.database(ClaimOrderFixtures.withUsers(Fixtures.config(),users*),form) { s =>
         val state=stated(s"the fixture $fixture")(made(s))
         checks.foreach((name,check) => results+=name -> Try(stated("the case")(check(s,state))))
       }
@@ -446,6 +447,9 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   private val each=300
   private val metaTag="nfmeta"
   private val madeTag="nfmade"
+  /** The owner whose indexing is off, and the pieces of each of its sessions ([[planted]]). */
+  private val unindexedOwner="d"
+  private val unindexedRows=5
   private val madeTagged=4
   /** PieceRetrievalTest's archive ([[PieceArchive.plant]]: 31,800 pieces in 106 sessions of 300, and 20 rows that are
     * no reader's pieces), each published generation made the root of a lineage of its own, as a publication of this
@@ -458,8 +462,16 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * The lineages, and not the archive's size, are what made the statements of before the unit scan every search
     * row here: while the table of the segments is empty a plan prices the probe of a row's test (whether the row is
     * a piece of the published generation) at nothing, and those statements took the loop through the sessions'
-    * index. */
-  private def planted(s: PostgresStore): archive.Archive = {
+    * index.
+    *
+    * Beside the archive, three sessions of owner `d`, who is in a group with reader `a` and in another with reader
+    * `c`, and whose indexing is off: one of each project that a case restricts by (`main`, `rare` and `narrow`, the
+    * last with both tags in its metadata), each published through the archive's ports with `unindexedRows` pieces
+    * while the owner's indexing was on, farther from `east` than every piece of the archive. Turning indexing off
+    * deletes nothing of what is stored: the sessions stay rows of the corpus of a reader of the group, with their
+    * search rows, and no reader is admitted to them. They are the second of what is returned, in the order of the
+    * projects above. */
+  private def planted(s: PostgresStore): (archive.Archive,List[UUID]) = {
     val made=archive.plant(s)
     s.db.transaction { c =>
       val roots=Sql.exec(c,"UPDATE ch_generations g SET lineage=g.id,lineage_version=0 WHERE EXISTS(SELECT 1 FROM ch_sources s WHERE s.published=g.id)")
@@ -471,11 +483,40 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(Sql.exec(c,s"INSERT INTO ch_lineage_tags(lineage,tag,pieces) SELECT s.published,?,$each FROM ch_sources s WHERE s.id=ANY(?::uuid[])",madeTag,literal(made.rare.take(madeTagged))),madeTagged)
       Sql.exec(c,"ANALYZE")
     }
-    made
+    val unindexed=List("main","rare","narrow").zipWithIndex.map { (project,n) =>
+      val base=thread(s"unindexed $project",project,unindexedRows)
+      publish(s,unindexedOwner,if(project=="narrow") base.copy(metadata=base.metadata.copy(tags=List(metaTag,madeTag))) else base,1.5+0.01*n,0.001)
+    }
+    s.share(unindexedOwner,"a"); s.share(unindexedOwner,"c")
+    s.chooseIndexing(unindexedOwner,false)
+    // As the archive's planting ends: no entry of the word index stays pending, and the statistics are of these rows.
+    s.db.transaction { c =>
+      Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
+      Sql.exec(c,"ANALYZE")
+    }
+    assertEquals(count(s,"SELECT count(*) FROM ch_search_chunks WHERE session_id=ANY(?::uuid[])",literal(unindexed)),unindexed.size*unindexedRows,"the stored search rows of the sessions of the owner whose indexing is off")
+    (made,unindexed)
   }
 
-  cases("the archive of a size",planted)(
-    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone; nothing of a session is read outside corpus; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reads a passing row's reference and its vector by their keys, also in the plan that the planner makes where it is offered no nested loop, and the count reads neither; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,made) =>
+  cases("the archive of a size",planted,List(unindexedOwner))(
+    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone, so for no session of an owner whose indexing is off, of which the reader's corpus has one or more under every restriction; nothing of a session is read outside corpus; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reads a passing row's reference and its vector by their keys, also in the plan that the planner makes where it is offered no nested loop, and the count reads neither; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,sized) =>
+      val (made,unindexed)=sized
+      // The sessions of owner `d`, whose indexing is off ([[planted]]), are there for the loops that this case holds
+      // of the count and of the exact leg: "it is executed for an admitted session and for no other"
+      // (PostgresArchiveIndex.visibleRows, of the subquery that reads a session's search rows). A statement that
+      // did not ask the owner's indexing of the corpus's row (`c.indexing_allowed`) would read the stored search rows
+      // of every such session that the reader's corpus has, to pass none of them: no answer shows that, and the
+      // number of loops does, one more for each such session. Three sessions and not one, because a session is of
+      // one project and the requests restrict by three: so every request whose loops the case holds has such a
+      // session in its reader's corpus under its restriction. The premise, by the product's list: each of the
+      // case's readers has the three sessions as heads of its archive, and under each restriction of the case's
+      // requests the one of them that is of that project or has that tag in its metadata.
+      door(s,oneBatch) { d =>
+        def heads(reader: String,restriction: String): Set[UUID] = Request(reader,s"$restriction user:$unindexedOwner".trim,east,false).send(d.index).rows.map(_.head.id).toSet
+        val (ofMain,ofRare,ofNarrow)=(unindexed(0),unindexed(1),unindexed(2))
+        assertEquals(List(heads("a",""),heads("c",""),heads("a","project:main"),heads("a","project:rare"),heads("a","project:narrow"),heads("a",s"tag:$metaTag"),heads("a",s"tag:$madeTag")),
+          List(unindexed.toSet,unindexed.toSet,Set(ofMain),Set(ofRare),Set(ofNarrow),Set(ofNarrow),Set(ofNarrow)),"the sessions of the owner whose indexing is off, in the archive of each reader and under each restriction of the case")
+      }
       val failures=List.newBuilder[String]
       var shown=Set.empty[String]
       /** Holds `holds`, or records what the plan showed; the first plan of each statement that fails a check is
@@ -508,7 +549,9 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       //   the default mode (narrow)                         3     900  the count and the exact leg
       //
       // In the first three the corpus admits one session more, the reader's head without a published generation, which
-      // has rows and no piece.
+      // has rows and no piece. Under every request the corpus has, beside the admitted sessions, the sessions of
+      // owner `d` that pass its restriction (three without a restriction, one under each restriction): they are in
+      // no column of this table, and a loop for one of them is a loop more than the sessions' column allows.
       val requests=List[(String,SemanticLegBudget,Request,Long,Long,Long)](
         ("no restriction",oneBatch,Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
         ("no restriction, an exact bound of 20,000",oneBatch.copy(exactScanChunks=20000),Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
