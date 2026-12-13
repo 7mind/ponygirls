@@ -3,8 +3,8 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{Fixtures as PgFixtures, *}
-import chronicle.api.{CollectorCounters, CollectorPhase, CollectorProgressAck, CollectorProgressUpdate, JobState as NativeState}
+import chronicle.{Fixtures as PgFixtures, Wire as ProductWire, *}
+import chronicle.api.{CollectorCounters, CollectorPhase, CollectorProgressAck, CollectorProgressUpdate, JobState as NativeState, RawFile}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.TransferPairSupport as Pair
@@ -91,7 +91,13 @@ final class PostgresToClickHouseWorkQueueTest extends munit.FunSuite {
       val cfg = initial.copy(indexing = initial.indexing.copy(providerBackoff = true))
       Pair.started(cfg) { db =>
         val pg = new PostgresArchive(db, cfg)
-        val held = pg.ingest("a", PgFixtures.snapshot())
+        // One nonempty raw fixture suffices for the claim proof. Keep the two other sources
+        // within the existing default Archive RecordKey envelope, without dropping any job.
+        def emptySnapshot() = {
+          val raw = RawFile("empty.jsonl", ProductWire.hash(""), "")
+          PgFixtures.snapshot().copy(files = List(raw), messages = Nil, digest = raw.sha256)
+        }
+        val held = pg.ingest("a", emptySnapshot())
         db.transaction(c => Sql.exec(c, "UPDATE ch_owner_targets SET epoch=? WHERE owner=?", targetEpoch, "a"))
         val charged = pg.claim(pg.knownProfiles, ClaimScope.Owner("a"), lease).get
         assertEquals(charged.jobId, held.jobId)
@@ -101,7 +107,7 @@ final class PostgresToClickHouseWorkQueueTest extends munit.FunSuite {
           case ProviderOutcome.Held(n, _) => n
           case other => fail(s"expected the PostgreSQL provider hold, got $other")
         }
-        val initial = PgFixtures.snapshot()
+        val initial = emptySnapshot()
         val ended = pg.ingest("a", initial)
         val head = pg.ingest("a", initial.copy(requestId = UUID.randomUUID(), expectedRevision = ended.revision))
         val other = pg.ingest("a", PgFixtures.snapshot())
