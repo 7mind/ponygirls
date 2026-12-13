@@ -777,8 +777,8 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
       f.connection(c => Sql.exec(c,"ALTER TABLE ch_transfer_control ALTER COLUMN root_receipt TYPE text USING root_receipt::text"))
       var ran=false
       def refused(): Unit = assertEquals(intercept[TransferFailure](gate.tryUnnamedReclaim(shard,f.root) { ran=true }).code,Refusal.SourceLayout)
-      // The session is discarded, so the caller is told of the lost session; the next call meets the refusal itself.
-      intercept[StorageFailure](gate.tryUnnamedReclaim(shard,f.root) { ran=true })
+      // The caller gets the refusal itself, whether or not the rollback's reply was lost; only the lost reply aborts.
+      refused()
       assertEquals(aborts.get(),1)
       refused()
       assertEquals(aborts.get(),1)
