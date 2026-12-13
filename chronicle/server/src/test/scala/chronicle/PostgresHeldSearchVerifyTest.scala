@@ -106,40 +106,59 @@ final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(Postgr
     }
   }
 
-  private def storedRanges(p: Plant)(damage: (java.sql.Connection,String,String,Int) => Unit): (Boolean,List[Finding]) = {
-    val receipt=p.install()
+  private def storedRanges(p: Plant,expected: HeldSearchVerify.Result)(damage: (java.sql.Connection,String,String,Int) => Unit): Unit = {
+    val receipt=p.install(); val n=receipt.content.next
     val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
     assertEquals(run(p.a)._1,true)
-    db(p.a).transaction(c => damage(c,ns,receipt.head.pin.id,receipt.content.next))
-    run(p.a)
-  }
-  private def partition(found: (Boolean,List[Finding])): Unit = {
-    assert(!found._1,found._2.toString)
-    assert(found._2.exists(f => f.result!=HeldSearchVerify.Result.HeldResolvedPrefix),found._2.toString)
+    db(p.a).transaction(c => damage(c,ns,receipt.head.pin.id,n))
+    assertEquals(run(p.a),(false,List(Finding(Address.Publication(p.id.toString,None,Some(n)),expected))))
   }
   test("overlapping stored ranges inside the declared prefix are reported") {
     plant(SpaceForm.Piece,4,false) { p =>
-      partition(storedRanges(p) { (c,ns,token,n) =>
+      storedRanges(p,HeldSearchVerify.Result.RangeOverlap) { (c,ns,token,n) =>
         assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
           SELECT namespace,token,1,count-1,part,part_first+1,end_digest FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0 AND count>1""",ns,token),1)
-      })
+      }
     }
   }
   test("a gap between stored ranges inside the declared prefix is reported") {
     plant(SpaceForm.Piece,4,false) { p =>
-      partition(storedRanges(p) { (c,ns,token,n) =>
+      storedRanges(p,HeldSearchVerify.Result.RangeGap) { (c,ns,token,n) =>
         assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
           SELECT namespace,token,count-1,1,part,part_first+count-1,end_digest FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0 AND count>2""",ns,token),1)
         assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_ranges SET count=1 WHERE namespace=? AND token=? AND first=0",ns,token),1)
-      })
+      }
     }
   }
   test("a stored range beyond the declared count is reported") {
     plant(SpaceForm.Piece,4,false) { p =>
-      partition(storedRanges(p) { (c,ns,token,n) =>
+      storedRanges(p,HeldSearchVerify.Result.RangeSurplus) { (c,ns,token,n) =>
         assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
           SELECT namespace,token,?,1,part,part_first,end_digest FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=0""",n,ns,token),1)
-      })
+      }
+    }
+  }
+  test("a stored-range read that fails is unproved, not clean") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      val receipt=p.install(); val n=receipt.content.next
+      assertEquals(run(p.a)._1,true)
+      db(p.a).transaction(c => Sql.exec(c,"ALTER INDEX pony_retrieval_mf_ranges_pkey RENAME TO pony_retrieval_mf_ranges_renamed"))
+      val (clean,observed)=try run(p.a) finally db(p.a).transaction(c => Sql.exec(c,"ALTER INDEX pony_retrieval_mf_ranges_renamed RENAME TO pony_retrieval_mf_ranges_pkey"))
+      assert(!clean)
+      assertEquals(observed,List(Finding(Address.Publication(p.id.toString,None,Some(n)),
+        Unproved(Step.Ranges,HeldSearchVerify.Failure.Port("unavailable",Some(UnavailableReason.Incomplete))))))
+    }
+  }
+  test("a stored-range page over the verifier's byte bound is unproved, not clean") {
+    plant(SpaceForm.Piece,4,false) { p =>
+      val receipt=p.install(); val n=receipt.content.next
+      assertEquals(run(p.a)._1,true)
+      // The reverse reader debits 32 bytes for each stored byte of a text column it will read: 40,000 exceed the 1 MiB bound.
+      db(p.a).transaction(c => Sql.exec(c,"UPDATE pony_retrieval_mf_ranges SET end_digest=repeat('x',40000) WHERE token=?",receipt.head.pin.id))
+      val (clean,observed)=run(p.a)
+      assert(!clean)
+      assertEquals(observed,List(Finding(Address.Publication(p.id.toString,None,Some(n)),
+        Unproved(Step.Ranges,HeldSearchVerify.Failure.Port("unavailable",Some(UnavailableReason.CapacityExceeded))))))
     }
   }
 

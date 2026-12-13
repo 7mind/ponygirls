@@ -9,7 +9,7 @@ import ponygirls.retrieval.*
 import scala.util.control.NonFatal
 
 private[chronicle] object HeldSearchVerify {
-  enum Step { case SourceSeek, Header, ManifestSeek, Intervals, Content, Attributes }
+  enum Step { case SourceSeek, Header, ManifestSeek, Intervals, Ranges, Content, Attributes }
   enum Address {
     case Sources(after: Option[UUID])
     case Manifest(after: Option[String])
@@ -23,8 +23,11 @@ private[chronicle] object HeldSearchVerify {
     case NonAdvancingSeek, Unknown
   }
   /** HeldResolvedPrefix certifies what the port resolves at slots [0,N) and reverse legacy admission.
-    * The reverse inventory is what the port's head enumeration returns, in stored seek-key order.
-    * This does not certify the physical seek-key binding or that the stored ranges partition the prefix. */
+    * The reverse inventory is the port's head enumeration in stored seek-key order. On PostgreSQL that read refuses a head
+    * whose stored seek key disagrees with its id (an Unproved finding at the position, never a skipped head), and the
+    * stored ranges of the exact token are enumerated and must partition [0,N) (RangeOverlap, RangeGap, RangeSurplus).
+    * In memory the ranges are not enumerated: that store builds them only by dense appends at the frontier
+    * (MemoryManifest.scala, the part append), so the partition holds by its construction, not by this verifier. */
   enum Result {
     case OrdinaryInstalled, HeldResolvedPrefix, NoPublication
     case OrdinaryOmission(reason: PiecesPreparationJournal.Reason)
@@ -33,6 +36,7 @@ private[chronicle] object HeldSearchVerify {
     case InconsistentReceipt, IndexHeader, IndexAttributes, IndexContent, IndexIncomplete
     case Legacy(reason: HeldPiecesProof.Reason)
     case Moved
+    case RangeOverlap, RangeGap, RangeSurplus
     case Unproved(step: Step,failure: Failure)
   }
   final case class Finding(address: Address,result: Result)
@@ -43,8 +47,13 @@ private[chronicle] object HeldSearchVerify {
   trait Lane {
     def read[A](step: Step)(work: Reading => A): A
   }
+  /** A stored range as the store enumerates it; `seek` is the store's own continuation, handed back unchanged. */
+  final case class StoredRange(first: Int,count: Int,seek: AnyRef)
   trait Reading {
     def index: RetrievalReads
+    /** One page of the stored ranges of this exact token after `after`, by first slot; None where the store has none
+      * to enumerate (the default; only the PostgreSQL lane overrides it). */
+    def ranges(token: String,after: Option[StoredRange],limit: Int): Option[Vector[StoredRange]] = None
     def sources(after: Option[UUID]): List[SearchFill.Source]
     def source(id: UUID): Option[SearchFill.Source]
     def publicationOf(row: SearchFill.Source): Option[PiecesFill.Publication]
@@ -222,14 +231,37 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
   private def address(source: String,p: Point,slot: Option[Int] = None): Address = Address.Publication(source,slot,p.count)
 
   /** A re-opened unit must still name both lifetimes and the whole checkpoint, not just the generation. */
-  private def page[A](step: Step,in: Inverse,slot: Option[Int])(work: (RetrievalReads,HeldPiecesWork.View,HeldPiecesWork.Subject.Ready) => A): IO[Either[Finding,A]] = {
+  private def page[A](step: Step,in: Inverse,slot: Option[Int])(work: (RetrievalReads,HeldPiecesWork.View,HeldPiecesWork.Subject.Ready) => A): IO[Either[Finding,A]] =
+    pageAt(step,in,slot)((_,index,legacy,ready) => work(index,legacy,ready))
+  private def pageAt[A](step: Step,in: Inverse,slot: Option[Int])(work: (Reading,RetrievalReads,HeldPiecesWork.View,HeldPiecesWork.Subject.Ready) => A): IO[Either[Finding,A]] = {
     val source=in.record.source; val expected=in.look.point
     read(step,address(source,expected,slot)) { at =>
       withPoint(at,UUID.fromString(source)) { (live,legacy) =>
         if(live!=expected) PublicationPieces.stale()
-        work(at.index,legacy.get,live.ready.get)
+        work(at,at.index,legacy.get,live.ready.get)
       }
     }
+  }
+
+  /** The stored ranges of the exact token, a bounded page a read to an empty page, must start at slot 0, each where the
+    * previous ended, and the last must end at N. Every reopened read rebinds the head and token through pageAt. */
+  private def partition(in: Inverse): IO[Option[Finding]] = {
+    val n=in.look.point.ready.get.binding.count.toLong; val token=in.record.head.pin.id
+    def fault(result: Result) = Some(Finding(address(in.record.source,in.look.point),result))
+    def walk(after: Option[StoredRange],end: Long): IO[Option[Finding]] =
+      pageAt(Step.Ranges,in,None)((at,_,_,_) => at.ranges(token,after,rows)).flatMap {
+        case Left(problem) => IO.pure(Some(problem))
+        case Right(None) => IO.pure(None)
+        case Right(Some(found)) if found.isEmpty => IO.pure(if(end==n) None else fault(RangeGap))
+        case Right(Some(found)) =>
+          val (next,bad)=found.foldLeft((end,Option.empty[Result])) { case ((at,seen),r) =>
+            val bound=if(r.first<at) Some(RangeOverlap) else if(at>=n) Some(RangeSurplus) else if(r.first>at) Some(RangeGap)
+              else if(r.first.toLong+r.count>n) Some(RangeSurplus) else None
+            (r.first.toLong+r.count,seen.orElse(bound))
+          }
+          bad.fold(IO.defer(walk(found.lastOption,next)))(result => IO.pure(fault(result)))
+      }
+    walk(None,0L)
   }
 
   private def header(in: Inverse): Result = {
@@ -251,7 +283,7 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
       case Left(problem) => IO.pure(Some(problem))
       case Right(Some(next)) if next==after => IO.pure(finding(Legacy(HeldPiecesProof.Reason.Coverage)))
       case Right(Some(next)) => IO.defer(intervals(next))
-      case Right(None) => content(StageProgress.Empty,StageProgress.Empty)
+      case Right(None) => partition(in).flatMap(_.fold(content(StageProgress.Empty,StageProgress.Empty))(found => IO.pure(Some(found))))
     }
     def content(wanted: StageProgress,actual: StageProgress): IO[Option[Finding]] = {
       val first=wanted.next
