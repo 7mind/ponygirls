@@ -174,6 +174,26 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     assertEquals(w.seen(key).point.head, None)
   }
 
+  check("a batch overlap committed after sealing excludes the finish without changing the seal") { f =>
+    val w = world(f)
+    val (key, _) = w.root(2)
+    val piece = GenerationRows.Kind.Piece.sql
+    val batch = w.storage.reading(v => BatchRow.value(v.range(ChronicleKinds.Batch.page(key.candidate, piece, key.candidate)(None, 2)).last))
+    val overlapping = BatchRow.row(batch.copy(n = batch.n + 1))
+    val other = w.another(new UnitGate)
+    var sealedBefore = Option.empty[Attempt]
+    var prefix = Option.empty[Long]
+    w.gate.before = name => if (name == ClickHousePiecesFill.Finish) {
+      sealedBefore = Some(sealedAttempt(w, key))
+      other.writing(_.put(overlapping))
+      prefix = Some(slots(f))
+    }
+    assertEquals(w.fill(key), Stale)
+    assertEquals(slots(f), prefix.get)
+    assertEquals(w.seen(key).history, Vector(sealedBefore.get))
+    assertEquals(w.seen(key).point.head, None)
+  }
+
   check("a registered but unexecutable profile and a claimed preparation are not jobless authority") { f =>
     val w = world(f)
     val stopped = new IllegalStateException("fixture paused legacy switch")
