@@ -41,7 +41,10 @@ private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
   def settings(config: Config): Config = config.copy(listenPort = 0, allowedOrigin = Origin, jdbcUrl = "jdbc:poison:unused")
 
   def directory[A](use: Path => A): A = {
-    val dir = Files.createTempDirectory(Path.of(".local").toAbsolutePath, "sel3-owned-")
+    // sbt forks from the Chronicle project, not the worktree root.
+    val root = Iterator.iterate(Path.of("").toAbsolutePath)(_.getParent).takeWhile(_ != null)
+      .find(path => Files.isRegularFile(path.resolve("build.sbt"))).getOrElse(fail("repository root not found"))
+    val dir = Files.createTempDirectory(Files.createDirectories(root.resolve(".local")), "sel3-owned-")
     try use(dir) finally Using.resource(Files.walk(dir))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
   }
 
