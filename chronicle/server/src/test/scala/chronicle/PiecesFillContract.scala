@@ -381,8 +381,7 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     fixture { f =>
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
-      hooks.loseInstall=true
-      val failed=intercept[StorageFailure](f.withFill(hooks)(f.fill(filled.session,Limit)))
+      val failed=intercept[StorageFailure](f.abortFillBeforeSubmit(hooks)(f.fill(filled.session,Limit)))
       assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
       assertEquals(hooks.observations,1)
       assertEquals(head(f,filled.session),None)
