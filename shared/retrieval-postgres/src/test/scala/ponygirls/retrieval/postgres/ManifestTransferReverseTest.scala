@@ -398,6 +398,38 @@ final class ManifestTransferReverseTest extends munit.FunSuite {
     }
   }
 
+  test("exact registry, restore and request facts read one stored row by its full key") {
+    fixture { f =>
+      val p = setup(f)
+      f.write(assertEquals(exec(f.c,s"UPDATE $Stages SET restore_binding=? WHERE namespace=? AND token=?",SyntheticBinding.toArray,key(Primary),Late),1))
+      f.read {
+        val source = UUID.fromString(p.old.spec.source)
+        val reads = List[(String,Reader => Any)](
+          "version" -> (_.versionAt(Primary,source,p.sourceEpoch,p.old.spec.version)),
+          "restore" -> (_.restoreBound(Primary,p.old.pin.id)),
+          "request" -> (_.requestKey(Primary,p.old.root)))
+        reads.foreach { (label,read) =>
+          val (_,plan) = measured(f,s"point/$label",_.contains("FROM ONLY"))(read)
+          assertEquals(plan.size,2)
+          assert(plan.forall(l => Set("Index Scan","Index Only Scan")(l.kind) && l.visits == 1L))
+        }
+        val r = f.reader()
+        assertEquals(r.versionAt(Primary,source,p.sourceEpoch,p.old.spec.version).map(x => (x.latest,x.installed)),Some((p.old.pin.id,true)))
+        assertEquals(r.versionAt(Primary,source,p.sourceEpoch,"uninstalled"),None)
+        assertEquals(r.versionAt(Primary,source,p.sourceEpoch+1,p.old.spec.version),None)
+        assertEquals(r.versionAt(Foreign,source,p.sourceEpoch,p.old.spec.version),None)
+        assertEquals(r.restoreBound(Primary,p.old.pin.id),Some(false))
+        assertEquals(r.restoreBound(Primary,Late),Some(true))
+        assertEquals(r.restoreBound(Primary,Unnamed),None)
+        assertEquals(r.restoreBound(Foreign,p.old.pin.id),None)
+        assertEquals(r.requestKey(Primary,p.old.root),Some(Some(RetrievalChecks.hash("description-old"))))
+        assertEquals(r.requestKey(Primary,Late),Some(None))
+        assertEquals(r.requestKey(Primary,Unnamed),None)
+        assertEquals(r.requestKey(Foreign,p.old.root),None)
+      }
+    }
+  }
+
   test("layout, malformed encoding and a late byte refusal never turn into short pages") {
     fixture { f =>
       val p = setup(f)

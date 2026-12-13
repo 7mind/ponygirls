@@ -35,6 +35,7 @@ object ManifestTransferReverse {
     retired: Boolean, root: String, appended: StageProgress, checked: StageProgress)
   final case class Range[K](at: Cursor[K], count: Int, part: String, partFirst: Int, endDigest: String, carryDigest: Option[String])
   final case class CarriedAppend(at: Cursor[PositionKey], count: Int, parentFirst: Int, endDigest: String)
+  final case class RegistryRow(latest: String, installed: Boolean, binding: Vector[Byte])
   final case class Part(at: Cursor[String], count: Int, digest: String)
   final case class Piece(at: Cursor[PositionKey], id: String, legacyTie: Boolean, tieOrdinal: Option[Int]) {
     override def toString: String = "CensusPiece(<redacted>)"
@@ -262,6 +263,31 @@ object ManifestTransferReverse {
         ordinal.toLong < row.at.key.toLong+row.count
       }
     }
+
+    private def point[A](name: String, ns: String, keys: Vector[(Column,Value)], facts: Vector[Column])(read: ResultSet => A): Option[A] = {
+      val table = qualify(name); val at = Namespace +: keys.map(_._1)
+      logicalLayout(name,table,at,(at ++ facts).distinct)
+      tune()
+      val tail = s"FROM ONLY $table WHERE ${at.map(c => s"${c.name}=?").mkString(" AND ")}"
+      val args = key(ns) +: keys.map(_._2)
+      val size = (RowFramingBytes.toString +: facts.filter(_.variable).map(f => s"coalesce(pg_catalog.octet_length(${f.name})::bigint,0)*$ValueExpansion")).mkString("+")
+      charge.allocate(RowFramingBytes)
+      val lengths = rowsAt(s"SELECT $size $tail",args,1)(_.getLong(1))
+      lengths.foreach(charge.allocate)
+      val found = rowsAt(s"SELECT ${facts.map(_.name).mkString(",")} $tail",args,1)(read)
+      check(found.size == lengths.size)
+      found.headOption
+    }
+    /** The registry row of one exact (source, epoch, version) key, if it is stored. */
+    def versionAt(ns: String, source: UUID, epoch: Long, version: String): Option[RegistryRow] =
+      point(Versions,ns,Vector(Source -> key(source.toString),Epoch -> epoch,text("version_key") -> RetrievalChecks.hash(version)),
+        Vector(text("latest"),bool("installed"),bytesCol("binding")))(r => RegistryRow(r.getString("latest"),r.getBoolean("installed"),r.getBytes("binding").toVector))
+    /** Whether the stored stage carries a restore binding; None if no such stage is stored. */
+    def restoreBound(ns: String, token: String): Option[Boolean] =
+      point(Stages,ns,Vector(Token -> token),Vector(Column("restore_binding","bytea",true,true)))(_.getBytes("restore_binding") != null)
+    /** The stored request key of a description root (None: no such root; Some(None): a root without request). */
+    def requestKey(ns: String, root: String): Option[Option[String]] =
+      point(Descriptions,ns,Vector(Root -> root),Vector(text("request_key",true)))(r => Option(r.getString("request_key")))
 
     def carriedAppends(ns: String, after: Option[Cursor[PositionKey]], limit: Int): Vector[CarriedAppend] =
       page(ns,CarriedAppends,position(Token,First),after,limit,Vector(Count,int("parent_first"),EndDigest),None) { (at,r) =>
