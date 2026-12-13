@@ -18,6 +18,10 @@ import ponygirls.retrieval.lexical.LexicalRule
 import scala.jdk.CollectionConverters.*
 
 final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHouseContentFixtures {
+  // A limit of this new ClickHouse suite (owner decisions Q600 and Q604): its case "one turn per namespace follows
+  // queue order; ..." completed in 25.541 s at a host load of 34.9 and, in an earlier run, in 28.88 s at 41.0, within
+  // a tenth of the 30 seconds it had. About three times the largest: 90 seconds. Set by the coordinator, not by the unit.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(90, java.util.concurrent.TimeUnit.SECONDS)
   private val settings = PiecesCarryFixture.config
   private val catalog = IndexProfileCatalog.current(settings)
   private val owner = "a"
