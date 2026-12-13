@@ -5,7 +5,7 @@ import chronicle.*
 import java.lang.management.ManagementFactory
 import org.bson.BsonDocument
 import ponygirls.auth.{IndexingChoice, IndexingService}
-import ponygirls.mongodb.{Doc, MongoStore, Query, ServerSuite}
+import ponygirls.mongodb.{CutProxy, Doc, MongoEndpoint, MongoStore, Query, ServerSuite}
 import ponygirls.retrieval.{ManifestSource, RetrievalError}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
 import scala.jdk.CollectionConverters.*
@@ -110,11 +110,12 @@ final class MongoSearchRestartTest extends munit.FunSuite {
       assertEquals(image(fixture), afterMove)
 
       val returned = competing.write(unit => ledger.on(unit).adopt(held.adoption.manifest,
-        held.adoption.source, held.adoption.adoptedAt.minusSeconds(1)))
+        held.adoption.source, held.adoption.adoptedAt))
       val kept = declared(runtime)
       assertEquals(kept.saved, Some(returned))
       val afterReturn = image(fixture)
       assertEquals(code(first.reopen(kept)), "config", "the registry and manifest alone do not prove joined installation")
+      assertEquals(code(first.reopen(stale)), "config", "the old resolution does not name this occurrence")
       assertEquals(image(fixture), afterReturn)
     }
   }
@@ -150,6 +151,28 @@ final class MongoSearchRestartTest extends munit.FunSuite {
       assertEquals(code(entry.reopen(planned)), "transfer-reserved")
       assertEquals(image(fixture), before)
       assertEquals(fixture.collections.iterator.map(name => name -> fixture.indexes(name)).toMap, indexes)
+    }
+  }
+
+  test("reservation winning immediately before joined DDL keeps its catalogue") {
+    timed("reservation during DDL") { fixture =>
+      val connection = new com.mongodb.ConnectionString(fixture.db.server.uri)
+      val port = connection.getHosts.get(0).split(":")(1).toInt
+      val proxy = new CutProxy(port)
+      val endpoint = MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true",
+        fixture.db.name, None)
+      val runtime = MongoStore.open(endpoint, ServerSuite.Limits, "chronicle-test")
+      try {
+        val entry = startup(runtime)
+        val planned = declared(runtime)
+        val reservationImage = new java.util.concurrent.atomic.AtomicReference[Option[Map[String, Set[BsonDocument]]]](None)
+        proxy.before("create") {
+          MongoTransferProtocolTest.reserveOnly(fixture.db).unsafeRunSync()
+          reservationImage.set(Some(image(fixture)))
+        }
+        assertEquals(code(entry.start(planned, _ => ())), "transfer-reserved")
+        assertEquals(image(fixture), reservationImage.get().get)
+      } finally { runtime.close(); proxy.close() }
     }
   }
 
