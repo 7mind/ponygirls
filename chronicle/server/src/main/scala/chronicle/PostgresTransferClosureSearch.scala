@@ -6,7 +6,7 @@ import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.retrieval.{EmbeddingSpace, Incarnation, ManifestMode, ManifestVectorForm, ProjectionAttribute, RetrievalChecks, RetrievalProfile, RetrievalUnit, StageProgress}
+import ponygirls.retrieval.{EmbeddingSpace, Incarnation, ManifestMode, ManifestPin, ManifestVectorForm, ProjectionAttribute, RetrievalChecks, RetrievalProfile, RetrievalUnit, StageProgress}
 import ponygirls.retrieval.postgres.{ManifestTransferReverse as Reverse, ManifestTransferSearch as Library}
 import PostgresFrozenTransferSearchNative.*
 import PostgresFrozenTransferSearchEvidence.Installed
@@ -16,28 +16,36 @@ import PostgresTransferPreparation.RootBorrow
 
 private[chronicle] object PostgresTransferClosureSearch {
   /** Sealing must lend the published preparation of exactly `frozen`, and its held root borrow for Files
-    * placement (None for Store). A legitimately collected donor's historical `parent_first` and carry
-    * digest are carried as stored, not verified; the child's own positions and content must still agree. */
+    * placement (None for Store). Carried as stored, not verified:
+    *  - the `parent_first` and donor digest of a carried append whose donor stage was legitimately collected (the
+    *    donor's registry row must still name that donor; the child's own positions and content are proved in full);
+    *  - an `installed` flag flipped to true on an abandoned, collected version of a real Chronicle generation: what
+    *    survives cannot tell it from a replaced installation. The product reads a historical registry row only when
+    *    the same version is begun again (`ManifestWrite.beginAttempt`), where it refuses with a conflict.
+    * The part set is capped at `MaxParts` distinct parts a namespace; the second form takes a smaller cap. */
   def check(fence: PostgresTransferFence, frozen: Frozen, prepared: PostgresTransferPreparation, root: Option[RootBorrow],
     bounds: Bounds, catalog: IndexProfileCatalog, defaultIndexing: Boolean): IO[Unit] =
-    if (prepared.frozen != frozen) IO.raiseError(TransferFailure(Refusal.SourceChanged))
-    else runWithPartLimit(fence,frozen,prepared,root,bounds,catalog,defaultIndexing,MaxParts)
+    check(fence,frozen,prepared,root,bounds,catalog,defaultIndexing,MaxParts)
 
-  // This is a closure budget, not the manifest output page width. The test lends its own small budget.
-  private val MaxParts = 2000000
-  private[chronicle] def runWithPartLimit(fence: PostgresTransferFence, frozen: Frozen, prepared: PostgresTransferPreparation,
-    root: Option[RootBorrow], bounds: Bounds, catalog: IndexProfileCatalog, defaultIndexing: Boolean, limit: Int): IO[Unit] =
+  /** The production cap of distinct parts one namespace may hold in the closure's one retained set. Beyond it the
+    * closure refuses `Limit` before it certifies anything. A measured limit, not a page: see `PartSetMeasurement`. */
+  private[chronicle] val MaxParts = 2000000
+
+  /** The same entrance with the cap of the part set as a parameter (1 to `MaxParts`; a larger one is refused `Limit`).
+    * `Manifest.Bounds` is shared and frozen, so the cap travels beside it, not inside it. */
+  def check(fence: PostgresTransferFence, frozen: Frozen, prepared: PostgresTransferPreparation, root: Option[RootBorrow],
+    bounds: Bounds, catalog: IndexProfileCatalog, defaultIndexing: Boolean, partLimit: Int): IO[Unit] =
     IO.defer {
       if (prepared.frozen != frozen) IO.raiseError(TransferFailure(Refusal.SourceChanged))
-      else if (limit < 1 || limit > MaxParts) IO.raiseError(TransferFailure(Refusal.Limit,Some(Kind.IndexPiece)))
-      else new Closure(fence,frozen,prepared,root,bounds,catalog,defaultIndexing,limit).run
+      else if (partLimit < 1 || partLimit > MaxParts) IO.raiseError(TransferFailure(Refusal.Limit,Some(Kind.IndexPiece)))
+      else new Closure(fence,frozen,prepared,root,bounds,catalog,defaultIndexing,partLimit).run
     }
 
   /** A Patricia trie keeps ids unboxed and takes at most 128 decisions even for intentionally
     * colliding ids. Positive links name leaves; negative links name branch nodes.
     * Pages are allocated on demand; at the cap: 6 longs + 2 ints + 1 byte per leaf,
     * 2 ints + 1 byte per branch, rounded to the page grid (plus arrays and the page table). */
-  private final class Parts(limit: Int) {
+  private[chronicle] final class Parts(limit: Int) {
     private val Grid = 4096
     private final class Leaf {
       val high = new Array[Long](Grid)
@@ -52,6 +60,9 @@ private[chronicle] object PostgresTransferClosureSearch {
       val one = new Array[Int](Grid)
       val bit = new Array[Byte](Grid)
     }
+    /** The allocation charge once `groups` pages of 4096 parts exist: the slab arrays plus 2048 bytes of object and array headers
+      * a page. `PartSetMeasurement` shows the retained heap of the full set stays below it. Not a measurement itself. */
+    def chargeFor(groups: Int): Long = groups.toLong*(Grid.toLong*(6*java.lang.Long.BYTES+4*java.lang.Integer.BYTES+2)+2048L)+16L*((limit+Grid-1)/Grid)+512L
     private val leaves = new Array[Leaf]((limit+Grid-1)/Grid)
     private val branches = new Array[Branch](leaves.length)
     private var root = 0
@@ -83,8 +94,7 @@ private[chronicle] object PostgresTransferClosureSearch {
       val t = size
       if (leaves(group(t)) == null) {
         // Both primitive slabs, their headers and the page tables, before either slab is allocated.
-        val slabBytes = Grid.toLong*(6*java.lang.Long.BYTES+4*java.lang.Integer.BYTES+2)+512L
-        PostgresTransferFrozenBudget.reserve(Kind.IndexPiece,(group(t)+1L)*slabBytes+16L*leaves.length+512L)
+        PostgresTransferFrozenBudget.reserve(Kind.IndexPiece,chargeFor(group(t)+1))
         leaves(group(t)) = new Leaf
       }
       leaf(t).high(at(t)) = high; leaf(t).low(at(t)) = low
@@ -108,11 +118,12 @@ private[chronicle] object PostgresTransferClosureSearch {
       t
     }
     private def words(d: String): Array[Long] = Array.tabulate(4)(i => java.lang.Long.parseUnsignedLong(d.substring(i*16,i*16+16),16))
-    def addRange(w: Read,id: UUID,first: Int,count: Int,isOrigin: Boolean,commitment: Option[String]): Unit = {
+    /** False when a second origin range names the same part. */
+    def addRange(id: UUID,first: Int,count: Int,isOrigin: Boolean,commitment: Option[String]): Boolean = {
       val high = id.getMostSignificantBits; val low = id.getLeastSignificantBits
       val n = add(high,low,descend(high,low)); val l = leaf(n); val i = at(n)
       if (isOrigin) {
-        w.check(l.originCount(i) == 0,Refusal.Duplicate)
+        if (l.originCount(i) != 0) return false
         l.originCount(i) = count
       }
       // Only a prefix that *also* reaches the physical end has a stored whole-part donor digest.
@@ -126,6 +137,7 @@ private[chronicle] object PostgresTransferClosureSearch {
           } else if (!(0 until 4).forall(j => l.commitments(j)(i) == bits(j))) l.marker(i) = 1
         }
       }
+      true
     }
     def visit(id: UUID,count: Int,digest: String): Unit = {
       val kind = Kind.IndexPiece
@@ -192,6 +204,8 @@ private[chronicle] object PostgresTransferClosureSearch {
       def next: IO[Option[A]] = peek.map { row => row.foreach { a => after = Some(at(a)); offset += 1 }; row }
     }
 
+    private def reverse(w: Read): Reverse.Reader = new Reverse.Reader(w.s.connection,w.s.table,w.budget)
+
     private def stage(w: Read,ns: String,token: String): Library.Stage = {
       w.orders(Library.Stages -> Vector("namespace","token"))
       w.need(w.lib.stage(ns,token))
@@ -248,6 +262,8 @@ private[chronicle] object PostgresTransferClosureSearch {
       val d = w.lib.description(ns,p.root)
       w.check(d.forall(x => x.source == source.id && x.epoch == row.epoch) &&
         (d.nonEmpty || row.retired && !isHead),Refusal.MissingLink)
+      // The draft is found by its request key: the stage's token must name the request that backs this very root.
+      if (d.nonEmpty) w.check(reverse.requestKey(ns,p.root).contains(Some(RetrievalChecks.hash(s.description.request))),Refusal.MissingLink)
       if (isHead) { evidence.atHead(w,ns,h.get); () }
       val refreshed = isHead && h.exists(_.root != p.root)
       w.check(d.forall(!_.retired) || row.retired || row.epoch < current.epoch || refreshed,Refusal.MissingLink)
@@ -261,12 +277,13 @@ private[chronicle] object PostgresTransferClosureSearch {
       val source = w.need(w.source(row.source))
       val current = life(w,ns,source.id)
       w.check(epoch >= 0 && epoch <= current.epoch && canonicalId(row.latest),Refusal.MissingLink)
-      // Version bindings are opaque JSON arrays, including a nested target binding for restore scratch.
-      // Compare the actual fields with the point decoder, not a reconstruction of any content commitment.
+      // A version binding is the stage's nine-member binding or, for a restore, that binding with the held
+      // publication. Which one it is comes from the stage's own restore binding, never from the array's shape.
       val raw = UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(row.binding.toArray)).toString
       val json = w.need(io.circe.parser.parse(raw).toOption.flatMap(_.asArray),Refusal.InvalidRecord)
-      val b = if (json.size == 2) w.need(json.head.asArray,Refusal.InvalidRecord) else json
-      w.check(b.size == 9 && b.head.asString.exists(v => RetrievalChecks.hash(v) == key),Refusal.ManifestMismatch)
+      val wrapped = json.size == 2
+      val b = if (wrapped) w.need(json.head.asArray,Refusal.InvalidRecord) else json
+      w.check((wrapped || json.size == 9) && b.size == 9 && b.head.asString.exists(v => RetrievalChecks.hash(v) == key),Refusal.ManifestMismatch)
       val version = w.need(b.head.asString,Refusal.InvalidRecord)
       w.orders(Library.Rules -> Vector("namespace"))
       val rule = w.lib.rule(ns)
@@ -281,13 +298,40 @@ private[chronicle] object PostgresTransferClosureSearch {
         // A scratch attempt can lose its generation; a surviving candidate cannot name another source.
         w.check(w.generation(UUID.fromString(name(0))).forall(_.session == source.id),Refusal.MissingLink)
       }
+      // The held publication of a restore binding: its shape, and the facts it shares with the target.
+      def heldShape(held: Vector[io.circe.Json],stored: ManifestMode): Boolean = {
+        import io.circe.Json
+        val expectedMode = stored match {
+          case ManifestMode.WordsOnly => Json.Null
+          case ManifestMode.Vectors(profile,form) => Json.arr(profile.space.json,Json.fromString(profile.policy),Json.fromString(form.toString))
+        }
+        held.size == 12 && held(0).isString && held(1).isString && held(2).isNumber &&
+          held(3).asArray.exists(pin => pin.size == 2 && pin.forall(_.isString)) &&
+          held(4) == b(7) && held(5) == b(8) && held(6) == b(1) && held(7) == b(2) && held(8) == b(3) &&
+          held(9) == expectedMode && held(10).asNumber.flatMap(_.toInt).exists(n => n >= 0 && n <= RetrievalUnit.MaxManifestPieces) &&
+          held(11).asString.exists(digest)
+      }
       val h = w.head(ns,source.id)
       val liveVersion = h.filter(x => x.incarnation.epoch == epoch && RetrievalChecks.hash(x.pin.version) == key)
       if (ns == pieces && row.installed && current == Incarnation(epoch,true) && source.published.exists(g => version.startsWith(s"$g.")))
         w.check(h.nonEmpty,Refusal.MissingLink)
-      w.check(liveVersion.forall(x => row.installed && x.pin.id == row.latest && json.size != 2),Refusal.MissingLink)
+      w.check(liveVersion.forall(x => row.installed && x.pin.id == row.latest && !wrapped),Refusal.MissingLink)
       w.orders(Library.Stages -> Vector("namespace","token"))
-      w.lib.stage(ns,row.latest).exists { p =>
+      val present = w.lib.stage(ns,row.latest)
+      if (present.isEmpty) {
+        // The serving head's own version always has its stage. Any other registry row that names a
+        // collected stage is history, and only a stored fact outside the row explains it.
+        w.check(liveVersion.isEmpty,Refusal.MissingLink)
+        w.check(!wrapped || json(1).asArray.exists(_.size == 12),Refusal.ManifestMismatch)
+        if (ns == pieces && row.installed) {
+          val pin = ManifestPin(version,row.latest)
+          val successor = h.flatMap(x => w.lib.stage(ns,x.pin.id)).exists(_.spec.expected.exists(_.pin == pin))
+          val candidate = UUID.fromString(version.takeWhile(_ != '.'))
+          w.check(epoch < current.epoch || successor ||
+            !source.tombstone && w.generation(candidate).exists(_.session == source.id),Refusal.MissingLink)
+        }
+      }
+      present.exists { p =>
         val s = p.spec
         val mode = s.mode match {
           case ManifestMode.WordsOnly => io.circe.Json.Null
@@ -296,8 +340,10 @@ private[chronicle] object PostgresTransferClosureSearch {
         import io.circe.Json.{fromInt,fromString,fromValues}
         val expected = Vector(fromString(s.version),fromString(s.rule.name),fromInt(s.rule.revision),fromString(s.rule.specSha256),
           mode,fromInt(s.chunkCount),fromString(s.contentDigest),fromValues(s.owners.toVector.sorted.map(fromString)),s.admissionOwner.fold(io.circe.Json.Null)(fromString))
+        val restore = w.need(reverse(w).restoreBound(ns,row.latest),Refusal.MissingLink)
         w.check(s.source == source.id.toString && s.incarnation.epoch == epoch && b == expected &&
           (!row.installed || p.sealedVersion && (p.retired || liveVersion.nonEmpty || epoch < current.epoch)),Refusal.ManifestMismatch)
+        w.check(if (restore) wrapped && heldShape(json(1).asArray.get,p.mode) else !wrapped,Refusal.ManifestMismatch)
         !p.retired
       }
     }
@@ -351,8 +397,10 @@ private[chronicle] object PostgresTransferClosureSearch {
           val origin = UUID.nameUUIDFromBytes(s"$token:$first".getBytes(UTF_8)).toString
           w.check(r.partFirst == 0 && r.part == origin,Refusal.ManifestMismatch)
         } else w.check(p.spec.parent.nonEmpty,Refusal.MissingLink)
-        parts.addRange(w,UUID.fromString(r.part),r.partFirst,r.count,r.carryDigest.isEmpty,
-          r.carryDigest.orElse(Option.when(first == 0)(r.endDigest)))
+        // At the child's logical zero the end commitment and the carry commitment cover the same slots from Empty.
+        if (first == 0) r.carryDigest.foreach(d => w.check(d == r.endDigest,Refusal.ManifestMismatch))
+        w.check(parts.addRange(UUID.fromString(r.part),r.partFirst,r.count,r.carryDigest.isEmpty,
+          r.carryDigest.orElse(Option.when(first == 0)(r.endDigest))),Refusal.Duplicate)
       }
     }
 
@@ -439,33 +487,44 @@ private[chronicle] object PostgresTransferClosureSearch {
             if (from == old.at.key && r.count == old.count)
               old.carryDigest.foreach(d => w.check(r.carryDigest.contains(d),Refusal.ManifestMismatch))
           case None =>
+            // The donor is history only if the registry still records, for the declared predecessor version of
+            // this source and epoch, exactly this donor as the installed stage. A pin that names any other
+            // token (even in both copies of the spec) leaves a surviving mapping unchecked and refuses.
+            val registry = reverse.versionAt(ns,UUID.fromString(p.spec.source),p.spec.incarnation.epoch,donor.version)
+            w.check(registry.exists(x => x.latest == donor.id && x.installed),Refusal.MissingLink)
             w.check(p.sealedVersion && p.parent.isEmpty && !w.head(ns,UUID.fromString(p.spec.source)).exists(_.pin.id == donor.id) &&
               wasInstalled(w,ns,p),Refusal.MissingLink)
         }
         Option.when(end < a.end)(a.copy(next=end.toInt))
       }
-      def loop(active: Option[Active]): IO[Unit] = ranges.next.flatMap {
+      // `lost` is true while the surviving ranges of one stage, from its first surviving range on, are carried
+      // ranges without a receipt. Collection deletes a stage's ranges from the lowest first and each carried
+      // receipt with the first range of its append, so only the unbroken start of a retired stage's surviving
+      // suffix, and never a range at logical zero, can be the rest of an append whose start was collected.
+      def loop(active: Option[Active],previous: Option[String],lost: Boolean): IO[Unit] = ranges.next.flatMap {
         case None => appends.peek.map(a => check(active.isEmpty && a.isEmpty,Refusal.MissingLink,kind))
-        case Some(r) => active match {
-          case Some(a) =>
-            check(a.receipt.at.key._1 == r.at.key._1,Refusal.InvalidDensity,kind)
-            verify(a,r).flatMap(loop)
-          case None => appends.peek.flatMap {
-            case Some(a) if a.at.key == r.at.key =>
-              val first = r.at.key._2
-              val end = first.toLong+a.count
-              check(first >= 0 && a.count > 0 && end <= RetrievalUnit.MaxManifestPieces &&
-                a.parentFirst >= 0 && a.parentFirst.toLong+a.count <= RetrievalUnit.MaxManifestPieces && digest(a.endDigest),Refusal.InvalidDensity,kind)
-              appends.next *> verify(Active(a,first,end.toInt),r).flatMap(loop)
-            case _ if r.carryDigest.nonEmpty =>
-              // Collection deletes a carried append's first range and its receipt together (FK cascade).
-              // Later ranges of that already retired append may still be queued for collection.
-              unit(kind)((w,_) => w.check(stage(w,ns,r.at.key._1).retired,Refusal.MissingLink)) *> IO.defer(loop(None))
-            case _ => IO.defer(loop(None))
+        case Some(r) =>
+          val token = r.at.key._1
+          active match {
+            case Some(a) =>
+              check(a.receipt.at.key._1 == token,Refusal.InvalidDensity,kind)
+              verify(a,r).flatMap(next => loop(next,Some(token),false))
+            case None => appends.peek.flatMap {
+              case Some(a) if a.at.key == r.at.key =>
+                val first = r.at.key._2
+                val end = first.toLong+a.count
+                check(first >= 0 && a.count > 0 && end <= RetrievalUnit.MaxManifestPieces &&
+                  a.parentFirst >= 0 && a.parentFirst.toLong+a.count <= RetrievalUnit.MaxManifestPieces && digest(a.endDigest),Refusal.InvalidDensity,kind)
+                appends.next *> verify(Active(a,first,end.toInt),r).flatMap(next => loop(next,Some(token),false))
+              case _ if r.carryDigest.nonEmpty =>
+                val atStart = !previous.contains(token)
+                unit(kind)((w,_) => w.check(stage(w,ns,token).retired && (if (atStart) r.at.key._2 > 0 else lost),Refusal.MissingLink)) *>
+                  IO.defer(loop(None,Some(token),true))
+              case _ => IO.defer(loop(None,Some(token),false))
+            }
           }
-        }
       }
-      loop(None)
+      loop(None,None,false)
     }
 
     private def descriptions(ns: String,assigned: Long): IO[Unit] = {
@@ -557,6 +616,8 @@ private[chronicle] object PostgresTransferClosureSearch {
         val i = evidence.atHead(w,ns,w.need(w.head(ns,source)))
         val d = evidence.description(w,i)
         val projection = Option.when(ns == heads)(w.headProjection(i.source))
+        // Chronicle writes every PIECES description with one header: eligible, unarchived, no expiry, no audience.
+        if (projection.isEmpty) w.check(d.eligible && !d.archived && d.expiry.isEmpty && d.audience.isEmpty,Refusal.ManifestMismatch)
         projection.foreach { p =>
           w.check(d.eligible == p.eligible && d.archived == p.archived && d.expiry == p.expiresAt.map(_.value) &&
             d.audience.toSet == p.audience && d.audience.distinct.size == d.audience.size,Refusal.ManifestMismatch)
@@ -600,12 +661,21 @@ private[chronicle] object PostgresTransferClosureSearch {
         val s = w.need(w.source(row.source))
         val got = row.incarnation
         w.check(got == life(w,ns,s.id) && got.epoch >= 0 && (!s.tombstone || !got.live),Refusal.MissingLink)
-      } *> fold(Kind.IndexInstallation,h,_.at,0L -> 0L) { (w,counts,row) =>
-        val native = w.need(w.head(ns,row.source))
-        w.check(native.incarnation.epoch == row.epoch,Refusal.ManifestMismatch)
-        val i = evidence.atHead(w,ns,native)
-        installation(w,ns,i)
-        (countAdd(counts._1,1L),countAdd(counts._2,native.count.toLong))
+        // Creation writes live; a purge writes not-live only after it advanced the epoch. A stored row equal to the never-seen sentinel is no absence.
+        w.check(got != Incarnation.Initial,Refusal.ManifestMismatch)
+      } *> {
+        // The page of heads only names its sources; each installation is read in its own checked unit with its own budget.
+        val stream = new Stream[String,Reverse.Head](Kind.IndexInstallation,h,_.at)
+        def loop(counts: (Long,Long)): IO[(Long,Long)] = stream.next.flatMap {
+          case None => IO.pure(counts)
+          case Some(row) => unit(Kind.IndexInstallation) { (w,_) =>
+            val native = w.need(w.head(ns,row.source))
+            w.check(native.incarnation.epoch == row.epoch,Refusal.ManifestMismatch)
+            installation(w,ns,evidence.atHead(w,ns,native))
+            native.count.toLong
+          }.flatMap(n => loop((countAdd(counts._1,1L),countAdd(counts._2,n))))
+        }
+        loop(0L -> 0L)
       }
     }
 
@@ -619,6 +689,19 @@ private[chronicle] object PostgresTransferClosureSearch {
           w.check(h.nonEmpty == hasRevision,Refusal.MissingLink)
           val ordinary = if (source.tombstone) None else evidence.omission(w,source)
           val expectations = Vector(heads -> h,pieces -> p).count((n,x) => evidence.expectation(w,n,source,x).nonEmpty)
+          // The converse of the installation census: a current publication whose latest preparation is installed
+          // has its serving head at exactly that pin, version and life. A sealed but never installed preparation
+          // (no receipt) and an actual detach (an omission receipt) leave no installed receipt to require.
+          if (!source.tombstone) source.published.foreach { id =>
+            val g = w.need(w.generation(id))
+            w.check(g.session == source.id,Refusal.MissingLink)
+            evidence.latest(w,source.id,g.id).foreach { a =>
+              a.installed.foreach { token =>
+                val index = w.need(a.binding.indexed,Refusal.InvalidRecord)
+                w.check(p.exists(x => x.pin == ManifestPin(index.version,token) && x.incarnation == Incarnation(index.life.epoch,index.life.live)),Refusal.MissingLink)
+              }
+            }
+          }
           (source.id,countAdd(ex,expectations.toLong),countAdd(om,ordinary.size.toLong))
         }
       }.flatMap {

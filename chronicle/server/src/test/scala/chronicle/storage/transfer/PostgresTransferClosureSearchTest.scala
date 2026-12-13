@@ -46,10 +46,11 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
   // at 35.209 outside munit with the same case at load 65.44..64.03 -> 120 s.
   private val limits: Map[String,FiniteDuration] = Map(ExtraSlot -> 45.seconds,HeldAndOmitted -> 60.seconds,
     StandaloneLife -> 45.seconds,Collected -> 120.seconds,WrongOffset -> 75.seconds,MissingDonor -> 75.seconds,
-    // provisional while the round-2 cases are measured
-    LostInstallation -> 120.seconds,ForgedDonor -> 120.seconds,UnexplainedInstalled -> 120.seconds,AbandonedCollected -> 120.seconds,
-    HiddenDescription -> 120.seconds,MissingReceipt -> 120.seconds,SubSlice -> 120.seconds,ForgedBinding -> 120.seconds,
-    ForeignRequest -> 120.seconds,EightInstallations -> 600.seconds,FakeInitial -> 120.seconds,ThreeInstalls -> 300.seconds,Detach -> 120.seconds)
+    ForgedDonor -> 60.seconds,SubSlice -> 60.seconds,ThreeInstalls -> 60.seconds,EightInstallations -> 1350.seconds)
+  // Round 2 (Q619), runs of 13 December at host load 17 to 30 (two complete suite runs, closure unfixed / fixed), seconds:
+  //   ForgedDonor 16.076 / 9.939   SubSlice 15.494 / 10.357   ThreeInstalls 19.424 / 18.544
+  //   EightInstallations 386.156 (refused Limit after the closure ran) / 445.953 (accepted); 62 s of it prepare the corpus
+  // Limits: three times the largest completed time, rounded up to 15 s. Every other new case finished below 10 s.
   private var running = Option.empty[String]
   override def munitTimeout: Duration = running.flatMap(limits.get).getOrElse(super.munitTimeout)
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
@@ -145,7 +146,7 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
       publication(f); publication(f)
       published(f) { (fence,frozen,p) =>
         refuse(Refusal.Limit) {
-          run(PostgresTransferClosureSearch.runWithPartLimit(fence,frozen,p,None,one,f.db.profiles,f.config.indexingPolicy.defaultEnabled,1))
+          run(PostgresTransferClosureSearch.check(fence,frozen,p,None,one,f.db.profiles,f.config.indexingPolicy.defaultEnabled,1))
         }
       }
     }
@@ -570,5 +571,34 @@ final class PostgresTransferClosureSearchTest extends munit.FunSuite {
       update(f,s"UPDATE ${Library.Lives} SET epoch=0,live=false WHERE namespace=? AND source_id=?",piecesKey,encoded(source.session.toString))
       refuse(Refusal.ManifestMismatch)(closure(f))
     }
+  }
+}
+
+/** An offline measurement, not a case: `Test/runMain chronicle.storage.transfer.PartSetMeasurement`. It fills the
+  * closure's part set with its production cap of distinct ids (memory only, no database) and prints the heap the
+  * set retains next to the conservative allocation charge the closure reserves for it. */
+object PartSetMeasurement {
+  private def heap(): Long = {
+    (0 until 3).foreach { _ => System.gc(); Thread.sleep(200) }
+    val mx = java.lang.management.ManagementFactory.getMemoryMXBean.getHeapMemoryUsage
+    mx.getUsed
+  }
+  private def fill(label: String,id: Int => java.util.UUID): Unit = {
+    val limit = PostgresTransferClosureSearch.MaxParts
+    val before = heap()
+    val set = new PostgresTransferClosureSearch.Parts(limit)
+    val digest = "0123456789abcdef" * 4
+    val t0 = System.nanoTime()
+    (0 until limit).foreach(i => assert(set.addRange(id(i),0,1,true,Some(digest))))
+    val millis = (System.nanoTime()-t0)/1000000
+    val after = heap()
+    val groups = (limit+4095)/4096
+    println(f"PART SET $label: ids=$limit retained=${after-before}%d bytes charge=${set.chargeFor(groups)}%d bytes fill=${millis}%d ms maxMemory=${Runtime.getRuntime.maxMemory}%d")
+    assert(set.hashCode != 0)
+  }
+  def main(args: Array[String]): Unit = {
+    val random = new java.util.SplittableRandom(20261213L)
+    fill("random ids",_ => new java.util.UUID(random.nextLong(),random.nextLong()))
+    fill("consecutive ids",i => new java.util.UUID(0L,i.toLong))
   }
 }
