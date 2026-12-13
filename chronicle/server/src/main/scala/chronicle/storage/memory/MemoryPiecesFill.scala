@@ -6,6 +6,7 @@ import PiecesPreparationJournal.Key
 
 private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUID) extends PiecesFill.Lane {
   private var knownOwner=Option.empty[String]
+  def this(archive: MemoryArchive,session: UUID,owner: String) = { this(archive,session); knownOwner=Some(owner) }
   private def publication: Option[PiecesFill.Publication] = knownOwner match {
     case Some(owner) => archive.piecesFillPublication(session,owner)
     case None =>

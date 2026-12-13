@@ -1765,6 +1765,14 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private[memory] def searchVerifySource(id: UUID): Option[SearchFill.Source] =
     searchVerifyIds.get(id.toString).map(searchVerifyRow)
 
+  /** Every in-memory proof begins at a published source in this directory; restore requires that
+    * proof. Purge clears the publication but retains the directory entry, and undo restores both.
+    * Thus the directory covers even proof-only and ended restore attempts without indexing payloads. */
+  private[memory] def heldFillIds(after: Option[UUID],limit: Int): List[UUID] = {
+    val keys=after.fold(searchVerifyIds.keysIterator)(id => searchVerifyIds.keysIteratorFrom(id.toString).dropWhile(_==id.toString))
+    keys.take(limit).map(UUID.fromString).toList
+  }
+
   private[memory] def searchVerifySources(after: Option[UUID]): List[SearchFill.Source] = {
     val rows=after.fold(searchVerifyIds.iterator)(id => searchVerifyIds.iteratorFrom(id.toString).dropWhile(_._1==id.toString))
     rows.take(SearchVerify.SourcePage).map((_,identity) => searchVerifyRow(identity)).toList
