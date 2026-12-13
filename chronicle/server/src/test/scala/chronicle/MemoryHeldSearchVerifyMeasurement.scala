@@ -4,14 +4,30 @@ import chronicle.storage.memory.{MemoryArchive,MemoryHeldRestoreSwitch,MemorySea
 import java.lang.reflect.{InvocationTargetException,Proxy}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
+import io.circe.Json
 import ponygirls.retrieval.*
 import scala.collection.mutable
 import HeldSearchVerify.*
 
-/** No wire bytes in memory: count the logical bytes read, excluding object and collection overhead. */
+/** Logical returned bytes, not heap/wire size. Count each read reply, including header and checkpoint
+  * rebinds: UTF-8 strings and compact JSON, binary primitives/UUIDs, one-byte option flags, four-byte
+  * sequence lengths and enum tags, and recursively the fields of a record. No object overhead. */
 object MemoryHeldSearchVerifyMeasurement {
   private def bytes(text: String): Long = text.getBytes(UTF_8).length.toLong
-  private def pair(p: ProjectionAttribute): Long = bytes(p.key.value)+bytes(p.value.value)
+  private def returned(value: Any): Long = value match {
+    case s: String => bytes(s)
+    case j: Json => bytes(j.noSpaces)
+    case d: BigDecimal => bytes(d.toString)
+    case _: UUID => 16L
+    case _: Boolean => 1L
+    case _: Int | _: Float => 4L
+    case _: Long | _: Double => 8L
+    case None => 1L
+    case Some(v) => 1L+returned(v)
+    case rows: Iterable[?] => 4L+rows.iterator.map(returned).sum
+    case p: Product => (if(p.isInstanceOf[scala.reflect.Enum]) 4L else 0L)+p.productIterator.map(returned).sum
+    case _ => throw new IllegalArgumentException("unaccounted memory read reply type")
+  }
   private def instrument[A](cls: Class[A],real: A)(after: (String,AnyRef) => Unit): A =
     cls.cast(Proxy.newProxyInstance(cls.getClassLoader,Array(cls),(_,method,args) => {
       val answer=try method.invoke(real,Option(args).getOrElse(Array.empty[AnyRef])*) catch { case e: InvocationTargetException => throw e.getCause }
@@ -26,11 +42,21 @@ object MemoryHeldSearchVerifyMeasurement {
       s"holdMs=${holdNanos/1e6} maxHoldMs=${maxHold/1e6}"
   }
   def main(args: Array[String]): Unit = {
-    require(args.isEmpty || args.toList==List("scale"))
-    val count=HeldSearchVerifyMeasure.Scale; val (a,b)=HeldSearchVerifyMeasure.configs
+    val smoke=args.toList==List("smoke")
+    require(smoke || args.isEmpty || args.toList==List("scale"))
+    val count=if(smoke) 3 else HeldSearchVerifyMeasure.Scale
+    val (a,b)=HeldSearchVerifyMeasure.configs
     MemoryPiecesPreparationFixture.use(a,SpaceForm.Piece) { f =>
-      HeldSearchVerifyMeasure.admit()
-      val id=HeldSearchVerifyMeasure.plant(f,a,count,0)
+      val id=if(smoke) {
+        import PiecesPreparationContract.{Owner,claim,request,rows}
+        val id=f.archive.ingest(Owner,request(count,None,0)).sessionId
+        val c=claim(f,a)
+        require(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,List.fill(a.embedding.dimensions)(1d)))))
+        id
+      } else {
+        HeldSearchVerifyMeasure.admit()
+        HeldSearchVerifyMeasure.plant(f,a,count,0)
+      }
       try {
         val archive=f.startTransitionProfile(b)._1.asInstanceOf[MemoryArchive]
         HeldSearchVerifyMeasure.install(new MemoryHeldRestoreSwitch(archive),id,count)
@@ -38,47 +64,34 @@ object MemoryHeldSearchVerifyMeasurement {
         val tallies=mutable.LinkedHashMap.empty[Step,Tally]
         val lane=new Lane {
           def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = {
-            var acquired=0L; var calls=0L; var logicalBytes=0L; val requested=System.nanoTime()
+            var acquired=0L; val requested=System.nanoTime()
+            val replies=mutable.ArrayBuffer.empty[Any]
+            def seen[T](value: T): T = { replies+=value; value }
             val result=archive.locked {
               acquired=System.nanoTime()
               real.read(step) { at =>
-                val indexReads=instrument(classOf[RetrievalReads],at.index) { (name,value) =>
-                  calls+=1
-                  logicalBytes+= (name match {
-                    case "manifestRecords" => value.asInstanceOf[List[ManifestRecord]].iterator.map(r =>
-                      bytes(r.source)+r.description.attributes.iterator.map(pair).sum).sum
-                    case "publishedVectors" => value.asInstanceOf[PublishedVectors].pieces.iterator.map(p => bytes(p.chunkId)+p.components.size*8L).sum
-                    case "manifestPieces" => value.asInstanceOf[Vector[ManifestPiece]].iterator.map(p => bytes(p.chunkId)+bytes(p.digest)).sum
-                    case _ => 0L
-                  })
-                }
+                val indexReads=instrument(classOf[RetrievalReads],at.index)((_,value) => { seen(value); () })
                 work(new HeldSearchVerify.Reading {
                   def index: RetrievalReads = indexReads
-                  def sources(after: Option[UUID]): List[SearchFill.Source] = { calls+=1; at.sources(after) }
-                  def source(id: UUID): Option[SearchFill.Source] = { calls+=1; at.source(id) }
-                  def publicationOf(row: SearchFill.Source): Option[PiecesFill.Publication] = { calls+=1; at.publicationOf(row) }
-                  def ordinary(key: PiecesPreparationJournal.Key): Vector[PiecesPreparationJournal.Attempt] = { calls+=1; at.ordinary(key) }
+                  def sources(after: Option[UUID]): List[SearchFill.Source] = seen(at.sources(after))
+                  def source(id: UUID): Option[SearchFill.Source] = seen(at.source(id))
+                  def publicationOf(row: SearchFill.Source): Option[PiecesFill.Publication] = seen(at.publicationOf(row))
+                  def ordinary(key: PiecesPreparationJournal.Key): Vector[PiecesPreparationJournal.Attempt] = seen(at.ordinary(key))
                   def borrow[T](id: UUID)(use: (HeldPiecesWork.View,HeldRestoreJournal.Reader) => T): T = at.borrow(id) { (legacy,journal) =>
-                    use(instrument(classOf[HeldPiecesWork.View],legacy) { (name,value) =>
-                      calls+=1
-                      logicalBytes+= (name match {
-                        case "pieces" => value.asInstanceOf[Vector[RestorePiece]].iterator.map(p => bytes(p.chunk.id)+bytes(p.chunk.text)+
-                          p.chunk.segments.iterator.map(bytes).sum+p.components.iterator.map(_.size*8L).sum).sum
-                        case "afterTag" => value.asInstanceOf[Vector[ProjectionAttribute]].iterator.map(pair).sum
-                        case _ => 0L
-                      })
-                    },instrument(classOf[HeldRestoreJournal.Reader],journal)((_,_) => calls+=1))
+                    use(instrument(classOf[HeldPiecesWork.View],legacy)((_,value) => { seen(value); () }),
+                      instrument(classOf[HeldRestoreJournal.Reader],journal)((_,value) => { seen(value); () }))
                   }
                 })
               }
             }
             val released=System.nanoTime()
-            tallies.getOrElseUpdate(step,new Tally).record(calls,logicalBytes,acquired-requested,released-acquired)
+            tallies.getOrElseUpdate(step,new Tally).record(replies.size.toLong,replies.iterator.map(returned).sum,acquired-requested,released-acquired)
             result
           }
         }
         val elapsed=HeldSearchVerifyMeasure.verify(lane,id,count)
         tallies.foreach((step,tally) => println(s"$step $tally"))
+        if(smoke) require(tallies(Step.SourceSeek).maxBytes>4L && tallies(Step.Header).maxBytes>4L)
         println(s"outsideUnitMs=${(elapsed-tallies.valuesIterator.map(t => t.holdNanos+t.waitNanos).sum)/1e6}")
       } finally f.purgeFilled(id)
     }
