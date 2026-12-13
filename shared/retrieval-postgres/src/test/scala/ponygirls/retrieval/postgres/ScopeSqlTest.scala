@@ -40,6 +40,7 @@ class ScopeSqlTest extends munit.FunSuite {
       }
       u.put(visibleSource.copy(id="pending"))
     }
+    f.tx(c => DirectAnnReadFixture.ensureReady(c,profile.space.dimensions))
     val q=readerQuery(RetrievalMode.Semantic)
     val before=f.store.search(q)
     // Eleven admitted chunks take ANN. Its chunk window is eight, all from the nearest source.

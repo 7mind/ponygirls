@@ -19,7 +19,10 @@ class PostgresSemanticWindowTest extends SemanticWindowTest with OnPostgres {
   private def exactRanking(namespace: String,vector: List[Double]): List[String] = PostgresBackend.tx { c =>
     Jdbc.rows(c,"SELECT source_id FROM pony_retrieval_chunks WHERE namespace=? GROUP BY source_id ORDER BY min(embedding <=> ?::vector),source_id",Jdbc.key(namespace),vector.mkString("[",",","]"))(r => Jdbc.unkey(r.getString(1)))
   }
-  private def hnsw(namespace: String,profile: Option[RetrievalProfile],window: Int): PostgresRetrieval = new PostgresRetrieval(namespace,profile,window,0)
+  private def hnsw(namespace: String,profile: Option[RetrievalProfile],window: Int): PostgresRetrieval = {
+    PostgresBackend.tx(c => DirectAnnReadFixture.ensureReady(c,profile.get.space.dimensions))
+    new PostgresRetrieval(namespace,profile,window,0)
+  }
   // The planner takes the HNSW scan for a namespace that is most of its table (one service per database, as in production);
   // in this shared test database a bitmap scan + sort can cost less, so sorts are discouraged.
   private def preferIndex(c: java.sql.Connection): Unit = Jdbc.exec(c,"SET LOCAL enable_sort = off")
@@ -27,7 +30,8 @@ class PostgresSemanticWindowTest extends SemanticWindowTest with OnPostgres {
   private def usesHnsw(index: PostgresRetrieval,vector: List[Double]): Boolean = PostgresBackend.tx { c =>
     preferIndex(c)
     val compiled=index.plan(c,query(RetrievalMode.Semantic),Some(vector))
-    Jdbc.rows(c,"EXPLAIN "+compiled.sql,compiled.args*)(_.getString(1)).exists(_.contains("pony_retrieval_hnsw_d"))
+    CandidateSql.configureStatements.foreach(Jdbc.exec(c,_))
+    DirectAnnReadFixture.walked(DirectAnnReadFixture.explain(c,compiled),index.profile.get.space.dimensions)
   }
   protected def ranking(f: IndexFixture,vector: List[Double]): Option[List[String]] = Some(exactRanking(f.namespace,vector))
   /** ANN-3 on both sides of the threshold: the fixture's index below it, and the HNSW index. */
@@ -75,6 +79,7 @@ class PostgresSemanticWindowTest extends SemanticWindowTest with OnPostgres {
   }
   test("ANN retrieval reranks returned chunks at original precision before either source cut") {
     val f=new PgFixture(Some(profile),1,0) // force the approximate branch; all three chunks fit the four-row fetch
+    f.tx(c => DirectAnnReadFixture.ensureReady(c,profile.space.dimensions))
     def leaning(y: Double)=List(1.0,y,0.0)
     publish(f.store,List(sourceWith("A",2)))(_ => List(leaning(1.0001),leaning(1.0)))
     def winners=List(RetrievalMode.Semantic,RetrievalMode.Hybrid).map { mode =>
@@ -91,6 +96,8 @@ class PostgresSemanticWindowTest extends SemanticWindowTest with OnPostgres {
     publish(f.store,List(sourceWith("first",2),sourceWith("second",1)))(w => List.tabulate(w.chunks.size)(k => lean(dimensions,1 -> 0.1*(k+1))))
     f.store.put(sourceWith("unpublished",1))
     assert(!usesHnsw(f.index,lean(dimensions)),"exact scan expected at the threshold; head chunks are not published chunks")
+    f.tx(c => DirectAnnReadFixture.ensureReady(c,dimensions))
+    assert(!usesHnsw(f.index,lean(dimensions)),"a Ready index does not change the inclusive exact threshold")
     publish(f.store,Nil)(_ => List(lean(dimensions,2 -> 0.1)))
     assert(usesHnsw(f.index,lean(dimensions)),"HNSW index expected above the threshold")
   }
