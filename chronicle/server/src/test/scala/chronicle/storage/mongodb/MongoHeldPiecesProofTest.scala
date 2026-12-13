@@ -1,7 +1,8 @@
 package chronicle.storage.mongodb
 
 import chronicle.*
-import chronicle.api.SearchFilter
+import chronicle.api.{Chunk, SearchFilter}
+import chronicle.storage.transfer.Manifest.PieceId
 import java.lang.management.ManagementFactory
 import java.util.UUID
 import org.bson.BsonDocument
@@ -68,7 +69,7 @@ private[mongodb] object MongoHeldFixture extends munit.Assertions {
     def put(collection: Collection, document: BsonDocument): Unit = storage.writing(unit => collection.in(unit).put(document))
     def corpus = SearchStatements.Corpus(Vector(Owner), SearchFilter(None, None, None, None, Nil), Some(Vector(id)))
   }
-  def timed[A](name: String, inherited: Boolean = false, size: Int = 1, omission: Boolean = false)(work: Case => A): A = {
+  def timed[A](name: String, inherited: Boolean = false, size: Int = 1, omission: Boolean = false, threeVersions: Boolean = false)(work: Case => A): A = {
     val host = ManagementFactory.getOperatingSystemMXBean
     val load = host.getSystemLoadAverage
     val start = System.nanoTime()
@@ -78,8 +79,18 @@ private[mongodb] object MongoHeldFixture extends munit.Assertions {
         val line = new PiecesCarryFixture.Line(old, config, vector, Vector(12, 15, 18), faithful = true)
         val root = line.next(1)
         assert(old.withoutPreparation(old.archive.publishProblems(root, line.root(root, 12, Vector(0, 10)))))
+        val rewrites = 10
+        val rootKey = PieceDocs.key(line.key.candidate, rewrites)
+        val obsolete = Option.when(threeVersions)(old.archive.reading { unit =>
+          Vector(PieceDocs.collection, SearchDocs.words, SearchDocs.vectors).map(c => c -> c.in(unit).get(rootKey).get)
+        })
         val child = line.next(2)
         assert(old.withoutPreparation(old.archive.publishProblems(child, line.child(child, 15, Vector(0, 13), Vector.empty))))
+        obsolete.foreach { rows =>
+          val third = line.next(3)
+          assert(old.withoutPreparation(old.archive.publishProblems(third, line.child(third, 18, Vector(0, 16), Vector.empty))))
+          old.archive.writing(unit => rows.foreach((coll, row) => coll.in(unit).put(row)))
+        }
         (line.session, line.key.candidate)
       } else {
         val id = old.archive.ingest(Owner, request(size, None, 0)).sessionId
@@ -189,6 +200,61 @@ final class MongoHeldPiecesProofTest extends munit.FunSuite {
         else { val _ = index.createIncarnation(target, life)(true) }
       }
       assertEquals(c.proof.advance(replacement, width), Outcome.Stale)
+    }
+  }
+
+  test("a grandchild cannot resurrect a physical slot replaced by its immediate parent") {
+    timed("resurrected range", inherited = true, threeVersions = true) { c =>
+      val current = c.scope
+      val Vector(root, parent, latest) = current.runs: @unchecked
+      val cut = parent.lo
+      val obsolete = PieceDocs.key(root.origin, cut)
+      val replaced = PieceDocs.key(parent.origin, cut)
+      def semantic = c.storage.reading(unit => SearchStatements.window(c.corpus, vector.map(_.toFloat).toArray, latest.hi)
+        .in(unit, None).map(_._1.key))
+      val before = semantic
+      assert(before.contains(replaced) && !before.contains(obsolete))
+      val _ = seal(finish(c, c.proof.open(c.id)))
+      c.storage.writing { unit =>
+        val rows = GenerationDocs.collection.in(unit)
+        val doc = rows.get(c.key.toString).get
+        val pieces = doc.getDocument(GenerationDocs.HeldField).getArray(GenerationRows.Kind.Piece.sql)
+        val left = pieces.get(0).asDocument
+        val right = pieces.get(1).asDocument
+        val next = cut + 1
+        left.put("hi", Doc.long(next.toLong)); right.put("lo", Doc.long(next.toLong))
+        left.put("since", Doc.int(current.version)); right.put("since", Doc.int(current.version))
+        rows.put(doc)
+        Published.put(unit, current.copy(runs = Vector(root.copy(hi = next), parent.copy(lo = next), latest)))
+      }
+      assertEquals(semantic.toSet, before.toSet - replaced + obsolete)
+      assertEquals(finish(c, c.proof.open(c.id)), Outcome.Omitted(c.id, c.key, Reason.Lineage))
+    }
+  }
+
+  test("equal numeric ties cannot reverse the physical winner in the restore representation") {
+    timed("semantic tie reversal", inherited = true) { c =>
+      val run = c.scope.runs.head
+      val keys = Vector(0, 1).map(slot => PieceDocs.key(run.origin, slot))
+      keys.zipWithIndex.foreach { (key, slot) =>
+        val id = new UUID(0L, slot.toLong + 1L)
+        val body = c.edit(PieceDocs.collection, key) { row =>
+          val chunk = PieceDocs.chunk(Stored(PieceDocs.collection.name, row)).copy(id = id)
+          row.put(PublicationRows.Value, Doc.text(Wire.encode(Chunk.codecJson, chunk).noSpaces))
+        }
+        val chunk = PieceDocs.chunk(Stored(PieceDocs.collection.name, body)).copy(id = id)
+        val entry = SearchEntry.of(chunk)
+        val physical = PieceId(run.origin, slot, id)
+        if (slot == 0) c.put(SearchDocs.words, SearchDocs.word(Owner, c.id, run.origin, slot, entry))
+        else {
+          c.put(SearchDocs.words, SearchDocs.legacyWord(Owner, c.id, physical, entry, Some(0), true))
+          c.put(SearchDocs.vectors, SearchDocs.legacyVector(Owner, c.id, physical, vector.map(_.toFloat).toArray, Some(0)))
+        }
+      }
+      val window = c.storage.reading(unit => SearchStatements.window(c.corpus, vector.map(_.toFloat).toArray, 2).in(unit, None))
+      assertEquals(window.map(_._1.key), keys.reverse)
+      assertEquals(window.map(_._2).distinct.size, 1)
+      assertEquals(finish(c, c.proof.open(c.id)), Outcome.Omitted(c.id, c.key, Reason.Posting))
     }
   }
 
