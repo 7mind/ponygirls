@@ -58,11 +58,12 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     History(root.sessionId,ids.head,ids)
   }
 
+  private var observed = ""
   private def verdict(db: Database): Either[Refusal,Unit] = {
     val fence = current(db)
     val frozen = run(fence.freeze(request()))
     run(PostgresTransferClosurePublication.check(fence,frozen,None).attempt) match {
-      case Left(failure: TransferFailure) => Left(failure.code)
+      case Left(failure: TransferFailure) => observed = failure.toString; Left(failure.code)
       case Left(other) => throw other
       case Right(_) => Right(())
     }
@@ -71,7 +72,7 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     f.db.initialize()
     val h = history(f.db,f.config,new PostgresArchive(f.db,f.config),versions)
     f.db.transaction(c => plant(c,h))
-    assertEquals(verdict(f.db),Left(code))
+    assertEquals(verdict(f.db),Left(code),observed)
   }
   private def int(c: Connection, sql: String, args: Sql.Param*): Int = Sql.one(c,sql,args*)(_.getInt(1)).get
   private def id(c: Connection, sql: String, args: Sql.Param*): UUID = Sql.one(c,sql,args*)(_.getObject(1,classOf[UUID])).get
@@ -82,7 +83,7 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     owned { f =>
       f.db.initialize()
       history(f.db,f.config,new PostgresArchive(f.db,f.config),3)
-      assertEquals(verdict(f.db),Right(()))
+      assertEquals(verdict(f.db),Right(()),observed)
     }
   }
 
@@ -192,7 +193,7 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
     }
   }
 
-  test("a flat generation of an earlier release closes, and one search ordinal replaced by its slot breaks the NULLs") {
+  test("a flat generation of an earlier release closes, also with the NULLs of an interrupted upgrade; a wrong slot does not") {
     def flat(c: Connection, h: History): Unit = {
       Sql.exec(c,"UPDATE ch_generations SET lineage=NULL,lineage_version=NULL WHERE id=?",h.lineage)
       Sql.exec(c,"DELETE FROM ch_lineage_segments WHERE lineage=?",h.lineage)
@@ -206,13 +207,34 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
       f.db.transaction(flat(_,h))
       assertEquals(verdict(f.db),Right(()))
     }
+    owned { f =>
+      f.db.initialize()
+      val h = history(f.db,f.config,new PostgresArchive(f.db,f.config),1)
+      // A root interrupted in its last phase across the upgrade: the batches written before it hold NULL, the later ones their slots.
+      f.db.transaction { c => flat(c,h); Sql.exec(c,"UPDATE ch_search_chunks s SET ordinal=c.ordinal FROM ch_chunks c WHERE c.id=s.id AND s.generation=? AND c.ordinal>=16",h.lineage); () }
+      assertEquals(verdict(f.db),Right(()))
+    }
     refuses(Refusal.InvalidPosting,versions = 1) { (c,h) =>
       flat(c,h)
-      assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=3 WHERE id=(SELECT id FROM ch_chunks WHERE generation=? AND ordinal=3)",h.lineage),1)
+      assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=7 WHERE id=(SELECT id FROM ch_chunks WHERE generation=? AND ordinal=3)",h.lineage),1)
     }
     refuses(Refusal.InvalidDensity,versions = 1) { (c,h) =>
       flat(c,h)
       assertEquals(Sql.exec(c,"DELETE FROM ch_chunks WHERE id=(SELECT id FROM ch_chunks WHERE generation=? ORDER BY ordinal DESC LIMIT 1)",h.lineage),1)
+    }
+  }
+
+  test("a link bound to the next passage, with a real passage and a valid foreign key, is refused in a lineage and in a flat generation") {
+    refuses(Refusal.MissingLink) { (c,h) =>
+      assertEquals(Sql.exec(c,"UPDATE ch_problem_pieces SET passage_ordinal=passage_ordinal+1 WHERE generation=? AND piece_ordinal=0",h.lineage),1)
+    }
+    refuses(Refusal.MissingLink,versions = 1) { (c,h) =>
+      Sql.exec(c,"UPDATE ch_generations SET lineage=NULL,lineage_version=NULL WHERE id=?",h.lineage)
+      Sql.exec(c,"DELETE FROM ch_lineage_segments WHERE lineage=?",h.lineage)
+      Sql.exec(c,"DELETE FROM ch_generation_lineage WHERE generation=?",h.lineage)
+      Sql.exec(c,"DELETE FROM ch_lineage_tags WHERE lineage=?",h.lineage)
+      Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=NULL WHERE generation=?",h.lineage)
+      assertEquals(Sql.exec(c,"UPDATE ch_problem_pieces SET passage_ordinal=passage_ordinal+1 WHERE generation=? AND piece_ordinal=0",h.lineage),1)
     }
   }
 

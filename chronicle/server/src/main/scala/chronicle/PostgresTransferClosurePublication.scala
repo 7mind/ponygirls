@@ -20,15 +20,21 @@ import scala.util.control.NonFatal
   * It does NOT close the search index (heads, installations, admission): that is a later unit. A caller must not read
   * this check as covering search.
   *
-  * Bounds. A lineage is materialized with its versions and interval rows under explicit caps: production's largest
-  * lineage holds 5,554 intervals (PRODUCTION-SHAPE.md, count 30) and neither exceeds the cap of 16,384; a lineage
-  * beyond a cap refuses `Limit` before anything is reserved. Payload windows and page reads are bounded by constants.
-  * Every unit is one checked read: the placement and root are revalidated before and after, and the unit
-  * ends after at most `UnitStatements` payload statements. */
+  * Bounds, and a DEVIATION from the brief's "no full lineage in memory": a lineage is materialized whole, its
+  * versions and interval rows, with one payload duty per visible row and its passage starts, carried across the
+  * checked units of that lineage. No bounded native path walks interval rows in version order (no index on
+  * (lineage, since)), so the transition sweep holds the lineage; it is capped at 16,384 versions and 16,384 interval
+  * rows, and a lineage beyond a cap refuses `Limit` before anything is reserved. Production's largest lineage holds
+  * 5,554 intervals (PRODUCTION-SHAPE.md, count 30). The passage headers are read in pages of `PassagePage`; no cap
+  * is placed on passages. Payload windows and page reads of every unit are bounded by constants, and the planning
+  * unit of a lineage or flat generation is its own unit whose statements grow with its rows and passage pages.
+  * Not proved: the end of an OPEN range of context spans (no stored fact gives it; only contiguity from its start
+  * is checked), and the content of a shared text vector's components. Every unit is one checked read: placement
+  * and root are revalidated before and after, and a payload unit ends after at most `UnitStatements` statements. */
 private[chronicle] object PostgresTransferClosurePublication {
   val MaxLineageRows = 16384
   val MaxLineageVersions = 16384
-  val MaxFlatPassages = 65536
+  val PassagePage = 2048
   val CutBatch = 256
   val WrittenProbe = 2048
   val PieceWindow = 256
@@ -68,9 +74,11 @@ private[chronicle] object PostgresTransferClosurePublication {
   private final case class CutFacts(nextPiece: Long, nextPassage: Int, open: Option[OpenPassage], context: Long, firstPieces: Vector[Long])
   /** A resolved or flat row range whose actual payload must be dense. `end` is the proved end of an open range. */
   private final case class Duty(kind: Int, origin: UUID, revision: Int, lo: Pt, hi: Pt, end: Option[Long], held: Boolean,
-    passages: Long, versioned: Boolean, linked: Boolean)
+    versioned: Boolean, linked: Boolean)
   private final case class Space(form: String, text: Option[StoredVector.Text], width: Int, vector: String)
-  private final case class Plan(session: UUID, profile: String, owner: String, space: Space, duties: Vector[Duty])
+  /** For each origin of pieces: its first passage q0 and `starts(q-q0)`, the first piece ordinal that the stored passage
+    * headers' cumulative pieceCount gives passage q. None: a flat stage, whose links are checked against their chunks only. */
+  private final case class Plan(session: UUID, profile: String, owner: String, space: Space, starts: Option[Map[UUID,(Int,Vector[Long])]], duties: Vector[Duty])
   private final case class Resume(plan: Plan, duty: Int, at: Long)
 
   private sealed trait State
@@ -343,9 +351,13 @@ private[chronicle] object PostgresTransferClosurePublication {
         counts.head
       }
       val held = headVersion.exists(h => r.since.get <= h && r.until.forall(_ > h))
-      Duty(r.kind,r.origin,byId(r.origin).revision,r.lo,r.hi,end,held,lifetime.map(_.passages).min,true,false)
+      Duty(r.kind,r.origin,byId(r.origin).revision,r.lo,r.hi,end,held,true,false)
     }
-    Some(Plan(root.session,root.profile,owner,space,duties.sortBy(d => (d.origin.toString,d.kind,d.lo))))
+    val last = published(m)
+    val headers = active(Passage).sortBy(_.lo).map(r => (r.origin,r.lo._2,if (r.hi == Open) last.passages else r.hi._2))
+    val (newest,_) = passageStarts(s,headers,last.passages,Some(last.pieces))
+    val bindings = duties.filter(_.kind == Piece).map(_.origin).distinct.map(o => o -> originStarts(s,o,newest)).toMap
+    Some(Plan(root.session,root.profile,owner,space,Some(bindings),duties.sortBy(d => (d.origin.toString,d.kind,d.lo))))
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -376,26 +388,78 @@ private[chronicle] object PostgresTransferClosurePublication {
     }
   }
 
+  /** Passage starts from the stored headers, in bounded pages: the cumulative pieceCount of the passages in order.
+    * The headers must be dense from passage 0 and their sum must be the stored piece count. */
+  private def passageStarts(s: ReadSession, ranges: Vector[(UUID,Long,Long)], passageCount: Long, pieces: Option[Long]): (Vector[Long],Long) = {
+    val kind = Kind.Passage
+    val starts = Vector.newBuilder[Long]
+    var next = 0L
+    var total = 0L
+    ranges.foreach { (origin,lo,hi) =>
+      need(lo == next && hi >= lo,Refusal.InvalidDensity,kind)
+      var a = lo
+      while (a < hi) {
+        val page = rows(s,Query(s"""SELECT ordinal,(value->>'pieceCount')::bigint,(value->>'pieceCount') IS NULL FROM ONLY ${s.table(passages)}
+          WHERE generation=? AND ordinal>=? AND ordinal<? ORDER BY ordinal LIMIT ?""",Seq(origin,a,hi,PassagePage)))(r => (r.getLong(1),r.getLong(2),r.getBoolean(3)))
+        need(page.nonEmpty && page.map(_._1) == (a until a+page.size).toVector,Refusal.InvalidDensity,kind)
+        page.foreach { (_,count,missing) =>
+          need(!missing && count >= 0,Refusal.InvalidRecord,kind)
+          starts += total
+          total += count
+        }
+        a += page.size
+      }
+      next = hi
+    }
+    need(next == passageCount && pieces.forall(_ == total),Refusal.InvalidDensity,kind)
+    (starts.result(),total)
+  }
+
+  /** The starts of one origin's own passages. Its first passage q0 starts where the (never rewritten) passages before it
+    * end in the newest version; its later passages follow by the origin's own stored headers. Older versions' passages
+    * after a rewrite differ from the newest version's, so the newest version's starts cannot judge them. */
+  private def originStarts(s: ReadSession, origin: UUID, newest: Vector[Long]): (Int,Vector[Long]) = {
+    val kind = Kind.PieceLink
+    val first = one(s,Query(s"SELECT min(ordinal) FROM ONLY ${s.table(passages)} WHERE generation=?",Seq(origin)))(r => Option(r.getObject(1)).map(_ => r.getInt(1))).flatten
+      .getOrElse(fail(Refusal.MissingLink,kind))
+    need(first >= 0 && first < newest.size,Refusal.MissingLink,kind)
+    val starts = Vector.newBuilder[Long]
+    var total = newest(first)
+    var a = first.toLong
+    var more = true
+    while (more) {
+      val page = rows(s,Query(s"""SELECT ordinal,coalesce((value->>'pieceCount')::bigint,0),(value->>'pieceCount') IS NULL FROM ONLY ${s.table(passages)}
+        WHERE generation=? AND ordinal>=? ORDER BY ordinal LIMIT ?""",Seq(origin,a,PassagePage)))(r => (r.getLong(1),r.getLong(2),r.getBoolean(3)))
+      need(page.map(_._1) == (a until a+page.size).toVector,Refusal.InvalidDensity,Kind.Passage)
+      page.foreach { (_,count,missing) =>
+        need(!missing && count >= 0,Refusal.InvalidRecord,Kind.Passage)
+        starts += total
+        total += count
+      }
+      a += page.size
+      more = page.size == PassagePage
+    }
+    (first,starts.result())
+  }
+
   private def flatPlan(s: ReadSession, g: PostgresFrozenTransferPublicationSql.Generation, keep: Retention): Plan = {
     val (owner,head) = one(s,Query(s"SELECT owner,published FROM ONLY ${s.table("ch_sources")} WHERE id=?",Seq(g.session)))(r => r.getString(1) -> Option(uuid(r,2)))
       .getOrElse(fail(Refusal.MissingLink))
     val space = spaceOf(s,g.profile)
     if (keep == Retention.FlatStage) {
       // A flat stage is represented by its linked payload only: dense links, each bound to its chunk. Chunks that the
-      // abandoned writer left beyond the links are scratch and satisfy nothing.
-      val (count,max) = one(s,Query(s"SELECT count(*),coalesce(max(piece_ordinal),-1) FROM ONLY ${s.table(links)} WHERE generation=?",Seq(g.id)))(r => r.getLong(1) -> r.getLong(2)).get
-      need(count == max+1,Refusal.InvalidDensity,Kind.PieceLink)
-      Plan(g.session,g.profile,owner,space,Vector(Duty(Piece,g.id,g.revision,Start,Open,Some(count),true,-1L,false,true)))
+      // abandoned writer left beyond the links are scratch and satisfy nothing. The links are walked in windows.
+      Plan(g.session,g.profile,owner,space,None,Vector(Duty(Piece,g.id,g.revision,Start,Open,None,true,false,true)))
     } else {
-      need(g.count >= 0 && g.count <= MaxFlatPassages,Refusal.Limit,Kind.Passage)
+      need(g.count >= 0,Refusal.InvalidDensity,Kind.Passage)
       // The count of pieces is independent of the chunk rows: the passage headers state each passage's piece count.
-      val pieces = one(s,Query(s"""SELECT coalesce(sum((value->>'pieceCount')::bigint),0),count(*) FROM ONLY ${s.table(passages)} WHERE generation=?""",Seq(g.id)))(r => r.getLong(1)).get
+      val (starts,pieces) = passageStarts(s,Vector((g.id,0L,g.count)),g.count,None)
       val held = head.contains(g.id)
-      Plan(g.session,g.profile,owner,space,Vector(
-        Duty(Piece,g.id,g.revision,Start,Open,Some(pieces),held,g.count,false,false),
-        Duty(Passage,g.id,g.revision,Start,Open,Some(g.count),held,g.count,false,false),
-        Duty(Span,g.id,g.revision,Start,Open,Some(g.count),held,g.count,false,false),
-        Duty(Context,g.id,g.revision,Start,Open,None,held,g.count,false,false)))
+      Plan(g.session,g.profile,owner,space,Some(Map(g.id -> (0,starts))),Vector(
+        Duty(Piece,g.id,g.revision,Start,Open,Some(pieces),held,false,false),
+        Duty(Passage,g.id,g.revision,Start,Open,Some(g.count),held,false,false),
+        Duty(Span,g.id,g.revision,Start,Open,Some(g.count),held,false,false),
+        Duty(Context,g.id,g.revision,Start,Open,None,held,false,false)))
     }
   }
 
@@ -435,6 +499,20 @@ private[chronicle] object PostgresTransferClosurePublication {
 
   /** Examines one range from `at`; returns where to resume, or None when it is complete (including its tail). */
   private def payload(s: ReadSession, plan: Plan, d: Duty, at: Long, budget: Budget): Option[Long] = d.kind match {
+    case Piece if d.linked && d.end.isEmpty =>
+      // A flat stage has no stored end: walk its links in windows until one is short, and refuse a link beyond that.
+      var a = math.max(at,d.lo._2)
+      var done = false
+      while (!done && !budget.spent) {
+        val (n,min,max) = one(s,Query(s"""SELECT count(*),coalesce(min(piece_ordinal),-1),coalesce(max(piece_ordinal),-1) FROM ONLY ${s.table(links)}
+          WHERE generation=? AND piece_ordinal>=? AND piece_ordinal<?""",Seq(d.origin,a,a+PieceWindow)))(r => (r.getLong(1),r.getLong(2),r.getLong(3))).get
+        need(n == 0 || (min == a && max == a+n-1),Refusal.InvalidDensity,Kind.PieceLink)
+        if (n > 0) pieceWindow(s,plan,d,a,a+n)
+        budget.used(math.max(n,1L))
+        a += n
+        if (n < PieceWindow) { tail(s,d,links,"piece_ordinal",a,Kind.PieceLink,Refusal.InvalidDensity); done = true }
+      }
+      if (done) None else Some(a)
     case Piece =>
       val end = d.end.getOrElse(d.hi._2)
       var a = math.max(at,d.lo._2)
@@ -448,13 +526,6 @@ private[chronicle] object PostgresTransferClosurePublication {
       else {
         if (d.hi == Open && !d.linked) tail(s,d,chunks,"ordinal",end,Kind.Piece,Refusal.InvalidDensity)
         if (d.hi == Open) tail(s,d,links,"piece_ordinal",end,Kind.PieceLink,Refusal.MissingLink)
-        if (!d.versioned && !d.linked) {
-          // A generation of a release before the lineage stored NO search ordinal; a mixture of NULLs and slots in
-          // one origin is a replaced value, not a history.
-          val (nulls,total) = one(s,Query(s"""SELECT count(*) FILTER (WHERE s.ordinal IS NULL),count(*)
-            FROM ONLY ${s.table(chunks)} c JOIN ONLY ${s.table(searchChunks)} s ON s.id=c.id WHERE c.generation=?""",Seq(d.origin)))(r => r.getLong(1) -> r.getLong(2)).get
-          need(nulls == 0 || nulls == total,Refusal.InvalidPosting,Kind.Piece)
-        }
         None
       }
     case Passage =>
@@ -551,10 +622,11 @@ private[chronicle] object PostgresTransferClosurePublication {
     // The text-form reference binds come last in the statement, so they are bound after the rest.
     val head = new Binder
     val q = s"""SELECT w.o,nl.n,l.chunk_id,l.passage_ordinal,nc.n,c.id,c.generation,c.ordinal,c.shaped,c.key_hex,c.dims,
-        s.id,s.bound,s.ordinal,s.dims,s.same,x.id,x.bound,x.same,r.chunk,r.owner_ok,r.key_hex,v.dims
+        s.id,s.bound,s.ordinal,s.dims,s.same,x.id,x.bound,x.same,r.chunk,r.owner_ok,r.key_hex,v.dims,pp.count
       FROM pg_catalog.generate_series(${head(a.toInt)}::int,${head((b-1).toInt)}::int) AS w(o)
       CROSS JOIN LATERAL (SELECT count(*)::int AS n FROM (SELECT 1 FROM ONLY ${s.table(links)} WHERE generation=${head(d.origin)} AND piece_ordinal=w.o LIMIT 2) t) nl
       LEFT JOIN LATERAL (SELECT chunk_id,passage_ordinal FROM ONLY ${s.table(links)} WHERE generation=${head(d.origin)} AND piece_ordinal=w.o LIMIT 1) l ON true
+      LEFT JOIN LATERAL (SELECT (value->>'pieceCount')::bigint AS count FROM ONLY ${s.table(passages)} WHERE generation=${head(d.origin)} AND ordinal=l.passage_ordinal LIMIT 1) pp ON true
       CROSS JOIN LATERAL (SELECT count(*)::int AS n FROM (SELECT 1 FROM ONLY ${s.table(chunks)} WHERE generation=${head(d.origin)} AND $pick LIMIT 2) t) nc
       LEFT JOIN LATERAL (SELECT id,generation,ordinal,value,embedding,
           (pg_catalog.jsonb_typeof(value->'text')='string' AND pg_catalog.jsonb_typeof(value->'summary')='string' AND pg_catalog.jsonb_typeof(value->'tags')='array'
@@ -576,15 +648,20 @@ private[chronicle] object PostgresTransferClosurePublication {
       val legacy = Option(uuid(r,12)).map(_ => (r.getBoolean(13),optInt(r,14),optInt(r,15),Option(r.getObject(16)).map(_ => r.getBoolean(16))))
       val words = Option(uuid(r,17)).map(_ => (r.getBoolean(18),Option(r.getObject(19)).map(_ => r.getBoolean(19))))
       val ref = Option(uuid(r,20)).map(_ => (r.getBoolean(21),r.getString(22),optInt(r,23)))
-      (r.getInt(1),r.getInt(2),Option(uuid(r,3)),optInt(r,4),r.getInt(5),Option(chunk),uuid(r,7),optInt(r,8),r.getBoolean(9),r.getString(10),inline,legacy,words,ref)
+      val headerCount = Option(r.getObject(24)).map(_ => r.getLong(24))
+      (r.getInt(1),r.getInt(2),Option(uuid(r,3)),optInt(r,4),r.getInt(5),Option(chunk),uuid(r,7),optInt(r,8),r.getBoolean(9),r.getString(10),inline,legacy,words,ref,headerCount)
     }
     need(got.map(_._1) == (a until b).map(_.toInt).toVector,Refusal.SourceChanged,kind)
     val width = plan.space.width
-    got.foreach { (o,nLinks,linkChunk,linkPassage,nChunks,chunk,gen,ordinal,shaped,key,inline,legacy,words,ref) =>
+    got.foreach { (o,nLinks,linkChunk,linkPassage,nChunks,chunk,gen,ordinal,shaped,key,inline,legacy,words,ref,headerCount) =>
       need(nChunks == 1 && chunk.nonEmpty,Refusal.InvalidDensity,kind)
       need(gen == d.origin && ordinal.contains(o),Refusal.MissingLink,kind)
       need(nLinks == 1 && linkChunk == chunk,Refusal.MissingLink,Kind.PieceLink)
-      need(d.passages < 0 || linkPassage.exists(p => p >= 0 && p < d.passages),Refusal.MissingLink,Kind.PieceLink)
+      plan.starts.foreach { origins =>
+        // The link's passage is the one whose cumulative stored pieceCount range holds the piece.
+        val (first,starts) = origins.getOrElse(d.origin,fail(Refusal.MissingLink,Kind.PieceLink))
+        need(linkPassage.exists(q => q >= first && q-first < starts.size && starts(q-first) <= o && headerCount.exists(c => o < starts(q-first)+c)),Refusal.MissingLink,Kind.PieceLink)
+      }
       need(shaped && key != null,Refusal.InvalidRecord,kind)
       need(inline.forall(_ == width),Refusal.InvalidRecord,kind)
       legacy.foreach { (bound,searchOrdinal,searchDims,same) =>
