@@ -1,0 +1,5 @@
+package chronicle.storage.mongodb
+
+import chronicle.EmbeddingSpaceSearchContract
+
+final class EmbeddingSpaceSearchMongoTest extends EmbeddingSpaceSearchContract(ManifestArchiveMongoDoorAdapter)
