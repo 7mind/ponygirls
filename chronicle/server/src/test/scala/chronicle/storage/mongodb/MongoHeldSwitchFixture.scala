@@ -52,7 +52,7 @@ private[mongodb] object MongoHeldSwitchFixture extends munit.Assertions {
         MongoFilePlacement.Native, prepare)
       val saved = MongoSearchStartup.saved(store)
       val resolved = saved.resolve(EmbeddingResolution.declared(newer, saved.adoption))
-      storage.reading(MongoSearchStartup.reopenOn(_, resolved, catalog.preferred))
+      storage.reading(MongoSearchStartup.reopenOn(_, resolved, catalog))
       work(new Handle(storage, resolved, catalog))
     } finally store.close()
   }
