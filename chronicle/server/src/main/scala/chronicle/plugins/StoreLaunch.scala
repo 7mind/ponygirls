@@ -27,8 +27,9 @@ private[chronicle] object StoreLaunch {
   }
 
   /** Acquisition has already started the archive. Keep the successful reports for the listener, not for printing
-    * during acquisition. `value` can also carry the backend's own private start witness. */
-  final class Started[A](val value: A,val lines: List[String])
+    * during acquisition. `value` can also carry the backend's own private start witness.
+    * `faulted` stays pending while the store can serve and fails with the store's fatal failure. */
+  final class Started[A](val value: A,val lines: List[String],val faulted: IO[Nothing])
 
   /** Arguments after the configuration path. The acquired action is strict: no installation or serving activity. */
   final case class Command(name: String,arguments: List[String])

@@ -299,7 +299,8 @@ final class StoreLaunchTest extends munit.FunSuite {
               val lines=List.newBuilder[String]
               storage.lifecycle.start(ArchiveDeclaration.of(selected,catalog),line => { lines += line; () })
               starts.incrementAndGet()
-              new StoreLaunch.Started(new Ready(storage,ordinal),lines.result())
+              // The deterministic store has no fatal fault signal.
+              new StoreLaunch.Started(new Ready(storage,ordinal),lines.result(),IO.never)
             }})
           },(selected,request,report) => count(owners).evalMap { _ => current(ordinal) *> IO {
             assertEquals(selected.nativeStore,Some(settings))
