@@ -244,6 +244,11 @@ private[clickhouse] object ClickHousePiecesSweepNotices {
           case error if StorageFailure.classOf(error).contains(StorageFailureClass.ConflictWithWriter) =>
             busy += 1
             Idle
+          case error if StorageFailure.classOf(error).contains(StorageFailureClass.OutcomeUnknown) =>
+            if (phase == Phase.Receipts) failedReceipt = Some(key)
+            val unknown = StorageFailureClass.OutcomeUnknown
+            logger.info(s"pieces sweep: ${phase.unit} unresolved session=${of.session} class=$unknown")
+            throw error
           case NonFatal(error) =>
             if (phase == Phase.Receipts) failedReceipt = Some(key)
             refused += 1

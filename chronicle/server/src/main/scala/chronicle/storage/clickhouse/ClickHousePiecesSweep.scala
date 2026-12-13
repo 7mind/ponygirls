@@ -63,6 +63,10 @@ private[clickhouse] final class ClickHousePiecesSweep(storage: ClickHouseStorage
           }
         } catch {
           case error if StorageFailure.classOf(error).contains(StorageFailureClass.ConflictWithWriter) => busy += 1
+          case error if StorageFailure.classOf(error).contains(StorageFailureClass.OutcomeUnknown) =>
+            val unknown = StorageFailureClass.OutcomeUnknown
+            logger.info(s"pieces sweep: $SettleUnit unresolved session=${p.session} class=$unknown")
+            throw error
           case NonFatal(error) =>
             refused += 1
             val failure = StorageFailure.classOf(error).fold(error.getClass.getSimpleName)(_.toString)
