@@ -4,7 +4,7 @@ import chronicle.*
 import chronicle.api.*
 import java.time.{Clock, Instant, ZoneOffset}
 import java.util.UUID
-import ponygirls.clickhouse.{Wire, WireAnswer, WireRequest}
+import ponygirls.clickhouse.{SnapshotTable, Wire, WireAnswer, WireRequest}
 import scala.concurrent.duration.*
 
 /** Rows of an owner as an ingest of every revision and a start leave them, written without content: what a case of
@@ -366,21 +366,33 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     val ranksByJob = inClaimOrder.zipWithIndex.toMap
     ActivityPlanting.plant(storage, "b", config.profile, 10, 2, 100)
     val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), Clock.systemUTC())
-    def checkCost(expectedKeys: Long)(run: => Any): Unit = {
+    def checkCost(expectedKeys: Int)(run: => Any): Unit = {
       val all = statements(wire)(run)
-      val guard = all.filter(QueueGuardTrace.isPreflight)
-      assertEquals(guard.filter(line => QueueGuardTrace.name(line.name) == QueueGuardTrace.Heads).map(_.answers).sum, expectedKeys)
-      val sent = QueueGuardTrace.business(all)
-      val selected = sent.filter(_.name == SelectedJobs)
+      val selected = all.filter(_.name == SelectedJobs)
       assertEquals(selected.map(_.answers), List(11L))
       assert(selected.forall(s => s.examined > planted.size && s.examined < 150000L), selected.toString)
+
+      val batches = (0 until expectedKeys).grouped(SnapshotTable.MaxPrefixes).map(_.size.toLong).toList
+      val steps = if (batches.isEmpty) Nil else QueueGuardTrace.Census :: batches.map(_ => QueueGuardTrace.Heads)
+      val expected = steps.flatMap(name => List(name, floor))
+      val (before, fromGuard) = all.splitAt(all.indexOf(selected.head) - expected.size)
+      val (guard, page) = fromGuard.splitAt(expected.size)
+      assertEquals(guard.map(line => QueueGuardTrace.name(line.name)), expected)
+      val rows = if (batches.isEmpty) Nil else (expectedKeys.toLong :: batches).flatMap(n => List(n, 1L))
+      assertEquals(guard.map(_.answers), rows)
+      // Compact JSON replies: owner and UUID in the census, full key and revision in probes, one keep flag per floor.
+      val preflightBytes = expectedKeys * (96L + 80L) + steps.size * 64L
+      assert(guard.map(_.answered).sum <= preflightBytes, s"oversized queue preflight: $guard")
+
+      val sent = before ++ page
+      assert(!sent.exists(QueueGuardTrace.isPreflight), s"extra queue preflight outside the expected trace: $sent")
       assert(sent.size <= 12 && sent.map(_.answered).sum < 32L * 1024L)
     }
-    checkCost(0L) {
+    checkCost(0) {
       val page = index.jobs("a", jobs(10))
       assertEquals((page.total, page.jobs.map(_.job.id)), (planted.size.toLong, planted.sortBy(_.toString).take(10).toList))
     }
-    checkCost(bySource.size.toLong + 10L) {
+    checkCost(bySource.size + 10) {
       val page = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10).copy(scope = ActivityJobScope.Current), None))
       val expected = inClaimOrder.sortBy(_.toString).take(10).toList
       assertEquals(page.page.total, inClaimOrder.size.toLong)

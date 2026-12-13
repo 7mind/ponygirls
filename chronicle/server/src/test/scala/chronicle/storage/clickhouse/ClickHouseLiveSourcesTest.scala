@@ -26,11 +26,6 @@ private[clickhouse] object QueueGuardTrace {
     }.flatten.toList
   }
   def isPreflight(line: ActivityReadWire.Sent): Boolean = Set(Census, Heads)(name(line.name))
-  def business(lines: List[ActivityReadWire.Sent]): List[ActivityReadWire.Sent] = lines match {
-    case first :: after :: rest if isPreflight(first) && after.name == floor => business(rest)
-    case first :: rest => first :: business(rest)
-    case Nil => Nil
-  }
 }
 
 final class ClickHouseLiveSourcesTest extends munit.FunSuite with ClickHouseContentFixtures {
