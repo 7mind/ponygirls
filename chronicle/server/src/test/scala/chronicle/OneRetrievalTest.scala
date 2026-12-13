@@ -630,7 +630,9 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // The piece that is published meanwhile is the nearest of all and holds the word more often than any other:
         // the first by both ranks, so the first hit of the next search in either mode.
         val (held,nearer)=if(mode==SearchMode.Semantic) ("needle needle thread late",0.003) else ("needle needle needle thread late",0.002)
-        val acting=new ActingOnce(_.endsWith("LIMIT (SELECT CASE WHEN g.few THEN ?::bigint ELSE ?::bigint END FROM gate g)) visible),(SELECT g.few FROM gate g)"),() => late=Some(publish(s,"a",s"late $mode","rare",List(held),nearer,0.0)._1))
+        // The count of the search's filter, told by its text as the retrieval builds it.
+        val count=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production).count(s.search.admitted("a",q.filter,None),stored(s)).sql
+        val acting=new ActingOnce(_==count,() => late=Some(publish(s,"a",s"late $mode","rare",List(held),nearer,0.0)._1))
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),acting)
         try {
           val result=new PostgresSearch(db,new PostgresArchive(db,s.config),s.config).search("a",q,Some(east))
@@ -1171,7 +1173,10 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // The piece that is published meanwhile is the nearest of all and holds the word more often than any other:
         // the first by both ranks, so the first row of the next search in either mode.
         val (held,nearer)=if(mode==SearchMode.Semantic) ("copper copper copper copper copper late",0.003) else ("copper copper copper copper copper copper late",0.002)
-        val acting=new ActingOnce(_.endsWith("LIMIT (SELECT CASE WHEN g.few THEN ?::bigint ELSE ?::bigint END FROM gate g)) visible),(SELECT g.few FROM gate g)"),() => late=Some(publish(s,"a",s"late $mode","main",List(held),nearer,0.0)._1))
+        // The count of the clause's field, told by its text as the retrieval builds it over the clause's admission.
+        val clause=ArchiveClauses.route(q,ArchiveExpression.parse(q.expression)) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"$mode: not one clause: $other") }
+        val count=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production).count(s.archiveIndex.admitted("a",clause.filter),stored(s)).sql
+        val acting=new ActingOnce(_==count,() => late=Some(publish(s,"a",s"late $mode","main",List(held),nearer,0.0)._1))
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),acting)
         try {
           val result=searched(new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config),q)
