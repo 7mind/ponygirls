@@ -37,6 +37,8 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     val h=plant(f,count); val a=f.startTransitionProfile(next)._1; test(f,h,a,lane(a))
   }
   private def saved(l: HeldRestoreWork.Lane,id: UUID)=l.unit(id,false)(_.journal.current)
+  private def durable(l: HeldRestoreWork.Lane,id: UUID) = l.unit(id,false)(s =>
+    (s.journal.current,s.source.checkpoint(),s.index.incarnation(id.toString)))
   private def drive(p: HeldRestorePreparation,initial: Outcome,width: Int)(stop: Outcome => Boolean): Outcome = {
     var out=initial; var i=0
     while(!stop(out) && out.isInstanceOf[Outcome.More] && i<10000) { out=p.advance(out.asInstanceOf[Outcome.More].cursor,width); i+=1 }
@@ -177,7 +179,8 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
           case Cursor.Target(b) if b.fence.incarnation.live => p.advance(cursor,128)
           case _ if commit => new HeldRestoreWriter(loseAfterCommit(real)).advance(cursor,128)
           case _ =>
-            val fault=new LoseBeforeSubmit(a,real)
+            val before=durable(real,h.id)
+            val fault=new LoseBeforeSubmit(a,real,id => assertEquals(durable(real,id),before))
             val answer=new HeldRestoreWriter(fault).advance(cursor,128)
             fault.assertRecovered()
             answer
