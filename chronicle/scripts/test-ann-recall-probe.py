@@ -626,6 +626,11 @@ def checked():
             compared, _ = probe(log, 'compare', str(DATA / 'baseline.json'), altered('as-off', after, indexingDefault='off'))
             check('the comparison refuses two runs under different defaults of an owner\'s indexing', compared.returncode == 3 and 'indexingDefault' in compared.stdout,
                   f'status {compared.returncode}: {compared.stdout.strip()[-300:]!r}')
+            # A comparison is given no reader: its refusal names no account at all.
+            compared, _ = probe(log, 'compare', str(DATA / 'baseline.json'), altered('as-another-reader', after, reader=ALONE), reader='')
+            check('the comparison refuses two runs of different readers, and its refusal names neither',
+                  compared.returncode == 3 and 'reader' in compared.stdout and not any(account in compared.stdout + compared.stderr for account in ACCOUNTS),
+                  f'status {compared.returncode}: {compared.stdout.strip()[-300:]!r}')
             for name, source, words in (('of-the-form-piece', altered('piece-baseline', baseline, form=None, schema='l5', legOf=None, indexingDefault=None), ('form piece', 'form text')),
                                         ('of-another-space', altered('other-baseline', baseline, space=other), (other,))):
                 run, statements, result = measure(log, name, READER, 'on', '--queries-from', source)
@@ -658,6 +663,11 @@ def checked():
               alone and f'rows {alone["legRows"]}, short {alone["shortLegs"]}')
         run, statements, result = measure(log, 'alone-default', ALONE, 'on', '--trial', '--queries', '20')
         refused(f'{label}: more short legs than --max-short ends the run with nothing measured', run, DATA / 'alone-default.json', 'ABORTED', '--max-short')
+        if alone is not None:
+            run, statements, result = measure(log, 'of-another-reader', READER, 'on', '--queries-from', str(DATA / 'alone.json'))
+            check(f'a run of {READER} does not reuse the baseline of {ALONE}: it is refused before anything is sent, and the refusal names no account but the run\'s reader',
+                  run.returncode == 1 and 'reader' in run.stderr and ALONE not in run.stderr + run.stdout and result is None and not statements,
+                  f'status {run.returncode}, {len(statements)} statements: {run.stderr.strip()[-300:]!r}')
 
         # ---- the bounds
         run, statements, result = measure(log, 'empty', EMPTY, 'on')
