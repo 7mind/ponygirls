@@ -43,6 +43,10 @@ private[chronicle] object PiecesPreparationContract {
     def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A
     def verifyLane(candidate: SessionArchive,settings: Config): SearchVerify.Lane
     def verifyWrite[A](work: (RetrievalUnit,RetrievalUnit) => A): A
+    def verifyJoined[A](work: (Journal,RetrievalUnit) => A): A = joined(work)
+    def verifyPlantHead(heads: RetrievalUnit,owner: String,id: UUID,revision: Int,request: IngestRequest): Unit =
+      HeadDualWrite.install(heads,owner,id,revision,request,None)
+    def verifyDescriptionRequest(attempt: Attempt): String = UUID.randomUUID().toString
     def verifyOwners: OwnerMutations
     def shared: SearchIndex
     def purgeFilled(session: UUID): Unit
