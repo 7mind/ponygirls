@@ -35,16 +35,17 @@ final class MongoCommandEndpointTest extends ServerSuite {
     val resumed = new NativeRequest(trusted, archive, id, Some(frozen), bounds)
     val deployment = MongoTransfer.Deployment(Set(header.sourceLayout), header.deployment, header.accountKeyIdentity,
       header.adoption, header.policy, trusted.declaration.users, trusted.keyId, trusted.defaultIndexing.enabled, trusted.declaration.profiles)
-    val seed = Fixtures.Seed(header, Vector(Record.Epochs(1, 1)), Map.empty)
-    run(Fixtures.memory(seed, Fixtures.Options()).use { pair =>
-      MongoTransfer.open(db.endpoint, limits, deployment, bounds).use { importer => for {
-        _ <- pair.source.freeze(frozen.request)
-        manifest <- pair.source.exporting(bounds)(ExportView.scan(_, bounds))
-        admission <- pair.source.exporting(bounds)(importer.preflight(Reservation(frozen, manifest.root), manifest, _))
-        standing <- importer.reserve(admission)
-        _ <- IO(assert(standing.isInstanceOf[TargetStanding.Reserved]))
-      } yield () }
-    })
+    val rows = Vector(Record.Epochs(1, 1))
+    val source = Fixtures.frozenSlice(frozen, Map(Kind.Epochs -> rows), (_, after, _) => IO {
+      assert(after.isEmpty)
+      Page(rows, None)
+    }, IO.unit)
+    run(MongoTransfer.open(db.endpoint, limits, deployment, bounds).use { importer => for {
+      manifest <- source.exporting(bounds)(ExportView.scan(_, bounds))
+      admission <- source.exporting(bounds)(importer.preflight(Reservation(frozen, manifest.root), manifest, _))
+      standing <- importer.reserve(admission)
+      _ <- IO(assert(standing.isInstanceOf[TargetStanding.Reserved]))
+    } yield () })
     assertEquals(intercept[TransferFailure](run(seen(resumed))).code, Refusal.NotReady)
     db.create("unrelated", com.mongodb.client.model.Collation.builder().locale("simple").build())
     val before = MongoInventory.read(db.endpoint, limits)
