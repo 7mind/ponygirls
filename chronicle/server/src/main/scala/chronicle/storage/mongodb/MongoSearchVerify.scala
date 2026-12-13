@@ -4,12 +4,13 @@ import chronicle.{Check, DomainError, IndexProfileCatalog, PiecesFill, Publicati
 import com.mongodb.client.model.Filters
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.{Base64, UUID}
-import ponygirls.mongodb.{MongoFailure, Query, Stored}
+import ponygirls.mongodb.{MongoFailure, Query, ReadUnit, Stored}
 import ponygirls.retrieval.{AdmissionEdge, RetrievalChecks, RetrievalError, RetrievalReads, RetrievalUnit, UnavailableReason}
 import scala.collection.mutable.PriorityQueue
 
 /** Dark, read-only verifier of the ordinary publication and search installation. */
-private[mongodb] final class MongoSearchVerify(storage: MongoStorage, catalog: IndexProfileCatalog) extends SearchVerify.Lane {
+private[mongodb] final class MongoSearchVerify(storage: MongoStorage, catalog: IndexProfileCatalog,
+    requireCurrent: ReadUnit => Unit = _ => ()) extends SearchVerify.Lane {
   import MongoSearchVerify.*
   import SearchVerify.{Namespace, Reading}
 
@@ -20,6 +21,7 @@ private[mongodb] final class MongoSearchVerify(storage: MongoStorage, catalog: I
     "search verify requires the dark assembly's executable catalog")
 
   def preflight(): Unit = search.readForVerify { (unit, _, pieces, heads) =>
+    requireCurrent(unit)
     Layout.require(unit)
     MongoTransferJournal.guard(unit)
     val _ = unit.head
@@ -29,8 +31,8 @@ private[mongodb] final class MongoSearchVerify(storage: MongoStorage, catalog: I
       Check(Registry.get(unit, expected.profile).contains(held) && space.contains(expected.embedding.json),
         "config", "search verify requires the registered executable profiles")
     }
-    // This checks the initialized retrieval layout and rejects incompatible namespace bindings. An unused
-    // namespace can legitimately have no lexical binding yet; the adapter checks its emptiness in that case.
+    // Low-level verifier fixtures may not use joined startup. The command separately requires explicit rules
+    // and its exact installation on every read through requireCurrent.
     try {
       val _ = pieces.collectionCheckpoint
       val _ = heads.collectionCheckpoint
@@ -43,6 +45,7 @@ private[mongodb] final class MongoSearchVerify(storage: MongoStorage, catalog: I
   override val edgeOrder: Ordering[AdmissionEdge] = Ordering.String.on(edgeKey)
 
   def read[A](work: Reading => A): A = search.readForVerify { (unit, native, pieces, heads) =>
+    requireCurrent(unit)
     val journal = MongoPiecesJournal.read(native)
     work(new Reading {
       val publication: PublicationPieces = preparation.reader(unit)
