@@ -583,6 +583,10 @@ def measure(args):
         session.run(f"SET LOCAL idle_in_transaction_session_timeout = '{int(min(args.idle_seconds, args.max_seconds) * 1000)}'")
         session.run(f"SET LOCAL lock_timeout = '{int(args.lock_seconds * 1000)}'")
         session.run(f"SET LOCAL work_mem = {literal(args.work_mem)}")  # the service role's work_mem bounds the iterative scan's memory
+        # A distance is read as text, compared as a number, and a leg's 100th is sent back as the bound of the exact
+        # pass: its text must read back as the number that the database has, whatever the role's extra_float_digits
+        # (3 does in every version; from PostgreSQL 12 on any value above 0 gives the shortest text that does).
+        session.run('SET LOCAL extra_float_digits = 3')
         server = session.run("SELECT current_setting('server_version'), (SELECT extversion FROM pg_extension WHERE extname='vector'), now(), "
                              "to_regclass('ch_lineage_segments') IS NOT NULL, (SELECT reltuples::bigint FROM pg_class WHERE oid='ch_search_chunks'::regclass), "
                              "current_setting('transaction_read_only')")[0]
