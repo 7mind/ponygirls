@@ -72,7 +72,7 @@ private[mongodb] object MongoTransferArchiveImportValues {
     need(row.published.contains(generation.id.id) && generation.id.session == row.session &&
       generation.revision > 0 && generation.revision <= row.revision && !generation.retired, row, Refusal.MissingLink)
     generation.lineage.fold[PublishedGeneration](PublishedGeneration.Flat(generation.id.id, generation.revision)) { lineage =>
-      need(lineage.version > 0, row, Refusal.InvalidRecord)
+      need(lineage.version >= 0, row, Refusal.InvalidRecord)
       PublishedGeneration.Lineage(generation.id.id, generation.revision, lineage.id, lineage.version)
     }
   }
