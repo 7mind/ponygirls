@@ -78,6 +78,11 @@ private[chronicle] object PiecesSwitch {
           }
         case (State.NotIndexable,Some(reason)) =>
           Check((reason==Reason.Piece)==b.indexed.nonEmpty,"internal","not-indexable reason does not match its preparation binding")
+          if(before.head.isEmpty) basis.pointer.foreach { g =>
+            pending=None
+            held.requireNoInstallation(Key(key.session,g))
+            pending=Some(Pending(a,before))
+          }
           before.head.foreach { head =>
             Check(before.life.live,"internal","detached pieces incarnation has a pin")
             val predecessor=basis.pointer.flatMap(generation => journal.history(Key(key.session,generation)).lastOption)

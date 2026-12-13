@@ -71,6 +71,8 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     }
     val before=l.read(id,None)(_.journal.current)
     val error=intercept[StorageFailure](omitted(f,a,c)); assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
+    val refusal=error.origin.asInstanceOf[HeldOmissionReconcile.Refusal]
+    assertEquals(refusal.problem,if(fault=="missing receipt") HeldOmissionReconcile.ReceiptProblem.Missing else HeldOmissionReconcile.ReceiptProblem.Conflicting)
     assertEquals(l.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString))),(before,Some(receipt.head)))
     assertEquals(f.archive.session(Owner,id).view.generationId,Some(receipt.binding.source.generation)); assertEquals(f.transitionJob(c.jobId).state,JobState.Running)
   }}

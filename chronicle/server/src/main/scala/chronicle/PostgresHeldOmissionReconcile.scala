@@ -16,7 +16,22 @@ private[chronicle] final class PostgresHeldOmissionReconcile(db: Database) exten
 private[chronicle] object PostgresHeldOmissionReconcile {
   def reader(c: Connection,id: UUID,index: RetrievalReads): Reader = {
     new PostgresHeldPiecesJournal(c,id).lock()
-    Reader(new PostgresHeldRestoreJournal(c,id,() => { index.layout; () }),() => publication(c,id))
+    val stored=new PostgresHeldRestoreJournal(c,id,() => { index.layout; () })
+    val bound=new HeldRestoreJournal.Reader {
+      def anchor(life: Incarnation,version: String)=stored.anchor(life,version)
+      def current=stored.current.map { row =>
+        // The serialized checkpoint is not its physical attempt or replacement anchor. Compare
+        // to the very latest row; a match in some historical attempt is not evidence for this one.
+        row.receipt.foreach { v =>
+          val t=v.token.stage
+          if(!Sql.one(c,"""SELECT attempt=? AND epoch=? AND version=? AND stage_id=? FROM ch_held_restore_preparation
+            WHERE session_id=? ORDER BY ordinal DESC LIMIT 1""",row.cursor.attempt,t.incarnation.epoch,t.version,t.id,id)(_.getBoolean(1)).contains(true))
+            HeldOmissionReconcile.refuse(HeldOmissionReconcile.ReceiptProblem.Conflicting)
+        }
+        row
+      }
+    }
+    Reader(bound,() => publication(c,id))
   }
   /** Only the published header and its registry rows. A pre-lineage flat root has no count header;
     * its last indexed ordinal supplies the endpoint, not the restore row's own declared count. */

@@ -13,22 +13,42 @@ private[chronicle] object HeldOmissionReconcile {
     def binds(a: Attempt): Boolean = source.session==a.key.session && source.generation==a.key.candidate && source.owner==a.binding.owner &&
       source.revision==a.binding.revision && source.revisionBinding==a.binding.revisionBinding && profile.profile==a.binding.profile && count==a.binding.count
   }
+  enum ReceiptProblem { case Missing, Conflicting }
+  final class Refusal(val problem: ReceiptProblem) extends RuntimeException(problem.toString,null,false,false)
+  private[chronicle] def refuse(problem: ReceiptProblem): Nothing = throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,new Refusal(problem))
+
+  /** Check the immutable input mapping without borrowing import authority or requiring that the old
+    * source-proof checkpoint still exists. Consent and the deployment may have changed since install. */
+  private def maps(r: HeldRestoreJournal.Row,v: HeldRestoreJournal.Receipt): Boolean = {
+    import io.circe.Json
+    val b=v.binding; val s=b.source; val life=v.life; val attempt=r.cursor.attempt.toString; val id=s.session.toString
+    val owners=Set(s.owner); val mode=ManifestMode.Vectors(SearchUnits.profile(b.profile),b.form)
+    val originId=Wire.hash(Json.arr(Vector(s.generation.toString,s.revisionBinding.toString,s.lineage.toString,b.profile.profile).map(Json.fromString)*).noSpaces)
+    val origin=HeldPublication("chronicle-legacy-publications",s"$id/${s.firstRevision}",Incarnation.Initial.copy(live=true),
+      ManifestPin(s.generation.toString,originId),owners,Some(s.owner),b.rule,mode,b.count,v.content.digest)
+    val description=DescriptionToken(SessionProjection.piecesNamespace,id,life,s"held/$attempt/${r.pairs.digest}")
+    val target=StageSpec(id,life,s"${s.generation}.${v.content.digest}",b.fence.expected,ManifestAuthority(s"held/$attempt",None),b.rule,mode,b.count,
+      description,owners,Some(s.owner),None,v.content.digest,None)
+    val spec=RestoreSpec(target,origin,attempt)
+    b.fence.incarnation==life && r.seal.request==spec && r.effective==spec.copy(target=target.copy(replaces=r.effective.target.replaces)) &&
+      r.description.contains(description) && r.pairs==r.seal.pairs && r.appended.next==b.count
+  }
   final case class Reader(journal: HeldRestoreJournal.Reader,publication: () => Option[Publication]) {
+    def requireNoInstallation(key: Key): Unit = {
+      if(journal.current.exists(r => r.receipt.exists(v => r.seal.binding.source.generation==key.candidate || v.binding.source.generation==key.candidate)))
+        refuse(ReceiptProblem.Conflicting)
+    }
     def authenticate(key: Key,point: IndexPoint,index: RetrievalReads): HeldRestoreJournal.Row = {
-      val r=journal.current.filter(_.receipt.nonEmpty).getOrElse(PiecesSwitch.race("no installation receipt for the pieces predecessor"))
-      val v=r.receipt.get; val t=v.token.stage; val b=v.binding; val fresh=r.seal.request; val target=fresh.target
+      val r=journal.current.filter(_.receipt.nonEmpty).getOrElse(refuse(ReceiptProblem.Missing))
+      val v=r.receipt.get; val t=v.token.stage; val b=v.binding
       val bound=r.cursor.session==key.session && b.source.session==key.session && b.source.generation==key.candidate &&
         r.phase==HeldRestoreJournal.Phase.Sealed && r.cursor.attempt==r.seal.attempt && r.stage.contains(v.token) && v==r.installed(v.life,v.head) &&
         t.source==key.session.toString && t.namespace==SessionProjection.piecesNamespace && t.incarnation==v.life && v.life.live &&
-        t.version==v.head.pin.version && v.life==point.life && point.head.contains(v.head) && r.verification.exists(_.sealedVersion) &&
-        fresh.checkpoint==r.cursor.attempt.toString && target.source==t.source && target.incarnation==t.incarnation && target.version==t.version &&
-        r.description.contains(target.description) && r.pairs==r.seal.pairs && r.effective==fresh.copy(target=target.copy(replaces=r.effective.target.replaces)) &&
-        v.content==StageProgress(b.count,fresh.held.contentDigest) && target.chunkCount==b.count && target.contentDigest==v.content.digest &&
-        target.mode==ManifestMode.Vectors(SearchUnits.profile(b.profile),b.form) && target.owners==Set(b.source.owner) &&
-        journal.anchor(t.incarnation,t.version).contains(t) && publication().exists(_.binds(b))
-      if(!bound) PiecesSwitch.race("held installation receipt conflicts with the current publication or index point")
-      val status=try index.stageStatus(t) catch { case e: RetrievalError if Set("conflict","stale-claim","invalid")(e.code) => PiecesSwitch.race("held stage moved") }
-      if(status!=StageStatus(v.content,r.verification,Some(v.head.pin))) PiecesSwitch.race("held installation commitment changed")
+        t.version==v.head.pin.version && t.version==r.effective.target.version && v.life==point.life && point.head.contains(v.head) &&
+        r.verification.exists(_.sealedVersion) && maps(r,v) && journal.anchor(t.incarnation,t.version).contains(t) && publication().exists(_.binds(b))
+      if(!bound) refuse(ReceiptProblem.Conflicting)
+      val status=try index.stageStatus(t) catch { case e: RetrievalError if Set("conflict","stale-claim","invalid")(e.code) => refuse(ReceiptProblem.Conflicting) }
+      if(status!=StageStatus(v.content,r.verification,Some(v.head.pin))) refuse(ReceiptProblem.Conflicting)
       r
     }
 
@@ -39,7 +59,11 @@ private[chronicle] object HeldOmissionReconcile {
       if(!journal.current.contains(expected)) PublicationPieces.stale()
       if(seen.pointer.contains(s.generation)) {
         if(!stillValid || authenticate(Key(s.session,s.generation),seen.index,index)!=expected) PublicationPieces.stale()
-      } else if(!seen.attempt.exists(a => publication().exists(p => p.source.firstRevision==s.firstRevision && p.binds(a)))) PublicationPieces.stale()
+      } else {
+        val t=expected.receipt.get.token.stage
+        if(!journal.anchor(t.incarnation,t.version).contains(t) || !seen.attempt.exists(a => publication().exists(p => p.source.firstRevision==s.firstRevision && p.binds(a))))
+          PublicationPieces.stale()
+      }
     }
   }
 
