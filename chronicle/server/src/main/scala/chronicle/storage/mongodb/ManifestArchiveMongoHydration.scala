@@ -15,6 +15,7 @@ private[mongodb] final class ManifestArchiveMongoHydration(unit: ReadUnit, state
   private final case class Selected(bound: Bound, location: String, publication: ManifestArchiveMongoAuthority.Publication)
   private val boundHeads = scala.collection.mutable.Map.empty[Address, Bound]
   private val boundPieces = scala.collection.mutable.Map.empty[Address, Selected]
+  private val origins = scala.collection.mutable.Map.empty[UUID, StoredGeneration]
   private val headLives = scala.collection.mutable.Map.empty[UUID, Incarnation]
   private def headLife(session: UUID): Incarnation = headLives.getOrElseUpdate(session, heads.incarnation(session.toString))
   def address(corpus: ValueCorpus, session: UUID, version: String, publication: Option[String], slot: Int, id: String): Address = {
@@ -43,7 +44,12 @@ private[mongodb] final class ManifestArchiveMongoHydration(unit: ReadUnit, state
       case Vector(one) => one
       case _ => mismatch()
     }
-    Location(address, PieceDocs.key(run.origin, Math.toIntExact(run.lo._2)), a)
+    val ordinal = Math.toIntExact(run.lo._2)
+    val origin = if (run.origin == g.id) g else origins.getOrElseUpdate(run.origin,
+      GenerationDocs.get(unit, run.origin, statements.within).getOrElse(mismatch()))
+    if (!origin.published || origin.source != g.source || origin.lineageId != g.lineageId ||
+      !origin.version.exists(n => g.version.exists(_ >= n)) || !PieceDocs.physicalOwns(origin, ordinal)) mismatch()
+    Location(address, PieceDocs.key(origin.id, ordinal), a)
   }
   private def preparePieces(addresses: Vector[Address]): Unit = {
     val fresh = addresses.distinct.filterNot(boundPieces.contains)

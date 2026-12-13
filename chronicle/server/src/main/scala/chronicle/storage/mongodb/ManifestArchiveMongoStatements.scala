@@ -193,15 +193,18 @@ private[mongodb] final class ManifestArchiveMongoStatements(storage: MongoStorag
       val projected = revisions(keys, shape)
       val job = if (shape.job) jobs(batch) else Map.empty[UUID, JobInfo]
       val scope = if (shape.tags) publications(named(batch.filter(h => indexing(h.owner).allowed)).valuesIterator.toVector) else Map.empty[UUID, (ContentView, PassageFormat, List[String])]
+      val wanted = shape.metadata ++ shape.source ++ Option.when(shape.count)("messages") ++
+        Option.when(shape.tags)("tags") ++ (if (shape.time) Set("last", "startedAt", "endedAt") else Set.empty)
       batch.iterator.map { h =>
         check()
         val values = projected.get(h.id -> h.revision)
-        if (values.isEmpty && (shape.metadata.nonEmpty || shape.source.nonEmpty || shape.time || shape.count || shape.tags)) mismatch()
+        if (wanted.nonEmpty && !values.exists(doc => wanted.forall(doc.document.containsKey))) mismatch()
         def text(field: String): Option[String] = values.filter(_.document.containsKey(field)).flatMap(_.textOption(field))
-        val metadata = Metadata(text("title").getOrElse(""), text("project"), None, None, text("gitBranch"), None,
-          text("producer").getOrElse(""), text("model"), text("startedAt"), text("endedAt"), Nil)
+        def required(field: String): String = if (wanted(field)) text(field).getOrElse(mismatch()) else ""
+        val metadata = Metadata(required("title"), text("project"), None, None, text("gitBranch"), None,
+          required("producer"), text("model"), text("startedAt"), text("endedAt"), Nil)
         val format = if (shape.source("format")) text("format").flatMap(SourceFormat.parse).getOrElse(mismatch()) else SourceFormat.Pi
-        val identity = SourceIdentity("", text("discoveryRootId").getOrElse(""), format, "", text("subagentId"))
+        val identity = SourceIdentity("", required("discoveryRootId"), format, "", text("subagentId"))
         val info = SessionInfo(ContentView(h.revision, None), h.id, h.owner, h.revision, None, metadata, identity, Completion.Quiescent, false)
         val tags = if (!shape.tags) Nil else ArchiveRows.tags(values.get.texts("tags").toList ++ scope.get(h.id).toList.flatMap(_._3))
         ArchiveRow(info, None, None, latest(text("last"), metadata), if (shape.count) values.get.int("messages") else 0, tags, job.get(h.id), None)
@@ -209,7 +212,11 @@ private[mongodb] final class ManifestArchiveMongoStatements(storage: MongoStorag
     }
   }
   private def latest(last: Option[String], metadata: Metadata): Option[String] =
-    last.orElse(ArchiveProjection.parsedTime(metadata.endedAt).orElse(ArchiveProjection.parsedTime(metadata.startedAt)).map(_.toString))
+    last.map { value =>
+      val parsed = ArchiveProjection.parsedTime(Some(value)).getOrElse(mismatch())
+      if (parsed.toString != value) mismatch()
+      value
+    }.orElse(ArchiveProjection.parsedTime(metadata.endedAt).orElse(ArchiveProjection.parsedTime(metadata.startedAt)).map(_.toString))
   def deliver(rows: List[ArchiveRow]): List[ArchiveRow] = rows.grouped(Batch).flatMap { group =>
     val batch = group.map(row => Head(row.head.id, row.head.ownerId, row.head.revision))
     val scope = publications(named(batch).valuesIterator.toVector)
