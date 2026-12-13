@@ -19,7 +19,7 @@ import ponygirls.retrieval.*
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import ponygirls.retrieval.postgres.PostgresRetrieval
-import ponygirls.runtime.JdbcDatabase
+import ponygirls.runtime.{JdbcDatabase,RuntimeFailure}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -231,8 +231,8 @@ final class PostgresSearchSuite extends ChatSuite {
       assertEquals(rows(c, "SELECT rolsuper::text FROM pg_roles WHERE rolname=current_user")(_.getString(1)), Vector("false"))
       assertEquals(rows(c, "SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations")(_.getString(1)), Vector(PostgresRetrieval.migrationVersions.mkString(",")))
       assertEquals(rows(c, "SELECT (extowner<>(SELECT oid FROM pg_roles WHERE rolname=current_user))::text FROM pg_extension WHERE extname='vector'")(_.getString(1)), Vector("true"))
-      // Blabber's own ledger and the library's, in one database.
-      assertEquals(rows(c, "SELECT count(*)::text FROM ponygirls_runtime_migrations WHERE namespace='blabber'")(_.getString(1)), Vector("1"))
+    } *> database.migrate(PostgresBlabberStorage.Namespace,PostgresBlabberStorage.preFenceMigrations).attempt.map { old =>
+      assertEquals(old,Left(RuntimeFailure("migration-history-mismatch")))
     }))
   }
 

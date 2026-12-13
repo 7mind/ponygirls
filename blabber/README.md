@@ -218,9 +218,13 @@ of the embedding service").
 
 ## Moving PostgreSQL to ClickHouse or MongoDB
 
-Stop Blabber processes and other writers on the PostgreSQL source and keep a backup. The service and account schemas
-must be current; the installed retrieval layout may be current or exactly one migration behind, with a matching
-checksummed ledger and all its relations. The transfer does not upgrade the source. Provision a dedicated, empty
+Drain and stop every Blabber process and other writer, including workers, and keep a consistent backup. For a serving
+upgrade do this before the first fenced start, and never restart an earlier binary on that store. To roll back, restore
+from the consistent pre-upgrade backup, accounting for intervening writes; never remove migration rows.
+
+The stopped source needs a complete pre-fence or fenced service ledger, current account tables, and a complete
+checksummed backlog, Manifest ANN or registered Direct ANN retrieval layout. The transfer does not upgrade the source.
+Provision a dedicated, empty
 ClickHouse database or MongoDB database on a replica set. **Do not run `migrate` or `serve` on the target first.** Make a transfer
 configuration containing the PostgreSQL `database` section and the destination's `clickhouse` or `mongodb` section;
 select that destination using `storage`. Keep the account configuration, its credential files and any keys needed

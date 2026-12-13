@@ -272,6 +272,126 @@ abstract class TransferContract extends munit.FunSuite {
   checkHistoricalTransfer("backlog", Historical.backlogStore)
   checkHistoricalTransfer("manifest entries", Historical.manifestAnnStore)
 
+  private val Namespace = PostgresBlabberStorage.Namespace
+  private def serviceHistory(db: JdbcDatabase) = db.transaction(c => Sql.rows(c,
+    "SELECT version,name,checksum,applied_at FROM ponygirls_runtime_migrations WHERE namespace=? ORDER BY version",Namespace)(
+      r => (r.getInt(1),r.getString(2),r.getString(3),r.getTimestamp(4).toInstant)))
+  private def predecessor(db: JdbcDatabase): IO[Unit] =
+    PostgresBlabberStorage.schema(db,PostgresBlabberStorage.preFenceMigrations) *> db.transaction(Historical.manifestAnnStore)
+
+  test("a populated predecessor remains readable after the new start, but its startup declaration is refused") {
+    TransferPostgres.empty.use { case (db,storage) =>
+      import ponygirls.runtime.RuntimeFailure
+      val source = new PostgresTransfer(db)
+      def verifyOld = db.migrate(Namespace,PostgresBlabberStorage.preFenceMigrations)
+      for {
+        _ <- predecessor(db)
+        world <- World.create(storage.chat,limits)
+        _ <- world.attach(Alice, "pi:alice", "main")
+        _ <- world.post(Alice, "pi:alice", "retained message", requestId = Replay)
+        _ <- verifyOld
+        before <- serviceHistory(db)
+        original <- records(source)
+        history <- world.history(Root)
+        _ <- storage.migrate
+        fenced <- serviceHistory(db)
+        _ = assertEquals(fenced.filter(row => before.exists(_._1 == row._1)),before)
+        refused <- verifyOld.attempt
+        _ = assertEquals(refused,Left(RuntimeFailure("migration-history-mismatch")))
+        stillFenced <- serviceHistory(db)
+        _ = assertEquals(stillFenced,fenced)
+        retained <- records(source)
+        _ = assertEquals(retained,original)
+        _ <- storage.migrate
+        repeated <- serviceHistory(db)
+        _ = assertEquals(repeated,fenced)
+        reread <- world.history(Root)
+        _ = assertEquals(reread,history)
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a populated pre-fence service ledger resumes on the same target without upgrade; an altered retirement suffix cannot complete") {
+    (TransferPostgres.empty,target).tupled.use { case ((db,storage),to) =>
+      val source = new PostgresTransfer(db)
+      val retrieval = db.transaction(c => Sql.rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(
+        r => r.getInt(1) -> r.getString(2)))
+      for {
+        _ <- predecessor(db)
+        world <- World.create(storage.chat,limits)
+        _ <- world.attach(Alice, "pi:alice", "main")
+        _ <- world.post(Alice, "pi:alice", "before the fence", requestId = Replay)
+        before <- serviceHistory(db)
+        indexBefore <- retrieval
+        original <- records(source)
+        standing <- source.exporting(Bounds)(view => IO(view.source.get))
+        stopped <- migration(source,to,step => IO.raiseWhen(step == Step.Retired)(Interrupted)).attempt
+        _ = assertEquals(stopped,Left(Interrupted))
+        reserved <- to.transfer.importState
+        retired <- source.exporting(Bounds)(view => IO(view.source.get))
+        _ = assertEquals(retired.origin,standing.origin)
+        _ = assertEquals(retired.retirement.map(_.successor),Some(To))
+        _ = assert(reserved match {
+          case ImportState.Present(mark) if !mark.complete => retired.retirement.exists(_.source == mark.source)
+          case _ => false
+        })
+        retiredHistory <- serviceHistory(db)
+        suffix = retiredHistory.last
+        _ = assertEquals(retiredHistory.dropRight(1),before)
+        alter = (checksum: String) => db.transaction(c => Sql.update(c,
+          "UPDATE ponygirls_runtime_migrations SET checksum=? WHERE namespace=? AND version=?",checksum,Namespace,suffix._1)).void
+        _ <- Resource.make(alter("0" * 64))(_ => alter(suffix._3)).use { _ => for {
+          refused <- migration(source,to,_ => IO(fail("invalid retirement reached a transfer step"))).attempt
+          _ = assertEquals(refused,Left(TransferRefused.SourceLayout))
+          state <- to.transfer.importState
+          _ = assertEquals(state,reserved)
+        } yield () }
+        _ <- migration(source,to,_ => IO.unit)
+        imported <- records(to.transfer)
+        _ = assertEquals(imported,original)
+        after <- serviceHistory(db)
+        _ = assertEquals(after,retiredHistory)
+        indexAfter <- retrieval
+        _ = assertEquals(indexAfter,indexBefore)
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("an active fenced ledger with a gap, unknown tail, or altered checksum cannot authorize copying or retirement") {
+    (TransferPostgres.source,target).tupled.use { case ((db,storage),to) =>
+      val source = new PostgresTransfer(db)
+      for {
+        world <- World.create(storage.chat,limits)
+        _ <- world.attach(Alice, "pi:alice", "main")
+        before <- serviceHistory(db)
+        first = before.head
+        last = before.last
+        changes = List(
+          ("version",-first._1,first._1,first._1,-first._1),
+          ("name",last._2 + "-foreign",last._1,last._2,last._1),
+          ("checksum","0" * 64,last._1,last._3,last._1)
+        )
+        _ <- changes.traverse_ { case (column,next,at,original,restoreAt) =>
+          def change(value: Any,version: Int): IO[Unit] = db.transaction(c => Sql.update(c,
+            s"UPDATE ponygirls_runtime_migrations SET $column=? WHERE namespace=? AND version=?",value,Namespace,version)).void
+          Resource.make(change(next,at))(_ => change(original,restoreAt)).use { _ => for {
+            held <- serviceHistory(db)
+            rejected <- migration(source,to,_ => IO(fail("invalid service history reached a transfer step"))).attempt
+            _ = assertEquals(rejected,Left(TransferRefused.SourceLayout))
+            targetState <- to.transfer.importState
+            _ = assertEquals(targetState,ImportState.Empty)
+            after <- serviceHistory(db)
+            _ = assertEquals(after,held)
+          } yield () }
+        }
+        restored <- serviceHistory(db)
+        _ = assertEquals(restored,before)
+        state <- source.exporting(Bounds)(view => IO(view.source.get))
+        _ = assertEquals(state.retirement,None)
+      } yield ()
+    }.unsafeToFuture()
+  }
+
   test("an unsupported held-layout retrieval ledger prevents export") {
     TransferPostgres.opened(Some(Historical.unsupportedHeldStore)).use { (db, _) =>
       records(new PostgresTransfer(db)).attempt.map(refused => assertEquals(refused, Left(TransferRefused.SourceLayout)))
