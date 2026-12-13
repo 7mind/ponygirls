@@ -11,11 +11,16 @@ case "$lane" in
     config=PostgresMongoSuites
     prefix=chronicle.storage.mongodb.PostgresToMongo
     binary=MONGODB_BIN
+    bound=()
     ;;
   clickhouse)
     config=PostgresClickHouseSuites
     prefix=chronicle.storage.clickhouse.PostgresToClickHouse
     binary=CLICKHOUSE_BIN
+    # The fixture's bound on its command, in place of its default of an hour (the owner's rule for a lane's guard:
+    # about twice its largest measured whole-lane time). Measured on 13 December with 16 suites: about 40 minutes
+    # beside the PostgreSQL lane, 2,148 s of sbt on a quiet host. Set again when the lane's measured time changes.
+    bound=(--child-timeout-seconds=4800)
     ;;
   *) refuse 'expected mongodb or clickhouse' ;;
 esac
@@ -110,7 +115,7 @@ check_signal
 status=0
 # Keep the fixture out of the runner's terminal process group: only the runner sends it TERM.
 in_session='import os, sys; os.setsid(); os.execv(sys.executable, [sys.executable, *sys.argv[1:]])'
-python3 -c "$in_session" "nix/tests/with-owned-$lane.py" bash scripts/backend-sbt.sh "$task" >"$report/run.log" 2>&1 &
+python3 -c "$in_session" "nix/tests/with-owned-$lane.py" "${bound[@]}" bash scripts/backend-sbt.sh "$task" >"$report/run.log" 2>&1 &
 wrapper=$!
 # Acquisition is over. A signal now exits immediately, including just before wait.
 trap 'end_by_signal 129' HUP

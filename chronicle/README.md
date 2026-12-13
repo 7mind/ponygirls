@@ -2901,7 +2901,7 @@ so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that
 took 27 minutes in the same hours (1,603 s at 21 to 102). With the three suites of the search index (slice A4b-1:
 49 suites and 496 cases then, 498 since the first review) the lane took 31 minutes on a busy host (1,863 s at a load of 32 to 137: the five groups side
 by side 813 s, then that suite alone 1,048 s). Every run of the fixture lasts as long
-as the lane, so the bound on a command that the lane gives the fixture (two hours; the fixture's own default is one) bounds the lane. Every server
+as the lane, so the bound on a command that the lane gives the fixture (lane_seconds in the lane's script; the fixture's own default is an hour) bounds the lane. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
 script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. A signal that the script inherited as ignored ends
 nothing: a shell without job control starts a background command with SIGINT and SIGQUIT ignored, and a caller that
