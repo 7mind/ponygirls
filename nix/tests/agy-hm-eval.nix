@@ -6,7 +6,7 @@ let
   context = "Fixture rule about unsigned archives";
   skill = "Fixture procedure for an archive checksum";
   url = "https://fixture.invalid/mcp";
-  evaluate = enable: native: (lib.evalModules {
+  evaluate = enable: native: extra: (lib.evalModules {
     specialArgs = { inherit pkgs; };
     modules = [
       ../hm/agy.nix
@@ -35,6 +35,7 @@ let
         };
         options.smind.hm.dev.llm = {
           enable = lib.mkEnableOption "fixture";
+          fullscreenTui.enable = lib.mkOption { type = lib.types.bool; default = true; };
           merged.memoryText = lib.mkOption { type = lib.types.str; };
           merged.skills = lib.mkOption { type = lib.types.attrsOf lib.types.str; };
           yolo.configureDefaultProfile = lib.mkOption { type = lib.types.bool; };
@@ -62,19 +63,33 @@ let
           };
         };
       })
+      extra
     ];
   }).config;
-  off = evaluate false true;
-  native = evaluate true true;
-  profiles = evaluate true false;
+  off = evaluate false true { };
+  native = evaluate true true { };
+  profiles = evaluate true false { };
+  inlineTui = evaluate true true {
+    smind.hm.dev.llm.fullscreenTui.enable = false;
+    smind.hm.dev.llm.agy.cliSettings.colorScheme = "tokyo night";
+  };
   dir = ".gemini/config";
   mcpPath = "${home}/${dir}/mcp_config.json";
   configFile = native.home.file.${mcpPath}.source;
   assets = profiles.smind.hm.dev.llm.agy.profileAssets;
   bridge = native.programs.agy.settings.mcpServers.authenticated-fixture.command;
+  cliSettingsJson = builtins.toJSON native.smind.hm.dev.llm.agy.cliSettings;
 in
 assert !(builtins.hasAttr mcpPath off.home.file);
 assert off.smind.hm.dev.llm.agy.profileAssets == null;
+assert off.smind.hm.dev.llm.agy.cliSettings == { };
+assert native.smind.hm.dev.llm.agy.cliSettings.altScreenMode == "always";
+assert inlineTui.smind.hm.dev.llm.agy.cliSettings.altScreenMode == "default";
+assert inlineTui.smind.hm.dev.llm.agy.cliSettings.colorScheme == "tokyo night";
+assert native.smind.hm.dev.llm.agy.cliSettings.toolPermission == "always-proceed";
+assert native.smind.hm.dev.llm.agy.cliSettings.allowNonWorkspaceAccess;
+assert native.smind.hm.dev.llm.agy.cliSettings.artifactReviewPolicy == "always-proceed";
+assert !native.smind.hm.dev.llm.agy.cliSettings.enableTerminalSandbox;
 assert native.home.file."${home}/${dir}/AGENTS.md".text == context;
 assert native.home.file."${home}/${dir}/skills/archive-test/SKILL.md".text == skill;
 assert profiles.home.file.${mcpPath}.target == ".config/yolo-managed-config/${dir}/mcp_config.json";
@@ -89,7 +104,7 @@ pkgs.runCommand "agy-hm-eval" {
   cmp ${configFile} .gemini/config/mcp_config.json
   test "$(<${assets}/AGENTS.md)" = ${lib.escapeShellArg context}
   test "$(<${assets}/skills/archive-test/SKILL.md)" = ${lib.escapeShellArg skill}
-  agy mcp list > servers
+  agy --dangerously-skip-permissions --settings ${lib.escapeShellArg cliSettingsJson} mcp list > servers
   grep -F 'local-fixture' servers
   grep -F '${url}' servers
   jq -e --arg url ${lib.escapeShellArg url} --arg command ${lib.escapeShellArg bridge} '

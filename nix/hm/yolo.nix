@@ -420,6 +420,11 @@ let
   managedConfigHome = if cfg.yolo.configureDefaultProfile then null
     else "${config.home.homeDirectory}/.config/yolo-managed-config";
   agyManagedAssets = cfg.agy.profileAssets or null;
+  agySettingsJson =
+    if (cfg.agy.enable or false) && (cfg.agy.cliSettings or { }) != { } then
+      builtins.toJSON cfg.agy.cliSettings
+    else
+      "";
 
   # --- Per-profile configuration ---------------------------------------------
   # A declared profile's complete settings: the profile-wide ones with the
@@ -463,7 +468,7 @@ let
   ));
 
   yoloPkg = pkgs.callPackage ../pkg/yolo/default.nix {
-    inherit managedConfigHome agyManagedAssets;
+    inherit managedConfigHome agyManagedAssets agySettingsJson;
     podmanSocketPath = cfg.podman.socketPath;
     podmanSocketUri = cfg.podman.socketUri;
     vmStateDirectory = if cfg.yolo.vm.enable then cfg.yolo.vm.stateDirectory else null;
@@ -1106,7 +1111,7 @@ in
     (lib.mkIf (cfg.enable && isDarwin) {
       home.packages = [
         (pkgs.callPackage ../pkg/yolo-darwin/default.nix {
-          inherit managedConfigHome agyManagedAssets;
+          inherit managedConfigHome agyManagedAssets agySettingsJson;
           claude-code-sandbox = inputs.claude-code-sandbox.packages.${system}.default;
           podmanSocketPath = cfg.podman.socketPath;
           podmanSocketUri = cfg.podman.socketUri;

@@ -264,18 +264,65 @@ mkdir -p "$AGY_MANAGED" "$FAKE_HOME/.gemini/antigravity" "$FAKE_HOME/.gemini/con
 printf 'managed rule\n' > "$AGY_MANAGED/AGENTS.md"
 printf '{}\n' > "$FAKE_HOME/.gemini/config/mcp_config.json"
 AGY_BACKING="$FAKE_HOME/.config/yolo/agy-fixture/agy/home"
-OUT="$(YOLO_AGY_MANAGED_ASSETS="$AGY_MANAGED" run_yolo --profile agy-fixture agy --model 'two words')"
+AGY_PWD_REAL="$(cd -P -- "$PROJECT_DIR" && pwd -P)"
+AGY_CFG_JSON='{"colorScheme":"dark","runningLightSpeed":"off","showTips":false}'
+OUT="$(YOLO_AGY_MANAGED_ASSETS="$AGY_MANAGED" YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_yolo --profile agy-fixture agy --model 'two words')"
 assert_eq "named agy reaches the sandbox" "0" "$?"
 assert_contains "named agy projects profile-local Gemini state" "$OUT" "$AGY_BACKING/.gemini,$FAKE_HOME/.gemini"
 assert_contains "named agy projects profile-local plugin secrets" "$OUT" "$AGY_BACKING/.config/antigravity,$FAKE_HOME/.config/antigravity"
 assert_contains "named agy overlays managed rules" "$OUT" $'--ro-bind\n'"$AGY_MANAGED/AGENTS.md,$FAKE_HOME/.gemini/config/AGENTS.md"
 assert_not_contains "named agy cannot read unmanaged native MCP settings" "$OUT" "$FAKE_HOME/.gemini/config/mcp_config.json,"
-assert_contains "profile OAuth avoids the host keyring and argv boundaries survive" "$OUT" $'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1\nagy\n--model\ntwo words'
-OUT="$(run_yolo agy --version)"
+assert_contains "profile OAuth avoids the host keyring and skips permissions" "$OUT" $'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1\nagy\n--dangerously-skip-permissions\n--settings\n'
+assert_contains "named agy preserves user argv boundaries after --settings" "$OUT" $'--model\ntwo words'
+AGY_SETTINGS_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! jq -e --arg pwd "$AGY_PWD_REAL" '
+  .toolPermission == "always-proceed"
+  and .allowNonWorkspaceAccess == true
+  and .artifactReviewPolicy == "always-proceed"
+  and .enableTerminalSandbox == false
+  and .colorScheme == "dark"
+  and .runningLightSpeed == "off"
+  and .showTips == false
+  and (.trustedWorkspaces | index($pwd) != null)
+' <<< "$AGY_SETTINGS_ARG" >/dev/null 2>&1; then
+  echo "FAIL: named agy --settings payload unexpected: [$AGY_SETTINGS_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+OUT="$(YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_yolo --profile agy-fixture agy --settings '{"colorScheme":"light","trustedWorkspaces":["/extra/dir"]}' --model 'two words')"
+assert_eq "agy merges explicit user --settings" "0" "$?"
+assert_eq "agy passes only one --settings flag after merge" "1" "$(printf '%s\n' "$OUT" | grep -c -x -- '--settings')"
+AGY_MERGED_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! jq -e --arg pwd "$AGY_PWD_REAL" '
+  .colorScheme == "light"
+  and .runningLightSpeed == "off"
+  and (.trustedWorkspaces | index($pwd) != null and index("/extra/dir") != null)
+' <<< "$AGY_MERGED_ARG" >/dev/null 2>&1; then
+  echo "FAIL: merged agy --settings payload unexpected: [$AGY_MERGED_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+OUT="$(YOLO_MANAGED_CONFIG_HOME="$WORKDIR/managed-home" YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_yolo agy --version)"
 assert_eq "native agy reaches the sandbox" "0" "$?"
 assert_contains "native agy receives its own CLI state" "$OUT" $'--rw\n'"$FAKE_HOME/.gemini/antigravity-cli"
 assert_not_contains "native agy does not grant all Gemini state" "$OUT" $'--rw\n'"$FAKE_HOME/.gemini"$'\n'
 assert_not_contains "native agy keeps upstream OAuth selection" "$OUT" 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1'
+AGY_NATIVE_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! jq -e --arg pwd "$AGY_PWD_REAL" '
+  .toolPermission == "always-proceed"
+  and .allowNonWorkspaceAccess == true
+  and .artifactReviewPolicy == "always-proceed"
+  and .enableTerminalSandbox == false
+  and (.trustedWorkspaces | index($pwd) != null)
+  and (has("colorScheme") | not)
+' <<< "$AGY_NATIVE_ARG" >/dev/null 2>&1; then
+  echo "FAIL: native agy with configureDefaultProfile=false unexpected --settings: [$AGY_NATIVE_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+OUT="$(YOLO_AGY_SETTINGS_JSON='not-json' run_yolo agy)"
+assert_eq "invalid YOLO_AGY_SETTINGS_JSON fails before sandbox dispatch" "1" "$?"
+assert_not_contains "invalid YOLO_AGY_SETTINGS_JSON does not launch sandbox" "$OUT" 'SMIND_SANDBOXED=1'
 OUT="$(run_yolo pi)"
 assert_not_contains "existing harnesses are not granted Antigravity state" "$OUT" "$FAKE_HOME/.gemini/antigravity-cli"
 mkdir -p "$FAKE_HOME/.config/yolo/agy-link"

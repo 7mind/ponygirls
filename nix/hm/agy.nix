@@ -3,6 +3,7 @@ let
   cfg = config.smind.hm.dev.llm;
   agy = config.programs.agy;
   configDir = ".gemini/config";
+  jsonFormat = pkgs.formats.json { };
   runtimeToken = import ../lib/runtime-token.nix { inherit pkgs; };
   registry = config.programs.mcp.servers or { };
   enabled = lib.filterAttrs (_: server:
@@ -83,6 +84,18 @@ in
     enable = lib.mkEnableOption ''
       Antigravity CLI and managed assets under the personal ~/.gemini/config directory
     '';
+    cliSettings = lib.mkOption {
+      type = jsonFormat.type;
+      default = { };
+      description = ''
+        Session settings passed to `agy --settings` by `yolo agy` (merged with
+        the current working directory in `trustedWorkspaces` and any explicit
+        `--settings` flag). Passed at launch instead of linking
+        `~/.gemini/antigravity-cli/settings.json`, which `agy` normalizes by
+        atomic rename on startup. Enable Telemetry is account-scoped in `agy`
+        and cannot be set via `settings.json`.
+      '';
+    };
     profileAssets = lib.mkOption {
       internal = true;
       readOnly = true;
@@ -94,6 +107,21 @@ in
 
   config = lib.mkMerge [
     (lib.mkIf (cfg.enable && cfg.agy.enable) {
+      smind.hm.dev.llm.agy.cliSettings = {
+        agentMode = lib.mkDefault "auto";
+        runningLightSpeed = lib.mkDefault "off";
+        artifactReviewPolicy = lib.mkDefault "always-proceed";
+        colorScheme = lib.mkDefault "dark";
+        altScreenMode = lib.mkDefault (if (cfg.fullscreenTui.enable or true) then "always" else "default");
+        enableTerminalSandbox = lib.mkDefault false;
+        hideActiveItems = lib.mkDefault false;
+        showFeedbackSurvey = lib.mkDefault false;
+        showTips = lib.mkDefault false;
+        toolPermission = lib.mkDefault "always-proceed";
+        allowNonWorkspaceAccess = lib.mkDefault true;
+        usageIndicators = lib.mkDefault [ "context" "quota" "reset" ];
+        verbosity = lib.mkDefault "medium";
+      };
       programs.agy = {
         enable = true;
         package = lib.mkDefault (pkgs.callPackage ../pkg/agy/package.nix { });
