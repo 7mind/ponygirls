@@ -82,7 +82,7 @@ private[chronicle] object PostgresTransferClosurePublication {
   /** `newest(q)` is the first piece ordinal that the stored passage headers' cumulative pieceCount gives passage q in the
     * newest version of a lineage, or in a flat generation (`flat`: the origin's own starts). None in a plan: a flat stage,
     * whose links are checked against their chunks only. */
-  private final case class Starts(newest: Vector[Long], flat: Boolean)
+  private final case class Starts(newest: Vector[Long], flat: Boolean, pieces: Long)
   private final case class Plan(session: UUID, profile: String, owner: String, space: Space, starts: Option[Starts], duties: Vector[Duty])
   /** The binding of one origin's pieces: its first passage and its own starts, or none where the origin has no passage row. */
   private final case class Bound(origin: UUID, first: Int, starts: Option[Vector[Long]])
@@ -373,7 +373,7 @@ private[chronicle] object PostgresTransferClosurePublication {
     val headers = active(Passage).sortBy(_.lo).map(r => (r.origin,r.lo._2,if (r.hi == Open) last.passages else r.hi._2))
     val (newest,_) = passageStarts(s,headers,last.passages,Some(last.pieces))
     tally.held(newest.size)
-    Some(Plan(root.session,root.profile,owner,space,Some(Starts(newest,false)),duties.sortBy(d => (d.origin.toString,d.kind,d.lo))))
+    Some(Plan(root.session,root.profile,owner,space,Some(Starts(newest,false,last.pieces)),duties.sortBy(d => (d.origin.toString,d.kind,d.lo))))
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -436,16 +436,18 @@ private[chronicle] object PostgresTransferClosurePublication {
   /** The starts of one origin's own passages. Its first passage q0 starts where the (never rewritten) passages before it
     * end in the newest version; its later passages follow by the origin's own stored headers. Older versions' passages
     * after a rewrite differ from the newest version's, so the newest version's starts cannot judge them. */
-  private def originStarts(s: ReadSession, origin: UUID, newest: Vector[Long]): Option[(Int,Vector[Long])] = {
+  private def originStarts(s: ReadSession, origin: UUID, newest: Vector[Long], pieces: Long): Option[(Int,Vector[Long])] = {
     val kind = Kind.PieceLink
     // An origin with no passage row of its own (an all-Context root, a version that only grew Context spans) has no
     // start to read, and no link of it can be bound.
     val firstRow = one(s,Query(s"SELECT min(ordinal) FROM ONLY ${s.table(passages)} WHERE generation=?",Seq(origin)))(r => Option(r.getObject(1)).map(_ => r.getInt(1))).flatten
     if (firstRow.isEmpty) return None
     val first = firstRow.get
-    need(first >= 0 && first < newest.size,Refusal.MissingLink,kind)
+    // The passages before the origin's first are never rewritten, so the newest version holds them all: where it has exactly
+    // that many, the origin's pieces start at its total (a version that re-annotated the origin's passages as Context).
+    need(first >= 0 && first <= newest.size,Refusal.MissingLink,kind)
     val starts = Vector.newBuilder[Long]
-    var total = newest(first)
+    var total = if (first == newest.size) pieces else newest(first)
     var a = first.toLong
     var more = true
     while (more) {
@@ -477,7 +479,7 @@ private[chronicle] object PostgresTransferClosurePublication {
       val (starts,pieces) = passageStarts(s,Vector((g.id,0L,g.count)),g.count,None)
       tally.held(starts.size)
       val held = head.contains(g.id)
-      Plan(g.session,g.profile,owner,space,Some(Starts(starts,true)),Vector(
+      Plan(g.session,g.profile,owner,space,Some(Starts(starts,true,pieces)),Vector(
         Duty(Piece,g.id,g.revision,Start,Open,Some(pieces),held,false,false),
         Duty(Passage,g.id,g.revision,Start,Open,Some(g.count),held,false,false),
         Duty(Span,g.id,g.revision,Start,Open,Some(g.count),held,false,false),
@@ -505,8 +507,8 @@ private[chronicle] object PostgresTransferClosurePublication {
   // Payload: actual dense ordinals, links, vectors and posting identities
 
   private def binding(s: ReadSession, plan: Plan, origin: UUID, tally: Tally): Bound = plan.starts match {
-    case Some(Starts(newest,true)) => tally.held(newest.size); Bound(origin,0,Some(newest))
-    case Some(Starts(newest,false)) => originStarts(s,origin,newest) match {
+    case Some(Starts(newest,true,_)) => tally.held(newest.size); Bound(origin,0,Some(newest))
+    case Some(Starts(newest,false,pieces)) => originStarts(s,origin,newest,pieces) match {
       case Some((first,own)) => tally.held(newest.size+own.size); Bound(origin,first,Some(own))
       case None => Bound(origin,0,None)
     }
