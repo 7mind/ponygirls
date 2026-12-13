@@ -107,7 +107,9 @@ object PostgresTransfer {
     val retired = retirement(c)
     val retirementSuffix = retired.map(mark => (RetirementVersion, "retired", mark.source.digest))
     val supported = List(PostgresBlabberStorage.preFenceMigrations, PostgresBlabberStorage.migrations)
-    val actual = Sql.rows(c, s"SELECT version,name,checksum FROM $Ledger WHERE namespace=? ORDER BY version", PostgresBlabberStorage.Namespace) { r =>
+    // Decode only an integer version: JDBC truncates a fractional numeric one, so it would read as a declared version.
+    val actual = Sql.rows(c, s"""SELECT version,name,checksum FROM $Ledger WHERE namespace=?
+      AND pg_catalog.pg_typeof(version)='pg_catalog.int4'::pg_catalog.regtype ORDER BY version""", PostgresBlabberStorage.Namespace) { r =>
       (r.getInt(1), r.getString(2), r.getString(3))
     }
     if (!supported.exists(history => actual == history.map(m => (m.version, m.name, m.checksum)).toVector ++ retirementSuffix)) notCurrent
