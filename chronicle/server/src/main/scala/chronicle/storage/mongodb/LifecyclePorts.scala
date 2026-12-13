@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccessEpochs, AccountAdmission, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingSpaceChange, OwnerTarget,
+import chronicle.{AccessEpochs, AccountAdmission, ArchiveDeclaration, ArchiveLifecycle, Check, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingSpaceChange, OwnerTarget,
   PostgresLifecycle, StorageFailure, StorageFailureClass}
 import java.time.{Clock, Instant}
 import ponygirls.auth.{AccountFailure, ManagedToken}
@@ -34,6 +34,32 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
         writing(installation.archiveInstallation(unit => admission.installing(unit)(install(unit, declaration))))
       }
     }
+    finishStart(at, changed, report)
+  }
+
+  /** The bare archive must already make this a non-pristine target; a reservation cannot win while its nonempty
+    * layout and committed head remain. The joined DDL is never the operation that takes a pristine target. */
+  private[mongodb] def startJoined(resolution: MongoSearchStartup.Resolved, verifyBare: () => Unit,
+      prepareRetrieval: () => Unit, report: String => Unit): MongoSearchStartup.Witness = {
+    val admission = searchAdmission.getOrElse(throw DomainError("config", "joined MongoDB search is not attached"))
+    val declaration = ArchiveDeclaration.of(deployment, executable)
+    reading { unit =>
+      MongoTransferJournal.guard(unit)
+      Check(Layout.held(unit).contains(Layout.Number.toString), MongoSearchStartup.BareLayoutRequired, MongoSearchStartup.StartBareFirst)
+    }
+    direct(_ => verifyBare())
+    direct(Catalogue.ensureJoined)
+    direct(_ => prepareRetrieval())
+    val ((at, changed), witness) = writing(installation.archiveInstallation { unit =>
+      MongoSearchStartup.installing(unit, resolution, executable.preferred) {
+        AccountAdmission.boundary(admission.installing(unit)(install(unit, declaration)))
+      }
+    })
+    finishStart(at, changed, report)
+    witness
+  }
+
+  private def finishStart(at: Instant, changed: Option[EmbeddingSpaceChange.Record], report: String => Unit): Unit = {
     installation.archiveInstalled()
     report(ArchiveLifecycle.startFillLine(startJobs(at)))
     changed.foreach(record => report(record.line))

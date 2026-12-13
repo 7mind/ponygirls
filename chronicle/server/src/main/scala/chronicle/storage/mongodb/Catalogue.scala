@@ -1,8 +1,11 @@
 package chronicle.storage.mongodb
 
-import chronicle.DomainError
-import org.bson.BsonInt32
-import ponygirls.mongodb.{Direct, Doc, Index, ReadUnit, Reads, WriteUnit, Writes}
+import chronicle.{Check, DomainError}
+import com.mongodb.MongoClientSettings
+import org.bson.{BsonDocument, BsonInt32}
+import ponygirls.auth.mongodb.MongoAccountTransferData
+import ponygirls.mongodb.{Direct, Doc, Index, MongoInventory, ReadUnit, Reads, WriteUnit, Writes}
+import scala.jdk.CollectionConverters.*
 
 /** A collection of the store as its concern declares it: its name, and its indexes beside the one of `_id`. Every
   * collection of Chronicle's begins with `ch_`. A unit reaches a collection through its declaration ([[in]]), so that
@@ -27,6 +30,40 @@ private[mongodb] object Catalogue {
   /** Makes the collections and the indexes that are missing. Several statements, not atomic: what a failed call made
     * stays, and the next call uses it. */
   def ensure(direct: Direct): Unit = all.foreach(collection => direct.ensure(collection.name, collection.indexes))
+
+  /** Dark joined startup also owns the preparation journal; bare startup does not create it. */
+  def ensureJoined(direct: Direct): Unit = {
+    val journal = MongoPiecesJournalDocs.collection
+    direct.ensure(journal.name, journal.indexes)
+  }
+
+  /** Compare physical facts without ensuring anything. A layout row alone is not a complete bare catalogue. */
+  def requireBare(observed: MongoInventory.Database): Unit = {
+    def keys(document: BsonDocument) = document.entrySet().asScala.toVector
+    val codecs = MongoClientSettings.getDefaultCodecRegistry
+    val bare = all.map(c => c.name -> c.indexes).toMap ++ MongoAccountTransferData.catalogue
+    val objects = observed.objects.iterator.map(obj => obj.name -> obj).toMap
+    val idKeys = Doc("_id" -> Doc.int(1))
+    def matches(listed: BsonDocument, name: String, key: BsonDocument, unique: Boolean): Boolean = {
+      val expected = Doc("name" -> Doc.text(name), "key" -> key)
+      if (unique) expected.append("unique", Doc.flag(true))
+      // Ignore only the server-added version. BSON document equality does not check compound key order.
+      val options = listed.clone()
+      options.remove("v")
+      options == expected && keys(options.getDocument("key")) == keys(key)
+    }
+    val complete = observed.generation.exists(n => n > 0L && observed.exactHead(n)) && bare.forall { (name, declared) =>
+      objects.get(name).exists { obj =>
+        val indexes = obj.indexes.iterator.map(index => index.getString("name").getValue -> index).toMap
+        obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation") &&
+          // MongoDB does not list a unique option for the implicit _id index.
+          indexes.get("_id_").exists(matches(_, "_id_", idKeys, false)) && declared.forall { index =>
+            indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique))
+          }
+      }
+    }
+    Check(complete, MongoSearchStartup.BareLayoutRequired, MongoSearchStartup.StartBareFirst)
+  }
 }
 
 /** The layout of the store: one document that holds the number of the release's layout, written by the start that
