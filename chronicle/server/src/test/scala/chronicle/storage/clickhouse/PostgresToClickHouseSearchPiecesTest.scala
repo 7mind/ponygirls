@@ -135,15 +135,19 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
             case Left(e) => throw e
             case Right(_) => fail("the modified product yielded a witness")
           }
-          def lostSwitch(landed: Boolean, p: Progress): IO[Unit] = IO.blocking {
+          // The reply of the final control write is lost and the request is held on its way to the server: the importer is
+          // told Interrupted, which is an unknown outcome and no rollback. The test never issues a second switch; it only lets
+          // the one request it holds reach the server afterwards, as a statement that passed its checks and is published late.
+          def lostSwitch(p: Progress): IO[(Wire, WireRequest)] = IO.blocking {
             val sent = new AtomicInteger(0)
+            val held = new java.util.concurrent.atomic.AtomicReference[Option[(Wire, WireRequest)]](None)
             val engine = f.over(wire => new Wire {
               def send(req: WireRequest): WireAnswer = {
                 val body = new String(req.body, java.nio.charset.StandardCharsets.UTF_8)
                 if (ClickHouseFixture.text(req).startsWith("INSERT INTO control ") &&
                   body.contains(ClickHousePiecesJournalRows.kind.name) && body.contains(heldId.toString)) {
                   sent.incrementAndGet()
-                  if (landed) wire.send(req)
+                  held.set(Some(wire -> req))
                   // Unlike a one-shot DropRequest, this seam does not let the runtime resend the
                   // same deduplication token and turn an unsent block into a proved success.
                   throw new java.io.IOException("synthetic loss of the pieces switch reply")
@@ -153,6 +157,7 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
             })
             refused(Refusal.Interrupted)(run(bound(f, cfg, in, false, engine).fill(r, p, bounds)))
             assertEquals(sent.get(), 1)
+            held.get().get
           }
           for {
             _ <- IO {
@@ -181,7 +186,7 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
             _ <- noReceipt(target, r, lost)
             abandoned <- IO((Vector(table, chunkTable)).flatMap(t => f.db.rows(s"SELECT DISTINCT stage FROM ${t.name}").map(_.text("stage"))))
             _ <- IO(assertEquals(abandoned.distinct.size, 2))
-            _ <- open(false).use { reopened =>
+            kept <- open(false).use { reopened =>
               for {
                 append <- reopened.fill(r, lost, bounds)
                 receipts = append.evidence.asInstanceOf[CommitEvidence.ClickHouse].stages
@@ -193,9 +198,10 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
                 }
                 seal <- reopened.fill(r, append.next, bounds)
                 _ <- IO(println(s"joined append ${append.evidence.asInstanceOf[CommitEvidence.ClickHouse].cost}; seal ${seal.evidence.asInstanceOf[CommitEvidence.ClickHouse].cost}"))
-                _ <- lostSwitch(landed = false, seal.next)
+                late <- lostSwitch(seal.next)
+                // Unchanged here is not a proof that the lost statement can no longer land.
                 _ <- noReceipt(reopened, r, seal.next)
-                _ <- lostSwitch(landed = true, seal.next)
+                _ <- IO.blocking(late._1.send(late._2))
                 settled <- reopened.committed(r, seal.next.sequence).map { reply =>
                   val exact = reply.get
                   assertEquals(exact.expected, seal.next)
@@ -214,21 +220,23 @@ final class PostgresToClickHouseSearchPiecesTest extends ClickHouseTransferFixtu
                   val swap = "arrayMap((term,n) -> if(n=1,'substituted',term),terms,arrayEnumerate(terms))"
                   Resource.make(replace(swap))(_ => replace(row)).use(_ => refusedInverse(reopened))
                 }
-                _ <- {
-                  val engine = f.engine()
-                  val kind = chunkTable.named.head.kind
-                  val address = new String(receipts.head.collectorReference.toArray, java.nio.charset.StandardCharsets.UTF_8).stripPrefix(kind + ":")
-                  engine.read(_.get(kind, address).get).flatMap { row =>
-                    val (prefix, from) = address.splitAt(address.lastIndexOf('/') + 1)
-                    val suffix = String.format(java.util.Locale.ROOT, s"%0${from.length}d", java.lang.Integer.valueOf(install.pieceCount))
-                    val tail = row.copy(key = prefix + suffix, columns = row.columns.copy(n1 = install.pieceCount, n2 = 1L))
-                    Resource.make(engine.write(_.put(tail)))(_ => engine.write(_.delete(tail.kind, tail.key))).use(_ => refusedInverse(reopened))
-                  }
-                }
-              } yield ()
+              } yield receipts
             }
             v <- open(false).use(Pair.verify(_, slice, bounds))
             _ <- IO(assertEquals(v.reservation, r))
+            // A manifest row put beside the importer is a control block that no transfer event owns, and the verification of a target
+            // refuses one (TargetOccupied, seen with this probe before verification): the probe follows it, on the verified target.
+            _ <- open(false).use { reopened =>
+              val engine = f.engine()
+              val kind = chunkTable.named.head.kind
+              val address = new String(kept.head.collectorReference.toArray, java.nio.charset.StandardCharsets.UTF_8).stripPrefix(kind + ":")
+              engine.read(_.get(kind, address).get).flatMap { row =>
+                val (prefix, from) = address.splitAt(address.lastIndexOf('/') + 1)
+                val suffix = String.format(java.util.Locale.ROOT, s"%0${from.length}d", java.lang.Integer.valueOf(install.pieceCount))
+                val tail = row.copy(key = prefix + suffix, columns = row.columns.copy(n1 = install.pieceCount, n2 = 1L))
+                Resource.make(engine.write(_.put(tail)))(_ => engine.write(_.delete(tail.kind, tail.key))).use(_ => refusedInverse(reopened))
+              }
+            }
           } yield ()
         }.unsafeRunSync()
       }
