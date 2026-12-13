@@ -20,7 +20,8 @@ product's searches do, so the ANN legs and the exact scan see one snapshot. The 
 - `idle_in_transaction_session_timeout` (`--idle-seconds`, default 60) is set as a backstop against a stalled client.
 - `lock_timeout` (`--lock-seconds`, 5) is set: a statement that waits for a lock for longer ends the run, as the other
   limits do.
-- On PostgreSQL ≥ 17, `transaction_timeout` = the budget is set as well.
+- On PostgreSQL ≥ 17, `transaction_timeout` = the budget is set as well (not under `--no-transaction-timeout`:
+  "Vacuum" below).
 - Each of the four is sent in whole milliseconds, and PostgreSQL reads 0 as no limit: a value below 0.001 of
   `--max-seconds`, `--statement-seconds`, `--lock-seconds` or `--idle-seconds` is refused before anything is sent
   (exit 1).
@@ -34,19 +35,26 @@ exceeded:
 - more than `--max-short` legs (default 5) return fewer than 100 rows (each would need its own exact scan);
 - in a `text` space: the seconds projected for the exact pass's read of the vector table, after its first block range,
   are above the budget left, or above `--exact-seconds` where that is given ("Exact scan" below);
-- a limit ends a statement or the transaction: the statement's, the wait for a lock, the transaction's, the idle one.
-  Where it does so in a leg or in a block range of a `text` space, the message says how far the run was.
+- a limit ends a statement, a wait for a lock or the transaction **while the probe still reads**: the statement's,
+  the lock's, the transaction's, the idle one. Where it does so in a leg or in a block range of a `text` space, the
+  message says how far the run was. **Once the last statement has returned, the result no longer depends on the
+  session**: every row of it was read, in the one snapshot, and the probe computes with the transaction still open.
+  Where the server ends the session then (the idle limit, `--idle-seconds` after the last statement, or the
+  transaction's), the run is not aborted: it reports and writes its file as usual.
 
 In a `text` space a reader whose owners have no vector in the space yet is refused the same way, before any scan
 ("Stored form" below).
 
-**Vacuum.** On PostgreSQL 17 and later the snapshot holds back vacuum for at most `--max-seconds`: the transaction
-has that limit of its own (`transaction_timeout`), and the server ends it there whatever the client does. Below 17,
-and under `--no-transaction-timeout`, the transaction has no limit of its own. What bounds it there: no statement
-starts once the budget is gone, and none runs past it; and after the last statement the transaction stays open while
-the client computes the result (the credits, the bootstrap, the turnover), for at most `--idle-seconds` more, where
-the server ends the session. So there the snapshot is held for the budget at most and, after the last statement, for
-`--idle-seconds` at most beyond it.
+**Vacuum.** On PostgreSQL 17 and later, and without `--no-transaction-timeout`, the snapshot holds back vacuum for
+at most `--max-seconds`: the probe sets the transaction that limit (`transaction_timeout`), and the server ends it
+there whatever the client does. Below 17 there is no such limit. Under `--no-transaction-timeout` the probe sets
+none, and it clears none: a `transaction_timeout` that the role or the database gives (PostgreSQL 17 and later)
+stays in force, is the one that `limits` records, and can end the transaction earlier. What bounds the transaction
+where the probe has set it no limit: no statement starts once the budget is gone, and none runs past it; and after
+the last statement the transaction stays open while the client computes the result (the credits, the bootstrap,
+the turnover), for at most `--idle-seconds` more, where the server ends the session. So there the snapshot is held
+for the budget at most and, after the last statement, for `--idle-seconds` at most beyond it. A run whose session
+the server ends in that time has read everything, and reports ("Budgets" above).
 
 **Connection.** It uses libpq's environment (`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, a `.pgpass` or `PGSERVICE`) or
 `--dsn`. It never reads or prints a credential. A read-only role that can read the `ch_*` tables suffices; for a `text`
@@ -230,36 +238,41 @@ orders them:
 - from L5 on (`SearchPolicy.tieBreak`): `distance, session_id, ordinal, id`.
 
 The leg's candidates are put in the same order before the credit. The scan reads the table once:
-- One sequential pass serves every query. It keeps, per query, the rows within that query's leg's 100th original-vector
-  distance. That distance is an upper bound of the exact 100th distance, because those are visible rows. Each row's
-  vector is detoasted once.
+- One sequential pass serves every query whose leg returned 100 rows or more. It keeps, per query, the rows within
+  that query's leg's 100th original-vector distance. That distance is an upper bound of the exact 100th distance,
+  because those are visible rows. Each row's vector is detoasted once.
 - A leg shorter than 100 rows gets a separate exact scan.
-- `--verify-exact N` cross-checks the pass, in the product's order, against plain exact scans ordered by the database
-  for the first N queries (development).
+- `--verify-exact N` cross-checks the pass, in the product's order, against plain exact scans ordered by the database,
+  for those of the first N queries that took the pass (development). For a query whose leg was short it makes that
+  leg's separate scan a second time, which is no cross-check of the pass.
 
 **Exact scan, in a `text` space.** The same visible pieces: the pieces that the leg's predicate passes and that have a
 reference in the space. Their distances are of the stored vectors that their references name, and equal distances are
 ordered `distance, session_id, ordinal, id`, as the service orders them; the leg's candidates are put in the same order
 before the credit. The exact side does not read the pieces to rank them (the service's own exact ranking does, by two
 lookups a piece, which is why the service ranks exactly only a set of a bounded size). It reads the texts:
-- **One sequential read of the space's vector table** serves every query: the rows of the owners whose sessions the
-  index shows the reader, each text's vector once, N distances a text. A vector and a reference carry the owner of
+- **One sequential read of the space's vector table** serves every query whose leg returned 100 pieces or more (a
+  shorter leg has a ranking of its own, below): the rows of the owners whose sessions the index shows the reader,
+  each text's vector once, and for each text as many distances as there are such queries (N where no leg is
+  short). A vector and a reference carry the owner of
   their piece's session (migration 044 keeps `ch_sources.owner`), so every text that a visible piece holds is among
   those rows.
 - Per query it keeps the texts within that query's leg's 100th distance, which is an upper bound of the exact 100th
   distance, because the leg's pieces are visible ones. Then it reads the kept texts' visible pieces through the
   references' index, by the leg's own predicate: of each text its first 100 in the order of equal distances (a text's
   pieces have one distance).
-- **The read is cut into up to 16 block ranges of the table, each a statement of its own**, so that no statement is
-  the whole pass, and each runs under min(`--statement-seconds`, the budget left). There are 16 where the table has
-  16 blocks or more, and as many as it has blocks where it has fewer (one for an empty table). The pass is for the
-  queries whose leg returned 100 pieces or more: where every leg is shorter there is no pass, and no range is read.
-- **After the first range, and before the rest is read, the screen has one line**: the table's size, the texts of the
-  reader's owners, the distances a text, the range's seconds, the seconds projected for the other ranges and the
-  budget left. Where the projection is above the budget left, the probe ends there: `ABORTED …`, exit 2, no file,
-  and nothing more of the table is read. The projection takes each of the other ranges for as long as the first.
-  Where the texts of the reader's owners are not spread evenly over the table, or the first range was in the cache
-  and the others are not, it is too small or too large.
+- **The read is cut into up to 16 block ranges of the table, each a statement of its own**, and each runs under
+  min(`--statement-seconds`, the budget left). There are 16 where the table has 16 blocks or more, and as many as it
+  has blocks where it has fewer, one at the least. Where it has two blocks or more, no statement is the whole pass.
+  **A table of one block, or of none, is read by one statement, which is the whole pass.** Where every leg is
+  shorter than 100 pieces there is no pass, and no range is read.
+- **Where the pass has more than one range: after the first, and before the rest is read, the screen has one
+  line**: the table's size, the texts of the reader's owners, the distances a text, the range's seconds, the seconds
+  projected for the other ranges and the budget left. Where the projection is above the budget left, the probe ends
+  there: `ABORTED …`, exit 2, no file, and nothing more of the table is read. The projection takes each of the other
+  ranges for as long as the first. Where the texts of the reader's owners are not spread evenly over the table, or
+  the first range was in the cache and the others are not, it is too small or too large. A pass of one range has no
+  such line, and nothing is projected for it.
 - **`--exact-seconds S` is a limit for that projection, and for nothing else** (default: the budget left alone): the
   probe ends the same way where the first range's seconds and those projected for the others are together above S.
   It ends no pass that goes on for longer than was projected: after the projection, a range is ended by the
@@ -273,9 +286,11 @@ lookups a piece, which is why the service ranks exactly only a set of a bounded 
   the check's archive); it computes one distance a visible piece and sorts them all. What bounds it whatever the
   plan is the statement limit and the budget, as for every statement. There are at most `--max-short` such rankings
   in a run.
-- `--verify-exact N` holds the two equal for the first N queries: the read of the vector table against the ranking
-  from the sessions' side, which follows each piece's own reference whatever its owner (development; N more such
-  rankings).
+- `--verify-exact N` makes the ranking from the sessions' side for each of the first N queries and holds the
+  query's exact list equal to it (development; N more such rankings). **It is a cross-check only for a query that
+  took the read of the vector table**: the read against the ranking, which follows each piece's own reference
+  whatever its owner. For a query whose leg was short the exact list is that ranking already: it is made a second
+  time and compared with the first, which is no cross-check of the read.
 
 **recall@k** (k = 10, 100):
 - The leg's candidates are taken in the product's order: the product reranks them by original-vector distance, then
@@ -360,7 +375,8 @@ them in an order of its own under a lock timeout of 5 s. Whether the two can com
 examined, for either form.
 
 **Cost, in a `piece` space.** The ANN legs take N index scans. The exact pass reads every visible row once and computes
-N distances per row on one backend. At 16,000–20,500 visible rows it took 13–15 s locally. Scale the time budget to the
+for each row a distance for every query whose leg returned 100 rows or more (N of them where no leg is short), on
+one backend. At 16,000–20,500 visible rows it took 13–15 s locally. Scale the time budget to the
 table: ≈ N × rows × 0.5 µs of CPU, plus one read of the table and its TOAST. If the budget aborts, rerun with a larger
 `--max-seconds` in a quiet hour rather than fewer queries.
 
@@ -377,17 +393,21 @@ table: ≈ N × rows × 0.5 µs of CPU, plus one read of the table and its TOAST
   five for a million texts; and where the owners have fewer than N visible texts in all, the last read checks every
   text of theirs before the run ends with nothing measured.
 - **The exact pass: one sequential read of the space's vector table, whose size the screen names (about 0.6 kB a text
-  at 256 dimensions), and N distances a text**, on one backend; then the pieces of the texts that it kept. It is cut
-  into up to 16 statements, and there is none where every leg is short ("Exact scan" above).
+  at 256 dimensions), and for each text a distance for every query whose leg returned 100 pieces or more** (N of
+  them where no leg is short), on one backend; then the pieces of the texts that it kept. It is cut into up to 16
+  statements, is one statement where the table has one block or none, and there is none where every leg is short
+  ("Exact scan" above).
 - For a leg shorter than 100 pieces, and for each query of `--verify-exact`, one ranking from the sessions' side: a
   join whose plan is the planner's, which reads at most the search rows of every admitted session and the space's
   reference table and vector table ("Exact scan" above).
 
-The pass is linear in the texts and in N. **It is for a quiet hour.** The first block range's line says what the rest
-will take before it is read; a trial (`--trial --queries 20`) reads the table once as well, with a tenth of the
-distances, and prints the same line. A trial of a reader whose legs are short has no pass and prints no such line:
-each of its queries is ranked from the sessions' side, and it ends where more than `--max-short` legs are short. If
-the budget aborts, rerun with a larger `--max-seconds` in a quiet hour rather than fewer queries.
+The pass is linear in the texts and in the queries that take it. **It is for a quiet hour.** Where the pass has more
+than one range, the first block range's line says what the rest will take before it is read; a trial
+(`--trial --queries 20`) reads the table once as well, with a tenth of the distances where none of its legs is
+short, and prints the same line. A pass of one range prints no such line. A trial of a reader whose legs are short
+has no pass and prints no such line either: each of its queries is ranked from the sessions' side, and it ends
+where more than `--max-short` legs are short. If the budget aborts, rerun with a larger `--max-seconds` in a quiet
+hour rather than fewer queries.
 
 Measured on scratch, and of that cluster alone (2026-12-13: the archive of the on-demand check, about 135,000 pieces;
 PostgreSQL 18.7 and pgvector 0.8.7 on the development host beside other work, at a 1-minute load of about 25; the

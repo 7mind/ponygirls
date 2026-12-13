@@ -873,7 +873,9 @@ def main():
     m.add_argument('--statement-seconds', type=float, default=300)
     m.add_argument('--lock-seconds', type=float, default=5)
     m.add_argument('--idle-seconds', type=float, default=60, help='idle_in_transaction_session_timeout inside the transaction (a backstop)')
-    m.add_argument('--no-transaction-timeout', action='store_true', help='development: leave transaction_timeout unset (as below PostgreSQL 17)')
+    m.add_argument('--no-transaction-timeout', action='store_true',
+                   help='development: the probe sets no transaction_timeout of its own (below PostgreSQL 17 there is none to set). It clears none: one that '
+                        'the role or the database gives stays in force')
     m.add_argument('--max-table-rows', type=int, default=20_000_000, help='abort before any scan when ch_search_chunks is estimated larger')
     m.add_argument('--max-exact-rows', type=int, default=2_000_000, help='abort when the exact pass returns more rows')
     m.add_argument('--exact-seconds', type=float,
@@ -882,7 +884,9 @@ def main():
                         'than this. It ends no pass that goes on for longer than was projected (the statement limit and the budget do), and a table of one range '
                         'has no projection')
     m.add_argument('--max-short', type=int, default=5, help='abort when more legs return fewer than 100 rows (each costs an exact scan)')
-    m.add_argument('--verify-exact', type=int, default=0, help='cross-check the single exact pass against plain exact scans of the first N queries')
+    m.add_argument('--verify-exact', type=int, default=0,
+                   help='one more plain exact scan for each of the first N queries, held equal to the query\'s exact list: a cross-check of the single exact pass '
+                        'for a query that took the pass; for a query whose leg was short the list is that scan already, which is only made a second time')
     m.add_argument('--dsn', help='a libpq connection string or service (default: the PG* environment)')
     m.add_argument('--out', help='write the result as JSON (mode 600; a baseline\'s holds its query vectors)')
     m.add_argument('--trial', action='store_true', help='allow fewer than 200 queries (development only)')
