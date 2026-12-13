@@ -75,7 +75,7 @@ final class MemoryHeldSearchVerifyTest extends HeldSearchVerifyContract(MemoryPi
 
   test("a head enumeration that returns a key which does not advance is an unproved finding, not a loop") {
     import java.lang.reflect.{InvocationTargetException,Proxy}
-    def proxy[T](face: Class[T],real: T)(over: (String,Array[AnyRef],() => AnyRef) => AnyRef): T = face.cast(Proxy.newProxyInstance(face.getClassLoader,Array[Class[?]](face),(_,m,a) => {
+    def proxy[T <: AnyRef](face: Class[T],real: T)(over: (String,Array[AnyRef],() => AnyRef) => AnyRef): T = face.cast(Proxy.newProxyInstance(face.getClassLoader,Array[Class[?]](face),(_,m,a) => {
       val args=Option(a).getOrElse(Array.empty[AnyRef])
       over(m.getName,args,() => try m.invoke(real,args*) catch { case e: InvocationTargetException => throw e.getCause })
     }))

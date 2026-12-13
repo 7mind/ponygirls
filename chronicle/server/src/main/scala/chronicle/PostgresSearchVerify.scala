@@ -101,7 +101,7 @@ private[chronicle] object PostgresSearchVerify {
       val proof=new PostgresHeldPiecesProof(db)
       work(new HeldSearchVerify.Reading {
         def index: RetrievalReads = pieces
-        def ranges(token: String,after: Option[HeldSearchVerify.StoredRange],limit: Int): Option[Vector[HeldSearchVerify.StoredRange]] = {
+        override def ranges(token: String,after: Option[HeldSearchVerify.StoredRange],limit: Int): Option[Vector[HeldSearchVerify.StoredRange]] = {
           val schema=Sql.one(c,"SELECT current_schema()")(_.getString(1)).get
           val reader=new ManifestTransferReverse.Reader(c,name => "\""+schema.replace("\"","\"\"")+"\".\""+name+"\"",new PostgresSearchVerify.PageBudget)
           Some(reader.rangesForToken(SessionProjection.piecesNamespace,token,after.map(_.seek.asInstanceOf[ManifestTransferReverse.Cursor[Int]]),
