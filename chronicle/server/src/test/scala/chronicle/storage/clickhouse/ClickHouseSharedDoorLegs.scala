@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.*
 import java.lang.management.ManagementFactory
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration.{Duration, DurationInt}
 
 private object ClickHouseSharedDoorAdapter extends StoreAdapter {
   override val parts: Set[StorePart] = ClickHouseAdapter.parts + StorePart.Archive
@@ -47,18 +47,28 @@ sealed abstract class EmbeddingSpaceSearchCommonClickHouseSuite private[clickhou
 }
 
 private object EmbeddingSpaceSearchCommonClickHouseSuite {
-  enum Part(val prefix: String) {
-    case Standing extends Part("N")
-    case Retry extends Part("WR")
-    case MassRetry extends Part("MR")
+  enum Part {
+    case StandingN13, Standing, Retry, MassRetry
   }
   object Part {
-    // Any case outside the dedicated prefixes belongs to Rest.
-    def of(name: String): Option[Part] = values.find(part => name.startsWith(part.prefix))
+    private val n13 = "N13, N15, N19, U7.R22: one pending session of another owner, seen through a group, refuses a reader " +
+      "among any number of embedded ones, with the two numbers of the moment from the beginning to the last pending session; " +
+      "a reader who cannot see that session is not refused; an embedded session whose newer revision waits to be indexed " +
+      "refuses nobody; word search answers from every session throughout"
+    private val prefixes = List("N" -> Standing, "WR" -> Retry, "MR" -> MassRetry)
+    // Any case outside the dedicated name and prefixes belongs to Rest.
+    def of(name: String): Option[Part] =
+      if (name == n13) Some(StandingN13) else prefixes.collectFirst { case (prefix, part) if name.startsWith(prefix) => part }
   }
 }
 
 import EmbeddingSpaceSearchCommonClickHouseSuite.Part
+
+final class EmbeddingSpaceSearchCommonClickHouseN13Test extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.StandingN13)) {
+  // Limit from the first measurement (Q604, Q626): completed in 276.180 s at host load 31.33 to 35.26 on 13 December,
+  // 92 % of the leg's 300 s; three times that, rounded up to 15 s. Set by the coordinator (rulings B and C).
+  override val munitTimeout = 840.seconds
+}
 
 final class EmbeddingSpaceSearchCommonClickHouseNTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.Standing))
 final class EmbeddingSpaceSearchCommonClickHouseWRTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.Retry))
