@@ -90,4 +90,76 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       assertEquals(scan(lane(a)),ids.map(_->Result.Installed).toMap); assert(verify(l)._1)
     }
   }
+  private class Forward(val base: HeldFillWalk.Lane) extends HeldFillWalk.Lane {
+    export base.{reading,seek,reconciliation,detach}
+    def ordinary(id: UUID)=base.ordinary(id)
+    def switch: HeldRestoreSwitch.Lane=base.switch
+    def cleanup(id: UUID,seen: HeldFillWalk.Seen): Unit=base.cleanup(id,seen)
+  }
+  test("a successor committed while retirement is queued keeps its own installed token") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,c)=publish(f,3); f.archive.ingest(Owner,request(2,Some(c.snapshot.source),1))
+      val a=f.startTransitionProfile(next)._1; val real=lane(a)
+      val old=HeldSearchVerifyContract.prepare(real.switch,id,8).asInstanceOf[HeldRestorePreparation.Outcome.Prepared]
+      f.indexing(false); f.indexing(true)
+      var raced=false
+      val interposed=new Forward(real) {
+        override def cleanup(id: UUID,seen: HeldFillWalk.Seen): Unit = {
+          if(!raced) {
+            raced=true
+            val successor=a.claim(Set(next.profile),ClaimScope.Owner(Owner),300).get
+            assert(a.publishProblems(successor,rows(successor,2,List(3d,4d,0d))))
+          }
+          base.cleanup(id,seen)
+        }
+      }
+      assertEquals(scan(interposed)(id),Result.OrdinaryCurrent); assert(raced)
+      assertEquals(intercept[RetrievalError](f.readIndex((i,_) => i.stageStatus(old.token.stage))).code,"stale-claim")
+      assert(verify(real)._1)
+    }
+  }
+  test("failed rollback is not deferred; clean busy turns cannot starve the next source") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val ids=List(publish(f,1)._1,publish(f,2)._1).sortBy(_.toString); val l=lane(f.archive)
+      val cause=new RuntimeException("busy guard"); val failure=StorageFailure(StorageFailureClass.ConflictWithWriter,None,cause)
+      var attempts=0
+      val busy=new Forward(l) {
+        override def ordinary(id: UUID): PiecesFill.Outcome = {
+          if(id==ids.head) { attempts+=1; throw failure }; base.ordinary(id)
+        }
+      }
+      assertEquals(scan(busy,revisits=1),Map(ids.head->Result.Busy,ids.last->Result.Installed)); assertEquals(attempts,2)
+      cause.addSuppressed(new IllegalStateException("rollback failed")); assert(intercept[StorageFailure](scan(busy)) eq failure)
+      assertEquals(attempts,3)
+    }
+  }
+  for(reply <- List("committed","rolled back","mixed")) test(s"a $reply switch with a lost reply is resolved only by independently matching both sides") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val real=lane(a)
+      val failure=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost switch reply"))
+      var writes=0
+      val lost=new Forward(real) {
+        override val switch: HeldRestoreSwitch.Lane=new HeldRestoreSwitch.Lane {
+          val origin=real.switch
+          export origin.{preparation,read}
+          def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
+            writes+=1
+            var written=Option.empty[HeldRestoreJournal.Row]
+            if(reply=="committed") {origin.write(id)(work); throw failure}
+            try origin.write(id) { (s,x) => work(s,x); written=s.journal.current; throw failure }
+            catch { case e: StorageFailure if e eq failure =>
+              if(reply=="mixed") preparation.unit(id,false)(_.journal.save(written.get)); throw e
+            }
+          }
+        }
+      }
+      reply match {
+        case "mixed" => assert(intercept[StorageFailure](scan(lost,revisits=0)) eq failure); assert(!verify(real)._1)
+        case "committed" => assertEquals(scan(lost,revisits=0)(id),Result.Installed); assert(verify(real)._1)
+        case _ => assertEquals(scan(lost,revisits=0)(id),Result.Busy); assertEquals(scan(real)(id),Result.Installed)
+      }
+      assertEquals(writes,1)
+    }
+  }
+
 }
