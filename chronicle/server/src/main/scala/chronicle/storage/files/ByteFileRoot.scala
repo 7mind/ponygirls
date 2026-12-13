@@ -358,7 +358,9 @@ private[files] final class ByteFileRoot private (
       throw ByteFailure.Binding("incomplete transfer root")
     requireKnownEntries(here, FixedFiles ++ name)
     val markerKey = regularKey(dir, FileLayout.Marker)
-    val keys = regularKey(dir,FileLayout.ServiceLock) -> markerKey
+    val lockKey = regularKey(dir,FileLayout.ServiceLock)
+    if (lockKey == markerKey) throw ByteFailure.Binding("service lock aliases the binding marker")
+    val keys = lockKey -> markerKey
     if (transferKeys.exists(_ != keys)) throw ByteFailure.Binding("transfer root entries replaced")
     transferKeys = Some(keys)
     val present = name.filter(here)
