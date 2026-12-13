@@ -7,10 +7,52 @@ import chronicle.storage.files.{DiskByteFixture, Shard}
 import chronicle.storage.transfer.Manifest.*
 import java.util.UUID
 import scala.util.Using
+import scala.concurrent.duration.*
 
 final class PostgresTransferClosureLinksTest extends munit.FunSuite {
   import PostgresTransferFenceFixture.*
   import PostgresTransferClosureRead.checked
+
+  // Q619: completed seconds @ one-minute load at suite start. “cut” means the run timed out;
+  // “refused early” means the earlier candidate never got through the whole case.
+  private val HeldFreeze = "freeze carries publications, not stale proofs or a sealed handoff that is uninstalled"
+  private val Accounts = "account continuations close after the last actual key under two bounds and refuse a different issuer"
+  private val Bindings = "equal count does not hide a different stored revision binding or a late omitted receipt"
+  private val RetryableDonor = "a current failed donor at the head is still retryable"
+  private val UnkeyedDonor = "a single-space annotation reference requires a content-keyed donor"
+  private val DonorOutput = "an ended annotation donor may have a different input hash, but must have the recorded output"
+  private val FlatStage = "queued flat links cross, private lineage staging does not, and a retained pin cannot name either stage"
+  private val TerminalCut = "terminal stores preserve the committed receipt and the retained part of an aborted attempt"
+  private val RebuildHolder = "a reused head job cannot carry a reference relocated to its confirmed rebuild run"
+  private val measured = Map(
+    // 28.827@69.07, 25.090@50.95, 28.419@66.57; cut 34.799@69.64, 33.124@70.45; deliberate 1ms probe 31.534@63.88.
+    // Earlier candidates refused early: 21.645@74.20, 19.368@72.39, 23.027@75.87, 25.302@79.48.
+    HeldFreeze -> 90.seconds,
+    // 11.026@69.07, 10.275@50.95, 13.194@69.64, 12.514@66.57, 15.944@70.45, 12.495@63.88; refused early 7.849@79.48.
+    Accounts -> 60.seconds,
+    // 10.900@79.48, 11.561@69.07, 10.745@50.95, 16.808@69.64, 14.644@66.57, 15.136@70.45, 15.379@63.88.
+    Bindings -> 60.seconds,
+    // 8.855@70.45, 10.557@63.88.
+    RetryableDonor -> 45.seconds,
+    // 9.740@70.45, 12.149@63.88.
+    UnkeyedDonor -> 45.seconds,
+    // 18.315@70.45, 20.075@63.88. Before separating the independent donor faults: 25.300@79.48, 25.801@69.07,
+    // 27.153@50.95; cut 58.112@69.64 and 39.311@66.57; refused early 11.973@72.39 and 12.188@75.87.
+    DonorOutput -> 75.seconds,
+    // 11.694@69.07, 11.618@50.95, 29.309@69.64, 25.863@66.57, 26.603@70.45, 25.039@63.88.
+    FlatStage -> 90.seconds,
+    // 8.302@50.95, 27.350@69.64, 23.686@66.57, 25.979@70.45, 23.767@63.88.
+    TerminalCut -> 90.seconds,
+    // 13.744@66.57 (reproduced acceptance), 12.533@70.45, 9.652@63.88; cut 35.016@69.64.
+    RebuildHolder -> 45.seconds)
+  @volatile private var running = Option.empty[String]
+  override def munitTimeout: Duration =
+    running.flatMap(measured.get).getOrElse(super.munitTimeout)
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("measured bound of the running case", test => test.withBody { () =>
+      running = Some(test.name)
+      try test.body() finally running = None
+    })
 
   private def refusal(code: Refusal)(result: IO[?]): Unit =
     assertEquals(intercept[TransferFailure](result.unsafeRunSync()).code,code)
@@ -62,7 +104,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     }
   }
 
-  test("freeze carries publications, not stale proofs or a sealed handoff that is uninstalled") {
+  test(HeldFreeze) {
     import PiecesPreparationContract.{Owner, claim, rows, request as ingestRequest}
     import HeldPiecesProof.{Outcome as ProofOutcome}
     import HeldRestorePreparation.Outcome
@@ -148,7 +190,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     fence.thaw(cancelling,negative(cancelling),None).unsafeRunSync()
   }
 
-  test("account continuations close after the last actual key under two bounds and refuse a different issuer") {
+  test(Accounts) {
     import chronicle.api.{ClientEnvelope,Operation,Result,Scope}
     import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
     owned { f =>
@@ -201,7 +243,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     }
   }
 
-  test("equal count does not hide a different stored revision binding or a late omitted receipt") {
+  test(Bindings) {
     owned { f =>
       f.db.initialize(); val a = new PostgresArchive(f.db,f.config)
       val req = Fixtures.snapshot()
@@ -294,7 +336,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     head
   }
 
-  test("a current failed donor at the head is still retryable") {
+  test(RetryableDonor) {
     owned { f => withReuseWorker(f,"closure reuse") { (config,db,archive,worker) =>
       val original = archive.ingest("a",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,1)))
       assert(worker.once.unsafeRunSync())
@@ -311,7 +353,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     }}
   }
 
-  test("an ended annotation donor may have a different input hash, but must have the recorded output") {
+  test(DonorOutput) {
     owned { f => withReuseWorker(f,"closure reuse") { (config,db,archive,worker) =>
       publishReusedWindow(archive,worker)
       val fence = current(db)
@@ -339,7 +381,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     }}
   }
 
-  test("a single-space annotation reference requires a content-keyed donor") {
+  test(UnkeyedDonor) {
     owned { f => withReuseWorker(f,"closure reuse") { (config,db,archive,worker) =>
       val head = publishReusedWindow(archive,worker)
       db.transaction { c =>
@@ -353,7 +395,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     }}
   }
 
-  test("queued flat links cross, private lineage staging does not, and a retained pin cannot name either stage") {
+  test(FlatStage) {
     PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
       val db = store.db; val archive = store.postgres
       def claim(owner: String): Claim = {
@@ -432,7 +474,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     }
   }
 
-  test("terminal stores preserve the committed receipt and the retained part of an aborted attempt") {
+  test(TerminalCut) {
     import UploadFixtures.{Content,declaration,header,part,pi,send,source}
     owned { f =>
       f.db.initialize()
@@ -691,7 +733,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
     }
   }
 
-  test("a reused head job cannot carry a reference relocated to its confirmed rebuild run") {
+  test(RebuildHolder) {
     owned { f => withReuseWorker(f,"closure rebuild") { (config,db,archive,worker) =>
       val head = publishReusedWindow(archive,worker)
       val (prior,window) = db.transaction(c => Sql.one(c,"""SELECT run_id,window_ordinal FROM ch_index_checkpoint_refs
