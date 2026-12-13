@@ -14,6 +14,8 @@ private[chronicle] object ProductCall extends munit.Assertions {
     Iterator.iterate(error)(_.getCause).takeWhile(cause => cause!=null && visited.add(cause)).exists(_ eq supplied)
   }
 
+  // Limit: this witnesses that SOME switch refused as raced, not that the publication under test reached its own
+  // check: a fixture that runs a second real switch inside its callback and lets that refusal escape also passes.
   def switchRace(error: Throwable): Boolean = error match {
     case failure: StorageFailure => failure.origin.isInstanceOf[PiecesSwitch.Raced]
     case _ => false
@@ -309,6 +311,8 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
     }
   }
 
+  // Limit: the captured classification is bound to the KIND of injected input, not to this interruption's own: a
+  // fixture that rethrows a real failure it caught at another step is not told apart.
   test("begin, pair, leaf and seal refusals or a journal failure roll the index step back; replay seals the same token") {
     val config=Fixtures.config()
     backend.use(config,SpaceForm.Piece) { f =>

@@ -384,6 +384,8 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     }
   }
 
+  // Limit: the observation is counted once the supplied failure has escaped the lane's finish. A fixture lane that
+  // catches it and reads the commit itself before returning is not told apart from the product's recovery read.
   test("losing the final commit answer is resolved by one joint observation") {
     fixture { f =>
       val (filled,_)=legacy(f,config,1,OrdinaryVector)
