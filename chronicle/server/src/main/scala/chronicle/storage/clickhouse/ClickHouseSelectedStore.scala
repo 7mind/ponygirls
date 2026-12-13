@@ -38,7 +38,7 @@ private[chronicle] final class ClickHouseSelectedStore private (private[clickhou
   def search(settings: SearchDoor.SharedIndex, clock: Clock): SearchIndex =
     native.manifestSearch(catalog.preferred, settings.within, clock, _ => ())
   def archiveIndex(settings: SearchDoor.SharedIndex, clock: Clock): ArchiveIndex = {
-    val units = native.searchUnits.getOrElse(throw DomainError("internal", "joined ClickHouse storage was not bound"))
+    val units = ClickHouseSelectedStore.requiredSearchUnits(native)
     val joined = new ManifestArchiveClickHouseJoined(native, units, catalog.preferred, settings, clock)
     new ManifestArchiveDoor(joined, new ManifestArchiveClickHouseLookup(native, () => System.nanoTime()).apply)
   }
@@ -48,6 +48,9 @@ private[chronicle] object ClickHouseSelectedStore {
   final class Activity(val index: ActivityIndex, val hints: ExpressionHintIndex)
   private val Verify = "search-verify"
   private val ledger = new ClickHouseManifestLedger(EmbeddingLedger.namespace)
+
+  private def requiredSearchUnits(native: ClickHouseStorage): ClickHouseSearchUnits =
+    native.searchUnits.getOrElse(throw DomainError("internal", "joined ClickHouse storage was not bound"))
 
   def launch(file: ConfigFile, selected: NativeStoreSettings.ClickHouse): StoreLaunch = {
     val config = EngineConfig.production(selected.endpoint)
@@ -134,6 +137,8 @@ private[chronicle] object ClickHouseSelectedStore {
     }
     catalog <- Resource.eval(IO(IndexProfileCatalog.current(config)))
     native <- Resource.eval(open(engine, StorageLimits.of(engineConfig), config, catalog, None))
+    // The logical walk may never touch a vector table on an empty archive. Check its definition without DDL.
+    _ <- Resource.eval(engine.verifyCollectionTables(requiredSearchUnits(native).tables))
   } yield {
     val verify = new SearchVerify(new ClickHouseSearchVerify(native, catalog), IO.sleep(SearchVerify.SecondLookPause))
     SearchVerify.reporting(print)(verify.run(operation.arguments.nonEmpty, _))
