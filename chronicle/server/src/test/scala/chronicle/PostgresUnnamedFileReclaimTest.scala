@@ -696,4 +696,28 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     assert(state(f,key).exists(s => s.erased && s.ticket.nonEmpty))
     unlinked(f,key)
   }}
+
+  test("the gate's standing read holds the control layout until its row is read, and its transaction ends before the callback") { fixture { lab =>
+    val f=lab.f
+    // Another session asking for the exclusive lock a layout change needs; it must never wait.
+    def exclusive(): Option[String] = f.connection { c =>
+      c.setAutoCommit(false)
+      try { Sql.exec(c,"LOCK TABLE ONLY ch_transfer_control IN ACCESS EXCLUSIVE MODE NOWAIT"); None }
+      catch { case e: SQLException => Some(e.getSQLState) }
+      finally c.rollback()
+    }
+    f.controlledGate { (gate,stops) =>
+      var between=Option.empty[Option[String]]; var inside=Option.empty[Option[String]]
+      stops.afterSql("LOCK TABLE ONLY") { _ => between=Some(exclusive()) }
+      assertEquals(gate.tryUnnamedReclaim(shard,f.root) { inside=Some(exclusive()); 1 },Some(1))
+      assertEquals(between,Some(Some("55P03")))
+      assertEquals(inside,Some(None))
+      f.connection(c => Sql.exec(c,"ALTER TABLE ch_transfer_control ALTER COLUMN root_receipt TYPE text USING root_receipt::text"))
+      var ran=false
+      assertEquals(intercept[TransferFailure](gate.tryUnnamedReclaim(shard,f.root) { ran=true }).code,Refusal.SourceLayout)
+      assert(!ran)
+      f.connection(c => Sql.exec(c,"ALTER TABLE ch_transfer_control ALTER COLUMN root_receipt TYPE jsonb USING root_receipt::jsonb"))
+      assertEquals(gate.tryUnnamedReclaim(shard,f.root)(2),Some(2))
+    }
+  }}
 }
