@@ -13,7 +13,7 @@ import scala.util.Using
 
 final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPreparationFixture) {
   protected def overwriteTerminal(t: Plant,damage: HeldServingDamage): Unit =
-    t.l.preparation.unit(damage.row.cursor.session,false)(_.journal.save(damage.row))
+    writeThroughPreparation(t,damage)
   def readers(f: PiecesPreparationContract.Fixture,archive: SessionArchive,config: Config) = {
     val pg=archive.asInstanceOf[PostgresArchive]; val settings=SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,SearchDoor.Scan.Exact)
     (new PostgresManifestSearch(pg,settings,ManifestSearchAdapter.clock),ManifestArchiveRanks.postgres(pg,config.indexingPolicy,settings,ManifestSearchAdapter.clock))
@@ -116,8 +116,16 @@ final class PostgresHeldServingTest extends HeldServingContract(PostgresPiecesPr
         }
       }))
   }
-  def damage(archive: SessionArchive,id: java.util.UUID,wrong: Boolean): Unit = archive.asInstanceOf[PostgresArchive].db.transaction { c =>
-    val sql=if(wrong) "UPDATE ch_search_chunks SET revision=revision+1 WHERE id=?" else "DELETE FROM ch_search_chunks WHERE id=?"
+  protected def postingReader(archive: SessionArchive,id: UUID): () => Option[HeldPostingWriter] =
+    () => archive.asInstanceOf[PostgresArchive].db.transaction { c =>
+      Sql.one(c,"SELECT generation,revision FROM ch_search_chunks WHERE id=?",id)(r =>
+        HeldPostingWriter(r.getObject(1,classOf[UUID]),Some(r.getInt(2))))
+    }
+  def damage(archive: SessionArchive,id: java.util.UUID,damage: HeldPostingDamage): Unit = archive.asInstanceOf[PostgresArchive].db.transaction { c =>
+    val sql=damage match {
+      case HeldPostingDamage.Misattribute(_) => "UPDATE ch_search_chunks SET revision=revision+1 WHERE id=?"
+      case HeldPostingDamage.Delete => "DELETE FROM ch_search_chunks WHERE id=?"
+    }
     assertEquals(Sql.exec(c,sql,id),1)
   }
   test("the physical terminal row must name the same stage as its checkpoint") { restored { t =>

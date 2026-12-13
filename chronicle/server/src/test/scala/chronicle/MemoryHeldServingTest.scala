@@ -4,7 +4,7 @@ import chronicle.storage.memory.{ManifestArchiveJoined,MemoryArchive,MemoryHeldR
 
 final class MemoryHeldServingTest extends HeldServingContract(MemoryPiecesPreparationFixture) {
   protected def overwriteTerminal(t: Plant,damage: HeldServingDamage): Unit =
-    t.l.preparation.unit(damage.row.cursor.session,false)(_.journal.save(damage.row))
+    writeThroughPreparation(t,damage)
   def readers(f: PiecesPreparationContract.Fixture,archive: SessionArchive,config: Config)=(f.shared,new ManifestArchiveJoined(archive.asInstanceOf[MemoryArchive].publicationSearchUnits,ManifestSearchAdapter.clock,()=>System.nanoTime(),ManifestArchiveRanks.rank))
   def tiedMessages=List("n0","n1")
   def aggregateFence(t: Plant,change: () => Unit) = {
@@ -35,9 +35,17 @@ final class MemoryHeldServingTest extends HeldServingContract(MemoryPiecesPrepar
     }
     work(joined,()=>bodies,()=>validated)
   }
-  def damage(archive: SessionArchive,id: java.util.UUID,wrong: Boolean): Unit = archive.asInstanceOf[MemoryArchive].locked {
+  protected def postingReader(archive: SessionArchive,id: java.util.UUID): () => Option[HeldPostingWriter] =
+    () => archive.asInstanceOf[MemoryArchive].locked {
+      val p=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(archive).asInstanceOf[MemoryPublications]
+      p.entries.get(id).map(entry => HeldPostingWriter(entry.origin,None))
+    }
+  def damage(archive: SessionArchive,id: java.util.UUID,damage: HeldPostingDamage): Unit = archive.asInstanceOf[MemoryArchive].locked {
     val p=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(archive).asInstanceOf[MemoryPublications]
-    if(wrong) p.entries.update(id,p.entries(id).copy(origin=java.util.UUID.randomUUID())) else assert(p.entries.remove(id).nonEmpty)
+    damage match {
+      case HeldPostingDamage.Misattribute(writer) => p.entries.update(id,p.entries(id).copy(origin=writer))
+      case HeldPostingDamage.Delete => assert(p.entries.remove(id).nonEmpty)
+    }
   }
   def claimCarried(archive: SessionArchive,id: java.util.UUID,child: java.util.UUID): Unit = archive.asInstanceOf[MemoryArchive].locked {
     val p=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(archive).asInstanceOf[MemoryPublications]

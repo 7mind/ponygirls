@@ -9,7 +9,7 @@ import ponygirls.retrieval.{RetrievalReads, ValueCorpus}
 import scala.collection.mutable
 import scala.util.Using
 
-final class MongoHeldServingContractTest extends HeldServingContract(MongoPiecesFixture) {
+final class MongoHeldServingContractTest extends HeldServingContract(MongoPiecesFixture, ForeignHeldIdentity.DerivedFromBinding) {
   import ManifestArchiveInterfaces.*
   import ManifestSearchAdapter.{clock, contractDeadline}
   import MongoHeldServingFixture.Deployment
@@ -63,7 +63,7 @@ final class MongoHeldServingContractTest extends HeldServingContract(MongoPieces
     MongoHeldServingFixture.seedTies(archive.asInstanceOf[MongoStorage], generation)
   protected def tiedMessages: List[String] = List("n1", "n0")
 
-  override protected def storedTerminal(damage: HeldServingDamage): HeldRestoreJournal.Row = damage match {
+  private def nativeTerminal(damage: HeldServingDamage): HeldRestoreJournal.Row = damage match {
     case HeldServingDamage.ForeignBinding(row) =>
       // Only the seal inputs are stored natively. Rebuild the derived held identity, not the live installation.
       val changed = MongoHeldSwitchFixture.rebound(row.copy(receipt = None), row.seal.binding)
@@ -78,7 +78,7 @@ final class MongoHeldServingContractTest extends HeldServingContract(MongoPieces
     }
   }
   protected def overwriteTerminal(t: Plant, damage: HeldServingDamage): Unit = {
-    val row = storedTerminal(damage)
+    val row = nativeTerminal(damage)
     val key = Keys.of(Keys.id(row.cursor.session), Keys.text("current"))
     world.driver.write { unit =>
       val stored = MongoHeldRestoreJournal.collection.in(unit)
@@ -95,6 +95,13 @@ final class MongoHeldServingContractTest extends HeldServingContract(MongoPieces
     assertEquals(stored.id, PieceDocs.key(UUID.fromString(stored.text(SearchEntry.Generation)), stored.int(SearchEntry.Ordinal)))
     stored
   }
+  protected def postingReader(archive: SessionArchive, id: UUID): () => Option[HeldPostingWriter] = {
+    val key = posting(id).id
+    val c = SearchDocs.words
+    () => world.driver.read(unit => c.in(unit).get(key)).map { doc =>
+      HeldPostingWriter(UUID.fromString(Stored(c.name, doc).text(SearchEntry.Generation)), None)
+    }
+  }
   private def misattribute(before: Stored, writer: UUID): Unit = {
     assertNotEquals(before.text(SearchEntry.Generation), writer.toString)
     val c = SearchDocs.words
@@ -103,13 +110,11 @@ final class MongoHeldServingContractTest extends HeldServingContract(MongoPieces
     world.driver.write(unit => c.in(unit).put(changed))
     assertEquals(world.driver.read(unit => c.in(unit).get(before.id)), Some(changed))
   }
-  protected def damage(archive: SessionArchive, id: UUID, wrong: Boolean): Unit = {
+  protected def damage(archive: SessionArchive, id: UUID, damage: HeldPostingDamage): Unit = {
     val before = posting(id)
-    if (wrong) misattribute(before, UUID.randomUUID())
-    else {
-      val c = SearchDocs.words
-      assert(world.driver.write(unit => c.in(unit).delete(before.id)))
-      assertEquals(world.driver.read(unit => c.in(unit).get(before.id)), None)
+    damage match {
+      case HeldPostingDamage.Misattribute(writer) => misattribute(before, writer)
+      case HeldPostingDamage.Delete => assert(world.driver.write(unit => SearchDocs.words.in(unit).delete(before.id)))
     }
   }
   protected def claimCarried(archive: SessionArchive, id: UUID, child: UUID): Unit = misattribute(posting(id), child)
