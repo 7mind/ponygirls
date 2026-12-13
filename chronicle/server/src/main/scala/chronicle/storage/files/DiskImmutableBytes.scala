@@ -81,6 +81,16 @@ private[chronicle] final class DiskImmutableBytes private (
     finally synchronized { active -= 1 }
   }
   private def usingRoot[A](operation: String)(body: => A): A = withActive { io(operation)(body) }
+  /** Last check on this held handle before ordinary delivery, not protection against later changes. */
+  def confirmOrdinaryRoot(): Unit = usingRoot("confirm ordinary file root") {
+    if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
+    try {
+      root.checkServing(binding)
+      confirmObjects()
+    } catch { case failure: ByteFailure.Binding => bindingFailed = true; throw failure }
+    if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
+  }
+
   private def checkBoundRoot(): Unit = {
     if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
     try root.expectMarker(binding)
@@ -368,6 +378,19 @@ private[chronicle] object DiskImmutableBytes {
     Using.resource(opened) { root =>
       RootBinding(FileLayout.Version, archive, UUID.randomUUID(), root.physical.device, root.physical.inode)
     }
+  }
+
+  /** Check identity, marker and entries without adopting. A pass means no root entry
+    * contradicts this binding or indicates a hand-off. This neither excludes other
+    * actors across the caller's commit nor validates recovery contents of an interrupted
+    * adoption. Adoption can still refuse with a ByteFailure.
+    */
+  def checkAdoptable(path: Path, binding: RootBinding): Unit =
+    checkAdoptableOpened(binding)(ByteFileRoot.open(path, ByteDiskIo))
+  private[files] def checkAdoptableFrom(base: Path, path: Path, binding: RootBinding): Unit =
+    checkAdoptableOpened(binding)(ByteFileRoot.openFrom(base, path, ByteDiskIo))
+  private def checkAdoptableOpened(binding: RootBinding)(opened: => ByteFileRoot): Unit = io("check file root eligibility") {
+    Using.resource(opened)(_.checkAdoptable(binding))
   }
 
   def adopt(path: Path, binding: RootBinding): Unit = adoptOpened(binding)(ByteFileRoot.open(path, ByteDiskIo))
