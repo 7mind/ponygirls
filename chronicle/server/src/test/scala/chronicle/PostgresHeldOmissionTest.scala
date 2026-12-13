@@ -38,4 +38,17 @@ final class PostgresHeldOmissionTest extends HeldOmissionContract(PostgresPieces
     assertEquals(f.archive.session(PiecesPreparationContract.Owner,c.sessionId).view.generationId,Some(r.binding.source.generation))
     assertEquals(l.read(c.sessionId,None)(_.index.manifestHead(c.sessionId.toString)),Some(r.head))
   }}
+  test("a rival sealed attempt at the same pointer and pin is not the unchanged rollback state") { plant { (f,a,c,h) =>
+    val db=a.asInstanceOf[PostgresArchive].db; val l=lane(a); val installed=new HeldRestoreSwitch(l).install(h)
+    val original=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
+    val stopped=new IllegalStateException("stop the rival after preparing")
+    val rival=new PostgresArchive(db,next) { override protected def installPreparedPieces(work: => Unit): Unit=throw stopped }
+    val error=intercept[StorageFailure](lose(f,a,c,false,original)(() => {
+      val key=PiecesPreparationJournal.Key(c.sessionId,f.staged(c)); val before=f.joined((j,_) => j.latest(key).get)
+      assert(intercept[IllegalStateException](rival.publishProblems(c,PiecesPreparationContract.rows(c,1,List(3d,4d,0d)))) eq stopped)
+      val after=f.joined((j,_) => j.latest(key).get)
+      assert(after.number>before.number); assertEquals(after.state,PiecesPreparationJournal.State.Sealed)
+    }))
+    assert(error eq original); assertEquals(l.read(c.sessionId,None)(_.index.manifestHead(c.sessionId.toString)),Some(installed.head))
+  }}
 }

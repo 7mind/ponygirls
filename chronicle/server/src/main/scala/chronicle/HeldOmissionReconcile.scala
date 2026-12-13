@@ -22,7 +22,7 @@ private[chronicle] object HeldOmissionReconcile {
   private def maps(r: HeldRestoreJournal.Row,v: HeldRestoreJournal.Receipt): Boolean = {
     import io.circe.Json
     val b=v.binding; val s=b.source; val life=v.life; val attempt=r.cursor.attempt.toString; val id=s.session.toString
-    val owners=Set(s.owner); val mode=ManifestMode.Vectors(SearchUnits.profile(b.profile),b.form)
+    val owners=Set(s.owner); val mode: ManifestMode.Vectors=ManifestMode.Vectors(SearchUnits.profile(b.profile),b.form)
     val originId=Wire.hash(Json.arr(Vector(s.generation.toString,s.revisionBinding.toString,s.lineage.toString,b.profile.profile).map(Json.fromString)*).noSpaces)
     val origin=HeldPublication("chronicle-legacy-publications",s"$id/${s.firstRevision}",Incarnation.Initial.copy(live=true),
       ManifestPin(s.generation.toString,originId),owners,Some(s.owner),b.rule,mode,b.count,v.content.digest)
