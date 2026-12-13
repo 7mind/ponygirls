@@ -40,6 +40,20 @@ private[chronicle] object PostgresFilePlacement {
         try c.abort(_.run()) catch { case NonFatal(abort) => error.addSuppressed(abort) }
         throw error
     }
+    // The standing read locks the control table, which only a transaction may do. Give it one of its own, ended
+    // before the callback; the session's advisory locks outlive it. Any server error, a lost reply of the commit
+    // or rollback included, aborts the session (lockStatement); autocommit returns on every path that keeps it.
+    private def standing(c: Connection,root: RootBinding): Boolean = lockStatement(c) {
+      c.setAutoCommit(false)
+      try {
+        val active=PostgresTransferFence.unnamedReclaimActive(c,root)
+        c.commit()
+        active
+      } catch { case error: Throwable =>
+        try c.rollback() catch { case NonFatal(rollback) => error.addSuppressed(rollback) }
+        throw error
+      } finally if(!c.isClosed) c.setAutoCommit(true)
+    }
     private def held[A](c: Connection,shard: Shard,unlock: String)(work: => A): A =
       Using.resource(new AutoCloseable {
         def close(): Unit = if(!c.isClosed) lockStatement(c) {
@@ -82,7 +96,7 @@ private[chronicle] object PostgresFilePlacement {
         if(!lockStatement(c)(PostgresTransferFence.tryUnnamedTransfer(c,sessionScoped=true))) None
         else Using.resource(new AutoCloseable {
           def close(): Unit = if(!c.isClosed) lockStatement(c)(PostgresTransferFence.unlockUnnamedTransfer(c))
-        })(_ => Option.when(PostgresTransferFence.unnamedReclaimActive(c,root))(work))
+        })(_ => Option.when(standing(c,root))(work))
       }
     }}.flatten
   }
