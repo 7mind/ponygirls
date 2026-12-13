@@ -85,6 +85,16 @@ final class StoreLaunchTest extends munit.FunSuite {
       assertEquals(resolved.nativeStore,file.nativeStore)
       assertEquals(intercept[DomainError](file.jdbcConfig).code,"config")
       assertEquals(intercept[DomainError](resolved.jdbcConfig).code,"config")
+      // A fresh resolved-settings construction cannot drop the endpoint and turn its inert fields into JDBC settings.
+      assert(compileErrors("""
+        new Config(resolved.listenHost,resolved.listenPort,resolved.allowedOrigin,resolved.secureCookies,
+          resolved.jdbcUrl,resolved.databaseUser,resolved.databasePasswordFile,resolved.users,resolved.maxBodyBytes,
+          resolved.maxFiles,resolved.maxFileBytes,resolved.maxMessages,resolved.sessionTtlSeconds,resolved.annotation,
+          resolved.embedding,resolved.allowInsecureHttp,resolved.staticTokens,resolved.indexing,resolved.databaseLimits,
+          resolved.accounts,resolved.maxRawReadBytes,resolved.maxIndexingBudgetBytes,resolved.maxSmallJobBudgetBytes,
+          resolved.maxRecordBytes,resolved.databaseStartWaitMs,resolved.databaseRequestConnections,
+          resolved.databaseBackgroundConnections,resolved.indexingPolicy,resolved.search)
+      """).nonEmpty)
     }
     written(stored) { path =>
       val file=DarkStoreProcess.read(path)

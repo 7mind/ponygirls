@@ -231,7 +231,7 @@ object IndexingCapacity {
   val publicationStatementTimeout: FiniteDuration = 5.minutes
   val maximumPublicationStatementTimeout: FiniteDuration = 1.hour
 }
-final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long=Config.defaultMaxRecordBytes,databaseStartWaitMs: Long=DatabaseWait.defaultBound.toMillis,databaseRequestConnections: Option[Int]=None,databaseBackgroundConnections: Option[Int]=None,indexingPolicy: IndexingPolicy=IndexingPolicy.defaults,search: SearchDoor.Settings=SearchDoor.LegacyIndex,nativeStore: Option[NativeStoreSettings]=None) {
+final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long,databaseStartWaitMs: Long,databaseRequestConnections: Option[Int],databaseBackgroundConnections: Option[Int],indexingPolicy: IndexingPolicy,search: SearchDoor.Settings,nativeStore: Option[NativeStoreSettings]) {
   def accountsEnabled: Boolean = accounts.exists(_.enabled)
   /** The browser session cookie's name, the only one read and written. With `secureCookies` (an `https:` origin) it has the
     * `__Host-` prefix, which browsers accept only from this exact host over HTTPS with `Secure`, `Path=/` and no `Domain`, so
@@ -292,6 +292,18 @@ final case class Config(listenHost: String, listenPort: Int, allowedOrigin: Stri
   }
 }
 object Config {
+  /** Compatibility constructor for legacy callers. The file decoder uses the primary constructor with an explicit selection. */
+  def apply(
+      listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String,
+      databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int,
+      maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig,
+      allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig], indexing: IndexingCapacity, databaseLimits: JdbcLimits, accounts: Option[AccountsConfig],
+      maxRawReadBytes: Long, maxIndexingBudgetBytes: Long, maxSmallJobBudgetBytes: Option[Long], maxRecordBytes: Long=Config.defaultMaxRecordBytes, databaseStartWaitMs: Long=DatabaseWait.defaultBound.toMillis,
+      databaseRequestConnections: Option[Int]=None, databaseBackgroundConnections: Option[Int]=None, indexingPolicy: IndexingPolicy=IndexingPolicy.defaults, search: SearchDoor.Settings=SearchDoor.LegacyIndex): Config =
+    new Config(listenHost,listenPort,allowedOrigin,secureCookies,jdbcUrl,databaseUser,databasePasswordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,
+      sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,databaseLimits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,
+      maxRecordBytes,databaseStartWaitMs,databaseRequestConnections,databaseBackgroundConnections,indexingPolicy,search,nativeStore=None)
+
   val maximumBodyBytes = 512*1024*1024
   /** GetRaw builds the raw in one database value and doubles it in its JSON response; PostgreSQL cannot build 1 GiB. */
   val maximumRawReadBytes: Long = 512L*1024*1024
@@ -476,7 +488,7 @@ object Config {
     // Retired (ingest-limits spec §5.2.7): accepted and validated so existing configurations start, without effect.
     maxSmallJobBudgetBytes <- present[Long](cursor,"maxSmallJobBudgetBytes")
     maxRecordBytes <- optional(cursor,"maxRecordBytes",defaultMaxRecordBytes)
-  } yield new Stated(storage,block,embedding => Config(listenHost,listenPort,allowedOrigin,secureCookies,db.url,db.user,db.passwordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,db.limits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,db.waitMs,db.request,db.background,indexingPolicy,search,native)) }
+  } yield new Stated(storage,block,embedding => new Config(listenHost,listenPort,allowedOrigin,secureCookies,db.url,db.user,db.passwordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,db.limits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,db.waitMs,db.request,db.background,indexingPolicy,search,nativeStore=native)) }
   private val postgresRequired = "this configuration reader requires storage: postgresql"
   /** Legacy tools use the JDBC settings from `Config` directly. Only the server's `ConfigFile` keeps the store
     * choice, and only a start resolves a reported embedding block ([[EmbeddingBlock.unresolved]]). */
