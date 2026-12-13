@@ -36,12 +36,12 @@ final class ManifestArchiveFieldsClickHouseTest extends munit.FunSuite with Clic
   test("live direct sharing admits raw heads before counting, consent admits only current generated tags") { check { fixture =>
     val (engine, wire) = fixture.recorded()
     val storage = started(fixture, engine)
-    val original = request("before")
-    val base = original.copy(metadata = original.metadata.copy(tags = List("old-tag")))
+    val original = revision(identity(), 0, List("n1-zz-generated" -> "ordinary body", "n2-t33" -> "another finding"))
+    val base = original.copy(metadata = original.metadata.copy(title = "before", tags = List("old-tag"), startedAt = None, endedAt = None))
     val shared = storage.ingest("b", base).sessionId
     val worker = ModelFixtures.worker(storage, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors, config, new WorkerLog().logger)
     assert(worker.once.unsafeRunSync())
-    val tags = List.tabulate(34)(i => f"t$i%02d")
+    val tags = List.tabulate(31)(i => f"t$i%02d")
     val updated = again(base, 1).copy(metadata = base.metadata.copy(title = "z-current", tags = "T00" :: tags.reverse))
     storage.ingest("b", updated)
     val mine = storage.ingest("a", request("a-mine")).sessionId
@@ -66,9 +66,9 @@ final class ManifestArchiveFieldsClickHouseTest extends munit.FunSuite with Clic
     assertEquals(denied.total, 0L)
     assert(!ids(browse(engine, query())).contains(hidden))
     store(storage).chooseIndexing("b", false)
-    val off = browse(engine, query("tag:t33")).rows.head
+    val off = browse(engine, query("tag:t30")).rows.head
     assertEquals((off.publishedView, off.head.indexedRevision, off.publishedFormat), (None, None, None))
-    assertEquals(browse(engine, query("tag:zz-generated")).total, 0L)
+    assertEquals(browse(engine, query("tag:zz-generated OR tag:t33")).total, 0L)
     revoke()
     assertEquals((ids(browse(engine, next)), browse(engine, next).total), (Nil, 1L))
     share(storage, "b", "a")
@@ -112,7 +112,7 @@ final class ManifestArchiveFieldsClickHouseTest extends munit.FunSuite with Clic
     val wide = request("far")
     val extreme = storage.ingest("a", wide.copy(metadata = wide.metadata.copy(endedAt = Some(Instant.MAX.toString)))).sessionId
     val old = request("early")
-    val earliest = storage.ingest("a", old.copy(metadata = old.metadata.copy(startedAt = Some(Instant.MIN.toString)))).sessionId
+    val earliest = storage.ingest("a", old.copy(metadata = old.metadata.copy(endedAt = Some(Instant.MIN.toString)))).sessionId
     assertEquals(ids(browse(engine, q)), List(extreme, b, a, earliest, c))
     val claim = storage.claim(storage.knownProfiles, ClaimScope.Owner("a"), 300).get
     assertEquals(ids(browse(engine, query("status:running"))), List(claim.sessionId))

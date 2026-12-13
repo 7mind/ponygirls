@@ -199,7 +199,9 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
 
   def anchor(access: OwnerAccess.Relation, head: Head, revision: Int, sort: ArchiveSort): SnapshotQuery = {
     val rev = RevRow.key(head.id, revision)
-    val current = access.admission("key", indexed = false)
+    // The owner-only relation assumes its table is under the reader’s prefix. An anchor instead
+    // names an exact (possibly foreign) head key, so it must carry the owner check too.
+    val current = if (access.shared) access.admission("key", indexed = false) else s"${access.encoded("key")} = {anchor_reader:String}"
     val read = s"SELECT ${optional("metadata", "title")} AS title, ${optional("metadata", "producer")} AS producer, " +
       s"${optional("metadata", "project")} AS project, ${optional("metadata", "gitBranch")} AS branch, ${optional("metadata", "model")} AS model " +
       "FROM (SELECT JSONExtractRaw(JSONExtractRaw(body,'envelope'),'metadata') AS metadata FROM anchor_rev WHERE key = {anchor_rev_key:String}) " +
@@ -216,6 +218,7 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
     }
     SnapshotQuery(s"SELECT ifNull($key, '') AS value, toUInt8(isNotNull($key)) AS present FROM ($read)",
       List(SnapshotTable("anchor_rev", Rev.name, rev), SnapshotTable("anchor_head", SrcBy.name, head.key)) ++ access.tables(indexed = false),
-      access.parameters ++ List("anchor_rev_key" -> Parameter.Text(rev), "anchor_head_key" -> Parameter.Text(head.key)))
+      access.parameters ++ List("anchor_rev_key" -> Parameter.Text(rev), "anchor_head_key" -> Parameter.Text(head.key)) ++
+        Option.when(!access.shared)("anchor_reader" -> Parameter.Text(Keys.text(access.reader))))
   }
 }
