@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.*
 import java.util.UUID
 import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored}
-import ponygirls.retrieval.{Incarnation, ManifestHead, RetrievalReads}
+import ponygirls.retrieval.{Incarnation, ManifestHead, ManifestVectorForm, RetrievalReads, StageToken}
 
 private[mongodb] object ManifestArchiveMongoAuthority {
   final case class Publication(source: StoredSource, policy: Indexing, generation: StoredGeneration, life: Incarnation, head: ManifestHead)
@@ -45,11 +45,15 @@ private[mongodb] final class ManifestArchiveMongoAuthority(unit: ReadUnit, state
     val bindingRow = Revisions.collection.in(unit).first(ContentRows.bounded(Query.id(Revisions.key(id, pointer.revision))
       .projected(ContentRows.only("binding")), statements.within)).getOrElse(mismatch())
     val binding = ContentRows.uuid(Revisions.collection, "binding", Stored(Revisions.collection.name, bindingRow).text("binding"))
-    val claimed = attempt.binding.origin match {
+    val origin = attempt.binding.origin match {
       case Origin.Claimed(job, run, _, _) => generation.publishingJob.contains(job) && generation.publishingRun.contains(run)
-      case _ => false
+      case Origin.PublishedFill =>
+        // A jobless fill starts without an installed head and names this publication, not its predecessor.
+        attempt.binding.pointer.contains(generation.id) && attempt.reason.isEmpty &&
+          attempt.binding.indexed.exists(i => i.expected.isEmpty && i.form == ManifestVectorForm.Float32) &&
+          attempt.stage.contains(StageToken(SessionProjection.piecesNamespace, id.toString, life, head.pin.version, head.pin.id))
     }
-    if (!life.live || !claimed || attempt.key != attemptKey || attempt.state != State.Sealed || attempt.binding.owner != stored.owner ||
+    if (!life.live || !origin || attempt.key != attemptKey || attempt.state != State.Sealed || attempt.binding.owner != stored.owner ||
       attempt.binding.revision != generation.revision || attempt.binding.revisionBinding != binding || attempt.binding.profile != generation.profile ||
       attempt.binding.count != generation.pieces || !attempt.binding.indexed.exists(_.incarnation == life) ||
       !attempt.version.contains(head.pin.version) || !attempt.receipt.contains(Receipt.Installed(head.pin))) mismatch()
