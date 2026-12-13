@@ -87,11 +87,12 @@ private[mongodb] object MongoPiecesSweepNotices {
 
   /** A notice proves that a specific UUID was published (and the switch consumed its stage). If legacy cleanup
     * has not removed its generation row, confirm that witness too; a staged generation cannot authorize pruning. */
-  private def obsolete(unit: ReadUnit, key: PruneKey): Boolean = Sources.get(unit, key.session).exists { source =>
-    source.tombstone || key.candidate.exists { id =>
-      !source.published.exists(_.generation == id) && Generations.get(unit, id).forall(g => g.source == key.session && g.published)
-    }
-  }
+  private def obsolete(unit: ReadUnit, key: PruneKey, source: StoredSource): Boolean =
+    source.tombstone || key.candidate.exists(id => formerPublication(unit, source, id)(true))
+
+  private def formerPublication(unit: ReadUnit, source: StoredSource, candidate: UUID)(absentWitness: => Boolean): Boolean =
+    !source.published.exists(_.generation == candidate) &&
+      Generations.get(unit, candidate).fold(absentWitness)(g => g.source == source.id && g.published)
 
   private def actionable(unit: ReadUnit, a: Attempt): Boolean = a.binding.origin match {
     case Origin.Claimed(job, run, _, _) => StagedDocs.get(unit, job, run).exists(s =>
@@ -124,6 +125,9 @@ private[mongodb] object MongoPiecesSweepNotices {
       def scan(after: Option[PruneKey], through: Option[PruneKey]): Boolean = {
         val page = storage.reading(seek(_, after, through, remaining))
         page.foreach { key =>
+          // Scheduling advances even on refusal. Only the committing unit can move the notice's durable frontier.
+          advance(key)
+          remaining -= 1
           val result = try step(phase, key) catch {
             case error if MongoPiecesSweep.conflict(error) => idle.copy(busy = 1)
             case NonFatal(error) =>
@@ -131,8 +135,6 @@ private[mongodb] object MongoPiecesSweepNotices {
               logger.info(s"$line")
               throw error
           }
-          advance(key)
-          remaining -= 1
           examined += result.examined
           pruned += result.pruned
           acknowledged += result.acknowledged
@@ -152,13 +154,17 @@ private[mongodb] object MongoPiecesSweepNotices {
       search.jointOn(unit, MongoSearchUnits.Switches.Facts) { (scope, pieces, _) =>
         SearchNative.writing(unit, scope) { native =>
           val rows = native.in(collection.name)
-          rows.get(ordered(key)).filter(_ => obsolete(unit, key)).fold(idle) { doc =>
+          val authority = for {
+            doc <- rows.get(ordered(key))
+            source <- Sources.get(unit, key.session) if obsolete(unit, key, source)
+          } yield (doc, source)
+          authority.fold(idle) { (doc, source) =>
             val current = notice(key, doc)
             val journal = new MongoPiecesSweepJournal.Writing(native)
             val life = pieces.incarnation(key.session.toString)
             val (next, count, pruned) = phase match {
-              case Phase.Receipt => pruneReceipts(unit, journal, current)
-              case Phase.Anchor => pruneAnchors(unit, journal, current, life)
+              case Phase.Receipt => pruneReceipts(unit, journal, current, source)
+              case Phase.Anchor => pruneAnchors(unit, rows, journal, current, source, life)
             }
             // No old anchor can be created behind the frontier while this incarnation is unchanged: open
             // retirement keeps only current-life anchors. Newly opened rows must still prevent acknowledgement.
@@ -176,7 +182,8 @@ private[mongodb] object MongoPiecesSweepNotices {
       }
     }
 
-    private def pruneReceipts(unit: ReadUnit, journal: MongoPiecesSweepJournal.Writing, n: Notice): (Notice, Int, Int) = {
+    private def pruneReceipts(unit: ReadUnit, journal: MongoPiecesSweepJournal.Writing, n: Notice,
+        source: StoredSource): (Notice, Int, Int) = {
       val progress = n.receipts
       if (progress.done) (n, 0, 0)
       else journal.next(n.key, progress.after) match {
@@ -184,7 +191,7 @@ private[mongodb] object MongoPiecesSweepNotices {
           val next = if (progress.skipped) Receipts.start else progress.copy(done = true)
           (n.copy(receipts = next), 0, 0)
         case Some(a) =>
-          val blocked = a.open || n.key.candidate.nonEmpty && actionable(unit, a)
+          val blocked = a.open || (!source.tombstone && actionable(unit, a))
           val remove = !blocked && (a.receipt.nonEmpty || (a.stage.isEmpty && a.description.isEmpty))
           if (remove) journal.remove(a)
           val next = Receipts(Some(MongoPiecesJournalDocs.id(a.key, a.number)), progress.skipped || blocked, done = false)
@@ -192,7 +199,8 @@ private[mongodb] object MongoPiecesSweepNotices {
       }
     }
 
-    private def pruneAnchors(unit: ReadUnit, journal: MongoPiecesSweepJournal.Writing, n: Notice, life: Incarnation): (Notice, Int, Int) = {
+    private def pruneAnchors(unit: ReadUnit, notices: SearchNative.CollectionWriting, journal: MongoPiecesSweepJournal.Writing,
+        n: Notice, source: StoredSource, life: Incarnation): (Notice, Int, Int) = {
       val progress = if (n.anchors.epoch.contains(life.epoch)) n.anchors else Anchors(Some(life.epoch), None, done = false)
       if (progress.done) (n, 0, 0)
       else journal.next(PruneKey(n.key.session, None), progress.after) match {
@@ -200,8 +208,13 @@ private[mongodb] object MongoPiecesSweepNotices {
         case Some(a) =>
           val detached = PiecesSweep.detached(a, life)
           if (detached) {
-            val owned = n.key.candidate.forall(_ == a.key.candidate)
-            val keepOrdinal = (!owned || n.key.candidate.nonEmpty && actionable(unit, a)) && journal.latest(a.key).number == a.number
+            val candidate = PruneKey(n.key.session, Some(a.key.candidate))
+            // Delete an obsolete anchor outright: turning it into a marker could leave it behind another
+            // notice's receipt frontier. A tombstone is source-wide even when this notice is candidate-specific.
+            val obsoleteOrdinal = source.tombstone || ((candidate == n.key || formerPublication(unit, source, a.key.candidate) {
+              a.binding.origin == Origin.PublishedFill || notices.get(ordered(candidate)).nonEmpty
+            }) && !actionable(unit, a))
+            val keepOrdinal = !obsoleteOrdinal && journal.latest(a.key).number == a.number
             if (keepOrdinal) journal.settle(a, keepLatest = true, keepStage = false) else journal.remove(a)
           }
           (n.copy(anchors = progress.copy(after = Some(MongoPiecesJournalDocs.id(a.key, a.number)))), 1, if (detached) 1 else 0)

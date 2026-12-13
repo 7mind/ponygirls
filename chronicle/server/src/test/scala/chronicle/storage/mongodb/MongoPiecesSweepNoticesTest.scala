@@ -264,7 +264,7 @@ final class MongoPiecesSweepNoticesTest extends munit.FunSuite {
     }
   }
 
-  test("one fewer document credit refuses the combined receipt and notice write without advancing either frontier") {
+  test("one fewer document credit refuses the combined receipt and notice write without advancing the durable frontier") {
     timed("envelope") { database =>
       val f = new MongoPiecesUpkeepFixture(database, config)
       val a = publishAndReplace(f)
