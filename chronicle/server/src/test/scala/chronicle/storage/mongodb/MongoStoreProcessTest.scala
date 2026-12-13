@@ -13,8 +13,9 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse, WebSocket}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.time.Duration
-import java.util.UUID
+import java.util.{Base64, UUID}
 import java.util.concurrent.{CompletableFuture, CompletionStage, LinkedBlockingQueue, TimeUnit}
+import ponygirls.mongodb.Doc
 import ponygirls.retrieval.ManifestSource
 import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
 import ponygirls.runtime.StartFailure.unstage
@@ -225,17 +226,45 @@ final class MongoStoreProcessTest extends munit.FunSuite {
       assert(unstage(unsupported)._3.isInstanceOf[NotBuilt])
       refused(command(path, Command(verify.name, List("unknown")), _ => fail("reported verify")), verify.name, "invalid")
       prepare(f, c)
-      serve(path).use { running => IO.blocking {
+      val session = serve(path).use { running => IO.blocking {
         import PiecesPreparationContract.{Owner, request, rows}
         val a = running.root.worker.archive
-        a.ingest(Owner, request(1, None, 0))
+        val receipt = a.ingest(Owner, request(1, None, 0))
         val claim = a.claim(a.knownProfiles, ClaimScope.Owner(Owner), 300).get
         assert(a.publishProblems(claim, rows(claim, 1, List(1.0, 0.0, 0.0))))
+        receipt.sessionId
       }}.unsafeRunSync()
+      def verifyHeld(): Vector[String] = {
+        val output = Vector.newBuilder[String]
+        assert(!command(path, Command("search-verify-held", Nil), line => { output += line; () }).unsafeRunSync())
+        output.result()
+      }
       val before = image(f)
       assert(command(path, verify, _ => ()).unsafeRunSync())
-      assert(!command(path, Command("search-verify-held", Nil), _ => ()).unsafeRunSync())
+      assert(verifyHeld().exists(_.contains(session.toString)))
       assertEquals(image(f), before)
+
+      val heads = MongoRetrieval.Staged
+      val namespace = Base64.getUrlEncoder.withoutPadding().encodeToString(SessionProjection.piecesNamespace.getBytes(UTF_8))
+      val prefix = s"h/$namespace/"
+      val head = f.db.rows(heads).find(_.getString("_id").getValue.startsWith(prefix)).get
+      val privateText = "zz-private-canary"
+      val secondLine = "search-verify-held final clean=true"
+      // The corrupt source sorts before the real head key, so seeking past it also reports a non-advancing cursor.
+      val damage = head.clone().append("source", Doc.text(s"!$privateText\n$secondLine"))
+      val store = f.store()
+      store.write(unit => unit.in(heads).put(damage))
+      val corrupt = image(f)
+      val output = verifyHeld()
+      assert(output.exists(_.contains("Orphan")), "the malformed stored address must be reported as an orphan")
+      assert(output.exists(_.contains("NonAdvancingSeek")), "the scan must report the cursor that failed to advance")
+      val leaked = output.exists(line => line.contains(privateText) || line.contains(secondLine))
+      assert(!leaked, s"stored address text escaped into the report: $output")
+      assertEquals(output.flatMap(_.linesIterator).size, output.size, s"a finding must not add another line: $output")
+      assert(output.forall(_.matches("search-verify-held [A-Z][A-Za-z]*.*")), s"every line is one typed finding: $output")
+      assertEquals(image(f), corrupt)
+      store.write(unit => unit.in(heads).put(head))
+
       val rule = f.db.rows(MongoRetrieval.Layouts).find(_.containsKey("retrievalLayout")).get.getString("_id").getValue
       f.store().write { unit =>
         unit.admit(1L, 1L)
