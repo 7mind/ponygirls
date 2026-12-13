@@ -76,6 +76,9 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     // No durable binding distinguishes which registered widths have never held non-held Manifest vectors.
     // Use the immutable registry as a conservative obligation, not the physical catalog as proof of absence.
     val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows))).map(SpaceRow.checked)
+    val spaceIds = spaces.iterator.map(_.id).toSet
+    val profiles = Users.rest(view, Profile, view.range(Registry.page))
+    if (!profiles.forall(row => spaceIds(ProfileRow.checked(row).space))) throw ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
     val widths = spaces.map(_.dimensions).toSet
     if (imported.exists { case (_, retained) => !retained.forall(widths) }) refuse(Reason.TransferStanding)
     val ordinary = ChronicleCollectionTables.in(view, widths.toList)
