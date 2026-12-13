@@ -32,15 +32,13 @@ final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContr
   }
 
   protected def withFixture(config: Config)(work: ManifestArchiveStoreContract.Fixture => Unit): Unit =
-    if (!restrictionProbe) ManifestArchiveClickHouseFixture(config)(work)
-    else ClickHouseFixture { owned =>
-      val wire = new ActivityReadWire(owned.db.wire())
-      try work(new ManifestArchiveClickHouseFixture(owned, config, wire)) finally {
-        val sent = wire.sent
-        println(s"ClickHouse Archive restriction: ${sent.size} wire statements")
-        sent.groupBy(_.name).toList.map { (name, calls) =>
-          (name, calls.size, calls.iterator.map(_.millis).sum / 1000.0)
-        }.sortBy(-_._3).foreach((name, count, seconds) => println(f"  $name: $count statements, $seconds%.3f s"))
+    ManifestArchiveClickHouseFixture(config) { f =>
+      work(f)
+      if (restrictionProbe) {
+        // The large contract case just ingested 1,000 normal heads for a and one rare head for a.
+        // They all carry PublicationFixtures' producer id. No separate set of fake head rows.
+        val producer = Fixtures.snapshot().source.producerSessionId
+        assertEquals(intercept[DomainError](f.door.producerSessions("a", producer, ReadBudget.unrestricted)).code, "invalid")
       }
     }
 
@@ -71,7 +69,7 @@ final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContr
     }
   }
 
-  test("producer lookup returns readable unpublished heads in UUID order, shadows before counting and refuses lookup overflow") {
+  test("producer lookup returns readable unpublished heads in UUID order and shadows shared matches") {
     ManifestArchiveClickHouseFixture(Fixtures.config()) { f =>
       val producer = "producer/one%"
       val absent = "producer/absent%"
@@ -86,13 +84,10 @@ final class ManifestArchiveStoreClickHouseTest extends ManifestArchiveStoreContr
       assertEquals(f.door.producerSessions("a", absent, budget), Nil)
       share(f.store, "b", "a")
       assertEquals(f.door.producerSessions("a", producer, budget), shared)
-      val extra = SessionScopePolicy.resolutionRows - shared.size
-      f.lookupBackground("b", Fixtures.snapshot().source.copy(producerSessionId = producer), extra)
-      assertEquals(intercept[DomainError](f.door.producerSessions("a", producer, budget)).code, "invalid")
       val own = ingest("a", None)
       assertEquals(f.door.producerSessions("a", producer, budget), List(own))
       f.store.purge(own.id)
-      assertEquals(intercept[DomainError](f.door.producerSessions("a", producer, budget)).code, "invalid")
+      assertEquals(f.door.producerSessions("a", producer, budget), shared)
       assertEquals(intercept[DomainError](f.door.producerSessions("a", "\u0000", budget)).code, "invalid")
     }
   }

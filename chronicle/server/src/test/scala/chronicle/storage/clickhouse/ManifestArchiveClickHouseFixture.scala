@@ -105,16 +105,4 @@ private[clickhouse] final class ManifestArchiveClickHouseFixture(owned: ClickHou
     require(installed != record.head.pin)
   }
 
-  /** Lookup overflow only: plant the exact native producer and live-head directory keys. Ordinary
-    * contract setup, matching, publication and evidence never use these planted rows. */
-  def lookupBackground(owner: String, identity: SourceIdentity, count: Int): Unit = {
-    val batchSize = 128
-    (0 until count).grouped(batchSize).foreach { batch => native.writing { view =>
-      batch.foreach { _ =>
-        val id = UUID.randomUUID()
-        view.put(ProducerRow.row(owner, id, identity))
-        view.put(SrcByRow.row(HeadDescription(owner, id, 1, 0, None, "")))
-      }
-    }}
-  }
 }
