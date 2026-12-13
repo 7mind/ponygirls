@@ -22,7 +22,7 @@ private[clickhouse] final class ClickHouseHeldPiecesProof(storage: ClickHouseSto
   private def observe(session: UUID): Observation = units.readSnapshot { (view, _, index, _) =>
     Observation(view.head, current(view, index, session).subject, raw(view, session))
   }
-  private val engine = new HeldPiecesProducer(new Store {
+  private[clickhouse] val journalStore: Store = new Store {
     def unit[A](session: UUID, writing: Boolean)(work: View => A): A = {
       if (!writing) units.readSnapshot { (view, _, index, _) => reading(view, index, session)(work) }
       else {
@@ -47,7 +47,8 @@ private[clickhouse] final class ClickHouseHeldPiecesProof(storage: ClickHouseSto
         } catch { case f if uncertain(f) => recover(f, pending.get())(observe(session)) }
       }
     }
-  })
+  }
+  private val engine = new HeldPiecesProducer(journalStore)
 
   def open(session: UUID): Outcome = expose(engine.open(session))
   def advance(cursor: Cursor, rows: Int): Outcome = expose(engine.advance(cursor, rows))
