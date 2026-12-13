@@ -338,6 +338,9 @@ private[chronicle] object Fixtures {
 
   def memory(seed: Seed, options: Options): Resource[IO, Pair] = Resource.eval(accounts.map(a => new InMemory(seed, options, a)))
 
+  def observingSource(seed: Seed, options: Options, standing: IO[SourceStanding]): Resource[IO,Pair] =
+    Resource.eval(accounts.map(a => new InMemory(seed,options,a,standing)))
+
   /** A test slice of a live frozen reader, not a certificate of closure for the rest of the archive. */
   def frozenSlice(frozen: Frozen, captured: Map[Kind, Vector[Record]],
     read: (Kind, Option[Cursor], Bounds) => IO[Page], unchanged: IO[Unit]): StoreExport = new StoreExport {
@@ -399,6 +402,18 @@ private[chronicle] object Fixtures {
     private val pristine = NativeHead(targetId, 0, Vector.empty)
     private var head = pristine
     private var pg: SourceStanding = SourceStanding.Active(seed.header.archive)
+    private var external = Option.empty[IO[SourceStanding]]
+    def this(seed: Seed, options: Options, sourceAccounts: Vector[AccountRecord], standing: IO[SourceStanding]) = {
+      this(seed,options,sourceAccounts)
+      external = Some(standing)
+    }
+    // Keep the paired decision in its original critical section. An external Cancelling or
+    // Retired witness cannot be reversed before the corresponding disable or complete.
+    // An exact terminal replay doesn't consult even the external source.
+    private def atSource[A](expected: SourceStanding, needed: => Boolean)(work: Boolean => A): IO[A] = external match {
+      case None => unit(work(pg == expected))
+      case Some(read) => unit(needed).ifM(read.map(_ == expected),IO.pure(false)).flatMap(matches => unit(work(matches)))
+    }
     private var thawed = Option.empty[Cancelling]
     private var targetReservation = Option.empty[Reservation]
     private var negatives = Map.empty[FreezeId, Disabled]
@@ -1069,11 +1084,11 @@ private[chronicle] object Fixtures {
             after(); entry
         }
       }
-      def disable(c: Cancelling): IO[Disabled] = unit {
+      def disable(c: Cancelling): IO[Disabled] = atSource(SourceStanding.Cancelling(c),!negatives.contains(c.frozen.request.id)) { matches =>
         val request = c.frozen.request
         demand(request.successor == targetId, Refusal.WrongReservation)
         negatives.getOrElse(request.id, {
-          demand(pg == SourceStanding.Cancelling(c) && completeReceipt.isEmpty &&
+          demand(matches && completeReceipt.isEmpty &&
             targetReservation.forall(_.frozen == c.frozen), Refusal.WrongReservation)
           val d = Disabled(request.id, targetId, token())
           negatives += request.id -> d
@@ -1105,13 +1120,13 @@ private[chronicle] object Fixtures {
             val v = Verified(r, head, advanced); verified = Some(v); head = v.verifiedHead; v
         }
       }
-      def complete(v: Verified, r: Retirement, root: Option[RootHandoff]): IO[Complete] = unit {
+      def complete(v: Verified, r: Retirement, root: Option[RootHandoff]): IO[Complete] = atSource(SourceStanding.Retired(r),completeReceipt.isEmpty) { matches =>
         demand(r.verified == v && r.reservation == v.reservation, Refusal.WrongRetirement)
         completeReceipt match {
           case Some(c) => demand(c.verified == v && c.retirement == r && c.handoff == root, Refusal.WrongRetirement); c
           case None =>
             demand(verified.contains(v) && head == v.verifiedHead, Refusal.TargetChanged)
-            demand(pg == SourceStanding.Retired(r), Refusal.WrongRetirement)
+            demand(matches, Refusal.WrongRetirement)
             authorizedRoot(r.reservation.frozen.request)
             demand(r.reservation.placement match {
               case Placement.Store => root.isEmpty

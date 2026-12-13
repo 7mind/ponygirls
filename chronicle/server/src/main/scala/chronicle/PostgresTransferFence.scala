@@ -179,6 +179,31 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
     }
   }
 
+  /** Bracket the independent sealed scan, not its individual read transactions. A heap rewrite
+    * can preserve both the Frozen witness and every table OID while invalidating physical seeks.
+    * Keep the identities from before the scan, then lock and compare through the decision. */
+  def retireSealed(reservation: Reservation, verified: Verified, source: PostgresTransferExport): IO[Retirement] =
+    standing.flatMap {
+      case SourceStanding.Retired(prior) if prior.reservation == reservation && prior.verified == verified => IO.pure(prior)
+      case SourceStanding.Frozen(f) if f == reservation.frozen && matchesVerified(reservation,verified) =>
+        readFrozen(f)(s => new Schema(s.schema).sealFiles(s.connection)).flatMap { before =>
+          source.rederive(this,f).flatMap(manifest => IO(reservation.matches(manifest))) *> decision { (c,schema,state) => state.standing match {
+            case SourceStanding.Retired(prior) if prior.reservation == reservation && prior.verified == verified => prior
+            case SourceStanding.Frozen(now) if now == f && bindings.matches(f.header) =>
+              check(schema.lockTables(c) == state.tables,Refusal.SourceLayout)
+              check(schema.sealFiles(c) == before,Refusal.SourceChanged)
+              check(schema.readState(c) == state,Refusal.SourceChanged)
+              schema.requireReadLedger(c,f.header.sourceLayout)
+              schema.guardedReadTables(c,state.tables)
+              val retired = Retirement(reservation,verified,UUID.randomUUID())
+              schema.write(c,state,state.copy(standing=SourceStanding.Retired(retired)))
+              retired
+            case _ => throw TransferFailure(Refusal.WrongRetirement)
+          }}
+        }
+      case _ => IO.raiseError(TransferFailure(Refusal.WrongRetirement))
+    }
+
   def retire(reservation: Reservation, verified: Verified): IO[Retirement] = decision { (c,schema,state) => state.standing match {
     case SourceStanding.Retired(prior) if prior.reservation == reservation && prior.verified == verified => prior
     case SourceStanding.Frozen(frozen) if frozen == reservation.frozen && matchesVerified(reservation,verified) =>
@@ -495,6 +520,14 @@ private[chronicle] object PostgresTransferFence {
       val content = all.filterNot(r => r.name == Control || r.name == Closed)
       check(all.size == content.size+2 && content.exists(_.name == Ledger),Refusal.SourceLayout)
       content
+    }
+    def sealFiles(c: Connection): List[PostgresTransferOrderSeam.HeapFile] = {
+      val names = Control :: Closed :: tables(c).map(_.name)
+      Sql.exec(c,s"LOCK TABLE ${names.map(n => s"ONLY ${table(n)}").mkString(",")} IN ACCESS SHARE MODE")
+      Sql.rows(c,"""SELECT t.oid::bigint, CASE WHEN t.reltablespace=0 THEN d.dattablespace ELSE t.reltablespace END::bigint,
+        pg_catalog.pg_relation_filenode(t.oid)::bigint FROM pg_catalog.pg_class t
+        JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace JOIN pg_catalog.pg_database d ON d.datname=pg_catalog.current_database()
+        WHERE n.nspname=? AND t.relkind='r' ORDER BY t.oid""",name)(r => PostgresTransferOrderSeam.HeapFile(r.getLong(1),r.getLong(2),r.getLong(3)))
     }
     def lockedSession(c: Connection,tables: List[Table]): ReadSession = new ReadSession(c,name,tables.map(_.name).toSet)
     def lockTables(c: Connection): List[Table] = {
