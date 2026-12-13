@@ -2,10 +2,8 @@ package chronicle.storage.clickhouse
 
 import chronicle.*
 import chronicle.api.*
-import java.time.Instant
 import java.util.UUID
 import ponygirls.clickhouse.{Parameter, SnapshotQuery, SnapshotTable}
-import scala.collection.mutable.ListBuffer
 
 private[clickhouse] object ManifestArchiveClickHouseFieldSql {
   import ChronicleKinds.*
@@ -29,58 +27,10 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
     Needs(withTags, job || uses({ case ArchivePredicate.Status(_) => true; case _ => false }, tree), withTags)
   }
 
-  private val Folded = "chaf_fold"
-  private val ignorable = "chaf_ignorable"
-  private val cased = "chaf_cased"
-  // Derive the Unicode tables from the same JDK and oracle as the Archive. A scalar between A and Σ
-  // lets the final sigma through iff the scalar is cased or case-ignorable. After Σ only a cased,
-  // non-ignorable scalar stops final sigma. RE2 only recognizes our explicit ranges, not properties
-  // from its own Unicode version. lowerUTF8 is neither contextual nor a full lowercase conversion.
-  private lazy val unicode: List[(String, Parameter)] = {
-    def cp(point: Int): String = new String(Character.toChars(point))
-    val from = new StringBuilder
-    val to = new StringBuilder
-    val ignored = Vector.newBuilder[Int]
-    val letters = Vector.newBuilder[Int]
-    for (point <- 1 to Character.MAX_CODE_POINT if Character.isDefined(point) && Character.getType(point) != Character.SURROGATE) {
-      val char = cp(point)
-      val lower = TextFold.fold(char)
-      if (lower != char && point != 0x0130) { from.append(char); to.append(lower) }
-      if (TextFold.fold("AΣ" + char).startsWith("aσ")) letters += point
-      else if (TextFold.fold("A" + char + "Σ").endsWith("ς")) ignored += point
-    }
-    def re(points: Vector[Int]): String = {
-      def hex(n: Int): String = s"\\x{${n.toHexString}}"
-      val ranges = points.zipWithIndex.groupBy((p, i) => p - i).values.toVector.sortBy(_.head._1)
-      ranges.map(r => if (r.size == 1) hex(r.head._1) else s"${hex(r.head._1)}-${hex(r.last._1)}").mkString("[", "", "]")
-    }
-    List("chaf_from" -> from.result(), "chaf_to" -> to.result(), ignorable -> re(ignored.result()), cased -> re(letters.result()))
-      .map((key, value) => key -> Parameter.Text(value))
-  }
-  private val mapping = "translateUTF8(value, {chaf_from:String}, {chaf_to:String})"
-  private val classify = s"arrayMap(ch -> multiIf(match(ch, {$ignorable:String}), 0, match(ch, {$cased:String}), 1, 2), points)"
-  private val sigma = "arrayStringConcat(arrayMap((ch, l, r) -> if(ch = 'Σ' AND l = 1 AND r != 1, 'ς', ch), points, " +
-    "arrayPopBack(arrayFill(x -> x != 0, arrayPushFront(classes, 2))), arrayPopFront(arrayReverseFill(x -> x != 0, arrayPushBack(classes, 2)))))"
-  private val contextual = s"arrayElement(arrayMap(points -> arrayElement(arrayMap(classes -> $sigma, [$classify]), 1), [extractAll(value, '(?s).')]), 1)"
-  private val foldLambda = s"(input -> if(length(input) = lengthUTF8(input), lower(input), " +
-    s"arrayElement(arrayMap(value -> replaceAll($mapping, 'İ', 'i̇'), [if(position(input, 'Σ') = 0, input, " +
-    s"arrayElement(arrayMap(value -> $contextual, [input]), 1))]), 1))) AS $Folded"
-
-  // The head summary keeps canonical Instant.toString, including the signed expanded year and up to
-  // nine fractional digits. Split it without narrowing the year to a ClickHouse Date/DateTime domain.
-  // Days are Gregorian days since 1970-01-01, counted from a March-based year in 400-year cycles.
-  private val timeLambda = {
-    val groups = "extractGroups(value, '^([+-]?[0-9]+)-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})([.]?[0-9]*)Z$')"
-    val seconds = "(era * 146097 + yoe * 365 + intDiv(yoe, 4) - intDiv(yoe, 100) + " +
-      "intDiv(153 * if(m > 2, m - 3, m + 9) + 2, 5) + d - 1 - 719468) * 86400 + hh * 3600 + mm * 60 + ss"
-    val decimal = s"toDecimal128(toString($seconds), 9) + toDecimal128(concat('0.', rightPad(substring(frac, 2), 9, '0')), 9)"
-    def bind(params: String, body: String, values: String): String = s"arrayElement(arrayMap(($params) -> $body, $values), 1)"
-    val era = bind("era", bind("yoe", decimal, "[y - era * 400]"), "[intDiv(y - if(y < 0, 399, 0), 400)]")
-    val year = bind("y", era, "[yy - (m <= 2)]")
-    val parts = bind("yy,m,d,hh,mm,ss,frac", year,
-      (1 to 6).map(i => s"[toInt64OrZero(p[$i])]").mkString(",") + ",[p[7]]")
-    s"(value -> if(empty(value), NULL, ${bind("p", parts, s"[$groups]")})) AS chaf_time"
-  }
+  // Reuse the exact Activity and expression-hint expressions. Their Unicode tables follow
+  // TextFold's JDK Unicode data, and decimal Instant order covers expanded years and nanoseconds.
+  private val Folded = "pg_fold"
+  private val InstantOrder = "instant_order"
 
   private def optional(json: String, key: String): String = s"JSONExtract($json, '$key', 'Nullable(String)')"
   private def text(json: String, key: String): String = s"JSONExtractString($json, '$key')"
@@ -160,12 +110,8 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
     val preflight: SnapshotQuery = query(s"SELECT count() AS n, sum($weight) AS bytes, countIf(NOT valid) AS bad FROM field_input", Nil, Nil)
 
     private class Expression {
-      val args = ListBuffer.empty[(String, Parameter)]
-      def param(value: String): String = {
-        val name = s"field_value_${args.size}"
-        args += name -> Parameter.Text(value)
-        s"{$name:String}"
-      }
+      private val args = new ActivitySelection.Params("field_value")
+      private def param(value: String): String = args.text(value)
       val title = s"$Folded(${text("metadata", "title")})"
       val format = s"$Folded(${text("source", "format")})"
       def foldOptional(key: String): String = {
@@ -173,7 +119,7 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
         s"if(isNull($raw), NULL, $Folded(ifNull($raw, '')))"
       }
       def column(sort: ArchiveSort): String = sort match {
-        case ArchiveSort.LastTimestamp => "chaf_time(last_at)"
+        case ArchiveSort.LastTimestamp => s"$InstantOrder(last_at)"
         case ArchiveSort.MessageCount => "toDecimal128(messages, 9)"
         case ArchiveSort.Title => title
         case ArchiveSort.Owner => s"$Folded(owner)"
@@ -186,7 +132,6 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
         case ArchiveSort.Tags => s"if(empty($tagValues), NULL, $Folded(arrayElement($sortedTags, 1)))"
       }
       private def equal(expr: String, v: String): String = s"ifNull($expr = ${param(TextFold.fold(v))}, 0)"
-      private def time(v: Instant): String = decimal(ArchiveProjection.timestampOrder(v))
       private def decimal(value: String): String = s"toDecimal128(${param(value)}, 9)"
       private def field(value: ArchivePredicate): String = value match {
         case ArchivePredicate.User(v) => s"owner = ${param(v)}"
@@ -201,17 +146,11 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
         case ArchivePredicate.Agent(v) => s"${if (v == AgentKind.Main) "isNull" else "isNotNull"}(${optional("source", "subagentId")})"
         case ArchivePredicate.Status(ArchiveStatus.Unscheduled) => "isNull(job_state)"
         case ArchivePredicate.Status(v) => s"ifNull(job_state = ${param(v.toString)}, 0)"
-        case ArchivePredicate.After(v) => s"ifNull(chaf_time(last_at) >= ${time(v)}, 0)"
-        case ArchivePredicate.Before(v) => s"ifNull(chaf_time(last_at) < ${time(v)}, 0)"
+        case ArchivePredicate.After(v) => s"ifNull($InstantOrder(last_at) >= ${args.instant(v)}, 0)"
+        case ArchivePredicate.Before(v) => s"ifNull($InstantOrder(last_at) < ${args.instant(v)}, 0)"
       }
-      def predicate(tree: ArchiveExpression): String = tree match {
-        case True => "1"
-        case Field(p) => field(p)
-        case Not(v) => s"NOT (${predicate(v)})"
-        case And(a, b) => s"(${predicate(a)}) AND (${predicate(b)})"
-        case Or(a, b) => s"(${predicate(a)}) OR (${predicate(b)})"
-        case Text(_) => throw DomainError("internal", "Archive field statement received a text operand")
-      }
+      def predicate(tree: ArchiveExpression): String = ActivitySelection.expression(tree,
+        _ => throw DomainError("internal", "Archive field statement received a text operand"), field)
       def seek(sort: ArchiveSort, direction: SortDirection, cursor: Option[ArchiveCursor]): String = cursor.fold("1") { p =>
         val tie = s"id > ${param(p.id.toString)}"
         p.last.fold(s"isNull(sort_key) AND $tie") { last =>
@@ -224,8 +163,11 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
         }
       }
       def statement(select: String): SnapshotQuery = {
-        val aliases = Option.when(select.contains(Folded))(foldLambda).toList ++ Option.when(select.contains("chaf_time"))(timeLambda)
-        query(select, args.toList ++ (if (select.contains(Folded)) unicode else Nil), aliases)
+        val fold = select.contains(Folded)
+        val time = select.contains(InstantOrder)
+        val aliases = Option.when(fold)(ActivityFoldSql.definitions).toList ++ Option.when(time)(ActivityTimeSql.definitions)
+        val parameters = args.parameters ++ (if (fold) ActivityFoldSql.parameters else Nil) ++ (if (time) ActivityTimeSql.parameters else Nil)
+        query(select, parameters, aliases)
       }
     }
     def ids(tree: ArchiveExpression, maxBytes: Long): SnapshotQuery = {
