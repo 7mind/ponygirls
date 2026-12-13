@@ -5674,11 +5674,12 @@ Versioned generation tags must equal the own-origin inverse; discrepant historic
 `ManifestMismatch` before reservation. A replaced pin remains a pin. An already-retired pin (including
 flat identity-only history) needs no `Leftover.Rebuilt` or live scope and has no retained payload to copy.
 
-A live flat pin temporarily refuses `UnrepresentableStaging` before reservation. Enable it only once
-ordinary rebuild selection includes flat pins and an imported flat pin is proved to retire through that
-path. A queued flat stage (40) also refuses: the MongoDB stage infers horizon presence and lineage-tag
-mode rather than retaining their independent wire values. Nonempty tag deltas (50) are refused while
-flat stages are unsupported. Refusals identify the kind and manifest range; keep the frozen source.
+A non-retired flat generation is imported only when its source points to it. Its scope uses its own
+revision and exact generated tag set (including an authoritative empty set), not the latest revision or
+its remaining pieces. It has no lineage. The ordinary rebuild can replace it and retire the original pin.
+A flat pin does not import a shared-pieces installation or omission receipt. An unpointed live flat,
+a queued flat stage (40) or nonempty tag deltas (50) still refuse `UnrepresentableStaging` before
+reservation. Refusals identify the kind and manifest range; keep the frozen source.
 
 Import keeps the existing native limits. The publication view measured 10,000 intervals in one lane
 at 1,229,955 BSON bytes and 1,480,750 charged directory bytes, and refused 10,001. It measured 100,000
