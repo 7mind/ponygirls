@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CollectorError, hash, type Diagnostic, type DiscoveryRoot } from './domain.ts';
 import type { Config } from './config.ts';
 import { validYoloProfileName, type CollectionOrigin } from './admission.ts';
+import { AGY_FALLBACK, AGY_FULL, agyConversationName } from './agy.ts';
 
 export interface DiscoveredRoot extends DiscoveryRoot { origin: CollectionOrigin }
 export interface SourceFile { root: DiscoveredRoot; path: string; relativePath: string }
@@ -33,14 +34,15 @@ export function rejectSymlinks(path: string): void {
 export function discoverRoots(config: Config, platform: string): DiscoveredRoot[] {
   if (!config.enabled) return [];
   const roots: DiscoveredRoot[] = config.roots.map(root => ({ ...root, origin: { kind: 'explicit' } }));
-  const add = (id: string, profile: string | null, claude: string, codex: string, pi: string, origin: CollectionOrigin): void => {
+  const add = (id: string, profile: string | null, claude: string, codex: string, pi: string, agyHome: string, origin: CollectionOrigin): void => {
     roots.push({ id, profile, origin, format: 'claude', path: join(claude, 'projects'), layout: 'transcripts' },
       { id, profile, origin, format: 'codex', path: join(codex, 'sessions'), layout: 'transcripts' },
       { id, profile, origin, format: 'codex', path: join(codex, 'archived_sessions'), layout: 'transcripts' },
       { id, profile, origin, format: 'pi', path: join(pi, 'sessions'), layout: 'transcripts' },
       { id, profile, origin, format: 'pi', path: join(pi, 'subagents'), layout: 'pi-subagents' });
+    if (config.discoverAgy) roots.push({ id, profile, origin, format: 'agy', path: join(agyHome, '.gemini/antigravity-cli/brain'), layout: 'transcripts' });
   };
-  if (config.discoverNative) add('native', null, join(config.homeDir, '.claude'), join(config.homeDir, '.codex'), join(config.homeDir, '.pi/agent'), { kind: 'native' });
+  if (config.discoverNative) add('native', null, join(config.homeDir, '.claude'), join(config.homeDir, '.codex'), join(config.homeDir, '.pi/agent'), config.homeDir, { kind: 'native' });
   if (config.discoverYolo) {
     try {
       rejectSymlinks(config.yoloDir);
@@ -57,8 +59,8 @@ export function discoverRoots(config: Config, platform: string): DiscoveredRoot[
         if ((!profile.isDirectory() && !profile.isSymbolicLink()) || config.exclusions.profiles.includes(profile.name)) continue;
         const root = join(config.yoloDir, profile.name);
         const origin: CollectionOrigin = profile.isDirectory() && validYoloProfileName(profile.name) ? { kind: 'named-yolo', name: profile.name } : { kind: 'unknown' };
-        if (platform === 'darwin') add(`yolo:${profile.name}`, profile.name, join(root, 'claude'), join(root, 'codex'), join(root, 'pi'), origin);
-        else add(`yolo:${profile.name}`, profile.name, join(root, 'claude/home'), join(root, 'codex/home'), join(root, 'pi/home/agent'), origin);
+        if (platform === 'darwin') add(`yolo:${profile.name}`, profile.name, join(root, 'claude'), join(root, 'codex'), join(root, 'pi'), join(root, 'agy/home'), origin);
+        else add(`yolo:${profile.name}`, profile.name, join(root, 'claude/home'), join(root, 'codex/home'), join(root, 'pi/home/agent'), join(root, 'agy/home'), origin);
       }
     } catch (error) { if (code(error) !== 'ENOENT') throw error instanceof CollectorError ? error : new CollectorError('profile-discovery-failed'); }
   }
@@ -88,7 +90,18 @@ export function scanRoots(roots: DiscoveredRoot[], config: Config): Scan {
     if (excludedPath(root.path, config.exclusions.paths)) continue;
     try { rejectSymlinks(root.path); }
     catch (error) { diagnostic(root, root.path, code(error) === 'ENOENT' ? 'root-missing' : error instanceof CollectorError ? error.code : 'root-unreadable'); continue; }
+    const visit = (path: string): boolean => {
+      if (++result.visited <= config.maxFiles) return true;
+      diagnostic(root, path, 'scan-entry-limit'); stopped = true; return false;
+    };
+    const addAgyLog = (entry: Dirent, path: string): void => {
+      if (excludedPath(path, config.exclusions.paths)) return;
+      if (entry.isSymbolicLink()) diagnostic(root, path, 'symlink-rejected');
+      else if (!entry.isFile()) diagnostic(root, path, 'not-regular-file');
+      else result.files.push({ root, path, relativePath: relative(root.path, path) });
+    };
     const walk = (directory: string, depth: number): void => {
+      let agyFallback: { entry: Dirent; path: string } | null = null;
       let handle;
       try { handle = opendirSync(directory); }
       catch { diagnostic(root, directory, 'directory-unreadable'); return; }
@@ -97,6 +110,24 @@ export function scanRoots(roots: DiscoveredRoot[], config: Config): Scan {
         if (stopped) return;
         const entry = handle.readSync(); if (entry === null) break;
         const path = join(directory, entry.name);
+        if (root.format === 'agy') {
+          // Match directory entry spelling, not lookups through case-insensitive aliases.
+          if (!visit(path)) return;
+          if (depth === 3) {
+            // A present canonical full log always wins, even if we cannot read it.
+            if (entry.name === AGY_FULL) { addAgyLog(entry, path); return; }
+            if (entry.name === AGY_FALLBACK) agyFallback = { entry, path };
+          } else {
+            const canonical = depth === 0 ? agyConversationName(entry.name) : entry.name === (depth === 1 ? '.system_generated' : 'logs');
+            if (!canonical || excludedPath(path, config.exclusions.paths)) continue;
+            if (entry.isSymbolicLink()) diagnostic(root, path, 'symlink-rejected');
+            else if (entry.isDirectory()) {
+              if (depth >= config.maxDepth) diagnostic(root, path, 'scan-depth-limit');
+              else walk(path, depth + 1);
+            }
+          }
+          continue;
+        }
         if (excludedPath(path, config.exclusions.paths)) continue;
         // Native Pi subagents contain harness worktrees and attachments as well as
         // transcripts. Only enter <root>/sessions/<agent>/<transcript>.jsonl;
@@ -110,7 +141,7 @@ export function scanRoots(roots: DiscoveredRoot[], config: Config): Scan {
           if (depth === 3 && (!entry.name.endsWith('.jsonl') || entry.isDirectory())) continue;
           if (depth > 3) continue;
         }
-        if (++result.visited > config.maxFiles) { diagnostic(root, path, 'scan-entry-limit'); stopped = true; return; }
+        if (!visit(path)) return;
         if (entry.isSymbolicLink()) { diagnostic(root, path, 'symlink-rejected'); continue; }
         if (entry.isDirectory()) {
           if (root.layout !== 'pi-subagents' && ['memory', 'file-history', 'fileHistory', 'config', '.git'].includes(entry.name)) continue;
@@ -121,6 +152,8 @@ export function scanRoots(roots: DiscoveredRoot[], config: Config): Scan {
           if (transcriptPath(root, relativePath)) result.files.push({ root, path, relativePath });
         } else if (entry.name.endsWith('.jsonl')) diagnostic(root, path, 'not-regular-file');
       }
+      // Only a complete listing proves that the preferred log is absent.
+      if (agyFallback !== null) addAgyLog(agyFallback.entry, agyFallback.path);
       } catch { diagnostic(root, directory, 'directory-read-failed'); }
       finally { handle.closeSync(); }
     };

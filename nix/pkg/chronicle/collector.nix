@@ -43,7 +43,7 @@ buildNpmPackage {
     install -Dm644 collector/README.md "$out/share/doc/chronicle-collector/README.md"
   '';
   meta = {
-    description = "Private per-user Claude/Codex/Pi session archive collector";
+    description = "Private per-user agent session archive collector";
     license = lib.licenses.mit;
     mainProgram = "chronicle-collector";
   };

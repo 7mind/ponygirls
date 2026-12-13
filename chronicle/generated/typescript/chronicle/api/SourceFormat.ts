@@ -4,14 +4,16 @@ export enum SourceFormat {
     Claude = "Claude",
     Codex = "Codex",
     Pi = "Pi",
-    Historian = "Historian"
+    Historian = "Historian",
+    AntigravityCli = "AntigravityCli"
 }
 
 export const SourceFormat_values: ReadonlyArray<SourceFormat> = [
     SourceFormat.Claude,
     SourceFormat.Codex,
     SourceFormat.Pi,
-    SourceFormat.Historian
+    SourceFormat.Historian,
+    SourceFormat.AntigravityCli
 ] as const;
 
 export function SourceFormat_parse(s: string): SourceFormat {

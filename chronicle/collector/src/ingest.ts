@@ -18,7 +18,7 @@ export class UploadError extends CollectorError {
   readonly retryable: boolean; readonly conflict: boolean;
   constructor(code: string, retryable: boolean, conflict: boolean) { super(code); this.retryable = retryable; this.conflict = conflict; }
 }
-const FORMATS: Record<Format, SourceFormat> = { pi: SourceFormat.Pi, claude: SourceFormat.Claude, codex: SourceFormat.Codex };
+const FORMATS: Record<Format, SourceFormat> = { pi: SourceFormat.Pi, claude: SourceFormat.Claude, codex: SourceFormat.Codex, agy: SourceFormat.AntigravityCli };
 const PI_RESTORATION_FILE = /^restored-[0-9a-f]{8}-[0-9a-f]{8}\.jsonl$/;
 export function sourceIdentity(namespace: string, rootId: string, format: Format, transcript: Pick<ParsedTranscript, 'producerId' | 'subagentId'>, sourcePath: string): SourceIdentity {
   const filename = basename(sourcePath.replaceAll('\\', '/'));

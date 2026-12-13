@@ -181,8 +181,8 @@ function pass(input: PreflightInput, source: OpenSource, seed: Seed, report: Pas
     const lenient = same ? strict : line.bytes.toString('utf8');
     let value: Json | undefined; try { value = JSON.parse(lenient) as Json; } catch { value = undefined; }
     // Admission evidence and exclusions read the lines as they are, before redaction.
-    if (object(value)) for (const entry of [value, value['payload']]) if (object(entry) && typeof entry['cwd'] === 'string') evidence.record(entry['cwd']);
-    if (exclusionOpen && !excluded && lenient.length > 0) {
+    if (format !== 'agy' && object(value)) for (const entry of [value, value['payload']]) if (object(entry) && typeof entry['cwd'] === 'string') evidence.record(entry['cwd']);
+    if (format !== 'agy' && exclusionOpen && !excluded && lenient.length > 0) {
       if (value === undefined) exclusionOpen = false;
       else if (object(value)) {
         const payload = object(value['payload']) ? value['payload'] : value;
@@ -218,7 +218,8 @@ function pass(input: PreflightInput, source: OpenSource, seed: Seed, report: Pas
   }
   verifyUnchanged(file, source, source.size);
   const fileDigest = fileHash.digest('hex');
-  const result = { size: source.size, stat: source.stat, fileDigest, evidence: evidence.evidence, excluded, partial, pass: report };
+  const admission = format === 'agy' ? { ...evidence.evidence, uncertain: true as const } : evidence.evidence;
+  const result = { size: source.size, stat: source.stat, fileDigest, evidence: admission, excluded, partial, pass: report };
   let error = invalidUtf8 ? 'invalid-utf8' : lineError;
   let identity: TranscriptIdentity | null = null;
   if (error === null && !partial) {

@@ -195,7 +195,7 @@ print_help() {
   cat <<'EOF'
 yolo — LLM tool launcher inside a macOS Seatbelt sandbox.
 
-Usage: yolo-darwin [FLAGS...] <claude|codex|pi|shell|cmd> [args...]
+Usage: yolo-darwin [FLAGS...] <claude|codex|pi|agy|shell|cmd> [args...]
        yolo-darwin --list-profiles
        yolo-darwin --delete-profile NAME [--purge]
        yolo-darwin --copy-sessions AGENT:SRC:DST
@@ -239,7 +239,7 @@ Profile management (no subcommand; runs outside the sandbox):
                          already has are never replaced or removed.
 
 Subcommands:
-  claude | codex | pi    Launch the named coding agent (bypass approvals).
+  claude | codex | pi | agy  Launch the named coding agent (bypass approvals).
   shell                  Interactive shell inside the sandbox.
   cmd <program> [args…]  Run an arbitrary command inside the sandbox.
 
@@ -530,7 +530,7 @@ SUBCMD="$1"; shift
 CMD_ARGS=("$@")
 
 case "$SUBCMD" in
-  claude|codex|pi|shell) ;;
+  claude|codex|pi|agy|shell) ;;
   cmd)
     if [[ ${#CMD_ARGS[@]} -eq 0 ]]; then
       echo "Usage: yolo-darwin [flags...] cmd <program> [args...]" >&2
@@ -539,7 +539,7 @@ case "$SUBCMD" in
     ;;
   *)
     echo "Unknown tool: $SUBCMD" >&2
-    echo "Supported: claude, codex, pi, shell, cmd" >&2
+    echo "Supported: claude, codex, pi, agy, shell, cmd" >&2
     exit 1
     ;;
 esac
@@ -1205,6 +1205,111 @@ compose_credentials() {
   end_credential_section
 }
 
+prepare_agy_home() {
+  AGY_HOME="$HOME"
+  if [[ -n "$PROFILE" ]]; then
+    local managed="${YOLO_AGY_MANAGED_ASSETS:-}" agent_dir asset path
+    agent_dir="$(profile_dir agy)"
+    AGY_HOME="$agent_dir/home"
+    for path in "${agent_dir%/*}" "$agent_dir" "$AGY_HOME" "$AGY_HOME/.gemini" "$AGY_HOME/.gemini/config" "$AGY_HOME/.config" "$AGY_HOME/.config/antigravity"; do
+      if [[ -L "$path" ]]; then
+        echo "Error: agy profile directory is a symlink: $path" >&2
+        return 1
+      fi
+    done
+    (umask 077; mkdir -p "$AGY_HOME/.gemini/config" "$AGY_HOME/.config/antigravity") || return 1
+    for asset in AGENTS.md mcp_config.json skills; do
+      [[ -n "$managed" ]] || break
+      sync_profile_asset "$managed/$asset" "$AGY_HOME/.gemini/config/$asset" || return 1
+    done
+    CLI_PATH_GRANTS+=($'rw\t'"$AGY_HOME")
+  else
+    local gemini="$HOME/.gemini" xdg="$HOME/.config/antigravity"
+    (umask 077; mkdir -p "$gemini/antigravity-cli" "$gemini/config" "$xdg") || return 1
+    CLI_PATH_GRANTS+=($'rw\t'"$gemini/antigravity-cli" $'rw\t'"$gemini/config" $'rw\t'"$xdg")
+    BUILTIN_RO_PATHS+=("$gemini/AGENTS.md" "$gemini/GEMINI.md")
+  fi
+}
+
+# Build agy launch flags: skip tool permission prompts and pass session-only
+# --settings (including canonical $PWD in trustedWorkspaces so the startup
+# workspace trust prompt does not block) without rewriting settings.json.
+build_agy_launch_args() {
+  local agy_pwd base_json configured_json settings_json
+  agy_pwd="$(pwd -P 2>/dev/null || printf '%s' "$PWD")"
+  base_json='{"toolPermission":"always-proceed","allowNonWorkspaceAccess":true,"artifactReviewPolicy":"always-proceed","enableTerminalSandbox":false}'
+  configured_json='{}'
+  if [[ -n "${YOLO_AGY_SETTINGS_JSON:-}" && ( -n "$PROFILE" || -z "${YOLO_MANAGED_CONFIG_HOME:-}" ) ]]; then
+    configured_json="$YOLO_AGY_SETTINGS_JSON"
+  fi
+  if ! settings_json="$("$YOLO_JQ" -cn \
+    --argjson base "$base_json" \
+    --argjson cfg "$configured_json" \
+    --arg pwd "$agy_pwd" '
+    ($base * $cfg)
+    | .trustedWorkspaces = (((.trustedWorkspaces // []) + [$pwd]) | unique)
+  ')"; then
+    echo "Error: invalid YOLO_AGY_SETTINGS_JSON" >&2
+    return 1
+  fi
+
+  AGY_USER_ARGS=()
+  local i=0 argc=$# arg user_val merged_json after_dd=0
+  local argv=("$@")
+  while [[ $i -lt $argc ]]; do
+    arg="${argv[$i]}"
+    if [[ $after_dd -eq 1 ]]; then
+      AGY_USER_ARGS+=("$arg")
+      i=$((i + 1))
+      continue
+    fi
+    if [[ "$arg" == "--" ]]; then
+      after_dd=1
+      AGY_USER_ARGS+=("$arg")
+      i=$((i + 1))
+      continue
+    fi
+    user_val=""
+    if [[ "$arg" == "--settings" && $((i + 1)) -lt $argc ]]; then
+      user_val="${argv[$((i + 1))]}"
+      i=$((i + 2))
+    elif [[ "$arg" == --settings=* ]]; then
+      user_val="${arg#--settings=}"
+      i=$((i + 1))
+    else
+      AGY_USER_ARGS+=("$arg")
+      i=$((i + 1))
+      continue
+    fi
+
+    # agy applies only the last --settings flag; merge a readable JSON object
+    # on top of yolo's defaults so user overrides keep workspace trust intact.
+    if [[ "$user_val" == "{"* ]] && merged_json="$("$YOLO_JQ" -cn \
+      --argjson base "$settings_json" \
+      --argjson user "$user_val" '
+      if ($user | type) == "object" then
+        ($base * $user)
+        | .trustedWorkspaces = (((($base.trustedWorkspaces // []) + ($user.trustedWorkspaces // []))) | unique)
+      else error("not an object") end
+    ' 2>/dev/null)"; then
+      settings_json="$merged_json"
+    elif [[ -f "$user_val" && -r "$user_val" ]] && merged_json="$("$YOLO_JQ" -cn \
+      --argjson base "$settings_json" \
+      --slurpfile user "$user_val" '
+      if ($user | length) == 1 and ($user[0] | type) == "object" then
+        ($base * $user[0])
+        | .trustedWorkspaces = (((($base.trustedWorkspaces // []) + ($user[0].trustedWorkspaces // []))) | unique)
+      else error("not an object") end
+    ' 2>/dev/null)"; then
+      settings_json="$merged_json"
+    else
+      AGY_USER_ARGS+=(--settings "$user_val")
+    fi
+  done
+
+  AGY_LAUNCH_ARGS=(--dangerously-skip-permissions --settings "$settings_json")
+}
+
 yolo_exec_agent() {
   local subcmd="$1"; shift
   compose_credentials
@@ -1221,6 +1326,15 @@ yolo_exec_agent() {
     claude) agent_argv=(claude --permission-mode bypassPermissions --dangerously-skip-permissions --disallowed-tools AskUserQuestion) ;;
     codex)  agent_argv=(codex --dangerously-bypass-approvals-and-sandbox --search "${CODEX_LAUNCH_ARGS[@]}") ;;
     pi)     agent_argv=(pi) ;;
+    agy)
+      build_agy_launch_args "$@" || return 1
+      set -- "${AGY_USER_ARGS[@]}"
+      # Leave HOME real while Seatbelt is constructed, then redirect the
+      # CLI (not the sandbox launcher) and force profile-local Google OAuth.
+      local -a agy_env=("HOME=$AGY_HOME" "XDG_CONFIG_HOME=$AGY_HOME/.config")
+      [[ -z "$PROFILE" ]] || agy_env+=(AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1)
+      agent_argv=(env "${agy_env[@]}" agy "${AGY_LAUNCH_ARGS[@]}")
+      ;;
     shell)  agent_argv=("${SHELL:-/bin/sh}") ;;
     cmd)    agent_argv=() ;;
   esac
@@ -1241,7 +1355,7 @@ yolo_exec_agent() {
 
   local selected_sandbox_hooks_json=""
   case "$subcmd" in
-    claude|codex|pi) selected_sandbox_hooks_json="${YOLO_SANDBOX_HOOKS_JSON:-}" ;;
+    claude|codex|pi|agy) selected_sandbox_hooks_json="${YOLO_SANDBOX_HOOKS_JSON:-}" ;;
     shell) selected_sandbox_hooks_json="${YOLO_SHELL_HOOKS_JSON:-}" ;;
     cmd) selected_sandbox_hooks_json="${YOLO_CMD_HOOKS_JSON:-}" ;;
   esac
@@ -1332,9 +1446,10 @@ yolo_exec_agent() {
   return "$status"
 }
 
+if [[ "$SUBCMD" == agy ]]; then prepare_agy_home || exit 1; fi
 prepare_profile_assets
 case "$SUBCMD" in
-  claude|codex|pi) run_prestart_hooks ;;
+  claude|codex|pi|agy) run_prestart_hooks ;;
 esac
 
 case "$SUBCMD" in
@@ -1351,6 +1466,10 @@ case "$SUBCMD" in
 
   pi)
     yolo_exec_agent pi "${CMD_ARGS[@]}"
+    ;;
+
+  agy)
+    yolo_exec_agent agy "${CMD_ARGS[@]}"
     ;;
 
   shell)

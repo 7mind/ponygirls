@@ -379,7 +379,7 @@ let
         description = "Shell command to run.";
       };
       targets = lib.mkOption {
-        type = lib.types.listOf (lib.types.enum [ "claude" "codex" "pi" "shell" "cmd" "*" ]);
+        type = lib.types.listOf (lib.types.enum [ "claude" "codex" "pi" "agy" "shell" "cmd" "*" ]);
         default = [ "*" ];
         example = [ "claude" "codex" ];
         description = "Subcommands this hook applies to; '*' matches all subcommands in the hook's phase.";
@@ -419,6 +419,12 @@ let
 
   managedConfigHome = if cfg.yolo.configureDefaultProfile then null
     else "${config.home.homeDirectory}/.config/yolo-managed-config";
+  agyManagedAssets = cfg.agy.profileAssets or null;
+  agySettingsJson =
+    if (cfg.agy.enable or false) && (cfg.agy.cliSettings or { }) != { } then
+      builtins.toJSON cfg.agy.cliSettings
+    else
+      "";
 
   # --- Per-profile configuration ---------------------------------------------
   # A declared profile's complete settings: the profile-wide ones with the
@@ -462,7 +468,7 @@ let
   ));
 
   yoloPkg = pkgs.callPackage ../pkg/yolo/default.nix {
-    inherit managedConfigHome;
+    inherit managedConfigHome agyManagedAssets agySettingsJson;
     podmanSocketPath = cfg.podman.socketPath;
     podmanSocketUri = cfg.podman.socketUri;
     vmStateDirectory = if cfg.yolo.vm.enable then cfg.yolo.vm.stateDirectory else null;
@@ -503,7 +509,7 @@ in
       type = lib.types.bool;
       default = true;
       description = ''
-        Whether to manage the native default Claude Code, Codex and Pi
+        Whether to manage the native default Claude Code, Codex, Pi and enabled Antigravity CLI
         configuration files. When false, generated files are installed under
         {file}`~/.config/yolo-managed-config` instead, for named yolo profiles
         only. Bare harnesses and the default yolo profile retain their native,
@@ -655,7 +661,7 @@ in
         into a single `buildEnv` whose `bin` directory is prepended to the
         sandboxed command's `PATH` (the closure is already reachable through
         `/nix/store`, so no extra filesystem rule is needed). Applies to every
-        `yolo` subcommand (claude/codex/pi/shell/cmd).
+        `yolo` subcommand (claude/codex/pi/agy/shell/cmd).
       '';
     };
 
@@ -901,7 +907,7 @@ in
         bootstrap hook, and prompt contribution. When set, codegraph is added
         to the sandbox package set (its CLI / `init -i` work inside the sandbox),
         the per-project index bootstrap is registered as a `codegraph`-tagged
-        sandbox pre-start hook for Claude and Codex, and a `codegraph`-tagged
+        sandbox pre-start hook for Claude, Codex, and Antigravity CLI, and a `codegraph`-tagged
         usage note is added to {option}`smind.hm.dev.llm.yolo.promptExtensions`.
         Pi instead prepares its index asynchronously through its extension,
         independently enabled by the codegraph MCP server in Pi's registry.
@@ -917,7 +923,7 @@ in
       default = [ ];
       description = ''
         Commands run ON THE HOST (in the launch directory) before the sandbox
-        starts, for agent subcommands only (claude/codex/pi; shell/cmd skip
+        starts, for agent subcommands only (claude/codex/pi/agy; shell/cmd skip
         them), each via `bash -c`. Run in declaration order, best-effort (a
         failure warns but does not abort). A hook is skipped if any of its
         `tags` is in the runtime `yolo --disable=<tag>` set or its `targets`
@@ -932,7 +938,7 @@ in
       default = [ ];
       description = ''
         Commands run INSIDE the sandbox before the command, for agent
-        subcommands only (claude/codex/pi). The surviving (non-`--disable`'d)
+        subcommands only (claude/codex/pi/agy). The surviving (non-`--disable`'d)
         hooks are composed into one script that the in-sandbox entrypoint
         SOURCES — after loading secret session variables and before exec'ing the
         agent — so a hook runs in that shell and any environment it exports is
@@ -942,7 +948,7 @@ in
         or its `targets` excludes the selected subcommand. `targets` defaults
         to `[ "*" ]` and only filters within this phase.
         List-merges across modules: the per-project codegraph index bootstrap is
-        contributed here for Claude/Codex (tag "codegraph") when
+        contributed here for Claude/Codex/Antigravity CLI (tag "codegraph") when
         {option}`smind.hm.dev.llm.yolo.codegraph` is non-null.
       '';
     };
@@ -1084,7 +1090,7 @@ in
       smind.hm.dev.llm.yolo.hooks.pre-start.sandbox = lib.mkBefore [
         {
           tags = [ "codegraph" ];
-          targets = [ "claude" "codex" ];
+          targets = [ "claude" "codex" "agy" ];
           command = ''
             ${pkgs.bash}/bin/bash ${../pkg/yolo/codegraph-bootstrap.sh} \
               ${cfg.yolo.codegraph}/bin/codegraph ${pkgs.jq}/bin/jq ${pkgs.git}/bin/git
@@ -1105,7 +1111,7 @@ in
     (lib.mkIf (cfg.enable && isDarwin) {
       home.packages = [
         (pkgs.callPackage ../pkg/yolo-darwin/default.nix {
-          inherit managedConfigHome;
+          inherit managedConfigHome agyManagedAssets agySettingsJson;
           claude-code-sandbox = inputs.claude-code-sandbox.packages.${system}.default;
           podmanSocketPath = cfg.podman.socketPath;
           podmanSocketUri = cfg.podman.socketUri;

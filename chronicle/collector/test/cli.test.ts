@@ -26,7 +26,7 @@ function invoke(home: string, configHome: string | undefined, argv: string[], cw
   return spawnSync(process.execPath, [cli, ...argv], { encoding: 'utf8', env, cwd });
 }
 
-const HELP = `chronicle-collector — uploads local Claude, Codex and Pi session histories to Chronicle
+const HELP = `chronicle-collector — uploads local agent session histories to Chronicle
 
 Usage: chronicle-collector [--config PATH] [COMMAND] [--json]
 
