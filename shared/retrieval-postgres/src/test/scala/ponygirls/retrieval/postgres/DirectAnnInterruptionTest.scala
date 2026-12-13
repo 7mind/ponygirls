@@ -102,7 +102,8 @@ class DirectAnnInterruptionTest extends munit.FunSuite {
     "NOT NULL" -> "cancel",
     "foreign key" -> "cancel",
     "reverse index" -> "terminate")) {
-    test(s"$disrupt conversion inside $phase rolls back graph retirement, lexical CHECK and physical rows") {
+    val point=if(phase=="fill") "during fill" else s"after $phase work, before commit"
+    test(s"$disrupt conversion $point rolls back graph retirement, lexical CHECK and physical rows") {
       withLexicalBacklog { s =>
         val prior=snapshot(s); val original=s.tx(wires)
         lexicalEnforced(s)

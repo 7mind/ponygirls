@@ -178,6 +178,54 @@ object DirectAnnUpgradeMeasurement {
     }
   }
 
+  // The actual build at this scale exposes progress. Never count a cancellation of a later statement;
+  // the durable runner also checks this backend's error/statement pair in the PostgreSQL log.
+  private[postgres] def interruptIndex(c: Connection,watcher: Connection): Unit = {
+    val graphState=s"""SELECT i.indexrelid,pg_get_indexdef(i.indexrelid),i.indisvalid,i.indisready,i.indislive
+      FROM pg_index i WHERE i.indrelid='$table'::regclass ORDER BY 1"""
+    def fingerprint(relation: String,fields: String)=one(c,s"""SELECT count(*),encode(sha256(convert_to(
+      coalesce(string_agg(row_digest,'' ORDER BY namespace,id),''),'UTF8')),'hex') FROM (
+        SELECT namespace,id,encode(sha256(convert_to($fields,'UTF8')),'hex') AS row_digest FROM $relation t
+      ) input""")(r => r.getLong(1) -> r.getString(2)).get
+    def snapshot() = {
+      val chunks=fingerprint(table,"(to_jsonb(t)-'embedding')::text || encode(vector_send(embedding),'hex')")
+      val pins=fingerprint("pony_retrieval_sources","to_jsonb(t)::text")
+      val versions=rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2))
+      val indexes=rows(c,graphState)(r => (1 to 5).map(r.getString).toList)
+      val check=rows(c,s"""SELECT oid,pg_get_constraintdef(oid),conenforced,convalidated FROM pg_constraint
+        WHERE conrelid='$table'::regclass ORDER BY oid""")(r => (1 to 4).map(r.getString).toList)
+      (chunks,pins,versions,indexes,check,one(c,s"SELECT count(*) FROM ${ManifestAnn.Entries}")(_.getLong(1)).get)
+    }
+    require(one(c,"SHOW statement_timeout")(_.getString(1)).contains("30s"))
+    val pid=one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
+    val prior=snapshot(); require(prior._1._1>0 && prior._4.exists(_(1).contains(graph))); c.commit()
+    val reverse=conversionStatements.map(_.trim).find(_.startsWith("CREATE INDEX pony_retrieval_direct_ann_refs")).get
+    val finished=new AtomicBoolean(false)
+    val watch=new java.util.concurrent.FutureTask[Option[(String,Long,Long,Boolean)]](() => {
+      def poll()=one(watcher,s"""SELECT p.phase,p.blocks_done,p.tuples_done,pg_cancel_backend(p.pid)
+        FROM pg_stat_progress_create_index p JOIN pg_stat_activity a ON a.pid=p.pid
+        WHERE p.pid=? AND p.relid='$table'::regclass AND a.state='active'
+          AND regexp_replace(a.query,'(^[[:space:]]+|[[:space:]]+$$)','','g')=?
+          AND (p.blocks_done>0 OR p.tuples_done>0)""",pid,reverse)(r => (r.getString(1),r.getLong(2),r.getLong(3),r.getBoolean(4)))
+      var observed=poll()
+      while(observed.isEmpty && !finished.get()) { Thread.sleep(1); observed=poll() }
+      observed
+    })
+    val thread=new Thread(watch,"direct-reverse-index-progress"); thread.setDaemon(true); thread.start()
+    println(s"interrupt-index pid=$pid load-start=$load")
+    var failure: Option[String]=None
+    try DirectAnnMigration(c)
+    catch { case e: SQLException => failure=Some(e.getSQLState) }
+    finally { finished.set(true); c.rollback() }
+    val (phase,blocks,tuples,sent)=watch.get(10,java.util.concurrent.TimeUnit.SECONDS).getOrElse(
+      throw new IllegalStateException("reverse-index build progress not observed"))
+    println(s"interrupt-index pid=$pid phase=$phase blocks=$blocks tuples=$tuples sent=$sent state=$failure")
+    require(sent && failure.contains("57014"))
+    require(snapshot()==prior,"index interruption changed the predecessor")
+    c.rollback()
+    println(s"interrupt-index predecessor unchanged load-end=$load")
+  }
+
   def main(args: Array[String]): Unit = {
     val (cell,ops)=args.toList match {
       case "at"::url::role::rest =>
@@ -202,8 +250,14 @@ object DirectAnnUpgradeMeasurement {
             case _ => throw new IllegalArgumentException("expected as-planted, fresh, or entries-only")
           }
           updatePlan(c,cell,Path.of(dir),analyze)
+        case "interrupt-index"::dir::Nil =>
+          Using.resource(cell.open())(watcher => interruptIndex(c,watcher))
+          measure(c,cell,cancel=false,Path.of(dir))
+          require(one(c,"SELECT digest FROM pony_retrieval_migrations WHERE version=?",DirectAnnMigration.step._1)(_.getString(1))
+            .contains(RetrievalChecks.hash(DirectAnnMigration.step._2)),"re-entry did not commit")
+          c.rollback()
         case op::dir::Nil if Set("cancel","measure")(op) => measure(c,cell,op=="cancel",Path.of(dir))
-        case _ => throw new IllegalArgumentException("[at URL ROLE] plant|plant-no-graph ROWS GROUP; plan ROWS GROUP; update-plan as-planted|fresh|entries-only OWNED_PGSQL_TMP; bounded plant|plant-no-graph ROWS GROUP OWNED_PGSQL_TMP; cancel|measure OWNED_PGSQL_TMP")
+        case _ => throw new IllegalArgumentException("[at URL ROLE] plant|plant-no-graph ROWS GROUP; plan ROWS GROUP; update-plan as-planted|fresh|entries-only OWNED_PGSQL_TMP; interrupt-index OWNED_PGSQL_TMP; bounded plant|plant-no-graph ROWS GROUP OWNED_PGSQL_TMP; cancel|measure OWNED_PGSQL_TMP")
       }
     }
   }
