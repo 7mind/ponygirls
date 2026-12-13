@@ -38,6 +38,25 @@ private abstract class MemoryHeldWalkCases(backend: PiecesPreparationContract.Ba
       } finally peer.foreach(UploadHooks.outcome(_))
     }
   }
+  test("each ordinary fill borrow still yields if contention begins after the owner lookup") {
+    fixture { f =>
+      val (id,_)=publish(f,2); val archive=f.archive.asInstanceOf[MemoryArchive]
+      val ordinary=storage.memory.WalkBorrowFixture(archive,id,PiecesPreparationContract.Owner)
+      val g=f.archive.session(PiecesPreparationContract.Owner,id).view.generationId.get
+      val k=PiecesPreparationJournal.Key(id,g)
+      val calls=List[() => Unit](() => ordinary.read(_ => ()),() => ordinary.unit(_ => ()),() => ordinary.finish(_ => ()),() => { ordinary.observe(k,0); () })
+      calls.foreach { call =>
+        var peer=Option.empty[java.util.concurrent.Future[Option[StorageFailureClass]]]
+        try archive.locked {
+          val (thread,task)=UploadHooks.started("contended-held-ordinary-borrow") {
+            try { call(); None } catch { case e: StorageFailure => Some(e.failureClass) }
+          }; peer=Some(task)
+          assert(UploadHooks.await(task.isDone || archive.waitingForLock(thread))); assert(task.isDone)
+          assertEquals(UploadHooks.outcome(task),Some(StorageFailureClass.ConflictWithWriter))
+        } finally peer.foreach(UploadHooks.outcome(_))
+      }
+    }
+  }
   def dropPosting(a: SessionArchive,id: java.util.UUID): Unit = {
     val archive=a.asInstanceOf[MemoryArchive]; archive.locked {
       val published=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(archive).asInstanceOf[MemoryPublications]
@@ -50,5 +69,13 @@ private abstract class MemoryHeldWalkCases(backend: PiecesPreparationContract.Ba
       val published=classOf[MemoryArchive].getDeclaredMethod("published").invoke(archive).asInstanceOf[scala.collection.mutable.Map[java.util.UUID,?]]
       assert(published.remove(id).isDefined)
     }
+  }
+}
+
+package storage.memory {
+  /** The very lane selected after the walk's materialized owner lookup. Each operation
+    * must still try admission anew rather than inheriting the lookup's (now released) lock. */
+  private[chronicle] object WalkBorrowFixture {
+    def apply(a: MemoryArchive,id: UUID,owner: String): PiecesFill.Lane=new MemoryPiecesFill(a,id,owner)
   }
 }
