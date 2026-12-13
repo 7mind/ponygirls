@@ -64,9 +64,6 @@ private[clickhouse] object ClickHouseTransferArchiveImportRead {
       out.result()
     }
 
-    // Until the upload owner is installed, an otherwise unexplained upload or intent must not disappear.
-    audit(view, ChronicleKinds.Upload, Logical.TerminalUpload, 0)
-    audit(view, ChronicleKinds.Intent, Logical.TerminalUpload, 0)
     val revision = census(ChronicleKinds.Rev, Logical.Revision, MaxRevisions, Uuid, IntKey) { (p, a) =>
       revisions(view, p, a, cap, MaxFiles, mappings.get)
     }(_._1, _._2.foreach(left.revision)).flatMap(_._2)

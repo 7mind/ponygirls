@@ -232,18 +232,18 @@ private[clickhouse] object ClickHouseTransferArchiveImportPlan {
     check(k, keys.forall(r => r.index >= 0 && r.index < row.recordEnd), Refusal.InvalidDensity)
   }
 
-  def receipt(in: Input, row: Record.IngestReceipt, src: Record.Source): (Json, IngestReceipt, Plan) = {
+  def receipt(in: Input, row: Record.IngestReceipt, src: Record.Source, committed: Vector[CommittedUpload]): (Json, IngestReceipt, Plan) = {
     val k = key(row)
     val value = body(in, row, ValueField.Result, row.result, limits.envelopeBytes)
     val result = checked(k, Refusal.InvalidRecord)(Wire.decode(IngestReceipt.codecJson, value))
     check(k, row.owner == src.owner && row.sourceKey == src.sourceKey && result.sessionId == src.session && (src.tombstone || result.revision <= src.revision), Refusal.MissingLink)
-    (value, result, hold(Vector(receiptRow(row, src.session, value, Vector.empty, limits.envelopeBytes))))
+    (value, result, hold(Vector(receiptRow(row, src.session, value, committed, limits.envelopeBytes))))
   }
   def tombstone(in: Input, src: Record.Source): (ClickHouseTransferSources.Receipts, Plan) = {
     val proof = ClickHouseTransferSources.receipts(src, limits)
     in.group(Logical.IngestReceipt, Vector(Part.Text(src.owner), Part.Text(src.sourceKey))).foreach { line =>
       val r = line.asInstanceOf[Record.IngestReceipt]
-      val (value, _, _) = receipt(in, r, src)
+      val (value, _, _) = receipt(in, r, src, Vector.empty)
       proof.add(r, value, Vector.empty)
     }
     proof -> hold(ClickHouseTransferSources.tombstoneRows(src, proof))

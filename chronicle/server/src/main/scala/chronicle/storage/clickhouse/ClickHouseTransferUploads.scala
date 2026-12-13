@@ -96,7 +96,9 @@ private[clickhouse] object ClickHouseTransferUploads {
   }
   private def byId(view: ReadView, id: UUID, at: Key): StoredUpload = {
     val loaded = row(view, Upload, Upload.key(id), at, check.MaxRenderBytes).getOrElse(check.refuse(at, Refusal.MissingLink))
-    check.checked(at, Refusal.InvalidRecord)(attempt(loaded, view.stamp))
+    val a = check.checked(at, Refusal.InvalidRecord)(attempt(loaded, view.stamp))
+    if (a.history.nonEmpty) check.need(ClickHouseUploadRows.attemptRow(a) == loaded, at)
+    a
   }
 
   // A cut's only wide member is its one file path, already bounded by the matching declaration. The remainder
@@ -106,8 +108,8 @@ private[clickhouse] object ClickHouseTransferUploads {
   private val CutFields = Vector("epoch", "messages", "records", "messageBytes", "fragments", "files", "chain", "rawState", "messageTime")
   private val CutProjection = CutFields.map(n => s"ifNull(nullIf(JSONExtractRaw(body, '$n'), ''), 'null')")
     .mkString("concat('[', arrayStringConcat([", ", ", "], ','), ']')")
-  private def cut(view: ReadView, a: StoredUpload, rev: Int, key: Key): Option[check.Cut] = if (rev <= 0) None else {
-    val wanted = Rev.key(a.source, rev)
+  private def cut(view: ReadView, session: UUID, owner: String, source: String, rev: Int, key: Key): Option[check.Cut] = if (rev <= 0) None else {
+    val wanted = Rev.key(session, rev)
     val tables = List(SnapshotTable("upload_cut", Rev.name, wanted))
     val parameters = List("wanted" -> Parameter.Text(wanted))
     val from = "FROM upload_cut WHERE key = {wanted:String}"
@@ -139,7 +141,7 @@ private[clickhouse] object ClickHouseTransferUploads {
         val length = file.whole(Rev, "bytes")
         val proof = M.Prefix(cut.number(Rev, "messages"), cut.number(Rev, "records"), length, cut.whole(Rev, "messageBytes"), cut.whole(Rev, "fragments"),
           Content.unhex(cut.text(Rev, "rawState")).toVector, Digest(Content.unhex(cut.text(Rev, "chain")).toVector), cut.maybeText(Rev, "messageTime").map(Instant.parse))
-        check.Cut(a.owner, a.key, RevisionId(a.source, rev), cut.id(Rev, "epoch"), file.text(Rev, "path"), file.text(Rev, "sha256"), proof)
+        check.Cut(owner, source, RevisionId(session, rev), cut.id(Rev, "epoch"), file.text(Rev, "path"), file.text(Rev, "sha256"), proof)
       }
     }
   }
@@ -160,10 +162,9 @@ private[clickhouse] object ClickHouseTransferUploads {
     check.need(a.cleaned, at, Refusal.UnrepresentableStaging)
     val f = a.frontier
     check.need(f.parts <= check.MaxMarkers, at, Refusal.Limit)
-    val name = intentKey(a)
-    check.need(view.get(Intent.name, name).exists(r => check.checked(at, Refusal.InvalidRecord)(binding(r)) == intended(a)), at, Refusal.MissingLink)
-    val related = a.declaration.base.flatMap(_ => cut(view, a, a.declaration.expectedRevision, at))
-    val revision = a.receipt.flatMap(r => cut(view, a, r.revision, at))
+    checkIntent(view, a, at)
+    val related = a.declaration.base.flatMap(_ => cut(view, a.source, a.owner, a.key, a.declaration.expectedRevision, at))
+    val revision = a.receipt.flatMap(r => cut(view, a.source, a.owner, a.key, r.revision, at))
     if (related.nonEmpty || revision.nonEmpty || a.receipt.nonEmpty) check.need(mapped(view, a), at, Refusal.MissingLink)
     val baseMessages = check.checked(at, Refusal.InvalidRecord)(Math.subtractExact(f.messageEnd, f.messages))
     val baseRaw = check.checked(at, Refusal.InvalidRecord)(Math.subtractExact(f.rawEnd, f.rawBytes))
@@ -195,7 +196,7 @@ private[clickhouse] object ClickHouseTransferUploads {
       wireValue(values.declaration), Uploads.declarationDigest(a.declaration), base, end, a.parts, a.maxRecordIndex,
       terminal, values.receipt.map(wireValue), a.failure, check.instant(a.expiresMicros), check.instant(a.endedMicros.getOrElse(check.refuse(at, Refusal.InvalidRecord))))
     val receipt = a.receipt.map { expected =>
-      check.need(ClickHouseUploadRows.latest(view, a.owner, a.key, a.requestId).contains(intended(a)), at, Refusal.MissingLink)
+      check.need(ClickHouseTransferArchiveProducts.boundIntent(view, at, a.owner, a.key, a.requestId).contains(intended(a)), at, Refusal.MissingLink)
       val fetched = row(view, Receipt, Receipt.key(a.source, a.requestId), at, check.MaxRenderBytes).getOrElse(check.refuse(at, Refusal.MissingLink))
       val (digest, result) = check.checked(at, Refusal.InvalidRecord)(ReceiptRow.value(fetched))
       check.need(digest == receiptDigest(record.declarationDigest) && result == expected, at, Refusal.MissingLink)
@@ -214,7 +215,39 @@ private[clickhouse] object ClickHouseTransferUploads {
   }
   private def marker(view: ReadView, at: Key, a: StoredUpload): Record.UploadPart = {
     val loaded = row(view, Markers, native(at), at, ClickHouseUploadRows.PartRowBytes).getOrElse(check.refuse(at, Refusal.MissingLink))
-    marker(at, a, check.checked(at, Refusal.InvalidRecord)(part(loaded)))
+    marker(at, a, check.checked(at, Refusal.InvalidRecord)(
+      if (a.history.nonEmpty) ClickHouseUploadRows.protectedPart(loaded) else part(loaded)))
+  }
+
+  private def checkIntent(view: ReadView, a: StoredUpload, at: Key): Unit = {
+    val held = row(view, Intent, intentKey(a), at, check.MaxRenderBytes).getOrElse(check.refuse(at, Refusal.MissingLink))
+    val expected = intended(a)
+    check.need(check.checked(at, Refusal.InvalidRecord)(binding(held)) == expected, at, Refusal.MissingLink)
+    if (a.history.nonEmpty) check.need(held == ClickHouseUploadRows.intentRow(a, expected.digest), at)
+  }
+
+  def installedDependencies(view: ReadView, r: Record.TerminalUpload, v: check.Values): check.Dependencies = {
+    val at = key(r)
+    val open = check.declaration(r, v.declaration)
+    val result = v.receipt.map(check.result(r, _))
+    def revision(n: Int): Option[check.Cut] = {
+      check.need(view.get(Source.name, SourceRow.key(r.owner, r.sourceKey)).exists(SourceRow.source(_) == r.session), at, Refusal.MissingLink)
+      val observed = cut(view, r.session, r.owner, r.sourceKey, n, at)
+      val tombstone = view.get(Tombstone.name, Tombstone.key(r.session))
+      check.need(n > 0 && (observed.isDefined != tombstone.isDefined) && tombstone.forall(_.body == r.owner), at, Refusal.MissingLink)
+      observed
+    }
+    val ingest = result.map { expected =>
+      val receipt = row(view, Receipt, Receipt.key(r.session, r.request), at, check.MaxRenderBytes).getOrElse(check.refuse(at, Refusal.MissingLink))
+      check.need(receipt == ReceiptRow.row(receiptDigest(r.declarationDigest), expected), at, Refusal.MissingLink)
+      check.ReceiptBinding(r.owner, r.sourceKey, r.request, r.declarationDigest, expected)
+    }
+    check.Dependencies(open.base.flatMap(_ => revision(open.expectedRevision)), result.flatMap(a => revision(a.revision)), ingest)
+  }
+
+  def installedMarker(view: ReadView, p: Record.UploadPart): Row = {
+    val a = byId(view, p.upload, key(p))
+    ClickHouseUploadRows.terminalPartRow(a, p)
   }
 
   def page(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): Page = {
@@ -289,17 +322,36 @@ private[clickhouse] object ClickHouseTransferUploads {
   }
 
   /** A reverse sweep is necessary even at an empty kind's EOF: a rogue marker or intent has no parent page. */
-  def checkProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
+  def checkProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] =
+    audit(view, at, after, bounds, None)
+
+  def checkImportedProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, maximum: Int): Option[Bytes] =
+    audit(view, at, after, bounds, Some(maximum))
+
+  private def audit(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, maximum: Option[Int]): Option[Bytes] = {
     fixed(view, at)
     val (index, previous) = resume(at, after)
     if (after.isEmpty) {
       checkPrivateBindings(view, MaxLocatorVersions)
       val uploads = census(view, Upload, Logical.TerminalUpload, "")
       val intents = census(view, Intent, Logical.TerminalUpload, "")
-      census(view, Markers, Logical.UploadPart, "/[0-9]{10}")
+      val markers = census(view, Markers, Logical.UploadPart, "/[0-9]{10}")
       // Every header must point to a distinct exact intent: its UUID is stored in that intent. Equal cardinality
       // then proves reverse coverage, including extra intents with alien prefixes and empty terminal histories.
       if (intents != uploads) throw TransferFailure(if (intents > uploads) Refusal.Duplicate else Refusal.MissingLink, Some(Logical.TerminalUpload))
+      if (uploads == 0L && markers == 0L) return None
+      maximum.foreach { limit =>
+        if (uploads > limit) throw TransferFailure(Refusal.Limit, Some(Logical.TerminalUpload))
+        if (markers > limit.toLong * check.MaxMarkers) throw TransferFailure(Refusal.Limit, Some(Logical.UploadPart))
+        val headers = locators(view, Logical.TerminalUpload, None, limit + 1)
+        if (headers.size.toLong != uploads) throw TransferFailure(Refusal.InvalidDensity, Some(Logical.TerminalUpload))
+        ClickHouseTransferUploadsImportProof.ordered(headers.map { raw =>
+          val k = logical(Logical.TerminalUpload, raw)
+          val a = byId(view, k.parts.head.asInstanceOf[Component.Id].value, k)
+          check.need(a.history.nonEmpty, k)
+          check.IntentProof(a.owner, a.key, a.requestId, a.serial, a.id, intended(a).digest, a.phase == UploadPhase.Committed)
+        })
+      }
     }
     def scan(index: Int, previous: Option[String]): Option[Bytes] = if (index == Reverse.size) None else {
       val kind = Reverse(index)
@@ -314,7 +366,8 @@ private[clickhouse] object ClickHouseTransferUploads {
           val parent = header(view, a)
           val first = forPart(id, 0)
           val parts = check.checked(first, Refusal.InvalidDensity)(ClickHouseUploadRows.partsOf(view, a))
-          check.markers(parent, parts.map(p => marker(forPart(id, p.ordinal), a, p)))
+          val observed = parts.map(p => marker(forPart(id, p.ordinal), a, p))
+          if (a.history.isEmpty) check.markers(parent, observed) else check.survivingMarkers(parent, observed)
         }
       }
       keys.lastOption match {

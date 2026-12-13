@@ -44,11 +44,6 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
   def certify(manifest: SealedManifest, view: ExportView, config: EngineConfig, bounds: Bounds): IO[Certified] = IO.defer {
     val storage = StorageLimits.of(config)
     admitMeasuredManifest(manifest)
-    Vector(Logical.TerminalUpload, Logical.UploadPart).foreach { kind =>
-      manifest.kinds(kind.ordinal).ranges.headOption.foreach { r =>
-        throw chronicle.storage.transfer.TransferFailure(Refusal.InvalidRecord, Some(kind), Some(r.range))
-      }
-    }
     val census = ClickHouseTransferSources.startCensus(manifest.header.placement, limits, storage.answerBytes)
     val population = new FrozenPopulation(measuredPopulation)
     val rows = mutable.LinkedHashMap.empty[Key, Record]
@@ -111,13 +106,17 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
         }
       }
     }
-    view.requireUnchanged *> all *> published *> scan(Logical.User) {
+    val uploadCensus = ClickHouseTransferUploadsImportProof.frozen(view, manifest, bounds).map { uploads =>
+      ClickHouseTransferUploadsImportProof.census(uploads, view.witness.snapshot, bounds)
+    }
+    val readArchive = all *> published *> scan(Logical.User) {
       case r: Record.User => census.owner(r.id)
       case row => refuse(key(row), Refusal.InvalidRecord)
     } *> scan(Logical.ValueBlock) {
       case b: Record.ValueBlock if kinds(b.parent.kind) => retain(b)
       case _ => ()
-    } *> view.requireUnchanged *> IO {
+    }
+    (view.requireUnchanged *> uploadCensus <* readArchive <* view.requireUnchanged).map { uploadProof =>
       val byGroup = rows.valuesIterator.filter(r => kinds(r.kind)).flatMap { r =>
         groups(bounds).get(r.kind).map(rule => key(r).copy(parts = key(r).parts.take(rule.prefixParts)) -> r)
       }.toVector.groupMap(_._1)(_._2)
@@ -147,7 +146,10 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
             cost(k) = Zero.copy(continuationBytes = utf8(ClickHouseTransferStage.keyToken(k, view.witness.snapshot)).size)
           case r: Record.IngestReceipt =>
             val src = census.source(r.owner, r.sourceKey).getOrElse(refuse(k, Refusal.MissingLink))
-            cost(k) = receipt(input, r, src)._3.cost(k, storage, additionalConsumed = 0)
+            val retained = uploadProof.frameBytes + Vector(r, src).iterator.map(
+              ClickHouseTransferUploadsImportProof.frameBytes(_, view.witness.snapshot)).sum
+            check(k, retained <= bounds.bytes, Refusal.Limit)
+            cost(k) = receipt(input, r, src, uploadProof.forReceipt(k))._3.cost(k, storage, additionalConsumed = 0)
           case _ => ()
         }
       }
@@ -224,7 +226,8 @@ private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeI
       case r: Record.IngestReceipt =>
         val result = body(in, r, ValueField.Result, r.result, ClickHouseTransferArchiveImportPlan.limits.envelopeBytes)
         val answer = checked(k, Refusal.InvalidRecord)(chronicle.Wire.decode(chronicle.api.IngestReceipt.codecJson, result))
-        receipt(in, r, source(in, answer.sessionId))
+        val uploads = ClickHouseTransferUploadsImportProof.staged(stage)
+        receipt(in, r, source(in, answer.sessionId), uploads.forReceipt(k))
       case _ => ()
     }
     None
@@ -261,7 +264,8 @@ private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeI
       case r: Record.IngestReceipt =>
         val id = unit.get(ChronicleKinds.Source.name, SourceRow.key(r.owner, r.sourceKey)).map(SourceRow.source).getOrElse(refuse(k, Refusal.MissingLink))
         val value = body(in, r, ValueField.Result, r.result, headers.envelopeBytes)
-        Plan(Vector.empty, _ => Vector(receiptRow(r, id, value, Vector.empty, headers.envelopeBytes)))
+        val uploads = ClickHouseTransferUploadsImportProof.staged(stage)
+        Plan(Vector.empty, _ => Vector(receiptRow(r, id, value, uploads.forReceipt(k), headers.envelopeBytes)))
       case _ => empty
     }
     Promotion(plan.inserts, (write, ack) => plan.control(ack).foreach(write.put), None, Vector.empty)
