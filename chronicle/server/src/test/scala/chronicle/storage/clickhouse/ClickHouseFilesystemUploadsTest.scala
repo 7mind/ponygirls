@@ -91,7 +91,8 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
         val diskBefore = diskSnapshot(root.path)
         val engine = fixture.engine()
         engine.createTables(Nil).unsafeRunSync()
-        val selection = if (stamped) ClickHouseFilePlacement.diskWith(_ => bound, root.adopt, root.openExclusive) else diskSelection(root)
+        val selection = if (stamped) ClickHouseFilePlacement.diskWith(_ => bound, root.checkAdoptable, root.adopt, root.openExclusive)
+          else diskSelection(root)
         val (refused, before, after) = Using.resource(selection) { chosen =>
           val storage = unopened(engine, fixture.limits, config, chosen, UnitSeam.none)
           def archive = storage.reading(view => view.head -> archiveRoot(view))
@@ -120,7 +121,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
 
   test("activation refuses a root replaced after exclusive open and releases the handle before returning") { withDisk { (fixture, root) =>
     val parked = root.base.resolve("parked")
-    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.adopt, binding => {
+    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.checkAdoptable, root.adopt, binding => {
       val disk = root.openExclusive(binding)
       try {
         Files.move(root.path, parked)
@@ -162,7 +163,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
     Files.delete(objects)
     val before = diskSnapshot(root.path)
     root.checkAdoptable(bound)
-    Using.resource(ClickHouseFilePlacement.diskWith(_ => bound, root.adopt, root.openExclusive)) { chosen =>
+    Using.resource(ClickHouseFilePlacement.diskWith(_ => bound, root.checkAdoptable, root.adopt, root.openExclusive)) { chosen =>
       val storage = unopened(fixture.engine(), fixture.limits, config, chosen, UnitSeam.none)
       storage.start(declared(), _ => ())
       val reserved = storage.reading(archiveRoot).get
@@ -248,7 +249,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
     val stop = new java.io.IOException("injected filesystem force refusal")
     val stopSettlement = new IllegalStateException("injected settlement refusal")
     val hooks = seam(name => if (name == ClickHouseUploadFiles.FailUnit && failSettlement) throw stopSettlement, _ => ())
-    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.adopt, binding => root.openWithStops(binding) { step =>
+    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.checkAdoptable, root.adopt, binding => root.openWithStops(binding) { step =>
       if (failForce && step == InstallStep.Write) {
         val pending = entries(active.get()).find(_.disposition == Pending).get
         assert(!Files.exists(DiskByteFixture.finalPath(root.path, pending.id)))
@@ -356,7 +357,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
     var lost = false
     val disconnected = new IllegalStateException("fixture lost the acknowledged part")
     val hook = seam(_ => (), name => if (name == ClickHouseUploads.PartUnit && lost) throw disconnected)
-    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.adopt, binding => root.openWithStops(binding) { step =>
+    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.checkAdoptable, root.adopt, binding => root.openWithStops(binding) { step =>
       if (step == InstallStep.RootForce && swap) {
         active.get().writing(_.put(ClickHouseFileRows.rootRow(ClickHouseFileRows.Root(binding, ready = false))))
       }
@@ -393,7 +394,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
     import DiskByteFixture.InstallStep
     val (installed, release) = (new CountDownLatch(1), new CountDownLatch(1))
     val hold = new AtomicBoolean(true)
-    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.adopt, binding => root.openWithStops(binding) { step =>
+    val selection = ClickHouseFilePlacement.diskWith(root.reserve, root.checkAdoptable, root.adopt, binding => root.openWithStops(binding) { step =>
       if (step == InstallStep.RootForce && hold.compareAndSet(true, false)) { installed.countDown(); Engines.await(release) }
     })
     Using.resource(selection) { chosen =>
