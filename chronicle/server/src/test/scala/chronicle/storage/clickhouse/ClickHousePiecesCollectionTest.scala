@@ -145,7 +145,7 @@ final class ClickHousePiecesCollectionTest extends munit.FunSuite with ClickHous
 
   private def tasks(fixture: ClickHouseFixture, namespace: Namespace): Vector[Task] =
     fixture.db.rows(s"SELECT key, argMax(body, seq) AS next, argMax(n1, seq) AS phase, argMax(s1, seq) AS target_kind, " +
-      s"argMax(s2, seq) AS target, argMax(t1, seq) AS origin FROM control WHERE kind = '$queueKind' " +
+      s"argMax(s2, seq) AS target, toUnixTimestamp64Micro(argMax(t1, seq)) AS origin FROM control WHERE kind = '$queueKind' " +
       s"AND startsWith(key, '${encodedKey(namespace.label)}/') GROUP BY key HAVING argMax(deleted, seq) = 0 ORDER BY key")
       .map(r => Task(r.text("key"), r.text("next"), r.whole("phase"), r.text("target_kind"), r.text("target"), Instant.ofEpochMilli(r.whole("origin") / 1000L)))
 
