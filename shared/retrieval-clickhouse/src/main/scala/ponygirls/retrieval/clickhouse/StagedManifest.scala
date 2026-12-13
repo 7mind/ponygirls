@@ -230,18 +230,30 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
   def records(after: Option[String], limit: Int): List[ManifestRecord] = {
     after.foreach(SourceAdmission.checkKey)
     check(limit >= 1, "invalid", "invalid manifest record limit"); requireRoom(limit <= ReadPage)
-    val filter = after.fold("")(_ => "WHERE base64URLDecode(substring(key, {skip:UInt64})) > {after:String}")
+    // ClickHouse can evaluate a key predicate before the snapshot CTE's kind and prefix filters.
+    val encoded = "substring(key, {skip:UInt64})"
+    val decoded = s"tryBase64URLDecode($encoded)"
+    // The statement decides by the KEY alone, with total functions, what its bytes refuse: empty or undecodable, too wide, not UTF-8,
+    // not canonical. Such a head has no position and every page returns it. The body is never read here: the rows below validate it.
+    val malformed = s"($decoded = '' OR length($decoded) > ${RetrievalChecks.MaxSourceIdBytes} OR NOT isValidUTF8($decoded) OR " +
+      s"replaceAll(base64URLEncode($decoded), '=', '') != $encoded)"
+    val filter = after.fold("")(_ => s"WHERE $malformed OR $decoded > {after:String}")
     val params = List("skip" -> Parameter.Whole(bytes(ns).toLong + 1L), "limit" -> Parameter.Whole(limit.toLong)) ++ after.toList.map("after" -> Parameter.Text(_))
-    val sql = s"SELECT substring(key, {skip:UInt64}) AS id FROM heads $filter ORDER BY base64URLDecode(id) LIMIT {limit:UInt64}"
+    // Do not turn a malformed key in this namespace into an invisible row below the seek.
+    val sql = s"SELECT $encoded AS id FROM heads $filter ORDER BY $malformed DESC, $decoded LIMIT {limit:UInt64}"
     var bytesLeft = RecordBytes
     def keep(row: Row): Unit = {
       bytesLeft -= charge(row)
       requireRoom(bytesLeft >= 0L)
     }
     view.select(SnapshotQuery(sql, List(SnapshotTable("heads", Head, ns)), params))(_.text("id")).map { s =>
+      val source = try Names.text(s) catch { case _: IllegalArgumentException => incomplete() }
+      if (!RetrievalChecks.nonemptyKey(source) || Names.base64(source) != s) incomplete()
       val held = view.get(Head, ns + s).getOrElse(incomplete())
       keep(held)
-      record(held, keep)
+      val found = record(held, keep)
+      if (found.source != source) incomplete()
+      found
     }.toList
   }
   protected def rangeAt(t: StageToken, ordinal: Int): Row =
