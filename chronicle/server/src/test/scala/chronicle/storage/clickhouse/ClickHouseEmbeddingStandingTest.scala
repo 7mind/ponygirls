@@ -23,6 +23,15 @@ final class ClickHouseEmbeddingStandingTest extends EmbeddingStandingContract(Cl
 
   private def port(storage: ClickHouseStorage, config: Config): ClickHouseEmbeddingStanding =
     new ClickHouseEmbeddingStanding(storage, IndexProfileCatalog.current(config).preferred)
+  private def port(storage: ClickHouseStorage, config: Config, replyBytes: Long): ClickHouseEmbeddingStanding =
+    new ClickHouseEmbeddingStanding(storage, IndexProfileCatalog.current(config).preferred, replyBytes)
+
+  /** What a reader is told of a session: the refusal's type and code, or the result. */
+  private def answer(standing: EmbeddingStanding, reader: String, session: UUID): String =
+    try s"answered/${standing.status(reader, session)}" catch {
+      case refusal: StorageFailure => s"${refusal.failureClass}/${refusal.state}"
+      case error: DomainError => error.code
+    }
 
   protected def standing(store: ContractStore): EmbeddingStanding = port(store.archive.asInstanceOf[ClickHouseStorage], store.config)
 
@@ -73,6 +82,48 @@ final class ClickHouseEmbeddingStandingTest extends EmbeddingStandingContract(Cl
     assertNotEquals(absent, "not-found")
     val roomy = port(setup, config)
     assertEquals(intercept[DomainError](roomy.status("a", kept.sessionId)).code, "not-found")
+  }}
+
+  test("status tells a reader without access the same of an existing private head and of an unused id with an allowance below a source row") { ClickHouseFixture { fixture =>
+    import ArchiveStateFixtures.{question, revision, source}
+    val config = Fixtures.config()
+    val setup = fixture.storage(fixture.engine(), config)
+    setup.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val kept = setup.ingest("b", revision(source(), 0, question))
+
+    // The engine takes no answer bound below 4 096 bytes, so the allowance is the one that is set small.
+    val standing = port(setup, config, 1024)
+    val absent = answer(standing, "a", UUID.randomUUID())
+    assertEquals(answer(standing, "a", kept.sessionId), absent)
+    // The bound must bite: with a normal one both are the plain not-found.
+    assertNotEquals(absent, "not-found")
+    assertEquals(answer(port(setup, config), "a", kept.sessionId), "not-found")
+  }}
+
+  test("status tells a reader without access the same of an existing private head and of an unused id wherever the cumulative allowance ends") { ClickHouseFixture { fixture =>
+    import ArchiveStateFixtures.{question, revision, source}
+    val config = Fixtures.config()
+    val setup = fixture.storage(fixture.engine(), config)
+    setup.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val kept = setup.ingest("b", revision(source(), 0, question))
+    (1 to 3).foreach(n => setup.mutations.mutate("a")(_.created(UUID.randomUUID(), s"Private group $n")))
+    val unused = UUID.randomUUID()
+
+    // The least allowance at which the reader is told the plain not-found: the answer only grows with the allowance.
+    def least(session: UUID): Long = {
+      var (low, high) = (0L, 8L * 1024 * 1024)
+      assertEquals(answer(port(setup, config, high), "a", session), "not-found")
+      while (low < high) {
+        val middle = (low + high) / 2
+        if (answer(port(setup, config, middle), "a", session) == "not-found") high = middle else low = middle + 1
+      }
+      low
+    }
+    val edge = least(unused)
+    assertEquals(least(kept.sessionId), edge)
+    Seq(edge - 1, edge).foreach { allowance =>
+      assertEquals(answer(port(setup, config, allowance), "a", kept.sessionId), answer(port(setup, config, allowance), "a", unused))
+    }
   }}
 
   private case class Observation(rows: Long, bytes: Long, reply: Long)

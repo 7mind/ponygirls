@@ -10,14 +10,14 @@ import scala.collection.mutable
 /** A bounded fold of control facts, not an index read. LIMIT caps the reply, not the physical scan:
   * even a point miss can read whole granules. Each statement reserves one physical scan allowance
   * before it runs; the request count, keys, census rows and reply bytes are cumulative. */
-private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: IndexingPolicy) {
+private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: IndexingPolicy, replyBytes: Long = ClickHouseStandingRows.ReplyBytes) {
   import ChronicleKinds.*
   import ClickHouseStandingRows.*
   import Stored.*
 
   private var statements = MaxStatements
   private var work = MaxWork
-  private var bytes = ReplyBytes
+  private var bytes = replyBytes
   private var heads = MaxHeads
   private val spaces = mutable.Map.empty[String, Option[String]]
   private val verified = mutable.Set.empty[String]
@@ -49,11 +49,15 @@ private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: I
   }
 
   private def select(kind: String, prefixes: List[String], projection: String, where: String,
-      params: List[(String, Parameter)], limit: Int, over: String): Vector[Row] = {
+      params: List[(String, Parameter)], limit: Int, over: String, reservation: Option[Long] = None): Vector[Row] = {
     if (statements == 0) refuse("standing-work")
     statements -= 1
-    val cap = bytes.min(view.maxAnswerBytes)
-    if (cap < FrameBytes) refuse("standing-reply")
+    val room = bytes.min(view.maxAnswerBytes)
+    // A reserved read is checked against its reservation before it is sent and charges it whether or not a row
+    // comes back, so that what it costs does not depend on what is stored. Any other read is charged its answer.
+    if (room < reservation.getOrElse(FrameBytes)) refuse("standing-reply")
+    reservation.foreach(bytes -= _)
+    val cap = reservation.getOrElse(room)
     val text = s"""SELECT ok, found, width, if(ok,key,'') AS row_key, if(ok,payload,'') AS row_body,
       if(ok,first,'') AS row_first, if(ok,second,'') AS row_second, n1, n2
       FROM (SELECT *, found <= {limit:UInt64} AND width <= {cap:UInt64} AS ok FROM
@@ -69,20 +73,25 @@ private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: I
     var charged = false
     try view.select(query) { record =>
       if (record.whole("found") > limit) refuse(over)
-      if (record.whole("ok") != 1L) refuse("standing-reply")
-      if (!charged) { bytes -= record.whole("width"); charged = true }
+      if (record.whole("ok") != 1L) {
+        // Under a reservation the reader's own facts cannot make a row too wide: the store holds a row it should not.
+        if (reservation.isDefined) throw StorageFailure(StorageFailureClass.Fault, Some("standing-wide-row"),
+          new IllegalStateException(s"a stored $kind row is wider than its reservation"))
+        refuse("standing-reply")
+      }
+      if (!charged && reservation.isEmpty) { bytes -= record.whole("width"); charged = true }
       Row(kind, record.text("row_key"), record.text("row_body"),
         Columns.empty.copy(s1 = record.text("row_first"), s2 = record.text("row_second"), n1 = record.whole("n1"), n2 = record.whole("n2")))
     } catch { case e: ClickHouseFailure if e.exception.exists(ScanRefusals) => refuse("standing-scan", e) }
   }
 
-  private def points(kind: String, keys: Vector[String], projection: String = Facts): Map[String, Row] = {
+  private def points(kind: String, keys: Vector[String], projection: String = Facts, reservation: Option[Long] = None): Map[String, Row] = {
     val distinct = keys.distinct
     chargeWork(distinct.size)
     batches(distinct)(identity).iterator.flatMap { batch =>
       val params = batch.zipWithIndex.map((key, i) => s"k$i" -> Parameter.Text(key)).toList
       val in = params.map((name, _) => s"{$name:String}").mkString(",")
-      select(kind, batch.toList, projection, s"key IN ($in)", params, batch.size, "standing-work")
+      select(kind, batch.toList, projection, s"key IN ($in)", params, batch.size, "standing-work", reservation)
     }.map(row => row.key -> row).toMap
   }
 
@@ -134,8 +143,12 @@ private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: I
   }
   def space(profile: String): Option[String] = spaces(profile)
 
-  def source(id: UUID): Option[StoredSource] = points(Src.name, Vector(Src.key(id))).get(Src.key(id)).map(SrcRow.value)
-    .filter(source => !source.tombstone && source.head > 0)
+  /** The one read of `status` that is made before the reader's access is known: its key is the caller's, and an unused
+    * id and a head the reader may not read must cost the same. Prefix: the whole key, one point. It reserves
+    * [[SourceBytes]] and is charged them whether or not a row is stored. */
+  def source(id: UUID): Option[StoredSource] =
+    points(Src.name, Vector(Src.key(id)), reservation = Some(SourceBytes)).get(Src.key(id)).map(SrcRow.value)
+      .filter(source => !source.tombstone && source.head > 0)
 
   def liveHeads(owners: Vector[String]): Vector[Head] = batches(owners)(SrcBy.prefix(_)).flatMap { batch =>
     census(SrcBy, batch.map(SrcBy.prefix(_)).toList, HeadFacts, isHead = true).map { row =>
@@ -189,8 +202,16 @@ private[clickhouse] object ClickHouseStandingRows {
   private val PhysicalRows = 131072L
   private val PhysicalBytes = 32L * 1024 * 1024
   private val PhysicalMemory = 64L * 1024 * 1024
-  private val ReplyBytes = 16L * 1024 * 1024
+  /** The cumulative reply allowance of one view's reads. A seam of the constructor so that a case reaches its edge with a small census. */
+  val ReplyBytes = 16L * 1024 * 1024
   private val FrameBytes = 256L // JSON field names, quotes and numbers, plus a newline per row.
+  /** The widest a `src` row can be as [[select]] measures it, `FrameBytes` plus `AnswerShare` times the bytes of key,
+    * body, s1 and s2: the key is a UUID (36); the body holds, besides the owner, the digest of the source key (64),
+    * three more UUIDs, three numbers of at most 10 digits and the names and flags between them, which is under 512;
+    * the owner is at most `Keys.MaxText` characters (`ClickHouseStorage.firstPhase` refuses a user beyond it, so no
+    * row of the store has one) and is in the body as JSON and in s1 as it is: a control character is six bytes in the
+    * body and one in s1, any other at most three in each, so seven bytes a character at the most; s2 is empty. */
+  val SourceBytes: Long = FrameBytes + ReadLimits.AnswerShare * (36L + 512L + 7L * Keys.MaxText)
   private val ParameterOverhead = 96L
   private val RequestBatchBytes = RequestLimits.server.lineBytes / 4L
   private val ScanRefusals = Set(158, 241, 307)

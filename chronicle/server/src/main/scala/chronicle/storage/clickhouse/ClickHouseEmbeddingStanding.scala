@@ -5,14 +5,15 @@ import java.util.UUID
 import ponygirls.clickhouse.{ReadView, SnapshotTable}
 
 /** Dark assembly over the authoritative archive. Neither construction nor reads bind a search door. */
-private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseStorage, deployment: IndexProfile) extends EmbeddingStanding {
+private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseStorage, deployment: IndexProfile,
+    replyBytes: Long = ClickHouseStandingRows.ReplyBytes) extends EmbeddingStanding {
   import ClickHouseEmbeddingStanding.*
   import EmbeddingStanding.*
 
   /** Borrow the caller's single snapshot. Consume within its callback; the caller owns the fresh indexing
     * fence before delivering a visible result and does not reopen a view in order to count. */
   def on(view: ReadView): EmbeddingStanding = new EmbeddingStanding {
-    private def rows = new ClickHouseStandingRows(view, storage.indexingPolicy)
+    private def rows = new ClickHouseStandingRows(view, storage.indexingPolicy, replyBytes)
 
     def visible(reader: String): Visible = {
       val native = rows
@@ -48,7 +49,8 @@ private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseS
       val native = rows
       if (!Keys.fits(reader)) noSession()
       // An absent head and a head the reader may not read take the same reads in the same order up to the answer,
-      // so no result, refusal or type tells them apart: the owner is compared only after the census of peers.
+      // and the source read is bounded and charged by a fixed reservation, whatever it returns, so that neither
+      // the result nor the refusal and its type tells them apart: the owner is compared only after the census of peers.
       val found = native.source(session)
       if (native.enabled(Vector(reader)).isEmpty) noSession()
       val peers = if (found.exists(_.owner == reader)) Vector.empty else native.enabled(native.peers(reader))
