@@ -21,12 +21,15 @@ import scala.util.control.NonFatal
   * this check as covering search.
   *
   * Bounds, and a DEVIATION from the brief's "no full lineage in memory": a lineage is materialized whole, its
-  * versions and interval rows, with one payload duty per visible row and its passage starts, carried across the
-  * checked units of that lineage. No bounded native path walks interval rows in version order (no index on
+  * versions and interval rows, with one payload duty per visible row, carried across the checked units of that lineage. No bounded native path walks interval rows in version order (no index on
   * (lineage, since)), so the transition sweep holds the lineage; it is capped at 16,384 versions and 16,384 interval
   * rows, and a lineage beyond a cap refuses `Limit` before anything is reserved. Production's largest lineage holds
-  * 5,554 intervals (PRODUCTION-SHAPE.md, count 30). The passage headers are read in pages of `PassagePage`; no cap
-  * is placed on passages. Payload windows and page reads of every unit are bounded by constants, and the planning
+  * 5,554 intervals (PRODUCTION-SHAPE.md, count 30). The passage headers are read in pages of `PassagePage`. No cap is placed
+  * on passages: a cap would be a new limit on what a source may hold. The memory is one Long (8 bytes) a passage of
+  * ONE flat generation, or of the newest version of ONE lineage plus those of ONE origin at a time (dropped when the
+  * walk leaves the origin). Taking a passage as holding at least one piece, the largest publication measured in
+  * production (80,096 piece links, 12 December 2026) has at most 80,096 passages: at most 641 KB for each vector, under a megabyte
+  * and 1.3 MB with the origin's. The `Evidence` that `check` returns reports the largest number held. Payload windows and page reads of every unit are bounded by constants, and the planning
   * unit of a lineage or flat generation is its own unit whose statements grow with its rows and passage pages.
   * Not proved: the end of an OPEN range of context spans (no stored fact gives it; only contiguity from its start
   * is checked), and the content of a shared text vector's components. Every unit is one checked read: placement
@@ -76,10 +79,21 @@ private[chronicle] object PostgresTransferClosurePublication {
   private final case class Duty(kind: Int, origin: UUID, revision: Int, lo: Pt, hi: Pt, end: Option[Long], held: Boolean,
     versioned: Boolean, linked: Boolean)
   private final case class Space(form: String, text: Option[StoredVector.Text], width: Int, vector: String)
-  /** For each origin of pieces: its first passage q0 and `starts(q-q0)`, the first piece ordinal that the stored passage
-    * headers' cumulative pieceCount gives passage q. None: a flat stage, whose links are checked against their chunks only. */
-  private final case class Plan(session: UUID, profile: String, owner: String, space: Space, starts: Option[Map[UUID,(Int,Vector[Long])]], duties: Vector[Duty])
-  private final case class Resume(plan: Plan, duty: Int, at: Long)
+  /** `newest(q)` is the first piece ordinal that the stored passage headers' cumulative pieceCount gives passage q in the
+    * newest version of a lineage, or in a flat generation (`flat`: the origin's own starts). None in a plan: a flat stage,
+    * whose links are checked against their chunks only. */
+  private final case class Starts(newest: Vector[Long], flat: Boolean)
+  private final case class Plan(session: UUID, profile: String, owner: String, space: Space, starts: Option[Starts], duties: Vector[Duty])
+  /** The binding of one origin's pieces: its first passage and its own starts, or none where the origin has no passage row. */
+  private final case class Bound(origin: UUID, first: Int, starts: Option[Vector[Long]])
+  private final case class Resume(plan: Plan, duty: Int, at: Long, bound: Option[Bound])
+  private final class Tally {
+    var largest = 0L
+    def held(starts: Int): Unit = largest = math.max(largest,starts.toLong)
+  }
+  /** What a completed check reports of its own cost: the largest number of passage starts (one Long each) that one
+    * planning unit held at once. */
+  final case class Evidence(largestStartsHeld: Long)
 
   private sealed trait State
   private final case class Lineages(after: Option[UUID], resume: Option[Resume]) extends State
@@ -123,23 +137,25 @@ private[chronicle] object PostgresTransferClosurePublication {
   /** The entrance for the sealing unit. Call it with the exact Frozen witness and root before preparation or sealing.
     * It checks nothing of the search index. Refusals are typed: `InvalidInterval`, `InvalidDensity`, `MissingLink`,
     * `InvalidPosting`, `InvalidRecord`, `Duplicate`, `Limit`, `UnrepresentableStaging`, `SourceLayout`. */
-  def check(fence: PostgresTransferFence, frozen: Frozen, root: Option[RootBorrow]): IO[Unit] =
-    cats.Monad[IO].tailRecM[State,Unit](Lineages(None,None)) { state =>
-      PostgresTransferClosureRead.checked(fence,frozen,root) { s =>
-        requireOrders(s,baseOrders)
-        step(s,state)
-      }.map {
-        case Some(next) => Left(next)
-        case None => Right(())
-      }
+  def check(fence: PostgresTransferFence, frozen: Frozen, root: Option[RootBorrow]): IO[Evidence] =
+    IO.delay(new Tally).flatMap { tally =>
+      cats.Monad[IO].tailRecM[State,Unit](Lineages(None,None)) { state =>
+        PostgresTransferClosureRead.checked(fence,frozen,root) { s =>
+          requireOrders(s,baseOrders)
+          step(s,state,tally)
+        }.map {
+          case Some(next) => Left(next)
+          case None => Right(())
+        }
+      }.map(_ => Evidence(tally.largest))
     }
 
-  private def step(s: ReadSession, state: State): Option[State] = state match {
-    case Lineages(last,Some(resume)) => Some(Lineages(last,run(s,resume)))
+  private def step(s: ReadSession, state: State, tally: Tally): Option[State] = state match {
+    case Lineages(last,Some(resume)) => Some(Lineages(last,run(s,resume,tally)))
     case Lineages(last,None) =>
       one(s,lineageSeek(s,last))(uuid(_,1)) match {
         case None => Some(SegmentOwners(None))
-        case Some(l) => Some(Lineages(Some(l),planLineage(s,l).map(Resume(_,0,0L))))
+        case Some(l) => Some(Lineages(Some(l),planLineage(s,l,tally).map(Resume(_,0,0L,None))))
       }
     case SegmentOwners(last) =>
       val (where,args) = after("lineage",last)
@@ -150,8 +166,8 @@ private[chronicle] object PostgresTransferClosurePublication {
           need(one(s,Query(s"SELECT lineage=id FROM ONLY ${s.table(generations)} WHERE id=?",Seq(l)))(_.getBoolean(1)).contains(true),Refusal.InvalidInterval)
           Some(SegmentOwners(Some(l)))
       }
-    case Flats(last,Some(resume)) => Some(Flats(last,run(s,resume)))
-    case Flats(last,None) => flats(s,last)
+    case Flats(last,Some(resume)) => Some(Flats(last,run(s,resume,tally)))
+    case Flats(last,None) => flats(s,last,tally)
     case SearchRows(last) => searchRows(s,last)
     case WordRows(last) => wordRows(s,last)
     case References(space,last) => references(s,space,last)
@@ -267,7 +283,7 @@ private[chronicle] object PostgresTransferClosurePublication {
     sorted.zip(sorted.drop(1)).foreach { (a,b) => need(a.hi == b.lo && a.hi != Open,Refusal.InvalidInterval) }
   }
 
-  private def planLineage(s: ReadSession, lineage: UUID): Option[Plan] = {
+  private def planLineage(s: ReadSession, lineage: UUID, tally: Tally): Option[Plan] = {
     import scala.math.Ordering.Implicits.*
     val all = versions(s,lineage)
     val root = all.find(_.id == lineage).getOrElse(fail(Refusal.MissingLink))
@@ -356,14 +372,14 @@ private[chronicle] object PostgresTransferClosurePublication {
     val last = published(m)
     val headers = active(Passage).sortBy(_.lo).map(r => (r.origin,r.lo._2,if (r.hi == Open) last.passages else r.hi._2))
     val (newest,_) = passageStarts(s,headers,last.passages,Some(last.pieces))
-    val bindings = duties.filter(_.kind == Piece).map(_.origin).distinct.map(o => o -> originStarts(s,o,newest)).toMap
-    Some(Plan(root.session,root.profile,owner,space,Some(bindings),duties.sortBy(d => (d.origin.toString,d.kind,d.lo))))
+    tally.held(newest.size)
+    Some(Plan(root.session,root.profile,owner,space,Some(Starts(newest,false)),duties.sortBy(d => (d.origin.toString,d.kind,d.lo))))
   }
 
   // ---------------------------------------------------------------------------------------------------------------
   // Flat generations
 
-  private def flats(s: ReadSession, last: Option[UUID]): Option[State] = {
+  private def flats(s: ReadSession, last: Option[UUID], tally: Tally): Option[State] = {
     val (where,args) = after("id",last)
     val page = rows(s,Query(s"SELECT id,lineage IS NULL FROM ONLY ${s.table(generations)} $where ORDER BY id LIMIT ?",args :+ PageRows))(r => uuid(r,1) -> r.getBoolean(2))
     if (page.isEmpty) Some(SearchRows(None))
@@ -378,7 +394,7 @@ private[chronicle] object PostgresTransferClosurePublication {
           val g = sourceGeneration(s,id,Kind.Piece)
           val keep = retention(g,sourceStage(s,g,Kind.Piece),Kind.Piece)
           statements += 3
-          if (keep == Retention.Published || keep == Retention.FlatStage) found = Some(Flats(Some(id),Some(Resume(flatPlan(s,g,keep),0,0L))))
+          if (keep == Retention.Published || keep == Retention.FlatStage) found = Some(Flats(Some(id),Some(Resume(flatPlan(s,g,keep,tally),0,0L,None))))
           else if (!ids.hasNext || statements >= UnitStatements) found = Some(Flats(Some(id),None))
           else found = None
         } else if (!ids.hasNext || statements >= UnitStatements) found = Some(Flats(Some(id),None))
@@ -401,6 +417,8 @@ private[chronicle] object PostgresTransferClosurePublication {
       while (a < hi) {
         val page = rows(s,Query(s"""SELECT ordinal,(value->>'pieceCount')::bigint,(value->>'pieceCount') IS NULL FROM ONLY ${s.table(passages)}
           WHERE generation=? AND ordinal>=? AND ordinal<? ORDER BY ordinal LIMIT ?""",Seq(origin,a,hi,PassagePage)))(r => (r.getLong(1),r.getLong(2),r.getBoolean(3)))
+        // No passage row at all where the stored headers say passages exist is a missing link; a hole is a density fault.
+        need(page.nonEmpty || a > lo,Refusal.MissingLink,kind)
         need(page.nonEmpty && page.map(_._1) == (a until a+page.size).toVector,Refusal.InvalidDensity,kind)
         page.foreach { (_,count,missing) =>
           need(!missing && count >= 0,Refusal.InvalidRecord,kind)
@@ -418,10 +436,13 @@ private[chronicle] object PostgresTransferClosurePublication {
   /** The starts of one origin's own passages. Its first passage q0 starts where the (never rewritten) passages before it
     * end in the newest version; its later passages follow by the origin's own stored headers. Older versions' passages
     * after a rewrite differ from the newest version's, so the newest version's starts cannot judge them. */
-  private def originStarts(s: ReadSession, origin: UUID, newest: Vector[Long]): (Int,Vector[Long]) = {
+  private def originStarts(s: ReadSession, origin: UUID, newest: Vector[Long]): Option[(Int,Vector[Long])] = {
     val kind = Kind.PieceLink
-    val first = one(s,Query(s"SELECT min(ordinal) FROM ONLY ${s.table(passages)} WHERE generation=?",Seq(origin)))(r => Option(r.getObject(1)).map(_ => r.getInt(1))).flatten
-      .getOrElse(fail(Refusal.MissingLink,kind))
+    // An origin with no passage row of its own (an all-Context root, a version that only grew Context spans) has no
+    // start to read, and no link of it can be bound.
+    val firstRow = one(s,Query(s"SELECT min(ordinal) FROM ONLY ${s.table(passages)} WHERE generation=?",Seq(origin)))(r => Option(r.getObject(1)).map(_ => r.getInt(1))).flatten
+    if (firstRow.isEmpty) return None
+    val first = firstRow.get
     need(first >= 0 && first < newest.size,Refusal.MissingLink,kind)
     val starts = Vector.newBuilder[Long]
     var total = newest(first)
@@ -439,10 +460,10 @@ private[chronicle] object PostgresTransferClosurePublication {
       a += page.size
       more = page.size == PassagePage
     }
-    (first,starts.result())
+    Some((first,starts.result()))
   }
 
-  private def flatPlan(s: ReadSession, g: PostgresFrozenTransferPublicationSql.Generation, keep: Retention): Plan = {
+  private def flatPlan(s: ReadSession, g: PostgresFrozenTransferPublicationSql.Generation, keep: Retention, tally: Tally): Plan = {
     val (owner,head) = one(s,Query(s"SELECT owner,published FROM ONLY ${s.table("ch_sources")} WHERE id=?",Seq(g.session)))(r => r.getString(1) -> Option(uuid(r,2)))
       .getOrElse(fail(Refusal.MissingLink))
     val space = spaceOf(s,g.profile)
@@ -454,8 +475,9 @@ private[chronicle] object PostgresTransferClosurePublication {
       need(g.count >= 0,Refusal.InvalidDensity,Kind.Passage)
       // The count of pieces is independent of the chunk rows: the passage headers state each passage's piece count.
       val (starts,pieces) = passageStarts(s,Vector((g.id,0L,g.count)),g.count,None)
+      tally.held(starts.size)
       val held = head.contains(g.id)
-      Plan(g.session,g.profile,owner,space,Some(Map(g.id -> (0,starts))),Vector(
+      Plan(g.session,g.profile,owner,space,Some(Starts(starts,true)),Vector(
         Duty(Piece,g.id,g.revision,Start,Open,Some(pieces),held,false,false),
         Duty(Passage,g.id,g.revision,Start,Open,Some(g.count),held,false,false),
         Duty(Span,g.id,g.revision,Start,Open,Some(g.count),held,false,false),
@@ -482,15 +504,27 @@ private[chronicle] object PostgresTransferClosurePublication {
   // ---------------------------------------------------------------------------------------------------------------
   // Payload: actual dense ordinals, links, vectors and posting identities
 
-  private def run(s: ReadSession, resume: Resume): Option[Resume] = {
+  private def binding(s: ReadSession, plan: Plan, origin: UUID, tally: Tally): Bound = plan.starts match {
+    case Some(Starts(newest,true)) => tally.held(newest.size); Bound(origin,0,Some(newest))
+    case Some(Starts(newest,false)) => originStarts(s,origin,newest) match {
+      case Some((first,own)) => tally.held(newest.size+own.size); Bound(origin,first,Some(own))
+      case None => Bound(origin,0,None)
+    }
+    case None => Bound(origin,0,None)
+  }
+
+  private def run(s: ReadSession, resume: Resume, tally: Tally): Option[Resume] = {
     val budget = new Budget
     var index = resume.duty
     var at = resume.at
+    var bound = resume.bound
     while (index < resume.plan.duties.size) {
       val duty = resume.plan.duties(index)
-      if (budget.spent) return Some(Resume(resume.plan,index,at))
-      payload(s,resume.plan,duty,at,budget) match {
-        case Some(next) => return Some(Resume(resume.plan,index,next))
+      if (budget.spent) return Some(Resume(resume.plan,index,at,bound))
+      // One origin's starts at a time: dropped when the walk leaves the origin.
+      if (duty.kind == Piece && !duty.linked && !bound.exists(_.origin == duty.origin)) bound = Some(binding(s,resume.plan,duty.origin,tally))
+      payload(s,resume.plan,duty,at,budget,bound) match {
+        case Some(next) => return Some(Resume(resume.plan,index,next,bound))
         case None => index += 1; at = 0L
       }
     }
@@ -498,7 +532,7 @@ private[chronicle] object PostgresTransferClosurePublication {
   }
 
   /** Examines one range from `at`; returns where to resume, or None when it is complete (including its tail). */
-  private def payload(s: ReadSession, plan: Plan, d: Duty, at: Long, budget: Budget): Option[Long] = d.kind match {
+  private def payload(s: ReadSession, plan: Plan, d: Duty, at: Long, budget: Budget, bound: Option[Bound]): Option[Long] = d.kind match {
     case Piece if d.linked && d.end.isEmpty =>
       // A flat stage has no stored end: walk its links in windows until one is short, and refuse a link beyond that.
       var a = math.max(at,d.lo._2)
@@ -507,7 +541,7 @@ private[chronicle] object PostgresTransferClosurePublication {
         val (n,min,max) = one(s,Query(s"""SELECT count(*),coalesce(min(piece_ordinal),-1),coalesce(max(piece_ordinal),-1) FROM ONLY ${s.table(links)}
           WHERE generation=? AND piece_ordinal>=? AND piece_ordinal<?""",Seq(d.origin,a,a+PieceWindow)))(r => (r.getLong(1),r.getLong(2),r.getLong(3))).get
         need(n == 0 || (min == a && max == a+n-1),Refusal.InvalidDensity,Kind.PieceLink)
-        if (n > 0) pieceWindow(s,plan,d,a,a+n)
+        if (n > 0) pieceWindow(s,plan,d,a,a+n,bound)
         budget.used(math.max(n,1L))
         a += n
         if (n < PieceWindow) { tail(s,d,links,"piece_ordinal",a,Kind.PieceLink,Refusal.InvalidDensity); done = true }
@@ -518,7 +552,7 @@ private[chronicle] object PostgresTransferClosurePublication {
       var a = math.max(at,d.lo._2)
       while (a < end && !budget.spent) {
         val b = math.min(end,a+PieceWindow)
-        pieceWindow(s,plan,d,a,b)
+        pieceWindow(s,plan,d,a,b,bound)
         budget.used(b-a)
         a = b
       }
@@ -607,7 +641,7 @@ private[chronicle] object PostgresTransferClosurePublication {
     Some(a)
   }
 
-  private def pieceWindow(s: ReadSession, plan: Plan, d: Duty, a: Long, b: Long): Unit = {
+  private def pieceWindow(s: ReadSession, plan: Plan, d: Duty, a: Long, b: Long, bound: Option[Bound]): Unit = {
     val kind = Kind.Piece
     val ns = plan.space.vector
     val bind = new Binder
@@ -657,9 +691,11 @@ private[chronicle] object PostgresTransferClosurePublication {
       need(nChunks == 1 && chunk.nonEmpty,Refusal.InvalidDensity,kind)
       need(gen == d.origin && ordinal.contains(o),Refusal.MissingLink,kind)
       need(nLinks == 1 && linkChunk == chunk,Refusal.MissingLink,Kind.PieceLink)
-      plan.starts.foreach { origins =>
-        // The link's passage is the one whose cumulative stored pieceCount range holds the piece.
-        val (first,starts) = origins.getOrElse(d.origin,fail(Refusal.MissingLink,Kind.PieceLink))
+      plan.starts.foreach { _ =>
+        // The link's passage is the one whose cumulative stored pieceCount range holds the piece. A link of an origin that
+        // has no passage names none.
+        val origin = bound.getOrElse(fail(Refusal.MissingLink,Kind.PieceLink))
+        val (first,starts) = (origin.first,origin.starts.getOrElse(fail(Refusal.MissingLink,Kind.PieceLink)))
         need(linkPassage.exists(q => q >= first && q-first < starts.size && starts(q-first) <= o && headerCount.exists(c => o < starts(q-first)+c)),Refusal.MissingLink,Kind.PieceLink)
       }
       need(shaped && key != null,Refusal.InvalidRecord,kind)

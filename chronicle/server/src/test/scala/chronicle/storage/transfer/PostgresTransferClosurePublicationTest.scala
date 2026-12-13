@@ -59,13 +59,14 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
   }
 
   private var observed = ""
+  private var held = -1L
   private def verdict(db: Database): Either[Refusal,Unit] = {
     val fence = current(db)
     val frozen = run(fence.freeze(request()))
     run(PostgresTransferClosurePublication.check(fence,frozen,None).attempt) match {
       case Left(failure: TransferFailure) => observed = failure.toString; Left(failure.code)
       case Left(other) => throw other
-      case Right(_) => Right(())
+      case Right(evidence) => held = evidence.largestStartsHeld; Right(())
     }
   }
   private def refuses(code: Refusal, versions: Int = 3)(plant: (Connection,History) => Unit): Unit = owned { f =>
@@ -84,6 +85,9 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
       f.db.initialize()
       history(f.db,f.config,new PostgresArchive(f.db,f.config),3)
       assertEquals(verdict(f.db),Right(()),observed)
+      val passages = f.db.transaction(c => int(c,"SELECT max(passage_count)::int FROM ch_generations"))
+      // The newest version's starts are held, plus one origin's own at a time.
+      assert(held >= passages && held <= 2L*passages,s"held $held starts for $passages passages")
     }
   }
 
@@ -96,6 +100,7 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
       assert(run(worker.once))
       assertEquals(f.db.transaction(c => int(c,"SELECT passage_count::int+(SELECT count(*)::int FROM ch_chunks) FROM ch_generations WHERE lineage IS NOT NULL")),0)
       assertEquals(verdict(f.db),Right(()),observed)
+      assertEquals(held,0L)
     }
   }
 
@@ -112,6 +117,40 @@ final class PostgresTransferClosurePublicationTest extends munit.FunSuite {
       assertEquals(shape,List((1,1,shape.head._3)),"one lineage of two versions")
       assert(shape.head._3 > 0)
       assertEquals(verdict(f.db),Right(()),observed)
+    }
+  }
+
+  test("passage rows that the stored count says exist but are missing, and a link of an origin that has none, are refused") {
+    refuses(Refusal.MissingLink,versions = 1) { (c,h) =>
+      assert(int(c,"SELECT passage_count::int FROM ch_generations WHERE id=?",h.lineage) > 0)
+      Sql.exec(c,"DELETE FROM ch_problem_passages WHERE generation=?",h.lineage); ()
+    }
+    refuses(Refusal.MissingLink,versions = 1) { (c,h) =>
+      Sql.exec(c,"UPDATE ch_generations SET lineage=NULL,lineage_version=NULL WHERE id=?",h.lineage)
+      Sql.exec(c,"DELETE FROM ch_lineage_segments WHERE lineage=?",h.lineage)
+      Sql.exec(c,"DELETE FROM ch_generation_lineage WHERE generation=?",h.lineage)
+      Sql.exec(c,"DELETE FROM ch_lineage_tags WHERE lineage=?",h.lineage)
+      Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=NULL WHERE generation=?",h.lineage)
+      Sql.exec(c,"DELETE FROM ch_problem_passages WHERE generation=?",h.lineage); ()
+    }
+    owned { f =>
+      f.db.initialize()
+      val pg = new PostgresArchive(f.db,f.config)
+      val worker = ModelFixtures.worker(pg,scripted,embed,f.config,logstage.IzLogger())
+      val source = PgFixtures.snapshot().source
+      val contexts = Vector("context 1","context 3")
+      pg.ingest("a",requestFor(contexts,source,0)); assert(run(worker.once))
+      pg.ingest("a",requestFor(contexts ++ Vector("the running 4","the running 5"),source,1)); assert(run(worker.once))
+      f.db.transaction { c =>
+        val root = id(c,"SELECT id FROM ch_generations WHERE lineage_version=0")
+        val grown = id(c,"SELECT id FROM ch_generations WHERE lineage_version=1")
+        // The root has no passage. Give it one piece that links a passage ordinal, with the foreign key out of the way.
+        Sql.exec(c,"ALTER TABLE ch_problem_pieces DROP CONSTRAINT IF EXISTS ch_problem_pieces_generation_passage_ordinal_fkey")
+        Sql.exec(c,"INSERT INTO ch_chunks(id,generation,value,ordinal) SELECT gen_random_uuid(),?,value,0 FROM ch_chunks WHERE generation=? AND ordinal=0 LIMIT 1",root,grown)
+        Sql.exec(c,"INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal) SELECT generation,id,0,0 FROM ch_chunks WHERE generation=?",root)
+        Sql.exec(c,"UPDATE ch_generation_lineage SET pieces=1 WHERE generation=?",root); ()
+      }
+      assertEquals(verdict(f.db),Left(Refusal.MissingLink),observed)
     }
   }
 
