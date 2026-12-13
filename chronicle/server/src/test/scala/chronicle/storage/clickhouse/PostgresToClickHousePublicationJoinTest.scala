@@ -74,6 +74,14 @@ final class PostgresToClickHousePublicationJoinTest extends munit.FunSuite {
     Sql.exec(c, "INSERT INTO ch_context_spans VALUES(?,?,?,?,?,?)", id, 0L, Context.id, 0, 0, utf8(Context.text).size)
   }
 
+  private def prepared(config: Config, db: Database, target: Resource[IO, StoreImport],
+    fence: PostgresTransferFence): Resource[IO, PostgresTransferPreparation] = for {
+    directory <- folder
+    empty <- Resource.eval(target.use(Pair.pristine))
+    frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
+    read <- PostgresTransferPreparation.open(fence, frozen, directory, db.profiles, config.indexingPolicy.defaultEnabled, None)
+  } yield read
+
   private def paired(label: String)(plant: (Config, Database) => (Pair.Slice => Unit, (StoreImport, Pair.Slice) => IO[Unit], ClickHouseStorage => Unit)): Unit = {
     println(s"joined $label setup load=$load")
     Pair.postgres { config => Pair.started(config) { db =>
@@ -85,12 +93,7 @@ final class PostgresToClickHousePublicationJoinTest extends munit.FunSuite {
         val open = ClickHouseTransfer.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, Pair.Wide)
         val fence = new PostgresTransferFence(db, binding)
-        (for {
-          directory <- folder
-          empty <- Resource.eval(open.use(Pair.pristine))
-          frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
-          read <- PostgresTransferPreparation.open(fence, frozen, directory, db.profiles, config.indexingPolicy.defaultEnabled, None)
-        } yield read).use { read => for {
+        prepared(config, db, open, fence).use { read => for {
           _ <- read.prepareForSeal(Pair.Wide, Pair.Wide)
           source = view(read)
           slice <- source.exporting(Pair.Wide) { v => for {
@@ -202,6 +205,48 @@ final class PostgresToClickHousePublicationJoinTest extends munit.FunSuite {
       }
       (frozenFacts, (_, _) => IO.unit, serve)
     }
+  }
+
+  test("an exceptional generation-owned flat tag refuses before a target reservation") {
+    println(s"joined exceptional tag setup load=$load")
+    Pair.postgres { config => Pair.started(config) { db =>
+      val source = UUID.randomUUID(); val id = UUID.randomUUID()
+      val request = PublicationFixtures.request(List(Context))
+      val tag = Record.PublicationTag(id, "only in the old tail")
+      db.transaction { c =>
+        archive(c, new PostgresArchive(db, config), source, request, FirstRevision)
+        generation(c, db, source, id, 0, lineage = false)
+        // The historical flattening can retain membership no longer present in its own payload.
+        Sql.exec(c, "INSERT INTO ch_generation_tags VALUES(?,?)", id, tag.tag)
+      }
+      val input = Pair.inputs(config, db)
+      val b = input.binding
+      val fence = new PostgresTransferFence(db, b)
+      ClickHouseFixture { f =>
+        val open = ClickHouseTransfer.resource(Engines.config(f.db, Engines.Units), input.declaration, b.placement,
+          b.accountKeyIdentity, b.adoption, b.policy, Pair.Wide)
+        prepared(config, db, open, fence).use { read =>
+          read.prepareForSeal(Pair.Wide, Pair.Wide) *> view(read).exporting(Pair.Wide) { v => for {
+            rows <- collect(v, Logical.PublicationTag, Pair.Wide)
+            _ <- IO(assertEquals(rows, Vector(tag)))
+            manifest <- ExportView.scan(v, Pair.Wide)
+            _ <- open.use { t => for {
+              before <- Pair.pristine(t)
+              attempt <- t.preflight(Reservation(read.frozen, manifest.root), manifest, v).attempt
+              _ <- IO(attempt match {
+                case Left(e: TransferFailure) => assertEquals(e, TransferFailure(Refusal.ManifestMismatch,
+                  Some(Logical.PublicationTag), Some(rangeOf(key(tag)))))
+                case Left(e) => throw e
+                case Right(_) => fail("the unsupported flat membership was admitted")
+              })
+              after <- Pair.pristine(t)
+              _ <- IO(assertEquals(after, before))
+            } yield () }
+          } yield () }
+        }.unsafeRunSync()
+      }
+    }}
+    println(s"joined exceptional tag refused load=$load")
   }
 
   test("the default entrance reopens a checked blocked lineage cut as its exact canonical windows") {
