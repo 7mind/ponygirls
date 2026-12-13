@@ -3,7 +3,8 @@ package chronicle
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.UUID
-import ponygirls.retrieval.{AdmissionEdge,RetrievalReads,RetrievalUnit}
+import ponygirls.retrieval.{AdmissionEdge,RetrievalError,RetrievalReads,RetrievalUnit,UnavailableReason}
+import ponygirls.retrieval.postgres.{ManifestTransferReverse,ManifestTransferSearch}
 
 private[chronicle] final class PostgresSearchVerify(db: Database,fill: SearchFill) extends SearchVerify.Lane {
   import SearchVerify.*
@@ -55,6 +56,15 @@ private[chronicle] final class PostgresSearchVerify(db: Database,fill: SearchFil
 }
 
 private[chronicle] object PostgresSearchVerify {
+  /** What one page of stored ranges may cost: the reverse reader debits its statements and buffers here, a page is at most
+    * MaxPage ranges, and one read holds only that page. A read past either bound is refused, which the verifier reports as unproved. */
+  val RangeRows=64L
+  val RangeBytes=1L<<20
+  private final class PageBudget extends ManifestTransferSearch.Charge {
+    private var rows=0L; private var bytes=0L
+    def visit(maxRows: Int): Unit = { rows+=maxRows; if(rows>RangeRows) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded) }
+    def allocate(size: Long): Unit = { bytes+=size; if(bytes>RangeBytes) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded) }
+  }
   private def source(c: java.sql.Connection,id: UUID): Option[SearchFill.Source] = Sql.one(c,
     "SELECT owner,source_key,revision,tombstone,published FROM ch_sources WHERE id=?",id) { r =>
     SearchFill.Source(id,r.getString(1),r.getString(2),r.getInt(3),r.getBoolean(4),PostgresPublicationPieces.uuid(r,5))
@@ -91,6 +101,12 @@ private[chronicle] object PostgresSearchVerify {
       val proof=new PostgresHeldPiecesProof(db)
       work(new HeldSearchVerify.Reading {
         def index: RetrievalReads = pieces
+        override def ranges(token: String,after: Option[HeldSearchVerify.StoredRange],limit: Int): Option[Vector[HeldSearchVerify.StoredRange]] = {
+          val schema=Sql.one(c,"SELECT current_schema()")(_.getString(1)).get
+          val reader=new ManifestTransferReverse.Reader(c,name => "\""+schema.replace("\"","\"\"")+"\".\""+name+"\"",new PostgresSearchVerify.PageBudget)
+          Some(reader.rangesForToken(SessionProjection.piecesNamespace,token,after.map(_.seek.asInstanceOf[ManifestTransferReverse.Cursor[Int]]),
+            limit.min(ManifestTransferReverse.MaxPage)).map(r => HeldSearchVerify.StoredRange(r.at.key,r.count,r.at)))
+        }
         def sources(after: Option[UUID]): List[SearchFill.Source] = SearchFill.readSources(c,after)
         def source(id: UUID): Option[SearchFill.Source] = PostgresSearchVerify.source(c,id)
         def ordinary(key: PiecesPreparationJournal.Key): Vector[PiecesPreparationJournal.Attempt] = history.history(key)

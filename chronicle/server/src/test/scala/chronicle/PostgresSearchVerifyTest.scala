@@ -104,6 +104,22 @@ final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPieces
     }
   }
 
+  test("a misbound stored seek key is refused by the existing walk and is never a clean run") {
+    SearchFillFixture.fixture { f =>
+      val offered=request(1,None,0)
+      val id=f.store.postgres.ingest(Owner,offered).sessionId
+      f.db.searchUnits.write((_,pieces,_) => HeadDualWrite.install(pieces,Owner,id,1,offered,None))
+      val namespace=Base64.getUrlEncoder.withoutPadding.encodeToString(SessionProjection.piecesNamespace.getBytes(UTF_8))
+      assertEquals(f.db.transaction(c => Sql.exec(c,"UPDATE pony_retrieval_mf_heads SET raw_source=convert_to('!','UTF8') WHERE namespace=?",namespace)),1)
+      val resolution=EmbeddingResolution.declared(f.config,f.db.transaction(EmbeddingLedger.saved))
+      val lane=new PostgresSearchVerify(f.db,new SearchFill(f.db,resolution,SearchFill.Retries,SearchFill.RetryPause))
+      val refusal=intercept[ponygirls.retrieval.RetrievalError] {
+        SearchVerify.reporting(_ => ())(new SearchVerify(lane,IO.unit).run(false,_)).unsafeRunSync()
+      }
+      assertEquals((refusal.code,refusal.reason),("unavailable",Some(ponygirls.retrieval.UnavailableReason.Incomplete)))
+    }
+  }
+
   test("a missing middle Chronicle slot is confirmed as pieces-content") {
     val config=PiecesCarryFixture.config
     PostgresAdapter.database(config,SpaceForm.Piece) { store =>
