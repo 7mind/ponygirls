@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures, PostgresLifecycle, UploadFixtures, UploadPolicy, Wire as ChronicleWire}
 import chronicle.api.{IngestReceipt, IngestRequest, RawFile, SourceIdentity}
-import chronicle.storage.files.{DiskImmutableBytes, ObjectId, RootBinding}
+import chronicle.storage.files.{DiskImmutableBytes, ObjectId, RootBinding, Sha256}
 import chronicle.storage.transfer.{Backend, ExportWitness, FreezeId, FreezeRequest, Frozen, NativeHead, Refusal, Reservation, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import java.time.Instant
@@ -133,6 +133,10 @@ final class ClickHouseTransferFileExtentsReadTest extends munit.FunSuite with Cl
       // The proof AFTER the bucket boundary starts inside the second object, not at logical file offset bucket.
       assertEquals(observed.reads.collect { case (id, offset, length) if length > 1 => (id, offset, length.toLong) },
         Vector((named(1), 0L, bucket - start), (named(1), bucket - start, bucket)))
+      observed.reads = Vector.empty
+      assertEquals(read(reader.fileWindow(at, grown, lower, 1)), utf8(files).slice(lower.toInt, lower.toInt + 1))
+      assertEquals(observed.reads.collect { case (id, offset, length) if length > 1 => (id, offset, length.toLong) },
+        Vector((named(1), 0L, bucket - start)))
       assertEquals(read(reader.page(at, original, None, one)), Page(expected.take(1), None))
       refused(Refusal.InvalidBytes)(read(reader.fileWindow(at, original, start.toLong, 1)))
       refused(Refusal.InvalidCursor)(read(reader.page(at, original, first.next, one)))
@@ -220,6 +224,21 @@ final class ClickHouseTransferFileExtentsReadTest extends munit.FunSuite with Cl
       }
       refused(Refusal.TargetChanged)(page(at))
       assert(moved)
+
+      val good = utf8(base.raw)
+      val bad = good.updated(0, (good.head ^ 1).toByte)
+      val replacement = Digest.hash(bad)
+      storage.writing(_.put(original.copy(body = replacement.hex)))
+      observed.result = (id, offset, n, actual) =>
+        if (id == public.id && offset == 0L && n == bad.size) bad.toArray else actual()
+      val fresh = witness(db, observed.binding)
+      refused(Refusal.InvalidBytes)(page(fresh))
+      refused(Refusal.InvalidBytes)(window(fresh, bad.size))
+      // Even this partial window reads the object's only proof in full.
+      refused(Refusal.InvalidBytes)(window(fresh, 3))
+      // If the object digest also agrees with the substitution, the retained file digest still refuses it.
+      storage.writing(_.put(objectRow(observed.binding, public.copy(owner = Some(o.copy(sha = Sha256(replacement.hex)))))))
+      refused(Refusal.InvalidBytes)(window(witness(db, observed.binding), bad.size))
     }
   }}
 }

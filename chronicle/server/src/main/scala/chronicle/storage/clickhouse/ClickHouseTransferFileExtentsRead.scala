@@ -302,11 +302,21 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(engine: ClickH
       val atExtent = extentKey(cut, extent.owner.start)
       bytes(atExtent)(reader.read(extent.id, extent.owner.length, 0))
       upperEnd(atExtent, extent)
-      extent.proofs.filter(p => p.from < until && p.until > offset).foreach { p =>
+      val touched = extent.proofs.filter(p => p.from < until && p.until > offset)
+      // A slice read returns the whole proof range. Check the independent object digest when those
+      // reads already cover the object; never expand a partial proof set just to hash the object.
+      val objectHash = Option.when(touched.size == extent.proofs.size)(MessageDigest.getInstance("SHA-256"))
+      touched.foreach { p =>
         val data = slice(atExtent, extent, p)
+        objectHash.foreach(_.update(data))
         val from = p.from.max(offset)
         System.arraycopy(data, (from - p.from).toInt, result, (from - offset).toInt, (p.until.min(until) - from).toInt)
       }
+      objectHash.foreach(h => check(atExtent, Sha256.fromBytes(h.digest()) == extent.owner.sha, Refusal.InvalidBytes))
+    }
+    if (offset == 0L && length.toLong == inv.file.bytes) {
+      val actual = Digest(MessageDigest.getInstance("SHA-256").digest(result).toVector)
+      check(k, actual == digest(k, inv.file.sha256), Refusal.InvalidBytes)
     }
     result.toVector
   }
