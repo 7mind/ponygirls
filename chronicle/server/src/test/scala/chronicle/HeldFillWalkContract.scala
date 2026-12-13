@@ -186,7 +186,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     }
   }
   private class Forward(val base: HeldFillWalk.Lane) extends HeldFillWalk.Lane {
-    export base.{reading,seek,reconciliation,detach}
+    export base.{reading,seek,reconciliation,detach,inheritedAdmission}
     def ordinary(id: UUID)=base.ordinary(id)
     def switch: HeldRestoreSwitch.Lane=base.switch
     def cleanup(id: UUID,seen: HeldFillWalk.Seen): Unit=base.cleanup(id,seen)

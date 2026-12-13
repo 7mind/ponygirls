@@ -14,7 +14,8 @@ final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPieces
   def rawClearPointer(a: SessionArchive,id: java.util.UUID): Unit=a.asInstanceOf[PostgresArchive].db.transaction { c =>
     assertEquals(Sql.exec(c,"UPDATE ch_sources SET published=NULL WHERE id=? AND published IS NOT NULL",id),1)
   }
-  for(admitted <- List(true,false)) test(s"walk uses forward legacy admission for an inherited ${if(admitted) "non-slot" else "NULL"} tie") {
+  for((admitted,prior) <- List(true->"fresh",false->"fresh",true->"sealed",false->"sealed",false->"installed"))
+    test(s"$prior: walk uses forward legacy admission for an inherited ${if(admitted) "non-slot" else "NULL"} tie") {
     fixture { f =>
       val line=new PiecesCarryFixture.Line(f,config,List(3d,4d,0d),Vector(4,6),true)
       val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
@@ -25,12 +26,23 @@ final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPieces
         assertEquals(Sql.exec(c,s"UPDATE ch_search_chunks SET ordinal=$tie WHERE generation=? AND ordinal=0",parent),1)
         assertEquals(Sql.one(c,s"SELECT count(*) FROM ch_search_chunks s WHERE s.session_id=? AND ${GenerationRows.publishedPiece("s")}",line.session)(_.getInt(1)),Some(if(admitted) 6 else 5))
       }
-      val a=f.startTransitionProfile(next)._1; val l=lane(a)
-      val observed=scan(l)(line.session); val (clean,findings)=verify(l)
-      if(admitted) { assertEquals(observed,HeldFillWalk.Result.Installed); assert(clean) }
-      else {
-        assertEquals((observed,clean),(HeldFillWalk.Result.HeldOmission(HeldPiecesProof.Reason.Posting),false),findings.toString)
-        assertEquals(l.switch.read(line.session,None)(_.index.manifestHead(line.session.toString)),None)
+      val a=f.startTransitionProfile(next)._1; val l=lane(a); val id=line.session
+      val command=new PostgresHeldRestoreSwitch(a.asInstanceOf[PostgresArchive].db)
+      val weak=Option.when(prior!="fresh")(HeldSearchVerifyContract.prepare(command,id,8).asInstanceOf[HeldRestorePreparation.Outcome.Prepared])
+      val installed=weak.filter(_ => prior=="installed").map(h => new HeldRestoreSwitch(command).install(h).head)
+      val results=scala.collection.mutable.ListBuffer.empty[HeldFillWalk.Result]
+      import cats.effect.unsafe.implicits.global
+      val complete=HeldFillWalk.run(l,1,128,1)((_,r) => {results+=r; ()}).unsafeRunSync()
+      val (clean,findings)=verify(l)
+      if(admitted) {
+        assert(complete && clean); assertEquals(results.toList,List(HeldFillWalk.Result.Installed))
+        val row=l.switch.read(id,None)(_.journal.current.get)
+        weak.foreach(h => assertNotEquals(row.cursor.attempt,h.row.cursor.attempt))
+        assertEquals(scan(l)(id),HeldFillWalk.Result.RestoredCurrent)
+      } else {
+        assert(!complete && !clean,findings.toString)
+        assertEquals(results.toList,List(HeldFillWalk.Result.UnprovedAdmission(id,HeldPiecesProof.Reason.Posting)))
+        assertEquals(l.switch.read(id,None)(_.index.manifestHead(id.toString)),installed)
       }
     }
   }

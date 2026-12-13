@@ -12,6 +12,7 @@ private[chronicle] trait HeldRestorePreparation {
 }
 
 private[chronicle] object HeldRestorePreparation {
+  val ForwardBasis="/forward-posting-admission"
   enum Cursor {
     case Target(binding: HeldPiecesProof.Binding)
     case Proof(at: HeldPiecesJournal.Cursor)
@@ -88,7 +89,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
   }
   /** Check even an existing checkpoint against a live, empty target, in the very unit in which ADH
     * opens/advances. Its own recovery will start another such unit, never borrow a committing view. */
-  private final class Refusal(val result: Outcome) extends RuntimeException(null,null,false,false)
+  private final class Refusal(val result: Outcome) extends RuntimeException(null,null,true,false)
   private def producer(binding: Option[Binding]): HeldPiecesProducer = new HeldPiecesProducer(new HeldPiecesWork.Store {
     def unit[A](id: UUID,writing: Boolean)(work: HeldPiecesWork.View => A): A = lane.unit(id,writing) { s =>
       val b=ready(s,id).fold(r => throw new Refusal(r),identity)
@@ -105,7 +106,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     case HeldPiecesProof.Outcome.Stale => Stale
     case HeldPiecesProof.Outcome.Absent => Absent
     case HeldPiecesProof.Outcome.SameSpace => SameSpace
-  } catch { case r: Refusal => r.result }
+  } catch { case r: Refusal if r.getSuppressed.isEmpty => r.result }
   private def identityOf(r: Row): Unit = {
     val t=r.effective.target; val d=t.description
     check(r.cursor.session==r.seal.binding.source.session && r.cursor.attempt==r.seal.attempt &&
@@ -173,7 +174,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
       out
     } catch {
       case e: DomainError if e.code=="stale-publication" && e.getSuppressed.isEmpty => Stale
-      case NonFatal(e) if before.nonEmpty && StorageFailure.classOf(e).exists(k => k==StorageFailureClass.OutcomeUnknown || k==StorageFailureClass.Unavailable) =>
+      case NonFatal(e) if before.nonEmpty && e.getSuppressed.isEmpty && StorageFailure.classOf(e).exists(k => k==StorageFailureClass.OutcomeUnknown || k==StorageFailureClass.Unavailable) =>
         var compared=false
         var nextPage=Option.empty[Row]
         try {

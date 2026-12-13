@@ -5,6 +5,7 @@ import java.util.UUID
 import ponygirls.retrieval.RetrievalUnit
 
 private[chronicle] final class MemoryHeldFillWalk(archive: MemoryArchive) extends HeldFillWalk.Lane {
+  def inheritedAdmission(binding: HeldPiecesProof.Binding): Boolean=false // memory admits by dense slot, not a separate SQL tie
   val reading=new MemorySearchVerify(archive).heldLane
   val switch=new MemoryHeldRestoreSwitch(archive)
   val reconciliation=new MemoryHeldOmissionReconcile(archive)

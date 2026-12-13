@@ -14,6 +14,7 @@ private[chronicle] object HeldFillWalk {
   enum MissingAuthority { case SourceRow, PublishedPointer }
   enum Result {
     case OrdinaryCurrent, RestoredCurrent, Installed, NoPublication, Detached
+    case UnprovedAdmission(source: UUID,reason: HeldPiecesProof.Reason)
     case HeldOmission(reason: HeldPiecesProof.Reason)
     case OrdinaryOmission(reason: PiecesPreparationJournal.Reason)
     case OrdinaryHold(why: PiecesFill.Hold)
@@ -24,6 +25,7 @@ private[chronicle] object HeldFillWalk {
   }
   trait Lane {
     def seek(after: Option[UUID],limit: Int): List[UUID]
+    def inheritedAdmission(binding: HeldPiecesProof.Binding): Boolean
     def reading: HeldSearchVerify.Lane
     def switch: HeldRestoreSwitch.Lane
     def reconciliation: HeldOmissionReconcile.Lane
@@ -82,7 +84,7 @@ private[chronicle] object HeldFillWalk {
       val action=g match {
         // No source guard is available here. A proof without a restore header has no
         // independently readable epoch; never infer that it belongs to a different life.
-        case None if pt.life.live && (restore.exists(_.effective.target.incarnation==pt.life) ||
+        case None if pt.life.live && (restore.exists(r => !r.ended && r.effective.target.incarnation==pt.life) ||
             proof.exists(p => !restore.exists(_.cursor.attempt==p.cursor.attempt))) =>
           Action.End(Result.UnfencedWork(id,if(row.isEmpty) MissingAuthority.SourceRow else MissingAuthority.PublishedPointer))
         case None if row.exists(_.tombstone) && pt.life.live && restore.exists(_.effective.target.incarnation!=pt.life) =>
@@ -103,7 +105,13 @@ private[chronicle] object HeldFillWalk {
               val v=r.receipt.get
               check(maps(id,r) && v.token.stage.id==v.head.pin.id && v.binding.fence.incarnation==pt.life)
               ManifestPublicationAuthority.restored(ManifestPublicationAuthority.Live(b.source,b.profile,b.form,b.count),pt.life,pt.head.get,journal,at.index)
-              Action.End(Result.RestoredCurrent)
+              val trusted= !l.inheritedAdmission(b) || (s match {
+                case Subject.Ready(_,fixed,layout) if layout.endsWith(HeldRestorePreparation.ForwardBasis) => proof.exists(p => p.done && p.omission.isEmpty &&
+                  p.generation==generation && p.cursor.session==id && p.cursor.attempt==r.seal.attempt &&
+                  p.basis==HeldPiecesWork.fingerprint(r.seal.binding,fixed)+layout && HeldPiecesWork.seal(r.seal.binding,p)==r.seal)
+                case _ => false
+              })
+              Action.End(if(trusted) Result.RestoredCurrent else Result.UnprovedAdmission(id,HeldPiecesProof.Reason.Posting))
             case (Some(_),_) => Action.End(Result.ConflictingPoint)
             case (_,Some((_,_: Receipt.NotIndexed))) => Action.Reconcile(key)
             case (_,Some((a,Receipt.Installed(pin)))) =>
@@ -179,6 +187,7 @@ private[chronicle] object HeldFillWalk {
     val d=decision(l,id)
     d.action match {
       case Action.End(r: Result.UnfencedWork) => return r
+      case Action.End(r: Result.UnprovedAdmission) => return r
       case Action.End(Result.ConflictingPoint) => return Result.ConflictingPoint
       case _ => ()
     }
@@ -214,6 +223,7 @@ private[chronicle] object HeldFillWalk {
   // open can refuse a bad header before it enters the proof producer. Persist the exact
   // omission under the ordinary preparation admission, never an old reason at a moved point.
   private def recordOmission(l: Lane,id: UUID,g: UUID,why: HeldPiecesProof.Reason): Result = {
+    var admissionUnproved=false
     val p=new HeldPiecesProducer(new HeldPiecesWork.Store {
       def unit[A](session: UUID,writing: Boolean)(work: HeldPiecesWork.View => A): A = l.switch.preparation.unit(session,writing) { s =>
         if(!s.hasSourceLock || s.index.manifestHead(id.toString).nonEmpty) PublicationPieces.stale()
@@ -230,14 +240,15 @@ private[chronicle] object HeldFillWalk {
         })) PublicationPieces.stale()
         subject match {
           case Subject.Bad(`g`,`why`) => ()
-          case Subject.Ready(b,_,_) if b.source.generation==g && s.source.checkpoint().exists(_.omission.contains(why)) => ()
+          case Subject.Ready(b,_,_) if b.source.generation==g && s.source.checkpoint().exists(_.omission.contains(why)) =>
+            admissionUnproved=l.inheritedAdmission(b) && why==HeldPiecesProof.Reason.Posting
           case _ => PublicationPieces.stale()
         }
         work(s.source)
       }
     })
     p.open(id) match {
-      case HeldPiecesProof.Outcome.Omitted(`id`,`g`,`why`) => Result.HeldOmission(why)
+      case HeldPiecesProof.Outcome.Omitted(`id`,`g`,`why`) => if(admissionUnproved) Result.UnprovedAdmission(id,why) else Result.HeldOmission(why)
       case _ => Result.Moved
     }
   }
@@ -249,6 +260,7 @@ private[chronicle] object HeldFillWalk {
   final case class Page(after: Option[UUID],complete: Boolean)
   def page(l: Lane,after: Option[UUID],limits: Limits)(report: (UUID,Result) => Unit): IO[Page] = {
     def one(id: UUID,left: Int): IO[Result] = IO.interruptible(turn(l,id,limits.advances)).recover {
+      case e: HeldPiecesWork.Invalid if e.reason==HeldPiecesProof.Reason.Posting && e.getSuppressed.isEmpty => Result.UnprovedAdmission(id,e.reason)
       case _: HeldSearchVerify.InconsistentJournal => Result.ConflictingPoint
       case e: DomainError if e.getSuppressed.isEmpty && Set("projection","held-walk-conflict","conflict")(e.code) => Result.ConflictingPoint
       case e: RetrievalError if Set("conflict","stale-claim")(e.code) && e.getSuppressed.isEmpty => Result.ConflictingPoint
@@ -260,7 +272,7 @@ private[chronicle] object HeldFillWalk {
       if(ids.size>limits.sources || keys.zip(keys.drop(1)).exists((x,y) => x.toString>=y.toString)) IO.raiseError(DomainError("non-advancing-seek","held fill directory did not advance"))
       else ids.foldLeftM(true) { (done,id) => one(id,limits.revisits).flatMap { r => IO {
         report(id,r); done && (r match {
-          case Result.Busy | Result.Moved | Result.MoreWork | Result.ConflictingPoint | _: Result.Rejected | _: Result.Unreadable | _: Result.UnfencedWork => false
+          case Result.Busy | Result.Moved | Result.MoreWork | Result.ConflictingPoint | _: Result.UnprovedAdmission | _: Result.Rejected | _: Result.Unreadable | _: Result.UnfencedWork => false
           case _ => true
         })
       }}}.map(ok => Page(Option.when(ids.size==limits.sources)(ids.last),ok))
