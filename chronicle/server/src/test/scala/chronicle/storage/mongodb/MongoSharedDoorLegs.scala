@@ -1,9 +1,12 @@
 package chronicle.storage.mongodb
 
+import cats.effect.{Clock, IO}
+import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
+import io.circe.Json
 import java.lang.management.ManagementFactory
-import java.util.UUID
+import java.util.{Locale, UUID}
 import ponygirls.auth.IndexingService
 import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Doc, MongoStore, Query}
@@ -77,5 +80,51 @@ private[mongodb] object MongoMaintenancePlant {
     val lineageTags = Math.toIntExact(TagCounts.counts.collection.in(unit).count(Doc(), None))
     val flatTags = GenerationDocs.collection.in(unit).all(Query.all).flatMap(GenerationDocs.publicationTags).map(_.size).sum
     SearchRows(words, lineageTags + flatTags)
+  }
+}
+
+final class EmbeddingSpaceSearchCommonMongoTest extends EmbeddingSpaceSearchCommonContract(ManifestArchiveMongoDoorAdapter)
+  with MongoSharedDoorMeasurements {
+  import EmbeddingSpaceSearchCases.*
+
+  override protected def routes(s: ContractStore): List[Route] = {
+    val mcp = client(s)
+    super.routes(s) ++ List(SearchMode.Semantic, SearchMode.Hybrid).flatMap { mode => List(
+      Route(s"the MCP tool search_sessions, $mode", Reach.Embedded, (reader, _) => tool(mcp, reader, mode, Nil)),
+      Route(s"the MCP tool search_sessions under a scope, $mode", Reach.Embedded, (reader, scope) => tool(mcp, reader, mode, scope)))
+    }
+  }
+
+  private def client(s: ContractStore): Mcp = {
+    val archive = s.archive.asInstanceOf[MongoStorage]
+    val clock = ManifestSearchAdapter.clock
+    val embedder = new Embedder {
+      def query(owner: String, text: String): IO[List[Double]] = IO.pure(near)
+      def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("search embedded a document"))
+    }
+    val order = ActivityClaimOrderView.of(s.config)
+    val app = new Application(archive, s.raws(4096), s.search, embedder, s.auth(s.config), s.epochs,
+      new CollectorProgress(archive.collectors, clock), s.archiveIndex, archive.activity(order, clock), archive.hints(order, clock), ModelFixtures.usage(s.config))
+    new Mcp(app, new OperationRecord(logstage.IzLogger(), Clock[IO]),
+      SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline, SearchDoor.Scan.Exact))
+  }
+
+  private def tool(mcp: Mcp, reader: String, mode: SearchMode, scope: List[UUID]): Set[UUID] = {
+    def text(value: String): Json = Json.fromString(value)
+    val fields = List("query" -> text(word), "mode" -> text(mode.toString.toLowerCase(Locale.ROOT)), "limit" -> Json.fromInt(100))
+    val scoped = Option.when(scope.nonEmpty)("sessionIds" -> Json.arr(scope.map(id => text(id.toString))*))
+    val call = Json.obj("jsonrpc" -> text("2.0"), "id" -> Json.fromInt(1), "method" -> text("tools/call"),
+      "params" -> Json.obj("name" -> text("search_sessions"), "arguments" -> Json.obj((fields ++ scoped)*)))
+    val result = mcp.handle(Identity(UserInfo(reader, reader, List(Scope.Read)), false, "synthetic"), call)
+      .unsafeRunSync().getOrElse(fail("the tool did not answer")).hcursor.downField("result")
+    val payload = Wire.parse(result.downField("content").downArray.get[String]("text").fold(error => fail(error.toString), identity))
+    if (result.get[Boolean]("isError").toTry.get) {
+      val refusal = Wire.decode(Failure.codecJson, payload)
+      throw DomainError(refusal.code, refusal.message)
+    }
+    Wire.decode(Result.codecJson, payload) match {
+      case Result.Search(found) => hits(found)
+      case other => fail(s"expected the MCP search result, got $other")
+    }
   }
 }
