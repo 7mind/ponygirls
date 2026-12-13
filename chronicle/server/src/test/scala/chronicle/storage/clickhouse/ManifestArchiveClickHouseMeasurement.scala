@@ -2,6 +2,8 @@ package chronicle.storage.clickhouse
 
 import chronicle.*
 import chronicle.api.*
+import chronicle.ManifestArchiveInterfaces.*
+import ponygirls.retrieval.ValueCorpus
 import java.lang.management.ManagementFactory
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
@@ -36,14 +38,14 @@ object ManifestArchiveClickHouseMeasurement {
     }
     val f = new ManifestArchiveClickHouseFixture(owned, Fixtures.config(), wire)
     val cards = ArchiveSearchPolicy.maximumPageSize
-    val seeded = List.tabulate(cards)(i => publish(f, "a", request(f"case $i%02d", (if (i == 0) List("copper", "zinc") else List("copper"))*)))
+    val seeded = List.tabulate(cards)(i => publish(f, "a", request(f"case $i%02d",
+      (if (i == 0) List("copper", "zinc", "birch") else List("copper", "zinc"))*)))
     val os = ManagementFactory.getOperatingSystemMXBean
-    def read[A](label: String, expression: String)(observe: (=> ArchiveSearchResult) => A): A = {
-      val planned = f.door.planSearch("a", query(expression, cards), ReadBudget.unrestricted)
-      val start = System.nanoTime()
+    def read[A](label: String)(observe: => A): A = {
       val oldLoad = os.getSystemLoadAverage
       val since = traffic.sent.size
-      try observe(planned.execute("a", Nil)) finally {
+      val start = System.nanoTime()
+      try observe finally {
         val sent = traffic.sent.drop(since)
         val elapsed = (System.nanoTime() - start) / 1000000.0
         val rows = sent.map(_.examined).sum
@@ -52,13 +54,31 @@ object ManifestArchiveClickHouseMeasurement {
         println(f"ClickHouse joined Archive $label: $elapsed%.2f ms, ${sent.size} wire statements, $rows read rows, $bytes read bytes, $replies reply bytes; load $oldLoad%.2f -> ${os.getSystemLoadAverage}%.2f")
       }
     }
-    val complete = read(s"$cards one-piece cards", "mode:lexical copper")(identity)
-    require(complete.page.rows.map(_.head.id) == seeded.map(_._1) && complete.evidence.forall(_.matches.size == 1))
-    val fetched = seeded.map(_._2.head.id).toVector
+    val owner = "a"
+    val q = query("mode:lexical (copper OR zinc)", cards)
+    val complete = read(s"${cards * ArchiveSearchPolicy.maximumMatches} witnesses") {
+      f.door.planSearch(owner, q, ReadBudget.unrestricted).execute(owner, Nil)
+    }
+    require(complete.page.rows.map(_.head.id) == seeded.map(_._1) && complete.evidence.forall(_.matches.size == ArchiveSearchPolicy.maximumMatches))
+    val fetched = seeded.flatMap(_._2.take(ArchiveSearchPolicy.maximumMatches).map(_.id)).toVector
     require(f.fetchedPieces == fetched)
-    val refusal = read(s"${cards + 1} witnesses", "mode:lexical (copper OR zinc)") { answer =>
-      try { answer; throw new IllegalStateException("expected a whole read refusal") }
-      catch { case e: DomainError => e.code }
+
+    // The public page caps each card at two witnesses. For a one-over native check, bind one
+    // additional real slot after the identical page's proofs and reservations, before delivering any body.
+    val (id, chunks) = seeded.head
+    val (life, pin) = f.installed(ValueCorpus.Publications, id)
+    val additional = Address(ValueCorpus.Publications, id, pin.version, Some(pin.id), life,
+      ArchiveSearchPolicy.maximumMatches, chunks.last.id.toString)
+    val page = ManifestArchiveRules.page(Surface.Cards, owner, q)
+    val selection = ManifestArchiveList.selection(page, Nil)
+    val refusal = read(s"${fetched.size + 1} witness proofs and delivery reservations") {
+      try {
+        f.joined.joined(owner, page, ReadBudget.unrestricted) { snapshot =>
+          selection(snapshot)
+          snapshot.hydration.bind(additional)
+        }
+        throw new IllegalStateException("expected a whole read refusal")
+      } catch { case e: DomainError => e.code }
     }
     require(refusal == "read-budget" && f.fetchedPieces == fetched)
     println(s"ClickHouse joined Archive refused $refusal before fetching any additional witness body")

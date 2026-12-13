@@ -56,7 +56,7 @@ private[clickhouse] final class ManifestArchiveClickHouseFixture(owned: ClickHou
   }
   def restart(declared: Config): ManifestArchiveClickHouseFixture = new ManifestArchiveClickHouseFixture(owned, declared, wire)
 
-  private var advance = 0L
+  @volatile private var advance = 0L
   private val recorded = scala.collection.mutable.ArrayBuffer.empty[(RetrievalScope, ReadDeadline, Option[QualifyingIds])]
   private val fetchedIds = scala.collection.mutable.ArrayBuffer.empty[UUID]
   private val rankProbe = new ManifestArchiveStoreContract.RankProbe(() => ())
@@ -67,10 +67,13 @@ private[clickhouse] final class ManifestArchiveClickHouseFixture(owned: ClickHou
     override def fetched(id: UUID): Unit = { fetchedIds += id; () }
   }
   private def ticker(): Long = System.nanoTime() + advance
-  val joined: Joined = reader(ManifestArchiveClickHouseFixture.options)
+  val joined: Joined = assembled(ManifestArchiveClickHouseFixture.options, ticker)
   val door = new ManifestArchiveDoor(joined, new ManifestArchiveClickHouseLookup(native, ticker).apply)
-  def reader(settings: SearchDoor.SharedIndex): Joined = new ManifestArchiveClickHouseJoined(native, units, catalog.preferred,
-    settings, Clock.systemUTC(), ticker, rankProbe.rank, observer)
+  // The explicitly shortened contract page uses its supplied clock advances, not the host's scheduling delay.
+  // Native cuts still execute on the real server under the remaining duration the read passes them.
+  def reader(settings: SearchDoor.SharedIndex): Joined = assembled(settings, () => advance)
+  private def assembled(settings: SearchDoor.SharedIndex, time: () => Long): Joined =
+    new ManifestArchiveClickHouseJoined(native, units, catalog.preferred, settings, Clock.systemUTC(), time, rankProbe.rank, observer)
   def observations: Vector[(RetrievalScope, ReadDeadline, Option[QualifyingIds])] = recorded.toVector
   def libraryRanks: Int = rankProbe.count
   def advanceReadClock(by: FiniteDuration): Unit = advance += by.toNanos
