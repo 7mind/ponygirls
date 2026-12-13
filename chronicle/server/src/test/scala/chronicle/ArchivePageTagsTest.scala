@@ -526,7 +526,7 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     def twoPages(q: ArchiveQuery,read: List[View]): (List[List[Answer]],List[Sent]) = r.sent(read.map(view => walk(r,view,"a",q,2)))
     today.foreach { case (expression,sort,relevance) =>
       val q=query(expression,sort,SortDirection.Asc,relevance,1); val what=described(Listed,"a",q)+", and searched"
-      // The statements of before are the list's, and a search's where it is not answered by clauses.
+      // The doors that are read here: the list, and a search where it is not answered by clauses.
       val read=views.filterNot(byClauses(_,q))
       val (answered,sent)=twoPages(q,read)
       assertEquals(answered.map(_.map(_.page.rows.size)),read.map(_ => List(1,1)),s"$what: a first page and a second")
