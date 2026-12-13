@@ -72,6 +72,8 @@ object PostgresTransferRootChild {
   import PostgresTransferFenceFixture.*
   import RootDiskFixture.*
   val Stopped = 42
+  val Busy = 43
+  val Denied = 44
   def main(args: Array[String]): Unit = {
     val Array(suffix,base,path,binding,freeze,instance,layout,at,action) = args: @unchecked
     require(suffix.matches("[0-9a-f]{32}"))
@@ -84,13 +86,20 @@ object PostgresTransferRootChild {
     val req = FreezeRequest(FreezeId(java.util.UUID.fromString(freeze)),id,Manifest.Placement.Files(b))
     val bindings = stored.copy(placement=req.placement)
     val frozen = Frozen(req,bindings.header(layout.toInt,b.archive,req.id,java.time.Instant.parse(at)))
-    Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
+    try Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
       val f = new PostgresTransferFenceFixture.Fixture(config,schema,"Behind "+suffix,db)
       val t = new Target(f,frozen)
       def stop(): Nothing = { Runtime.getRuntime.halt(Stopped); throw new AssertionError("child did not stop") }
-      if (action == "serve") {
+      if (action == "probe-source") {
+        PostgresTransferRoot.source(root.location,b,db,bindings).use(_ => IO.unit).unsafeRunSync()
+      } else if (action == "probe-active-offline" || action == "probe-retired-offline") {
+        val head = NativeHead(id,0,Vector(0.toByte))
+        val empty = TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1))))
+        val state = if (action == "probe-active-offline") IO.pure(empty) else IO.blocking(t.observe)
+        port(root.location,b,db,state).flatMap(_.exclusively(req)(_ => IO.unit)).unsafeRunSync()
+      } else if (action == "serve" || action == "probe-successor") {
         val local = IO.blocking(PostgresTransferRoot.Successor(id,b,t.observe,t.completedAt))
-        PostgresTransferRoot.successor(root.location,b,local).use(_ => IO.blocking(t.write())).unsafeRunSync()
+        PostgresTransferRoot.successor(root.location,b,local).use(_ => if (action == "serve") IO.blocking(t.write()) else IO.unit).unsafeRunSync()
       } else {
         val fence = current(db,bindings)
         val retired = fence.standing.unsafeRunSync().asInstanceOf[SourceStanding.Retired].witness
@@ -100,6 +109,9 @@ object PostgresTransferRootChild {
           if (action == "lost-complete") { t.complete(h); stop() }
         }}}).unsafeRunSync()
       }
+    } catch {
+      case _: ByteFailure.Busy => sys.exit(Busy)
+      case TransferFailure(Refusal.RootAuthority,_,_) => sys.exit(Denied)
     }
   }
 }
@@ -337,6 +349,60 @@ final class PostgresTransferRootTest extends munit.FunSuite {
         }
       })
       assertEquals(t.observe,TargetStanding.Complete(saved))
+    }
+  }
+
+  test("source serving and offline inspection exclude one another in either process order") {
+    installed { (f,root,b,fence) =>
+      val req = request(Manifest.Placement.Files(b))
+      val fixture = Frozen(req,stored.copy(placement=req.placement).header(PostgresLifecycle.searchFillSchema._2,b.archive,req.id,java.time.Instant.now()))
+      def probe(cmd: String) = IO.blocking(child(f,root,b,fixture,cmd))
+      assertEquals(run(serving(root,b,f.db).use(_ => probe("probe-active-offline"))),PostgresTransferRootChild.Busy)
+      assertEquals(run(inspecting(f,root,b,fence,req)(probe("probe-source"))),PostgresTransferRootChild.Busy)
+      assertEquals(run(probe("probe-source")),0)
+    }
+  }
+  test("successor cannot start until the completing process releases the same exclusive lock") {
+    retired { (f,root,b,fence,t,r) =>
+      val frozen = r.reservation.frozen
+      val portIO = port(root.location,b,f.db,IO.blocking(t.observe))
+      assertEquals(run(portIO.flatMap(_.exclusively(frozen.request)(v => v.handoff(r).flatMap(h => IO.blocking {
+        t.complete(h); child(f,root,b,frozen,"probe-successor")
+      })))),PostgresTransferRootChild.Busy)
+      val local = IO.blocking(PostgresTransferRoot.Successor(r.reservation.target,b,t.observe,t.completedAt))
+      assertEquals(run(PostgresTransferRoot.successor(root.location,b,local).use(_ => IO.blocking {
+        val refused = child(f,root,b,frozen,"probe-retired-offline"); t.write(); refused
+      })),PostgresTransferRootChild.Denied)
+    }
+  }
+  test("an unresolved server freeze is not an Active admission after the client releases its root") {
+    installed { (f,root,b,fence) =>
+      val asked = request(Manifest.Placement.Files(b)); val key = uuid().getLeastSignificantBits; val entered = ~key
+      f.db.transaction { c =>
+        Sql.exec(c,s"""CREATE FUNCTION delay_freeze() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN
+          PERFORM pg_advisory_xact_lock($entered);
+          WHILE NOT pg_try_advisory_xact_lock($key) LOOP PERFORM pg_sleep(0.005); END LOOP;
+          RETURN NEW; END $$$$""")
+        Sql.exec(c,"CREATE CONSTRAINT TRIGGER pending_freeze AFTER UPDATE ON ch_transfer_control DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION delay_freeze()")
+      }
+      Using.resource(f.connection()) { blocker =>
+        Sql.exec(blocker,"SELECT pg_advisory_lock(?)",key)
+        val future = new java.util.concurrent.FutureTask[Frozen](() => run(fence.freeze(asked)))
+        try {
+          run(inspecting(f,root,b,fence,asked)(IO.blocking {
+            Thread.ofPlatform().daemon().start(future)
+            def inside = Sql.one(blocker,"SELECT NOT pg_try_advisory_xact_lock(?)",entered)(_.getBoolean(1)).get
+            val until = System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
+            var waiting = inside
+            while (!waiting && !future.isDone && System.nanoTime()<until) waiting = inside
+            assert(waiting)
+          }))
+          val attempt = serving(root,b,f.db).use(_ => IO.raiseError(new AssertionError("pending freeze admitted a writer")))
+          assertEquals(intercept[TransferFailure](run(attempt)).code,Refusal.SourceBusy)
+        } finally Sql.exec(blocker,"SELECT pg_advisory_unlock(?)",key)
+        assertEquals(run(fence.standing),SourceStanding.Frozen(future.get(5,TimeUnit.SECONDS)))
+        authority(serving(root,b,f.db).use(_ => IO.unit))
+      }
     }
   }
 }
