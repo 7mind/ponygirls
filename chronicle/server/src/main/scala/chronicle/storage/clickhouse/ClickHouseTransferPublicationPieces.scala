@@ -58,24 +58,35 @@ private[clickhouse] final class ClickHouseTransferPublicationPieces(declaration:
 
   def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] = IO.defer {
     val census = new Census(workBytes)
-    val claimed = manifest.kinds(Logical.Piece.ordinal)
     // The full bounded census validates the inverse independently of the caller's copy page size.
     val records = Vector.newBuilder[Record]
-    def walk(kind: Logical)(retain: Record => Unit): IO[Unit] = {
+    def walk(kind: Logical)(observe: Record => Unit): IO[Long] = {
       val empty = Key(kind, Vector.empty)
       var count = 0L
       def read(after: Option[Cursor]): IO[Unit] = source.page(kind, after).flatMap { page => IO {
         page.check(kind, after, source.witness.snapshot, bounds)
-        page.records.foreach(retain)
+        page.records.foreach(observe)
         count += page.records.size
         if (page.next.isEmpty) check(empty, count == manifest.kinds(kind.ordinal).count, Refusal.ManifestMismatch)
       } *> page.next.fold(IO.unit)(c => IO.defer(read(Some(c)))) }
-      read(None)
+      read(None).map(_ => count)
     }
     def keep(r: Record): Unit = { census.keep(r); records += r }
-    val watched = if (claimed.count == 0L) Vector(Logical.Piece, Logical.PieceLink) else
-      Vector(Logical.Piece, Logical.PieceLink) ++ parentKinds
-    watched.traverse_(k => walk(k)(keep)) *> source.requireUnchanged *> IO {
+    def emptyGenerations: IO[Unit] = {
+      val kind = Logical.Generation
+      val empty = new EmptyGenerationCensus(workBytes)
+      val observed = new KindAccumulator(kind)
+      walk(kind) { g => empty.observe(g); observed.add(g) } *> IO {
+        check(Key(kind, Vector.empty), observed.finish() == manifest.kinds(kind.ordinal), Refusal.ManifestMismatch)
+      }
+    }
+    val walked = for {
+      pieces <- walk(Logical.Piece)(keep)
+      links <- walk(Logical.PieceLink)(keep)
+      _ <- if (pieces > 0L) parentKinds.traverse_(k => walk(k)(keep))
+        else if (links == 0L) emptyGenerations else IO.unit
+    } yield ()
+    walked *> source.requireUnchanged *> IO {
       val directory = new Directory(records.result())
       directory.prove()
       new ClickHouseTransfer.FrozenPlan {
@@ -118,25 +129,35 @@ private[clickhouse] final class ClickHouseTransferPublicationPieces(declaration:
   }
   def coverage(stage: StageView, position: Option[Bytes]): Option[Bytes] = {
     check(First, position.isEmpty, Refusal.InvalidCursor)
-    val census = new Census(stage.bounds.bytes.min(workBytes))
-    def walk(kind: Logical): Vector[Record] = {
-      val out = Vector.newBuilder[Record]
+    val limit = stage.bounds.bytes.min(workBytes)
+    val census = new Census(limit)
+    def walk(kind: Logical)(observe: Record => Unit): Unit = {
       var last = Option.empty[Key]
       var at = stage.next(kind, Vector.empty, last)
       while (at.nonEmpty) {
         val row = at.get
         val k = key(row)
         check(k, row.kind == kind && last.forall(keyOrder.lt(_, k)), Refusal.InvalidCursor)
-        census.keep(row)
-        out += row
+        observe(row)
         last = Some(k)
         at = stage.next(kind, Vector.empty, last)
       }
+    }
+    def collect(kind: Logical): Vector[Record] = {
+      val out = Vector.newBuilder[Record]
+      walk(kind) { r => census.keep(r); out += r }
       out.result()
     }
-    val pieces = walk(Logical.Piece)
-    val links = walk(Logical.PieceLink)
-    val d = new Directory(pieces ++ links ++ (if (pieces.nonEmpty) parentKinds.flatMap(walk) else Vector.empty))
+    val pieces = collect(Logical.Piece)
+    val links = collect(Logical.PieceLink)
+    val parents = if (pieces.nonEmpty) parentKinds.flatMap(collect) else {
+      if (links.isEmpty) {
+        val empty = new EmptyGenerationCensus(limit)
+        walk(Logical.Generation)(empty.observe)
+      }
+      Vector.empty
+    }
+    val d = new Directory(pieces ++ links ++ parents)
     d.prove()
     pieces.foreach {
       case p: Record.Piece =>
