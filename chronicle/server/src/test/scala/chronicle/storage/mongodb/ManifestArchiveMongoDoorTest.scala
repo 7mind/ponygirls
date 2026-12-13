@@ -4,26 +4,65 @@ import chronicle.*
 import chronicle.api.*
 import java.util.UUID
 import ponygirls.retrieval.RetrievalUnit
+import PiecesPreparationJournal.{Attempt, Key}
 
 final class ManifestArchiveMongoDoorTest extends munit.FunSuite with ClauseSearchFixtures {
   test("a native publication installed by the jobless fill serves its published witness") { MongoFixture { db =>
-    import PiecesPreparationContract.{Owner, claim as take, request, rows}
+    import PiecesPreparationContract.{Marker, Owner, claim as take, request, rows}
     val config = PiecesCarryFixture.config
     val catalog = IndexProfileCatalog.current(config)
     val f = new MongoPiecesFixture.Case(db, config, catalog)
-    val id = f.archive.ingest(Owner, request(1, None, 0)).sessionId
+    val source = request(1, None, 0)
+    val id = f.archive.ingest(Owner, source).sessionId
     val taken = take(f, config)
     assert(f.withoutPreparation(f.archive.publishProblems(taken, rows(taken, 2, east))))
     val view = f.archive.session(Owner, id).view
     val index = ManifestArchiveMongoDoorAdapter.door(f.archive, config, catalog.preferred)
-    val q = card("mode:lexical firstwinner")
+    val q = card(s"mode:lexical $Marker", limit = 1).copy(sort = ArchiveSort.Title, direction = SortDirection.Asc, preferRelevance = false)
     assertEquals(searched(index, q, Owner).page.rows, Nil)
     assertEquals(PiecesFill.run(id, new MongoPiecesFill(f.archive, catalog, id), RetrievalUnit.MaxManifestPieces),
       PiecesFill.Outcome.Installed)
     val found = searched(index, q, Owner)
     assertEquals((found.page.rows.map(_.head.id), found.page.total), (List(id), 1L))
     assertEquals(row(found, id).matchedView, Some(view))
-    assert(places(found, id).exists(m => m.view == view && m.kind == ArchiveMatchKind.Literal))
+    val start = source.messages.head.text.indexOf(Marker)
+    assertEquals(places(found, id), List(word(view, source.messages.head.id, start, start + Marker.length, Marker)))
+
+    // A worker-installed, earlier sorting head at revision two is the only row on the first page.
+    val first = request(1, None, 0)
+    val other = f.archive.ingest(Owner, first).sessionId
+    val previous = take(f, config)
+    assert(f.archive.publishProblems(previous, rows(previous, 2, east)))
+    val second = request(2, Some(first.source), 1)
+    f.archive.ingest(Owner, second.copy(metadata = second.metadata.copy(title = "aaa")))
+    val worker = take(f, config)
+    assertEquals((worker.sessionId, worker.revision), (other, 2))
+    assert(f.archive.publishProblems(worker, rows(worker, 2, east)))
+    val healthy = searched(index, q, Owner)
+    assertEquals((healthy.page.rows.map(_.head.id), healthy.page.total, healthy.page.nextCursor.nonEmpty), (List(other), 2L, true))
+
+    def recorded(session: UUID, published: ContentView): Attempt =
+      f.joined((journal, _) => journal.latest(Key(session, published.generationId.get)).get)
+    val saved = recorded(id, view)
+    val unrelated = recorded(other, f.archive.session(Owner, other).view)
+    def replace(a: Attempt): Unit = f.archive.writing { unit => MongoPiecesJournalDocs.collection.in(unit).put(MongoPiecesJournalDocs.document(a)) }
+
+    val fixture = new ManifestArchiveMongoFixture(new ContractStore {
+      export f.legacyStore.{archive as _, *}
+      def archive: MongoStorage = f.archive
+    })
+    val witnessed = ManifestArchiveMongoMeasurement.door(fixture)
+    replace(saved.copy(receipt = unrelated.receipt))
+    assertEquals(intercept[DomainError](searched(index, q, Owner)).code, "projection")
+    assertEquals(intercept[DomainError](searched(witnessed, q, Owner)).code, "projection")
+    assertEquals(fixture.fetchedPieces, Vector.empty)
+    replace(saved)
+    assertEquals(searched(index, q, Owner), healthy)
+
+    fixture.replaceInstallWithoutReceipt(id)
+    assertEquals(intercept[DomainError](searched(index, q, Owner)).code, "projection")
+    assertEquals(intercept[DomainError](searched(witnessed, q, Owner)).code, "projection")
+    assertEquals(fixture.fetchedPieces, Vector.empty)
   }}
 
   test("the table and statement cards pin the same published word and continue across an ordinary switch") {
@@ -32,7 +71,8 @@ final class ManifestArchiveMongoDoorTest extends munit.FunSuite with ClauseSearc
       val id = publish(s, "a", old, _ => east)
       val pinned = s.archive.session("a", id).view
       val other = publish(s, "a", head("hinge", List("copper bracket")), _ => east)
-      val titleOnly = s.archive.ingest("a", head("sandstone", List("unpublished copperplate"))).sessionId
+      val titleOnly = s.archive.ingest("b", head("sandstone", List("unpublished copperplate"))).sessionId
+      s.share("b", "a")
       val index = s.archiveIndex
       val q = card("mode:lexical copper", limit = 1).copy(sort = ArchiveSort.Title, direction = SortDirection.Asc, preferRelevance = false)
 
