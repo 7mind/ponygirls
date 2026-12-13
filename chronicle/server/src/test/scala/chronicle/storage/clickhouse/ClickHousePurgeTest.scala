@@ -173,7 +173,8 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
           assertEquals((result.hits, result.total), (Nil, 0))
         }),
         sig("facets", stringType, classOf[SearchFilter], classOf[SessionScope], classOf[ReadBudget]) -> (() => assertEquals(storage.facets(reader, noFilter, SessionScope.none, budget).projects, Nil)),
-        sig("tags", stringType, classOf[TagSearchQuery], classOf[ReadBudget]) -> (() => assertEquals(storage.tags(reader, tagQuery, budget), Nil))),
+        sig("tags", stringType, classOf[TagSearchQuery], classOf[ReadBudget]) -> (() => assertEquals(storage.tags(reader, tagQuery, budget), Nil)),
+        sig("embeddingProgress", stringType) -> (() => List(owner, reader).foreach(who => assertEquals(storage.embeddingProgress(who), EmbeddingProgress(0, 0, 0))))),
       classOf[ExpressionHintStore] -> List(sig("read", stringType, classOf[ExpressionHintTarget], optionType, stringType, intType) -> (() => {
         List(owner, reader).foreach(who => assertEquals(hints.read(who, ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 10).values, Nil))
         assertEquals(hints.read(owner, ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), Some(HintField.Project), "", 10).values, Nil)
@@ -268,8 +269,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       classOf[MessageSearchReader] -> Set(sig("searchSessionMessages", stringType, uuidType, classOf[ContentView], stringType, optionType, intType)),
       classOf[ContextReader] -> Set(sig("readMessageContext", stringType, uuidType, classOf[ContentView], classOf[Span], intType, intType)),
       classOf[SearchIndex] -> Set(sig("search", stringType, classOf[SearchQuery], optionType, classOf[ReadBudget]), sig("search", stringType, classOf[SearchQuery], optionType),
-        sig("facets", stringType, classOf[SearchFilter], classOf[ReadBudget]), sig("facets", stringType, classOf[SearchFilter]), sig("tags", stringType, classOf[TagSearchQuery]),
-        sig("embeddingProgress", stringType)), // Deferred on this store.
+        sig("facets", stringType, classOf[SearchFilter], classOf[ReadBudget]), sig("facets", stringType, classOf[SearchFilter]), sig("tags", stringType, classOf[TagSearchQuery])),
       classOf[JobClaims] -> Set(sig("claim", classOf[Set[?]], classOf[ClaimScope], intType)),
       // Not source reads/writes.
       classOf[SessionArchive] -> Set(sig("knownProfiles")),
