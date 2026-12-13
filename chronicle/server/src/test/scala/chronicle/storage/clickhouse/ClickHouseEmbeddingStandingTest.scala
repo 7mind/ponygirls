@@ -69,15 +69,10 @@ final class ClickHouseEmbeddingStandingTest extends EmbeddingStandingContract(Cl
     val kept = setup.ingest("b", revision(source(), 0, question))
     (1 to 60).foreach(n => setup.mutations.mutate("a")(_.created(UUID.randomUUID(), s"Private group $n")))
 
-    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 24 * 1024))
-    val standing = port(fixture.storage(engine, config, limits), config)
-    def answer(session: UUID): String = intercept[Throwable](standing.status("a", session)) match {
-      case refusal: StorageFailure => s"${refusal.failureClass}/${refusal.state}"
-      case error: DomainError => error.code
-      case other => throw other
-    }
-    val absent = answer(UUID.randomUUID())
-    assertEquals(answer(kept.sessionId), absent)
+    // The allowance holds the source read's reservation and the reader's enablement, and falls short of the census of her groups.
+    val standing = port(setup, config, ClickHouseStandingRows.SourceBytes + 16 * 1024)
+    val absent = answer(standing, "a", UUID.randomUUID())
+    assertEquals(answer(standing, "a", kept.sessionId), absent)
     // The budget must bite: with a normal one both are the plain not-found.
     assertNotEquals(absent, "not-found")
     val roomy = port(setup, config)
