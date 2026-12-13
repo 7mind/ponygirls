@@ -63,11 +63,13 @@ class DirectAnnInterruptionTest extends munit.FunSuite {
   private def pauseStatement(s: Store,phase: String,gate: Long)(f: => Unit): Unit = {
     val hook=s"${s.schema}_pause"
     s.tx { c =>
+      // Index authentication also fires DDL triggers while deparsing under a narrower search path.
+      // Qualify these constants: PostgreSQL can resolve a regclass before testing the trigger tag.
       val (tag,completed)=phase match {
-        case "NOT NULL" => "ALTER TABLE" -> s"""EXISTS(SELECT FROM pg_attribute WHERE attrelid='$chunks'::regclass
+        case "NOT NULL" => "ALTER TABLE" -> s"""EXISTS(SELECT FROM pg_attribute WHERE attrelid='${s.schema}.$chunks'::regclass
           AND attname='$EntryId' AND attnotnull)"""
-        case "foreign key" => "ALTER TABLE" -> s"""EXISTS(SELECT FROM pg_constraint WHERE conrelid='$chunks'::regclass
-          AND confrelid='$Entries'::regclass AND contype='f' AND convalidated)"""
+        case "foreign key" => "ALTER TABLE" -> s"""EXISTS(SELECT FROM pg_constraint WHERE conrelid='${s.schema}.$chunks'::regclass
+          AND confrelid='${s.schema}.$Entries'::regclass AND contype='f' AND convalidated)"""
         case "reverse index" => "CREATE INDEX" -> s"to_regclass('${s.schema}.pony_retrieval_direct_ann_refs') IS NOT NULL"
         case _ => throw new IllegalArgumentException(phase)
       }
