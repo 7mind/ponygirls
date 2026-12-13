@@ -329,6 +329,9 @@ object ChronicleKinds {
   val PiecesPrepOpen: Kind = kind("piecesprepopen", List(Id("session"), Id("candidate"), Text("seek"), Number("attempt", 10)), "checkpoint key (open count or unsettled replacement)", "", "pieces preparation journal seeks", "H8b")
 
   val HeldPieces: Kind = kind("heldpieces", List(Id("session")), "held proof checkpoint (no payload)", "s1 transition nonce", "earlier-space publication proof", "H8b")
+  val HeldRestore: Kind = kind("heldrestore", List(Id("session")), "held restore checkpoint and eventual receipt (no payload)", "s1 transition nonce", "earlier-space restore preparation", "H8b")
+  val HeldRestoreAnchor: Kind = kind("heldrestoreanchor", List(Id("session"), Number("life epoch", 19), Text("version commitment")),
+    "exact stage token", "", "earlier-space restore replacement anchor", "H8b")
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
   val All: Vector[Kind] = Vector(FileRoot, FileObject, FileSpan, FileObserved, FileOrphan, FileOwned) ++
@@ -339,7 +342,7 @@ object ChronicleKinds {
     Vector(UploadPurge)
     ++ Vector(Continue, SpaceChange)
     ++ Vector(PartPosition)
-    ++ Vector(PiecesPrep, PiecesPrepOpen, HeldPieces)
+    ++ Vector(PiecesPrep, PiecesPrepOpen, HeldPieces, HeldRestore, HeldRestoreAnchor)
 
   val AccountFenceKey: String = AccountFence.key("account")
   val LayoutKey: String = Layout.key("chronicle")
