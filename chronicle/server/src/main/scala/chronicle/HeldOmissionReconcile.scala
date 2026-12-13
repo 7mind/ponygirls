@@ -33,12 +33,23 @@ private[chronicle] object HeldOmissionReconcile {
     b.fence.incarnation==life && r.seal.request==spec && r.effective==spec.copy(target=target.copy(replaces=r.effective.target.replaces)) &&
       r.description.contains(description) && r.pairs==r.seal.pairs && r.appended.next==b.count
   }
-  final class Reader(journal: HeldRestoreJournal.Reader,publication: () => Option[Publication]) {
+  final class Reader(journal: HeldRestoreJournal.Reader,publication: () => Option[Publication],checkpointGuard: () => Unit) {
+    // The source is already locked: no restore can install across this negative check. An ADH
+    // reader holding only its proof checkpoint must not veto an ordinary headless omission.
     def requireNoInstallation(key: Key): Unit = {
       if(journal.current.exists(r => r.receipt.exists(v => r.seal.binding.source.generation==key.candidate || v.binding.source.generation==key.candidate)))
         refuse(ReceiptProblem.Conflicting)
     }
-    def authenticate(key: Key,point: IndexPoint,index: RetrievalReads): HeldRestoreJournal.Row = {
+    def forDetach(key: Key,before: IndexPoint,index: RetrievalUnit): HeldRestoreJournal.Row = {
+      checkpointGuard()
+      val source=key.session.toString
+      // An idempotent creation replay takes the port's source guard. Its in-guard predicate
+      // forbids opening an absent life; purge alone only compares the epoch.
+      try index.createIncarnation(source,before.life.copy(live=false))(PiecesSwitch.point(index,source)==before)
+      catch { case e: RetrievalError if e.code=="stale-claim" || e.code=="conflict" => PiecesSwitch.race("held index point moved") }
+      authenticate(key,before,index)
+    }
+    private def authenticate(key: Key,point: IndexPoint,index: RetrievalReads): HeldRestoreJournal.Row = {
       val r=journal.current.filter(_.receipt.nonEmpty).getOrElse(refuse(ReceiptProblem.Missing))
       val v=r.receipt.get; val t=v.token.stage; val b=v.binding
       val bound=r.cursor.session==key.session && b.source.session==key.session && b.source.generation==key.candidate &&
@@ -55,6 +66,7 @@ private[chronicle] object HeldOmissionReconcile {
     /** Called on a fresh snapshot after the writer ended. A changed receipt is not a confirmation,
       * even when a scan of the legacy pointer and the headless life alone would look conclusive. */
     def confirm(expected: HeldRestoreJournal.Row,seen: Observation,index: RetrievalReads)(stillValid: => Boolean): Unit = {
+      checkpointGuard()
       val b=expected.seal.binding; val s=b.source
       if(!journal.current.contains(expected)) PublicationPieces.stale()
       if(seen.pointer.contains(s.generation)) {

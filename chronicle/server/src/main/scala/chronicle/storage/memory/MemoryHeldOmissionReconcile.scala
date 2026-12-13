@@ -14,7 +14,7 @@ private[chronicle] final class MemoryHeldOmissionReconcile(archive: MemoryArchiv
     profile <- try archive.heldRegistry(p.profile) catch { case _: HeldPiecesWork.Invalid => None }
   } yield Publication(HeldPiecesProof.Source(id,birth,p.owner,p.generation,p.revision,revision,Some(SessionProjection.LineagePin(v.lineage,v.version))),
     profile,PublicationPieces.vectorForm(archive.heldForm(profile.embedding.id)),v.pieces)
-  private[memory] def reader(id: UUID,journal: HeldRestoreJournal.Reader): Reader = Reader(journal,() => publication(id))
+  private[memory] def reader(id: UUID,journal: HeldRestoreJournal.Reader): Reader = Reader(journal,() => publication(id),() => ())
   def settle(key: Key): HeldOmissionReconcile.Outcome = archive.admitHeldProof {
     archive.publicationSearchUnits.observePublicationJoined { (index,ordinary) =>
       HeldOmissionReconcile.settled(key,publication(key.session),ordinary.latest(key),PiecesSwitch.point(index,key.session.toString))

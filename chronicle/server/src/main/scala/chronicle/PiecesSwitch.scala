@@ -100,12 +100,7 @@ private[chronicle] object PiecesSwitch {
               case None =>
                 val old=Key(key.session,basis.pointer.getOrElse(race("unbound predecessor head")))
                 pending=None // recovery cannot certify the before-state until this witness is authenticated
-                val reader=held
-                // An idempotent creation replay takes the port's source guard. Its in-guard
-                // predicate forbids opening an absent life; purge alone only compares the epoch.
-                try index.createIncarnation(source,before.life.copy(live=false))(point(index,source)==before)
-                catch { case e: RetrievalError if e.code=="stale-claim" || e.code=="conflict" => race("held index point moved") }
-                restored=Some(reader.authenticate(old,before,index))
+                restored=Some(held.forDetach(old,before,index))
                 if(b.indexed.exists(_.expected!=Some(head))) race("held metadata changed after omission preparation")
                 pending=Some(Pending(a,before))
             }

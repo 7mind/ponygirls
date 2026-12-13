@@ -15,7 +15,6 @@ private[chronicle] final class PostgresHeldOmissionReconcile(db: Database) exten
 }
 private[chronicle] object PostgresHeldOmissionReconcile {
   def reader(c: Connection,id: UUID,index: RetrievalReads): Reader = {
-    new PostgresHeldPiecesJournal(c,id).lock()
     val stored=new PostgresHeldRestoreJournal(c,id,() => { index.layout; () })
     val bound=new HeldRestoreJournal.Reader {
       def anchor(life: Incarnation,version: String)=stored.anchor(life,version)
@@ -39,7 +38,7 @@ private[chronicle] object PostgresHeldOmissionReconcile {
         }
       }
     }
-    Reader(bound,() => publication(c,id))
+    Reader(bound,() => publication(c,id),() => { index.layout; new PostgresHeldPiecesJournal(c,id).lock() })
   }
   /** Only the published header and its registry rows. A pre-lineage flat root has no count header;
     * its last indexed ordinal supplies the endpoint, not the restore row's own declared count. */
