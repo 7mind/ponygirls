@@ -302,7 +302,8 @@ final class MongoSuccessorRootTest extends ServerSuite {
 
       // A failure of the store is the store's: nothing of the root changed, and it is no authority answer.
       val closed = Using.resource(new ServerSocket(0))(_.getLocalPort)
-      val away = MongoEndpoint(s"mongodb://127.0.0.1:$closed", db.name, None)
+      val replicaSet = new com.mongodb.ConnectionString(db.server.uri).getRequiredReplicaSetName
+      val away = MongoEndpoint(s"mongodb://127.0.0.1:$closed/?replicaSet=$replicaSet", db.name, None)
       val before = directory(dir)
       val delivered = new AtomicBoolean(false)
       val unreachable = MongoSuccessorRoot.resource(away, ServerSuite.Limits, dir.location, h.root).use(_ => IO(delivered.set(true))).attempt.unsafeRunSync()
@@ -390,12 +391,13 @@ final class MongoSuccessorRootTest extends ServerSuite {
           probe.assertAvailable(shared = false, available = false)
           change
         } finally park.go.countDown()
-        (delivered.get, Await.result(running, Duration.Inf).map(_ => ()))
+        val result = Await.result(running, Duration.Inf).map(_ => ())
+        (delivered.get, result)
       }
 
       // A later write of the store is not a change of authority: the head is not part of the repeated observation.
       val (kept, ordinary) = held(shared = true)(store.write(_.in("while_open").insert(Doc("_id" -> Doc.text("serving")))))
-      assert(kept && ordinary.isRight)
+      assert(kept && ordinary.isRight, s"$kept $ordinary")
       // Each witness, changed after the first observation.
       val (noRow, a) = held()(remove(db, MongoFilePlacement.bindingRows, BindingId))
       assertEquals((noRow, refusalOf(a)), (false, Refusal.RootAuthority))
