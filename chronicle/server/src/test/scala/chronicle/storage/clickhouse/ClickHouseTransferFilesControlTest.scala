@@ -158,9 +158,11 @@ final class ClickHouseTransferFilesControlTest extends ClickHouseTransferFixture
       val (versions, bytes) = worldOf { w =>
         val t = w.importer()
         w.reserved(t)
+        val from = System.nanoTime()
         val entry = run(t.commit(w.source.incoming(Progress.Initial)))
         val rows = w.block(entry)
         val charged = committed(entry)
+        println(f"  first copy unit: ${(System.nanoTime() - from) / 1e9}%.2f s, ${charged._1} row versions, ${charged._2} bytes charged (limit: ${Engines.Units.rows} rows, ${Engines.Units.bytes} bytes), ${rows.size} rows read back; one version or one byte less is refused whole")
         assertEquals(rows.count(_.kind == ChronicleKinds.FileRoot.name), 1)
         // The receipt charges exactly what the block holds, the root included.
         assertEquals((rows.size + 1L, rows.iterator.map(Measure.of).sum + Measure.HeaderBytes), charged)
@@ -207,6 +209,26 @@ final class ClickHouseTransferFilesControlTest extends ClickHouseTransferFixture
         assertEquals(w.block(found).count(_.kind == ChronicleKinds.FileRoot.name), 1)
       }
     }
+  }
+
+  test("a process that resumes mid-copy plans from a fresh reading of the frozen source before it stages a frame, and never against another cut") {
+    timed("fresh plan") { worldOf { w =>
+      val t = w.importer()
+      w.reserved(t)
+      val at = copyTo(t, w.source, _.sequence.value == 2L)
+      assertEquals(w.loan.readings.get(), 0) // the preflight's own view planned it
+      val fresh = w.importer()
+      run(fresh.commit(w.source.incoming(at)))
+      assertEquals(w.loan.readings.get(), 1)
+      // Another cut of the archive (another freeze of it) is no source for this reservation: nothing is staged.
+      val other = new FrozenMemory(w.id, authority ++ registry ++ admission, placement = Placement.Files(w.root))
+      val stranger = run(ClickHouseTransfer.filesOver(w.f.engine(), w.physical, w.cfg, deployment, w.root, digest, digest, digest, batches, false,
+        new Loan(w.dir, w.root, other)))
+      val next = run(fresh.journal(w.source.reservation))
+      val before = (w.head, w.image)
+      refused(Refusal.WrongReservation)(run(stranger.commit(w.source.incoming(next))))
+      assertEquals((w.head, w.image), before)
+    }}
   }
 
   test("a Ready target is Verified only on the real directory inventory, freshly at every call and before anything else is decided; nothing is erased, ticketed or scanned") {

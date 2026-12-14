@@ -48,6 +48,8 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
   }
 
   /** What a case wants the real importer to do at a step of the run; the importer itself is the one the opener made. */
+  /** The longest each kind of unit took, in milliseconds: what a unit of the control costs on this host. */
+  private val longest = scala.collection.mutable.Map.empty[String, Long]
   private final class Hooks {
     @volatile var afterCommit: (ImportUnit, JournalEntry) => Unit = (_, _) => ()
     @volatile var beforeVerify: () => Unit = () => ()
@@ -58,13 +60,17 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
     def reserve(admission: Admission): IO[TargetStanding] = base.reserve(admission)
     def journal(reservation: Reservation): IO[Progress] = base.journal(reservation)
     def committed(reservation: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = base.committed(reservation, sequence)
-    def commit(unit: ImportUnit): IO[JournalEntry] = base.commit(unit).flatTap(entry => IO(hooks.afterCommit(unit, entry)))
-    def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] = base.fill(reservation, progress, bounds)
+    private def measured[A](name: String)(work: IO[A]): IO[A] = work.timed.map { (took, result) =>
+      longest.synchronized { longest(name) = longest.getOrElse(name, 0L).max(took.toMillis) }
+      result
+    }
+    def commit(unit: ImportUnit): IO[JournalEntry] = measured("commit")(base.commit(unit)).flatTap(entry => IO(hooks.afterCommit(unit, entry)))
+    def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] = measured("fill")(base.fill(reservation, progress, bounds))
     def disable(cancelling: Cancelling): IO[Disabled] = base.disable(cancelling)
     def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
-    def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] = IO(hooks.beforeVerify()) *> base.verifyAt(reservation, witness)
+    def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] = IO(hooks.beforeVerify()) *> measured("verifyAt")(base.verifyAt(reservation, witness))
     def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] = base.complete(verified, retirement, root)
-    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(work)
+    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = measured("readback")(base.exporting(bounds)(work))
   }
 
   private final case class Ran(code: Int, out: List[String], err: List[String]) {
@@ -132,6 +138,7 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
       val totals = spans.groupMapReduce(_._1)(_._2)(_ + _)
       println(f"  command '$mode' exit ${code.code} in ${(ended - started) / 1e9}%.1f s (load $load): " +
         spans.map(_._1).distinct.map(phase => f"$phase ${totals(phase)}%.1f").mkString(", "))
+      longest.synchronized { println(s"    longest unit so far (ms): ${longest.toList.sorted.mkString(", ")}") }
       Ran(code.code, out.toList, err.toList)
     }
 
