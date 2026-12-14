@@ -8,6 +8,7 @@ import ponygirls.auth.IndexingChoice
 import ponygirls.clickhouse.Row
 import ponygirls.retrieval.RetrievalError
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration.*
 import scala.util.Try
 
 /** The held fill walk on the real held reading, the real restore lanes and the real ordinary fill. */
@@ -18,7 +19,9 @@ final class ClickHouseHeldFillWalkTest extends munit.FunSuite {
   import ClickHouseSearchFillFixture.{load, markPurged, readIndex, slots}
   import HeldSearchVerify.Step
   import PiecesPreparationJournal.{Key, Reason, Receipt}
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Eight cases; the slowest, the carried install, completed in 106.1 s at load 44 to 34, 109.5 s at 45 to 57 and 70 s
+  // at 25 to 27 on 14 December 2026. Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 330.seconds
 
   private def check(name: String)(run: ClickHouseFixture => Unit): Unit = test(name) {
     val begin = System.nanoTime()
