@@ -10,16 +10,18 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.{TransferPairSupport as Pair}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
+import java.time.Clock
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import chronicle.api.{ArchiveQuery, ArchiveSort, SearchFilter, SearchMode, SearchQuery, SortDirection}
 import ponygirls.auth.{IndexingChoice, IndexingPreferenceSql, IndexingService}
 import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, ManualPace, RuntimeInventory as Physical, Wire as NativeWire, WireLost}
 import ponygirls.retrieval.RetrievalLayout
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import scala.util.Using
+import scala.util.{Try, Using}
 
 final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFixture {
   // Limit from the case's first measurements (owner decisions Q600 and Q626): three times the largest COMPLETED
@@ -36,15 +38,16 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
   private def folder = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-ch-search-dispatch-"))) { p =>
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
   }
-  private def bound(f: ClickHouseFixture, cfg: EngineConfig, in: Pair.Inputs, indexing: Boolean, e: ClickHouseEngine): ClickHouseTransfer = {
-    val p = new Physical(f.db.direct, f.db.name, cfg.units); val d = in.declaration; val b = in.binding
-    new ClickHouseTransfer(e, p, cfg, d, b.placement, b.accountKeyIdentity, b.adoption, b.policy, wide, Vector(
-      new ClickHouseTransferRegistryImport(d, cfg, wide), new ClickHouseTransferSpaceChanges(cfg, wide),
-      new ClickHouseTransferArchiveImport(p, cfg, wide), new ClickHouseTransferUploadsImport(cfg, wide),
-      new ClickHouseTransferWorkQueueImport(d, cfg, wide), new ClickHouseTransferWorkAccepted(cfg, wide),
-      new ClickHouseTransferWorkCohorts(d, cfg, wide), new ClickHouseTransferPublicationCoreImport(cfg, wide),
-      new ClickHouseTransferPublicationPayload(cfg, wide), new ClickHouseTransferPublicationTags(cfg, wide),
-      new ClickHouseTransferPublicationPieces(d, cfg, wide), ClickHouseTransferSearchDispatch(d, indexing, cfg, wide)))
+  // The entrance under test is the default one: the same composition, with the command's trusted default, whether the
+  // engine is opened by `resource` or handed in with a faulting wire.
+  private def entrance(cfg: EngineConfig, in: Pair.Inputs, indexing: Boolean): Resource[IO, StoreImport] = {
+    val b = in.binding
+    ClickHouseTransfer.resource(cfg, in.declaration, b.placement, b.accountKeyIdentity, b.adoption, b.policy, wide, indexing)
+  }
+  private def over(f: ClickHouseFixture, cfg: EngineConfig, in: Pair.Inputs, indexing: Boolean, e: ClickHouseEngine): IO[ClickHouseTransfer] = {
+    val b = in.binding
+    ClickHouseTransfer.over(e, new Physical(f.db.direct, f.db.name, cfg.units), cfg, in.declaration, b.placement, b.accountKeyIdentity,
+      b.adoption, b.policy, wide, indexing)
   }
   private def drain(after: Option[Cursor], read: Option[Cursor] => IO[Page]): IO[Vector[Record]] = {
     def loop(at: Option[Cursor], rows: Vector[Record], left: Int): IO[Vector[Record]] = IO.defer {
@@ -78,38 +81,51 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
     case Right(_) => fail(s"expected $code")
   }
 
+  private final case class Planted(enabled: Config, disabled: Config, db: Database, in: Pair.Inputs, owner: String, other: String,
+    held: UUID, omitted: UUID, installed: Option[UUID], group: UUID)
+  // Two users: the owner's pieces are held (the owner's indexing is off at export), the other's candidate is omitted
+  // by a count limit of one. `extra` adds one published session of the other user with pieces actually installed.
+  private def planted[A](extra: Boolean)(work: Planted => A): A = Pair.postgres { conf => Pair.started(conf) { db =>
+    val enabled = conf.copy(indexingPolicy = conf.indexingPolicy.copy(defaultEnabled = true))
+    val disabled = enabled.copy(indexingPolicy = enabled.indexingPolicy.copy(defaultEnabled = false))
+    val archive = new PostgresArchive(db, enabled)
+    val small = new PostgresArchive(db, enabled) { override protected def piecesCountLimit: Int = 1 }
+    val ids = Vector(PiecesPreparationContract.Owner, conf.users.find(u => u.id != PiecesPreparationContract.Owner && u.enabled).get.id)
+    val sources = ids.map { id =>
+      id -> archive.ingest(id, PiecesPreparationContract.request(2, None, 0)).sessionId
+    }.sortBy(_._2.toString)
+    val (other, omitted) = sources.head
+    val (owner, held) = sources.last
+    db.transaction(c => IndexingPreferenceSql.store(c, IndexingService.Chronicle, enabled.indexingPolicy).setChoice(other, IndexingChoice.Enable))
+    val auth = new Auth(db, enabled)
+    val (_, actor) = AccountFixtures.session(auth, owner)
+    val g = auth.mutate(actor, ClientEnvelope(UUID.randomUUID(), Operation.CreateGroup("transfer dispatch")))
+      .asInstanceOf[Result.Mutation].receipt.entityId.get
+    def publish(a: PostgresArchive, user: String): Unit = {
+      val claim = a.claim(Set(enabled.profile), ClaimScope.Owner(user), Worker.Leases.production.lease.toSeconds.toInt).get
+      assert(a.publishProblems(claim, PiecesPreparationContract.rows(claim, 2, List(-0.0, -0.5, 0.875))))
+    }
+    publish(archive, owner)
+    // Publish a terminal omission without manufacturing a receipt; there is no previous native pin to detach.
+    publish(small, other)
+    val installed = Option.when(extra) {
+      val id = archive.ingest(other, PiecesPreparationContract.request(2, None, 0)).sessionId
+      publish(archive, other)
+      id
+    }
+    work(Planted(enabled, disabled, db, Pair.inputs(disabled, db), owner, other, held, omitted, installed, g))
+  }}
+
   test("an unfiltered prepared pair reopens both namespace sweeps and the actual restore attempt, then verifies stored evidence") {
     val started = System.nanoTime()
     def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
     val beforeLoad = load
-    try Pair.postgres { conf => Pair.started(conf) { db =>
-      val enabled = conf.copy(indexingPolicy = conf.indexingPolicy.copy(defaultEnabled = true))
-      val disabled = enabled.copy(indexingPolicy = enabled.indexingPolicy.copy(defaultEnabled = false))
-      val archive = new PostgresArchive(db, enabled)
-      val small = new PostgresArchive(db, enabled) { override protected def piecesCountLimit: Int = 1 }
-      val ids = Vector(PiecesPreparationContract.Owner, conf.users.find(u => u.id != PiecesPreparationContract.Owner && u.enabled).get.id)
-      val sources = ids.map { id =>
-        id -> archive.ingest(id, PiecesPreparationContract.request(2, None, 0)).sessionId
-      }.sortBy(_._2.toString)
-      val (other, omitted) = sources.head
-      val (owner, heldId) = sources.last
-      db.transaction(c => IndexingPreferenceSql.store(c, IndexingService.Chronicle, enabled.indexingPolicy).setChoice(other, IndexingChoice.Enable))
-      val auth = new Auth(db, enabled)
-      val (_, actor) = AccountFixtures.session(auth, owner)
-      val g = auth.mutate(actor, ClientEnvelope(UUID.randomUUID(), Operation.CreateGroup("transfer dispatch")))
-        .asInstanceOf[Result.Mutation].receipt.entityId.get
-      def publish(a: PostgresArchive, user: String): Unit = {
-        val claim = a.claim(Set(enabled.profile), ClaimScope.Owner(user), Worker.Leases.production.lease.toSeconds.toInt).get
-        assert(a.publishProblems(claim, PiecesPreparationContract.rows(claim, 2, List(-0.0, -0.5, 0.875))))
-      }
-      publish(archive, owner)
-      // Publish a terminal omission without manufacturing a receipt; there is no previous native pin to detach.
-      publish(small, other)
-      val in = Pair.inputs(disabled, db)
+    try planted(extra = false) { p =>
+      import p.{db, owner, omitted, held as heldId, group as g, in}
       val fence = new PostgresTransferFence(db, in.binding)
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
-        def open(enabled: Boolean) = ClickHouseEngine.resource(cfg).map(bound(f, cfg, in, enabled, _))
+        def open(enabled: Boolean) = entrance(cfg, in, enabled)
         val prepared = for {
           empty <- Resource.eval(open(false).use(Pair.pristine))
           frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
@@ -142,7 +158,7 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
             case Phase.Link(Some(bytes)) => Some(ClickHouseTransfer.Continue.unpack(bytes))
             case _ => None
           }
-          def advance(t: ClickHouseTransfer, p: Progress, stop: Progress => Boolean): IO[Progress] = IO.defer {
+          def advance(t: StoreImport, p: Progress, stop: Progress => Boolean): IO[Progress] = IO.defer {
             assert(p.sequence.value < 512L)
             if (stop(p)) IO.pure(p)
             else {
@@ -150,7 +166,7 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
               t.fill(r, p, wide).flatMap(e => advance(t, e.next, stop))
             }
           }
-          def throughLostBegin(t: ClickHouseTransfer, p: Progress): IO[Progress] = IO.defer {
+          def throughLostBegin(t: StoreImport, p: Progress): IO[Progress] = IO.defer {
             assert(p.phase != Phase.Ready && p.sequence.value < 512L)
             t.fill(r, p, wide).attempt.flatMap {
               case Left(e: TransferFailure) if e.code == Refusal.Interrupted && lost.get() => IO.pure(p)
@@ -198,9 +214,10 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
             copied <- open(false).use(Pair.copy(_, slice, wide))
             covered <- open(false).use(t => advance(t, copied, p => position(p).exists(c => c.coverage >= 0 && c.more.nonEmpty)))
             begin <- Engines.over(f.db, Engines.Units, wire, pace).use { engine =>
-              throughLostBegin(bound(f, cfg, in, false, engine), covered).guarantee(IO(release.countDown()))
+              over(f, cfg, in, false, engine).flatMap(throughLostBegin(_, covered)).guarantee(IO(release.countDown()))
             }
-            _ <- open(true).use(t => typed(t.journal(r), Refusal.Deployment)).void
+            // The other default is refused whole, at the reopening check or at the journal, and cannot resume this run.
+            _ <- typed(open(true).use(_.journal(r)), Refusal.Deployment).void
             _ <- open(false).use { t =>
               for {
                 receipt <- t.committed(r, begin.sequence).map(_.get)
@@ -223,8 +240,9 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
               } yield ()
             }
             cursor <- compareBoundary
-            _ <- Engines.over(f.db, Engines.Units, reply).use { engine =>
-              val t = bound(f, cfg, in, false, engine)
+            // The same cursor at the namespace boundary, with only the default flipped: refused whole, the run is not reused.
+            _ <- typed(open(true).use(_.exporting(Pair.Single)(_.page(Logical.IndexInstallation, Some(cursor)))), Refusal.Deployment).void
+            _ <- Engines.over(f.db, Engines.Units, reply).use { engine => over(f, cfg, in, false, engine).flatMap { t =>
               val index = new ClickHouseRetrieval(pieces, None, 1, None, RetrievalLayout.Manifest)
               val first = slice.rows(Logical.IndexPiece).head
               for {
@@ -260,10 +278,96 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
                 mismatch <- t.exporting(wide)(view => typed(view.validateClosure, Refusal.MissingLink))
                 _ <- IO(assertEquals((mismatch.kind, mismatch.range), (Some(membership.kind), Some(rangeOf(key(membership))))))
               } yield ()
-            }
+            } }
           } yield ()
         }.unsafeRunSync()
       }
-    }} finally println(f"dispatch owned pair: ${(System.nanoTime() - started) / 1e9}%.3f s; load $beforeLoad%.2f -> $load%.2f")
+    } finally println(f"dispatch owned pair: ${(System.nanoTime() - started) / 1e9}%.3f s; load $beforeLoad%.2f -> $load%.2f")
+  }
+
+  private val everything = SearchFilter(None, None, None, None, Nil)
+  // A fresh ordinary joined product reader: its own engine, closed with the phase, no importer anywhere. The Archive
+  // door answers the heads namespace and the Manifest search the pieces namespace.
+  private final class Serving(f: ClickHouseFixture, engine: ClickHouseEngine, config: Config) {
+    private val catalog = IndexProfileCatalog.current(config)
+    private val storage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, f.limits, UnitSeam.none, None, () => ())
+    private val units = storage.searchUnits.get
+    private val door = new ManifestArchiveDoor(new ManifestArchiveClickHouseJoined(storage, units, catalog.preferred,
+      ManifestArchiveClickHouseFixture.options, Clock.systemUTC()), new ManifestArchiveClickHouseLookup(storage).apply)
+    private val index = storage.manifestSearch(catalog.preferred, ManifestSearchAdapter.contractDeadline, Clock.systemUTC(), _ => ())
+    def heads(reader: String, word: String): Set[UUID] = door.planSearch(reader,
+      ArchiveQuery(s"mode:lexical $word", ArchiveSort.Title, SortDirection.Asc, None, 10, false), ReadBudget.unrestricted)
+      .execute(reader, Nil).page.rows.map(_.head.id).toSet
+    def pieces(reader: String, word: String): Set[UUID] = index.search(reader,
+      SearchQuery(word, SearchMode.Lexical, everything, 100, 0), SessionScope.none, None, ReadBudget.unrestricted).hits.map(_.session.id).toSet
+    /** The sessions that hold an installed head in each namespace, read from the native index, not through a reader. */
+    def pins(sessions: Vector[UUID]): (Set[UUID], Set[UUID]) = units.readSnapshot { (_, _, pieceReads, headReads) =>
+      (sessions.filter(s => headReads.manifestHead(s.toString).nonEmpty).toSet, sessions.filter(s => pieceReads.manifestHead(s.toString).nonEmpty).toSet)
+    }
+  }
+
+  test("an undamaged pair completes on the installed default, then fresh ordinary joined readers serve heads and pieces by access and consent") {
+    val started = System.nanoTime()
+    def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+    val beforeLoad = load
+    try planted(extra = true) { p =>
+      import p.{db, disabled, enabled, owner, other, omitted, held, in}
+      val installed = p.installed.get
+      val fence = new PostgresTransferFence(db, in.binding)
+      ClickHouseFixture { f =>
+        val cfg = Engines.config(f.db, Engines.Units)
+        def open = entrance(cfg, in, false)
+        (for {
+          empty <- Resource.eval(open.use(Pair.pristine))
+          frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
+          path <- folder
+          reader <- PostgresTransferPreparation.open(fence, frozen, path, db.profiles, false, None)
+          slice <- Resource.eval(capture(reader))
+        } yield slice).use { slice =>
+          val r = slice.reservation
+          for {
+            copied <- open.use(Pair.copy(_, slice, wide))
+            _ <- open.use(t => t.journal(r).map(assertEquals(_, copied)) *> Pair.fill(t, r, wide, copied))
+            verified <- open.use(Pair.verify(_, slice, wide))
+            retired <- fence.retire(r, verified)
+            done <- open.use(_.complete(verified, retired, None))
+            _ <- open.use(_.standing(Some(r.id))).map {
+              case TargetStanding.Complete(c) => assertEquals(c, done)
+              case unexpected => fail(s"not complete: $unexpected")
+            }
+          } yield ()
+        }.unsafeRunSync()
+        // Every importer resource is closed. Each phase opens its own engine and ordinary readers on the imported store.
+        val sessions = Vector(held, omitted, installed)
+        type Observed = (String, Either[Throwable, Set[UUID]], Set[UUID])
+        def observe(what: String, wanted: Set[UUID])(read: => Set[UUID]): Observed = (what, Try(read).toEither, wanted)
+        val seen = scala.collection.mutable.ListBuffer.empty[(String, Either[Throwable, Set[UUID]], Set[UUID])]
+        def serve(label: String, config: Config)(read: Serving => Vector[Observed]): Unit =
+          ClickHouseEngine.resource(cfg).use(engine => IO.blocking(read(new Serving(f, engine, config)))).unsafeRunSync()
+            .foreach { (what, actual, wanted) =>
+              println(s"dispatch read $label $what: ${actual.fold(e => s"threw $e", _.toString)}, expected $wanted")
+              seen += ((s"$label $what", actual, wanted))
+            }
+        val word = "finding"
+        // The exporter's default was off: the other user chose on. At serve time the deployment's own default and the
+        // user's choice decide; an installed head is not a grant, a held or omitted candidate is not an installed head.
+        serve("default off", disabled) { s =>
+          Vector(observe("installed heads", Set(held, omitted, installed))(s.pins(sessions)._1),
+            observe("installed pieces", Set(installed))(s.pins(sessions)._2),
+            observe("heads, allowed other", Set(omitted, installed))(s.heads(other, word)),
+            observe("heads, denied owner", Set.empty)(s.heads(owner, word)),
+            observe("pieces, allowed other", Set(installed))(s.pieces(other, word)),
+            observe("pieces, denied owner", Set.empty)(s.pieces(owner, word)))
+        }
+        serve("default on", enabled) { s =>
+          Vector(observe("heads, other", Set(omitted, installed))(s.heads(other, word)),
+            observe("heads, owner", Set(held))(s.heads(owner, word)),
+            observe("pieces, other", Set(installed))(s.pieces(other, word)),
+            observe("pieces, owner, held restored", Set.empty)(s.pieces(owner, word)))
+        }
+        val wrong = seen.filter(x => x._2 != Right(x._3))
+        assert(wrong.isEmpty, s"unexpected served results: ${wrong.mkString("; ")}")
+      }
+    } finally println(f"dispatch completion: ${(System.nanoTime() - started) / 1e9}%.3f s; load $beforeLoad%.2f -> $load%.2f")
   }
 }
