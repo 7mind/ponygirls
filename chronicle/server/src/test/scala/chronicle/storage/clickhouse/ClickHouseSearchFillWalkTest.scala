@@ -269,7 +269,21 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
     assertEquals(jobs(f), originalJobs)
   }
 
-  check("late publication of a lost detach block remains unknown and cannot make the walk write again") { (f, w) =>
+  private val lateDetach = "late publication of a lost detach block remains unknown and cannot make the walk write again"
+  check(lateDetach)(detachLate(_, _, delayed = false))
+  check(s"$lateDetach: a read of the walk before its repair took longer than the short unit lasts")(detachLate(_, _, delayed = true))
+
+  /** Holds the next data read that `proxy` passes for longer than the short unit lasts, as a slow disk or a cold JVM
+    * would; true once one was held. */
+  private def slowRead(proxy: FaultProxy): () => Boolean = {
+    val (slow, open) = (new CountDownLatch(1), new CountDownLatch(1))
+    proxy.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH ") || call.parameter("param_kind").nonEmpty,
+      Fault.Pause(slow, open))
+    Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(2500); open.countDown() })
+    () => slow.getCount == 0
+  }
+
+  private def detachLate(f: ClickHouseFixture, w: World, delayed: Boolean): Unit = {
     val id = w.storage.ingest(Owner, w.request(1, None, 0, "late detach")).sessionId
     w.units.write { (_, pieces, heads) =>
       List(pieces, heads).foreach(index => index.createIncarnation(id.toString, index.incarnation(id.toString))(true))
@@ -289,6 +303,8 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
     }
     val before = readIndex(w, id)
     val at = slots(f)
+    // With `delayed`, the walk's first data read before its repair is held longer than the short unit lasts.
+    val slow = if (delayed) slowRead(proxy) else () => true
     val (_, result) = UploadHooks.started("walk-late-detach")(run(walk(w, on = Some(storage)), ArrayBuffer.empty[String]))
     try {
       Engines.await(held.arrived)
@@ -304,6 +320,7 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
       assertEquals(slots(f), at + 1L)
       assert(run(walk(w), ArrayBuffer.empty[String]))
       assertEquals(slots(f), at + 1L)
+      assert(slow(), "a read of the walk was held longer than the short unit lasts")
     } finally { held.abandon(); release.countDown() }
   }
 }
