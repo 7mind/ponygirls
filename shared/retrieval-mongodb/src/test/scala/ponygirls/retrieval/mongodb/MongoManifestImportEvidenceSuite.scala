@@ -554,6 +554,28 @@ final class MongoManifestImportEvidenceSuite extends ServerSuite {
     assertEquals(e.lives(None, ask(rows)).size, 1)
   }
 
+  fixtureTest("a unit's bytes are one account too: small calls run out of them long before documents, and the next is refused whole") { db =>
+    val f = new Fixture(db)
+    val (_, bound) = install3(f)
+    val before = db.rows(Staged)
+    val oneRow = MongoManifestImportEvidence.reverseBytes(1)
+    f.store.read { unit =>
+      var admitted = 0
+      var refusal = Option.empty[RetrievalError]
+      while (refusal.isEmpty) {
+        try { reader.ranges(unit, f.index, bound, None, ask(1)); admitted += 1 } catch { case e: RetrievalError => refusal = Some(e) }
+      }
+      assertEquals(refusal.flatMap(_.reason), Some(Capacity))
+      // Each call is granted the reverse reader's bytes, and its own head read spends a little more.
+      assert(admitted.toLong * oneRow <= MongoManifestImportEvidence.UnitBytes && (admitted + 1L) * (oneRow + 4096L) > MongoManifestImportEvidence.UnitBytes,
+        s"$admitted calls of ${oneRow}")
+      val sent = db.ran("aggregate")
+      refused(Capacity)(reader.ranges(unit, f.index, bound, None, ask(1)))
+      assertEquals(db.ran("aggregate"), sent)
+    }
+    assertEquals(db.rows(Staged), before)
+  }
+
   fixtureTest("the shared account's model of a reverse call is the reverse reader's own boundary") { db =>
     val f = new Fixture(db)
     val token = f.install("ranges", "v1")
