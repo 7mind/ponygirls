@@ -102,8 +102,15 @@ final class TransferCommandTest extends munit.FunSuite {
       val file = dir.resolve("config.json")
       Files.writeString(file, config.noSpaces)
       val out, err = ListBuffer.empty[String]
+      val started = System.nanoTime()
+      val marks = ListBuffer.empty[(String, Long)]
       val code = run(TransferCommand.execute(invocation(file.toString, mode, freeze), release, IO(stop.get()),
-        line => IO { out.synchronized(out += line); () }, line => IO { err.synchronized(err += line); () }, checkScratch))
+        line => IO { out.synchronized(out += line); () },
+        line => IO { err.synchronized { err += line; marks += line.split(" phase=").lift(1).getOrElse("-") -> System.nanoTime() }; () }, checkScratch))
+      val total = (System.nanoTime() - started) / 1e9
+      // Where an invocation's time went: the seconds from each reported phase to the next.
+      if (total > 3) println(f"  command '$mode' took $total%.1f s: " + (marks.toList.zip(marks.toList.drop(1) :+ ("end" -> System.nanoTime()))
+        .map { case ((phase, at), (_, next)) => f"$phase ${(next - at) / 1e9}%.1f" }.mkString(", ")))
       Ran(code.code, out.toList, err.toList)
     }
     def sourceStanding: SourceStanding = run(fence.standing)
