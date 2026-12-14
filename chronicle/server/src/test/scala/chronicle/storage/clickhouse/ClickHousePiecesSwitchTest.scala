@@ -437,7 +437,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     * whose units last [[Short]], and so is the failure record. With `delayed`, the first unit of that name that the
     * worker opens before its switch takes longer than the short unit lasts; with `slowly`, every unit before the switch
     * takes 1.5 s: under the short duration, and together above ten seconds. */
-  private def reclaiming(delayed: Option[String], slowly: Boolean = false): Unit = {
+  private def reclaiming(delayed: Option[String], slowly: Boolean = false, lagging: Boolean = false): Unit = {
     measured("worker reclaim after unknown switch") { fixture =>
       val w = world(fixture)
       val queued = w.storage.ingest(owner, PublicationFixtures.request(PublicationFixtures.passages(1), Some(identity())))
@@ -454,7 +454,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       var answer = Option.empty[Either[StorageFailureClass, Boolean]]
       arming(gate) {
         // The model and preparation already ran. Arm a six-second lease by the same renewal the worker uses.
-        assert(w.storage.renew(offered.get, 6))
+        assert(w.storage.renew(offered.get, reclaimLease.toSeconds.toInt))
         requests.arm()
       }
       gate.inside = name => if (name == Units.Fail) failureOpened.countDown()
@@ -491,6 +491,13 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       try {
         requests.awaitOriginal(pending)
         ClickHouseFixture.arriving(failureQueued, pending, munitTimeout)
+        if (lagging) {
+          // The honest reads after the unknown switch take as long as the lease leaves them beyond the suite's short
+          // unit, as a slow disk or a loaded host would.
+          val from = System.nanoTime()
+          Thread.sleep((reclaimLease - Short.duration).toMillis)
+          assert(System.nanoTime() - from >= (reclaimLease - Short.duration).toNanos, "the reads after the unknown switch lagged")
+        }
         assertEquals(answer, Some(Left(StorageFailureClass.OutcomeUnknown)))
         val claim = offered.get
         assertEquals(claim.jobId, queued.jobId)
@@ -535,7 +542,10 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   test(s"$reclaimCase: its claim took longer than the short unit lasts")(reclaiming(Some(Units.Claim)))
   test(s"$reclaimCase: every unit before its switch took 1.5 s")(reclaiming(None, slowly = true))
   test(s"$reclaimCase: its preparation took longer than the short unit lasts")(reclaiming(Some(ClickHousePiecesPreparation.Checkpoint)))
+  test(s"$reclaimCase: its reads after the unknown switch lagged by what the lease leaves beyond the suite's short unit")(reclaiming(None, lagging = true))
 
+  /** The lease `reclaiming` renews before its held switch. */
+  private val reclaimLease = 6.seconds
   private val leaseWindow = 6000L
   private def expiring(w: World, claim: Claim): Long = {
     val job = jobOf(w.storage, claim.jobId)
