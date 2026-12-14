@@ -9,8 +9,9 @@ import chronicle.plugins.StoreLaunch
 import chronicle.storage.files.DiskImmutableBytes
 import chronicle.storage.transfer.Refusal
 import java.time.Clock
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ClickHouseWait, EngineConfig, ReadView}
-import ponygirls.retrieval.AdoptedManifest
+import scala.util.control.NonFatal
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseWait, EngineConfig, ReadView}
+import ponygirls.retrieval.{AdoptedManifest, Adoption, EmbeddingManifest}
 import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
 import ponygirls.runtime.StartFailure.stage
 
@@ -51,107 +52,116 @@ private[chronicle] object ClickHouseSelectedStore {
   private def requiredSearchUnits(native: ClickHouseStorage): ClickHouseSearchUnits =
     native.searchUnits.getOrElse(throw DomainError("internal", "joined ClickHouse storage was not bound"))
 
+  /** The probe's one classification and the route it takes. `waited` waits for the database (a reported identity is refused
+    * before any contact), then probes ONCE: the standing is read, classified and either routed (a new, a prepared or a
+    * kept ordinary archive) or refused typed ([[ClickHouseSelectedFailures.probed]]); a refused standing is never retried
+    * on another route. Serving, the strict commands and the stopped report are separate continuations of the same
+    * immutable observation: none of them observes again, and none holds an engine or a file root across the others. */
   def launch(file: ConfigFile, selected: NativeStoreSettings.ClickHouse): StoreLaunch = {
-    val config = EngineConfig.production(selected.endpoint)
-    val waitFor = IO.defer {
+    val engine = EngineConfig.production(selected.endpoint)
+    val declared: IO[Config] = IO.defer {
       file.embedding match {
         case _: EmbeddingBlock.Reported => IO.raiseError(DomainError("config", "reported identity is not supported on this ClickHouse entrance"))
-        case _: EmbeddingBlock.Declared => stage("database-wait", IO.interruptibleMany {
+        case EmbeddingBlock.Declared(embedding) => stage("database-wait", IO.interruptibleMany {
           ClickHouseWait.await(selected.endpoint, selected.startWait, line => System.err.println(s"chronicle $line"))
-        })
+        }).as(file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding), None)))
       }
     }
-    val probe = Resource.eval(waitFor) *> ClickHouseEngine.resource(config).map { engine =>
-      engine.laidOut.flatMap { tables =>
-        if (!tables.control || !tables.incarnation)
-          IO.raiseError(DomainError("migration-required", "ClickHouse physical tables must be prepared before this entrance"))
-        else engine.read(view => (observe(view), ClickHouseStrictSearchCommands.occurrence(view))).map { (saved, probed) =>
-          // This entrance supports precisely the empty occurrence and never appends an adoption itself.
-          Check(saved.isEmpty, "config", "adopted ClickHouse archives are not supported on this entrance")
-          new StoreLaunch.Observation(saved, resolution => {
-            Check(resolution.saved == saved, "config", "ClickHouse start did not resolve its observed ledger")
-            val confirm = (view: ReadView) => Check(observe(view) == saved, "conflict", "the ClickHouse manifest ledger changed after the probe")
-            new StoreLaunch.Open((deployment, _) => serve(config, selected.placement, deployment, confirm),
-              (deployment, operation, report) => strict(config, selected.placement, deployment, saved, probed, confirm, operation, report))
-          })
+    def observe(config: Config): IO[StoreLaunch.Observation] =
+      ClickHouseDeclaredBootstrap.probe(engine, config, selected.placement).adaptError { case NonFatal(error) => ClickHouseSelectedFailures.started(error) }
+        .flatMap { probed =>
+          if (ClickHouseSelectedFailures.routed(probed.standing))
+            IO.pure(new StoreLaunch.Observation(probed.saved, resolution => opened(engine, selected.placement, probed, resolution)))
+          else IO.raiseError(ClickHouseSelectedFailures.probed(probed.standing))
         }
-      }
-    }
     // The arguments are judged here, before readiness, identity or any contact with the store.
-    new StoreLaunch(probe, command => IO { ClickHouseStrictSearchCommands.parse(command); () })
+    new StoreLaunch(Resource.eval(declared).map(observe), command =>
+      if (command.name == ClickHouseCollectionControl.CommandName)
+        ClickHouseCollectionReport.admit(Some(selected), command, Some(ClickHouseSelectedReport.unobserved)).void
+      else IO { ClickHouseStrictSearchCommands.parse(command); () })
   }
+
+  private def opened(engine: EngineConfig, placement: Placement, probed: ClickHouseDeclaredBootstrap.Probe, resolution: EmbeddingResolution): StoreLaunch.Open = {
+    Check(resolution.saved == probed.saved, "conflict", "the ClickHouse start did not resolve its observed ledger")
+    new StoreLaunch.Open((config, _) => serving(engine, placement, probed, resolution, config),
+      (config, command, report) => strict(engine, placement, probed, resolution, config, command, report))
+  }
+
+  /** The declared start, on the probe's own observation; the store and the listener's fault signal are bound inside its
+    * resource, which owns the engine and the root. A refusal the start raises is a change after the probe. */
+  private def serving(engine: EngineConfig, placement: Placement, probed: ClickHouseDeclaredBootstrap.Probe, resolution: EmbeddingResolution,
+      config: Config): StoreLaunch.Serving[ClickHouseSelectedStore] =
+    new StoreLaunch.Serving(ClickHouseDeclaredBootstrap.start(engine, config, resolution, placement, probed)
+      .adaptError { case NonFatal(error) => ClickHouseSelectedFailures.started(error) }
+      .map(ready => new StoreLaunch.Started(new ClickHouseSelectedStore(ready.native, config, ready.catalog), ready.lines, ready.faulted)))
 
   /** Transfer state is a point read. The ledger reads the whole encoded Chronicle namespace prefix, including its
     * granules, even though its current-occurrence answer holds at most one row. */
-  private def observe(view: ReadView): Option[AdoptedManifest] = {
+  private def observed(view: ReadView): Option[AdoptedManifest] = {
     import ClickHouseTransferRows.*
     view.get(State, Archive).foreach { row =>
       check(row.columns.s1 == Serving, Refusal.NotReady)
-      throw DomainError("config", "imported ClickHouse archives are not supported on this entrance")
+      throw ClickHouseSelectedFailures.imported
     }
     ledger.current(view)
+  }
+
+  private def refuse[A](error: Throwable): Resource[IO, A] = Resource.eval(IO.raiseError[A](error))
+
+  /** A strict command reopens the archive the probe observed and never starts, provisions, adopts or switches: a bare or
+    * prepared database has not been started (`migration-required`, nothing is created), an archive whose adoption is not
+    * the declared identity is refused as the declaration contradicting it, and `collect-store` goes to the stopped report. */
+  private def strict(engine: EngineConfig, selected: Placement, probed: ClickHouseDeclaredBootstrap.Probe, resolution: EmbeddingResolution,
+      config: Config, operation: StoreLaunch.Command, print: String => Unit): Resource[IO, IO[Boolean]] =
+    if (operation.name == ClickHouseCollectionControl.CommandName)
+      ClickHouseCollectionReport.command(config, operation, Some(ClickHouseSelectedReport.stopped(engine, selected, probed)), print)
+    else Resource.eval(IO(ClickHouseStrictSearchCommands.parse(operation))).flatMap { verb =>
+      val filed = selected.isInstanceOf[Placement.OnDisk] && !verb.isInstanceOf[ClickHouseStrictSearchCommands.Verb.Verify]
+      if (filed) refuse(DomainError("file-placement", "this command requires native ClickHouse placement"))
+      else probed.standing match {
+        case ClickHouseDeclaredBootstrap.Standing.Archive(witness) => (probed.occurrence, resolution.decision) match {
+          case (Some(occurrence), _: Adoption.Kept) => reopen(engine, selected, config, witness, occurrence, verb, print)
+          case (Some(_), _) => refuse(ClickHouseSelectedFailures.declaration)
+          case (None, _) => refuse(ClickHouseSelectedFailures.probed(probed.standing))
+        }
+        case _: ClickHouseDeclaredBootstrap.Standing.New | _: ClickHouseDeclaredBootstrap.Standing.Prepared =>
+          refuse(DomainError("migration-required", "the ClickHouse archive has not been started; start it before a strict command"))
+        case other => refuse(ClickHouseSelectedFailures.probed(other))
+      }
+    }
+
+  private def reopen(engineConfig: EngineConfig, selected: Placement, config: Config, witness: ClickHouseDeclaredBootstrap.Witness,
+      probed: ClickHouseStrictSearchCommands.Occurrence, verb: ClickHouseStrictSearchCommands.Verb, print: String => Unit): Resource[IO, IO[Boolean]] = {
+    val saved = witness.occurrence
+    val confirm = (view: ReadView) => Check(observed(view) == saved, "conflict", "the ClickHouse manifest ledger changed after the probe")
+    for {
+      engine <- ClickHouseEngine.resource(engineConfig)
+      root <- Resource.eval(engine.read { view =>
+        confirm(view)
+        Check(ClickHouseStrictSearchCommands.occurrence(view) == probed, ClickHouseHeldReading.OccurrenceChanged, "the deployment moved after the launcher observed it")
+        ClickHouseFileRows.archiveRoot(view)
+      })
+      _ <- Resource.eval(IO(Check(root == witness.root, "conflict", "the ClickHouse file root changed after the probe")))
+      _ <- (selected, root) match {
+        case (Placement.InStore, None) => Resource.unit[IO]
+        case (Placement.OnDisk(path), Some(held)) if held.ready =>
+          Resource.fromAutoCloseable(IO.blocking(DiskImmutableBytes.open(path, held.binding))).void
+        case _ => Resource.eval(IO(ClickHouseFileRows.bindingFailure()))
+      }
+      catalog <- Resource.eval(IO(IndexProfileCatalog.current(config)))
+      native <- Resource.eval(open(engine, StorageLimits.of(engineConfig), config, catalog, None))
+      // The logical walk may never touch a vector table on an empty archive. Check its definition without DDL.
+      _ <- Resource.eval(engine.verifyCollectionTables(requiredSearchUnits(native).tables))
+    } yield verb match {
+      case ClickHouseStrictSearchCommands.Verb.Verify(pieces) =>
+        val verify = new SearchVerify(new ClickHouseSearchVerify(native, catalog), IO.sleep(SearchVerify.SecondLookPause))
+        SearchVerify.reporting(print)(verify.run(pieces, _))
+      case held => ClickHouseStrictSearchCommands.run(held, native, catalog, saved, probed, confirm, print)
+    }
   }
 
   private def open(engine: ClickHouseEngine, limits: StorageLimits, config: Config, catalog: IndexProfileCatalog,
       files: Option[ClickHouseFilePlacement.Selection]): IO[ClickHouseStorage] = IO {
     ClickHouseStorage.withHeadWrites(engine, config, catalog, IORuntime.global, limits, UnitSeam.none, files, () => ())
-  }
-
-  private def placement(selected: Placement): Resource[IO, Option[ClickHouseFilePlacement.Selection]] = selected match {
-    case Placement.InStore => Resource.pure(None)
-    case Placement.OnDisk(path) => Resource.fromAutoCloseable(IO(ClickHouseFilePlacement.disk(path))).map(Some(_))
-  }
-
-  private def serve(engineConfig: EngineConfig, selected: Placement, config: Config, confirm: ReadView => Unit): StoreLaunch.Serving[ClickHouseSelectedStore] =
-    new StoreLaunch.Serving(for {
-      engine <- ClickHouseEngine.resource(engineConfig)
-      files <- placement(selected)
-      catalog <- Resource.eval(IO(IndexProfileCatalog.current(config)))
-      native <- Resource.eval(open(engine, StorageLimits.of(engineConfig), config, catalog, files))
-      started <- Resource.eval(IO.blocking {
-        val lines = List.newBuilder[String]
-        native.startConfirmed(ArchiveDeclaration.of(config, catalog), line => { lines += line; () })(confirm)
-        files.foreach(_.activate(native))
-        finish(new ClickHouseSelectedStore(native, config, catalog), lines.result(), engine)
-      })
-    } yield started)
-
-  private def finish(store: ClickHouseSelectedStore, lines: List[String], engine: ClickHouseEngine): StoreLaunch.Started[ClickHouseSelectedStore] =
-    new StoreLaunch.Started(store, lines, engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault)))
-
-  /** `search-verify` runs on either placement. The two held commands act on a held deployment: on a file-placed archive they
-    * are refused by type before any ordinary work (the serial Files unit owns them), never run natively. */
-  private def strict(engineConfig: EngineConfig, selected: Placement, config: Config, saved: Option[AdoptedManifest],
-      probed: ClickHouseStrictSearchCommands.Occurrence, confirm: ReadView => Unit, operation: StoreLaunch.Command,
-      print: String => Unit): Resource[IO, IO[Boolean]] = {
-    val verb = ClickHouseStrictSearchCommands.parse(operation)
-    val filed = selected.isInstanceOf[Placement.OnDisk] && !verb.isInstanceOf[ClickHouseStrictSearchCommands.Verb.Verify]
-    if (filed) Resource.eval(IO.raiseError[IO[Boolean]](DomainError("file-placement", "this command requires native ClickHouse placement")))
-    else reopen(engineConfig, selected, config, saved, probed, confirm, verb, print)
-  }
-
-  private def reopen(engineConfig: EngineConfig, selected: Placement, config: Config, saved: Option[AdoptedManifest],
-      probed: ClickHouseStrictSearchCommands.Occurrence, confirm: ReadView => Unit, verb: ClickHouseStrictSearchCommands.Verb,
-      print: String => Unit): Resource[IO, IO[Boolean]] = for {
-    engine <- ClickHouseEngine.resource(engineConfig)
-    root <- Resource.eval(engine.read { view =>
-      confirm(view)
-      ClickHouseFileRows.archiveRoot(view)
-    })
-    _ <- (selected, root) match {
-      case (Placement.InStore, None) => Resource.unit[IO]
-      case (Placement.OnDisk(path), Some(held)) if held.ready =>
-        Resource.fromAutoCloseable(IO.blocking(DiskImmutableBytes.open(path, held.binding))).void
-      case _ => Resource.eval(IO(ClickHouseFileRows.bindingFailure()))
-    }
-    catalog <- Resource.eval(IO(IndexProfileCatalog.current(config)))
-    native <- Resource.eval(open(engine, StorageLimits.of(engineConfig), config, catalog, None))
-    // The logical walk may never touch a vector table on an empty archive. Check its definition without DDL.
-    _ <- Resource.eval(engine.verifyCollectionTables(requiredSearchUnits(native).tables))
-  } yield verb match {
-    case ClickHouseStrictSearchCommands.Verb.Verify(pieces) =>
-      val verify = new SearchVerify(new ClickHouseSearchVerify(native, catalog), IO.sleep(SearchVerify.SecondLookPause))
-      SearchVerify.reporting(print)(verify.run(pieces, _))
-    case held => ClickHouseStrictSearchCommands.run(held, native, catalog, saved, probed, confirm, print)
   }
 }

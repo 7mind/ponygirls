@@ -1,0 +1,90 @@
+package chronicle.storage.clickhouse
+
+import chronicle.DomainError
+import chronicle.storage.clickhouse.ClickHouseDeclaredBootstrap.{Mode, Reason, Refused, Standing}
+import chronicle.storage.files.ByteFailure
+import chronicle.storage.transfer.{Refusal, TransferFailure}
+import ponygirls.clickhouse.ClickHouseStart
+import ponygirls.retrieval.RetrievalError
+import ponygirls.runtime.StartFailure
+
+/** What the selected launcher answers for a standing it does not start and for what a start raises: ONE place, fixed
+  * texts, no witness, credential, path or stored text, and never a code or a text taken from an exception's message.
+  *
+  * The classification is one: a standing that the probe refused is answered at once ([[probed]]) and is never retried on
+  * a more permissive route. A refusal that the START raises (after a probe that routed) is the answer for what changed
+  * after the probe ([[started]]), never fresh damage: `conflict`, except what the declaration itself contradicts. */
+private[chronicle] object ClickHouseSelectedFailures {
+  /** The generic answer: a standing or a reason this release does not know is refused, never routed. */
+  val Unsafe = "store-unsafe"
+
+  final case class Answer(code: String, text: String)
+
+  /** The answer of each reason of a refused layout: one code of its own each (rule: pairwise distinct, none generic). */
+  def answer(reason: Reason): Answer = reason match {
+    case Reason.Grants => Answer("store-grants", "the ClickHouse user lacks a grant or has a row policy that this archive cannot work with")
+    case Reason.Catalogue => Answer("store-catalogue", "the ClickHouse database holds a foreign, altered or detached table, a pending mutation or is not Atomic")
+    case Reason.Unlaid => Answer("store-unlaid", "the ClickHouse database holds rows without the archive's layout")
+    case Reason.Incomplete => Answer("store-incomplete", "the ClickHouse archive lacks a table that its layout declares")
+    case Reason.LayoutNumber => Answer("migration-required", "the ClickHouse archive has another layout number than this release")
+    case Reason.Counters => Answer("store-counters", "the ClickHouse archive's security or indexing counter is missing or invalid")
+    case Reason.Rules => Answer("store-rules", "the ClickHouse archive's lexical rules are missing or invalid")
+    case Reason.Registry => Answer("store-registry", "the ClickHouse archive's registry of profiles and spaces is missing or invalid")
+    case Reason.Ledger => Answer("store-ledger", "the ClickHouse archive's manifest ledger holds a row it did not write")
+    case Reason.Unadopted => Answer("store-unadopted", "the ClickHouse archive holds no adopted embedding manifest")
+    case Reason.Identity => Answer("config", "the declared embedding identity or the database is not the archive's adoption")
+    case Reason.Placement => Answer("store-placement", "the requested placement is not the one of the ClickHouse archive")
+    case Reason.Occupied => Answer("store-occupied", "a stage table or registration of the ClickHouse database holds rows where the log holds none")
+    case Reason.Moved => Answer("conflict", "the ClickHouse archive changed after it was observed")
+    case _ => Answer(Unsafe, "the ClickHouse archive is in a state this release does not start")
+  }
+
+  private val Imported = Answer("store-imported", "a completed import is not started by this entrance")
+  private val Unknown = Answer(Unsafe, "the ClickHouse archive is in a state this release does not start")
+  private val Moved = answer(Reason.Moved)
+  private def typed(of: Answer): DomainError = DomainError(of.code, of.text)
+  /** A completed import (the imported start is another unit's), and the declaration that contradicts the adoption. */
+  def imported: Throwable = typed(Imported)
+  def declaration: Throwable = typed(answer(Reason.Identity))
+  /** The typed refusal of one reason. */
+  def refusal(reason: Reason): Throwable = typed(answer(reason))
+
+  /** The refusal of a standing at the probe. Only a bare, a prepared and a kept ordinary archive are routed (the caller
+    * asks [[routed]] first); everything else, a standing this release does not know included, is refused here. */
+  def probed(standing: Standing): Throwable = standing match {
+    case Standing.Transfer(_, Mode.Reserved) => TransferFailure(Refusal.NotReady)
+    case Standing.Transfer(_, Mode.Complete) => typed(Imported)
+    case Standing.Unsafe(reason, _) => typed(answer(reason))
+    case _ => typed(Unknown)
+  }
+
+  def routed(standing: Standing): Boolean = standing match {
+    case _: Standing.New | _: Standing.Prepared | _: Standing.Archive => true
+    case _ => false
+  }
+
+  /** What a start's own refusal means after a probe that routed: a reservation is still a reservation, a declaration that
+    * contradicts the adoption is that, and anything else is a change after the probe. */
+  def afterProbe(standing: Standing): Throwable = standing match {
+    case Standing.Transfer(_, Mode.Reserved) => TransferFailure(Refusal.NotReady)
+    case Standing.Transfer(_, Mode.Complete) => typed(Imported)
+    case Standing.Unsafe(Reason.Identity, _) => typed(answer(Reason.Identity))
+    case _ => typed(Moved)
+  }
+
+  /** The failure of a start or a reopen as the callers of the launcher see it. Types only. */
+  def started(error: Throwable): Throwable = error match {
+    case Refused(standing) => afterProbe(standing)
+    case failure: RetrievalError => DomainError(failure.code, failure.detail)
+    case other => Failures.ofStore(other)
+  }
+
+  /** For the release unit's classification of a failed start or command (`StartFailure.classify`). */
+  val known: StartFailure.Known = {
+    case _: Refused => Unsafe -> "the ClickHouse archive is in a state this release does not start"
+    case TransferFailure(Refusal.NotReady, _, _) => "store-transfer" -> "a transfer owns the ClickHouse archive"
+    case _: ByteFailure.Binding => "store-binding" -> "the file root is not the one of the archive"
+    case _: ByteFailure.Busy => "store-busy" -> "the file root is held by another process"
+  }
+  val launcher: StartFailure.Known = known.orElse(ClickHouseStart.known).orElse(ClickHouseCollectionReport.known)
+}
