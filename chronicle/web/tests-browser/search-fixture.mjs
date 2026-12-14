@@ -2,7 +2,7 @@ import { Goal50Fixture, api } from './goal50-fixture.mjs';
 export { api };
 export class SearchFixture extends Goal50Fixture {
   relatedHits = [];
-  archiveSearchCount = 23; archiveSearchScope = api.ArchiveTextScope.BoundedCandidateSets; archiveSearchRelevance = true; archiveSearchFailure = null; archiveSearchTransform = result => result;
+  archiveSearchCount = 23; archiveSearchScope = api.ArchiveTextScope.BoundedCandidateSets; archiveSearchBound = 1000; archiveSearchRelevance = true; archiveSearchFailure = null; archiveSearchTransform = result => result;
   holdSearch = false; pendingSearch = []; holdContext = false; pendingContext = []; contextFailure = null; contextTransform = result => result; searchTransform = result => result; locatorWrongPin = false; conversationFailure = null; relatedFailure = null; locatorFailure = null; messagesFailure = null; findFailure = null; holdFind = false; pendingFind = [];
   messagesAt(revision) {
     return super.messagesAt(revision).map(message => message.id === 'm65' ? message.with({ role: 'user', text: `Exact 猫🦄 matched source r${revision}. <script>literal()</script> ` + 'continued source '.repeat(1400) }) : message.id === 'm66' ? message.with({ role: 'assistant', text: `Separate assistant source r${revision}.` }) : message);
@@ -59,7 +59,7 @@ export class SearchFixture extends Goal50Fixture {
       }).slice(offset, offset + operation.query.limit);
       const chunk = source.chunks[0], evidence = rows.map(row => new api.ArchiveSearchEvidence(row.head.id, chunk.spans.slice(0, 2).map(span => new api.ArchiveSourceMatch(row.publishedView, span, api.ArchiveMatchKind.Semantic, 'source', chunk.summary))));
       const next = offset + rows.length < this.archiveSearchCount ? String(offset + rows.length) : undefined;
-      const page = new api.ArchiveResult(rows, BigInt(this.archiveSearchCount), next, this.archiveSearchScope, this.archiveSearchScope === api.ArchiveTextScope.BoundedCandidateSets ? 1000 : undefined, this.archiveSearchRelevance);
+      const page = new api.ArchiveResult(rows, BigInt(this.archiveSearchCount), next, this.archiveSearchScope, this.archiveSearchScope === api.ArchiveTextScope.BoundedCandidateSets ? this.archiveSearchBound : undefined, this.archiveSearchRelevance);
       const result = this.archiveSearchTransform(new api.ArchiveSearchResult(page, evidence));
       const reply = () => send(new api.Result_ArchiveSearch(result)); if (this.holdSearch) this.pendingSearch.push(reply); else reply(); return true;
     }

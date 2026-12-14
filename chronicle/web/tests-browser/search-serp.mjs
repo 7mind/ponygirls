@@ -17,6 +17,9 @@ const origin = `http://127.0.0.1:${server.httpServer.address().port}`, PAGE = 't
 const browser = await chromium.launch({ headless: true }), results = [], errors = [], dialogs = [];
 const SEARCH_TEXT = 'mode:semantic source', FIRST_BATCH = 10, TOTAL_ROWS = 23, MASTHEAD_HEIGHT = 48, SCROLL_TOLERANCE = 2, SCROLLED_TO = 1500, STICKY_SLACK = 40, HEAD_TAB_LIMIT = 40;
 const TITLE = index => `Search conversation ${index}`;
+// The bound of the candidates that a case's bounded result carries (the fixture's archiveSearchBound): a number of the
+// case's own, which the page has from nowhere else, and the test of a text that shows it as a whole number.
+const CANDIDATE_BOUND = 1373, SHOWS_BOUND = new RegExp(`(^|\\D)${CANDIDATE_BOUND}(\\D|$)`);
 // Search's own note in the Search syntax popover, after the paragraphs of the help (the owner's decision Q139 on the
 // artifact 320bcdaef95ef9dd0e0e395d36974acd, "The texts"), as it was corrected for truth after the review of the
 // second deployment's line under the owner's standing answer Q559: what words match and what meaning finds, the
@@ -55,6 +58,14 @@ const bar = page => page.locator('[data-view-bar]');
 const presentation = page => bar(page).getByRole('group', { name: 'Presentation', exact: true });
 const link = (scope, name) => scope.getByRole('link', { name, exact: true });
 async function ready(page) { await hits(page).first().waitFor(); }
+// The panel "How these results were found" of the result on the page, opened, read and closed: the values of its list in
+// their order (the first says the order, the second the retrieval) and its paragraph.
+async function resultsInfo(page) {
+  await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
+  const panel = page.getByRole('dialog', { name: 'How these results were found', exact: true }); await panel.locator('dl').waitFor();
+  const shown = { values: await panel.locator('dd').allTextContents(), paragraph: await panel.locator('p').textContent() };
+  await page.keyboard.press('Escape'); return shown;
+}
 async function barText(page, expected) {
   await page.waitForFunction(text => document.querySelector('[data-view-bar] [role="status"]')?.textContent === text, expected);
 }
@@ -221,12 +232,10 @@ try {
       const last = calls(fixture, api.Operation_ArchiveSearch).at(-1).query; assert.equal(last.expression, value); assert.equal(last.cursor, undefined);
     }
     for (const mode of ['semantic', 'hybrid']) {
-      fixture.archiveSearchScope = api.ArchiveTextScope.BoundedCandidateSets; fixture.archiveSearchCount = mode === 'semantic' ? 12 : 1003;
+      fixture.archiveSearchScope = api.ArchiveTextScope.BoundedCandidateSets; fixture.archiveSearchBound = CANDIDATE_BOUND; fixture.archiveSearchCount = mode === 'semantic' ? 12 : 1003;
       await input(page).fill(`mode:${mode} source`); await submit(page); await ready(page);
       await barText(page, `${fixture.archiveSearchCount} conversations · ${FIRST_BATCH} loaded`);
-      await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
-      await page.getByText('Up to 1000 published chunks per searched text, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
-      await page.keyboard.press('Escape');
+      assert.equal((await resultsInfo(page)).values.filter(value => SHOWS_BOUND.test(value)).length, 1, 'after an exact result the panel of a bounded one has the entry of its bound again');
       if (mode === 'semantic') { await loadAll(page); assert.equal(await rows(page).count(), 12); assert.equal(await page.locator('[data-list-foot="end"]').textContent(), 'End of results · 12 conversations'); }
       else assert.equal(await page.locator('[data-list-foot="end"]').count(), 0, 'a long list is not at its end');
     }
@@ -339,13 +348,20 @@ try {
     fixture.archiveSearchFailure = 'unavailable'; await submit(page); await searchMain(page).getByRole('alert').filter({ hasText: 'Search failed' }).waitFor(); await help.click();
     assert.deepEqual(await helpParagraphs(page), expected, 'with a failure'); await context.close();
   });
-  await group('a bounded result names its candidates by searched text and its spans by term: "per searched text", "every Boolean term"', async () => {
-    const { page, context } = await scene(); await submit(page); await ready(page);
-    await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
-    const panel = page.getByRole('dialog', { name: 'How these results were found', exact: true });
-    assert.deepEqual(await panel.locator('dl').evaluate(list => [...list.children].map(item => item.textContent)), ['Order', 'relevance', 'Retrieval', 'semantic candidates', 'Candidates', 'bounded, 1000 published chunks per searched text', 'Evidence', 'up to two representative source spans per conversation']);
-    assert.equal(await panel.locator('p').textContent(), 'Up to 1000 published chunks per searched text, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean term.');
-    await context.close();
+  await group('the panel of how results were found tells a bounded result ordered by relevance from an exact one ordered by last activity, and shows the bound that the bounded result carries, in its list and in its paragraph and nowhere for the exact one', async () => {
+    const shownFor = async configure => { const { page, context } = await scene(configure); await submit(page); await ready(page); const shown = await resultsInfo(page); await context.close(); return shown; };
+    const bounded = await shownFor(f => { f.archiveSearchBound = CANDIDATE_BOUND; });
+    const exact = await shownFor(f => { f.archiveSearchScope = api.ArchiveTextScope.ExactLexical; f.archiveSearchRelevance = false; });
+    // Which word the page chooses for which state. The two results differ in both members, so the two entries differ; and
+    // each entry holds the one word that tells its state from the other: four copies of words of Search.tsx (ResultsInfo),
+    // which gives an entry no attribute of its state.
+    const [order, retrieval] = bounded.values, [exactOrder, exactRetrieval] = exact.values;
+    assert.notEqual(order, exactOrder, 'the order'); assert.match(order, /relevance/); assert.match(exactOrder, /activity/);
+    assert.notEqual(retrieval, exactRetrieval, 'the retrieval'); assert.match(retrieval, /semantic/); assert.match(exactRetrieval, /exact/);
+    // The entry of the candidates is the bounded result's alone; it and the paragraph show the bound that the result carries.
+    assert.equal(bounded.values.length, exact.values.length + 1, 'the bounded result has one entry more');
+    assert.equal(bounded.values.filter(value => SHOWS_BOUND.test(value)).length, 1, 'one entry of the bounded result shows its bound'); assert.match(bounded.paragraph, SHOWS_BOUND, 'and so does its paragraph');
+    assert.equal(exact.values.filter(value => SHOWS_BOUND.test(value)).length, 0, 'no entry of the exact result shows a bound'); assert.doesNotMatch(exact.paragraph, SHOWS_BOUND, 'nor does its paragraph');
   });
   await group('the tooltip of a match of a term of several words carries the term\'s whole text', async () => {
     const term = 'how the read budget of a search is charged';
