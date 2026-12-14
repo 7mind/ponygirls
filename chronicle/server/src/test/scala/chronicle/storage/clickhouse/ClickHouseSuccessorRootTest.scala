@@ -11,7 +11,9 @@ package clickhouse {
   import java.util.UUID
   import java.util.concurrent.CountDownLatch
   import java.util.concurrent.atomic.AtomicInteger
-  import ponygirls.clickhouse.{EngineConfig, Engines, Fault, FaultProxy, Planted, RuntimeInventory as Physical}
+  import java.nio.charset.StandardCharsets.UTF_8
+  import java.util.concurrent.atomic.AtomicBoolean
+  import ponygirls.clickhouse.{Columns, EngineConfig, Engines, Fault, FaultProxy, Planted, Row, RuntimeInventory as Physical, UnitLimits, WireLost}
   import scala.jdk.CollectionConverters.*
   import scala.util.Using
 
@@ -49,11 +51,17 @@ package clickhouse {
       def standing: TargetStanding = run(control.use(_.standing(None)))
       def initial(t: StoreImport): Unit = { run(t.reserve(store.admit(t))); () }
 
-      def files(root: RootBinding): Reservation = {
+      def filesReservation(root: RootBinding): Reservation = {
         val p = Placement.Files(root)
         val frozen = store.frozen
         val header = frozen.header.copy(archive = root.archive, placement = p)
-        val r = Reservation(Frozen(frozen.request.copy(placement = p), header), emptyManifest(header).root)
+        Reservation(Frozen(frozen.request.copy(placement = p), header), emptyManifest(header).root)
+      }
+      /** Plants a Files reservation over the Store run that `initial` reserved, by rewriting these rows through the
+        * engine: State/Archive (the Files reservation, not serving), the run row's binding, State/Approved, the Ready
+        * progress. `install` plants the ready root row and `verified` the Verified event; nothing else is planted. */
+      def files(root: RootBinding): Reservation = {
+        val r = filesReservation(root)
         run(engine.write { view =>
           val prior = lookup(view, State, RunKey)
           val binding = Digest.hash(utf8(r.binding.hex + ":" + prior.columns.a1.mkString(","))).hex
@@ -293,29 +301,180 @@ package clickhouse {
       }
     }
 
-    for (operation <- List("verify", "complete")) test(s"product $operation still refuses Files with matching witnesses") {
-      archiveWithFiles(s"Files $operation refusal") { (a, _, root, verified) =>
+    private def noFiles(at: ExportWitness): ExportView = new ExportView {
+      val witness: ExportWitness = at
+      def requireUnchanged = IO.unit
+      def validateClosure = IO.unit
+      def page(kind: LogicalKind, after: Option[Cursor]) = IO.pure(Page(Vector.empty, None))
+      def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO(fail("no file windows"))
+    }
+
+    test("product verify and preflight still refuse Files with matching witnesses") {
+      archiveWithFiles("Files verify and preflight refusal") { (a, _, root, verified) =>
         val r = verified.reservation
-        def verify(t: StoreImport): IO[Verified] = {
-          val readback = new ExportView {
-            val witness: ExportWitness = ExportWitness.Target(r, verified.readHead)
-            def requireUnchanged = IO.unit
-            def validateClosure = IO.unit
-            def page(kind: LogicalKind, after: Option[Cursor]) = IO.pure(Page(Vector.empty, None))
-            def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO(fail("no file windows"))
-          }
-          ReadbackWitness.scan(emptyManifest(r.frozen.header), readback, batches).flatMap(t.verifyAt(r, _))
-        }
-        def complete(t: StoreImport): IO[Complete] = {
-          val retired = retire(verified)
-          t.complete(verified, retired, Some(RootAuthority.handoff(root, retired)))
-        }
         run(a.controlFor(Placement.Files(root)).use(t => IO.blocking {
           val before = run(t.standing(None))
           assertEquals(before, TargetStanding.Verified(verified))
-          refused(Refusal.Placement)(run(if (operation == "verify") verify(t).void else complete(t).void))
+          val scan = ReadbackWitness.scan(emptyManifest(r.frozen.header), noFiles(ExportWitness.Target(r, verified.readHead)), batches)
+          refused(Refusal.Placement)(run(scan.flatMap(t.verifyAt(r, _)).void))
           assertEquals(run(t.standing(None)), before)
         }))
+        ClickHouseFixture { empty =>
+          val unopened = new Archive(empty)
+          val asked = unopened.filesReservation(root)
+          val pristine = run(unopened.controlFor(Placement.Files(root)).use(_.standing(None)))
+          assert(pristine.isInstanceOf[TargetStanding.Empty])
+          refused(Refusal.Placement)(run(unopened.controlFor(Placement.Files(root)).use(_.preflight(asked, emptyManifest(asked.frozen.header), noFiles(ExportWitness.Source(asked.frozen))).void)))
+          assertEquals(run(unopened.controlFor(Placement.Files(root)).use(_.standing(None))), pristine)
+          assertEquals(run(unopened.engine.laidOut), ponygirls.clickhouse.EngineTables(control = false, incarnation = false))
+        }
+      }
+    }
+
+    private def image(a: Archive) = a.f.db.rows("SELECT seq, kind, key, commit_id, deleted, body, s1 FROM control ORDER BY seq, kind, key, commit_id")
+      .map(r => (r.whole("seq"), r.text("kind"), r.text("key"), r.text("commit_id"), r.whole("deleted"), r.text("body"), r.text("s1")))
+    /** The rows of one committed block, read back raw, as the engine charges them: versions (rows and the header) and bytes. */
+    private def block(a: Archive, done: Complete): Vector[Row] =
+      a.f.db.rows(s"SELECT kind, key, body, s1, s2, a1, a2 FROM control WHERE seq = ${done.head.generation} AND kind != 'commit'")
+        .map(r => Row(r.text("kind"), r.text("key"), r.text("body"), Columns.empty.copy(s1 = r.text("s1"), s2 = r.text("s2"), a1 = r.texts("a1"), a2 = r.texts("a2"))))
+    private def charge(rows: Vector[Row]) = (rows.size + 1L, rows.iterator.map(Measure.of).sum + Measure.HeaderBytes, rows.map(RawFiles.maxControlLine).max)
+    private def storeVerified(f: ClickHouseFixture)(work: (Archive, Verified) => Unit): Unit = {
+      val a = new Archive(f)
+      run(a.control.use(t => IO.blocking(a.initial(t))))
+      work(a, a.verified(a.readHead))
+    }
+
+    test("Files Complete takes exactly the hand-off of this Verified state's retirement; every other call changes nothing") {
+      archiveWithFiles("Files completion refusals") { (a, _, root, verified) =>
+        val files = Placement.Files(root)
+        val retired = retire(verified)
+        val exact = RootAuthority.handoff(root, retired)
+        def keeps(code: Refusal, control: Resource[IO, StoreImport] = a.controlFor(files), retirement: Retirement = retired,
+            handoff: Option[RootHandoff] = Some(exact)): Unit = {
+          val before = (a.readHead, image(a), a.standing)
+          refused(code)(run(control.use(_.complete(verified, retirement, handoff))))
+          assertEquals((a.readHead, image(a), a.standing), before)
+        }
+        // A retirement of another Verified state or reservation: WrongRetirement, whatever hand-off comes with it.
+        keeps(Refusal.WrongRetirement, retirement = retired.copy(verified = verified.copy(readHead = verified.readHead.copy(generation = 1L))))
+        keeps(Refusal.WrongRetirement, retirement = retired.copy(reservation = verified.reservation.copy(root = digest)))
+        // The right retirement with no hand-off, with another transition, or with that of another retirement: false authority.
+        keeps(Refusal.RootAuthority, handoff = None)
+        keeps(Refusal.RootAuthority, handoff = Some(exact.copy(transition = UUID.randomUUID())))
+        keeps(Refusal.RootAuthority, handoff = Some(RootAuthority.handoff(root, retire(verified))))
+        // Another selected placement or indexing default does not complete this archive.
+        keeps(Refusal.Placement, control = a.controlFor(Placement.Store))
+        keeps(Refusal.Placement, control = a.controlFor(Placement.Files(root.copy(archive = UUID.randomUUID()))))
+        keeps(Refusal.Deployment, control = ClickHouseTransfer.resource(a.cfg, deployment, files, digest, digest, digest, batches, true))
+        // Only the head moves after Verified: the stored Verified state is no longer the head's.
+        a.install(root, ready = false)
+        assert(a.readHead.generation > verified.verifiedHead.generation)
+        keeps(Refusal.TargetChanged)
+        assertEquals(a.standing, TargetStanding.Verified(verified))
+      }
+    }
+
+    test("an exact Files Complete is one block with the hand-off; a Store Complete takes none") {
+      archiveWithFiles("Files completion") { (a, _, root, verified) =>
+        val retired = retire(verified)
+        val exact = RootAuthority.handoff(root, retired)
+        val done = run(a.controlFor(Placement.Files(root)).use(_.complete(verified, retired, Some(exact))))
+        assertEquals((done.verified, done.retirement, done.handoff), (verified, retired, Some(exact)))
+        assertEquals(a.readHead, done.head) // the completion is the newest commit: one block, none after it
+        val stored = a.f.db.rows(s"SELECT body FROM control WHERE ${a.event(done)}").map(r => unpack[CompleteAt](r.text("body")))
+        assertEquals(stored, Vector(CompleteAt(retired.transition, Some(exact.transition))))
+        assertEquals(block(a, done).map(_.kind).toSet, Set(CompleteEvent, State, ChronicleKinds.Layout.name))
+        assertEquals(a.standing, TargetStanding.Complete(done))
+        println(s"Files Complete: read head ${verified.readHead.generation}, Verified head ${verified.verifiedHead.generation}, Complete head ${done.head.generation}")
+        ClickHouseFixture { f => storeVerified(f) { (s, v) =>
+          val r = retire(v)
+          val before = (s.readHead, image(s))
+          refused(Refusal.RootAuthority)(run(s.control.use(_.complete(v, r, Some(RootHandoff(root, r, UUID.randomUUID()))))))
+          assertEquals((s.readHead, image(s)), before)
+          val stored = run(s.control.use(_.complete(v, r, None)))
+          assertEquals((stored.retirement, stored.handoff), (r, None))
+        }}
+      }
+    }
+
+    test("after a lost reply only the exact committed Files decision is returned, with its historical head, and nothing is written") {
+      archiveWithFiles("Files lost reply") { (a, _, root, verified) =>
+        val files = Placement.Files(root)
+        val retired = retire(verified)
+        val exact = RootAuthority.handoff(root, retired)
+        val attempted = new AtomicBoolean(false)
+        val lossy = a.f.over(inner => request => {
+          val selected = ClickHouseFixture.text(request).startsWith("INSERT INTO control ") && new String(request.body, UTF_8).contains(s"\"kind\":\"$CompleteEvent\"")
+          val answer = inner.send(request)
+          if (selected && attempted.compareAndSet(false, true)) throw WireLost(WireLost.Reason.Connection)
+          answer
+        })
+        val first = run(ClickHouseTransfer.over(lossy, a.physical, a.cfg, deployment, files, digest, digest, digest, batches, false)
+          .flatMap(_.complete(verified, retired, Some(exact))).attempt)
+        assert(attempted.get())
+        first.left.foreach { case failure: TransferFailure => assertEquals(failure.code, Refusal.Interrupted); case other => throw other }
+        val reopened = a.controlFor(files)
+        val done = run(reopened.use(_.standing(None))) match { case TargetStanding.Complete(c) => c; case _ => fail("the completion did not commit") }
+        first.foreach(assertEquals(_, done))
+        assertEquals((done.retirement, done.handoff), (retired, Some(exact)))
+        a.f.storage(a.engine).writing(_.put(EpochRow.row(ChronicleKinds.SecurityKey, 71L)))
+        val (moved, written) = (a.readHead, image(a))
+        assert(moved.generation > done.head.generation)
+        assertEquals(run(reopened.use(_.complete(verified, retired, Some(exact)))), done) // generation and token of the event, not today's head
+        assertEquals((a.readHead, image(a)), (moved, written))
+        val other = retire(verified)
+        refused(Refusal.WrongRetirement)(run(reopened.use(_.complete(verified, other, Some(RootAuthority.handoff(root, other))))))
+        refused(Refusal.RootAuthority)(run(reopened.use(_.complete(verified, retired, Some(exact.copy(transition = UUID.randomUUID()))))))
+        refused(Refusal.RootAuthority)(run(reopened.use(_.complete(verified, retired, None))))
+        assertEquals((a.readHead, image(a)), (moved, written))
+        // Only the stored hand-off damaged, read back raw: neither a standing nor a replay repairs or invents a receipt.
+        def damage(stored: CompleteAt, code: Refusal): Unit = {
+          a.f.db.command(s"ALTER TABLE control UPDATE body = '${pack(stored)}' WHERE ${a.event(done)} SETTINGS mutations_sync = 2")
+          assertEquals(a.f.db.rows(s"SELECT body FROM control WHERE ${a.event(done)}").map(_.text("body")), Vector(pack(stored)))
+          val damaged = image(a)
+          refused(code)(run(reopened.use(_.standing(None))))
+          refused(code)(run(reopened.use(_.complete(verified, retired, Some(exact)))))
+          assertEquals((a.readHead, image(a)), (moved, damaged))
+        }
+        damage(CompleteAt(retired.transition, Some(UUID.randomUUID())), Refusal.RootAuthority)
+        damage(CompleteAt(retired.transition, None), Refusal.JournalDivergence)
+      }
+    }
+
+    test("a Files Complete is priced as its own larger block and refused whole beyond its measured bound") {
+      SuccessorRootLockProbe.timed("completion fit") {
+        // Versions, bytes and largest rendered row of the committed block, read back raw, against the pricing shape.
+        val measured = scala.collection.mutable.Map.empty[String, (Long, Long, Long)]
+        archiveWithFiles("Files block") { (a, _, root, verified) =>
+          val retired = retire(verified)
+          val done = run(a.controlFor(Placement.Files(root)).use(_.complete(verified, retired, Some(RootAuthority.handoff(root, retired)))))
+          measured("files") = charge(block(a, done))
+          assertEquals(measured("files"), charge(ClickHouseTransfer.CompleteRows.sized(verified.reservation)))
+        }
+        ClickHouseFixture { f => storeVerified(f) { (s, v) =>
+          measured("store") = charge(block(s, run(s.control.use(_.complete(v, retire(v), None)))))
+          assertEquals(measured("store"), charge(ClickHouseTransfer.CompleteRows.sized(v.reservation)))
+        }}
+        val (versions, bytes, line) = measured("files")
+        val (storeVersions, storeBytes, storeLine) = measured("store")
+        // The Files block is the larger by its hand-off: a block priced as a Store's would fit under a bound that refuses it.
+        assertEquals(storeVersions, versions)
+        assert(storeBytes < bytes, s"$storeBytes $bytes")
+        println(s"Complete block: Files $versions versions, $bytes bytes, largest row $line; Store $storeVersions versions, $storeBytes bytes, largest row $storeLine")
+        val fit = Engines.Units.copy(rows = versions.toInt, bytes = bytes)
+        archiveWithFiles("Files bound") { (a, _, root, verified) =>
+          val retired = retire(verified)
+          // The engine's unit is the deciding one: the importer keeps its ordinary configuration.
+          def under(limits: UnitLimits): Complete = run(ClickHouseTransfer.over(a.f.engine(limits), a.physical, a.cfg,
+            deployment, Placement.Files(root), digest, digest, digest, batches, false).flatMap(_.complete(verified, retired, Some(RootAuthority.handoff(root, retired)))))
+          List(fit.copy(bytes = bytes - 1), fit.copy(bytes = storeBytes), fit.copy(rows = fit.rows - 1)).foreach { tight =>
+            val before = (a.readHead, image(a))
+            refused(Refusal.Limit)(under(tight))
+            assertEquals((a.readHead, image(a)), before)
+            assertEquals(a.standing, TargetStanding.Verified(verified))
+          }
+          assertEquals(charge(block(a, under(fit))), measured("files"))
+        }
       }
     }
 
