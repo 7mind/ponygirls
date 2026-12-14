@@ -6,13 +6,22 @@ import chronicle.*
 import java.lang.management.ManagementFactory
 import java.util.UUID
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
 
 /** The whole held fill walk contract (its 21 cases) on the real ClickHouse walk and the real held verifier, as several
   * classes that select its cases by name prefix; the last takes every case that no other selects. The contract's own names
   * are the cases' names. */
 sealed abstract class ClickHouseHeldWalkLegTest private[clickhouse] (part: Option[ClickHouseHeldWalkLegTest.Part])
     extends HeldFillWalkContract(ClickHouseHeldWalkLegFixture) {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Three classes hold a case longer than a third of the leg bound (the largest of four completed runs each, at a host
+  // load of 29 to 67 on 14 December 2026): the last class, "bounded turns yield durable progress…", 122.4 s; Clearing,
+  // "raw clearing only the published pointer…", 115.3 s; Restores, 4 earlier-space pieces, 108.9 s. Three times each,
+  // rounded up to 15 s (Q626). The next longest case (Append, 97.2 s) stays within the leg bound. Set by the coordinator.
+  override val munitTimeout =
+    if (part.isEmpty) 375.seconds
+    else if (part.contains(ClickHouseHeldWalkLegTest.Part.Clearing)) 360.seconds
+    else if (part.contains(ClickHouseHeldWalkLegTest.Part.Restores)) 330.seconds
+    else ClickHouseAdapter.LegBound
   private val leg = ClickHouseHeldWalkLegFixture
 
   protected def lane(a: SessionArchive): HeldFillWalk.Lane = leg.lane(a)
