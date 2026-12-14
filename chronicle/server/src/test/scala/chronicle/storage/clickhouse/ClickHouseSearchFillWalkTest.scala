@@ -303,13 +303,25 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
     }
     val before = readIndex(w, id)
     val at = slots(f)
+    // Only the head repair, whose block is lost, runs on the two-second storage. The walk's reads and its pieces run on
+    // a walk of the store's ordinary limits, over a proxy that can hold one of its reads.
+    val (ordinary, reads) = f.proxied()
+    val reading = walk(w, on = Some(f.storage(ordinary, w.config)))
+    val repairing = new ClickHouseSearchFillWalk(storage, w.catalog, None, Limit, SearchFill.Retries, SearchFill.RetryPause) {
+      override def preflight(): Unit = reading.preflight()
+      override def heads(after: Option[UUID], limit: Int): List[(SearchFill.Source, Boolean)] = reading.heads(after, limit)
+      override def unsafeLineages(): Long = reading.unsafeLineages()
+      override def pieces(after: Option[UUID], limit: Int): List[(UUID, PieceDecision)] = reading.pieces(after, limit)
+      override def piece(id: UUID): PieceDecision = reading.piece(id)
+      override def installPieces(id: UUID): PiecesFill.Outcome = reading.installPieces(id)
+    }
     // With `delayed`, the walk's first data read before its repair is held longer than the short unit lasts.
-    val slow = if (delayed) slowRead(proxy) else () => true
-    val (_, result) = UploadHooks.started("walk-late-detach")(run(walk(w, on = Some(storage)), ArrayBuffer.empty[String]))
+    val slow = if (delayed) slowRead(reads) else () => true
+    val (_, result) = UploadHooks.started("walk-late-detach")(run(repairing, ArrayBuffer.empty[String]))
     try {
-      Engines.await(held.arrived)
-      Engines.await(parked)
-      val lost = intercept[java.util.concurrent.ExecutionException](result.get(60, TimeUnit.SECONDS)).getCause
+      ClickHouseFixture.arriving(held.arrived, result, munitTimeout)
+      ClickHouseFixture.arriving(parked, result, munitTimeout)
+      val lost = intercept[RuntimeException](ClickHouseFixture.ended(result, munitTimeout))
       assertEquals(StorageFailure.classOf(lost), Some(StorageFailureClass.OutcomeUnknown))
       assertEquals(calls.get(), 1)
       assertEquals(slots(f), at)
