@@ -665,7 +665,7 @@ final class MongoManifestImportEvidenceSuite extends ServerSuite {
       assertEquals(facts(window), Vector.tabulate(maximum)(i => (i, ids(i), origins(i), 0)))
       assert(window.forall(_.agrees))
       measure("addresses with one slot over the window limit", 0, 0) {
-        refused(Capacity)(e.addresses(bound, 0, maximum + 1, ask(maximum)))
+        refused(Capacity)(e.addresses(bound, 0, maximum + 1, ask(maximum + 1)))
       }
       measure("addresses without room for their bytes", reserved.addresses(maximum).documents + 1, reserved.addresses(maximum).keys + 2) {
         refused(Capacity)(e.addresses(bound, 0, maximum, ask(maximum, bytes = 64L * 1024)))
