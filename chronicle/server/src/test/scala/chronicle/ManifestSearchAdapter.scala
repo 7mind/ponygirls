@@ -15,6 +15,9 @@ private[chronicle] abstract class ManifestSearchAdapter(base: StoreAdapter) exte
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = base.activity(seed)(run)
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = base.hints(seed)(run)
   override def searchIndex(s: ContractStore): SearchIndex = index(s,contractDeadline)
+  /** The contract's short rank deadline, shorter than [[ManifestSearchAdapter.contractDeadline]]: honest work of its cases
+    * must finish under it in real time. A leg whose honest read is several statements states its own. */
+  def shortIndexDeadline: FiniteDuration = 1.second
   def index(s: ContractStore,within: FiniteDuration): SearchIndex
   def units(s: ContractStore): SearchUnits
   final def probe(s: ContractStore)(run: (SearchIndex,() => List[String]) => Unit): Unit = probeWithin(s,contractDeadline)(run)

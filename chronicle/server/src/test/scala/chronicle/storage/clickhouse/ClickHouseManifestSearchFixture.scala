@@ -5,7 +5,7 @@ import chronicle.*
 import chronicle.api.*
 import java.util.UUID
 import ponygirls.clickhouse.{ClickHouseEngine, RecordingWire, Wire as EngineWire}
-import scala.concurrent.duration.{Duration, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 
 private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearchAdapter(ClickHouseAdapter) {
   import ManifestSearchAdapter.{clock, contractDeadline}
@@ -14,6 +14,12 @@ private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearc
   override def lastPhase: Boolean = ClickHouseAdapter.lastPhase
   override def caseBound(own: Duration): Duration = ClickHouseAdapter.caseBound(own)
   override def form(config: Config): SpaceForm = SpaceForm.Piece
+  // The rank deadline runs on the JVM's monotonic time over all statements of the rank, not on `clock`; an honest
+  // lexical search here is 33 wire statements, its rank three of them (rule binding, floor, frame). Three times the
+  // largest completed honest read, rounded up to 5 s. Measured on 14 December (ClickHouseManifestSearchProbe, not
+  // committed), one published piece, contract deadline: 24 lexical searches 986.7 to 1158.1 ms (the rank's frame
+  // 670.7 to 746.1 ms), one-minute host load 27.2 falling to 23.8.
+  override val shortIndexDeadline: FiniteDuration = 5.seconds
 
   override def store(config: Config)(run: ContractStore => Unit): Unit =
     ClickHouseFixture(fixture => run(new Dark(fixture, config)))

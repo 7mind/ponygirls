@@ -16,8 +16,8 @@ final class ClickHouseManifestSearchDeadlineTest extends munit.FunSuite {
   import ClickHouseManifestSearchFixture as Fixture
 
   private val query = SearchQuery("needle", SearchMode.Lexical, SearchFilter(None, None, None, None, Nil), 10, 0)
-  // The contract's short deadline, under which the lane's search answered `unavailable`.
-  private val deadline: FiniteDuration = 1.second
+  // The leg's short deadline, under which an unheld search answers a page.
+  private val deadline: FiniteDuration = Fixture.shortIndexDeadline
 
   /** The rank's frame: the statement that answers the rank's references (`RankSql.byBytes`). */
   private def frame(request: WireRequest): Boolean = ClickHouseFixture.text(request).contains("kept.2 AS payload")
