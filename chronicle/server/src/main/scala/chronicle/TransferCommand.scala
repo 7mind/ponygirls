@@ -1,8 +1,9 @@
 package chronicle
 
 import cats.effect.{ExitCode, IO, Ref, Resource}
-import chronicle.TransferCommandBindings.{Release, executing}
+import chronicle.TransferCommandBindings.{Release, executing, executingFiles}
 import chronicle.TransferCommandConfig.{Invalid, Mode}
+import chronicle.storage.files.DiskImmutableBytes
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.Bounds
 import chronicle.storage.transfer.StoreMigration.{Notice, Result}
@@ -49,6 +50,13 @@ private[chronicle] object TransferCommand {
 
   private[chronicle] def execute(args: List[String], release: Release, stop: IO[Boolean], out: String => IO[Unit],
     err: String => IO[Unit], checkScratch: java.nio.file.Path => java.nio.file.Path = TransferCommandBindings.checkedScratch): IO[ExitCode] =
+    executeWith(args, release, stop, out, err, checkScratch, DiskImmutableBytes.location)
+
+  /** The same command with the opening of a file-placed source's directory given explicitly (production passes
+    * `DiskImmutableBytes.location`; only a test passes another). A Store request never uses it. */
+  private[chronicle] def executeWith(args: List[String], release: Release, stop: IO[Boolean], out: String => IO[Unit],
+    err: String => IO[Unit], checkScratch: java.nio.file.Path => java.nio.file.Path,
+    locate: java.nio.file.Path => DiskImmutableBytes.Location): IO[ExitCode] =
     TransferCommandConfig.load(args).attempt.flatMap {
       case Left(Invalid(member)) => invalid(member, err)
       case Left(NonFatal(_)) => invalid("CONFIG.json", err)
@@ -70,8 +78,12 @@ private[chronicle] object TransferCommand {
           }
           // The terminal result is kept before the resources close: a failure to close a connection afterwards must
           // not turn an established outcome into a refusal.
-          closed <- executing(spec, release, Bounds.Production, checkScratch).use { x =>
-            val migration = new StoreMigration(x.source, x.target, None, x.archive, x.request, x.bounds, stop, report)
+          running = spec.placements match {
+            case TransferCommandConfig.Placements.Store => executing(spec, release, Bounds.Production, checkScratch)
+            case _: TransferCommandConfig.Placements.Files => executingFiles(spec, release, Bounds.Production, checkScratch, locate)
+          }
+          closed <- running.use { x =>
+            val migration = new StoreMigration(x.source, x.target, x.roots, x.archive, x.request, x.bounds, stop, report)
             (if (mode == Mode.Cancel) migration.cancel else migration.run).attempt.flatMap(r => held.set(Some(r)))
           }.attempt
           outcome <- held.get.map(_.getOrElse(Left(closed.left.toOption.getOrElse(TransferFailure(Refusal.Interrupted)))))

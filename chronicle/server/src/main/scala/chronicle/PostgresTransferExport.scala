@@ -9,11 +9,19 @@ import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 import PostgresTransferPreparation.RootBorrow
 
-/** Offline only. The caller owns the private directory and holds any exclusive root borrow
-  * throughout the operation, including the decision. No directory state certifies a seal. */
+/** Offline only. The caller owns the private directory. A file-placed source reads its bytes through `root`, a
+  * borrow the caller lends only while `lending` runs an operation of this exporter: every checked operation of a view
+  * (including its first open and the final recheck of the re-seal) and the retirement's comparison and CAS run inside
+  * `lending.around`, which is what makes the borrow live; at any other time it refuses. The exporter, and with it the
+  * permission to copy after a seal, lives across the runner's calls; only the borrow is scoped to each of them, and
+  * none of it is kept across `complete` or `thaw`. No directory state certifies a seal. */
 private[chronicle] final class PostgresTransferExport(fence: PostgresTransferFence, directory: Path,
   catalog: IndexProfileCatalog, defaultIndexing: Boolean, recordBounds: Bounds, compareBounds: Bounds,
-  root: Option[RootBorrow]) extends StoreRetirement {
+  root: Option[RootBorrow], lending: PostgresTransferExport.Lending) extends StoreRetirement {
+  /** A database-placed source (or a test over a borrow it holds itself): no operation is lent a borrow. */
+  def this(fence: PostgresTransferFence, directory: Path, catalog: IndexProfileCatalog, defaultIndexing: Boolean,
+    recordBounds: Bounds, compareBounds: Bounds, root: Option[RootBorrow]) =
+    this(fence,directory,catalog,defaultIndexing,recordBounds,compareBounds,root,PostgresTransferExport.Lending.Unscoped)
   // Permission for the runner's short copy reads, never for a seal or a retirement. After a
   // restart the runner seals again, including when it resumes directly from Verified.
   private val copyable = new AtomicReference[Option[Frozen]](None)
@@ -28,13 +36,13 @@ private[chronicle] final class PostgresTransferExport(fence: PostgresTransferFen
   def thaw(cancelling: Cancelling, disabled: Disabled, reclaim: Option[RootReclaim]): IO[SourceStanding] =
     fence.thaw(cancelling,disabled,reclaim)
   def retire(reservation: Reservation, verified: Verified): IO[Retirement] =
-    fence.retireSealed(reservation,verified,this)
+    lending.around(fence.retireSealed(reservation,verified,this))
 
   /** Called outside the decision transaction. Only the bound fence may use this scan, and the
     * already exclusive root borrow outlives its final recheck and the ensuing database CAS. */
   private[chronicle] def rederive(on: PostgresTransferFence, frozen: Frozen): IO[SealedManifest] =
     if (fence ne on) refuse(Refusal.SourceChanged)
-    else withView(frozen,compareBounds)(ExportView.scan(_,compareBounds)).flatTap(_ => root.traverse_(_.requireUnchanged))
+    else lending.around(withView(frozen,compareBounds)(ExportView.scan(_,compareBounds)).flatTap(_ => root.traverse_(_.requireUnchanged)))
 
   def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = standing.flatMap {
     case SourceStanding.Frozen(frozen) => withView(frozen,bounds)(work)
@@ -55,7 +63,7 @@ private[chronicle] final class PostgresTransferExport(fence: PostgresTransferFen
         case false => refuse(Refusal.SourceBusy)
         case true => end.tryGet.flatMap {
           case Some(_) => refuse(Refusal.SourceChanged)
-          case None => IO.race(end.get,IO.defer(op)).flatMap(_.fold(_ => refuse(Refusal.SourceChanged),IO.pure))
+          case None => IO.race(end.get,lending.around(IO.defer(op))).flatMap(_.fold(_ => refuse(Refusal.SourceChanged),IO.pure))
         }
       }
       // The runner probes the witness before its seal walk. Don't open/recover scratch on
@@ -86,5 +94,15 @@ private[chronicle] final class PostgresTransferExport(fence: PostgresTransferFen
       }
       work(view)
     }
+  }
+}
+
+private[chronicle] object PostgresTransferExport {
+  /** How the command lends its one offline exclusion to the operations of an exporter: `around(op)` runs `op` with the
+    * exporter's borrow live (a nested call joins the enclosing one) and revokes it when `op` ends or is cancelled. */
+  trait Lending { def around[A](op: IO[A]): IO[A] }
+  object Lending {
+    /** A database-placed source has no borrow to lend. */
+    val Unscoped: Lending = new Lending { def around[A](op: IO[A]): IO[A] = op }
   }
 }

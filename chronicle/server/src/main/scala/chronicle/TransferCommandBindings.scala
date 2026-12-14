@@ -3,7 +3,8 @@ package chronicle
 import cats.effect.{IO, Resource}
 import chronicle.PostgresTransferPreparation.RootBorrow
 import chronicle.storage.clickhouse.ClickHouseTransfer
-import chronicle.storage.files.RootBinding
+import chronicle.storage.files.{BoundedBlocks, CandidatePage, DiskImmutableBytes, ImmutableBytes, ObjectId, Prepared, RootBinding, Shard, WriterToken}
+import chronicle.storage.files.{Cursor as DiskCursor}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
@@ -11,6 +12,7 @@ import java.nio.file.{Files, LinkOption, Path, SecureDirectoryStream}
 import java.nio.file.attribute.BasicFileAttributeView
 import java.sql.Connection
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import ponygirls.auth.TotpVault
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
 import ponygirls.runtime.DatabaseWait
@@ -23,12 +25,12 @@ import scala.util.control.NonFatal
   * source), limited by the invocation's mode at each step, and the one live importer that a release's opener made the
   * observation with. This object cannot start a service. */
 private[chronicle] object TransferCommandBindings {
-  import TransferCommandConfig.{Invalid, Mode, Spec, Target}
+  import TransferCommandConfig.{Invalid, Mode, Placements, Spec, Target}
 
   final case class IndexingDefault(enabled: Boolean)
   final class Authority private[TransferCommandBindings] (val declaration: ArchiveDeclaration, val keyId: Option[String],
-    val defaultIndexing: IndexingDefault, val adoption: AdoptedManifest) {
-    def bindings: PostgresTransferFence.Bindings = PostgresTransferFence.Bindings(Placement.Store,
+    val defaultIndexing: IndexingDefault, val adoption: AdoptedManifest, val placement: Placement) {
+    def bindings: PostgresTransferFence.Bindings = PostgresTransferFence.Bindings(placement,
       ClickHouseTransfer.deploymentWitness(declaration), Digest.hash(canonicalJson(keyId.fold(Json.Null)(Json.fromString))),
       Digest.hash(canonicalJson(Json.arr(Json.fromString("chronicle-transfer-adoption-v1"), adoption.manifest.json,
         Json.fromString(adoption.source.toString), Json.fromString(adoption.adoptedAt.toString)))), policy(defaultIndexing, declaration.profiles))
@@ -80,7 +82,8 @@ private[chronicle] object TransferCommandBindings {
 
   final class Source private[TransferCommandBindings] (val archive: UUID, val observed: SourceStanding,
     val authority: Authority, private val fence: PostgresTransferFence, private[TransferCommandBindings] val recheckActiveRun: IO[Unit],
-    val closed: Option[Frozen] = None) {
+    val closed: Option[Frozen], private[TransferCommandBindings] val db: Database,
+    private[TransferCommandBindings] val lent: Option[Lent], private val invocation: TransferCommandConfig.Invocation) {
     /** D must call this after the freeze and before trusting observations used to open the resources. The
       * comparison and the reads are under the fence's checked frozen read, not under a pre-freeze snapshot. */
     def recheckFrozen(frozen: Frozen, request: FreezeRequest): IO[Unit] = IO {
@@ -91,8 +94,24 @@ private[chronicle] object TransferCommandBindings {
       verifyStored(session.connection, session.table, authority)
     })
 
+    /** After the offline acquisition and before the runner's first decision, hence before any freeze: the standing is
+      * the one this source observed, and what the observation checked of the archive's facts (an Active source's
+      * history and its placement facts; a Frozen source's stored state under the fence's checked read) still holds. */
+    private[TransferCommandBindings] def recheckHeld: IO[Unit] = sanitized(fence.standing.flatMap { now =>
+      IO(check(now == observed, Refusal.SourceChanged)) *> (observed match {
+        case _: SourceStanding.Active => IO.blocking(db.transaction { c =>
+          val table = checkedSession(c, archive)
+          checkActiveHistory(c, table, invocation)
+          verifyStored(c, table, authority)
+        })
+        case SourceStanding.Frozen(f) => recheckFrozen(f, f.request)
+        case _ => IO.unit
+      })
+    })
+
     private def exporter(scratch: Path, bounds: Bounds): PostgresTransferExport = new PostgresTransferExport(fence, scratch,
-      authority.declaration.profiles, authority.defaultIndexing.enabled, bounds, bounds, None)
+      authority.declaration.profiles, authority.defaultIndexing.enabled, bounds, bounds, lent.map(_.borrow),
+      lent.fold[PostgresTransferExport.Lending](PostgresTransferExport.Lending.Unscoped)(identity))
     private def restricted(source: StoreExport, request: FreezeRequest): StoreExport = new StoreExport {
       def exporting[A](requested: Bounds)(work: ExportView => IO[A]): IO[A] = source.exporting(requested) { view =>
         IO {
@@ -110,7 +129,7 @@ private[chronicle] object TransferCommandBindings {
       restricted(exporter(scratch, bounds), request)
 
     /** The run's one source: a single exporter over the checked fence, scratch, authoritative profile catalogue and
-      * default, and no root. Retirement is only that exporter's (it re-derives the seal itself); the raw fence's
+      * default, and for a file-placed source the borrow of the one offline exclusion, lent per operation. Retirement is only that exporter's (it re-derives the seal itself); the raw fence's
       * `retire` is never lent. Each step the mode forbids is refused here, at execution, whatever the standings the
       * runner reads. */
     private[chronicle] def retirement(scratch: Path, bounds: Bounds, request: FreezeRequest, mode: Mode): StoreRetirement = {
@@ -159,7 +178,90 @@ private[chronicle] object TransferCommandBindings {
   }
   /** What `executing` delivers: the two ports a `StoreMigration` takes, the request they are bound to and the bounds. */
   final class Execution private[TransferCommandBindings] (val archive: UUID, val request: FreezeRequest, val mode: Mode,
-    val source: StoreRetirement, val target: StoreImport, val bounds: Bounds)
+    val source: StoreRetirement, val target: StoreImport, val bounds: Bounds, val roots: Option[StoreRootTransfer])
+  /** The checked selection of both endpoints' placements, made once from the command's grammar. */
+  sealed trait Selection { def placement: Placement }
+  object Selection {
+    case object Store extends Selection { def placement: Placement = Placement.Store }
+    /** One pin for both endpoints, and the two candidate locations they were declared with. */
+    final class Files private[TransferCommandBindings] (val pin: RootBinding, val source: Path, val target: Path) extends Selection {
+      def placement: Placement = Placement.Files(pin)
+    }
+  }
+
+  /** Pure and before anything is opened: each endpoint was pinned independently, and the two pins (complete, as the
+    * grammar insists) must be equal to each other and to the archive the source is pinned to. Neither the directory nor
+    * a database is read, so no pin is defined by a candidate, and a mate is never defaulted. The held directory is
+    * compared with the pin by the offline acquisition itself, and both candidate paths with it by [[candidates]], before
+    * any freeze. */
+  private[chronicle] def select(spec: Spec): Selection = spec.placements match {
+    case Placements.Store => Selection.Store
+    case Placements.Files(source, target) =>
+      check(source.pin == target.pin, Refusal.Placement)
+      check(source.pin.archive == spec.sourceArchive, Refusal.Placement)
+      new Selection.Files(source.pin, source.directory, target.directory)
+  }
+
+  private def physical(path: Path): (Long, Long) = {
+    val found = Files.readAttributes(path, "unix:dev,ino", LinkOption.NOFOLLOW_LINKS)
+    (found.get("dev").asInstanceOf[java.lang.Number].longValue(), found.get("ino").asInstanceOf[java.lang.Number].longValue())
+  }
+  /** Inside the exclusion and before the runner's work (so before any freeze), each candidate location, read without
+    * following a link, must be the directory of the pin: a path string is no authority. A terminal replay never
+    * enters the exclusion, so it never reads the directory either. */
+  private def candidates(selected: Selection.Files, base: StoreRootTransfer, recheck: IO[Unit]): StoreRootTransfer = new StoreRootTransfer {
+    def exclusively[A](request: FreezeRequest)(work: RootTransferView => IO[A]): IO[A] = base.exclusively(request) { view =>
+      IO.blocking {
+        List(selected.source, selected.target).foreach { path =>
+          val found = try physical(path) catch { case NonFatal(_) => throw TransferFailure(Refusal.RootAuthority) }
+          check(found == ((selected.pin.device, selected.pin.inode)), Refusal.RootAuthority)
+        }
+      } *> recheck *> work(view)
+    }
+  }
+
+  /** The one revocable lender of a Files run's offline exclusion, to the source's exporter (as `Lending`, around each
+    * checked operation) and to the importer (as [[RootLoan]]). It holds no handle: every function opens a callback of
+    * `PostgresTransferRoot.borrowingInventory`, which exists only while the runner holds the exclusion for nonterminal
+    * work, and `revoke` ends all of them before the importer closes. */
+  private[chronicle] final class Lent(pin: RootBinding) extends PostgresTransferExport.Lending {
+    private val port = new AtomicReference[Option[(PostgresTransferRoot, StoreExport)]](None)
+    private val current = new AtomicReference[Option[RootBorrow]](None)
+    private def denied[A]: IO[A] = IO.raiseError(TransferFailure(Refusal.RootAuthority))
+    private def deny: Nothing = throw TransferFailure(Refusal.RootAuthority)
+
+    def bind(root: PostgresTransferRoot, reader: StoreExport): Unit = port.set(Some((root, reader)))
+    def revoke(): Unit = { port.set(None); current.set(None) }
+
+    private def lend[A](use: (RootBorrow, PostgresTransferRoot.RootInventory) => IO[A]): IO[A] = IO.defer(port.get match {
+      case Some((root, _)) => root.borrowingInventory(use)
+      case None => denied[A]
+    })
+    def around[A](op: IO[A]): IO[A] = IO.defer {
+      if (current.get.nonEmpty) op
+      else lend((borrow, _) => IO(current.set(Some(borrow))) *> op.guarantee(IO(current.set(None))))
+    }
+
+    /** What the exporter holds for its whole life: it reads only through the borrow lent at that moment. */
+    val borrow: RootBorrow = RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(pin, new ImmutableBytes {
+      private def held: ImmutableBytes = current.get.getOrElse(deny).root.bytes
+      def withStaging[A](token: WriterToken)(body: => A): A = deny
+      def tryReclaim[A](shard: Shard)(body: => A): Option[A] = deny
+      def put(token: WriterToken, blocks: BoundedBlocks): Prepared = deny
+      def read(id: ObjectId, offset: Long, count: Int): Array[Byte] = held.read(id, offset, count)
+      def erase(id: ObjectId): Unit = deny
+      def candidates(shard: Shard, after: Option[DiskCursor], limit: Int): CandidatePage = deny
+    }), IO.defer(current.get.fold[IO[Unit]](denied)(_.requireUnchanged)))
+
+    val loan: RootLoan = new RootLoan {
+      def borrowing[A](use: (RootBorrow, PostgresTransferRoot.RootInventory) => IO[A]): IO[A] = lend(use)
+      def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A] = IO.defer(port.get match {
+        case Some((_, reader)) => reader.exporting(bounds)(use)
+        case None => denied[A]
+      })
+    }
+  }
+
   private val LayoutStates = Set("42P01", "42703", "42804", "3F000")
   private val Layout = PostgresLifecycle.searchFillSchema._2
   private def check(ok: Boolean, code: Refusal): Unit = if (!ok) throw TransferFailure(code)
@@ -185,7 +287,8 @@ private[chronicle] object TransferCommandBindings {
   private def configured[A](member: String)(read: => A): A = try read catch {
     case NonFatal(_) => throw Invalid(member)
   }
-  private[chronicle] def authority(config: Config, adopted: AdoptedManifest): Authority = {
+  private[chronicle] def authority(config: Config, adopted: AdoptedManifest): Authority = authority(config, adopted, Placement.Store)
+  private[chronicle] def authority(config: Config, adopted: AdoptedManifest, placement: Placement): Authority = {
     val read = ArchiveDeclaration.of(config, IndexProfileCatalog.current(config))
     val snapshot = new ArchiveDeclaration {
       val profiles = read.profiles
@@ -196,13 +299,13 @@ private[chronicle] object TransferCommandBindings {
     val key = config.accounts.filter(_.enabled).map(a => configured("accounts.keyFile") {
       TotpVault.load(Path.of(a.keyFile.get), AccountsConfig.service).keyId
     })
-    new Authority(snapshot, key, IndexingDefault(config.indexingPolicy.defaultEnabled), adopted)
+    new Authority(snapshot, key, IndexingDefault(config.indexingPolicy.defaultEnabled), adopted, placement)
   }
 
   private def requireHeader(header: Header, archive: UUID, id: FreezeId, expected: PostgresTransferFence.Bindings): Unit = {
     check(header.sourceLayout == Layout, Refusal.SourceLayout)
     check(header.archive == archive && header.freeze == id.value, Refusal.SourceChanged)
-    check(header.placement == Placement.Store, Refusal.Placement)
+    check(header.placement == expected.placement, Refusal.Placement)
     check(header.accountKeyIdentity == expected.accountKeyIdentity, Refusal.AccountKey)
     check(header.deployment == expected.deployment && header.adoption == expected.adoption && header.policy == expected.policy, Refusal.Deployment)
   }
@@ -224,24 +327,61 @@ private[chronicle] object TransferCommandBindings {
     new ObservedTarget(observed, standing)
   }
 
-  /** Everything a run needs, in the order that keeps a refusal before any change: the checked source (read-only), then
-    * the release's decision for this target (no opener, no request is carried out, and nothing is frozen or opened to
-    * find that out), then the scratch directory, then the live native importer, then the pair of standings.
-    * `checkScratch` is the production check of the scratch path; only a test replaces it. */
+  /** Everything a run needs, in the order that keeps a refusal before any change: the checked selection (pure), the
+    * checked source (read-only), then the release's decision for this target and placement (no opener, no request is
+    * carried out, and nothing is frozen or opened to find that out), then the scratch directory, then the live native
+    * importer, then the pair of standings, and for a file-placed archive the one offline root, constructed here and
+    * acquired by the runner alone (`StoreMigration.withRoot`) for nonterminal work. It is bound to the importer's own
+    * local `standing(id)` and `disable(c)`, and lent, scoped to callbacks, to the source's exporter and to the
+    * importer's [[RootLoan]]; the loan is revoked before the importer closes.
+    * `checkScratch` is the production check of the scratch path; only a test replaces it. This is the Store entrance. */
   def executing(spec: Spec, release: Release, bounds: Bounds = Bounds.Production,
-    checkScratch: Path => Path = checkedScratch): Resource[IO, Execution] = (for {
-    from <- source(spec)
-    opener <- Resource.eval(IO(release.opener(spec.target).getOrElse(throw TransferFailure(Refusal.NotReady))))
+    checkScratch: Path => Path = checkedScratch): Resource[IO, Execution] = execution(spec, release, bounds, checkScratch, None)
+
+  /** The entrance of a file-placed request: the opening of the source's directory is REQUIRED, as is every other
+    * argument. The Store entrance `executing` refuses a Files request (and this one a Store request), typed and before
+    * anything is read, opened or frozen. */
+  def executingFiles(spec: Spec, release: Release, bounds: Bounds, checkScratch: Path => Path,
+    locate: Path => DiskImmutableBytes.Location): Resource[IO, Execution] = execution(spec, release, bounds, checkScratch, Some(locate))
+
+  private def execution(spec: Spec, release: Release, bounds: Bounds, checkScratch: Path => Path,
+    entrance: Option[Path => DiskImmutableBytes.Location]): Resource[IO, Execution] = (for {
+    chosen <- Resource.eval(sanitized(IO {
+      val selected = select(spec)
+      check((selected == Selection.Store) == entrance.isEmpty, Refusal.Placement)
+      selected
+    }))
+    from <- source(spec, chosen)
+    launch <- Resource.eval(IO(chosen match {
+      case Selection.Store =>
+        val store = release.opener(spec.target).getOrElse(throw TransferFailure(Refusal.NotReady))
+        (request: NativeRequest) => store.open(spec.target, request)
+      case files: Selection.Files =>
+        val native = release.filesOpener(spec.target).getOrElse(throw TransferFailure(Refusal.NotReady))
+        val lent = from.lent.getOrElse(throw TransferFailure(Refusal.RootAuthority))
+        (request: NativeRequest) => native.open(spec.target, request, new FilesPlacement(files.pin, lent.loan))
+    }))
     scratch <- Resource.eval(IO.blocking(checkScratch(spec.scratch)))
     frozen = frozenOf(from.observed).orElse(from.closed)
     native = new NativeRequest(from.authority, from.archive, spec.invocation.id, frozen, bounds)
-    to <- opener.open(spec.target, native)
+    to <- launch(native)
     _ <- Resource.eval(IO(checkPair(spec.invocation.mode, from.observed, to.observed.standing, from.closed)))
     _ <- Resource.eval(IO.whenA(spec.invocation.mode == Mode.Run)(from.recheckActiveRun))
-    request = FreezeRequest(spec.invocation.id, to.observed.identity, Placement.Store)
+    request = FreezeRequest(spec.invocation.id, to.observed.identity, chosen.placement)
     mode = spec.invocation.mode
-  } yield new Execution(from.archive, request, mode, from.retirement(scratch, native.bounds, request, mode),
-    if (mode == Mode.Cancel) new CancelOnly(to.importer) else to.importer, native.bounds))
+    retirement = from.retirement(scratch, native.bounds, request, mode)
+    roots <- chosen match {
+      case files: Selection.Files => Resource.make(IO.defer {
+        val lent = from.lent.getOrElse(throw TransferFailure(Refusal.RootAuthority))
+        PostgresTransferRoot.offline(entrance.getOrElse(throw TransferFailure(Refusal.Placement))(files.source), files.pin, from.db, from.authority.bindings, new PostgresTransferRoot.Target {
+          def standing(id: FreezeId): IO[TargetStanding] = to.importer.standing(Some(id))
+          def disable(c: Cancelling): IO[Disabled] = to.importer.disable(c)
+        }).flatMap(root => IO(lent.bind(root, retirement)).as(Option[StoreRootTransfer](candidates(files, root, from.recheckHeld))))
+      })(_ => IO(from.lent.foreach(_.revoke())))
+      case Selection.Store => Resource.pure[IO, Option[StoreRootTransfer]](None)
+    }
+  } yield new Execution(from.archive, request, mode, retirement,
+    if (mode == Mode.Cancel) new CancelOnly(to.importer) else to.importer, native.bounds, roots))
     .handleErrorWith(error => Resource.eval(sanitized(IO.raiseError[Execution](error))))
 
   private def checkPair(mode: Mode, source: SourceStanding, target: TargetStanding, closed: Option[Frozen]): Unit = (mode, source, target) match {
@@ -264,7 +404,10 @@ private[chronicle] object TransferCommandBindings {
     case SourceStanding.Retired(retired) => Some(retired.reservation.frozen)
   }
 
-  private[chronicle] def source(spec: Spec): Resource[IO, Source] = (for {
+  private[chronicle] def source(spec: Spec): Resource[IO, Source] =
+    Resource.eval(sanitized(IO(select(spec)))).evalTap(chosen => sanitized(IO(check(chosen == Selection.Store, Refusal.Placement)))).flatMap(source(spec, _))
+
+  private[chronicle] def source(spec: Spec, chosen: Selection): Resource[IO, Source] = (for {
     saved <- Resource.eval(sanitized(bootstrap(spec)))
     config <- Resource.eval(IO {
       val manifest = spec.source.embedding match {
@@ -278,7 +421,7 @@ private[chronicle] object TransferCommandBindings {
       }
       configured("embedding")(spec.source.resolved(manifest))
     })
-    trusted <- Resource.eval(IO.blocking(authority(config, saved)))
+    trusted <- Resource.eval(IO.blocking(authority(config, saved, chosen.placement)))
     db <- Resource.fromAutoCloseable(IO.blocking(new Database(config, trusted.declaration.profiles)))
     fence = new PostgresTransferFence(db, trusted.bindings)
     standing <- Resource.eval(sanitized(fence.standing))
@@ -307,7 +450,11 @@ private[chronicle] object TransferCommandBindings {
     recheck = sanitized(IO.blocking(db.transaction { c =>
       checkActiveHistory(c, checkedSession(c, spec.sourceArchive), spec.invocation)
     }))
-    from = new Source(spec.sourceArchive, standing, trusted, fence, recheck, closed)
+    lent = chosen match {
+      case files: Selection.Files => Some(new Lent(files.pin))
+      case Selection.Store => None
+    }
+    from = new Source(spec.sourceArchive, standing, trusted, fence, recheck, closed, db, lent, spec.invocation)
     _ <- Resource.eval(standing match {
       case SourceStanding.Frozen(f) => from.recheckFrozen(f, f.request)
       case _ => IO.unit
@@ -395,11 +542,24 @@ private[chronicle] object TransferCommandBindings {
 
   private def verifyStored(c: Connection, table: String => String, trusted: Authority): Unit = {
     def exists(query: String, args: Sql.Param*): Boolean = Sql.one(c, s"SELECT EXISTS($query)", args*)(_.getBoolean(1)).contains(true)
-    // These are the external placement's authority roots, including reservations without a live source.
-    val external = exists(s"SELECT 1 FROM ONLY ${table("ch_file_sources")}") || exists(s"SELECT 1 FROM ONLY ${table("ch_file_objects")}") ||
-      exists(s"SELECT 1 FROM ONLY ${table("ch_revisions")} WHERE files_binding IS NOT NULL") ||
-      exists(s"SELECT 1 FROM ONLY ${table("ch_uploads")} WHERE files_binding IS NOT NULL")
-    check(!external, Refusal.Placement)
+    trusted.placement match {
+      case Placement.Store =>
+        // These are the external placement's authority roots, including reservations without a live source.
+        val external = exists(s"SELECT 1 FROM ONLY ${table("ch_file_sources")}") || exists(s"SELECT 1 FROM ONLY ${table("ch_file_objects")}") ||
+          exists(s"SELECT 1 FROM ONLY ${table("ch_revisions")} WHERE files_binding IS NOT NULL") ||
+          exists(s"SELECT 1 FROM ONLY ${table("ch_uploads")} WHERE files_binding IS NOT NULL")
+        check(!external, Refusal.Placement)
+      case Placement.Files(pin) =>
+        // The pin is the caller's. The archive's own facts must each carry exactly it: a revision or an upload
+        // without a binding (a database-placed one), a source, or an object reservation bound elsewhere refuses. No
+        // fact, and no absence of facts, ever supplies a binding.
+        val mine = java.util.HexFormat.of().formatHex(pin.encode)
+        def foreign(relation: String, test: String): Boolean = exists(s"SELECT 1 FROM ONLY ${table(relation)} WHERE $test", mine)
+        check(!foreign("ch_revisions", "files_binding IS DISTINCT FROM pg_catalog.decode(?,'hex')"), Refusal.Placement)
+        check(!foreign("ch_uploads", "files_binding IS DISTINCT FROM pg_catalog.decode(?,'hex')"), Refusal.Placement)
+        check(!foreign("ch_file_sources", "binding <> pg_catalog.decode(?,'hex')"), Refusal.Placement)
+        check(!foreign("ch_file_objects", "reservation_binding IS NOT NULL AND reservation_binding <> pg_catalog.decode(?,'hex')"), Refusal.Placement)
+    }
     val users = table("ponygirls_imperative_users")
     val wrongKey = trusted.keyId match {
       case None => exists(s"SELECT 1 FROM ONLY $users")
