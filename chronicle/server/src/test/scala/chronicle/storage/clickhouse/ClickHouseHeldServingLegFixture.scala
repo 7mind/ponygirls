@@ -16,8 +16,9 @@ import scala.util.{Failure, Success, Try}
   * of the case started, and the restored-routes fixture's doors ([[ClickHouseRestoredRoutesFixture.Deployment]]): one storage and
   * profile for the MCP door and the joined Archive door, a separate writer for the consent change.
   *
-  * Damage is planted in the store's own stored form and read back by a handle of an engine of its own, as native rows, before a
-  * door is called:
+  * Damage is planted in the store's own stored form, and the planted row and its anchor are read back by a handle of an engine
+  * of its own, as native rows, before a door is called (the head beside them, and [[terminal]], are read in a fresh snapshot
+  * of the deployment's own storage):
   *  - the terminal row. The receipt is the one leaf `/receipt` (missing) or `/receipt/0/0`, `/receipt/1/2` (a life or a
   *    metadata revision of another head) of the body of the stored `HeldRestore` row, its kind, key and nonce kept; a row of a
   *    foreign birth or revision binding is the canonical row of the rebound seal. A life that is not the target's is not an
