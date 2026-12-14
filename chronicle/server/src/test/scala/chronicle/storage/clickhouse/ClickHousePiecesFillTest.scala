@@ -328,10 +328,12 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
+    // What the resolving read ended with: the lane's own refusal of what the store answered, or a failure of the read.
+    val refused = new java.util.concurrent.atomic.AtomicReference[Option[Throwable]](None)
     val lane = new Borrow(splitting(w, key, storage)) {
       override def observe(k: Key, attempt: Int): PiecesFill.Observed = {
         w.units.writeJoined((_, _, index, _) => index.purgeManifest(k.session.toString, seal.binding.indexed.get.incarnation))
-        super.observe(k, attempt)
+        try super.observe(k, attempt) catch { case error: Throwable => refused.set(Some(error)); throw error }
       }
     }
     val (_, result) = UploadHooks.started("published-fill-mixed-result")(failure(PiecesFill.run(key.session, lane, Limit))._1)
@@ -343,6 +345,8 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       assert(mixed.history.last.receipt.exists { case Receipt.Installed(_) => true; case _ => false })
       assert(!mixed.point.life.live)
       assertEquals(mixed.point.head, None)
+      assertEquals(refused.get.map(_.getClass.getEnclosingClass), Some(ClickHousePiecesFill.getClass),
+        "the store answered the resolving read, and the lane refused the receipt of the moved incarnation")
     } finally release.countDown()
   }
 
