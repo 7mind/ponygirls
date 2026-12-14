@@ -303,15 +303,18 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     val seal = stopAtSeal(w, key)
     val (storage, gate, proxy) = troubled(w)
     val (landed, parked, release) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
-    // With `delayed`, the first data read of the resolving read is held once the block has landed.
+    // Only the finish, whose answer is lost, runs on the short engine; the resolving read runs under the store's ordinary
+    // limits, over a proxy of its own. With `delayed`, its first data read is held there once the block has landed.
+    val (observing, reads) = w.fixture.proxied()
+    val observer = w.fixture.storage(observing, w.config, w.fixture.limits, UnitSeam.none)
     val held = new java.util.concurrent.atomic.AtomicReference(new AtomicBoolean(!delayed))
     gate.before = name => if (name == ClickHousePiecesFill.Finish) {
-      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) held.set(holdingRead(proxy)); landed.countDown() }))
+      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) held.set(holdingRead(reads)); landed.countDown() }))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
     // The lane resolves a finish only when its unit ended unknown; one that the engine resolved itself is never observed.
     val resolving = new java.util.concurrent.atomic.AtomicInteger
-    val lane = new Borrow(splitting(w, key, storage)) {
+    val lane = new Borrow(splitting(w, key, storage, observer)) {
       override def observe(k: Key, attempt: Int): PiecesFill.Observed = { resolving.incrementAndGet(); super.observe(k, attempt) }
     }
     val (_, result) = UploadHooks.started("published-fill-lost-ack")(PiecesFill.run(key.session, lane, Limit))
@@ -345,7 +348,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     }
     // What the resolving read ended with: the lane's own refusal of what the store answered, or a failure of the read.
     val refused = new java.util.concurrent.atomic.AtomicReference[Option[Throwable]](None)
-    val lane = new Borrow(splitting(w, key, storage)) {
+    val lane = new Borrow(splitting(w, key, storage, storage)) {
       override def observe(k: Key, attempt: Int): PiecesFill.Observed = {
         w.units.writeJoined((_, _, index, _) => index.purgeManifest(k.session.toString, seal.binding.indexed.get.incarnation))
         try super.observe(k, attempt) catch { case error: Throwable => refused.set(Some(error)); throw error }
@@ -461,13 +464,15 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     assertEquals(after.point.life, seal.binding.indexed.get.incarnation)
     assertEquals(after.pointer, Some(key.candidate))
   }
-  /** A fill whose entrance and preparation run on the world's storage, under the store's ordinary limits, and whose finish
-    * and the read that resolves it run on `held`, a storage over an engine whose units last two seconds. */
-  private def splitting(w: World, key: Key, held: ClickHouseStorage): PiecesFill.Lane = {
+  /** A fill whose entrance and preparation run on the world's storage, under the store's ordinary limits, whose finish
+    * runs on `held`, a storage over an engine whose units last two seconds, and whose read that resolves an unknown
+    * finish runs on `observer` (on the finish's own lane where that is `held`). */
+  private def splitting(w: World, key: Key, held: ClickHouseStorage, observer: ClickHouseStorage): PiecesFill.Lane = {
     val (ordinary, short) = (w.lane(key), w.lane(key, held))
+    val resolving = if (observer eq held) short else w.lane(key, observer)
     new Borrow(ordinary) {
       override def finish[A](work: PiecesFill.Scope => A): A = short.finish(work)
-      override def observe(k: Key, attempt: Int): PiecesFill.Observed = short.observe(k, attempt)
+      override def observe(k: Key, attempt: Int): PiecesFill.Observed = resolving.observe(k, attempt)
     }
   }
   /** A statement of a unit's reads of data, as opposed to the engine's own reads of its log. */
@@ -484,7 +489,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     }
     held
   }
-  private def fillHeld(w: World, key: Key, held: ClickHouseStorage): Outcome = PiecesFill.run(key.session, splitting(w, key, held), Limit)
+  private def fillHeld(w: World, key: Key, held: ClickHouseStorage): Outcome = PiecesFill.run(key.session, splitting(w, key, held, held), Limit)
   private def troubled(w: World): (ClickHouseStorage, UnitGate, FaultProxy) = {
     // As in the completion suite, shorten the test engine's unit, not the table's production stale bound.
     val (engine, proxy) = w.fixture.proxied(Engines.Units.copy(duration = ShortUnit))
