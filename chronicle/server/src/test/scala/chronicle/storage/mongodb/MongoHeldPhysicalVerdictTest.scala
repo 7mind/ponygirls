@@ -211,6 +211,114 @@ final class MongoHeldPhysicalVerdictTest extends munit.FunSuite {
     }
   }
 
+  test("the final seek does not certify EOF after its boundary head moves behind the cursor") {
+    timed("moved head at EOF") {
+      planted(0) { (on, ids) =>
+        val id = ids.head
+        val receipt = install(on, id)
+        val head = headRow(on, id, receipt.head)
+        val moved = head.clone()
+        moved.put("_id", Doc.text(key(head).take(key(head).lastIndexOf('/') + 1) + "!moved"))
+        var image = Option.empty[Image]
+        val (clean, findings) = checked { report =>
+          new MongoHeldSearchVerify(on.lane, IO.unit).run { finding =>
+            if (finding.result == HeldResolvedPrefix) {
+              on.storage.writing { unit =>
+                val rows = unit.in(staged)
+                require(rows.delete(key(head)))
+                rows.insert(moved)
+              }
+              val stored = on.db.db.rows(staged)
+              require(stored.contains(moved) && !stored.exists(key(_) == key(head)))
+              image = Some(on.snapshot)
+            }
+            report(finding)
+          }
+        }
+        assertEquals(image, Some(on.snapshot))
+        assert(!clean)
+        assert(findings.contains(Finding(Address.Manifest(Some(id.toString)), badSeek)), findings.toString)
+      }
+    }
+  }
+
+  test("an ordinary partition cannot use a second-look EOF after its boundary range is deleted") {
+    timed("deleted ordinary range at EOF") {
+      MongoFixture { db =>
+        val _ = new MongoPiecesFixture.Case(db, earlier, IndexProfileCatalog.current(earlier))
+        started(db, earlier) { on =>
+          on.preference(ponygirls.auth.IndexingChoice.Enable)
+          val id = publish(on.storage, earlier, 2)(run => run())
+          val head = on.head(id).get
+          val rows = ranges(on, head)
+          assertEquals(rows.keySet, Set(0))
+          val real = on.lane
+          var pages = 0
+          var image = Option.empty[Image]
+          val lane = new Lane {
+            def read[A](step: Step)(work: Reading => A): A = {
+              val answer = real.read(step)(work)
+              if (step == Step.Ranges) {
+                pages += 1
+                if (pages == 3) {
+                  delete(on, rows(0))
+                  require(on.head(id).contains(head))
+                  image = Some(on.snapshot)
+                }
+              }
+              answer
+            }
+          }
+          val (clean, findings) = checked(new MongoHeldSearchVerify(lane, IO.unit).run)
+          assertEquals(image, Some(on.snapshot))
+          assert(!clean)
+          val where = Address.Publication(id.toString, None, Some(2))
+          assertEquals(findings, Vector(Finding(where, Unproved(Step.Ranges, Failure.Port("unavailable", Some(UnavailableReason.Incomplete))))))
+        }
+      }
+    }
+  }
+
+  test("a different second-look head cannot authorize advancing past its unseen successor") {
+    timed("second seek intervening heads") {
+      planted(0, 0, 0) { (on, ids) =>
+        val Vector(first, between, last) = ids.sortBy(_.toString): @unchecked
+        val restored = Vector(first, between).map(id => headRow(on, id, install(on, id).head))
+        val _ = install(on, last)
+        restored.foreach(delete(on, _))
+        assertEquals(on.index(_.manifestRecords(None, 3)).map(_.source), List(last.toString))
+        val journal = MongoHeldRestoreJournal.collection
+        val foreign = on.storage.reading(unit => journal.in(unit).get(currentKey(first)).get).clone()
+        foreign.getDocument("binding").put("source", Doc.text(between.toString))
+        val real = on.lane
+        var seeks = 0
+        var image = Option.empty[Image]
+        val lane = new Lane {
+          def read[A](step: Step)(work: Reading => A): A = {
+            if (step == Step.ManifestSeek) seeks += 1
+            val answer = real.read(step)(work)
+            if (step == Step.ManifestSeek && seeks == 1) {
+              on.storage.writing { unit =>
+                restored.foreach(unit.in(staged).insert)
+                journal.in(unit).put(foreign)
+              }
+              require(restored.forall(on.db.db.rows(staged).contains))
+              require(on.storage.reading(unit => journal.in(unit).get(currentKey(first))).contains(foreign))
+              image = Some(on.snapshot)
+            }
+            answer
+          }
+        }
+        val (clean, findings) = checked(new MongoHeldSearchVerify(lane, IO.unit).run)
+        assertEquals(image, Some(on.snapshot))
+        assert(!clean)
+        assertEquals(seeks, 2)
+        assert(findings.contains(Finding(Address.Manifest(None), Moved)), findings.toString)
+        assert(!findings.exists(_.result == HeldResolvedPrefix), findings.toString)
+      }
+    }
+  }
+
   test("a refusal on the second checked seek never emits the first look as success") {
     timed("second seek refusal") {
       planted(0) { (on, ids) =>
