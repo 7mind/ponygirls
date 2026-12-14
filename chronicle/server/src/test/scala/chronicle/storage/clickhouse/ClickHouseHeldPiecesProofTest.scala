@@ -29,6 +29,10 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     def handle(engine: ClickHouseEngine, seam: UnitSeam): ClickHouseStorage = f.storage(engine, config, f.limits, seam)
     def units(storage: ClickHouseStorage): ClickHouseSearchUnits = new ClickHouseSearchUnits(storage, catalog.preferred)
     def proof(on: ClickHouseStorage): ClickHouseHeldPiecesProof = new ClickHouseHeldPiecesProof(on, units(on), catalog.preferred)
+    /** A proof whose checkpoint unit runs on `writing` and whose reads, the observation that settles an uncertain
+      * checkpoint among them, run on `reading`. */
+    def proof(writing: ClickHouseStorage, reading: ClickHouseStorage): ClickHouseHeldPiecesProof =
+      new ClickHouseHeldPiecesProof(writing, units(reading), catalog.preferred)
     def reopen(): ClickHouseHeldPiecesProof = proof(handle(f.engine(), UnitSeam.none))
     def row(id: UUID): Option[ponygirls.clickhouse.Row] = w.storage.reading(_.get(HeldPieces.name, HeldPieces.key(id)))
   }
@@ -241,14 +245,17 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     val (key, _) = w.root(1)
     val earlier = new Earlier(f, w)
     val (engine, proxy) = f.proxied(Engines.Units.copy(duration = ShortUnit))
-    val client = earlier.proof(earlier.handle(engine, UnitSeam.none))
+    // Only the checkpoint unit, whose reply is lost, runs on the short engine; the proof's reads, the observation that
+    // confirms the checkpoint among them, run under the store's ordinary limits, over a proxy of their own.
+    val (ordinary, reads) = f.proxied()
+    val client = earlier.proof(earlier.handle(engine, UnitSeam.none), earlier.handle(ordinary, UnitSeam.none))
     val parked = new CountDownLatch(1); val release = new CountDownLatch(1); val landed = new CountDownLatch(1)
     // Once the block has landed, the proof reads only to confirm a checkpoint whose unit ended unknown; one that the engine
     // resolved itself is answered without a read. Its first data read passes a gate that is open, or with `delayed` one
     // that opens only after the read has waited there longer than the short unit lasts.
     val confirming = new CountDownLatch(1)
     val (opens, held) = (new CountDownLatch(if (delayed) 1 else 0), new java.util.concurrent.atomic.AtomicBoolean(!delayed))
-    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { proxy.arm(dataRead, Fault.Pause(confirming, opens)); landed.countDown() }))
+    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { reads.arm(dataRead, Fault.Pause(confirming, opens)); landed.countDown() }))
     proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     if (delayed) Thread.ofPlatform().daemon().start { () =>
       try if (confirming.await(munitTimeout.toMillis, TimeUnit.MILLISECONDS)) { Thread.sleep((ShortUnit + 500.millis).toMillis); held.set(true) }
@@ -256,9 +263,9 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     }
     val (_, result) = UploadHooks.started("held-checkpoint-landed")(client.open(key.session))
     try {
-      Engines.await(landed); Engines.await(parked)
+      ClickHouseFixture.arriving(landed, result, munitTimeout); ClickHouseFixture.arriving(parked, result, munitTimeout)
       val at = slots(f)
-      val answer = result.get(60, TimeUnit.SECONDS)
+      val answer = ClickHouseFixture.ended(result, munitTimeout)
       assert(held.get, "the confirming read was held longer than the short unit lasts")
       assertEquals(answer, earlier.reopen().open(key.session))
       assertEquals(slots(f), at)
