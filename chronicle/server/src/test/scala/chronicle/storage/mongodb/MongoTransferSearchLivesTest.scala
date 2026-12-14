@@ -9,22 +9,28 @@ import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.{Fixtures as F, TransferPairSupport as Pair}
 import java.time.Instant
 import java.util.UUID
-import ponygirls.mongodb.{ServerSuite, TestDatabase}
-import ponygirls.retrieval.{Incarnation, RetrievalLayout}
+import java.util.concurrent.atomic.AtomicBoolean
+import org.bson.BsonDocument
+import ponygirls.mongodb.{Doc, ServerSuite, TestDatabase}
+import ponygirls.retrieval.{Incarnation, ManifestCollection, RetrievalError, RetrievalLayout}
 import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.retrieval.mongodb.{MongoManifestImportEvidence as Evidence, MongoRetrieval, RetrievalLimits}
 import ponygirls.retrieval.mongodb.MongoManifestReverse.{ByteBudget, PageRequest, RowLimit}
+import scala.collection.mutable.ListBuffer
 
 /** A purged session beside a kept one: the importer carries the search-index lives that PostgreSQL's purge left, in
   * both namespaces, and the readback compares every stored life with the sealed record. The archive is the standard
   * one of the importer's native suites: one kept live source with its installed head, and tombstoned sources whose
-  * sealed expectations are `Absent` with a dead life (a purge detaches each live life by one epoch). Imports of a real
-  * PostgreSQL archive are `PostgresToMongoPurgedLifeCommandTest`. */
+  * sealed expectations are `Absent` with a dead life (a purge detaches each live life by one epoch). Every plant is
+  * written in the store's own stored form and read back through the shared evidence reader before the importer is
+  * asked. Imports of a real PostgreSQL archive are `PostgresToMongoPurgedLifeCommandTest`. */
 final class MongoTransferSearchLivesTest extends ServerSuite {
-  import MongoTransferRegistryImportFixtures.{basic, config, One, Wide}
+  import MongoTransferRegistryImportFixtures.{basic, config, refused, One, Wide}
 
   private val Heads = SessionProjection.headsNamespace
   private val Pieces = SessionProjection.piecesNamespace
+  private val Staged = MongoRetrieval.Staged
+  private val Cap = MongoTransferSearchLives.MaxEpoch
   private val owner = "a"
   private val kept = F.id(801)
   private val Request = PageRequest(RowLimit(16), ByteBudget(2L * 1024 * 1024))
@@ -32,19 +38,21 @@ final class MongoTransferSearchLivesTest extends ServerSuite {
     new MongoRetrieval(name, None, SearchPolicy.candidatesPerLeg, None, RetrievalLimits.production, RetrievalLayout.Manifest)
   private val headsIndex = namespace(Heads)
   private val piecesIndex = namespace(Pieces)
+  private def dead(epoch: Long): Incarnation = Incarnation(epoch, false)
 
+  private def loadavg: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
   private def timed[A](name: String)(run: => A): A = {
     val start = System.nanoTime()
-    val load = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
-    try run finally println(f"search lives $name%s ${(System.nanoTime() - start) / 1000000.0}%.1f ms at load $load%s")
+    val load = loadavg
+    try run finally println(f"search lives $name%s completed in ${(System.nanoTime() - start) / 1e9}%.1f s, load $load%s -> $loadavg%s")
   }
 
-  /** A tombstoned source and the epoch of the dead life PostgreSQL's purge left in each namespace (none: no life). */
-  private final case class Purged(id: UUID, heads: Option[Long], pieces: Option[Long])
+  /** A tombstoned source and the life PostgreSQL's purge left in each namespace (none: no life). */
+  private final case class Purged(id: UUID, heads: Option[Incarnation], pieces: Option[Incarnation])
 
-  /** One kept live source with its installed head (the importer's own projection of the archived revision) and the
-    * tombstoned sources with their sealed `Absent` expectations. */
-  private def seed(purged: Vector[Purged]): F.Seed = {
+  /** One kept live source with its installed head (the importer's own projection of the archived revision), the
+    * tombstoned sources with their sealed `Absent` expectations, and a sealed pieces life of the kept source, if asked. */
+  private def seed(purged: Vector[Purged], keptPieces: Option[Incarnation] = None): F.Seed = {
     val source = UploadFixtures.source()
     val content = UploadFixtures.Content(List("""{"id":"parent","uuid":"other"}"""), List(Message("m", Some("parent"), "user", "alpha beta", None, 0)))
     val plain = UploadFixtures.request(source, 0, content)
@@ -74,19 +82,25 @@ final class MongoTransferSearchLivesTest extends ServerSuite {
     val projected = MongoTransferSearchHeadsRows.projection(kept, 1, owner, request, prefix.messageTime)
     val named = MongoTransferSearchHeadsRows.index(kept, 1)
     val described = MongoTransferSearchHeadsRows.description(projected)
-    def dead(ns: String, p: Purged, epoch: Long): Record =
-      Record.IndexExpectation(ns, p.id, epoch, false, Some(owner), None, None, IndexPolicy.Absent, None, None)
+    def absent(ns: String, session: UUID, life: Incarnation): Record =
+      Record.IndexExpectation(ns, session, life.epoch, life.live, Some(owner), None, None, IndexPolicy.Absent, None, None)
     val search: Vector[Record] = Vector(
       Record.IndexExpectation(Heads, kept, 0L, true, Some(owner), None, None, IndexPolicy.Install, Some(named), Some(described)),
       Record.IndexInstallation(named, 0L, None, None, projected.owners.toVector, projected.admissionOwner, InstallationState.Installed,
         projected.chunks.size, Digest.parse(MongoTransferSearchHeadsRows.progress(projected).digest), described, None, LexicalRule.id, None)) ++
       projected.chunks.zipWithIndex.map((c, slot) => MongoTransferSearchHeadsRows.piece(named, slot, c, owner)) ++
-      purged.flatMap(p => p.heads.map(dead(Heads, p, _)) ++ p.pieces.map(dead(Pieces, p, _)))
+      keptPieces.map(absent(Pieces, kept, _)).toVector ++
+      purged.flatMap(p => p.heads.map(absent(Heads, p.id, _)).toVector ++ p.pieces.map(absent(Pieces, p.id, _)).toVector)
     val base = basic(config)
     base.copy(records = base.records ++ archive ++ search)
   }
 
-  private final class Imported(val target: MongoTransfer, val slice: Pair.Slice) {
+  /** One unit of the fill as the server saw it, with its evidence. */
+  private final case class Measure(millis: Double, documents: Long, keys: Long, bytes: Long, statements: Long)
+  private val commands = Vector("find", "aggregate", "getMore", "insert", "update", "delete", "findAndModify")
+  private def statements(db: TestDatabase): Long = commands.map(db.ran).sum
+
+  private final class Imported(val target: MongoTransfer, val slice: Pair.Slice, val units: Vector[Measure]) {
     def readback(bounds: Bounds = One): IO[ReadbackWitness] = target.exporting(bounds)(ReadbackWitness.scan(slice.manifest, _, bounds))
     def verify: IO[Verified] = for {
       read <- readback()
@@ -94,16 +108,33 @@ final class MongoTransferSearchLivesTest extends ServerSuite {
       standing <- target.standing(Some(slice.reservation.id))
       _ <- IO(assertEquals(standing, TargetStanding.Verified(verified)))
     } yield verified
+    /** The target stands Reserved at Ready: nothing has verified it. */
+    def unverified: IO[Unit] = target.standing(Some(slice.reservation.id)).map {
+      case TargetStanding.Reserved(_, progress) => assertEquals(progress.phase, Phase.Ready)
+      case other => fail(s"the target stands as $other")
+    }
   }
 
-  private def fill(target: MongoTransfer, r: Reservation, progress: Progress): IO[Unit] = progress.phase match {
+  private def filling(db: TestDatabase, target: MongoTransfer, r: Reservation, progress: Progress, into: ListBuffer[Measure]): IO[Unit] = progress.phase match {
     case Phase.Ready => IO.unit
-    case _ => target.fill(r, progress, Wide).flatMap(entry => IO.defer(fill(target, r, entry.next)))
+    case _ => for {
+      before <- IO.blocking(statements(db))
+      start <- IO.monotonic
+      entry <- target.fill(r, progress, Wide)
+      end <- IO.monotonic
+      after <- IO.blocking(statements(db))
+      _ <- IO(entry.evidence match {
+        case CommitEvidence.Mongo(_, cost) => into += Measure((end - start).toNanos / 1e6, cost.documents, cost.indexEntries, cost.bsonBytes, after - before)
+        case _ => fail("not Mongo")
+      })
+      _ <- IO.defer(filling(db, target, r, entry.next, into))
+    } yield ()
   }
 
-  /** Imports the seed through the importer's own preflight, copy and fill, to Ready. */
-  private def imported(db: TestDatabase, input: F.Seed)(work: Imported => IO[Unit]): Unit =
-    MongoTransferProtocolTest.open(db, input, bounds = Wide).use { target => for {
+  /** The target and the sealed slice of a seed, before anything is reserved. */
+  private def fixture(db: TestDatabase, input: F.Seed, seam: MongoTransfer.Seam = MongoTransfer.Seam.none)(
+      work: (MongoTransfer, Pair.Slice) => IO[Unit]): Unit =
+    MongoTransferProtocolTest.open(db, input, seam = seam, bounds = Wide).use { target => for {
       id <- target.targetId
       frozen = Frozen(FreezeRequest(FreezeId(input.header.freeze), id, Placement.Store), input.header)
       rows = input.records.groupBy(_.kind).view.mapValues(_.sortBy(key)(using keyOrder)).toMap
@@ -116,23 +147,65 @@ final class MongoTransferSearchLivesTest extends ServerSuite {
         Page(taken, Option.when(rest.size > taken.size)(Cursor(kind, ExportWitness.Source(frozen).snapshot, CursorPosition.Keyset(key(taken.last)))))
       }, IO.unit)
       manifest <- read.exporting(Wide)(ExportView.scan(_, Wide))
-      slice = Pair.Slice(read, manifest, Reservation(frozen, manifest.root), rows)
-      copied <- Pair.copy(target, slice, Wide)
-      _ <- fill(target, slice.reservation, copied)
-      _ <- work(new Imported(target, slice))
+      _ <- work(target, Pair.Slice(read, manifest, Reservation(frozen, manifest.root), rows))
     } yield () }.unsafeRunSync()
 
-  /** The stored life rows of a namespace, read through the shared evidence reader on a store opened afresh. */
-  private def lives(db: TestDatabase, index: MongoRetrieval): Map[UUID, Incarnation] =
-    db.store().read(Evidence.reader.lives(_, index, None, Request)).map(l => UUID.fromString(l.source) -> l.incarnation).toMap
+  /** Imports the seed through the importer's own preflight, copy and fill, to Ready. */
+  private def imported(db: TestDatabase, input: F.Seed)(work: Imported => IO[Unit]): Unit =
+    fixture(db, input) { (target, slice) =>
+      val units = ListBuffer.empty[Measure]
+      for {
+        copied <- Pair.copy(target, slice, Wide)
+        _ <- filling(db, target, slice.reservation, copied, units)
+        _ <- work(new Imported(target, slice, units.toVector))
+      } yield ()
+    }
+
+  /** The stored life rows of a namespace, read through the shared evidence reader on a store opened afresh; none where the
+    * namespace has no rule yet. */
+  private def livesNow(db: TestDatabase, index: MongoRetrieval): Map[UUID, Incarnation] =
+    try db.store().read(Evidence.reader.lives(_, index, None, Request)).map(l => UUID.fromString(l.source) -> l.incarnation).toMap
+    catch { case _: RetrievalError => Map.empty }
+  private def backlog(db: TestDatabase, index: MongoRetrieval): Long = db.store().read(unit => index.reads(unit).collectionBacklog.items)
+  private def checkpoint(db: TestDatabase, index: MongoRetrieval): Long = db.store().read(unit => index.reads(unit).collectionCheckpoint)
+  private def head(db: TestDatabase, index: MongoRetrieval, source: UUID) = db.store().read(unit => index.reads(unit).manifestHead(source.toString))
+
+  private def b64(text: String): String = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+  /** The stored life row of a source in a namespace, as the server holds it. */
+  private def lifeRow(db: TestDatabase, ns: String, source: UUID): BsonDocument = {
+    val found = db.rows(Staged).filter(d => d.getString("_id").getValue == s"l/${b64(ns)}/${b64(source.toString)}")
+    assertEquals(found.size, 1)
+    found.head
+  }
+  private def put(db: TestDatabase, row: BsonDocument): Unit = db.store().write(unit => { unit.in(Staged).put(row); () })
+
+  private def expectationKey(ns: String, id: UUID): Key = Key(Kind.IndexExpectation, Vector(Part.Text(ns), Part.Id(id)))
 
   database.test("a purged session beside a kept one is imported with its dead heads life, in both namespaces") { db =>
     timed("purged beside kept") {
-      imported(db, seed(Vector(Purged(F.id(802), Some(1L), Some(1L))))) { in => for {
+      val both = F.id(802); val headsOnly = F.id(804)
+      imported(db, seed(Vector(Purged(both, Some(dead(1)), Some(dead(1))), Purged(headsOnly, Some(dead(1)), None)))) { in => for {
         _ <- in.verify
+        before <- IO(head(db, headsIndex, kept))
         _ <- IO {
-          assertEquals(lives(db, headsIndex), Map(kept -> Incarnation(0L, true), F.id(802) -> Incarnation(1L, false)))
-          assertEquals(lives(db, piecesIndex), Map(F.id(802) -> Incarnation(1L, false)))
+          assertEquals(livesNow(db, headsIndex), Map(kept -> Incarnation(0L, true), both -> dead(1), headsOnly -> dead(1)))
+          // The never-created pieces life of the second purged session stays uncreated.
+          assertEquals(livesNow(db, piecesIndex), Map(both -> dead(1)))
+          // What a native history leaves: the work of each detach was collected in its own unit and the checkpoint rose by one for each.
+          assertEquals((backlog(db, headsIndex), checkpoint(db, headsIndex)), (0L, 2L))
+          assertEquals((backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (0L, 1L))
+          assert(before.nonEmpty)
+        }
+        // The dead fence survives collection on a store opened afresh, and the kept session stays intact.
+        _ <- IO.blocking {
+          Vector(headsIndex, piecesIndex).foreach { index =>
+            val next = checkpoint(db, index)
+            assertEquals(db.store().write(unit => index.on(unit).collectManifest(next)), ManifestCollection(next, false, 0))
+          }
+          assertEquals(livesNow(db, headsIndex), Map(kept -> Incarnation(0L, true), both -> dead(1), headsOnly -> dead(1)))
+          assertEquals(livesNow(db, piecesIndex), Map(both -> dead(1)))
+          assertEquals(head(db, headsIndex, kept), before)
+          assertEquals(head(db, headsIndex, both), None)
         }
       } yield () }
     }
@@ -140,13 +213,176 @@ final class MongoTransferSearchLivesTest extends ServerSuite {
 
   database.test("a purged session whose only life is a pieces life is imported: pieces is tested, not inferred from heads") { db =>
     timed("pieces only") {
-      imported(db, seed(Vector(Purged(F.id(803), None, Some(1L))))) { in => for {
+      imported(db, seed(Vector(Purged(F.id(803), None, Some(dead(1)))))) { in => for {
         _ <- in.verify
         _ <- IO {
-          assertEquals(lives(db, headsIndex), Map(kept -> Incarnation(0L, true)))
-          assertEquals(lives(db, piecesIndex), Map(F.id(803) -> Incarnation(1L, false)))
+          assertEquals(livesNow(db, headsIndex), Map(kept -> Incarnation(0L, true)))
+          assertEquals(livesNow(db, piecesIndex), Map(F.id(803) -> dead(1)))
         }
       } yield () }
+    }
+  }
+
+  database.test("the largest life of the cap is imported after earlier lives, in one unit that is measured; every unit of the import is bounded") { db =>
+    timed("cap") {
+      val lives = Vector(Purged(F.id(810), Some(dead(1)), Some(dead(2))), Purged(F.id(811), Some(dead(1)), Some(dead(Cap))), Purged(F.id(812), Some(dead(1)), Some(dead(Cap))))
+      imported(db, seed(lives)) { in => for {
+        _ <- in.verify
+        _ <- IO {
+          assertEquals(livesNow(db, piecesIndex), Map(F.id(810) -> dead(2), F.id(811) -> dead(Cap), F.id(812) -> dead(Cap)))
+          assertEquals(livesNow(db, headsIndex).get(F.id(812)), Some(dead(1)))
+          assertEquals((backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (0L, 2L + 2L * Cap))
+          val longest = in.units.maxBy(_.millis)
+          val widest = in.units.maxBy(_.documents)
+          println(f"search lives cap $Cap%d: ${in.units.size}%d units, longest ${longest.millis}%.1f ms (${longest.statements}%d statements, ${longest.documents}%d documents), " +
+            f"widest ${widest.documents}%d documents, ${widest.keys}%d keys, ${widest.bytes}%d BSON bytes in ${widest.millis}%.1f ms and ${widest.statements}%d statements, load $loadavg%s")
+          assert(in.units.forall(_.millis < 22500.0), "a unit of the import took longer than 22.5 s")
+        }
+      } yield () }
+    }
+  }
+
+  database.test("a pieces life above the cap is refused whole at the preflight, with the target untouched") { db =>
+    timed("above the cap") {
+      val over = F.id(820)
+      fixture(db, seed(Vector(Purged(over, None, Some(dead(Cap + 1L)))))) { (target, slice) => for {
+        before <- Pair.pristine(target)
+        error <- refused(slice.source.exporting(Wide)(target.preflight(slice.reservation, slice.manifest, _)), Refusal.Limit)
+        after <- Pair.pristine(target)
+        _ <- IO {
+          assertEquals(error.kind, Some(Kind.IndexExpectation))
+          assertEquals(error.range, Some(rangeOf(expectationKey(Pieces, over))))
+          assertEquals(after, before)
+        }
+      } yield () }
+    }
+  }
+
+  private val refusals = Vector(
+    ("an advanced live heads life", seed(Vector(Purged(F.id(850), Some(Incarnation(1L, true)), None))), expectationKey(Heads, F.id(850))),
+    ("a heads life two epochs above the initial one", seed(Vector(Purged(F.id(851), Some(dead(2)), None))), expectationKey(Heads, F.id(851))),
+    ("an advanced live pieces life of a tombstoned source", seed(Vector(Purged(F.id(852), None, Some(Incarnation(1L, true))))), expectationKey(Pieces, F.id(852))),
+    ("a dead pieces life of a source that is not tombstoned", seed(Vector.empty, Some(dead(1L))), expectationKey(Pieces, kept)),
+    ("a live headless pieces life of a source that is not tombstoned", seed(Vector.empty, Some(Incarnation(0L, true))), expectationKey(Pieces, kept)))
+  database.test("every other advanced life stays refused by type, before anything is reserved") { db =>
+    timed("refusals") {
+      refusals.foreach { (label, input, wrong) =>
+        fixture(db, input) { (target, slice) => for {
+          before <- Pair.pristine(target)
+          error <- refused(slice.source.exporting(Wide)(target.preflight(slice.reservation, slice.manifest, _)), Refusal.UnrepresentableStaging)
+          after <- Pair.pristine(target)
+          _ <- IO {
+            assertEquals((error.kind, error.range), (Some(Kind.IndexExpectation), Some(rangeOf(wrong))), label)
+            assertEquals(after, before, label)
+          }
+        } yield () }
+      }
+    }
+  }
+
+  database.test("a substituted or deleted stored life prevents the verification, whichever namespace and whichever life; the restored rows verify") { db =>
+    timed("damage") {
+      val id = F.id(840)
+      imported(db, seed(Vector(Purged(id, Some(dead(1)), Some(dead(2)))))) { in =>
+        val heads = lifeRow(db, Heads, id)
+        val pieces = lifeRow(db, Pieces, id)
+        def stored(ns: String, index: MongoRetrieval): Option[Incarnation] = livesNow(db, index).get(id)
+        def refusedAs(code: Refusal): IO[Unit] = for {
+          error <- refused(in.readback(), code)
+          _ <- IO(assertEquals(error.kind, Some(Kind.IndexExpectation)))
+          _ <- in.unverified
+        } yield ()
+        for {
+          _ <- in.readback()
+          // The heads life is deleted: the target holds no life for a source whose sealed record carries one.
+          _ <- IO.blocking(db.store().write(unit => { unit.in(Staged).delete(heads.getString("_id").getValue); () }))
+          _ <- IO(assertEquals(stored(Heads, headsIndex), None))
+          _ <- refusedAs(Refusal.ManifestMismatch)
+          _ <- IO.blocking(put(db, heads))
+          // The pieces life is another epoch than the sealed one, still a life the cap admits.
+          _ <- IO.blocking(put(db, pieces.clone().append("epoch", Doc.long(3L))))
+          _ <- IO(assertEquals(stored(Pieces, piecesIndex), Some(dead(3))))
+          _ <- refusedAs(Refusal.ManifestMismatch)
+          _ <- IO.blocking(put(db, pieces))
+          // The heads life is live again at the epoch of its death: a state that no history reaches.
+          _ <- IO.blocking(put(db, heads.clone().append("live", Doc.flag(true))))
+          _ <- IO(assertEquals(stored(Heads, headsIndex), Some(Incarnation(1L, true))))
+          _ <- refusedAs(Refusal.UnrepresentableStaging)
+          _ <- IO.blocking(put(db, heads))
+          // A stored row equal to the initial life is none that the product writes, and the forward walks export no record for it.
+          _ <- IO.blocking(put(db, pieces.clone().append("epoch", Doc.long(0L))))
+          _ <- IO(assertEquals(stored(Pieces, piecesIndex), Some(Incarnation.Initial)))
+          _ <- refusedAs(Refusal.ManifestMismatch)
+          _ <- IO.blocking(put(db, pieces))
+          _ <- IO(assertEquals((stored(Heads, headsIndex), stored(Pieces, piecesIndex)), (Some(dead(1)), Some(dead(2)))))
+          _ <- in.verify
+        } yield ()
+      }
+    }
+  }
+
+  database.test("an interrupted promotion and one that finds foreign work store nothing of their unit; the import goes on from its saved progress") { db =>
+    timed("interrupted and foreign") {
+      val (first, second, foreign) = (F.id(830), F.id(831), F.id(899))
+      val abort = new AtomicBoolean(false)
+      val seam = new MongoTransfer.Seam {
+        override def after(step: MongoTransfer.Step): Unit =
+          if (step == MongoTransfer.Step.Products && abort.compareAndSet(true, false)) throw TransferFailure(Refusal.Interrupted)
+      }
+      fixture(db, seed(Vector(Purged(first, None, Some(dead(2))), Purged(second, None, Some(dead(3))))), seam) { (target, slice) =>
+        val r = slice.reservation
+        def untilFirst(at: Progress): IO[Progress] =
+          IO.blocking(livesNow(db, piecesIndex).size).flatMap(n => if (n == 1) IO.pure(at) else target.fill(r, at, Wide).flatMap(e => IO.defer(untilFirst(e.next))))
+        def untilRefused(at: Progress): IO[(Progress, TransferFailure)] = target.fill(r, at, Wide).attempt.flatMap {
+          case Right(entry) => if (entry.next.phase == Phase.Ready) IO.raiseError(new AssertionError("the import ended: foreign work was not found"))
+            else IO.defer(untilRefused(entry.next))
+          case Left(e: TransferFailure) => IO.pure(at -> e)
+          case Left(e) => IO.raiseError(e)
+        }
+        for {
+          copied <- Pair.copy(target, slice, Wide)
+          one <- untilFirst(copied)
+          _ <- IO(assertEquals(livesNow(db, piecesIndex), Map(first -> dead(2))))
+          // The next unit is the second life's: interrupted after its writes, it stores none of them.
+          _ <- IO(abort.set(true))
+          _ <- refused(target.fill(r, one, Wide), Refusal.Interrupted)
+          _ <- IO {
+            assertEquals(livesNow(db, piecesIndex), Map(first -> dead(2)))
+            assertEquals((backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (0L, 2L))
+          }
+          saved <- target.journal(r)
+          _ <- IO(assertEquals(saved, one))
+          // Another namespace user left work queued: the promotion refuses and stores nothing.
+          _ <- IO.blocking(db.store().write(unit => MongoRetrieval.joint(unit, Vector(piecesIndex)) { views =>
+            val open = views.head.createIncarnation(foreign.toString, Incarnation.Initial)(true)
+            views.head.purgeManifest(foreign.toString, open)
+          }))
+          _ <- IO(assertEquals((livesNow(db, piecesIndex), backlog(db, piecesIndex)), (Map(first -> dead(2), foreign -> dead(1)), 1L)))
+          stopped <- untilRefused(one)
+          _ <- IO {
+            assertEquals(stopped._2.code, Refusal.TargetChanged)
+            assertEquals(livesNow(db, piecesIndex), Map(first -> dead(2), foreign -> dead(1)))
+            assertEquals((backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (1L, 2L))
+          }
+          // The foreign work is taken by whoever owns it; the import resumes from the progress it saved.
+          _ <- IO.blocking(assertEquals(db.store().write(unit => piecesIndex.on(unit).collectManifest(2L)), ManifestCollection(3L, true, 0)))
+          units = ListBuffer.empty[Measure]
+          _ <- filling(db, target, r, stopped._1, units)
+          in = new Imported(target, slice, units.toVector)
+          // The life of a source that the archive does not hold is a stray one: the readback refuses it by its address.
+          stray <- refused(in.readback(), Refusal.MissingLink)
+          _ <- IO.blocking {
+            assertEquals((stray.kind, stray.range), (Some(Kind.IndexExpectation), Some(rangeOf(expectationKey(Pieces, foreign)))))
+            val row = lifeRow(db, Pieces, foreign).getString("_id").getValue
+            db.store().write(unit => { unit.in(Staged).delete(row); () })
+          }
+          _ <- in.verify
+          _ <- IO {
+            assertEquals(livesNow(db, piecesIndex), Map(first -> dead(2), second -> dead(3)))
+            assertEquals((backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (0L, 6L))
+          }
+        } yield ()
+      }
     }
   }
 }
