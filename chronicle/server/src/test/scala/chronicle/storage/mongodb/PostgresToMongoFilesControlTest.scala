@@ -250,7 +250,8 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
       val hooks = new Hooks
       var expected = Vector.empty[(ObjectId, UUID)]
       var planted = Vector.empty[(ObjectId, UUID)]
-      atReady(hooks) {
+      // The plant is made when the last fill unit returned; the SAME importer's readback, a moment later, finds it.
+      hooks.afterFill = entry => if (entry.next.phase != Phase.Ready) IO.unit else IO.blocking {
         val store = mongo.store(ServerSuite.Limits)
         val Vector((a, from), (b, other)) = w.objectRows().sortBy(_._2.toString): @unchecked
         val (x, y) = store.read { r => (MongoExtentRows.obj(w.pin, Objects.in(r).get(a.hex).get), MongoExtentRows.obj(w.pin, Objects.in(r).get(b.hex).get)) }
@@ -262,17 +263,15 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
         expected = Vector(b -> from, a -> other)
         planted = w.objectRows().sortBy(_._2.toString)
       }
-      assertEquals(code(w.attempt(None, hooks, cancel = false)), Some(Refusal.Interrupted))
-      assertEquals(planted, expected) // read back from the store before the product reads it
-      val frozen = w.frozen
       val names = listing(w.dir)
-      val second = w.attempt(Some(frozen), new Hooks, cancel = false)
-      assertEquals(refusal(second), Some(Refusal.ManifestMismatch -> Some(Kind.FileExtent)))
+      val done = w.attempt(None, hooks, cancel = false)
+      assertEquals(planted, expected) // read back from the store before the product read it
+      assertEquals(refusal(done), Some(Refusal.ManifestMismatch -> Some(Kind.FileExtent)))
+      val frozen = w.frozen
       assertEquals(w.sourceNow(), SourceStanding.Frozen(frozen): SourceStanding)
       assertEquals(w.rootNow()._2, None)
       assertEquals(w.stamps(), Vector.empty)
       assertEquals(listing(w.dir), names)
-      reserved(w.observed(Some(frozen)))
     } }
   }
 

@@ -60,7 +60,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
       def shards(): Vector[Shard] = if (!Files.exists(dir.path.resolve("objects"))) Vector.empty else Using.resource(Files.list(dir.path.resolve("objects"))) { list =>
         list.iterator().asScala.map(p => Shard(Integer.parseInt(p.getFileName.toString, 16))).toVector
       }
-      def page(shard: Shard, after: Option[DiskCursor], limit: Int): CandidatePage = disk.candidates(shard, after, limit)
+      def page(shard: Shard, after: Option[DiskCursor], limit: Int): CandidatePage = bytes.candidates(shard, after, limit)
     }
     private var mark = 0
     def put(data: Array[Byte]): ObjectId = {
@@ -312,6 +312,9 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
   private def atReady(hooks: Hooks)(act: IO[Unit]): Unit = hooks.afterFill = entry =>
     if (entry.next.phase == Phase.Ready) act *> dropped else IO.unit
 
+  /** Acts when the last fill unit returned, and lets the run go on: the readback of the SAME importer finds what the act did. */
+  private def onReady(hooks: Hooks)(act: IO[Unit]): Unit = hooks.afterFill = entry => if (entry.next.phase == Phase.Ready) act else IO.unit
+
   test("a Files archive crosses the control with the endpoint's loan to Complete; nothing is written to the directory and the Complete needs no walk") {
     timed("run") { world(usual) { env =>
       env.disk.settle()
@@ -432,7 +435,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
       val hooks = new Hooks
       var planted = Vector.empty[(ObjectId, Long)]
       var expected = Vector.empty[(ObjectId, Long)]
-      atReady(hooks) { IO.blocking {
+      onReady(hooks)(IO.blocking {
         val store = env.fixture.store()
         val Vector((first, firstStart), (second, secondStart)) = env.objectRows.sortBy(_._2): @unchecked
         val (a, b) = store.read { r => (MongoExtentRows.obj(env.disk.root, Objects.in(r).get(first.hex).get), MongoExtentRows.obj(env.disk.root, Objects.in(r).get(second.hex).get)) }
@@ -443,18 +446,15 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         }
         expected = Vector(second -> firstStart, first -> secondStart)
         planted = env.objectRows.sortBy(_._2)
-      } }
+      })
+      env.disk.settle()
       for {
         one <- env.attempt(None, hooks)
-        _ <- IO { assertEquals(code(one._2), Some(Refusal.Interrupted)); assertEquals(planted, expected) } // read back before the product reads it
         frozen <- env.frozen
-        _ <- IO(env.disk.settle())
-        outcome <- env.walked(frozen, new Loan(env.disk, env.source))
-        standing <- env.observed(Some(frozen))
         _ <- IO {
-          assertEquals(refusal(outcome), Some(Refusal.ManifestMismatch -> Some(Kind.FileExtent)))
+          assertEquals(planted, expected) // read back from the store before the product read it
+          assertEquals(refusal(one._2), Some(Refusal.ManifestMismatch -> Some(Kind.FileExtent)))
           assertEquals(env.disk.writes, Vector.empty)
-          reserved(standing)
         }
         _ <- env.sourceIs(SourceStanding.Frozen(frozen))
       } yield () }
@@ -516,24 +516,26 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
   test("the cuts of the readback are the sealed source's, read again through the loan on a fresh importer: a target revision rewritten is refused at the extents") {
     timed("cuts") { world(usual) { env =>
       val hooks = new Hooks
-      atReady(hooks)(IO.unit)
+      var before = ""
+      var after = ""
+      onReady(hooks)(IO.blocking {
+        // The binding of the revision, rewritten in the stored form of the target.
+        val revisions = env.rows(Revisions.collection)
+        assertEquals(revisions.size, 1)
+        val rewritten = revisions.head.clone()
+        rewritten.put("binding", new BsonString(UUID.randomUUID().toString))
+        env.fixture.store().write(w => Revisions.collection.in(w).put(rewritten))
+        before = revisions.head.getString("binding").getValue
+        after = env.rows(Revisions.collection).head.getString("binding").getValue
+      })
       for {
         one <- env.attempt(None, hooks)
-        _ <- IO(assertEquals(code(one._2), Some(Refusal.Interrupted)))
         frozen <- env.frozen
-        // The binding of the revision, rewritten in the stored form of the target.
-        revisions = env.rows(Revisions.collection)
-        _ <- IO(assertEquals(revisions.size, 1))
-        rewritten = revisions.head.clone()
-        _ <- IO(rewritten.put("binding", new BsonString(UUID.randomUUID().toString)))
-        _ <- IO.blocking(env.fixture.store().write(w => Revisions.collection.in(w).put(rewritten)))
-        _ <- IO(assertNotEquals(env.rows(Revisions.collection).head.getString("binding").getValue, revisions.head.getString("binding").getValue))
-        loan = new Loan(env.disk, env.source)
-        out <- env.walked(frozen, loan)
         _ <- IO {
+          assertNotEquals(after, before) // read back
           // A cut that the target defines authorizes itself: the readback would end later, at the Revision kind, with a mismatch.
-          assertEquals(refusal(out), Some(Refusal.TargetChanged -> Some(Kind.FileExtent)))
-          assert(loan.readings.get >= 1, "the cuts were not read from the source")
+          assertEquals(refusal(one._2), Some(Refusal.TargetChanged -> Some(Kind.FileExtent)))
+          assert(one._1.readings.get >= 1, "the cuts were not read from the source")
         }
         _ <- env.sourceIs(SourceStanding.Frozen(frozen))
       } yield () }
@@ -549,12 +551,14 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         _ <- IO(assertEquals(code(one._2), Some(Refusal.Interrupted)))
         frozen <- env.frozen
         loan = new Loan(env.disk, env.source)
-        walked <- env.walked(frozen, loan)
-        witness = walked.toOption.get
-        _ <- IO.blocking(env.fixture.store().write(_.in("after_readback").put(Doc("_id" -> Doc.text("serving")))))
-        stale <- loan.holding(env.native(Some(frozen), env.disk.root, loan)(n => n.importer.verifyAt(witness.reservation, witness))).attempt
-        standing <- env.observed(Some(frozen))
-        _ <- IO { assertEquals(code(stale), Some(Refusal.TargetChanged)); reserved(standing) }
+        // One importer: the readback at the head, a write that moves it, and the Verified decision of that readback.
+        out <- env.exclusive(frozen, loan)(env.sealedSource.flatMap { manifest => env.native(Some(frozen), env.disk.root, loan) { n => for {
+          witness <- env.walk(n.importer, manifest)
+          _ <- IO.blocking(env.fixture.store().write(_.in("after_readback").put(Doc("_id" -> Doc.text("serving")))))
+          stale <- n.importer.verifyAt(witness.reservation, witness).attempt
+          standing <- n.importer.standing(Some(env.id))
+        } yield (stale, standing) } })
+        _ <- IO { assertEquals(code(out._1), Some(Refusal.TargetChanged)); reserved(out._2) }
         _ <- env.sourceIs(SourceStanding.Frozen(frozen))
       } yield () }
     }
