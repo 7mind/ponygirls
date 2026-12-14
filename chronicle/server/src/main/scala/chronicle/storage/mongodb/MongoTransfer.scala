@@ -710,9 +710,9 @@ private[mongodb] object MongoTransfer {
   private[mongodb] lazy val installedKinds: Set[Kind] = installed.flatMap(_(Bounds.Production).kinds).toSet - Kind.FileExtent
 
   /** The sum of the objects' lengths (one more for each) that one origin of a directory-placed archive may name; one more refuses the
-    * whole admission, `Limit`, before any write. Stated after one origin was measured at exactly this size (PostgresToMongoFilesControlTest). */
+    * whole admission, `Limit`, before any write. PROVISIONAL: not yet measured at this size (PostgresToMongoFilesControlTest measures it). */
   private[mongodb] val FilesPhysicalBytes: Long = 256L * BlockBytes
-  /** The longest object of the directory that the readback hashes in one page. */
+  /** The longest object the readback hashes in one page; an extent beyond it is refused at preflight (`Limit`, before reserve). */
   private[mongodb] val FilesObjectBytes: Long = 64L * BlockBytes
   /** A runaway guard of the directory's listing (pages of [[FilesPageSize]] names), not a measured promise. */
   private[mongodb] val FilesInventoryPages = 100000

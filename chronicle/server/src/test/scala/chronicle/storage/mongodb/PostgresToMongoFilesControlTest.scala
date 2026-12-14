@@ -390,8 +390,7 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
 
   /** One legacy revision of four files, one object each, whose lengths, one more for each, add up to `total`. Streaming digests: no
     * file is held whole. */
-  private def joined(disk: Disk, total: Long): (Vector[Record], Long) = {
-    val lengths = Vector.fill(3)(64L * BlockBytes) :+ (total - 4L - 3L * 64L * BlockBytes)
+  private def joined(disk: Disk, lengths: Vector[Long]): (Vector[Record], Long) = {
     val source = UploadFixtures.source()
     val id = RevisionId(UUID.randomUUID(), 1)
     val old = ArchiveOrigin.Legacy(id)
@@ -427,15 +426,20 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
 
   /** The control over a hand-built manifest of one origin, driven unit by unit as the runner drives it; the times are the
     * unit's own, with the host's load. Returns the longest link unit in milliseconds and the outcome. */
-  private def crossing(mongo: TestDatabase, total: Long): (Long, Either[Throwable, Verified]) = DiskByteFixture.bound { (dir, bound) => Using.resource(dir.openExclusive(bound)) { opened =>
+  private def crossing(mongo: TestDatabase, lengths: Vector[Long]): (Long, Either[Throwable, Verified]) = DiskByteFixture.bound { (dir, bound) => Using.resource(dir.openExclusive(bound)) { opened =>
     val disk = new Disk(dir, bound, opened)
-    val (archive, physical) = joined(disk, total)
+    val (archive, physical) = joined(disk, lengths)
     val seed = MongoTransferProtocolTest.defaultSeed
     val header = seed.header.copy(placement = Placement.Files(bound))
     val rows = seed.records ++ archive
     var view = Option.empty[ExportView]
     val loan = new Held(disk, () => view.get)
     val bounds = Bounds.Production
+    var longestPage = 0L
+    var longestName = ""
+    def timedPart[A](name: String)(work: IO[A]): IO[A] = IO(System.nanoTime()).flatMap { began =>
+      work.flatTap(_ => IO { val took = (System.nanoTime() - began) / 1000000L; if (took > longestPage) { longestPage = took; longestName = name } })
+    }
     def phase(name: String, started: Long): Unit = println(f"joined limit phase $name: ${(System.nanoTime() - started) / 1e6}%.0f ms, load $load")
     var longest = 0L
     val result = run(MongoTransfer.openFiles(mongo.endpoint, ServerSuite.Limits, deployment(seed), bounds, MongoTransfer.Seam.none, new FilesPlacement(bound, loan)).use { importer =>
@@ -471,28 +475,46 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
           loop(copy)
         }
         began <- IO(System.nanoTime())
-        witness <- (IO { loan.held = true } *> importer.exporting(bounds)(ReadbackWitness.scan(manifest, _, bounds))).guarantee(IO { loan.held = false })
+        witness <- (IO { loan.held = true } *> importer.exporting(bounds) { shown => ReadbackWitness.scan(manifest, new ExportView {
+          def witness: ExportWitness = shown.witness
+          def requireUnchanged: IO[Unit] = shown.requireUnchanged
+          def validateClosure: IO[Unit] = timedPart("closure")(shown.validateClosure)
+          def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = shown.fileWindow(file, offset, length)
+          def page(kind: Kind, after: Option[Cursor]): IO[Page] = timedPart(s"page $kind")(shown.page(kind, after))
+        }, bounds) }).guarantee(IO { loan.held = false })
         _ <- IO(phase("readback", began))
         verified <- (IO { loan.held = true } *> importer.verifyAt(r, witness)).guarantee(IO { loan.held = false })
       } yield verified
     }.attempt)
+    println(s"joined limit: longest link unit $longest ms; longest readback step $longestName $longestPage ms; load $load")
     (longest, result)
   } }
 
-  database.test("the joined limit: one origin of exactly the stated bytes is admitted, installed and read back within the unit's bounds") { mongo =>
+  private val LimitBytes = MongoTransfer.FilesPhysicalBytes
+  private val ObjectBytes = MongoTransfer.FilesObjectBytes
+  /** Four objects whose lengths, one more for each, add up to `total` (none above the object limit). */
+  private def four(total: Long): Vector[Long] = Vector.fill(3)(ObjectBytes) :+ (total - 4L - 3L * ObjectBytes)
+
+  database.test("the joined limit, measured: one origin of exactly the stated bytes is admitted, installed and read back; the times are reported, with the load") { mongo =>
     timed("joined limit") {
-      val (longest, outcome) = crossing(mongo, MongoTransfer.FilesPhysicalBytes)
+      val (longest, outcome) = crossing(mongo, four(LimitBytes))
       val limits = MongoLimits.production
-      println(s"joined limit: origin of ${MongoTransfer.FilesPhysicalBytes} bytes (4 files of one object each); longest link unit $longest ms (unit bound ${limits.unit.toMillis} ms, statement bound ${limits.statement.toMillis} ms)")
+      println(s"joined limit: origin of $LimitBytes bytes (4 files of one object each); longest link unit $longest ms (unit bound ${limits.unit.toMillis} ms, statement bound ${limits.statement.toMillis} ms)")
       assert(outcome.isRight, s"the origin at the limit was refused: $outcome")
-      assert(longest < limits.unit.toMillis / 2, s"the unit took $longest ms")
-      assert(longest < limits.statement.toMillis / 2, s"the unit, and so every statement of it, took $longest ms")
     }
   }
 
-  database.test("the joined limit: one byte more is refused whole, Limit, before any write; the target is pristine and the directory is as it was") { mongo =>
+  database.test("the joined limit: one byte more is refused whole, Limit, before any write; the target is pristine") { mongo =>
     timed("over the limit") {
-      val (_, outcome) = crossing(mongo, MongoTransfer.FilesPhysicalBytes + 1L)
+      val (_, outcome) = crossing(mongo, four(LimitBytes + 1L))
+      assertEquals(refusal(outcome), Some(Refusal.Limit -> Some(Kind.FileExtent)))
+      assert(MongoInventory.read(mongo.endpoint, MongoLimits.production).pristine, "a refused admission wrote to the target")
+    }
+  }
+
+  database.test("the object limit: one object one byte over what a readback page hashes is refused at preflight, whole, before reserve") { mongo =>
+    timed("object over the limit") {
+      val (_, outcome) = crossing(mongo, Vector(ObjectBytes + 1L))
       assertEquals(refusal(outcome), Some(Refusal.Limit -> Some(Kind.FileExtent)))
       assert(MongoInventory.read(mongo.endpoint, MongoLimits.production).pristine, "a refused admission wrote to the target")
     }

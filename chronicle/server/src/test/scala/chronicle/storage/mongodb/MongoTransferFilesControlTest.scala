@@ -6,11 +6,12 @@ import chronicle.{Fixtures as Product, *}
 import chronicle.Wire
 import chronicle.storage.transfer.Manifest.IndexPolicy
 import chronicle.api.{IngestRequest, Message, RawFile}
-import chronicle.storage.files.{BoundedBlocks, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, ObjectId, ObservedImmutableBytes,
+import chronicle.storage.files.{BoundedBlocks, CandidatePage, ImmutableBytes, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, ObjectId, ObservedImmutableBytes,
   OwnerIdentity, OwnerScope, RootBinding, Shard}
 import chronicle.storage.files.ObservedImmutableBytes.Operation
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Admission
+import chronicle.storage.transfer.{Fixtures as TransferFixtures}
 import chronicle.storage.transfer.Manifest.*
 import com.mongodb.client.MongoClients
 import java.nio.charset.StandardCharsets.UTF_8
@@ -20,7 +21,8 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import org.bson.BsonString
-import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, Query}
+import java.security.MessageDigest
+import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, Query, ServerSuite}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
 import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
@@ -65,7 +67,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
     private var mark = 0
     def put(data: Array[Byte]): ObjectId = {
       val token = MongoFilePlacement.fresh(OwnerIdentity(UUID.randomUUID(), OwnerScope.Writer, UUID.randomUUID()))
-      bytes.withStaging(token)(bytes.put(token, BoundedBlocks(data.length.toLong, None, Iterator(data)))).id
+      bytes.withStaging(token)(bytes.put(token, BoundedBlocks(data.length.toLong, None, data.grouped(ImmutableBytes.MaxBlockBytes)))).id
     }
     /** From here on, an operation of the directory is counted. */
     def settle(): Unit = mark = bytes.operations.size
@@ -648,5 +650,72 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         }
       } yield () }
     }
+  }
+
+  test("an object beyond what one readback page hashes is refused at preflight, whole, before reserve and before any write") {
+    timed("object over the limit") { MongoFixture { fixture =>
+      DiskByteFixture.bound { (dir, root) => Using.resource(dir.openExclusive(root)) { opened =>
+        val disk = new Disk(dir, root, opened)
+        // ONE file of ONE object, one byte longer than the limit (and far below the origin's own limit), as the manifest names it.
+        val length = MongoTransfer.FilesObjectBytes + 1L
+        val data = Array.tabulate[Byte](length.toInt)(i => ((i * 31 + 1) & 0xff).toByte)
+        val digest = Digest(MessageDigest.getInstance("SHA-256").digest(data).toVector)
+        val source = UploadFixtures.source()
+        val id = RevisionId(UUID.randomUUID(), 1)
+        val old = ArchiveOrigin.Legacy(id)
+        val message = Message("old", None, "user", "legacy body", None, 0)
+        val file = FileId(old, 0)
+        val reference = ValueRef(length, digest)
+        val request = UploadFixtures.request(source, 0, UploadFixtures.Content(List("{}"), List(message))).copy(files = Nil)
+        val json = Wire.encode(IngestRequest.codecJson, request).mapObject(_.remove("messages").remove("files"))
+        val owner = TransferFixtures.owner
+        val projected = MongoTransferSearchHeadsRows.projection(id.session, 1, owner, request, None)
+        val searchId = MongoTransferSearchHeadsRows.index(id.session, 1)
+        val described = MongoTransferSearchHeadsRows.description(projected)
+        val seed = MongoTransferProtocolTest.defaultSeed
+        val header = seed.header.copy(placement = Placement.Files(root))
+        val rows = seed.records ++ Vector[Record](Record.Source(id.session, owner, Uploads.sourceKey(source), 1, None, false), Record.Origin(old, id.session, None, 1, 0),
+          Record.Revision(id, UUID.randomUUID(), old, Some(request.digest), datum(json), None, 1, 1),
+          Record.Message(old, 0, message.id, datum(Wire.encode(Message.codecJson, message))),
+          Record.RevisionFile(id, 0, file, "file-0.txt", reference), Record.File(file, reference),
+          Record.FileExtent(file, 0L, disk.put(data), 0L, length, digest, root),
+          Record.IndexExpectation(MongoTransferSearchHeadsRows.namespace, id.session, 0L, true, Some(owner), None, None, IndexPolicy.Install, Some(searchId), Some(described)),
+          Record.IndexInstallation(searchId, 0L, None, None, projected.owners.toVector, projected.admissionOwner, InstallationState.Installed,
+            projected.chunks.size, Digest.parse(MongoTransferSearchHeadsRows.progress(projected).digest), described, None, LexicalRule.id, None)) ++
+          projected.chunks.zipWithIndex.map((c, slot) => MongoTransferSearchHeadsRows.piece(searchId, slot, c, owner))
+        val bounds = Bounds.Production
+        val loan = new Loan(disk, null) // preflight lends the directory only; no source is read through it
+        run(MongoTransfer.openFiles(fixture.db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), bounds, MongoTransfer.Seam.none, new FilesPlacement(root, loan)).use { importer =>
+          for {
+            target <- importer.targetId
+            frozen = Frozen(FreezeRequest(FreezeId(header.freeze), target, header.placement), header)
+            view = new ExportView {
+              private val byKind = rows.groupBy(_.kind).view.mapValues(_.sortBy(key)(using keyOrder)).toMap
+              val witness: ExportWitness = ExportWitness.Source(frozen)
+              def requireUnchanged: IO[Unit] = IO.unit
+              def validateClosure: IO[Unit] = IO.unit
+              def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO.raiseError(new AssertionError("the transfer reads the directory, not a window"))
+              def page(kind: Kind, after: Option[Cursor]): IO[Page] = IO {
+                val all = byKind.getOrElse(kind, Vector.empty)
+                val rest = after.fold(all) { cursor =>
+                  cursor.check(kind, witness.snapshot)
+                  all.dropWhile(row => keyOrder.lteq(key(row), cursor.position.asInstanceOf[CursorPosition.Keyset].last))
+                }
+                val page = rest.take(bounds.records)
+                Page(page, Option.when(page.size < rest.size)(Cursor(kind, witness.snapshot, CursorPosition.Keyset(key(page.last)))))
+              }
+            }
+            manifest <- ExportView.scan(view, bounds)
+            r = Reservation(frozen, manifest.root)
+            refused <- loan.holding(importer.preflight(r, manifest, view)).attempt
+            standing <- importer.standing(Some(FreezeId(header.freeze)))
+          } yield {
+            assertEquals(refusal(refused), Some(Refusal.Limit -> Some(Kind.FileExtent)))
+            assert(standing.isInstanceOf[TargetStanding.Empty], s"expected Empty, got $standing")
+            assert(MongoInventory.read(fixture.db.endpoint, MongoLimits.production).pristine, "a refused admission wrote to the target")
+          }
+        })
+      } }
+    } }
   }
 }
