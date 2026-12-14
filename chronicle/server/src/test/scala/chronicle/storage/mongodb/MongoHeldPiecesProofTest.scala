@@ -311,6 +311,13 @@ final class MongoHeldPiecesProofTest extends munit.FunSuite {
     }
   }
 
+  test("retiring the exact pointed generation is an omission of its form, not a broken lineage") { timed("retired generation") { c =>
+    val _ = c.edit(GenerationDocs.collection, c.key.toString)(_.put("retired", Doc.flag(true)))
+    assert(c.storage.reading(unit => Generations.get(unit, c.key).exists(_.retired)))
+    assertEquals(finish(c, c.proof.open(c.id)), Outcome.Omitted(c.id, c.key, Reason.Form))
+    assertEquals(c.index(_.manifestHead(c.id.toString)), None)
+  }}
+
   test("a complete bounded census seals; the next unrelated lexical row refuses whole") {
     val size = MongoHeldPiecesInventory.PostingRows
     timed("census bound", size = size) { c =>
