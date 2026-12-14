@@ -10,7 +10,7 @@ import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.auth.{IndexingChoice, IndexingService}
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Held as HeldRequest}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Held as HeldRequest, WireCall}
 import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 
@@ -23,6 +23,8 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     try ClickHouseFixture(work) finally println(s"pieces fill: $name (load $start to $load)")
   }
   private def world(f: ClickHouseFixture): World = new World(f, f.engine(), new UnitGate)
+  /** How long a unit of the held engine of `troubled` lasts. */
+  private val ShortUnit = 2.seconds
 
   check("native multipage fill preserves inherited slots, Float32 bits and the published revision's metadata") { f =>
     val w = world(f)
@@ -291,14 +293,20 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     assertEquals(w.seen(key), before)
   }
 
-  check("a lost acknowledgement of a landed finish comes back as success without another switch") { f =>
+  private val lostAcknowledgement = "a lost acknowledgement of a landed finish comes back as success without another switch"
+  check(lostAcknowledgement)(acknowledgementLost(_, delayed = false))
+  check(s"$lostAcknowledgement: the read that resolves it took longer than the short unit lasts")(acknowledgementLost(_, delayed = true))
+
+  private def acknowledgementLost(f: ClickHouseFixture, delayed: Boolean): Unit = {
     val w = world(f)
     val (key, _) = w.root(1)
     val seal = stopAtSeal(w, key)
     val (storage, gate, proxy) = troubled(w)
     val (landed, parked, release) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+    // With `delayed`, the first data read of the resolving read is held once the block has landed.
+    val held = new java.util.concurrent.atomic.AtomicReference(new AtomicBoolean(!delayed))
     gate.before = name => if (name == ClickHousePiecesFill.Finish) {
-      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
+      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) held.set(holdingRead(proxy)); landed.countDown() }))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
     // The lane resolves a finish only when its unit ended unknown; one that the engine resolved itself is never observed.
@@ -312,6 +320,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       ClickHouseFixture.arriving(parked, result, munitTimeout)
       val at = slots(f)
       assertEquals(ClickHouseFixture.ended(result, munitTimeout), Installed)
+      assert(held.get.get, "the resolving read was held longer than the short unit lasts")
       installedOnce(w, key, seal)
       assertEquals(slots(f), at)
       assertEquals(resolving.get, 1, "the finish ended unknown and the lane's resolving read settled it")
@@ -454,10 +463,24 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       override def observe(k: Key, attempt: Int): PiecesFill.Observed = short.observe(k, attempt)
     }
   }
+  /** A statement of a unit's reads of data, as opposed to the engine's own reads of its log. */
+  private def dataRead(call: WireCall): Boolean =
+    FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH ") || call.parameter("param_kind").nonEmpty
+  /** Holds the next data read that `proxy` passes for longer than the short unit lasts, as a slow disk or a cold JVM
+    * would; the answer becomes true once that read has waited so long, and only then is it let through. */
+  private def holdingRead(proxy: FaultProxy): AtomicBoolean = {
+    val (reached, gate, held) = (new CountDownLatch(1), new CountDownLatch(1), new AtomicBoolean(false))
+    proxy.arm(dataRead, Fault.Pause(reached, gate))
+    Thread.ofPlatform().daemon().start { () =>
+      try if (reached.await(munitTimeout.toMillis, TimeUnit.MILLISECONDS)) { Thread.sleep((ShortUnit + 500.millis).toMillis); held.set(true) }
+      finally gate.countDown()
+    }
+    held
+  }
   private def fillHeld(w: World, key: Key, held: ClickHouseStorage): Outcome = PiecesFill.run(key.session, splitting(w, key, held), Limit)
   private def troubled(w: World): (ClickHouseStorage, UnitGate, FaultProxy) = {
     // As in the completion suite, shorten the test engine's unit, not the table's production stale bound.
-    val (engine, proxy) = w.fixture.proxied(Engines.Units.copy(duration = 2.seconds))
+    val (engine, proxy) = w.fixture.proxied(Engines.Units.copy(duration = ShortUnit))
     val gate = new UnitGate
     (w.fixture.storage(engine, w.config, w.fixture.limits, gate), gate, proxy)
   }
