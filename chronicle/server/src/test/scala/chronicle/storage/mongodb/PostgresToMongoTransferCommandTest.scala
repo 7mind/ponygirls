@@ -15,6 +15,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, ServerSuite, TestDatabase}
+import ponygirls.runtime.DatabaseWait
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -167,10 +168,10 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
 
     def request(frozen: Option[Frozen]): NativeRequest = new NativeRequest(authority, archive, id, frozen, Bounds.Production)
     def targetNow(frozen: Option[Frozen]): TransferCommandBindings.ObservedTarget =
-      run(MongoCommandEndpoint.inspect(mongo.endpoint, 3.seconds, request(frozen)).use(IO.pure))
+      run(MongoCommandEndpoint.inspect(mongo.endpoint, DatabaseWait.defaultBound, request(frozen)).use(IO.pure))
     /** A freshly opened importer of the target, as the command opens it, for the reads a case makes of it. */
     def native[A](frozen: Option[Frozen])(use: StoreImport => IO[A]): A =
-      run(MongoCommandEndpoint.open(mongo.endpoint, 3.seconds, request(frozen)).use(n => use(n.importer)))
+      run(MongoCommandEndpoint.open(mongo.endpoint, DatabaseWait.defaultBound, request(frozen)).use(n => use(n.importer)))
 
     def inventory: MongoInventory.Database = MongoInventory.read(mongo.endpoint, MongoLimits.production)
     def head: Long = mongo.store(ServerSuite.Limits).read(_.head)

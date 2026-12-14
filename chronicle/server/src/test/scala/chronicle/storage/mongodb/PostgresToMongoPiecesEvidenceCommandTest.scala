@@ -20,6 +20,7 @@ import ponygirls.mongodb.{Doc, MongoLimits, ServerSuite, TestDatabase}
 import ponygirls.retrieval.{EpochSeconds, HeldAccess, ReadDeadline, RetrievalMode, RetrievalQuery, SourceAdmission, SourceIds, StageToken}
 import ponygirls.retrieval.mongodb.{MongoManifestImportEvidence as Evidence, MongoRetrieval}
 import ponygirls.retrieval.mongodb.MongoManifestReverse.{ByteBudget, FirstSlot, PageRequest, RowLimit, SlotCount}
+import ponygirls.runtime.DatabaseWait
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -217,7 +218,7 @@ final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
 
     def request(frozen: Option[Frozen]): NativeRequest = new NativeRequest(authority, archive, id, frozen, Bounds.Production)
     def targetNow(frozen: Option[Frozen]): TransferCommandBindings.ObservedTarget =
-      run(MongoCommandEndpoint.inspect(mongo.endpoint, 3.seconds, request(frozen)).use(IO.pure))
+      run(MongoCommandEndpoint.inspect(mongo.endpoint, DatabaseWait.defaultBound, request(frozen)).use(IO.pure))
     /** The target's standing, read through a freshly opened importer, without the command's own check of a saved standing
       * (which refuses a target that a foreign write has moved). */
     def standingNow(): TargetStanding =
@@ -227,7 +228,7 @@ final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
       try { targetNow(Some(frozen)); "accepted" } catch { case e: TransferFailure => e.code.toString }
     /** A freshly opened importer of the target, as the command opens it, for the reads a case makes of it. */
     def native[A](frozen: Option[Frozen])(use: StoreImport => IO[A]): A =
-      run(MongoCommandEndpoint.open(mongo.endpoint, 3.seconds, request(frozen)).use(n => use(n.importer)))
+      run(MongoCommandEndpoint.open(mongo.endpoint, DatabaseWait.defaultBound, request(frozen)).use(n => use(n.importer)))
 
     /** The pieces namespace of the importer, as the command's own deployment builds it. */
     val retrieval: MongoRetrieval = new MongoTransferSearchPieces(MongoCommandEndpoint.deployment(request(None)), Bounds.Production).retrieval
@@ -344,7 +345,8 @@ final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
   }
 
   /** The installation of the pieces root and its slots, as the frozen source offered them to the preflight, checked against
-    * what PostgreSQL itself holds: the key that a refusal of this root names, and the vector words that were transferred. */
+    * what PostgreSQL itself holds: the key whose range a refusal at this root reports (the range is the namespace partition,
+    * which both index namespaces share), and the vector words that were transferred. */
   private def sourceRoot(w: World, p: Published): (Record.IndexInstallation, Vector[Record.IndexPiece]) = {
     val installation = w.seen.installations.filter(i => i.id.namespace == Pieces && i.id.session == p.session) match {
       case Vector(one) => one
@@ -459,7 +461,8 @@ final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
     * the session, written in the store's own stored form and read back on separate connections (the rows themselves and the
     * shared evidence reader) before the command goes on. The legitimate prefix of the root, its pin and head, the other
     * namespace and every other stored row are shown unchanged, and the first page that meets the declared count is shown
-    * open while the next one shows the surplus. */
+    * open while the next one shows the surplus. The plant goes through the store's own write unit, which also advances the
+    * store's runtime head: both values are kept in [[Planted.storeHeads]] and printed, not asserted. */
   private def plant(w: World, p: Published, base: StoreImport, reservation: Reservation, entry: JournalEntry): Planted = {
     val sid = p.session.toString
     val progress = entry.next
@@ -557,7 +560,10 @@ final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
       val manifest = w.seen.sealedManifest.getOrElse(fail("the preflight was not observed"))
       same(damage.reservation.root, manifest.root)
 
-      // The first refusal is the density of the pieces root's installation, told by code, kind and range, at the readback.
+      // The first refusal is a density refusal of an index installation at the readback, told by code, kind and range. The
+      // range is the namespace partition that both index namespaces share: that the refused root is the PIECES root is
+      // shown by the plant's readback (only that root's walk is faulted, every other staged row is equal) and by the
+      // clean case, not by this line.
       same(ran.code, 1)
       same(ran.refusal, Some(Refusal.InvalidDensity.toString))
       same(ran.kind, Some(Kind.IndexInstallation.toString))
@@ -578,7 +584,7 @@ final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
       same((evidence.standing, evidence.cancellation, evidence.handoff), (SourceStanding.Frozen(frozen), None, None))
       same(w.standingNow(), TargetStanding.Reserved(damage.reservation, damage.progress))
       same(damage.progress.phase, Phase.Ready)
-      println(s"  afterwards: PostgreSQL Frozen, MongoDB Reserved at Ready (fresh handle); the opener's own check of the saved standing now answers ${w.openAnswer(frozen)} (a foreign write moved the target's head)")
+      println(s"  afterwards: PostgreSQL Frozen, MongoDB Reserved at Ready (fresh handle); the opener's own check of the saved standing now answers ${w.openAnswer(frozen)}")
       same(stagedRows(w.mongo), damage.after)
       // A refused, resumable source keeps what its next run starts from: the scratch is reported, not asserted.
       println(s"  the command's scratch directory after the refusal holds: ${names(w.scratch).toList.sorted.mkString(", ")}")
