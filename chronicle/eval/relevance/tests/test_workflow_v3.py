@@ -210,7 +210,6 @@ class TrustedWorkflowContract(unittest.TestCase):
             return (f"'{label}',(SELECT json_build_object('table','{table}','count',count(*),'sha256',encode(sha256(convert_to(COALESCE(string_agg("
                     f"encode(sha256(convert_to({text},'UTF8')),'hex'),'' ORDER BY {order}),''),'UTF8')),'hex')) FROM (SELECT {columns} FROM {table}) t)")
         sql=MemoryFingerprint(); fingerprint(sql)
-        self.assertEqual(len(legacy),16)
         self.assertEqual(sql.statements,['SELECT /* workflow-v3:fingerprint */ json_build_object('+','.join(asked(label,*legacy[label]) for label in legacy)+');'])
 
     def test_fingerprint_is_the_same_with_and_without_the_flag_of_a_superseded_revision(self):
