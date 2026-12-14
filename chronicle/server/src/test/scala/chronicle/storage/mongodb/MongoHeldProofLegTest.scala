@@ -70,4 +70,25 @@ final class MongoHeldProofLegTest extends HeldPiecesProofContract(MongoHeldProof
       val _ = f.reopen(again)
     }
   }
+
+  test("one detached page of a sealed publication at the proof's whole stated fit") {
+    Fixture.owned(config, IndexProfileCatalog.current(config)) { f =>
+      val size = MongoHeldPiecesInventory.PostingRows
+      val held = plant(f, size)
+      val producer = new HeldPiecesProducer(store(f.start(next)))
+      val seal = proof(producer, held.id, 128)
+      assertEquals(seal.binding.count, size)
+      val start = System.nanoTime()
+      var pageOnly = 0L
+      val page = producer.withSeal(seal) { read =>
+        val inner = System.nanoTime()
+        val page = read.pieces(0, 128)
+        pageOnly = System.nanoTime() - inner
+        page
+      }
+      val whole = System.nanoTime() - start
+      println(f"MongoDB held detached page: $size words, ${page.size} pieces: ${pageOnly / 1e9}%.3f s in the page, ${whole / 1e9}%.3f s with entry; load ${os.getSystemLoadAverage}%.2f")
+      assertEquals(page.size, 128)
+    }
+  }
 }
