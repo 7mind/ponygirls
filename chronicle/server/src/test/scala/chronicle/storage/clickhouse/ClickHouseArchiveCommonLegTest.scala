@@ -42,12 +42,15 @@ final class ClickHouseArchiveCommonLegHeaderTest extends ClickHouseArchiveCommon
 final class ClickHouseArchiveCommonLegTagsTest extends ClickHouseArchiveCommonLegTest(Some(Tags))
 final class ClickHouseArchiveCommonLegWindowTest extends ClickHouseArchiveCommonLegTest(Some(Window))
 final class ClickHouseArchiveCommonLegTagWalkTest extends ClickHouseArchiveCommonLegTest(Some(TagWalk)) {
-  // PROVISIONAL (ruling I, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 30.minutes
+  // Its one case completed in 515.6 s at a host load of 41.5 on 14 December 2026 (about 17,800 statements; almost all of
+  // it time on the wire). Three times the largest completed time, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 1560.seconds
 }
 final class ClickHouseArchiveCommonLegKernelTest extends ClickHouseArchiveCommonLegTest(Some(Kernel)) {
-  // PROVISIONAL (ruling H, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  // Its one case completed in 758.0 s at a host load of 54.8 and in 687.1 s at 37.6 on 14 December 2026 (about 17,900
+  // statements; almost all of it time on the wire). Three times the largest completed time, rounded up to 15 s (Q626).
+  // Set by the coordinator.
+  override val munitTimeout = 2280.seconds
 }
 final class ClickHouseArchiveCommonLegRemainderTest extends ClickHouseArchiveCommonLegTest(None)
 
