@@ -78,7 +78,7 @@ final class ClickHouseDeclaredBootstrapTest extends ClickHouseAdmissionLoad {
       file(config, fixture.db.endpoint, None) { path =>
         val failed = verify(path, _ => fail("nothing is reported on an empty database")).attempt.unsafeRunSync()
         val (stage, _, cause) = unstage(failed.swap.getOrElse(fail("the strict check unexpectedly succeeded")))
-        assertEquals(stage, "identity")
+        assertEquals(stage, "search-verify") // the joined launcher refuses a strict verb on a bare database at the verb's own stage
         assertEquals(cause.asInstanceOf[DomainError].code, "migration-required")
       }
       val declaration = ArchiveDeclaration.of(config, IndexProfileCatalog.current(config))
