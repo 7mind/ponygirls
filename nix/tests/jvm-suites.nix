@@ -9,6 +9,9 @@ let
   ownedPostgres = pkgs.lib.concatStringsSep " " (pkgs.lib.mapAttrsToList (name: value: "${name}=${pkgs.lib.escapeShellArg value}")
     (import ./owned-postgres-environment.nix { inherit pkgs; }));
   withOwnedPostgres = "env ${ownedPostgres} python3 ${./with-owned-postgres.py}";
+  # A root directory that belongs to the runner's user, for the suites that start the shipped process on a directory of
+  # upload bytes: the service refuses the build sandbox's own root (trusted-root.nix).
+  trustedRoot = "${pkgs.callPackage ./trusted-root.nix { }}/bin/trusted-root";
   # The server of the MongoDB suites: `mongod` as it starts in the build sandbox (sandboxed-mongod.nix).
   ownedMongod = "${pkgs.callPackage ./sandboxed-mongod.nix { }}/bin/mongod";
   # The POSIX bridge through which Manure's suites claim their payload roots: the library of manure-backend.
@@ -57,7 +60,7 @@ in {
     name = "chronicle-clickhouse-jvm";
     source = sources.chronicleClickhouseJvmTests;
     nativeBuildInputs = [ ];
-    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-clickhouse.sh";
+    runner = "${trustedRoot} env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-clickhouse.sh";
     reports = [ "chronicle/target/test-reports" ];
   };
   # Chronicle's storage on MongoDB: the MongoDB legs of the server's contract suites and what only that store has
@@ -68,7 +71,7 @@ in {
     name = "chronicle-mongodb-jvm";
     source = sources.chronicleMongodbJvmTests;
     nativeBuildInputs = [ ];
-    runner = "env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-mongodb.sh";
+    runner = "${trustedRoot} env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-mongodb.sh";
     reports = [ "chronicle/target/test-reports" ];
   };
   # The pair lanes exercise the frozen PostgreSQL reader and the target importer in one run.
