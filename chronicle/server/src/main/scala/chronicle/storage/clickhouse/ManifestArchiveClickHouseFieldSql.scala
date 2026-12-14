@@ -104,7 +104,7 @@ private[clickhouse] object ManifestArchiveClickHouseFieldSql {
     private val revisionKey = "concat(h.id, '/', leftPad(toString(h.revision), 10, '0'))"
     private val pointer = "JSONExtractRaw(s.body, 'published')"
     private val samePub = s"p.s1 != '' AND h.consent AND p.s1 = ${text(pointer, "generation")} AND p.n2 = JSONExtractInt($pointer, 'revision') " +
-      s"AND p.a1[${PubRow.Current}] = '1' AND p.a1[${PubRow.Retired}] = '0' " +
+      s"AND p.a1[${PubRow.Retired}] = '0' " +
       s"AND (JSONExtractBool($pointer, 'flat') OR (p.a1[${PubRow.Lineage}] = ${text(pointer, "lineage")} AND p.a1[${PubRow.Version}] = toString(JSONExtractInt($pointer, 'version'))))"
     private val pubJoin = if (needs.publication) "ALL LEFT JOIN field_sources s ON s.key = h.id " +
       "ALL LEFT JOIN field_publications p ON p.key = h.head_key" else ""
