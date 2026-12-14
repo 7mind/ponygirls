@@ -42,6 +42,10 @@ private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage,
   def finish[A](work: PiecesFill.Scope => A): A = {
     rollback.remove()
     val receiptAttempt = new java.util.concurrent.atomic.AtomicReference[RefusedFinish]
+    // What `work` itself threw: the engine calls it once, before any block of the unit exists, and commits nothing of a
+    // unit whose work threw (ClickHouseFailure.scala:9; Units.scala:1354, the Commit only at :1361). Only this same instance
+    // proves that; an error that a layer wrapped, or one raised after the callback returned, does not.
+    val escaped = new java.util.concurrent.atomic.AtomicReference[Throwable]
     try writing(Finish, finishing = true, (journal, publication) => new Journal {
       def history(key: Key): Vector[Attempt] = journal.history(key)
       def latest(key: Key): Option[Attempt] = journal.latest(key)
@@ -54,8 +58,8 @@ private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage,
         receiptAttempt.set(RefusedFinish(attempt, receipt, publication))
         journal.switched(attempt, receipt)
       }
-    })(work) catch {
-      case error if provenUnavailable(error) =>
+    })(scope => try work(scope) catch { case error: Throwable => escaped.set(error); throw error }) catch {
+      case error if provenUnavailable(error) || (error eq escaped.get()) =>
         Option(receiptAttempt.get()).foreach(rollback.set)
         throw error
     }
