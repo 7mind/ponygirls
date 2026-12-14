@@ -30,7 +30,7 @@ private[clickhouse] object ClickHouseFillLegFixture extends PiecesPreparationCon
 
     export inner.{archive as _, read as _, heldIndex as _, fill as _, fillFrom as _, withFill as _, abortFillBeforeSubmit as _,
       legacy as _, traceCarry as _, withoutIndexInstall as _, verifyLane as _, shared as _, retireFilled as _,
-      overlapFillOrigins as _, attemptsUsed as _, limitCount as _, readWithFault as _, *}
+      overlapFillOrigins as _, addFillTail as _, attemptsUsed as _, limitCount as _, readWithFault as _, *}
 
     private val base: Archive = ClickHouseHeldProofLegFixture.archive(inner.archive)
     private val peer: Archive = ClickHouseHeldProofLegFixture.archive(inner.competing)
@@ -190,7 +190,23 @@ private[clickhouse] object ClickHouseFillLegFixture extends PiecesPreparationCon
       }
     }
 
-    // addFillTail is the held producer's own: it plants one physical surplus slot and reads the new row back.
+    // The held producer plants one physical surplus slot in the last stage and reads the row back. A reader reaches a stage
+    // row only through the directory (a batch states the points it holds), so a row outside every batch is no member of the
+    // publication. The fill's tail is a slot that the DIRECTORY claims beyond the count: the last batch's range and its row
+    // count grow by that slot, and both are read back.
+    def addFillTail(key: Key): Unit = {
+      inner.addFillTail(key)
+      val gen = native.reading(view => GenRow.value(view.get(Gen.name, GenRow.key(key.session, key.candidate)).get))
+      def batches: Vector[StoredBatch] = native.reading { view =>
+        view.range(ChronicleKinds.Batch.page(gen.lineage, GenerationRows.Kind.Piece.sql)(None, 64)).map(BatchRow.value)
+      }
+      val last = batches.filter(_.hi == (0, gen.pieces.toLong))
+      require(last.size == 1, s"expected one batch that ends at the count: $last")
+      native.writing(_.put(BatchRow.row(last.head.copy(hi = (0, gen.pieces + 1L), rows = last.head.rows + 1))))
+      require(batches.exists(b => b.n == last.head.n && b.origin == last.head.origin && b.hi == (0, gen.pieces + 1L) && b.rows == last.head.rows + 1),
+        "the directory does not claim the surplus slot")
+    }
+
 
     // Two origins at slot zero. The segments of one lineage are keyed by (version it starts at, first point): at version 0
     // there is room for only one that holds slot zero. So the current root becomes the lineage's version 1, beside the
