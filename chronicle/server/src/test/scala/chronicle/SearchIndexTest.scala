@@ -1191,7 +1191,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       assertEquals(intercept[DomainError](s.search.search("a",lexical("needle"),None)).code,"projection")
     }}
 
-    val shortIndexDeadline = 1.second
+    val shortIndexDeadline = leg.shortIndexDeadline
 
     // No ranked expiry case on memory: the deadline lives inside the index's in-process rank, which we cannot hold.
     test("a short rank deadline answers an unblocked page") { withStore { s =>
