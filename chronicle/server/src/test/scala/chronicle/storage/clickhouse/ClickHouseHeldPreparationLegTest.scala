@@ -3,6 +3,7 @@ package chronicle.storage.clickhouse
 import chronicle.{HeldRestorePreparationContract, HeldRestoreWork, SessionArchive, StorageFailure}
 import java.lang.management.ManagementFactory
 import java.util.UUID
+import scala.concurrent.duration.*
 
 /** The held restore preparation contract without its physically reclaiming cases (owner decision Q639: Chronicle on
   * ClickHouse runs without physical collection for now), registered whole as 32 cases over classes partitioned by
@@ -12,7 +13,10 @@ sealed abstract class ClickHouseHeldPreparationLegTest private[clickhouse] (part
   import ClickHouseHeldPreparationLegFixture as Fixture
   import ClickHouseHeldPreparationLegTest.Part
 
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // The Identity part's slowest case, "Piece width 1: reproduce the exact earlier publication and stop uninstalled",
+  // completed in 110.7 s at a host load of 30.6 on 14 December 2026: three times that, rounded up to 15 s (Q626). Set
+  // by the coordinator. Every other part's slowest case (86.3 s) stays under a third of the leg's standing bound.
+  override val munitTimeout = if (part.contains(Part.Identity)) 345.seconds else ClickHouseAdapter.LegBound
 
   private lazy val registered = {
     val tests = super.munitTests().filter(test => Part.of(test.name) == part)
