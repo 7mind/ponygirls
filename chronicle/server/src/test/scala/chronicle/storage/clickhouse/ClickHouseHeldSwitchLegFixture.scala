@@ -34,7 +34,11 @@ private[clickhouse] object ClickHouseHeldSwitchLegFixture {
     new ClickHouseHeldRestoreSwitch(h.native, h.units, h.catalog.preferred)
   }
 
-  def ties(a: SessionArchive, generation: UUID): Vector[Option[Int]] = ClickHouseHeldProofLegFixture.ties(a, generation)
+  /** The native ranking ordinals of the published pieces. A publication of no piece has none to read: the native read
+    * refuses an empty page, and the answer for a count of zero is the empty vector. */
+  def ties(a: SessionArchive, generation: UUID, count: Int): Vector[Option[Int]] =
+    if (count == 0) Vector.empty
+    else ClickHouseHeldProofLegFixture.ties(a, generation).ensuring(_.size == count, "the native ties are not one for each piece")
 
   /** A second storage handle, on an engine of its own, publishes the ordinary candidate; the trace wraps that
     * publication's own preparation (its candidate lane), so that its sealed-version commit is the trace's. */
