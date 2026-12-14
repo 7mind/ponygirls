@@ -102,18 +102,18 @@ final class ClickHouseArchiveCommonLegNativeTest extends ArchiveIndexCommonContr
   override def munitTests() = super.munitTests().filter(test => test.name == limitCase || test.name == twinCase)
 
   private val ordinary = "x" * 8192
-  private def stored(s: ContractStore): (Long, Int, Int) = {
+  private def stored(s: ContractStore): (Int, Int, Int) = {
     val storage = s.epochs.asInstanceOf[ClickHouseStorage]
     def count(kind: Kind): Int = storage.reading(view => Users.rest(view, kind, view.range(kind.page()(None, Users.PageRows))).size)
-    (browse(s, "a", query("", ArchiveSort.Title, SortDirection.Asc, None, 1)).total, count(ChronicleKinds.Src), count(ChronicleKinds.Rev))
+    (count(ChronicleKinds.Src), count(ChronicleKinds.SrcBy), count(ChronicleKinds.Rev))
   }
-  /** The refusal of an ingest, by its class and state, or None where it was admitted. A refusal leaves nothing: the count of heads
-    * of the door and the rows of sources and revisions of the store are what they were. */
+  /** The refusal of an ingest, by its class and state, or None where it was admitted. A refusal leaves nothing: the rows of
+    * sources, of their heads and of their revisions are what they were, read back from the store. */
   private def ingest(s: ContractStore, change: Metadata => Metadata): Option[(StorageFailureClass, Option[String])] = {
     val before = stored(s)
     val request = snapshot(List("small message"))
     try { s.archive.ingest("a", request.copy(requestId = UUID.randomUUID(), metadata = change(request.metadata))); None }
-    catch { case failure: StorageFailure => assertEquals(stored(s), before, "a refused ingest left a head, a source or a revision"); Some(failure.failureClass -> failure.state) }
+    catch { case failure: StorageFailure => assertEquals(stored(s), before, "a refused ingest left a source, a head or a revision"); Some(failure.failureClass -> failure.state) }
   }
 
   test(limitCase) { withStore { s =>
