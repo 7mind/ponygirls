@@ -47,12 +47,12 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     }
     val (_, result) = UploadHooks.started("first-published-fill")(PiecesFill.run(key.session, wrapped, Limit))
     try {
-      Engines.await(parked)
+      ClickHouseFixture.arriving(parked, result, munitTimeout)
       val before = sealedAttempt(w, key)
       val other = w.another(new UnitGate)
       assertEquals(w.fill(key, other), Installed)
       release.countDown()
-      assertEquals(result.get(60, TimeUnit.SECONDS), AlreadyInstalled)
+      assertEquals(ClickHouseFixture.ended(result, munitTimeout), AlreadyInstalled)
       installedOnce(w, key, before)
     } finally release.countDown()
   }
@@ -301,12 +301,12 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
-    val (_, result) = UploadHooks.started("published-fill-lost-ack")(w.fill(key, storage))
+    val (_, result) = UploadHooks.started("published-fill-lost-ack")(fillHeld(w, key, storage))
     try {
-      Engines.await(landed)
-      Engines.await(parked)
+      ClickHouseFixture.arriving(landed, result, munitTimeout)
+      ClickHouseFixture.arriving(parked, result, munitTimeout)
       val at = slots(f)
-      assertEquals(result.get(60, TimeUnit.SECONDS), Installed)
+      assertEquals(ClickHouseFixture.ended(result, munitTimeout), Installed)
       installedOnce(w, key, seal)
       assertEquals(slots(f), at)
     } finally release.countDown()
@@ -322,7 +322,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
-    val lane = new Borrow(w.lane(key, storage)) {
+    val lane = new Borrow(splitting(w, key, storage)) {
       override def observe(k: Key, attempt: Int): PiecesFill.Observed = {
         w.units.writeJoined((_, _, index, _) => index.purgeManifest(k.session.toString, seal.binding.indexed.get.incarnation))
         super.observe(k, attempt)
@@ -330,9 +330,9 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     }
     val (_, result) = UploadHooks.started("published-fill-mixed-result")(failure(PiecesFill.run(key.session, lane, Limit))._1)
     try {
-      Engines.await(landed)
-      Engines.await(parked)
-      assertEquals(result.get(60, TimeUnit.SECONDS), Some(StorageFailureClass.OutcomeUnknown))
+      ClickHouseFixture.arriving(landed, result, munitTimeout)
+      ClickHouseFixture.arriving(parked, result, munitTimeout)
+      assertEquals(ClickHouseFixture.ended(result, munitTimeout), Some(StorageFailureClass.OutcomeUnknown))
       val mixed = w.seen(key)
       assert(mixed.history.last.receipt.exists { case Receipt.Installed(_) => true; case _ => false })
       assert(!mixed.point.life.live)
@@ -351,10 +351,10 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
     }
     val before = w.seen(key)
-    val (_, result) = UploadHooks.started("published-fill-in-flight")(failure(w.fill(key, storage))._1)
+    val (_, result) = UploadHooks.started("published-fill-in-flight")(failure(fillHeld(w, key, storage))._1)
     try {
-      Engines.await(parked)
-      assertEquals(result.get(60, TimeUnit.SECONDS), Some(StorageFailureClass.OutcomeUnknown))
+      ClickHouseFixture.arriving(parked, result, munitTimeout)
+      assertEquals(ClickHouseFixture.ended(result, munitTimeout), Some(StorageFailureClass.OutcomeUnknown))
       assertEquals(w.seen(key), before)
       assertEquals(w.fill(key), Installed) // Moves the head before the held request gets through.
       installedOnce(w, key, seal)
@@ -366,7 +366,9 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
   check(s"$lateLanding: its validation took longer than the short unit lasts")(landing(_, delayed = true))
 
   private def landing(f: ClickHouseFixture, delayed: Boolean): Unit = {
-    val w = world(f)
+    // With `delayed`, the world's engine, whose units last as long as the store's ordinary ones, passes through a proxy.
+    val slowing = Option.when(delayed)(f.proxied())
+    val w = slowing.fold(world(f))((engine, _) => new World(f, engine, new UnitGate))
     val (key, _) = w.root(1)
     val seal = stopAtSeal(w, key)
     val (storage, gate, proxy) = troubled(w)
@@ -376,21 +378,17 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
     }
     val before = w.seen(key)
-    if (delayed) {
-      // The first statement of the validation after its opening read reaches the server later than the unit lasts.
+    slowing.foreach { (_, ordinary) =>
+      // The first statement of the validation after its opening read reaches the server later than the short unit lasts.
       val (slow, open) = (new CountDownLatch(1), new CountDownLatch(1))
-      proxy.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH "), Fault.Pause(slow, open))
+      ordinary.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH "), Fault.Pause(slow, open))
       Thread.ofPlatform().daemon().start(() => { slow.await(20, TimeUnit.SECONDS); Thread.sleep(2500); open.countDown() })
     }
-    val (_, result) = UploadHooks.started("published-fill-late-block")(failure(w.fill(key, storage))._1)
+    val (_, result) = UploadHooks.started("published-fill-late-block")(failure(fillHeld(w, key, storage))._1)
     try {
-      try Engines.await(held.arrived) catch {
-        case lost: AssertionError =>
-          println(s"REPRODUCTION delayed=$delayed: no held request; the fill is done=${result.isDone}, ended with ${scala.util.Try(result.get(1, TimeUnit.SECONDS))}")
-          throw lost
-      }
-      Engines.await(parked)
-      assertEquals(result.get(60, TimeUnit.SECONDS), Some(StorageFailureClass.OutcomeUnknown))
+      ClickHouseFixture.arriving(held.arrived, result, munitTimeout)
+      ClickHouseFixture.arriving(parked, result, munitTimeout)
+      assertEquals(ClickHouseFixture.ended(result, munitTimeout), Some(StorageFailureClass.OutcomeUnknown))
       assertEquals(w.seen(key), before)
       held.release()
       val at = slots(f)
@@ -437,6 +435,16 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     assertEquals(after.point.life, seal.binding.indexed.get.incarnation)
     assertEquals(after.pointer, Some(key.candidate))
   }
+  /** A fill whose entrance and preparation run on the world's storage, under the store's ordinary limits, and whose finish
+    * and the read that resolves it run on `held`, a storage over an engine whose units last two seconds. */
+  private def splitting(w: World, key: Key, held: ClickHouseStorage): PiecesFill.Lane = {
+    val (ordinary, short) = (w.lane(key), w.lane(key, held))
+    new Borrow(ordinary) {
+      override def finish[A](work: PiecesFill.Scope => A): A = short.finish(work)
+      override def observe(k: Key, attempt: Int): PiecesFill.Observed = short.observe(k, attempt)
+    }
+  }
+  private def fillHeld(w: World, key: Key, held: ClickHouseStorage): Outcome = PiecesFill.run(key.session, splitting(w, key, held), Limit)
   private def troubled(w: World): (ClickHouseStorage, UnitGate, FaultProxy) = {
     // As in the completion suite, shorten the test engine's unit, not the table's production stale bound.
     val (engine, proxy) = w.fixture.proxied(Engines.Units.copy(duration = 2.seconds))

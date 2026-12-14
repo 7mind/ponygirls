@@ -257,7 +257,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       } else wire.send(request)
     }
     private def original = first.get(UploadHooks.patience.toSeconds, TimeUnit.SECONDS)
-    def awaitOriginal(): Unit = { original; () }
+    def awaitOriginal(product: java.util.concurrent.Future[?]): Unit = ClickHouseFixture.arriving(first.isDone, product, munitTimeout)
     def assertOnlyOriginalBlock(): Unit = {
       assertEquals(tokens.asScala.toSet, Set(token(original._2)))
       assert(!differentBlock.get(), "held requests included a different block, not just retransmissions")
@@ -289,9 +289,9 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     arming(gate) { proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown())); proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)) }
     val (_, pending) = UploadHooks.started("lost-acknowledgement")(tried(entry.complete(claim, rows, attempt)))
     try {
-      Engines.await(landed)
+      ClickHouseFixture.arriving(landed, pending, munitTimeout)
       val slotsAtLanding = slots(fixture)
-      val (answer, elapsed) = timed(pending.get(60, TimeUnit.SECONDS))
+      val (answer, elapsed) = timed(ClickHouseFixture.ended(pending, munitTimeout))
       val after = seen(w.other, claim, attempt.key.candidate)
       assertEquals((answer, slots(fixture), after.job, after.pointer, after.receipt.nonEmpty, after.pin.nonEmpty), (Right(true), slotsAtLanding, JobState.Complete, Some(attempt.key.candidate), true, true))
       println(s"chronicle-clickhouse time: a lost acknowledgement of the dark completion resolved by readback: told at the unit's 2 s deadline, answered $elapsed ms after the block landed (load $load)")
@@ -310,8 +310,8 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     arming(gate)(requests.arm())
     val (_, pending) = UploadHooks.started("block-in-flight")(tried(entry.complete(claim, rows, attempt)))
     try {
-      requests.awaitOriginal()
-      assertEquals(pending.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.OutcomeUnknown))
+      requests.awaitOriginal(pending)
+      assertEquals(ClickHouseFixture.ended(pending, munitTimeout), Left(StorageFailureClass.OutcomeUnknown))
       assertEquals(seen(w.other, claim, attempt.key.candidate), before)
       assertEquals(requests.release().exceptionCode, Some(constraintViolation))
       assertEquals(seen(w.other, claim, attempt.key.candidate), before)
@@ -328,10 +328,10 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     arming(gate)(proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)))
     val (_, pending) = UploadHooks.started("block-in-flight")(tried(entry.complete(claim, rows, attempt)))
     try {
-      Engines.await(parked)
+      ClickHouseFixture.arriving(parked, pending, munitTimeout)
       val job = jobOf(w.storage, claim.jobId)
       w.storage.writing(view => JobRows.put(view, job.copy(state = JobState.Failed, until = None)))
-      assertEquals(pending.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.OutcomeUnknown))
+      assertEquals(ClickHouseFixture.ended(pending, munitTimeout), Left(StorageFailureClass.OutcomeUnknown))
     } finally open.countDown()
     val after = seen(w.other, claim, attempt.key.candidate)
     assertEquals((after.job, after.pointer, after.receipt, after.pin), (JobState.Failed, None, None, None))
@@ -369,8 +369,8 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       arming(gate)(requests.arm())
       val (_, pending) = UploadHooks.started("late-switch")(tried(entry.complete(claim, rows, attempt)))
       try {
-        requests.awaitOriginal()
-        assertEquals(UploadHooks.outcome(pending), Left(StorageFailureClass.OutcomeUnknown))
+        requests.awaitOriginal(pending)
+        assertEquals(ClickHouseFixture.ended(pending, munitTimeout), Left(StorageFailureClass.OutcomeUnknown))
         assertEquals(seen(w.other, claim, attempt.key.candidate), before)
         assertEquals(slots(fixture), slotsBefore)
         val answer = requests.release()
@@ -419,9 +419,11 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     }
   }
 
-  /** The reclaim case's scenario. With `delayed`, the first unit of that name that the worker's storage opens takes
-    * longer than the short unit lasts; with `slowly`, every unit before the switch takes 1.5 s, under the short duration
-    * and, over the units of the work before the switch, above the wait for the held block. */
+  /** The reclaim case's scenario. The worker claims, stages and prepares on the world's storage, whose units last as
+    * long as the store's ordinary ones; only the switch, which the case holds, is sent by a storage over an engine
+    * whose units last two seconds, and so is the failure record. With `delayed`, the first unit of that name that the
+    * worker opens before its switch takes longer than the short unit lasts; with `slowly`, every unit before the switch
+    * takes 1.5 s: under the short duration, and together above ten seconds. */
   private def reclaiming(delayed: Option[String], slowly: Boolean = false): Unit = {
     measured("worker reclaim after unknown switch") { fixture =>
       val w = world(fixture)
@@ -442,18 +444,24 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
         assert(w.storage.renew(offered.get, 6))
         requests.arm()
       }
+      gate.inside = name => if (name == Units.Fail) failureOpened.countDown()
       val slow = new AtomicBoolean(false)
-      gate.inside = name => {
-        if (name == Units.Fail) failureOpened.countDown()
+      val lagging = new AtomicBoolean(slowly)
+      w.gate.inside = name => {
         if (delayed.contains(name) && slow.compareAndSet(false, true)) Thread.sleep(Short.duration.toMillis + 500)
-        if (slowly && name != Units.Fail && name != Units.PublishSwitch) Thread.sleep(1500)
+        if (lagging.get) Thread.sleep(1500)
       }
-      val interrupted = new ForwardingArchive(storage) {
+      val entry = new ClickHousePiecesSwitch(storage, new ClickHouseSearchUnits(storage, catalog.preferred))
+      val interrupted = new ForwardingArchive(w.storage) {
         override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = {
           assertEquals(offered, None)
           offered = Some(claim)
+          // The claim's staging and preparation are the world's: its storage stops at the switch, as `staged` does.
+          w.gate.before = name => if (name == Units.PublishSwitch) throw StorageFailure(StorageFailureClass.Unavailable, None, new java.io.IOException("synthetic"))
+          try assertEquals(tried(w.storage.publishWithPieces(claim, rows)), Left(StorageFailureClass.Unavailable)) finally { w.gate.before = _ => (); lagging.set(false) }
+          val attempt = history(w.other, Key(claim.sessionId, w.staging(claim).generation)).last
           try {
-            val result = storage.publishWithPieces(claim, rows)
+            val result = entry.complete(claim, rows, attempt)
             answer = Some(Right(result))
             result
           } catch {
@@ -463,17 +471,13 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
         override def fail(claim: Claim, code: String, stage: IndexingStage): Unit = {
           assertEquals(stage, IndexingStage.Publication)
           failureQueued.countDown()
-          super.fail(claim, code, stage)
+          storage.fail(claim, code, stage)
         }
       }
       val (_, pending) = UploadHooks.started("worker-switch-in-flight")(worker(interrupted).once.unsafeRunSync())
       try {
-        try requests.awaitOriginal() catch {
-          case lost: java.util.concurrent.TimeoutException =>
-            println(s"REPRODUCTION delayed=$delayed slowly=$slowly: no held block; the worker thread is done=${pending.isDone}, ended with ${scala.util.Try(pending.get(1, TimeUnit.SECONDS))}; answer=$answer")
-            throw lost
-        }
-        Engines.await(failureQueued)
+        requests.awaitOriginal(pending)
+        ClickHouseFixture.arriving(failureQueued, pending, munitTimeout)
         assertEquals(answer, Some(Left(StorageFailureClass.OutcomeUnknown)))
         val claim = offered.get
         assertEquals(claim.jobId, queued.jobId)
@@ -506,7 +510,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
         // its writer so the queued failure record runs under the old fence, too.
         assertEquals(requests.release().exceptionCode, Some(constraintViolation))
         requests.resume()
-        assert(UploadHooks.outcome(pending))
+        assert(ClickHouseFixture.ended(pending, munitTimeout))
         assertEquals(failureOpened.getCount, 0L)
         assertEquals(installed(w.other, next, Key(next.sessionId, generation)).receipt, receipt)
         if (generation != key.candidate) assert(history(w.other, key).forall(_.receipt.isEmpty))
