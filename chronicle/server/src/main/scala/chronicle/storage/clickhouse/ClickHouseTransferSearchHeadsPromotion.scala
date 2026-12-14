@@ -32,33 +32,29 @@ private[clickhouse] final class ClickHouseTransferSearchHeadsPromotion(config: E
   private val none: (WriteView, Vector[Acknowledged]) => Unit = (_, _) => ()
   val noChange: Promotion = Promotion(Vector.empty, none, None, Vector.empty)
 
-  private def ensureLife(u: RetrievalUnit, id: String, k: Key): Incarnation = {
+  /** Installation requires the life its expectation established: it neither opens nor purges. */
+  private def requireLife(u: RetrievalUnit, id: String, life: Incarnation, k: Key): Unit = {
     need(k, u.manifestHead(id).isEmpty, Refusal.TargetChanged)
-    val before = u.incarnation(id)
-    need(k, before.epoch == Incarnation.Initial.epoch, Refusal.TargetChanged)
-    if (before.live) before else u.createIncarnation(id, Incarnation.Initial)(true)
+    need(k, u.incarnation(id) == life, Refusal.TargetChanged)
   }
-  def lifeOnly(r: Record.IndexExpectation): Promotion = {
+  /** The only writer of a life. Absent (a tombstone's dead life) is the one advanced shape; see `Lives`. */
+  def establish(r: Record.IndexExpectation): Promotion = {
     val k = key(r)
-    if (!r.live || r.installation.nonEmpty) noChange
-    else Promotion(Vector.empty, (w, _) => checked(k) {
-      val u = adapter.on(w); val id = r.session.toString
-      need(k, u.incarnation(id) == Incarnation.Initial, Refusal.TargetChanged)
-      need(k, ensureLife(u, id, k) == Incarnation(r.incarnation, r.live), Refusal.ManifestMismatch)
-    }, None, Vector.empty)
+    val life = Incarnation(r.incarnation, r.live)
+    if (life == Incarnation.Initial) noChange
+    else Promotion(Vector.empty, (w, _) => checked(k)(ClickHouseTransferSearchLives.install(adapter, w, r.session.toString, life, k)), None, Vector.empty)
   }
   def cost(r: Record.IndexExpectation): Cost = checked(key(r)) {
-    val scratch = new ClickHouseTransferAuthority.Scratch(config.units, config.maxAnswerBytes, Vector.empty)
-    lifeOnly(r).install(scratch, Vector.empty)
-    val rows = scratch.values
-    Cost(rows.size, rows.iterator.map(Measure.of).sum, rows.iterator.map(RawFiles.maxControlLine).maxOption.getOrElse(0L),
-      0L, 0L, Vector.empty, PositionBytes, Set.empty, 0)
+    val life = Incarnation(r.incarnation, r.live)
+    val priced = if (life == Incarnation.Initial) Cost(0, 0, 0, 0L, 0L, Vector.empty, PositionBytes, Set.empty, 0)
+      else ClickHouseTransferSearchLives.price(adapter, config, r.session.toString, life, key(r))
+    priced.copy(continuationBytes = PositionBytes)
   }
 
   private def begin(u: RetrievalUnit, r: Record.IndexInstallation, p: SourceProjection, request: IngestRequest): StageToken = {
     val k = key(r)
-    val id = ensureLife(u, p.id, k)
-    need(k, id == Incarnation(r.incarnation, true), Refusal.ManifestMismatch)
+    val id = Incarnation(r.incarnation, true)
+    requireLife(u, p.id, id, k)
     val header = ManifestDescription(Vector.empty, p.audience, p.eligible, p.archived, p.expiresAt)
     val description = u.beginDescription(DescriptionSpec(p.id, id, DescriptionTarget.Install(p.version, None, p.owners),
       request.requestId.toString, header, p.attributes.size))
@@ -182,6 +178,8 @@ private[clickhouse] final class ClickHouseTransferSearchHeadsPromotion(config: E
       delta
     }
     val u = adapter.on(priced)
+    // The expectation established the life before this installation; the projection starts from it.
+    u.createIncarnation(p.id, Incarnation.Initial)(true)
     val token = begin(u, r, p, req)
     block()
     val work = offer(token, p)

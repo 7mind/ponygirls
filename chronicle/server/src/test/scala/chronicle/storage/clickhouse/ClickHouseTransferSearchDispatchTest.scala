@@ -17,7 +17,8 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
   private val candidate = UUID.randomUUID()
   private val heads = SessionProjection.headsNamespace
   private val pieces = SessionProjection.piecesNamespace
-  private val h: Record.IndexExpectation = Record.IndexExpectation(heads, sid, Incarnation.Initial.epoch, true, Some("owner"),
+  // A purged source's heads life, as PostgreSQL's export emits it: dead and one epoch above the initial one.
+  private val h: Record.IndexExpectation = Record.IndexExpectation(heads, sid, Incarnation.Initial.epoch + 1L, false, Some("owner"),
     None, None, IndexPolicy.Absent, None, None)
   private val p: Record.IndexExpectation = Record.IndexExpectation(pieces, sid, Incarnation.Initial.epoch, false, Some("owner"),
     Some(candidate), Some(profile.preferred.profile), IndexPolicy.Held(Hold.IndexingDisabled), None, None)
@@ -69,7 +70,7 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
       }
       assertAt(Refusal.InvalidRecord, key(h.copy(namespace = "unknown")))(part.stage(h.copy(namespace = "unknown")))
       val id = IndexId(heads, sid, IndexSubject.Publication(candidate), candidate.toString)
-      assertAt(Refusal.InvalidRecord, key(h))(part.stage(h.copy(policy = IndexPolicy.Install, installation = Some(id))))
+      assertAt(Refusal.InvalidRecord, key(h))(part.stage(h.copy(incarnation = Incarnation.Initial.epoch, live = true, policy = IndexPolicy.Install, installation = Some(id))))
       val input = new FrozenMemory(t.id, authority)
       run(t.importer.reserve(input.admit(t.importer)))
       run(t.engine.read { unit =>
@@ -149,7 +150,7 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
       val large = base.copy(metadata = base.metadata.copy(tags = List.tabulate(slots)(n => s"indexed-tag-$n")))
       val info = SessionInfo(ContentView(1, None), sid, "owner", 1, None, large.metadata, large.source, large.completion, large.redacted)
       val projection = SessionProjection.liveHead(info, ArchiveProjection.latest(large.metadata, Iterator.empty))
-      val i = Record.IndexInstallation(index(sid, 1), h.incarnation, None, None, Vector("owner"), Some("owner"),
+      val i = Record.IndexInstallation(index(sid, 1), Incarnation.Initial.epoch, None, None, Vector("owner"), Some("owner"),
         InstallationState.Installed, projection.chunks.size, Digest.parse(progress(projection).digest), description(projection), None, LexicalRule.id, None)
       assertEquals(projection.chunks.size, PartSlots + 1)
       // Oversized search header only: Archive holds the small source so its independent metadata cap is not the refusal.

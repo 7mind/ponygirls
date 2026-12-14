@@ -72,6 +72,11 @@ private[clickhouse] object ClickHouseTransferSearchHeadsRows {
     need(k, epoch >= Incarnation.Initial.epoch, Refusal.InvalidRecord)
     need(k, epoch == Incarnation.Initial.epoch, Refusal.UnrepresentableStaging)
   }
+  // PostgreSQL detaches a heads life only under a tombstone: the one advanced shape is a dead life, one above the initial.
+  private def purged(r: Record.IndexExpectation, k: Key): Unit = {
+    need(k, r.incarnation >= Incarnation.Initial.epoch && !r.live, Refusal.InvalidRecord)
+    need(k, r.incarnation == Incarnation.Initial.epoch + 1L, Refusal.UnrepresentableStaging)
+  }
   def attrs(d: Description, k: Key): Vector[ProjectionAttribute] = {
     val json = semantic(d.attributes, k)
     need(k, d.eligible && !d.archived && d.expiresAt.isEmpty && d.audience.isEmpty, Refusal.ManifestMismatch)
@@ -134,11 +139,11 @@ private[clickhouse] object ClickHouseTransferSearchHeadsRows {
     row match {
       case r: Record.IndexExpectation =>
         need(k, r.namespace == namespace, Refusal.UnrepresentableStaging)
-        life(r.incarnation, k)
+        if (r.policy == IndexPolicy.Absent) purged(r, k) else life(r.incarnation, k)
         owner(r.owner, k)
         need(k, r.publication.isEmpty && r.profile.isEmpty, Refusal.UnrepresentableStaging)
         r.policy match {
-          case IndexPolicy.Absent => need(k, r.live && r.installation.isEmpty && r.description.isEmpty, Refusal.InvalidRecord)
+          case IndexPolicy.Absent => need(k, r.installation.isEmpty && r.description.isEmpty, Refusal.InvalidRecord)
           case IndexPolicy.Install =>
             r.installation.foreach { id =>
               revision(id, k)
@@ -198,7 +203,8 @@ private[clickhouse] object ClickHouseTransferSearchHeadsRows {
     val k = key(row)
     def txt(s: String): Json = Json.fromString(s)
     val native = row match {
-      case r: Record.IndexExpectation => Json.obj("source" -> txt(r.session.toString), "live" -> Json.fromBoolean(r.live), "owner" -> txt(r.owner.get),
+      case r: Record.IndexExpectation => Json.obj("source" -> txt(r.session.toString), "epoch" -> Json.fromLong(r.incarnation),
+        "live" -> Json.fromBoolean(r.live), "owner" -> txt(r.owner.get),
         "install" -> r.installation.fold(Json.Null)(name), "description" -> r.description.fold(Json.Null)(descriptionDoc(_, k)))
       case r: Record.IndexInstallation => Json.obj("name" -> name(r.id), "owner" -> txt(r.admissionOwner.get), "count" -> Json.fromInt(r.pieceCount),
         "digest" -> txt(r.projectionDigest.hex), "description" -> descriptionDoc(r.description, k))
@@ -220,7 +226,7 @@ private[clickhouse] object ClickHouseTransferSearchHeadsRows {
     val row = kind match {
       case Logical.IndexExpectation =>
         val d = get[Option[Json]](c, "description").map(readDesc)
-        Record.IndexExpectation(namespace, uuid(get[String](c, "source"), at), Incarnation.Initial.epoch, get[Boolean](c, "live"), Some(who),
+        Record.IndexExpectation(namespace, uuid(get[String](c, "source"), at), get[Long](c, "epoch"), get[Boolean](c, "live"), Some(who),
           None, None, if (d.nonEmpty) IndexPolicy.Install else IndexPolicy.Absent, get[Option[Json]](c, "install").map(readName), d)
       case Logical.IndexInstallation =>
         Record.IndexInstallation(readName(get[Json](c, "name")), Incarnation.Initial.epoch, None, None, Vector(who), Some(who), InstallationState.Installed,

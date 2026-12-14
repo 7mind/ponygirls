@@ -143,7 +143,8 @@ private[clickhouse] final class ClickHouseTransferSearchHeads(config: EngineConf
         need(k, candidate.isDefined == found.isDefined, Refusal.MissingLink)
         need(k, found == candidate, Refusal.ManifestMismatch)
         found.foreach { r =>
-          if (r.live) {
+          // The reverse census pages every stored life, dead ones included.
+          if (Incarnation(r.incarnation, r.live) != Incarnation.Initial) {
             lives += 1
             lifeBytes += LifeRowCharge
             need(k, lives <= ClickHouseManifestReverse.MaxPageRows && lifeBytes <= lifeRoom, Refusal.Limit)
@@ -254,7 +255,7 @@ private[clickhouse] final class ClickHouseTransferSearchHeads(config: EngineConf
         val s = products.archive(unit, r.session, k)
         val p = s.toOption.map(products.projection(unit, _, k)._2)
         need(k, expect(r.session, s.fold(identity, _.owner), p, Incarnation(r.incarnation, r.live), r.installation).contains(r), Refusal.ManifestMismatch)
-        products.lifeOnly(r)
+        products.establish(r)
       case r: Record.IndexInstallation =>
         val s = products.liveArchive(unit, r.id.session, k)
         val (request, projection) = products.projection(unit, s, k)

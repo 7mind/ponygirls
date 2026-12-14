@@ -161,6 +161,25 @@ private[clickhouse] final class ClickHouseTransferSearchHeadsRead(products: Clic
       new UUID(buf.getLong(), buf.getLong())
     }
     if (after.isEmpty) checked(lifeFocus) {
+      // Forward: the life of every Archive source, live or tombstoned, by point. Each stored life row (the reverse
+      // census below) must equal it in epoch and liveness, and no source may have a life that is not stored. The
+      // initial life is never stored.
+      val reads = adapter.reads(view)
+      var forward = Map.empty[UUID, Incarnation]
+      var visited = 0
+      var at = Option.empty[UUID]
+      var walking = true
+      while (walking) {
+        nextSource(view, at) match {
+          case Some(id) =>
+            visited += 1
+            need(lifeFocus, visited <= SourceRows, Refusal.Limit)
+            val life = reads.incarnation(id.toString)
+            if (life != Incarnation.Initial) forward += id -> life
+            at = Some(id)
+          case None => walking = false
+        }
+      }
       var page = Option.empty[reverse.LifeCursor]
       var seen = Set.empty[UUID]
       var remaining = reverse.MaxPageBytes
@@ -177,12 +196,14 @@ private[clickhouse] final class ClickHouseTransferSearchHeadsRead(products: Clic
           seen += id
           need(k, seen.size <= SourceRows, Refusal.Limit)
           products.archive(view, id, k)
-          need(k, life.incarnation.epoch == Incarnation.Initial.epoch && life.incarnation.live, Refusal.UnrepresentableStaging)
+          need(k, life.incarnation != Incarnation.Initial && forward.get(id).contains(life.incarnation), Refusal.ManifestMismatch)
+          forward -= id
         }
         page = observed.next
         more = page.nonEmpty
         need(lifeFocus, !more || (remaining > 0L && seen.size < SourceRows), Refusal.Limit)
       }
+      forward.keysIterator.nextOption().foreach(id => refuse(expectationKey(id), Refusal.ManifestMismatch))
     }
     nextHead(view, prior).map { actual =>
       val (installation, _) = installed(view, actual)
