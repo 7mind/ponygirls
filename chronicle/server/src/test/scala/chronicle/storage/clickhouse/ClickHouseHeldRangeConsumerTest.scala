@@ -79,12 +79,12 @@ final class ClickHouseHeldRangeConsumerTest extends munit.FunSuite {
     w.seen(key).history.reverseIterator.find(_.receipt.nonEmpty).flatMap(_.stage).get
 
   /** Every plant is verified on its own, then undone: the healthy publication is clean again after each. */
-  private def plants(f: ClickHouseFixture, w: World, id: UUID, n: Int, t: StageToken, reading: Lane, surplus: Finding): Unit = {
+  private def plants(f: ClickHouseFixture, w: World, id: UUID, n: Int, t: StageToken, reading: Lane, surplus: Vector[Finding]): Unit = {
     val original = stored(w, t)
     assert(original.nonEmpty && original.head.columns.n1 == 0L && original.head.columns.n2 > 1L, original.toString)
     def expect(result: Result): Unit = {
       val before = state(f, w)
-      assertEquals(run(reading), (false, Vector(if (result == RangeSurplus) surplus else named(id, n, result))))
+      assertEquals(run(reading), (false, if (result == RangeSurplus) surplus else Vector(named(id, n, result))))
       assertEquals(state(f, w), before)
     }
     def clean(): Unit = {
@@ -146,7 +146,7 @@ final class ClickHouseHeldRangeConsumerTest extends munit.FunSuite {
     val e = new Earlier(f, w)
     val catalog = start(e)
     val receipt = new HeldRestoreSwitch(e.lane()).install(e.seal(key.session))
-    plants(f, w, key.session, n, receipt.token.stage, lane(e.storage, catalog), named(key.session, n, RangeSurplus))
+    plants(f, w, key.session, n, receipt.token.stage, lane(e.storage, catalog), Vector(named(key.session, n, RangeSurplus)))
   }
 
   check("an ordinary installation's overlap, gap and surplus are named") { f =>
@@ -157,8 +157,8 @@ final class ClickHouseHeldRangeConsumerTest extends munit.FunSuite {
     val e = new Earlier(f, w)
     val catalog = start(e)
     plants(f, w, key.session, n, token(w, key), lane(e.storage, catalog),
-      // The ordinary installation's tail probe names the surplus at the seek, before any count is read.
-      Finding(Address.Publication(key.session.toString, None, None), RangeSurplus))
+      // The ordinary installation's tail probe names the surplus at the source walk and at the seek, before any count is read.
+      Vector.fill(2)(Finding(Address.Publication(key.session.toString, None, None), RangeSurplus)))
   }
 
   check("an escaped reading, another thread and another publication's position certify nothing") { f =>
@@ -175,7 +175,7 @@ final class ClickHouseHeldRangeConsumerTest extends munit.FunSuite {
       // Outside a borrow of the publication, nothing is bound to read.
       intercept[IllegalStateException](at.ranges(ta.id, None, 8))
       at.borrow(a.session) { (_, _) =>
-        val (_, foreign) = UploadHooks.started("foreign-range-reading")(scala.util.Try(at.ranges(ta.id, None, 8)))
+        val (_, foreign) = UploadHooks.started("foreign-range-reading")(scala.util.Try(at.ranges(ta.id, None, 8)).failed.get)
         assert(UploadHooks.outcome(foreign).isInstanceOf[IllegalStateException])
         // A pin that is not this installation's is no evidence of it.
         intercept[ponygirls.retrieval.RetrievalError](at.ranges(tb.id, None, 8))
