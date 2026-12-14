@@ -7,7 +7,7 @@ from typing import Mapping
 from tokemon.adapters.claude import ClaudeQuota, ClaudeTokenEndpoint
 from tokemon.adapters.codex import CodexQuota
 from tokemon.adapters.copilot import CopilotQuota
-from tokemon.adapters.google_ai_ultra import GoogleAiUltraQuota
+from tokemon.adapters.google_ai_ultra import GoogleAiUltraQuota, GoogleAiUltraTokenEndpoint
 from tokemon.adapters.kimi import KimiQuota, KimiTokenEndpoint
 from tokemon.adapters.meta import MetaQuota, MetaTokenEndpoint
 from tokemon.adapters.minimax import MinimaxQuota
@@ -38,6 +38,7 @@ _ADAPTERS: dict[str, QuotaAdapter] = {
 # Providers whose expired pi OAuth access token tokemon can refresh.
 TOKEN_ENDPOINTS: Mapping[str, TokenEndpoint] = {
     "anthropic": ClaudeTokenEndpoint(),
+    "google-ai-ultra": GoogleAiUltraTokenEndpoint(),
     "kimi-coding": KimiTokenEndpoint(),
     "meta": MetaTokenEndpoint(),
     "xai": XaiTokenEndpoint(),

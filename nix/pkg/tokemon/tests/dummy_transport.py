@@ -23,13 +23,27 @@ class ScriptedTransport:
         outcome = self._routes.get((method, url))
         if outcome is None:
             raise TransportError(f"no scripted route for {method} {url}")
+        if isinstance(outcome, list):
+            if not outcome:
+                raise TransportError(f"no remaining scripted responses for {method} {url}")
+            outcome = outcome.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
         assert isinstance(outcome, HttpResponse)
         return outcome
 
 
-def json_response(status: int, payload: object) -> HttpResponse:
+def json_response(
+    status: int,
+    payload: object,
+    headers: Mapping[str, str] | tuple[tuple[str, str], ...] = (),
+) -> HttpResponse:
     import json
 
-    return HttpResponse(status=status, body=json.dumps(payload).encode("utf-8"), retry_after=None)
+    header_items = tuple(headers.items()) if isinstance(headers, Mapping) else tuple(headers)
+    return HttpResponse(
+        status=status,
+        body=json.dumps(payload).encode("utf-8"),
+        retry_after=None,
+        headers=header_items,
+    )

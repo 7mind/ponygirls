@@ -53,10 +53,11 @@ class RefreshedToken:
     access: str
     refresh: str
     expires_at: datetime
+    dpop_nonce: str | None = None
 
 
 class TokenEndpoint(Protocol):
-    def refresh(self, refresh_token: str, transport: Transport, now: datetime) -> RefreshedToken: ...
+    def refresh(self, credential: Credential, transport: Transport, now: datetime) -> RefreshedToken: ...
 
 
 class ExpiredTokenPolicy(Protocol):
@@ -149,6 +150,8 @@ def _with_token(auth: Mapping[str, Any], store: CredentialStore, token: Refreshe
         entry = {**current, "accessToken": token.access, "refreshToken": token.refresh, "expiresAt": expires_ms}
     else:
         entry = {**current, "type": "oauth", "access": token.access, "refresh": token.refresh, "expires": expires_ms}
+        if token.dpop_nonce is not None:
+            entry["dpopNonce"] = token.dpop_nonce
     return {**auth, store.entry: entry}
 
 
@@ -198,11 +201,17 @@ class RefreshExpiredTokens:
             if stored.secret != credential.secret or stored.refresh_token is None:
                 # the client refreshed or replaced the login since discovery read it
                 return replace(stored, stores=credential.stores)
-            token = endpoint.refresh(stored.refresh_token, transport, now)
+            token = endpoint.refresh(stored, transport, now)
             _write_auth(primary.path, _with_token(auth, primary, token))
         for copy in copies:
             with auth_file_lock(copy.path, self._lock_wait_seconds):
                 auth = _read_auth(copy.path)
                 if _still_holds(auth, copy, credential.secret):
                     _write_auth(copy.path, _with_token(auth, copy, token))
-        return replace(credential, secret=token.access, refresh_token=token.refresh, expires_at=token.expires_at)
+        return replace(
+            credential,
+            secret=token.access,
+            refresh_token=token.refresh,
+            expires_at=token.expires_at,
+            dpop_nonce=token.dpop_nonce if token.dpop_nonce is not None else credential.dpop_nonce,
+        )

@@ -1,6 +1,6 @@
 { lib, python3, python3Packages }:
 let
-  testPython = python3.withPackages (p: [ p.rich ]);
+  testPython = python3.withPackages (p: [ p.rich p.cryptography ]);
 in
 python3Packages.buildPythonApplication {
   pname = "tokemon";
@@ -16,7 +16,7 @@ python3Packages.buildPythonApplication {
   };
 
   build-system = [ python3Packages.setuptools ];
-  dependencies = [ python3Packages.rich ];
+  dependencies = [ python3Packages.rich python3Packages.cryptography ];
 
   # Live-endpoint tests skip unless TOKEMON_LIVE=1 (never set in the build).
   checkPhase = ''

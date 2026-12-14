@@ -234,7 +234,10 @@ def _oauth_error(body: Any) -> str:
 
 
 class ClaudeTokenEndpoint:
-    def refresh(self, refresh_token: str, transport: Transport, now: datetime) -> RefreshedToken:
+    def refresh(self, credential: Credential, transport: Transport, now: datetime) -> RefreshedToken:
+        if not credential.refresh_token:
+            raise TokenRefreshError("Claude token refresh: credential has no refresh token")
+        refresh_token = credential.refresh_token
         payload = {
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,

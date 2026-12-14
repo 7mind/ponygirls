@@ -6,6 +6,7 @@ handling of pi's own xAI refresh (pi-ai auth/oauth/xai.ts).
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import stat
@@ -16,10 +17,20 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
 from dummy_transport import ScriptedTransport, json_response
 from test_adapters import fixture
 from tokemon.adapters import TOKEN_ENDPOINTS
 from tokemon.adapters.claude import CLAUDE_OAUTH_CLIENT_ID, CLAUDE_OAUTH_SCOPES, CLAUDE_OAUTH_TOKEN_URL
+from tokemon.adapters.google_ai_ultra import (
+    GOOGLE_OAUTH_TOKEN_URL,
+    GoogleAiUltraTokenEndpoint,
+    GoogleOAuthClient,
+    load_pi_google_oauth_client,
+)
 from tokemon.adapters.kimi import KIMI_OAUTH_CLIENT_ID, KIMI_OAUTH_HOST, KIMI_OAUTH_TOKEN_PATH
 from tokemon.adapters.meta import MUSE_KEY_URL
 from tokemon.discovery import discover_targets
@@ -415,6 +426,210 @@ class MetaTokenRefreshTests(unittest.TestCase):
             self.policy.current("meta", target.credential, transport, NOW)
         self.assertIn("/login meta", str(caught.exception))
         self.assertEqual(self.auth_path.read_bytes(), before)
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def _generate_dpop_jwk() -> tuple[ec.EllipticCurvePrivateKey, dict[str, str]]:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    numbers = private_key.private_numbers()
+    pub = numbers.public_numbers
+    return private_key, {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": _b64url(pub.x.to_bytes(32, "big")),
+        "y": _b64url(pub.y.to_bytes(32, "big")),
+        "d": _b64url(numbers.private_value.to_bytes(32, "big")),
+    }
+
+
+def _decode_and_verify_dpop(proof: str, public_key: ec.EllipticCurvePublicKey) -> tuple[dict, dict]:
+    header_b64, payload_b64, sig_b64 = proof.split(".")
+    raw_sig = _b64url_decode(sig_b64)
+    assert len(raw_sig) == 64, f"expected raw 64-byte R||S signature, got {len(raw_sig)}"
+    der_sig = encode_dss_signature(int.from_bytes(raw_sig[:32], "big"), int.from_bytes(raw_sig[32:], "big"))
+    public_key.verify(der_sig, f"{header_b64}.{payload_b64}".encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    return json.loads(_b64url_decode(header_b64)), json.loads(_b64url_decode(payload_b64))
+
+
+TEST_GOOGLE_CLIENT = GoogleOAuthClient(client_id="test-client-id", client_secret="test-client-secret")
+
+
+class GoogleAiUltraTokenRefreshTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.auth_path = self.home / ".pi" / "agent" / "auth.json"
+        self.policy = RefreshExpiredTokens(
+            {**TOKEN_ENDPOINTS, "google-ai-ultra": GoogleAiUltraTokenEndpoint(lambda: TEST_GOOGLE_CLIENT)},
+            LOCK_WAIT_SECONDS,
+        )
+        self.private_key, self.dpop_jwk = _generate_dpop_jwk()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write(self, auth: dict, path: Path | None = None) -> None:
+        target = path or self.auth_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(auth), encoding="utf-8")
+
+    def _google_entry(self, expires_ms: int, dpop_nonce: str | None = None) -> dict:
+        entry = {
+            "type": "oauth",
+            "access": "old-access",
+            "refresh": "old-refresh",
+            "expires": expires_ms,
+            "dpopKey": dict(self.dpop_jwk),
+            "source": "kept",
+        }
+        if dpop_nonce is not None:
+            entry["dpopNonce"] = dpop_nonce
+        return entry
+
+    def test_expired_token_is_refreshed_with_valid_dpop_proof_and_persisted(self):
+        copy_path = self.home / ".pi" / "other" / "auth.json"
+        self._write({"google-ai-ultra": self._google_entry(EXPIRED_MS, dpop_nonce="n0"), "openrouter": {"type": "api_key", "key": "kept"}})
+        self._write({"google-ai-ultra": self._google_entry(EXPIRED_MS, dpop_nonce="n0")}, path=copy_path)
+        transport = ScriptedTransport(
+            {
+                ("POST", GOOGLE_OAUTH_TOKEN_URL): json_response(
+                    200,
+                    {"access_token": "new-access", "expires_in": 3599},
+                    headers={"DPoP-Nonce": "n1"},
+                )
+            }
+        )
+        target = [t for t in discover_targets(self.home, {}) if t.provider == "google-ai-ultra"][0]
+        credential = self.policy.current("google-ai-ultra", target.credential, transport, NOW)
+
+        self.assertEqual((credential.secret, credential.refresh_token), ("new-access", "old-refresh"))
+        self.assertEqual(credential.expires_at, NOW + timedelta(seconds=3599))
+        self.assertEqual(credential.dpop_nonce, "n1")
+        self.assertEqual(
+            urllib.parse.parse_qs(transport.bodies[0].decode("ascii")),
+            {
+                "grant_type": ["refresh_token"],
+                "refresh_token": ["old-refresh"],
+                "client_id": [TEST_GOOGLE_CLIENT.client_id],
+                "client_secret": [TEST_GOOGLE_CLIENT.client_secret],
+            },
+        )
+        header, payload = _decode_and_verify_dpop(transport.headers[0]["DPoP"], self.private_key.public_key())
+        self.assertEqual(header["typ"], "dpop+jwt")
+        self.assertEqual(header["alg"], "ES256")
+        self.assertEqual(header["jwk"], {k: self.dpop_jwk[k] for k in ("kty", "crv", "x", "y")})
+        self.assertNotIn("d", header["jwk"])
+        self.assertEqual(payload["htm"], "POST")
+        self.assertEqual(payload["htu"], GOOGLE_OAUTH_TOKEN_URL)
+        self.assertEqual(payload["iat"], int(NOW.timestamp()))
+        self.assertEqual(payload["nonce"], "n0")
+        self.assertTrue(payload["jti"])
+
+        for path in (self.auth_path, copy_path):
+            stored = json.loads(path.read_text(encoding="utf-8"))["google-ai-ultra"]
+            self.assertEqual(stored["access"], "new-access")
+            self.assertEqual(stored["refresh"], "old-refresh")
+            self.assertEqual(stored["dpopKey"], self.dpop_jwk)
+            self.assertEqual(stored["dpopNonce"], "n1")
+            self.assertEqual(stored["source"], "kept")
+        self.assertEqual(json.loads(self.auth_path.read_text(encoding="utf-8"))["openrouter"]["key"], "kept")
+
+    def test_retries_on_use_dpop_nonce_and_invalid_dpop_proof_clock_skew(self):
+        self._write({"google-ai-ultra": self._google_entry(EXPIRED_MS)})
+        server_time = NOW - timedelta(minutes=5)
+        transport = ScriptedTransport(
+            {
+                ("POST", GOOGLE_OAUTH_TOKEN_URL): [
+                    json_response(400, {"error": "use_dpop_nonce"}, headers={"DPoP-Nonce": "fresh-nonce"}),
+                    json_response(
+                        400,
+                        {"error": "invalid_dpop_proof"},
+                        headers={"Date": "Thu, 01 Oct 2026 11:55:00 GMT"},
+                    ),
+                    json_response(200, {"access_token": "new-access"}),
+                ]
+            }
+        )
+        target = [t for t in discover_targets(self.home, {}) if t.provider == "google-ai-ultra"][0]
+        credential = self.policy.current("google-ai-ultra", target.credential, transport, NOW)
+
+        self.assertEqual(credential.secret, "new-access")
+        self.assertEqual(credential.expires_at, NOW + timedelta(seconds=3599))
+        self.assertEqual(credential.dpop_nonce, "fresh-nonce")
+        self.assertEqual(len(transport.calls), 3)
+        payloads = [_decode_and_verify_dpop(h["DPoP"], self.private_key.public_key())[1] for h in transport.headers]
+        self.assertNotIn("nonce", payloads[0])
+        self.assertEqual(payloads[1]["nonce"], "fresh-nonce")
+        self.assertEqual(payloads[1]["iat"], int(NOW.timestamp()))
+        self.assertEqual(payloads[2]["nonce"], "fresh-nonce")
+        self.assertEqual(payloads[2]["iat"], int(server_time.timestamp()))
+        self.assertEqual(len({p["jti"] for p in payloads}), 3)
+        stored = json.loads(self.auth_path.read_text(encoding="utf-8"))["google-ai-ultra"]
+        self.assertEqual(stored["dpopNonce"], "fresh-nonce")
+
+    def test_missing_or_invalid_dpop_key_raises_without_network(self):
+        _, other_jwk = _generate_dpop_jwk()
+        cases = [
+            {k: v for k, v in self._google_entry(EXPIRED_MS).items() if k != "dpopKey"},
+            {**self._google_entry(EXPIRED_MS), "dpopKey": {**self.dpop_jwk, "crv": "P-384"}},
+            {**self._google_entry(EXPIRED_MS), "dpopKey": {**self.dpop_jwk, "x": other_jwk["x"], "y": other_jwk["y"]}},
+        ]
+        for entry in cases:
+            with self.subTest(keys=sorted(entry.keys())):
+                self._write({"google-ai-ultra": entry})
+                before = self.auth_path.read_bytes()
+                transport = ScriptedTransport({})
+                target = [t for t in discover_targets(self.home, {}) if t.provider == "google-ai-ultra"][0]
+                with self.assertRaises(TokenRefreshError):
+                    self.policy.current("google-ai-ultra", target.credential, transport, NOW)
+                self.assertEqual(transport.calls, [])
+                self.assertEqual(self.auth_path.read_bytes(), before)
+
+    def test_invalid_grant_leaves_file_untouched(self):
+        self._write({"google-ai-ultra": self._google_entry(EXPIRED_MS)})
+        before = self.auth_path.read_bytes()
+        transport = ScriptedTransport(
+            {("POST", GOOGLE_OAUTH_TOKEN_URL): json_response(400, {"error": "invalid_grant"})}
+        )
+        target = [t for t in discover_targets(self.home, {}) if t.provider == "google-ai-ultra"][0]
+        with self.assertRaises(TokenRefreshError) as caught:
+            self.policy.current("google-ai-ultra", target.credential, transport, NOW)
+        self.assertIn("/login", str(caught.exception))
+        self.assertEqual(self.auth_path.read_bytes(), before)
+
+    def test_loads_oauth_client_from_pi_installation(self):
+        sdk = self.home / "pi-pkg" / "lib" / "node_modules" / "pi-monorepo"
+        identity_file = sdk / "dist" / "core" / "client-identity.js"
+        identity_file.parent.mkdir(parents=True, exist_ok=True)
+        identity_file.write_text(
+            'export const PI_GOOGLE_AI_ULTRA_CLIENT = {\n'
+            '    clientId: "example-pi-client-id",\n'
+            '    clientSecret: "example-pi-client-secret",\n'
+            '};\n',
+            encoding="utf-8",
+        )
+        from_env = load_pi_google_oauth_client(environ={"PI_SUBAGENTS_SDK_ROOT": str(sdk)}, which=lambda _: None)
+        self.assertEqual(from_env, GoogleOAuthClient("example-pi-client-id", "example-pi-client-secret"))
+
+        pi_bin = self.home / "pi-pkg" / "bin" / "pi"
+        pi_bin.parent.mkdir(parents=True, exist_ok=True)
+        pi_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        from_which = load_pi_google_oauth_client(environ={}, which=lambda name: str(pi_bin) if name == "pi" else None)
+        self.assertEqual(from_which, GoogleOAuthClient("example-pi-client-id", "example-pi-client-secret"))
+
+        with self.assertRaises(TokenRefreshError):
+            load_pi_google_oauth_client(environ={}, which=lambda _: None)
+
+        identity_file.write_text("export const OTHER = {};\n", encoding="utf-8")
+        with self.assertRaises(TokenRefreshError):
+            load_pi_google_oauth_client(environ={"PI_SUBAGENTS_SDK_ROOT": str(sdk)}, which=lambda _: None)
 
 
 if __name__ == "__main__":

@@ -156,7 +156,10 @@ class MetaQuota:
 
 
 class MetaTokenEndpoint:
-    def refresh(self, refresh_token: str, transport: Transport, now: datetime) -> RefreshedToken:
+    def refresh(self, credential: Credential, transport: Transport, now: datetime) -> RefreshedToken:
+        if not credential.refresh_token:
+            raise TokenRefreshError("Meta token refresh: credential has no identity token")
+        refresh_token = credential.refresh_token
         # The identity token is kept: mint only rotates the inference key.
         status, body, _ = _mint(transport, refresh_token)
         if status == 401 or status == 403:

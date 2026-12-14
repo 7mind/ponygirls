@@ -228,7 +228,10 @@ def _oauth_error(body: Any) -> str:
 
 
 class KimiTokenEndpoint:
-    def refresh(self, refresh_token: str, transport: Transport, now: datetime) -> RefreshedToken:
+    def refresh(self, credential: Credential, transport: Transport, now: datetime) -> RefreshedToken:
+        if not credential.refresh_token:
+            raise TokenRefreshError("Kimi token refresh: credential has no refresh token")
+        refresh_token = credential.refresh_token
         form = {
             "client_id": KIMI_OAUTH_CLIENT_ID,
             "grant_type": "refresh_token",

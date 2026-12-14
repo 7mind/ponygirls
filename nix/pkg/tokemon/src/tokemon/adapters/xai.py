@@ -302,7 +302,10 @@ def _oauth_error(body: Any) -> str:
 
 
 class XaiTokenEndpoint:
-    def refresh(self, refresh_token: str, transport: Transport, now: datetime) -> RefreshedToken:
+    def refresh(self, credential: Credential, transport: Transport, now: datetime) -> RefreshedToken:
+        if not credential.refresh_token:
+            raise TokenRefreshError("xAI token refresh: credential has no refresh token")
+        refresh_token = credential.refresh_token
         form = {"grant_type": "refresh_token", "client_id": XAI_OAUTH_CLIENT_ID, "refresh_token": refresh_token}
         headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
         response = transport.request("POST", XAI_OAUTH_TOKEN_URL, headers, urllib.parse.urlencode(form).encode("ascii"))

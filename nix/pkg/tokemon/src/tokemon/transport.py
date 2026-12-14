@@ -23,6 +23,14 @@ class HttpResponse:
 
     fetched_at: datetime | None = None
     cached: bool = False
+    headers: tuple[tuple[str, str], ...] = ()
+
+    def header(self, name: str) -> str | None:
+        target = name.lower()
+        for key, value in self.headers:
+            if key.lower() == target:
+                return value
+        return None
 
     def json(self) -> object:
         import json
@@ -53,9 +61,17 @@ class UrllibTransport:
         try:
             with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:
                 return HttpResponse(
-                    status=response.status, body=response.read(), retry_after=response.headers.get("Retry-After")
+                    status=response.status,
+                    body=response.read(),
+                    retry_after=response.headers.get("Retry-After"),
+                    headers=tuple(response.headers.items()),
                 )
         except urllib.error.HTTPError as exc:
-            return HttpResponse(status=exc.code, body=exc.read(), retry_after=exc.headers.get("Retry-After"))
+            return HttpResponse(
+                status=exc.code,
+                body=exc.read(),
+                retry_after=exc.headers.get("Retry-After"),
+                headers=tuple(exc.headers.items()) if exc.headers is not None else (),
+            )
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TransportError(f"{method} {url}: {exc}") from exc
