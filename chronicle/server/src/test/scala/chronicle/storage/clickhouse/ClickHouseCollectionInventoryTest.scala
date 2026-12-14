@@ -372,6 +372,24 @@ final class ClickHouseCollectionInventoryTest extends munit.FunSuite {
     assertEquals(intercept[Refused](read.unsafeRunSync()).reason, Reason.TransferStanding)
   }}
 
+  test("a completed registry transfer with an undecodable authority seal refuses inventory") { ClickHouseFixture { fixture =>
+    import ClickHouseTransferRows.{SourceSeal, State}
+    val engine = fixture.engine()
+    val retained = alternate.space.copy(revision = "historical transfer width")
+    val r = TransferRun.completeRegistry(fixture, engine, Vector(retained))
+    prepare(fixture, engine)
+    engine.createTables(List(olderManifest)).unsafeRunSync()
+    val read = inventory(fixture, engine, Placement.Store).read
+    val found = read.unsafeRunSync()
+    assertEquals(found.imported, Some(r.id))
+    assert(found.staged.contains(olderChronicle) && found.staged.contains(olderManifest))
+    def sealRow = engine.read(_.get(State, SourceSeal).get).unsafeRunSync()
+    val original = sealRow
+    fixture.db.command(s"ALTER TABLE control UPDATE body = '' WHERE kind = '$State' AND key = '$SourceSeal' SETTINGS mutations_sync = 2")
+    assertEquals(sealRow, original.copy(body = ""))
+    assertEquals(intercept[Refused](read.unsafeRunSync()).reason, Reason.TransferStanding)
+  }}
+
   test("the importer's run identity body is not an input of the completed archive inventory") { ClickHouseFixture { fixture =>
     import ClickHouseTransferRows.{RunKey, State}
     val engine = fixture.engine()
