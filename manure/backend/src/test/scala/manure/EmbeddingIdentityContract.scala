@@ -4,15 +4,18 @@ import cats.effect.{Deferred,IO,Ref,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
+import java.sql.DriverManager
+import java.util.Properties
 import manure.{api => wire}
 import munit.FunSuite
 import ponygirls.auth.IndexingService
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval,SemanticScan}
+import ponygirls.retrieval.postgres.{ManifestAnnIndex,PostgresRetrieval,SemanticScan}
 import ponygirls.runtime.JdbcDatabase
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 /** The embedding identity of the started service, on either store: `Main.resources`' start on PostgreSQL (the
   * production graph, with the interval of the binding's watch and the sink of the lines given by the case), the same
@@ -760,18 +763,19 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
     java.sql.DriverManager.registerDriver(recorder)
     registered.foreach(java.sql.DriverManager.registerDriver)
     try body(recorder) finally java.sql.DriverManager.deregisterDriver(recorder)
-  /** What the shared index sends on its approximate path and never on its exact scan, each statement by its kind, in
-    * the order sent: the bounded count of the chunks in the query's scope, by which the adaptive scan chooses its
-    * path; a parameter of pgvector's HNSW scan; a statement that holds the expression the vector index is built on,
-    * without which PostgreSQL can serve nothing from that index. */
+  /** Approximate-path statements, in send order: a bounded scope count, an HNSW setting, or a walk ordered by
+    * the index expression. The Direct adaptive page sends the scan choice and the walk in the same statement. */
   private def approximate(statements: Vector[String]): Vector[String] = statements.flatMap { sql =>
-    if sql.contains(") bounded") then Some("count") else if sql.contains("hnsw.") then Some("setting") else if sql.contains("l2_normalize(") then Some("index") else None
+    if sql.contains("l2_normalize(") then Some(if sql.contains("scan_choice AS MATERIALIZED(") then "count+index" else "index")
+    else if sql.contains(") bounded") then Some("count")
+    else if sql.contains("hnsw.") then Some("setting")
+    else None
   }
 
   // PostgreSQL only: the statements a search sends are recorded. Beside them the control: the question the service
-  // asks its index, asked of the shared index's adaptive scan at bound 0, which with one chunk in scope is above its
-  // bound and takes the approximate path: the count, the four settings of the scan, the page ordered by the vector
-  // index's expression. It shows that the kinds told apart here are those of the approximate path as the library
+  // asks its index, asked of the shared index's adaptive scan at bound 0. Published chunks put it above that bound:
+  // it sends the four settings, then a single page with the bounded count and the walk over the provisioned index.
+  // It shows that the kinds told apart here are those of the approximate path as the library
   // sends it, so that the service's sending is compared with one it must differ from. Nothing of what the second
   // read returned is asserted.
   // The two sendings are also compared in what they send through the index's chunks, which is every statement that
@@ -782,12 +786,26 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
   // constructor, made before the recording.
   test("a semantic and a hybrid search of the started service read the index's chunks by one ranked page each: no count chooses a scan, and no setting and no statement is of the vector index") { recording { recorder => scene { sc =>
     val served = manifest("v1",3)
-    val walked = Vector("count","setting","setting","setting","setting","index")
+    val walked = Vector("setting","setting","setting","setting","count+index")
     /** `read`, with the statements prepared from its beginning to its end. */
     def sent[A](read: IO[A]): IO[(A,Vector[String])] = IO(recorder.statements.clear()) *> read.map(_ -> recorder.statements.asScala.toVector)
     ControlledEmbedding.serving(served).use { service => sc.start(sc.reported(service),idle).use { s => for
       ids <- List("one","two").traverse(sc.upload(s,_)).map(_.map(_.id).toSet)
       _ <- sc.drain(s).map(assertEquals(_,2))
+      // The concurrent build needs an autocommit connection; keep the scene's configured JDBC bounds.
+      _ <- IO.blocking {
+        val db = sc.config.database
+        val limits = db.limits
+        val properties = new Properties
+        properties.setProperty("user",db.user)
+        properties.setProperty("password",Files.readString(db.passwordFile).stripSuffix("\n"))
+        properties.setProperty("loginTimeout",limits.connectTimeout.toSeconds.toString)
+        properties.setProperty("socketTimeout",limits.socketTimeout.toSeconds.toString)
+        properties.setProperty("options",s"-c statement_timeout=${limits.statementTimeout.toMillis} -c lock_timeout=${limits.lockTimeout.toMillis}")
+        Using.resource(DriverManager.getConnection(db.jdbcUrl,properties)) { c =>
+          Using.resource(c.createStatement())(_.execute(ManifestAnnIndex.buildSql(served.space.dimensions)))
+        }
+      }
       found <- List(wire.SearchMode.Semantic,wire.SearchMode.Hybrid).traverse(mode => sent(sc.search(s,mode)))
       adaptive = new PostgresRetrieval(PostgresSearch.Namespace,Some(SearchProjection.profile(served)),IndexingService.Manure,sc.config.indexingPolicy,SemanticScan.Adaptive(0))
       now <- IO.realTimeInstant
