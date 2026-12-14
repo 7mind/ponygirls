@@ -8,11 +8,13 @@ import chronicle.api.{IngestRequest, Message}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.{Fixtures as F, TransferPairSupport as Pair}
+import com.mongodb.client.{MongoClient, MongoClients}
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import ponygirls.mongodb.{Doc, ServerSuite, TestDatabase}
-import ponygirls.retrieval.{Incarnation, ManifestRecord, StageToken}
+import org.bson.{BsonDocument, BsonInt32}
+import ponygirls.mongodb.{Doc, ReadUnit, ServerSuite, TestDatabase}
+import ponygirls.retrieval.{Incarnation, ManifestRecord, RetrievalError, StageToken, UnavailableReason}
 import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.retrieval.mongodb.{MongoManifestImportEvidence as Evidence, MongoRetrieval}
 import ponygirls.retrieval.mongodb.MongoManifestReverse.{ByteBudget, PageRequest, RowLimit, SlotCount}
@@ -24,7 +26,7 @@ import ponygirls.retrieval.mongodb.MongoManifestReverse.{ByteBudget, PageRequest
   * and tombstoned sources, one with a stored sparse life and one that is initial by default; imports of a PostgreSQL
   * archive, with several roots and carried publications, are the pair suites. */
 final class MongoTransferSearchPhysicalEvidenceTest extends ServerSuite {
-  import MongoTransferRegistryImportFixtures.{basic, config, One, Wide}
+  import MongoTransferRegistryImportFixtures.{basic, config, refused, One, Wide}
 
   private val Heads = SessionProjection.headsNamespace
   private val Staged = MongoRetrieval.Staged
@@ -44,11 +46,11 @@ final class MongoTransferSearchPhysicalEvidenceTest extends ServerSuite {
 
   /** One live source with its installed head (the importer's own projection of the archived revision), a tombstoned source
     * with a stored sparse life and a tombstoned source that has no row at all. */
-  private def seed(): F.Seed = {
+  private def seed(tags: Int): F.Seed = {
     val source = UploadFixtures.source()
     val content = UploadFixtures.Content(List("""{"id":"parent","uuid":"other"}"""), List(Message("m", Some("parent"), "user", "alpha beta", None, 0)))
     val plain = UploadFixtures.request(source, 0, content)
-    val request: IngestRequest = plain.copy(metadata = plain.metadata.copy(title = "needle", tags = List("t0", "t1", "t2")))
+    val request: IngestRequest = plain.copy(metadata = plain.metadata.copy(title = "needle", tags = List.tabulate(tags)(i => s"t$i")))
     val origin = ArchiveOrigin.Epoch(UUID.randomUUID())
     val id = RevisionId(live, 1)
     val bytes = utf8(content.raw)
@@ -88,6 +90,7 @@ final class MongoTransferSearchPhysicalEvidenceTest extends ServerSuite {
   private final class Imported(val target: MongoTransfer, val slice: Pair.Slice) {
     val installation: Record.IndexInstallation = slice.rows(Kind.IndexInstallation).head.asInstanceOf[Record.IndexInstallation]
     val slots: Vector[Record.IndexPiece] = slice.rows(Kind.IndexPiece).collect { case p: Record.IndexPiece => p }.sortBy(_.slot)
+    def witness: IO[ExportWitness.Target] = target.exporting(One)(view => IO(view.witness.asInstanceOf[ExportWitness.Target]))
     def readback(bounds: Bounds = One): IO[ReadbackWitness] = target.exporting(bounds)(ReadbackWitness.scan(slice.manifest, _, bounds))
     /** The readback with the number of pages it read before it ended. */
     def counted(bounds: Bounds = One): IO[(Either[Throwable, ReadbackWitness], Int)] = {
@@ -105,9 +108,14 @@ final class MongoTransferSearchPhysicalEvidenceTest extends ServerSuite {
     }
   }
 
+  private def fill(target: MongoTransfer, r: Reservation, progress: Progress): IO[Unit] = progress.phase match {
+    case Phase.Ready => IO.unit
+    case _ => target.fill(r, progress, Wide).flatMap(entry => IO.defer(fill(target, r, entry.next)))
+  }
+
   /** Imports the seed through the importer's own copy and fill, to Ready. */
-  private def imported(db: TestDatabase)(work: Imported => IO[Unit]): Unit = {
-    val input = seed()
+  private def imported(db: TestDatabase, tags: Int = 3)(work: Imported => IO[Unit]): Unit = {
+    val input = seed(tags)
     MongoTransferProtocolTest.open(db, input, bounds = Wide).use { target => for {
       id <- target.targetId
       frozen = Frozen(FreezeRequest(FreezeId(input.header.freeze), id, Placement.Store), input.header)
@@ -123,7 +131,7 @@ final class MongoTransferSearchPhysicalEvidenceTest extends ServerSuite {
       manifest <- read.exporting(Wide)(ExportView.scan(_, Wide))
       slice = Pair.Slice(read, manifest, Reservation(frozen, manifest.root), rows)
       copied <- Pair.copy(target, slice, Wide)
-      _ <- Pair.fill(target, slice.reservation, Wide, copied)
+      _ <- fill(target, slice.reservation, copied)
       _ <- work(new Imported(target, slice))
     } yield () }.unsafeRunSync()
   }
@@ -253,6 +261,172 @@ final class MongoTransferSearchPhysicalEvidenceTest extends ServerSuite {
           assertEquals(refusal.kind, Some(Kind.IndexPiece))
           assertEquals(refusal.range, Some(rangeOf(key(in.slots.head))))
           assertEquals(found._2, 0)
+        }
+        _ <- unverified(db, in)
+      } yield () }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The sweep itself, driven step by step on the import above.
+
+  private val headsSpace = MongoTransferSearchPhysicalEvidence.Space(retrieval, new MongoTransferSearchHeadsRead().rootExpectation)
+
+  /** One unit of the sweep as the server saw it. */
+  private final case class Measure(millis: Double, keys: Long, documents: Long, returned: Long, statements: Long)
+  private def number(document: BsonDocument, name: String): Long = Option(document.get(name)).filter(_.isNumber).fold(-1L)(_.asNumber.longValue)
+  private def served(client: MongoClient): (Long, Long, Long) = {
+    val metrics = client.getDatabase("admin").runCommand(new BsonDocument("serverStatus", new BsonInt32(1)), classOf[BsonDocument]).getDocument("metrics")
+    def section(name: String): BsonDocument = Option(metrics.get(name)).filter(_.isDocument).fold(new BsonDocument())(_.asDocument)
+    (number(section("queryExecutor"), "scanned"), number(section("queryExecutor"), "scannedObjects"), number(section("document"), "returned"))
+  }
+  private def statements(db: TestDatabase): Long = Vector("find", "aggregate", "getMore").map(db.ran).sum
+
+  /** Runs the sweep to its end or its refusal, each step in a unit of its own as the export borrows them. */
+  private def sweep(db: TestDatabase, evidence: MongoTransferSearchPhysicalEvidence, at: ExportWitness.Target, limits: Bounds): (Vector[Measure], Option[Throwable]) = {
+    val store = db.store()
+    val client = MongoClients.create(db.server.uri)
+    try {
+      val done = Vector.newBuilder[Measure]
+      @annotation.tailrec def loop(after: Option[String], steps: Int): Option[Throwable] = {
+        assert(steps < 2000, "the sweep does not end")
+        val (keysBefore, documentsBefore, returnedBefore) = served(client)
+        val statementsBefore = statements(db)
+        val start = System.nanoTime()
+        val step: Either[Throwable, Option[String]] = try Right(store.read(evidence.step(_, at, after, limits))) catch { case e: Throwable => Left(e) }
+        val millis = (System.nanoTime() - start) / 1e6
+        val (keys, documents, returned) = served(client)
+        done += Measure(millis, keys - keysBefore, documents - documentsBefore, returned - returnedBefore, statements(db) - statementsBefore)
+        step match {
+          case Right(Some(next)) => loop(Some(next), steps + 1)
+          case Right(None) => None
+          case Left(error) => Some(error)
+        }
+      }
+      val ended = loop(None, 0)
+      done.result() -> ended
+    } finally client.close()
+  }
+  private def report(label: String, units: Vector[Measure]): Unit = {
+    val load = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+    val longest = units.maxBy(_.millis)
+    println(f"physical evidence $label%s: ${units.size}%d units, ${units.map(_.millis).sum}%.1f ms in all, longest unit ${longest.millis}%.1f ms " +
+      s"(${units.indexOf(longest)}), most documents examined ${units.map(_.documents).max}, most keys examined ${units.map(_.keys).max}, " +
+      s"most statements ${units.map(_.statements).max}, in all ${units.map(_.documents).sum} documents, ${units.map(_.keys).sum} keys, " +
+      s"${units.map(_.returned).sum} returned, ${units.map(_.statements).sum} statements, load $load")
+  }
+
+  private def reading(onPage: Evidence.RangePage => Evidence.RangePage = identity,
+      onWindow: Vector[Evidence.ChunkAddress] => Vector[Evidence.ChunkAddress] = identity,
+      denyIf: Evidence.RangePage => Boolean = _ => false): Evidence.Reader = new Evidence.Reader {
+    private val real = Evidence.reader
+    def life(unit: ReadUnit, namespace: MongoRetrieval, source: String, bound: Evidence.Bound) = real.life(unit, namespace, source, bound)
+    def lives(unit: ReadUnit, namespace: MongoRetrieval, after: Option[Evidence.LifePosition], request: PageRequest) =
+      real.lives(unit, namespace, after, request)
+    def ranges(unit: ReadUnit, namespace: MongoRetrieval, binding: Evidence.RangeBinding, after: Option[Evidence.RangeCursor], request: PageRequest) = {
+      val page = real.ranges(unit, namespace, binding, after, request)
+      if (denyIf(page)) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+      onPage(page)
+    }
+    def addresses(unit: ReadUnit, namespace: MongoRetrieval, binding: Evidence.RangeBinding, window: Evidence.AddressWindow, request: PageRequest) =
+      onWindow(real.addresses(unit, namespace, binding, window, request))
+  }
+
+  database.test("a sweep ends only after the empty read of the last root, and the reader's evidence is never completed by the importer") { db =>
+    timed("denied and altered reads") {
+      imported(db) { in => for {
+        at <- in.witness
+        _ <- IO.blocking {
+          val clean = sweep(db, new MongoTransferSearchPhysicalEvidence(Vector(headsSpace)), at, One)
+          assertEquals(clean._2, None)
+          // The empty page after the last range is a read of its own: with that read denied there is no end.
+          val denied = sweep(db, new MongoTransferSearchPhysicalEvidence(Vector(headsSpace), reading(denyIf = _.exhausted)), at, One)
+          assertEquals(denied._2.collect { case e: RetrievalError => e.reason }, Some(Some(UnavailableReason.DeadlineExceeded)))
+          // A page that returned rows is no end, whatever coverage the reader's answer claims.
+          val claimed = sweep(db, new MongoTransferSearchPhysicalEvidence(Vector(headsSpace),
+            reading(onPage = page => if (page.exhausted) page else page.copy(coverage = Evidence.Coverage.Exact))), at, One)
+          assertEquals(claimed._2.collect { case e: TransferFailure => (e.code, e.kind, e.range) },
+            Some((Refusal.InvalidDensity, Some(Kind.IndexInstallation), Some(rangeOf(key(in.installation))))))
+          // A window that is short of its slots is refused at the first slot it lacks.
+          val short = sweep(db, new MongoTransferSearchPhysicalEvidence(Vector(headsSpace), reading(onWindow = _.dropRight(1))), at, One)
+          assertEquals(short._2.collect { case e: TransferFailure => (e.code, e.kind, e.range) },
+            Some((Refusal.InvalidDensity, Some(Kind.IndexPiece), Some(rangeOf(key(in.slots.head))))))
+        }
+      } yield () }
+    }
+  }
+
+  database.test("a continuation belongs to its witness snapshot: a moved head cannot continue it, nor can the view that made it go on") { db =>
+    timed("moved head") {
+      imported(db) { in =>
+        val evidence = new MongoTransferSearchPhysicalEvidence(Vector(headsSpace))
+        for {
+          first <- in.target.exporting(One) { view => for {
+            at <- IO(view.witness.asInstanceOf[ExportWitness.Target])
+            token <- IO.blocking(db.store().read(evidence.step(_, at, None, One)))
+            _ <- IO(assert(token.nonEmpty))
+            // The same life row put again: the store's head moves and nothing else does.
+            _ <- IO.blocking(plant(db)(stored(db, "l/").head))
+            _ <- refused(view.validateClosure, Refusal.TargetChanged)
+          } yield at -> token }
+          second <- in.witness
+          _ <- IO.blocking {
+            assertNotEquals(second.snapshot, first._1.snapshot)
+            val error = intercept[TransferFailure](db.store().read(evidence.step(_, second, first._2, One)))
+            assertEquals(error.code, Refusal.InvalidCursor)
+            assert(db.store().read(evidence.step(_, second, None, One)).nonEmpty)
+          }
+        } yield ()
+      }
+    }
+  }
+
+  test("the address check follows a carried range's offset across repaged windows and refuses a slot that leaves its range") {
+    def at(slot: Int, origin: String, physical: Int, marker: Evidence.Marker = Evidence.Marker.Agrees) =
+      Evidence.ChunkAddress(Evidence.LogicalSlot(slot), slot.toString, Evidence.OriginId(origin), Evidence.PhysicalSlot(physical), marker)
+    // Three ranges: [0,3) of origin a from 0, [3,6) of origin b from a nonzero offset, [6,8) of origin a again from 3.
+    val placed = Vector(at(0, "a", 0), at(1, "a", 1), at(2, "a", 2), at(3, "b", 5), at(4, "b", 6), at(5, "b", 7), at(6, "a", 3), at(7, "a", 4))
+    val starts = Set(0, 3, 6)
+    val chunks = placed.map(_.chunk)
+    def check(from: Int, until: Int, found: Vector[Evidence.ChunkAddress] = placed, expected: Vector[String] = chunks) =
+      MongoTransferSearchPhysicalEvidence.discrepancy(found.slice(from, until), from, expected.slice(from, until), starts, Option.when(from > 0)(found(from - 1)))
+    assertEquals(check(0, 8), None)
+    assertEquals(Vector((0, 2), (2, 5), (5, 8)).map((from, until) => check(from, until)), Vector(None, None, None))
+    assertEquals(check(0, 8, placed.updated(4, at(4, "b", 8))), Some(4))
+    assertEquals(check(0, 8, placed.updated(4, at(4, "a", 6))), Some(4))
+    assertEquals(check(0, 8, placed.updated(1, at(1, "a", 3))), Some(1))
+    // A slot that starts a range may begin anywhere, also where the range before it left off.
+    assertEquals(check(0, 8, placed.updated(6, at(6, "b", 8)).updated(7, at(7, "b", 9))), None)
+    assertEquals(check(0, 8, placed.updated(6, at(6, "b", 8))), Some(7))
+    assertEquals(check(0, 8, placed.updated(5, at(5, "b", 7, Evidence.Marker.Elsewhere(Evidence.OriginId("b"), Evidence.PhysicalSlot(6))))), Some(5))
+    assertEquals(check(0, 8, placed.updated(2, at(2, "a", 2, Evidence.Marker.Missing))), Some(2))
+    assertEquals(check(0, 8, placed, chunks.updated(7, "other")), Some(7))
+    assertEquals(MongoTransferSearchPhysicalEvidence.discrepancy(placed.take(3), 0, chunks.take(4), starts, None), Some(3))
+    assertEquals(MongoTransferSearchPhysicalEvidence.discrepancy(placed.take(4), 0, chunks.take(3), starts, None), Some(3))
+  }
+
+  database.test("measure the combined sweep over one large root, a bounded window and one whole refusal") { db =>
+    timed("measured sweep") {
+      imported(db, tags = 300) { in => for {
+        _ <- IO(assert(in.slots.size > 256, "the root needs more than one full window"))
+        at <- in.witness
+        _ <- IO.blocking {
+          val clean = sweep(db, new MongoTransferSearchPhysicalEvidence(Vector(headsSpace)), at, Wide)
+          assertEquals(clean._2, None)
+          report(s"clean sweep of ${in.slots.size} slots in windows of ${Wide.records}", clean._1)
+        }
+        _ <- IO.blocking {
+          val ids = Vector(in.slots.size - 2, in.slots.size - 1).map { slot =>
+            val tail = "/" + java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(slot.toString.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            stored(db, "u/").find(_.getString("_id").getValue.endsWith(tail)).get
+          }
+          plant(db)(ids.head.clone().append("slot", ids.last.get("slot")), ids.last.clone().append("slot", ids.head.get("slot")))
+        }
+        again <- in.witness
+        _ <- IO.blocking {
+          val whole = sweep(db, new MongoTransferSearchPhysicalEvidence(Vector(headsSpace)), again, Wide)
+          assertEquals(whole._2.collect { case e: TransferFailure => (e.code, e.kind) }, Some((Refusal.InvalidDensity, Some(Kind.IndexPiece))))
+          report("whole refusal at the last two slots", whole._1)
         }
         _ <- unverified(db, in)
       } yield () }
