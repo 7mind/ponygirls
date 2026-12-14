@@ -332,7 +332,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
-    val lane = new Borrow(splitting(w, key, storage)) {
+    val lane = new Borrow(splitting(w, key, storage, w.storage)) {
       override def observe(k: Key, attempt: Int): PiecesFill.Observed = {
         w.units.writeJoined((_, _, index, _) => index.purgeManifest(k.session.toString, seal.binding.indexed.get.incarnation))
         super.observe(k, attempt)
