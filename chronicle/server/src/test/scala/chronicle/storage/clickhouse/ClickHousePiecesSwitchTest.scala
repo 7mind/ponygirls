@@ -437,7 +437,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     * whose units last [[Short]], and so is the failure record. With `delayed`, the first unit of that name that the
     * worker opens before its switch takes longer than the short unit lasts; with `slowly`, every unit before the switch
     * takes 1.5 s: under the short duration, and together above ten seconds. */
-  private def reclaiming(delayed: Option[String], slowly: Boolean = false, lagging: Boolean = false): Unit = {
+  private def reclaiming(delayed: Option[String], slowly: Boolean = false, lateReads: Boolean = false): Unit = {
     measured("worker reclaim after unknown switch") { fixture =>
       val w = world(fixture)
       val queued = w.storage.ingest(owner, PublicationFixtures.request(PublicationFixtures.passages(1), Some(identity())))
@@ -491,7 +491,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       try {
         requests.awaitOriginal(pending)
         ClickHouseFixture.arriving(failureQueued, pending, munitTimeout)
-        if (lagging) {
+        if (lateReads) {
           // The honest reads after the unknown switch take as long as the lease leaves them beyond the suite's short
           // unit, as a slow disk or a loaded host would.
           val from = System.nanoTime()
@@ -542,7 +542,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   test(s"$reclaimCase: its claim took longer than the short unit lasts")(reclaiming(Some(Units.Claim)))
   test(s"$reclaimCase: every unit before its switch took 1.5 s")(reclaiming(None, slowly = true))
   test(s"$reclaimCase: its preparation took longer than the short unit lasts")(reclaiming(Some(ClickHousePiecesPreparation.Checkpoint)))
-  test(s"$reclaimCase: its reads after the unknown switch lagged by what the lease leaves beyond the suite's short unit")(reclaiming(None, lagging = true))
+  test(s"$reclaimCase: its reads after the unknown switch lagged by what the lease leaves beyond the suite's short unit")(reclaiming(None, lateReads = true))
 
   /** The lease `reclaiming` renews before its held switch. */
   private val reclaimLease = 6.seconds
