@@ -19,10 +19,13 @@ private[clickhouse] object ClickHouseSpaceRetarget {
       view.get(Profile.name, Profile.key(profile)).map(ProfileRow.value))
   }
 
+  /** The profile and revision the pointer names. A pointed generation that is retired is still the one the source was
+    * published under (PostgreSQL's `publishedAtHead` does not look at the mark); the held walk classifies it, and this
+    * does not refuse a start for it. */
   def publication(view: ReadView, source: StoredSource): Option[(String, Int)] = source.published.map { pointer =>
     val generation = view.get(Gen.name, GenRow.key(source.id, pointer.generation)).map(GenRow.value).getOrElse(Stored.broken(Gen))
     if (generation.source != source.id || generation.id != pointer.generation || generation.revision != pointer.revision ||
-      !generation.published || generation.retired) Stored.broken(Gen)
+      !generation.published) Stored.broken(Gen)
     generation.profile -> generation.revision
   }
 
