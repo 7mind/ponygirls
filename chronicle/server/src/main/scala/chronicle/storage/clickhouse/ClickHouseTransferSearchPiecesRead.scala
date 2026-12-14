@@ -127,6 +127,8 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
         val life = reads.incarnation(s.id.toString)
         val c = archive(v, s.id, p.generation, expectation(s.id))
         val installed = h.get(s.id).map(a => indexId(c, a))
+        // A half mark of the pointed generation needs the half installation that `installed` below compares it with.
+        need(c.g.pieceForm == ManifestVectorForm.Float32 || installed.nonEmpty, expectation(s.id), Refusal.ManifestMismatch)
         new Record.IndexExpectation(namespace, s.id, life.epoch, life.live, Some(s.owner), Some(p.generation), Some(c.g.profile), c.decision,
           installed, Option.unless(c.decision.isInstanceOf[IndexPolicy.MetadataOnly])(c.desc))
       }
@@ -152,7 +154,7 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
       stage == StageStatus(expected, Some(SealProgress(h.chunkCount, true)), Some(h.head.pin)) &&
       a.state == J.State.Sealed && a.receipt.contains(J.Receipt.Installed(h.head.pin)) && a.stage.contains(token) &&
       a.description.contains(DescriptionToken(namespace, h.source, h.incarnation, a.request)) && i.expected.isEmpty && i.carryParent.isEmpty &&
-      h.owners == Set(c.s.owner) && i.form == mode.form && i.pairCount == a.pairs && a.pairs == d.pairCount &&
+      h.owners == Set(c.s.owner) && i.form == mode.form && c.g.pieceForm == i.form && i.pairCount == a.pairs && a.pairs == d.pairCount &&
       i.pairDigest == pairDigest(pairs(d, at)) && i.digest == h.digest && a.appended == expected && a.checked == h.chunkCount, at, Refusal.ManifestMismatch)
     val row = new Record.IndexInstallation(id, h.incarnation.epoch, Some(mode.profile.id), Some(mode.profile.space.id), h.owners.toVector,
       h.admissionOwner, installationState(c.decision), h.chunkCount, Digest.parse(h.digest), d, Some(IndexBinding(

@@ -9,6 +9,7 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.ImportClosure.BlockObligation
 import java.util.UUID
 import ponygirls.clickhouse.{Parameter, ReadView, Row, SnapshotQuery, SnapshotTable}
+import ponygirls.retrieval.ManifestVectorForm
 import scala.collection.mutable
 import scala.util.chaining.*
 
@@ -134,7 +135,7 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
   // Charges, not field bytes or an expected frame. Bound to the same exact witnessed head as
   // the locator; a nonfitting page candidate is cut BEFORE its raw body is fetched.
   private final case class Price(frame: Long, plain: Option[Long])
-  private final case class PricedPin(pin: Intervals.Pin, revision: Int, price: Price)
+  private final case class PricedPin(pin: Intervals.Pin, revision: Int, price: Price, half: Boolean)
   private def unframed(g: StoredGeneration,p: Intervals.Pin): Record.Generation = Record.Generation(p.id,g.revision,g.profile,g.formatLabel,g.passages,p.retired,g.publishingRun,
     g.version.map(n => Lineage(g.lineage,n,g.parent,g.cut.map(window(_,g.source,g.id)),None,g.pieces)))
   private def price(g: StoredGeneration,p: Intervals.Pin): Price = {
@@ -172,7 +173,10 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
       all = kinds.keysIterator.map(t => t -> Inventory.prefixes.flatMap(p => addresses(t -> p))).toMap
       _ = { val seen = mutable.HashSet.empty[UUID]; all(Gen).foreach { raw => val k=kindKey(Logical.Generation,raw)
         need(seen.add(k.parts(1).asInstanceOf[Part.Id].value),k,Refusal.Duplicate) } }
-      gens <- serial(all(Gen))(raw => read { v => val (g,p) = pin(v,raw,limits,imported); Option.when(g.published)(PricedPin(p,g.revision,price(g,p))) })
+      // A mark is a fact of a generation that its source points at: a staged generation is no such one.
+      gens <- serial(all(Gen))(raw => read { v => val (g,p) = pin(v,raw,limits,imported)
+        need(g.published || g.pieceForm == ManifestVectorForm.Float32,p.key,Refusal.ManifestMismatch)
+        Option.when(g.published)(PricedPin(p,g.revision,price(g,p),g.pieceForm == ManifestVectorForm.Float16)) })
       published = gens.flatten
       pins = Intervals.Pins(published.map(_.pin))
       prices = published.iterator.map(g => g.pin.id -> g.price).toMap
@@ -185,12 +189,16 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
           Option.when(imported)(parents.fold(ClickHouseTransferPublicationCoreImportRead.projection(v,s,gen,g.key,limits))(
             ClickHouseTransferPublicationCoreImportRead.filesProjection(v,s,gen,g.key,limits,_)))
         }
-        (id, (s.head,s.tombstone), projection)
+        (id, (s.head,s.tombstone), projection, s.published.map(_.generation))
       })
       _ <- if (imported) read(v => ClickHouseTransferPublicationCoreImportRead.projectionCoverage(v,sources.flatMap(_._3),limits)) else ().pure[F]
-      _ = { val heads = sources.iterator.map((id, head, _) => id -> head).toMap; published.foreach { g =>
+      _ = { val heads = sources.iterator.map((id, head, _, _) => id -> head).toMap; published.foreach { g =>
         requireLiveSource(g.pin.key, g.revision, heads.get(g.pin.id.session))
       }}
+      // A half mark has no wire field of its own, so it must not be dropped with the frame: it is refused on any generation that
+      // its source does not point at. (That the pointed one has the half installation, and the reverse, is the pieces readback's.)
+      _ = { val pointed = sources.iterator.flatMap(_._4).toSet
+        published.foreach(g => need(!g.half || pointed(g.pin.id.id),g.pin.key,Refusal.ManifestMismatch)) }
       _ <- serial(all(LVer))(raw => read { v =>
         val k = localNative(LVer,raw,Logical.Generation); val row = must(k,point(v,LVer,raw,k,limits)); val version = local(k)(LVerRow.value(row));
         need(pins.versions.get(version.lineage -> version.version).exists(_.id.id == version.generation),k,Refusal.MissingLink) })

@@ -9,6 +9,7 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import io.circe.Json
 import java.util.UUID
 import ponygirls.clickhouse.{Row, UnitLimits}
+import ponygirls.retrieval.ManifestVectorForm
 
 private[clickhouse] object ClickHouseTransferPublicationCoreValues {
   import ClickHouseTransferRegistryBlocks as Blocks
@@ -113,8 +114,9 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
   def cutRenderBytes(plain: Option[Long], framed: Boolean): Long =
     plain.fold(0L)(n => if (framed && n <= BlockBytes) 3L * n else n)
 
-  final class Admitted private[ClickHouseTransferPublicationCoreValues] (val generation: StoredGeneration, val rows: Vector[Row], val charge: Charge,
-    val pageRenderBytes: Long)
+  /** `rows` are what is written, `charged` what is priced: the same rows, but for the form (`admit` names both). */
+  final class Admitted private[ClickHouseTransferPublicationCoreValues] (val generation: StoredGeneration, val rows: Vector[Row], val charged: Vector[Row],
+    val charge: Charge, val pageRenderBytes: Long)
   /** PostgreSQL's 18 carries the pointer, but the independent Heads arm of 41's
     * PostgresFrozenTransferPublicationOrder.generationCensus refuses a retired target.
     * The live root-switch contract is deliberately different from frozen admission. */
@@ -148,12 +150,17 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
     effectivePlacement(source.source.witness.header.placement)
     val k = key(r)
     need(job.forall(j => j.profile == r.profile && j.revision == RevisionId(r.id.session, r.revision)), k, Refusal.MissingLink)
-    admit[IO](r, r.run.flatMap(_ => job.map(_.job)), flat, units, nativeRowBytes, bounds)(source.block(ValueField.Cut, _))
+    // This entrance writes what it prices: the native form, with no mark (the importer is `admit`'s other caller).
+    admit[IO](r, r.run.flatMap(_ => job.map(_.job)), flat, units, nativeRowBytes, bounds, Native, Native)(source.block(ValueField.Cut, _))
   }
 
-  /** The frozen and restored steps price and install the very same product codec. */
+  private val Native = ManifestVectorForm.Float32
+  /** The frozen and restored steps price and install the very same product codec. `form` is the form of the pieces projection
+    * that the row is written in ([[StoredGeneration.pieceForm]]); `charged` is the form that it is PRICED in. The importer
+    * prices every generation in the larger one ([[ClickHouseTransferGenerationVectorForm.Priced]]), whatever it writes, so that
+    * the census and the writer charge one amount and a marked row fits where it was priced. */
   def admit[F[_]: Monad: Defer](r: Record.Generation, job: Option[UUID], flat: Option[FlatPieces], units: UnitLimits,
-    nativeRowBytes: Long, bounds: Bounds)(fetch: Long => F[Record.ValueBlock]): F[Admitted] = Defer[F].defer {
+    nativeRowBytes: Long, bounds: Bounds, form: ManifestVectorForm, charged: ManifestVectorForm)(fetch: Long => F[Record.ValueBlock]): F[Admitted] = Defer[F].defer {
     val k = key(r); val l = r.lineage
     need(r.revision > 0 && r.passageCount >= 0 && l.forall(v => v.pieces >= 0 && v.version >= 0), k, Refusal.InvalidRecord)
     need(r.passageCount.isValidInt && l.forall(_.pieces.isValidInt) && Keys.fits(r.profile), k, Refusal.Limit)
@@ -161,20 +168,22 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
     need(job.isEmpty || r.run.nonEmpty, k, Refusal.MissingLink)
     need(flat.map(_.id) == Option.when(l.isEmpty && !r.retired)(r.id), k, Refusal.InvalidDensity)
     val g = StoredGeneration(r.id.session, r.id.id, r.revision, r.profile, r.format.orNull, l.fold(r.id.id)(_.id), l.map(_.version), r.run, job, l.flatMap(_.parent),
-      r.passageCount.toInt, l.fold(flat.fold(0)(_.count))(_.pieces.toInt), None, r.retired, true, None, None, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
+      r.passageCount.toInt, l.fold(flat.fold(0)(_.count))(_.pieces.toInt), None, r.retired, true, None, None, pieceForm = form)
     val ver = versionRow(g).filterNot(_ => r.retired)
     def price(s: Option[Size]): Charge = {
-      val c = cost(g, s, ver, k); c.fits(units, nativeRowBytes, k)
+      val c = cost(g.withPieceForm(charged), s, ver, k); c.fits(units, nativeRowBytes, k)
       need(frame(r, s.map(_.plain)) <= bounds.bytes, k, Refusal.Limit); c
     }
     def admitted(j: Option[Json], c: Charge, plain: Option[Long]): Admitted = {
       need(j.map(window(_,g.source,g.id)) == l.flatMap(_.lastWindow), k, Refusal.InvalidRecord)
       val value = g.copy(cut = j)
       val gen = GenRow.row(value)
-      checkSyntax(gen.body, k)
+      val priced = GenRow.row(value.withPieceForm(charged))
+      checkSyntax(gen.body, k); checkSyntax(priced.body, k)
       val rows = gen +: ver.toVector
-      need(rows.map(Measure.of).sum == c.bytes && rows.map(RawFiles.maxControlLine).max == c.largestLine, k, Refusal.Limit)
-      new Admitted(value, rows, c, cutRenderBytes(plain, framed = true))
+      val larger = priced +: ver.toVector
+      need(larger.map(Measure.of).sum == c.bytes && larger.map(RawFiles.maxControlLine).max == c.largestLine, k, Refusal.Limit)
+      new Admitted(value, rows, larger, c, cutRenderBytes(plain, framed = true))
     }
     l.flatMap(_.cut) match {
       case None => admitted(None, price(None), None).pure[F]

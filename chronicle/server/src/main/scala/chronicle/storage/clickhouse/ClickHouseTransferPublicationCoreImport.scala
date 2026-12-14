@@ -11,6 +11,7 @@ import io.circe.Json
 import java.util.UUID
 import scala.collection.mutable
 import ponygirls.clickhouse.{EngineConfig, ReadView, Row, StagedTable}
+import ponygirls.retrieval.ManifestVectorForm
 
 private[clickhouse] object ClickHouseTransferPublicationCoreImport {
   /** The Files entrance: `parents` is built for the selected directory placement and reservation, not for a database one. */
@@ -79,8 +80,10 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport private 
   def cost(r: Record, in: FrozenRecord): IO[Cost] =
     IO.raiseError(TransferFailure(Refusal.NotReady, Some(r.kind), Some(rangeOf(key(r)))))
 
-  private def admitted(r: Record.Generation, job: Option[UUID], flat: Option[FlatPieces], block: Long => Record.ValueBlock): Admitted =
-    admit[Eval](r, job, flat, config.units, nativeRowBytes, bounds)(n => Eval.later(block(n))).value
+  // Every generation is priced in the larger form; `form` is the one that it is written in.
+  private def admitted(r: Record.Generation, job: Option[UUID], flat: Option[FlatPieces], form: ManifestVectorForm,
+    block: Long => Record.ValueBlock): Admitted =
+    admit[Eval](r, job, flat, config.units, nativeRowBytes, bounds, form, ClickHouseTransferGenerationVectorForm.Priced)(n => Eval.later(block(n))).value
 
   private def flat(r: Record.Generation, pieces: Iterator[Record], links: Iterator[Record]): Option[FlatPieces] =
     Option.when(r.lineage.isEmpty && !r.retired) {
@@ -137,7 +140,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport private 
       val rev = revisions.get(revisionKey(r))
       need(r.retired || rev.exists(_.id == RevisionId(r.id.session, r.revision)), k, Refusal.MissingLink)
       val job = publishingJob(r, byCoordinates.get(RevisionId(r.id.session, r.revision) -> r.profile))
-      val a = admitted(r, job, flat(r, pieces(r.id.id), links(r.id.id)), n => windows(k, ValueField.Cut, n))
+      val a = admitted(r, job, flat(r, pieces(r.id.id), links(r.id.id)), ClickHouseTransferGenerationVectorForm.Priced, n => windows(k, ValueField.Cut, n))
       census.generation(a)
       val scope = if (!s.published.contains(r.id.id)) Vector.empty else {
         val ptr = Core.publishedPointer(s, Some(a)).get
@@ -151,7 +154,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport private 
         val body = ClickHouseTransferArchiveImportPlan.body(in, revision, ValueField.Envelope, revision.envelope, headers.envelopeBytes)
         projection(k, s.owner, a.generation, ptr, ClickHouseTransferArchiveProducts.envelope(key(revision), body))(tags(r.id.id))
       }
-      k -> charge(k, a.rows ++ scope, config)
+      k -> charge(k, a.charged ++ scope, config)
     }
     census.closeIdentities()
     intervals.groupBy(r => r.lineage -> r.segment).toVector.sortBy((a, _) => Intervals.groupKey(a._1, a._2))(using keyOrder).foreach {
@@ -195,6 +198,14 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport private 
       s <- if (subjects.isEmpty) IO.pure(Vector.empty) else scan(Logical.Source) { case r: Record.Source => subjects(r.session); case _ => false }
       r <- if (revs.isEmpty) IO.pure(Vector.empty) else scan(Logical.Revision)(r => revs(key(r)))
       j <- if (!hasWork) IO.pure(Vector.empty) else scan(Logical.Job)(_ => true)
+      // The decision of the generation's form reads its session's expectation and the installation that it names, by key, when
+      // the generation is promoted: the census holds them too (the search family reads them again in its own order).
+      ns = ClickHouseTransferSearchPiecesRows.namespace
+      x <- if (subjects.isEmpty) IO.pure(Vector.empty) else scan(Logical.IndexExpectation) {
+        case r: Record.IndexExpectation => r.namespace == ns && subjects(r.session); case _ => false }
+      named = x.collect { case e: Record.IndexExpectation => e.installation }.flatten.toSet
+      n <- if (named.isEmpty) IO.pure(Vector.empty) else scan(Logical.IndexInstallation) {
+        case r: Record.IndexInstallation => r.id.namespace == ns && named(r.id); case _ => false }
       p <- if (flat.isEmpty) IO.pure(Vector.empty) else scan(Logical.Piece) { case r: Record.Piece => flat(r.id.origin); case _ => false }
       l <- if (flat.isEmpty) IO.pure(Vector.empty) else scan(Logical.PieceLink) { case r: Record.PieceLink => flat(r.origin); case _ => false }
       pointed = s.iterator.collect { case r: Record.Source => r }.flatMap(_.published).filter(flat).toSet
@@ -242,6 +253,10 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport private 
     val sources = g.map(_.id.session).distinct.map(s => require(ClickHouseTransferSources.sourceKey(s)).asInstanceOf[Record.Source])
     val r = g.filterNot(_.retired).map(revisionKey).distinct.map(k => k -> require(k).asInstanceOf[Record.Revision]).toMap
     val jobs = if (g.exists(_.run.nonEmpty)) read(Logical.Job).map(_.asInstanceOf[Record.Job]) else Vector.empty
+    // The decision of each generation's form, over the rows that promotion will read by key (each read once, as the census holds it).
+    val keyed = mutable.Map.empty[Key, Option[Record]]
+    def peek(at: Key): Option[Record] = keyed.getOrElseUpdate(at, in.get(Link.Exact(at)).map { r => census.add(r); r })
+    g.foreach(x => ClickHouseTransferGenerationVectorForm.decide(x, peek))
     def dependents(kind: Logical, id: UUID) = walk(in, kind, Vector(Part.Id(id))).map { r => census.add(r); r }
     val windows = mutable.Map.empty[(Key, ValueField, Long), Record.ValueBlock]
     plans(selected, g, intervals, sources, r, jobs, id => dependents(Logical.Piece, id), id => dependents(Logical.PieceLink, id),
@@ -255,7 +270,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport private 
   def promote(unit: ReadView, in: StageView, row: Record, position: Option[Bytes]): Promotion = {
     val k = key(row)
     need(position.isEmpty, k, Refusal.InvalidCursor)
-    val rows = row match {
+    val (rows, priced) = row match {
       case r: Record.Generation =>
         val s = local(k)(SrcRow.value(needRow(unit, Src, Src.key(r.id.session), k)))
         requireLiveSource(k, r.revision, Some(s.head -> s.tombstone))
@@ -273,7 +288,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport private 
         // call without charging the StageView for a third copy when control releases the focus.
         val cutWindows = mutable.Map.empty[Long, Record.ValueBlock]
         val a = admitted(r, publishingJob(r, j), flat(r, walk(in, Logical.Piece, origin), walk(in, Logical.PieceLink, origin)),
-          n => cutWindows.getOrElseUpdate(n, in.block(k, ValueField.Cut, n)))
+          ClickHouseTransferGenerationVectorForm.staged(in, r), n => cutWindows.getOrElseUpdate(n, in.block(k, ValueField.Cut, n)))
         val scope = s.published.filter(_.generation == r.id.id).toVector.flatMap { ptr =>
           frozenHead(r.id, r.retired)
           need(ptr == a.generation.pointer, k, Refusal.ManifestMismatch)
@@ -284,11 +299,11 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport private 
           // We read their prefix, but release no tag siblings with the generation.
           projection(k, s.owner, a.generation, ptr, request)(flatTags(in, r.id.id)(_ => ()))
         }
-        a.rows ++ scope
-      case i: Record.Interval => Vector(Intervals.intervalRow(i))
+        (a.rows ++ scope, a.charged ++ scope)
+      case i: Record.Interval => val one = Vector(Intervals.intervalRow(i)); (one, one)
       case _ => throw TransferFailure(Refusal.InvalidRecord, Some(k.kind), Some(rangeOf(k)))
     }
-    charge(k, rows, config)
+    charge(k, priced, config)
     Promotion(Vector.empty, (write, ack) => {
       need(ack.isEmpty, k, Refusal.InvalidRecord)
       rows.foreach { r => need(write.get(r.kind, r.key).isEmpty, k, Refusal.Duplicate); write.put(r) }
