@@ -407,7 +407,7 @@ final class MongoTransferSearchPhysicalEvidenceTest extends ServerSuite {
 
   database.test("measure the combined sweep over one large root, a bounded window and one whole refusal") { db =>
     timed("measured sweep") {
-      imported(db, tags = 300) { in => for {
+      imported(db, tags = 1000) { in => for {
         _ <- IO(assert(in.slots.size > 256, "the root needs more than one full window"))
         at <- in.witness
         _ <- IO.blocking {
