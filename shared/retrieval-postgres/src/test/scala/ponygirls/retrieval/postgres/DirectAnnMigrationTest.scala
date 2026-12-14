@@ -3,9 +3,11 @@ package ponygirls.retrieval.postgres
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
-import java.sql.{Connection,DriverManager,SQLException}
+import java.lang.reflect.{InvocationTargetException,Method,Proxy}
+import java.sql.{Connection,DriverManager,SQLException,SQLWarning,Statement}
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture,ExecutionException,FutureTask}
+import org.postgresql.util.PSQLWarning
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures
 import ponygirls.retrieval.lexical.LexicalRule
@@ -484,6 +486,26 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
     }
   }
 
+  /** Keep the server warnings of a migration statement before the adapter closes it, even on failure. */
+  private def captureStatementWarnings(c: Connection)(record: SQLWarning => Unit): Connection = {
+    def invoke(target: AnyRef,method: Method,args: Array[AnyRef]): AnyRef =
+      try method.invoke(target,Option(args).getOrElse(Array.empty[AnyRef])*)
+      catch { case e: InvocationTargetException => throw e.getCause }
+    Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Connection]),(_,method,args) => {
+      val result=invoke(c,method,args)
+      if(method.getName!="createStatement") result else {
+        val statement=result.asInstanceOf[Statement]
+        Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Statement]),(_,method,args) => {
+          if(method.getName=="close") {
+            try Iterator.unfold(Option(statement.getWarnings))(_.map(w => w -> Option(w.getNextWarning))).foreach(record)
+            finally statement.close()
+            null
+          } else invoke(statement,method,args)
+        })
+      }
+    }).asInstanceOf[Connection]
+  }
+
   test("an active concurrent builder blocks retirement; its abandoned authenticated index is recoverable") {
     withPredecessor { s =>
       s.plantMixed()
@@ -510,19 +532,32 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
           if(task.isDone) result(task)
           assert(seen)
           try {
+            val (table,database)=one(c,s"""SELECT '$chunks'::regclass::oid::bigint,oid::bigint FROM pg_database
+              WHERE datname=current_database()""")(r => (r.getLong(1),r.getLong(2))).get
+            def chunkLockHolders(): Set[Int]=rows(c,"""SELECT pid FROM pg_locks WHERE locktype='relation'
+              AND relation=?::oid AND database=?::oid AND granted""",table,database)(_.getInt(1)).toSet
+            // The held old snapshot keeps the builder here, retaining the only granted lock on the chunks.
+            assertEquals(chunkLockHolders(),Set(builder))
+            val waiting=Vector.newBuilder[String]
             val starting=new CompletableFuture[Int]()
             val upgrade=new FutureTask[Unit](() => s.tx { migrator =>
-              exec(migrator,"SET LOCAL lock_timeout='150ms'"); starting.complete(backend(migrator)); DirectAnnMigration(migrator)
+              // The fixture's default deadlock_timeout (1 s) emits the wait notice before the lock timeout (2 s).
+              exec(migrator,"SET LOCAL lock_timeout='2s'")
+              exec(migrator,"SET LOCAL log_lock_waits=on")
+              exec(migrator,"SET LOCAL client_min_messages=log")
+              starting.complete(backend(migrator))
+              DirectAnnMigration(captureStatementWarnings(migrator) {
+                case warning: PSQLWarning => waiting += warning.getServerErrorMessage.getMessage; ()
+                case _ => ()
+              })
             })
             val starter=new Thread(upgrade,"direct-ann-behind-index-builder"); starter.setDaemon(true); starter.start()
             val migrator=starting.get(waitBound.length,waitBound.unit)
-            def builderBlocksChunkLock(): Boolean=one(c,s"""SELECT ?=ANY(pg_blocking_pids(?)) AND EXISTS (SELECT FROM pg_locks
-              WHERE pid=? AND relation='$chunks'::regclass AND mode='AccessExclusiveLock' AND NOT granted)""",builder,migrator,migrator)(_.getBoolean(1)).get
-            val observeUntil=waitBound.fromNow
-            var blockedOnBuilder=builderBlocksChunkLock()
-            while(!blockedOnBuilder && !upgrade.isDone && observeUntil.hasTimeLeft()) blockedOnBuilder=builderBlocksChunkLock()
-            assert(blockedOnBuilder)
             fails("55P03")(result(upgrade))
+            val notices=waiting.result()
+            val chunkWait=s"process $migrator still waiting for AccessExclusiveLock on relation $table of database $database after "
+            assert(notices.exists(_.startsWith(chunkWait)),s"missing chunk lock wait: $notices")
+            assertEquals(chunkLockHolders(),Set(builder))
           } finally if(!task.isDone) assert(one(c,"SELECT pg_cancel_backend(?)",builder)(_.getBoolean(1)).contains(true))
           fails("57014")(result(task))
         }
