@@ -16,7 +16,6 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend,damageFi
   protected def lane(a: SessionArchive): HeldRestoreSwitch.Lane
   protected def reconciliation(a: SessionArchive): HeldOmissionReconcile.Lane
   protected def lose(f: PublicationFixture,a: SessionArchive,c: Claim,commit: Boolean,failure: StorageFailure)(ended: () => Unit): Boolean
-  protected def holdWriter(a: SessionArchive,id: UUID)(work: => Unit): Unit
   protected def omitted(f: PublicationFixture,a: SessionArchive,c: Claim): Boolean
   protected def changePublishedCount(a: SessionArchive,id: UUID,generation: UUID,before: Int,after: Int): Unit
   protected def deploy(f: PublicationFixture): SessionArchive=f.startTransitionProfile(next)._1
@@ -208,22 +207,6 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend,damageFi
     unchanged.get.apply()
     assertEquals(f.transitionJob(c.jobId).state,JobState.Complete)
   }}
-  test("a writer still holding the source when the reply is lost keeps the original uncertainty") { plant { (f,a,c,h) =>
-    val id=c.sessionId; new HeldRestoreSwitch(lane(a)).install(h)
-    val original=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
-    val admitted=new java.util.concurrent.CountDownLatch(1); val release=new java.util.concurrent.CountDownLatch(1)
-    var peer=Option.empty[java.util.concurrent.Future[Unit]]
-    try {
-      val error=intercept[StorageFailure](lose(f,a,c,true,original)(() => {
-        peer=Some(UploadHooks.started("omission-writer")(holdWriter(a,id) {
-          admitted.countDown(); require(release.await(UploadHooks.patience.toMillis,java.util.concurrent.TimeUnit.MILLISECONDS))
-        })._2)
-        require(admitted.await(UploadHooks.patience.toMillis,java.util.concurrent.TimeUnit.MILLISECONDS))
-      }))
-      assert(error eq original); assert(error.getSuppressed.nonEmpty)
-    } finally { release.countDown(); peer.foreach(UploadHooks.outcome(_)) }
-    assertEquals(f.transitionJob(c.jobId).state,JobState.Complete)
-  }}
   test("a historical profile omission settles twice without disturbing another draft in its remaining life") {
     val (catalog,old)=PiecesPreparationContract.alternate(config)
     backend.withAlternate(config,catalog) { f =>
@@ -261,4 +244,28 @@ private[chronicle] trait SeparatelyStoredHeldOmissionMapping extends munit.FunSu
 
   test("origin mapping cannot authorize withdrawal of restored pieces") { refusesWithdrawal(_ => OriginPin(UUID.randomUUID().toString)) }
   test("attempt authority cannot authorize withdrawal of restored pieces") { refusesWithdrawal(_ => AttemptAuthority(ManifestAuthority("other attempt",None))) }
+}
+
+/** The recovery observation of these stores waits for a writer that is pending at the source, as a store with writer
+  * exclusion does: a writer holding the source keeps the lost reply's outcome unknown. A store whose observation does not
+  * wait for writers (ClickHouse: a unit that only reads waits for none, and a writer that opened before a commit cannot
+  * commit after it) does not have this hazard and does not mix this in. */
+private[chronicle] trait PendingWriterRecovery extends HeldOmissionContract {
+  protected def holdWriter(a: SessionArchive,id: UUID)(work: => Unit): Unit
+  test("a writer still holding the source when the reply is lost keeps the original uncertainty") { plant { (f,a,c,h) =>
+    val id=c.sessionId; new HeldRestoreSwitch(lane(a)).install(h)
+    val original=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
+    val admitted=new java.util.concurrent.CountDownLatch(1); val release=new java.util.concurrent.CountDownLatch(1)
+    var peer=Option.empty[java.util.concurrent.Future[Unit]]
+    try {
+      val error=intercept[StorageFailure](lose(f,a,c,true,original)(() => {
+        peer=Some(UploadHooks.started("omission-writer")(holdWriter(a,id) {
+          admitted.countDown(); require(release.await(UploadHooks.patience.toMillis,java.util.concurrent.TimeUnit.MILLISECONDS))
+        })._2)
+        require(admitted.await(UploadHooks.patience.toMillis,java.util.concurrent.TimeUnit.MILLISECONDS))
+      }))
+      assert(error eq original); assert(error.getSuppressed.nonEmpty)
+    } finally { release.countDown(); peer.foreach(UploadHooks.outcome(_)) }
+    assertEquals(f.transitionJob(c.jobId).state,JobState.Complete)
+  }}
 }

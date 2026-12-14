@@ -1,6 +1,6 @@
 package chronicle
 
-final class PostgresHeldOmissionTest extends HeldOmissionContract(PostgresPiecesPreparationFixture,HeldOmissionDamageFixture.postgres) with SeparatelyStoredHeldOmissionMapping {
+final class PostgresHeldOmissionTest extends HeldOmissionContract(PostgresPiecesPreparationFixture,HeldOmissionDamageFixture.postgres) with SeparatelyStoredHeldOmissionMapping with PendingWriterRecovery {
   def lane(a: SessionArchive)=new PostgresHeldRestoreSwitch(a.asInstanceOf[PostgresArchive].db)
   def omitted(f: PiecesPreparationContract.Fixture,a: SessionArchive,c: Claim): Boolean = {
     val writer=new PostgresArchive(a.asInstanceOf[PostgresArchive].db,next) { override protected def piecesCountLimit=0 }

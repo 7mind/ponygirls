@@ -4,7 +4,7 @@ import chronicle.*
 import java.lang.management.ManagementFactory
 import java.util.UUID
 
-final class MongoHeldOmissionContractTest extends HeldOmissionContract(MongoHeldOmissionContractFixture,MongoHeldOmissionContractFixture) {
+final class MongoHeldOmissionContractTest extends HeldOmissionContract(MongoHeldOmissionContractFixture,MongoHeldOmissionContractFixture) with PendingWriterRecovery {
   import PiecesPreparationContract.{Fixture as PublicationFixture,rows}
   private val fixture = MongoHeldOmissionContractFixture
 
