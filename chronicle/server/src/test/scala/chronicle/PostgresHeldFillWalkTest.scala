@@ -2,6 +2,14 @@ package chronicle
 
 final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPiecesPreparationFixture) {
   def lane(a: SessionArchive): HeldFillWalk.Lane=new PostgresHeldFillWalk(a.asInstanceOf[PostgresArchive].db)
+  protected def mixedInstall(a: SessionArchive): HeldMixedInstallFixture=HeldMixedInstallFixture.postgres(a)
+  protected def nativePointer(a: SessionArchive,id: java.util.UUID): Option[java.util.UUID]=a.asInstanceOf[PostgresArchive].db.transaction { c =>
+    Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",id)(r => Option(r.getObject(1,classOf[java.util.UUID]))).flatten
+  }
+  protected def postingPresent(a: SessionArchive,id: java.util.UUID): Boolean=a.asInstanceOf[PostgresArchive].db.transaction(c =>
+    Sql.one(c,"SELECT 1 FROM ch_search_chunks WHERE id=?",id)(_.getInt(1)).nonEmpty)
+  protected def generationRetired(a: SessionArchive,generation: java.util.UUID): Boolean=a.asInstanceOf[PostgresArchive].db.transaction(c =>
+    Sql.one(c,"SELECT retired FROM ch_generations WHERE id=?",generation)(_.getBoolean(1)).get)
   // These two journals intentionally have no source FK. A reset of just the product sources
   // leaves previous cases' discoveries behind; isolate the whole inventory on the owned DB.
   override def fixture(work: PiecesPreparationContract.Fixture => Unit): Unit=super.fixture { f =>

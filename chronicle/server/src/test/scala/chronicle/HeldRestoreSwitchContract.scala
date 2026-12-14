@@ -14,6 +14,7 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   protected val config=PiecesCarryFixture.config
   protected val next=config.copy(embedding=config.embedding.copy(revision="held-switch-other-space"))
   protected def lane(a: SessionArchive): Lane
+  protected def mixedInstall(a: SessionArchive): HeldMixedInstallFixture
   protected def ties(a: SessionArchive,generation: UUID,count: Int): Vector[Option[Int]]
   protected def contest(f: PublicationFixture,a: SessionArchive,trace: PiecesCarryFixture.Trace,c: Claim): Boolean
   private val direction=List(3d,4d,0d)
@@ -237,15 +238,13 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     assertEquals(readonly(p).install(p.h),receipt); assertEquals(p.head,Some(receipt.head))
   }}
   test("receipt alone over the original life and sealed token is neither committed nor a clean retry") { plant(SpaceForm.Piece,2,false) { p =>
-    val failure=unknown; var written=Option.empty[Row]
+    val failure=unknown
     val broken=new Forward(p.l) {
-      override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
-        try real.write(id) { (s,x) => work(s,x); written=s.journal.current; throw failure }
-        catch { case e: StorageFailure if e eq failure => real.preparation.unit(id,false)(_.journal.save(written.get)); throw e }
-      }
+      override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A =
+        HeldMixedInstallFixture.receiptOnly(real,id,mixedInstall(p.a),failure)(work)
     }
     assert(intercept[StorageFailure](new HeldRestoreSwitch(broken).install(p.h)) eq failure)
-    val r=written.get.receipt.get; assertEquals(p.row.receipt,Some(r)); assertEquals(p.head,None)
+    val r=p.row.receipt.get; assertEquals(p.row,p.h.row.copy(receipt=Some(r))); assertEquals(p.head,None)
     assertEquals(p.read(_.index.incarnation(p.id.toString)),r.life); assertEquals(p.read(_.index.stageStatus(p.h.token.stage)).installed,None)
     assertEquals(intercept[DomainError](readonly(p).install(p.h)).code,"stale-publication")
     assertEquals(intercept[DomainError](new HeldRestoreWriter(p.l.preparation).open(p.id)).code,"conflict")
@@ -263,7 +262,7 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     val broken=lostAfterCommit(p,failure,() => {
       written=p.row.receipt
       event match {
-        case "head only" => p.l.preparation.unit(p.id,false)(_.journal.save(p.h.row))
+        case "head only" => HeldMixedInstallFixture.headOnly(p.l,p.h.row,written.get,mixedInstall(p.a))
         case "index purge" => p.f.verifyWrite((index,_) => index.purgeManifest(p.id.toString,written.get.life))
         case "purge" => p.f.purgeFilled(p.id)
         case "successor" => p.publishB()

@@ -15,6 +15,7 @@ import scala.util.Using
 
 final class PostgresHeldRestoreSwitchTest extends HeldRestoreSwitchContract(PostgresPiecesPreparationFixture) {
   def lane(a: SessionArchive)=new PostgresHeldRestoreSwitch(a.asInstanceOf[PostgresArchive].db)
+  protected def mixedInstall(a: SessionArchive): HeldMixedInstallFixture=HeldMixedInstallFixture.postgres(a)
   def ties(a: SessionArchive,generation: java.util.UUID,count: Int) = {
     a.asInstanceOf[PostgresArchive].db.transaction { c => Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=CASE ordinal WHEN 1 THEN NULL WHEN 2 THEN 31 ELSE ordinal END WHERE generation=?",generation) }
     Vector.tabulate(count) { case 1 => None; case 2 => Some(31); case i => Some(i) }

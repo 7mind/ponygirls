@@ -10,6 +10,10 @@ import PiecesPreparationContract.{Fixture as ArchiveFixture,Owner,claim,request,
 private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
   import HeldFillWalk.Result
   protected def lane(a: SessionArchive): HeldFillWalk.Lane
+  protected def mixedInstall(a: SessionArchive): HeldMixedInstallFixture
+  protected def nativePointer(a: SessionArchive,id: UUID): Option[UUID]
+  protected def postingPresent(a: SessionArchive,id: UUID): Boolean
+  protected def generationRetired(a: SessionArchive,generation: UUID): Boolean
   protected val config=PiecesCarryFixture.config
   protected val next=config.copy(embedding=config.embedding.copy(revision="walk-other-space"))
   protected def fixture(work: ArchiveFixture => Unit): Unit=backend.use(config,SpaceForm.Piece)(work)
@@ -25,10 +29,16 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     assertEquals(out.map(_._1).distinct.size,out.size); out.toMap
   }
   protected def rawClearPointer(a: SessionArchive,id: UUID): Unit
-  protected def verify(l: HeldFillWalk.Lane): (Boolean,List[HeldSearchVerify.Result]) = {
-    val out=ListBuffer.empty[HeldSearchVerify.Result]
-    val clean=new HeldSearchVerify(l.reading,IO.unit,2).run(f => {out+=f.result; ()}).unsafeRunSync()
+  protected def runVerification(reading: HeldSearchVerify.Lane,beforeSecondLook: IO[Unit])
+    (report: HeldSearchVerify.Finding => Unit): IO[Boolean] = new HeldSearchVerify(reading,beforeSecondLook,2).run(report)
+  private def verification(l: HeldFillWalk.Lane): (Boolean,List[HeldSearchVerify.Finding]) = {
+    val out=ListBuffer.empty[HeldSearchVerify.Finding]
+    val clean=runVerification(l.reading,IO.unit)(f => {out+=f; ()}).unsafeRunSync()
     clean -> out.toList
+  }
+  protected final def verify(l: HeldFillWalk.Lane): (Boolean,List[HeldSearchVerify.Result]) = {
+    val (clean,findings)=verification(l)
+    clean -> findings.map(_.result)
   }
   for(n <- List(0,4)) test(s"restores $n earlier-space pieces and replays both kinds of receipt without changing either publication") {
     fixture { f =>
@@ -41,7 +51,8 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       assert(!verify(l)._1)
       assertEquals(scan(l),Map(id->Result.Installed,ordinary->Result.OrdinaryCurrent))
       val committed=l.switch.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString),v.source.checkpoint()))
-      assert(verify(l)._1); assertEquals(scan(l),Map(id->Result.RestoredCurrent,ordinary->Result.OrdinaryCurrent))
+      val (clean,findings)=verification(l)
+      assert(clean,findings.toString); assertEquals(scan(l),Map(id->Result.RestoredCurrent,ordinary->Result.OrdinaryCurrent))
       assertEquals(l.switch.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString),v.source.checkpoint())),committed)
       assertEquals(legacy,before)
     }
@@ -75,7 +86,8 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       val (other,_)=publish(f,1); val a=f.startTransitionProfile(next)._1; val l=lane(a)
       assertEquals(scan(l)(id),Result.OrdinaryOmission(PiecesPreparationJournal.Reason.Count))
       val (clean,findings)=verify(l); assert(!clean); assert(findings.contains(HeldSearchVerify.Result.OrdinaryOmission(PiecesPreparationJournal.Reason.Count)))
-      f.retireFilled(g)
+      assert(!generationRetired(a,g))
+      f.retireFilled(g); assert(generationRetired(a,g))
       assertEquals(scan(l),Map(id->Result.Unreadable(PiecesPreparationJournal.Key(id,g)),other->Result.RestoredCurrent))
     }
   }
@@ -103,10 +115,28 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
   }
   test("an installed stage whose receipt was erased is not current and is not retired") {
     fixture { f =>
-      val (id,_)=publish(f,2); val l=lane(f.startTransitionProfile(next)._1)
-      assertEquals(scan(l)(id),Result.Installed)
-      val before=l.switch.preparation.unit(id,false) { s => val r=s.journal.current.get; s.journal.save(r.copy(receipt=None)); r }
-      assertEquals(scan(l)(id),Result.ConflictingPoint); assert(!verify(l)._1)
+      val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      var installation=Option.empty[(HeldRestoreJournal.Row,HeldRestoreJournal.Receipt)]
+      val observed=new Forward(l) {
+        override val switch: HeldRestoreSwitch.Lane=new HeldRestoreSwitch.Lane {
+          val origin=l.switch
+          export origin.{preparation,read}
+          def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
+            val (answer,before,receipt)=origin.write(id)(HeldMixedInstallFixture.captureInstall(work))
+            require(installation.isEmpty)
+            installation=Some(before -> receipt)
+            answer
+          }
+        }
+      }
+      assertEquals(scan(observed)(id),Result.Installed)
+      val (sealedRow,receipt)=installation.get
+      HeldMixedInstallFixture.headOnly(l.switch,sealedRow,receipt,mixedInstall(a))
+      val before=sealedRow.copy(receipt=Some(receipt))
+      val damaged=new Forward(l) {
+        override def cleanup(id: UUID,seen: HeldFillWalk.Seen): Unit=throw new AssertionError("receiptless installed stage entered retirement")
+      }
+      assertEquals(scan(damaged)(id),Result.ConflictingPoint); assert(!verify(l)._1)
       l.switch.read(id,None) { s =>
         assertEquals(s.journal.current,Some(before.copy(receipt=None))); assertEquals(s.index.manifestHead(id.toString),before.receipt.map(_.head))
         assertEquals(s.index.stageStatus(before.stage.get.stage).installed,before.receipt.map(_.head.pin))
@@ -137,7 +167,10 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       def saved=l.switch.read(id,None)(v => (v.journal.current,v.source.checkpoint(),v.journal.anchor(h.token.stage.incarnation,h.token.stage.version),
         v.index.stageStatus(h.token.stage),PiecesSwitch.point(v.index,id.toString)))
       val before=saved
+      assertEquals(nativePointer(a,id),Some(h.row.seal.binding.source.generation))
       rawClearPointer(a,id)
+      assertEquals(nativePointer(a,id),None)
+      assertEquals(saved,before)
       val results=ListBuffer.empty[(UUID,Result)]
       assert(!HeldFillWalk.run(l,1,128,1)((id,r) => {results+=id->r; ()}).unsafeRunSync())
       assertEquals(results.toList,List(id->Result.UnfencedWork(id,HeldFillWalk.MissingAuthority.PublishedPointer),later->Result.Installed))
@@ -157,8 +190,11 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
   }
   test("a stable unreadable earlier-space header records a held omission for the verifier") {
     fixture { f =>
-      val (id,_)=publish(f,2); f.retireFilled(f.archive.session(Owner,id).view.generationId.get)
-      val l=lane(f.startTransitionProfile(next)._1)
+      val (id,_)=publish(f,2); val g=f.archive.session(Owner,id).view.generationId.get
+      assert(!generationRetired(f.archive,g))
+      f.retireFilled(g)
+      val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      assert(generationRetired(a,g))
       assertEquals(scan(l)(id),Result.HeldOmission(HeldPiecesProof.Reason.Form))
       val (clean,findings)=verify(l); assert(!clean); assert(findings.contains(HeldSearchVerify.Result.HeldOmission(HeldPiecesProof.Reason.Form)))
       assert(l.switch.read(id,None)(_.journal.current.isEmpty))
@@ -180,7 +216,8 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     fixture { f =>
       val (id,_)=publish(f,2,true); val piece=f.legacy(id,PiecesPreparationContract.Marker).head._2
       f.verifyWrite((index,_) => PiecesPurge.detach(index,id.toString))
-      val a=f.startTransitionProfile(next)._1; val l=lane(a); dropPosting(a,piece)
+      val a=f.startTransitionProfile(next)._1; val l=lane(a)
+      assert(postingPresent(a,piece)); dropPosting(a,piece); assert(!postingPresent(a,piece))
       assertEquals(scan(l)(id),Result.HeldOmission(HeldPiecesProof.Reason.Posting))
       l.switch.read(id,None)(s => assertEquals(s.source.checkpoint().flatMap(_.omission),Some(HeldPiecesProof.Reason.Posting)))
     }
@@ -252,6 +289,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     fixture { f =>
       val (id,_)=publish(f,2); val a=f.startTransitionProfile(next)._1; val real=lane(a)
       val failure=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost switch reply"))
+      val damage=Option.when(reply=="mixed")(mixedInstall(a))
       var writes=0
       val lost=new Forward(real) {
         override val switch: HeldRestoreSwitch.Lane=new HeldRestoreSwitch.Lane {
@@ -259,17 +297,17 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
           export origin.{preparation,read}
           def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
             writes+=1
-            var written=Option.empty[HeldRestoreJournal.Row]
             if(reply=="committed") {origin.write(id)(work); throw failure}
-            try origin.write(id) { (s,x) => work(s,x); written=s.journal.current; throw failure }
-            catch { case e: StorageFailure if e eq failure =>
-              if(reply=="mixed") preparation.unit(id,false)(_.journal.save(written.get)); throw e
-            }
+            if(reply=="mixed") HeldMixedInstallFixture.receiptOnly(origin,id,damage.get,failure)(work)
+            origin.write(id) { (s,x) => work(s,x); throw failure }
           }
         }
       }
       reply match {
-        case "mixed" => assert(intercept[StorageFailure](scan(lost,revisits=0)) eq failure); assert(!verify(real)._1)
+        case "mixed" =>
+          val reported=ListBuffer.empty[(UUID,Result)]
+          val seen=intercept[StorageFailure](HeldFillWalk.run(lost,1,128,0)((id,r) => { reported+=id->r; () }).unsafeRunSync())
+          assert(seen eq failure); assertEquals(reported.toList,Nil); assert(!verify(real)._1)
         case "committed" => assertEquals(scan(lost,revisits=0)(id),Result.Installed); assert(verify(real)._1)
         case _ => assertEquals(scan(lost,revisits=0)(id),Result.Busy); assertEquals(scan(real)(id),Result.Installed)
       }

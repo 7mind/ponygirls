@@ -7,6 +7,10 @@ final class MemoryHeldFillWalkTest extends MemoryHeldWalkCases(MemoryPiecesPrepa
 final class OpaqueSealCursorHeldFillWalkTest extends MemoryHeldWalkCases(OpaqueSealCursorFixture)
 private abstract class MemoryHeldWalkCases(backend: PiecesPreparationContract.Backend) extends HeldFillWalkContract(backend) {
   def lane(a: SessionArchive): HeldFillWalk.Lane=new MemoryHeldFillWalk(a.asInstanceOf[MemoryArchive])
+  protected def mixedInstall(a: SessionArchive): HeldMixedInstallFixture=storage.memory.MemoryMixedInstallFixture(a)
+  protected def nativePointer(a: SessionArchive,id: UUID): Option[UUID]=storage.memory.MemoryMixedInstallFixture.pointer(a,id)
+  protected def postingPresent(a: SessionArchive,id: UUID): Boolean=storage.memory.MemoryMixedInstallFixture.posting(a,id)
+  protected def generationRetired(a: SessionArchive,generation: UUID): Boolean=storage.memory.MemoryMixedInstallFixture.retired(a,generation)
   for(removeKey <- List(false,true)) test(s"unfenced source-row loss is found with its directory key removed=$removeKey") {
     fixture { f =>
       val ids=List(publish(f,3)._1,publish(f,2)._1).sortBy(_.toString)
