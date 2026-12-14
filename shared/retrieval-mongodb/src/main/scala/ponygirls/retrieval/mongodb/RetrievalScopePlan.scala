@@ -8,7 +8,10 @@ import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 
 /** A pipeline over current source metadata. Exceptionally wide predicates are evaluated during a bounded
-  * scan instead of embedding an oversized BSON command. Admission joins always run in MongoDB. */
+  * scan instead of embedding an oversized BSON command. Admission joins always run in MongoDB.
+  *
+  * Direct serving refuses malformed contributing admission evidence as a store fault (a server-side conversion
+  * failure); Manifest serving and the inventory name it stored-row. */
 private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: String, scope: RetrievalScope,
   commandBytes: Option[Int], within: () => Option[FiniteDuration], readerEnabled: String => Boolean) {
   def this(queries: RetrievalQueries, ns: String, scope: RetrievalScope, commandBytes: Option[Int], unit: ReadUnit, within: () => Option[FiniteDuration]) =
@@ -30,7 +33,7 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
   private val program = prepared.program
   private val basic = Vector(queries.namespace, Doc("eligible" -> Doc.flag(true)), Doc("head.id" -> Exists), queries.unexpired(now)) ++
     Option.when(!scope.includeArchived)(Doc("archived" -> Doc.flag(false)))
-  private val joined = reader.toVector.flatMap(admission)
+  private val joined = reader.toVector.flatMap(admission(ns, _))
   private def audience(operand: String => String): Option[BsonDocument] = Option.when(principals.nonEmpty)(
     Doc("audience" -> Doc("$in" -> Doc.texts(principals.iterator.map(operand).toVector))))
   private val embeddedPrincipals = fits(principals.iterator)
@@ -222,17 +225,44 @@ private[mongodb] object RetrievalScopePlan {
   }
 
   /** One account record and at most one edge witness per source. A source with many groups never joins an
-    * array of groups: its account index is walked until an exact reader edge is found. */
-  private def admission(reader: String): Vector[BsonDocument] = {
+    * array of groups: its account index is walked until an exact reader edge is found. An owner edge whose `group`
+    * names an existing edge of the reader is a candidate witness; before it grants, both ends are bound in this
+    * snapshot to the account, group and key they state ([[MongoAdmissionEdgeCheck]]), and a pair that is not
+    * bound fails the statement on the server: a conversion that cannot succeed, which no document survives. An edge
+    * that names no edge of the reader is not evidence of this read and is passed over as before. */
+  private def admission(ns: String, reader: String): Vector[BsonDocument] = {
     import MongoRetrieval.{AdmissionAccounts, AdmissionEdges}
     def lookup(collection: String, local: String, foreign: String, as: String, pipeline: Seq[BsonDocument]): BsonDocument =
       Doc("$lookup" -> Doc("from" -> Doc.text(collection), "localField" -> Doc.text(local), "foreignField" -> Doc.text(foreign),
         "as" -> Doc.text(as), "pipeline" -> Doc.array(pipeline)))
+    def is(left: BsonValue, right: BsonValue): BsonValue = call("$eq", left, right)
+    def typed(field: String): BsonValue = is(call("$type", Doc.text(field)), Doc.text("string"))
     val joined = Doc("$limit" -> Doc.int(1))
+    val account = Doc.text("$account")
+    val group = Doc.text("$group")
+    val readerEdge = Doc.text("$shared")
+    val ends = call("$arrayElemAt", readerEdge, Doc.int(0))
+    // The owner's edge: its account a string of this namespace, its group the canonical encoding of a bounded key,
+    // and its key exactly their concatenation. The reader's edge: its account the reader's and its group the same.
+    val ownerBound = Doc("$cond" -> Doc.array(Vector(typed("$account"),
+      call("$and", is(call("$indexOfBytes", account, literal(ns + "/")), Doc.int(0)),
+        call("$regexMatch", Doc("input" -> group, "regex" -> Doc.text(MongoAdmissionEdgeCheck.CanonicalGroup))),
+        call("$gte", call("$strLenBytes", group), Doc.int(1)),
+        call("$lte", call("$strLenBytes", group), Doc.int(MongoAdmissionEdgeCheck.MaxEncodedGroup)),
+        is(Doc.text("$_id"), call("$concat", account, literal("/"), group))),
+      Doc.flag(false))))
+    val readerBound = call("$and", is(Doc("$getField" -> Doc("field" -> Doc.text("account"), "input" -> ends)), literal(reader)),
+      is(Doc("$getField" -> Doc("field" -> Doc.text("group"), "input" -> ends)), group))
+    // Not a number, so the conversion fails (code 241) for exactly the pair that is not bound; the text varies by
+    // the row so that the server cannot fold it before any row is read.
+    val refuse = Doc("$toInt" -> call("$concat", literal("malformed admission edge "), Doc("$toString" -> Doc.text("$_id"))))
     val groupWitness = Vector(
-      Doc("$set" -> Doc("readerEdge" -> call("$concat", literal(reader + "/"), Doc.text("$group")))),
+      Doc("$set" -> Doc("readerEdge" -> Doc("$cond" -> Doc.array(Vector(typed("$group"),
+        call("$concat", literal(reader + "/"), group), org.bson.BsonNull.VALUE))))),
       lookup(AdmissionEdges, "readerEdge", "_id", "shared", Vector.empty),
-      matching(Doc("shared.0" -> Exists)), joined, keep("_id"))
+      matching(Doc("shared.0" -> Exists)),
+      matching(Doc("$expr" -> Doc("$cond" -> Doc.array(Vector(call("$and", ownerBound, readerBound), Doc.flag(true), refuse))))),
+      joined, keep("_id"))
     Vector(
       matching(Doc("admissionOwner" -> Doc("$type" -> Doc.text("string")))),
       lookup(AdmissionAccounts, "admissionOwner", "_id", "enabledOwner", Vector.empty),

@@ -322,15 +322,26 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
       case SourceAdmission.Reader(reader) => exists(AdmissionAccounts, keyOf(reader))
       case _ => true
     }
+    /** Whether `owner`'s source is shared with `reader`: the owner's edges are walked and each whose `group` names an
+      * existing edge of the reader is evidence of the grant. Both ends of that pair are bound to the account, group
+      * and key they state before the read grants, in this snapshot; an edge the read does not pair is not read further. */
     private def shares(reader: String, owner: String): Boolean = {
       val from = keyOf(owner)
       val to = keyOf(reader)
       from == to || (exists(AdmissionAccounts, from) && Iterator.unfold(Option.empty[String]) { after =>
         val p = from + "/"
         val query = after.fold(StagedKeys.scan(p))(StagedKeys.seek(p, _))
-        val page = read.fetch(AdmissionEdges, query.projected(Doc("group" -> Doc.int(1))).limited(RetrievalViews.ScopeKeysPerRead)).map(Stored(AdmissionEdges, _))
-        page.lastOption.map(last => page -> Some(last.id))
-      }.flatten.exists(edge => exists(AdmissionEdges, s"$to/${edge.text("group")}")))
+        val page = read.fetch(AdmissionEdges, query.projected(MongoAdmissionEdgeCheck.bound(from)).limited(RetrievalViews.ScopeKeysPerRead))
+        page.lastOption.map(last => page -> Some(Stored(AdmissionEdges, last).id))
+      }.flatten.exists { owned =>
+        MongoAdmissionEdgeCheck.group(owned).exists { group =>
+          read.first(AdmissionEdges, Query.id(s"$to/$group").projected(MongoAdmissionEdgeCheck.bound(to))).exists { matched =>
+            MongoAdmissionEdgeCheck.contributing(owned, from, group)
+            MongoAdmissionEdgeCheck.matched(matched, group)
+            true
+          }
+        }
+      })
     }
     def eligible(current: Stored): Boolean = {
       val h = header(current.nested("header"))
