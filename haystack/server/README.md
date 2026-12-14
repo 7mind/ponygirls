@@ -507,22 +507,23 @@ nearest chunk and takes the nearest 1 000 records. A find reads semantic pages a
 `retrieve` also takes up to 1 000 chunks that match its words and fuses the two legs, and after its page a
 `retrieve` reads each hit once more, a statement of the index for each (`RetrievalReads.visible`, in
 `HaystackRetrieval.search`), to check that it may still be delivered. No count goes before a page, and no statement
-of this storage reads the HNSW index, which the library still creates with the index's profile and keeps at every
-publication. So the window that a nearest set is read from is the exact nearest 1 000 records at every size, and
+of this storage reads an approximate index: the library no longer creates a per-profile graph over the chunks, and
+each publication links its chunks to entries of the shared entries table, which an `Exact` page does not read. So the window that a nearest set is read from is the exact nearest 1 000 records at every size, and
 what a page costs grows with the chunks in its scope. `PostgresFindTest`, case X3, records the statements of a
 semantic and a hybrid find and retrieve through the storage as `Main` opens it: none is of the approximate path.
-Beside them it records the same reads over the adaptive scan above its bound, which send that path's count, its four
-settings and its page over the vector index's expression.
+Beside them it records the same reads through an adaptive handle on the same store, as a control. Before the entries
+index is built the first find is refused (`config`, `Absent`); once it is built the reads send that path's four
+settings, its count and its page over the entries graph.
 
 The scan this replaces, the adaptive one (`SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)`), counted the
-chunks in the query's scope before every page and answered a scope above 20 000 published chunks from the HNSW
-index. In this layout every chunk has an entry of its own in that index, and a group of more than about 320 chunks
-with one vector can end a scan of it early: a page then came back short, or full and not the nearest, without an
-error ("Above the exact scan's bound" below). The exact scan is the owner's decision of 2026-12-12 and an interim
-setting: it holds until the shared library's one-vector index covers this layout (one stored vector and one entry
-of the vector index for each distinct text of an owner, as Chronicle's text vectors have them:
-`chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies search across the
-services extends to Haystack, Manure and Blabber.
+chunks in the query's scope before every page and answered a scope above 20 000 published chunks from an HNSW graph
+over the chunks, in which every chunk had a node of its own. A group of more than about 320 chunks with one vector
+could end a scan of it early: a page then came back short, or full and not the nearest, without an error ("Above the
+exact scan's bound" below). The conversion that a start now runs retires that graph and gives equal stored vectors one
+entry; an adaptive handle would walk a graph of entries, not of chunks (`shared/retrieval-postgres/README.md`,
+"What a search reads"). This storage does not select it. The exact scan is the owner's decision of 2026-12-12 and stays
+until the owner decides otherwise, after the entries index is provisioned and checked ("Upgrading a PostgreSQL store"
+below). No configuration key chooses the scan; it is `PostgresStorage.apply`.
 
 **What a page costs.** Measured on 2026-12-12 in two synthetic runs of a harness that is not committed (unit XS).
 The runs were of the page statement as it stood at the commits named here; the statement has been rewritten since
@@ -908,6 +909,83 @@ embeddings; concurrent requests; a store above 20 000 records.
 
 Raw output with the load beside each figure, and the harnesses (not part of the suites):
 `.local/search-followups-20261205/evidence/S7/` of the main checkout (`tables.md`), outside git.
+
+### Upgrading a PostgreSQL store
+
+A start of this build converts a populated index in the shared library's tables. `shared/retrieval-postgres/README.md`
+("Direct entry upgrade") says what the conversion does and what it refuses. It is registered: nothing enables or skips
+it, and it does not make this server read the new entries index (the semantic leg stays exact, above).
+
+**Establish before the day, on an isolated copy of the real store.** None of this is known for the deployment.
+
+1. *The role's `TEMPORARY` privilege.* As the service's login, on this database, run
+   `SELECT has_database_privilege(current_user,current_database(),'TEMPORARY')`. If it is false, the administrator
+   grants `TEMPORARY` on this database to this role. The provider in this repository (`nix/postgres/provider.py`) grants
+   `CONNECT, TEMPORARY` to the role it creates, but whether the deployed role holds it has not been read. Without it
+   the start refuses after the conversion has committed (below). `check-config` and `migrate` alone are not a
+   probe: only `serve`, at stage `projection`, checks it.
+2. *The inventory.* The physical chunks (`SELECT count(*) FROM pony_retrieval_chunks`), their dimensions, the indexes
+   on that table that use `hnsw` (only `pony_retrieval_hnsw_d<dimension>` graphs are retired; any other refuses the
+   start) and the lexical rows still to rebuild.
+3. *The times.* With the real role, the pool's limits (by default statement 30 s, lock 5 s, idle in transaction 30 s,
+   socket 40 s) and the real start unit, time `check-config`, `migrate` to its exit and `serve` to `haystack: ready`,
+   separately. Under Home Manager the migrate unit ends a start after 180 s (`TimeoutStartSec`,
+   `nix/hm/agentic-services-server.nix`). The NixOS unit `haystack-setup` sets none in this repository
+   (`nix/nixos/haystack.nix`): read the effective unit with `systemctl show`. The only completed conversions are the
+   library's, at 6,564 physical chunks (the count Haystack's index held on the day of the page measurements below)
+   1.806 s with no old graph and 1.725 s with one retired, plants of 768 dimensions (the recorded model has 256),
+   without lexical backlog, under a role with the ordinary deadlines
+   (`shared/retrieval-postgres/README.md`, "Offline conversion of populated Direct stores"). They are not this
+   service's start. **No stop-to-ready time of this service is established.** Do not schedule the upgrade unless the
+   owner accepts the rehearsed stop with margin. Raising the unit's limit for one upgrade is the owner's decision; no
+   database limit is lengthened.
+
+**Which transaction converts.** `SELECT to_regclass('pony_retrieval_migrations')` tells. If the index is installed,
+`migrate` converts it: the service's own ledger step (`0008-direct-ann-compat`) and the library's migrations are one
+transaction, and both commit or neither does. If it is not installed, `migrate` writes the service step and leaves the
+index alone; the first `serve` creates the index, with nothing to convert, at stage `embedding` or `projection`. Under
+Home Manager `serve` requires the migrate unit and then runs the migrate step again, which finds it done.
+
+**The order.**
+
+1. Stop `serve` and every other process that writes this database: a second Haystack, a stand-by, workers, the units
+   of `migrate-store` and `revert-store`, index builders. Keep the units from restarting by themselves (the NixOS
+   `haystack.service` has `Restart=on-failure`).
+2. Take a consistent backup and have it restored once, as the rehearsal.
+3. Install the new build. Start only it: the migrate unit (`check-config`, then `migrate`), then `serve`.
+4. Wait for `haystack: ready` on standard output. It follows the lexical rebuild, the privilege check and the
+   projection of every item (stage `projection`). A successful exit of `migrate` is not readiness.
+5. Search by words and by meaning. Both answer exactly; the new build reads no entries index.
+
+**If a start fails**, keep `serve` stopped and read its line, `haystack failure stage=… code=…`, and the unit status. A
+start that a unit's limit ended is a failure of the unit, not a `config` error of the library.
+
+- `code=config` with the message "Grant TEMPORARY on the database to the service role." at stage `projection`: on an
+  installed store the conversion and the service step have already committed. Grant the privilege and start the
+  new build again.
+- `code=config` with the message `config`, at `migrate`: the conversion refused a graph, the lexical constraint or a
+  profile's policy. `code=jdbc-23514`: a chunk does not match its generation and profile, or a link failed its byte
+  check. Nothing committed, the service step with it. The store is still the earlier build's, but do not start that
+  build. Do not drop the object a refusal names. The owner decides.
+- `code=jdbc-57014` (a statement over its limit) or `code=jdbc-55P03` (a lock wait over its limit): nothing committed.
+  Find the blocking statement or session before the next start.
+- A connection lost at the COMMIT, or a start killed by the unit's limit: the outcome is unknown. Look at both ledgers:
+  `SELECT to_regclass('pony_retrieval_direct_ann_fence')` and `SELECT 1 FROM schema_migrations WHERE
+  version='0008-direct-ann-compat'`. On an installed store both are present or neither is. Then start the new build
+  again. It finds the step done or runs it from the beginning; it never finds half of it. What a database session does
+  after its client was killed was not measured.
+- Never start the earlier build, never delete a ledger row, never drop a foreign index. An earlier build that meets the
+  service step refuses to start (`unknown database migration`, `Migrations.scala`); the refusal is tested with the
+  predecessor's declared migrations, not with an archived executable. After the commit a way back is the restore of
+  the backup, with the writes made since reconciled by hand.
+
+**Provisioning and activation are separate, and neither is part of this upgrade.** The conversion builds no entries
+index. An absent index does not stop a find or a retrieve on this release. Only on the owner's word, for each
+dimension in use: build the index concurrently, outside a transaction, analyze it, check `Ready` from the application's
+path and read an executed broad plan and its answers on an isolated copy
+(`shared/retrieval-postgres/README.md`, "Operating the Manifest vector index"). Choosing `Adaptive` then is a change of
+`PostgresStorage.apply` and a new build. Do not rebuild on `Pending`, do not drop a `Foreign` object, and do not drop
+a dimension's index because one namespace stopped using it.
 
 ## Selecting a store
 
