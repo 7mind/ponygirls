@@ -97,8 +97,9 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
       case Some((source, ptr)) =>
         try {
           val g = need(Generations.get(unit, ptr.generation), Reason.Lineage)
-          requireFact(g.source == id && g.revision == ptr.revision && g.published && !g.retired, Reason.Lineage)
-          requireFact(g.current, Reason.Form)
+          requireFact(g.source == id && g.revision == ptr.revision && g.published, Reason.Lineage)
+          // The exact pointed generation retired is an unreadable form, as on PostgreSQL; a different one stays a lineage failure.
+          requireFact(g.current && !g.retired, Reason.Form)
           val pin = ptr match {
             case PublishedGeneration.Flat(_, _) => requireFact(g.flat, Reason.Lineage); None
             case PublishedGeneration.Lineage(_, _, line, version) =>
