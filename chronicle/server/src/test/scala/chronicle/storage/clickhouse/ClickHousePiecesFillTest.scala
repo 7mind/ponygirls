@@ -365,13 +365,15 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
   check(lateLanding)(landing(_, delayed = false))
   check(s"$lateLanding: its validation took longer than the short unit lasts")(landing(_, delayed = true))
 
-  private def landing(f: ClickHouseFixture, delayed: Boolean): Unit = {
+  check(s"DEMO $lateLanding, the held unit under the ordinary limits")(landing(_, delayed = false, ordinaryHeld = true))
+
+  private def landing(f: ClickHouseFixture, delayed: Boolean, ordinaryHeld: Boolean = false): Unit = {
     // With `delayed`, the world's engine, whose units last as long as the store's ordinary ones, passes through a proxy.
     val slowing = Option.when(delayed)(f.proxied())
     val w = slowing.fold(world(f))((engine, _) => new World(f, engine, new UnitGate))
     val (key, _) = w.root(1)
     val seal = stopAtSeal(w, key)
-    val (storage, gate, proxy) = troubled(w)
+    val (storage, gate, proxy) = troubled(w, ordinaryHeld)
     val (held, parked, release) = (new HeldRequest, new CountDownLatch(1), new CountDownLatch(1))
     gate.before = name => if (name == ClickHousePiecesFill.Finish) {
       proxy.arm(FaultProxy.commit, Fault.Hold(held))
@@ -445,9 +447,9 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     }
   }
   private def fillHeld(w: World, key: Key, held: ClickHouseStorage): Outcome = PiecesFill.run(key.session, splitting(w, key, held), Limit)
-  private def troubled(w: World): (ClickHouseStorage, UnitGate, FaultProxy) = {
+  private def troubled(w: World, ordinary: Boolean = false): (ClickHouseStorage, UnitGate, FaultProxy) = {
     // As in the completion suite, shorten the test engine's unit, not the table's production stale bound.
-    val (engine, proxy) = w.fixture.proxied(Engines.Units.copy(duration = 2.seconds))
+    val (engine, proxy) = w.fixture.proxied(if (ordinary) Engines.Units else Engines.Units.copy(duration = 2.seconds))
     val gate = new UnitGate
     (w.fixture.storage(engine, w.config, w.fixture.limits, gate), gate, proxy)
   }

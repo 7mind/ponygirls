@@ -424,12 +424,12 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     * whose units last two seconds, and so is the failure record. With `delayed`, the first unit of that name that the
     * worker opens before its switch takes longer than the short unit lasts; with `slowly`, every unit before the switch
     * takes 1.5 s: under the short duration, and together above ten seconds. */
-  private def reclaiming(delayed: Option[String], slowly: Boolean = false): Unit = {
+  private def reclaiming(delayed: Option[String], slowly: Boolean = false, ordinaryHeld: Boolean = false, silent: Boolean = false): Unit = {
     measured("worker reclaim after unknown switch") { fixture =>
       val w = world(fixture)
       val queued = w.storage.ingest(owner, PublicationFixtures.request(PublicationFixtures.passages(1), Some(identity())))
       val requests = new SwitchRequests
-      val engine = fixture.over(requests.wrap, Short)
+      val engine = fixture.over(requests.wrap, if (ordinaryHeld) Engines.Units else Short)
       val gate = new UnitGate
       val storage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, fixture.limits, gate, None, () => ())
       def worker(archive: SessionArchive): Worker = new Worker(archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors,
@@ -453,6 +453,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       }
       val entry = new ClickHousePiecesSwitch(storage, new ClickHouseSearchUnits(storage, catalog.preferred))
       val interrupted = new ForwardingArchive(w.storage) {
+        override def claim(profiles: Set[String], scope: ClaimScope, lease: Int, large: LargeJobs): Option[Claim] = if (silent) None else super.claim(profiles, scope, lease, large)
         override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = {
           assertEquals(offered, None)
           offered = Some(claim)
@@ -519,6 +520,8 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   }
 
   test(reclaimCase)(reclaiming(None))
+  test("DEMO reclaim, the held unit under the ordinary limits")(reclaiming(None, ordinaryHeld = true))
+  test("DEMO reclaim, the worker finds no claim")(reclaiming(None, silent = true))
   test(s"$reclaimCase: its claim took longer than the short unit lasts")(reclaiming(Some(Units.Claim)))
   test(s"$reclaimCase: every unit before its switch took 1.5 s")(reclaiming(None, slowly = true))
   test(s"$reclaimCase: its preparation took longer than the short unit lasts")(reclaiming(Some(ClickHousePiecesPreparation.Checkpoint)))
