@@ -1,5 +1,6 @@
 package chronicle.storage.mongodb
 
+import cats.effect.IO
 import chronicle.{StorageFailure, StorageFailureClass}
 import chronicle.storage.files.{BoundedBlocks, ByteFailure, Candidate, CandidatePage, Cursor as DiskCursor, ImmutableBytes, ObjectId, Prepared, RootBinding, Shard, WriterToken}
 import chronicle.storage.transfer.*
@@ -42,11 +43,23 @@ private[mongodb] object MongoTransferArchiveFiles {
     case failed: StorageFailure if failed.failureClass == StorageFailureClass.UnitTooLarge => throw refusal(Refusal.Limit)
   }
 
+  /** Where the revision cuts of the independent readback come from. A cut that the target defines authorizes itself. */
+  sealed trait Cuts
+  object Cuts {
+    /** The target's own revision rows ([[cuts]]): for the family's own cases only, never a control's. */
+    case object Target extends Cuts
+    /** The control's: the cuts the sealed source authorizes, read again through the command's loan on every resume, and the
+      * control's own check of the target's standing at every snapshot the readback takes (reservation, anchor, head with its nonce). */
+    final class Sealed(val read: IO[Vector[RevisionCut]], val bind: (ReadUnit, ExportWitness.Target) => Unit) extends Cuts
+  }
+
   /** What the branch holds, for the lifetime of the caller's borrow: the root the archive is bound to, the target's
     * store (for the independent readback), the lent point reads, the real paged inventory of the same root and the
     * stated limits. Build it inside the borrow's scope and drop it with the borrow: every read through it fails after
     * the borrow ends. Nothing here opens a pathname, takes a lock or writes to the directory. */
-  final class Placement(val root: RootBinding, val store: MongoStore, val borrow: RootBorrow, val inventory: Inventory, val limits: ImportLimits) {
+  final class Placement(val root: RootBinding, val store: MongoStore, val borrow: RootBorrow, val inventory: Inventory, val limits: ImportLimits, val cuts: Cuts) {
+    /** The family's own cases, which have no control and no source: the readback takes the cuts of the target's own revision rows. */
+    def this(root: RootBinding, store: MongoStore, borrow: RootBorrow, inventory: Inventory, limits: ImportLimits) = this(root, store, borrow, inventory, limits, Cuts.Target)
     if (borrow.binding != root) throw refusal(Refusal.RootAuthority)
 
     private val bytes: ImmutableBytes = new ImmutableBytes {

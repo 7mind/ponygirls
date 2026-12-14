@@ -55,6 +55,11 @@ private[chronicle] object MongoCommandEndpoint {
     case _ => Resource.eval(IO.raiseError(TransferFailure(Refusal.TargetChanged)))
   }
 
+  /** STUB of the red commit: no Files entrance yet. */
+  val filesOpener: TransferCommandBindings.FilesOpener = (_, _, _) => Resource.eval(IO.raiseError(TransferFailure(Refusal.Placement)))
+  def openFiles(endpoint: MongoEndpoint, waitFor: FiniteDuration, request: NativeRequest, files: TransferCommandBindings.FilesPlacement): Resource[IO, Native] =
+    Resource.eval(IO.raiseError(TransferFailure(Refusal.Placement)))
+
   /** Observe the target and, only when its standing is one the request can continue from, deliver its importer. A
     * saved reservation, verification or completion is delivered after its own read-only check (MongoTransfer). */
   def open(endpoint: MongoEndpoint, waitFor: FiniteDuration, request: NativeRequest): Resource[IO, Native] = {

@@ -630,6 +630,14 @@ private[mongodb] object MongoTransfer {
       case other => other
     })
 
+  /** The bytes a joined origin may name in the directory (the sum of its objects' lengths, one more for each) and the
+    * objects one page of the readback may hash. Stated after one origin was measured at exactly this size. */
+  private[mongodb] val FilesPhysicalBytes: Long = 256L * BlockBytes
+
+  /** STUB of the red commit: the Files entrance does not exist yet, and a Files archive is refused like today. */
+  def openFiles(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam,
+    files: chronicle.TransferCommandBindings.FilesPlacement): Resource[IO, MongoTransfer] = open(endpoint, limits, config, bounds, seam)
+
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, families: Vector[MongoTransferKindSeam]): Resource[IO, MongoTransfer] =
     open(endpoint, limits, config, bounds, Seam.none, families)
 

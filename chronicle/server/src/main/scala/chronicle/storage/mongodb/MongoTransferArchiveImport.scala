@@ -312,6 +312,8 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
   private final case class Built(position: Long, readers: MongoTransferArchiveImportReceipts.Readers, extents: Option[Vector[Record.FileExtent]])
   private var building = Option.empty[Building]
   private var built = Option.empty[Built]
+  /** A verification walk starts afresh: nothing of an earlier one stands in for the directory, the extents or the census. */
+  def beginWalk(): Unit = ()
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], limits: Bounds): Option[Bytes] = synchronized {
     val snapshot = at.snapshot
     guard(unit, at, snapshot, placement)
