@@ -40,8 +40,11 @@ final class MongoImportedStoreStartTest extends ServerSuite {
     * that `MongoTransfer.open` prepares on an empty database: the reader the start requires. Counts its constructions. */
   private final class Reader {
     val built = new AtomicInteger(0)
+    /** Work done once, as the importer is built: the database moves while the observation is under way. */
+    val during = new java.util.concurrent.atomic.AtomicReference[Option[() => Unit]](None)
     val build: MongoImportedStoreStart.Reader = (store, endpoint, deployment, bounds) => {
       built.incrementAndGet()
+      during.getAndSet(None).foreach(_())
       new MongoTransfer(store, endpoint, deployment, bounds, MongoTransfer.Seam.none, Vector(new MongoTransferRegistryImport(bounds),
         new MongoTransferArchiveImport(bounds), new MongoTransferWorkImport(bounds), new MongoTransferPublicationImport(bounds),
         new MongoTransferSearchAdmission(bounds).configured(deployment)))
@@ -63,19 +66,33 @@ final class MongoImportedStoreStartTest extends ServerSuite {
     val archive: UUID = UUID.randomUUID()
     val id: FreezeId = FreezeId(UUID.randomUUID())
 
-    /** The whole import, through the product's default composition and the command's runner, to Complete. */
-    def complete(): Complete = {
+    /** The whole import, through the product's default composition and the command's runner, to Complete. The runner is
+      * stopped where the import is Reserved (before its read-back) and where it is Verified (before it retires), so that
+      * a case can look at those standings; the exact run then continues the same import. */
+    def complete(reserved: () => Unit = () => (), verified: () => Unit = () => ()): Complete = {
       val header = trusted.bindings.header(PostgresLifecycle.searchFillSchema._2, archive, id, Instant.EPOCH)
       val admitted = for { namespace <- Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace); user <- trusted.declaration.users if user.enabled }
         yield Record.AdmissionAccount(namespace, user.id): Record
       val basic = MongoTransferRegistryImportFixtures.basic(config)
       val seed = basic.copy(header = header, records = basic.records ++ admitted :+ MongoTransferRegistryImportFixtures.adoption(manifest, ManifestSource.Declared, 1L, F.now))
       val first = new TransferCommandBindings.NativeRequest(trusted, archive, id, None, production)
+      def stopAt(step: StoreMigration.Step): StoreMigration.Notice => IO[Unit] = {
+        case StoreMigration.Notice.At(`step`) => IO.raiseError(TransferFailure(Refusal.Interrupted))
+        case _ => IO.unit
+      }
       run(F.memory(seed, F.Options()).use { pair =>
         MongoTransfer.open(db.endpoint, limits, MongoCommandEndpoint.deployment(first), production).use { importer =>
           importer.targetId.flatMap { target =>
-            new StoreMigration(pair.source, importer, None, archive, FreezeRequest(id, target, Placement.Store), production, IO.pure(false), _ => IO.unit).run.map {
-              case StoreMigration.Result.Finished(done) => done
+            def runner(notice: StoreMigration.Notice => IO[Unit]) =
+              new StoreMigration(pair.source, importer, None, archive, FreezeRequest(id, target, Placement.Store), production, IO.pure(false), notice)
+            for {
+              _ <- runner(stopAt(StoreMigration.Step.Readback)).run.attempt
+              _ <- IO.blocking(reserved())
+              _ <- runner(stopAt(StoreMigration.Step.Retire)).run.attempt
+              _ <- IO.blocking(verified())
+              done <- runner(_ => IO.unit).run
+            } yield done match {
+              case StoreMigration.Result.Finished(complete) => complete
               case other => throw new AssertionError(s"expected Finished, got $other")
             }
           }
@@ -109,6 +126,13 @@ final class MongoImportedStoreStartTest extends ServerSuite {
     val observed = MongoInventory.read(db.endpoint, limits)
     (observed.headRows, observed.objects.map(o => (o.name, o.kind, o.options, o.indexes, o.uuid, db.rows(o.name))).sortBy(_._1))
   }
+  /** What the server says it served since it started (requests, bytes sent, documents returned, index keys and documents examined). */
+  private def serverCost(db: TestDatabase): Vector[Long] = scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri)) { client =>
+    val status = client.getDatabase("admin").runCommand(new org.bson.BsonDocument("serverStatus", new org.bson.BsonInt32(1)), classOf[BsonDocument])
+    def number(path: String*): Long = scala.util.Try(path.dropRight(1).foldLeft(status)((document, name) => document.getDocument(name)).getNumber(path.last).longValue).getOrElse(-1L)
+    Vector(number("network", "numRequests"), number("network", "bytesOut"), number("metrics", "document", "returned"),
+      number("metrics", "queryExecutor", "scanned"), number("metrics", "queryExecutor", "scannedObjects"))
+  }
   private val Writes = List("insert", "update", "delete", "findAndModify", "create", "createIndexes", "drop", "dropIndexes")
   private def written(db: TestDatabase): List[Long] = Writes.map(command => scala.util.Try(db.ran(command)).getOrElse(0L))
 
@@ -138,13 +162,16 @@ final class MongoImportedStoreStartTest extends ServerSuite {
       val done = w.complete()
       val completed = image(db)
       val ran = written(db)
+      val beforeProbe = serverCost(db)
       val probed = probe(db)
+      println(s"  server cost of one probe (same measures): ${serverCost(db).zip(beforeProbe).map(_ - _).mkString(", ")}")
       assertEquals(probed.adoption, w.adopted)
       assertEquals(image(db), completed)
 
       // The import wrote no search content: the namespaces are unbound, no receipt exists, and not every collection of the
       // release's catalogue does. The start says so and writes nothing; the strict reopen of a native store refuses it.
       assertEquals(rules(db), Set.empty[String])
+      val asked = serverCost(db)
       val started = System.nanoTime()
       val seen = use(starting(w, reader, probed)) { ready =>
         assertEquals(ready.completed, done)
@@ -154,6 +181,7 @@ final class MongoImportedStoreStartTest extends ServerSuite {
         (ready.unbound, ready.absent)
       }
       println(f"  start of the never-started import: ${(System.nanoTime() - started) / 1e9}%.3f s (load $load); absent collections: ${seen._2.size}")
+      println(s"  server cost of one start (requests, bytes sent, documents returned, index keys examined, documents examined; the one serverStatus call included): ${serverCost(db).zip(asked).map(_ - _).mkString(", ")}")
       assertEquals(image(db), completed)
       assertEquals(written(db), ran)
       assertEquals(reader.built.get, 1)
@@ -170,6 +198,7 @@ final class MongoImportedStoreStartTest extends ServerSuite {
       val before = head(db)
       db.store().write { unit => unit.admit(1L, 1L); Epochs.secure(unit, 1) }
       assert(head(db) > before)
+      assertNotEquals(written(db), ran, "the counters of write commands see a write")
       val served = image(db)
       use(starting(w, reader, probed))(ready => assertEquals(ready.completed, done))
       assertEquals(image(db), served)
@@ -223,11 +252,15 @@ final class MongoImportedStoreStartTest extends ServerSuite {
       // The ledger is changed after the probe, A to B to A: the old probe is another occurrence, and a new probe's
       // adoption is not the one the import's header names.
       val other = w.manifest.copy(space = w.manifest.space.copy(revision = "planted"))
-      db.store().write { unit =>
+      // The first time it happens while the observation is under way (as the importer is built): the observation's own
+      // second reading sees another ledger.
+      reader.during.set(Some(() => db.store().write { unit =>
         val ledger = new MongoManifestLedger(EmbeddingLedger.namespace).on(unit)
         ledger.adopt(other, ManifestSource.Declared, unit.now)
         ledger.adopt(w.manifest, ManifestSource.Declared, unit.now)
-      }
+      }))
+      assertEquals(intercept[MongoImportedStoreStart.Refused](run(starting(w, reader, probed).use(delivered))).reason, Reason.Moved)
+      assertEquals(reader.during.get, None)
       assertEquals(db.rows(MongoRetrieval.Manifests).size, 3)
       refused(db, Reason.Moved)(run(starting(w, reader, probed).use(delivered)))
       val changed = probe(db)
@@ -298,6 +331,20 @@ final class MongoImportedStoreStartTest extends ServerSuite {
       assertEquals(rules(db).size, 2)
       remove(db, MongoRetrieval.Layouts, rule)
       refused(db, Reason.Registry)(run(starting(w, reader, probed).use(delivered)))
+    } }
+  }
+
+  database.test("an empty database, a reserved import and a verified import are refused by type, and the import that continues is then started") { db =>
+    timed("standings before completion") { worlds(db) { w =>
+      val reader = new Reader
+      // Nothing is made for a database that holds nothing.
+      refused(db, Reason.NotImported)(probe(db))
+      assertEquals(MongoInventory.read(db.endpoint, limits).objects, Vector.empty)
+      val done = w.complete(
+        reserved = () => refused(db, Reason.Standing)(probe(db)),
+        verified = () => refused(db, Reason.Standing)(probe(db)))
+      val found = probe(db)
+      use(starting(w, reader, found))(ready => assertEquals(ready.completed, done))
     } }
   }
 
