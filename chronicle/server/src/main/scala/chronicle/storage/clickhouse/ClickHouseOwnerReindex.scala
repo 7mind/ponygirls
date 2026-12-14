@@ -40,6 +40,9 @@ private[clickhouse] object ClickHouseOwnerReindex {
   // The generation projection carries at most one profile name plus fixed-width facts.
   private val HeadProjectionBytes = Keys.MaxText.toLong * ReadLimits.AnswerShare + 512L
 
+  /** A published generation's selected facts: `facts` are its bound profile, historical run (null where it has none), retired
+    * flag and the two tickets, in the order the selection hash has always taken them. */
+  private final case class Published(revision: Long, lineage: UUID, version: Option[Int], parentless: Boolean, facts: Vector[Json])
   private def uuid(id: UUID): Json = Json.fromString(id.toString)
   private def selectPage[A](prefix: String, size: Int)(read: (String, Int) => Vector[(String, A)]): Iterator[Vector[A]] = {
     Iterator.iterate(read(prefix, size)) { previous =>
@@ -85,23 +88,37 @@ private[clickhouse] object ClickHouseOwnerReindex {
         val revisions = projection(view, Rev, sources.map(source => RevRow.key(source.id, source.head)).toList,
           "JSONExtractString(body, 'binding') AS binding, s1 AS epoch")(row =>
           Stored.id(Rev, row.text("binding")) -> Stored.id(Rev, row.text("epoch")))
+        // A flat generation (the importer writes one) has no version or parent, and perhaps no run. Absence is only the exact text
+        // `null` of the stored body (the run column is empty): any other text that is not a whole number is a broken row.
         val published = projection(view, Gen, sources.flatMap(source => source.published.map(p => GenRow.key(source.id, p.generation))).toList,
           "s1 AS state, s2 AS run, JSONExtractString(body, 'lineage') AS lineage, JSONExtractInt(body, 'revision') AS revision, " +
-          "JSONExtractRaw(body, 'version') AS version, JSONExtractString(body, 'profile') AS profile, " +
+          "JSONExtractRaw(body, 'version') AS version, toUInt8(JSONExtractRaw(body, 'parent') = 'null') AS parentless, " +
+          "JSONExtractString(body, 'profile') AS profile, " +
           "JSONExtractRaw(body, 'retired') AS retired, JSONExtractString(body, 'publishedBy') AS publisher, JSONExtractString(body, 'retiredBy') AS retiree") { row =>
-          val version = row.text("version").toIntOption.getOrElse(Stored.broken(Gen))
+          val version = row.text("version") match { case "null" => None; case text => Some(text.toIntOption.getOrElse(Stored.broken(Gen))) }
           val retired = row.text("retired") match { case "true" => true; case "false" => false; case _ => Stored.broken(Gen) }
+          val parentless = row.whole("parentless") match { case 1L => true; case 0L => false; case _ => Stored.broken(Gen) }
           if (row.text("state") != GenRow.Published) Stored.broken(Gen)
-          (row.whole("revision"), Stored.id(Gen, row.text("lineage")), version, Json.arr(Json.fromString(row.text("profile")),
-            uuid(Stored.id(Gen, row.text("run"))), Json.fromBoolean(retired), Json.fromString(row.text("publisher")), Json.fromString(row.text("retiree"))))
+          val run = Option(row.text("run")).filter(_.nonEmpty).map(text => uuid(Stored.id(Gen, text))).getOrElse(Json.Null)
+          Published(row.whole("revision"), Stored.id(Gen, row.text("lineage")), version, parentless, Vector(Json.fromString(row.text("profile")),
+            run, Json.fromBoolean(retired), Json.fromString(row.text("publisher")), Json.fromString(row.text("retiree"))))
         }
         sources.foreach { source =>
           val (binding, epoch) = revisions.getOrElse(RevRow.key(source.id, source.head), Stored.broken(Rev))
           if (epoch != source.epoch) Stored.broken(Rev)
           val publication = source.published.fold(Json.Null) { pointer =>
-            val (revision, lineage, version, facts) = published.getOrElse(GenRow.key(source.id, pointer.generation), Stored.broken(Gen))
-            if (revision != pointer.revision || lineage != pointer.lineage || version != pointer.version) Stored.broken(Gen)
-            facts
+            val stored = published.getOrElse(GenRow.key(source.id, pointer.generation), Stored.broken(Gen))
+            if (stored.revision != pointer.revision) Stored.broken(Gen)
+            pointer match {
+              // The facts of a lineage selection are as they were: a bound historical run is the same text.
+              case PublishedGeneration.Lineage(_, _, lineage, version) =>
+                if (stored.lineage != lineage || !stored.version.contains(version)) Stored.broken(Gen)
+                Json.arr(stored.facts*)
+              // A flat is the generation's own batch namespace without version or parent, as StoredGeneration.flat holds.
+              case PublishedGeneration.Flat(generation, _) =>
+                if (stored.lineage != generation || stored.version.nonEmpty || !stored.parentless) Stored.broken(Gen)
+                Json.arr((Json.fromString("flat") +: stored.facts)*)
+            }
           }
           bind(Json.arr(Json.fromString("head"), uuid(source.id), Json.fromString(SrcRow.row(source).body), uuid(binding), publication))
           onHead(source)
