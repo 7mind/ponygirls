@@ -273,10 +273,15 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
       })
       val used = run(read(first).attempt)
       val unrelated = run(read(spec(raw, FreezeId(archive()), "cancel")).attempt)
-      val notChecked = run(read(spec(raw, id, "cancel")).attempt)
-      assert(notChecked.swap.exists { case e: TransferFailure => e.code == Refusal.NotReady; case _ => false })
       assert(used.swap.exists { case e: TransferFailure => e.code == Refusal.SourceChanged; case _ => false })
       assert(unrelated.swap.exists { case e: TransferFailure => e.code == Refusal.WrongReservation; case _ => false })
+      // A closed row alone certifies nothing: the evidence it holds is bound to this archive, this request and the
+      // configured target before any native store is opened, and D alone compares it with the target's negative.
+      val replay = run(read(spec(raw, id, "cancel")))
+      assertEquals(replay.observed, SourceStanding.Active(archiveId): SourceStanding)
+      assertEquals(replay.closed.map(_.request), Some(req))
+      val replaced = put(raw, "mongodb", put(mongo, "database", Json.fromString("replacement")))
+      refusal(Refusal.TargetChanged)(read(spec(replaced, id, "cancel")))
     } }
   }
 

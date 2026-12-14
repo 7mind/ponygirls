@@ -1,8 +1,7 @@
 package chronicle
 
 import cats.effect.{IO, Resource}
-import chronicle.storage.clickhouse.{ClickHouseCommandEndpoint, ClickHouseTransfer}
-import chronicle.storage.mongodb.MongoCommandEndpoint
+import chronicle.storage.clickhouse.ClickHouseTransfer
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
@@ -17,7 +16,10 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
 
-/** Checked observations only. This resource cannot freeze, reserve, run a transfer, or start a service. */
+/** The checked offline bindings of `migrate-store`. `source` is an observation only. `executing` adds the
+  * capabilities a run needs, and nothing else: the one exporter over the checked fence (the only way to retire the
+  * source), limited by the invocation's mode at each step, and the one live importer that a release's opener made the
+  * observation with. This object cannot start a service. */
 private[chronicle] object TransferCommandBindings {
   import TransferCommandConfig.{Invalid, Mode, Spec, Target}
 
@@ -32,9 +34,21 @@ private[chronicle] object TransferCommandBindings {
   final class NativeRequest(val authority: Authority, val archive: UUID, val freeze: FreezeId,
     val frozen: Option[Frozen], val bounds: Bounds)
   final class ObservedTarget(val identity: TargetId, val standing: TargetStanding)
+  /** What a native store hands the command: its observation, and the live importer that made it. */
+  final class Native(val observed: ObservedTarget, val importer: StoreImport)
+  trait Opener { def open(target: Target, request: NativeRequest): Resource[IO, Native] }
+  /** The released openers of the native stores. A store without one is not released: no request for it is carried
+    * out, and none is frozen to find out. There is no switch of the operator that fills a gap. */
+  final case class Release(mongo: Option[Opener], clickhouse: Option[Opener]) {
+    def opener(target: Target): Option[Opener] = target match {
+      case _: Target.Mongo => mongo
+      case _: Target.ClickHouse => clickhouse
+    }
+  }
 
   final class Source private[TransferCommandBindings] (val archive: UUID, val observed: SourceStanding,
-    val authority: Authority, private val fence: PostgresTransferFence, private[TransferCommandBindings] val recheckActiveRun: IO[Unit]) {
+    val authority: Authority, private val fence: PostgresTransferFence, private[TransferCommandBindings] val recheckActiveRun: IO[Unit],
+    val closed: Option[Frozen] = None) {
     /** D must call this after the freeze and before trusting observations used to open the resources. The
       * comparison and the reads are under the fence's checked frozen read, not under a pre-freeze snapshot. */
     def recheckFrozen(frozen: Frozen, request: FreezeRequest): IO[Unit] = IO {
@@ -45,28 +59,75 @@ private[chronicle] object TransferCommandBindings {
       verifyStored(session.connection, session.table, authority)
     })
 
-    private[chronicle] def reader(scratch: Path, bounds: Bounds, request: FreezeRequest): StoreExport = {
-      val source = new PostgresTransferExport(fence, scratch, authority.declaration.profiles,
-        authority.defaultIndexing.enabled, bounds, bounds, None)
-      new StoreExport {
-        def exporting[A](requested: Bounds)(work: ExportView => IO[A]): IO[A] = source.exporting(requested) { view =>
-          IO {
-            view.witness match {
-              case ExportWitness.Source(frozen) =>
-                check(frozen.request == request, Refusal.WrongReservation)
-                requireHeader(frozen.header, archive, request.id, authority.bindings)
-              case _ => throw TransferFailure(Refusal.SourceChanged)
-            }
-          }.flatMap(_ => work(view))
-        }
+    private def exporter(scratch: Path, bounds: Bounds): PostgresTransferExport = new PostgresTransferExport(fence, scratch,
+      authority.declaration.profiles, authority.defaultIndexing.enabled, bounds, bounds, None)
+    private def restricted(source: StoreExport, request: FreezeRequest): StoreExport = new StoreExport {
+      def exporting[A](requested: Bounds)(work: ExportView => IO[A]): IO[A] = source.exporting(requested) { view =>
+        IO {
+          view.witness match {
+            case ExportWitness.Source(frozen) =>
+              check(frozen.request == request, Refusal.WrongReservation)
+              requireHeader(frozen.header, archive, request.id, authority.bindings)
+            case _ => throw TransferFailure(Refusal.SourceChanged)
+          }
+        }.flatMap(_ => work(view))
+      }
+    }
+
+    private[chronicle] def reader(scratch: Path, bounds: Bounds, request: FreezeRequest): StoreExport =
+      restricted(exporter(scratch, bounds), request)
+
+    /** The run's one source: a single exporter over the checked fence, scratch, authoritative profile catalogue and
+      * default, and no root. Retirement is only that exporter's (it re-derives the seal itself); the raw fence's
+      * `retire` is never lent. Each step the mode forbids is refused here, at execution, whatever the standings the
+      * runner reads. */
+    private[chronicle] def retirement(scratch: Path, bounds: Bounds, request: FreezeRequest, mode: Mode): StoreRetirement = {
+      val base = exporter(scratch, bounds)
+      val view = restricted(base, request)
+      def refuse[A](code: Refusal): IO[A] = IO.raiseError(TransferFailure(code))
+      def mine(frozen: Frozen): Boolean = frozen.request == request
+      new StoreRetirement {
+        def exporting[A](requested: Bounds)(work: ExportView => IO[A]): IO[A] = view.exporting(requested)(work)
+        def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] =
+          if (id == request.id) base.terminalEvidence(id) else refuse(Refusal.WrongReservation)
+        def finishPreparation(decision: TransferTerminal): IO[Unit] =
+          if (mine(decision.frozen)) base.finishPreparation(decision) else refuse(Refusal.WrongReservation)
+        def standing: IO[SourceStanding] = base.standing
+        // A fresh run alone starts a freeze, once and for exactly this request; the state it leaves is checked at once.
+        def freeze(asked: FreezeRequest): IO[Frozen] =
+          if (mode == Mode.Run && asked == request) base.freeze(asked).flatTap(recheckFrozen(_, request))
+          else refuse(Refusal.SourceChanged)
+        def beginCancel(id: FreezeId): IO[Cancelling] =
+          if (mode == Mode.Cancel && id == request.id) base.beginCancel(id) else refuse(Refusal.SourceChanged)
+        def thaw(cancelling: Cancelling, disabled: Disabled, root: Option[RootReclaim]): IO[SourceStanding] =
+          if (mode == Mode.Cancel && mine(cancelling.frozen) && disabled.id == request.id && disabled.target == request.successor)
+            base.thaw(cancelling, disabled, root)
+          else refuse(Refusal.SourceChanged)
+        // A cancellation never retires, and never undoes a retirement.
+        def retire(reservation: Reservation, verified: Verified): IO[Retirement] =
+          if (mode != Mode.Cancel && mine(reservation.frozen)) base.retire(reservation, verified) else refuse(Refusal.WrongRetirement)
       }
     }
   }
-  final class Opened private[TransferCommandBindings] (val source: Source, val target: ObservedTarget,
-    val request: FreezeRequest, val scratch: Path, val mode: Mode, val sourceReader: StoreExport) {
-    def recheckFrozen(frozen: Frozen): IO[Unit] = source.recheckFrozen(frozen, request)
+  /** A cancellation takes no part in importing: its target answers standings, the negative decision and Disable only. */
+  private final class CancelOnly(base: StoreImport) extends StoreImport {
+    private def refuse[A]: IO[A] = IO.raiseError(TransferFailure(Refusal.NotImporting))
+    def standing(freeze: Option[FreezeId]): IO[TargetStanding] = base.standing(freeze)
+    def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
+    def disable(cancelling: Cancelling): IO[Disabled] = base.disable(cancelling)
+    def journal(reservation: Reservation): IO[Progress] = base.journal(reservation)
+    def committed(reservation: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = base.committed(reservation, sequence)
+    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = refuse
+    def preflight(reservation: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] = refuse
+    def reserve(admission: Admission): IO[TargetStanding] = refuse
+    def commit(unit: ImportUnit): IO[JournalEntry] = refuse
+    def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] = refuse
+    def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] = refuse
+    def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] = refuse
   }
-
+  /** What `executing` delivers: the two ports a `StoreMigration` takes, the request they are bound to and the bounds. */
+  final class Execution private[TransferCommandBindings] (val archive: UUID, val request: FreezeRequest, val mode: Mode,
+    val source: StoreRetirement, val target: StoreImport, val bounds: Bounds)
   private val LayoutStates = Set("42P01", "42703", "42804", "3F000")
   private val Layout = PostgresLifecycle.searchFillSchema._2
   private def check(ok: Boolean, code: Refusal): Unit = if (!ok) throw TransferFailure(code)
@@ -131,24 +192,30 @@ private[chronicle] object TransferCommandBindings {
     new ObservedTarget(observed, standing)
   }
 
-  def resource(spec: Spec): Resource[IO, Opened] = (for {
-    scratch <- Resource.eval(IO.blocking(checkedScratch(spec.scratch)))
+  /** Everything a run needs, in the order that keeps a refusal before any change: the checked source (read-only), then
+    * the release's decision for this target (no opener, no request is carried out, and nothing is frozen or opened to
+    * find that out), then the scratch directory, then the live native importer, then the pair of standings.
+    * `checkScratch` is the production check of the scratch path; only a test replaces it. */
+  def executing(spec: Spec, release: Release, bounds: Bounds = Bounds.Production,
+    checkScratch: Path => Path = checkedScratch): Resource[IO, Execution] = (for {
     from <- source(spec)
-    frozen = frozenOf(from.observed)
-    native = new NativeRequest(from.authority, from.archive, spec.invocation.id, frozen, Bounds.Production)
-    to <- spec.target match {
-      case Target.Mongo(endpoint, wait) => MongoCommandEndpoint.inspect(endpoint, wait, native)
-      case Target.ClickHouse(endpoint, wait) => ClickHouseCommandEndpoint.inspect(
-        new ClickHouseCommandEndpoint.Request(endpoint, wait, native, from.authority.defaultIndexing))
-    }
-    _ <- Resource.eval(IO(checkPair(spec.invocation.mode, from.observed, to.standing)))
+    opener <- Resource.eval(IO(release.opener(spec.target).getOrElse(throw TransferFailure(Refusal.NotReady))))
+    scratch <- Resource.eval(IO.blocking(checkScratch(spec.scratch)))
+    frozen = frozenOf(from.observed).orElse(from.closed)
+    native = new NativeRequest(from.authority, from.archive, spec.invocation.id, frozen, bounds)
+    to <- opener.open(spec.target, native)
+    _ <- Resource.eval(IO(checkPair(spec.invocation.mode, from.observed, to.observed.standing, from.closed)))
     _ <- Resource.eval(IO.whenA(spec.invocation.mode == Mode.Run)(from.recheckActiveRun))
-    request = FreezeRequest(spec.invocation.id, to.identity, Placement.Store)
-  } yield new Opened(from, to, request, scratch, spec.invocation.mode, from.reader(scratch, native.bounds, request)))
-    .handleErrorWith(error => Resource.eval(sanitized(IO.raiseError[Opened](error))))
+    request = FreezeRequest(spec.invocation.id, to.observed.identity, Placement.Store)
+    mode = spec.invocation.mode
+  } yield new Execution(from.archive, request, mode, from.retirement(scratch, native.bounds, request, mode),
+    if (mode == Mode.Cancel) new CancelOnly(to.importer) else to.importer, native.bounds))
+    .handleErrorWith(error => Resource.eval(sanitized(IO.raiseError[Execution](error))))
 
-  private def checkPair(mode: Mode, source: SourceStanding, target: TargetStanding): Unit = (mode, source, target) match {
+  private def checkPair(mode: Mode, source: SourceStanding, target: TargetStanding, closed: Option[Frozen]): Unit = (mode, source, target) match {
     case (Mode.Run, _: SourceStanding.Active, _: TargetStanding.Empty) => ()
+    // A closed cancellation already bound to this archive, request and target, and its negative at the target.
+    case (Mode.Cancel, _: SourceStanding.Active, _: TargetStanding.Disabled) if closed.nonEmpty => ()
     case (Mode.Resume, _: SourceStanding.Frozen, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified) => ()
     case (Mode.Cancel, _: SourceStanding.Frozen, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified) => ()
     case (Mode.Cancel, _: SourceStanding.Cancelling, _: TargetStanding.Empty | _: TargetStanding.Reserved | _: TargetStanding.Verified | _: TargetStanding.Disabled) => ()
@@ -192,16 +259,13 @@ private[chronicle] object TransferCommandBindings {
       verifyStored(c, table, trusted)
     })))
     _ <- Resource.eval(sanitized(fence.standing.flatMap(s => IO(check(s == standing, Refusal.SourceChanged)))))
+    closed <- Resource.eval(sanitized(standing match {
+      case _: SourceStanding.Active if spec.invocation.mode == Mode.Cancel => closedCancellation(fence, spec, trusted)
+      case _ => IO.pure(None)
+    }))
     _ <- Resource.eval(IO {
       val frozen = frozenOf(standing)
-      frozen.foreach { f =>
-        requireHeader(f.header, spec.sourceArchive, spec.invocation.id, trusted.bindings)
-        val backend = spec.target match {
-          case Target.Mongo(endpoint, _) => Backend.MongoDB -> endpoint.database
-          case Target.ClickHouse(endpoint, _) => Backend.ClickHouse -> endpoint.database
-        }
-        check((f.request.successor.backend, f.request.successor.database) == backend, Refusal.TargetChanged)
-      }
+      frozen.foreach(bound(_, spec, trusted))
       spec.invocation.mode match {
         case Mode.Run => check(standing == SourceStanding.Active(spec.sourceArchive), Refusal.SourceChanged)
         case Mode.Resume => check(frozen.nonEmpty, Refusal.SourceChanged)
@@ -211,12 +275,36 @@ private[chronicle] object TransferCommandBindings {
     recheck = sanitized(IO.blocking(db.transaction { c =>
       checkActiveHistory(c, checkedSession(c, spec.sourceArchive), spec.invocation)
     }))
-    from = new Source(spec.sourceArchive, standing, trusted, fence, recheck)
+    from = new Source(spec.sourceArchive, standing, trusted, fence, recheck, closed)
     _ <- Resource.eval(standing match {
       case SourceStanding.Frozen(f) => from.recheckFrozen(f, f.request)
       case _ => IO.unit
     })
   } yield from)
+
+  // The backend and database a freeze names are the configured ones; a replacement is a different TargetId.
+  private def bound(f: Frozen, spec: Spec, trusted: Authority): Unit = {
+    requireHeader(f.header, spec.sourceArchive, spec.invocation.id, trusted.bindings)
+    val backend = spec.target match {
+      case Target.Mongo(endpoint, _) => Backend.MongoDB -> endpoint.database
+      case Target.ClickHouse(endpoint, _) => Backend.ClickHouse -> endpoint.database
+    }
+    check((f.request.successor.backend, f.request.successor.database) == backend, Refusal.TargetChanged)
+  }
+
+  /** An Active source with a closed row for this ID: the row's own evidence (what the fence stored when it thawed)
+    * must name this archive, this request ID and the configured target before any native store is opened, so that a
+    * replacement database is never opened for it. It returns the frozen request the closed cancellation carried. */
+  private def closedCancellation(fence: PostgresTransferFence, spec: Spec, trusted: Authority): IO[Option[Frozen]] =
+    fence.terminalEvidence(spec.invocation.id).flatMap(evidence => IO {
+      check(evidence.standing == SourceStanding.Active(spec.sourceArchive), Refusal.SourceChanged)
+      val saved = evidence.cancellation.getOrElse(throw TransferFailure(Refusal.WrongReservation))
+      val frozen = saved.negative.cancelling.frozen
+      check(frozen.request.id == spec.invocation.id && saved.negative.disabled.id == spec.invocation.id &&
+        saved.negative.disabled.target == frozen.request.successor, Refusal.WrongReservation)
+      bound(frozen, spec, trusted)
+      Some(frozen)
+    })
 
   private def bootstrap(spec: Spec): IO[AdoptedManifest] = Resource.fromAutoCloseable(IO.interruptibleMany(
     DatabaseWait.connection(spec.source.jdbcConfig, spec.source.databaseStartWait, _ => ()))).use { c => IO.blocking {
@@ -259,9 +347,9 @@ private[chronicle] object TransferCommandBindings {
     val closed = Sql.one(c, s"SELECT 1 FROM ONLY $past WHERE freeze_id=?", invocation.id.value)(_ => true).nonEmpty
     invocation.mode match {
       case Mode.Run => check(!closed, Refusal.SourceChanged)
-      // A receipt's existence consumes the ID, but cannot prove it matches the native Disabled receipt.
-      // D owns that comparison using the fence's private cancellation codec and the terminal witness.
-      case Mode.Cancel => throw TransferFailure(if (closed) Refusal.NotReady else Refusal.WrongReservation)
+      // A closed row consumes the ID but certifies nothing. `closedCancellation` binds the row's own evidence to
+      // this archive, request and target, and D's `cancelled` alone compares it with the target's negative.
+      case Mode.Cancel => check(closed, Refusal.WrongReservation)
       case Mode.Resume => throw TransferFailure(Refusal.SourceChanged)
     }
   }
