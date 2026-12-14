@@ -52,8 +52,11 @@ private[clickhouse] final class ClickHousePiecesPreparation(storage: ClickHouseS
         val (found, rows, _) = standing(view)
         val (_, held) = Publication.owned(found, rows.head, staged.generation)
         // The same generation under another row is a writer that rewrote the stage this preparation read:
-        // answered as the race it is, not as a publication that is merely not prepared.
-        if (!SGenRow.same(held, staged))
+        // answered as the race it is, not as a publication that is merely not prepared. Only where this claim could still
+        // switch to the generation: a newer published revision, or a replaced parent, is for the switch to answer.
+        val published = found.source.flatMap(_.published)
+        val switchable = !published.exists(_.revision > claim.revision) && staged.parent.forall(parent => published.map(_.generation).contains(parent))
+        if (switchable && !SGenRow.same(held, staged))
           throw StorageFailure(StorageFailureClass.ConflictWithWriter, None, new PiecesSwitch.Raced("the staged generation was rewritten during preparation"))
       }
     }
