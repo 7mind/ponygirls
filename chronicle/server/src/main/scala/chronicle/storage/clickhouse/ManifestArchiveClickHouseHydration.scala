@@ -44,7 +44,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   private val journal = ClickHousePiecesJournal.read(native)
   private lazy val restored = new ClickHouseRestoredPublicationRead(native, remaining)
   private final case class Publication(source: StoredSource, gen: StoredGeneration, life: Incarnation, pin: ManifestPin, retired: Boolean,
-      restore: Option[HeldRestoreJournal.Receipt]) {
+      restore: Option[ClickHouseRestoredPublicationRead.Installed]) {
     def content: ContentView = ContentView(gen.revision, Some(gen.id))
   }
   private final case class Located(bound: Bound, slot: ClickHouseManifestPayload.Slot)
@@ -56,17 +56,31 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   private val revisions = scala.collection.mutable.LinkedHashMap.empty[RevisionKey, String]
   private val slots = scala.collection.mutable.LinkedHashMap.empty[UUID, Vector[Address]]
 
+  private final class Contributors(facts: Facts) {
+    // Fields admit and validate the fact set before confirm. Do not construct this directory on the ordinary path.
+    lazy val byPublication: Map[(String, String, Option[String]), Vector[(Int, String)]] =
+      (facts.words.iterator.collect {
+        case w if w.corpus == ValueCorpus.Publications => (w.source, w.version, w.publication) -> (w.hit.ordinal, w.hit.chunkId)
+      } ++ facts.candidates.iterator.map { c =>
+        val r = c.ref
+        (r.source, r.version, r.publication) -> (r.ordinal, r.chunkId)
+      }).toVector.groupMap(_._1)(_._2)
+  }
+  private var contributors = Option.empty[Contributors]
+
   // Fields supply all eligible confirmations before their mixed statement and all addresses of a
   // returned row before binding that row. Nothing escapes if even a deferred revision proof fails.
-  def proving[A](select: => A): A = {
+  def proving[A](facts: Facts)(select: => A): A = {
     check()
     require(!collecting)
     collecting = true
+    contributors = Some(new Contributors(facts))
     try { val result = select; proveRevisions(); result }
     finally {
       revisions.keysIterator.foreach(key => installed.remove(key.source))
       revisions.clear()
       slots.clear()
+      contributors = None
       collecting = false
     }
   }
@@ -98,9 +112,18 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     address
   }
 
-  /** Confirmation for identities that enter the mixed statement, even before seek. The journal prefix
-    * is (session, generation); generation, lineage-version and revision keys are exact. */
-  def confirm(id: UUID, version: String, publication: Option[String]): Unit = { selected(id, version, publication); () }
+  /** Fields confirm only eligible identities, before issuing the mixed statement. For restores this
+    * includes the locators of negated and off-page contributors, not just those the page materializes.
+    * Keep their scalar proofs on this borrow so that delivery does not repeat the witnesses. */
+  def confirm(id: UUID, version: String, publication: Option[String]): Unit = {
+    val at = selected(id, version, publication)
+    if (at.restore.nonEmpty) {
+      val observed = contributors.flatMap(_.byPublication.get((id.toString, version, publication))).getOrElse(mismatch()).distinct
+      requireProof(observed.map(_._1).distinct.size == observed.size && observed.map(_._2).distinct.size == observed.size)
+      val addresses = observed.map((slot, chunk) => Address(ValueCorpus.Publications, id, version, publication, at.life, slot, chunk))
+      proveLocations(at, addresses.filterNot(locations.contains))
+    }
+  }
   private def selected(id: UUID, version: String, publication: Option[String]): Publication = {
     check()
     val at = installed.getOrElseUpdate(id, {
@@ -140,8 +163,8 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
           else requireProof(ClickHouseManifestPayload.revision(work, id, g.revision).binding == digest)
           Publication(s, g, life, pin, retired, None)
         case None =>
-          val receipt = restored.authenticate(s, g, life, head, n => ClickHouseManifestPayload.revision(work, id, n))
-          Publication(s, g, life, pin, retired = false, restore = Some(receipt))
+          val installation = restored.authenticate(s, g, life, head, n => ClickHouseManifestPayload.revision(work, id, n))
+          Publication(s, g, life, pin, retired = false, restore = Some(installation))
       }
     })
     requireProof(at.pin.version == version && publication.contains(at.pin.id))
@@ -172,18 +195,24 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   private def locate(a: Address): Located = locations.get(a).getOrElse {
     val at = selected(a.session, a.version, a.publication)
     proveRevisions()
-    val g = at.gen
     val requested = (slots.remove(a.session).getOrElse(Vector.empty) :+ a).distinct
+    proveLocations(at, requested)
+    locations(a)
+  }
+  private def proveLocations(at: Publication, requested: Vector[Address]): Unit = {
+    val g = at.gen
     requested.foreach { address =>
       requireProof(address.version == at.pin.version && address.publication.contains(at.pin.id) &&
         address.incarnation == at.life && address.slot >= 0 && address.slot < g.pieces)
     }
     requested.grouped(SnapshotTable.MaxPrefixes).foreach { batch =>
-      val refs = batch.map(address => ManifestSearch.Ref(a.session, at.content, uuid(address.id), address.slot, 0.0))
+      val refs = batch.map(address => ManifestSearch.Ref(g.source, at.content, uuid(address.id), address.slot, 0.0))
       val measured = if (refs.size == 1) Map(refs.head.slot -> ClickHouseManifestPayload.slot(native, work, at.source, g, refs.head))
         else ClickHouseManifestPayload.slots(native, work, at.source, g, refs)
-      val tied = ClickHouseManifestPayload.ties(work, at.source, g, measured)
-      at.restore.foreach(receipt => restored.ties(receipt, refs.map(ref => ref -> tied(ref.slot))))
+      val tied = at.restore match {
+        case None => ClickHouseManifestPayload.ties(work, at.source, g, measured)
+        case Some(installation) => restored.ties(installation, refs, measured)
+      }
       batch.zip(refs).foreach { (address, ref) =>
         val slot = measured(ref.slot)
         val observed = Address(ValueCorpus.Publications, g.source, at.pin.version, Some(at.pin.id), at.life, slot.ordinal, ref.chunk.toString)
@@ -191,7 +220,6 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
         locations(address) = Located(bound, slot)
       }
     }
-    locations(a)
   }
   def bind(a: Address): Bound = {
     check()

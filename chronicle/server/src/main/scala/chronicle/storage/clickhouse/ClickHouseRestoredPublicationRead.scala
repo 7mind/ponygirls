@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.*
 import java.util.UUID
-import ponygirls.clickhouse.{ReadView, Record, Row, SnapshotQuery}
+import ponygirls.clickhouse.{Found, KeyRange, ReadView, Record, Row, SnapshotQuery}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import scala.concurrent.duration.FiniteDuration
@@ -12,6 +12,8 @@ import scala.concurrent.duration.FiniteDuration
 private[clickhouse] object ClickHouseRestoredPublicationRead {
   import ManifestSearch.mismatch
   import PiecesPreparationJournal.{Attempt, Key, Receipt, State}
+
+  final case class Installed(receipt: HeldRestoreJournal.Receipt, runs: Vector[PieceRun])
 
   /** A lower live incarnation proves the ordinary installation has ended only for a coherent old
     * receipt. A competing receipt still has to pass the ordinary path, never the restore path. */
@@ -34,24 +36,27 @@ private[clickhouse] object ClickHouseRestoredPublicationRead {
 }
 
 private[clickhouse] final class ClickHouseRestoredPublicationRead(view: ReadView, within: () => Option[FiniteDuration]) {
-  import ChronicleKinds.{Profile, Space}
+  import ChronicleKinds.{Profile, Pub, Space}
+  import ClickHouseRestoredPublicationRead.Installed
   import ClickHouseManifestPayload.{bounded, evidence, requireProof, Revision, Slot, Work}
   import ManifestSearch.mismatch
 
   // Native exact points have no statement override. Check the caller's allowance around each point,
   // including the individual points of stageStatus. A dispatched point can wait out the engine's
   // transport deadline; a select can also have the engine's following floor check in flight.
+  private def point[A](read: => A): A = {
+    val left = within()
+    val start = System.nanoTime()
+    val result = bounded(evidence(read))
+    within()
+    if (left.exists(_.toNanos <= System.nanoTime() - start))
+      throw StorageFailure(StorageFailureClass.DeadlineExceeded, None, DomainError("deadline", "restore witness deadline exceeded"))
+    result
+  }
   private val native = new ReadView {
-    export view.{get as _, select as _, *}
-    def get(kind: String, key: String): Option[Row] = {
-      val left = within()
-      val start = System.nanoTime()
-      val result = bounded(evidence(view.get(kind, key)))
-      within()
-      if (left.exists(_.toNanos <= System.nanoTime() - start))
-        throw StorageFailure(StorageFailureClass.DeadlineExceeded, None, DomainError("deadline", "restore witness deadline exceeded"))
-      result
-    }
+    export view.{get as _, getAll as _, select as _, *}
+    def get(kind: String, key: String): Option[Row] = point(view.get(kind, key))
+    def getAll(keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found = point(view.getAll(keys, ranges))
     def select[A](q: SnapshotQuery)(decode: Record => A): Vector[A] = {
       val left = within().fold(q.within)(n => Some(q.within.fold(n)(_.min(n))))
       val result = bounded(view.select(q.copy(within = left))(decode))
@@ -74,9 +79,9 @@ private[clickhouse] final class ClickHouseRestoredPublicationRead(view: ReadView
 
   /** Reuse the independently selected source, generation and (for MCP) projected revision. All
     * additional native facts are exact keys: birth and published Rev, LVer, retirement, Profile,
-    * Space, current restore row and (session, life, version) anchor. */
+    * Space, Pub, current restore row and (session, life, version) anchor. */
   def authenticate(source: StoredSource, g: StoredGeneration, life: Incarnation, head: ManifestHead,
-      revision: Int => Revision): HeldRestoreJournal.Receipt = proof {
+      revision: Int => Revision): Installed = proof {
     val journal = ClickHouseHeldRestoreJournal.read(native, source.id)
     val row = journal.current.getOrElse(mismatch())
     val receipt = row.receipt.getOrElse(mismatch())
@@ -86,7 +91,14 @@ private[clickhouse] final class ClickHouseRestoredPublicationRead(view: ReadView
     ClickHouseManifestPayload.lineage(native, g)
     val birth = ManifestArchiveClickHouseHydration.uuid(revision(1).binding)
     val published = if (g.revision == 1) birth else ManifestArchiveClickHouseHydration.uuid(revision(g.revision).binding)
-    val registered = native.get(Profile.name, Profile.key(g.profile)).map(ProfileRow.checked).getOrElse(mismatch())
+    // The rank directory travels with the existing profile witness, in one two-key read.
+    // No extra per-hit statement takes space from the page's body reservation.
+    val facts = native.getAll(Vector(Profile.name -> Profile.key(g.profile), Pub.name -> PubRow.key(source.owner, source.id)), Vector.empty).rows
+    val registered = facts(0).map(ProfileRow.checked).getOrElse(mismatch())
+    val rank = facts(1).map(PubRow.value).getOrElse(mismatch())
+    requireProof(rank.owner == source.owner && rank.source == source.id && rank.generation == g.id && rank.profile == g.profile &&
+      rank.revision == g.revision && rank.lineage == g.lineage && g.version.forall(_ == rank.version) &&
+      rank.runs.forall(r => r.lo >= 0L && r.lo < r.hi))
     val space = native.get(Space.name, Space.key(registered.space)).map(SpaceRow.checked).getOrElse(mismatch())
     requireProof(registered.profile == g.profile && registered.space == space.id)
     val profile = HeldPiecesWork.profile(g.profile, space.id, space.json, registered.policy, registered.descriptor)
@@ -96,21 +108,33 @@ private[clickhouse] final class ClickHouseRestoredPublicationRead(view: ReadView
       def current = Some(row)
       def anchor(l: Incarnation, version: String) = journal.anchor(l, version)
     }, index)
-    receipt
+    Installed(receipt, rank.runs)
   }
 
-  def slot(work: Work, source: StoredSource, generation: StoredGeneration, ref: ManifestSearch.Ref,
-      receipt: HeldRestoreJournal.Receipt): Slot = {
+  def slot(work: Work, source: StoredSource, generation: StoredGeneration, ref: ManifestSearch.Ref, installed: Installed): Slot = {
     val measured = ClickHouseManifestPayload.slot(native, work, source, generation, ref)
-    val tie = ClickHouseManifestPayload.ties(work, source, generation, Map(ref.slot -> measured))(ref.slot)
-    ties(receipt, Vector(ref -> tie))
+    val _ = ties(installed, Vector(ref), Map(ref.slot -> measured))
     measured
+  }
+
+  def ties(installed: Installed, refs: Vector[ManifestSearch.Ref], slots: Map[Int, Slot]): Map[Int, Option[Int]] = {
+    val wanted = refs.map { ref =>
+      val batch = slots.getOrElse(ref.slot, mismatch()).batch
+      val tie = installed.runs.iterator.filter(r => r.lo <= ref.slot && r.hi > ref.slot).take(2).toVector match {
+        case Vector(run) if run.stage == batch.stage && run.vectors == batch.second => Some(ref.slot)
+        case Vector() => None
+        case _ => mismatch()
+      }
+      ref -> tie
+    }
+    proveTies(installed.receipt, wanted)
+    wanted.iterator.map((ref, tie) => ref.slot -> tie).toMap
   }
 
   /** An independently measured native run gives the historical tie. Compare it with the installed
     * slot, not the hit rank: a present Legacy(None) is a real tie, not a missing row. The range seek
     * scans the installed stage's key prefix; the keyed payload is the already held vector, not a body. */
-  def ties(receipt: HeldRestoreJournal.Receipt, wanted: Vector[(ManifestSearch.Ref, Option[Int])]): Unit = proof {
+  private def proveTies(receipt: HeldRestoreJournal.Receipt, wanted: Vector[(ManifestSearch.Ref, Option[Int])]): Unit = proof {
     val b = receipt.binding
     val token = receipt.token.stage
     val expect = HeldPublication(token.namespace, token.source, receipt.life, receipt.head.pin, Set(b.source.owner),

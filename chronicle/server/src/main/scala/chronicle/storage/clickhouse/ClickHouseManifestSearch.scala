@@ -135,10 +135,10 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
           requireProof(status.installed.contains(pin) && status.verification.contains(SealProgress(gen.pieces, true)) && status.appended == expected)
           ClickHouseManifestPayload.lineage(view, gen)
         case None =>
-          val receipt = restored.authenticate(source, gen, life, head,
+          val installation = restored.authenticate(source, gen, life, head,
             n => if (n == gen.revision) revision else ClickHouseManifestPayload.revision(work, session, n))
           // Bind the physical locator before the neutral reader admits any hit references or payload.
-          slots(ref) = restored.slot(work, source, gen, ref, receipt)
+          slots(ref) = restored.slot(work, source, gen, ref, installation)
       }
       selected(ref) = Selected(source, gen, revision)
       ref

@@ -65,7 +65,7 @@ private[clickhouse] object ManifestArchiveClickHouseJoined {
   }
 }
 
-/** Dark assembly. All Archive operations materialize against one borrowed ordinary-publication snapshot. */
+/** Dark assembly. All Archive operations materialize against one borrowed publication snapshot. */
 private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHouseStorage, units: ClickHouseSearchUnits,
     deployed: IndexProfile, settings: SearchDoor.SharedIndex, clock: Clock, ticker: () => Long,
     dispatch: ManifestArchiveClickHouseJoined.Rank, observer: ManifestArchiveClickHouseJoined.Observer) extends Joined {
@@ -128,8 +128,8 @@ private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHo
             private val fieldsOps = new Fields {
               def browse() = allowance.checked(nativeFields.browse())
               def qualifyingIds(expression: ArchiveExpression) = allowance.checked(nativeFields.qualifyingIds(expression))
-              def finishList(facts: Facts) = allowance.checked(nativeHydration.proving(nativeFields.finishList(facts)))
-              def finishClauses(facts: Facts) = allowance.checked(nativeHydration.proving(nativeFields.finishClauses(facts)))
+              def finishList(facts: Facts) = allowance.checked(nativeHydration.proving(facts)(nativeFields.finishList(facts)))
+              def finishClauses(facts: Facts) = allowance.checked(nativeHydration.proving(facts)(nativeFields.finishClauses(facts)))
             }
             private val hydrationOps = new Hydration {
               def bind(address: Address) = allowance.checked(nativeHydration.bind(address))
