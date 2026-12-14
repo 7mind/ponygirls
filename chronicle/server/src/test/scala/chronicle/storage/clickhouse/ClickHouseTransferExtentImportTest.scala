@@ -25,7 +25,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
       val writer = UUID.randomUUID()
       val token = WriterToken(OwnerIdentity(id, OwnerScope.Writer, writer), WriterGeneration(writer), chronicle.storage.files.Shard(0))
       val p = disk.withStaging(token)(disk.put(token, BoundedBlocks(part.size.toLong, None, Iterator(part.toArray))))
-      val extent = Record.FileExtent(file, at, p.id, 0L, p.length, hash(part), disk.binding)
+      val extent = new Record.FileExtent(file, at, p.id, 0L, p.length, hash(part), disk.binding)
       at += p.length
       extent
     }
@@ -43,10 +43,10 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         val raw = parts.flatten
         val rev = RevisionId(id, 1)
         val request = Fixtures.snapshot().copy(digest = hash(raw).hex, messages = Nil, files = Nil)
-        val src = Record.Source(id, owner, Uploads.sourceKey(request.source), 1, None, false)
+        val src = new Record.Source(id, owner, Uploads.sourceKey(request.source), 1, None, false)
         val prefix = Prefix(0, 1, raw.size.toLong, 0L, 0L, ResumableSha256().update(raw.toArray).state.toVector,
           Digest(MessageChain.initial.toVector), None)
-        val row = Record.Revision(rev, UUID.randomUUID(), file.origin, Some(hash(raw).hex),
+        val row = new Record.Revision(rev, UUID.randomUUID(), file.origin, Some(hash(raw).hex),
           Value.SemanticJson(ChronicleWire.parse(EpochWriter.envelope(request))), Some(prefix), 0, 1)
         val input = new Input(Vector(src, row, Record.Origin(file.origin, id, Some(path), 0, 1), Record.File(file, ref(raw)),
           Record.RevisionFile(rev, 0, file, path, ref(raw)), Record.RecordKey(file.origin, 0, hash(utf8("next")))) ++ objects)
