@@ -180,10 +180,10 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
       placement: Placement, seam: Seam): Resource[IO, Ready] = startFrom(engine, wire, settings, config, resolution, placement, seam, None)
 
   private def startFrom(engine: ClickHouseEngine, wire: Wire, settings: EngineConfig, config: Config, resolution: EmbeddingResolution,
-      placement: Placement, seam: Seam, given: Option[Probe]): Resource[IO, Ready] = {
+      placement: Placement, seam: Seam, observed: Option[Probe]): Resource[IO, Ready] = {
     val plan = new Plan(engine, wire, settings, config, placement)
-    Resource.eval(given.fold(plan.observe)(probe => IO.pure(probe.standing))).flatMap { standing =>
-      val occurrence = given.flatMap(_.occurrence)
+    Resource.eval(observed.fold(plan.observe)(probe => IO.pure(probe.standing))).flatMap { standing =>
+      val occurrence = observed.flatMap(_.occurrence)
       standing match {
         case Standing.New(witness) => plan.fresh(witness, standing, resolution, seam)
         case Standing.Prepared(witness, _) => plan.fresh(witness, standing, resolution, seam)
@@ -330,8 +330,8 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
     private def decide(standing: Standing, resolution: EmbeddingResolution, seen: Option[ClickHouseStrictSearchCommands.Occurrence]): WriteView => Unit = view => {
       standing match {
         case Standing.Archive(witness) => logical(view, creation.toSet) match {
-          case Verdict.Established(_, occurrence, root) if witness.occurrence.contains(occurrence) && witness.root == root
-            && seen.forall(_ == ClickHouseStrictSearchCommands.occurrence(view)) => ()
+          case Verdict.Established(_, occurrence, root) if witness.occurrence.contains(occurrence) && witness.root == root &&
+            seen.forall(_ == ClickHouseStrictSearchCommands.occurrence(view)) => ()
           case Verdict.Transferred(mode) => throw Refused(Standing.Transfer(witness, mode))
           case Verdict.Damaged(reason) => throw Refused(Standing.Unsafe(reason, Some(witness)))
           case _ => throw Refused(Standing.Unsafe(Reason.Moved, Some(witness)))
