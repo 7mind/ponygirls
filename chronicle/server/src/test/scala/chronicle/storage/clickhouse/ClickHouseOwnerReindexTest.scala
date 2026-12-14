@@ -509,4 +509,121 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     assertEquals(renewed.map(_.waitingSince).distinct.size, 1)
     assertEquals(renewed.zip(filled).map((after, before) => after.copy(waitingSince = before.waitingSince, bulk = before.bulk)), filled)
   }}
+
+  // A published flat as the transfer importer writes it: the generation's own batch namespace, no version, no parent, and a
+  // publishing run only where the source had one. The row is rewritten in its stored form and read back before any reader runs.
+  private def flat(storage: ClickHouseStorage, source: UUID, run: Option[UUID]): StoredGeneration = {
+    storage.writing { view =>
+      val head = SrcRow.value(view.get(Src.name, Src.key(source)).getOrElse(fail("no source")))
+      val generation = GenRow.value(view.get(Gen.name, GenRow.key(source, head.published.getOrElse(fail("not published")).generation)).getOrElse(fail("no generation")))
+      view.put(GenRow.row(generation.copy(lineage = generation.id, version = None, parent = None, publishingRun = run, publishingJob = run.map(_ => generation.job))))
+      view.put(SrcRow.row(head.copy(published = Some(PublishedGeneration.Flat(generation.id, generation.revision)))))
+    }
+    storage.reading { view =>
+      val head = SrcRow.value(view.get(Src.name, Src.key(source)).getOrElse(fail("no source")))
+      val generation = GenRow.value(view.get(Gen.name, GenRow.key(source, head.published.getOrElse(fail("not published")).generation)).getOrElse(fail("no generation")))
+      assertEquals((generation.flat, generation.pointer, generation.publishingRun), (true, PublishedGeneration.Flat(generation.id, generation.revision), run))
+      assertEquals(head.published, Some(generation.pointer))
+      generation
+    }
+  }
+  private def published(storage: ClickHouseStorage): IngestReceipt = {
+    val ingested = storage.ingest(owner, Fixtures.snapshot())
+    assert(ProblemPublicationFixtures.publish(storage, claimed(storage), catalog))
+    ingested
+  }
+
+  test("a published flat generation without version, parent or historical run is rebuilt, and its selection binds that absence") { ClickHouseFixture { fixture =>
+    val storage = fixture.storage(); start(storage)
+    val ingested = published(storage)
+    val lineage = ingested.sessionId
+    val generation = storage.reading(view => GenRow.value(view.get(Gen.name, GenRow.key(lineage, SrcRow.value(view.get(Src.name, Src.key(lineage)).get).published.get.generation)).get))
+    val service = handler()
+    val ordinary = preview(storage, service)
+    flat(storage, lineage, generation.publishingRun)
+    val withRun = preview(storage, service)
+    assertNotEquals(withRun.selectionHash, ordinary.selectionHash)
+    flat(storage, lineage, None)
+    val without = preview(storage, service)
+    assertNotEquals(without.selectionHash, withRun.selectionHash)
+    assertEquals((without.heads, without.replacements), (1L, 1L))
+    val before = job(storage, ingested.jobId)
+    // The preview taken while the generation still had its run is stale once the run is absent.
+    assertEquals(code(direct(storage, handler(), UUID.randomUUID(), withRun)), "conflict")
+    assertEquals(job(storage, ingested.jobId), before)
+    val request = UUID.randomUUID()
+    assertEquals(direct(storage, service, request, without).queued, 1L)
+    assertEquals(readStatus(storage, service, request).pending, 1L)
+  }}
+
+  test("a source whose pointer is flat but whose generation is not the flat form is refused as a broken row, never rebuilt") { ClickHouseFixture { fixture =>
+    val storage = fixture.storage(); start(storage)
+    val ingested = published(storage)
+    val source = ingested.sessionId
+    val service = handler()
+    val generation = flat(storage, source, None)
+    val before = job(storage, ingested.jobId)
+    val key = GenRow.key(source, generation.id)
+    def rewrite(change: StoredGeneration => Row): Unit = storage.writing(view => view.put(change(generation)))
+    val deformed = Vector[(String, StoredGeneration => Row)](
+      "a foreign batch namespace" -> (g => GenRow.row(g.copy(lineage = UUID.randomUUID()))),
+      "a parent" -> (g => GenRow.row(g.copy(parent = Some(UUID.randomUUID())))),
+      "an integer version" -> (g => GenRow.row(g.copy(version = Some(0)))),
+      "a version that is not a number" -> (g => { val row = GenRow.row(g); row.copy(body = row.body.replace("\"version\":null", "\"version\":\"0\"")) }),
+      "a staged state" -> (g => GenRow.row(g.copy(published = false, format = "x", publishingRun = Some(UUID.randomUUID()), publishingJob = Some(UUID.randomUUID())))))
+    deformed.foreach { (name, change) =>
+      rewrite(change)
+      assert(storage.reading(_.get(Gen.name, key)).exists(_.body.nonEmpty), name)
+      assertEquals(failure(preview(storage, service)), Some(StorageFailureClass.Fault), name)
+      val request = UUID.randomUUID()
+      assertEquals(failure(direct(storage, service, request, OwnerReindexPreview(profile, profile, "0" * 64, 1L, 0L, 1L))), Some(StorageFailureClass.Fault), name)
+      assertEquals(readReceipt(storage, request), None)
+      assertEquals(job(storage, ingested.jobId), before)
+    }
+    rewrite(g => GenRow.row(g))
+    assertEquals(preview(storage, service).heads, 1L)
+  }}
+
+  test("scaled flat heads, half of them without a historical run, preview, fit the unit exactly, and one row fewer refuses it whole") { ClickHouseFixture { fixture =>
+    val storage = fixture.storage(); start(storage)
+    val who = "flat"
+    val heads = 257
+    seed(storage, who, 0, heads)
+    storage.writing { view =>
+      (0 until heads).foreach { index =>
+        val id = new UUID(1L, index.toLong)
+        val generation = StoredGeneration(id, new UUID(6L, index.toLong), 1, profile, GenerationRows.formats.head, new UUID(6L, index.toLong), None,
+          Option.when(index % 2 == 0)(new UUID(7L, index.toLong)), Option.when(index % 2 == 0)(new UUID(4L, index.toLong)), None, 0, 0, None,
+          retired = false, published = true, None, None)
+        view.put(GenRow.row(generation))
+        view.put(SrcRow.row(SrcRow.value(view.get(Src.name, Src.key(id)).get).copy(published = Some(generation.pointer))))
+      }
+    }
+    val request = UUID.randomUUID()
+    val service = handler()
+    val reply = new AnsweredWire(fixture.db.wire())
+    val reading = fixture.storage(fixture.over(_ => reply, Engines.Units))
+    val at = reply.answers.size
+    val planStart = System.nanoTime()
+    val plan = preview(reading, service, who)
+    val previewMs = (System.nanoTime() - planStart) / 1000000L
+    val previewWire = reply.answers.drop(at).map(_._2).sum
+    assertEquals(plan.heads, heads.toLong)
+    val sample = storage.writing(view => service.prepare(view, who, request, plan.targetProfile, plan.selectionHash, true))
+    val rows = sample.changes ++ Vector(Put(fence), Put(receipt(who, request, digest(plan, true), accepted(sample.outcome))))
+    val measure = OwnerOperationBudget.measure(rows.iterator)
+    val exact = Engines.Units.copy(rows = measure.rows.toInt, bytes = measure.bytes, rowJson = measure.rowJsonBytes.toInt)
+    val before = contents(fixture)
+    val small = fixture.storage(fixture.over(_ => fixture.db.wire(), exact.copy(rows = exact.rows - 1)))
+    assertEquals(failure(receipted(small, service, request, plan, who)), Some(StorageFailureClass.UnitTooLarge))
+    assertEquals(contents(fixture), before)
+    assertEquals(readReceipt(storage, request, who), None)
+    val fitting = fixture.storage(fixture.over(_ => fixture.db.wire(), exact))
+    val started = System.nanoTime()
+    assertEquals(receipted(fitting, service, request, plan, who).result, accepted(sample.outcome))
+    val applyMs = (System.nanoTime() - started) / 1000000L
+    assertEquals(readStatus(storage, service, request, who).pending, heads.toLong)
+    println(s"chronicle-clickhouse flat rebuild: heads=$heads versions=${measure.rows} bytes=${measure.bytes} preview-read-wire=$previewWire " +
+      s"preview-ms=$previewMs accept-ms=$applyMs")
+  }}
 }
