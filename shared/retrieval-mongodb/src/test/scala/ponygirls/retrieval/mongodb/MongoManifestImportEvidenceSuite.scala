@@ -102,7 +102,7 @@ final class MongoManifestImportEvidenceSuite extends ServerSuite {
     val empty = f.install("empty", "v0")
     f.put(f.range(empty, 0, 1))
     assertEquals(f.physical(f.keys.ranges(empty.id)).size, 1)
-    assertEquals(f.forward(_.manifestRecords(Some("empty"), 1)), Nil)
+    assertEquals(f.forward(_.manifestRecords(None, 10)).map(r => r.source -> r.chunkCount).toMap, Map("sample" -> 3, "empty" -> 0))
   }
 
   fixtureTest("existing readers keep their dense samples when two chunks' stored addresses are swapped, and hydrate by id from the other") { db =>
