@@ -6,6 +6,7 @@ import chronicle.{Fixtures as Product, *}
 import chronicle.TransferCommandBindings.{Native, NativeRequest, Opener, Release}
 import chronicle.api.{ContentView, SearchFilter, SearchMode, SearchQuery}
 import chronicle.storage.transfer.*
+import chronicle.storage.transfer.Admission
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.{Fixtures as F, TransferPairSupport}
 import com.mongodb.client.MongoClients
