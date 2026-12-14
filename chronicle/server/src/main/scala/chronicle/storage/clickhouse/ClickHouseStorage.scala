@@ -775,7 +775,13 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
   private[clickhouse] def startConfirmed(declaration: ArchiveDeclaration, report: String => Unit)(confirm: ReadView => Unit): Unit =
     startWith(declaration, report, Some(confirm))
 
-  private def startWith(declaration: ArchiveDeclaration, report: String => Unit, confirm: Option[ReadView => Unit]): Unit = {
+  /** The declared start's seam (`ClickHouseDeclaredBootstrap`): as [[startConfirmed]], with no DDL, but `decide` is given the
+    * deciding writer itself: it fences the observed standing and puts the declared adoption in the very block of the
+    * layout, the declaration, the admission facts and the targets. */
+  private[clickhouse] def startDeclared(declaration: ArchiveDeclaration, report: String => Unit)(decide: WriteView => Unit): Unit =
+    startWith(declaration, report, Some(decide))
+
+  private def startWith(declaration: ArchiveDeclaration, report: String => Unit, confirm: Option[WriteView => Unit]): Unit = {
     if (serving.get().isEmpty) run(engine.laidOut.flatMap { tables =>
       if (tables.control && tables.incarnation) engine.read(view => admitted(view.get(transferKey._1, transferKey._2))).void else IO.unit
     })
