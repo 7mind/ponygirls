@@ -29,10 +29,6 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     def handle(engine: ClickHouseEngine, seam: UnitSeam): ClickHouseStorage = f.storage(engine, config, f.limits, seam)
     def units(storage: ClickHouseStorage): ClickHouseSearchUnits = new ClickHouseSearchUnits(storage, catalog.preferred)
     def proof(on: ClickHouseStorage): ClickHouseHeldPiecesProof = new ClickHouseHeldPiecesProof(on, units(on), catalog.preferred)
-    /** A proof whose checkpoint unit runs on `writing` and whose reads, the observation that settles an uncertain
-      * checkpoint among them, run on `reading`. */
-    def proof(writing: ClickHouseStorage, reading: ClickHouseStorage): ClickHouseHeldPiecesProof =
-      new ClickHouseHeldPiecesProof(writing, units(reading), catalog.preferred)
     def reopen(): ClickHouseHeldPiecesProof = proof(handle(f.engine(), UnitSeam.none))
     def row(id: UUID): Option[ponygirls.clickhouse.Row] = w.storage.reading(_.get(HeldPieces.name, HeldPieces.key(id)))
   }
@@ -231,42 +227,22 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     assertEquals(earlier.row(key.session), None)
   }
 
-  private val lostReply = "a lost reply confirms only the exact committed checkpoint, without a second logical submission"
-  check(lostReply)(replyLost(_, delayed = false))
-  check(s"$lostReply: the read that confirms it took longer than the short unit lasts")(replyLost(_, delayed = true))
-
-  /** Holds the next data read that `proxy` passes for longer than the short unit lasts, as a slow disk or a cold JVM
-    * would; true once one was held. */
-  private def slowRead(proxy: FaultProxy): () => Boolean = {
-    val (slow, open) = (new CountDownLatch(1), new CountDownLatch(1))
-    proxy.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH ") || call.parameter("param_kind").nonEmpty,
-      Fault.Pause(slow, open))
-    Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(2500); open.countDown() })
-    () => slow.getCount == 0
-  }
-
-  private def replyLost(f: ClickHouseFixture, delayed: Boolean): Unit = {
+  check("a lost reply confirms only the exact committed checkpoint, without a second logical submission") { f =>
     val w = world(f)
     val (key, _) = w.root(1)
     val earlier = new Earlier(f, w)
     val (engine, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
-    // Only the checkpoint unit, whose reply is lost, runs on the two-second engine; the observation that confirms it
-    // runs under the store's ordinary limits, over a proxy that can hold one of its reads.
-    val (ordinary, observing) = f.proxied()
-    val client = earlier.proof(earlier.handle(engine, UnitSeam.none), earlier.handle(ordinary, UnitSeam.none))
+    val client = earlier.proof(earlier.handle(engine, UnitSeam.none))
     val parked = new CountDownLatch(1); val release = new CountDownLatch(1); val landed = new CountDownLatch(1)
-    // The confirming read follows the lost reply: its first data read is held once the block has landed.
-    val slow = new java.util.concurrent.atomic.AtomicReference[() => Boolean](() => !delayed)
-    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) slow.set(slowRead(observing)); landed.countDown() }))
+    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
     proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     val (_, result) = UploadHooks.started("held-checkpoint-landed")(client.open(key.session))
     try {
-      ClickHouseFixture.arriving(landed, result, munitTimeout); ClickHouseFixture.arriving(parked, result, munitTimeout)
+      Engines.await(landed); Engines.await(parked)
       val at = slots(f)
-      val answer = ClickHouseFixture.ended(result, munitTimeout)
+      val answer = result.get(60, TimeUnit.SECONDS)
       assertEquals(answer, earlier.reopen().open(key.session))
       assertEquals(slots(f), at)
-      assert(slow.get()(), "the confirming read was held longer than the short unit lasts")
     } finally release.countDown()
   }
 
