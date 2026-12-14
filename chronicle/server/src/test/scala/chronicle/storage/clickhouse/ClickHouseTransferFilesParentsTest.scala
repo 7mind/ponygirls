@@ -177,7 +177,7 @@ final class ClickHouseTransferFilesParentsTest extends munit.FunSuite with Click
       assertEquals((a.end.rawBytes % 64L, b.end.rawBytes % 64L, b.end.rawState.size, b.parts, b.append), (0L, 1L, 40, 2, true))
       val markers = uploadsPage(storage, at, Logical.UploadPart, parents).records.collect { case m: Record.UploadPart => m }
       assertEquals(markers.groupBy(_.upload).view.mapValues(_.size).toMap, Map(a.upload -> 1, b.upload -> 2))
-      assert(parents.asked.nonEmpty)
+      assert(parents.askedIds.nonEmpty)
       uploadsAudit(storage, at, parents)
       // Without the parents of the reservation's own placement a directory archive is refused, as it always was.
       assertEquals(refusal(storage.reading(ClickHouseTransferUploads.page(_, at, Logical.TerminalUpload, None, wide))).code, Refusal.Placement)
@@ -474,14 +474,14 @@ private final class StoredParents(val placement: Placement.Files, storage: Click
         case _ => damaged(Refusal.InvalidRecord)
       }
       val tail = (file.bytes & 63L).toInt
-      val saved = Content.unhex(midstate.getOrElse(damaged(Refusal.InvalidBytes)))
+      val saved = chronicle.storage.clickhouse.Content.unhex(midstate.getOrElse(damaged(Refusal.InvalidBytes)))
       val bytes = if (tail == 0) Array.emptyByteArray
         else storage.filePlacement.get.window(unit, RawFiles.metadata(unit, id.session, id.revision), 0, file.bytes - tail, file.bytes)
       val whole = ResumableSha256.resume(saved ++ bytes)
       if (whole.length != file.bytes || Digest(whole.digest.toVector) != Digest.parse(file.sha256)) damaged(Refusal.InvalidBytes)
       val origin = ArchiveOrigin.Epoch(stored.epoch)
       val prefix = Manifest.Prefix(stored.messages, stored.records, file.bytes, stored.messageBytes, stored.fragments, whole.state.toVector,
-        Digest(Content.unhex(stored.chain).toVector), stored.messageTime.map(Instant.parse))
+        Digest(chronicle.storage.clickhouse.Content.unhex(stored.chain).toVector), stored.messageTime.map(Instant.parse))
       val envelope = ClickHouseTransferRegistryBlocks.value(stored.envelope, canonicalJson(stored.envelope))
       Record.Revision(id, stored.binding, origin, Some(file.sha256), envelope, Some(prefix), stored.messages, 1) ->
         Vector(Record.RevisionFile(id, 0, FileId(origin, 0), file.path, ValueRef(file.bytes, Digest.parse(file.sha256))))
