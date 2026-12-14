@@ -80,11 +80,37 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
       messages.chain.hex, raw.state.map(b => java.util.HexFormat.of().formatHex(b.toArray)), messages.latest.map(_.toString), RevRow.described(description), body))
   }
 
-  def origin(cut: StoredRevision): ArchiveOrigin = {
+  /** The origin of a native cut, told after its raw encoding is decoded: a Store cut has no root (`home` None); a
+    * directory cut names the root of its placement, and a cut of another root or of none is refused. */
+  def origin(cut: StoredRevision, home: Option[chronicle.storage.files.RootBinding] = None): ArchiveOrigin = {
     val key = revisionKey(RevisionId(cut.source, cut.revision))
     val (root, state) = checked(key, Refusal.InvalidRecord)(RevRow.rawEncoding(cut.rawState))
-    check(key, root.isEmpty, Refusal.Placement)
+    check(key, root == home, Refusal.Placement)
     if (state.isEmpty) ArchiveOrigin.Legacy(RevisionId(cut.source, cut.revision)) else ArchiveOrigin.Epoch(cut.epoch)
+  }
+
+  /** The portable revision of a native cut. `state` is the whole resumable raw state of an epoch cut (None for a legacy
+    * one): the Store keeps it in the row, a directory rebuilds it from the authenticated bytes at the cut. */
+  def portableRevision(address: ClickHouseTransferArchiveOrder.RevisionAddress, revision: StoredRevision, state: Option[Bytes],
+      maxValueBytes: Long): Record.Revision = {
+    val key = revisionKey(address.id)
+    val request = envelope(key, revision.envelope)
+    val ds = digest(key, request.digest)
+    val prefix = state.map { bytes =>
+      check(key, revision.files.size == 1 && revision.files.head.sha256 == ds.hex)
+      val sha = checked(key, Refusal.InvalidBytes)(ResumableSha256.resume(bytes.toArray))
+      check(key, sha.state.toVector == bytes && sha.length == revision.files.head.bytes && Digest(sha.digest.toVector) == ds, Refusal.InvalidBytes)
+      Prefix(revision.messages, revision.records, sha.length, revision.messageBytes, revision.fragments, bytes,
+        digest(key, revision.chain), revision.messageTime.map(t => checked(key, Refusal.InvalidRecord)(java.time.Instant.parse(t))))
+    }
+    new Record.Revision(address.id, revision.binding, address.origin, Some(ds.hex), semantic(key, revision.envelope, maxValueBytes),
+      prefix, address.messages, address.files.size)
+  }
+  def portableFile(address: ClickHouseTransferArchiveOrder.RevisionAddress, revision: StoredRevision, index: Int): Record.RevisionFile = {
+    val id = FileId(address.origin, index)
+    val key = Key(Kind.RevisionFile, revisionKey(address.id).parts :+ Part.Num(index))
+    val f = revision.files(index)
+    new Record.RevisionFile(address.id, index, id, f.path, ValueRef(f.bytes, digest(key, f.sha256)))
   }
 
   /** Pre-reservation native readback charge, separate from the revision's semantic envelope ceiling. */

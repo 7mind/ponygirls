@@ -136,7 +136,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
     }
   }
   def revisions(view: ReadView, prefix: String, after: Option[String], bounds: CensusBounds, maxFiles: Int,
-    resolve: UUID => Option[SourceAddress]): Vector[(String, Option[RevisionAddress])] = {
+    resolve: UUID => Option[SourceAddress], files: Boolean = false): Vector[(String, Option[RevisionAddress])] = {
     val fields = "s1, s2, n1, JSONExtractInt(body,'records') AS records, JSONHas(body,'rawRoot') AS fs, " +
       "JSONExtractString(body,'rawState') != '' AS epoch_state, JSONLength(body,'files') AS files, " +
       s"if(files <= $maxFiles, toString(arrayMap(f -> JSONExtractInt(f,'bytes'), JSONExtractArrayRaw(body,'files'))), '') AS ends"
@@ -152,7 +152,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
           check(logical, tombstone.body == owner && purge.exists(_.body == owner), Refusal.MissingLink)
           None
         case None =>
-          check(logical, r.whole("fs") == 0L, Refusal.Placement)
+          check(logical, r.whole("fs") == (if (files) 1L else 0L), Refusal.Placement)
           check(logical, r.whole("files") <= maxFiles, Refusal.Limit)
           val extent = RevRow.extent(key, r.text("s1"), r.text("s2"), r.whole("n1"))
           val raw = checked(logical, Refusal.InvalidRecord)(io.circe.parser.parse(r.text("ends")).flatMap(_.as[Vector[Long]]).toOption)

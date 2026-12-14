@@ -2,6 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.{ArchiveProjection, Uploads, Wire}
 import chronicle.api.{IngestReceipt, UploadOpen, UploadPhase}
+import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.{Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
@@ -147,7 +148,7 @@ private[clickhouse] object ClickHouseTransferSources {
 
   /** Later B obtains these cuts from the checked kind-19 assignment, including its private legacy epoch.
     * Compare the restored semantic envelope before letting it supply names, text or timestamps. */
-  def assigned(source: Record.Source, portable: Record.Revision, native: Row, limits: Limits): StoredRevision = {
+  def assigned(source: Record.Source, portable: Record.Revision, native: Row, limits: Limits, root: Option[RootBinding] = None): StoredRevision = {
     val key = sourceKey(source.session)
     check(key, native.body.length.toLong + native.key.length + native.columns.s1.length + native.columns.s2.length <= PointRow,
       Refusal.Limit)
@@ -156,10 +157,10 @@ private[clickhouse] object ClickHouseTransferSources {
       val cut = RevRow.value(native)
       check(key, native.kind == RevRow.kind.name && native.key == RevRow.key(portable.id.session, portable.id.revision) &&
         cut.source == source.session && cut.binding == portable.binding && cut.messages == portable.messages &&
-        cut.files.size == portable.files && atSource(key)(origin(cut)) == portable.origin && native.columns.n2 == cut.described &&
+        cut.files.size == portable.files && atSource(key)(origin(cut, root)) == portable.origin && native.columns.n2 == cut.described &&
         RevRow.extent(native.key, native.columns.s1, native.columns.s2, native.columns.n1) == cut.extent, Refusal.MissingLink)
       restored(key, portable.envelope, cut.envelope, limits.envelopeBytes)
-      check(key, portable.digest.contains(request(source.session, source.sourceKey, cut, limits).digest), Refusal.InvalidBytes)
+      check(key, portable.digest.contains(request(source.session, source.sourceKey, cut, limits, root).digest), Refusal.InvalidBytes)
       cut
     }
   }
@@ -180,10 +181,11 @@ private[clickhouse] object ClickHouseTransferSources {
     new Publication(source, pointer)
   }
 
-  private[clickhouse] def request(id: UUID, sourceDigest: String, cut: StoredRevision, limits: Limits): chronicle.api.IngestRequest = {
+  private[clickhouse] def request(id: UUID, sourceDigest: String, cut: StoredRevision, limits: Limits,
+    root: Option[RootBinding] = None): chronicle.api.IngestRequest = {
     val key = sourceKey(id)
     check(key, cut.source == id && cut.revision > 0 && cut.messages >= 0, Refusal.MissingLink)
-    atSource(key)(origin(cut))
+    atSource(key)(origin(cut, root))
     checkSelected(key, cut.envelope, limits.envelopeBytes)
     val value = envelope(key, cut.envelope)
     check(key, value.expectedRevision == cut.revision - 1 && Uploads.sourceKey(value.source) == sourceDigest, Refusal.MissingLink)
@@ -213,15 +215,16 @@ private[clickhouse] object ClickHouseTransferSources {
       rows(if (inserts.isEmpty) "" else RawFiles.StageWidthPlaceholder), inserts, storage, limit)
   }
 
-  def livePlan(source: Record.Source, first: StoredRevision, head: StoredRevision, publication: Option[Publication], limits: Limits): LivePlan = {
+  def livePlan(source: Record.Source, first: StoredRevision, head: StoredRevision, publication: Option[Publication], limits: Limits,
+    root: Option[RootBinding] = None): LivePlan = {
     supported(limits)
     shape(source)
     val pointer = publication.map(_.pointer)
     val key = sourceKey(source.session)
     check(key, !source.tombstone && first.revision == 1 && head.revision == source.revision &&
       publication.forall(_.source == source) && pointer.map(_.generation) == source.published && pointer.forall(p => p.revision > 0 && p.revision <= head.revision), Refusal.MissingLink)
-    val producer = ProducerRow.row(source.owner, source.session, request(source.session, source.sourceKey, first, limits).source)
-    val payload = request(source.session, source.sourceKey, head, limits)
+    val producer = ProducerRow.row(source.owner, source.session, request(source.session, source.sourceKey, first, limits, root).source)
+    val payload = request(source.session, source.sourceKey, head, limits, root)
     val last = head.messageTime.orElse(ArchiveProjection.parsedTime(payload.metadata.endedAt).map(_.toString))
       .orElse(ArchiveProjection.parsedTime(payload.metadata.startedAt).map(_.toString))
     val description = HeadDescription(source.owner, source.session, head.revision, head.messages, last, "")
@@ -299,6 +302,11 @@ private[clickhouse] object ClickHouseTransferSources {
     4L * (Keys.text(owner).length + key.length + 36 + 2)
   def startCensus(placement: Placement, limits: Limits, answerBytes: Long): Census = {
     store(placement)
+    checkAnswer(limits, answerBytes)
+    new Census(limits, answerBytes)
+  }
+  /** The census of a directory archive's sources: the same, for the placement whose root is `root`. */
+  def startCensusFiles(root: RootBinding, limits: Limits, answerBytes: Long): Census = {
     checkAnswer(limits, answerBytes)
     new Census(limits, answerBytes)
   }

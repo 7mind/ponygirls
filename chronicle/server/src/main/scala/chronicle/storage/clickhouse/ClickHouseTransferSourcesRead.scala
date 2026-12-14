@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.collection.immutable.SortedMap
 import scala.collection.mutable
+import chronicle.storage.files.RootBinding
 import ponygirls.clickhouse.{ClickHouseFailure, Columns, Parameter, ReadView, Row, RuntimeInventory, SnapshotQuery, SnapshotTable}
 
 /** Source products over the import control's raw `engine.read` view, not the serving adapter's LiveSources
@@ -35,8 +36,11 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
   private val Prefixes = ClickHouseTransferArchiveOrder.uuidPrefixes
   private val UuidPattern = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
-  private def bound(view: ReadView, native: RuntimeInventory, at: ExportWitness.Target): Unit = {
-    store(at.reservation.placement)
+  private def bound(view: ReadView, native: RuntimeInventory, at: ExportWitness.Target, files: Option[RootBinding]): Unit = {
+    files match {
+      case None => store(at.reservation.placement)
+      case Some(root) => check(family, at.reservation.placement == Placement.Files(root), Refusal.Placement)
+    }
     // The identity and sequence below must describe the very database that answers the product reads.
     val inView = select(view, family, Prefix,
       "SELECT currentDatabase() AS name, " +
@@ -96,13 +100,14 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     case e: TransferFailure if e.kind != Some(key.kind) || e.range != Some(rangeOf(key)) => refuse(key, e.code)
   }
 
-  private case class Address(owner: String, digest: String, session: UUID) {
+  private case class Address(owner: String, digest: String, session: UUID, root: Option[RootBinding]) {
     def key: Key = sourceKey(session)
   }
   private case class Locator(address: Address, dead: Boolean, producerKey: Option[String], pending: Boolean)
 
-  def prepareRead(view: ReadView, native: RuntimeInventory, at: ExportWitness.Target, limits: Limits): Prepared = {
-    bound(view, native, at)
+  def prepareRead(view: ReadView, native: RuntimeInventory, at: ExportWitness.Target, limits: Limits,
+    files: Option[RootBinding] = None): Prepared = {
+    bound(view, native, at, files)
     checkAnswer(limits, view.maxAnswerBytes)
     val bySession = mutable.Map.empty[UUID, Address]
     val perOwner = mutable.Map.empty[String, Int]
@@ -116,7 +121,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
         Keys.textOf(parts(0)) -> Keys.textOf(parts(1))
       }
       identity(key, owner, digest)
-      val address = Address(owner, digest, id)
+      val address = Address(owner, digest, id, files)
       check(key, row == SourceRow.row(owner, digest, id))
       check(key, !bySession.contains(id), Refusal.Duplicate)
       val count = perOwner.getOrElse(owner, 0)
@@ -192,8 +197,8 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
       check(a.key, live(a.session) != dead(a.session) && (!live(a.session) || descriptions(a.session) && producers.contains(a.session)), Refusal.MissingLink)
       result += a.key -> Locator(a, dead(a.session), producers.get(a.session), pending(a.session))
     }
-    bound(view, native, at)
-    new Prepared(native, at, result.result(), limits, view.maxAnswerBytes, limits.locatorBytes - room)
+    bound(view, native, at, files)
+    new Prepared(native, at, result.result(), limits, view.maxAnswerBytes, limits.locatorBytes - room, files)
   }
 
   private def revision(view: ReadView, a: Address, n: Int, limits: Limits): StoredRevision = checked(a.key, Refusal.InvalidRecord) {
@@ -201,7 +206,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     val cut = RevRow.value(native)
     check(a.key, cut.extent == RevRow.extent(native.key, native.columns.s1, native.columns.s2, native.columns.n1) &&
       native.columns.n2 == cut.described && n == cut.revision, Refusal.MissingLink)
-    val envelope = request(a.session, a.digest, cut, limits)
+    val envelope = request(a.session, a.digest, cut, limits, a.root)
     check(a.key, RevRow.described(envelope) == cut.described)
     cut
   }
@@ -264,8 +269,8 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     val product = new Record.Source(a.session, a.owner, a.digest, head.revision, pointer, false)
     val desc = required(view, a.key, SrcBy, SrcBy.key(a.owner, a.session))
     val held = SrcByRow.value(desc)
-    val firstRequest = request(a.session, a.digest, first, limits)
-    val requestAtHead = request(a.session, a.digest, head, limits)
+    val firstRequest = request(a.session, a.digest, first, limits, a.root)
+    val requestAtHead = request(a.session, a.digest, head, limits, a.root)
     val expectedProducer = ProducerRow.row(a.owner, a.session, firstRequest.source)
     check(a.key, locator.producerKey.contains(expectedProducer.key) && required(view, a.key, Producer, expectedProducer.key) == expectedProducer, Refusal.MissingLink)
     val time = head.messageTime.orElse(ArchiveProjection.parsedTime(requestAtHead.metadata.endedAt).map(_.toString))
@@ -282,7 +287,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
       check(a.key, locator.pending && ClickHouseTransferArchiveOrder.erasureProof(view, at,
         ClickHouseTransferArchiveOrder.SourceAddress(a.owner, a.digest, a.session)).nonEmpty, Refusal.MissingLink)
       val first = revision(view, a, 1, limits)
-      val expected = ProducerRow.row(a.owner, a.session, request(a.session, a.digest, first, limits).source)
+      val expected = ProducerRow.row(a.owner, a.session, request(a.session, a.digest, first, limits, a.root).source)
       check(a.key, native == expected.key && required(view, a.key, Producer, native) == expected, Refusal.MissingLink)
     }
     val group = scan(view, a.key, Receipt, Receipt.prefix(a.session), limits.byReceipt, limits.receiptBytes, None,
@@ -327,7 +332,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
   }
 
   final class Prepared private[ClickHouseTransferSourcesRead] (native: RuntimeInventory, witness: ExportWitness.Target,
-    directory: SortedMap[Key, Locator], limits: Limits, answerBytes: Long, val locatorBytes: Long) {
+    directory: SortedMap[Key, Locator], limits: Limits, answerBytes: Long, val locatorBytes: Long, files: Option[RootBinding]) {
     def addresses: Iterator[ClickHouseTransferArchiveOrder.SourceAddress] = directory.valuesIterator.map { locator =>
       val a = locator.address
       ClickHouseTransferArchiveOrder.SourceAddress(a.owner, a.digest, a.session)
@@ -336,7 +341,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     private def bind(view: ReadView, at: ExportWitness.Target): Unit = {
       check(family, at == witness, Refusal.TargetChanged)
       check(family, view.maxAnswerBytes == answerBytes, Refusal.Limit)
-      bound(view, native, at)
+      bound(view, native, at, files)
     }
     private def position(after: Option[Cursor]): Option[Key] = after.map { cur =>
       cur.check(Logical.Source, witness.snapshot)

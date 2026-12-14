@@ -256,18 +256,19 @@ private[clickhouse] object ClickHouseTransferArchiveImportPlan {
     }
     proof -> hold(ClickHouseTransferSources.tombstoneRows(src, proof))
   }
-  def live(in: Input, src: Record.Source, first: Row, head: Row, assigned: RevisionId => Row): ClickHouseTransferSources.LivePlan = {
+  def live(in: Input, src: Record.Source, first: Row, head: Row, assigned: RevisionId => Row,
+    root: Option[chronicle.storage.files.RootBinding] = None): ClickHouseTransferSources.LivePlan = {
     val publication = src.published.map { id =>
       val g = in.need(ClickHouseTransferPublicationCoreValues.generationKey(src.session, id)).asInstanceOf[Record.Generation]
       ClickHouseTransferPublicationCoreValues.frozenHead(g.id, g.retired)
       val rev = RevisionId(g.id.session, g.revision)
       val selection = revision(in, rev)
-      ClickHouseTransferSources.publication(src, g, ClickHouseTransferSources.assigned(src, selection, assigned(rev), limits))
+      ClickHouseTransferSources.publication(src, g, ClickHouseTransferSources.assigned(src, selection, assigned(rev), limits, root))
     }
     val base = revision(in, RevisionId(src.session, 1))
     val current = revision(in, RevisionId(src.session, src.revision))
-    ClickHouseTransferSources.livePlan(src, ClickHouseTransferSources.assigned(src, base, first, limits),
-      ClickHouseTransferSources.assigned(src, current, head, limits), publication, limits)
+    ClickHouseTransferSources.livePlan(src, ClickHouseTransferSources.assigned(src, base, first, limits, root),
+      ClickHouseTransferSources.assigned(src, current, head, limits, root), publication, limits, root)
   }
   def sourcePlan(in: Input, src: Record.Source, storage: StorageLimits): Plan = {
     if (src.tombstone) tombstone(in, src)._2
