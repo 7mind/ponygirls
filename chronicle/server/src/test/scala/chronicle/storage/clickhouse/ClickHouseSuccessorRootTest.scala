@@ -22,6 +22,11 @@ package clickhouse {
     private val space: Record.Space = Record.Space(base.embedding.id, base.embedding.dimensions, Value.SemanticJson(base.embedding.json))
     private val registry = Vector(space, Record.Profile(base.profile, space.id, base.policy.toString, Value.SemanticJson(base.descriptor))) ++
       deployment.users.map(u => Record.OwnerTarget(u.id, base.profile, 7L))
+    // The importer's default composition registers the Search family, whose admission requires one account fact for
+    // each enabled user and one member fact for each member, in both namespaces (as ClickHouseTransferSearchDispatchTest).
+    private val admission = Vector(chronicle.SessionProjection.headsNamespace, chronicle.SessionProjection.piecesNamespace).flatMap { ns =>
+      Record.AdmissionAccount(ns, "owner") +: Vector("owner", "reserved").map(user => Record.AdmissionMember(ns, user, group.toString))
+    }
 
     import SuccessorRootLockProbe.timed
 
@@ -32,7 +37,7 @@ package clickhouse {
       val engine = f.engine()
       val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
       val id = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
-      val store = new FrozenMemory(id, authority ++ registry)
+      val store = new FrozenMemory(id, authority ++ registry ++ admission)
       def controlFor(placement: Placement): Resource[IO, StoreImport] =
         ClickHouseTransfer.resource(cfg, deployment, placement, digest, digest, digest, batches, false)
       val control: Resource[IO, StoreImport] = controlFor(Placement.Store)
