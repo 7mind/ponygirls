@@ -407,8 +407,9 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
         case PiecesPreparationJournal.Receipt.NotIndexed(d, r) => PiecesPreparationJournal.Receipt.NotIndexed(d.map(x => x.copy(pin = x.pin.map(pinned))), r)
       })
   }
-  private def keptAnswers(index: SearchIndex, reader: String): (Set[Hit], List[Hit]) =
-    (hitsOf(index.search(reader, lexicalQuery("finding"), None)).toSet, hitsOf(index.search(reader, semanticQuery, Some(east))))
+  /** The hits of a reader's two queries as sets: the order of equal or near scores is the door's, and `shared door` above compares it. */
+  private def keptAnswers(index: SearchIndex, reader: String): (Set[Hit], Set[Hit]) =
+    (hitsOf(index.search(reader, lexicalQuery("finding"), None)).toSet, hitsOf(index.search(reader, semanticQuery, Some(east))).toSet)
 
   /** The retrieval documents of one session in the pieces namespace of a database: its life, its retrieval point and its stage,
     * identity and description rows. */
@@ -465,7 +466,7 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
     timed("kept advanced lives") { inWorld(mongo, published) { w =>
       val owner = PiecesPreparationContract.Owner
       val pg = new PostgresArchive(w.db, w.config)
-      // The vectors differ in their first component, which the semantic query toward the first axis ranks by, so that the order is the source's score.
+      // Each session has a vector of its own; the hits are compared as sets, the door's order of near scores being the door's (the case `shared door` compares it).
       val unrelated = keptLife(List(true))(keptSteps(w, List(0.6, 0.6, 0.0)))
       val again = keptLife(List(true, false, true))(keptSteps(w, List(1.0, 0.2, 0.0)))
       val later = keptLife(List(true, false, true, false))(keptSteps(w, List(0.3, 0.9, 0.0)))
@@ -486,9 +487,6 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
       val shared = new PostgresManifestSearch(pg, SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline, SearchDoor.Scan.Exact), ManifestSearchAdapter.clock)
       val stranger = w.config.users.find(u => u.id != owner && u.enabled).get.id
       val baseline = (keptAnswers(shared, owner), keptAnswers(shared, stranger))
-      same(baseline._1._1.map(_.session), Set(unrelated, again))
-      same(baseline._1._2.map(_.session), List(again, unrelated))
-      same(baseline._2, (Set.empty[Hit], List.empty[Hit]))
       val infos = Map(later -> pg.session(owner, later), retained -> pg.session(owner, retained))
 
       val done = w.invoke("run")
@@ -509,6 +507,11 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
       // Each of the checks below is made and its problem kept, so that one run tells every difference.
       val problems = ListBuffer.empty[String]
       def check(label: String)(body: => Unit): Unit = try body catch { case e: AssertionError => problems += s"$label: ${e.getMessage.take(3000)}" }
+      check("the source's answers before the command") {
+        same(baseline._1._1.map(_.session), Set(unrelated, again))
+        same(baseline._1._2.map(_.session), Set(unrelated, again))
+        same(baseline._2, (Set.empty[Hit], Set.empty[Hit]))
+      }
       // The lives and the receipts as the target stores them, read through fresh readers after the command.
       check("the lives") {
         same(lives(w, KeptPieces), Map(unrelated -> Incarnation(0L, true), again -> Incarnation(1L, true), later -> Incarnation(2L, false), retained -> Incarnation(1L, false)))
