@@ -232,27 +232,28 @@ final class ClickHouseRestoredCostTest extends munit.FunSuite with ClauseSearchF
       prep.prepare(after, _, RetrievalUnit.MaxManifestPieces)))
   }
 
+  /** What a restored Table page meters over the same page of ordinary publications: `count` roots, restored all. */
+  private def tableExtra(count: Int): Int = ClickHouseFixture { f =>
+    val w = ClickHouseHeldInstallFixture.world(f)
+    val meter = new Meter(f.db.wire())
+    val d = new Deployment(f.storage(f.over(_ => meter), w.config), w.catalog.preferred)
+    w.units.write((_, pieces, _) => pieces.setAdmissionEnabled(Owner, true))
+    val roots = Vector.fill(count)(rooted(w, "legacy root").sessionId)
+    val q = ArchiveQuery(s"mode:lexical $marker", ArchiveSort.Title, SortDirection.Asc, None, 1, false)
+    val (ordinary, plain) = meter.taken(listed(d.archive, q, Owner))
+    assertEquals((ordinary.rows.size, ordinary.total), (1, count.toLong))
+    assert(metered(plain) > 0, "the meter knows no statement of the reader")
+    new Restoring(f, w)(roots)
+    val (restored, over) = meter.taken(listed(d.archive, q, Owner))
+    assertEquals(restored, ordinary)
+    metered(over) - metered(plain)
+  }
+
   test("an Archive page meters the same extra statements for two and for three identified restored contributors") {
-    timed("Table statements by restored contributors") { ClickHouseFixture { f =>
-      val w = ClickHouseHeldInstallFixture.world(f)
-      val meter = new Meter(f.db.wire())
-      val d = new Deployment(f.storage(f.over(_ => meter), w.config), w.catalog.preferred)
-      w.units.write((_, pieces, _) => pieces.setAdmissionEnabled(Owner, true))
-      val roots = Vector.fill(3)(rooted(w, "legacy root").sessionId)
-      val q = ArchiveQuery(s"mode:lexical $marker", ArchiveSort.Title, SortDirection.Asc, None, 1, false)
-      val (ordinary, plain) = meter.taken(listed(d.archive, q, Owner))
-      val lead = ordinary.rows.map(_.head.id)
-      assertEquals((lead.size, ordinary.total), (1, roots.size.toLong))
-      assert(metered(plain) > 0, "the meter knows no statement of the reader")
-      val restoring = new Restoring(f, w)
-      val rest = roots.filterNot(lead.contains)
-      restoring(lead ++ rest.take(1))
-      val (two, ofTwo) = meter.taken(listed(d.archive, q, Owner))
-      restoring(rest.drop(1))
-      val (three, ofThree) = meter.taken(listed(d.archive, q, Owner))
-      assertEquals(metered(ofTwo) - metered(plain), metered(ofThree) - metered(plain))
-      assertEquals((two, three), (ordinary, ordinary))
-    }}
+    timed("Table statements by restored contributors") {
+      val two = tableExtra(2)
+      assertEquals(two, tableExtra(3))
+    }
   }
 
   test("an MCP page meters the same extra statements for one and for two re-published hits") {
