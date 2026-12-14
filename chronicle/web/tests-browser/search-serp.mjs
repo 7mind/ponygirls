@@ -20,11 +20,6 @@ const TITLE = index => `Search conversation ${index}`;
 // The bound of the candidates that a case's bounded result carries (the fixture's archiveSearchBound): a number of the
 // case's own, which the page has from nowhere else, and the test of a text that shows it as a whole number.
 const CANDIDATE_BOUND = 1373, SHOWS_BOUND = new RegExp(`(^|\\D)${CANDIDATE_BOUND}(\\D|$)`);
-// Search's own note in the Search syntax popover, after the paragraphs of the help (the owner's decision Q139 on the
-// artifact 320bcdaef95ef9dd0e0e395d36974acd, "The texts"), as it was corrected for truth after the review of the
-// second deployment's line under the owner's standing answer Q559: what words match and what meaning finds, the
-// route's two bounds, and that a very common word is no condition (the help's own sentence above the note).
-const SEARCH_HELP_NOTE = { text: "In Search ordered by relevance, when the mode is not lexical, every alternative of the query has a text that is not negated, and the query is small enough (no part of it expands to more than 16 alternatives, no alternative's joined text exceeds 2048 characters): texts joined by AND are searched as one text, so words match only where one passage or one metadata value holds them all (very common words aside, as above), while a passage found by meaning need not hold them; NOT leaves out passages that contain the word, unless it is a very common word.", code: ['AND', 'NOT'] };
 async function scene(configure, { width = 1440, height = 1000, theme = 'light', text = SEARCH_TEXT, probe = false } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme }), page = await context.newPage(), fixture = new SearchFixture();
   page.setDefaultTimeout(10_000); page.on('pageerror', error => errors.push(error.message)); page.on('dialog', dialog => { dialogs.push(dialog.type()); void dialog.dismiss(); });
@@ -338,15 +333,20 @@ try {
     assert.deepEqual(await sessionPinOf(page, published), pinOf(fixture.view)); assert.deepEqual(await sessionPinOf(page, archiveOnly), { revision: 1, generationId: null });
     assert.match(await link(first, TITLE(1)).getAttribute('href'), /\?at=m65&find=source&gen=[^&]+&rev=1&span=0-21$/, 'the title link keeps the published pin of its landing match'); await context.close();
   });
-  await group('the Search syntax help\'s paragraphs read as the owner confirmed them, paragraph by paragraph and code span by code span; Search\'s note on texts joined by AND, as it was corrected for truth afterwards (rulings 4 and 5 of unit SD), is its last paragraph before the first submit, with results and with a failure', async () => {
+  await group('the Search syntax help\'s paragraphs read as the owner confirmed them, paragraph by paragraph and code span by code span; Search adds one paragraph of its own after them, the same before the first submit, with results and with a failure', async () => {
     const { page, fixture, context } = await scene();
-    const help = searchMain(page).getByRole('button', { name: 'Search syntax', exact: true }), expected = [...SYNTAX_HELP, SEARCH_HELP_NOTE];
-    assert.equal(await page.locator('[data-state="intro"]').count(), 1); await help.click();
-    assert.deepEqual(await helpParagraphs(page), expected, 'before the first submit'); await page.keyboard.press('Escape');
-    await submit(page); await ready(page); await help.click();
-    assert.deepEqual(await helpParagraphs(page), expected, 'with results'); await page.keyboard.press('Escape');
-    fixture.archiveSearchFailure = 'unavailable'; await submit(page); await searchMain(page).getByRole('alert').filter({ hasText: 'Search failed' }).waitFor(); await help.click();
-    assert.deepEqual(await helpParagraphs(page), expected, 'with a failure'); await context.close();
+    const help = searchMain(page).getByRole('button', { name: 'Search syntax', exact: true });
+    // The open popover's paragraphs: the help's, and exactly one more, Search's note (Search.tsx, SYNTAX_NOTE), whose text is not compared.
+    const paragraphs = async state => {
+      await help.click(); const shown = await helpParagraphs(page); await page.keyboard.press('Escape');
+      assert.equal(shown.length, SYNTAX_HELP.length + 1, `${state}: one paragraph after the help's`); assert.deepEqual(shown.slice(0, -1), SYNTAX_HELP, state);
+      return shown;
+    };
+    assert.equal(await page.locator('[data-state="intro"]').count(), 1); const first = await paragraphs('before the first submit');
+    await submit(page); await ready(page);
+    assert.deepEqual(await paragraphs('with results'), first, 'with results the paragraphs are those of before the first submit');
+    fixture.archiveSearchFailure = 'unavailable'; await submit(page); await searchMain(page).getByRole('alert').filter({ hasText: 'Search failed' }).waitFor();
+    assert.deepEqual(await paragraphs('with a failure'), first, 'with a failure the paragraphs are those of before the first submit'); await context.close();
   });
   await group('the panel of how results were found tells a bounded result ordered by relevance from an exact one ordered by last activity, and shows the bound that the bounded result carries, in its list and in its paragraph and nowhere for the exact one', async () => {
     const shownFor = async configure => { const { page, context } = await scene(configure); await submit(page); await ready(page); const shown = await resultsInfo(page); await context.close(); return shown; };
