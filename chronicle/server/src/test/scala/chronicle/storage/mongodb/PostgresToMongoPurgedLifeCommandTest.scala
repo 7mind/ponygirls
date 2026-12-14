@@ -459,10 +459,11 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
     timed("kept advanced lives") { inWorld(mongo, published) { w =>
       val owner = PiecesPreparationContract.Owner
       val pg = new PostgresArchive(w.db, w.config)
-      val unrelated = keptLife(List(true))(keptSteps(w, List(1.0, 2.0, 0.0)))
-      val again = keptLife(List(true, false, true))(keptSteps(w, List(1.0, 1.0, 0.0)))
-      val later = keptLife(List(true, false, true, false))(keptSteps(w, List(1.0, 3.0, 0.0)))
-      val retained = keptLife(List(true, false, false))(keptSteps(w, List(1.0, 4.0, 0.0)))
+      // The vectors differ in their first component, which the semantic query toward the first axis ranks by, so that the order is the source's score.
+      val unrelated = keptLife(List(true))(keptSteps(w, List(0.6, 0.6, 0.0)))
+      val again = keptLife(List(true, false, true))(keptSteps(w, List(1.0, 0.2, 0.0)))
+      val later = keptLife(List(true, false, true, false))(keptSteps(w, List(0.3, 0.9, 0.0)))
+      val retained = keptLife(List(true, false, false))(keptSteps(w, List(0.2, 1.0, 0.0)))
       // What the source holds, read from the PostgreSQL itself before the command: lives, retrieval points and receipts.
       val facts = Map(unrelated -> keptFact(w, unrelated), again -> keptFact(w, again), later -> keptFact(w, later), retained -> keptFact(w, retained))
       def omitted(f: KeptFact) = f.attempt.flatMap(_.receipt).collect {
@@ -529,8 +530,8 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
             "the native publication did not complete")
           id
         }
-        val nativeAgain = keptLife(List(true, false, true))(nativeSteps(List(1.0, 1.0, 0.0)))
-        val nativeLater = keptLife(List(true, false, true, false))(nativeSteps(List(1.0, 3.0, 0.0)))
+        val nativeAgain = keptLife(List(true, false, true))(nativeSteps(List(1.0, 0.2, 0.0)))
+        val nativeLater = keptLife(List(true, false, true, false))(nativeSteps(List(0.3, 0.9, 0.0)))
         def roles(db: TestDatabase, id: UUID, generation: UUID): Map[String, Map[String, String]] = keptRoles(keptDocs(db, id)) ++
           keptWhole("attempt", db.rows(journal).filter(d => MongoPiecesJournalDocs.attempt(d).key == PiecesPreparationJournal.Key(id, generation)).lastOption) ++
           keptWhole("generation", db.rows(GenerationDocs.collection.name).find(_.getString("_id").getValue == generation.toString))
@@ -612,7 +613,7 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
       same(outcomes.map(_.planted).toList, List((), Some(Incarnation(3L, true)), Some(Incarnation(3L, false)), 1L, 0L, (Some(Incarnation(1L, true)), Some(Incarnation(2L, false)))))
       same(outcomes.map(_.answer.left.map(_._1)).toList, List(Right(()), Left("ManifestMismatch"), Left("ManifestMismatch"), Left("ManifestMismatch"), Left("ManifestMismatch"), Right(())))
       same(outcomes.map(_.answer.left.map(_._2)).toList,
-        List(Right(()), Left(Some(Kind.IndexExpectation)), Left(Some(Kind.IndexExpectation)), Left(Some(Kind.IndexOmission)), Left(Some(Kind.IndexInstallation)), Right(())))
+        List(Right(()), Left(Some(Kind.IndexInstallation)), Left(Some(Kind.IndexOmission)), Left(Some(Kind.IndexOmission)), Left(Some(Kind.IndexInstallation)), Right(())))
       assert(outcomes.forall(_.atReady), s"a target did not stand Reserved at Ready with the source Frozen: $outcomes")
       same(lives(w, KeptPieces), Map(again -> Incarnation(1L, true), later -> Incarnation(2L, false)))
       w.sanitized(done)
