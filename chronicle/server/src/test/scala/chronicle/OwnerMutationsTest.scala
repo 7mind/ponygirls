@@ -397,9 +397,15 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     clock.hold()
     val (_,mutation)=UploadHooks.started("owner-mutations-held-charge")(auth.operateJob(operating,retry))
     val disabling=try {
-      assert(clock.reached,"the mutation came to its charge")
+      assert(clock.reached(mutation),"the mutation came to its charge")
       s.arriving(s.disable("a"))
-    } finally clock.release()
+    } catch { case failure: Throwable =>
+      // Both participants are let go and observed: the mutation's own outcome is kept beside the failure.
+      clock.release()
+      scala.util.Try(UploadHooks.outcome(mutation)).failed.filter(_ ne failure).foreach(failure.addSuppressed)
+      throw failure
+    }
+    clock.release()
     assertEquals(UploadHooks.outcome(mutation),Receipted(Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))),false,Some(token)))
     disabling.outcome
     assertEquals((s.queue.owners("a").enabled,s.queueRow(job).state,s.receipts("a")),(false,JobState.Queued,1))
@@ -978,8 +984,13 @@ object OwnerMutationsContract {
     private val let=new CountDownLatch(1)
     @volatile private var holding=false
     def hold(): Unit = holding=true
-    /** Whether a reading came to wait, within the patience of the stores' hooks. */
-    def reached: Boolean = arrived.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS)
+    /** Whether a reading came to wait, within the patience of the stores' hooks: it returns as soon as the reading waits
+      * or `mutation` has ended. A mutation that ended without a reading raised or answered: its refusal is raised
+      * here, and an answer is a failure of the case, never an arrival. */
+    def reached(mutation: java.util.concurrent.Future[?]): Boolean = {
+      UploadHooks.await(arrived.getCount==0 || mutation.isDone)
+      if(arrived.getCount>0 && mutation.isDone) { UploadHooks.outcome(mutation); false } else arrived.getCount==0
+    }
     def release(): Unit = let.countDown()
     def getZone: ZoneId = ZoneOffset.UTC
     override def withZone(zone: ZoneId): Clock = this
