@@ -205,7 +205,8 @@ final class MongoHeldPhysicalVerdictTest extends munit.FunSuite {
         }
         val result = checked(new MongoHeldSearchVerify(lane, IO.unit).run)
         assertEquals(pages, 2)
-        assertEquals(result, false -> Vector(Finding(Address.Publication(id.toString, None, Some(1)), Moved)))
+        assertEquals(result, false -> Vector(Finding(Address.Publication(id.toString, None, Some(1)), Moved),
+          Finding(Address.Manifest(Some(id.toString)), badSeek)))
         assertEquals(image, Some(on.snapshot))
       }
     }

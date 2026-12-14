@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{HeldSearchVerify, SessionProjection}
+import chronicle.{HeldSearchVerify, PublicationPieces, SessionProjection}
 import ponygirls.mongodb.ReadUnit
 import ponygirls.retrieval.{Incarnation, ManifestHead, ManifestRecord, RetrievalError, RetrievalReads, StageToken, UnavailableReason}
 import ponygirls.retrieval.mongodb.{MongoManifestReverse, MongoRetrieval}
@@ -12,6 +12,9 @@ private[mongodb] object MongoHeldPhysicalEvidence {
 
   private val PageBytes = ByteBudget(2L * 1024 * 1024)
   private def request(limit: Int): PageRequest = PageRequest(RowLimit(limit), PageBytes)
+  private val BoundaryRows = 1
+
+  private final case class RangeBoundary(before: Option[RangePosition], position: RangePosition)
 
   def incomplete(): Nothing = throw RetrievalError.unavailable(UnavailableReason.Incomplete)
 
@@ -32,13 +35,23 @@ private[mongodb] object MongoHeldPhysicalEvidence {
     }
 
     def ranges(token: StageToken, after: Option[StoredRange], limit: Int): Vector[StoredRange] = checked {
-      val cursor = after.map(_.seek match {
-        case found: RangePosition => found
-        case _ => incomplete()
-      })
+      val cursor = after.map { saved =>
+        val boundary = saved.seek match {
+          case found: RangeBoundary => found
+          case _ => incomplete()
+        }
+        // Replay just the boundary from its predecessor. An empty exclusive suffix alone says
+        // nothing about whether the partition still reaches this boundary.
+        val found = reader.ranges(unit, namespace, token, boundary.before, request(BoundaryRows)).headOption
+        if (!found.exists(r => r.first.value == saved.first && r.count.value == saved.count)) incomplete()
+        boundary.position
+      }
+      var before = cursor
       // The physical reader rejects overflowing endpoints; the partition walk compares ends widened to Long.
       reader.ranges(unit, namespace, token, cursor, request(limit)).map { r =>
-        StoredRange(r.first.value, r.count.value, r.position)
+        val observed = StoredRange(r.first.value, r.count.value, RangeBoundary(before, r.position))
+        before = Some(r.position)
+        observed
       }
     }
   }
@@ -48,29 +61,37 @@ private[mongodb] object MongoHeldPhysicalEvidence {
     try work(native) finally native.close()
   }
 
-  private final case class Position(source: String, physical: HeadPosition)
+  private final case class HeadBoundary(before: Option[HeadPosition], found: Head) {
+    def source: String = found.installed.source
+    def position: HeadPosition = found.position
+    def matches(other: Head): Boolean = found.installed == other.installed && found.head == other.head
+  }
 
-  /** The verifier can re-seek the same predecessor for its second look, then advance after the first
-    * observed head even if the second look returned a different head. Keep that first continuation.
-    * Neither the borrowed views nor an unverified position survives the page. */
+  /** Neither the borrowed views nor an unverified position survives the page. */
   final class Seek {
-    private var predecessor = Option.empty[Position]
-    private var following = Option.empty[Position]
+    private var predecessor = Option.empty[HeadBoundary]
+    private var following = Option.empty[HeadBoundary]
 
     def reset(): Unit = { predecessor = None; following = None }
 
     def records(ordinary: RetrievalReads, native: Native, after: Option[String], limit: Int): List[ManifestRecord] = {
       val repeated = after == predecessor.map(_.source)
       val at = if (repeated) predecessor else Some(following.filter(p => after.contains(p.source)).getOrElse(incomplete()))
-      val physical = native.heads(at.map(_.physical), limit)
+      // An exclusive seek cannot attest to a boundary that moved behind it.
+      at.foreach { saved =>
+        if (!native.heads(saved.before, BoundaryRows).headOption.exists(saved.matches)) PublicationPieces.stale()
+      }
+      val physical = native.heads(at.map(_.position), limit)
       val records = ordinary.manifestRecords(after, limit)
       if (records.size != physical.size || records.iterator.zip(physical.iterator).exists { case (record, found) =>
         found.head != record.head || found.installed != installed(record.source, record.incarnation, record.head)
       }) incomplete()
-      if (!repeated || following.isEmpty) {
-        predecessor = at
-        following = physical.lastOption.map(row => Position(row.installed.source, row.position))
-      }
+      // Stop before the neutral verifier learns a key from a different second look. If classifying
+      // that different head were to fail, it would otherwise resume past the first look's head.
+      if (repeated && following.exists(saved => !physical.lastOption.exists(saved.matches))) PublicationPieces.stale()
+      predecessor = at
+      val before = physical.dropRight(1).lastOption.map(_.position).orElse(at.map(_.position))
+      following = physical.lastOption.map(row => HeadBoundary(before, row))
       records
     }
   }
