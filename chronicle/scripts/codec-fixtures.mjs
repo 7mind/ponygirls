@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { BaboonCodecContext } from '../target/codec-js/generated/typescript/BaboonSharedRuntime.js';
 import { ClientEnvelope, ClientEnvelope_JsonCodec } from '../target/codec-js/generated/typescript/chronicle/api/ClientEnvelope.js';
+import { ArchiveHelpOffer_JsonCodec } from '../target/codec-js/generated/typescript/chronicle/api/ArchiveHelpOffer.js';
+import { Result_HelloWithArchiveReader } from '../target/codec-js/generated/typescript/chronicle/api/Result.js';
 import { ServerEnvelope_JsonCodec } from '../target/codec-js/generated/typescript/chronicle/api/ServerEnvelope.js';
 import { IngestRequest_JsonCodec } from '../target/codec-js/generated/typescript/chronicle/api/IngestRequest.js';
 import { CollectorProgressUpdate_JsonCodec } from '../target/codec-js/generated/typescript/chronicle/api/CollectorProgressUpdate.js';
@@ -46,4 +48,28 @@ for (const [name, codec] of [
   ['raw-manifest', RawManifest_JsonCodec.instance],
   ['activity-claim-order', ServerEnvelope_JsonCodec.instance],
 ]) checkList(name, codec);
+// The opt-in Hello: the unchanged ClientEnvelope decoder reads the offer as the same Hello with the same id, and the
+// enriched result round-trips; a plain Hello is no offer.
+{
+  const offers = JSON.parse(readFileSync(new URL('../server/src/test/fixtures/archive-reader-help.json', import.meta.url), 'utf8'));
+  for (const offer of offers.offers) {
+    const wire = JSON.stringify(offer), decoded = ArchiveHelpOffer_JsonCodec.instance.decode(ctx, offer);
+    assert.equal(JSON.stringify(ArchiveHelpOffer_JsonCodec.instance.encode(ctx, decoded)), wire, 'offer golden bytes');
+    const old = ClientEnvelope_JsonCodec.instance.decode(ctx, offer);
+    assert.equal(old.requestId, decoded.requestId);
+    assert.equal(JSON.stringify(ClientEnvelope_JsonCodec.instance.encode(ctx, old)), JSON.stringify({ requestId: offer.requestId, operation: offer.operation }));
+    fixtureGroups++;
+  }
+  // The generated TypeScript decoder casts a missing member without checking it; the question is never `true` there.
+  assert.notEqual(ArchiveHelpOffer_JsonCodec.instance.decode(ctx, offers.plain).wantArchiveReader, true);
+  const readers = [];
+  for (const result of offers.results) {
+    const decoded = ServerEnvelope_JsonCodec.instance.decode(ctx, result);
+    assert.equal(JSON.stringify(ServerEnvelope_JsonCodec.instance.encode(ctx, decoded)), JSON.stringify(result), 'enriched result golden bytes');
+    assert.ok(decoded.result instanceof Result_HelloWithArchiveReader);
+    readers.push(decoded.result.archiveReader);
+    fixtureGroups++;
+  }
+  assert.deepEqual(readers, ['shared', 'a-future-reader']);
+}
 console.log(`${fixtureGroups} generated TypeScript fixture groups passed; 1 API version (${apiVersion}); no conversion chain`);

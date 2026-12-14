@@ -19,6 +19,7 @@ export * from './ActivityJobsResult.js';
 export * from './ActivityQuery.js';
 export * from './ActivityQueue.js';
 export * from './ActivityResult.js';
+export * from './ArchiveHelpOffer.js';
 export * from './ArchiveMatchKind.js';
 export * from './ArchiveQuery.js';
 export * from './ArchiveResult.js';

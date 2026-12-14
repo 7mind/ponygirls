@@ -85,6 +85,80 @@ package chronicle.api {
     }
     
     
+    final case class HelloWithArchiveReader(
+      versions: VersionInfo,
+      user: UserInfo,
+      archiveReader: String
+    ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Result.HelloWithArchiveReader.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Result.HelloWithArchiveReader.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Result.HelloWithArchiveReader.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Result.HelloWithArchiveReader.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Result.HelloWithArchiveReader.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Result.HelloWithArchiveReader.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Result.HelloWithArchiveReader.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Result.HelloWithArchiveReader.baboonAdtType
+    }
+    
+    object HelloWithArchiveReader {
+      def baboonDomainVersion: String = "1.9.0"
+      def baboonDomainIdentifier: String = "chronicle.api"
+      def baboonTypeIdentifier: String = "chronicle.api/[chronicle.api/:#Result]#HelloWithArchiveReader"
+      private lazy val _baboonSameInVersions: List[String] = List("1.9.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.9.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "chronicle.api/:#Result"
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.getClass
+      def codecJson: BaboonJsonCodec[Result.HelloWithArchiveReader] = Result.HelloWithArchiveReader_JsonCodec.instance
+    }
+    
+    object HelloWithArchiveReader_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Result.HelloWithArchiveReader, BaboonJsonCodec[Result.HelloWithArchiveReader]] {
+      def encode(ctx: BaboonCodecContext, value: Result.HelloWithArchiveReader): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "versions" -> VersionInfo_JsonCodec.instance.encode(ctx, value.versions),
+          "user" -> UserInfo_JsonCodec.instance.encode(ctx, value.user),
+          "archiveReader" -> Json.fromString(value.archiveReader)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Result.HelloWithArchiveReader] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              versions <- getField(jsonObject, "versions").flatMap(v => VersionInfo_JsonCodec.circeDecoder(v.hcursor))
+              user <- getField(jsonObject, "user").flatMap(v => UserInfo_JsonCodec.circeDecoder(v.hcursor))
+              archiveReader <- getField(jsonObject, "archiveReader").flatMap(v => decodeString(v.hcursor))
+            } yield Result.HelloWithArchiveReader(versions,user,archiveReader)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to HelloWithArchiveReader: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Result.HelloWithArchiveReader.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Result.HelloWithArchiveReader.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Result.HelloWithArchiveReader.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Result.HelloWithArchiveReader.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.HelloWithArchiveReader.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Result.HelloWithArchiveReader]] = Lazy(Result.HelloWithArchiveReader_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Result.HelloWithArchiveReader]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Result.HelloWithArchiveReader] = LazyInstance.value
+    }
+    
+    
     final case class Pong(
       nonce: String
     ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
@@ -2756,6 +2830,8 @@ package chronicle.api {
       value match {
         case hello: Result.Hello => Json.obj("Hello" -> Result.Hello_JsonCodec.instance.encode(ctx, hello))
         
+        case hellowitharchivereader: Result.HelloWithArchiveReader => Json.obj("HelloWithArchiveReader" -> Result.HelloWithArchiveReader_JsonCodec.instance.encode(ctx, hellowitharchivereader))
+        
         case pong: Result.Pong => Json.obj("Pong" -> Result.Pong_JsonCodec.instance.encode(ctx, pong))
         
         case whoami: Result.Whoami => Json.obj("Whoami" -> Result.Whoami_JsonCodec.instance.encode(ctx, whoami))
@@ -2850,6 +2926,9 @@ package chronicle.api {
               key match {
                 case "Hello" =>
                   Result.Hello_JsonCodec.instance.decode(ctx, json)
+                
+                case "HelloWithArchiveReader" =>
+                  Result.HelloWithArchiveReader_JsonCodec.instance.decode(ctx, json)
                 
                 case "Pong" =>
                   Result.Pong_JsonCodec.instance.decode(ctx, json)

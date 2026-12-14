@@ -22,6 +22,7 @@ import { ActivityJobsResult, ActivityJobsResult_JsonCodec } from './ActivityJobs
 import { ActivityQuery, ActivityQuery_JsonCodec } from './ActivityQuery.js';
 import { ActivityQueue, ActivityQueue_JsonCodec } from './ActivityQueue.js';
 import { ActivityResult, ActivityResult_JsonCodec } from './ActivityResult.js';
+import { ArchiveHelpOffer, ArchiveHelpOffer_JsonCodec } from './ArchiveHelpOffer.js';
 import { ArchiveMatchKind, ArchiveMatchKind_JsonCodec } from './ArchiveMatchKind.js';
 import { ArchiveQuery, ArchiveQuery_JsonCodec } from './ArchiveQuery.js';
 import { ArchiveResult, ArchiveResult_JsonCodec } from './ArchiveResult.js';
@@ -157,6 +158,7 @@ class DomainChronicleApiV1_9_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ActivityQuery_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ActivityQuery_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ActivityQueue_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ActivityQueue_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ActivityResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ActivityResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(ArchiveHelpOffer_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ArchiveHelpOffer_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ArchiveMatchKind_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ArchiveMatchKind_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ArchiveQuery_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ArchiveQuery_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ArchiveResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ArchiveResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -305,6 +307,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#ActivityQuery": ['1.9.0'],
         "chronicle.api/:#ActivityQueue": ['1.9.0'],
         "chronicle.api/:#ActivityResult": ['1.9.0'],
+        "chronicle.api/:#ArchiveHelpOffer": ['1.9.0'],
         "chronicle.api/:#ArchiveMatchKind": ['1.9.0'],
         "chronicle.api/:#ArchiveQuery": ['1.9.0'],
         "chronicle.api/:#ArchiveResult": ['1.9.0'],
@@ -500,6 +503,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Result]#Facets": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#Groups": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#Hello": ['1.9.0'],
+        "chronicle.api/[chronicle.api/:#Result]#HelloWithArchiveReader": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#LocatedMessage": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#MassRetried": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#MassRetryPreview": ['1.9.0'],
@@ -548,6 +552,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#ActivityQuery": { '1.9.0': 'identical' },
         "chronicle.api/:#ActivityQueue": { '1.9.0': 'identical' },
         "chronicle.api/:#ActivityResult": { '1.9.0': 'identical' },
+        "chronicle.api/:#ArchiveHelpOffer": { '1.9.0': 'identical' },
         "chronicle.api/:#ArchiveMatchKind": { '1.9.0': 'identical' },
         "chronicle.api/:#ArchiveQuery": { '1.9.0': 'identical' },
         "chronicle.api/:#ArchiveResult": { '1.9.0': 'identical' },
@@ -743,6 +748,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Result]#Facets": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#Groups": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#Hello": { '1.9.0': 'identical' },
+        "chronicle.api/[chronicle.api/:#Result]#HelloWithArchiveReader": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#LocatedMessage": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#MassRetried": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#MassRetryPreview": { '1.9.0': 'identical' },

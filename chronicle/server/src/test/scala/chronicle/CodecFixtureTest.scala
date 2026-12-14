@@ -135,4 +135,25 @@ class CodecFixtureTest extends munit.FunSuite {
     val queues=envelopes.tail.map(_.result match { case Result.ActivityClaimOrderSummary(result) => result.queue; case other => fail(s"unexpected $other") })
     assertEquals(queues.map(q => (q.claimOrder,q.bulk.queued,q.largeAhead,q.activeRunning)),Vector((ActivityClaimOrder.Waiting,9007199254740993L,Some(2L),9007199254740993L),(ActivityClaimOrder.SourceId,9007199254740993L,None,0L)))
   }
+  test("BA specified: the opt-in Hello offer is read by the unchanged ClientEnvelope decoder as the same Hello with the same id, and the enriched Hello result round-trips") {
+    val file=Wire.parse(Files.readString(Path.of("server/src/test/fixtures/archive-reader-help.json")).trim).hcursor
+    val offers=file.downField("offers").focus.flatMap(_.asArray).getOrElse(fail("missing offers"))
+    assertEquals(offers.map(json => Wire.encode(ArchiveHelpOffer.codecJson,Wire.decode(ArchiveHelpOffer.codecJson,json)).noSpaces),offers.map(_.noSpaces),"offer golden bytes")
+    offers.foreach { json =>
+      val offer=Wire.decode(ArchiveHelpOffer.codecJson,json)
+      // The generated decoder of every server that predates the offer: the member it does not know is ignored.
+      val old=Wire.decode(ClientEnvelope.codecJson,json)
+      assertEquals(old,ClientEnvelope(offer.requestId,offer.operation))
+      assert(old.operation.isInstanceOf[Operation.Hello])
+    }
+    assertEquals(offers.map(json => Wire.decode(ArchiveHelpOffer.codecJson,json).wantArchiveReader),Vector(true,false))
+    // A plain Hello carries no offer: the offer decoder refuses it, so it can never turn into an opt-in.
+    val plain=file.downField("plain").focus.getOrElse(fail("missing plain Hello"))
+    assert(intercept[DomainError](Wire.decode(ArchiveHelpOffer.codecJson,plain)).code=="invalid")
+    assertEquals(Wire.encode(ClientEnvelope.codecJson,Wire.decode(ClientEnvelope.codecJson,plain)).noSpaces,plain.noSpaces)
+    val results=file.downField("results").focus.flatMap(_.asArray).getOrElse(fail("missing results"))
+    val decoded=results.map(json => Wire.decode(ServerEnvelope.codecJson,json))
+    assertEquals(io.circe.Json.fromValues(decoded.map(value => Wire.encode(ServerEnvelope.codecJson,value))).noSpaces,io.circe.Json.fromValues(results).noSpaces,"enriched result golden bytes")
+    assertEquals(decoded.map(_.result.asInstanceOf[Result.HelloWithArchiveReader].archiveReader),Vector("shared","a-future-reader"))
+  }
 }

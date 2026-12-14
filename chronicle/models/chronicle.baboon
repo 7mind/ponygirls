@@ -169,8 +169,11 @@ root adt Operation {
 
 root data ClientEnvelope { requestId: uid operation: Operation }
 
+root data ArchiveHelpOffer { requestId: uid operation: Operation wantArchiveReader: bit }
+
 root adt Result {
   data Hello { versions: VersionInfo user: UserInfo }
+  data HelloWithArchiveReader { versions: VersionInfo user: UserInfo archiveReader: str }
   data Pong { nonce: str }
   data Whoami { user: UserInfo }
   data Search { result: SearchResult }

@@ -39,7 +39,7 @@ import {TokensResult, TokensResult_JsonCodec} from './TokensResult.js'
 import {UserInfo, UserInfo_JsonCodec} from './UserInfo.js'
 import {VersionInfo, VersionInfo_JsonCodec} from './VersionInfo.js'
 
-export type Result = Result_Hello | Result_Pong | Result_Whoami | Result_Search | Result_Session | Result_Chunks | Result_Messages | Result_SessionMessageSearch | Result_MessageContext | Result_Raw | Result_Related | Result_Facets | Result_CollectionStatus | Result_Status | Result_Tokens | Result_Token | Result_Groups | Result_Mutation | Result_Error | Result_Ping | Result_Archive | Result_ArchiveSearch | Result_Activity | Result_ActivityJobs | Result_LocatedMessage | Result_RetryFailedPreview | Result_RetryFailed | Result_ExpressionHints | Result_ModelUsage | Result_Passages | Result_PassageSpans | Result_OwnerReindexPreview | Result_OwnerReindexed | Result_ReindexStatus | Result_McpTestTools | Result_McpTestRun | Result_ActivityClaimOrderSummary | Result_ActivityClaimOrderJobs | Result_MassRetryPreview | Result_MassRetried
+export type Result = Result_Hello | Result_HelloWithArchiveReader | Result_Pong | Result_Whoami | Result_Search | Result_Session | Result_Chunks | Result_Messages | Result_SessionMessageSearch | Result_MessageContext | Result_Raw | Result_Related | Result_Facets | Result_CollectionStatus | Result_Status | Result_Tokens | Result_Token | Result_Groups | Result_Mutation | Result_Error | Result_Ping | Result_Archive | Result_ArchiveSearch | Result_Activity | Result_ActivityJobs | Result_LocatedMessage | Result_RetryFailedPreview | Result_RetryFailed | Result_ExpressionHints | Result_ModelUsage | Result_Passages | Result_PassageSpans | Result_OwnerReindexPreview | Result_OwnerReindexed | Result_ReindexStatus | Result_McpTestTools | Result_McpTestRun | Result_ActivityClaimOrderSummary | Result_ActivityClaimOrderJobs | Result_MassRetryPreview | Result_MassRetried
 
 export const Result = {
     BaboonDomainVersion: '1.9.0',
@@ -169,6 +169,134 @@ export class Result_Hello_JsonCodec {
     public static lazyInstance = new Lazy(() => new Result_Hello_JsonCodec())
     public static get instance(): Result_Hello_JsonCodec {
         return Result_Hello_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Result_HelloWithArchiveReader implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'chronicle.api/[chronicle.api/:#Result]#HelloWithArchiveReader' as const;
+    private readonly _versions: VersionInfo;
+    private readonly _user: UserInfo;
+    private readonly _archiveReader: string;
+
+    constructor(versions: VersionInfo, user: UserInfo, archiveReader: string) {
+        this._versions = versions
+        this._user = user
+        this._archiveReader = archiveReader
+    }
+
+    public get versions(): VersionInfo {
+        return this._versions;
+    }
+    public get user(): UserInfo {
+        return this._user;
+    }
+    public get archiveReader(): string {
+        return this._archiveReader;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            versions: this._versions,
+            user: this._user,
+            archiveReader: this._archiveReader
+        };
+    }
+
+    public with(overrides: {versions?: VersionInfo; user?: UserInfo; archiveReader?: string}): Result_HelloWithArchiveReader {
+        return new Result_HelloWithArchiveReader(
+            'versions' in overrides ? overrides.versions! : this._versions,
+            'user' in overrides ? overrides.user! : this._user,
+            'archiveReader' in overrides ? overrides.archiveReader! : this._archiveReader
+        );
+    }
+
+    public static fromPlain(obj: {versions: VersionInfo; user: UserInfo; archiveReader: string}): Result_HelloWithArchiveReader {
+        return new Result_HelloWithArchiveReader(
+            obj.versions,
+            obj.user,
+            obj.archiveReader
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Result_HelloWithArchiveReader.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Result_HelloWithArchiveReader.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Result]#HelloWithArchiveReader'
+    public baboonTypeIdentifier() {
+        return Result_HelloWithArchiveReader.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.9.0"]
+    public baboonSameInVersions() {
+        return Result_HelloWithArchiveReader.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.9.0": "identical" }
+    public baboonForwardReadable() {
+        return Result_HelloWithArchiveReader.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.9.0", "prefix-compact": "1.9.0", "prefix-any-mode": "1.9.0", "identical": "1.9.0" }
+    public baboonMinReaderVersions() {
+        return Result_HelloWithArchiveReader.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_HelloWithArchiveReader.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Result_HelloWithArchiveReader_JsonCodec {
+        return Result_HelloWithArchiveReader_JsonCodec.instance
+    }
+}
+
+export class Result_HelloWithArchiveReader_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Result_HelloWithArchiveReader): unknown {
+        if (this !== Result_HelloWithArchiveReader_JsonCodec.lazyInstance.value) {
+          return Result_HelloWithArchiveReader_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "versions": VersionInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.versions),
+            "user": UserInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.user),
+            "archiveReader": value.archiveReader,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Result_HelloWithArchiveReader {
+        if (this !== Result_HelloWithArchiveReader_JsonCodec .lazyInstance.value) {
+            return Result_HelloWithArchiveReader_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Result_HelloWithArchiveReader (
+            VersionInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["versions"]),
+            UserInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["user"]),
+            obj["archiveReader"] as string,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Result_HelloWithArchiveReader_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Result_HelloWithArchiveReader_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Result]#HelloWithArchiveReader'
+    public baboonTypeIdentifier() {
+        return Result_HelloWithArchiveReader_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_HelloWithArchiveReader_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Result_HelloWithArchiveReader_JsonCodec())
+    public static get instance(): Result_HelloWithArchiveReader_JsonCodec {
+        return Result_HelloWithArchiveReader_JsonCodec.lazyInstance.value
     }
 }
 
@@ -4394,6 +4522,9 @@ export class Result_JsonCodec {
         if (value instanceof Result_Hello) {
                 return { "Hello": Result_Hello_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof Result_HelloWithArchiveReader) {
+                return { "HelloWithArchiveReader": Result_HelloWithArchiveReader_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
             if (value instanceof Result_Pong) {
                 return { "Pong": Result_Pong_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
@@ -4522,6 +4653,7 @@ export class Result_JsonCodec {
         const key = Object.keys(obj)[0];
         switch (key) {
             case "Hello": return Result_Hello_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "HelloWithArchiveReader": return Result_HelloWithArchiveReader_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Pong": return Result_Pong_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Whoami": return Result_Whoami_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Search": return Result_Search_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])

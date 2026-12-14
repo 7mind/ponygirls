@@ -127,6 +127,7 @@ package chronicle.api {
     register("chronicle.api/:#TokenResult", Lazy(TokenResult_JsonCodec))
     register("chronicle.api/:#Facet", Lazy(Facet_JsonCodec))
     register("chronicle.api/:#Metadata", Lazy(Metadata_JsonCodec))
+    register("chronicle.api/:#ArchiveHelpOffer", Lazy(ArchiveHelpOffer_JsonCodec))
     register("chronicle.api/:#Failure", Lazy(Failure_JsonCodec))
     register("chronicle.api/:#CollectorStatusResult", Lazy(CollectorStatusResult_JsonCodec))
     register("chronicle.api/:#FacetsResult", Lazy(FacetsResult_JsonCodec))
