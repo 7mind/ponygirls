@@ -30,9 +30,17 @@ import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, ManifestCollectionTa
   * observation of the same declaration proves the archive again, finds them as the requested change's and goes on;
   * of another declaration it finds them foreign and refuses. After the block nothing of the change is pending. */
 private[clickhouse] object ClickHouseDeclaredTransition {
-  /** The change that the observation proved: the requested profile and space, and the names of the staged tables of
-    * the widths that the archive does not hold (none for a profile of a known space or a return). */
-  final case class Change(profile: String, space: String, tables: Vector[String])
+  /** The change that the observation proved: the requested profile and space, the names of the staged tables of the
+    * widths that the archive does not hold (none for a profile of a known space or a return) and the number of owners
+    * that the archive has (each is read and may be retargeted inside the one block). */
+  final case class Change(profile: String, space: String, tables: Vector[String], owners: Int)
+
+  /** The most owners that one change takes. The writer's block reads the sources of each owner that it retargets in a
+    * statement of its own, inside the engine's one unit of 60 s. Measured on an owned server: a whole change of 3,000
+    * owners without a source took 45.9 s at a load of 38 (probe, tables and block), over half of the unit; so the limit
+    * is lower, and a change of more owners is refused `unit-too-large` before any table is made. No protocol raises
+    * it. It counts owners; the sources and jobs of an owner are bounded by the unit's own limits. */
+  val Owners = 1000
 
   /** The owners whose target is not a profile of `space`, in the committed state: those that keep an earlier profile
     * until they rebuild their index (`EmbeddingLedger.Settled`). Reads the registry and the targets, each by its kind. */
@@ -43,7 +51,7 @@ private[clickhouse] object ClickHouseDeclaredTransition {
   }
 
   private enum Proof {
-    case Whole(head: Long, adoption: AdoptedManifest, root: Option[ClickHouseFileRows.Root], spaces: Vector[EmbeddingSpace])
+    case Whole(head: Long, adoption: AdoptedManifest, root: Option[ClickHouseFileRows.Root], spaces: Vector[EmbeddingSpace], owners: Int)
     case Transferred(mode: ClickHouseDeclaredBootstrap.Mode)
     case Damaged(reason: ClickHouseDeclaredBootstrap.Reason, adoption: Option[AdoptedManifest])
   }
@@ -114,7 +122,7 @@ private[clickhouse] final class ClickHouseDeclaredTransition(engine: ClickHouseE
         (() => targets.exists(held => held.forall(entry => profiles.exists(known => known.exists(profile => profile.profile == entry._2.profile)))), Reason.Registry))
       checks.collectFirst { case (holds, reason) if !holds() => reason } match {
         case Some(reason) => Proof.Damaged(reason, adopted)
-        case None => Proof.Whole(view.head, adopted.get, saved.get, spaces.get)
+        case None => Proof.Whole(view.head, adopted.get, saved.get, spaces.get, targets.get.size)
       }
     }
   }
@@ -162,34 +170,37 @@ private[clickhouse] final class ClickHouseDeclaredTransition(engine: ClickHouseE
               case Proof.Damaged(reason, adopted) =>
                 // The same space as the archive's adoption: the ordinary refusal is the answer, nothing is a change.
                 if (adopted.exists(_.manifest.space.id == requested.embedding.id)) None else unsafe(reason)
-              case Proof.Whole(_, _, _, held) if held != registry => unsafe(Reason.Moved)
-              case Proof.Whole(head, adoption, root, _) =>
+              case Proof.Whole(_, _, _, held, _) if held != registry => unsafe(Reason.Moved)
+              case Proof.Whole(head, adoption, root, _, owners) =>
                 val witness = base.copy(head = head, occurrence = Some(adoption), root = root)
                 def agrees(row: Option[ponygirls.clickhouse.Row], same: ponygirls.clickhouse.Row => Boolean) = row.forall(r => ClickHouseDeclaredBootstrap.decoded(same(r)).contains(true))
                 val stored = space.nonEmpty && profile.nonEmpty
                 if (!agrees(space, SpaceRow.same(_, requested)) || !agrees(profile, ProfileRow.same(_, requested))) unsafe(Reason.Registry, witness)
                 else if (delta.exists(table => present(table.name) && inventory.occupied(table.name))) unsafe(Reason.Occupied, witness)
                 else if (stored && adoption.manifest.space.id == requested.embedding.id) Some(Probe(Standing.Archive(witness), occurrence))
-                else Some(Probe(Standing.Changed(witness, Change(requested.profile, requested.embedding.id, delta.map(_.name).toVector)), occurrence))
+                else Some(Probe(Standing.Changed(witness, Change(requested.profile, requested.embedding.id, delta.map(_.name).toVector, owners)), occurrence))
             }
           }
         }
     }
   }
 
-  /** The request, checked on its own and before any table is made: its space and names are valid, and its accounts
-    * are no more than one admission installs (the writer refuses the same number with the same type). */
-  def validate(): Unit = {
+  /** The request, checked on its own and before any table is made: its space and names are valid, its accounts are no
+    * more than one admission installs (the writer refuses the same number with the same type) and the archive's owners
+    * are no more than [[Owners]]. */
+  def validate(change: Change): Unit = {
     try requested.embedding.validate() catch { case error: RetrievalError => throw DomainError(error.code, error.detail) }
     ChronicleRegistry.keys(catalog.profiles)
     if (config.users.size > ClickHouseSearchAdmission.PrefixRows)
       throw StorageFailure(StorageFailureClass.UnitTooLarge, Some("admission-preflight"), new IllegalStateException("too many declared accounts in an admission install"))
+    if (change.owners > Owners)
+      throw StorageFailure(StorageFailureClass.UnitTooLarge, Some("transition-owners"), new IllegalStateException("too many owners for one change of the declaration"))
   }
 
   /** In the deciding writer: the old deployment is still the one that was observed (its adoption, its root, and the
     * occurrence of a probe), and still whole. Nothing is resolved again. */
   def decide(view: WriteView, witness: Witness, seen: Option[ClickHouseStrictSearchCommands.Occurrence]): Unit = prove(view, _ => true) match {
-    case Proof.Whole(_, adoption, root, _) if witness.occurrence.contains(adoption) && witness.root == root &&
+    case Proof.Whole(_, adoption, root, _, _) if witness.occurrence.contains(adoption) && witness.root == root &&
       seen.forall(_ == ClickHouseStrictSearchCommands.occurrence(view)) => ()
     case Proof.Transferred(mode) => throw Refused(Standing.Transfer(witness, mode))
     case Proof.Damaged(reason, _) => throw Refused(Standing.Unsafe(reason, Some(witness)))

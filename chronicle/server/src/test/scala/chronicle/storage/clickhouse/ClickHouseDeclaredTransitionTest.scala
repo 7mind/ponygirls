@@ -294,8 +294,30 @@ final class ClickHouseDeclaredTransitionTest extends ClickHouseAdmissionLoad {
     }}
   }
 
-  test("the accounts of a changed declaration at the admission limit: one that fits is carried to its end, and one over it is refused whole before any table is made") {
-    val limit = ClickHouseSearchAdmission.PrefixRows
+  test("a new profile on the known space is a kept adoption: its registry rows, no place, no table, no owner moved") {
+    ClickHouseFixture { fixture =>
+      val a = Fixtures.config()
+      val p = EmbeddingSpaceCases.annotated(a, "other-annotation")
+      started(fixture, a, Placement.InStore)(_ => ())
+      val before = deployed(fixture)
+      probed(fixture, p, Placement.InStore).standing match {
+        case Standing.Changed(_, change) => assertEquals(change.tables, Vector.empty[String])
+        case other => fail(s"expected a changed declaration, found $other")
+      }
+      val lines = started(fixture, p, Placement.InStore)(_.lines)
+      val after = deployed(fixture)
+      assertEquals(after.profiles, Set(profile(a), profile(p)))
+      assertEquals((after.history, after.places, after.targets, after.changes, after.tables), (before.history, before.places, before.targets, before.changes, before.tables))
+      assert(lines.contains(ManifestEvent.Kept(space(a)).line), lines.toString)
+      assert(!lines.exists(_.startsWith("embedding manifest adopted")), lines.toString)
+      // Both profiles are registered now: each is the archive as it stands.
+      assert(probed(fixture, p, Placement.InStore).standing.isInstanceOf[Standing.Archive])
+      assert(probed(fixture, a, Placement.InStore).standing.isInstanceOf[Standing.Archive])
+    }
+  }
+
+  test("the owners of one change: a change of the most owners that it takes is carried to its end, and one more is refused whole before any table is made") {
+    val limit = ClickHouseDeclaredTransition.Owners
     def configOf(users: Int): Config = {
       val base = Fixtures.config()
       base.copy(users = List.tabulate(users)(i => base.users.head.copy(id = s"declared-$i", login = s"declared-$i")))
@@ -304,22 +326,23 @@ final class ClickHouseDeclaredTransitionTest extends ClickHouseAdmissionLoad {
     ClickHouseFixture { fixture =>
       val a = configOf(limit)
       started(fixture, a, Placement.InStore)(_ => ())
-      val before = deployed(fixture)
       val load = os.getSystemLoadAverage
       val began = System.nanoTime()
       started(fixture, wider(a, 5), Placement.InStore)(ready => assertEquals(ready.native.reading(Users.all).size, limit))
       val seconds = (System.nanoTime() - began) / 1e9
       val after = deployed(fixture)
-      assertEquals((after.history.size, after.targets.size, after.changes.size), (2, limit, 1))
-      println(f"ClickHouse declared transition fit: $limit users retargeted by one change; $seconds%.2f s; load $load%.2f -> ${os.getSystemLoadAverage}%.2f (1 min); targets ${after.targets.values.toSet.size} profile")
-      // One account over: refused whole by type, before any table is made.
-      val over = wider(configOf(limit + 1), 6)
-      val image0 = image(fixture.db, None)
+      assertEquals((after.history.size, after.targets.size, after.targets.values.toSet.size, after.changes.size), (2, limit, 1, 1))
+      println(f"ClickHouse declared transition fit: $limit owners retargeted by one change; $seconds%.2f s; load $load%.2f -> ${os.getSystemLoadAverage}%.2f (1 min)")
+    }
+    ClickHouseFixture { fixture =>
+      val over = configOf(limit + 1)
+      started(fixture, over, Placement.InStore)(_ => ())
+      val before = image(fixture.db, None)
       val refusedAt = System.nanoTime()
-      val failure = intercept[StorageFailure](started(fixture, over, Placement.InStore)(_ => fail("started over the limit")))
-      assertEquals(StorageFailure.code(failure), Some("unit-too-large"))
-      assertEquals(image(fixture.db, None), image0, "nothing of the refused change exists, not even its tables")
-      println(f"ClickHouse declared transition nonfit: ${limit + 1} users refused whole in ${(System.nanoTime() - refusedAt) / 1e9}%.2f s; before-image kept (${before.tables.size} tables)")
+      val failure = intercept[StorageFailure](started(fixture, wider(over, 5), Placement.InStore)(_ => fail("started over the limit")))
+      assertEquals((StorageFailure.code(failure), StorageFailure.state(failure)), (Some("unit-too-large"), Some("transition-owners")))
+      assertEquals(image(fixture.db, None), before, "nothing of the refused change exists, not even its tables")
+      println(f"ClickHouse declared transition nonfit: ${limit + 1} owners refused whole in ${(System.nanoTime() - refusedAt) / 1e9}%.2f s; before-image kept")
     }
   }
 }
