@@ -11,7 +11,7 @@ import ponygirls.clickhouse.{Columns, Engines, Fault, FaultProxy, Row, Sent}
 import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 
-final class ClickHousePiecesSweepTest extends munit.FunSuite {
+final class ClickHousePiecesSweepTest extends munit.FunSuite with ShortUnitsClocked {
   // Limit from the suite's first measurements (owner decision Q600: a case newly registered on ClickHouse; set by the
   // coordinator, not by a unit). Largest completed case, of 15 completed case runs kept: 11.6 s on 13 December 10:57 UTC, host load about 45.
   // Three times that, rounded up to 15 s: 45 s (before: munit's 30 seconds).
@@ -19,6 +19,8 @@ final class ClickHousePiecesSweepTest extends munit.FunSuite {
   import ClickHouseSweepFixture.*
   import ChronicleKinds.{Job, SGen, Src}
 
+  private val short = Engines.Units.copy(duration = 2.seconds)
+  protected def shortUnits: FiniteDuration = short.duration
   private def key(n: Long): Key = Key(new UUID(0L, n), new UUID(1L, n))
   private def sweep(s: ClickHouseStorage): ClickHousePiecesSweep = new ClickHousePiecesSweep(s, s.searchUnits.get)
   private def typed(work: => Unit): Either[StorageFailureClass, Unit] =
@@ -180,12 +182,14 @@ final class ClickHousePiecesSweepTest extends munit.FunSuite {
   }}
 
   test("an unknown answer is surfaced whether the block landed or not; a later pass observes exactly one retirement") { ClickHouseFixture { fixture =>
-    val short = Engines.Units.copy(duration = 2.seconds)
-    val engine = fixture.engine(short)
+    val engine = fixture.over(clock.wrap(subject = false), short)
     val store = opened(fixture, engine, UnitSeam.none)
     initialize(store, engine)
-    val (other, proxy) = fixture.proxied(short)
-    val troubled = opened(fixture, other, UnitSeam.none)
+    val (other, proxy) = clockedProxy(fixture, short, subject = true)
+    val settling = new Gate
+    // A held pass is one whose proxy holds an armed fault.
+    settling.before = name => if (name == ClickHousePiecesSweep.SettleUnit && proxy.unused > 0) clock.held()
+    val troubled = opened(fixture, other, settling)
     val work = sweep(troubled)
     val a = sealedFill(store, key(1))
     val b = pendingFill(key(2), 1)

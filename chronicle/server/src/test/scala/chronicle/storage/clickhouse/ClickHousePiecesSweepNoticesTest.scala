@@ -12,9 +12,11 @@ import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Row, 
 import scala.concurrent.duration.*
 import java.time.Clock
 
-final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
+final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite with ShortUnitsClocked {
   import ClickHousePiecesFillFixtures.{Owner, World}
 
+  private val short = Engines.Units.copy(duration = 2.seconds)
+  protected def shortUnits: FiniteDuration = short.duration
   private def check(name: String)(work: ClickHouseFixture => Unit): Unit = test(name) {
     def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
     val start = load
@@ -318,16 +320,17 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     val notice = ClickHousePiecesSweepNotices.Subject.Candidate(key)
     val before = w.seen(key) -> noticeRow(w.storage, notice)
     def loseReply(unit: String, session: UUID)(unchanged: => Unit): (ClickHousePiecesSweep, FaultProxy) = {
-      val (short, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
+      val (lossy, proxy) = clockedProxy(f, short, subject = true)
       val gate = new UnitGate
       val calls = new AtomicInteger(0)
       val parked = new CountDownLatch(1)
       val release = new CountDownLatch(1)
       gate.before = name => if (name == unit && calls.incrementAndGet() == 1) {
+        clock.held()
         proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
         proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
       }
-      val joined = joinedOn(w, short, gate, f.limits)
+      val joined = joinedOn(w, lossy, gate, f.limits)
       val log = new WorkerLog
       val sweep = new ClickHousePiecesSweep(joined, joined.searchUnits.get, 1, log.logger)
       val (_, answer) = UploadHooks.started(s"$unit-in-flight") {
