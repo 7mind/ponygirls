@@ -334,8 +334,9 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.gatedScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
     // The gate asks whether the recorded pieces are within the bound of the exact ranking: its number is that bound.
     assertEquals(SemanticLegBudget.production.gatePieces,SemanticLegBudget.production.exactScanChunks)
-    // The completion ranks a set above the exact bound: a bound of it that is no more than that one completes nothing
-    // (SemanticLeg.again).
+    // A completion ranks a set above the bound that its request's count applied, the exact bound or the gated one,
+    // and a completion's bound that is no more than the bound applied completes nothing (SemanticLeg.again): the
+    // product's is above the larger of the two, the exact one.
     assert(SemanticLegBudget.production.completedScanChunks>SemanticLegBudget.production.exactScanChunks)
   }
 }

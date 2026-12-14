@@ -51,8 +51,12 @@ object SemanticLegBudget {
     * (`ReadMaterialization.admitted`: the tool calls of an MCP test run; the live MCP endpoint reads without that
     * limit, under the role's statement timeout). Under those 5 s the ranking of a set near the bound is ended at the
     * slower of these rates, and the request fails as a statement's deadline fails it: the margin is small, and it
-    * was not measured. The route of before was ended or refused there too: the pass through the index of the
-    * project of 217,422 pieces took 3.5 to 8.3 s and came back short for four of eight texts. */
+    * was not measured. Of the route of before, the first pass alone was measured under the project of 217,422
+    * pieces: it took 3.5 to 8.3 s and came back short for four of eight texts. Under those 5 s a pass that takes
+    * longer is ended and the request fails; a short pass that returns within them is followed by the second pass,
+    * which has 5 s of its own, and, where that leaves the leg short or is ended, by the count and the exact ranking
+    * that complete it ([[SemanticLeg.counted]]). No time of the second pass or of a completion under that limit was
+    * measured, and no outcome of a request. */
   val exactPieces = 250000
   /** The sum, over a filter's sessions, of the pieces that their publications recorded under the served embedding
     * space up to which the count before a walk is taken to [[exactPieces]]: that bound itself, so that the long
@@ -93,8 +97,12 @@ object SemanticLegBudget {
     * statement timeout and of the web's statement deadline. Under an admitted read's 5 s a statement the ranking of
     * more than about 250,000 pieces is ended at 20 µs a piece, and of more than about 310,000 at the slowest rate
     * of 2026-12-14 (311,669 pieces took 3.8 to 5.0 s that day): that is [[exactPieces]] and little more. A
-    * completion ranks a set above that bound, so under those 5 s it is ended at the slower of the measured rates,
-    * and reaches its 500,000 pieces under the longer limits. */
+    * completion ranks a set above the bound that its request's count applied: [[exactPieces]], or the 20,000 pieces
+    * of `gatedScanChunks` under a filter whose sessions' recorded pieces sum to more than [[gatePieces]], where a
+    * search gives [[SemanticLeg.counted]] that bound ([[PieceRetrieval.run]]) and a set of 20,001 pieces and more
+    * that two walks leave short is completed. Whichever bound applied, under those 5 s the completion of a set
+    * above about 250,000 pieces is ended at the slower of the measured rates; a completion reaches its 500,000
+    * pieces under the longer limits. */
   val completedPieces = 500000
   /** The first pass is today's scan; a visible set of at most `exactScanChunks` is ranked exactly, before a walk
     * where it is counted first and after a short one otherwise; a larger one by an iterative scan of up to
