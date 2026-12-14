@@ -17,7 +17,7 @@ private[mongodb] final class MongoPiecesFill private (storage: MongoStorage, cat
   import MongoSearchUnits.Switches
 
   def this(storage: MongoStorage, catalog: IndexProfileCatalog, session: UUID) =
-    this(storage, catalog, session, Occurrence.Unwitnessed)
+    this(storage, catalog, session, MongoPiecesFill.Occurrence.Unwitnessed)
 
   private val search = storage.searchUnits.getOrElse(throw new NotBuilt("published pieces fill", None))
   private val preparation = storage.joinedPublication.get._1
