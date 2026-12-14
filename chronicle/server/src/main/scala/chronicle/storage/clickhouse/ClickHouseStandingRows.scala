@@ -171,7 +171,8 @@ private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: I
     val found = points(Gen.name, named.map((source, pin) => GenRow.key(source.id, pin.generation)))
     named.map { (source, pin) =>
       val generation = found.get(GenRow.key(source.id, pin.generation)).map(GenRow.value).getOrElse(Stored.broken(Gen))
-      if (generation.pointer != pin || generation.retired || generation.pieces < 0 || pin.revision <= 0 || pin.revision > source.head ||
+      // Standing classifies the still-named publication; a retired one is refused on hydration (`indexed-view-retired`).
+      if (generation.pointer != pin || generation.pieces < 0 || pin.revision <= 0 || pin.revision > source.head ||
           generation.version.exists(_ < 0)) Stored.broken(Gen)
       source -> generation
     }
