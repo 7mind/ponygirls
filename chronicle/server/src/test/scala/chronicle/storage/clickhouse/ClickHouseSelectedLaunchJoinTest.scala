@@ -289,8 +289,8 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
       val a = settings(Fixtures.config())
       val b = wider(a, 5)
       val request = Fixtures.snapshot()
-      EmberClientBuilder.default[IO].build.use { client =>
-        file(a, fixture.db.endpoint, None) { onA => file(b, fixture.db.endpoint, None) { onB =>
+      file(a, fixture.db.endpoint, None) { onA => file(b, fixture.db.endpoint, None) { onB =>
+        EmberClientBuilder.default[IO].build.use { client =>
           for {
             first <- serve(onA).use(running => ingest(running, client, request))
             _ <- IO(assertEquals(first._2, request.files.head.content))
@@ -302,7 +302,7 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
             // Strict commands of the new declaration are bound to what the change committed; the old declaration is refused and writes nothing.
             _ <- IO.blocking {
               for ((name, arguments) <- List("search-verify" -> List("pieces"), "search-fill" -> Nil, "search-verify-held" -> Nil))
-                assert(run(onB, name, arguments*)._1.get, s"$name under the changed declaration")
+                assert(run(onB, name, arguments*)._1.isSuccess, s"$name under the changed declaration was refused")
               val before = image(fixture)
               for ((name, arguments) <- List("search-verify" -> List("pieces"), "search-fill" -> Nil, "search-verify-held" -> Nil))
                 assertEquals(code(refused(run(onA, name, arguments*)._1, name)), ClickHouseSelectedFailures.answer(Reason.Identity).code)
@@ -314,8 +314,8 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
               http.login().flatMap(http.raw(first._1, _))
             }
           } yield assertEquals(again, request.files.head.content)
-        }}.unsafeRunSync()
-      }
+        }.unsafeRunSync()
+      }}
     }
   }
 

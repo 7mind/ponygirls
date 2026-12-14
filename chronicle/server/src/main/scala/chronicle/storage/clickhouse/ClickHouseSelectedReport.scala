@@ -51,7 +51,7 @@ private[clickhouse] object ClickHouseSelectedReport {
     case (NativeStoreSettings.Placement.InStore, None) => Resource.pure(Manifest.Placement.Store)
     case (NativeStoreSettings.Placement.OnDisk(path), Some(ClickHouseFileRows.Root(binding, true))) =>
       Resource.fromAutoCloseable(IO.blocking(DiskImmutableBytes.openExclusive(path, binding)))
-        .evalTap(bytes => IO.blocking(bytes.confirmOrdinaryRoot())).as(Manifest.Placement.Files(binding))
+        .evalTap(bytes => IO.blocking(bytes.confirmOrdinaryRoot())).map(_ => Manifest.Placement.Files(binding): Manifest.Placement)
     case _ => Resource.eval(IO(ClickHouseFileRows.bindingFailure()))
   }
 }
