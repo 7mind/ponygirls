@@ -2,12 +2,13 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import chronicle.TransferCommandBindings
+import chronicle.TransferCommandConfig
 import chronicle.storage.transfer.*
 import ponygirls.clickhouse.{ClickHouseWait, Endpoint, EngineConfig}
 import scala.concurrent.duration.FiniteDuration
 
 private[chronicle] object ClickHouseCommandEndpoint {
-  import TransferCommandBindings.{IndexingDefault, NativeRequest, ObservedTarget, observedTarget, sanitized}
+  import TransferCommandBindings.{FilesOpener, FilesPlacement, IndexingDefault, Native, NativeRequest, ObservedTarget, observedTarget, sanitized}
 
   /** The request carries the command's trusted indexing default; the importer registers its Search family with it. */
   final class Request(val endpoint: Endpoint, val waitFor: FiniteDuration, val native: NativeRequest, val indexingDefault: IndexingDefault) {
@@ -40,5 +41,13 @@ private[chronicle] object ClickHouseCommandEndpoint {
         observedTarget(native, observed, Backend.ClickHouse, config.endpoint.database, standing)
       })))
     } yield (result, importer)
+  }
+
+  // RED: the Files endpoint and its opener refuse until the control join exists.
+  def inspectedFiles(request: Request, files: FilesPlacement): Resource[IO, (ObservedTarget, StoreImport)] =
+    Resource.eval(IO.raiseError[(ObservedTarget, StoreImport)](TransferFailure(Refusal.NotReady)))
+  val filesOpener: FilesOpener = new FilesOpener {
+    def open(target: TransferCommandConfig.Target, request: NativeRequest, files: FilesPlacement): Resource[IO, Native] =
+      Resource.eval(IO.raiseError[Native](TransferFailure(Refusal.NotReady)))
   }
 }

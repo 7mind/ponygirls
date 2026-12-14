@@ -1,0 +1,241 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.{IO, Resource}
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.TransferCommandBindings.{FilesOpener, FilesPlacement, Native, NativeRequest, Release}
+import chronicle.storage.files.{DiskByteFixture, DiskImmutableBytes, FileLayout, ObjectId, RootBinding}
+import chronicle.storage.transfer.*
+import chronicle.storage.transfer.Manifest.*
+import chronicle.storage.transfer.TransferPairSupport as Pair
+import io.circe.Json
+import java.nio.file.{Files, LinkOption, Path, StandardCopyOption}
+import java.nio.file.attribute.{BasicFileAttributes, PosixFilePermissions}
+import java.security.MessageDigest
+import java.util.UUID
+import ponygirls.clickhouse.{EngineConfig, Engines}
+import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+
+/** The operator command of the store transfer for a file-placed archive, from a real owned PostgreSQL whose upload bytes lie
+  * in a real directory to a real owned ClickHouse: `TransferCommand.executeWith` with a test release that registers the
+  * ClickHouse Files opener (the shipped release stays empty). Every claim is read back freshly after the command ended; the
+  * directory is compared through an independent recursive listing that follows no link (names, device and inode, lengths and
+  * digests), before the first failure, after each resume and after success. */
+final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
+  // PROVISIONAL (ruling H, 14 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout = 15.minutes
+
+  private def run[A](io: IO[A]): A = io.unsafeRunSync()
+  private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+  private def timed[A](name: String)(body: => A): A = {
+    val before = load
+    val started = System.nanoTime()
+    try body finally println(f"files command PostgreSQL+ClickHouse case '$name' completed in ${(System.nanoTime() - started) / 1e9}%.1f s, load $before -> $load")
+  }
+  private val privateMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+
+  private type Entries = Map[String, (String, Option[(Long, String)])]
+  private def listing(dir: Path): Entries = Using.resource(Files.walk(dir)) { walk =>
+    walk.iterator().asScala.map { p =>
+      val attributes = Files.readAttributes(p, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      val content = Option.when(attributes.isRegularFile)(attributes.size -> java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(p))))
+      dir.relativize(p).toString -> (String.valueOf(attributes.fileKey()) -> content)
+    }.toMap
+  }
+
+  /** What a case wants the real importer to do at a step of the run; the importer itself is the one the opener made. */
+  private final class Hooks {
+    @volatile var afterCommit: (ImportUnit, JournalEntry) => Unit = (_, _) => ()
+    @volatile var beforeVerify: () => Unit = () => ()
+  }
+  private final class Tap(base: StoreImport, hooks: Hooks) extends StoreImport {
+    def standing(freeze: Option[FreezeId]): IO[TargetStanding] = base.standing(freeze)
+    def preflight(reservation: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] = base.preflight(reservation, manifest, source)
+    def reserve(admission: Admission): IO[TargetStanding] = base.reserve(admission)
+    def journal(reservation: Reservation): IO[Progress] = base.journal(reservation)
+    def committed(reservation: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = base.committed(reservation, sequence)
+    def commit(unit: ImportUnit): IO[JournalEntry] = base.commit(unit).flatTap(entry => IO(hooks.afterCommit(unit, entry)))
+    def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] = base.fill(reservation, progress, bounds)
+    def disable(cancelling: Cancelling): IO[Disabled] = base.disable(cancelling)
+    def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
+    def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] = IO(hooks.beforeVerify()) *> base.verifyAt(reservation, witness)
+    def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] = base.complete(verified, retirement, root)
+    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(work)
+  }
+
+  private final case class Ran(code: Int, out: List[String], err: List[String]) {
+    private def refusedLine: List[String] = err.find(_.contains(" refused code=")).toList.flatMap(_.split(" ").toList)
+    private def token(name: String): Option[String] = refusedLine.find(_.startsWith(name + "=")).map(_.drop(name.length + 1))
+    def refusal: Option[String] = token("code")
+    def kind: Option[String] = token("kind")
+    def text: String = (out ++ err).mkString("\n")
+  }
+
+  private final class World(val cfg: Config, val db: Database, val f: ClickHouseFixture, val dir: Path, val root: DiskByteFixture.Root) {
+    val scratch: Path = Files.createDirectory(dir.resolve("transfer"), privateMode)
+    val inputs = Pair.inputs(cfg, db)
+    val archive: UUID = run(new PostgresTransferFence(db, inputs.binding).standing) match {
+      case SourceStanding.Active(a) => a
+      case other => throw new AssertionError(s"the fresh archive is not Active: $other")
+    }
+    val pin: RootBinding = { val b = root.reserve(archive); root.adopt(b); b }
+    val id: FreezeId = FreezeId(UUID.randomUUID())
+    val hooks = new Hooks
+    val opens = new java.util.concurrent.atomic.AtomicInteger(0)
+
+    private def pinJson: Json = Json.obj("version" -> Json.fromInt(pin.version), "archive" -> Json.fromString(pin.archive.toString),
+      "nonce" -> Json.fromString(pin.nonce.toString), "device" -> Json.fromLong(pin.device), "inode" -> Json.fromLong(pin.inode))
+    def json: Json = {
+      val place = Json.obj("files" -> Json.obj("directory" -> Json.fromString(root.path.toString), "pin" -> pinJson))
+      val transfer = Json.obj("sourceArchive" -> Json.fromString(archive.toString), "scratchDirectory" -> Json.fromString(scratch.toString),
+        "sourcePlacement" -> place, "targetPlacement" -> place)
+      val endpoint = f.db.endpoint
+      val target = Json.obj("url" -> Json.fromString(endpoint.uri.toString), "database" -> Json.fromString(endpoint.database),
+        "user" -> Json.fromString(endpoint.user))
+      val named = endpoint.passwordFile.fold(target)(p => target.mapObject(_.add("passwordFile", Json.fromString(p.toString))))
+      val base = TransferCommandTestInputs.without(TransferCommandTestInputs.settings(cfg, archive, scratch), "mongodb")
+      TransferCommandTestInputs.put(TransferCommandTestInputs.put(base, "transfer", transfer), "clickhouse", named)
+    }
+    def spec(mode: String): TransferCommandConfig.Spec =
+      TransferCommandConfig.parse(TransferCommandConfig.arguments(TransferCommandTestInputs.invocation("config.json", mode, id)), json)
+    /** The command's own authority over this deployment: what it freezes with, and what the target's run is bound to. */
+    lazy val authority: TransferCommandBindings.Authority =
+      run(TransferCommandBindings.source(spec("run"), TransferCommandBindings.select(spec("run"))).use(s => IO.pure(s.authority)))
+    val checkScratch: Path => Path = p => TransferCommandBindings.checkedScratchWithin(dir, p)
+
+    val opener: FilesOpener = new FilesOpener {
+      def open(target: TransferCommandConfig.Target, request: NativeRequest, files: FilesPlacement): Resource[IO, Native] =
+        ClickHouseCommandEndpoint.filesOpener.open(target, request, files).map { native =>
+          opens.incrementAndGet()
+          new Native(native.observed, new Tap(native.importer, hooks))
+        }
+    }
+    val release: Release = Release(None, None, clickhouseFiles = Some(opener))
+
+    def invoke(mode: String): Ran = {
+      val path = dir.resolve("config.json")
+      Files.writeString(path, json.noSpaces)
+      val out, err = ListBuffer.empty[String]
+      val started = System.nanoTime()
+      val code = run(TransferCommand.executeWith(TransferCommandTestInputs.invocation(path.toString, mode, id), release, IO.pure(false),
+        line => IO { out.synchronized { out += line }; () }, line => IO { err.synchronized { err += line }; () }, checkScratch, _ => root.location))
+      println(f"  command '$mode' exit ${code.code} in ${(System.nanoTime() - started) / 1e9}%.1f s (load $load)")
+      Ran(code.code, out.toList, err.toList)
+    }
+
+    /** Whole and part-wise content, written through the checked source lease as a serving process would. */
+    def ingest(): Unit = {
+      val bindings = inputs.binding.copy(placement = Placement.Files(pin))
+      val first = UploadFixtures.header(1) ++ UploadFixtures.pi("u1", "s", "user", "question λ🐎", 1)
+      val second = UploadFixtures.pi("a1", "u1", "assistant", "answer 🐎", 2)
+      val third = UploadFixtures.pi("u2", "a1", "user", "continue é", 3)
+      run(PostgresFileWrites.openSource(root.location, pin, db, bindings).use(external => IO.blocking {
+        Using.resource(new Database(cfg, db.profiles)) { sessions =>
+          val gate = new PostgresFilePlacement.Gate(sessions)
+          val archive = external.archive(db, cfg, RevisionLayoutPolicy.Epochs, RawStream.Policy.production, logstage.IzLogger(), gate)
+          val uploads = external.uploads(db, cfg, UploadPolicy.production, gate)
+          val identity = UploadFixtures.source()
+          archive.ingest("a", UploadFixtures.request(identity, 0, first))
+          val upload = uploads.open("a", UploadFixtures.declaration(identity, 1, first ++ second ++ third, Some(first))).uploadId
+          UploadFixtures.send(uploads, "a", upload, UploadFixtures.part(0, second))
+          UploadFixtures.send(uploads, "a", upload, UploadFixtures.part(1, third))
+          uploads.commit("a", upload)
+        }
+      }))
+    }
+
+    def sourceNow(): SourceStanding =
+      Using.resource(new Database(cfg, db.profiles))(d => run(new PostgresTransferFence(d, authority.bindings).standing))
+    /** The target's standing, read by a fresh importer of the entrance that observes (it holds no loan). */
+    def targetNow(): TargetStanding = {
+      val b = authority.bindings
+      run(ClickHouseTransfer.resource(EngineConfig.production(f.db.endpoint), authority.declaration, Placement.Files(pin), b.accountKeyIdentity,
+        b.adoption, b.policy, Bounds.Production, authority.defaultIndexing.enabled).use(_.standing(Some(id))))
+    }
+    def successor(): Resource[IO, ClickHouseFilePlacement] = {
+      val b = authority.bindings
+      ClickHouseSuccessorRoot.resource(EngineConfig.production(f.db.endpoint), authority.declaration, b.accountKeyIdentity, b.adoption, b.policy,
+        Bounds.Production, authority.defaultIndexing.enabled, root.location, pin)
+    }
+    def recoveryRows: Long = f.db.rows(s"SELECT count() AS n FROM control WHERE deleted = 0 AND kind IN ('${ChronicleKinds.FileObserved.name}', '${ChronicleKinds.FileOrphan.name}')")
+      .head.whole("n")
+  }
+
+  test("the real command carries a file-placed archive over: a cut, a refused verification on an unnamed object, a fresh resume and the hand-off; the directory is only ever added the hand-off") {
+    timed("command") { Pair.postgres { cfg => Pair.started(cfg) { db => ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
+      try DiskByteFixture.unbound { root =>
+        val w = new World(cfg, db, f, dir, root)
+        w.ingest()
+        val untouched = listing(root.path)
+        val objects = untouched.collect { case (name, (_, Some((length, _)))) if name.startsWith(FileLayout.Objects + "/") && name.split('/').last.matches("[0-9a-f]{32}") => name -> length }
+        assert(objects.size >= 3, s"the writers put their bytes in the directory: $objects")
+        assert(w.sourceNow() == SourceStanding.Active(w.archive))
+
+        // 1. A cut after the third unit: the first copy carried the root with its receipt; nothing of the directory changed.
+        w.hooks.afterCommit = (unit, _) => if (unit.expected.sequence.value == 2L) throw TransferFailure(Refusal.Interrupted)
+        val cut = w.invoke("run")
+        // The cut is an unknown outcome of the unit in progress, and is said so: neither a refusal nor a success.
+        assertEquals((cut.code, cut.err.exists(_.contains("interrupted status=unknown")), cut.refusal), (1, true, None), cut.text)
+        assertEquals(listing(root.path), untouched)
+        assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
+        w.targetNow() match {
+          case TargetStanding.Reserved(r, progress) => assertEquals((r.placement, progress.sequence.value), (Placement.Files(w.pin): Placement, 3L))
+          case other => fail(s"not Reserved: $other")
+        }
+        assertEquals(f.db.rows(s"SELECT count() AS n FROM control WHERE deleted = 0 AND kind = '${ChronicleKinds.FileRoot.name}'").head.whole("n"), 1L)
+
+        // 2. A fresh resume carries the copy, the link and the fill, and reads back; a surplus object that no extent names
+        //    is put in the directory as verification begins. Nothing is verified, retired, stamped, ticketed or erased.
+        w.hooks.afterCommit = (_, _) => ()
+        val existing = objects.keys.head
+        val original = root.path.resolve(existing)
+        val twin = ObjectId.fromHex(original.getFileName.toString)
+        val surplus = original.resolveSibling(ObjectId(twin.high ^ 1L, twin.low ^ 0x5a5aL).hex)
+        w.hooks.beforeVerify = () => { Files.copy(original, surplus, StandardCopyOption.COPY_ATTRIBUTES); () }
+        val held = w.invoke("resume")
+        assertEquals((held.code, held.refusal, held.kind), (1, Some("UnnamedErasePending"), Some("FileExtent")), held.text)
+        val planted = listing(root.path)
+        assertEquals(planted.keySet, untouched.keySet + root.path.relativize(surplus).toString)
+        assertEquals(planted - root.path.relativize(surplus).toString, untouched)
+        assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
+        w.targetNow() match {
+          case TargetStanding.Reserved(_, progress) => assertEquals(progress.phase, Phase.Ready)
+          case other => fail(s"not Ready: $other")
+        }
+        assertEquals(w.recoveryRows, 0L)
+
+        // 3. The unnamed object goes (this test's own file); a fresh resume verifies on the real inventory and completes.
+        Files.delete(surplus)
+        w.hooks.beforeVerify = () => ()
+        assertEquals(listing(root.path), untouched)
+        val done = w.invoke("resume")
+        assertEquals((done.code, done.out.exists(_.contains(" completed ")), done.refusal), (0, true, None), done.text)
+        val finished = listing(root.path)
+        val added = finished.keySet -- untouched.keySet
+        assertEquals(added.size, 1)
+        assert(added.head.startsWith(".handoff-"), added.head)
+        // The only addition is the exact hard link to the marker: the same device and inode.
+        assertEquals(finished(added.head)._1, untouched(FileLayout.Marker)._1)
+        assertEquals(finished - added.head, untouched)
+
+        // 4. Read back freshly: the source retired, the target Complete with this directory's hand-off, and the successor
+        //    recognizes the run that was imported and reads what it inherited.
+        assert(w.sourceNow().isInstanceOf[SourceStanding.Retired])
+        w.targetNow() match {
+          case TargetStanding.Complete(c) => assertEquals(c.handoff.map(_.root), Some(w.pin))
+          case other => fail(s"not Complete: $other")
+        }
+        assertEquals(w.recoveryRows, 0L)
+        run(w.successor().use(placement => IO.blocking {
+          objects.foreach { (name, length) =>
+            val id = ObjectId.fromHex(name.split('/').last)
+            assertEquals(placement.bytes.read(id, 0, length.toInt).toVector, Files.readAllBytes(root.path.resolve(name)).toVector)
+          }
+        }))
+      } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).foreach(Files.delete))
+    }}}}}
+  }
+}

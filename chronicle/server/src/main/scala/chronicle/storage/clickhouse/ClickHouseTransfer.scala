@@ -927,6 +927,16 @@ private[chronicle] object ClickHouseTransfer {
     ClickHouseTransferSearchDispatch(declaration, indexingDefault, config, bounds),
   ))
 
+  // RED: the Files entrances of the control join. Each refuses until the join exists (the cases that need it are red).
+  def filesResource(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, binding: chronicle.storage.files.RootBinding, accountKey: Digest,
+    adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean, loan: chronicle.TransferCommandBindings.RootLoan): Resource[IO, StoreImport] =
+    Resource.eval(IO.raiseError[StoreImport](TransferFailure(Refusal.NotReady)))
+  private[clickhouse] def filesOver(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
+    binding: chronicle.storage.files.RootBinding, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean,
+    loan: chronicle.TransferCommandBindings.RootLoan): IO[ClickHouseTransfer] = IO.raiseError(TransferFailure(Refusal.NotReady))
+  private[clickhouse] def filesIdentity(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
+    binding: chronicle.storage.files.RootBinding, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean): String = ""
+
   /** Open the engine and its offline reader at one configured endpoint, with the complete default composition.
     * `indexingDefault` is the trusted default of the command's authority: it is never read from rows. */
   def resource(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest,

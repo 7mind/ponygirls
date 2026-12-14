@@ -43,12 +43,14 @@ package clickhouse {
       def controlFor(placement: Placement): Resource[IO, StoreImport] =
         ClickHouseTransfer.resource(cfg, deployment, placement, digest, digest, digest, batches, false)
       val control: Resource[IO, StoreImport] = controlFor(Placement.Store)
+      // What the rows were planted as: a Files archive is observed by the importer of its own placement.
+      private var placed: Placement = Placement.Store
       def enter(dir: DiskByteFixture.Root, root: RootBinding): Resource[IO, ClickHouseFilePlacement] =
         enterVia(cfg, dir, root)
       def enterVia(endpoint: EngineConfig, dir: DiskByteFixture.Root, root: RootBinding): Resource[IO, ClickHouseFilePlacement] =
         ClickHouseSuccessorRoot.resource(endpoint, deployment, digest, digest, digest, batches, false, dir.location, root)
 
-      def standing: TargetStanding = run(control.use(_.standing(None)))
+      def standing: TargetStanding = run(controlFor(placed).use(_.standing(None)))
       def initial(t: StoreImport): Unit = { run(t.reserve(store.admit(t))); () }
 
       def filesReservation(root: RootBinding): Reservation = {
@@ -58,15 +60,18 @@ package clickhouse {
         Reservation(Frozen(frozen.request.copy(placement = p), header), emptyManifest(header).root)
       }
       /** Plants a Files reservation over the Store run that `initial` reserved, by rewriting these rows through the
-        * engine: State/Archive (the Files reservation, not serving), the run row's binding, State/Approved, the Ready
+        * engine: State/Archive (the Files reservation, not serving), the run row's identity and binding, State/Approved, the Ready
         * progress. `install` plants the ready root row and `verified` the Verified event; nothing else is planted. */
       def files(root: RootBinding): Reservation = {
         val r = filesReservation(root)
+        // The run row of a Files archive carries the identity of the Files composition, not the Store's that `initial` reserved.
+        val identity = ClickHouseTransfer.filesIdentity(engine, physical, cfg, deployment, root, digest, digest, digest, batches, false)
+        placed = Placement.Files(root)
         run(engine.write { view =>
           val prior = lookup(view, State, RunKey)
           val binding = Digest.hash(utf8(r.binding.hex + ":" + prior.columns.a1.mkString(","))).hex
           view.put(state(r, serving = false))
-          view.put(prior.copy(columns = prior.columns.copy(s1 = binding)))
+          view.put(prior.copy(body = identity, columns = prior.columns.copy(s1 = binding)))
           view.put(empty(State, Approved).copy(body = r.binding.hex))
           setProgress(view, Progress(Progress.Initial.sequence, Phase.Ready))
         })
