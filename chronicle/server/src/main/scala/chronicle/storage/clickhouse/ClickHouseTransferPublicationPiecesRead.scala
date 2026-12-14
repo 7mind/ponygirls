@@ -253,4 +253,7 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesRead {
   }
 
   def fixed(v: ReadView, at: ExportWitness.Target, k: Key): Unit = ClickHouseTransferPublicationPayloadRead.fixed(v, at, k)
+  /** The guard of an importer that was given the parents of a directory placement (Files), or the Store guard if it was not. */
+  def fixed(v: ReadView, at: ExportWitness.Target, k: Key, parents: Option[ClickHouseTransferArchiveParents]): Unit =
+    parents.fold(fixed(v, at, k))(ClickHouseTransferPublicationPayloadRead.fixed(v, at, k, _))
 }

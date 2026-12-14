@@ -11,7 +11,9 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 
 private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: ArchiveDeclaration, policy: ClickHouseTransferSearchPiecesPolicy,
-  index: ClickHouseRetrieval) {
+  index: ClickHouseRetrieval, parents: Option[ClickHouseTransferArchiveParents]) {
+  def this(declaration: ArchiveDeclaration, policy: ClickHouseTransferSearchPiecesPolicy, index: ClickHouseRetrieval) =
+    this(declaration, policy, index, None)
   import ClickHouseTransferSearchPiecesRows.*
   import ClickHouseTransferSearchPiecesPolicy.{installationState, projectedDescription}
   import ClickHouseTransferSearchOmissions as Omissions
@@ -201,7 +203,7 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
   }
   def page(v: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): Page = {
     val k = Key(kind, prefix)
-    ClickHouseTransferPublicationPiecesRead.fixed(v, at, k)
+    ClickHouseTransferPublicationPiecesRead.fixed(v, at, k, parents)
     val tail = after.map { cur =>
       cur.check(kind, at.snapshot)
       cur.position match {

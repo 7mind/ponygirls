@@ -18,6 +18,12 @@ private[clickhouse] object ClickHouseTransferSearchDispatch {
     ClickHouseTransferParts.compose(Vector(new ClickHouseTransferSearchDispatch(declaration, indexingDefault, config, bounds),
       new ClickHouseTransferSearchAdmission(declaration, config, bounds))).head
 
+  /** The Files entrance: `parents` is built for the selected directory placement and reservation. */
+  def files(declaration: ArchiveDeclaration, indexingDefault: Boolean, config: EngineConfig, bounds: Bounds,
+      parents: ClickHouseTransferArchiveParents): ClickHouseTransferKindSeam =
+    ClickHouseTransferParts.compose(Vector(new ClickHouseTransferSearchDispatch(declaration, indexingDefault, config, bounds, Some(parents)),
+      new ClickHouseTransferSearchAdmission(declaration, config, bounds))).head
+
   // Charge the sum of both censuses, even though heads candidates are released as they are proved.
   // This is a conservative retained-evidence budget; each arm also keeps its own native answer guards.
   final class Census(val seam: ClickHouseTransferSearchDispatch, val keeps: Record => Boolean, debit: (Key, Long) => Unit) {
@@ -25,8 +31,10 @@ private[clickhouse] object ClickHouseTransferSearchDispatch {
   }
 }
 
-private[clickhouse] final class ClickHouseTransferSearchDispatch(declaration: ArchiveDeclaration, val indexingDefault: Boolean,
-  config: EngineConfig, bounds: Bounds) extends ClickHouseTransfer.FrozenAdmission {
+private[clickhouse] final class ClickHouseTransferSearchDispatch private[clickhouse] (declaration: ArchiveDeclaration, val indexingDefault: Boolean,
+  config: EngineConfig, bounds: Bounds, parents: Option[ClickHouseTransferArchiveParents]) extends ClickHouseTransfer.FrozenAdmission {
+  def this(declaration: ArchiveDeclaration, indexingDefault: Boolean, config: EngineConfig, bounds: Bounds) =
+    this(declaration, indexingDefault, config, bounds, None)
   import ClickHouseTransfer.FrozenPlan
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferSearchDispatch.*
@@ -38,7 +46,8 @@ private[clickhouse] final class ClickHouseTransferSearchDispatch(declaration: Ar
   import Arm.*
 
   private val heads = new ClickHouseTransferSearchHeads(config, bounds, indexingDefault)
-  private val pieces = new ClickHouseTransferSearchPieces(declaration, indexingDefault, config, bounds)
+  private val pieces = parents.fold(new ClickHouseTransferSearchPieces(declaration, indexingDefault, config, bounds))(
+    ClickHouseTransferSearchPieces.files(declaration, indexingDefault, config, bounds, _))
   private def owner(arm: Arm): ClickHouseTransfer.FrozenAdmission = arm match {
     case Heads => heads
     case Pieces => pieces

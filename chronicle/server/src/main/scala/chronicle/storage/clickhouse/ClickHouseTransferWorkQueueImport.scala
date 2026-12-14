@@ -9,8 +9,12 @@ import io.circe.{Codec, Json}
 import java.util.UUID
 import ponygirls.clickhouse.{EngineConfig, Parameter, ReadView, StagedTable}
 
-private[clickhouse] final class ClickHouseTransferWorkQueueImport(declaration: ArchiveDeclaration, config: EngineConfig,
-  bounds: Bounds) extends ClickHouseTransfer.FrozenAdmission {
+/** Two entrances. `new ClickHouseTransferWorkQueueImport(declaration, config, bounds)` serves a database archive and
+  * refuses a directory reservation; [[ClickHouseTransferWorkQueueImport.files]] takes the parents of the ONE selected
+  * directory placement and reservation, and serves exactly that archive. */
+private[clickhouse] final class ClickHouseTransferWorkQueueImport private (declaration: ArchiveDeclaration, config: EngineConfig,
+  bounds: Bounds, parents: Option[ClickHouseTransferArchiveParents]) extends ClickHouseTransfer.FrozenAdmission {
+  def this(declaration: ArchiveDeclaration, config: EngineConfig, bounds: Bounds) = this(declaration, config, bounds, None)
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferArchiveValues.{check, checked, refuse}
   import ClickHouseTransferWorkQueue as Queue
@@ -224,15 +228,19 @@ private[clickhouse] final class ClickHouseTransferWorkQueueImport(declaration: A
   }
 
   def page(unit: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], b: Bounds): Page =
-    Queue.page(unit, at, kind, after, b)
+    parents.fold(Queue.page(unit, at, kind, after, b))(Queue.page(unit, at, kind, after, b, _))
   def productBlock(unit: ReadView, at: ExportWitness.Target, o: BlockObligation, offset: Long): Bytes =
     refuse(o.parent, Refusal.InvalidBytes)
   def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], b: Bounds): Option[Bytes] =
-    Queue.checkProducts(unit, at, after, b)
+    parents.fold(Queue.checkProducts(unit, at, after, b))(Queue.checkProducts(unit, at, after, b, _))
 }
 
 private[clickhouse] object ClickHouseTransferWorkQueueImport {
   import ClickHouseTransferArchiveValues.check
+  /** The Files entrance: `parents` is built for the selected directory placement and reservation. */
+  def files(declaration: ArchiveDeclaration, config: EngineConfig, bounds: Bounds,
+      parents: ClickHouseTransferArchiveParents): ClickHouseTransferWorkQueueImport =
+    new ClickHouseTransferWorkQueueImport(declaration, config, bounds, Some(parents))
   private def textKey(kind: Logical, name: String): Key = Key(kind, Vector(Part.Text(name)))
   private def sourceKey(id: UUID): Key = Key(Logical.Source, Vector(Part.Id(id)))
   private def revisionKey(id: RevisionId): Key = Key(Logical.Revision, Vector(Part.Id(id.session), Part.Num(id.revision)))

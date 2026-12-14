@@ -10,8 +10,12 @@ import ponygirls.clickhouse.{EngineConfig, ReadView, StagedTable}
 import java.util.UUID
 
 /** Own payload rows only. Generation/interval addresses and source ownership come from each phase's independent
-  * witnessed parents: frozen rows, restored frames, then installed products. */
-private[clickhouse] final class ClickHouseTransferPublicationPayload(config: EngineConfig, bounds: Bounds) extends ClickHouseTransfer.FrozenAdmission {
+  * witnessed parents: frozen rows, restored frames, then installed products. Two entrances: `new` serves a database
+  * archive and refuses a directory reservation; [[ClickHouseTransferPublicationPayload.files]] takes the parents of the
+  * ONE selected directory placement and reservation, and also identifies each published revision through them. */
+private[clickhouse] final class ClickHouseTransferPublicationPayload private (config: EngineConfig, bounds: Bounds,
+    parents: Option[ClickHouseTransferArchiveParents]) extends ClickHouseTransfer.FrozenAdmission {
+  def this(config: EngineConfig, bounds: Bounds) = this(config, bounds, None)
   import ClickHouseTransferArchiveValues.{check, refuse}
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferPublicationPayloadRows as Rows
@@ -26,6 +30,9 @@ private[clickhouse] final class ClickHouseTransferPublicationPayload(config: Eng
   private val logicalKinds = Vector(Logical.Generation, Logical.Interval) ++ Rows.lanes.map(_._1)
   private val inverseStep = Vector(1.toByte)
   private val admittingBytes = bounds.bytes.min(ponygirls.clickhouse.ReadLimits.of(config.maxAnswerBytes).answerBytes)
+
+  private def fixed(unit: ReadView, at: ExportWitness.Target, k: Key): Unit =
+    parents.fold(Read.fixed(unit, at, k))(Read.fixed(unit, at, k, _))
 
   def stage(row: Record): NativeRow = Rows.stage(row)
   def restore(kind: Logical, native: Json): Record = Rows.restore(kind, native)
@@ -204,7 +211,7 @@ private[clickhouse] final class ClickHouseTransferPublicationPayload(config: Eng
   def page(unit: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], requested: Bounds): Page = {
     val last = cursor(kind, at, after)
     val anchor = last.getOrElse(Key(kind, Vector.empty))
-    Read.fixed(unit, at, anchor)
+    fixed(unit, at, anchor)
     val actual = Read.products(unit, kind, last, admittingBytes)
     check(anchor, last.forall(k => actual.exists(p => key(p.record) == k)), Refusal.InvalidCursor)
     val rows = actual.iterator.map(_.record).filter(r => last.forall(keyOrder.lt(_, key(r))))
@@ -223,7 +230,7 @@ private[clickhouse] final class ClickHouseTransferPublicationPayload(config: Eng
   }
   def productBlock(unit: ReadView, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes = {
     val k = obligation.parent
-    Read.fixed(unit, at, k)
+    fixed(unit, at, k)
     check(k, k.kind == Logical.Passage && obligation.binding == at.reservation.binding && offset >= 0 && offset < obligation.ref.length && offset % BlockBytes == 0,
       Refusal.InvalidBytes)
     val product = Read.products(unit, k.kind, Some(k), admittingBytes).find(p => key(p.record) == k).getOrElse(refuse(k, Refusal.MissingLink))
@@ -233,9 +240,15 @@ private[clickhouse] final class ClickHouseTransferPublicationPayload(config: Eng
     bytes.slice(offset.toInt, (offset + BlockBytes).min(obligation.ref.length).toInt)
   }
   def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], requested: Bounds): Option[Bytes] = {
-    Read.fixed(unit, at, PublicationKey)
+    fixed(unit, at, PublicationKey)
     check(PublicationKey, after.isEmpty, Refusal.InvalidCursor)
-    Read.prove(unit, admittingBytes)
+    parents.fold(Read.prove(unit, admittingBytes))(Read.prove(unit, admittingBytes, _))
     None
   }
+}
+
+private[clickhouse] object ClickHouseTransferPublicationPayload {
+  /** The Files entrance: `parents` is built for the selected directory placement and reservation. */
+  def files(config: EngineConfig, bounds: Bounds, parents: ClickHouseTransferArchiveParents): ClickHouseTransferPublicationPayload =
+    new ClickHouseTransferPublicationPayload(config, bounds, Some(parents))
 }

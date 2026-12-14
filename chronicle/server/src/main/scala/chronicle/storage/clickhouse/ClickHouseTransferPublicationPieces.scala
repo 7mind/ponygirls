@@ -9,8 +9,11 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import io.circe.Json
 import ponygirls.clickhouse.{EngineConfig, ReadView, StagedTable}
 
-private[clickhouse] final class ClickHouseTransferPublicationPieces(declaration: ArchiveDeclaration, config: EngineConfig, bounds: Bounds)
-  extends ClickHouseTransfer.FrozenAdmission {
+/** Two entrances: `new` serves a database archive and refuses a directory reservation; [[ClickHouseTransferPublicationPieces.files]]
+  * takes the parents of the ONE selected directory placement and reservation. */
+private[clickhouse] final class ClickHouseTransferPublicationPieces private (declaration: ArchiveDeclaration, config: EngineConfig, bounds: Bounds,
+  parents: Option[ClickHouseTransferArchiveParents]) extends ClickHouseTransfer.FrozenAdmission {
+  def this(declaration: ArchiveDeclaration, config: EngineConfig, bounds: Bounds) = this(declaration, config, bounds, None)
   import ClickHouseTransferArchiveValues.{check, refuse}
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferPublicationPiecesProof.*
@@ -215,7 +218,7 @@ private[clickhouse] final class ClickHouseTransferPublicationPieces(declaration:
 
   def page(unit: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], requested: Bounds): Page = {
     val empty = Key(kind, Vector.empty)
-    Read.fixed(unit, at, empty)
+    Read.fixed(unit, at, empty, parents)
     val last = after.map { c => c.check(kind, at.snapshot); c.position match {
       case CursorPosition.Keyset(k) => k
       case _ => refuse(empty, Refusal.InvalidCursor)
@@ -235,7 +238,7 @@ private[clickhouse] final class ClickHouseTransferPublicationPieces(declaration:
   }
   def productBlock(unit: ReadView, at: ExportWitness.Target, o: BlockObligation, offset: Long): Bytes = {
     val k = o.parent
-    Read.fixed(unit, at, k)
+    Read.fixed(unit, at, k, parents)
     check(k, k.kind == Logical.Piece && o.binding == at.reservation.binding && o.field == ValueField.Payload &&
       offset >= 0L && offset < o.ref.length && offset % BlockBytes == 0L, Refusal.InvalidBytes)
     val p = Read.products(unit, workBytes).find(p => key(p.piece) == k).getOrElse(refuse(k, Refusal.MissingLink))
@@ -243,9 +246,16 @@ private[clickhouse] final class ClickHouseTransferPublicationPieces(declaration:
     p.windows.slice(offset.toInt, (offset + BlockBytes).min(o.ref.length).toInt)
   }
   def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], requested: Bounds): Option[Bytes] = {
-    Read.fixed(unit, at, First)
+    Read.fixed(unit, at, First, parents)
     check(First, after.isEmpty, Refusal.InvalidCursor)
     Read.products(unit, workBytes)
     None
   }
+}
+
+private[clickhouse] object ClickHouseTransferPublicationPieces {
+  /** The Files entrance: `parents` is built for the selected directory placement and reservation. */
+  def files(declaration: ArchiveDeclaration, config: EngineConfig, bounds: Bounds,
+      parents: ClickHouseTransferArchiveParents): ClickHouseTransferPublicationPieces =
+    new ClickHouseTransferPublicationPieces(declaration, config, bounds, Some(parents))
 }

@@ -16,8 +16,10 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestReverse as Reverse, Cli
 
 /** A bounded offline product binding, explicitly supplied by the pieces-only transfer leg. It does
   * not own the heads namespace or act as a serving entrance. */
-private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: ArchiveDeclaration, val indexingDefault: Boolean,
-  config: EngineConfig, bounds: Bounds) extends ClickHouseTransfer.FrozenAdmission {
+private[clickhouse] final class ClickHouseTransferSearchPieces private (declaration: ArchiveDeclaration, val indexingDefault: Boolean,
+  config: EngineConfig, bounds: Bounds, parents: Option[ClickHouseTransferArchiveParents]) extends ClickHouseTransfer.FrozenAdmission {
+  def this(declaration: ArchiveDeclaration, indexingDefault: Boolean, config: EngineConfig, bounds: Bounds) =
+    this(declaration, indexingDefault, config, bounds, None)
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferSearchPiecesRows.*
   import ClickHouseTransferSearchPiecesPolicy.{all, exact, generation, source as sourceKey}
@@ -36,7 +38,7 @@ private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: Arch
   // Executable widths are explicit; undeployed held spaces do not need a width-specific insert.
   val tables: Vector[StagedTable] = declaration.profiles.profiles.toVector.flatMap(retrieval(_).tables).distinct.sortBy(_.name)
   private val policy = new ClickHouseTransferSearchPiecesPolicy(declaration, indexingDefault)
-  private val native = new ClickHouseTransferSearchPiecesRead(declaration, policy, index)
+  private val native = new ClickHouseTransferSearchPiecesRead(declaration, policy, index, parents)
   private val promotion = new ClickHouseTransferSearchPiecesPromotion(index, native, config)
   private val lifePageRows = bounds.records.min(Reverse.MaxPageRows)
   private val lifePageBytes = bounds.bytes.min(Reverse.MaxPageBytes)
@@ -137,7 +139,7 @@ private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: Arch
     refuse(b.parent, Refusal.UnrepresentableStaging)
   def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], b: Bounds): Option[Bytes] = located(First) {
     import chronicle.PiecesPreparationJournal.Receipt
-    ClickHouseTransferPublicationPiecesRead.fixed(unit, at, First)
+    ClickHouseTransferPublicationPiecesRead.fixed(unit, at, First, parents)
     need(after.isEmpty, First, Refusal.InvalidCursor)
     val heads = native.heads(unit)
     val installs = heads.map { h =>
@@ -179,4 +181,11 @@ private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: Arch
     need(pending.isEmpty, First, Refusal.ManifestMismatch)
     None
   }
+}
+
+private[clickhouse] object ClickHouseTransferSearchPieces {
+  /** The Files entrance: `parents` is built for the selected directory placement and reservation. */
+  def files(declaration: ArchiveDeclaration, indexingDefault: Boolean, config: EngineConfig, bounds: Bounds,
+      parents: ClickHouseTransferArchiveParents): ClickHouseTransferSearchPieces =
+    new ClickHouseTransferSearchPieces(declaration, indexingDefault, config, bounds, Some(parents))
 }
