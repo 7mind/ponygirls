@@ -26,11 +26,21 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
   private val lane = GenerationRows.Kind.Piece
   private def empty(s: Subject): Inventory = Inventory(s, Vector.empty, Vector.empty)
 
-  def apply(view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits, deployed: IndexProfile): Inventory = {
+  private enum Use { case Prepare, Verify }
+
+  def apply(view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits, deployed: IndexProfile): Inventory =
+    inventory(view, index, session, storage, deployed, Use.Prepare)
+
+  /** A returned deployment can still inspect an installed publication of its own space. */
+  def forVerify(view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits, deployed: IndexProfile): Inventory =
+    inventory(view, index, session, storage, deployed, Use.Verify)
+
+  private def inventory(view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits,
+      deployed: IndexProfile, use: Use): Inventory = {
     val source = view.get(Src.name, Src.key(session)).map(SrcRow.value).filterNot(_.tombstone)
     source.flatMap(_.published) match {
       case None => empty(Subject.Absent)
-      case Some(pointer) => try held(view, index, session, storage, deployed, source.get, pointer)
+      case Some(pointer) => try held(view, index, session, storage, deployed, source.get, pointer, use)
         catch { case invalid: Invalid => empty(Subject.Bad(pointer.generation, invalid.reason)) }
     }
   }
@@ -62,7 +72,7 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
   }
 
   private def held(view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits, deployed: IndexProfile,
-      source: StoredSource, pointer: PublishedGeneration): Inventory = {
+      source: StoredSource, pointer: PublishedGeneration, use: Use): Inventory = {
     requireFact(source.id == session && Keys.fits(source.owner), Reason.Identity)
     val owner = source.owner
     val g = generation(view, session, pointer.generation)
@@ -70,7 +80,7 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
     requireFact(evidence(Reason.Lineage)(g.pointer) == pointer, Reason.Lineage)
     val original = profile(view, g.profile)
     // Compare spaces, not profile names: annotation changes in one space are not earlier-space publications.
-    if (original.embedding.id == deployed.embedding.id) return empty(Subject.SameSpace)
+    if (use == Use.Prepare && original.embedding.id == deployed.embedding.id) return empty(Subject.SameSpace)
     requireFact(profile(view, deployed.profile) == deployed, Reason.Profile)
     // A flat native plan has neither versioned tag counts nor independently ranked legacy runs. It cannot certify a tie.
     requireFact(!g.flat, Reason.Attributes)

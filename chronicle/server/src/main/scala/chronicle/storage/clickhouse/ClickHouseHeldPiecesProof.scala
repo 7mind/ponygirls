@@ -10,10 +10,10 @@ import ponygirls.retrieval.{ProjectionAttribute, RestorePiece, RetrievalReads}
 private[clickhouse] final class ClickHouseHeldPiecesProof(storage: ClickHouseStorage, units: ClickHouseSearchUnits, deployed: IndexProfile)
     extends HeldPiecesProof {
   import ClickHouseHeldPiecesSettlement.*
-  import HeldPiecesProof.{Outcome, Reading, Reason, Seal}
+  import ClickHouseHeldPiecesProof.JournalView
+  import HeldPiecesProof.{Outcome, Reading, Seal}
   import HeldPiecesJournal.Cursor
   import HeldPiecesWork.*
-  import HeldPiecesProof.Binding
   import ChronicleKinds.HeldPieces
 
   require(units.publicationProfile == SearchUnits.profile(deployed))
@@ -84,6 +84,31 @@ private[clickhouse] final class ClickHouseHeldPiecesProof(storage: ClickHouseSto
     // (including the port's full head) every time the neutral borrow asks, including at verify invocation.
     scoped(new JournalView(session, inventory, before, () => observe(session)), false)(work)
   }
+}
+
+private[clickhouse] object ClickHouseHeldPiecesProof {
+  import ChronicleKinds.HeldPieces
+  import ClickHouseHeldPiecesSettlement.Observation
+  import HeldPiecesProof.{Binding, Reason}
+  import HeldPiecesWork.*
+
+  val Checkpoint = "heldPiecesCheckpoint"
+
+  /** A verifier compares separately reopened pages. Within one page no fresh external probe may
+    * replace evidence from this joined snapshot. The producer's borrow above is unchanged. */
+  def verifyOn[A](view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits, deployed: IndexProfile,
+      installed: UUID => Boolean)(work: View => A): A = {
+    val inventory = ClickHouseHeldPiecesInventory.forVerify(view, index, session, storage, deployed)
+    val before = Observation(view.head, inventory.subject, view.get(HeldPieces.name, HeldPieces.key(session)))
+    val verified = new JournalView(session, inventory, before, () => before) {
+      override def subject(): Subject = inventory.subject match {
+        // A bad state without an installation participates in omission classification instead.
+        case Subject.Bad(generation, reason) if installed(generation) => throw new Invalid(reason)
+        case subject => subject
+      }
+    }
+    scoped(verified, false)(work)
+  }
 
   private class JournalView(session: UUID, inventory: ClickHouseHeldPiecesInventory.Inventory, before: Observation, fresh: () => Observation) extends View {
     def subject(): Subject = {
@@ -118,8 +143,4 @@ private[clickhouse] final class ClickHouseHeldPiecesProof(storage: ClickHouseSto
       bound(b); inventory.tags.iterator.dropWhile(t => after.exists(a => TextOrder.codePoints.lteq(t, a))).take(limit).map(pair).toVector
     }
   }
-}
-
-private[clickhouse] object ClickHouseHeldPiecesProof {
-  val Checkpoint = "heldPiecesCheckpoint"
 }

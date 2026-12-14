@@ -1,0 +1,190 @@
+package chronicle.storage.clickhouse
+
+import chronicle.*
+import java.util.UUID
+import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Columns, KeyRange, Parameter, ReadView, Record, Row, SnapshotQuery, SnapshotTable}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseManifestLedger, ClickHouseRetrieval, ManifestCollectionTables}
+
+/** A verifier page is one repeatable, caller-scoped snapshot; it acquires no serving or writer fence. */
+private[clickhouse] object ClickHouseHeldReading {
+  import ChronicleKinds.{Layout, LayoutKey, LayoutVersion, Profile, Space}
+  import HeldSearchVerify.{InconsistentJournal, Lane, Reading, Step}
+
+  final class Witness private[ClickHouseHeldReading] (private[ClickHouseHeldReading] val deployed: IndexProfile,
+      private[ClickHouseHeldReading] val change: Option[Row], private[ClickHouseHeldReading] val ledger: Option[ClickHouseManifestHistory.Entry])
+
+  val OccurrenceChanged = "clickhouse-held-deployment-changed"
+
+  /** The caller keeps this occurrence; it is not re-adopted or silently replaced at the next page. */
+  def observe(storage: ClickHouseStorage, catalog: IndexProfileCatalog): Witness = {
+    val assembly = new Assembly(storage, catalog.preferred)
+    assembly.units.readSnapshot((view, _, _, _) => assembly.occurrence(new Bounded(view)))
+  }
+
+  def open(storage: ClickHouseStorage, catalog: IndexProfileCatalog, expected: Witness): Lane = {
+    require(expected.deployed == catalog.preferred)
+    val assembly = new Assembly(storage, expected.deployed)
+    new Lane {
+      def read[A](step: Step)(work: Reading => A): A = try assembly.units.readSnapshot { (native, accounts, pieces, _) =>
+        val view = new Bounded(native)
+        val current = assembly.occurrence(view)
+        Check(current.change == expected.change && current.ledger == expected.ledger, OccurrenceChanged,
+          "the held verification deployment occurrence changed")
+        val journal = ClickHousePiecesJournal.read(view)
+        val manifest = assembly.bindings.head.reads(new Bounded(native, boundManifestReads = true))
+        scoped { page =>
+          val indexView = new RetrievalReads {
+            export pieces.{accepted, requireCurrent, search, rank, members, visible, outstanding, values, facets}
+            override def layout: RetrievalLayout = pieces.layout
+            override def admissionAccounts(after: Option[String], limit: Int): AdmissionPage[String] = pieces.admissionAccounts(after, limit)
+            override def admissionMemberships(after: Option[AdmissionEdge], limit: Int): AdmissionPage[AdmissionEdge] = pieces.admissionMemberships(after, limit)
+            override def incarnation(id: String): Incarnation = pieces.incarnation(id)
+            override def manifestHead(id: String): Option[ManifestHead] = pieces.manifestHead(id)
+            override def stageStatus(token: StageToken): StageStatus = pieces.stageStatus(token)
+            override def collectionCheckpoint: Long = pieces.collectionCheckpoint
+            override def collectionBacklog: CollectionBacklog = pieces.collectionBacklog
+            override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] =
+              page(manifest.manifestPieces(id, pin, first, count))
+            override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+              page(manifest.publishedVectors(id, pin, first, count, deadline)(proof))
+            override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] =
+              page(manifest.manifestRecords(after, limit))
+          }
+          work(new Reading {
+            private val histories = scala.collection.mutable.Map.empty[PiecesPreparationJournal.Key, Vector[PiecesPreparationJournal.Attempt]]
+            def index: RetrievalReads = page(indexView)
+            def sources(after: Option[UUID]): List[SearchFill.Source] = page(ClickHouseSearchVerifyRows.sources(view, after))
+            def source(id: UUID): Option[SearchFill.Source] = page(ClickHouseSearchVerifyRows.source(view, id))
+            def ordinary(key: PiecesPreparationJournal.Key): Vector[PiecesPreparationJournal.Attempt] = page {
+              histories.getOrElseUpdate(key, {
+                val found = journal.history(key)
+                if (found.exists(_.key != key)) throw new InconsistentJournal
+                found
+              })
+            }
+            def publicationOf(row: SearchFill.Source): Option[PiecesFill.Publication] = page {
+              if (!source(row.id).contains(row)) PublicationPieces.stale()
+              ClickHouseHeldInstallRead.publication(view, storage, row.id).filter { held =>
+                row.published.contains(held.source.generation) && held.source.owner == row.owner &&
+                  ordinary(PiecesPreparationJournal.Key(row.id, held.source.generation)).reverseIterator
+                    .find(_.receipt.nonEmpty).forall(attempt => held.binds(attempt))
+              }.map { held =>
+                val owner = held.source.owner
+                val target = Option.when(accounts.enabled(owner)) {
+                  val kind = ChronicleKinds.Target
+                  view.get(kind.name, kind.key(owner)).map(TargetRow.checked).filter(_._1 == owner)
+                    .getOrElse(Stored.broken(kind))._2
+                }
+                val pref = OwnerAccess.indexing(view, owner, storage.indexingPolicy)
+                PiecesFill.Publication(owner, held.source.generation, held.source.revision, Some(held.source.revisionBinding),
+                  held.profile.profile, true, target, ChronicleIndexing.Eligibility(pref.allowed, pref.epoch))
+              }
+            }
+            def borrow[B](id: UUID)(use: (HeldPiecesWork.View, HeldRestoreJournal.Reader) => B): B = page {
+              val restore = ClickHouseHeldRestoreJournal.read(view, id)
+              scoped { borrow =>
+                val reader = new HeldRestoreJournal.Reader {
+                  private lazy val held = restore.current
+                  def current: Option[HeldRestoreJournal.Row] = borrow(held)
+                  def anchor(life: Incarnation, version: String): Option[StageToken] = borrow(restore.anchor(life, version))
+                }
+                def installed(generation: UUID): Boolean = (step == Step.Header || step == Step.ManifestSeek) && pieces.manifestHead(id.toString).exists { head =>
+                  reader.current.exists(r => r.seal.binding.source.generation == generation && r.receipt.exists(_.head == head)) ||
+                    ordinary(PiecesPreparationJournal.Key(id, generation)).exists(_.receipt.contains(PiecesPreparationJournal.Receipt.Installed(head.pin)))
+                }
+                ClickHouseHeldPiecesProof.verifyOn(view, pieces, id, storage, expected.deployed, installed)(use(_, reader))
+              }
+            }
+          })
+        }
+      } catch {
+        case _: AnswerTooLarge => ClickHouseHeldPiecesRows.overBudget()
+        case failure: ClickHouseFailure => throw DomainError(failure.code, "ClickHouse held read failed")
+      }
+    }
+  }
+
+  private final class Assembly(storage: ClickHouseStorage, deployed: IndexProfile) {
+    val units = new ClickHouseSearchUnits(storage, deployed)
+    val bindings = List(
+      new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(units.publicationProfile), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest),
+      new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest))
+
+    def occurrence(view: ReadView): Witness = {
+      val points = Vector(Layout.name -> LayoutKey, Profile.name -> Profile.key(deployed.profile), Space.name -> Space.key(deployed.embedding.id))
+      val found = view.getAll(points, Nil).rows
+      Check(found(0).contains(LayoutRow.row(LayoutVersion)), "migration-required", Epochs.unprepared)
+      Check(found(1).contains(ProfileRow.row(deployed)) && found(2).contains(SpaceRow.row(deployed)),
+        "config", "the held verification profile is not bound")
+      import ClickHouseTransferRows.{State, Archive, Serving}
+      view.get(State, Archive).foreach(row => ClickHouseTransferRows.check(row.columns.s1 == Serving, chronicle.storage.transfer.Refusal.NotReady))
+      val ledger = try latestLedger(view) catch {
+        case _: ClickHouseManifestHistory.Limit => ClickHouseHeldPiecesRows.overBudget()
+        case _: ClickHouseManifestHistory.InvalidRow => throw DomainError("clickhouse-held-ledger-invalid", "invalid ledger occurrence")
+      }
+      val change = view.range(SpaceChangeRow.latest).headOption
+      Check(ledger.forall(_.adoption.manifest.space == deployed.embedding) && change.forall { row =>
+        val entry = SpaceChangeRow.value(row)
+        SpaceChangeRow.row(entry) == row && entry._2.profile == deployed.profile && entry._2.space == deployed.embedding.id
+      }, OccurrenceChanged, "the held verification deployment is not current")
+      ManifestCollectionTables.in(view, bindings)
+      new Witness(deployed, change, ledger)
+    }
+  }
+
+  private def latestLedger(view: ReadView): Option[ClickHouseManifestHistory.Entry] = {
+    val namespace = EmbeddingLedger.namespace
+    val prefix = ClickHouseManifestHistory.nativeKey(namespace, 1L).dropRight(ClickHouseManifestLedger.PlaceDigits)
+    view.range(KeyRange(ClickHouseManifestLedger.Kind, prefix, None, 1, reverse = true)).headOption.map { row =>
+      val place = row.key.stripPrefix(prefix).toLongOption.filter(n => n > 0L && ClickHouseManifestHistory.nativeKey(namespace, n) == row.key)
+        .getOrElse(throw new ClickHouseManifestHistory.InvalidRow)
+      ClickHouseManifestHistory.get(view, namespace, place, view.maxAnswerBytes).getOrElse(throw new ClickHouseManifestHistory.InvalidRow)
+    }
+  }
+
+  private val ScanBytes = 32L * 1024 * 1024
+  private val ScanMemory = 64L * 1024 * 1024
+  private val ScanRefusals = Set(158, 241, 307)
+  private val ScanSettings = s" SETTINGS max_threads=1, max_rows_to_read=${ClickHousePublicationPiecesRows.ScanRows}, " +
+    s"max_bytes_to_read=$ScanBytes, max_memory_usage=$ScanMemory, read_overflow_mode='throw'"
+
+  // Bound the *physical* seek even when it returns no rows. The CTE still reads the remaining
+  // prefix (and granules), not one row. Other evidence uses the proof's own native statement guards.
+  private final class Bounded(inner: ReadView, boundManifestReads: Boolean = false) extends ReadView {
+    export inner.{get, getAll, head, maxAnswerBytes, staged, stamp}
+    def range(range: KeyRange): Vector[Row] = {
+      val direction = if (range.reverse) "DESC" else "ASC"
+      val operator = if (range.reverse) "<" else ">"
+      val where = range.beyond.fold("")(_ => s" WHERE key $operator {after:String}")
+      val parameters = List("limit" -> Parameter.Whole(range.limit.toLong)) ++ range.beyond.toList.map("after" -> Parameter.Text(_))
+      val query = SnapshotQuery(s"SELECT key,body,s1,s2,n1,n2,t1,a1,a2 FROM held_seek$where ORDER BY key $direction LIMIT {limit:UInt64}",
+        List(SnapshotTable("held_seek", range.kind, range.prefix)), parameters)
+      bounded(query) { row =>
+        Row(range.kind, row.text("key"), row.text("body"), Columns(row.text("s1"), row.text("s2"), row.whole("n1"),
+          row.whole("n2"), row.whole("t1"), row.texts("a1"), row.texts("a2")))
+      }
+    }
+    // Keep an explicit export deadline on the query. The ledger and native proof already
+    // supply their own settings; only the additional Manifest statements use this guard.
+    def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] =
+      if (boundManifestReads) bounded(query)(decode) else inner.select(query)(decode)
+    private def bounded[A](query: SnapshotQuery)(decode: Record => A): Vector[A] =
+      try inner.select(query.copy(text = query.text + ScanSettings))(decode)
+      catch { case e: ClickHouseFailure if e.exception.exists(ScanRefusals) => ClickHouseHeldPiecesRows.overBudget() }
+  }
+
+  private final class Scope {
+    private val thread = Thread.currentThread()
+    private var live = true
+    def apply[A](read: => A): A = {
+      if (Thread.currentThread() != thread || !live) throw new IllegalStateException("expired ClickHouse held reading")
+      read
+    }
+    def close(): Unit = live = false
+  }
+  private def scoped[A](work: Scope => A): A = {
+    val scope = new Scope
+    try work(scope) finally scope.close()
+  }
+}
