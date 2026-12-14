@@ -2,13 +2,18 @@ package chronicle.storage.clickhouse
 
 import chronicle.SearchVerifyContract
 import java.lang.management.ManagementFactory
+import scala.concurrent.duration.*
 
 /** The whole ordinary-verification contract on the real ClickHouse verifier, as several classes that select its cases by
   * name prefix; the last takes every case that no other selects. The two page-crossing cases and the displaced receipt
   * stand alone because they publish or ingest a whole page of records. */
 sealed abstract class ClickHouseVerifyLegTest private[clickhouse] (part: Option[ClickHouseVerifyLegTest.Part])
     extends SearchVerifyContract(ClickHouseVerifyLegFixture) {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // The DisplacedReceipt part's one case, "a receipt finding displaced by a new installed record…", completed in 129.8 s
+  // at a host load of 32.5 to 42.5 on 14 December 2026: three times that, rounded up to 15 s (Q626). Set by the
+  // coordinator. Every other part's slowest case (31.2 s) stays far under the leg's standing bound.
+  override val munitTimeout =
+    if (part.contains(ClickHouseVerifyLegTest.Part.DisplacedReceipt)) 390.seconds else ClickHouseAdapter.LegBound
 
   private lazy val registered = {
     val tests = super.munitTests().filter(test => ClickHouseVerifyLegTest.Part.of(test.name) == part)
