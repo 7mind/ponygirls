@@ -2,7 +2,6 @@ package chronicle.storage.clickhouse
 
 import chronicle.PiecesSweepContract
 import java.lang.management.ManagementFactory
-import scala.concurrent.duration.*
 
 /** `PiecesSweepContract` whole (39 cases), as classes by case-name prefix; the last takes every case no other class selects. */
 sealed abstract class ClickHouseSweepLegTest private[clickhouse] (part: Option[ClickHouseSweepLegTest.Part])
@@ -27,24 +26,19 @@ sealed abstract class ClickHouseSweepLegTest private[clickhouse] (part: Option[C
 import ClickHouseSweepLegTest.Part.*
 
 final class ClickHouseSweepLegTokensTest extends ClickHouseSweepLegTest(Some(Tokens)) {
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHouseSweepLegOmissionsTest extends ClickHouseSweepLegTest(Some(Omissions)) {
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHouseSweepLegBurstTest extends ClickHouseSweepLegTest(Some(Burst)) {
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHouseSweepLegMovingTest extends ClickHouseSweepLegTest(Some(Moving)) {
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHouseSweepLegVerificationTest extends ClickHouseSweepLegTest(Some(Verification)) {
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHouseSweepLegClosingTest extends ClickHouseSweepLegTest(Some(Closing)) {
   override val munitTimeout = ClickHouseAdapter.LegBound
