@@ -158,8 +158,8 @@ final class MongoTransferHandoffTest extends ServerSuite {
     }
   }
 
-  database.test("a Files Verified is not completed past a changed deployment, a changed catalogue or a moved head") { db =>
-    timed("fences") {
+  database.test("a Files Verified is not completed past a changed deployment or a moved head") { db =>
+    timed("deployment and head") {
       val v = plant(db, toVerified(db).unsafeRunSync())
       val ret = retirementOf(v)
       val exact = RootAuthority.handoff(root, ret)
@@ -180,8 +180,7 @@ final class MongoTransferHandoffTest extends ServerSuite {
           MongoTransfer.open(db.endpoint, ServerSuite.Limits, config, bounds).use(t => expect(t.complete(v, ret, Some(exact)), code))
         }
         _ <- IO(assertEquals(seen(db), before))
-        _ <- IO.blocking(Using.resource(MongoClients.create(db.server.uri))(_.getDatabase(db.name).getCollection(Users.collection.name).drop()))
-        _ <- open(db).use(t => expect(t.complete(v, ret, Some(exact)), Refusal.TargetChanged))
+        // The catalogue is intact here: the head alone moves past the Verified standing.
         _ <- IO.blocking(db.store().write(_.in("after_verified").insert(Doc("_id" -> Doc.text("moved")))))
         _ <- open(db).use(t => expect(t.complete(v, ret, Some(exact)), Refusal.TargetChanged))
         _ <- IO {
@@ -189,6 +188,25 @@ final class MongoTransferHandoffTest extends ServerSuite {
           assertEquals(after.control, before.control)
           assertEquals(after.collections, before.collections)
           assertEquals(after.head, before.head + 1L)
+        }
+      } yield ()).unsafeRunSync()
+    }
+  }
+
+  database.test("a Files Verified is not completed after its catalogue was damaged") { db =>
+    timed("catalogue") {
+      val v = plant(db, toVerified(db).unsafeRunSync())
+      val ret = retirementOf(v)
+      val exact = RootAuthority.handoff(root, ret)
+      val before = seen(db)
+      (for {
+        _ <- IO.blocking(Using.resource(MongoClients.create(db.server.uri))(_.getDatabase(db.name).getCollection(Users.collection.name).drop()))
+        _ <- open(db).use(t => expect(t.complete(v, ret, Some(exact)), Refusal.TargetChanged))
+        _ <- IO {
+          val after = seen(db)
+          assertEquals(after.control, before.control)
+          assertEquals(after.collections, before.collections)
+          assertEquals(after.head, before.head)
         }
       } yield ()).unsafeRunSync()
     }
