@@ -1,7 +1,9 @@
 package chronicle
 
+import cats.effect.{IO,Resource}
 import chronicle.api.IngestReceipt
 import chronicle.storage.files.*
+import chronicle.storage.transfer.PostgresTransferRoot
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.Connection
 import java.util.UUID
@@ -18,6 +20,13 @@ import scala.util.control.{NoStackTrace,NonFatal}
 private[chronicle] object PostgresFileWrites {
   import PostgresFilePlacement.{Gate,ManifestFile,View}
   import PostgresFileRows.{decodeBinding,hex,requireBinding,requireMeta}
+
+  /** `selected` is the independently pinned full binding, even for an empty archive;
+    * `location` is only a candidate. Acquire before ordinary startup and keep any derived
+    * adapters within the serving lease. This does not install or adopt a placement. */
+  def openSource(location: DiskImmutableBytes.Location,selected: RootBinding,db: Database,
+      bindings: PostgresTransferFence.Bindings): Resource[IO,External] =
+    PostgresTransferRoot.source(location,selected,db,bindings).map(disk => new External(selected,disk))
 
   final class Staging(val selected: External,val gate: Gate) {
     def apply[A](token: WriterToken)(work: => A): A =

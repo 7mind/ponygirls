@@ -20,7 +20,7 @@ final class PostgresSourceFileAdmissionTest extends munit.FunSuite {
     val bindings = stored.copy(placement=Manifest.Placement.Files(pin))
     val fence = current(f.db,bindings)
     def enter(at: DiskByteFixture.Root,configured: PostgresTransferFence.Bindings): Resource[IO,PostgresFileWrites.External] =
-      Resource.fromAutoCloseable(IO.blocking(at.open(pin))).map(new PostgresFileWrites.External(pin,_))
+      PostgresFileWrites.openSource(at.location,pin,f.db,configured)
     def write(selection: PostgresFileWrites.External): Unit = {
       val archive = selection.archive(f.db,f.config,RevisionLayoutPolicy.Epochs,RawStream.Policy.production,logstage.IzLogger(),gate)
       val receipt = archive.ingest("a",UploadFixtures.request(UploadFixtures.source(),0,content))
