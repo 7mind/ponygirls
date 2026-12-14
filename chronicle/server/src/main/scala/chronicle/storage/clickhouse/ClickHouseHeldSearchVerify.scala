@@ -30,12 +30,16 @@ private[clickhouse] final class ClickHouseHeldSearchVerify(lane: HeldSearchVerif
   }
 
   def run(report: Finding => Unit): IO[Boolean] = IO.defer {
+    // The source walk and the inverse walk of one run raise a damaged publication independently; a finding they raise
+    // identically (the same address and the same result) is reported once, and any two that differ in either are both.
+    val reported = scala.collection.mutable.Set.empty[Finding]
     rows.fold(new HeldSearchVerify(checked, beforeSecondLook))(n => new HeldSearchVerify(checked, beforeSecondLook, n)).run { finding =>
-      report(finding.result match {
+      val named = finding.result match {
         case Result.Unproved(_, Failure.Domain(ClickHouseHeldSearchVerify.HeadToken)) => finding.copy(result = Result.IndexHeader)
         case Result.Unproved(_, Failure.Domain(ClickHouseHeldSearchVerify.RangeSurplus)) => finding.copy(result = Result.RangeSurplus)
         case _ => finding
-      })
+      }
+      if (reported.add(named)) report(named)
     }
   }
 }
