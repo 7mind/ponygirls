@@ -31,7 +31,7 @@ private[chronicle] object TransferCommandConfig {
     case Files(source: Declared, target: Declared)
   }
   final class Spec private[TransferCommandConfig] (val invocation: Invocation, val source: ConfigFile,
-    val sourceArchive: UUID, val scratch: Path, val target: Target, val placements: Placements = Placements.Store)
+    val sourceArchive: UUID, val scratch: Path, val target: Target, val placements: Placements)
 
   private def invalid(member: String): Nothing = throw Invalid(member)
   private def at[A](member: String)(read: => A): A = try read catch {

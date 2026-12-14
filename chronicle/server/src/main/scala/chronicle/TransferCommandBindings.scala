@@ -44,8 +44,8 @@ private[chronicle] object TransferCommandBindings {
   /** The command's one lender of its offline exclusion to a Files-capable native importer (the frozen interface). Both
     * functions are scoped to their callback and revocable. They work only while the runner holds the exclusion for
     * non-terminal work (inside the importer's `preflight`, `commit`, `fill`, `verifyAt`, `complete` and `exporting`),
-    * refuse `RootAuthority` at any other time (during `open`, outside the runner's work, after the callback, after the
-    * execution), and hand out no `Offline` handle, no writable bytes and no saved directory handle. A callback's exit
+    * refuse at any other time (`RootAuthority` during `open`, after the callback and after the execution; outside the
+    * runner's work `reading` may hand the callback a view whose own operations then refuse), and hand out no `Offline` handle, no writable bytes and no saved directory handle. A callback's exit
     * re-reads both standings, so a callback must have ended before the importer changes the target's own decision
     * (`complete`, `disable`). `standing(id)` and `disable(c)` of the opened importer need neither function: the root
     * reads them locally while it holds the exclusion. No function takes another lock, and an importer never re-enters
@@ -60,7 +60,8 @@ private[chronicle] object TransferCommandBindings {
     def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A]
   }
   /** What the command gives a Files-capable opener beside the request: THIS endpoint's own pin (complete, checked
-    * against the other endpoint's, the source archive and the held directory) and the loan. */
+    * against the other endpoint's and the source archive; the offline acquisition compares it with the held directory
+    * later, still before any freeze) and the loan. */
   final class FilesPlacement private[chronicle] (val pin: RootBinding, val loan: RootLoan)
   /** A native opener that can import a file-placed archive. A Store-only [[Opener]] is never given a Files request. */
   trait FilesOpener { def open(target: Target, request: NativeRequest, files: FilesPlacement): Resource[IO, Native] }
@@ -239,7 +240,7 @@ private[chronicle] object TransferCommandBindings {
     })
     def around[A](op: IO[A]): IO[A] = IO.defer {
       if (current.get.nonEmpty) op
-      else lend((borrow, _) => IO(current.set(Some(borrow))) *> op.guarantee(IO(current.set(None))))
+      else lend((borrow, _) => IO.uncancelable(poll => IO(current.set(Some(borrow))) *> poll(op).guarantee(IO(current.set(None)))))
     }
 
     /** What the exporter holds for its whole life: it reads only through the borrow lent at that moment. */

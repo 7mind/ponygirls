@@ -86,6 +86,7 @@ private[transfer] abstract class FilesCommandSuite extends munit.FunSuite {
     val targetId: TargetId = t.install(pin)
     val id: FreezeId = FreezeId(uuid())
     val hooks = new Hooks
+    val problems = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val opens = new AtomicInteger(0)
     val negatives = new java.util.concurrent.ConcurrentHashMap[FreezeId, NegativeDecision]()
     @volatile var reserved = Option.empty[Reservation]
@@ -219,6 +220,13 @@ private[transfer] abstract class FilesCommandSuite extends munit.FunSuite {
       val binding = other.reserve(archive)
       other.adopt(binding)
       use(other, binding)
+    }
+    /** Only a held exclusion satisfies this: a serving opener of the directory is answered ByteFailure.Busy. A root that
+      * is not held answers RootAuthority (the standing is fenced), which is a failure of the probe. */
+    def probeServing(what: String): IO[Unit] = IO.blocking {
+      val result = run(PostgresTransferRoot.source(root.location, pin, f.db, bindings).use(_ => IO.unit).attempt)
+      if (!result.left.exists(chain(_).exists(_.isInstanceOf[ByteFailure.Busy]))) problems.add(s"$what: the directory was not held: $result")
+      ()
     }
     def verify(r: Reservation): Verified = { val v = t.verify(r); verified = true; v }
   }
@@ -425,8 +433,9 @@ final class PostgresFilesCommandBindingsTest extends FilesCommandSuite {
 
 /** The cases that run the command over real data: each seals the archive at least once and some seal twice. Their limit
   * is three times the largest completed time, rounded up to the next 15 s (Q619): 3 x 36.5 s = 109.5 s -> 120 s.
-  * Measured (run .local/tf2/run5, seconds at host load 36 to 46): moved at the final page not yet measured (a seal, as the
-  * loan case), loan 23.0, completed run 35.4, forward repair and replay 36.5, cancellation replay 18.5. */
+  * Measured (run .local/tf2/run5, seconds at host load 36 to 46): loan 23.0, completed run 35.4, forward repair and
+  * replay 36.5, cancellation replay 18.5; run .local/tf2/final (load 51 to 27): loan 20.0, moved at the final page 16.7,
+  * completed run 28.7, forward repair and replay 28.9, cancellation replay 15.6. */
 final class PostgresFilesCommandRunsTest extends FilesCommandSuite {
   override val munitTimeout = 120.seconds
   // --- the command's resource topology --------------------------------------------------------------------------------
@@ -453,24 +462,24 @@ final class PostgresFilesCommandRunsTest extends FilesCommandSuite {
 
   private def noted(problems: java.util.Queue[String], what: String)(work: => Unit): Unit =
     try work catch { case e: Throwable => problems.add(s"$what: $e") }
-  private def refusedOrBusy(problems: java.util.Queue[String], what: String, result: Either[Throwable, ?]): Unit =
-    if (!(busy(result) || codeOf(result).contains(Refusal.RootAuthority))) problems.add(s"$what: another opener was not refused: $result")
-
   test("seal, copy through another view, read and list: the loan is scoped to its callback and nobody else enters the directory meanwhile") {
     timed("loan") { world { w =>
       w.ingest()
       val expected = w.objects
-      val problems = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val problems = w.problems
       val held = new AtomicReference[Vector[(RootBorrow, RootInventory)]](Vector.empty)
       val extents = new AtomicInteger(0)
       val ask = FreezeRequest(w.id, w.targetId, Placement.Files(w.pin))
+      // The offline root must be built with the bindings the command froze with, or it refuses before it reaches the directory.
+      val frozenWith = run(TransferCommandBindings.source(w.spec(w.config(), "run")).use(s => IO.pure(s.authority.bindings)))
       w.hooks.preflight = (_, view) => view.page(Kind.FileExtent, None).attempt.flatMap {
         case Right(page) => IO(extents.addAndGet(page.records.size)).void
         case Left(e) => IO { problems.add(s"copy page after the seal: $e"); () }
-      } *> IO.blocking {
-        // Another opener of the one directory, during the target's reads: refused, never admitted.
-        refusedOrBusy(problems, "serving", run(PostgresTransferRoot.source(w.root.location, w.pin, w.f.db, w.bindings).use(_ => IO.unit).attempt))
-        refusedOrBusy(problems, "offline", run(w.offline().exclusively(ask)(_ => IO.unit).attempt))
+      } *> w.probeServing("serving opener during the target's reads") *> IO.blocking {
+        // A second offline holder, built with the command's own bindings so that only the held directory can refuse it.
+        val other = run(PostgresTransferRoot.offline(w.root.location, w.pin, w.f.db, frozenWith, w.rootTarget).flatMap(_.exclusively(ask)(_ => IO.unit)).attempt)
+        if (!other.left.exists(chain(_).exists(_.isInstanceOf[ByteFailure.Busy]))) problems.add(s"offline holder during the target's reads: $other")
+        ()
       }
       w.hooks.commit = unit => {
         val files = w.loan.get
@@ -563,7 +572,22 @@ final class PostgresFilesCommandRunsTest extends FilesCommandSuite {
       val after = run(PostgresTransferRoot.source(w.root.location, w.pin, w.f.db, w.bindings).use(_ => IO.unit).attempt)
       assertEquals(codeOf(after), Some(Refusal.RootAuthority), after.toString)
       val v = w.verify(r)
-      val done = w.command("resume")
+      // The same exclusion holds through the re-seal (a probe as the retirement starts) and after the hand-off stamp (a probe
+      // as the test target completes), each answered busy by the directory and by nothing else.
+      w.hooks.afterComplete = w.probeServing("serving opener after the hand-off")
+      val probing = (base: StoreRetirement) => new StoreRetirement {
+        def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(work)
+        def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = base.terminalEvidence(id)
+        def finishPreparation(decision: TransferTerminal): IO[Unit] = base.finishPreparation(decision)
+        def standing: IO[SourceStanding] = base.standing
+        def freeze(request: FreezeRequest): IO[Frozen] = base.freeze(request)
+        def beginCancel(id: FreezeId): IO[Cancelling] = base.beginCancel(id)
+        def thaw(c: Cancelling, d: Disabled, root: Option[RootReclaim]): IO[SourceStanding] = base.thaw(c, d, root)
+        def retire(reservation: Reservation, verified: Verified): IO[Retirement] =
+          w.probeServing("serving opener at the re-seal") *> base.retire(reservation, verified)
+      }
+      val done = w.command("resume", decorate = probing)
+      assertEquals(w.problems.asScala.toList, Nil)
       val finished = done.getOrElse(fail(done.toString)) match {
         case Result.Finished(c) => c
         case other => fail(s"$other")
