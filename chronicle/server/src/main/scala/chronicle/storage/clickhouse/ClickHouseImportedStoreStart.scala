@@ -38,9 +38,13 @@ import ponygirls.retrieval.{AdoptedManifest, Adoption, ManifestSource}
   *  - the standing's heads with the physical commit of each event row (sequence and commit id), the serving
   *    reservation's newest version with the Complete event's block, and the read-back head with the last journal
   *    receipt's commit; Verify and Complete each wrote the slot after their predecessor's;
-  *  - on one snapshot, `ClickHouseCollectionInventory`: the catalogue with its retained widths, the counters, the layout
-  *    row, the deployed profile and space, both Manifest bindings and the Store placement; and the configured profiles
-  *    with their spaces as registered;
+  *  - on one snapshot, where both Manifest bindings are present and exact, `ClickHouseCollectionInventory`: the catalogue
+  *    with its retained widths, the counters, the layout row, the deployed profile and space, both bindings and the Store
+  *    placement; and the configured profiles with their spaces as registered. A binding is per namespace: present, it must
+  *    be exact; absent, it is accepted only with a bounded proof, in the same snapshot, that the namespace holds no row of
+  *    any kind the adapter writes (`ClickHouseImportedStoreEvidence.bindings`), and then the inventory is not called
+  *    (`unbound` names the checks made instead). An import that installed no heads or pieces never bound them; the first
+  *    ordinary start or write of the lent handle does, and nothing here writes before it;
   *  - the ledger's last adoption and its place with the resolution's saved adoption.
   *
   * Today's head may be later than the completion's: ordinary writes follow a completion, and the occurrence holds the
@@ -76,7 +80,7 @@ private[chronicle] object ClickHouseImportedStoreStart {
     /** The occurrence changed between the probe and the acquisition, or during the observation. */
     case Moved
   }
-  final case class Refused(reason: Reason, detail: String = "") extends RuntimeException(s"imported ClickHouse store refused: $reason")
+  final case class Refused(reason: Reason, detail: String = "") extends RuntimeException(s"imported ClickHouse store refused: $reason ($detail)")
 
   /** The completed import as the probe read it: opaque; compared as a whole with what the start reads again. */
   final class Occurrence private[clickhouse] (private[clickhouse] val facts: ClickHouseImportedStoreEvidence.Facts) {
@@ -184,9 +188,14 @@ private[chronicle] object ClickHouseImportedStoreStart {
           _ <- moved(first, probed.occurrence.facts)
           _ <- IO(ClickHouseImportedStoreEvidence.bound(first.reservation, expected))
           identity <- reader.identity
-          counted <- new ClickHouseCollectionInventory(reader.engine, settings, catalog, Placement.Store).observing(_ => (), (view, snapshot) =>
-            inspected(view, snapshot, reader, catalog, identity))
-          _ <- moved(counted._2, first)
+          // Per namespace: a present rule row is exact, an absent one is proved empty (`ClickHouseImportedStoreEvidence.bindings`).
+          // Both bound: the collection inventory runs as designed. Otherwise its precondition (a laid-out binding) does not
+          // hold, and the reading of one snapshot below makes the checks that the proof needs (`unbound`).
+          bound <- reader.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalog))
+          counted <- if (bound) new ClickHouseCollectionInventory(reader.engine, settings, catalog, Placement.Store).observing(_ => (), (view, snapshot) =>
+              inspected(view, snapshot, reader, catalog, identity)).map(_._2)
+            else reader.engine.read(view => unbound(view, reader, catalog, identity))
+          _ <- moved(counted, first)
           importer <- ClickHouseTransfer.over(reader.engine, reader.native, settings, authority.declaration, Placement.Store,
             expected.accountKeyIdentity, expected.adoption, expected.policy, bounds, authority.defaultIndexing.enabled)
           standing <- importer.standing(None)
@@ -208,8 +217,25 @@ private[chronicle] object ClickHouseImportedStoreStart {
       identity: UUID): ClickHouseImportedStoreEvidence.Facts = {
     val found = ClickHouseImportedStoreEvidence.facts(view, reader.native, reader.client, reader.settings.endpoint.database, identity)
     ClickHouseImportedStoreEvidence.registry(view, catalog)
+    if (!ClickHouseImportedStoreEvidence.bindings(view, catalog)) throw Refused(Reason.Moved, "a binding changed while it was observed")
     if (!snapshot.imported.contains(found.reservation.id) || snapshot.target.instance != identity || snapshot.target.backend != Backend.ClickHouse ||
         snapshot.placement != Placement.Store) throw Refused(Reason.Evidence, "the census does not name this import")
+    found
+  }
+
+  /** The checks of a store with an unbound, proved empty namespace, on one snapshot. Repeated from the collection inventory:
+    * the unfiltered control and the database's identity (the readers' own, before and after), the layout row, the
+    * counters, the configured profiles with their spaces, and the Store placement with no file kind (in the facts). Left out:
+    * the grants and the catalogue census (its anchored statement needs a laid-out binding), the staged tables' verification
+    * and the Manifest bindings (they are what is unbound), and the retained widths' tables. Sound for an empty namespace:
+    * a Manifest staged table is read only through a control row of the namespace, and there is none; the importer's
+    * standing (the run row binds the retained widths and the composition) is still read; every table is verified by the
+    * engine at its first use in a unit, and the lent handle writes nothing before one. */
+  private def unbound(view: ReadView, reader: Reader, catalog: IndexProfileCatalog, identity: UUID): ClickHouseImportedStoreEvidence.Facts = {
+    val found = ClickHouseImportedStoreEvidence.facts(view, reader.native, reader.client, reader.settings.endpoint.database, identity)
+    ClickHouseImportedStoreEvidence.registry(view, catalog)
+    ClickHouseImportedStoreEvidence.prepared(view)
+    if (ClickHouseImportedStoreEvidence.bindings(view, catalog)) throw Refused(Reason.Moved, "a binding changed while it was observed")
     found
   }
 

@@ -1,13 +1,13 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{EmbeddingLedger, IndexProfile, IndexProfileCatalog, StorageFailure}
+import chronicle.{EmbeddingLedger, IndexProfile, IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection, StorageFailure}
 import chronicle.storage.transfer.{Backend, NativeHead, Reservation, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.Placement
 import java.util.UUID
 import ponygirls.clickhouse.{Answer, ClickHouseClient, ClickHouseFailure, KeyRange, Parameter, Payload, ReadLimits, ReadView, Statement,
   RuntimeInventory as Physical}
-import ponygirls.retrieval.AdoptedManifest
-import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseManifestLedger}
+import ponygirls.retrieval.{AdoptedManifest, RetrievalError, RetrievalLayout}
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseManifestLedger, ClickHouseRetrieval, ManifestCollectionTables}
 
 /** What the checked reopen of a completed Store import reads from the database itself, with no input of the
   * deployment: the reading of the one completed import ([[Facts]]), and the registry check against the profiles of a
@@ -26,7 +26,7 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseMani
   * metadata, the journal, the ledger) that is already stable before the first observation cannot be detected here:
   * it is a database with another history. */
 private[clickhouse] object ClickHouseImportedStoreEvidence {
-  import ChronicleKinds.{FileObject, FileObserved, FileOrphan, FileOwned, FileRoot, FileSpan, UploadFileProof}
+  import ChronicleKinds.{Epoch, FileObject, FileObserved, FileOrphan, FileOwned, FileRoot, FileSpan, IndexingKey, Layout, LayoutKey, LayoutVersion, SecurityKey, UploadFileProof}
   import ClickHouseImportedStoreStart.{Reason, Refused}
   import ClickHouseTransferRows.{Archive, CompleteAt, CompleteEvent, Serving, State, VerifiedEvent}
   import ClickHouseTransferRows.given
@@ -132,6 +132,58 @@ private[clickhouse] object ClickHouseImportedStoreEvidence {
       space.exists(row => same(SpaceRow.same(row, profile))) && index.exists(row => same(ProfileRow.same(row, profile)))
     }
     if (!catalog.profiles.forall(registered)) refuse(Reason.Registry, "a configured profile or space is not registered as configured")
+  }
+
+  /** The adapter's own names of the two kinds that are not data of a namespace: its rule row, and the admission facts
+    * (written through `setAdmissionEnabled` and `setAdmissionMembership`, which bind nothing and which the importer
+    * itself writes for both namespaces). Each is a member of [[ClickHouseRetrieval.Kinds]]; a rename there fails loudly. */
+  private val RuleKind = "retrieval.lex-rule"
+  private val AdmissionKinds = Set("retrieval.admission-enabled", "retrieval.admission-membership")
+  /** Every kind of the index that can hold the data or the layout of a namespace: all of `ClickHouseRetrieval.Kinds`,
+    * which the adapter declares to be every kind it writes in `control` ("a store that holds no row of them holds nothing
+    * of an index"), but its rule row and the admission facts. The staged tables are read only through such a row. */
+  private def dataKinds: Vector[String] = {
+    require(ClickHouseRetrieval.Kinds.contains(RuleKind) && AdmissionKinds.subsetOf(ClickHouseRetrieval.Kinds.toSet), "the adapter's kinds changed")
+    ClickHouseRetrieval.Kinds.filterNot(kind => kind == RuleKind || AdmissionKinds(kind))
+  }
+  private def namespaceKey(namespace: String): String = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(namespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+
+  /** The two Manifest bindings of the serving search, per namespace and independently, in `view`'s snapshot. A rule row
+    * that is present must be exact (the library's own check, `ManifestCollectionTables.in` on that one binding: digest,
+    * layout and the tables): present and different is refused. A rule row that is absent is accepted only if the
+    * namespace holds no row of any of [[dataKinds]]: one range each, under the prefix of the namespace's key (the key of
+    * its layout row and the beginning of every other key of the namespace), one row each, 32 ranges in one statement
+    * for two namespaces. Nothing is inferred from the import's records. True: both are bound and exact. False: at least
+    * one is unbound and empty. */
+  def bindings(view: ReadView, catalog: IndexProfileCatalog): Boolean = {
+    val serving = SearchUnits.profile(catalog.preferred)
+    val indexes = List(
+      new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(serving), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest),
+      new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest))
+    val rules = view.getAll(indexes.map(index => RuleKind -> namespaceKey(index.namespace)), Nil).rows
+    val unbound = indexes.zip(rules).flatMap { (index, rule) =>
+      if (rule.isEmpty) List(index) else {
+        try ManifestCollectionTables.in(view, List(index)) catch {
+          case error: RetrievalError if error.code == "config" => refuse(Reason.Registry, s"a rule row that is not exact in ${index.namespace}")
+        }
+        Nil
+      }
+    }
+    val asked = unbound.flatMap(index => dataKinds.map(kind => index.namespace -> KeyRange(kind, namespaceKey(index.namespace), None, 1, reverse = false)))
+    asked.grouped(ReadLimits.MaxRanges).foreach { batch =>
+      view.getAll(Nil, batch.map(_._2)).ranges.zip(batch).foreach { (rows, at) =>
+        if (rows.nonEmpty) refuse(Reason.Registry, s"an unbound namespace holds a row of ${at._2.kind}: ${at._1}")
+      }
+    }
+    unbound.isEmpty
+  }
+
+  /** What an unbound namespace leaves of the inventory's checks to this entrance: the layout row and the counters. */
+  def prepared(view: ReadView): Unit = {
+    val rows = view.getAll(Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey), Nil).rows
+    if (!rows(0).contains(LayoutRow.row(LayoutVersion))) refuse(Reason.Registry, "the layout row")
+    val counted = try rows.drop(1).forall(_.exists(row => EpochRow.value(row) >= 0L)) catch { case failure: StorageFailure if StorageFailure.code(failure).contains("stored-row") => false }
+    if (!counted) refuse(Reason.Registry, "a counter")
   }
 
   /** The exact reservation that Complete recorded is the trusted bindings' (never taken from the row being checked):
