@@ -28,6 +28,7 @@ private[clickhouse] final class ManifestArchiveClickHouseFixture(owned: ClickHou
   private val units = native.searchUnits.get
   private val base = new ClickHouseStore(config, native, () => open())
 
+  private[clickhouse] def nativeStore: ClickHouseStore = base
   private[clickhouse] def mcpSearch(): SearchIndex =
     native.manifestSearch(catalog.preferred, ManifestSearchAdapter.contractDeadline, ManifestSearchAdapter.clock, _ => ())
 
