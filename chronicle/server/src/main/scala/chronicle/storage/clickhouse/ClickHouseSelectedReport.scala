@@ -1,11 +1,13 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
+import cats.syntax.all.*
 import chronicle.{Config, DomainError, IndexProfileCatalog, NativeStoreSettings}
 import chronicle.storage.clickhouse.ClickHouseDeclaredBootstrap.{Probe, Reason, Standing}
 import chronicle.storage.files.DiskImmutableBytes
 import chronicle.storage.transfer.Manifest
 import java.util.UUID
+import scala.util.control.NonFatal
 import ponygirls.clickhouse.{ClickHouseClient, ClickHouseEngine, EngineConfig, HttpWire, RuntimeInventory}
 
 /** The stopped store's report on the selected launcher: the owner's [[ClickHouseCollectionReport.Stopped]]. It reopens,
@@ -33,6 +35,21 @@ private[clickhouse] object ClickHouseSelectedReport {
           Resource.eval(IO.raiseError(DomainError("migration-required", "the ClickHouse archive has not been started; start it before a strict command")))
         case other => Resource.eval(IO.raiseError(ClickHouseSelectedFailures.probed(other)))
       }
+    }
+
+  /** The stopped report on the exact Store successor that the observation read: the same database (checked by its native
+    * UUID) and the same completion (the checked start's probe, read again and compared), in the store, and nothing more:
+    * the report neither binds the namespaces that the import left unbound (its inventory refuses them until a first start
+    * has) nor starts, repairs or deletes anything. */
+  def stopped(settings: EngineConfig, observed: ClickHouseSelectedImported.Observed): ClickHouseCollectionReport.Stopped =
+    new ClickHouseCollectionReport.Stopped {
+      def exclusive(config: Config): Resource[IO, ClickHouseCollectionReport] = for {
+        engine <- ClickHouseEngine.resource(settings)
+        _ <- Resource.eval(sameDatabase(settings, observed.probe.occurrence.facts.identity))
+        _ <- Resource.eval(ClickHouseImportedStoreStart.probe(settings).adaptError { case NonFatal(error) => ClickHouseSelectedFailures.importing(error) }
+          .flatMap(again => IO.raiseUnless(again.occurrence == observed.probe.occurrence)(ClickHouseSelectedFailures.refusal(Reason.Moved))))
+        catalog <- Resource.eval(IO(IndexProfileCatalog.current(config)))
+      } yield new ClickHouseCollectionReport(engine, settings, catalog, Manifest.Placement.Store)
     }
 
   /** The database that was observed, not another of the same name. */
