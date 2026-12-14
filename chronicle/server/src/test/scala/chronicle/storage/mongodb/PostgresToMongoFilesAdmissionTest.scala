@@ -275,7 +275,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     }
     def window(file: FileId, length: Int): Bytes = lab.store.read(unit => family.fileWindow(unit, at, file, 0L, length))
     /** The manifest as the target reads it back, the way the control rebuilds it for comparison. */
-    def sealed(built: Built): SealedManifest = seal(built.header, Kind.values.toVector.map { kind =>
+    def rebuilt(built: Built): SealedManifest = seal(built.header, Kind.values.toVector.map { kind =>
       val accumulator = new KindAccumulator(kind)
       val rows = if (archiveKinds(kind)) pages(kind) else built.rows.filter(_.kind == kind).sortBy(key)(using keyOrder)
       rows.foreach(accumulator.add)
@@ -284,7 +284,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
   }
   /** The control's verification walk: the family's product census to its end, then the pages. */
   private def readback(lab: Lab, built: Built, family: MongoTransferArchiveImport): Back = {
-    val at = ExportWitness.Target(built.reservation, NativeHead(built.reservation.target, lab.store.read(_.head), built.reservation.binding.bytes))
+    val at: ExportWitness.Target = ExportWitness.Target(built.reservation, NativeHead(built.reservation.target, lab.store.read(_.head), built.reservation.binding.bytes))
     var after = Option.empty[Bytes]
     var more = true
     while (more) {
@@ -330,7 +330,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
         assertEquals(frames(back.pages(kind)), frames(built.rows.filter(_.kind == kind)), s"$kind")
       }
       assertEquals(back.pages(Kind.FileExtent), built.extents.sortBy(key)(using keyOrder))
-      built.manifest.requireSame(back.sealed(built))
+      built.manifest.requireSame(back.rebuilt(built))
       built.contents.foreach { (file, data) => assertEquals(back.window(file, data.size), data) }
       assert(lab.listed > 0)
       println(s"mfa round trip preflight=${totals._1} documents ${totals._2} keys units=${steps._1} longest=${steps._2} ms")
@@ -342,7 +342,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     val family = lab.family()
     lab.settle()
     val (clean, _, _) = whole(lab, built, family)
-    built.manifest.requireSame(clean.sealed(built))
+    built.manifest.requireSame(clean.rebuilt(built))
     val first = built.pair.head
     val second = built.pair(1)
     val (a, b) = lab.store.read { r =>
@@ -359,7 +359,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     val back = readback(lab, built, family)
     built.contents.foreach { (file, data) => assertEquals(back.window(file, data.size), data) } // the bytes still agree
     assertEquals(back.pages(Kind.File), built.rows.filter(_.kind == Kind.File).sortBy(key)(using keyOrder))
-    val got = intercept[TransferFailure](built.manifest.requireSame(back.sealed(built)))
+    val got = intercept[TransferFailure](built.manifest.requireSame(back.rebuilt(built)))
     assertEquals(got.code -> got.kind, Refusal.ManifestMismatch -> Some(Kind.FileExtent))
     assertEquals(lab.writes, Vector.empty)
   }}
@@ -456,7 +456,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     val (back, _, _) = whole(lab, right, family)
     assertEquals(lab.store.read(r => MongoFilePlacement.binding(r)), Some(lab.root))
     assertEquals(back.pages(Kind.FileExtent), Vector.empty)
-    right.manifest.requireSame(back.sealed(right))
+    right.manifest.requireSame(back.rebuilt(right))
     lab.live = false
     refusal(Refusal.RootAuthority)(readback(lab, right, family))
   }}
@@ -476,7 +476,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     assertEquals(objectRows(lab), installed)
     val back = readback(lab, built, resumed)
     assertEquals(back.pages(Kind.FileExtent), built.extents.sortBy(key)(using keyOrder))
-    built.manifest.requireSame(back.sealed(built))
+    built.manifest.requireSame(back.rebuilt(built))
     assertEquals(lab.dst.db.rows(MongoTransferStage.collection.name).size, 0)
     assertEquals(lab.writes, Vector.empty)
   }}
@@ -530,7 +530,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
       val index = rows.map(c => lab.dst.db.rows(c.name).size.toLong * c.entries).sum
       val bson = rows.flatMap(c => lab.dst.db.rows(c.name)).map(ContentRows.size).sum
       assertEquals(back.pages(Kind.FileExtent), built.extents.sortBy(key)(using keyOrder))
-      built.manifest.requireSame(back.sealed(built))
+      built.manifest.requireSame(back.rebuilt(built))
       assertEquals(lab.writes, Vector.empty)
       println(s"mfa envelope files=$count product documents=$documents index entries=$index bson bytes=$bson physical bytes=${built.extents.map(_.length + 1L).sum} " +
         s"inventory pages=${lab.listed} preflight joined documents=${totals._1} keys=${totals._2} units=${steps._1} longest unit=${steps._2} ms")
