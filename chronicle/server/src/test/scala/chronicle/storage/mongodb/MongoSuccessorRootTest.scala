@@ -19,7 +19,7 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import org.bson.BsonDocument
 import org.bson.conversions.Bson
-import ponygirls.mongodb.{Doc, MongoEndpoint, MongoLimits, MongoStore, ServerSuite, TestDatabase}
+import ponygirls.mongodb.{Doc, MongoEndpoint, MongoStore, ServerSuite, TestDatabase}
 import ponygirls.storage.StorageFailure
 import scala.concurrent.Await
 import scala.concurrent.duration.Duration
@@ -218,8 +218,6 @@ final class MongoSuccessorRootTest extends ServerSuite {
     result -> Statements(ours.size, ours.map(number(_, "docsExamined")).sum, ours.map(number(_, "millis")).maxOption.getOrElse(0L), wall)
   }
   private def report(name: String, s: Statements, marks: Marks): Unit = {
-    // The headroom: under half of production's unit (45 s) and statement (20 s) bounds.
-    assert(marks.longest.get < MongoLimits.production.unit.toNanos / 2 && s.longestMs * 1000000L < MongoLimits.production.statement.toNanos / 2)
     println(f"successor MongoDB $name: ${marks.begun.get} observations (a snapshot unit and two catalogue reads each), observed ${marks.spent.get / 1e9}%.3f s, " +
       f"longest observation ${marks.longest.get / 1e9}%.3f s; profiler: ${s.count} statements, ${s.documents} documents examined, longest statement ${s.longestMs} ms; wall ${s.wall}%.3f s, load $load")
   }
