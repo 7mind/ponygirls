@@ -278,12 +278,26 @@ final class ClickHouseTransferFilesParentsTest extends munit.FunSuite with Click
       val parents = parentsOf(storage)
       val at = target(fixture, storage)
       val part = ClickHouseTransferPublicationCoreImport.files(engineConfig(fixture), wide, parents)
-      val (generations, ms) = timed(storage.reading(part.page(_, at, Logical.Generation, None, wide)))
-      val pins = generations.records.collect { case g: Record.Generation => g }
+      // The census pages one group of intervals at a time: read every page of a kind.
+      def everything(kind: Logical): Vector[Record] = {
+        var after = Option.empty[Cursor]
+        val out = Vector.newBuilder[Record]
+        var pages = 0
+        while (pages == 0 || after.nonEmpty) {
+          assert(pages < 40)
+          val next = storage.reading(part.page(_, at, kind, after, wide))
+          out ++= next.records
+          after = next.next
+          pages += 1
+        }
+        out.result()
+      }
+      val (generations, ms) = timed(everything(Logical.Generation))
+      val pins = generations.collect { case g: Record.Generation => g }
       assertEquals(pins.map(g => g.id.session -> g.revision), Vector(session -> 1))
       // The head is the second revision; the publication asked for nothing but the first.
       assertEquals(parents.askedIds.distinct, Vector(RevisionId(session, 1)))
-      val intervals = storage.reading(part.page(_, at, Logical.Interval, None, wide)).records.collect { case i: Record.Interval => i }
+      val intervals = everything(Logical.Interval).collect { case i: Record.Interval => i }
       assert(intervals.nonEmpty)
       assertEquals(storage.reading(part.checkProducts(_, at, None, wide)), None)
       assertEquals(refusal(storage.reading(new ClickHouseTransferPublicationCoreImport(engineConfig(fixture), wide).page(_, at, Logical.Generation, None, wide))).code,
