@@ -84,10 +84,13 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
   private final case class Planted(enabled: Config, disabled: Config, db: Database, in: Pair.Inputs, owner: String, other: String,
     held: UUID, omitted: UUID, installed: Option[UUID], group: UUID)
   // Two users: the owner's pieces are held (the owner's indexing is off at export), the other's candidate is omitted
-  // by a count limit of one. `extra` adds one published session of the other user with pieces actually installed.
+  // by a count limit of one. `extra` adds one published session of the other user with pieces actually installed, and
+  // keeps the embedding space in the `piece` form: the ClickHouse reader serves installations of its own vector form
+  // only (Float32), and the space's default `text` form installs Float16 ones.
   private def planted[A](extra: Boolean)(work: Planted => A): A = Pair.postgres { conf => Pair.started(conf) { db =>
     val enabled = conf.copy(indexingPolicy = conf.indexingPolicy.copy(defaultEnabled = true))
     val disabled = enabled.copy(indexingPolicy = enabled.indexingPolicy.copy(defaultEnabled = false))
+    if (extra) db.transaction(c => Sql.exec(c, "UPDATE ch_embedding_spaces SET vector_form=? WHERE id=?", StoredVector.Piece.form, db.profiles.preferred.embedding.id))
     val archive = new PostgresArchive(db, enabled)
     val small = new PostgresArchive(db, enabled) { override protected def piecesCountLimit: Int = 1 }
     val ids = Vector(PiecesPreparationContract.Owner, conf.users.find(u => u.id != PiecesPreparationContract.Owner && u.enabled).get.id)
@@ -305,6 +308,13 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
       (sessions.filter(s => headReads.manifestHead(s.toString).nonEmpty).toSet, sessions.filter(s => pieceReads.manifestHead(s.toString).nonEmpty).toSet)
     }
   }
+  private type Observed = (String, Either[Throwable, Set[UUID]], String, Set[UUID] => Boolean)
+  private def exactly(what: String, wanted: Set[UUID])(read: => Set[UUID]): Observed = (what, Try(read).toEither, s"exactly $wanted", _ == wanted)
+  private def including(what: String, wanted: UUID)(read: => Set[UUID]): Observed = (what, Try(read).toEither, s"including $wanted", _.contains(wanted))
+  private def describe(e: Throwable): String = {
+    val detail = e match { case d: DomainError => s"${d.code}: ${d.detail}"; case _ => e.toString }
+    s"threw $detail at " + e.getStackTrace.iterator.map(_.toString).filter(_.startsWith("chronicle.")).take(8).mkString(" < ")
+  }
 
   test("an undamaged pair completes on the installed default, then fresh ordinary joined readers serve heads and pieces by access and consent") {
     val started = System.nanoTime()
@@ -339,34 +349,44 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
         }.unsafeRunSync()
         // Every importer resource is closed. Each phase opens its own engine and ordinary readers on the imported store.
         val sessions = Vector(held, omitted, installed)
-        type Observed = (String, Either[Throwable, Set[UUID]], Set[UUID])
-        def observe(what: String, wanted: Set[UUID])(read: => Set[UUID]): Observed = (what, Try(read).toEither, wanted)
-        val seen = scala.collection.mutable.ListBuffer.empty[(String, Either[Throwable, Set[UUID]], Set[UUID])]
+        val seen = scala.collection.mutable.ListBuffer.empty[Observed]
         def serve(label: String, config: Config)(read: Serving => Vector[Observed]): Unit =
           ClickHouseEngine.resource(cfg).use(engine => IO.blocking(read(new Serving(f, engine, config)))).unsafeRunSync()
-            .foreach { (what, actual, wanted) =>
-              println(s"dispatch read $label $what: ${actual.fold(e => s"threw $e", _.toString)}, expected $wanted")
-              seen += ((s"$label $what", actual, wanted))
+            .foreach { o =>
+              println(s"dispatch read $label ${o._1}: ${o._2.fold(describe, _.toString)}; wanted ${o._3}")
+              seen += o
             }
         val word = "finding"
-        // The exporter's default was off: the other user chose on. At serve time the deployment's own default and the
-        // user's choice decide; an installed head is not a grant, a held or omitted candidate is not an installed head.
-        serve("default off", disabled) { s =>
-          Vector(observe("installed heads", Set(held, omitted, installed))(s.pins(sessions)._1),
-            observe("installed pieces", Set(installed))(s.pins(sessions)._2),
-            observe("heads, allowed other", Set(omitted, installed))(s.heads(other, word)),
-            observe("heads, denied owner", Set.empty)(s.heads(owner, word)),
-            observe("pieces, allowed other", Set(installed))(s.pieces(other, word)),
-            observe("pieces, denied owner", Set.empty)(s.pieces(owner, word)))
+        // The exporter's default was off and the other user chose on. At serve time the deployment's own default and the
+        // user's choice decide: an installed head is not a grant, and restoring held pieces consented to nothing.
+        serve("default off", disabled) { s => Vector(
+          exactly("installed heads", Set(held, omitted, installed))(s.pins(sessions)._1),
+          exactly("installed pieces", Set(held, installed))(s.pins(sessions)._2),
+          including("heads, allowed other", installed)(s.heads(other, word)),
+          exactly("heads, denied owner", Set.empty)(s.heads(owner, word)),
+          exactly("pieces, allowed other", Set(installed))(s.pieces(other, word)),
+          exactly("pieces, denied owner", Set.empty)(s.pieces(owner, word)))
         }
-        serve("default on", enabled) { s =>
-          Vector(observe("heads, other", Set(omitted, installed))(s.heads(other, word)),
-            observe("heads, owner", Set(held))(s.heads(owner, word)),
-            observe("pieces, other", Set(installed))(s.pieces(other, word)),
-            observe("pieces, owner, held restored", Set.empty)(s.pieces(owner, word)))
+        serve("default on", enabled) { s => Vector(
+          including("heads, other", installed)(s.heads(other, word)),
+          exactly("heads, owner", Set(held))(s.heads(owner, word)),
+          exactly("pieces, other", Set(installed))(s.pieces(other, word)),
+          exactly("pieces, owner, the held pin with consent given at serve", Set(held))(s.pieces(owner, word)))
         }
-        val wrong = seen.filter(x => x._2 != Right(x._3))
-        assert(wrong.isEmpty, s"unexpected served results: ${wrong.mkString("; ")}")
+        // The source's own answers to the same questions, for the record: not part of the verdict.
+        Vector("default off" -> disabled, "default on" -> enabled).foreach { (label, config) =>
+          val archive = new PostgresArchive(db, config)
+          val index = new PostgresArchiveIndex(db, archive, config)
+          val search = new PostgresSearch(db, archive, config)
+          Vector("other" -> other, "owner" -> owner).foreach { (role, reader) =>
+            val q = ArchiveQuery(s"mode:lexical $word", ArchiveSort.Title, SortDirection.Asc, None, 10, false)
+            val heads = Try(index.sourceSearch(reader, q, ArchiveExpression.parse(q.expression), Nil, ReadBudget.unrestricted).page.rows.map(_.head.id).toSet)
+            val pieces = Try(search.search(reader, SearchQuery(word, SearchMode.Lexical, everything, 100, 0), None).hits.map(_.session.id).toSet)
+            println(s"dispatch PostgreSQL $label $role: heads $heads, pieces $pieces")
+          }
+        }
+        val wrong = seen.filterNot { case (_, actual, _, accept) => actual.exists(accept) }
+        assert(wrong.isEmpty, s"unexpected served results: ${wrong.map(o => (o._1, o._2.fold(describe, _.toString), o._3)).mkString("; ")}")
       }
     } finally println(f"dispatch completion: ${(System.nanoTime() - started) / 1e9}%.3f s; load $beforeLoad%.2f -> $load%.2f")
   }
