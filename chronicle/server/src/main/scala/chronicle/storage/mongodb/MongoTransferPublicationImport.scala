@@ -51,7 +51,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
 
   // Cache only a completed sparse census, not a cursor/read unit. Identity of the source handle ties it
   // to a single frozen walk; a new view gets a new census even when the freeze witness is the same.
-  private final case class Frozen(core: Intervals, tags: Tags.Census, pieces: PiecesImport.Frozen)
+  private final case class Frozen(core: Intervals, tags: Tags.Census, pieces: PiecesImport.Frozen, forms: MongoTransferGenerationVectorForm.Reads)
   private var frozen = Option.empty[(java.lang.ref.WeakReference[ExportView], Frozen)]
   private def directory(source: ExportView): IO[Frozen] = IO.defer {
     synchronized(frozen.collect { case (ref, data) if ref.get() eq source => data }) match {
@@ -60,7 +60,8 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
         core <- MongoTransferPublicationImportFrozen.intervals(source, bounds, stageBytes)
         tags <- Tags.census(source, bounds, stageBytes, core.materialize(source, _, bounds))
         pieces <- PiecesImport.census(source, bounds, core, stageBytes)
-      } yield Frozen(core, tags, pieces)).flatTap { data => IO {
+        forms <- MongoTransferGenerationVectorForm.census(source, bounds)
+      } yield Frozen(core, tags, pieces, forms)).flatTap { data => IO {
         synchronized { frozen = Some(new java.lang.ref.WeakReference(source) -> data) }
       } }
     }
@@ -86,15 +87,18 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
           val head = order.core.heads.get(r.id.session).filter(_.id == r.id.id)
           if (liveFlat(r)) need(head.exists(h => h.stageBytes + stageBytes(r) <= bounds.bytes), r, Refusal.Limit)
           val payloadReads = values(r).collect { case (_, Value.Blocked(_, ref)) => ref.length }.sum
-          need(stageReads + payloadReads + stageBytes(r) <= bounds.bytes, r, Refusal.Limit)
+          // The mark's decision reads the session's staged expectation and installation: part of this unit's staged reads.
+          val formReads = order.forms.of(r)
+          need(stageReads + payloadReads + formReads + stageBytes(r) <= bounds.bytes, r, Refusal.Limit)
           MongoTransferPublicationImportValues.frozen(r, input, bounds).flatMap { data =>
             val tags = order.tags.scopeTags(r)
-            val document = taggedFlat(r, Core.generation(r, data.get(ValueField.Cut), Core.membership(r, history), order.pieces.flatCount(r)), tags)
+            val document = taggedFlat(r, Core.generation(r, data.get(ValueField.Cut), Core.membership(r, history), order.pieces.flatCount(r),
+              MongoTransferGenerationVectorForm.Priced), tags)
             val generation = measured(r, GenerationDocs.collection, document)
             head match {
               case None => IO.pure(generation)
               case Some(head) => order.core.described(input.source, r, bounds).map { request =>
-                need(stageReads + tagReads + payloadReads + stageBytes(r) <= bounds.bytes, r, Refusal.Limit)
+                need(stageReads + tagReads + payloadReads + formReads + stageBytes(r) <= bounds.bytes, r, Refusal.Limit)
                 val revision = DescribedRevision(r.id.session, r.revision, request, None)
                 val scope = MongoTransferPublicationImportScope(r, document, head.owner, revision, tags)
                 val bytes = ContentRows.size(Published.document(scope))
@@ -129,7 +133,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
       }
     }
   private def generation(view: StageView, r: Record.Generation, count: Option[Int]): BsonDocument =
-    Core.generation(r, staged(r, view).get(ValueField.Cut), Core.membership(r, history(view, r)), count)
+    Core.generation(r, staged(r, view).get(ValueField.Cut), Core.membership(r, history(view, r)), count, MongoTransferGenerationVectorForm.staged(view, r))
 
   /** The count is not on the wire. Walk staged ordinals one at a time before installing the flat;
     * the only saved state is the last ordinal and its actual chunk identity. */

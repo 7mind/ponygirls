@@ -5,6 +5,7 @@ import chronicle.storage.transfer.{Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import java.util.UUID
 import org.bson.BsonDocument
+import ponygirls.retrieval.ManifestVectorForm
 
 private[mongodb] object MongoTransferPublicationImportCore {
   import MongoTransferPublicationImportValues.*
@@ -12,7 +13,8 @@ private[mongodb] object MongoTransferPublicationImportCore {
 
   private val Empty = Held(Vector.empty, Vector.empty, Vector.empty)
 
-  def generation(row: Record.Generation, cut: Option[String], membership: Option[PublicationMembership.Slice], flatPieces: Option[Int]): BsonDocument = checked(row) {
+  def generation(row: Record.Generation, cut: Option[String], membership: Option[PublicationMembership.Slice], flatPieces: Option[Int],
+    form: ManifestVectorForm): BsonDocument = checked(row) {
     need(row.revision > 0 && row.passageCount >= 0L && row.passageCount <= Int.MaxValue, row, Refusal.InvalidRecord)
     val l = row.lineage
     need(flatPieces.isDefined == (l.isEmpty && !row.retired) && flatPieces.forall(_ >= 0), row, Refusal.InvalidDensity)
@@ -22,14 +24,20 @@ private[mongodb] object MongoTransferPublicationImportCore {
     }
     val holds = Some(if (l.isEmpty) Runs.root(row.id.id) else membership.fold(Empty)(_.held))
     val stored = StoredGeneration(row.id.id, row.id.session, row.profile, row.format.orNull, l.map(_.id), row.run, None,
-      row.revision, row.passageCount.toInt, l.fold(flatPieces.getOrElse(0))(_.pieces.toInt), l.map(_.version), l.flatMap(_.parent), row.retired, holds)
+      row.revision, row.passageCount.toInt, l.fold(flatPieces.getOrElse(0))(_.pieces.toInt), l.map(_.version), l.flatMap(_.parent), row.retired, holds, form)
     val limits = PublicationLimits.production
     need(cut.forall(utf8(_).size <= limits.cutBytes), row, Refusal.Limit)
     val document = GenerationDocs.withLastWindow(GenerationDocs.document(stored, cut), row.id.session, row.id.id, l.flatMap(_.lastWindow))
     val combined = membership.fold(document)(GenerationDocs.withMembership(document, _, limits))
-    need(encode(MongoTransferPublicationCore.generation(combined)) == encode(row), row, Refusal.InvalidRecord)
+    // The wire record names no form: the mark is proved apart from the record, as the document holds it.
+    need(encode(MongoTransferPublicationCore.generation(combined)) == encode(row) && GenerationDocs.pieceForm(combined) == form, row, Refusal.InvalidRecord)
     combined
   }
+
+  /** The generation's document as the CENSUS prices it, in the form that every generation is priced in
+    * ([[MongoTransferGenerationVectorForm.Priced]]): one rule for the census and for the cost of the writer. */
+  def generation(row: Record.Generation, cut: Option[String], membership: Option[PublicationMembership.Slice], flatPieces: Option[Int]): BsonDocument =
+    generation(row, cut, membership, flatPieces, MongoTransferGenerationVectorForm.Priced)
 
   def interval(r: Record.Interval): Unit = {
     val valid = r.since.exists(_ >= 0) && r.until.forall(u => r.since.exists(_ < u)) && r.lo < r.hi &&
