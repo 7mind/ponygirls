@@ -5,7 +5,7 @@ import chronicle.api.*
 import java.util.UUID
 import ponygirls.auth.{IndexingChoice, IndexingService}
 import ponygirls.clickhouse.{Columns, Row}
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration.*
 
 private object ClickHouseMaintenanceAdapter extends StoreAdapter {
   override val parts: Set[StorePart] = ClickHouseAdapter.parts + StorePart.Archive
@@ -107,5 +107,7 @@ private final class ClickHouseMaintenanceStore(fixture: ManifestArchiveClickHous
 }
 
 final class SearchMaintenanceClickHouseTest extends SearchMaintenanceContract(ClickHouseMaintenanceAdapter) with ClickHouseSharedDoorLoads {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Two cases; the rebuild case completed in 204.4 s at a host load of 43 to 35 and the epoch fence in 74.7 s on
+  // 14 December 2026. Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 615.seconds
 }
