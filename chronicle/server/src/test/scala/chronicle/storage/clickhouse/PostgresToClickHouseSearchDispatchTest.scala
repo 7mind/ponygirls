@@ -390,4 +390,64 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
       }
     } finally println(f"dispatch completion: ${(System.nanoTime() - started) / 1e9}%.3f s; load $beforeLoad%.2f -> $load%.2f")
   }
+
+  test("a purged session beside a kept one: its dead search lives import, the target's readback reproduces them and the pair verifies") {
+    val started = System.nanoTime()
+    def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+    val beforeLoad = load
+    try planted(extra = false) { p =>
+      import p.{db, owner, held, in}
+      // The owner purges the session whose pieces were installed and the archive is cleaned up; the other user's stays.
+      assert(new PostgresOwnerMutations(new PostgresAccountUnits(db)).mutate(owner)(_.purge(held)))
+      new PostgresMaintenance(db, logstage.IzLogger()).deletePurged.unsafeRunSync()
+      val fence = new PostgresTransferFence(db, in.binding)
+      ClickHouseFixture { f =>
+        val cfg = Engines.config(f.db, Engines.Units)
+        def open = entrance(cfg, in, false)
+        (for {
+          empty <- Resource.eval(open.use(Pair.pristine))
+          frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
+          path <- folder
+          reader <- PostgresTransferPreparation.open(fence, frozen, path, db.profiles, false, None)
+          slice <- Resource.eval(capture(reader))
+        } yield (empty, reader, slice)).use { (empty, reader, slice) =>
+          val r = slice.reservation
+          // The source's expectations as exported, keyed by namespace and session, before any target preflight.
+          val lives = slice.rows(Logical.IndexExpectation).collect { case e: Record.IndexExpectation => e }
+          lives.foreach(e => println(s"dispatch purge source expectation: ${e.namespace} ${e.session} epoch=${e.incarnation} live=${e.live} policy=${e.policy}"))
+          for {
+            _ <- IO(assert(lives.exists(e => e.namespace == heads && e.session == held && e.policy == IndexPolicy.Absent && !e.live &&
+              e.incarnation == ponygirls.retrieval.Incarnation.Initial.epoch + 1L)))
+            preflight <- open.use(t => slice.source.exporting(wide)(t.preflight(r, slice.manifest, _)).attempt)
+            _ <- preflight match {
+              case Left(e: TransferFailure) =>
+                for {
+                  now <- open.use(Pair.pristine)
+                  _ <- reader.requireUnchanged
+                  _ <- IO(fail(s"refused before any reservation: code=${e.code} kind=${e.kind} range=${e.range}; target pristine=${now == empty}; source still frozen"))
+                } yield ()
+              case Left(e) => IO.raiseError(e)
+              case Right(_) => IO.unit
+            }
+            copied <- open.use(Pair.copy(_, slice, wide))
+            _ <- open.use(t => t.journal(r).map(assertEquals(_, copied)) *> Pair.fill(t, r, wide, copied))
+            verified <- open.use(Pair.verify(_, slice, wide))
+            standing <- open.use(_.standing(Some(r.id)))
+            _ <- IO(assertEquals(standing, TargetStanding.Verified(verified)))
+            _ <- ClickHouseEngine.resource(cfg).use { engine => IO.blocking {
+              val headIndex = new ClickHouseRetrieval(heads, None, 1, None, RetrievalLayout.Manifest)
+              val pieceIndex = new ClickHouseRetrieval(pieces, None, 1, None, RetrievalLayout.Manifest)
+              // Each stored life, read independently of the export, is the exported one; no detach work is left queued.
+              lives.foreach { e =>
+                val index = if (e.namespace == heads) headIndex else pieceIndex
+                val stored = engine.read(v => index.reads(v).incarnation(e.session.toString)).unsafeRunSync()
+                assertEquals(stored, ponygirls.retrieval.Incarnation(e.incarnation, e.live))
+              }
+              Vector(headIndex, pieceIndex).foreach(index => assertEquals(engine.read(v => index.reads(v).collectionBacklog.items).unsafeRunSync(), 0L))
+            } }
+          } yield ()
+        }.unsafeRunSync()
+      }
+    } finally println(f"dispatch purged beside kept: ${(System.nanoTime() - started) / 1e9}%.3f s; load $beforeLoad%.2f -> $load%.2f")
+  }
 }
