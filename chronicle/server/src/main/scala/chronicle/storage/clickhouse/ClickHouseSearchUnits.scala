@@ -7,11 +7,15 @@ import ponygirls.clickhouse.{Found, KeyRange, ReadView, Record, Row, SnapshotQue
 import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
 
-/** Dark binding: construction neither prepares the store nor selects a search door. */
+/** Dark binding: construction neither prepares the store nor selects a search door. Units built for a walk
+  * (`ClickHouseSearchUnits.witnessed`) compare the occurrence that the walk's caller witnessed with the one the
+  * snapshot or writer of every callback holds, before the callback runs; the others have no occurrence to keep. */
 private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage, deployed: IndexProfile, beforeFence: () => Unit,
-    afterRestoreMutation: (String, String) => Unit) extends SearchUnits {
+    afterRestoreMutation: (String, String) => Unit, kept: Option[ClickHouseHeldReading.Witness]) extends SearchUnits {
   import ClickHouseSearchUnits.ArchiveWrite
 
+  def this(storage: ClickHouseStorage, deployed: IndexProfile, beforeFence: () => Unit, afterRestoreMutation: (String, String) => Unit) =
+    this(storage, deployed, beforeFence, afterRestoreMutation, None)
   def this(storage: ClickHouseStorage, deployed: IndexProfile, beforeFence: () => Unit) = this(storage, deployed, beforeFence, (_, _) => ())
   def this(storage: ClickHouseStorage, deployed: IndexProfile) = this(storage, deployed, () => ())
 
@@ -20,6 +24,9 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
   val publicationProfile = SearchUnits.profile(deployed)
   private val pieces = new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(publicationProfile), SearchPolicy.candidatesPerLeg, preferences, RetrievalLayout.Manifest)
   private val heads = new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, preferences, RetrievalLayout.Manifest)
+
+  /** The walk's comparison on a view it owns (a decision made outside a callback of these units). */
+  def confirm(view: ReadView): Unit = kept.foreach(ClickHouseHeldReading.confirm(storage, view, _))
 
   def tables: List[StagedTable] = (pieces.tables ++ heads.tables).distinct
 
@@ -43,6 +50,7 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
 
   /** For materialized maintenance observations, not reader-authorized delivery or write authority. */
   def readSnapshot[A](work: (ReadView, AccountReading, RetrievalReads, RetrievalReads) => A): A = storage.reading { raw =>
+    confirm(raw)
     SearchUnitsViews.scoped { scope =>
       borrowed { check =>
         val view = new BorrowedRead({ check(); raw })
@@ -75,6 +83,7 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
     writeOn(raw, pagedHeads = false)((archive, _, pieces, _) => work(archive, pieces))
 
   private def writeOn[A](raw: WriteView, pagedHeads: Boolean)(work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = {
+    confirm(raw)
     ClickHouseRetrieval.joint(raw) { joint =>
       SearchUnitsViews.scoped { scope =>
         borrowed { check =>
@@ -178,6 +187,10 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
 }
 
 private[clickhouse] object ClickHouseSearchUnits {
+  /** Units that keep the caller's witnessed occurrence: the walk's, and no other binding's. */
+  def witnessed(storage: ClickHouseStorage, deployed: IndexProfile, kept: ClickHouseHeldReading.Witness): ClickHouseSearchUnits =
+    new ClickHouseSearchUnits(storage, deployed, () => (), (_, _) => (), Some(kept))
+
   /** The control side of the writer. It can name an existing stage, but cannot open one or export the account fuse. */
   sealed trait ArchiveWrite extends ReadView {
     def unitLimits: UnitLimits

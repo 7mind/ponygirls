@@ -31,6 +31,17 @@ private[clickhouse] object ClickHouseHeldReading {
     assembly.units.readSnapshot((view, _, _, _) => assembly.occurrence(new Bounded(view)))
   }
 
+  /** The occurrence as the supplied view (a caller's own snapshot or writer) holds it: bounded reads, no table inventory. */
+  def witnessOn(storage: ClickHouseStorage, view: ReadView, deployed: IndexProfile): Witness =
+    new Assembly(storage, deployed).observed(new Bounded(view))
+
+  /** The comparison of the caller's ORIGINAL witness with the view's occurrence. It never refreshes the witness. */
+  def confirm(storage: ClickHouseStorage, view: ReadView, expected: Witness): Unit = {
+    val current = witnessOn(storage, view, expected.deployed)
+    Check(current.change == expected.change && current.ledger == expected.ledger, OccurrenceChanged,
+      "the held verification deployment occurrence changed")
+  }
+
   def open(storage: ClickHouseStorage, catalog: IndexProfileCatalog, expected: Witness): Lane = {
     require(expected.deployed == catalog.preferred)
     val assembly = new Assembly(storage, expected.deployed)
@@ -159,12 +170,18 @@ private[clickhouse] object ClickHouseHeldReading {
   }
 
   private final class Assembly(storage: ClickHouseStorage, deployed: IndexProfile) {
-    val units = new ClickHouseSearchUnits(storage, deployed)
-    val bindings = List(
+    lazy val units = new ClickHouseSearchUnits(storage, deployed)
+    lazy val bindings = List(
       new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(units.publicationProfile), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest),
       new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest))
 
     def occurrence(view: ReadView): Witness = {
+      val found = observed(view)
+      ManifestCollectionTables.in(view, bindings)
+      found
+    }
+
+    def observed(view: ReadView): Witness = {
       val points = Vector(Layout.name -> LayoutKey, Profile.name -> Profile.key(deployed.profile), Space.name -> Space.key(deployed.embedding.id))
       val found = view.getAll(points, Nil).rows
       Check(found(0).contains(LayoutRow.row(LayoutVersion)), "migration-required", Epochs.unprepared)
@@ -181,7 +198,6 @@ private[clickhouse] object ClickHouseHeldReading {
         val entry = SpaceChangeRow.value(row)
         SpaceChangeRow.row(entry) == row && entry._2.profile == deployed.profile && entry._2.space == deployed.embedding.id
       }, OccurrenceChanged, "the held verification deployment is not current")
-      ManifestCollectionTables.in(view, bindings)
       new Witness(deployed, change, ledger)
     }
   }

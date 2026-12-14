@@ -15,7 +15,10 @@ import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
 /** Dark jobless entrance. Uses the caller's deployed profile and saved identity (None for a native archive
-  * without an adoption ledger); preflight never adopts one or prepares either Manifest binding. */
+  * without an adoption ledger); preflight never adopts one or prepares either Manifest binding. The first preflight
+  * also witnesses the deployment occurrence (the space change and the placed ledger entry, absence included): every
+  * unit that decides afterwards confirms that same occurrence on its own snapshot or writer, and later preflights
+  * compare against it instead of replacing it. */
 private[clickhouse] class ClickHouseSearchFillWalk(storage: ClickHouseStorage, catalog: IndexProfileCatalog,
     saved: Option[AdoptedManifest], countLimit: Int, retries: Int, retryPause: FiniteDuration) extends SearchFillWalk.Lane {
   import ChronicleKinds.*
@@ -24,10 +27,12 @@ private[clickhouse] class ClickHouseSearchFillWalk(storage: ClickHouseStorage, c
   import SearchFillWalk.{HeadOutcome, PieceDecision}
   import HeadOutcome.*
 
-  private val units = new ClickHouseSearchUnits(storage, catalog.preferred)
+  private val plain = new ClickHouseSearchUnits(storage, catalog.preferred)
+  @volatile private var witnessed = Option.empty[ClickHouseSearchUnits]
+  private def units: ClickHouseSearchUnits = witnessed.getOrElse(plain)
   private val verifier = new ClickHouseSearchVerify(storage, catalog)
   private val ledger = new ClickHouseManifestLedger(EmbeddingLedger.namespace)
-  require(catalog.knownProfiles == storage.knownProfiles && storage.searchUnits.forall(_.publicationProfile == units.publicationProfile))
+  require(catalog.knownProfiles == storage.knownProfiles && storage.searchUnits.forall(_.publicationProfile == plain.publicationProfile))
   require(countLimit >= 0 && countLimit <= RetrievalUnit.MaxManifestPieces && retries >= 0)
 
   protected def beforeWrite(id: UUID): IO[Unit] = IO.unit
@@ -47,7 +52,14 @@ private[clickhouse] class ClickHouseSearchFillWalk(storage: ClickHouseStorage, c
       val transfer = view.get(ClickHouseTransferRows.State, ClickHouseTransferRows.Archive)
       Check(transfer.forall(_.columns.s1 == ClickHouseTransferRows.Serving) && ledger.current(view) == saved &&
         saved.forall(_.manifest.space == catalog.preferred.embedding), "config", "prepared ClickHouse deployment identity differs")
+      witness(view)
     }
+  }
+
+  private def witness(view: ReadView): Unit = synchronized {
+    witnessed.fold {
+      witnessed = Some(ClickHouseSearchUnits.witnessed(storage, catalog.preferred, ClickHouseHeldReading.witnessOn(storage, view, catalog.preferred)))
+    }(_.confirm(view))
   }
 
   def heads(after: Option[UUID], limit: Int): List[(SearchFill.Source, Boolean)] = units.readSnapshot { (view, _, pieces, heads) =>
@@ -69,6 +81,7 @@ private[clickhouse] class ClickHouseSearchFillWalk(storage: ClickHouseStorage, c
   def repairHead(walked: SearchFill.Source): HeadOutcome = {
     val expected = new AtomicReference[Repair]
     try storage.unit(RepairUnit) { view =>
+      units.confirm(view)
       val now = entry(view, walked.id).getOrElse(Stored.broken(Src))
       Check(now.walked.owner == walked.owner, "internal", "walked source changed owner")
       now match {
@@ -157,6 +170,7 @@ private[clickhouse] class ClickHouseSearchFillWalk(storage: ClickHouseStorage, c
   }
 
   def unsafeLineages(): Long = storage.reading { view =>
+    units.confirm(view)
     var count = 0L
     var batch = page(view, None, SearchFillWalk.PageSize)
     while (batch.nonEmpty) {
