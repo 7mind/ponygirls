@@ -61,6 +61,9 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
     }
   }
 
+  /** The sends of a standing fold among `sends`: its statements and the floor that follows each. */
+  private def foldSends(sends: Vector[Sent]): Int = sends.indices.count(i => sends(i).standing || (i > 0 && sends(i - 1).standing && sends(i).family == "floor"))
+
   private def measured[A](counted: Counted, label: String)(work: => A): (A, Vector[Sent]) = {
     val mark = counted.sent.size
     val before = load
@@ -174,8 +177,9 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
       assertEquals(progress._1, EmbeddingProgress(2, 0, 0))
       List(mcp, table, clauses, progress).foreach { (_, sent) =>
         assert(sent.count(_.standing) < separately, "a request reads its standing in fewer statements than separate reads")
-        // The request with its fold as separate reads sends what it sends but for the fold, and what the separate fold sends beside the opening it shares.
-        assert(sent.size <= sent.size - standing.size + folded.size, "a request sends no more than the same request with separate reads")
+        // The same request with its fold as separate reads: what it sent but for its own standing statements and their floors, and the separate fold's.
+        val counterpart = sent.size - foldSends(sent) + foldSends(folded)
+        assert(sent.size <= counterpart, s"a request sends no more than the same request with separate reads (${sent.size} against $counterpart)")
       }
     }
   }}
