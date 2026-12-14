@@ -29,8 +29,8 @@ private[clickhouse] object ClickHouseSuccessorRoot {
     (for {
       actual <- IO.blocking(identity())
       standing <- control.standing(None)
+      _ <- IO { standing match { case TargetStanding.Complete(_) => (); case _ => refuse() } }
       observed <- engine.read { view =>
-        standing match { case TargetStanding.Complete(_) => (); case _ => refuse() }
         val root = ClickHouseFileRows.archiveRoot(view).filter(_.ready).getOrElse(refuse())
         // Bound by the exact (kind, key) of the immutable event, at this read's snapshot.
         val event = native.event(ClickHouseTransferRows.CompleteEvent, ClickHouseTransferRows.Archive, view.head)

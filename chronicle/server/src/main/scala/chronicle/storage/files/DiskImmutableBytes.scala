@@ -421,7 +421,7 @@ private[chronicle] object DiskImmutableBytes {
       def check(root: ByteFileRoot): Unit = {
         if (root.checkTransfer(role.binding,role.required) != role.required.nonEmpty) throw ByteFailure.Binding("missing hand-off link")
       }
-      Resource.fromAutoCloseable(IO.blocking(acquire(role.binding,true,check)(opened()))).evalTap { disk =>
+      Resource.fromAutoCloseable(IO.blocking(acquire(role.binding,role.shared,check)(opened()))).evalTap { disk =>
         role.admit.flatMap(_ => IO.blocking(disk.usingRoot("confirm serving authority")(check(disk.root))))
       }
     }

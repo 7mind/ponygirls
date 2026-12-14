@@ -148,7 +148,8 @@ private[chronicle] object PostgresTransferRoot {
   // Only the role checker can construct either opening. In particular a caller with a path,
   // binding and digest cannot use Location to open an unchecked writable stamped root.
   final class OfflineOpening private[PostgresTransferRoot](val binding: RootBinding,val allowed: Option[Sha256])
-  final class ServingOpening private[PostgresTransferRoot](val binding: RootBinding,val required: Option[Sha256],val admit: IO[Unit])
+  final class ServingOpening private[PostgresTransferRoot](val binding: RootBinding,val required: Option[Sha256],
+    val shared: Boolean,val admit: IO[Unit])
 
   trait Target {
     /** A local committed read, ordered after earlier pending decisions; Verified attests the
@@ -171,7 +172,7 @@ private[chronicle] object PostgresTransferRoot {
   def source(location: Location, selected: RootBinding, db: Database, bindings: PostgresTransferFence.Bindings): Resource[IO,DiskImmutableBytes] = {
     val fence = new PostgresTransferFence(db,bindings)
     val admit = fence.rootStanding.flatMap(s => ensure(s == ((SourceStanding.Active(selected.archive),None))))
-    Resource.eval(ensure(bindings.placement == Placement.Files(selected))) *> serving(location,new ServingOpening(selected,None,admit))
+    Resource.eval(ensure(bindings.placement == Placement.Files(selected))) *> serving(location,new ServingOpening(selected,None,shared = true,admit))
   }
 
   private def serving(location: Location,role: ServingOpening): Resource[IO,DiskImmutableBytes] =
@@ -193,7 +194,12 @@ private[chronicle] object PostgresTransferRoot {
       obs -> digest(selected,r)
     }
     Resource.eval(read).flatMap { before =>
-      serving(location,new ServingOpening(selected,Some(before._2),read.flatMap(after => ensure(before == after))))
+      // ClickHouse file placement owns the service inode exclusively, including after hand-off.
+      val shared = before._1.actual.backend match {
+        case Backend.ClickHouse => false
+        case Backend.MongoDB => true
+      }
+      serving(location,new ServingOpening(selected,Some(before._2),shared,read.flatMap(after => ensure(before == after))))
     }
   }
 
