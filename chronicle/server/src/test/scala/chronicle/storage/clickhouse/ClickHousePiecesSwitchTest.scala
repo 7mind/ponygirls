@@ -21,9 +21,10 @@ import scala.jdk.CollectionConverters.*
 final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseContentFixtures {
   import ChronicleKinds.{Job, Src, SGen}
   private val reclaimCase = "a worker whose switch is still unresolved cannot record failure; after the lease expires the reclaimed job installs once"
-  // Completed in 16.323 s at load 27.04 and 14.493 s at load 39.21 (1 ms timeout check).
-  // Three times the largest measurement, rounded up to the next 15-second increment (Q619).
-  private val reclaimBound = 60.seconds
+  // Completed in 16.323 s at load 27.04 and 14.493 s at load 39.21 (1 ms timeout check) on 13 December; in 20.618 s
+  // at load 30.00, 19.883 s at load 52.13, 17.918 s and 17.451 s on 14 December.
+  // Three times the largest measurement, rounded up to the next 15-second increment (Q619, Q626). Set by the coordinator.
+  private val reclaimBound = 75.seconds
   private var runningReclaim = false
   override def munitTimeout: Duration = if (runningReclaim) reclaimBound else ClickHouseAdapter.LegBound
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
