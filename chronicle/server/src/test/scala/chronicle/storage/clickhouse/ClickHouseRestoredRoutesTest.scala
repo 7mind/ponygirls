@@ -152,8 +152,9 @@ final class ClickHouseRestoredRoutesTest extends munit.FunSuite with ClauseSearc
 }
 
 final class ClickHouseRestoredPageTest extends munit.FunSuite {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time
-  override val munitTimeout = 20.minutes
+  // One case: the ten-publication parity page completed in 345 s (load 36) and 305 s on 14 December 2026. Three times
+  // the largest, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 1050.seconds
   import ClickHousePiecesFillFixtures.Owner
   import ClickHouseRestoredRoutesFixture.*
 
@@ -201,7 +202,9 @@ final class ClickHouseRestoredPageTest extends munit.FunSuite {
   * number of restored contributors or of re-published hits, or a healthy restored page is refused `read-budget`
   * where the same page of ordinary publications fits. */
 final class ClickHouseRestoredCostTest extends munit.FunSuite with ClauseSearchFixtures {
-  override val munitTimeout: Duration = ClickHouseAdapter.LegBound
+  // Two cases; they completed in 153 to 166 s and 127 to 143 s (load 36) on 14 December 2026. Three times the largest,
+  // rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout: Duration = 510.seconds
   import ClickHousePiecesFillFixtures.{Owner, World, choice}
   import ClickHouseRestoredRoutesFixture.*
 
