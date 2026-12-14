@@ -6,6 +6,7 @@ import java.util.{Base64, UUID}
 import ponygirls.clickhouse.{KeyRange, Row}
 import ponygirls.retrieval.StageToken
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration.*
 
 /** The verifier consumes the stored ranges of an installed publication: a healthy one is clean after a successful empty
   * end read, and an overlap, a gap and a surplus are named. Planted in the store's own stored form, read back independently. */
@@ -17,7 +18,10 @@ final class ClickHouseHeldRangeConsumerTest extends munit.FunSuite {
   import HeldSearchVerify.*
   import Result.*
 
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Four cases; the slowest, the held plant of an overlap, a gap and a surplus, completed in 102.2 s at load 25 to 26
+  // and 92.8 s at load 20 to 21 on 14 December 2026. Three times the largest, rounded up to 15 s (Q626). Set by the
+  // coordinator.
+  override val munitTimeout = 315.seconds
 
   private def check(name: String)(run: ClickHouseFixture => Unit): Unit = test(name) {
     val before = load
