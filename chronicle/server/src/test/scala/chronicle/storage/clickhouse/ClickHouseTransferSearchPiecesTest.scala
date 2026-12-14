@@ -121,12 +121,13 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
     val error = refused(Refusal.Limit, Some(Kind.IndexInstallation))(run(t.importer.preflight(Reservation(frozen.frozen, seal.root), seal, view)))
     assertEquals(error.range, Some(rangeOf(key(i))))
     assertEquals(run(TransferPairSupport.pristine(t.importer)), initial)
+    // The registered default refuses the same installation whole, by the same limit, and installs nothing.
     run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { ordinary =>
       ordinary.preflight(Reservation(frozen.frozen, seal.root), seal, view).attempt.flatMap { result =>
         cats.effect.IO {
           result match {
-            case Left(e: TransferFailure) => assertEquals((e.code, e.kind), (Refusal.InvalidRecord, Some(Kind.IndexInstallation)))
-            case _ => fail("the default entrance did not refuse nonempty pieces evidence")
+            case Left(e: TransferFailure) => assertEquals((e.code, e.kind, e.range), (Refusal.Limit, Some(Kind.IndexInstallation), Some(rangeOf(key(i)))))
+            case _ => fail("the default entrance admitted the oversized installation")
           }
         } *> TransferPairSupport.pristine(ordinary).map(after => assertEquals(after, initial))
       }

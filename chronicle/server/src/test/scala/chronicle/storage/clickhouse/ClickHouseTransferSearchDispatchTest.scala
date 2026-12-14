@@ -160,6 +160,31 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
     }}
   }
 
+  test("the default entrance refuses a sealed staged generation at its first range, ahead of every unsupported-kind refusal, and a delta alone at its own") {
+    elapsed("sealed frontier") { ClickHouseFixture { f =>
+      val cfg = Engines.config(f.db, Engines.Units)
+      val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
+      val id = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
+      def staged(n: Long) = Record.StagedGeneration(new UUID(0L, n), Run(new UUID(1L, n), new UUID(2L, n)), PublicationPhase.Pieces,
+        Value.SemanticJson(Json.obj("step" -> Json.fromInt(2))))
+      val stages = Vector(staged(9L), staged(3L), staged(5L))
+      val delta = Record.TagDelta(new UUID(0L, 3L), "a-zero", 0L)
+      run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { importer =>
+        cats.effect.IO.blocking {
+          val before = run(TransferPairSupport.pristine(importer))
+          val first = stages.map(key).sorted(using keyOrder).head
+          assertEquals(first, key(staged(3L)))
+          Vector(authority ++ stages, authority ++ stages :+ delta).foreach { rows =>
+            assertAt(Refusal.UnrepresentableStaging, first)(new FrozenMemory(id, rows).admit(importer))
+            assertEquals(run(TransferPairSupport.pristine(importer)), before)
+          }
+          assertAt(Refusal.UnrepresentableStaging, key(delta))(new FrozenMemory(id, authority :+ delta).admit(importer))
+          assertEquals(run(TransferPairSupport.pristine(importer)), before)
+        }
+      })
+    }}
+  }
+
   test("an otherwise empty pieces arm still audits unexpected native lives") {
     elapsed("empty arm") { ClickHouseFixture { f =>
       val t = targetWithSearch(f)

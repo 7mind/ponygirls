@@ -23,18 +23,34 @@ final class ClickHouseTransferSearchAdmissionTest extends ClickHouseTransferFixt
     try work finally println(f"admission $label%s: ${(System.nanoTime() - from) / 1e9}%.3f s; load $before%s -> $load%s")
   }
 
-  test("default importer refuses a nonempty admission family at the pristine head") { timings("dark default") {
+  private def default(f: ClickHouseFixture, rows: Vector[Record])(check: (StoreImport, FrozenMemory) => Unit): Unit = {
+    val cfg = Engines.config(f.db, Engines.Units)
+    val physical = new ponygirls.clickhouse.RuntimeInventory(f.db.direct, f.db.name, Engines.Units)
+    val source = new FrozenMemory(TargetId(physical.identity(), f.db.name, Backend.ClickHouse), authority ++ rows)
+    run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { importer =>
+      cats.effect.IO.blocking(check(importer, source))
+    })
+  }
+
+  test("default importer admits the complete admission family at the pristine head") { timings("registered default") {
     ClickHouseFixture { f =>
-      val cfg = Engines.config(f.db, Engines.Units)
-      val physical = new ponygirls.clickhouse.RuntimeInventory(f.db.direct, f.db.name, Engines.Units)
-      val source = new FrozenMemory(TargetId(physical.identity(), f.db.name, Backend.ClickHouse), authority ++ facts)
-      run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { importer =>
-        cats.effect.IO.blocking {
+      default(f, facts) { (importer, source) =>
+        val before = run(TransferPairSupport.pristine(importer))
+        assertEquals(source.admit(importer).inventory, before)
+        assertEquals(run(TransferPairSupport.pristine(importer)), before)
+      }
+    }
+  }}
+
+  test("default importer refuses an incomplete admission family by its contract, not as an unregistered kind") { timings("registered default refusals") {
+    ClickHouseFixture { f =>
+      Vector((facts.filterNot(_ == grant), Refusal.MissingLink, grant), (facts.filterNot(_ == edge), Refusal.MissingLink, edge)).foreach { (rows, code, fact) =>
+        default(f, rows) { (importer, source) =>
           val before = run(TransferPairSupport.pristine(importer))
-          refused(Refusal.InvalidRecord, Some(Logical.AdmissionAccount))(source.admit(importer))
+          assertEquals(refused(code, Some(fact.kind))(source.admit(importer)).range, Some(rangeOf(key(fact))))
           assertEquals(run(TransferPairSupport.pristine(importer)), before)
         }
-      })
+      }
     }
   }}
 

@@ -83,18 +83,45 @@ final class ClickHouseTransferSearchHeadsTest extends ClickHouseTransferFixture 
     assertEquals(run(TransferPairSupport.pristine(t.importer)), before)
   }
 
-  test("the default importer refuses nonempty heads before reservation") { timed("unregistered") { ClickHouseFixture { f =>
+  // The pieces namespace the default also registers: a held expectation for the same session and its admission facts.
+  private def pieceFacts: Vector[Record] = Vector(Record.IndexExpectation(SessionProjection.piecesNamespace, id.session,
+    Incarnation.Initial.epoch, false, Some(owner), Some(UUID.randomUUID()), Some(profile.preferred.profile), IndexPolicy.Held(Hold.IndexingDisabled), None, None)) ++
+    Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace).flatMap(ns => Vector(Record.AdmissionAccount(ns, owner),
+      Record.AdmissionMember(ns, owner, group.toString), Record.AdmissionMember(ns, "reserved", group.toString)))
+  private def defaultImporter(f: ClickHouseFixture, rows: Vector[Record])(check: (StoreImport, FrozenMemory) => Unit): Unit = {
     val cfg = Engines.config(f.db, Engines.Units)
     val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
-    val input = fixture(snapshotRequest())
-    val source = new FrozenMemory(TargetId(physical.identity(), f.db.name, Backend.ClickHouse), authority ++ input.archive ++ input.search)
+    val source = new FrozenMemory(TargetId(physical.identity(), f.db.name, Backend.ClickHouse), authority ++ rows)
     run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { importer =>
-      cats.effect.IO.blocking {
+      cats.effect.IO.blocking(check(importer, source))
+    })
+  }
+
+  test("the default importer admits complete heads evidence and leaves the pristine inventory unchanged") { timed("registered default") { ClickHouseFixture { f =>
+    val input = fixture(snapshotRequest())
+    defaultImporter(f, input.archive ++ input.search ++ pieceFacts) { (importer, source) =>
+      val before = run(TransferPairSupport.pristine(importer))
+      assertEquals(source.admit(importer).inventory, before)
+      assertEquals(run(TransferPairSupport.pristine(importer)), before)
+    }
+  }}}
+
+  test("the default importer refuses incomplete or disagreeing heads for the contract's own reason, not as an unregistered kind") { timed("registered default refusals") { ClickHouseFixture { f =>
+    val input = fixture(snapshotRequest())
+    val removed = input.slots.last
+    val first = input.slots.head
+    val replaced = first.copy(postings = first.postings.copy(digest = Digest.hash(utf8("wrong postings"))))
+    val cases = Vector[(Vector[Record], Refusal, Key)](
+      (input.archive ++ pieceFacts, Refusal.MissingLink, key(input.expectation)),
+      (input.archive ++ input.search.filterNot(_ == removed) ++ pieceFacts, Refusal.InvalidDensity, key(removed)),
+      (input.archive ++ input.search.map(r => if (r == first) replaced else r) ++ pieceFacts, Refusal.InvalidPosting, key(first)))
+    cases.foreach { (rows, code, k) =>
+      defaultImporter(f, rows) { (importer, source) =>
         val before = run(TransferPairSupport.pristine(importer))
-        refused(Refusal.InvalidRecord, Some(Logical.IndexExpectation))(source.admit(importer))
+        assertEquals(refused(code, Some(k.kind))(source.admit(importer)).range, Some(rangeOf(k)))
         assertEquals(run(TransferPairSupport.pristine(importer)), before)
       }
-    })
+    }
   }}}
 
   test("frozen parents exclude a missing whole expectation kind and disagreeing dense postings") { timed("frozen closure") { ClickHouseFixture { f =>
