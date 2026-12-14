@@ -20,10 +20,11 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 private[clickhouse] object ClickHouseTransferSearchLives {
   /** The most advances of one life that a unit replays: a limit, measured once, and one more is refused `Limit` at
     * preflight, whole, before any reservation. It is the joint scope's own ceiling of switches (one for each detach).
-    * Measured on 14 December at host load 33 to 41, with earlier advanced lives (35 cycles) already in the namespace:
+    * Measured on 14 December at host load 33 to 41, with earlier advanced lives (37 cycles) already in the namespace:
     * the unit of the largest life took 3.9 s of the engine's 60 s unit, 413 statements, the longest 34 ms, and 26 row
     * versions with the control's own (20 of them the life's: its row, the collector's checkpoint, the head's
     * deletion and the sixteen queue tasks' deletions); the same life alone took 4.0 s and 384 statements.
+    * Physical reads were not measured, and a namespace can hold more earlier lives than the measured one did.
     * An epoch never decreases, so an archive above it cannot be made transferable by any action of the operator. */
   val Cap: Int = 16
   /** The collector calls that settle one empty detach. */

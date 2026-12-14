@@ -15,7 +15,9 @@ import ponygirls.retrieval.lexical.LexicalRule
 /** A purged session's search-index life beside a kept session, as PostgreSQL's export holds it: the heads life of
   * the purged session is absent, dead and one epoch above the initial one. */
 final class ClickHouseTransferSearchLivesTest extends ClickHouseTransferFixture {
-  override val munitTimeout: scala.concurrent.duration.Duration = ClickHouseAdapter.LegBound
+  // Six cases; the slowest, the import of a life at the cap after 37 earlier cycles, completed in 202.4 s at a host load
+  // of 33 to 41 on 14 December 2026. Three times that, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.Duration(615, "seconds")
   import ClickHouseTransferSearchHeadsRows.{description, index, piece, progress}
   private val owner = "owner"
   private val heads = SessionProjection.headsNamespace
