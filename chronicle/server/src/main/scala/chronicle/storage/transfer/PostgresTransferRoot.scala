@@ -25,6 +25,13 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
     case None => denied
   }
 
+  /** The point reads of `borrowing` and, beside them, a read-only paged inventory of the SAME held directory
+    * (ruling E). Both belong to this one callback: neither is valid once it returns or is cancelled. */
+  def borrowingInventory[A](use: (RootBorrow,RootInventory) => IO[A]): IO[A] = local.get.flatMap {
+    case Some(lender) => lender.lendInventory(use)
+    case None => denied
+  }
+
   def exclusively[A](request: FreezeRequest)(work: RootTransferView => IO[A]): IO[A] = {
     def observed: IO[(SourceStanding,Option[Sha256])] = fence.rootStanding.flatMap { (s,receipt) =>
       target.standing(request.id).map { t =>
@@ -111,13 +118,14 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
         }
       }
       val lender = new Lender {
-        def lend[B](consume: RootBorrow => IO[B]): IO[B] = {
+        def lend[B](consume: RootBorrow => IO[B]): IO[B] = lendInventory((borrow,_) => consume(borrow))
+        def lendInventory[B](consume: (RootBorrow,RootInventory) => IO[B]): IO[B] = {
           val scoped = Resource.make(IO(new AtomicBoolean(true)))(lent => IO(lent.set(false))).use { lent =>
             val checked = ensure(lent.get()) *> view.requireUnchanged
-            val bytes = readOnly(disk,() => {
-              requireAuthority(lent.get() && live.get()); disk.check(expected.get()); ()
-            })
-            checked *> IO.defer(consume(RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(selected,bytes),checked))) <* checked
+            val authority = () => { requireAuthority(lent.get() && live.get()); disk.check(expected.get()); () }
+            val bytes = readOnly(disk,authority)
+            checked *> IO.defer(consume(RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(selected,bytes),checked),
+              inventory(disk,authority))) <* checked
           }
           // A borrower may run on another fiber. Cancel and join it before closing the root,
           // including a checked EOF unit which never calls ImmutableBytes.read.
@@ -143,7 +151,20 @@ private[chronicle] final class PostgresTransferRoot private (location: Location,
 }
 
 private[chronicle] object PostgresTransferRoot {
-  private trait Lender { def lend[B](use: RootBorrow => IO[B]): IO[B] }
+  private trait Lender {
+    def lend[B](use: RootBorrow => IO[B]): IO[B]
+    def lendInventory[B](use: (RootBorrow,RootInventory) => IO[B]): IO[B]
+  }
+
+  /** Physical listing of the held directory: shaped as `Offline.shards/page` (and as the importers' own
+    * `Inventory` and `DirectoryInventory`). Every call re-proves the lent authority before and after the
+    * directory is touched, also for an empty directory and an end-of-shard page. A cursor belongs to the
+    * facet that issued it. An incomplete walk is the caller's: only a page with no `next` ends a shard. */
+  trait RootInventory {
+    def shards(): Vector[Shard]
+    def page(shard: Shard,after: Option[Cursor],limit: Int): CandidatePage
+  }
+  private final class Issued(val owner: RootInventory,val inner: Cursor) extends Cursor
 
   // Only the role checker can construct either opening. In particular a caller with a path,
   // binding and digest cannot use Location to open an unchecked writable stamped root.
@@ -210,6 +231,19 @@ private[chronicle] object PostgresTransferRoot {
     def put(token: WriterToken,blocks: BoundedBlocks): Prepared = reject()
     def erase(id: ObjectId): Unit = reject()
     def candidates(shard: Shard,after: Option[Cursor],limit: Int): CandidatePage = reject()
+  }
+
+  private def inventory(disk: Offline,check: () => Unit): RootInventory = new RootInventory {
+    private def held[A](act: => A): A = try { check(); val done = act; check(); done } catch { case _: ByteFailure.Binding => reject() }
+    def shards(): Vector[Shard] = held(disk.shards())
+    def page(shard: Shard,after: Option[Cursor],limit: Int): CandidatePage = held {
+      val inner = after.map {
+        case i: Issued if i.owner eq this => i.inner
+        case _ => throw ByteFailure.Invalid("foreign candidate continuation")
+      }
+      val found = disk.page(shard,inner,limit)
+      CandidatePage(found.entries,found.next.map(new Issued(this,_)))
+    }
   }
 
   private val PageSize = 128
