@@ -24,11 +24,40 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
       search.jointOn(unit, MongoSearchUnits.Switches.Facts) { (scope, pieces, _) =>
         joined(unit, id, pieces, Some(unit), scope)(work)
       }
-    } else storage.writing { unit =>
-      // A lost checkpoint acknowledgement must settle its runtime's writer session before we compare.
-      // This borrow does not write or acquire a switch reservation.
-      search.jointOn(unit, MongoSearchUnits.Switches.Facts) { (scope, pieces, _) => joined(unit, id, pieces, None, scope)(work) }
+    } else detached(id)(work)
+  }
+
+  private def detached[A](id: UUID)(work: View => A): A = {
+    // Use this runtime's writer to settle any lost checkpoint acknowledgement before the
+    // first observation. These short units do not write or acquire switch reservations.
+    def read[B](observe: View => B): B = storage.writing { unit =>
+      search.jointOn(unit, MongoSearchUnits.Switches.Facts) { (scope, pieces, _) => joined(unit, id, pieces, None, scope)(observe) }
     }
+    def observation(v: View): (Subject, Option[Row]) = (v.subject(), v.checkpoint())
+    var seen = read(observation)
+    var first = true
+    // A repeatable snapshot spanning the user's callback cannot authenticate a later invocation.
+    // Observe the subject and its exact checkpoint together on each probe, and bind each page
+    // to the last observed pair inside the page's own snapshot. Joined writer borrows stay joined.
+    val view = new View {
+      def subject(): Subject = {
+        if (!first) seen = read(observation)
+        first = false
+        seen._1
+      }
+      def checkpoint(): Option[Row] = seen._2
+      def save(row: Row): Unit = throw new IllegalStateException("read-only held proof")
+      def erase(): Unit = throw new IllegalStateException("read-only held proof")
+      private def page[B](fetch: View => B): B = read { v =>
+        if (observation(v) != seen) PublicationPieces.stale()
+        fetch(v)
+      }
+      def intervals(b: Binding, after: Long, limit: Int): Option[Long] = page(_.intervals(b, after, limit))
+      def pieces(b: Binding, first: Int, limit: Int): Vector[RestorePiece] = page(_.pieces(b, first, limit))
+      def tags(b: Binding, locator: String, limit: Int): Vector[(ProjectionAttribute, String)] = page(_.tags(b, locator, limit))
+      def afterTag(b: Binding, after: Option[String], limit: Int): Vector[ProjectionAttribute] = page(_.afterTag(b, after, limit))
+    }
+    scoped(view, false)(work)
   }
 
   def withJoinedSeal[A](unit: WriteUnit, index: RetrievalReads, scope: SearchUnitsViews.Scope, expected: Seal)(work: Reading => A): A =
