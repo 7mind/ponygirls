@@ -32,24 +32,24 @@ sealed abstract class ClickHousePreparationLegTest private[clickhouse] (part: Op
 import ClickHousePreparationLegTest.Part.*
 
 final class ClickHousePreparationLegWholeTest extends ClickHousePreparationLegTest(Some(Whole)) {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  // Its one case completed in 34.6 s on 14 December 2026 (host load 33 to 62): the leg bound holds (Q626). Set by the coordinator.
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHousePreparationLegRefusalsTest extends ClickHousePreparationLegTest(Some(Refusals)) {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  // Its one case completed in 31.6 s on 14 December 2026 (host load 33 to 62): the leg bound holds (Q626). Set by the coordinator.
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHousePreparationLegSameVersionTest extends ClickHousePreparationLegTest(Some(SameVersion)) {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  // Its one case completed in 56.8 s on 14 December 2026 (host load 33 to 62): the leg bound holds (Q626). Set by the coordinator.
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHousePreparationLegReplacedParentTest extends ClickHousePreparationLegTest(Some(ReplacedParent)) {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  // Its one case completed in 25.6 s on 14 December 2026 (host load 33 to 62): the leg bound holds (Q626). Set by the coordinator.
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHousePreparationLegIncrementalTest extends ClickHousePreparationLegTest(Some(Incremental)) {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 35.minutes
+  // Its one case completed in 30.6 s on 14 December 2026 (host load 33 to 62): the leg bound holds (Q626). Set by the coordinator.
+  override val munitTimeout = ClickHouseAdapter.LegBound
 }
 final class ClickHousePreparationLegReasonGapTest extends ClickHousePreparationLegTest(Some(ReasonGap)) {
   override val munitTimeout = ClickHouseAdapter.LegBound
