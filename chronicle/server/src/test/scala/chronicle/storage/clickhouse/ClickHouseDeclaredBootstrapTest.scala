@@ -197,6 +197,9 @@ final class ClickHouseDeclaredBootstrapTest extends ClickHouseAdmissionLoad {
       val placement = Placement.OnDisk(root)
       val config = Fixtures.config()
       val all = declaredTables(fixture, config).map(_.name).toSet + "incarnation" + "control"
+      // 0. Interrupted inside the DDL, after the engine's two tables: a prefix of the statements, which resumes.
+      fixture.engine().createTables(Nil).unsafeRunSync()
+      standing(fixture, config, placement) match { case Standing.Prepared(_, missing) => assert(missing.nonEmpty); case other => fail(s"expected a prefix of the tables, found $other") }
       // 1. Interrupted after the tables: only DDL survives, which is a proved empty prepared schema.
       val ddl = new RuntimeException("stopped after the DDL")
       assert(intercept[RuntimeException](started(fixture, config, placement, new Seam(IO.unit, IO.raiseError(ddl), IO.unit))(_ => ())) eq ddl)
