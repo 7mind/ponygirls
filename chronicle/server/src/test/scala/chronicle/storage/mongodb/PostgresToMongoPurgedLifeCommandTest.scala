@@ -4,6 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as Product, *}
 import chronicle.TransferCommandBindings.{Native, NativeRequest, Opener, Release}
+import chronicle.api.{SearchFilter, SearchMode, SearchQuery, SearchResult}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Admission
 import chronicle.storage.transfer.Manifest.*
@@ -42,6 +43,8 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
   private final class Observed {
     @volatile var expectations: Vector[Record.IndexExpectation] = Vector.empty
     @volatile var sealedRoot: Option[Digest] = None
+    /** Run by the importer's fill when the last unit has been committed and the target stands at Ready, before the readback. */
+    @volatile var atReady: () => Unit = () => ()
   }
 
   /** The very importer that the opener observed, delegating every method; the frozen expectations are read before the preflight. */
@@ -62,7 +65,8 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
     def journal(reservation: Reservation): IO[Progress] = base.journal(reservation)
     def committed(reservation: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = base.committed(reservation, sequence)
     def commit(unit: ImportUnit): IO[JournalEntry] = base.commit(unit)
-    def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] = base.fill(reservation, progress, bounds)
+    def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] =
+      base.fill(reservation, progress, bounds).flatTap(entry => IO(if (entry.next.phase == Phase.Ready) observed.atReady()))
     def disable(cancelling: Cancelling): IO[Disabled] = base.disable(cancelling)
     def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
     def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] = base.verifyAt(reservation, witness)
@@ -136,6 +140,15 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
       run(MongoCommandEndpoint.open(mongo.endpoint, 3.seconds, request(frozen)).use(n => use(n.importer)))
 
     def inventory: MongoInventory.Database = MongoInventory.read(mongo.endpoint, MongoLimits.production)
+    def start(ordinary: MongoStorage): Unit = ordinary.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    /** MongoDB's ordinary search door over the target, as the product opens it: the shared door over a storage that the joined
+      * startup started after the bare start. Closed when `use` ends. */
+    def mongoSearch[A](use: SearchIndex => A): A = Using.Manager { manager =>
+      val startup = manager(MongoSearchStartup.open(mongo.endpoint, config, ServerSuite.Limits))
+      val saved = startup.saved()
+      val _ = startup.start(saved.resolve(EmbeddingResolution.declared(config, saved.adoption)), _ => ())
+      use(startup.storage.manifestSearch(ManifestSearchAdapter.contractDeadline, ManifestSearchAdapter.clock))
+    }.get
     def storage(): MongoStorage = new MongoStorage(mongo.store(ServerSuite.Limits), config, IndexProfileCatalog.current(config), Limits.production, UnitSeam.none)
 
     def sanitized(ran: Ran*): Unit = ran.foreach { r =>
@@ -215,6 +228,91 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
       println(s"  purged session: the target answers $targetCode, the source answered $sourceCode")
       assert(targetCode.nonEmpty && sourceCode.nonEmpty, "the purged session is served")
       w.sanitized(done)
+    } }
+  }
+
+  /** One hit of a search: the session and the pieces that the answer names, in the order of the answer. */
+  private final case class Hit(session: UUID, pieces: List[UUID])
+  private val east = List(1.0, 0.0, 0.0)
+  private val unfiltered = SearchFilter(None, None, None, None, Nil)
+  private def lexicalQuery(word: String): SearchQuery = SearchQuery(word, SearchMode.Lexical, unfiltered, 10, 0)
+  private val semanticQuery: SearchQuery = SearchQuery("", SearchMode.Semantic, unfiltered, 10, 0)
+  private def hitsOf(result: SearchResult): List[Hit] = result.hits.map(h => Hit(h.session.id, h.chunks.map(_.id)))
+  /** What a search door answers the owner to three queries, each in its own list of hits: the lexical query of a word of each
+    * of the two sessions' texts and the semantic query toward the first axis. */
+  private def answers(index: SearchIndex): Vector[List[Hit]] = Vector(
+    hitsOf(index.search(PiecesPreparationContract.Owner, lexicalQuery("quartz"), None)),
+    hitsOf(index.search(PiecesPreparationContract.Owner, lexicalQuery("marble"), None)),
+    hitsOf(index.search(PiecesPreparationContract.Owner, semanticQuery, Some(east))))
+
+  /** A session that the owner's worker published with a chosen vector, as the search-index contract's legs publish theirs. */
+  private def publish(w: World, pg: PostgresArchive, text: String, vector: List[Double]): UUID = {
+    val ingested = pg.ingest(PiecesPreparationContract.Owner, ManifestSearchAdapter.namedPieces(Product.snapshot(), List(text)))
+    val taken = pg.claim(Set(w.config.profile), ClaimScope.Owner(PiecesPreparationContract.Owner), 300).getOrElse(throw new AssertionError("no claim for the session"))
+    same(taken.sessionId, ingested.sessionId)
+    assert(pg.publish(taken, ManifestSearchAdapter.chunks(taken, List(ManifestSearchAdapter.Piece(text, Nil, vector)))), "the publication did not install")
+    ingested.sessionId
+  }
+
+  database.test("a kept session that the source published is found through MongoDB's shared search door as through the source's, the purged one by neither") { mongo =>
+    timed("shared door") { inWorld(mongo, published) { w =>
+      val owner = PiecesPreparationContract.Owner
+      val stored = PostgresAdapter.stored(w.db, w.config)
+      assert(stored.isInstanceOf[StoredVector.Text], s"a fresh space is not in the form text: $stored")
+      println(s"  the source's embedding space is of the form ${stored.form}")
+      val pg = new PostgresArchive(w.db, w.config)
+      val keep = publish(w, pg, "quartz lantern", List(1.0, 1.0, 0.0))
+      val gone = publish(w, pg, "marble harbour", List(1.0, 3.0, 0.0))
+      val shared = new PostgresManifestSearch(pg, SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline, SearchDoor.Scan.Exact), ManifestSearchAdapter.clock)
+      same(answers(shared)(2).map(_.session), List(keep, gone))
+      assert(new PostgresOwnerMutations(new PostgresAccountUnits(w.db)).mutate(owner)(_.purge(gone)))
+      new PostgresMaintenance(w.db.maintenance, logstage.IzLogger()).deletePurged.unsafeRunSync()
+      // The source's shared door before the freeze: the kept session by the word and by the vector, the purged one by neither.
+      val baseline = answers(shared)
+      same(baseline.map(_.map(_.session)), Vector(List(keep), List.empty, List(keep)))
+      assert(baseline.forall(_.forall(_.pieces.nonEmpty)), "a hit names no piece")
+
+      val done = w.invoke("run")
+      same(done.code, 0, done.text)
+      w.decision()
+      // An ordinary start of the target, then MongoDB's shared search door: the same hits in the same order.
+      w.start(w.storage())
+      same(w.mongoSearch(answers), baseline)
+      w.sanitized(done)
+    } }
+  }
+
+  private val Planted = "a profile that is not the generation's"
+  database.test("a stored preparation attempt with another profile than its generation's is refused by the target's readback, which then verifies nothing") { mongo =>
+    timed("planted profile") { inWorld(mongo, published) { w =>
+      val pg = new PostgresArchive(w.db, w.config)
+      val keep = publish(w, pg, "quartz lantern", List(1.0, 1.0, 0.0))
+      val journal = MongoPiecesJournalDocs.collection.name
+      val read = new java.util.concurrent.atomic.AtomicReference(Option.empty[(String, String)])
+      // The plant, in the store's own stored form, at the moment the import stands at Ready; read back through the fixture's own client.
+      w.observed.atReady = () => {
+        val rows = mongo.rows(journal)
+        val found = rows.filter(d => MongoPiecesJournalDocs.attempt(d).key.session == keep)
+        same(found.size, 1)
+        val before = MongoPiecesJournalDocs.attempt(found.head).binding.profile
+        val changed = found.head.clone()
+        changed.getDocument("binding").append("profile", ponygirls.mongodb.Doc.text(Planted))
+        mongo.store(ServerSuite.Limits).write(unit => { unit.in(journal).put(changed); () })
+        val after = mongo.rows(journal).filter(d => MongoPiecesJournalDocs.attempt(d).key.session == keep).map(d => MongoPiecesJournalDocs.attempt(d).binding.profile)
+        read.set(Some(before -> after.mkString))
+      }
+      val ran = w.invoke("run")
+      same(read.get.map(_._2), Some(Planted))
+      assertNotEquals(read.get.map(_._1), Some(Planted))
+      same(ran.code, 1, ran.text)
+      same(ran.refusal, Some(Refusal.ManifestMismatch.toString))
+      same((ran.kind, ran.phase), (Some(Kind.IndexInstallation.toString), Some("Readback")))
+      // Nothing was verified or retired: the target stands Reserved at Ready, the source stays frozen.
+      val SourceStanding.Frozen(frozen) = w.sourceNow(): @unchecked
+      val standing = run(MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, MongoCommandEndpoint.deployment(w.request(Some(frozen))), Bounds.Production)
+        .use(_.standing(Some(w.id))))
+      assert(standing.isInstanceOf[TargetStanding.Reserved] && standing.asInstanceOf[TargetStanding.Reserved].progress.phase == Phase.Ready, s"the target stands as $standing")
+      w.sanitized(ran)
     } }
   }
 }
