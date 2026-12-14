@@ -135,14 +135,16 @@ private[chronicle] object PiecesCarryFixture {
       ProblemRows.Cut(cutStarts.size-1,horizon,state,0,new ProblemRows.Validation(claim.sessionId).snapshot,cutStarts.map(_.toLong))
     }
     def passages(from: Int)(write: (Int,ProblemRows.Passages) => Unit): ProblemRows.Replayed = {
-      if(from==0) write(0,ProblemRows.Passages(Vector.empty,Vector(passage),Vector.empty,Vector.empty))
       val start=parent.flatMap(_.cut.state.open).fold(0)(_.passage.spanCount.toInt-1)
       val end=if(faithful) count else 1
-      val spans=(start until end).grouped(PiecesPreparation.WorkingRows).zipWithIndex
-      spans.drop(from).foreach { (slots,step) =>
-        write(step,ProblemRows.Passages(Vector.empty,Vector.empty,slots.map(i => SpanUpdate(passage.id,i.toLong,span(i))).toVector,Vector.empty))
+      val spans=(start until end).grouped(PiecesPreparation.WorkingRows).toVector
+      // As a producer writes it: the passage opens in the first step that has spans of it and closes, final, in the step of its last.
+      if(spans.isEmpty && from==0) write(0,ProblemRows.Passages(Vector.empty,Vector(passage),Vector.empty,Vector.empty))
+      spans.zipWithIndex.drop(from).foreach { (slots,step) =>
+        write(step,ProblemRows.Passages(if(step==0 && spans.size>1) Vector(passage) else Vector.empty,if(step==spans.size-1) Vector(passage) else Vector.empty,
+          slots.map(i => SpanUpdate(passage.id,i.toLong,span(i))).toVector,Vector.empty))
       }
-      val spanSteps=(end-start+PiecesPreparation.WorkingRows-1)/PiecesPreparation.WorkingRows
+      val spanSteps=spans.size
       ProblemRows.Replayed(ProblemRows.Counts(written.size.max(spanSteps).max(1),1,count),cut)
     }
     def pieces(from: Int,stored: ProblemRows.Stored)(write: (Int,Vector[ProblemRows.Piece]) => Unit): Unit =
