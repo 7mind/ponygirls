@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import chronicle.{IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection}
-import chronicle.storage.transfer.{Backend, FreezeId, Reservation, TargetId}
+import chronicle.storage.transfer.{Backend, FreezeId, Reservation, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.{Digest, Placement, utf8}
 import java.util.UUID
 import ponygirls.clickhouse.*
@@ -106,22 +106,27 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     if (stored.size > ClickHouseTransferRegistry.CensusRows) refuse(Reason.TransferStanding)
     val widths = stored.map(text => text.toIntOption.filter(n => n > 0 && n <= Vectors.maxDimensions && n.toString == text)
       .getOrElse(refuse(Reason.TransferStanding)))
-    if (widths != widths.distinct.sorted || !widthColumnsMatch(saved, run.columns) ||
+    val unbound = run.columns == Columns.empty
+    val binding = Digest.hash(utf8(saved.binding.hex + ":" + stored.mkString(","))).hex
+    if (widths != widths.distinct.sorted || (!unbound && run.columns != Columns.empty.copy(s1 = binding, a1 = stored)) ||
         seal.columns.s1 != saved.binding.hex) refuse(Reason.TransferStanding)
     try {
-      if (physical.event(run.kind, run.key, view.head) != physical.event(seal.kind, seal.key, view.head)) refuse(Reason.TransferStanding)
+      val committed = physical.event(run.kind, run.key, view.head)
+      if (committed != physical.event(seal.kind, seal.key, view.head) ||
+          (unbound && !unboundWidthsAllowed(view, physical, committed))) refuse(Reason.TransferStanding)
     } catch { case error: ClickHouseFailure if error.kind == ClickHouseFailure.Kind.Layout => refuse(Reason.TransferStanding) }
     widths
   }
 
-  private def widthColumnsMatch(saved: Reservation, columns: Columns): Boolean = {
-    // ClickHouseTransfer.runRow writes a binding when the registry extension is installed or retained widths exist.
-    val stored = columns.a1
-    if (stored.isEmpty && columns.s1.isEmpty) columns == Columns.empty
-    else {
-      val binding = Digest.hash(utf8(saved.binding.hex + ":" + stored.mkString(","))).hex
-      columns == Columns.empty.copy(s1 = binding, a1 = stored)
-    }
+  private def unboundWidthsAllowed(view: ReadView, physical: RuntimeInventory, committed: RuntimeInventory.Commit): Boolean = {
+    import ClickHouseTransferRows.{Capacity, Peak, State, unpack, given}
+    import chronicle.storage.transfer.Manifest.Kind.Epochs
+    // ClickHouseTransfer.runRow binds widths when the registry extension is installed, even for an empty width list.
+    // The reservation's capacity record independently names every kind that actually participated in the import.
+    val capacity = view.get(State, Capacity).getOrElse(refuse(Reason.TransferStanding))
+    val peaks = try unpack[Map[String, Peak]](capacity.body) catch { case _: TransferFailure => refuse(Reason.TransferStanding) }
+    peaks.contains(Epochs.toString) && !ClickHouseTransferRegistry.kinds.exists(kind => peaks.contains(kind.toString)) &&
+      physical.event(State, Capacity, view.head) == committed
   }
 
   private def catalogNames(view: ReadView, target: TargetId, names: List[String]): Vector[String] = {
