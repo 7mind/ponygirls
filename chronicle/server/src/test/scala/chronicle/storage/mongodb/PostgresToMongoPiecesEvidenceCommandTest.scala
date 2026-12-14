@@ -217,6 +217,13 @@ final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
     def request(frozen: Option[Frozen]): NativeRequest = new NativeRequest(authority, archive, id, frozen, Bounds.Production)
     def targetNow(frozen: Option[Frozen]): TransferCommandBindings.ObservedTarget =
       run(MongoCommandEndpoint.inspect(mongo.endpoint, 3.seconds, request(frozen)).use(IO.pure))
+    /** The target's standing, read through a freshly opened importer, without the command's own check of a saved standing
+      * (which refuses a target that a foreign write has moved). */
+    def standingNow(): TargetStanding =
+      run(MongoTransfer.open(mongo.endpoint, MongoLimits.production, MongoCommandEndpoint.deployment(request(None)), Bounds.Production).use(_.standing(Some(id))))
+    /** The answer of the command's opener (the saved standing's own check) to the target as it is now. */
+    def openAnswer(frozen: Frozen): String =
+      try { targetNow(Some(frozen)); "accepted" } catch { case e: TransferFailure => e.code.toString }
     /** A freshly opened importer of the target, as the command opens it, for the reads a case makes of it. */
     def native[A](frozen: Option[Frozen])(use: StoreImport => IO[A]): A =
       run(MongoCommandEndpoint.open(mongo.endpoint, 3.seconds, request(frozen)).use(n => use(n.importer)))
@@ -568,8 +575,9 @@ final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
       same(frozen, damage.reservation.frozen)
       val evidence = w.evidenceNow()
       same((evidence.standing, evidence.cancellation, evidence.handoff), (SourceStanding.Frozen(frozen), None, None))
-      same(w.targetNow(Some(frozen)).standing, TargetStanding.Reserved(damage.reservation, damage.progress))
+      same(w.standingNow(), TargetStanding.Reserved(damage.reservation, damage.progress))
       same(damage.progress.phase, Phase.Ready)
+      println(s"  afterwards: PostgreSQL Frozen, MongoDB Reserved at Ready (fresh handle); the opener's own check of the saved standing now answers ${w.openAnswer(frozen)} (a foreign write moved the target's head)")
       same(stagedRows(w.mongo), damage.after)
       assert(names(w.scratch).subsetOf(Set("lock")))
     } }
