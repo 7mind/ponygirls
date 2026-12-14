@@ -7,6 +7,7 @@ final class RawStoreExternalMongoTest extends RawStoreContract(MongoExternalFile
 }
 final class UploadStoreExternalMongoTest extends UploadStoreContract(MongoExternalFileAdapter)
 final class StorageMaintenanceExternalMongoTest extends StorageMaintenanceContract(MongoExternalFileAdapter)
+final class OwnerMutationsExternalMongoTest extends OwnerMutationsContract(MongoExternalFileAdapter)
 
 private[mongodb] trait MongoEmptyFileRegression extends munit.FunSuite {
   protected def storeAdapter: StoreAdapter
