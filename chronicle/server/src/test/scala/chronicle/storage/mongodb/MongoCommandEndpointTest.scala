@@ -112,7 +112,10 @@ final class MongoCommandEndpointTest extends ServerSuite {
       val archive = UUID.randomUUID()
       val id = FreezeId(UUID.randomUUID())
       val header = trusted.bindings.header(PostgresLifecycle.searchFillSchema._2, archive, id, Instant.EPOCH)
-      val seed = MongoTransferRegistryImportFixtures.basic(config).copy(header = header)
+      val admitted = for { namespace <- Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace); user <- trusted.declaration.users if user.enabled }
+        yield Record.AdmissionAccount(namespace, user.id): Record
+      val basic = MongoTransferRegistryImportFixtures.basic(config)
+      val seed = basic.copy(header = header, records = basic.records ++ admitted)
       val first = new NativeRequest(trusted, archive, id, None, Bounds.Production)
       run(Fixtures.memory(seed, Fixtures.Options()).use { pair =>
         MongoTransfer.open(db.endpoint, limits, MongoCommandEndpoint.deployment(first), Bounds.Production).use { importer =>
