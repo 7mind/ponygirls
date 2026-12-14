@@ -11,7 +11,7 @@ import scala.util.Using
 final class MongoTransferExtentImportTest extends munit.FunSuite with MongoContentFixtures {
   import MongoTransferArchiveExtents.*
 
-  private val owner = "extent-owner"
+  private val owner = "a"
   private def measured(name: String)(run: => Unit): Unit = {
     def load = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
     val before = load
