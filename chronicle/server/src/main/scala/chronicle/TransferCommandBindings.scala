@@ -1,7 +1,9 @@
 package chronicle
 
 import cats.effect.{IO, Resource}
+import chronicle.PostgresTransferPreparation.RootBorrow
 import chronicle.storage.clickhouse.ClickHouseTransfer
+import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
@@ -37,12 +39,42 @@ private[chronicle] object TransferCommandBindings {
   /** What a native store hands the command: its observation, and the live importer that made it. */
   final class Native(val observed: ObservedTarget, val importer: StoreImport)
   trait Opener { def open(target: Target, request: NativeRequest): Resource[IO, Native] }
+  /** The command's one lender of its offline exclusion to a Files-capable native importer (the frozen interface). Both
+    * functions are scoped to their callback and revocable. They work only while the runner holds the exclusion for
+    * non-terminal work (inside the importer's `preflight`, `commit`, `fill`, `verifyAt`, `complete` and `exporting`),
+    * refuse `RootAuthority` at any other time (during `open`, outside the runner's work, after the callback, after the
+    * execution), and hand out no `Offline` handle, no writable bytes and no saved directory handle. A callback's exit
+    * re-reads both standings, so a callback must have ended before the importer changes the target's own decision
+    * (`complete`, `disable`). `standing(id)` and `disable(c)` of the opened importer need neither function: the root
+    * reads them locally while it holds the exclusion. No function takes another lock, and an importer never re-enters
+    * PostgreSQL or the other endpoint from inside a callback. */
+  trait RootLoan {
+    /** The point reads of the held directory and, beside them, its paged inventory, for the duration of `use`. */
+    def borrowing[A](use: (RootBorrow, PostgresTransferRoot.RootInventory) => IO[A]): IO[A]
+    /** The exact frozen source of this request, as the runner reads it (one exporter over the checked fence and the
+      * scratch, whose borrow is lent per operation), for the duration of `use`: pages answer `NotReady` until the
+      * exporter has sealed, and it answers only while the source stands Frozen. An importer that resumes reads the
+      * source again through it, outside any view of the runner's own. */
+    def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A]
+  }
+  /** What the command gives a Files-capable opener beside the request: THIS endpoint's own pin (complete, checked
+    * against the other endpoint's, the source archive and the held directory) and the loan. */
+  final class FilesPlacement private[chronicle] (val pin: RootBinding, val loan: RootLoan)
+  /** A native opener that can import a file-placed archive. A Store-only [[Opener]] is never given a Files request. */
+  trait FilesOpener { def open(target: Target, request: NativeRequest, files: FilesPlacement): Resource[IO, Native] }
   /** The released openers of the native stores. A store without one is not released: no request for it is carried
-    * out, and none is frozen to find out. There is no switch of the operator that fills a gap. */
-  final case class Release(mongo: Option[Opener], clickhouse: Option[Opener]) {
+    * out, and none is frozen to find out. There is no switch of the operator that fills a gap. A file-placed request
+    * is carried out only by a [[FilesOpener]] of the selected backend; a Store-only opener is not Files-capable by
+    * receiving one. */
+  final case class Release(mongo: Option[Opener], clickhouse: Option[Opener],
+      mongoFiles: Option[FilesOpener] = None, clickhouseFiles: Option[FilesOpener] = None) {
     def opener(target: Target): Option[Opener] = target match {
       case _: Target.Mongo => mongo
       case _: Target.ClickHouse => clickhouse
+    }
+    def filesOpener(target: Target): Option[FilesOpener] = target match {
+      case _: Target.Mongo => mongoFiles
+      case _: Target.ClickHouse => clickhouseFiles
     }
   }
 
