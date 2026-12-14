@@ -11,7 +11,8 @@ import ponygirls.clickhouse.{Parameter, ReadView, RuntimeInventory, SnapshotQuer
   * payload-free census; none of these methods keeps a ReadView or reads an importer stage. */
 private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInventory,
   catalogue: ClickHouseTransferArchiveOrder.Catalogue, limits: StorageLimits, maxValueBytes: Long,
-  maxProductCheckBytes: Long, maxLineBytes: Int, maxRawRows: Int) extends ClickHouseTransferKindSeam.FileWindows {
+  maxProductCheckBytes: Long, maxLineBytes: Int, maxRawRows: Int, files: Option[ClickHouseTransferFilesDirectory] = None)
+    extends ClickHouseTransferKindSeam.FileWindows {
   import ClickHouseTransferArchiveOrder.*
   import ClickHouseTransferArchiveProducts.*
   import ClickHouseTransferArchiveValues.*
@@ -19,7 +20,10 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
 
   private def bind(view: ReadView, at: ExportWitness.Target): Unit = {
     catalogue.verify(at)
-    placement(at.reservation.placement)
+    files match {
+      case None => placement(at.reservation.placement)
+      case Some(d) => if (at.reservation.placement != Placement.Files(d.root)) throw TransferFailure(Refusal.Placement, Some(Kind.FileExtent))
+    }
     val id = TargetId(native.identity(), native.database, Backend.ClickHouse)
     val observed = native.current().fold(NativeHead(id, 0L, utf8(id.instance.toString)))(event => NativeHead(id, event.sequence, utf8(event.id)))
     if (at.reservation.target != id || at.head != observed || view.head != observed.generation) throw TransferFailure(Refusal.TargetChanged)
@@ -35,7 +39,7 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
       canonicalSize(key, value.envelope, maxValueBytes)
       val c = held.columns
       check(key, RevRow.extent(k, c.s1, c.s2, c.n1) == value.extent && c.n2 == value.described && held.key == k &&
-        value.revision == address.id.revision && value.source == address.id.session && origin(value) == address.origin &&
+        value.revision == address.id.revision && value.source == address.id.session && origin(value, files.map(_.root)) == address.origin &&
         value.epoch == address.epoch && value.segments == address.segments && value.messages == address.messages && value.records == address.records &&
         value.files.map(_.bytes).toVector == address.files, Refusal.MissingLink)
       value
@@ -44,25 +48,15 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
 
   private[clickhouse] def revisionRecord(address: RevisionAddress, revision: StoredRevision): Record.Revision = {
     val key = revisionKey(address.id)
-    val request = envelope(key, revision.envelope)
-    val ds = digest(key, request.digest)
-    val prefix = revision.rawState.map { state =>
-      check(key, revision.files.size == 1 && revision.files.head.sha256 == ds.hex)
-      val bytes = checked(key, Refusal.InvalidBytes)(java.util.HexFormat.of().parseHex(state).toVector)
-      val sha = checked(key, Refusal.InvalidBytes)(ResumableSha256.resume(bytes.toArray))
-      check(key, sha.state.toVector == bytes && sha.length == revision.files.head.bytes && Digest(sha.digest.toVector) == ds, Refusal.InvalidBytes)
-      Prefix(revision.messages, revision.records, sha.length, revision.messageBytes, revision.fragments, bytes,
-        digest(key, revision.chain), revision.messageTime.map(t => checked(key, Refusal.InvalidRecord)(java.time.Instant.parse(t))))
+    portableRevision(address, revision, revision.rawState.map(state => checked(key, Refusal.InvalidBytes)(java.util.HexFormat.of().parseHex(state).toVector)), maxValueBytes)
+  }
+  /** The same for either placement: a directory cut's whole resumable state is rebuilt from its authenticated bytes. */
+  private[clickhouse] def revisionRecord(view: ReadView, address: RevisionAddress, revision: StoredRevision): Record.Revision =
+    files.fold(revisionRecord(address, revision)) { d =>
+      portableRevision(address, revision, d.state(view, revisionKey(address.id), revision), maxValueBytes)
     }
-    new Record.Revision(address.id, revision.binding, address.origin, Some(ds.hex), semantic(key, revision.envelope, maxValueBytes),
-      prefix, address.messages, address.files.size)
-  }
-  private[clickhouse] def revisionFile(address: RevisionAddress, revision: StoredRevision, index: Int): Record.RevisionFile = {
-    val id = FileId(address.origin, index)
-    val key = Key(Kind.RevisionFile, revisionKey(address.id).parts :+ Part.Num(index))
-    val f = revision.files(index)
-    new Record.RevisionFile(address.id, index, id, f.path, ValueRef(f.bytes, digest(key, f.sha256)))
-  }
+  private[clickhouse] def revisionFile(address: RevisionAddress, revision: StoredRevision, index: Int): Record.RevisionFile =
+    portableFile(address, revision, index)
   private[clickhouse] def segment(view: ReadView, epoch: OriginAddress, address: SegmentAddress): StoredSegment = {
     val k = originKey(Kind.Origin, epoch.head.origin)
     val native = ChronicleKinds.Seg.key(epoch.head.id.session, epoch.head.epoch, address.number)
@@ -270,7 +264,7 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     }.getOrElse(0L)
     def eligible(key: Key): Boolean = after.forall(keyOrder.lt(_, key))
     kind match {
-      case Kind.Revision => catalogue.revisionRanges(kind, after).filter(a => eligible(revisionKey(a.id))).map(a => revisionRecord(a, cut(view, a)))
+      case Kind.Revision => catalogue.revisionRanges(kind, after).filter(a => eligible(revisionKey(a.id))).map(a => revisionRecord(view, a, cut(view, a)))
       case Kind.RevisionFile => catalogue.revisionRanges(kind, after).flatMap { a =>
         val first = after.filter(revisionOf(_) == a.id).map(_.parts.last).collect { case Part.Num(n) => n + 1L }.getOrElse(0L)
         lazy val held = cut(view, a)
@@ -295,6 +289,11 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
         val first = (beginning(o.head.origin, 1) - 1L).max(0L)
         o.recordsFrom(first).flatMap(keys(view, o, _, after))
       }
+      // A directory archive has no wire byte: its bytes are its extents, once for each origin's final file, in key order.
+      case Kind.FileBlock if files.nonEmpty => Iterator.empty
+      case Kind.FileExtent if files.nonEmpty => catalogue.originRanges(Kind.File, after).flatMap { o =>
+        files.get.records(view, fileKey(Kind.FileExtent, FileId(o.head.origin, 0)), o.head.origin, cut(view, o.head))
+      }.filter(r => after.forall(keyOrder.lt(_, key(r))))
       case Kind.File | Kind.FileBlock => catalogue.originRanges(kind, after).flatMap { o =>
         val a = o.head
         val start = (beginning(a.origin, 1) - (if (kind == Kind.FileBlock) 1L else 0L)).max(0L)
@@ -363,7 +362,10 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
   def fileWindow(view: ReadView, at: ExportWitness.Target, file: FileId, offset: Long, length: Int): Bytes = {
     bind(view, at)
     val o = catalogue.origin(file.origin).getOrElse(refuse(fileKey(Kind.File, file), Refusal.MissingLink))
-    val bytes = ClickHouseTransferArchiveFiles.window(view, o.head.owner, cut(view, o.head), file, offset, length)
+    val held = cut(view, o.head)
+    val bytes = files.fold(ClickHouseTransferArchiveFiles.window(view, o.head.owner, held, file, offset, length)) { d =>
+      d.window(view, fileKey(Kind.File, file), held, file.file, offset, length)
+    }
     bind(view, at)
     bytes
   }
@@ -373,6 +375,7 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     * the origin's greatest cut. A resumable position names a complete revision proof. */
   def checkProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
     bind(view, at)
+    if (after.isEmpty) files.foreach(d => ClickHouseTransferArchiveFilesChecks.complement(this, d, view, catalogue))
     val position = after.map(bytes => decodeCursor(checked(Key(Kind.Revision, Vector.empty), Refusal.InvalidCursor)(
       UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toArray)).toString)))
     position.foreach { c =>
@@ -385,7 +388,9 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     val result = next.map { a =>
       val k = revisionKey(a.id)
       val o = catalogue.origin(a.origin).getOrElse(refuse(k, Refusal.MissingLink))
-      ClickHouseTransferArchiveChecks.revision(this, view, a, o, maxProductCheckBytes, maxLineBytes, maxValueBytes, maxRawRows)
+      files.fold(ClickHouseTransferArchiveChecks.revision(this, view, a, o, maxProductCheckBytes, maxLineBytes, maxValueBytes, maxRawRows)) { d =>
+        ClickHouseTransferArchiveFilesChecks.revision(this, d, view, a, o, maxProductCheckBytes, maxLineBytes, maxValueBytes)
+      }
       k
     }.orElse {
       catalogue.receiptRanges(last.filter(_.kind == Kind.IngestReceipt)).nextOption().map { a =>
@@ -406,7 +411,7 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
       case (Kind.Revision, ValueField.Envelope, _) =>
         val a = catalogue.revision(revisionOf(k)).getOrElse(refuse(k, Refusal.MissingLink))
         val held = cut(view, a)
-        revisionRecord(a, held)
+        revisionRecord(view, a, held)
         held.envelope
       case (Kind.Message, ValueField.Message, Vector(Part.Archive(id), Part.Num(n))) if n >= 0 && n.isValidInt =>
         val o = catalogue.origin(id).getOrElse(refuse(k, Refusal.MissingLink))

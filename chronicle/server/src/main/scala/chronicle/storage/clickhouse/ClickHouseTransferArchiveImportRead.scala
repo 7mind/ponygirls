@@ -35,8 +35,9 @@ private[clickhouse] object ClickHouseTransferArchiveImportRead {
     result._1
   }
 
-  def prepare(view: ReadView, native: RuntimeInventory, at: ExportWitness.Target, storage: StorageLimits): Prepared = {
-    val src = ClickHouseTransferSourcesRead.prepareRead(view, native, at, ClickHouseTransferSources.measured)
+  def prepare(view: ReadView, native: RuntimeInventory, at: ExportWitness.Target, storage: StorageLimits,
+    files: Option[ClickHouseTransferFilesDirectory] = None): Prepared = {
+    val src = ClickHouseTransferSourcesRead.prepareRead(view, native, at, ClickHouseTransferSources.measured, files.map(_.root))
     val mappings = src.addresses.map(a => a.session -> a).toMap
     val cap = CensusBounds(PageRows, Prefix.rows, Prefix.bytes, storage.admittedStatement)
     val left = new CensusBudget(LocatorBytes - src.locatorBytes)
@@ -65,7 +66,7 @@ private[clickhouse] object ClickHouseTransferArchiveImportRead {
     }
 
     val revision = census(ChronicleKinds.Rev, Logical.Revision, MaxRevisions, Uuid, IntKey) { (p, a) =>
-      revisions(view, p, a, cap, MaxFiles, mappings.get)
+      revisions(view, p, a, cap, MaxFiles, mappings.get, files.nonEmpty)
     }(_._1, _._2.foreach(left.revision)).flatMap(_._2)
     val segment = census(ChronicleKinds.Seg, Logical.Origin, MaxSegments, Uuid, Uuid, IntKey) { (p, a) =>
       segments(view, p, a, cap)
@@ -82,7 +83,7 @@ private[clickhouse] object ClickHouseTransferArchiveImportRead {
     val catalogue = prepareFromCensus(at, revision, segment, receipt, span, erased, left.left, MaxSegments, MaxFiles)
     val measured = ClickHouseTransferArchiveProducts.measuredPopulation
     new Prepared(src, new ClickHouseTransferArchiveRead(native, catalogue, storage, measured.valueBytes,
-      measured.originRawBytes + measured.originMessageBytes, measured.originRawBytes.toInt, MaxRawRows))
+      measured.originRawBytes + measured.originMessageBytes, measured.originRawBytes.toInt, MaxRawRows, files))
   }
 
   final class Prepared private[ClickHouseTransferArchiveImportRead] (sources: ClickHouseTransferSourcesRead.Prepared,

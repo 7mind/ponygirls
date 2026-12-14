@@ -225,7 +225,12 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
 
   /** Promote one focus as the controller does: stage each insert under a fresh name, then name the acknowledgements. */
   private def promote(engine: ClickHouseEngine, fam: ClickHouseTransferArchiveFilesFamily, staged: StageView, row: Record,
-      tamper: Vector[Acknowledged] => Vector[Acknowledged] = acks => acks): Vector[Acknowledged] = run(engine.write { v =>
+      tamper: Vector[Acknowledged] => Vector[Acknowledged] = acks => acks): Vector[Acknowledged] = {
+    val begun = System.nanoTime()
+    try unit(engine, fam, staged, row, tamper) finally { longestUnit = longestUnit.max((System.nanoTime() - begun) / 1000000) }
+  }
+  private def unit(engine: ClickHouseEngine, fam: ClickHouseTransferArchiveFilesFamily, staged: StageView, row: Record,
+      tamper: Vector[Acknowledged] => Vector[Acknowledged]): Vector[Acknowledged] = run(engine.write { v =>
     val promotion = fam.promote(v, staged, row, None)
     val acks = promotion.inserts.map { i =>
       val stage = v.staging.open(i.table, i.namespace, i.source)
@@ -238,7 +243,15 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
   private def installAll(engine: ClickHouseEngine, bound: Bound, fam: ClickHouseTransferArchiveFilesFamily, files: Sealed): Unit = {
     run(engine.write(v => bound.installRoot(v)))
     val staged = new Staged(files.reservation.binding, files.records)
-    files.records.filter(r => fam.kinds(r.kind)).sortBy(r => (r.kind.id, key(r)))(using Ordering.Tuple2(Ordering.Int, keyOrder)).foreach(promote(engine, fam, staged, _))
+    val own = files.records.filter(r => fam.kinds(r.kind))
+    // Every staged focus is validated and every origin covered before the first product is named.
+    own.foreach(r => assertEquals(fam.validate(staged, r, None), None))
+    var position = Option.empty[Bytes]
+    var covering = true
+    while (covering) { position = fam.coverage(staged, position); covering = position.nonEmpty }
+    // Only these kinds have products to install; the others promote nothing.
+    own.filter(r => Set[Kind](Kind.Source, Kind.Revision, Kind.IngestReceipt)(r.kind))
+      .sortBy(key)(using keyOrder).sortBy(_.kind.id).foreach(promote(engine, fam, staged, _))
   }
   private def user(engine: ClickHouseEngine): Unit = run(engine.write(_.put(UserRow.row(StoredUser(owner, "login-a", true, false, "credential")))))
 
@@ -258,7 +271,8 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
 
   private final class Meter(underlying: Wire) extends Wire {
     var statements = 0L; var rows = 0L; var bytes = 0L; var reply = 0L; var slowest = 0L; var inserts = 0L
-    def reset(): Unit = { statements = 0; rows = 0; bytes = 0; reply = 0; slowest = 0; inserts = 0 }
+    var blockBytes = 0L; var blockRows = 0L; var stages = 0L
+    def reset(): Unit = { statements = 0; rows = 0; bytes = 0; reply = 0; slowest = 0; inserts = 0; blockBytes = 0; blockRows = 0; stages = 0 }
     def send(request: WireRequest): WireAnswer = {
       val sql = ClickHouseFixture.text(request)
       val before = System.nanoTime()
@@ -267,6 +281,8 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
       def measure(field: String): Long = summary.flatMap(c => c.get[Long](field).toOption.orElse(c.get[String](field).toOption.flatMap(_.toLongOption))).getOrElse(0L)
       statements += 1; rows += measure("read_rows"); bytes += measure("read_bytes"); reply = reply.max(answer.body.length.toLong)
       if (sql.startsWith("INSERT")) inserts += 1
+      if (sql.startsWith("INSERT INTO control ")) { blockBytes = blockBytes.max(request.body.length.toLong); blockRows = blockRows.max(request.body.count(_ == '\n'.toByte).toLong) }
+      else if (sql.startsWith("INSERT")) stages += 1
       slowest = slowest.max((System.nanoTime() - before) / 1000000)
       answer
     }
@@ -278,13 +294,18 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
     ClickHouseFilesystemAdapter.withDisk { (fixture, directory) =>
       val root = directory.reserve()
       directory.adopt(root)
-      val arm = new AtomicReference("lost-before")
       val rootBlock = (request: WireRequest) => ClickHouseFixture.text(request).startsWith("INSERT INTO control ") &&
         new String(request.body, UTF_8).contains("\"kind\":\"" + ChronicleKinds.FileRoot.name + "\"")
+      // After an unknown outcome the engine is spent: each turn is a fresh engine reading what the store holds.
       val engine = fixture.over(inner => new Wire {
         def send(request: WireRequest): WireAnswer = {
-          if (rootBlock(request) && arm.get == "lost-before") { arm.set("lost-after"); throw WireLost(WireLost.Reason.Connection) }
-          if (rootBlock(request) && arm.get == "lost-after") { arm.set("done"); inner.send(request); throw WireLost(WireLost.Reason.Connection) }
+          if (rootBlock(request)) throw new java.io.IOException("test stop: the root block is never sent")
+          inner.send(request)
+        }
+      })
+      val landing = fixture.over(inner => new Wire {
+        def send(request: WireRequest): WireAnswer = {
+          if (rootBlock(request)) { inner.send(request); throw new java.io.IOException("test stop: the root block landed and its reply is lost") }
           inner.send(request)
         }
       })
@@ -299,14 +320,14 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
         assert(lease.standings >= 2)
         val before = (db.current(), fixture.db.rows("SELECT count() AS n FROM control WHERE kind = 'commit'").head.whole("n"))
         // The reply of the first block is lost before the block reaches the server: no root, and no success.
-        def attempt() = run(engine.write(v => bound.installRoot(v)).attempt)
-        val first = attempt()
+        def attempt(on: ClickHouseEngine) = run(on.write(v => bound.installRoot(v)).attempt)
+        val first = attempt(engine)
         assertEquals(first.left.toOption.collect { case e: StorageFailure => e.failureClass }, Some(StorageFailureClass.OutcomeUnknown))
         def roots() = fixture.db.rows(s"SELECT count() AS n FROM control WHERE kind = '${ChronicleKinds.FileRoot.name}'").head.whole("n")
         assertEquals(roots(), 0L)
         assertEquals(db.current(), before._1)
         // The turn after an unknown outcome is taken from what is read there: the block lands, its reply is lost.
-        val second = attempt()
+        val second = attempt(landing)
         assertEquals(second.left.toOption.collect { case e: StorageFailure => e.failureClass }, Some(StorageFailureClass.OutcomeUnknown))
         // Reopen: exactly one ready root, at exactly one committed transition.
         val reopened = fixture.engine()
@@ -326,6 +347,7 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
 
   /** What a promotion acknowledged last, also when its block then failed. */
   private var last = Vector.empty[Acknowledged]
+  private var longestUnit = 0L
 
   /** The frozen stream as the controller's preflight sees it: beside the family's own kinds it carries its owner's user. */
   private def costs(fam: ClickHouseTransferArchiveFilesFamily, files: Sealed): Map[Key, ClickHouseTransferKindSeam.Cost] = {
@@ -401,7 +423,7 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
           {
             (a.rows ++ b.rows).foreach { r =>
               val Some((revision, held)) = parents.revision(v, r.id): @unchecked
-              assertEquals(revision: Record, r: Record)
+              assertEquals(encode(revision), encode(r))
               assertEquals(held.size, 1)
               val native = RevRow.value(v.get(ChronicleKinds.Rev.name, RevRow.key(r.id.session, r.id.revision)).get)
               val tail = r.prefix.get.rawState.drop(40)
@@ -432,15 +454,22 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
     ClickHouseFilesystemAdapter.withDisk { (fixture, directory) =>
       val root = directory.reserve()
       directory.adopt(root)
-      val arm = new AtomicReference("lost-before")
+      // Engine A never sends the first revision block; engine B lets the first through and loses the reply of the second
+      // after it landed. An engine is spent by an unknown outcome, so each turn after one takes a fresh engine.
       val engine = fixture.over(inner => new Wire {
         def send(request: WireRequest): WireAnswer = {
-          if (revisionCommit(request) && arm.get == "lost-before") { arm.set("pass"); throw WireLost(WireLost.Reason.Connection) }
-          if (revisionCommit(request) && arm.get == "ready") { arm.set("done"); inner.send(request); throw WireLost(WireLost.Reason.Connection) }
-          if (revisionCommit(request) && arm.get == "pass") arm.set("ready")
+          if (revisionCommit(request)) throw new java.io.IOException("test stop: the first revision block is never sent")
           inner.send(request)
         }
       })
+      val later = fixture.over(inner => new Wire {
+        private val seen = new java.util.concurrent.atomic.AtomicInteger(0)
+        def send(request: WireRequest): WireAnswer = {
+          if (revisionCommit(request) && seen.incrementAndGet() == 2) { inner.send(request); throw new java.io.IOException("test stop: the block landed and its reply is lost") }
+          inner.send(request)
+        }
+      })
+      val reopened = fixture.engine()
       val db = native(fixture)
       Using.resource(directory.openExclusive(root)) { disk =>
         // Messages, keyed records and fragments of the second revision are three stages; the first has keys only.
@@ -460,7 +489,7 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
         assertEquals(bound.planned.prepared.revisions(second.id).plan.inserts.map(_.table).toSet,
           Set(ChronicleTables.Messages, ChronicleTables.Records, ChronicleTables.Fragments))
         val unchanged = physical(db)
-        def revisionRow(r: Record.Revision) = run(engine.read(v => (v.get(ChronicleKinds.Rev.name, RevRow.key(r.id.session, r.id.revision)))))
+        def revisionRow(r: Record.Revision) = run(reopened.read(v => (v.get(ChronicleKinds.Rev.name, RevRow.key(r.id.session, r.id.revision)))))
         // A same-width name that no stage carries, and the sized name of the price, are named by no segment.
         def named(acks: Vector[Acknowledged]) = acks.map(_.copy(id = Fabricated))
         def taking(change: Vector[Acknowledged] => Vector[Acknowledged]): Unit = run(engine.write { v =>
@@ -473,34 +502,33 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
           promotion.install(v, change(acks))
         })
         val insert = bound.planned.prepared.revisions(first.id).plan.inserts.head
-        assertEquals(run(engine.read(v => (v.staged(insert.table, insert.namespace, insert.source, Fabricated, 0L, 1)))), Vector.empty)
+        assertEquals(run(reopened.read(v => (v.staged(insert.table, insert.namespace, insert.source, Fabricated, 0L, 1)))), Vector.empty)
         refusedAt(Refusal.MissingLink, Kind.Revision)(taking(named))
         refusedAt(Refusal.InvalidRecord, Kind.Revision)(taking(_.map(_.copy(id = ClickHouseTransferRows.SizedStage))))
         assertEquals(revisionRow(first), None)
-        assertEquals(run(engine.read(v => (v.range(ponygirls.clickhouse.KeyRange(ChronicleKinds.Seg.name, "", None, 4, reverse = false))))), Vector.empty)
+        assertEquals(run(reopened.read(v => (v.range(ponygirls.clickhouse.KeyRange(ChronicleKinds.Seg.name, "", None, 4, reverse = false))))), Vector.empty)
         assertEquals(db.current(), unchanged._1)
         // The first revision's block is lost before it lands. Nothing is there to find; the retry stages a fresh name.
         val lostFirst = intercept[StorageFailure](promoteAndRemember(engine, fam, staged, first))
         assertEquals(lostFirst.failureClass, StorageFailureClass.OutcomeUnknown)
         val oldNames = last.map(_.id)
         assertEquals(revisionRow(first), None)
-        promote(engine, fam, staged, first)
-        val segment = SegRow.value(run(engine.read(v => (v.get(ChronicleKinds.Seg.name, ChronicleKinds.Seg.key(first.id.session, RevRow.value(revisionRow(first).get).epoch, 0)).get))))
+        promoteAndRemember(later, fam, staged, first)
+        val segment = SegRow.value(run(reopened.read(v => (v.get(ChronicleKinds.Seg.name, ChronicleKinds.Seg.key(first.id.session, RevRow.value(revisionRow(first).get).epoch, 0)).get))))
         assertEquals(segment.stages.filter(_.nonEmpty), last.map(_.id))
         assert(segment.stages.forall(n => !oldNames.contains(n)))
         // The second revision's block lands and its reply is lost: the reopened target holds exactly what was acknowledged,
         // and the same focus is not installed a second time.
-        val lostSecond = intercept[StorageFailure](promoteAndRemember(engine, fam, staged, second))
+        val lostSecond = intercept[StorageFailure](promoteAndRemember(later, fam, staged, second))
         assertEquals(lostSecond.failureClass, StorageFailureClass.OutcomeUnknown)
         val acknowledged = last
-        val reopened = fixture.engine()
         val landed = RevRow.value(run(reopened.read(v => (v.get(ChronicleKinds.Rev.name, RevRow.key(second.id.session, second.id.revision)).get))))
         val landedSegment = SegRow.value(run(reopened.read(v => (v.get(ChronicleKinds.Seg.name, ChronicleKinds.Seg.key(second.id.session, landed.epoch, landed.segments - 1)).get))))
         assertEquals(landedSegment.stages.filter(_.nonEmpty).toSet, acknowledged.map(_.id).toSet)
         val settled = physical(db)
         refusedAt(Refusal.Duplicate, Kind.Revision)(promote(reopened, fam, staged, second))
         assertEquals(physical(db), settled)
-        files.records.filter(r => fam.kinds(r.kind) && !Set[Kind](Kind.Source, Kind.Revision).contains(r.kind)).foreach(promote(reopened, fam, staged, _))
+        files.records.collect { case r: Record.IngestReceipt => r }.foreach(promote(reopened, fam, staged, _))
         readback(reopened, fam, files, db, bounds)
         run(bound.verify(witness(db, files.reservation), reopened, db, lease))
 
@@ -589,7 +617,8 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
         meter.reset()
         val installing = System.nanoTime()
         installAll(engine, bound, fam, files)
-        println(s"tf1 install: ${meter.statements} statements, ${meter.inserts} inserts, longest statement ${meter.slowest} ms, ${(System.nanoTime() - installing) / 1000000} ms")
+        println(s"tf1 install: ${meter.statements} statements, ${meter.inserts} inserts (${meter.stages} staged), largest control block ${meter.blockRows} rows / ${meter.blockBytes} B, " +
+          s"longest statement ${meter.slowest} ms, longest unit $longestUnit ms, ${(System.nanoTime() - installing) / 1000000} ms")
         meter.reset()
         val reading = System.nanoTime()
         readback(engine, fam, files, db, bounds)
