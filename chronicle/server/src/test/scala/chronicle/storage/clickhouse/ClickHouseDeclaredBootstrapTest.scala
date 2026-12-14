@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.NativeStoreSettings.Placement
-import chronicle.storage.files.ByteFailure
+import chronicle.storage.files.{ByteFailure, DiskImmutableBytes}
 import chronicle.storage.transfer.{Refusal, TransferFailure}
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermissions
@@ -130,8 +130,36 @@ final class ClickHouseDeclaredBootstrapTest extends ClickHouseAdmissionLoad {
           case found => fail(s"expected a refused placement, found $found")
         }
         assertEquals(image(fixture.db, directory), before)
+        if (onDisk) {
+          // The ordinary root is held BEFORE a changed declaration can be written: a holder elsewhere refuses the start.
+          val changed = config.copy(users = config.users.map(user => if (user.id == "b") user.copy(enabled = false) else user))
+          val held = bound.getOrElse(fail("no root")).binding
+          val unchanged = image(fixture.db, directory)
+          Using.resource(DiskImmutableBytes.openExclusive(root, held)) { _ =>
+            intercept[ByteFailure.Busy](started(fixture, changed, placement)(_ => fail("started beside a holder")))
+          }
+          assertEquals(image(fixture.db, directory), unchanged)
+          started(fixture, changed, placement)(ready => assertEquals(ready.native.reading(Users.get(_, "b")).map(_.enabled), Some(false)))
+          assert(slots(fixture.db) > head)
+        }
       }}
     }
+  }
+
+  test("a directory that cannot be adopted is refused before any table is made") {
+    ClickHouseFixture { fixture => filesRoot(fixture.db) { parent =>
+      val config = Fixtures.config()
+      val root = Files.createDirectory(parent.resolve("raw"), privateAccess)
+      val link = Files.createSymbolicLink(parent.resolve("link"), root)
+      val stray = Files.createDirectory(parent.resolve("stray"), privateAccess)
+      Files.writeString(stray.resolve("foreign"), "not ours")
+      List(link, stray).foreach { path =>
+        val before = image(fixture.db, Some(parent))
+        intercept[ByteFailure](started(fixture, config, Placement.OnDisk(path))(_ => fail("started")))
+        assertEquals(image(fixture.db, Some(parent)), before)
+        assertEquals(tableNames(fixture.db), Set.empty[String])
+      }
+    }}
   }
 
   private def reserve(view: ponygirls.clickhouse.WriteView): Unit =
@@ -169,6 +197,15 @@ final class ClickHouseDeclaredBootstrapTest extends ClickHouseAdmissionLoad {
     cases("an imported archive")(fixture => { prepare(config, fixture.db.endpoint)
       planted(fixture)(_.put(Row(ClickHouseTransferRows.State, ClickHouseTransferRows.Archive, "", Columns.empty.copy(s1 = ClickHouseTransferRows.Serving)))) }) {
       case Standing.Transfer(_, Mode.Complete) => true; case _ => false }
+    cases("a table of the same name and another definition") { fixture =>
+      prepare(config, fixture.db.endpoint)
+      fixture.db.command("DROP TABLE ch_values SYNC")
+      fixture.db.command("CREATE TABLE ch_values (x String) ENGINE = MergeTree ORDER BY x")
+    }(unsafe(Reason.Catalogue))
+    cases("rows in a stage table beside a log with no row") { fixture =>
+      prepare(config, fixture.db.endpoint)
+      fixture.db.command("INSERT INTO ch_values (namespace, source, stage, ordinal, value) VALUES ('n', 's', 'x', 0, 'v')")
+    }(unsafe(Reason.Occupied))
     // The confirmed start's archives (and a lost adoption) have an empty ledger: the declared start never writes an adoption into an archive.
     cases("an ordinary archive without an adoption") { fixture =>
       val catalog = IndexProfileCatalog.current(config)
