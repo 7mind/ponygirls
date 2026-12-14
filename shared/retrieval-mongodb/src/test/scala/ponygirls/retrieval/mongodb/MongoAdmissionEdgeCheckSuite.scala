@@ -1,0 +1,283 @@
+package ponygirls.retrieval.mongodb
+
+import org.bson.{BsonArray, BsonDocument, BsonInt32, BsonValue}
+import ponygirls.mongodb.{Doc, MongoFailure, MongoStore, ServerSuite, TestDatabase}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.StagePart.Chunks
+import ponygirls.retrieval.contract.ControlledFixtures.{provenance, query, source}
+import ponygirls.retrieval.lexical.LexicalRule
+
+/** An admission edge authorizes a read only where both ends are bound to the account, group and key the writer
+  * states: the contributing owner's edge and the matched reader's edge. Damage is planted in the store's own stored
+  * form, read back by a client of the fixture's own, and then both layouts and the inventory are asked. */
+final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
+  import MongoRetrieval.{AdmissionAccounts, AdmissionEdges}
+
+  private val Auth = ManifestAuthority("writer", None)
+  private val Lexical = query(RetrievalMode.Lexical)
+  private val Layouts = Vector(RetrievalLayout.Direct, RetrievalLayout.Manifest)
+  // Direct serving refuses on the server (a conversion failure, code 241 as the driver reports it); the rest say stored-row.
+  private def refused(layout: RetrievalLayout): Outcome[Nothing] =
+    if (layout == RetrievalLayout.Direct) Left(MongoFailure.Kind.Fault -> Some(241)) else Left(MongoFailure.Kind.StoredRow -> None)
+  private type Outcome[A] = Either[(MongoFailure.Kind, Option[Int]), A]
+  private def attempt[A](work: => A): Outcome[A] = try Right(work) catch { case failure: MongoFailure => Left(failure.kind -> failure.server) }
+
+  private def prepared(db: TestDatabase): MongoStore = { val store = db.store(); MongoRetrieval.prepare(store); store }
+
+  private final class World(val db: TestDatabase, val store: MongoStore, val layout: RetrievalLayout, val namespace: String, limits: SearchLimits = SearchLimits.production) {
+    val index = new MongoRetrieval(namespace, None, CandidatePolicy.candidatesPerLeg, None, RetrievalLimits.production, limits, layout)
+    def write[A](op: RetrievalUnit => A): A = store.write(unit => op(index.on(unit)))
+    def enable(accounts: String*): Unit = write(view => accounts.foreach(view.setAdmissionEnabled(_, true)))
+    def join(account: String, group: String): Unit = write(_.setAdmissionMembership(account, group, true))
+    def leave(account: String, group: String): Unit = write(_.setAdmissionMembership(account, group, false))
+    def key(account: String, group: String): String = Keys.source(index.ns, account) + "/" + Keys.base64(group)
+    def accountKey(account: String): String = Keys.source(index.ns, account)
+
+    def own(id: String, owner: String): Unit = layout match {
+      case RetrievalLayout.Direct => write(_.put(source(id, "alpha", Set.empty).copy(admissionOwner = Some(owner))))
+      case RetrievalLayout.Manifest =>
+        val chunks = Vector(InputChunk("piece", "alpha", provenance))
+        val content = chunks.foldLeft(StageProgress.Empty)(StageProgress.append(_, _, None))
+        val life = write(_.createIncarnation(id, Incarnation.Initial)(true))
+        val draft = write(_.beginDescription(DescriptionSpec(id, life, DescriptionTarget.Install("v1", None, Set.empty), "v1",
+          ManifestDescription(Vector.empty, Set("reader"), true, false, None), 0)))
+        val token = write(_.beginStage(StageSpec(id, life, "v1", None, Auth, LexicalRule.id, ManifestMode.WordsOnly, content.next, draft,
+          Set.empty, Some(owner), None, content.digest, None))(Some(Auth)))
+        write(_.stagePart(token, Chunks(0, chunks, Vector(None)))(Some(Auth)))
+        var state = SealProgress(0, false)
+        (0 until 8).iterator.takeWhile(_ => !state.sealedVersion).foreach(_ => state = write(_.sealStage(token, content, state.checked)(Some(Auth))))
+        assert(state.sealedVersion)
+        write(_.installStage(token)(Some(Auth)))
+        ()
+    }
+
+    /** One change of the stored edge, declared to the unit as the fixture's own operation. */
+    def change(edge: String, update: BsonDocument): Unit = store.write { unit =>
+      unit.admit(1L, 2L)
+      assertEquals(unit.in(AdmissionEdges).updateAll(Doc("_id" -> Doc.text(edge)), update), 1L)
+    }
+    def rewrite(edge: String, field: String, value: BsonValue): Unit = change(edge, Doc("$set" -> Doc(field -> value)))
+    /** The stored edge as a client of the fixture's own reads it. */
+    def stored(edge: String): BsonDocument = db.rows(AdmissionEdges).find(_.getString("_id").getValue == edge).getOrElse(fail(s"no stored edge $edge"))
+
+    def inventory(after: Option[AdmissionEdge], limit: Int): Outcome[AdmissionPage[AdmissionEdge]] =
+      attempt(store.read(unit => index.reads(unit).admissionMemberships(after, limit)))
+    /** What the reader's visibility and search of the source answer, each call in a unit of its own. */
+    def asks(id: String, reader: String): (Outcome[Boolean], Outcome[Boolean]) = {
+      val q = Lexical.withReader(reader)
+      (attempt(store.read(unit => index.reads(unit).visible(q, id))), attempt(store.read(unit => index.reads(unit).search(q, None).hits.exists(_.id == id))))
+    }
+    def seen(id: String, reader: String = "reader"): Outcome[Boolean] = {
+      val (visible, searched) = asks(id, reader)
+      assertEquals(searched, visible, s"visible and search of $id")
+      visible
+    }
+    def hits(reader: String = "reader"): Set[String] = store.read(unit => index.reads(unit).search(Lexical.withReader(reader), None).hits.map(_.id).toSet)
+  }
+
+  private def layouts(name: String)(body: (TestDatabase, RetrievalLayout) => Unit): Unit =
+    Layouts.foreach(layout => database.test(s"$name ($layout)")(db => body(db, layout)))
+  private def world(db: TestDatabase, layout: RetrievalLayout, namespace: String = "edges"): World = new World(db, prepared(db), layout, namespace)
+
+  layouts("honest sharing, no common group, self-access and disabled accounts keep their answers") { (db, layout) =>
+    val w = world(db, layout)
+    w.enable("reader", "owner", "stranger")
+    w.own("shared", "owner"); w.own("mine", "reader"); w.own("private", "stranger")
+    w.join("owner", "g"); w.join("reader", "g"); w.join("stranger", "other")
+    assertEquals(w.hits(), Set("shared", "mine"))
+    assertEquals((w.seen("shared"), w.seen("mine"), w.seen("private")), (Right(true), Right(true), Right(false)))
+    w.write(_.setAdmissionEnabled("owner", false))
+    assertEquals(w.hits(), Set("mine"))
+    w.write(_.setAdmissionEnabled("owner", true))
+    w.leave("reader", "g")
+    assertEquals(w.hits(), Set("mine"))
+    w.join("reader", "g")
+    w.write(_.setAdmissionEnabled("reader", false))
+    assertEquals(w.hits(), Set.empty[String])
+  }
+
+  layouts("an owner edge whose group disagrees with its key is no authority and is refused") { (db, layout) =>
+    val w = world(db, layout)
+    w.enable("reader", "owner")
+    w.own("item", "owner")
+    w.join("owner", "g1"); w.join("reader", "g2") // the reader shares no group with the owner
+    assertEquals(w.seen("item"), Right(false))
+    w.rewrite(w.key("owner", "g1"), "group", Doc.text(Keys.base64("g2")))
+    val row = w.stored(w.key("owner", "g1"))
+    assertEquals((row.getString("_id").getValue, row.getString("group").getValue), (w.key("owner", "g1"), Keys.base64("g2")))
+    assertEquals(w.asks("item", "reader"), (refused(layout), refused(layout)))
+  }
+
+  layouts("an owner edge whose account names another account is refused where it would contribute, and grants nothing") { (db, layout) =>
+    val w = world(db, layout)
+    w.enable("reader", "owner", "other")
+    w.own("item", "owner"); w.own("beside", "other")
+    w.join("owner", "g"); w.join("reader", "g")
+    assertEquals((w.seen("item"), w.seen("beside")), (Right(true), Right(false)))
+    w.rewrite(w.key("owner", "g"), "account", Doc.text(w.accountKey("other")))
+    assertEquals(w.stored(w.key("owner", "g")).getString("account").getValue, w.accountKey("other"))
+    // Direct finds an edge by its account field, Manifest by its key: each refuses where its own walk meets the row.
+    val (reached, passed) = if (layout == RetrievalLayout.Direct) ("beside", "item") else ("item", "beside")
+    assertEquals(w.asks(reached, "reader"), (refused(layout), refused(layout)))
+    assertEquals(w.seen(passed), Right(false))
+  }
+
+  layouts("a reader edge whose group or account disagrees with its key is no authority and is refused") { (db, layout) =>
+    val w = world(db, layout)
+    w.enable("reader", "owner", "other")
+    w.own("item", "owner")
+    w.join("owner", "g"); w.join("reader", "g")
+    assertEquals(w.seen("item"), Right(true))
+    val edge = w.key("reader", "g")
+    w.rewrite(edge, "group", Doc.text(Keys.base64("elsewhere")))
+    assertEquals(w.stored(edge).getString("group").getValue, Keys.base64("elsewhere"))
+    assertEquals(w.asks("item", "reader"), (refused(layout), refused(layout)))
+    w.rewrite(edge, "group", Doc.text(Keys.base64("g")))
+    assertEquals(w.seen("item"), Right(true))
+    w.rewrite(edge, "account", Doc.text(w.accountKey("other")))
+    assertEquals(w.stored(edge).getString("account").getValue, w.accountKey("other"))
+    assertEquals(w.asks("item", "reader"), (refused(layout), refused(layout)))
+  }
+
+  layouts("a malformed edge the read would not use leaves the honest answer unchanged") { (db, layout) =>
+    val w = world(db, layout)
+    w.enable("reader", "owner", "nobody")
+    w.own("item", "owner")
+    w.join("owner", "g"); w.join("reader", "g")
+    w.join("owner", "unheld"); w.join("reader", "unused"); w.join("nobody", "g")
+    // The owner's other group, rewritten to one the reader does not hold; the reader's group no owner edge names;
+    // and an owner outside the scope: none is evidence of this read.
+    w.rewrite(w.key("owner", "unheld"), "group", Doc.text(Keys.base64("zzz")))
+    w.rewrite(w.key("reader", "unused"), "group", Doc.text(Keys.base64("zzz")))
+    w.rewrite(w.key("nobody", "g"), "group", Doc.text(Keys.base64("g2")))
+    assertEquals(w.stored(w.key("owner", "unheld")).getString("group").getValue, Keys.base64("zzz"))
+    assertEquals(w.asks("item", "reader"), (Right(true), Right(true)))
+    assertEquals(w.hits(), Set("item"))
+  }
+
+  layouts("the inventory names a membership whose fields disagree with its key, and never reports it as a complete inventory") { (db, layout) =>
+    val w = world(db, layout)
+    w.enable("owner", "other")
+    w.join("owner", "g"); w.join("owner", "h"); w.join("other", "g")
+    val honest = Vector(AdmissionEdge("other", "g"), AdmissionEdge("owner", "g"), AdmissionEdge("owner", "h")).sortBy(e => w.key(e.account, e.group))
+    assertEquals(w.inventory(None, 10), Right(AdmissionPage(honest, None)))
+    val edge = w.key("owner", "h")
+    val damage: Vector[(String, BsonDocument, BsonDocument)] = Vector(
+      ("group", Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("g")))), Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h"))))),
+      ("account", Doc("$set" -> Doc("account" -> Doc.text(w.accountKey("other")))), Doc("$set" -> Doc("account" -> Doc.text(w.accountKey("owner"))))),
+      ("missing account", Doc("$unset" -> Doc("account" -> Doc.int(1))), Doc("$set" -> Doc("account" -> Doc.text(w.accountKey("owner"))))),
+      ("missing group", Doc("$unset" -> Doc("group" -> Doc.int(1))), Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h"))))),
+      ("integer group", Doc("$set" -> Doc("group" -> new BsonInt32(7))), Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h"))))),
+      ("array account", Doc("$set" -> Doc("account" -> new BsonArray(java.util.List.of(Doc.text(w.accountKey("owner")))))), Doc("$set" -> Doc("account" -> Doc.text(w.accountKey("owner"))))),
+      ("unpadded form", Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h") + "="))), Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h"))))))
+    damage.foreach { (name, planted, repaired) =>
+      w.change(edge, planted)
+      assertEquals(w.stored(edge).getString("_id").getValue, edge, name)
+      assertEquals(w.inventory(None, 10), Left(MongoFailure.Kind.StoredRow -> None), name)
+      assertEquals(w.inventory(None, 1).map(_.rows), Right(Vector(honest.head)), name) // the page before the row is honest
+      assertEquals(w.inventory(Some(honest(1)), 1), Left(MongoFailure.Kind.StoredRow -> None), name)
+      assertEquals(attempt(w.store.read(_.in(AdmissionAccounts).all(ponygirls.mongodb.Query.all).size)), Right(2), name)
+      w.change(edge, repaired)
+      assertEquals(w.inventory(None, 10), Right(AdmissionPage(honest, None)), name)
+    }
+  }
+
+  layouts("keys with a common encoded prefix page through the inventory, and a damaged row stops the walk") { (db, layout) =>
+    val w = world(db, layout)
+    val accounts = Vector("abc", "abcd", "abcde", "abcdef")
+    w.write(view => accounts.foreach(a => view.setAdmissionMembership(a, "g", true)))
+    val edges = accounts.map(AdmissionEdge(_, "g"))
+    def walk(): Outcome[Vector[AdmissionEdge]] = attempt {
+      var rows = Vector.empty[AdmissionEdge]
+      var after = Option.empty[AdmissionEdge]
+      var more = true
+      while (more) {
+        val page = w.store.read(unit => w.index.reads(unit).admissionMemberships(after, 1))
+        rows ++= page.rows
+        after = page.next
+        more = page.next.nonEmpty
+      }
+      rows
+    }
+    assertEquals(walk(), Right(edges))
+    w.rewrite(w.key("abcde", "g"), "group", Doc.text(Keys.base64("h")))
+    assertEquals(walk(), Left(MongoFailure.Kind.StoredRow -> None))
+    assertEquals(w.inventory(Some(edges(1)), 1), Left(MongoFailure.Kind.StoredRow -> None))
+    assertEquals(w.inventory(Some(edges(0)), 1), Right(AdmissionPage(Vector(edges(1)), Some(edges(1)))))
+  }
+
+  layouts("an edge keyed in one namespace that names an account of a prefix-related namespace is no authority in either") { (db, layout) =>
+    val store = prepared(db)
+    val near = new World(db, store, layout, "abc")
+    val far = new World(db, store, layout, "abcd")
+    far.enable("reader", "owner"); far.own("item", "owner"); far.join("reader", "g")
+    near.enable("owner"); near.join("owner", "h")
+    near.write(_.setAdmissionMembership("owner", "g", true))
+    assertEquals(far.seen("item"), Right(false))
+    // The row is keyed under "abc" but its account field names the owner of "abcd", whose reader holds g.
+    near.rewrite(near.key("owner", "g"), "account", Doc.text(far.accountKey("owner")))
+    assertEquals(near.stored(near.key("owner", "g")).getString("account").getValue, far.accountKey("owner"))
+    val farHonest = Vector(AdmissionEdge("reader", "g"))
+    assertEquals(far.inventory(None, 10), Right(AdmissionPage(farHonest, None)))
+    assertEquals(near.inventory(None, 10), Left(MongoFailure.Kind.StoredRow -> None))
+    // Direct finds the row through its account field and refuses; Manifest walks the keys of "abcd" and never meets it.
+    assertEquals(far.seen("item"), if (layout == RetrievalLayout.Direct) refused(layout) else Right(false))
+  }
+
+  layouts("a read keeps the state of its snapshot across a later change of either edge, and the next read sees the change") { (db, layout) =>
+    val w = world(db, layout)
+    val other = new World(db, db.store(), layout, "edges")
+    w.enable("reader", "owner")
+    w.own("item", "owner")
+    w.join("owner", "g"); w.join("reader", "g"); w.join("reader", "g2")
+    val q = Lexical.withReader("reader")
+    def visible(unit: ponygirls.mongodb.ReadUnit): Boolean = w.index.reads(unit).visible(q, "item")
+    w.store.read { unit =>
+      assert(visible(unit))
+      other.rewrite(other.key("owner", "g"), "group", Doc.text(Keys.base64("g2")))
+      assert(visible(unit), "the unit's snapshot still holds the edge as it was")
+    }
+    assertEquals(attempt(w.store.read(visible)), refused(layout))
+    other.rewrite(other.key("owner", "g"), "group", Doc.text(Keys.base64("g")))
+    w.store.read { unit =>
+      assert(visible(unit))
+      other.leave("reader", "g")
+      assert(visible(unit))
+    }
+    assertEquals(w.seen("item"), Right(false))
+  }
+
+  database.test("the inventory page at the byte bound carries the widened projection within half the statement deadline") { db =>
+    val w = world(db, RetrievalLayout.Direct)
+    val keyBytes = RetrievalChecks.MaxSourceIdBytes
+    val account = "a" * keyBytes
+    val groups = Vector.tabulate(70)(i => f"$i%04d" + "g" * (keyBytes - 4))
+    w.write(view => groups.foreach(view.setAdmissionMembership(account, _, true)))
+    val edges = groups.map(AdmissionEdge(account, _)).sortBy(e => w.key(e.account, e.group))
+    val perPage = AdmissionPage.MaxKeyBytesPerPage / (2 * keyBytes)
+    val started = System.nanoTime()
+    val first = w.inventory(None, AdmissionPage.MaxLimit)
+    val elapsed = (System.nanoTime() - started) / 1000000L
+    assertEquals(first, Right(AdmissionPage(edges.take(perPage), Some(edges(perPage - 1)))))
+    val half = w.store.read(_.statementLimit).toMillis / 2
+    println(s"m9d inventory page of $perPage edges at ${keyBytes}-byte keys: $elapsed ms, load ${java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage}")
+    assert(elapsed < half, s"$elapsed ms against half of the statement deadline, $half ms")
+    assertEquals(w.inventory(first.toOption.flatMap(_.next), AdmissionPage.MaxLimit), Right(AdmissionPage(edges.drop(perPage), None)))
+  }
+
+  database.test("the owner walk of a Manifest read refuses whole where the search byte budget binds") { db =>
+    val keyBytes = RetrievalChecks.MaxSourceIdBytes
+    val groups = Vector.tabulate(40)(i => f"$i%04d" + "g" * (keyBytes - 4))
+    val store = prepared(db)
+    def build(budget: Long, namespace: String): World = {
+      val w = new World(db, store, RetrievalLayout.Manifest, namespace, SearchLimits(SearchLimits.MaxCandidates, budget))
+      w.enable("reader", "owner"); w.own("item", "owner")
+      w.write(view => groups.foreach(view.setAdmissionMembership("owner", _, true)))
+      w
+    }
+    assertEquals(build(SearchLimits.MaxBytes, "ample").seen("item"), Right(false))
+    val tight = build(256L * 1024, "tight")
+    val refusal = intercept[RetrievalError](tight.store.read(unit => tight.index.reads(unit).visible(Lexical.withReader("reader"), "item")))
+    assertEquals(refusal.reason, Some(UnavailableReason.CapacityExceeded))
+  }
+}
