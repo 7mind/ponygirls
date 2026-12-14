@@ -80,8 +80,9 @@ Missing means ON with 70/50 watermarks. Global v1/v2 files remain readable witho
 rewriting on read. Explicit global changes write sparse v3 atomically; absent fields
 inherit builtin values. Project files use sparse v1 with the same optional enabled
 and thresholds fields. These files are independent of Pi's possibly Nix-managed
-`settings.json`. Global commands preserve both values and inheritance of unrelated
-fields; concurrent whole-file updates are last-writer-wins, not merged transactions.
+`settings.json`. Project and global saves reread the file under a shared lock,
+so concurrent changes to unrelated fields and their inheritance survive. For
+the same field, the last save wins.
 Other sessions observe defaults on their next request/boundary. Each setting
 inherits independently: a session can override ON/OFF while inheriting thresholds,
 or the reverse. Explicit overrides are unaffected by subsequent default changes.

@@ -4,7 +4,7 @@
 
 import { DEFAULT_TIMEOUTS, validateTimeout } from "./engine/policy.js";
 import { join } from "node:path";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -146,28 +146,21 @@ function getCurrentMonthStart(): string {
 	return new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
 }
 
-function readUsage(): ExaUsageRecord {
-	try {
-		const data = readFileSync(getUsageFilePath(), "utf-8");
-		return JSON.parse(data) as ExaUsageRecord;
-	} catch {
-		return { count: 0, resetAt: getCurrentMonthStart() };
-	}
-}
-
-function writeUsage(record: ExaUsageRecord): void {
-	try {
-		const dir = getAgentDir();
-		mkdirSync(dir, { recursive: true });
-		writeFileSync(getUsageFilePath(), JSON.stringify(record, null, 2));
-	} catch {
-		// ignore write failures
-	}
+function readUsage(path: string): ExaUsageRecord {
+	return readJsonPreferences(path, () => ({ count: 0, resetAt: getCurrentMonthStart() }), value => {
+		if (!value || typeof value !== "object" || !("count" in value) || typeof value.count !== "number" ||
+			!Number.isSafeInteger(value.count) || value.count < 0 || !("resetAt" in value) || typeof value.resetAt !== "string") {
+			throw new Error("Invalid Exa usage record");
+		}
+		return { count: value.count, resetAt: value.resetAt };
+	}, "Exa usage");
 }
 
 /** Check Exa usage and return warning message if approaching quota, or null. */
 export function checkExaUsage(): string | null {
-	const usage = readUsage();
+	let usage: ExaUsageRecord;
+	try { usage = readUsage(getUsageFilePath()); }
+	catch { return "Exa usage could not be read."; }
 	// Reset if new month
 	const currentMonth = getCurrentMonthStart();
 	if (usage.resetAt !== currentMonth) {
@@ -185,15 +178,19 @@ export function checkExaUsage(): string | null {
 
 /** Increment Exa usage count. Call after each successful request. */
 export function incrementExaUsage(): string | null {
-	const usage = readUsage();
-	const currentMonth = getCurrentMonthStart();
-	// Reset if new month
-	if (usage.resetAt !== currentMonth) {
-		usage.count = 0;
-		usage.resetAt = currentMonth;
+	const path = getUsageFilePath();
+	let usage: ExaUsageRecord;
+	try {
+		usage = withFileLock(path, () => {
+			const previous = readUsage(path);
+			const resetAt = getCurrentMonthStart();
+			const next = { resetAt, count: previous.resetAt === resetAt ? previous.count + 1 : 1 };
+			writeJsonPreferences(path, next);
+			return next;
+		});
+	} catch {
+		return "Exa usage could not be recorded; the local quota estimate may be low.";
 	}
-	usage.count++;
-	writeUsage(usage);
 	// Return warning if needed
 	if (usage.count >= EXA_WARNING_THRESHOLD) {
 		const remaining = EXA_MONTHLY_LIMIT - usage.count;

@@ -13,6 +13,7 @@ function memoryPreferences(): PreferenceStore {
   return {
     read: path => ({ ...files.get(path) }),
     write: (path, overrides) => { files.set(path, { ...overrides }); },
+    update(path, change) { this.write(path, change(this.read(path))); },
   };
 }
 

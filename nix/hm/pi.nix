@@ -138,6 +138,7 @@ let
   piSearchHub = pkgs.callPackage ../pkg/pi-search-hub/package.nix {
     pi-coding-agent = piBase;
     ponygirls-pi-ui = piUi;
+    ponygirls-pi-settings = piSettings;
   };
   # The ponygirls extensions as one tree, linking the shared UI/settings
   # libraries into its node_modules; see pkg/pi-extensions/package.nix.

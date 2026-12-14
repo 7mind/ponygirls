@@ -129,7 +129,7 @@
             inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
           };
           pi-search-hub = pkgs.callPackage ./nix/pkg/pi-search-hub/package.nix {
-            inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui;
+            inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui ponygirls-pi-settings;
           };
           codegraph = pkgs.callPackage ./nix/pkg/codegraph/package.nix { src = inputs.codegraph; };
           crawl4ai-mcp = pkgs.callPackage ./nix/pkg/crawl4ai/mcp.nix { };
@@ -370,6 +370,7 @@
             cd pi-extensions
             mkdir -p node_modules/@ponygirls node_modules/@earendil-works
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
             ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
             ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
             for package in pi-ai pi-agent-core; do
@@ -511,6 +512,26 @@
             python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
             test "$status" -eq 0
           '';
+          ponygirls-parallel-writes = pkgs.runCommand "ponygirls-parallel-writes-test" {
+            nativeBuildInputs = [ pkgs.nodejs ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_SEARCH_HUB = self.packages.${system}.pi-search-hub;
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${self.packages.${system}.ponygirls-pi-extensions} pi-extensions
+            chmod -R u+w pi-extensions
+            cd pi-extensions
+            mkdir -p node_modules/@earendil-works
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/typebox" node_modules/typebox
+            node --experimental-transform-types --test parallel-writes.test.mjs
+            touch $out
+          '';
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
@@ -519,6 +540,7 @@
             chmod -R u+w pi-extensions
             cd pi-extensions
             mkdir -p node_modules/@ponygirls node_modules/@earendil-works && ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
             ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
             ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
             for package in pi-ai pi-agent-core; do

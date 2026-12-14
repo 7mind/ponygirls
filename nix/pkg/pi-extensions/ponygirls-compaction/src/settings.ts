@@ -55,9 +55,11 @@ export class CompactionSettings {
     if (scope === "session") { this.pi.appendEntry(SESSION_SETTINGS_TYPE, { version: 1, sessionId, changes: checked }); return; }
     if (scope !== "global" && scope !== "project") throw new Error("Unknown settings scope");
     const store = scope === "global" ? this.stores.global : this.stores.projects(projectSettingsPath(cwd));
-    const next = applyChanges(store.read(), checked);
-    current();
-    store.write(next);
+    store.update(before => {
+      const next = applyChanges(before, checked);
+      current();
+      return next;
+    });
   }
 }
 

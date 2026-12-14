@@ -41,6 +41,21 @@ rollback; a domain operation may have persisted a prefix.
 Approval is not a setting. Historian disclosure grants, Cuckoo task consent and
 transfer confirmation remain domain operations outside generic checkbox logic.
 
+## Writes from parallel sessions
+
+`withFileLock(path, work)` serializes a synchronous read, change and replacement
+of one file on the same host. Take it when saving, not when opening a dialog.
+Read the current file **inside** the lock, apply only the requested changes,
+validate and write before returning. `writeJsonPreferences` alone replaces a
+whole file atomically; it cannot merge changes. A later save to the same field
+wins. Session-only changes need no shared file lock.
+
+SQLite holds an exclusive transaction on an empty `.<filename>.lock.sqlite`
+beside the file, never on the file that gets renamed. The lock ends on return,
+exception or process exit. The empty file stays; do not remove or commit it.
+A writer waits up to five seconds. The lock covers cooperating writers only:
+restart sessions using an older build before editing shared state concurrently.
+
 ## Boolean extensions
 
 `SharedScopedToggleConfiguration` supplies the same layering and native session

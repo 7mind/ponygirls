@@ -498,7 +498,8 @@ function nativeBinding() {
         return structuredClone(state.global);
       },
 
-      write(value) {
+      update(change) {
+        const value = change(this.read());
         state.writes.push({
           scope: 'global',
           value: structuredClone(value),
@@ -513,7 +514,8 @@ function nativeBinding() {
         return structuredClone(state.project);
       },
 
-      write(value) {
+      update(change) {
+        const value = change(this.read());
         state.writes.push({
           scope: 'project',
           path,

@@ -1,6 +1,7 @@
 /** Headless /perf collection shared by interactive sessions and isolated workers. */
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, closeSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { withFileLock } from "@ponygirls/pi-settings";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	classifyOutcome, DAY_MS, isUsableRecord, parseStatsLine, pruneRecords,
@@ -23,14 +24,8 @@ function writeRecords(path: string, records: readonly StatsRecord[]): void {
 	renameSync(temporary, path);
 }
 
-/** Invalid lines are removed on load; storage remains best-effort. */
-export function readStatsRecords(path: string): StatsRecord[] {
-	let raw: string;
-	try {
-		raw = readFileSync(path, "utf-8");
-	} catch {
-		return [];
-	}
+function loadRecords(path: string): { kept: StatsRecord[]; dropped: number } {
+	const raw = readFileSync(path, "utf-8");
 	const kept: StatsRecord[] = [];
 	let dropped = 0;
 	for (const line of raw.split("\n")) {
@@ -42,14 +37,25 @@ export function readStatsRecords(path: string): StatsRecord[] {
 		}
 		kept.push(record);
 	}
-	if (dropped > 0) {
+	return { kept, dropped };
+}
+
+/** A clean read needs no lock. A repair must use the records as of taking it,
+ * not the older snapshot that revealed the bad line. Storage is best-effort. */
+export function readStatsRecords(path: string): StatsRecord[] {
+	let records: ReturnType<typeof loadRecords>;
+	try { records = loadRecords(path); } catch { return []; }
+	if (records.dropped > 0) {
 		try {
-			writeRecords(path, kept);
+			withFileLock(path, () => {
+				records = loadRecords(path);
+				if (records.dropped > 0) writeRecords(path, records.kept);
+			});
 		} catch {
 			// The in-memory view is still filtered; a rewrite failure must not hide stats.
 		}
 	}
-	return kept;
+	return records.kept;
 }
 
 /**
@@ -106,16 +112,15 @@ export function createStatsCollector(pi: ExtensionAPI, agentDir: string): StatsC
 		if (!isUsableRecord(record)) return;
 		if (record.type === "ok") lastSample = record;
 		try {
-			mkdirSync(dirname(path), { recursive: true });
-			appendFileSync(path, `${serializeStatsRecord(record)}\n`, "utf-8");
-			writesSincePrune += 1;
-			if (writesSincePrune >= PRUNE_EVERY) {
+			withFileLock(path, () => {
+				appendFileSync(path, `${serializeStatsRecord(record)}\n`, "utf-8");
+				if (++writesSincePrune < PRUNE_EVERY) return;
 				writesSincePrune = 0;
 				const cutoff = Date.now() - WEEK_MS;
 				const oldest = oldestTimestamp(path);
 				// A head that is no record is rewritten as before: reading drops the invalid lines.
-				if (oldest === undefined || oldest < cutoff - PRUNE_SLACK_MS) writeRecords(path, pruneRecords(readStatsRecords(path), cutoff));
-			}
+				if (oldest === undefined || oldest < cutoff - PRUNE_SLACK_MS) writeRecords(path, pruneRecords(loadRecords(path).kept, cutoff));
+			});
 		} catch {
 			// Stats are best-effort; a storage failure must not disturb the turn.
 		}

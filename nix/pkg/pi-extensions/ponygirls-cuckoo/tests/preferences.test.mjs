@@ -16,7 +16,8 @@ function fixture(t, storage) {
       if (storage === 'filesystem') stores.set(path, new FilePreferenceStore(path));
       else {
         let value = {};
-        stores.set(path, { path, read: () => structuredClone(value), write: next => { value = validateOverrides(next); } });
+        stores.set(path, { path, read: () => structuredClone(value), write: next => { value = validateOverrides(next); },
+          update(change) { this.write(change(this.read())); } });
       }
     }
     return stores.get(path);

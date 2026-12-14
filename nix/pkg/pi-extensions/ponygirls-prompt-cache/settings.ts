@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import {
-  SessionSettingReader, journalOf, readJsonPreferences, resolveScopedSetting, writeJsonPreferences,
+  SessionSettingReader, journalOf, readJsonPreferences, resolveScopedSetting, withFileLock, writeJsonPreferences,
   type ScopedSettingChange, type ScopedSettingsScope, type ScopedSettingsSnapshot,
 } from "@ponygirls/pi-settings";
 import type { PromptCacheContext } from "../prompt-cache-preference.ts";
@@ -38,6 +38,7 @@ interface SessionPreferenceRecord extends PreferenceRecord {
 export interface PreferenceStore {
   read(path: string): Overrides;
   write(path: string, overrides: Overrides): void;
+  update(path: string, change: (current: Overrides) => Overrides): void;
 }
 
 export const filePreferences: PreferenceStore = {
@@ -48,6 +49,7 @@ export const filePreferences: PreferenceStore = {
     return decodeProviders(value.providers);
   }, "prompt-cache preferences"),
   write: (path, providers) => writeJsonPreferences(path, { version: 1, providers } satisfies PreferenceRecord),
+  update(path, change) { withFileLock(path, () => this.write(path, change(this.read(path)))); },
 };
 
 export class PromptCachePreferences {
@@ -97,17 +99,18 @@ export class PromptCachePreferences {
     signal.throwIfAborted();
     const target = this.targets(ctx)[scope];
     if (scope === "project" && !ctx.isProjectTrusted()) throw new Error("The project is not trusted");
-    const existing = scope === "session" ? this.session.read(journalOf(ctx.sessionManager)) ?? {} : this.files.read(target);
-    const next = new Map(Object.entries(existing));
-    for (const change of changes) {
-      if (change.op === "set") next.set(change.key, decodeRetention(change.value));
-      else next.delete(change.key);
-    }
-    const providers = Object.fromEntries(next);
-    signal.throwIfAborted();
-    if (this.targets(ctx)[scope] !== target) throw new Error(`The ${scope} prompt-cache target changed`);
-    if (scope === "project" && !ctx.isProjectTrusted()) throw new Error("The project is no longer trusted");
-    if (scope === "session") this.saveSession({ version: 1, sessionId: target, providers });
-    else this.files.write(target, providers);
+    const merge = (existing: Overrides): Overrides => {
+      const next = new Map(Object.entries(existing));
+      for (const change of changes) {
+        if (change.op === "set") next.set(change.key, decodeRetention(change.value));
+        else next.delete(change.key);
+      }
+      signal.throwIfAborted();
+      if (this.targets(ctx)[scope] !== target) throw new Error(`The ${scope} prompt-cache target changed`);
+      if (scope === "project" && !ctx.isProjectTrusted()) throw new Error("The project is no longer trusted");
+      return Object.fromEntries(next);
+    };
+    if (scope === "session") this.saveSession({ version: 1, sessionId: target, providers: merge(this.session.read(journalOf(ctx.sessionManager)) ?? {}) });
+    else this.files.update(target, merge);
   }
 }

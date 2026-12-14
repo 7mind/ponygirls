@@ -31,9 +31,10 @@
  * background.
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { withFileLock } from "@ponygirls/pi-settings";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 import { getSupportedThinkingLevels, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
@@ -194,17 +195,18 @@ function statePath(): string {
 	return join(dir, "model-picker.json");
 }
 
-function readPickerState(): PickerState {
+type PickerEdit = (current: PickerState) => PickerState;
+
+function readPickerState(path: string): PickerState {
 	try {
-		return parsePickerState(readFileSync(statePath(), "utf-8"));
-	} catch {
-		return { favourites: [], selections: [] };
+		return parsePickerState(readFileSync(path, "utf-8"));
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") return { favourites: [], selections: [] };
+		throw error;
 	}
 }
 
-function writePickerState(state: PickerState): void {
-	const path = statePath();
-	mkdirSync(dirname(path), { recursive: true });
+function writePickerState(path: string, state: PickerState): void {
 	const temporary = `${path}.${process.pid}.tmp`;
 	writeFileSync(temporary, serializePickerState(state), "utf-8");
 	renameSync(temporary, path);
@@ -377,7 +379,7 @@ class ModelPicker implements BoxedBody {
 		private readonly models: ModelRef[],
 		private state: PickerState,
 		private readonly levelsFor: (key: ModelKey) => readonly string[],
-		private readonly onFavourites: (next: PickerState) => void,
+		private readonly save: (edit: PickerEdit) => PickerState,
 		private readonly onChoose: (model: FavouriteModel) => void,
 		private readonly onCancel: () => void,
 		private readonly terminalRows: () => number | undefined,
@@ -594,12 +596,9 @@ class ModelPicker implements BoxedBody {
 		const levels = this.levelsFor(key);
 		// Cycling keeps the entry's id, so the row keeps its sort position and
 		// stays distinct from a sibling entry with the same key and effort.
-		const next =
-			this.tab === "favourites"
-				? cycleFavouriteEntry(this.state, row.entryId!, levels)
-				: cycleModelEntry(this.state, key, levels);
-		this.state = next;
-		this.onFavourites(next);
+		this.state = this.save(current => this.tab === "favourites"
+			? cycleFavouriteEntry(current, row.entryId!, levels)
+			: cycleModelEntry(current, key, levels));
 	}
 
 	private switchTab(): void {
@@ -657,18 +656,13 @@ class ModelPicker implements BoxedBody {
 	 */
 	private toggle(model: FavouriteModel): void {
 		const key = modelKey(model);
-		this.save({
-			...this.state,
-			favourites:
-				this.tab === "favourites"
-					? removeFavouriteEntry(this.state.favourites, model.entryId!)
-					: toggleBareFavourite(this.state.favourites, key),
+		const bare = (state: PickerState) => state.favourites.some(item => item.key === key && item.effort === undefined);
+		this.state = this.save(current => {
+			if (this.tab === "favourites") return { ...current, favourites: removeFavouriteEntry(current.favourites, model.entryId!) };
+			// A second picker may have made this same change already. Don't toggle it back.
+			if (bare(current) !== bare(this.state)) return current;
+			return { ...current, favourites: toggleBareFavourite(current.favourites, key) };
 		});
-	}
-
-	private save(next: PickerState): void {
-		this.state = next;
-		this.onFavourites(next);
 	}
 }
 
@@ -875,14 +869,24 @@ async function openModelPicker(pi: ExtensionAPI, ctx: ExtensionContext): Promise
 		ctx.ui.notify("No models available", "warning");
 		return;
 	}
-	let state = readPickerState();
-	const save = (next: PickerState) => {
-		state = next;
+	const path = statePath();
+	let state: PickerState;
+	try { state = readPickerState(path); }
+	catch (error) {
+		ctx.ui.notify(`Could not read model picker state: ${error instanceof Error ? error.message : String(error)}`, "error");
+		state = { favourites: [], selections: [] };
+	}
+	const save = (edit: PickerEdit): PickerState => {
 		try {
-			writePickerState(state);
+			state = withFileLock(path, () => {
+				const next = edit(readPickerState(path));
+				writePickerState(path, next);
+				return next;
+			});
 		} catch (error) {
 			ctx.ui.notify(`Could not save model picker state: ${error instanceof Error ? error.message : String(error)}`, "error");
 		}
+		return state;
 	};
 	const levelsFor = (key: ModelKey): readonly string[] => {
 		const model = models.find((item) => modelKey(item) === key);
@@ -904,7 +908,7 @@ async function openModelPicker(pi: ExtensionAPI, ctx: ExtensionContext): Promise
 		),
 	);
 	if (!chosen) return;
-	save(recordSelection(state, chosen.entryId ?? entryIdBase({ key: modelKey(chosen), effort: chosen.effort }), Date.now()));
+	save(current => recordSelection(current, chosen.entryId ?? entryIdBase({ key: modelKey(chosen), effort: chosen.effort }), Date.now()));
 	if (ctx.isIdle()) {
 		pending = {};
 		requestRender?.();

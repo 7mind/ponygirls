@@ -2,6 +2,7 @@
 result
 result-*
 .codegraph/
+**/.pi/.*.lock.sqlite
 debug/
 # Local working space of the agents; removed from the history on 2026-12-08.
 /docs/drafts/

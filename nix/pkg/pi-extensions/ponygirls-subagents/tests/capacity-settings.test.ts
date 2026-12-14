@@ -12,6 +12,7 @@ import type { SchedulerLimits } from "../src/scheduler.ts";
 function inMemory(): CapacityPreferenceFiles {
   const documents = new Map<string, ReturnType<CapacityPreferenceFiles["read"]>>();
   return {
+    locked: (_path, _scope, work) => work(),
     read: (path) => ({ ...documents.get(path) }),
     write: (path, _scope, limits) => { documents.set(path, { ...limits }); },
   };

@@ -464,12 +464,12 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
       }
       try {
         if (toggle !== null && toggle.kind === "session") pi.appendEntry(SESSION_SETTING_TYPE, sessionEnabledData(ctx.sessionManager.getSessionId(), toggle.enabled));
-        if (toggle !== null && toggle.kind === "default") preferences.writeOverrides({ ...preferences.readOverrides(), enabled: toggle.enabled });
+        if (toggle !== null && toggle.kind === "default") preferences.updateOverrides(before => ({ ...before, enabled: toggle.enabled }));
         if (thresholdAction || defaultThresholdAction) {
           const values = words.slice(defaultThresholdAction ? 2 : 1);
           if (!values.every((word) => /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(word))) throw new Error("Thresholds must be numeric percentages: 0 <= LOW < HIGH <= 100");
           const thresholds = validateThresholds({ highWatermark: Number(values[0]) / 100, lowWatermark: Number(values[1]) / 100 });
-          if (defaultThresholdAction) preferences.writeOverrides({ ...preferences.readOverrides(), thresholds });
+          if (defaultThresholdAction) preferences.updateOverrides(before => ({ ...before, thresholds }));
           else pi.appendEntry(SESSION_THRESHOLDS_TYPE, { version: 1, sessionId: ctx.sessionManager.getSessionId(), thresholds });
         }
         if (inheritThresholdAction) pi.appendEntry(SESSION_THRESHOLDS_TYPE, { version: 1, sessionId: ctx.sessionManager.getSessionId(), thresholds: null });

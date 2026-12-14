@@ -1,4 +1,4 @@
-import { readJsonPreferences, writeJsonPreferences } from "@ponygirls/pi-settings";
+import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
 import { DEFAULT_POLICY } from "./archive.ts";
 
 export interface ArchiveThresholds {
@@ -50,7 +50,7 @@ export interface PreferenceStore {
   read(): ArchiveDefaults;
   write(defaults: ArchiveDefaults): void;
   readOverrides(): ArchiveOverrides;
-  writeOverrides(overrides: ArchiveOverrides): void;
+  updateOverrides(change: (current: ArchiveOverrides) => ArchiveOverrides): void;
 }
 
 export class FilePreferenceStore implements PreferenceStore {
@@ -84,6 +84,10 @@ export class FilePreferenceStore implements PreferenceStore {
     writeJsonPreferences(this.path, { version: 2, ...validated });
   }
 
+  updateOverrides(change: (current: ArchiveOverrides) => ArchiveOverrides): void {
+    withFileLock(this.path, () => this.writeOverrides(change(this.readOverrides())));
+  }
+
   writeOverrides(overrides: ArchiveOverrides): void {
     writeJsonPreferences(this.path, { version: 3, ...validateOverrides(overrides) });
   }
@@ -92,7 +96,7 @@ export class FilePreferenceStore implements PreferenceStore {
 export interface ArchiveProjectStore {
   readonly path: string;
   read(): ArchiveOverrides;
-  write(value: ArchiveOverrides): void;
+  updateOverrides(change: (current: ArchiveOverrides) => ArchiveOverrides): void;
 }
 
 export class FileArchiveProjectStore implements ArchiveProjectStore {
@@ -104,6 +108,9 @@ export class FileArchiveProjectStore implements ArchiveProjectStore {
       const { version: _version, ...overrides } = value;
       return validateOverrides(overrides);
     }, "context archive project settings");
+  }
+  updateOverrides(change: (current: ArchiveOverrides) => ArchiveOverrides): void {
+    withFileLock(this.path, () => this.write(change(this.read())));
   }
   write(value: ArchiveOverrides): void { writeJsonPreferences(this.path, { version: 1, ...validateOverrides(value) }); }
 }

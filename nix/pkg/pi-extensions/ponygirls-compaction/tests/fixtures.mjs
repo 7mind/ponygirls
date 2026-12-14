@@ -84,6 +84,7 @@ export function longBranch() {
 export class MemoryOverrides {
   constructor(path) { this.path = path; this.value = {}; this.failure = null; }
   read() { if (this.failure !== null) throw new Error(`Invalid compaction settings in ${this.path}: ${this.failure}`); return structuredClone(this.value); }
+  update(change) { this.write(change(this.read())); }
   write(value) { if (this.failure !== null) throw new Error(this.failure); this.value = decodeOverrides(value, "compaction settings"); }
 }
 export class MemoryDefaults {

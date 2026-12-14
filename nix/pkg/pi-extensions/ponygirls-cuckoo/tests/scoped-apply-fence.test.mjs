@@ -12,8 +12,9 @@ for (const change of ['abort', 'session', 'trust']) test(`final owner read canno
     else if (change === 'session') sessionId = 'replacement';
     else trusted = false;
   };
-  const global = { path: 'global-target', read() { if (++globalReads === 2 && change !== 'trust') targetChange(); return {}; }, write() { writes++; } };
-  const project = { path: 'project-target', read() { if (++projectReads === 2 && change === 'trust') targetChange(); return {}; }, write() { writes++; } };
+  function update(merge) { merge(this.read()); writes++; }
+  const global = { path: 'global-target', read() { if (++globalReads === 2 && change !== 'trust') targetChange(); return {}; }, update };
+  const project = { path: 'project-target', read() { if (++projectReads === 2 && change === 'trust') targetChange(); return {}; }, update };
   const ctx = { cwd: '/synthetic', isProjectTrusted: () => trusted,
     sessionManager: { getSessionId: () => sessionId, getEntries: () => manager.getEntries() } };
   const settings = new CuckooPreferences({ appendEntry() { writes++; } }, global, () => project);

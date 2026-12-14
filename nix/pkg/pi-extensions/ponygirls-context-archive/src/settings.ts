@@ -40,10 +40,13 @@ export class ArchiveSettings {
     };
     current(); if (checked.length === 0) return;
     if (scope === 'session') { this.pi.appendEntry(SESSION_PREFERENCES_TYPE, { version: 1, sessionId, changes: checked }); return; }
-    if (scope === 'global') { const next = applyArchiveChanges(this.global.readOverrides(), checked); current(); this.global.writeOverrides(next); return; }
-    if (scope !== 'project') throw new Error('Unknown settings scope');
-    const store = this.projects(join(cwd, CONFIG_DIR_NAME, 'context-archive.json'));
-    const next = applyArchiveChanges(store.read(), checked); current(); store.write(next);
+    if (scope !== 'global' && scope !== 'project') throw new Error('Unknown settings scope');
+    const store = scope === 'global' ? this.global : this.projects(join(cwd, CONFIG_DIR_NAME, 'context-archive.json'));
+    store.updateOverrides(before => {
+      const next = applyArchiveChanges(before, checked);
+      current();
+      return next;
+    });
   }
 }
 

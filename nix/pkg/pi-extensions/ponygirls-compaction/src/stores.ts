@@ -4,7 +4,7 @@
  * throws with the place it was read from; nothing is repaired or skipped.
  */
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { readJsonPreferences, writeJsonPreferences } from "@ponygirls/pi-settings";
+import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
 import { COMPACTION_DEFAULTS_FILENAME, decodeCompactionDefaults } from "../../compaction-defaults.ts";
 import { COMPACTION_KEYS, decodeKeepRecentTokens, decodeOverrides, decodeSummaryThinking, decodeSummaryTokens, decodeUserCompactAt,
   type CompactionKey, type CompactionOverrides, type SummaryThinking, type UserCompactAt } from "./values.ts";
@@ -86,7 +86,7 @@ export function sessionOverrides(entries: readonly SessionEntry[], sessionId: st
 export interface OverrideStore {
   readonly path: string;
   read(): CompactionOverrides;
-  write(value: CompactionOverrides): void;
+  update(change: (current: CompactionOverrides) => CompactionOverrides): void;
 }
 
 export class FileOverrideStore implements OverrideStore {
@@ -101,6 +101,10 @@ export class FileOverrideStore implements OverrideStore {
       const { version: _version, ...fields } = value;
       return decodeOverrides(fields, this.description);
     }, this.description);
+  }
+
+  update(change: (current: CompactionOverrides) => CompactionOverrides): void {
+    withFileLock(this.path, () => this.write(change(this.read())));
   }
 
   write(value: CompactionOverrides): void {

@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { JournalTail, readJsonPreferences, writeJsonPreferences, type JournalSource } from '@ponygirls/pi-settings';
+import { JournalTail, readJsonPreferences, withFileLock, writeJsonPreferences, type JournalSource } from '@ponygirls/pi-settings';
 import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import { DEFAULT_POLICY, validatePolicy, type GrowthPolicy } from './policy.ts';
 import { DEFAULT_FEATURES, FEATURES, featureId, type FeatureId, type FeatureSwitches } from './features.ts';
@@ -19,7 +19,11 @@ export interface EffectivePreferences extends Preferences {
   featureSources: Readonly<Record<FeatureId, PreferenceSource>>;
 }
 export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({ enabled: true, showJson: false, policy: DEFAULT_POLICY, features: DEFAULT_FEATURES });
-export interface PreferenceStore { readonly path: string; read(): PreferenceOverrides; write(value: PreferenceOverrides): void }
+export interface PreferenceStore {
+  readonly path: string;
+  read(): PreferenceOverrides;
+  update(change: (current: PreferenceOverrides) => PreferenceOverrides): void;
+}
 export type PreferenceChange =
   | { readonly field: 'enabled' | 'showJson'; readonly value: boolean | null }
   | { readonly field: 'policy'; readonly value: GrowthPolicy | null }
@@ -86,6 +90,9 @@ export class FilePreferenceStore implements PreferenceStore {
   constructor(path: string) { this.path = path; }
   read(): PreferenceOverrides { return readJsonPreferences(this.path, () => ({}), validateFile, 'Cuckoo preferences'); }
   write(value: PreferenceOverrides): void { writeJsonPreferences(this.path, { version: 3, ...validateOverrides(value) }); }
+  update(change: (current: PreferenceOverrides) => PreferenceOverrides): void {
+    withFileLock(this.path, () => this.write(change(this.read())));
+  }
 }
 
 export function changeKey(change: PreferenceChange): string { return change.field === 'feature' ? `feature:${change.id}` : change.field; }
@@ -279,16 +286,14 @@ export class CuckooPreferences {
     if (scope === 'session') {
       current();
       this.pi.appendEntry(PREFERENCES_TYPE, { version: 1, sessionId, changes: checked });
-    } else if (scope === 'global') {
-      const next = applyPreferenceChanges(this.global.read(), checked);
+    } else if (scope === 'global' || scope === 'project') {
       current();
-      this.global.write(next);
-    } else if (scope === 'project') {
-      if (!ctx.isProjectTrusted()) throw new Error('Project settings require a trusted project');
-      const store = this.projectStore(join(cwd, CONFIG_DIR_NAME, 'cuckoo.json'));
-      const next = applyPreferenceChanges(store.read(), checked);
-      current();
-      store.write(next);
+      const store = scope === 'global' ? this.global : this.projectStore(join(cwd, CONFIG_DIR_NAME, 'cuckoo.json'));
+      store.update(before => {
+        const next = applyPreferenceChanges(before, checked);
+        current();
+        return next;
+      });
     } else throw new Error('Invalid Cuckoo preference scope');
   }
 }

@@ -2,6 +2,7 @@
 , buildNpmPackage
 , pi-coding-agent
 , ponygirls-pi-ui
+, ponygirls-pi-settings
 }:
 
 let
@@ -27,6 +28,7 @@ buildNpmPackage {
     done
     ln -s ${sdk}/node_modules/typebox node_modules/typebox
     ln -s ${ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+    ln -s ${ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
     export HOME=$TMPDIR/search-test-home
     mkdir -p "$HOME"
   '';
@@ -44,6 +46,7 @@ buildNpmPackage {
     cp -r extensions backends package.json CREDITS.md node_modules $out/
     mkdir -p $out/node_modules/@ponygirls
     ln -s ${ponygirls-pi-ui} $out/node_modules/@ponygirls/pi-ui
+    ln -s ${ponygirls-pi-settings} $out/node_modules/@ponygirls/pi-settings
     runHook postInstall
   '';
 

@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import { CONFIG_DIR_NAME, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   SCOPED_SETTINGS_SCOPES, ScopedSettingsController, readJsonPreferences, resolveScopedSetting,
-  sessionSetting, writeJsonPreferences, type ScopedSettingChange, type ScopedSettingFields,
+  sessionSetting, withFileLock, writeJsonPreferences, type ScopedSettingChange, type ScopedSettingFields,
   type ScopedSettingsScope, type ScopedSettingsSnapshot, type ScopedSettingsThrough,
 } from "@ponygirls/pi-settings";
 import { err } from "./errors.ts";
@@ -32,6 +32,7 @@ interface SessionLimitDocument extends LimitDocument {
 }
 
 export interface CapacityPreferenceFiles {
+  locked<T>(path: string, scope: FileScope, work: () => T): T;
   read(path: string, scope: FileScope): Overrides;
   write(path: string, scope: FileScope, limits: Overrides): void;
 }
@@ -61,6 +62,10 @@ function checkPreferencePath(path: string, scope: FileScope): void {
 }
 
 export const capacityPreferenceFiles: CapacityPreferenceFiles = {
+  locked(path, scope, work) {
+    checkPreferencePath(path, scope);
+    return withFileLock(path, work);
+  },
   read(path, scope) {
     checkPreferencePath(path, scope);
     return readJsonPreferences(path, () => ({}), decode, "subagent limit preferences");
@@ -103,6 +108,18 @@ export class CapacityPreferences {
 
   save(ctx: Context, managed: Overrides, scope: ScopedSettingsScope, changes: readonly Change[], signal: AbortSignal): SchedulerLimits {
     signal.throwIfAborted();
+    const save = () => this.saveCurrent(ctx, managed, scope, changes, signal);
+    if (scope === "session") return save();
+    // A project tuple inherits global limits. Serialize validation with changes to
+    // either layer, always global first; profiles sharing a project also share its lock.
+    return this.files.locked(this.globalPath, "global", () => {
+      if (scope === "global") return save();
+      if (!ctx.isProjectTrusted()) throw err("POLICY_DENIED", "project settings require a trusted project");
+      return this.files.locked(resolve(ctx.cwd, CONFIG_DIR_NAME, PROJECT_PREFERENCE_FILE), "project", save);
+    });
+  }
+
+  private saveCurrent(ctx: Context, managed: Overrides, scope: ScopedSettingsScope, changes: readonly Change[], signal: AbortSignal): SchedulerLimits {
     const previous = this.snapshot(ctx, managed);
     if (scope === "project" && !previous.projectTrusted) throw err("POLICY_DENIED", "project settings require a trusted project");
     const limits = { ...previous[scope] };
