@@ -70,6 +70,7 @@ private[clickhouse] object ClickHouseHeldServingLegFixture {
     val (pieces, heads) = archive(a).units.readSnapshot((_, _, pieces, heads) => (enabledOf(pieces), enabledOf(heads)))
     assertEquals(pieces, wanted, "the enabled accounts of the pieces namespace are not the configured ones")
     assertEquals(heads, wanted, "the enabled accounts of the heads namespace are not the configured ones")
+    println(s"held serving deployment admits ${wanted.toVector.sorted.mkString(",")} in the pieces and the heads namespace")
   }
 
   // ---- the stored terminal row ----------------------------------------------------------------------------------------
@@ -165,7 +166,8 @@ private[clickhouse] object ClickHouseHeldServingLegFixture {
     val changed = differences(parsed(original.body), parsed(wanted.body))
     damage match {
       case HeldServingDamage.MissingReceipt(_) => assertEquals(changed, paths.get)
-      case HeldServingDamage.BorrowedReceipt(_) => assertEquals(changed.size, 1, s"a borrowed receipt differs in one leaf: $changed")
+      // One leaf of the stored receipt: the life's epoch or the head's metadata revision, as the plant says.
+      case HeldServingDamage.BorrowedReceipt(_) => assert(List(List("/receipt/0/0"), List("/receipt/1/2")).contains(changed), s"a borrowed receipt differs in one leaf: $changed")
       case _ => assertNotEquals(changed, Nil)
     }
     assertEquals((wanted.kind, wanted.key, wanted.columns), (original.kind, original.key, original.columns))
@@ -251,6 +253,7 @@ private[clickhouse] object ClickHouseHeldServingLegFixture {
         assertEquals(batches(f).sortBy(_.key), (all.filterNot(_.key == named.key) :+ moved).sortBy(_.key), "only the one batch is moved")
         assertEquals(physical(f, at), posting, "the posting is read again as it was")
         assertEquals(at.native.read(f).map(_.id), Some(chunk))
+        println(s"held serving attribution: batch ${named.key} (origin ${b.origin}) is stored again as ${moved.key} (origin $writer, a2=${moved.columns.a2}); posting row, vector stage ${named.columns.s2} and the other batches were read again and are unchanged")
     }
   }
 
