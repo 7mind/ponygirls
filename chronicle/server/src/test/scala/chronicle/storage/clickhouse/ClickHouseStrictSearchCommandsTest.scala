@@ -62,6 +62,12 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
     case Success(done) => fail(s"the command answered $done instead of refusing at $stage")
   }
 
+  /** The selected deployment of a fixture-created archive: the launcher's own declared start, on a database that has none,
+    * BEFORE the fixture's world is constructed over it. A ledgerless archive is never adopted to satisfy the fixture. */
+  private def initialized(f: ClickHouseFixture, config: Config): Unit =
+    file(settings(config), f.db.endpoint, None)(path => serve(path).use(_ => IO.unit).unsafeRunSync())
+  private def restoring(config: Config): Config = config.copy(embedding = config.embedding.copy(model = "restore deployment"))
+
   private def tableNames(f: ClickHouseFixture): Set[String] =
     f.db.rows("SELECT name FROM system.tables WHERE database = currentDatabase()").map(_.text("name")).toSet
   private def preference(w: World): Option[Row] = {
@@ -124,7 +130,10 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
         for ((name, arguments, code) <- judged) assertEquals(refusal(run(path, name, arguments*)._1, name).code, code, s"$name $arguments")
         assertEquals(proxy.calls, Nil, "an invalid argument reached the store")
         val valid = List("search-fill" -> List.empty[String], "search-fill" -> List("5"), "search-verify-held" -> List.empty[String])
-        for ((name, arguments) <- valid) assertEquals(refusal(run(path, name, arguments*)._1, "identity").code, "migration-required")
+        for ((name, arguments) <- valid) {
+          assertEquals(refusal(run(path, name, arguments*)._1, name).code, "migration-required")
+          assertEquals(tableNames(fixture), Set.empty[String], s"$name prepared a bare database")
+        }
         assertEquals(tableNames(fixture), Set.empty[String])
         prepare(config, fixture.db.endpoint)
         val prepared = tableNames(fixture)
@@ -138,6 +147,7 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
 
   test("search-fill reinstalls a head and pieces, repairs a detached projected head once, writes nothing on replay; verification agrees") {
     ClickHouseFixture { f =>
+      initialized(f, PiecesCarryFixture.config)
       val w = world(f)
       val (key, claim) = w.root(2)
       val id = key.session
@@ -174,6 +184,7 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
   test("an ordinary walk that is incomplete still lets the held walk run; the fill answers false until the open upload is gone") {
     ClickHouseFixture { f =>
       import UploadFixtures.*
+      initialized(f, PiecesCarryFixture.config)
       val w = world(f)
       val named = source()
       val base = header(3) ++ pi("m1", "s", "user", "base", 1)
@@ -197,6 +208,7 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
 
   test("held fill: an earlier-space publication installs with indexing off and consent unchanged; the held verifier is independent and not clean") {
     ClickHouseFixture { f =>
+      initialized(f, restoring(PiecesCarryFixture.config))
       val w = world(f)
       val (key, _) = w.root(2)
       val id = key.session
@@ -224,6 +236,7 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
 
   test("a recorded ordinary omission finishes the fill and leaves verification not clean; the replay writes nothing") {
     ClickHouseFixture { f =>
+      initialized(f, PiecesCarryFixture.config)
       val w = world(f)
       val (current, _) = w.root(2)
       assertEquals(w.fill(current), PiecesFill.Outcome.Installed)
@@ -245,6 +258,7 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
 
   test("stable damage ends the fill false and is reported by type and session only; the damage is left as it was") {
     ClickHouseFixture { f =>
+      initialized(f, PiecesCarryFixture.config)
       val w = world(f)
       val (good, _) = w.root(2)
       val orphan = new UUID(0L, 1L)
@@ -276,6 +290,7 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
   for (name <- List("search-fill", "search-verify-held")) {
     test(s"$name: a deployment that moved away and back after the launcher observed it is refused before any write") {
       ClickHouseFixture { f =>
+        initialized(f, PiecesCarryFixture.config)
         val w = world(f)
         val (key, _) = w.root(2)
         file(settings(w.config), f.db.endpoint, None) { path =>

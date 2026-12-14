@@ -58,7 +58,7 @@ final class ClickHouseStoreProcessTest extends ClickHouseAdmissionLoad {
         }.unsafeRunSync()
         assertEquals(fixture.db.rows("SELECT name FROM system.tables WHERE database = currentDatabase()").map(_.text("name")).toSet, tables)
         assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
-        refused(serve(path).use(_ => IO.unit), "identity")(domain(_, "config"))
+        refused(serve(path).use(_ => IO.unit), "identity")(domain(_, ClickHouseSelectedFailures.answer(ClickHouseDeclaredBootstrap.Reason.Unlaid).code))
       }}
     }
   }
@@ -73,7 +73,7 @@ final class ClickHouseStoreProcessTest extends ClickHouseAdmissionLoad {
           assertEquals(lines.map(_.split(' ').slice(2, 5).toList), List(List("stage=config", "code=config", "error=DomainError")))
         }
         assertEquals(proxy.calls, Nil)
-        refused(verify(path, _ => fail("unprepared verify reported")), "identity")(domain(_, "migration-required"))
+        refused(verify(path, _ => fail("unprepared verify reported")), "search-verify")(domain(_, "migration-required"))
         assertEquals(fixture.db.rows("SELECT name FROM system.tables WHERE database = currentDatabase()"), Vector.empty)
       }
     }}
