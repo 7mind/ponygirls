@@ -266,10 +266,10 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
       ClickHouseFixture.arriving(landed, result, munitTimeout); ClickHouseFixture.arriving(parked, result, munitTimeout)
       val at = slots(f)
       val answer = ClickHouseFixture.ended(result, munitTimeout)
-      assert(held.get, "the confirming read was held longer than the short unit lasts")
       assertEquals(answer, earlier.reopen().open(key.session))
       assertEquals(slots(f), at)
       assertEquals(confirming.getCount, 0L, "the checkpoint ended unknown and a read confirmed it")
+      assert(held.get, "the confirming read was held longer than the short unit lasts")
     } finally release.countDown()
   }
 

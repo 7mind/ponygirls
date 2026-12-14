@@ -323,10 +323,10 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       ClickHouseFixture.arriving(parked, result, munitTimeout)
       val at = slots(f)
       assertEquals(ClickHouseFixture.ended(result, munitTimeout), Installed)
-      assert(held.get.get, "the resolving read was held longer than the short unit lasts")
       installedOnce(w, key, seal)
       assertEquals(slots(f), at)
       assertEquals(resolving.get, 1, "the finish ended unknown and the lane's resolving read settled it")
+      assert(held.get.get, "the resolving read was held longer than the short unit lasts")
     } finally release.countDown()
   }
 
@@ -362,13 +362,13 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       ClickHouseFixture.arriving(landed, result, munitTimeout)
       ClickHouseFixture.arriving(parked, result, munitTimeout)
       assertEquals(ClickHouseFixture.ended(result, munitTimeout), Some(StorageFailureClass.OutcomeUnknown))
-      assert(held.get.get, "the resolving read was held longer than the short unit lasts")
       val mixed = w.seen(key)
       assert(mixed.history.last.receipt.exists { case Receipt.Installed(_) => true; case _ => false })
       assert(!mixed.point.life.live)
       assertEquals(mixed.point.head, None)
       assertEquals(refused.get.map(_.getClass.getEnclosingClass), Some(classOf[ClickHousePiecesFill]),
         "the store answered the resolving read, and the lane refused the receipt of the moved incarnation")
+      assert(held.get.get, "the resolving read was held longer than the short unit lasts")
     } finally release.countDown()
   }
 
