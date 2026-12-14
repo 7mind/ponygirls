@@ -193,8 +193,8 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
       planted(f)(_.put(Row(ClickHouseTransferRows.State, ClickHouseTransferRows.Archive, "", Columns.empty.copy(s1 = ClickHouseTransferRows.Serving)))) })(
       error => assertEquals(code(error), code(ClickHouseSelectedFailures.imported)))
     refusing("an ordinary archive without an adoption") { f =>
-      val catalog = IndexProfileCatalog.current(config)
-      ClickHouseStorage.withHeadWrites(f.engine(), config, catalog, global, f.limits, UnitSeam.none, None, () => ()).start(ArchiveDeclaration.of(config, catalog), _ => ())
+      val catalog = IndexProfileCatalog.current(valid)
+      ClickHouseStorage.withHeadWrites(f.engine(), valid, catalog, global, f.limits, UnitSeam.none, None, () => ()).start(ArchiveDeclaration.of(valid, catalog), _ => ())
     }(answers(Reason.Unadopted))
     refusing("a table of an established archive removed")(f => { archived(f, valid); f.db.command("DROP TABLE ch_values SYNC") })(answers(Reason.Incomplete))
     refusing("a counter of an established archive removed")(f => { archived(f, valid); planted(f)(_.delete(Epoch.name, IndexingKey)) })(answers(Reason.Counters))
