@@ -1,6 +1,7 @@
 package chronicle
 
 import cats.effect.IO
+import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.FreezeId
 import io.circe.{HCursor, Json, JsonObject, Decoder}
 import java.net.URI
@@ -21,8 +22,16 @@ private[chronicle] object TransferCommandConfig {
     case Mongo(endpoint: MongoEndpoint, waitFor: FiniteDuration)
     case ClickHouse(endpoint: Endpoint, waitFor: FiniteDuration)
   }
+  /** One endpoint's declared Files placement: a candidate directory and that endpoint's own complete pin. Neither is
+    * authority until `TransferCommandBindings.select` and the opened directory have checked them. */
+  final case class Declared(directory: Path, pin: RootBinding)
+  /** `Store` is the grammar without the two placement members; `Files` has both, each endpoint's own. */
+  enum Placements {
+    case Store
+    case Files(source: Declared, target: Declared)
+  }
   final class Spec private[TransferCommandConfig] (val invocation: Invocation, val source: ConfigFile,
-    val sourceArchive: UUID, val scratch: Path, val target: Target)
+    val sourceArchive: UUID, val scratch: Path, val target: Target, val placements: Placements = Placements.Store)
 
   private def invalid(member: String): Nothing = throw Invalid(member)
   private def at[A](member: String)(read: => A): A = try read catch {
@@ -71,6 +80,11 @@ private[chronicle] object TransferCommandConfig {
   private val EndpointMembers = Set("url", "database", "user", "passwordFile", "startWaitMs")
   private val Scratch = "transfer.scratchDirectory"
   private val Archive = "transfer.sourceArchive"
+  private val SourceKey = "sourcePlacement"
+  private val TargetKey = "targetPlacement"
+  private val SourcePlacement = s"transfer.$SourceKey"
+  private val TargetPlacement = s"transfer.$TargetKey"
+  private val PinMembers = Set("version", "archive", "nonce", "device", "inode")
 
   private def objectOf(json: Json, member: String, allowed: Set[String]): JsonObject = {
     val obj = json.asObject.getOrElse(invalid(member))
@@ -89,6 +103,34 @@ private[chronicle] object TransferCommandConfig {
   }
   private def waitFor(c: HCursor, section: String, default: FiniteDuration, bound: Long => Option[FiniteDuration]): FiniteDuration =
     optional[Long](c, section, "startWaitMs").fold(default)(ms => bound(ms).getOrElse(invalid(s"$section.startWaitMs")))
+
+  /** `{"files":{"directory":ABSOLUTE,"pin":{"version","archive","nonce","device","inode"}}}`: exactly these members,
+    * every one required. The pin is as complete as `RootBinding`; nothing is defaulted, derived from the other
+    * endpoint, or read from the directory. An unknown member is refused by the member's own name, never echoed. */
+  private def placement(json: Json, member: String): Declared = {
+    val files = Json.fromJsonObject(objectOf(json, member, Set("files"))).hcursor
+    val where = s"$member.files"
+    val declared = Json.fromJsonObject(objectOf(required[Json](files, member, "files"), where, Set("directory", "pin"))).hcursor
+    val directory = file(required[String](declared, where, "directory"), s"$where.directory")
+    val pinned = s"$where.pin"
+    val pin = Json.fromJsonObject(objectOf(required[Json](declared, where, "pin"), pinned, PinMembers)).hcursor
+    def number(key: String): Long = {
+      val n = required[Long](pin, pinned, key)
+      require(n >= 0L, s"$pinned.$key")
+      n
+    }
+    val version = required[Int](pin, pinned, "version")
+    Declared(directory, at(pinned)(RootBinding(version, uuid(required[String](pin, pinned, "archive"), s"$pinned.archive"),
+      uuid(required[String](pin, pinned, "nonce"), s"$pinned.nonce"), number("device"), number("inode"))))
+  }
+
+  /** The two endpoints' placements are given together or not at all: a missing mate is never defaulted. */
+  private def placements(transfer: JsonObject): Placements = (transfer(SourceKey), transfer(TargetKey)) match {
+    case (None, None) => Placements.Store
+    case (Some(source), Some(target)) => Placements.Files(placement(source, SourcePlacement), placement(target, TargetPlacement))
+    case (None, Some(_)) => invalid(SourcePlacement)
+    case (Some(_), None) => invalid(TargetPlacement)
+  }
 
   private def mongo(json: Json): Target = {
     val c = Json.fromJsonObject(objectOf(json, Mongo, EndpointMembers + "authSource")).hcursor
@@ -160,13 +202,14 @@ private[chronicle] object TransferCommandConfig {
       val section = root(name).getOrElse(invalid(name))
       name -> (if (name == Mongo) mongo(section) else clickhouse(section))
     }.toMap
-    val transfer = Json.fromJsonObject(objectOf(root("transfer").getOrElse(invalid("transfer")), "transfer",
-      Set("sourceArchive", "scratchDirectory"))).hcursor
+    val transferObject = objectOf(root("transfer").getOrElse(invalid("transfer")), "transfer",
+      Set("sourceArchive", "scratchDirectory", SourceKey, TargetKey))
+    val transfer = Json.fromJsonObject(transferObject).hcursor
     val archive = uuid(required[String](transfer, "transfer", "sourceArchive"), Archive)
     val scratch = file(required[String](transfer, "transfer", "scratchDirectory"), Scratch)
     val source = at("postgresql configuration") {
       ConfigFile.parse(Json.fromJsonObject(CommandMembers.foldLeft(root)((obj, name) => obj.remove(name))))
     }
-    new Spec(invocation, source, archive, scratch, endpoints(selected))
+    new Spec(invocation, source, archive, scratch, endpoints(selected), placements(transferObject))
   }
 }
