@@ -6,9 +6,12 @@ import ponygirls.retrieval.*
 import PiecesPreparationContract.{Backend,Fixture as PublicationFixture,Owner,claim,request,rows}
 import PiecesPreparationJournal.{Key,Detached,Reason,Receipt}
 
-private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends munit.FunSuite {
+private[chronicle] abstract class HeldOmissionContract(backend: Backend,damageFixture: HeldOmissionDamageFixture) extends munit.FunSuite {
+  import HeldOmissionDamage.*
+  import HeldOmissionReconcile.ReceiptProblem
+
   protected val config=PiecesCarryFixture.config
-  protected val next=config.copy(embedding=config.embedding.copy(revision="omission-space-b"))
+  protected lazy val next=config.copy(embedding=config.embedding.copy(revision="omission-space-b"))
   private val direction=List(3d,4d,0d)
   protected def lane(a: SessionArchive): HeldRestoreSwitch.Lane
   protected def reconciliation(a: SessionArchive): HeldOmissionReconcile.Lane
@@ -16,12 +19,13 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
   protected def holdWriter(a: SessionArchive,id: UUID)(work: => Unit): Unit
   protected def omitted(f: PublicationFixture,a: SessionArchive,c: Claim): Boolean
   protected def changePublishedCount(a: SessionArchive,id: UUID,generation: UUID,before: Int,after: Int): Unit
+  protected def deploy(f: PublicationFixture): SessionArchive=f.startTransitionProfile(next)._1
   protected def plant(work: (PublicationFixture,SessionArchive,Claim,HeldRestorePreparation.Outcome.Prepared) => Unit): Unit=backend.use(config,SpaceForm.Piece) { f =>
     f.verifyWrite((_,heads) => heads.setAdmissionEnabled(Owner,true))
     val source=request(1,None,0); val id=f.archive.ingest(Owner,source).sessionId; val older=claim(f,config)
     assert(f.withoutPreparation(f.archive.publishProblems(older,rows(older,1,direction))))
     f.archive.ingest(Owner,request(1,Some(source.source),1))
-    val a=f.startTransitionProfile(next)._1; val l=lane(a); val writer=new HeldRestoreWriter(l.preparation)
+    val a=deploy(f); val l=lane(a); val writer=new HeldRestoreWriter(l.preparation)
     var result=writer.open(id); var steps=0
     while(result.isInstanceOf[HeldRestorePreparation.Outcome.More] && steps<100) {
       result=writer.advance(result.asInstanceOf[HeldRestorePreparation.Outcome.More].cursor,8); steps+=1
@@ -51,35 +55,69 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     val last=Key(id,f.archive.session(Owner,id).view.generationId.get)
     f.readTransition((j,i,_,_) => assertEquals(j.latest(last).get.receipt,i.manifestHead(id.toString).map(h => Receipt.Installed(h.pin))))
   }}
-  for(fault <- List("missing receipt","birth","life","metadata","origin mapping","attempt authority")) test(s"$fault cannot authorize withdrawal of restored pieces") { plant { (f,a,c,h) =>
+  private def plantDamage(a: SessionArchive,l: HeldRestoreSwitch.Lane,original: HeldRestoreJournal.Row,
+    damage: HeldOmissionDamage,expected: HeldRestoreJournal.Row): () => Unit = {
+    assertNotEquals(expected,original)
+    val witness=damageFixture.witness(a,l,original,damage,expected)
+    damageFixture.plant(a,l,original,damage)
+    witness()
+    witness
+  }
+
+  private[chronicle] final def refusesWithdrawal(damageFor: HeldRestoreJournal.Receipt => HeldOmissionDamage): Unit = plant { (f,a,c,h) =>
     val id=c.sessionId; val l=lane(a); val receipt=new HeldRestoreSwitch(l).install(h)
-    l.preparation.unit(id,false) { scope =>
-      val r=scope.journal.current.get
-      val altered=fault match {
-        case "missing receipt" => h.row
-        case "birth" =>
-          val b=r.seal.binding; val changed=r.copy(seal=r.seal.copy(binding=b.copy(source=b.source.copy(firstRevision=UUID.randomUUID()))))
-          changed.copy(receipt=Some(changed.installed(receipt.life,receipt.head)))
-        case "life" => r.copy(receipt=Some(r.installed(receipt.life.copy(epoch=receipt.life.epoch+1),receipt.head)))
-        case "metadata" => r.copy(receipt=Some(r.installed(receipt.life,receipt.head.copy(metadataRevision=UUID.randomUUID().toString))))
-        case _ =>
-          val spec=r.seal.request
-          val other=if(fault=="attempt authority") spec.copy(target=spec.target.copy(authority=ManifestAuthority("other attempt",None)))
-            else spec.copy(held=spec.held.copy(pin=spec.held.pin.copy(id=UUID.randomUUID().toString)))
-          r.copy(seal=r.seal.copy(request=other),effective=other.copy(target=other.target.copy(replaces=r.effective.target.replaces)))
-      }
-      scope.journal.save(altered)
+    val t=receipt.token.stage
+    def recorded=l.read(id,None)(v => (v.index.manifestHead(id.toString),v.index.incarnation(id.toString),
+      v.index.stageStatus(t),v.journal.anchor(t.incarnation,t.version)))
+    val r=l.read(id,None)(_.journal.current.get)
+    assertEquals(r.receipt,Some(receipt))
+    val before=recorded
+    assertEquals(before._1,Some(receipt.head)); assertEquals(before._4,Some(t))
+    val pointer=f.archive.session(Owner,id).view; val job=f.transitionJob(c.jobId)
+    assertEquals(pointer.generationId,Some(receipt.binding.source.generation)); assertEquals(job.state,JobState.Running)
+    val damage=damageFor(receipt)
+    def requestChanged(spec: RestoreSpec) = r.copy(seal=r.seal.copy(request=spec),
+      effective=spec.copy(target=spec.target.copy(replaces=r.effective.target.replaces)))
+    val (expected,problem)=damage match {
+      case MissingReceipt =>
+        assertEquals(r.copy(receipt=None),h.row)
+        (h.row,ReceiptProblem.Missing)
+      case Birth(revision) =>
+        val b=r.seal.binding; val binding=b.copy(source=b.source.copy(firstRevision=revision))
+        val spec=damageFixture.birthRequest(r,binding,l.read(id,None)(_.source.checkpoint().get))
+        val changed=requestChanged(spec).copy(seal=r.seal.copy(binding=binding,request=spec))
+        assert(l.read(id,None)(_.sameSpaceIdentity(b)))
+        assert(!l.read(id,None)(_.sameSpaceIdentity(binding)))
+        (changed.copy(receipt=Some(changed.installed(receipt.life,receipt.head))),ReceiptProblem.Conflicting)
+      case Life(epoch) =>
+        (r.copy(receipt=Some(r.installed(receipt.life.copy(epoch=epoch),receipt.head))),ReceiptProblem.Conflicting)
+      case Metadata(revision) =>
+        (r.copy(receipt=Some(r.installed(receipt.life,receipt.head.copy(metadataRevision=revision)))),ReceiptProblem.Conflicting)
+      case OriginPin(newPin) =>
+        val spec=r.seal.request
+        (requestChanged(spec.copy(held=spec.held.copy(pin=spec.held.pin.copy(id=newPin)))),ReceiptProblem.Conflicting)
+      case AttemptAuthority(authority) =>
+        val spec=r.seal.request
+        (requestChanged(spec.copy(target=spec.target.copy(authority=authority))),ReceiptProblem.Conflicting)
     }
-    val before=l.read(id,None)(_.journal.current)
+    val witness=plantDamage(a,l,r,damage,expected)
+    assertEquals(recorded,before)
+    if (damage.isInstanceOf[Birth]) {
+      assert(l.read(id,None)(_.sameSpaceIdentity(receipt.binding)))
+      assert(!l.read(id,None)(_.sameSpaceIdentity(expected.seal.binding)))
+    }
     val error=intercept[StorageFailure](omitted(f,a,c)); assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
-    val refusal=error.origin.asInstanceOf[HeldOmissionReconcile.Refusal]
-    assertEquals(refusal.problem,if(fault=="missing receipt") HeldOmissionReconcile.ReceiptProblem.Missing else HeldOmissionReconcile.ReceiptProblem.Conflicting)
-    assertEquals(l.read(id,None)(v => (v.journal.current,v.index.manifestHead(id.toString))),(before,Some(receipt.head)))
-    assertEquals(f.archive.session(Owner,id).view.generationId,Some(receipt.binding.source.generation)); assertEquals(f.transitionJob(c.jobId).state,JobState.Running)
-  }}
+    assertEquals(error.origin.asInstanceOf[HeldOmissionReconcile.Refusal].problem,problem)
+    witness(); assertEquals(recorded,before)
+    assertEquals(f.archive.session(Owner,id).view,pointer); assertEquals(f.transitionJob(c.jobId),job)
+  }
+
+  test("missing receipt cannot authorize withdrawal of restored pieces") { refusesWithdrawal(_ => MissingReceipt) }
+  test("birth cannot authorize withdrawal of restored pieces") { refusesWithdrawal(_ => Birth(UUID.randomUUID())) }
+  test("life cannot authorize withdrawal of restored pieces") { refusesWithdrawal(r => Life(r.life.epoch+1)) }
+  test("metadata cannot authorize withdrawal of restored pieces") { refusesWithdrawal(_ => Metadata(UUID.randomUUID().toString)) }
   test("an intact installed receipt cannot detach a predecessor whose live publication count changed") { plant { (f,a,c,h) =>
     val id=c.sessionId; val l=lane(a); val receipt=new HeldRestoreSwitch(l).install(h)
-    println(s"RR load live-only omission refusal: ${java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage}")
     val binding=receipt.binding; val generation=binding.source.generation
     def recorded=l.read(id,None)(v => (v.journal.current.get,v.index.manifestHead(id.toString),
       v.index.incarnation(id.toString),v.index.stageStatus(receipt.token.stage)))
@@ -91,13 +129,18 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     val pointer=f.archive.session(Owner,id).view; val job=f.transitionJob(c.jobId)
     assertEquals(pointer.generationId,Some(generation)); assertEquals(job.state,JobState.Running)
 
-    changePublishedCount(a,id,generation,binding.count,binding.count+1)
+    def physicalCount=damageFixture.publishedCount(a,id,generation)
+    val changedCount=binding.count+1
+    assertEquals(physicalCount,binding.count)
+    changePublishedCount(a,id,generation,binding.count,changedCount)
+    assertEquals(physicalCount,changedCount)
     assertEquals(recorded,before)
     assert(!l.read(id,None)(_.sameSpaceIdentity(binding)))
     val error=intercept[StorageFailure](omitted(f,a,c))
     assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
     assertEquals(error.origin.asInstanceOf[HeldOmissionReconcile.Refusal].problem,HeldOmissionReconcile.ReceiptProblem.Conflicting)
     assertEquals(recorded,before)
+    assertEquals(physicalCount,changedCount)
     assertEquals(f.archive.session(Owner,id).view,pointer)
     assertEquals(f.transitionJob(c.jobId),job)
   }}
@@ -142,12 +185,27 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
     assertEquals(reached,1)
   }}
   test("a changed held receipt before fresh observation does not confirm the omission") { plant { (f,a,c,h) =>
-    val l=lane(a); new HeldRestoreSwitch(l).install(h); var reached=false
+    val id=c.sessionId; val l=lane(a); val installed=new HeldRestoreSwitch(l).install(h)
+    val row=l.read(id,None)(_.journal.current.get)
+    assertEquals(row.receipt,Some(installed)); assertEquals(row.copy(receipt=None),h.row)
     val original=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost ordinary switch reply"))
+    def committed = {
+      val view=f.archive.session(Owner,id).view; val key=Key(id,view.generationId.get)
+      assertNotEquals(key.candidate,installed.binding.source.generation)
+      val job=f.transitionJob(c.jobId); assertEquals(job.state,JobState.Complete)
+      val ordinary=f.readTransition((j,i,_,_) => (j.latest(key).get,i.manifestHead(id.toString)))
+      assertEquals(ordinary._2,None)
+      (view,job,ordinary._1)
+    }
+    var unchanged=Option.empty[() => Unit]
     val failure=intercept[StorageFailure](lose(f,a,c,true,original)(() => {
-      reached=true; l.preparation.unit(c.sessionId,false)(_.journal.save(h.row))
+      assert(unchanged.isEmpty)
+      val afterCommit=committed
+      val witness=plantDamage(a,l,row,MissingReceipt,h.row)
+      unchanged=Some(() => { witness(); assertEquals(committed,afterCommit) })
     }))
-    assert(reached); assertEquals(failure.failureClass,StorageFailureClass.OutcomeUnknown); assert(failure eq original)
+    assertEquals(failure.failureClass,StorageFailureClass.OutcomeUnknown); assert(failure eq original)
+    unchanged.get.apply()
     assertEquals(f.transitionJob(c.jobId).state,JobState.Complete)
   }}
   test("a writer still holding the source when the reply is lost keeps the original uncertainty") { plant { (f,a,c,h) =>
@@ -195,4 +253,12 @@ private[chronicle] abstract class HeldOmissionContract(backend: Backend) extends
       assertEquals(settle.settle(key),HeldOmissionReconcile.Outcome.ConflictingPoint); assertEquals(f.readTransition((j,_,_,_) => j.latest(key)),before)
     }
   }
+}
+
+/** These faults keep the proof inputs fixed and require separately stored mapping fields. */
+private[chronicle] trait SeparatelyStoredHeldOmissionMapping extends munit.FunSuite { self: HeldOmissionContract =>
+  import HeldOmissionDamage.*
+
+  test("origin mapping cannot authorize withdrawal of restored pieces") { refusesWithdrawal(_ => OriginPin(UUID.randomUUID().toString)) }
+  test("attempt authority cannot authorize withdrawal of restored pieces") { refusesWithdrawal(_ => AttemptAuthority(ManifestAuthority("other attempt",None))) }
 }
