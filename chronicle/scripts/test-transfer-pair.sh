@@ -19,8 +19,10 @@ case "$lane" in
     binary=CLICKHOUSE_BIN
     # The fixture's bound on its command, in place of its default of an hour (the owner's rule for a lane's guard:
     # about twice its largest measured whole-lane time). Measured on 13 December with 16 suites: about 40 minutes
-    # beside the PostgreSQL lane, 2,148 s of sbt on a quiet host. Set again when the lane's measured time changes.
-    bound=(--child-timeout-seconds=4800)
+    # beside the PostgreSQL lane, 2,148 s of sbt on a quiet host. On 14 December the Files control suite joined the
+    # lane: its one case completed in 1,365 to 1,553 s (host load 33 to 48), which makes the lane about 62 minutes.
+    # Set again when the lane's measured time changes.
+    bound=(--child-timeout-seconds=7500)
     ;;
   *) refuse 'expected mongodb or clickhouse' ;;
 esac

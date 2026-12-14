@@ -35,6 +35,10 @@
 # for a lane's guard is about twice its largest measured whole-lane time; this lane has not been measured yet). The
 # seed was chosen by trying seeds against those times; choose it again when the lane's suites change much, and set the
 # bound again from the lane's next measured time.
+# Chosen again on 14 December (evening): that morning's lane of 177 suites took about 80 minutes. The lane now holds
+# 335 suite classes (the contract legs are registered as several classes each); taking each class's largest completed
+# time, that is 50,543 s beside the serial suite. Filled by name alone the fullest side-by-side group would hold
+# 4,975 s; with the seed below it holds 4,287 s (mean 3,888 s): about 85 to 95 minutes for the lane. The bound stays.
 #
 # A server is one run of the fixture (nix/tests/with-owned-clickhouse.py): it starts the server, gives it to one command
 # and removes it when that command has ended, after it has stopped whatever the command left running. This script
@@ -104,7 +108,7 @@ if (( $# == 1 )) && [[ $1 == --docker ]]; then owner=(--docker); elif (( $# != 0
 if (( ${#owner[@]} == 0 )); then : "${CLICKHOUSE_BIN:?use the pinned shell (nix develop .#chronicle), or pass --docker}"; fi
 max_groups=14
 lane_seconds=13200
-group_seed=4575
+group_seed=1687
 if [[ -v CHRONICLE_CLICKHOUSE_TEST_GROUPS ]]; then
   groups=$CHRONICLE_CLICKHOUSE_TEST_GROUPS
 else
