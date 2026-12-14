@@ -351,7 +351,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       data(State,SourceSeal,seal,Columns.empty.copy(s1 = r.binding.hex))),config.units.bytes,None)
     fitsBlock(Vector(Row(State,Approved,r.binding.hex,Columns.empty)),config.units.bytes,None)
     fitsBlock(Vector(verifiedRow(NativeHead(r.target,Long.MaxValue,utf8(new UUID(0,0).toString)))),config.units.bytes,None)
-    fitsBlock(CompleteRows(r,CompleteAt(new UUID(0,0),None)),config.units.bytes,None)
+    fitsBlock(CompleteRows.sized(r),config.units.bytes,None)
     val transition = new UUID(0L,0L)
     fitsBlock(Vector(data(Negative,r.id.value.toString,DisabledAt(Cancelling(r.frozen,transition),Disabled(r.id,r.target,transition)))),config.units.bytes,None)
     val scratch = new ClickHouseTransferAuthority.Scratch(config.units,config.maxAnswerBytes,Vector.empty)
@@ -942,14 +942,16 @@ private[chronicle] object ClickHouseTransfer {
     extensions: Vector[ClickHouseTransferKindSeam]): IO[ClickHouseTransfer] =
     IO(new ClickHouseTransfer(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds, extensions)).flatTap(_.inspectReopen)
 
-  private object CompleteRows {
+  private[clickhouse] object CompleteRows {
     import ClickHouseTransferRows.{given, *}
     private val SizedId = new UUID(0L, 0L) // textual width of either real transition UUID
     def apply(r: Reservation, done: CompleteAt): Vector[Row] = Vector(data(CompleteEvent, Archive, done),
       state(r, serving = true), LayoutRow.row(ChronicleKinds.LayoutVersion))
+    /** The block of r's completion at the width of the real one: a Files placement brings a hand-off, a Store none. */
+    def sized(r: Reservation): Vector[Row] =
+      apply(r, CompleteAt(SizedId, r.placement match { case Placement.Store => None; case _: Placement.Files => Some(SizedId) }))
     def fits(r: Reservation, view: WriteView): Boolean = {
-      val root = r.placement match { case Placement.Store => None; case _: Placement.Files => Some(SizedId) }
-      val rows = apply(r, CompleteAt(SizedId, root))
+      val rows = sized(r)
       rows.size + 1 <= view.unitLimits.rows && rows.iterator.map(Measure.of).sum + Measure.HeaderBytes <= view.unitLimits.bytes &&
         rows.forall(RawFiles.maxControlLine(_) <= view.unitLimits.rowJson)
     }
