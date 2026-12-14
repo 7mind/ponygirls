@@ -12,10 +12,13 @@ import ponygirls.clickhouse.{Answer, ClickHouseClient, ClickHouseEngine, ClickHo
 
 private[clickhouse] object ClickHouseSuccessorRoot {
   /** Open before any serving preparation or upkeep. Matching rewrites of both the completion event and the serving
-    * reservation's commit metadata that are already stable before observation are not detected. */
+    * reservation's commit metadata that are already stable before observation are not detected.
+    * `indexingDefault` is the trusted default of the deployment's authority, as the transfer's command passed it: it
+    * is part of the run's identity and is never read from rows. */
   def resource(config: EngineConfig, declaration: ArchiveDeclaration, accountKey: Digest, adoption: Digest, policy: Digest,
-      bounds: Bounds, location: Location, selected: RootBinding): Resource[IO, ClickHouseFilePlacement] = for {
-    control <- ClickHouseTransfer.resource(config, declaration, Placement.Files(selected), accountKey, adoption, policy, bounds)
+      bounds: Bounds, indexingDefault: Boolean, location: Location, selected: RootBinding): Resource[IO, ClickHouseFilePlacement] = for {
+    control <- ClickHouseTransfer.resource(config, declaration, Placement.Files(selected), accountKey, adoption, policy, bounds,
+      indexingDefault)
     engine <- ClickHouseEngine.resource(config)
     wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(config.endpoint, config.connectTimeout, config.maxAnswerBytes)))
     client = new ClickHouseClient(wire, config.endpoint.database, config.statements, () => UUID.randomUUID().toString)

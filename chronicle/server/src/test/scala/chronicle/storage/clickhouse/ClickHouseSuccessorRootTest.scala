@@ -34,12 +34,12 @@ package clickhouse {
       val id = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
       val store = new FrozenMemory(id, authority ++ registry)
       def controlFor(placement: Placement): Resource[IO, StoreImport] =
-        ClickHouseTransfer.resource(cfg, deployment, placement, digest, digest, digest, batches)
+        ClickHouseTransfer.resource(cfg, deployment, placement, digest, digest, digest, batches, false)
       val control: Resource[IO, StoreImport] = controlFor(Placement.Store)
       def enter(dir: DiskByteFixture.Root, root: RootBinding): Resource[IO, ClickHouseFilePlacement] =
         enterVia(cfg, dir, root)
       def enterVia(endpoint: EngineConfig, dir: DiskByteFixture.Root, root: RootBinding): Resource[IO, ClickHouseFilePlacement] =
-        ClickHouseSuccessorRoot.resource(endpoint, deployment, digest, digest, digest, batches, dir.location, root)
+        ClickHouseSuccessorRoot.resource(endpoint, deployment, digest, digest, digest, batches, false, dir.location, root)
 
       def standing: TargetStanding = run(control.use(_.standing(None)))
       def initial(t: StoreImport): Unit = { run(t.reserve(store.admit(t))); () }
