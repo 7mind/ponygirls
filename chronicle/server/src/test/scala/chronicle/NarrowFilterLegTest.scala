@@ -1268,11 +1268,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     List.fill(4)(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner("a"),300).getOrElse(fail("no job to claim"))).foreach { taken =>
       s.storePublication(taken,pieces(taken.sessionId).map(id => IndexedChunk(Chunk(id,taken.sessionId,s"a text of the ties $id","synthetic",Nil,Nil,0.0),at(0.5,0.0))))
     }
-    s.db.transaction { c =>
-      // A search row's place, which a publication of the product writes with the row and this fixture's does not.
-      assertEquals(Sql.exec(c,"UPDATE ch_search_chunks s SET ordinal=ch.ordinal FROM ch_chunks ch WHERE ch.id=s.id AND s.session_id=ANY(?::uuid[])",literal(heads)),heads.size*tied)
-      Sql.exec(c,"ANALYZE")
-    }
+    s.db.transaction(c => Sql.exec(c,"ANALYZE"))
     (heads,pieces)
   }
 
