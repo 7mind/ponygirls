@@ -40,6 +40,12 @@ private[mongodb] final class MongoSearchUnits(storage: StorageUnits, accounts: M
   def readForVerify[A](work: (ReadUnit, SearchNative.Reading, RetrievalReads, RetrievalReads) => A): A =
     storage.reading(unit => readOn(unit)((native, _, pieces, heads) => work(unit, native, pieces, heads)))
 
+  /** The physical and ordinary pieces views use this exact same majority snapshot and namespace. */
+  private[mongodb] def readForHeldVerify[A](work: (ReadUnit, SearchNative.Reading, RetrievalReads, MongoHeldPhysicalEvidence.Native) => A): A =
+    readForVerify { (unit, native, pieces, _) =>
+      MongoHeldPhysicalEvidence.borrow(unit, indexes(0))(physical => work(unit, native, pieces, physical))
+    }
+
   private def readOn[A](unit: ReadUnit)(work: (SearchNative.Reading, AccountReading, RetrievalReads, RetrievalReads) => A): A =
     accounts.joinReading(unit) { account =>
       SearchUnitsViews.scoped { scope =>
