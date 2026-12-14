@@ -12,6 +12,7 @@ import java.nio.file.{Files, LinkOption, Path}
 import java.nio.file.attribute.{BasicFileAttributes, PosixFilePermissions}
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.concurrent.duration.*
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -69,8 +70,6 @@ private[transfer] object TransferCommandWorld {
     val stop = new AtomicBoolean(false)
     val opened = new AtomicInteger(0)
     val hooks = new Hooks
-    /** The measurement prints every invocation, its lines and its exit status as they are. */
-    @volatile var echo = false
     @volatile var pair: Option[Fixtures.Pair] = None
     @volatile var substitute: Option[UUID] = None
     def json: Json = settings(f.config, archive, scratch)
@@ -103,12 +102,10 @@ private[transfer] object TransferCommandWorld {
       val out, err = ListBuffer.empty[String]
       val started = System.nanoTime()
       val marks = ListBuffer.empty[(String, Long)]
-      if (echo) println(s"$$ chronicle-server migrate-store CONFIG.json $mode ${freeze.value}")
       val code = run(TransferCommand.execute(invocation(file.toString, mode, freeze), release, IO(stop.get()),
-        line => IO { out.synchronized(out += line); if (echo) println(s"  stdout: $line"); () },
-        line => IO { err.synchronized { err += line; marks += line.split(" phase=").lift(1).getOrElse("-") -> System.nanoTime() }; if (echo) println(s"  stderr: $line"); () }, checkScratch))
+        line => IO { out.synchronized(out += line); () },
+        line => IO { err.synchronized { err += line; marks += line.split(" phase=").lift(1).getOrElse("-") -> System.nanoTime() }; () }, checkScratch))
       val total = (System.nanoTime() - started) / 1e9
-      if (echo) println(f"  exit $code%s  (${total}%.1f s)")
       // Where an invocation's time went: the seconds from each reported phase to the next.
       if (total > 3) println(f"  command '$mode' took $total%.1f s: " + (marks.toList.zip(marks.toList.drop(1) :+ ("end" -> System.nanoTime()))
         .filter { case ((_, at), (_, next)) => next - at > 1000000000L }.map { case ((phase, at), (_, next)) => f"$phase ${(next - at) / 1e9}%.1f" }.mkString(", ")))
@@ -311,58 +308,87 @@ final class TransferCommandTest extends munit.FunSuite {
   }
 }
 
-/** The completed runs of the command, end to end, on an owned PostgreSQL archive: about 35 s each at a load of 30,
-  * which is why they are no JUnit cases (the default bound of a case is 30 s and no bound is set here). Run with
-  * `chronicleServer/Test/runMain chronicle.storage.transfer.TransferCommandMeasurement` under `pg-one.sh`; any wrong
-  * status, line or state ends it with an error, and every invocation, its lines and its exit status are printed. */
-object TransferCommandMeasurement {
+/** The completed runs of the command, end to end, on an owned PostgreSQL archive. A completed run takes about 35 s at
+  * a load of 30 (seal, preflight, sixty copy units, readback, re-seal at retirement), so these cases are a class of
+  * their own and the short cases keep munit's default bound. Where an invocation took longer than 3 s, the seconds
+  * from each phase to the next are printed. */
+final class TransferCommandCompletedRunTest extends munit.FunSuite {
   import TransferCommandWorld.*
 
-  private def said(ran: Ran, code: Refusal): Unit = need(ran.code == 1 && ran.refusal.contains(code.toString), s"expected exit 1 and $code, got ${ran.code}: ${ran.text}")
+  // PROVISIONAL (ruling G, 14 Dec): replaced by the coordinator at the merge from the measured times.
+  override val munitTimeout = 5.minutes
+
   private def timed[A](name: String)(body: => A): A = {
     val before = load; val started = System.nanoTime()
-    try body finally println(f"command PG measurement '$name' completed in ${(System.nanoTime() - started) / 1e9}%.1f s, load $before -> $load")
+    try body finally println(f"command PG completed-run case '$name' completed in ${(System.nanoTime() - started) / 1e9}%.1f s, load $before -> $load")
   }
+  private def refused(ran: Ran, code: Refusal): Unit = {
+    assertEquals(ran.code, 1)
+    assertEquals(ran.refusal, Some(code.toString))
+  }
+  private val Completed = "completed source=retired target=complete"
 
-  def main(args: Array[String]): Unit = {
-    // run, the reply of Complete lost, serving moves the head, resume recovers the original decision.
-    timed("lost complete") { inWorld { w =>
-      w.echo = true
-      w.hooks.afterComplete = () => throw TransferFailure(Refusal.Interrupted)
-      val lost = w.invoke("run")
-      need(lost.code == 1 && lost.out.isEmpty && lost.err.exists(_.contains("status=unknown")), s"the lost reply: ${lost.text}")
+  test("a run reaches Complete with one completed line and the sealed counts; the same decision is told again; a cancel after it is refused") {
+    timed("run") { inWorld { w =>
+      val done = w.invoke("run")
+      assertEquals(done.code, 0)
+      assertEquals(done.out.size, 1)
+      assert(done.out.head.contains(Completed))
+      assert(done.err.exists(_.contains("sealed records=")))
+      assert(done.err.forall(!_.contains("refused")))
       val SourceStanding.Retired(retirement) = w.sourceStanding: @unchecked
       val TargetStanding.Complete(decision) = w.targetStanding: @unchecked
-      need(decision.retirement == retirement, "the target's decision is the source's retirement")
+      assertEquals(decision.retirement, retirement)
+      assert(done.out.head.contains(decision.retirement.reservation.root.hex))
+      val again = w.invoke("resume")
+      assertEquals((again.code, again.out.size), (0, 1))
+      assert(again.out.head.contains(Completed) && again.out.head.contains(decision.retirement.reservation.root.hex))
+      refused(w.invoke("cancel"), Refusal.WrongRetirement)
+      refused(w.invoke("run"), Refusal.SourceChanged)
+      assertEquals(w.sourceStanding, SourceStanding.Retired(retirement): SourceStanding)
+      assert(names(w.scratch).subsetOf(Set("lock")))
+      assert(!(done.text + again.text).contains(PgFixtures.databasePassword) && !done.text.contains(w.scratch.toString))
+    } }
+  }
+
+  test("a lost Complete reply, then a serving write: resume recovers the original decision, not a comparison with live rows") {
+    timed("lost complete") { inWorld { w =>
+      w.hooks.afterComplete = () => throw TransferFailure(Refusal.Interrupted)
+      val lost = w.invoke("run")
+      assertEquals(lost.code, 1)
+      assert(lost.out.isEmpty && lost.err.exists(_.contains("status=unknown")))
+      val SourceStanding.Retired(retirement) = w.sourceStanding: @unchecked
+      val TargetStanding.Complete(decision) = w.targetStanding: @unchecked
+      assertEquals(decision.retirement, retirement)
       w.hooks.afterComplete = () => ()
       run(w.pair.get.ordinaryWrite)
       val again = w.invoke("resume")
-      need(again.code == 0 && again.out.size == 1 && again.out.head.contains(decision.retirement.reservation.root.hex), s"the recovery: ${again.text}")
-      need(w.targetStanding == TargetStanding.Complete(decision), "the original decision, not another")
-      need(w.invoke("resume").out == again.out, "the same decision is told again")
-      said(w.invoke("cancel"), Refusal.WrongRetirement)
-      said(w.invoke("run"), Refusal.SourceChanged)
-      need(names(w.scratch).subsetOf(Set("lock")), s"scratch: ${names(w.scratch)}")
-      need(!(again.text + lost.text).contains(PgFixtures.databasePassword) && !again.text.contains(w.scratch.toString), "no secret and no path")
+      assertEquals((again.code, again.out.size), (0, 1))
+      assert(again.out.head.contains(Completed) && again.out.head.contains(decision.retirement.reservation.root.hex))
+      assertEquals(w.targetStanding, TargetStanding.Complete(decision): TargetStanding)
+      assertEquals(w.invoke("resume").out, again.out)
+      refused(w.invoke("cancel"), Refusal.WrongRetirement)
+      refused(w.invoke("run"), Refusal.SourceChanged)
+      assert(names(w.scratch).subsetOf(Set("lock")))
+      assert(!(again.text + lost.text).contains(PgFixtures.databasePassword) && !again.text.contains(w.scratch.toString))
     } }
-    // run interrupted after the reservation; the exact resume continues it to the end.
+  }
+
+  test("a run interrupted after the reservation is continued by the exact resume to the reserved transfer's Complete") {
     timed("resume after reserve") { inWorld { w =>
-      w.echo = true
       w.hooks.afterReserve = () => w.stop.set(true)
-      need(w.invoke("run").code == 1, "interrupted after the reservation")
+      val first = w.invoke("run")
+      assertEquals(first.code, 1)
+      assert(first.out.isEmpty && first.err.exists(_.contains("status=unknown")))
       w.stop.set(false); w.hooks.afterReserve = () => ()
       val reserved = w.targetStanding.asInstanceOf[TargetStanding.Reserved]
       val done = w.invoke("resume")
-      need(done.code == 0 && done.out.size == 1, s"the exact resume: ${done.text}")
+      assertEquals((done.code, done.out.size), (0, 1))
+      assert(done.out.head.contains(Completed))
       val TargetStanding.Complete(c) = w.targetStanding: @unchecked
-      need(c.retirement.reservation == reserved.reservation, "the resumed transfer is the reserved one")
-      said(w.invoke("run"), Refusal.SourceChanged)
-    } }
-    // a plain run to the end, the lines of which are the operator's contract.
-    timed("run") { inWorld { w =>
-      w.echo = true
-      val done = w.invoke("run")
-      need(done.code == 0 && done.out.size == 1 && done.err.exists(_.contains("sealed records=")), s"the run: ${done.text}")
+      assertEquals(c.retirement.reservation, reserved.reservation)
+      assert(done.out.head.contains(c.retirement.reservation.root.hex))
+      refused(w.invoke("run"), Refusal.SourceChanged)
     } }
   }
 }

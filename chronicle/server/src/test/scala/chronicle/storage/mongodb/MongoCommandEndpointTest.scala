@@ -104,8 +104,8 @@ final class MongoCommandEndpointTest extends ServerSuite {
     try {
       java.nio.file.Files.writeString(key, "A" * 43)
       java.nio.file.Files.setPosixFilePermissions(key, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
-      val base = MongoTransferRegistryImportFixtures.config
-      val config = base.copy(accounts = Some(AccountsConfig(true, Some(key.toString), SignupConfig(true, false, AccountsConfig.defaultMaxUsers),
+      val base = Product.config()
+      val config = base.copy(users = base.users.take(1).map(_.copy(admin = true)), accounts = Some(AccountsConfig(true, Some(key.toString), SignupConfig(true, false, AccountsConfig.defaultMaxUsers),
         EnrollmentConfig(false, AccountsConfig.defaultEnrollmentTtlSeconds), None, Nil)))
       val adoption = AdoptedManifest(EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding), None), ManifestSource.Declared, Instant.EPOCH)
       val trusted = authority(config, adoption)
