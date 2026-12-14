@@ -104,7 +104,8 @@ final class ClickHouseArchiveCommonLegNativeTest extends ArchiveIndexCommonContr
   override val munitTimeout: Duration = ClickHouseAdapter.LegBound
   private val limitCase = "the shared control-row cap: the widest all-NUL field that ingest admits, the typed refusal one byte above it that stores nothing, and ordinary text of the full legal length for all five keys"
   private val twinCase = "twin of the budget case, ordinary text of the full legal length in the same seven fields: a source search charges a budget of its own and its caller's alike: the same search of the same state the same, one byte less nothing; its page is bounded whatever the caller, and an indexing switch during it fails it"
-  override def munitTests() = super.munitTests().filter(test => test.name == limitCase || test.name == twinCase)
+  private val lineageCase = "the published format of a table page's row is read from the stored generation: a root's and a lineage version's labels are current, a leftover or a missing label fails the projection"
+  override def munitTests() = super.munitTests().filter(test => Set(limitCase, twinCase, lineageCase)(test.name))
 
   private val ordinary = "x" * 8192
   private def stored(s: ContractStore): (Int, Int, Int) = {
@@ -135,6 +136,31 @@ final class ClickHouseArchiveCommonLegNativeTest extends ArchiveIndexCommonContr
     val keys: List[(String, (Metadata, String) => Metadata)] = List("title" -> ((m, v) => m.copy(title = v)), "project" -> ((m, v) => m.copy(project = Some(v))),
       "branch" -> ((m, v) => m.copy(gitBranch = Some(v))), "producer" -> ((m, v) => m.copy(producer = v)), "model" -> ((m, v) => m.copy(model = Some(v))))
     for (text <- List(ordinary, "\u20ac" * 2730); (key, put) <- keys) assertEquals(ingest(s, put(_, text)), None, key)
+  }}
+
+  test(lineageCase) { withStore { s =>
+    val id = publish(s, "a", source(List("a piece of a lineage")))
+    val generation = s.archive.session("a", id).view.generationId.get
+    val storage = s.epochs.asInstanceOf[ClickHouseStorage]
+    def stored: StoredGeneration = storage.reading(view =>
+      Users.rest(view, GenRow.kind, view.range(GenRow.kind.page()(None, Users.PageRows))).map(GenRow.value).find(_.id == generation).get)
+    // The label is planted on the generation's own row and read back from it; the scope row follows as the hook keeps it.
+    def label(format: String | Null): Unit = {
+      storage.writing { view =>
+        val owner = view.get(ChronicleKinds.Src.name, SrcRow.kind.key(stored.source)).map(SrcRow.value).get.owner
+        PublishedRows.relabel(view, owner, stored.copy(format = format))
+      }
+      assertEquals(stored.formatLabel, Option(format))
+    }
+    def page = browse(s, "a", query("", ArchiveSort.Title, SortDirection.Asc, None, 10)).rows.map(row => row.head.id -> row.publishedFormat)
+    val delivered = List(id -> Some(PassageFormat.ContextAwareProblems))
+    assertEquals(page, delivered)
+    label(GenerationRows.lineageFormat)
+    assertEquals(page, delivered)
+    for (leftover <- List(PassageFormat.LegacyAnnotations.toString, null)) {
+      label(leftover)
+      assertEquals(intercept[DomainError](page).code, "projection", s"$leftover")
+    }
   }}
 
   // The neutral case of the same name, with the one difference that its heavy sessions hold ordinary text: so many of them

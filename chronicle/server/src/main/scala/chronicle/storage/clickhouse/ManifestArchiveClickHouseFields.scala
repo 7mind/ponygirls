@@ -298,11 +298,11 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     }.toMap
     if (got.keySet != picked.toSet) projection()
     // The published format is the stored generation's own, read for the generations of this page in one statement: a leftover
-    // label that is not the current one fails the projection (the scope row's flag says it too, but is not what is read).
+    // label that is none of the current ones (a root's and a lineage version's) fails the projection.
     val generations = got.values.flatMap(row => row.publishedView.flatMap(_.generationId).map(GenRow.key(row.head.id, _))).toVector.distinct
     if (generations.nonEmpty) {
-      val current = SnapshotQuery("SELECT count() AS n, countIf(JSONExtractString(body, 'format') = {field_format:String}) AS current FROM field_generations",
-        List(SnapshotTable.under("field_generations", Gen.name, generations.toList)), List("field_format" -> Parameter.Text(PassageFormat.ContextAwareProblems.toString)))
+      val current = SnapshotQuery(s"SELECT count() AS n, countIf(JSONExtractString(body, 'format') IN ${GenerationRows.formatsSql}) AS current FROM field_generations",
+        List(SnapshotTable.under("field_generations", Gen.name, generations.toList)), Nil)
       if (one(current)(r => (r.whole("n"), r.whole("current"))) != (generations.size.toLong, generations.size.toLong)) projection()
     }
     picked.map(got).toList
