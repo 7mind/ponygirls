@@ -10,7 +10,7 @@ import scala.concurrent.duration.FiniteDuration
 /** Native slot evidence. Directory cardinality is proved independently of staged rows: a second claim cannot
   * disappear merely because it names a stage without a row for this owner and source. */
 private[clickhouse] object ClickHouseManifestPayload {
-  import ChronicleKinds.{Batch, LSeg, Rev}
+  import ChronicleKinds.{Batch, LSeg, Pub, Rev}
   import ManifestSearch.mismatch
   private val Lane = GenerationRows.Kind.Piece
   private val ScanRows = 65536L
@@ -73,7 +73,8 @@ private[clickhouse] object ClickHouseManifestPayload {
   })
 
   final case class Slot(batch: StoredBatch, ordinal: Int, cost: Long, bytes: Long)
-  private val Covers = "(toInt64(a1[1]),toInt64(a1[2])) <= (0,{slot:Int64}) AND (toInt64(a1[3]),toInt64(a1[4])) > (0,{slot:Int64})"
+  // The optimizer can evaluate the predicate on rows of unrelated keys before alias filters.
+  private val Covers = "(toInt64OrNull(a1[1]),toInt64OrNull(a1[2])) <= (0,{slot:Int64}) AND (toInt64OrNull(a1[3]),toInt64OrNull(a1[4])) > (0,{slot:Int64})"
   private def origin(work: Work, gen: StoredGeneration, ordinal: Int): UUID = gen.version match {
     case None => gen.id
     case Some(version) =>
@@ -124,6 +125,32 @@ private[clickhouse] object ClickHouseManifestPayload {
       requireProof(cost > 0L)
       Slot(batch, ref.slot, cost, r.whole("bytes"))
     })
+  }
+  // Pub is the independent legacy-ranking directory (exact owner/session key). A covering run
+  // must name both physical stages. The returned ordinal comes from the proved native slot, not the hit.
+  def ties(work: Work, source: StoredSource, g: StoredGeneration, slots: Map[Int, Slot]): Map[Int, Option[Int]] = {
+    val key = PubRow.key(source.owner, source.id)
+    val asked = slots.keysIterator.mkString("[", ",", "]")
+    val q = SnapshotQuery(s"SELECT wanted, s1, s2, n2, a1[${PubRow.Lineage}] AS lineage, a1[${PubRow.Version}] AS version, " +
+      "length(a2) % 4 AS incomplete, arrayMap(i -> 4*i + 1, range(toUInt32(intDiv(length(a2),4)))) AS runs, " +
+      "arrayAll(i -> ifNull(toInt64OrNull(a2[i+2]) >= 0 AND toInt64OrNull(a2[i+2]) < toInt64OrNull(a2[i+3]),0), runs) AS valid, " +
+      "arrayFilter(i -> toInt64OrZero(a2[i+2]) <= wanted AND toInt64OrZero(a2[i+3]) > wanted, runs) AS covering, " +
+      "length(covering) AS claims, if(claims = 1, a2[covering[1]], '') AS stage, " +
+      s"if(claims = 1, a2[covering[1]+1], '') AS vectors FROM (SELECT *, arrayJoin(CAST($asked,'Array(Int64)')) AS wanted FROM rank_runs WHERE key={key:String})",
+      List(SnapshotTable("rank_runs", Pub.name, key)), List("key" -> Parameter.Text(key)))
+    val rows = work.read(q) { r =>
+      val slot = slots.getOrElse(r.whole("wanted").toInt, mismatch())
+      requireProof(r.text("s1") == g.id.toString && r.text("s2") == g.profile && r.whole("n2") == g.revision &&
+        r.text("lineage") == g.lineage.toString && g.version.forall(v => r.text("version") == v.toString) && r.whole("incomplete") == 0L && r.whole("valid") == 1L)
+      slot.ordinal -> (r.whole("claims") match {
+        case 1L if r.text("stage") == slot.batch.stage && r.text("vectors") == slot.batch.second => Some(slot.ordinal)
+        case 0L => None
+        case _ => mismatch()
+      })
+    }
+    val result = rows.toMap
+    requireProof(result.keySet == slots.keySet && result.size == rows.size)
+    result
   }
   def chunk(work: Work, source: StoredSource, slot: Slot): Chunk = one(work.body(pieceQuery(source, slot.batch, slot.ordinal, "value")) { r =>
     val value = decode(Wire.parse(r.text("value")))

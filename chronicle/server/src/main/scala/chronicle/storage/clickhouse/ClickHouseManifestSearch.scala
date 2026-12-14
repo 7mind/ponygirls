@@ -29,6 +29,7 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
     private val work = new ClickHouseManifestPayload.Work(view, bound)
     private lazy val standing = standingOn(view)
     private val journal = ClickHousePiecesJournal.read(view)
+    private lazy val restored = new ClickHouseRestoredPublicationRead(view, () => bound)
     private final case class Selected(source: StoredSource, gen: StoredGeneration, revision: ClickHouseManifestPayload.Revision)
     private val selected = scala.collection.mutable.Map.empty[Ref, Selected]
     private val slots = scala.collection.mutable.Map.empty[Ref, ClickHouseManifestPayload.Slot]
@@ -110,27 +111,35 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
         gen.pointer == pointer && slot >= 0 && slot < gen.pieces)
       val revision = ClickHouseManifestPayload.revision(work, session, gen.revision)
       val life = pieces.incarnation(session.toString)
-      val attempt = evidence(journal.latest(Key(session, gen.id))).getOrElse(mismatch())
-      val binding = attempt.binding
-      val indexed = binding.indexed.getOrElse(mismatch())
-      val pin = head.pin
-      val token = StageToken(SessionProjection.piecesNamespace, session.toString, life, pin.version, pin.id)
-      val expected = StageProgress(gen.pieces, indexed.digest)
-      val publication = binding.origin match {
-        case Origin.Claimed(job, run, _, _) => gen.publishingJob.contains(job) && gen.publishingRun.contains(run) && gen.parent.forall(binding.pointer.contains)
-        case Origin.PublishedFill => binding.pointer.contains(gen.id)
-      }
-      requireProof(life.live && life.epoch >= 0 && indexed.incarnation == life && indexed.form == ManifestVectorForm.Float32 &&
-        attempt.key == Key(session, gen.id) && attempt.state == State.Sealed && attempt.reason.isEmpty && publication &&
-        binding.owner == source.owner && binding.count == gen.pieces &&
-        binding.revision == gen.revision && revision.binding == binding.revisionBinding.toString && binding.profile == gen.profile &&
-        attempt.receipt.contains(Receipt.Installed(pin)) && attempt.version.contains(pin.version) && attempt.stage.contains(token) &&
-        attempt.description.contains(DescriptionToken(token.namespace, token.source, life, attempt.request)) &&
-        attempt.pairs == indexed.pairCount && attempt.appended == expected && attempt.checked == gen.pieces)
-      val status = pieces.stageStatus(token)
-      requireProof(status.installed.contains(pin) && status.verification.contains(SealProgress(gen.pieces, true)) && status.appended == expected)
-      ClickHouseManifestPayload.lineage(view, gen)
       val ref = Ref(session, ContentView(gen.revision, Some(gen.id)), chunk, slot, score)
+      val key = Key(session, gen.id)
+      ClickHouseRestoredPublicationRead.ordinary(key, evidence(journal.latest(key)), life, head) match {
+        case Some(attempt) =>
+          val binding = attempt.binding
+          val indexed = binding.indexed.getOrElse(mismatch())
+          val pin = head.pin
+          val token = StageToken(SessionProjection.piecesNamespace, session.toString, life, pin.version, pin.id)
+          val expected = StageProgress(gen.pieces, indexed.digest)
+          val publication = binding.origin match {
+            case Origin.Claimed(job, run, _, _) => gen.publishingJob.contains(job) && gen.publishingRun.contains(run) && gen.parent.forall(binding.pointer.contains)
+            case Origin.PublishedFill => binding.pointer.contains(gen.id)
+          }
+          requireProof(life.live && life.epoch >= 0 && indexed.incarnation == life && indexed.form == ManifestVectorForm.Float32 &&
+            attempt.key == Key(session, gen.id) && attempt.state == State.Sealed && attempt.reason.isEmpty && publication &&
+            binding.owner == source.owner && binding.count == gen.pieces &&
+            binding.revision == gen.revision && revision.binding == binding.revisionBinding.toString && binding.profile == gen.profile &&
+            attempt.receipt.contains(Receipt.Installed(pin)) && attempt.version.contains(pin.version) && attempt.stage.contains(token) &&
+            attempt.description.contains(DescriptionToken(token.namespace, token.source, life, attempt.request)) &&
+            attempt.pairs == indexed.pairCount && attempt.appended == expected && attempt.checked == gen.pieces)
+          val status = pieces.stageStatus(token)
+          requireProof(status.installed.contains(pin) && status.verification.contains(SealProgress(gen.pieces, true)) && status.appended == expected)
+          ClickHouseManifestPayload.lineage(view, gen)
+        case None =>
+          val receipt = restored.authenticate(source, gen, life, head,
+            n => if (n == gen.revision) revision else ClickHouseManifestPayload.revision(work, session, n))
+          // Bind the physical locator before the neutral reader admits any hit references or payload.
+          slots(ref) = restored.slot(work, source, gen, ref, receipt)
+      }
       selected(ref) = Selected(source, gen, revision)
       ref
     }
@@ -140,7 +149,7 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
       budget.admit(Reads.viewCharge(at.source, allowed = true))
       Check(!evidence(CohortRetirement.retired(view, at.gen)), "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
       Check(at.gen.current, "unavailable", "indexed content view is not in the current passage format")
-      slots(ref) = ClickHouseManifestPayload.slot(view, work, at.source, at.gen, ref)
+      val _ = slots.getOrElseUpdate(ref, ClickHouseManifestPayload.slot(view, work, at.source, at.gen, ref))
     }
 
     def payloadBytes(reader: String, refs: List[Ref]): Long = ReadSources.sum(refs.map { ref =>
