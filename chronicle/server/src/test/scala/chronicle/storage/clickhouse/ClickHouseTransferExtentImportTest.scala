@@ -35,11 +35,11 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
   private def hash(b: Bytes): Digest = Digest.hash(b)
   private def ref(b: Bytes): ValueRef = ValueRef(b.size.toLong, hash(b))
   private def run[A](body: IO[A]): A = body.unsafeRunSync()
-  private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+  private def hostLoad: String = scala.util.Try(Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')).getOrElse("unavailable")
   private def timed[A](name: String)(work: => A): A = {
     val start = System.nanoTime()
-    val before = load
-    try work finally println(s"fl4 $name: ${(System.nanoTime() - start) / 1000000} ms, load $before -> $load")
+    val before = hostLoad
+    try work finally println(s"fl4 $name: ${(System.nanoTime() - start) / 1000000} ms, load $before -> $hostLoad")
   }
   private def refusal(code: Refusal)(body: => Any): Unit = {
     val caught = intercept[TransferFailure](body)
