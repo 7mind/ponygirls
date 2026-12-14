@@ -3,6 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import chronicle.{ArchiveDeclaration, Config, EmbeddingLedger, EmbeddingSpaceDescriptor, IndexProfileCatalog, PostgresLifecycle, SessionProjection,
   TransferCommandBindings, UserConfig, Fixtures as ChronicleFixtures}
+import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
 import chronicle.storage.transfer.Fixtures as SourceFixture
@@ -104,6 +105,12 @@ private[clickhouse] object ClickHouseSelectedImportedFixture {
     val id: TargetId = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
     private val source = new Source(id)
     def reservation: Reservation = source.reservation
+    /** The same freeze as a reservation of a Files placement: a transferred directory, which is never started here. */
+    def filesReservation(root: RootBinding): Reservation = {
+      val placement = Placement.Files(root)
+      val frozen = source.frozen
+      Reservation(Frozen(frozen.request.copy(placement = placement), frozen.header.copy(placement = placement)), source.manifest.root)
+    }
 
     def importer: Resource[IO, StoreImport] = ClickHouseTransfer.resource(settings, trusted.declaration, Placement.Store,
       expected.accountKeyIdentity, expected.adoption, expected.policy, bounds, trusted.defaultIndexing.enabled)

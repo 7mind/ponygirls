@@ -189,9 +189,11 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
       case failure: TransferFailure => assertEquals(failure.code, Refusal.NotReady)
       case other => fail(s"expected the reservation's answer, got $other")
     }
-    refusing("a completed import")(f => { prepare(config, f.db.endpoint)
+    // A Serving flag alone is no completed import: its evidence is missing, which is damage (a real completed import is
+    // started by the selected launcher; ClickHouseSelectedImportedTest).
+    refusing("a Serving flag with none of a completion's evidence")(f => { prepare(config, f.db.endpoint)
       planted(f)(_.put(Row(ClickHouseTransferRows.State, ClickHouseTransferRows.Archive, "", Columns.empty.copy(s1 = ClickHouseTransferRows.Serving)))) })(
-      error => assertEquals(code(error), code(ClickHouseSelectedFailures.imported)))
+      error => assertEquals(code(error), ClickHouseSelectedFailures.importedAnswer(ClickHouseImportedStoreStart.Reason.Evidence).code))
     refusing("an ordinary archive without an adoption") { f =>
       val catalog = IndexProfileCatalog.current(valid)
       ClickHouseStorage.withHeadWrites(f.engine(), valid, catalog, global, f.limits, UnitSeam.none, None, () => ()).start(ArchiveDeclaration.of(valid, catalog), _ => ())
