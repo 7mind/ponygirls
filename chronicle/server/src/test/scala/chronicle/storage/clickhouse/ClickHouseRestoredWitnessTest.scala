@@ -61,13 +61,26 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
   test("a carried slot proves the original posting and both native run stages without loading a Table body") {
     timed("carried locator and tie") { ClickHouseFixture { f =>
       val w = ClickHouseHeldInstallFixture.world(f)
+      // Build the ordinary control before the carried fixture queues its newer ingest.
+      val controlProject = "offpagecontrol"
+      val controlText = "dense finding 0 control"
+      val request = PublicationFixtures.request(List(PublicationFixtures.message("m0", 0, controlText)))
+      val control = w.claim(request.copy(metadata = request.metadata.copy(title = "aaa ordinary", project = Some(controlProject))))
+      val plain = new SyntheticRows(control, 1, 1, w.config.embedding.dimensions, text = controlText.length)
+      val rows = new ProblemRows {
+        export plain.{parent, passages}
+        def pieces(from: Int, stored: ProblemRows.Stored)(append: (Int, Vector[ProblemRows.Piece]) => Unit): Unit =
+          plain.pieces(from, stored)((step, ps) => append(step, ps.map(p => p.copy(chunk = p.chunk.copy(text = controlText)))))
+      }
+      assert(w.storage.publishProblems(control, rows))
+      assertEquals(w.fill(w.key(control.sessionId)), PiecesFill.Outcome.Installed)
       val shape = w.carried()
       val t = install(f, w, shape.child)
       t.indexing(true)
       val meter = new Meter(f.db.wire())
       val d = t.observed(meter)
       val needle = "\"dense finding 0\""
-      val q = card(s"mode:lexical $needle")
+      val q = card(s"mode:lexical ($needle AND NOT project:$controlProject)")
       val rootChunk = ProblemPassages.pieceId(shape.root.runId, 0L)
       val key = PubRow.key(Owner, t.id)
       def scope = t.earlier.storage.reading(v => v.get(ChronicleKinds.Pub.name, key).map(PubRow.value).get)
@@ -80,18 +93,7 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
       val through = meter.measure("Table at 263 carried pieces")(listed(d.archive, q, Owner))
       assertEquals(through.rows.map(_.matchedView), List(Some(t.view)))
       assertEquals(d.bodies.toVector, Vector.empty)
-      val controlText = "dense finding 0 control"
-      val request = PublicationFixtures.request(List(PublicationFixtures.message("m0", 0, controlText)))
-      val control = w.claim(request.copy(metadata = request.metadata.copy(title = "aaa ordinary")))
-      val plain = new SyntheticRows(control, 1, 1, w.config.embedding.dimensions, text = controlText.length)
-      val rows = new ProblemRows {
-        export plain.{parent, passages}
-        def pieces(from: Int, stored: ProblemRows.Stored)(append: (Int, Vector[ProblemRows.Piece]) => Unit): Unit =
-          plain.pieces(from, stored)((step, ps) => append(step, ps.map(p => p.copy(chunk = p.chunk.copy(text = controlText)))))
-      }
-      assert(w.storage.publishProblems(control, rows))
-      assertEquals(w.fill(w.key(control.sessionId)), PiecesFill.Outcome.Installed)
-      val first = q.copy(sort = ArchiveSort.Title, direction = SortDirection.Asc, limit = 1, preferRelevance = false)
+      val first = ArchiveQuery(s"mode:lexical $needle", ArchiveSort.Title, SortDirection.Asc, None, 1, false)
       val beforeDamage = listed(d.archive, first, Owner)
       assertEquals((beforeDamage.rows.map(_.head.id), beforeDamage.total), (List(control.sessionId), 2L))
       val changed = healthy.copy(runs = healthy.runs.map(r => if (r == run) r.copy(vectors = childRun.vectors) else r))
