@@ -143,17 +143,14 @@ private[mongodb] object MongoHeldOmissionContractFixture extends PiecesPreparati
     case OriginPin(_) | AttemptAuthority(_) => fail("the stored binding derives the origin pin and target authority")
   }
   def plant(archive: SessionArchive,lane: HeldRestoreSwitch.Lane,original: Row,damage: HeldOmissionDamage): Unit = {
-    val (path0,value0) = damage match {
+    val (path,value) = damage match {
       case MissingReceipt => "receipt" -> BsonNull.VALUE
       case Birth(revision) => "binding.birth" -> Doc.text(revision.toString)
       case Life(epoch) => "receipt.life.epoch" -> Doc.long(epoch)
       case Metadata(revision) => "receipt.head.description" -> Doc.text(revision)
       case OriginPin(_) | AttemptAuthority(_) => fail("the stored binding derives the origin pin and target authority")
     }
-    def fix(name: String) = sys.env.get("NM2_FIX").contains(name)
-    val (path,value) = if (fix("wrong") && damage.isInstanceOf[Life]) ("receipt.head.description" -> Doc.text("wrong")) else (path0,value0)
-    if (fix("delete")) world.driver.write { unit => assert(terminal.in(unit).delete(MongoHeldRestoreJournal.currentKey(original.cursor.session))) }
-    else if (!fix("noop")) world.driver.write { unit =>
+    world.driver.write { unit =>
       assert(terminal.in(unit).update(Filters.and(Filters.eq("_id",MongoHeldRestoreJournal.currentKey(original.cursor.session)),
         Filters.eq("attempt",original.cursor.attempt.toString)),Updates.set(path,value)))
     }
