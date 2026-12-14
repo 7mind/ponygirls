@@ -8,13 +8,11 @@ import org.bson.BsonDocument
 import ponygirls.mongodb.Doc
 import ponygirls.retrieval.ManifestVectorForm
 import ponygirls.retrieval.lexical.LexicalRule
-import scala.concurrent.duration.*
 
 /** The importer's generation mark, apart from a real import (`PostgresToMongoGenerationVectorFormTest`): what the staged
   * decision reads and answers, what the document that carries it proves and costs, and the readback of the generation
   * walk, which refuses a mark on a generation that its source does not point at. */
 final class MongoTransferGenerationVectorFormTest extends munit.FunSuite with MongoPublicationFixtures {
-  override val munitTimeout: Duration = 5.minutes
   private def timed[A](name: String)(run: => A): A = {
     val start = System.nanoTime()
     val load = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
@@ -104,9 +102,9 @@ final class MongoTransferGenerationVectorFormTest extends munit.FunSuite with Mo
     val reservation = Reservation(Frozen(FreezeRequest(FreezeId(header.freeze), target, Placement.Store), header), Digest.hash(Vector.empty))
     ExportWitness.Target(reservation, NativeHead(target, storage.reading(_.head), utf8("test-native-head")))
   }
-  private def walked(storage: MongoStorage): Vector[Record] = {
+  private def walked(storage: MongoStorage, retiredWithoutJob: Boolean = false): Vector[Record] = {
     val at = witness(storage)
-    storage.reading(new MongoTransferPublicationCore().page(_, at, Kind.Generation, None, Bounds.Production)).records
+    storage.reading(new MongoTransferPublicationCore(None, retiredWithoutJob).page(_, at, Kind.Generation, None, Bounds.Production)).records
   }
   private def raw(storage: MongoStorage, id: UUID): BsonDocument =
     storage.reading(unit => GenerationDocs.collection.in(unit).get(id.toString)).getOrElse(fail(s"no generation $id"))
@@ -147,6 +145,23 @@ final class MongoTransferGenerationVectorFormTest extends munit.FunSuite with Mo
       assertEquals(walked(storage).map(encode), clean.map(encode))
       // The publishing job: the job that the Job record names for the generation's revision and profile, and none without a run. A job
       // that differs, one that is absent where the record names it, and one that stands beside no run each prevent the readback.
+      // A retired generation (read back as the document holds it, the flag set by the plant) with no job where the Job record names one: the importer's
+      // readback refuses it; only the reader that asks for the exemption (the codec check of a native store) reads it.
+      val before = raw(storage, historical)
+      val retired = before.clone()
+      retired.put("retired", org.bson.BsonBoolean.TRUE); retired.put("job", org.bson.BsonNull.VALUE)
+      storage.writing(unit => GenerationDocs.collection.in(unit).put(retired))
+      assertEquals(raw(storage, historical), retired)
+      assertEquals(refused(), (Refusal.ManifestMismatch, Some(Kind.Generation)))
+      assertEquals(walked(storage, retiredWithoutJob = true).size, 2)
+      retired.put("job", Doc.text(UUID.randomUUID().toString))
+      storage.writing(unit => GenerationDocs.collection.in(unit).put(retired))
+      assertEquals(raw(storage, historical), retired)
+      assertEquals(refused(), (Refusal.ManifestMismatch, Some(Kind.Generation)))
+      assertEquals(try { walked(storage, retiredWithoutJob = true); None } catch { case e: TransferFailure => Some(e.code) }, Some(Refusal.ManifestMismatch))
+      storage.writing(unit => GenerationDocs.collection.in(unit).put(before))
+      assertEquals(raw(storage, historical), before)
+      assertEquals(walked(storage).map(encode), clean.map(encode))
       Vector(pointed, historical).foreach { id =>
         val before = raw(storage, id)
         assert(before.get("job").isString && before.get("run").isString, s"the native writer left no job or run on $id")

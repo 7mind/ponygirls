@@ -359,10 +359,11 @@ final class PostgresToMongoGenerationVectorFormTest extends ServerSuite {
         val manifest = w.observed.manifest.getOrElse(throw new AssertionError("the importer saw no sealed manifest"))
         val good = generations(mongo)
         def read(label: String): Unit = {
+          val planted = marks(mongo)
           val answer = try Right(run(importer.exporting(Bounds.Production)(view => ReadbackWitness.scan(manifest, view, Bounds.Production).void)))
             catch { case e: TransferFailure => Left((e.code, e.kind)) }
           val standing = run(importer.standing(Some(w.id)))
-          outcomes += Outcome(label, marks(mongo), answer, standing match {
+          outcomes += Outcome(label, planted, answer, standing match {
             case TargetStanding.Reserved(_, progress) => progress.phase == Phase.Ready && w.sourceNow().isInstanceOf[SourceStanding.Frozen]
             case _ => false
           })
