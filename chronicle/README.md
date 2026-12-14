@@ -1311,6 +1311,15 @@ indefinitely if safe post-Complete collection never runs. Journal/intent keys ar
 a constant-size log. At 256 records/page the three largest PostgreSQL streams alone imply about 289,000 pages and
 of the order of a million control commits. This is scale arithmetic, not promised downtime or space.
 
+**Default composition (search).** The ClickHouse importer's default is complete: it registers the composed Search
+family once with the command's trusted indexing default, and refuses a sealed staged generation as
+`UnrepresentableStaging` with its first range before any target is reserved. Nothing starts the imported store.
+Stated limit: the ordinary ClickHouse readers serve pieces in the `piece` form (Float32) only. A source embedding
+space left in PostgreSQL's default `text` form installs Float16 pieces; the importer restores them faithfully and the
+transfer completes, but every allowed search read on the imported store then refuses `projection` (other reads
+work). The completion rehearsal passes with the source space in the `piece` form. A hardening review of the
+importers must precede any production transfer.
+
 **Original owned-server measurements, not a production rehearsal.** A warmed serving handle committed 64 control blocks
 in 4.50 s (14.23/s, load 62.30). For native groups, each row below measures a whole importer page; versions and
 charged bytes total **all** control blocks of that step, including the preceding successful copy intent. SQL counts
