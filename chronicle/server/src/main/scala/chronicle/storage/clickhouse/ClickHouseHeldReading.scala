@@ -4,7 +4,7 @@ import chronicle.*
 import java.util.UUID
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Columns, KeyRange, Parameter, ReadView, Record, Row, SnapshotQuery, SnapshotTable}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseManifestLedger, ClickHouseManifestReverse, ClickHouseRetrieval, ManifestCollectionTables}
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseManifestRangeEvidence, ClickHouseManifestLedger, ClickHouseManifestReverse, ClickHouseRetrieval, ManifestCollectionTables}
 
 /** A verifier page is one repeatable, caller-scoped snapshot; it acquires no serving or writer fence. */
 private[clickhouse] object ClickHouseHeldReading {
@@ -73,6 +73,8 @@ private[clickhouse] object ClickHouseHeldReading {
           }
           work(new Reading {
             private val histories = scala.collection.mutable.Map.empty[PiecesPreparationJournal.Key, Vector[PiecesPreparationJournal.Attempt]]
+            // The installed stage of the publication being borrowed, read in this snapshot; absent outside its borrow.
+            private var installed = Option.empty[() => (StageToken, ManifestHead, Int)]
             def index: RetrievalReads = page(indexView)
             def sources(after: Option[UUID]): List[SearchFill.Source] = page(ClickHouseSearchVerifyRows.sources(view, after))
             def source(id: UUID): Option[SearchFill.Source] = page(ClickHouseSearchVerifyRows.source(view, id))
@@ -100,6 +102,22 @@ private[clickhouse] object ClickHouseHeldReading {
                 PiecesFill.Publication(owner, held.source.generation, held.source.revision, Some(held.source.revisionBinding),
                   held.profile.profile, true, target, ChronicleIndexing.Eligibility(pref.allowed, pref.epoch))
               }
+            }
+            /** One page of the installed stage's stored ranges, as the shared reader lists them. The caller's declared count
+              * is bound to the page's head here: the reader proves its head row's count is its stage's sealed progress
+              * (`checked`), which this snapshot's `stageStatus` reads from the same row. Only a successful empty page is
+              * an end; every refusal is typed and none becomes an empty page. */
+            override def ranges(pin: String, after: Option[HeldSearchVerify.StoredRange], limit: Int): Option[Vector[HeldSearchVerify.StoredRange]] = page {
+              val (token, head, _) = installed.getOrElse(throw new IllegalStateException("held ranges outside the borrow of their publication"))()
+              if (pin != token.id) throw RetrievalError("conflict", "manifest pin is not the installed pin of the borrowed publication")
+              val from = after.map(_.seek match {
+                case p: ClickHouseManifestRangeEvidence.RangePosition => p
+                case _ => throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+              })
+              val found = ClickHouseManifestRangeEvidence.ranges(view, assembly.bindings.head, token, from,
+                ClickHouseManifestRangeEvidence.PageRequest(limit.min(ClickHouseManifestRangeEvidence.MaxPageRows), ClickHouseManifestRangeEvidence.MaxPageBytes))
+              if (found.head != head) PublicationPieces.stale()
+              Some(found.ranges.map(r => HeldSearchVerify.StoredRange(r.first, r.count, r.position)))
             }
             def borrow[B](id: UUID)(use: (HeldPiecesWork.View, HeldRestoreJournal.Reader) => B): B = page {
               val restore = ClickHouseHeldRestoreJournal.read(view, id)
@@ -142,7 +160,33 @@ private[clickhouse] object ClickHouseHeldReading {
                       attempt.exists(a => a.key.candidate == generation && a.receipt.contains(Receipt.Installed(head.pin)))
                   }) damage(Damage.Legacy(reason))
                 }
-                ClickHouseHeldPiecesProof.verifyOn(view, pieces, id, storage, expected.deployed, legacyDamage)(use(_, reader))
+                // The count, the whole head and the exact token of the installation this borrow names, each time ranges are read.
+                def installation(legacy: HeldPiecesWork.View): (StageToken, ManifestHead, Int) = {
+                  val head = point.head.getOrElse(PublicationPieces.stale())
+                  val receipt = reader.current.filter(r => walked.flatMap(_.published).contains(r.seal.binding.source.generation) && r.receipt.nonEmpty)
+                  val (token, declared) = receipt match {
+                    case Some(r) =>
+                      val t = r.receipt.get.token
+                      if (!r.stage.contains(t) || !r.receipt.exists(_.head == head) || !reader.anchor(t.stage.incarnation, t.stage.version).contains(t.stage)) PublicationPieces.stale()
+                      (t.stage, r.appended.next)
+                    case None =>
+                      val a = attempt.filter(a => a.state == State.Sealed && a.receipt.contains(Receipt.Installed(head.pin))).getOrElse(PublicationPieces.stale())
+                      (a.stage.getOrElse(PublicationPieces.stale()), a.appended.next)
+                  }
+                  if (token != StageToken(SessionProjection.piecesNamespace, id.toString, point.life, head.pin.version, head.pin.id) || !point.life.live) PublicationPieces.stale()
+                  val count = legacy.subject() match {
+                    case HeldPiecesWork.Subject.Ready(binding, _, _) => binding.count
+                    case _ => PublicationPieces.stale()
+                  }
+                  val status = pieces.stageStatus(token)
+                  if (count != declared || status.appended.next != count || !status.verification.contains(SealProgress(count, true)) || !status.installed.contains(head.pin))
+                    throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+                  (token, head, count)
+                }
+                ClickHouseHeldPiecesProof.verifyOn(view, pieces, id, storage, expected.deployed, legacyDamage) { legacy =>
+                  installed = Some(() => installation(legacy))
+                  try use(legacy, reader) finally installed = None
+                }
               }
             }
           })

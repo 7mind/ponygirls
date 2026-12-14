@@ -3,8 +3,8 @@ package chronicle.storage.clickhouse
 import cats.effect.IO
 import chronicle.{DomainError, HeldPiecesWork, HeldSearchVerify, IndexProfileCatalog, PublicationPieces}
 
-/** The shared walk can verify resolved content without enumerating the stored partition. Until
-  * the range reader is wired, a resolved publication is explicitly not a clean verdict. */
+/** The shared walk's verdict over this store's reading, which enumerates the stored ranges of every installed stage
+  * (`ClickHouseHeldReading`): a resolved publication is clean only once they partition its count. */
 private[clickhouse] final class ClickHouseHeldSearchVerify(lane: HeldSearchVerify.Lane, beforeSecondLook: IO[Unit]) {
   import ClickHouseHeldReading.{Damage, NeedsSecondLook}
   import HeldSearchVerify.{Failure, Finding, Reading, Result, Step}
@@ -29,28 +29,19 @@ private[clickhouse] final class ClickHouseHeldSearchVerify(lane: HeldSearchVerif
   }
 
   def run(report: Finding => Unit): IO[Boolean] = IO.defer {
-    var unproved = false
     new HeldSearchVerify(checked, beforeSecondLook).run { finding =>
-      val reported = finding.result match {
+      report(finding.result match {
         case Result.Unproved(_, Failure.Domain(ClickHouseHeldSearchVerify.HeadToken)) => finding.copy(result = Result.IndexHeader)
         case Result.Unproved(_, Failure.Domain(ClickHouseHeldSearchVerify.RangeSurplus)) => finding.copy(result = Result.RangeSurplus)
         case _ => finding
-      }
-      report(reported)
-      finding.result match {
-        case Result.HeldResolvedPrefix | Result.OrdinaryInstalled =>
-          unproved = true
-          report(Finding(finding.address, Result.Unproved(Step.Ranges, Failure.Domain(ClickHouseHeldSearchVerify.Ranges))))
-        case _ => ()
-      }
-    }.map(clean => clean && !unproved)
+      })
+    }
   }
 }
 
 private[clickhouse] object ClickHouseHeldSearchVerify {
   private val HeadToken = "clickhouse-held-head-token"
   private val RangeSurplus = "clickhouse-held-ordinary-range-surplus"
-  val Ranges = "clickhouse-ranges-not-inspectable"
 
   def on(storage: ClickHouseStorage, catalog: IndexProfileCatalog, expected: ClickHouseHeldReading.Witness,
       beforeSecondLook: IO[Unit]): ClickHouseHeldSearchVerify =
