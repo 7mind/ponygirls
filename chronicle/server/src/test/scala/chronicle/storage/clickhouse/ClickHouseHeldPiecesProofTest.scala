@@ -8,7 +8,7 @@ import chronicle.PiecesPreparationJournal.Key
 import chronicle.api.SearchFilter
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Held as HeldRequest}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, Held as HeldRequest, WireCall}
 import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 import scala.util.Try
@@ -33,6 +33,9 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     def row(id: UUID): Option[ponygirls.clickhouse.Row] = w.storage.reading(_.get(HeldPieces.name, HeldPieces.key(id)))
   }
   private def world(f: ClickHouseFixture): World = new World(f, f.engine(), new UnitGate)
+  /** A statement of a unit's reads of data, as opposed to the engine's own reads of its log. */
+  private def dataRead(call: WireCall): Boolean =
+    FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH ") || call.parameter("param_kind").nonEmpty
   private def more(r: Outcome): Cursor = r match {
     case More(c) => c
     case other => fail(s"expected progress, got $other")
@@ -234,7 +237,10 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     val (engine, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
     val client = earlier.proof(earlier.handle(engine, UnitSeam.none))
     val parked = new CountDownLatch(1); val release = new CountDownLatch(1); val landed = new CountDownLatch(1)
-    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
+    // Once the block has landed, the proof reads only to confirm a checkpoint whose unit ended unknown; one that the engine
+    // resolved itself is answered without a read. Its first data read passes a gate that is open.
+    val confirming = new CountDownLatch(1)
+    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { proxy.arm(dataRead, Fault.Pause(confirming, new CountDownLatch(0))); landed.countDown() }))
     proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     val (_, result) = UploadHooks.started("held-checkpoint-landed")(client.open(key.session))
     try {
@@ -243,6 +249,7 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
       val answer = result.get(60, TimeUnit.SECONDS)
       assertEquals(answer, earlier.reopen().open(key.session))
       assertEquals(slots(f), at)
+      assertEquals(confirming.getCount, 0L, "the checkpoint ended unknown and a read confirmed it")
     } finally release.countDown()
   }
 
