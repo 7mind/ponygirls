@@ -105,13 +105,15 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
       val w = ClickHouseHeldInstallFixture.world(f)
       val limit = ArchiveSearchPolicy.maximumSourceBytes.toInt
       def withBody(word: String, bytes: Int): Plant = {
-        val c = w.claim(w.request(1, None, 0, word))
-        val underlying = new SyntheticRows(c, 1, 1, w.config.embedding.dimensions)
+        val text = word + " " + "." * (bytes - word.length - 1)
+        val request = PublicationFixtures.request(List(PublicationFixtures.message("m0", 0, text)))
+        val c = w.claim(request.copy(metadata = request.metadata.copy(title = word)))
+        val underlying = new SyntheticRows(c, 1, 1, w.config.embedding.dimensions, text = bytes)
         val body = new ProblemRows {
           export underlying.{parent, passages}
           def pieces(from: Int, stored: ProblemRows.Stored)(append: (Int, Vector[ProblemRows.Piece]) => Unit): Unit =
             underlying.pieces(from, stored)((step, ps) => append(step, ps.map { p =>
-              p.copy(chunk = p.chunk.copy(text = word + " " + "." * (bytes - word.length - 1), summary = word))
+              p.copy(chunk = p.chunk.copy(text = text, summary = word))
             }))
         }
         assert(w.storage.publishProblems(c, body))
@@ -127,8 +129,12 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
       val table = meter.measure("Table with over-limit body")(listed(d.archive, query("pepper"), Owner))
       assertEquals(table.rows.map(_.matchedView), List(Some(large.view)))
       assertEquals(d.bodies.toVector, Vector.empty)
-      val fit = meter.measure("Cards fit")(searched(d.archive, query("ginger"), Owner))
+      var admitted = 0L
+      val budget = ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit = admitted += n })
+      val fit = meter.measure("Cards fit")(searched(d.archive, query("ginger"), Owner, budget = budget))
       assertEquals(fit.page.rows.map(_.matchedView), List(Some(small.view)))
+      assertEquals(fit.evidence.flatMap(_.matches.map(_.span)), List(Span("m0", 0, "ginger".length)))
+      println(s"Cards admitted $admitted source bytes (body text ${limit - 8192} bytes; refused body text ${limit + 1} bytes)")
       val fetched = d.bodies.toVector
       assertEquals(fetched.size, 1)
       assertEquals(meter.measure("Cards refusal")(coded(searched(d.archive, query("pepper"), Owner))), Left("read-budget"))
