@@ -4,7 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as Product, Wire as ProductWire, *}
 import chronicle.TransferCommandBindings.{Native, NativeRequest, Opener, Release}
-import chronicle.api.{ContentView, PassageFormat}
+import chronicle.api.{ContentView, PassageFormat, SearchFilter, SearchMode, SearchQuery, SearchResult}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Admission
 import chronicle.storage.transfer.Manifest.*
@@ -174,6 +174,15 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
     def head: Long = mongo.store(ServerSuite.Limits).read(_.head)
     def storage(): MongoStorage = new MongoStorage(mongo.store(ServerSuite.Limits), config, IndexProfileCatalog.current(config), Limits.production, UnitSeam.none)
     def start(ordinary: MongoStorage): Unit = ordinary.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    /** MongoDB's ordinary search door over the target, as the product opens it: the shared door (`SearchDoor.Shared`) that the
+      * selected store serves through, over a storage that the joined startup (the one `MongoSearchReady.start` makes, as
+      * `MongoHeldServingFixture` opens its own) started after the bare start. Closed when `use` ends. */
+    def mongoSearch[A](use: SearchIndex => A): A = Using.Manager { manager =>
+      val startup = manager(MongoSearchStartup.open(mongo.endpoint, config, ServerSuite.Limits))
+      val saved = startup.saved()
+      val _ = startup.start(saved.resolve(EmbeddingResolution.declared(config, saved.adoption)), _ => ())
+      use(startup.storage.manifestSearch(ManifestSearchAdapter.contractDeadline, ManifestSearchAdapter.clock))
+    }.get
 
     private val owners: Vector[String] = config.users.map(_.id).sorted.toVector
     def pgFacts(): Facts = {
@@ -242,10 +251,30 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
     }
   }
 
-  private def inWorld[A](mongo: TestDatabase, tweak: Config => Config = identity)(use: World => A): A =
+  /** The embedding space of `config` in the form `piece`, in place of the form `text` in which a start registers a fresh
+    * space: the space's row as the release before the form wrote it (it names no form, so that the column's default
+    * `piece` stands), where nothing has been written yet, then the start that follows builds what that form has (the index
+    * over the search rows). `PostgresAdapter.formed` does the same for the runner's own database, which the owned fence
+    * database of this fixture is not (its marker names only the runner's). */
+  private def pieceSpace(db: Database, config: Config): Unit = {
+    val space = EmbeddingSpaceDescriptor.from(config.embedding)
+    db.transaction { c =>
+      TextVectorInvariant.registered(c).filter(_.space == space.id).foreach { text =>
+        Sql.exec(c, s"DROP TABLE IF EXISTS ${text.pieces}")
+        Sql.exec(c, s"DROP TABLE IF EXISTS ${text.vectors}")
+      }
+      Sql.exec(c, "DELETE FROM ch_index_profiles WHERE embedding_space=?", space.id)
+      Sql.exec(c, "DELETE FROM ch_embedding_spaces WHERE id=?", space.id)
+      Sql.exec(c, "INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(?,?::jsonb)", space.id, space.json.noSpaces)
+    }
+    db.initialize()
+  }
+
+  private def inWorld[A](mongo: TestDatabase, tweak: Config => Config = identity, piece: Boolean = false)(use: World => A): A =
     TransferPairSupport.postgres { base =>
       val config = tweak(base)
       TransferPairSupport.started(config) { db =>
+        if (piece) pieceSpace(db, config)
         val parent = Files.createDirectories(TransferCommandTestInputs.path.resolve("tr1").resolve("scratch"))
         val dir = Files.createTempDirectory(parent, "rehearsal-", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
         try use(new World(mongo, config, db, dir))
@@ -577,8 +606,32 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
   ingested("a small product-written ingest history (two revisions of one session) moves through the command with the default configuration", identity)
   ingested("the same ingest history with indexing off by default", c => c.copy(indexingPolicy = c.indexingPolicy.copy(defaultEnabled = false)))
 
-  database.test("a session that the worker published (a pointed generation with its pieces and vectors) moves through the command") { mongo =>
-    timed("published session") { inWorld(mongo) { w =>
+  /** One hit of a search: the session and the pieces that the answer names, in the order of the answer. */
+  private final case class Hit(session: UUID, pieces: List[UUID])
+  private val east = List(1.0, 0.0, 0.0)
+  private val unfiltered = SearchFilter(None, None, None, None, Nil)
+  private def lexicalQuery(word: String): SearchQuery = SearchQuery(word, SearchMode.Lexical, unfiltered, 10, 0)
+  private val semanticQuery: SearchQuery = SearchQuery("", SearchMode.Semantic, unfiltered, 10, 0)
+  private def hitsOf(result: SearchResult): List[Hit] = result.hits.map(h => Hit(h.session.id, h.chunks.map(_.id)))
+  /** What a search door answers `reader` to the three queries of the published history, each in its own list of hits: the
+    * lexical query of a word of the worker-published session's text, the lexical query of the word of the first of the two
+    * sessions that the case publishes with chosen vectors, and the semantic query toward the first axis. */
+  private def answers(index: SearchIndex, reader: String): Vector[List[Hit]] = Vector(
+    hitsOf(index.search(reader, lexicalQuery("archive"), None)),
+    hitsOf(index.search(reader, lexicalQuery("quartz"), None)),
+    hitsOf(index.search(reader, semanticQuery, Some(east))))
+
+  /** A session that the worker published (a pointed generation with its pieces and vectors) and two that the case publishes
+    * with chosen vectors, as the search-index contract's legs publish theirs, so that the order of a semantic answer is
+    * decided by the vectors alone. Before the freeze PostgreSQL's two search doors answer three queries and the source is
+    * asserted to hold the pieces and their vectors; after the transfer and an ordinary start of the target MongoDB's search
+    * door must answer the same hits in the same order, and a reader that may read nothing gets nothing from either. In the
+    * space's default stored form (`piece`: false) or in the form `piece`. */
+  private def published(name: String, piece: Boolean): Unit = database.test(name) { mongo =>
+    timed(name) { inWorld(mongo, piece = piece) { w =>
+      val stored = PostgresAdapter.stored(w.db, w.config)
+      if (piece) same(stored, StoredVector.Piece) else assert(stored.isInstanceOf[StoredVector.Text], s"a fresh space is not in the form text: $stored")
+      println(s"  the source's embedding space is of the form ${stored.form}; its pieces are installed as ${PublicationPieces.vectorForm(stored)}")
       val pg = new PostgresArchive(w.db, w.config)
       val receipt = pg.ingest("a", Product.snapshot())
       assert(ModelFixtures.worker(pg, annotator, embedder, w.config, logstage.IzLogger()).once.unsafeRunSync())
@@ -588,6 +641,39 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
       val view = Some(ContentView(receipt.revision, None))
       val messages = pg.messages("a", receipt.sessionId, 0, 100, view)
       val raw = pg.raw("a", receipt.sessionId, Some(receipt.revision))
+
+      def publish(text: String, vector: List[Double]): UUID = {
+        val ingested = pg.ingest("a", ManifestSearchAdapter.namedPieces(Product.snapshot(), List(text)))
+        val taken = pg.claim(Set(w.config.profile), ClaimScope.Owner("a"), 300).getOrElse(throw new AssertionError("no claim for the session"))
+        same(taken.sessionId, ingested.sessionId)
+        assert(pg.publish(taken, ManifestSearchAdapter.chunks(taken, List(ManifestSearchAdapter.Piece(text, Nil, vector)))), "the publication did not install")
+        ingested.sessionId
+      }
+      val near = publish("quartz lantern", List(1.0, 1.0, 0.0))
+      val far = publish("marble harbour", List(1.0, 3.0, 0.0))
+
+      // The source holds published pieces and their vectors, where its form stores them (not merely a published revision).
+      val generation = info.view.generationId.getOrElse(throw new AssertionError("the session has no published generation"))
+      val pieces = pg.pageChunks("a", receipt.sessionId, 0, 100, Some(info.view)).chunks
+      assert(pieces.nonEmpty, "the published generation holds no piece")
+      val vectors = w.db.transaction(c => PostgresAdapter.vectors(c, w.config, generation))
+      same(vectors.size, pieces.size)
+      assert(vectors.forall(_.exists(v => v.count(_ == ',') + 1 == w.config.embedding.dimensions)), s"a piece has no stored vector of the space's width: $vectors")
+
+      // PostgreSQL's two doors, the legacy one and the shared one: the same hits, from the source before it is frozen.
+      val legacy = new PostgresSearch(w.db, pg, w.config)
+      val shared = new PostgresManifestSearch(pg, SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline, SearchDoor.Scan.Exact), ManifestSearchAdapter.clock)
+      val baseline = answers(legacy, "a")
+      same(answers(shared, "a"), baseline)
+      val Vector(byWord, byQuartz, bySimilarity) = baseline: @unchecked
+      same(byWord.map(_.session), List(receipt.sessionId))
+      assert(byWord.head.pieces.forall(id => pieces.exists(_.id == id)) && byWord.head.pieces.nonEmpty, "the hit names a piece that is not the session's")
+      same(byQuartz.map(_.session), List(near))
+      same(bySimilarity.map(_.session), List(receipt.sessionId, near, far))
+      assert(baseline.forall(_.forall(_.pieces.nonEmpty)), "a hit names no piece")
+      val denied = Vector.fill(3)(List.empty[Hit])
+      same(answers(legacy, "b"), denied)
+      same(answers(shared, "b"), denied)
       val expected = w.pgFacts()
 
       val (done, r) = completedRun(w, expected)
@@ -597,10 +683,20 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
       same(reader.raws(4096).raw("a", receipt.sessionId, Some(receipt.revision)), raw)
       w.sourceWriteRefused()
       same(w.decision()._1, r)
+
+      // An ordinary start of the target, then MongoDB's search door: the pieces and vectors the transfer imported are served.
+      w.start(w.storage())
+      val (served, refused) = w.mongoSearch(index => (answers(index, "a"), answers(index, "b")))
+      same(served, baseline)
+      same(refused, denied)
+      same(w.decision()._1, r)
       assert(names(w.scratch).subsetOf(Set("lock")))
       w.sanitized(done)
     } }
   }
+
+  published("a session that the worker published (a pointed generation with its pieces and vectors) moves through the command", piece = false)
+  published("a session that the worker published in an embedding space of the form piece moves through the command, and MongoDB's search serves it", piece = true)
 
   database.test("a target replaced under the same name is refused as changed, and no genesis is installed over the missing one") { mongo =>
     timed("replaced target") { inWorld(mongo) { w =>
