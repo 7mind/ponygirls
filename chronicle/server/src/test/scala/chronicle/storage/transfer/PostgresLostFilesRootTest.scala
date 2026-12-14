@@ -53,6 +53,12 @@ final class PostgresLostFilesRootTest extends munit.FunSuite {
   }
   /** The listing without modification times: a parked and restored entry changes its directory's time and no inode. */
   private def unstamped(l: Map[String, String]): Map[String, String] = l.map((k, v) => k -> v.replaceAll(" mtime=.*", ""))
+  /** Waits until the decision has started; a declaration that ended before is a failure and is reported as one. */
+  private def awaitStarted[A](latch: Deferred[IO, Unit], fiber: cats.effect.FiberIO[A]): IO[Unit] =
+    IO.race(latch.get, fiber.join).flatMap {
+      case Left(_) => IO.unit
+      case Right(outcome) => IO.raiseError(new AssertionError(s"the declaration ended before its decision started: $outcome"))
+    }
   private def privateCopy(from: Path, to: Path): Unit = { Files.write(Files.createFile(to, fileMode), Files.readAllBytes(from)); () }
 
   private final class World(val f: PostgresTransferFenceFixture.Fixture, val root: DiskByteFixture.Root, val b: RootBinding) {
@@ -164,10 +170,10 @@ final class PostgresLostFilesRootTest extends munit.FunSuite {
     timed("held decision") { installed { w =>
       val (disk, pg) = (w.disk, w.pg)
       val outcome = runBounded(for {
-        started <- Deferred[IO, Unit]
+        entered <- Deferred[IO, Unit]
         release <- Deferred[IO, Unit]
-        fiber <- w.lost()(w.note("decide") *> started.complete(()) *> release.get *> w.competitors.flatTap(_ => w.note("decide end"))).start
-        _ <- started.get
+        fiber <- w.lost()(w.note("decide") *> entered.complete(()) *> release.get *> w.competitors.flatTap(_ => w.note("decide end"))).start
+        _ <- awaitStarted(entered, fiber)
         outside <- w.competitors
         _ <- release.complete(())
         inside <- fiber.joinWithNever
@@ -283,7 +289,7 @@ final class PostgresLostFilesRootTest extends munit.FunSuite {
           assertEquals(w.seen, Vector("check"), name)
           assertEquals(w.disk, changed, name)
           assertEquals(w.pg, pg, name)
-        } finally undo()
+        } finally scala.util.Try(undo())
       }
       assertEquals(unstamped(w.disk), unstamped(before))
       controlSucceeds(w)
@@ -303,9 +309,9 @@ final class PostgresLostFilesRootTest extends munit.FunSuite {
       assert(binding.left.exists(_.isInstanceOf[ByteFailure.Binding]), binding.toString)
       assertEquals(w.seen, Vector("check"))
       val cancelled = runBounded(for {
-        started <- Deferred[IO, Unit]
-        fiber <- w.lost(check = started.complete(()) *> IO.never[Unit])(w.decision(())).start
-        _ <- started.get
+        entered <- Deferred[IO, Unit]
+        fiber <- w.lost(check = entered.complete(()) *> IO.never[Unit])(w.decision(())).start
+        _ <- awaitStarted(entered, fiber)
         held <- w.competitors
         _ <- fiber.cancel
         outcome <- fiber.join
@@ -331,9 +337,9 @@ final class PostgresLostFilesRootTest extends munit.FunSuite {
       runBounded(w.competitors).foreach((who, r) => free(r))
       w.events.clear()
       val cancelled = runBounded(for {
-        started <- Deferred[IO, Unit]
-        fiber <- w.lost()(started.complete(()) *> IO.never[Unit].onCancel(w.note("decide cancelled"))).start
-        _ <- started.get
+        entered <- Deferred[IO, Unit]
+        fiber <- w.lost()(entered.complete(()) *> IO.never[Unit].onCancel(w.note("decide cancelled"))).start
+        _ <- awaitStarted(entered, fiber)
         held <- w.competitors
         _ <- fiber.cancel
         outcome <- fiber.join
