@@ -227,7 +227,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     val observed = inspectReserved(state)
     val seen = inventory.identity(observed)
     check(seen == reservation.target && seen == identity, Refusal.TargetChanged)
-    val expected = TargetStanding.Reserved(reservation, progress)
+    val expected = TargetStanding.Reserved(reservation, progress).asInstanceOf[TargetStanding.Reserved]
     check(store.read(unit => standingIn(unit, Some(reservation.id))).contains(expected), Refusal.TargetChanged)
     check(inventory.identity(inventory.inspect()) == seen, Refusal.TargetChanged)
     seen -> expected

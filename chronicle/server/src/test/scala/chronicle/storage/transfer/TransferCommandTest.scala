@@ -86,7 +86,7 @@ final class TransferCommandTest extends munit.FunSuite {
         accountKeyIdentity = b.accountKeyIdentity, policy = b.policy)
       Fixtures.observingSource(Fixtures.Seed(header, Vector.empty, Map.empty), Fixtures.Options(), fence.standing).allocated.map(_._1)
         .flatTap(p => IO { pair = Some(p) })
-    }(IO.pure)
+    }(p => IO.pure(p))
     val release: Release = Release(Some(new Opener {
       def open(target: Target, request: TransferCommandBindings.NativeRequest): Resource[IO, Native] = Resource.eval(for {
         _ <- IO(opened.incrementAndGet())

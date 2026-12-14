@@ -44,7 +44,7 @@ private[chronicle] object TransferCommand {
           System.err.println(s"$Prefix stopping after the unit in progress")
         }
       })
-    }))(installed => IO.blocking(installed.foreach((signal, previous) => { sun.misc.Signal.handle(signal, previous); () }))).as(stopped)
+    }))(installed => IO.blocking(installed.foreach((signal, previous) => { sun.misc.Signal.handle(signal, previous); () }))).map(_ => stopped)
   }
 
   private[chronicle] def execute(args: List[String], release: Release, stop: IO[Boolean], out: String => IO[Unit],
@@ -64,7 +64,7 @@ private[chronicle] object TransferCommand {
           report = (notice: Notice) => notice match {
             case Notice.At(step) =>
               val text = step.toString
-              phase.getAndSet(Some(text)).filter(_ == text).fold(err(s"$head phase=$text"))(_ => IO.unit)
+              phase.getAndSet(Some(text)).flatMap(previous => if (previous.contains(text)) IO.unit else err(s"$head phase=$text"))
             case Notice.Sealed(records, bytes) => counts.set(Some((records, bytes))) *> err(s"$head sealed records=$records bytes=$bytes")
             case Notice.CutoverComplete | Notice.SourceActiveTargetDisabled => IO.unit
           }
