@@ -116,15 +116,19 @@ private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: I
   }
 
   /** Reads `branches`, each a read the fold is about to ask for and of one batch, in one statement, when that is no
-    * more than the reads would be asked as: the statements are there to be charged, the room holds each reply at once
-    * and the answer, the keys together are one batch of a read and travel as one request. Otherwise nothing is read
-    * here, and each read is made where it is asked for. */
+    * more than the reads would be asked as: the statements are there to be charged and the keys together are one batch
+    * of a read and travel as one request. The reply room of the statement is the allowance that is left, shared by its
+    * reads, so that no more than the allowance crosses the wire; a read whose reply is wider than its share is not kept
+    * and is made where it is asked for, with the room it then has. Otherwise nothing is read here, and each read is made
+    * where it is asked for. */
   private def together(branches: Vector[Branch]): Unit = {
-    val room = bytes.min(view.maxAnswerBytes)
+    val share = bytes.min(view.maxAnswerBytes) / branches.size
     val keys = branches.flatMap(_.shape.prefixes)
-    if (statements >= branches.size && room >= FrameBytes && room * branches.size <= view.maxAnswerBytes && branches.forall(b => b.limit >= 0 && b.shape.prefixes.nonEmpty) &&
+    if (statements >= branches.size && share >= FrameBytes && branches.forall(b => b.limit >= 0 && b.shape.prefixes.nonEmpty) &&
         keys.size <= SnapshotTable.MaxPrefixes && keys.map(9L * _.length + ParameterOverhead).sum <= RequestBatchBytes)
-      fetch(branches.map(b => (b.shape, b.limit, room))).zip(branches).foreach((reply, b) => ahead(b.shape) = b.limit -> reply)
+      fetch(branches.map(b => (b.shape, b.limit, share))).zip(branches).foreach { (reply, b) =>
+        if (reply.whole || reply.found > b.limit) ahead(b.shape) = b.limit -> reply
+      }
   }
 
   private def point(kind: String, keys: Vector[String], projection: String = Facts, reservation: Option[Long] = None): Branch = {
@@ -190,7 +194,7 @@ private[clickhouse] final class ClickHouseStandingRows(view: ReadView, policy: I
 
   /** `alongside`: the heads whose canonical sources and publications are read after the profiles' (the fold's first batch
     * of them); the keys of those reads are theirs, so they are read ahead with the profiles' and the spaces' reads. */
-  def loadSpaces(profiles: Vector[String], alongside: Vector[Head] = Vector.empty): Unit = {
+  def loadSpaces(profiles: Vector[String], alongside: Vector[Head]): Unit = {
     val names = profiles.distinct.filterNot(spaces.contains)
     if (names.exists(name => !Keys.fits(name))) Stored.broken(Profile)
     val canonical = point(Src.name, alongside.map(head => Src.key(head.id)))

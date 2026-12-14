@@ -83,7 +83,7 @@ private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseS
     if (unknownTargets) visit(None, 0L)
     heads.grouped(SnapshotTable.MaxPrefixes).exists { batch =>
       val publications = rows.publications(rows.sources(batch))
-      rows.loadSpaces(publications.map(_._2.profile))
+      rows.loadSpaces(publications.map(_._2.profile), Vector.empty)
       val eligible = publications.collect { case (source, generation) if generation.revision == source.head &&
           targets.get(source.owner).contains(deployment.profile) && rows.space(generation.profile).exists(_ != deployment.embedding.id) => source }
       val jobs = rows.jobs(eligible, deployment.profile)
