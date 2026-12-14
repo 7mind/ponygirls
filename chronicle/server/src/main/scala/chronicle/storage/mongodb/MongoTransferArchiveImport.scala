@@ -313,7 +313,7 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
   private var building = Option.empty[Building]
   private var built = Option.empty[Built]
   /** A verification walk starts afresh: nothing of an earlier one stands in for the directory, the extents or the census. */
-  def beginWalk(): Unit = ()
+  def beginWalk(): Unit = synchronized { building = None; built = None }
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], limits: Bounds): Option[Bytes] = synchronized {
     val snapshot = at.snapshot
     guard(unit, at, snapshot, placement)
@@ -361,10 +361,13 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
       if (synchronized(built.exists(_.extents.nonEmpty))) IO.unit
       else {
         val cuts = Vector.newBuilder[MongoTransferArchiveExtents.RevisionCut]
-        held { unit => cuts ++= MongoTransferArchiveFiles.cuts(unit, content); true } *>
-          IO.blocking(MongoTransferArchiveFiles.extents(files, at, cuts.result())).flatMap { found =>
-            IO(synchronized { built = built.map(_.copy(extents = Some(found))) })
-          }
+        val authorized: IO[Vector[MongoTransferArchiveExtents.RevisionCut]] = files.cuts match {
+          case sealedCuts: MongoTransferArchiveFiles.Cuts.Sealed => sealedCuts.read
+          case MongoTransferArchiveFiles.Cuts.Target => held { unit => cuts ++= MongoTransferArchiveFiles.cuts(unit, content); true } *> IO(cuts.result())
+        }
+        authorized.flatMap(from => IO.blocking(MongoTransferArchiveFiles.extents(files, at, from))).flatMap { found =>
+          IO(synchronized { built = built.map(_.copy(extents = Some(found))) })
+        }
       }
     }
     case _ => IO.unit

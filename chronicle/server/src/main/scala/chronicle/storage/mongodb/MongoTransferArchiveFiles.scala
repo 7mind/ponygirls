@@ -240,6 +240,7 @@ private[mongodb] object MongoTransferArchiveFiles {
   def extents(held: Placement, at: ExportWitness.Target, cuts: Vector[RevisionCut]): Vector[Record.FileExtent] = boundary {
     val observe = (r: ReadUnit) => {
       if (r.head != at.head.generation) throw refusal(Refusal.TargetChanged)
+      held.cuts match { case sealedCuts: Cuts.Sealed => sealedCuts.bind(r, at); case Cuts.Target => () }
       Witness(at.snapshot, r.head, held.root)
     }
     MongoTransferExtentImport.inverse(held.store, observe, Some(held.borrow), held.inventory, cuts, held.limits).extents
