@@ -7,7 +7,7 @@ import io.circe.Json
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.clickhouse.{Row as NativeRow, WriteView}
+import ponygirls.clickhouse.{Columns, Fault, FaultProxy, Row as NativeRow, WriteView}
 import ponygirls.retrieval.{RetrievalReads, RetrievalUnit, RestoreSpec}
 import ponygirls.retrieval.clickhouse.ChronicleTransitionCensus
 
@@ -27,7 +27,8 @@ import ponygirls.retrieval.clickhouse.ChronicleTransitionCensus
   *    own work, after the withdrawal's index mutation, observed on the handle's retrieval mutations) or after the engine
   *    acknowledged the unit (the handle's `left`). The fixture never answers for the product: it proves that the error
   *    that escaped the engine's work is the one it raised and that no commit was recorded, or that exactly one was.
-  *  - A pending writer is a real unit of an engine of its own, held inside its callback after it read the source. */
+  *  - A pending writer is a real unit of an engine of its own, held inside its callback after it read the source, with a row
+  *    of its own to commit. A read fault is the proxy's: a request of the writer's engine that never reaches the server. */
 private[clickhouse] object ClickHouseHeldOmissionLegFixture extends PiecesPreparationContract.Backend with HeldOmissionDamageFixture {
   import ChronicleKinds.{Gen, HeldRestore, Src}
   import ClickHouseHeldProofLegFixture.Archive
@@ -85,7 +86,7 @@ private[clickhouse] object ClickHouseHeldOmissionLegFixture extends PiecesPrepar
   // ---- what a case holds of one archive -----------------------------------------------------------------------------
 
   /** A loss of the real switch reply of the next publication through `Deployment.writer`. */
-  private final case class Loss(commit: Boolean, failure: StorageFailure, ended: () => Unit)
+  private final case class Loss(commit: Boolean, failure: StorageFailure, ended: () => Unit, entered: () => Unit)
 
   /** What the switch unit's callback did, read at the engine's boundary of the unit: the callback of the engine's own
     * `work` is this wrapper, so what it catches is what escaped the work, and a `left` is only reached after the engine
@@ -106,6 +107,7 @@ private[clickhouse] object ClickHouseHeldOmissionLegFixture extends PiecesPrepar
       if (name != Units.PublishSwitch || loss.isEmpty) work
       else view => {
         commitsAtEntry = commits()
+        loss.foreach(_.entered())
         try work(view) catch { case error: Throwable => escaped.set(error); throw error }
       }
     def left(name: String): Unit = if (name == Units.PublishSwitch) loss.filter(_.commit).foreach { l =>
@@ -119,9 +121,12 @@ private[clickhouse] object ClickHouseHeldOmissionLegFixture extends PiecesPrepar
     val lane = new ClickHouseHeldRestoreSwitch(archive.native, archive.units, archive.catalog.preferred)
     val reconcile = new ClickHouseHeldOmissionReconcile(archive.native, archive.units)
     val seam = new Switching
-    /** The writer of the omission: a handle of an engine of its own beside the archive's. */
+    /** The writer of the omission: a handle of an engine of its own beside the archive's, whose statements pass through a
+      * proxy that does nothing until a case arms a fault. */
+    private lazy val through: (ponygirls.clickhouse.ClickHouseEngine, FaultProxy) = archive.db.proxied()
+    def proxy: FaultProxy = through._2
     lazy val writer: ClickHouseStorage =
-      ClickHouseStorage.withHeadWrites(archive.db.engine(), config, archive.catalog, global, archive.db.limits, seam, None, () => ())
+      ClickHouseStorage.withHeadWrites(through._1, config, archive.catalog, global, archive.db.limits, seam, None, () => ())
     lazy val units: ClickHouseSearchUnits = writer.searchUnits.get
     /** The plants are written by one engine and witnessed by another, and a pending writer is a third. */
     lazy val planter: ClickHouseStorage = archive.db.storage(archive.db.engine(), config)
@@ -150,12 +155,12 @@ private[clickhouse] object ClickHouseHeldOmissionLegFixture extends PiecesPrepar
   /** `publish` with the loss of the switch's reply. Before its block: the failure is raised from inside the unit's own
     * work, after the withdrawal changed the index. After it: from the handle's `left`, which the engine reaches only
     * after it answered the unit. In both, `ended` is told at the fault. */
-  def lose(a: SessionArchive, commit: Boolean, failure: StorageFailure, ended: () => Unit)(publish: => Boolean): Boolean = {
+  def lose(a: SessionArchive, commit: Boolean, failure: StorageFailure, ended: () => Unit, entered: () => Unit = () => ())(publish: => Boolean): Boolean = {
     val d = deployment(a)
     var raised = 0
     val told = () => { raised += 1; ended() }
     val pieces = SessionProjection.piecesNamespace
-    d.seam.arm(Loss(commit, failure, told), d.commits)
+    d.seam.arm(Loss(commit, failure, told, entered), d.commits)
     val outcome =
       try scala.util.Success(
         if (commit) publish
@@ -178,11 +183,21 @@ private[clickhouse] object ClickHouseHeldOmissionLegFixture extends PiecesPrepar
     outcome.get
   }
 
-  /** A writer of an engine of its own, still inside its unit after it read the source's row. */
-  def holdWriter(a: SessionArchive, id: UUID)(work: => Unit): Unit = deployment(a).holder.writing { view =>
+  private val HeldWriterKind = "heldomissionwriter"
+
+  /** A writer of an engine of its own, still inside its unit after it read the source's row, with a row of its own to
+    * write: what it commits, if it can, is that row, keyed by the source. */
+  def heldWriter(a: SessionArchive, id: UUID)(work: => Unit): Unit = deployment(a).holder.writing { view =>
     assert(view.get(Src.name, Src.key(id)).map(SrcRow.value).exists(_.published.nonEmpty))
+    view.put(NativeRow(HeldWriterKind, id.toString, "{}", Columns.empty))
     work
   }
+  /** What a handle of another engine finds of the held writer's row. */
+  def heldWriterRow(a: SessionArchive, id: UUID): Option[NativeRow] = deployment(a).witnesser.reading(_.get(HeldWriterKind, id.toString))
+
+  /** The next read of the omission writer's engine that opens a snapshot never reaches the server. */
+  def faultNextRead(a: SessionArchive): Unit = deployment(a).proxy.arm(FaultProxy.headRead, Fault.DropRequest)
+  def unusedFaults(a: SessionArchive): Int = deployment(a).proxy.unused
 
   // ---- damage of the stored restoration ------------------------------------------------------------------------------
 
