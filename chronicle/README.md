@@ -298,10 +298,97 @@ preparations do not block preparation. The receipt probe compares only the curre
 checkpoint, with the exporter's 2 MiB native JSONB bound; a checkpoint over that bound reports `Limit`.
 For a compressed checkpoint this check uses the codec's worst-case expansion, before expanding the value.
 
+### `migrate-store`: moving the archive to MongoDB or ClickHouse (offline; no store is released)
+
+```text
+chronicle-server migrate-store transfer.json run    8bed0306-0991-4d86-b0a2-347ffdb43122
+chronicle-server migrate-store transfer.json resume 8bed0306-0991-4d86-b0a2-347ffdb43122
+chronicle-server migrate-store transfer.json cancel 8bed0306-0991-4d86-b0a2-347ffdb43122
+```
+
+The command moves one PostgreSQL archive to one empty MongoDB or ClickHouse database: it freezes the source,
+reserves the target, copies bounded units, reads **all** content back from the target, retires the source and then
+completes the target. The UUID is the transfer's identity: choose a new canonical lower-case UUID for `run`, never
+reuse one, and give the same UUID to `resume` and `cancel`. Nothing else selects a transfer: there is no force switch,
+no environment bypass and no reverse or in-memory route. Files placement, a source that already keeps bytes outside
+the database, mixed placements and a `storage` other than the two native stores are not this command.
+
+**Not released.** In this build **neither** target can be carried out: MongoDB has its endpoint and a checked,
+read-only reopen, ClickHouse has its checked reopen, but neither has its released opener and its rehearsal on a
+restored representative database yet. A request that is valid in every other way ends `NotReady` before anything is
+frozen or opened at the target, for an empty archive too, and nothing in the configuration changes that. Do not plan a
+cutover from this section; it fixes the operator contract that a release will carry, which the owner has not yet
+approved as final. A successor that completed is not served by this release either: `mongodb` and `clickhouse` stay
+refused as `storage` of the serving configuration.
+
+**Configuration** is the serving file's flat PostgreSQL settings (`jdbcUrl`, `databaseUser`, `databasePasswordFile`,
+`databaseLimits`, users, embedding, indexing, accounts ...), one section `mongodb` or `clickhouse` (url, database, user,
+`passwordFile` and `startWaitMs`; credentials stay in files), and
+
+```json
+"transfer": {"sourceArchive": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "scratchDirectory": "/var/lib/chronicle-transfer"}
+```
+
+A single native section is selected by being there; with both, `"storage": "mongodb"` or `"storage": "clickhouse"` selects
+one, and the other is checked but never opened. `sourceArchive` pins the archive the command may act on. The scratch
+directory is persistent, absolute, already exists, is owned by the service account with mode `0700`, lies on a local disk
+under protected ancestors and is not a symbolic link; the command creates nothing outside it. A misspelt member is refused,
+not defaulted.
+
+**Before `run`.** Back up the PostgreSQL database, the configuration and keys, and the target's configuration together.
+Stop **both** serving modes (`serve` and `serve-standby`), every automatic restart of them, `migrate`, `reseed-claim-order`,
+`search-fill`, collectors and any other writer. The freeze waits a bounded time for transactions to leave the tables and
+refuses as `SourceBusy` if one stays; a process left running is not stopped by the transfer, its writes then fail. The
+target database must be empty and not used by any other service. Finish or abort uploads and wait for jobs: live work is
+refused as `LiveWork`.
+
+**Output.** Final results go to standard output, everything else to standard error; every line starts with
+`chronicle migrate-store`, names the mode and the public UUID and carries counts and codes only, never configuration,
+credentials, native error text, cursors or transcripts.
+
+| exit | when | line |
+|---|---|---|
+| 0 | `run` or `resume` reached the target's `Complete` | `completed source=retired target=complete [records=N bytes=M] root=<sealed root>` |
+| 0 | `cancel` returned the source to `Active` and disabled the target | `cancelled source=active target=disabled` |
+| 1 | a refusal | `refused code=<Code> [phase=<step>]` |
+| 1 | an interruption or a signal; the outcome of the unit in progress is **unknown** | `interrupted status=unknown [phase=<step>]` |
+| 1 | the decision is durable but its scratch cleanup is not | `cleanup-pending decision=<completed or cancelled> ... code=<Code> retry=<resume or cancel>` |
+| 2 | the invocation or configuration is invalid (nothing was opened that could change) | `invalid member=<name>` and the usage line |
+
+Progress is told as `phase=<step>` and `sealed records=N bytes=M`. The sealed root is shown when the decision is known.
+`SIGTERM` and `SIGINT` take effect between bounded units. A lost reply is never a rollback: after `interrupted` or any
+exit 1 with a frozen source, repeat the **same** command with `resume` (a run that was cut before the freeze committed
+refuses `resume` as `SourceChanged`, with the source still `Active`: repeat `run` with the same UUID), or give up before
+retirement with `cancel`. `resume` recovers a completed decision exactly as it was made, also after the target served
+writes; it never compares the frozen source with live rows.
+
+**Cancel and forward.** Before retirement `cancel` disables the reservation at the target (also on an empty one), thaws
+the source and removes the scratch. After retirement there is no way back: the only way is `resume` to its end; `cancel`
+is refused as `WrongRetirement`. A cleanup that is still pending is finished by repeating the command named by `retry`.
+
+**Refusals and remedies.** `NotReady`: this release does not carry the target. `Placement`: the source keeps bytes
+outside the database; leave it. `Deployment` and `AccountKey`: the configuration differs in policy, embedding, users,
+tokens or account key from the saved one; restore the original configuration. `SourceLayout`: start this release once
+(`migrate`) before the first freeze; or the scratch holds something that is not this transfer's. `SourceChanged`: the UUID
+is consumed or the source is in another state; read the mode against the state. `SourceBusy`, `Interrupted`: retry.
+`LiveWork`: drain jobs and uploads. `TargetOccupied`, `TargetChanged`, `WrongReservation`: the target is not the empty
+database this transfer reserved (a replacement keeps the name, not the identity): `cancel`, discard the target and
+start with a new UUID. `Disabled`: the transfer was cancelled; start with a new UUID. `WrongRetirement`: it retired
+already; `resume`. `UnrepresentableStaging` and `Limit`: the archive holds a shape or size that the target cannot
+represent, or the source has a current completed held restore; leave it on PostgreSQL, there is no remedy today.
+Other codes name the first mismatch (a kind and a range, never content): do not retry, `cancel` and report them.
+
+**Limits.** The fence does not defend against a superuser, a restore or uncoordinated DDL. Finish a transfer or cancel
+it before this release is upgraded: an upgrade needs an `Active` source, and a frozen or cancelling source can only be
+recovered by a **physical** restore that keeps the guarded tables' identities; a logical restore breaks it. The scratch
+check is made when the command starts and does not promise that the directory stays usable: the exporter's own lock
+decides, and a failure there calls for `cancel`. Searches in the verification are smoke checks only; equality is
+established on stored bits and posting words.
+
 ### PostgreSQL transfer source fence (internal)
 
-This is the source decision only: there is no transfer command, exporter, or supported cutover yet. Before a
-future transfer, stop both serving modes, all automatic restarts, and other writers. The freeze waits a bounded
+This is the source decision only; the command that drives it is [`migrate-store`](#migrate-store-moving-the-archive-to-mongodb-or-clickhouse-offline-no-store-is-released), which carries no request in this build. Before a
+transfer, stop both serving modes, all automatic restarts, and other writers. The freeze waits a bounded
 time for existing transactions to leave the owned base tables in Chronicle's schema, then commits the write
 guards and the freeze marker together. A process left running is not stopped by the fence; its later writes fail.
 Cancellation leaves the source fenced until a matching durable target disable and, for files, a matching root
@@ -5137,7 +5224,7 @@ Job `completedWindows`/`totalWindows` count actual source windows, advancing onl
 
 The default ingest body bound remains 8MiB; the named hard maximum is 512MiB. Size the explicit body limit for JSON encoding overhead, not raw source bytes alone. The observed import needs a 256MiB body limit, 256MiB per-file bound and 100,000-message bound; configure these explicitly rather than raising every deployment's defaults. Only ingestion uses the larger limit. Login remains capped at 16KiB; MCP, WebSocket frames and collector progress remain capped at 64KiB. Each small transport also respects a smaller configured body limit. Request streams remain bounded. Native resources include migrations001–005.
 
-### MongoDB transfer protocol (offline; no command is wired yet)
+### MongoDB transfer protocol (offline; reached by `migrate-store`, which is not released)
 
 Before freezing PostgreSQL, the runner opens the import-only target and obtains the MongoDB UUID of its
 runtime-head collection. Together with the database name this identifies the successor, including on reopen.
