@@ -91,33 +91,7 @@ abstract class ArchiveIndexCommonContract(adapter: StoreAdapter) extends munit.F
     assertEquals(intercept[DomainError](browse(s,"a",query("project:p",ArchiveSort.Title,SortDirection.Asc,first.nextCursor,2))).code,"invalid")
   }}
   // The display projection expands each admitted NUL from one byte to six.
-  private val wideMetadataField="\u0000"*8192
-  List(ArchiveSort.Title,ArchiveSort.Project,ArchiveSort.Branch,ArchiveSort.Producer,ArchiveSort.Model).foreach { sort =>
-    test(s"BG GoodCommunication regression: large stored $sort keys page in transport-sized envelopes in both directions") { withStore { s =>
-      val longKey=wideMetadataField
-      def metadata(base: Metadata,value: String): Metadata = sort match {
-        case ArchiveSort.Title => base.copy(title=value)
-        case ArchiveSort.Project => base.copy(project=Some(value))
-        case ArchiveSort.Branch => base.copy(gitBranch=Some(value))
-        case ArchiveSort.Producer => base.copy(producer=value)
-        case ArchiveSort.Model => base.copy(model=Some(value))
-        case _ => throw new AssertionError("metadata sort required")
-      }
-      (0 until 2).foreach { _ =>
-        val request=snapshot(List("small message"))
-        s.archive.ingest("a",request.copy(metadata=metadata(request.metadata,longKey)))
-      }
-      List(SortDirection.Asc,SortDirection.Desc).foreach { direction =>
-        val first=query("",sort,direction,None,1)
-        val page=browse(s,"a",first)
-        assert(page.nextCursor.nonEmpty)
-        val next=first.copy(cursor=page.nextCursor)
-        val envelope=Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Archive(next))).noSpaces.getBytes(UTF_8)
-        assert(envelope.length<=Http.socketFrameBytes,s"sort=$sort direction=$direction envelope=${envelope.length} frame=${Http.socketFrameBytes}")
-        assertEquals(all(s,"",sort,direction,1).map(_.head.id),browse(s,"a",first.copy(limit=100)).rows.map(_.head.id))
-      }
-    }}
-  }
+  protected final val wideMetadataField="\u0000"*8192
   test("BG GoodCommunication specified: referenced archive keys retain their original revision and reject drift, missing anchors and foreign rows") { withStore { s =>
     val original=snapshot(List("first")).copy(metadata=Fixtures.snapshot().metadata.copy(title="a"))
     val first=s.archive.ingest("a",original)
@@ -403,33 +377,6 @@ abstract class ArchiveIndexCommonContract(adapter: StoreAdapter) extends munit.F
     }
   }}
 
-  test("a source search charges a budget of its own and its caller's alike: the same search of the same state the same, one byte less nothing; its page is bounded whatever the caller, and an indexing switch during it fails it") { withStore { s =>
-    publish(s,"a",source(List("needle one","second needle")),index => if(index==0) east else List(0.0,1.0,0.0))
-    s.archive.ingest("a",source(List("needle two")))
-    List("mode:lexical needle","mode:semantic needle","needle","project:project").foreach { expression =>
-      val q=card(expression); val charges=ListBuffer.empty[Long]
-      val result=cards(s,"a",q,ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } }))
-      assertEquals(result,cards(s,"a",q),expression); assert(result.page.rows.nonEmpty,expression)
-      assert(charges.sum>0 && charges.sum<=ArchiveSearchPolicy.maximumSourceBytes,expression)
-      def limited(bytes: Long): ReadBudget = ReadBudget.admitted(ReadAdmission.limited(bytes).unsafeRunSync()(using cats.effect.unsafe.implicits.global))
-      assertEquals(cards(s,"a",q,limited(charges.sum)),result,expression)
-      assertEquals(intercept[DomainError](cards(s,"a",q,limited(charges.sum-1))).code,"read-budget",expression)
-    }
-    assertEquals(intercept[DomainError](cards(s,"a",card("").copy(limit=11))).code,"invalid")
-    assertEquals(intercept[DomainError](browse(s,"a",card("").copy(limit=101))).code,"invalid")
-    var change=Option.empty[() => Unit]
-    val switching=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } })
-    change=Some(() => s.chooseIndexing("c",false))
-    assertEquals(intercept[DomainError](cards(s,"a",card("mode:lexical needle"),switching)).code,"unavailable")
-    // A page whose selected rows are beyond the search's own bound is refused for an unrestricted caller too, in that
-    // bound's words: the result of this page is beyond the result's bound as well, which refuses with the same code.
-    val heavy=snapshot(List("needle heavy")); val wide=Some(wideMetadataField)
-    s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title=wideMetadataField,producer=wideMetadataField,
-      project=wide,gitBranch=wide,gitCommit=wide,gitRemote=wide,model=wide)))
-    val refused=intercept[DomainError](cards(s,"c",card("")))
-    assertEquals((refused.code,refused.detail),("read-budget","archive search source byte budget exceeded"))
-    assertEquals(browse(s,"c",card("")).total,1L)
-  }}
   test("authorization precedes a text operand's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the operand's vector, take no place in the reader's window") { withStore { s =>
     // The reader's one piece is far from the operand's vector (a cosine distance of 0.29); each of the other owner's is within 0.006 of it.
     val own=publish(s,"a",source(List("own distant piece")),_ => List(1.0,1.0,0.0))
@@ -675,6 +622,61 @@ abstract class ArchiveIndexCommonContract(adapter: StoreAdapter) extends munit.F
       val error=intercept[DomainError](s.archiveIndex.browse("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,refused))))
       assertEquals((error.code,error.detail),("invalid","invalid search vector dimension/value"),refused.toString)
     }
+  }}
+}
+trait WorstCaseEscapedMetadata extends ArchiveIndexCommonContract {
+  List(ArchiveSort.Title,ArchiveSort.Project,ArchiveSort.Branch,ArchiveSort.Producer,ArchiveSort.Model).foreach { sort =>
+    test(s"BG GoodCommunication regression: large stored $sort keys page in transport-sized envelopes in both directions") { withStore { s =>
+      val longKey=wideMetadataField
+      def metadata(base: Metadata,value: String): Metadata = sort match {
+        case ArchiveSort.Title => base.copy(title=value)
+        case ArchiveSort.Project => base.copy(project=Some(value))
+        case ArchiveSort.Branch => base.copy(gitBranch=Some(value))
+        case ArchiveSort.Producer => base.copy(producer=value)
+        case ArchiveSort.Model => base.copy(model=Some(value))
+        case _ => throw new AssertionError("metadata sort required")
+      }
+      (0 until 2).foreach { _ =>
+        val request=snapshot(List("small message"))
+        s.archive.ingest("a",request.copy(metadata=metadata(request.metadata,longKey)))
+      }
+      List(SortDirection.Asc,SortDirection.Desc).foreach { direction =>
+        val first=query("",sort,direction,None,1)
+        val page=browse(s,"a",first)
+        assert(page.nextCursor.nonEmpty)
+        val next=first.copy(cursor=page.nextCursor)
+        val envelope=Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Archive(next))).noSpaces.getBytes(UTF_8)
+        assert(envelope.length<=Http.socketFrameBytes,s"sort=$sort direction=$direction envelope=${envelope.length} frame=${Http.socketFrameBytes}")
+        assertEquals(all(s,"",sort,direction,1).map(_.head.id),browse(s,"a",first.copy(limit=100)).rows.map(_.head.id))
+      }
+    }}
+  }
+  test("a source search charges a budget of its own and its caller's alike: the same search of the same state the same, one byte less nothing; its page is bounded whatever the caller, and an indexing switch during it fails it") { withStore { s =>
+    publish(s,"a",source(List("needle one","second needle")),index => if(index==0) east else List(0.0,1.0,0.0))
+    s.archive.ingest("a",source(List("needle two")))
+    List("mode:lexical needle","mode:semantic needle","needle","project:project").foreach { expression =>
+      val q=card(expression); val charges=ListBuffer.empty[Long]
+      val result=cards(s,"a",q,ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } }))
+      assertEquals(result,cards(s,"a",q),expression); assert(result.page.rows.nonEmpty,expression)
+      assert(charges.sum>0 && charges.sum<=ArchiveSearchPolicy.maximumSourceBytes,expression)
+      def limited(bytes: Long): ReadBudget = ReadBudget.admitted(ReadAdmission.limited(bytes).unsafeRunSync()(using cats.effect.unsafe.implicits.global))
+      assertEquals(cards(s,"a",q,limited(charges.sum)),result,expression)
+      assertEquals(intercept[DomainError](cards(s,"a",q,limited(charges.sum-1))).code,"read-budget",expression)
+    }
+    assertEquals(intercept[DomainError](cards(s,"a",card("").copy(limit=11))).code,"invalid")
+    assertEquals(intercept[DomainError](browse(s,"a",card("").copy(limit=101))).code,"invalid")
+    var change=Option.empty[() => Unit]
+    val switching=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } })
+    change=Some(() => s.chooseIndexing("c",false))
+    assertEquals(intercept[DomainError](cards(s,"a",card("mode:lexical needle"),switching)).code,"unavailable")
+    // A page whose selected rows are beyond the search's own bound is refused for an unrestricted caller too, in that
+    // bound's words: the result of this page is beyond the result's bound as well, which refuses with the same code.
+    val heavy=snapshot(List("needle heavy")); val wide=Some(wideMetadataField)
+    s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title=wideMetadataField,producer=wideMetadataField,
+      project=wide,gitBranch=wide,gitCommit=wide,gitRemote=wide,model=wide)))
+    val refused=intercept[DomainError](cards(s,"c",card("")))
+    assertEquals((refused.code,refused.detail),("read-budget","archive search source byte budget exceeded"))
+    assertEquals(browse(s,"c",card("")).total,1L)
   }}
 }
 final class ArchiveIndexDummyTest extends ArchiveIndexContract(MemoryAdapter)

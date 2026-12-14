@@ -7,7 +7,7 @@ import java.time.{Clock,ZoneOffset}
 import java.util.UUID
 
 /** Adds the cases that need legacy lexical behavior: literal matching or evidence from unpublished HEAD text. */
-abstract class ArchiveIndexContract(adapter: StoreAdapter) extends ArchiveIndexCommonContract(adapter) {
+abstract class ArchiveIndexContract(adapter: StoreAdapter) extends ArchiveIndexCommonContract(adapter) with WorstCaseEscapedMetadata {
   test("BG GoodCommunication specified: exact literals preserve phrase/message boundaries, long words, wildcard characters and Unicode overlap") { withStore { s =>
     val request=snapshot(List("alpha","beta","x"*4090+"Needle Boundary"+"z"*5000,"j"*20000+"longwordneedle"+"j"*1000,"literal %_\\.*","x"*3500+"K"*512+"z"*4000))
     val out=s.archive.ingest("a",request)

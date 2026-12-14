@@ -2,4 +2,4 @@ package chronicle.storage.mongodb
 
 import chronicle.ArchiveIndexCommonContract
 
-final class ArchiveIndexMongoTest extends ArchiveIndexCommonContract(ManifestArchiveMongoDoorAdapter)
+final class ArchiveIndexMongoTest extends ArchiveIndexCommonContract(ManifestArchiveMongoDoorAdapter) with chronicle.WorstCaseEscapedMetadata
