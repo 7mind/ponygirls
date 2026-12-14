@@ -1193,8 +1193,9 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
 
     val shortIndexDeadline = leg.shortIndexDeadline
 
-    // Honest work of these cases is judged under the ordinary configured deadline (`leg.searchIndex`, `leg.probe`): the
-    // short deadline bounds only the operation that is held on purpose until it expires.
+    // Successes of these cases are observed under the ordinary configured deadline (`leg.searchIndex`, `leg.probe`): the
+    // short deadline bounds only the operation that is held on purpose until it expires. On memory, MongoDB and ClickHouse
+    // the held tag read's clock starts with the read, so its work up to the first charge also runs under the short one.
     // No ranked expiry case on memory: the deadline lives inside the index's in-process rank, which we cannot hold.
     test("a short rank deadline answers an unblocked page") { withStore { s =>
       val (id,_)=published(s,"a",List("needle"),List(east))

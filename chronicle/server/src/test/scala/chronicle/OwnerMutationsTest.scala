@@ -406,8 +406,15 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
       throw failure
     }
     clock.release()
-    assertEquals(UploadHooks.outcome(mutation),Receipted(Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))),false,Some(token)))
-    disabling.outcome
+    // Both participants are observed before either failure is raised: the disable's outcome is kept beside the mutation's.
+    val mutated=scala.util.Try(UploadHooks.outcome(mutation))
+    val disabled=scala.util.Try(disabling.outcome)
+    try assertEquals(mutated.get,Receipted(Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))),false,Some(token)))
+    catch { case failure: Throwable =>
+      disabled.failed.filter(_ ne failure).foreach(failure.addSuppressed)
+      throw failure
+    }
+    disabled.get
     assertEquals((s.queue.owners("a").enabled,s.queueRow(job).state,s.receipts("a")),(false,JobState.Queued,1))
     assertEquals(refusal(auth.mutate(operating,asked(Operation.RetryJob(job)))),bearerRefused)
   }}
