@@ -67,6 +67,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   }
   private def runBinding(view: ReadView, r: Reservation): Vector[Int] = {
     val row = view.get(State, RunKey).getOrElse(refuse(Refusal.Deployment))
+    // A run of another placement's composition is a run of another placement, not of another deployment.
+    if (row.body != runIdentity) check(r.placement == placement, Refusal.Placement)
     check(row.body == runIdentity, Refusal.Deployment)
     val widths = row.columns.a1.map(_.toIntOption.getOrElse(refuse(Refusal.Deployment)))
     check(widths.size <= ClickHouseTransferRegistry.CensusRows && widths == widths.distinct.sorted &&

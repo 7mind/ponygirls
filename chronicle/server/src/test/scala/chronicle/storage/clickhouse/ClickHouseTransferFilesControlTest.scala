@@ -118,7 +118,7 @@ final class ClickHouseTransferFilesControlTest extends ClickHouseTransferFixture
     /** The rows of the block of one committed receipt, read back raw. */
     def block(entry: JournalEntry): Vector[Row] = entry.evidence match {
       case CommitEvidence.ClickHouse(at, _, _) =>
-        f.db.rows(s"SELECT kind, key, body, s1, s2, n1, n2, t1, a1, a2 FROM control WHERE seq = ${at.generation} AND kind != 'commit'")
+        f.db.rows(s"SELECT kind, key, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2 FROM control WHERE seq = ${at.generation} AND kind != 'commit'")
           .map(r => Row(r.text("kind"), r.text("key"), r.text("body"),
             Columns(r.text("s1"), r.text("s2"), r.whole("n1"), r.whole("n2"), r.whole("t1"), r.texts("a1"), r.texts("a2"))))
       case other => fail(s"unexpected evidence $other")
@@ -167,6 +167,13 @@ final class ClickHouseTransferFilesControlTest extends ClickHouseTransferFixture
         charged
       }
       worldOf { w =>
+        // One version short of the first copy refuses the whole archive before it is reserved: the root is in the price.
+        val tables = w.f.db.rows("SHOW TABLES")
+        val tightest = Engines.Units.copy(rows = versions.toInt - 1)
+        val unreserved = w.importer(w.f.engine(tightest), Engines.config(w.f.db, tightest))
+        refused(Refusal.Limit, Some(LogicalKind.User))(run(unreserved.preflight(w.source.reservation, w.source.manifest, w.source)))
+        assertEquals(w.f.db.rows("SHOW TABLES"), tables)
+        assert(run(unreserved.standing(None)).isInstanceOf[TargetStanding.Empty])
         val t = w.importer()
         val r = w.reserved(t)
         val unit = w.source.incoming(Progress.Initial)
@@ -233,6 +240,14 @@ final class ClickHouseTransferFilesControlTest extends ClickHouseTransferFixture
       assertEquals((other.reservation, other.readHead), (read.reservation, read.readHead))
       refused(Refusal.UnnamedErasePending, Some(LogicalKind.FileExtent))(run(t.verifyAt(r, other)))
       stillReady()
+      // A temporary file in the directory is a private tail, whatever else stands beside it.
+      val temporary = planted.resolveSibling(FileLayout.temporaryName(ObjectId(plant.high ^ 2L, plant.low)))
+      Files.write(temporary, "tail".getBytes(UTF_8))
+      val withTemporary = listing(w.dir.path)
+      refused(Refusal.PrivateFileTail, Some(LogicalKind.FileExtent))(run(t.verifyAt(r, read)))
+      assertEquals(listing(w.dir.path), withTemporary)
+      Files.delete(temporary)
+      assertEquals(listing(w.dir.path), listed)
       // The plant goes (this test's own file); a walk whose end finds the standing changed verifies nothing.
       Files.delete(planted)
       w.loan.afterLast = () => w.loan.lost = true
@@ -254,6 +269,9 @@ final class ClickHouseTransferFilesControlTest extends ClickHouseTransferFixture
       assertEquals(run(resumed.verifyAt(r, read)), verified)
       assertEquals(run(resumed.exporting(batches)(view => view.requireUnchanged.as(view.witness))), ExportWitness.Target(r, verified.verifiedHead))
       assertEquals((w.loan.borrows.get(), w.loan.readings.get()), (borrows, 1))
+      // Outside a borrow the importer holds no reader: the same view cannot read a page of the Archive.
+      refused(Refusal.RootAuthority)(run(resumed.exporting(batches)(view => view.page(LogicalKind.Source, None))))
+      assertEquals(w.loan.borrows.get(), borrows)
     }}
   }
 

@@ -118,15 +118,14 @@ private[clickhouse] final class ClickHouseTransferFilesControl(val root: RootBin
 
   // ---- the borrow around the work that reads the directory ----
 
-  /** Run `body` with the family and the parents of ONE borrow of the held root live, bracketed by the lender's effectful
-    * standing check at both ends (an end-of-walk included). Nothing of the borrow outlives it. */
+  /** Run `body` with the family and the parents of ONE borrow of the held root live. The loan itself re-reads both standings
+    * when the borrow is entered and when it ends (an end of walk included), so the work is bracketed by that effectful check
+    * at both ends; a second pair of reads here would only repeat it. Nothing of the borrow outlives the callback. */
   def scoped[A](r: Reservation)(body: IO[A]): IO[A] = bound(r).flatMap { made =>
     lender.borrowing { lent =>
       IO.defer {
         val opened = new Held(made.family(lent.reader, inventory, config, limits), made.parents(lent.reader))
-        lent.requireUnchanged *>
-          Resource.make(IO(current.set(Some(opened))))(_ => IO(current.set(None))).surround(body) <*
-          lent.requireUnchanged
+        Resource.make(IO(current.set(Some(opened))))(_ => IO(current.set(None))).surround(body)
       }
     }
   }

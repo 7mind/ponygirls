@@ -120,10 +120,18 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
       val path = dir.resolve("config.json")
       Files.writeString(path, json.noSpaces)
       val out, err = ListBuffer.empty[String]
+      val marks = ListBuffer.empty[(String, Long)]
       val started = System.nanoTime()
       val code = run(TransferCommand.executeWith(TransferCommandTestInputs.invocation(path.toString, mode, id), release, IO.pure(false),
-        line => IO { out.synchronized { out += line }; () }, line => IO { err.synchronized { err += line }; () }, checkScratch, _ => root.location))
-      println(f"  command '$mode' exit ${code.code} in ${(System.nanoTime() - started) / 1e9}%.1f s (load $load)")
+        line => IO { out.synchronized { out += line }; () },
+        line => IO { err.synchronized { err += line; line.split(" phase=").lift(1).foreach(p => marks += (p.takeWhile(_ != '(') -> System.nanoTime())) }; () },
+        checkScratch, _ => root.location))
+      val ended = System.nanoTime()
+      // The seconds from each reported phase to the next, summed by phase name, in the order of first appearance.
+      val spans = marks.toList.zip(marks.toList.drop(1).map(_._2) :+ ended).map { case ((phase, at), next) => phase -> (next - at) / 1e9 }
+      val totals = spans.groupMapReduce(_._1)(_._2)(_ + _)
+      println(f"  command '$mode' exit ${code.code} in ${(ended - started) / 1e9}%.1f s (load $load): " +
+        spans.map(_._1).distinct.map(phase => f"$phase ${totals(phase)}%.1f").mkString(", "))
       Ran(code.code, out.toList, err.toList)
     }
 
@@ -187,6 +195,7 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
           case other => fail(s"not Reserved: $other")
         }
         assertEquals(f.db.rows(s"SELECT count() AS n FROM control WHERE deleted = 0 AND kind = '${ChronicleKinds.FileRoot.name}'").head.whole("n"), 1L)
+        println("  step 1 held: the cut left the directory as it was, the source Frozen and one root with the first receipt")
 
         // 2. A fresh resume carries the copy, the link and the fill, and reads back; a surplus object that no extent names
         //    is put in the directory as verification begins. Nothing is verified, retired, stamped, ticketed or erased.
@@ -207,6 +216,7 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
           case other => fail(s"not Ready: $other")
         }
         assertEquals(w.recoveryRows, 0L)
+        println("  step 2 held: a surplus object refused the verification typed; nothing was verified, retired, stamped, ticketed or erased")
 
         // 3. The unnamed object goes (this test's own file); a fresh resume verifies on the real inventory and completes.
         Files.delete(surplus)
@@ -221,6 +231,7 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
         // The only addition is the exact hard link to the marker: the same device and inode.
         assertEquals(finished(added.head)._1, untouched(FileLayout.Marker)._1)
         assertEquals(finished - added.head, untouched)
+        println("  step 3 held: completed; the only addition to the directory is the hard link of the hand-off")
 
         // 4. Read back freshly: the source retired, the target Complete with this directory's hand-off, and the successor
         //    recognizes the run that was imported and reads what it inherited.
@@ -236,6 +247,7 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
             assertEquals(placement.bytes.read(id, 0, length.toInt).toVector, Files.readAllBytes(root.path.resolve(name)).toVector)
           }
         }))
+        println("  step 4 held: the source Retired, the target Complete with this hand-off, no recovery row, the successor reads what it inherited")
       } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).foreach(Files.delete))
     }}}}}
   }
