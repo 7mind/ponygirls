@@ -12,11 +12,11 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 final class PostgresSourceFileAdmissionTest extends munit.FunSuite {
-  import PostgresTransferFenceFixture.*
+  import PostgresTransferFenceFixture.{Fixture as FenceFixture,*}
 
   private val content = UploadFixtures.header(1) ++ UploadFixtures.pi("u1","s","user","question λ🐎",1)
 
-  private final class Installed(val f: Fixture,val root: DiskByteFixture.Root,val pin: RootBinding,gate: PostgresFilePlacement.Gate) {
+  private final class Installed(val f: FenceFixture,val root: DiskByteFixture.Root,val pin: RootBinding,gate: PostgresFilePlacement.Gate) {
     val bindings = stored.copy(placement=Manifest.Placement.Files(pin))
     val fence = current(f.db,bindings)
     def enter(at: DiskByteFixture.Root,configured: PostgresTransferFence.Bindings): Resource[IO,PostgresFileWrites.External] =
@@ -51,7 +51,7 @@ final class PostgresSourceFileAdmissionTest extends munit.FunSuite {
     }.toMap
   }
 
-  private def rows(f: Fixture) = f.db.transaction { c =>
+  private def rows(f: FenceFixture) = f.db.transaction { c =>
     Sql.exec(c,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     Sql.rows(c,"""SELECT n.nspname,r.relname FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace
       WHERE n.nspname IN (?,?) AND r.relkind='r' ORDER BY 1,2""",f.schema,f.outside)(r => (r.getString(1),r.getString(2)))
