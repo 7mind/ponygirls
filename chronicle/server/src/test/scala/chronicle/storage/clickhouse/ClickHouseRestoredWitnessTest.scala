@@ -66,7 +66,8 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
       t.indexing(true)
       val meter = new Meter(f.db.wire())
       val d = t.observed(meter)
-      val q = card("mode:lexical dense")
+      val needle = "\"dense finding 0\""
+      val q = card(s"mode:lexical $needle")
       val rootChunk = ProblemPassages.pieceId(shape.root.runId, 0L)
       val key = PubRow.key(Owner, t.id)
       def scope = t.earlier.storage.reading(v => v.get(ChronicleKinds.Pub.name, key).map(PubRow.value).get)
@@ -89,7 +90,7 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
       at.replace(f, wrong)
       assertEquals(at.read(f), Some(wrong))
       val noAdmission = ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit = fail("unbound reference admitted") })
-      assertEquals(coded(d.search.search(Owner, lex.copy(query = "dense"), SessionScope.none, None, noAdmission)), Left("projection"))
+      assertEquals(coded(d.search.search(Owner, lex.copy(query = needle), SessionScope.none, None, noAdmission)), Left("projection"))
       assertEquals(coded(listed(d.archive, q, Owner)), Left("projection"))
       assertEquals(coded(searched(d.archive, q, Owner)), Left("projection"))
       at.delete(f)

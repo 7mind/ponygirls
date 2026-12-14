@@ -122,6 +122,17 @@ final class ClickHouseRestoredRoutesTest extends munit.FunSuite with ClauseSearc
       t.indexing(true)
       assert(t.receipt.life.epoch > ordinaryLife.epoch)
       assertEquals(answers(), control)
+      def readOrdinary() = w.storage.reading(v => ClickHousePiecesJournal.read(v).latest(key).get)
+      val ended = readOrdinary()
+      val competing = ended.copy(binding = ended.binding.copy(indexed = ended.binding.indexed.map(_.copy(incarnation = t.receipt.life))),
+        description = ended.description.map(_.copy(incarnation = t.receipt.life)), stage = ended.stage.map(_.copy(incarnation = t.receipt.life)))
+      w.storage.writing(_.put(ClickHousePiecesJournalRows.row(competing)))
+      assertEquals(readOrdinary(), competing)
+      val challenged = List(0, 1).map(offset => coded(d.search.search(Owner, lex.copy(offset = offset), None)))
+      assertEquals(challenged, control._1.map(page => if (page.hits.exists(_.session.id == t.id)) Left("projection") else Right(page)))
+      assertEquals(coded(listed(d.archive, q, Owner)), Left("projection"))
+      w.storage.writing(_.put(ClickHousePiecesJournalRows.row(ended)))
+      assertEquals(readOrdinary(), ended)
       val id = control._1.flatMap(_.hits).find(_.session.id == t.id).get.chunks.head.id
       val pin = t.receipt.head.pin
       val address = Address(ValueCorpus.Publications, t.id, pin.version, Some(pin.id), t.receipt.life, 0, id.toString)
