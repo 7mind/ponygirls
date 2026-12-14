@@ -96,6 +96,15 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
       case _ => None
     }
   }
+  /** One observation as data: the standing and, where it is an archive, the deployment as the deciding view showed it:
+    * the placed ledger entry and the newest space-change row, read in the SAME snapshot as the standing. Only an
+    * [[Standing.Archive]] has one: its absence is not evidence that a store is empty (a store that is not an archive
+    * has no occurrence read, and a ledger is never read on tables that are not there). Holds no wire and no engine. */
+  final case class Probe(standing: Standing, occurrence: Option[ClickHouseStrictSearchCommands.Occurrence]) {
+    /** The adoption that a resolution made on this observation is made on. */
+    def saved: Option[AdoptedManifest] = standing.saved
+  }
+
   /** The typed answer for every standing that is not started. Nothing was written by the start that raised it,
     * after DDL only (tables that a prefix of `createTables` leaves are [[Standing.Prepared]] again). */
   final case class Refused(standing: Standing) extends RuntimeException(s"declared ClickHouse start refused: $standing")
@@ -137,6 +146,23 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
       wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
     } yield (engine, wire)).use((engine, wire) => new Plan(engine, wire, settings, config, placement).observe)
 
+  /** As [[observe]], and the occurrence of an archive's deployment captured on the deciding observation's own view. */
+  private[clickhouse] def probe(settings: EngineConfig, config: Config, placement: Placement): IO[Probe] =
+    (for {
+      engine <- ClickHouseEngine.resource(settings)
+      wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
+    } yield (engine, wire)).use((engine, wire) => new Plan(engine, wire, settings, config, placement).probe)
+
+  /** The start on an observation of the caller's own ([[probe]], and the resolution made on its `saved`): the standing is
+    * not observed again, and an archive's deciding writer refuses a deployment whose placed ledger entry or newest
+    * space change is not the probe's (a continuation of an earlier observation fails, also on an identical payload). */
+  private[clickhouse] def start(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, placement: Placement, probe: Probe): Resource[IO, Ready] =
+    for {
+      engine <- ClickHouseEngine.resource(settings)
+      wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
+      ready <- startFrom(engine, wire, settings, config, resolution, placement, Seam.none, Some(probe))
+    } yield ready
+
   /** The start. `resolution` is the caller's own (`EmbeddingResolution.declared`, made on `observe(...).saved`); the
     * resource owns the engine, the root and the native handle, and releases all of them. */
   def start(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, placement: Placement): Resource[IO, Ready] =
@@ -151,13 +177,17 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
 
   /** As [[start]] on an engine and a wire of the caller's (the wire of the physical inventory). */
   private[clickhouse] def startOn(engine: ClickHouseEngine, wire: Wire, settings: EngineConfig, config: Config, resolution: EmbeddingResolution,
-      placement: Placement, seam: Seam): Resource[IO, Ready] = {
+      placement: Placement, seam: Seam): Resource[IO, Ready] = startFrom(engine, wire, settings, config, resolution, placement, seam, None)
+
+  private def startFrom(engine: ClickHouseEngine, wire: Wire, settings: EngineConfig, config: Config, resolution: EmbeddingResolution,
+      placement: Placement, seam: Seam, given: Option[Probe]): Resource[IO, Ready] = {
     val plan = new Plan(engine, wire, settings, config, placement)
-    Resource.eval(plan.observe).flatMap { standing =>
+    Resource.eval(given.fold(plan.observe)(probe => IO.pure(probe.standing))).flatMap { standing =>
+      val occurrence = given.flatMap(_.occurrence)
       standing match {
         case Standing.New(witness) => plan.fresh(witness, standing, resolution, seam)
         case Standing.Prepared(witness, _) => plan.fresh(witness, standing, resolution, seam)
-        case Standing.Archive(witness) => plan.reopen(witness, standing, resolution, seam)
+        case Standing.Archive(witness) => plan.reopen(witness, standing, resolution, seam, occurrence)
         case refused => Resource.eval(IO.raiseError(Refused(refused)))
       }
     }
@@ -250,25 +280,36 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
       }
     }
 
-    def observe: IO[Standing] = IO.blocking(physical()).flatMap[Standing] {
-      case Left(reason) => IO.pure(Standing.Unsafe(reason, None))
+    def observe: IO[Standing] = seen(false).map(_.standing)
+    def probe: IO[Probe] = seen(true)
+
+    /** The observation; `capture` reads an archive's occurrence on the view that decided its standing (two bounded
+      * reads of the ledger's namespace prefix and the space change's newest row, both on `control`, which an archive has). */
+    private def seen(capture: Boolean): IO[Probe] = IO.blocking(physical()).flatMap[Probe] {
+      case Left(reason) => IO.pure(Probe(Standing.Unsafe(reason, None), None))
       case Right(found) =>
         val base = Witness(database, found.identity, found.names, 0L, None, None)
         val present = found.names.toSet
-        if (found.names.isEmpty) IO.pure(Standing.New(base))
-        else if (found.empty) IO.pure {
+        if (found.names.isEmpty) IO.pure(Probe(Standing.New(base), None))
+        else if (found.empty) IO.pure(Probe({
           // Only tables of a start of ours, in the order of its statements, with nothing in any of them.
           if (found.rows || present.exists(transferNames)) Standing.Unsafe(Reason.Occupied, Some(base))
           else if (present != creation.take(present.size).toSet) Standing.Unsafe(Reason.Unlaid, Some(base))
           else Standing.Prepared(base, creation.filterNot(present))
-        }
-        else engine.read(logical(_, present)).flatMap { verdict =>
+        }, None))
+        else engine.read { view =>
+          val verdict = logical(view, present)
+          verdict -> (verdict match {
+            case Verdict.Established(_, _, _) if capture => Some(ClickHouseStrictSearchCommands.occurrence(view))
+            case _ => None
+          })
+        }.flatMap { (verdict, occurrence) =>
           IO.blocking(inventory.identity()).map { again =>
-            if (again != found.identity) Standing.Unsafe(Reason.Identity, Some(base))
+            if (again != found.identity) Probe(Standing.Unsafe(Reason.Identity, Some(base)), None)
             else verdict match {
-              case Verdict.Established(head, occurrence, root) => Standing.Archive(base.copy(head = head, occurrence = Some(occurrence), root = root))
-              case Verdict.Transferred(mode) => Standing.Transfer(base, mode)
-              case Verdict.Damaged(reason) => Standing.Unsafe(reason, Some(base))
+              case Verdict.Established(head, adopted, root) => Probe(Standing.Archive(base.copy(head = head, occurrence = Some(adopted), root = root)), occurrence)
+              case Verdict.Transferred(mode) => Probe(Standing.Transfer(base, mode), None)
+              case Verdict.Damaged(reason) => Probe(Standing.Unsafe(reason, Some(base)), None)
             }
           }
         }
@@ -286,10 +327,11 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
     }
 
     /** What the one block checks before it changes anything: the writer's own snapshot, not the observation. */
-    private def decide(standing: Standing, resolution: EmbeddingResolution): WriteView => Unit = view => {
+    private def decide(standing: Standing, resolution: EmbeddingResolution, seen: Option[ClickHouseStrictSearchCommands.Occurrence]): WriteView => Unit = view => {
       standing match {
         case Standing.Archive(witness) => logical(view, creation.toSet) match {
-          case Verdict.Established(_, occurrence, root) if witness.occurrence.contains(occurrence) && witness.root == root => ()
+          case Verdict.Established(_, occurrence, root) if witness.occurrence.contains(occurrence) && witness.root == root
+            && seen.forall(_ == ClickHouseStrictSearchCommands.occurrence(view)) => ()
           case Verdict.Transferred(mode) => throw Refused(Standing.Transfer(witness, mode))
           case Verdict.Damaged(reason) => throw Refused(Standing.Unsafe(reason, Some(witness)))
           case _ => throw Refused(Standing.Unsafe(Reason.Moved, Some(witness)))
@@ -329,11 +371,12 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
     private def selection(path: java.nio.file.Path, against: RootBinding): ClickHouseFilePlacement.Selection =
       ClickHouseFilePlacement.diskWith(pinned(path, against), DiskImmutableBytes.checkAdoptable(path, _), DiskImmutableBytes.adopt(path, _), DiskImmutableBytes.openExclusive(path, _))
 
-    private def run(files: Option[ClickHouseFilePlacement.Selection], standing: Standing, resolution: EmbeddingResolution, seam: Seam): IO[Ready] = {
+    private def run(files: Option[ClickHouseFilePlacement.Selection], standing: Standing, resolution: EmbeddingResolution, seam: Seam,
+        seen: Option[ClickHouseStrictSearchCommands.Occurrence] = None): IO[Ready] = {
       val native = ClickHouseStorage.withHeadWrites(engine, config, catalog, IORuntime.global, limits, UnitSeam.none, files, () => ())
       val lines = List.newBuilder[String]
       IO.blocking {
-        native.startDeclared(ArchiveDeclaration.of(config, catalog), line => { lines += line; () })(decide(standing, resolution))
+        native.startDeclared(ArchiveDeclaration.of(config, catalog), line => { lines += line; () })(decide(standing, resolution, seen))
       } *> seam.committed *> IO.blocking(files.foreach(_.activate(native))).map { _ =>
         val settled = EmbeddingLedger.Settled(resolution.decision, 0).lines
         new Ready(native, config, catalog, lines.result() ++ (if (standing.isInstanceOf[Standing.Archive]) Nil else settled),
@@ -362,7 +405,8 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
     }
 
     /** An established archive: hold its root first, then the ordinary restart. */
-    def reopen(witness: Witness, standing: Standing, resolution: EmbeddingResolution, seam: Seam): Resource[IO, Ready] = {
+    def reopen(witness: Witness, standing: Standing, resolution: EmbeddingResolution, seam: Seam,
+        seen: Option[ClickHouseStrictSearchCommands.Occurrence] = None): Resource[IO, Ready] = {
       val held: Resource[IO, Option[ClickHouseFilePlacement.Selection]] = (placement, witness.root) match {
         case (Placement.OnDisk(path), Some(ClickHouseFileRows.Root(binding, true))) =>
           for {
@@ -380,7 +424,7 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
         _ <- Resource.eval(agree(standing, resolution))
         files <- held
         _ <- Resource.eval(seam.observed *> unchanged(standing) *> seam.provisioned)
-        ready <- Resource.eval(run(files, standing, resolution, seam))
+        ready <- Resource.eval(run(files, standing, resolution, seam, seen))
       } yield ready
     }
   }
