@@ -39,8 +39,7 @@ private[mongodb] object MongoTransferArchiveFiles {
     case failed: TransferFailure if failed.range.isEmpty => throw failed.copy(range = Some(rangeOf(Key(failed.kind.getOrElse(Kind.FileExtent), Vector.empty))))
     case _: ByteFailure.Binding => throw refusal(Refusal.RootAuthority)
     case _: ByteFailure => throw refusal(Refusal.InvalidBytes)
-    case failed: StorageFailure if failed.failureClass == StorageFailureClass.UnitTooLarge || failed.failureClass == StorageFailureClass.UnitTooLong =>
-      throw refusal(Refusal.Limit)
+    case failed: StorageFailure if failed.failureClass == StorageFailureClass.UnitTooLarge => throw refusal(Refusal.Limit)
   }
 
   /** What the branch holds, for the lifetime of the caller's borrow: the root the archive is bound to, the target's
