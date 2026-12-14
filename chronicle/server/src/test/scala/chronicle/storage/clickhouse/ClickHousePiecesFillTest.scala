@@ -361,7 +361,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       assert(mixed.history.last.receipt.exists { case Receipt.Installed(_) => true; case _ => false })
       assert(!mixed.point.life.live)
       assertEquals(mixed.point.head, None)
-      assertEquals(refused.get.map(_.getClass.getEnclosingClass), Some(ClickHousePiecesFill.getClass),
+      assertEquals(refused.get.map(_.getClass.getEnclosingClass), Some(classOf[ClickHousePiecesFill]),
         "the store answered the resolving read, and the lane refused the receipt of the moved incarnation")
     } finally release.countDown()
   }
