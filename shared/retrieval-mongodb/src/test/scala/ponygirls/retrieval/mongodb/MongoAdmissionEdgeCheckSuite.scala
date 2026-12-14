@@ -58,9 +58,15 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
       unit.admit(1L, 2L)
       assertEquals(unit.in(AdmissionEdges).updateAll(Doc("_id" -> Doc.text(edge)), update), 1L)
     }
+    /** One field of the stored edge set to `value`, or removed for None; the field is then read back as the server
+      * holds it, by a client of the fixture's own, and its type and content are compared with what was planted. */
+    def put(edge: String, field: String, value: Option[BsonValue]): Unit = {
+      change(edge, value.fold(Doc("$unset" -> Doc(field -> Doc.int(1))))(planted => Doc("$set" -> Doc(field -> planted))))
+      assertEquals(Option(stored(edge).get(field)), value, s"$field of $edge as stored")
+    }
     def rewrite(edge: String, field: String, value: BsonValue): Unit = change(edge, Doc("$set" -> Doc(field -> value)))
     /** The stored edge as a client of the fixture's own reads it. */
-    def stored(edge: String): BsonDocument = db.rows(AdmissionEdges).find(_.getString("_id").getValue == edge).getOrElse(fail(s"no stored edge $edge"))
+    def stored(edge: String): BsonDocument = db.rows(AdmissionEdges).find(_.get("_id") == Doc.text(edge)).getOrElse(fail(s"no stored edge $edge"))
 
     def inventory(after: Option[AdmissionEdge], limit: Int): Outcome[AdmissionPage[AdmissionEdge]] =
       attempt(store.read(unit => index.reads(unit).admissionMemberships(after, limit)))
@@ -156,6 +162,48 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
     assertEquals(w.stored(w.key("owner", "unheld")).getString("group").getValue, Keys.base64("zzz"))
     assertEquals(w.asks("item", "reader"), (Right(true), Right(true)))
     assertEquals(w.hits(), Set("item"))
+  }
+
+  // What a `group` field can be where it cannot name a group: absent, not text, or text that is no canonical encoding.
+  private val UnnamedGroups: Vector[(String, Option[BsonValue])] = Vector(
+    "missing" -> None, "null" -> Some(BsonNull.VALUE), "integer" -> Some(new BsonInt32(7)),
+    "padded" -> Some(Doc.text(Keys.base64("g") + "=")), "not base64" -> Some(Doc.text("g!")), "stray bits" -> Some(Doc.text("Zx")))
+
+  layouts("an owner edge the read examines whose group cannot name a group refuses the read, and the repaired edge shares again") { (db, layout) =>
+    val w = world(db, layout)
+    w.enable("reader", "owner")
+    w.own("item", "owner")
+    w.join("owner", "g"); w.join("reader", "g")
+    val edge = w.key("owner", "g")
+    assertEquals(w.seen("item"), Right(true))
+    UnnamedGroups.foreach { (name, damaged) =>
+      w.put(edge, "group", damaged)
+      assertEquals(w.asks("item", "reader"), (refused(layout), refused(layout)), name)
+      w.put(edge, "group", Some(Doc.text(Keys.base64("g"))))
+      assertEquals(w.seen("item"), Right(true), s"$name, repaired")
+    }
+  }
+
+  layouts("an owner edge whose group cannot name a group refuses the read even where the owner shares nothing with the reader") { (db, layout) =>
+    val w = world(db, layout)
+    w.enable("reader", "owner")
+    w.own("item", "owner")
+    w.join("owner", "g"); w.join("reader", "other")
+    assertEquals(w.seen("item"), Right(false))
+    w.put(w.key("owner", "g"), "group", None)
+    assertEquals(w.asks("item", "reader"), (refused(layout), refused(layout)))
+  }
+
+  database.test("an edge stored with a null key beside an honest reader edge refuses the Direct read instead of being dropped") { db =>
+    val w = world(db, RetrievalLayout.Direct)
+    w.enable("reader", "owner")
+    w.own("item", "owner")
+    w.join("owner", "h"); w.join("reader", "g")
+    assertEquals(w.seen("item"), Right(false))
+    val foreign = Doc("_id" -> BsonNull.VALUE, "account" -> Doc.text(w.accountKey("owner")), "group" -> Doc.text(Keys.base64("g")))
+    w.store.write { unit => unit.admit(1L, 2L); unit.in(AdmissionEdges).insert(foreign) }
+    assertEquals(db.rows(AdmissionEdges).filter(_.get("_id") == BsonNull.VALUE), Vector(foreign))
+    assertEquals(w.asks("item", "reader"), (refused(RetrievalLayout.Direct), refused(RetrievalLayout.Direct)))
   }
 
   layouts("the inventory names a membership whose fields disagree with its key, and never reports it as a complete inventory") { (db, layout) =>
