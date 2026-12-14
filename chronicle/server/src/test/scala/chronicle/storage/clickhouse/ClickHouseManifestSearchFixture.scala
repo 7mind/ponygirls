@@ -16,10 +16,12 @@ private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearc
   override def form(config: Config): SpaceForm = SpaceForm.Piece
   // The rank deadline runs on the JVM's monotonic time over all statements of the rank, not on `clock`; an honest
   // lexical search here is 33 wire statements, its rank three of them (rule binding, floor, frame). Three times the
-  // largest completed honest read, rounded up to 5 s. Measured on 14 December (ClickHouseManifestSearchProbe, not
-  // committed), one published piece, contract deadline: 24 lexical searches 986.7 to 1158.1 ms (the rank's frame
-  // 670.7 to 746.1 ms), one-minute host load 27.2 falling to 23.8.
-  override val shortIndexDeadline: FiniteDuration = 5.seconds
+  // largest completed honest read of the cases that use it, rounded up to 5 s: 3 x 1768.3 ms. Measured on 14 December
+  // (a probe, not committed), one published piece, under the contract deadline, one-minute host load in brackets:
+  // 48 lexical searches 986.7 to 1158.1 ms (27.2 to 23.8) and 1021.2 to 1768.3 ms (30.5 to 40.2), the rank's frame
+  // alone 670.7 to 1300.1 ms; 24 tag reads with an admitted budget and the value fetch 262.4 to 335.4 ms, admission
+  // reached after 165.4 to 231.2 ms (40.2 to 37.7).
+  override val shortIndexDeadline: FiniteDuration = 10.seconds
 
   override def store(config: Config)(run: ContractStore => Unit): Unit =
     ClickHouseFixture(fixture => run(new Dark(fixture, config)))
