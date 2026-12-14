@@ -9,6 +9,7 @@ import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
 import { SearchFixture, api } from './search-fixture.mjs';
 import { SYNTAX_HELP, helpParagraphs, syntaxHelp } from './search-syntax-text.mjs';
+import { bothHelp, legacyHelp, sharedHelp } from '../src/archive-reader-help.ts';
 import { advanceClock, advanceClockUntil, retryBudgetMillis } from './fixture.mjs';
 import { connectionConfig } from '../src/transport/types.ts';
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Provisioned browsers required; no downloads.');
@@ -353,17 +354,17 @@ try {
     fixture.archiveSearchFailure = 'unavailable'; await submit(page); await searchMain(page).getByRole('alert').filter({ hasText: 'Search failed' }).waitFor();
     assert.deepEqual(await paragraphs('with a failure'), first, 'with a failure the paragraphs are those of before the first submit'); await context.close();
   });
-  for (const reader of ['legacy', 'shared', undefined]) await group(`the Search syntax help of Cards shows the rule of the reader the server named (${reader ?? 'none'}), before the first submit, both rules from a server that named none, and the replacement server's rule after a reconnect`, async () => {
+  for (const [reader, definition] of [['legacy', legacyHelp], ['shared', sharedHelp], [undefined, bothHelp]]) await group(`the Search syntax help of Cards shows the rule of the reader the server named (${reader ?? 'none'}), before the first submit, both rules from a server that named none, and the replacement server's rule after a reconnect`, async () => {
     const { page, fixture, context } = await scene(f => { f.archiveReader = reader; });
     const help = searchMain(page).getByRole('button', { name: 'Search syntax', exact: true }), search = searchMain(page).getByRole('button', { name: 'Search', exact: true });
-    const shows = async reader => { await help.click(); assert.deepEqual(await helpParagraphs(page), [...syntaxHelp(reader), SEARCH_HELP_NOTE]); await page.keyboard.press('Escape'); };
-    await search.and(page.locator(':enabled')).waitFor(); await shows(reader);
-    const replacement = reader === 'shared' ? 'legacy' : 'shared';
+    const shows = async expected => { await help.click(); assert.deepEqual(await helpParagraphs(page), [...syntaxHelp(expected), SEARCH_HELP_NOTE]); await page.keyboard.press('Escape'); };
+    await search.and(page.locator(':enabled')).waitFor(); await shows(definition);
+    const [replacement, replacementHelp] = reader === 'shared' ? ['legacy', legacyHelp] : ['shared', sharedHelp];
     // The shell shows no view while there is no live channel (it reads the session again): the reconnect to a server that serves the other reader is
     // the interval to observe, once the replacement socket is open and the view is back.
     const sockets = fixture.sockets.length; fixture.archiveReader = replacement; fixture.restart();
     await advanceClockUntil(page, async () => fixture.sockets.length > sockets && await search.count() === 1 && await search.isEnabled(), retryBudgetMillis(connectionConfig), 'Cards is live again after the reconnect');
-    await shows(replacement); await context.close();
+    await shows(replacementHelp); await context.close();
   });
   await group('the panel of how results were found tells a bounded result ordered by relevance from an exact one ordered by last activity, and shows the bound that the bounded result carries, in its list and in its paragraph and nowhere for the exact one', async () => {
     const shownFor = async configure => { const { page, context } = await scene(configure); await submit(page); await ready(page); const shown = await resultsInfo(page); await context.close(); return shown; };

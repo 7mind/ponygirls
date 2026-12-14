@@ -10,6 +10,7 @@ import { chromium } from 'playwright-core';
 import { Goal50Fixture, api } from './goal50-fixture.mjs';
 import { advanceClock, advanceClockUntil, connectionConfig, pauseClock, retryBudgetMillis } from './fixture.mjs';
 import { SYNTAX_HELP, helpParagraphs, syntaxHelp } from './search-syntax-text.mjs';
+import { bothHelp, legacyHelp, sharedHelp } from '../src/archive-reader-help.ts';
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Set PLAYWRIGHT_BROWSERS_PATH; tests never download browsers.');
 const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), server: { host: '127.0.0.1', port: 0, watch: null }, logLevel: 'error' });
 await server.listen();
@@ -388,16 +389,16 @@ try {
   });
   // The reader is what the live channel was told: the case names the one its fixture server answers, and the expectation is the
   // production definition of that reader; with no live channel, or a server that names none, both rules.
-  for (const reader of ['legacy', 'shared', undefined]) await run(`the Search syntax help of the Table shows the rule of the reader the server named (${reader ?? 'none'}), both rules from a server that named none, and the replacement server's rule after a reconnect`, async () => {
+  for (const [reader, definition] of [['legacy', legacyHelp], ['shared', sharedHelp], [undefined, bothHelp]]) await run(`the Search syntax help of the Table shows the rule of the reader the server named (${reader ?? 'none'}), both rules from a server that named none, and the replacement server's rule after a reconnect`, async () => {
     const { context, page, fixture } = await scene(f => { f.archiveReader = reader; });
     const shows = async expected => { await button(page, 'Search syntax').click(); assert.deepEqual(await helpParagraphs(page), expected); await page.keyboard.press('Escape'); };
-    await shows(syntaxHelp(reader));
-    const replacement = reader === 'shared' ? 'legacy' : 'shared', boundary = archiveQueries(fixture).length;
+    await shows(syntaxHelp(definition));
+    const [replacement, replacementHelp] = reader === 'shared' ? ['legacy', legacyHelp] : ['shared', sharedHelp], boundary = archiveQueries(fixture).length;
     // The shell shows no view while there is no live channel (it reads the session again), so a reconnect to a server that serves the other reader is
     // the interval to observe: nothing of the first channel's answer may remain.
     fixture.archiveReader = replacement; fixture.restart();
     await advanceClockUntil(page, () => archiveQueries(fixture).length > boundary, retryBudgetMillis(connectionConfig), 'no Archive read after the reconnect'); await idle(page);
-    await shows(syntaxHelp(replacement));
+    await shows(syntaxHelp(replacementHelp));
     await context.close();
   });
   await run('a row of the list is rendered as it was before the texts of terms: its markup, byte for byte', async () => {
