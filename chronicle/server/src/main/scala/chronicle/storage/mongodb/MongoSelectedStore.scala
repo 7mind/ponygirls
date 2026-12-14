@@ -90,7 +90,7 @@ private[chronicle] object MongoSelectedStore {
                 case Verification.Ordinary(pieces) =>
                   IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
                 case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
-                case Verification.Fill(pace) => IO(report("search-fill scope=ordinary,held")) *> commands.fill(pace, report)
+                case Verification.Fill(pace) => commands.fill(pace, report)
               })
             })
         })

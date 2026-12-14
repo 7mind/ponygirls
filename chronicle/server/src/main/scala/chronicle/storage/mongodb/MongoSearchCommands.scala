@@ -36,11 +36,11 @@ private[chronicle] final class MongoSearchCommands(settings: MongoSearchReady.Se
       val ordinary = MongoSearchReady.reopen(settings, resolution).use { ready =>
         val lane = new MongoSearchFillWalk(ready.storage, ready.startup.catalog, resolution)
         SearchFillWalk.run(lane, SearchFill.Retries, SearchFill.RetryPause, pace, report, _ => IO.unit, _ => IO.unit, IO.sleep)
-      }.onError { case _ => IO(report("search-fill-held not-run")) }
+      }
       val results = mutable.TreeMap.empty[String, Int]
       def held = new MongoHeldFillCommands(settings, resolution, MongoHeldReading).fill(MongoSearchCommands.HeldTurn) { (id, result) =>
         val line = MongoSearchCommands.heldLine(id, result)
-        results.updateWith(line.name)(count => Some(count.getOrElse(0) + 1))
+        val _ = results.updateWith(line.name)(count => Some(count.getOrElse(0) + 1))
         if (!MongoSearchCommands.quiet(result)) report(line.text)
       }
       for {
