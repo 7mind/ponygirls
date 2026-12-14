@@ -301,13 +301,16 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     val seal = stopAtSeal(w, key)
     val (storage, gate, proxy) = troubled(w)
     val (landed, parked, release) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
-    // The resolving read follows the lost answer: its first data read is held once the block has landed.
+    // The resolving read follows the lost answer, on a handle of the store's ordinary limits: its first data read is
+    // held once the block has landed.
+    val (observing, observed) = w.fixture.proxied()
+    val observer = w.fixture.storage(observing, w.config, w.fixture.limits, UnitSeam.none)
     val slow = new java.util.concurrent.atomic.AtomicReference[() => Boolean](() => !delayed)
     gate.before = name => if (name == ClickHousePiecesFill.Finish) {
-      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) slow.set(slowRead(proxy)); landed.countDown() }))
+      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) slow.set(slowRead(observed)); landed.countDown() }))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
-    val (_, result) = UploadHooks.started("published-fill-lost-ack")(fillHeld(w, key, storage))
+    val (_, result) = UploadHooks.started("published-fill-lost-ack")(fillHeld(w, key, storage, observer))
     try {
       ClickHouseFixture.arriving(landed, result, munitTimeout)
       ClickHouseFixture.arriving(parked, result, munitTimeout)
@@ -442,13 +445,14 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     assertEquals(after.point.life, seal.binding.indexed.get.incarnation)
     assertEquals(after.pointer, Some(key.candidate))
   }
-  /** A fill whose entrance and preparation run on the world's storage, under the store's ordinary limits, and whose finish
-    * and the read that resolves it run on `held`, a storage over an engine whose units last two seconds. */
-  private def splitting(w: World, key: Key, held: ClickHouseStorage): PiecesFill.Lane = {
-    val (ordinary, short) = (w.lane(key), w.lane(key, held))
+  /** A fill whose finish runs on `held`, a storage over an engine whose units last two seconds; its entrance and
+    * preparation run on the world's storage and the read that resolves an unknown finish on `observer` (the world's
+    * storage unless the case gives another), both under the store's ordinary limits. */
+  private def splitting(w: World, key: Key, held: ClickHouseStorage, observer: ClickHouseStorage): PiecesFill.Lane = {
+    val (ordinary, short, resolving) = (w.lane(key), w.lane(key, held), w.lane(key, observer))
     new Borrow(ordinary) {
       override def finish[A](work: PiecesFill.Scope => A): A = short.finish(work)
-      override def observe(k: Key, attempt: Int): PiecesFill.Observed = short.observe(k, attempt)
+      override def observe(k: Key, attempt: Int): PiecesFill.Observed = resolving.observe(k, attempt)
     }
   }
   /** Holds the next data read that `proxy` passes for longer than the short unit lasts, as a slow disk or a cold JVM
@@ -460,7 +464,9 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(2500); open.countDown() })
     () => slow.getCount == 0
   }
-  private def fillHeld(w: World, key: Key, held: ClickHouseStorage): Outcome = PiecesFill.run(key.session, splitting(w, key, held), Limit)
+  private def fillHeld(w: World, key: Key, held: ClickHouseStorage): Outcome = fillHeld(w, key, held, w.storage)
+  private def fillHeld(w: World, key: Key, held: ClickHouseStorage, observer: ClickHouseStorage): Outcome =
+    PiecesFill.run(key.session, splitting(w, key, held, observer), Limit)
   private def troubled(w: World): (ClickHouseStorage, UnitGate, FaultProxy) = {
     // As in the completion suite, shorten the test engine's unit, not the table's production stale bound.
     val (engine, proxy) = w.fixture.proxied(Engines.Units.copy(duration = 2.seconds))
