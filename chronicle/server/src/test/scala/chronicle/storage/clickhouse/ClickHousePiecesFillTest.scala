@@ -340,15 +340,18 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     val seal = stopAtSeal(w, key)
     val (storage, gate, proxy) = troubled(w)
     val (landed, parked, release) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
-    // With `delayed`, the first data read of the resolving read is held once the block has landed.
+    // Only the finish, whose answer is lost, runs on the short engine; the resolving read runs under the store's ordinary
+    // limits, over a proxy of its own. With `delayed`, its first data read is held there once the block has landed.
+    val (observing, reads) = w.fixture.proxied()
+    val observer = w.fixture.storage(observing, w.config, w.fixture.limits, UnitSeam.none)
     val held = new java.util.concurrent.atomic.AtomicReference(new AtomicBoolean(!delayed))
     gate.before = name => if (name == ClickHousePiecesFill.Finish) {
-      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) held.set(holdingRead(proxy)); landed.countDown() }))
+      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) held.set(holdingRead(reads)); landed.countDown() }))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
     // What the resolving read ended with: the lane's own refusal of what the store answered, or a failure of the read.
     val refused = new java.util.concurrent.atomic.AtomicReference[Option[Throwable]](None)
-    val lane = new Borrow(splitting(w, key, storage, storage)) {
+    val lane = new Borrow(splitting(w, key, storage, observer)) {
       override def observe(k: Key, attempt: Int): PiecesFill.Observed = {
         w.units.writeJoined((_, _, index, _) => index.purgeManifest(k.session.toString, seal.binding.indexed.get.incarnation))
         try super.observe(k, attempt) catch { case error: Throwable => refused.set(Some(error)); throw error }
