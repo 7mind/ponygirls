@@ -358,4 +358,36 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
       }}
     }
   }
+
+  /** The stopped report on a started archive: one report, then the refusal of deletion; nothing is stored. The same
+    * database with a foreign table is refused at identification and prints no report. */
+  private def reported(fixture: ClickHouseFixture, path: String, where: String): Unit = {
+    serve(path).use(_ => IO.unit).unsafeRunSync()
+    val before = image(fixture)
+    val (answer, lines) = run(path, "collect-store")
+    refused(answer, "collect-store") match {
+      case ClickHouseCollectionReport.Refused(reason) => assertEquals(reason, ClickHouseCollectionReport.Reason.DeletionDisabled)
+      case other => fail(s"expected the refusal of deletion, got $other")
+    }
+    assertEquals(lines.size, 1, "one report, and nothing else")
+    assert(lines.head.contains(s"placement=$where"), "the report names the placement of the archive")
+    assertEquals(image(fixture), before, "the report stored or changed something")
+    // The root was held for the report only: the archive serves again.
+    serve(path).use(_ => IO.unit).unsafeRunSync()
+    fixture.db.command("CREATE TABLE foreign_table (x String) ENGINE = MergeTree ORDER BY x")
+    val (invalid, none) = run(path, "collect-store")
+    assertEquals(code(refused(invalid, "identity")), ClickHouseSelectedFailures.answer(Reason.Catalogue).code)
+    assertEquals(none, Vector.empty[String], "an invalid inventory printed a report")
+  }
+
+  test("collect-store on the started archive in the store reports once and refuses deletion; an invalid inventory prints no report") {
+    ClickHouseFixture { fixture => file(settings(Fixtures.config()), fixture.db.endpoint, None)(path => reported(fixture, path, "store")) }
+  }
+
+  test("collect-store on the started archive on a disk holds the exact root, reports once, refuses deletion and releases the root") {
+    ClickHouseFixture { fixture => filesRoot(fixture.db) { parent =>
+      val root = Files.createDirectory(parent.resolve("raw"), privateAccess)
+      file(settings(Fixtures.config()), fixture.db.endpoint, Some(root))(path => reported(fixture, path, "files"))
+    }}
+  }
 }
