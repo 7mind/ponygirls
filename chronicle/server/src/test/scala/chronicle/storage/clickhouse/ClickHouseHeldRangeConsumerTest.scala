@@ -81,7 +81,7 @@ final class ClickHouseHeldRangeConsumerTest extends munit.FunSuite {
   /** Every plant is verified on its own, then undone: the healthy publication is clean again after each. */
   private def plants(f: ClickHouseFixture, w: World, id: UUID, n: Int, t: StageToken, reading: Lane, surplus: Finding): Unit = {
     val original = stored(w, t)
-    assert(original.size >= 2 && original.head.columns.n1 == 0L && original.head.columns.n2 > 1L, original.toString)
+    assert(original.nonEmpty && original.head.columns.n1 == 0L && original.head.columns.n2 > 1L, original.toString)
     def expect(result: Result): Unit = {
       val before = state(f, w)
       assertEquals(run(reading), (false, Vector(if (result == RangeSurplus) surplus else named(id, n, result))))
@@ -99,8 +99,11 @@ final class ClickHouseHeldRangeConsumerTest extends munit.FunSuite {
     expect(RangeOverlap); undoOverlap(); assertEquals(stored(w, t), original)
     val undoFirst = remove(w, t, first, original.tail)
     expect(RangeGap); undoFirst(); assertEquals(stored(w, t), original)
-    val undoLast = remove(w, t, original.last, original.dropRight(1))
-    expect(RangeGap); undoLast(); assertEquals(stored(w, t), original)
+    // A stage of one range has no separate last one: its removal above leaves no range at all.
+    if (original.size > 1) {
+      val undoLast = remove(w, t, original.last, original.dropRight(1))
+      expect(RangeGap); undoLast(); assertEquals(stored(w, t), original)
+    }
     val beyond = asRange(original.last, n, 1, 0)
     val undoBeyond = put(w, t, beyond, original :+ beyond)
     expect(RangeSurplus); undoBeyond(); assertEquals(stored(w, t), original)

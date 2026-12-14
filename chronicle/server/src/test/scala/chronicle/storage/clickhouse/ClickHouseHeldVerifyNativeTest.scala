@@ -42,7 +42,7 @@ final class ClickHouseHeldVerifyNativeTest extends munit.FunSuite {
       case other => fail(s"installed original-space evidence is not inspectable: $other")
     }
     val before = state(f, w)
-    assertEquals(run(reading), (false, Vector(named(key.session, 2, HeldResolvedPrefix), named(key.session, 2, MissingPartition))))
+    assertEquals(run(reading), (true, Vector(named(key.session, 2, HeldResolvedPrefix))))
     assertEquals(state(f, w), before)
   }
 
@@ -60,9 +60,9 @@ final class ClickHouseHeldVerifyNativeTest extends munit.FunSuite {
     val before = state(f, w)
     val (clean, findings) = run(lane(e.storage, catalog))
     assert(!clean)
-    assertEquals(findings.toSet, Set(named(ordinary.session, 2, OrdinaryInstalled), named(ordinary.session, 2, MissingPartition),
+    assertEquals(findings.toSet, Set(named(ordinary.session, 2, OrdinaryInstalled),
       named(omitted.session, 2, OrdinaryOmission(PiecesPreparationJournal.Reason.Count)),
-      named(empty.session, 0, HeldResolvedPrefix), named(empty.session, 0, MissingPartition)))
+      named(empty.session, 0, HeldResolvedPrefix)))
     assertEquals(state(f, w), before)
 
     val original = w.seen(ordinary)
@@ -89,7 +89,7 @@ final class ClickHouseHeldVerifyNativeTest extends munit.FunSuite {
     val receipt = new HeldRestoreSwitch(e.lane()).install(e.seal(key.session))
     interiorOverlap(w, receipt.token.stage)
     val before = state(f, w)
-    assertEquals(run(lane(e.storage, catalog)), (false, Vector(named(key.session, count, HeldResolvedPrefix), named(key.session, count, MissingPartition))))
+    assertEquals(run(lane(e.storage, catalog)), (false, Vector(named(key.session, count, RangeOverlap))))
     assertEquals(state(f, w), before)
   }
 

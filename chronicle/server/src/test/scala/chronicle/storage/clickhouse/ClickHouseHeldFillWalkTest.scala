@@ -14,7 +14,7 @@ import scala.util.Try
 /** The held fill walk on the real held reading, the real restore lanes and the real ordinary fill. */
 final class ClickHouseHeldFillWalkTest extends munit.FunSuite {
   import ClickHouseHeldInstallFixture.{Earlier, world}
-  import ClickHouseHeldVerifyFixture.{MissingPartition, named, start, state, run as verify, lane as verifier}
+  import ClickHouseHeldVerifyFixture.{named, start, state, run as verify, lane as verifier}
   import ClickHousePiecesFillFixtures.{EnvelopePieces, Owner, World, choice}
   import ClickHouseSearchFillFixture.{load, markPurged, readIndex, slots}
   import HeldSearchVerify.Step
@@ -70,7 +70,7 @@ final class ClickHouseHeldFillWalkTest extends munit.FunSuite {
   }
   private val nothing: Any => Unit = _ => ()
 
-  check("an earlier-space carried publication installs with indexing off, replays without a block, and only the verifier adds the ranges disclaimer") { f =>
+  check("an earlier-space carried publication installs with indexing off, replays without a block, and the verifier gives a clean verdict") { f =>
     val w = world(f)
     val shape = w.carried()
     val id = shape.key.session
@@ -89,7 +89,7 @@ final class ClickHouseHeldFillWalkTest extends munit.FunSuite {
     assertEquals(walk(lane(e.handle(f.engine()), catalog)), (true, Vector(id -> Result.RestoredCurrent)))
     assertEquals(slots(f), landed)
     assertEquals(verify(verifier(e.storage, catalog)),
-      (false, Vector(named(id, EnvelopePieces, HeldSearchVerify.Result.HeldResolvedPrefix), named(id, EnvelopePieces, MissingPartition))))
+      (true, Vector(named(id, EnvelopePieces, HeldSearchVerify.Result.HeldResolvedPrefix))))
   }
 
   check("bounded turns on cold handles resume one attempt; the replay of the installation writes nothing") { f =>
@@ -119,7 +119,7 @@ final class ClickHouseHeldFillWalkTest extends munit.FunSuite {
     assertEquals(walk(lane(e.handle(f.engine()), catalog)), (true, Vector(id -> Result.RestoredCurrent)))
     assertEquals(slots(f), landed)
     assertEquals(verify(verifier(cold, catalog)),
-      (false, Vector(named(id, 2, HeldSearchVerify.Result.HeldResolvedPrefix), named(id, 2, MissingPartition))))
+      (true, Vector(named(id, 2, HeldSearchVerify.Result.HeldResolvedPrefix))))
   }
 
   for (confirming <- List(false, true)) {

@@ -72,8 +72,7 @@ object ClickHouseHeldVerifyMeasurement {
     }
     val before = state(f, w)
     val answer = measure("263 with ten carried", meter)(run(timed))
-    require(answer == (false, Vector(named(shape.key.session, EnvelopePieces, Result.HeldResolvedPrefix),
-      named(shape.key.session, EnvelopePieces, MissingPartition))))
+    require(answer == (true, Vector(named(shape.key.session, EnvelopePieces, Result.HeldResolvedPrefix))))
     require(state(f, w) == before)
   }
 
@@ -106,9 +105,55 @@ object ClickHouseHeldVerifyMeasurement {
       else observed.toOption.contains(Nil))
   }
 
+  // Retained versions under the stage's range prefix: a layer is 1,024 keys put and then deleted, so the live ranges
+  // never change while every statement of the reader reads the whole prefix. Each size is verified through the lane;
+  // the largest admitted and the first refused are reported.
+  private def rangePrefix(): Unit = ClickHouseFixture { f =>
+    val w = world(f)
+    val (key, _) = w.root(129)
+    require(w.fill(key) == PiecesFill.Outcome.Installed)
+    val e = new Earlier(f, w)
+    val catalog = start(e)
+    val token = w.seen(key).history.reverseIterator.find(_.receipt.nonEmpty).flatMap(_.stage).get
+    def enc(s: String) = java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(s.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    val prefix = s"${enc(SessionProjection.piecesNamespace)}/${enc(token.source)}/${"%019d".formatLocal(java.util.Locale.ROOT, token.incarnation.epoch)}/${enc(token.id)}/"
+    val live = w.independent.readSnapshot((view, _, _, _) => view.range(ponygirls.clickhouse.KeyRange("retrieval.stage-range", prefix, None, 8, reverse = false)))
+    require(live.size == 1)
+    val rows = (0 until 1024).map(i => live.head.copy(key = prefix + "%010d".formatLocal(java.util.Locale.ROOT, 1000000 + i)))
+    val meter = new Meter(f.db.wire())
+    val raw = lane(e.handle(f.over(_ => meter)), catalog)
+    val timed = new Lane {
+      def read[A](step: Step)(work: Reading => A): A = {
+        val at = System.nanoTime()
+        try raw.read(step)(work) finally println(f"  verifier page $step ${ (System.nanoTime() - at) / 1e6 }%.2f ms")
+      }
+    }
+    val before = state(f, w)
+    var layers = 0
+    var refused = false
+    while (!refused && layers < 36) {
+      w.storage.writing(v => rows.foreach(v.put))
+      w.storage.writing(v => rows.foreach(r => v.delete(r.kind, r.key)))
+      layers += 1
+      if (layers >= 28) {
+        require(w.independent.readSnapshot((view, _, _, _) => view.range(ponygirls.clickhouse.KeyRange("retrieval.stage-range", prefix, None, 8, reverse = false))) == live)
+        val (clean, findings) = measure(s"ordinary 129 pieces with $layers layers (${layers * 2048} retained range versions)", meter)(run(timed))
+        refused = !clean
+        println(s"  verdict at $layers layers: clean=$clean $findings")
+        require(if (clean) findings == Vector(named(key.session, 129, Result.OrdinaryInstalled)) else findings.nonEmpty && findings.forall(_.result match {
+          case Result.Unproved(_, Failure.Port(_, Some(ponygirls.retrieval.UnavailableReason.CapacityExceeded))) => true
+          case _ => false
+        }))
+      }
+    }
+    require(refused)
+    require(state(f, w).drop(1) == before.drop(1)) // the staged tables; the control log took the planted versions
+  }
+
   def main(args: Array[String]): Unit = {
     heldBoundary()
     pieceRefusal()
+    rangePrefix()
     val rows = ClickHousePublicationPiecesRows.ScanRows.toInt
     sourceScan(rows - 1024, refuse = false)
     sourceScan(rows + 1, refuse = true)

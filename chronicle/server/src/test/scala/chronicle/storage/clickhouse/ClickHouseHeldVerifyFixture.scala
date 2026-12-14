@@ -13,7 +13,6 @@ private[clickhouse] object ClickHouseHeldVerifyFixture {
   import ClickHousePiecesFillFixtures.{Owner, World}
   import HeldSearchVerify.*
 
-  val MissingPartition = Result.Unproved(Step.Ranges, Failure.Domain(ClickHouseHeldSearchVerify.Ranges))
   private val Head = "retrieval.stage-head"
   private val Pair = "retrieval.stage-pair-page"
   private val Range = "retrieval.stage-range"
