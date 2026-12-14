@@ -6,6 +6,7 @@ import chronicle.*
 import chronicle.TransferCommandBindings.{FilesOpener, FilesPlacement, Native, NativeRequest, Release}
 import chronicle.storage.files.{DiskByteFixture, DiskImmutableBytes, FileLayout, ObjectId, RootBinding}
 import chronicle.storage.transfer.*
+import chronicle.storage.transfer.Admission
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.TransferPairSupport as Pair
 import io.circe.Json
