@@ -4,6 +4,8 @@ import chronicle.*
 import chronicle.api.*
 import io.circe.parser
 import java.lang.management.ManagementFactory
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import ponygirls.auth.{IndexingChoice, IndexingService}
@@ -33,10 +35,12 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
   }
 
   /** One send of the engine, by its family: a statement of the standing fold carries the number of tables it reads. */
-  private final case class Sent(family: String, millis: Long, rows: Long, bytes: Long, reply: Long) {
+  private final case class Sent(family: String, millis: Long, rows: Long, bytes: Long, reply: Long, refused: Boolean, caps: Long, limit: Option[Long]) {
     def standing: Boolean = family.startsWith("standing")
   }
   private val Tables = "standing_rows(_[0-9]+)? AS \\(".r
+  private val BytesLimit = "max_bytes_to_read=([0-9]+)".r
+  private val Cap = "param_b[0-9]+cap".r
   /** The wire of the store, counting every send, the failed ones too, and forwarding each once. */
   private final class Counted(inner: NativeWire) extends NativeWire {
     private val record = new ConcurrentLinkedQueue[Sent]
@@ -49,7 +53,9 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
         val family = if (text.contains("FROM standing_rows")) s"standing(${Tables.findAllIn(text).size})" else ClickHouseFixture.named(request)
         val summary = answer.flatMap(_.summary).flatMap(parser.parse(_).toOption).map(_.hcursor)
         def number(name: String): Long = summary.flatMap(_.get[String](name).toOption).flatMap(_.toLongOption).getOrElse(0L)
-        record.add(Sent(family, (System.nanoTime() - started) / 1000000L, number("read_rows"), number("read_bytes"), answer.fold(0L)(_.body.length.toLong)))
+        val caps = request.query.collect { case (name, value) if Cap.matches(name) => value.toLong }.sum
+        record.add(Sent(family, (System.nanoTime() - started) / 1000000L, number("read_rows"), number("read_bytes"), answer.fold(0L)(_.body.length.toLong),
+          answer.exists(_.exceptionCode.isDefined), caps, BytesLimit.findFirstMatchIn(text).map(_.group(1).toLong)))
       }
     }
   }
@@ -81,12 +87,12 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
     val targets = native.targets(consenting)
     val heads = native.liveHeads(consenting)
     val withHeads = heads.map(_.owner).distinct
-    native.loadSpaces(withHeads.flatMap(targets.get))
+    native.loadSpaces(withHeads.flatMap(targets.get), Vector.empty)
     var unknown = withHeads.exists(owner => targets.get(owner).flatMap(native.space).isEmpty)
     val counts = Array.fill(3)(0L)
     heads.grouped(SnapshotTable.MaxPrefixes).foreach { batch =>
       val publications = native.publications(native.sources(batch))
-      native.loadSpaces(publications.map(_._2.profile))
+      native.loadSpaces(publications.map(_._2.profile), Vector.empty)
       val eligible = publications.collect { case (source, generation) if generation.revision == source.head &&
           targets.get(source.owner).contains(deployment.profile) && native.space(generation.profile).exists(_ != deployment.embedding.id) => source }
       val jobs = native.jobs(eligible, deployment.profile)
@@ -111,6 +117,31 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
 
   private def publish(f: ManifestArchiveClickHouseFixture, owner: String, title: String): UUID =
     ManifestArchiveClickHouseMeasurement.publish(f, owner, ManifestArchiveClickHouseMeasurement.request(title, s"a session about the $word of $title"))._1
+
+  /** The width of the old version that is planted beside the latest of two rows: either alone is read by one statement, both together are more than one statement may read. */
+  private val WideBytes = 17 * 1024 * 1024
+  private def sql(text: String): String = text.replace("\\", "\\\\").replace("'", "\\'")
+  /** The newest version of a row as the server holds it, read straight from the table and not through the store. */
+  private def newestBody(owned: ClickHouseFixture, kind: String, key: String): Option[String] =
+    owned.db.rows(s"SELECT body FROM control WHERE kind = '${sql(kind)}' AND key = '${sql(key)}' ORDER BY seq DESC LIMIT 1").headOption.map(_.text("body"))
+  /** A row's versions as the server holds them: how many, the widest body in bytes and the digest of the newest. */
+  private def history(owned: ClickHouseFixture, row: Row): (Long, Long, String) = {
+    val where = s"kind = '${sql(row.kind)}' AND key = '${sql(row.key)}'"
+    val all = owned.db.rows(s"SELECT count() AS versions, max(length(body)) AS widest FROM control WHERE $where").head
+    val (versions, widest) = (all.whole("versions"), all.whole("widest"))
+    (versions, widest, owned.db.rows(s"SELECT lower(hex(SHA256(body))) AS digest FROM control WHERE $where ORDER BY seq DESC LIMIT 1").head.text("digest"))
+  }
+  private def digest(body: String): String = MessageDigest.getInstance("SHA-256").digest(body.getBytes(UTF_8)).map(byte => f"$byte%02x").mkString
+  /** The least allowance at which `of` answers, where it is refused beneath. */
+  private def least(of: Long => String): Long = {
+    var (low, high) = (0L, 4L * 1024 * 1024)
+    assert(of(high).startsWith("answered/"))
+    while (low < high) {
+      val middle = (low + high) / 2
+      if (of(middle).startsWith("answered/")) high = middle else low = middle + 1
+    }
+    low
+  }
 
   test("the four requests of two published sessions answer completely and read their standing in fewer statements than separate reads") { ClickHouseFixture { owned =>
     val config = Fixtures.config()
@@ -140,7 +171,11 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
       val progress = measured(counted, s"MCP progress ($pass)")(search.embeddingProgress("a"))
       assertEquals((mcp._1, table._1, clauses._1), (expected, expected, expected))
       assertEquals(progress._1, EmbeddingProgress(2, 0, 0))
-      List(mcp, table, clauses, progress).foreach((_, sent) => assert(sent.count(_.standing) < separately, "a request reads its standing in fewer statements than separate reads"))
+      List(mcp, table, clauses, progress).foreach { (_, sent) =>
+        assert(sent.count(_.standing) < separately, "a request reads its standing in fewer statements than separate reads")
+        // The request with its fold as separate reads sends what it sends but for the fold, and what the separate fold sends beside the opening it shares.
+        assert(sent.size <= sent.size - standing.size + folded.size, "a request sends no more than the same request with separate reads")
+      }
     }
   }}
 
@@ -159,21 +194,13 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
     val deployment = IndexProfileCatalog.current(config).preferred
     // The private owner's target descriptor is damaged: a fold that read it for the owner it must not see would refuse.
     storage.writing(view => view.put(Row(Target.name, Target.key("c"), "not a descriptor", Columns.empty)))
+    assertEquals(newestBody(owned, Target.name, Target.key("c")), Some("not a descriptor"))
     def batched(allowance: Long): String = outcome(storage.reading(view => new ClickHouseEmbeddingStanding(storage, deployment, allowance).on(view).visible("a")))
     def separate(allowance: Long): String = outcome(storage.reading(view => unbatched(view, storage, deployment, "a", allowance)))
     val roomy = ClickHouseStandingRows.ReplyBytes
     assertEquals(batched(roomy), separate(roomy))
     assertEquals(batched(roomy), s"answered/${Visible(false, EmbeddingProgress(2, 0, 0))}")
     // The least allowance at which the fold is answered, where it is refused beneath, is the same for both.
-    def least(of: Long => String): Long = {
-      var (low, high) = (0L, 4L * 1024 * 1024)
-      assert(of(high).startsWith("answered/"))
-      while (low < high) {
-        val middle = (low + high) / 2
-        if (of(middle).startsWith("answered/")) high = middle else low = middle + 1
-      }
-      low
-    }
     val edge = least(separate)
     assertEquals(least(batched), edge)
     Seq(edge - 1, edge).foreach(allowance => assertEquals(batched(allowance), separate(allowance), s"allowance $allowance"))
@@ -214,15 +241,76 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
     val storage = f.nativeStore.storage
     val deployment = IndexProfileCatalog.current(config).preferred
     // A head that the census lists and the canonical sources do not hold, beside the profile of the owner's target.
-    storage.writing(view => view.put(SrcByRow.row(HeadDescription("a", new UUID(4L, 1L), 1, 1, None, ""))))
+    val orphan = SrcByRow.row(HeadDescription("a", new UUID(4L, 1L), 1, 1, None, ""))
+    storage.writing(view => view.put(orphan))
+    assertEquals(newestBody(owned, orphan.kind, orphan.key), Some(orphan.body))
+    assertEquals(newestBody(owned, Src.name, Src.key(new UUID(4L, 1L))), None)
     def batched: String = outcome(storage.reading(view => new ClickHouseEmbeddingStanding(storage, deployment).on(view).visible("a")))
     def separate: String = outcome(storage.reading(view => unbatched(view, storage, deployment, "a", ClickHouseStandingRows.ReplyBytes)))
     val held = storage.reading(_.get(Profile.name, Profile.key(deployment.profile))).getOrElse(fail("the owner's target names no registered profile"))
     storage.writing(view => view.put(held.copy(body = "not a descriptor")))
+    assertEquals(newestBody(owned, Profile.name, Profile.key(deployment.profile)), Some("not a descriptor"))
     assertEquals(batched, separate)
     assert(batched.contains(Profile.name), "the profile is the row refused")
     storage.writing(view => view.put(held))
+    assertEquals(newestBody(owned, Profile.name, Profile.key(deployment.profile)), Some(held.body))
     assertEquals(batched, separate)
     assert(batched.contains(SrcBy.name), "the head without a canonical source is the row refused")
+  }}
+
+  test("the statements that read branches together hold a reply room within the allowance that is left, at the default allowance and at the least that answers") { ClickHouseFixture { owned =>
+    val config = Fixtures.config()
+    val counted = new Counted(owned.db.wire())
+    val f = new ManifestArchiveClickHouseFixture(owned, config, counted)
+    val shared = new ClickHouseSharedDoorStore(f)
+    List("a", "b").foreach(publish(f, _, "plant"))
+    shared.share("b", "a")
+    val storage = f.nativeStore.storage
+    val deployment = IndexProfileCatalog.current(config).preferred
+    def batched(allowance: Long): String = outcome(storage.reading(view => new ClickHouseEmbeddingStanding(storage, deployment, allowance).on(view).visible("a")))
+    def separate(allowance: Long): String = outcome(storage.reading(view => unbatched(view, storage, deployment, "a", allowance)))
+    val edge = least(separate)
+    Seq(ClickHouseStandingRows.ReplyBytes, edge, edge - 1).foreach { allowance =>
+      val mark = counted.sent.size
+      val told = batched(allowance)
+      val together = counted.sent.drop(mark).filter(_.family == "standing(2)")
+      together.foreach(sent => assert(sent.caps <= allowance, s"a statement of two reads has a reply room of ${sent.caps} bytes, the allowance is $allowance"))
+      if (allowance == ClickHouseStandingRows.ReplyBytes) assert(together.nonEmpty, "the fold reads branches together at the default allowance")
+      assertEquals(told, separate(allowance), s"allowance $allowance")
+    }
+  }}
+
+  test("a pair whose branches each fit one statement's bytes limit and do not together is refused whole by its typed answer where separate reads answer") { ClickHouseFixture { owned =>
+    val config = Fixtures.config()
+    val counted = new Counted(owned.db.wire())
+    val f = new ManifestArchiveClickHouseFixture(owned, config, counted)
+    val id = publish(f, "a", "kept")
+    val storage = f.nativeStore.storage
+    val deployment = IndexProfileCatalog.current(config).preferred
+    val profile = storage.reading(_.get(Profile.name, Profile.key(deployment.profile))).getOrElse(fail("the owner's target names no registered profile"))
+    val source = storage.reading(_.get(Src.name, Src.key(id))).getOrElse(fail("the head has no canonical source"))
+    // The profile and the canonical source of the first head are read together. An old version of each, wide, is read with them.
+    val rows = List(profile, source)
+    val before = rows.map(history(owned, _))
+    val junk = "x" * WideBytes
+    rows.foreach(row => storage.writing(view => view.put(row.copy(body = junk))))
+    rows.foreach(row => storage.writing(view => view.put(row)))
+    assertEquals(rows.map(history(owned, _)), before.map((versions, _, newest) => (versions + 2, WideBytes.toLong, newest)))
+    assertEquals(rows.map(row => history(owned, row)._3), rows.map(row => digest(row.body)))
+
+    val mark = counted.sent.size
+    val separate = outcome(storage.reading(view => unbatched(view, storage, deployment, "a", ClickHouseStandingRows.ReplyBytes)))
+    val alone = counted.sent.drop(mark).filter(sent => sent.standing && sent.bytes >= WideBytes)
+    val later = counted.sent.size
+    val refusal = intercept[StorageFailure](storage.reading(view => new ClickHouseEmbeddingStanding(storage, deployment).on(view).visible("a")))
+    val together = counted.sent.drop(later)
+    val limit = together.flatMap(_.limit).distinct.head
+    println(s"standing batch bytes limit of one statement: $limit; read by the profile and by the canonical source as separate reads: ${alone.map(_.bytes)} (together ${alone.map(_.bytes).sum}); refused: ${together.filter(_.refused).map(_.family)}")
+    assertEquals(separate, s"answered/${Visible(false, EmbeddingProgress(1, 0, 0))}")
+    assertEquals(alone.size, 2)
+    assert(alone.forall(_.bytes < limit), "each branch alone reads less than the limit")
+    assert(alone.map(_.bytes).sum > limit, "the two together read more than the limit")
+    assertEquals((refusal.failureClass, refusal.state), (StorageFailureClass.UnitTooLarge, Some("standing-scan")))
+    assertEquals(together.filter(_.refused).map(_.family), Vector("standing(2)"))
   }}
 }
