@@ -61,13 +61,15 @@ private[mongodb] object MongoTransferGenerationVectorForm {
     val installations = mutable.HashMap.empty[UUID, Long]
     var held = 0L
     def charge(row: Record): Unit = { held += 64L; need(held <= bounds.bytes, row, Refusal.Limit) }
-    (walk(source, Kind.IndexInstallation, bounds) {
-      case i: Record.IndexInstallation if i.id.namespace == namespace => charge(i); installations(candidate(i.id, key(i))) = stageBytes(i)
-      case _: Record.IndexInstallation => ()
-      case other => fail(other, Refusal.InvalidRecord)
-    } *> walk(source, Kind.IndexExpectation, bounds) {
+    // Expectations first, as the search family's own preflight reads them: pricing a staged row admits it, so the
+    // first row that the family would refuse is refused here under the same kind and range.
+    (walk(source, Kind.IndexExpectation, bounds) {
       case e: Record.IndexExpectation if e.namespace == namespace => charge(e); expectations(e.session) = stageBytes(e)
       case _: Record.IndexExpectation => ()
+      case other => fail(other, Refusal.InvalidRecord)
+    } *> walk(source, Kind.IndexInstallation, bounds) {
+      case i: Record.IndexInstallation if i.id.namespace == namespace => charge(i); installations(candidate(i.id, key(i))) = stageBytes(i)
+      case _: Record.IndexInstallation => ()
       case other => fail(other, Refusal.InvalidRecord)
     }).map(_ => new Reads(expectations.toMap, installations.toMap))
   }
