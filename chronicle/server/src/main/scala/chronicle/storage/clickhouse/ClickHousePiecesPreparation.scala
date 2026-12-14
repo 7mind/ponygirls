@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, Claim, IndexProfileCatalog, PiecesPreparation, PiecesPreparationJournal, PublicationPieces}
+import chronicle.{Check, Claim, IndexProfileCatalog, PiecesPreparation, PiecesPreparationJournal, PiecesSwitch, PublicationPieces, StorageFailure, StorageFailureClass}
 import ponygirls.clickhouse.{ClickHouseFailure, ReadView}
 import ponygirls.retrieval.RetrievalUnit
 
@@ -50,8 +50,11 @@ private[clickhouse] final class ClickHousePiecesPreparation(storage: ClickHouseS
 
       def requireStaging(): Unit = storage.reading { view =>
         val (found, rows, _) = standing(view)
-        Publication.owned(found, rows.head, staged.generation)
-        ()
+        val (_, held) = Publication.owned(found, rows.head, staged.generation)
+        // The same generation under another row is a writer that rewrote the stage this preparation read:
+        // answered as the race it is, not as a publication that is merely not prepared.
+        if (!SGenRow.same(held, staged))
+          throw StorageFailure(StorageFailureClass.ConflictWithWriter, None, new PiecesSwitch.Raced("the staged generation was rewritten during preparation"))
       }
     }
     PiecesPreparation.prepare(claim, staged.generation, observe(lane), countLimit)
