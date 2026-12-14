@@ -178,6 +178,24 @@ object MongoManifestImportEvidence {
   private def interval(prefix: String, after: Option[String]): BsonDocument =
     Doc("_id" -> Doc(after.fold("$gte" -> Doc.text(prefix))(key => "$gt" -> Doc.text(key)), "$lt" -> Doc.text(prefix.dropRight(1) + "0")))
 
+  /** The work a call may do on its unit, reserved whole before it sends anything: documents examined and index keys. */
+  private[mongodb] final case class Cost(documents: Long, keys: Long) {
+    def +(other: Cost): Cost = Cost(documents + other.documents, keys + other.keys)
+  }
+  private[mongodb] object Cost {
+    /** A statement sizes before it reads, so it examines its rows twice; a seek also examines one key past its end. */
+    def seek(limit: Int, stopKeys: Int = 1): Cost = Cost(2L * limit, 2L * (limit + stopKeys))
+    val Point: Cost = seek(1)
+    /** Exact keys in statements of at most their number each: in the worst case one statement for each key. */
+    def exact(keys: Int): Cost = Cost(2L * keys, 6L * keys)
+    val Bind: Cost = Point + Point
+    def life: Cost = Bind + Point
+    def lives(rows: Int): Cost = Bind + seek(rows)
+    def ranges(rows: Int): Cost = Cost(reverseDocuments(rows), reverseKeys(rows)) + Point
+    /** Layouts, head, life and the leaf holding the first slot; the leaves to the end, parts, pieces and addresses. */
+    def addresses(count: Int): Cost = Bind + Point + Point + Point + seek(count + 1) + exact(count + 1) + exact(count) + exact(count)
+  }
+
   // One account per borrowed unit (OpenUnit has identity equality). It holds counters only.
   private val accounts = new WeakHashMap[ReadUnit, Account]()
   private def accountOn(unit: ReadUnit): Account = accounts.synchronized { accounts.computeIfAbsent(unit, _ => new Account) }
@@ -187,30 +205,42 @@ object MongoManifestImportEvidence {
     private var bytes = 0L
     private var started = false
     def remainingBytes: Long = synchronized(UnitBytes - bytes)
-    /** Reserves the statement's work; a refused reservation counts nothing. The unit's first statement may be replayed
-      * by the snapshot at its committed floor, so it reserves one more document and two more keys. */
-    def reserve(docs: Long, indexKeys: Long): Boolean = synchronized {
+    /** Reserves a call's work whole; a refused reservation counts nothing. The unit's first statement may be replayed
+      * by the snapshot at its committed floor, so the first reservation also holds one more document and two more
+      * keys. Whether this was the first. */
+    def reserve(cost: Cost): Boolean = synchronized {
       val replay = if (started) 0L else 1L
-      val nextDocuments = documents + docs + replay
-      val nextKeys = keys + indexKeys + 2L * replay
-      val first = !started
+      val nextDocuments = documents + cost.documents + replay
+      val nextKeys = keys + cost.keys + 2L * replay
       if (nextDocuments > UnitDocuments || nextKeys > UnitIndexEntries) capacity()
       documents = nextDocuments
       keys = nextKeys
+      val first = !started
       started = true
       first
     }
     def spend(amount: Long): Unit = synchronized { bytes += amount }
   }
 
-  private final class Meter(unit: ReadUnit, request: PageRequest, nanoTime: () => Long) {
+  private def checkRequest(request: PageRequest): Unit = {
     RetrievalChecks(request.rows.value > 0 && request.bytes.value > 0L, "invalid", "invalid Manifest import evidence bounds")
     if (request.rows.value > MaxRows || request.bytes.value > MaxBytes) capacity()
+  }
+
+  private final class Meter(unit: ReadUnit, request: PageRequest, plan: Cost, nanoTime: () => Long) {
     private val account = accountOn(unit)
     private val caller = request.deadline.start()
     private val store = ReadDeadline.within(unit.statementLimit.min(MongoLimits.production.unit), nanoTime).start()
     private val grant = math.min(request.bytes.value, account.remainingBytes)
     private var bytes = grant
+    private var leftDocuments = plan.documents
+    private var leftKeys = plan.keys
+    // Reserved before anything is sent: a call that cannot afford its whole plan is refused whole.
+    if (account.reserve(plan)) {
+      // The discarded first summary may be replayed; admit it as well as the one that reaches the reader.
+      if (bytes < 2L * SizeReplyBytes) capacity()
+      bytes -= SizeReplyBytes
+    }
     /** Bytes of this call are spent in the account whether it ends or fails. */
     def close(): Unit = account.spend(grant - bytes)
 
@@ -230,10 +260,17 @@ object MongoManifestImportEvidence {
       if (amount > bytes) capacity()
       bytes -= amount
     }
-    /** A nested reader's work, charged as its documented reservation: before it is sent, whole. */
-    def reserveNested(docs: Long, indexKeys: Long, granted: Long): Long = {
+    /** What a statement may examine comes out of the call's reservation; a plan that is too small is a refusal, never
+      * work beyond it. */
+    private def spendPlan(documents: Long, indexKeys: Long): Unit = {
+      if (documents > leftDocuments || indexKeys > leftKeys) capacity()
+      leftDocuments -= documents
+      leftKeys -= indexKeys
+    }
+    /** The work a nested reader does under its own account, taken out of this call's reservation, and its bytes. */
+    def nested(cost: Cost, granted: Long): Long = {
       if (granted > bytes) capacity()
-      account.reserve(docs, indexKeys)
+      spendPlan(cost.documents, cost.keys)
       charge(granted)
       granted
     }
@@ -244,11 +281,7 @@ object MongoManifestImportEvidence {
       val rows = unit.in(collection)
       def read(stages: Vector[BsonDocument]): Vector[BsonDocument] = {
         val remaining = within()
-        if (account.reserve(limit, limit + stopKeys)) {
-          // Admit the discarded summary as well as the one that may reach the reader.
-          if (bytes < 2L * SizeReplyBytes) capacity()
-          charge(SizeReplyBytes)
-        }
+        spendPlan(limit, limit + stopKeys)
         val result = try rows.aggregate(stages, Some(remaining)) catch {
           case NonFatal(error) => checkTime(); throw error
         }
@@ -338,14 +371,15 @@ object MongoManifestImportEvidence {
   private[mongodb] def readerWithClock(nanoTime: () => Long): Reader = new Reader {
     private val reverse = MongoManifestReverse.readerWithClock(nanoTime)
 
-    private def measured[A](unit: ReadUnit, request: PageRequest)(work: Meter => A): A = {
-      val meter = new Meter(unit, request, nanoTime)
+    /** `plan` checks the call's arguments and prices it; the unit's account holds its whole price before a statement is sent. */
+    private def measured[A](unit: ReadUnit, request: PageRequest)(plan: => Cost)(work: Meter => A): A = {
+      checkRequest(request)
+      val meter = new Meter(unit, request, plan, nanoTime)
       try work(meter) finally meter.close()
     }
 
     override def life(unit: ReadUnit, namespace: MongoRetrieval, source: String, bound: Bound): LifeState = {
-      SourceAdmission.checkKey(source)
-      measured(unit, PageRequest(RowLimit(1), bound.bytes, bound.deadline)) { meter =>
+      measured(unit, PageRequest(RowLimit(1), bound.bytes, bound.deadline)) { SourceAdmission.checkKey(source); Cost.life } { meter =>
         meter.bind(namespace)
         val keys = new StagedKeys(namespace.ns)
         val found = meter.point(Staged, keys.life(source), LifeFields).map(row => decode(stored(namespace, keys, row, source)))
@@ -371,10 +405,9 @@ object MongoManifestImportEvidence {
     }
 
     override def lives(unit: ReadUnit, namespace: MongoRetrieval, after: Option[LifePosition], request: PageRequest): Vector[StoredLife] =
-      measured(unit, request) { meter =>
+      measured(unit, request) { corruptUnless(after.forall(_.namespace == namespace.namespace)); Cost.lives(request.rows.value) } { meter =>
         val keys = new StagedKeys(namespace.ns)
         val prefix = keys.life("")
-        corruptUnless(after.forall(_.namespace == namespace.namespace))
         meter.bind(namespace)
         var previous = after.map(_.key)
         val result = meter.seek(Staged, interval(prefix, previous), request.rows.value, LifeFields).map { raw =>
@@ -388,12 +421,14 @@ object MongoManifestImportEvidence {
       }
 
     override def ranges(unit: ReadUnit, namespace: MongoRetrieval, binding: RangeBinding, after: Option[RangeCursor],
-        request: PageRequest): RangePage = measured(unit, request) { meter =>
-      val declared = binding.declared.value
-      RetrievalChecks(declared >= 0, "invalid", "invalid declared slot count")
+        request: PageRequest): RangePage = measured(unit, request) {
+      RetrievalChecks(binding.declared.value >= 0, "invalid", "invalid declared slot count")
       corruptUnless(binding.token.namespace == namespace.namespace && after.forall(_.binding == binding))
+      Cost.ranges(request.rows.value)
+    } { meter =>
+      val declared = binding.declared.value
       val rows = request.rows.value
-      val granted = meter.reserveNested(reverseDocuments(rows), reverseKeys(rows), math.min(reverseBytes(rows), MaxBytes))
+      val granted = meter.nested(Cost(reverseDocuments(rows), reverseKeys(rows)), math.min(reverseBytes(rows), MaxBytes))
       val found = reverse.ranges(unit, namespace, binding.token, after.map(_.after),
         PageRequest(RowLimit(rows), ByteBudget(granted), meter.remainingDeadline()))
       val keys = new StagedKeys(namespace.ns)
@@ -425,12 +460,14 @@ object MongoManifestImportEvidence {
     }
 
     override def addresses(unit: ReadUnit, namespace: MongoRetrieval, binding: RangeBinding, window: AddressWindow,
-        request: PageRequest): Vector[ChunkAddress] = measured(unit, request) { meter =>
+        request: PageRequest): Vector[ChunkAddress] = measured(unit, request) {
+      RetrievalChecks(window.first.value >= 0 && window.count.value > 0 && window.count.value <= request.rows.value &&
+        window.first.value.toLong + window.count.value <= binding.declared.value, "invalid", "invalid address window")
+      corruptUnless(binding.token.namespace == namespace.namespace)
+      Cost.addresses(window.count.value)
+    } { meter =>
       val first = window.first.value
       val count = window.count.value
-      RetrievalChecks(first >= 0 && count > 0 && count <= request.rows.value && first.toLong + count <= binding.declared.value,
-        "invalid", "invalid address window")
-      corruptUnless(binding.token.namespace == namespace.namespace)
       meter.bind(namespace)
       val keys = new StagedKeys(namespace.ns)
       meter.installed(keys, binding)
