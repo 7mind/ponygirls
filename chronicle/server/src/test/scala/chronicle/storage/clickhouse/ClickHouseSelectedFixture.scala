@@ -4,7 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
-import chronicle.plugins.{ClickHouseStore as Plugin, StoreLaunch, StoreModules}
+import chronicle.plugins.{StoreLaunch, StoreModules}
 import distage.{DIKey, Module, ModuleDef}
 import io.circe.Json
 import java.nio.file.{Files, Path}
@@ -35,7 +35,7 @@ private[clickhouse] final class ClickHouseSelectedFixture(val selected: ClickHou
 
 private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
   type Running = DarkStoreProcess.Running[ClickHouseSelectedFixture]
-  private val graph: Module = StoreModules.production ++ Plugin ++ new ModuleDef { make[ClickHouseSelectedFixture] }
+  private val graph: Module = StoreModules.production ++ new ModuleDef { make[ClickHouseSelectedFixture] }
   private val watch = EmbeddingIdentity.Watch.production
   private val Verify = StoreLaunch.Command("search-verify", List("pieces"))
   val Origin = "http://127.0.0.1"
@@ -88,7 +88,7 @@ private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
   def verify(path: String, print: String => Unit): IO[Boolean] = DarkStoreProcess.command(path, graph, Verify, watch, print)
 
   def started(path: String): Resource[IO, StoreLaunch.Started[?]] = Resource.eval(IO.blocking(DarkStoreProcess.read(path))).flatMap { parsed =>
-    StoreModules.launch(parsed, graph, Store.activation(parsed.storage)).flatMap { launch =>
+    StoreModules.launch(parsed, StoreModules.production, Store.activation(parsed.storage)).flatMap { launch =>
       Resource.eval(launch.waited.use(identity)).flatMap { observed =>
         val config = parsed.embedding match {
           case EmbeddingBlock.Declared(embedding) => parsed.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding), None))
