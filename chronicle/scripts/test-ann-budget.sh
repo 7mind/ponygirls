@@ -46,9 +46,9 @@
 # service sent, up to the end of the request's transaction in the log, must be what SemanticLeg gives: before the
 # entries each leg once through the index, no count, no second execution; with them the leg through the index, the
 # count of its visible set and the leg again under the second pass's two scan settings (hnsw.max_scan_tuples,
-# hnsw.scan_mem_multiplier; the pass's deadline is not read; the background's 300,000 pieces, which a request
-# without a filter sees beside the template's 100, are above the 250,000 of SemanticLegBudget.exactPieces, and a
-# background within that bound would have its leg ranked exactly after the count, which is not the sequence asserted
+# hnsw.scan_mem_multiplier; the pass's deadline is not read; the visible set of a request without a filter, the
+# background's 300,000 pieces with the template's 100, is above the 250,000 of SemanticLegBudget.exactPieces, and a
+# visible set within that bound would have its leg ranked exactly after the count, which is not the sequence asserted
 # here), and, where that pass did not fill the leg, the count
 # once more and the leg exactly, whether the request is then answered or fails; under each project filter, in every
 # state, through MCP the count and then the leg exactly, with no pass through the index (the medium project's 30,000

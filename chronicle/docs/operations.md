@@ -4160,8 +4160,8 @@ run" or "a run" without one of the two names is of an earlier run.
     the archive search (below), a set that is now ranked exactly before any pass: one of 125,001 to 250,000 pieces
     whose recorded numbers are within 250,000, and one of 20,001 to 125,000 pieces whose recorded numbers sum to
     125,001 to 250,000, which that release counted to 20,001 and walked (under a required field of the archive search
-    that release ranked such a set exactly after a walk that came back short, and the answer differs where its walk
-    filled the window). Under a required field of the archive search, a set of 125,001 to 250,000 pieces whose
+    that release ranked such a set exactly after a walk that came back short, and the answer can differ where its
+    walk filled the window). Under a required field of the archive search, a set of 125,001 to 250,000 pieces whose
     recorded numbers sum to more than 250,000: both releases count it to 20,001 and walk it, and after a walk that
     comes back short this one counts it to 250,001 and ranks it exactly, where that release counted to 125,001, ran
     the operand again under the wider budget and completed it where that pass stayed short. For a leg that is walked
@@ -4193,8 +4193,8 @@ run" or "a run" without one of the two names is of an earlier run.
     ranking that complete it. No time of the wider pass or of a completion under that limit was measured, and no
     outcome of a request. The exact ranking that completes a leg ranks a set above the bound that its request's count
     applied: 250,000 pieces, or 20,000 under a filter of `search_sessions`, or a field of a clause, whose recorded
-    numbers sum to more than 250,000, where a set of 20,001 pieces and more that two passes leave short is counted to
-    500,001 and ranked exactly. Whichever bound applied, under those 5 s that ranking is ended at the slower rates
+    numbers sum to more than 250,000, where a set that two passes leave short is counted to 500,001, and is ranked
+    exactly where it holds 20,001 to 500,000 pieces and refused where it holds more. Whichever bound applied, under those 5 s that ranking is ended at the slower rates
     where the set is large: above about 250,000 pieces at 20 µs a piece, above about 310,000 at the slowest rate of
     2026-12-14.
     An operand of the archive search (the dashboard's list, and its search with evidence where that is not

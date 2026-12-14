@@ -99,8 +99,9 @@ object SemanticLegBudget {
     * of 2026-12-14 (311,669 pieces took 3.8 to 5.0 s that day): that is [[exactPieces]] and little more. A
     * completion ranks a set above the bound that its request's count applied: [[exactPieces]], or the 20,000 pieces
     * of `gatedScanChunks` under a filter whose sessions' recorded pieces sum to more than [[gatePieces]], where a
-    * search gives [[SemanticLeg.counted]] that bound ([[PieceRetrieval.run]]) and a set of 20,001 pieces and more
-    * that two walks leave short is completed. Whichever bound applied, under those 5 s the completion of a set
+    * search gives [[SemanticLeg.counted]] that bound ([[PieceRetrieval.run]]) and a set of 20,001 to 500,000 pieces
+    * that two walks leave short is completed; a larger one is refused after the count that follows them. Whichever
+    * bound applied, under those 5 s the completion of a set
     * above about 250,000 pieces is ended at the slower of the measured rates; a completion reaches its 500,000
     * pieces under the longer limits. */
   val completedPieces = 500000
