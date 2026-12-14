@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import org.bson.BsonString
 import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, Query}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
+import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -166,6 +167,15 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         at += part.size
       }
     }
+    // A live source carries its search head: the importer's own projection of the archived revision, as the family's cases do.
+    val projected = MongoTransferSearchHeadsRows.projection(id.session, 1, owner, request, None)
+    val named = MongoTransferSearchHeadsRows.index(id.session, 1)
+    val described = MongoTransferSearchHeadsRows.description(projected)
+    rows ++= Vector(
+      Record.IndexExpectation(MongoTransferSearchHeadsRows.namespace, id.session, 0L, true, Some(owner), None, None, IndexPolicy.Install, Some(named), Some(described)),
+      Record.IndexInstallation(named, 0L, None, None, projected.owners.toVector, projected.admissionOwner, InstallationState.Installed,
+        projected.chunks.size, Digest.parse(MongoTransferSearchHeadsRows.progress(projected).digest), described, None, LexicalRule.id, None)) ++
+      projected.chunks.zipWithIndex.map((c, slot) => MongoTransferSearchHeadsRows.piece(named, slot, c, owner))
     rows.result() -> held.result()
   }
 

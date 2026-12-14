@@ -18,6 +18,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, Query, ServerSuite, TestDatabase}
+import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -411,7 +412,16 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
       Record.Origin(old, id.session, None, 1, 0), Record.Revision(id, UUID.randomUUID(), old, Some(request.digest), Value.SemanticJson(json), None, 1, 1),
       Record.Message(old, 0, message.id, Value.SemanticJson(Wire.encode(Message.codecJson, message))),
       Record.RevisionFile(id, 0, file, "file-0.txt", reference), Record.File(file, reference)) ++ extents.result()
-    rows -> at
+    // A live source carries its search head: the importer's own projection of the archived revision.
+    val projected = MongoTransferSearchHeadsRows.projection(id.session, 1, Fixtures.owner, request, None)
+    val named = MongoTransferSearchHeadsRows.index(id.session, 1)
+    val described = MongoTransferSearchHeadsRows.description(projected)
+    val search = Vector[Record](
+      Record.IndexExpectation(MongoTransferSearchHeadsRows.namespace, id.session, 0L, true, Some(Fixtures.owner), None, None, IndexPolicy.Install, Some(named), Some(described)),
+      Record.IndexInstallation(named, 0L, None, None, projected.owners.toVector, projected.admissionOwner, InstallationState.Installed,
+        projected.chunks.size, Digest.parse(MongoTransferSearchHeadsRows.progress(projected).digest), described, None, LexicalRule.id, None)) ++
+      projected.chunks.zipWithIndex.map((c, slot) => MongoTransferSearchHeadsRows.piece(named, slot, c, Fixtures.owner))
+    (rows ++ search) -> at
   }
 
   /** The control over a hand-built manifest of one origin, driven unit by unit as the runner drives it; the times are the
