@@ -8,6 +8,7 @@ import java.nio.ByteBuffer
 import java.util.UUID
 import org.bson.BsonDocument
 import ponygirls.mongodb.{Query, ReadUnit, WriteUnit}
+import ponygirls.retrieval.ManifestVectorForm
 
 private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) extends MongoTransferKindSeam {
   import MongoTransferKindSeam.*
@@ -93,7 +94,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
           MongoTransferPublicationImportValues.frozen(r, input, bounds).flatMap { data =>
             val tags = order.tags.scopeTags(r)
             val document = taggedFlat(r, Core.generation(r, data.get(ValueField.Cut), Core.membership(r, history), order.pieces.flatCount(r),
-              MongoTransferGenerationVectorForm.Priced), tags)
+              MongoTransferGenerationVectorForm.Priced, Core.pricedJob(r)), tags)
             val generation = measured(r, GenerationDocs.collection, document)
             head match {
               case None => IO.pure(generation)
@@ -132,8 +133,15 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
         }
       }
     }
-  private def generation(view: StageView, r: Record.Generation, count: Option[Int]): BsonDocument =
-    Core.generation(r, staged(r, view).get(ValueField.Cut), Core.membership(r, history(view, r)), count, MongoTransferGenerationVectorForm.staged(view, r))
+  /** `job` is what the promotion read from the target's own Job record; validation, which has no unit, proves the encoding with the priced one. */
+  private def generation(view: StageView, r: Record.Generation, count: Option[Int], job: Option[UUID]): BsonDocument =
+    Core.generation(r, staged(r, view).get(ValueField.Cut), Core.membership(r, history(view, r)), count, MongoTransferGenerationVectorForm.staged(view, r), job)
+  /** The publishing job of a generation with a run: the job that the transfer's Job record (promoted by the work family before this one)
+    * names for the generation's source, revision and profile, by the store's own unique index, as the native lookup resolves it. */
+  private def publishingJob(unit: ReadUnit, r: Record.Generation): Option[UUID] = r.run.flatMap { _ =>
+    DecisionLookup.publishingJob(unit, StoredGeneration(r.id.id, r.id.session, r.profile, null, None, r.run, None, r.revision, 0, 0, None, None, r.retired, None,
+      ManifestVectorForm.Float32)).map(_.id)
+  }
 
   /** The count is not on the wire. Walk staged ordinals one at a time before installing the flat;
     * the only saved state is the last ordinal and its actual chunk identity. */
@@ -176,7 +184,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
         case r: Record.Generation if liveFlat(r) =>
           val source = view.get(Link.Exact(Key(Kind.Source, Vector(Part.Id(r.id.session))))).collect { case s: Record.Source => s }
           need(source.exists(s => !s.tombstone && s.published.contains(r.id.id) && s.revision >= r.revision), r, Refusal.UnrepresentableStaging)
-        case r: Record.Generation => generation(view, r, None); ()
+        case r: Record.Generation => generation(view, r, None, Core.pricedJob(r)); ()
         case r: Record.Interval => Core.interval(r)
         case r: Record.Passage =>
           val gen = own(view, r, r.origin, chronicle.GenerationRows.Kind.Passage, (0, r.position.toLong))
@@ -234,7 +242,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
   }
   private def write(unit: WriteUnit, view: StageView, row: Record, flatPieces: Option[Int]): Unit = row match {
       case r: Record.Generation =>
-        val raw = generation(view, r, flatPieces)
+        val raw = generation(view, r, flatPieces, publishingJob(unit, r))
         val source = Sources.get(unit, r.id.session).getOrElse(fail(r, Refusal.MissingLink))
         val point = source.published.filter(_.generation == r.id.id)
         need(!liveFlat(r) || point.nonEmpty, r, Refusal.UnrepresentableStaging)

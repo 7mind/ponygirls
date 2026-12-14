@@ -175,6 +175,14 @@ private[mongodb] object MongoTransferPublicationCore {
       ensure(Manifest.key(record) == key, Refusal.InvalidRecord, key.kind, Some(key))
       // A mark of the half form is the fact of a generation that its source POINTS at (the readback of the search family compares it with the
       // installation); on any other generation, a historical or an orphan one, it is none that an import writes.
+      // The publishing job is the job that the transfer's own Job record names for the generation's source, revision and profile (as
+      // the native lookup resolves it); none for a generation without a run. A stored job that differs, is absent where one is named,
+      // or stands beside no run is none that an import writes.
+      val stored = GenerationDocs.generation(document)
+      val named = record.run.flatMap(_ => DecisionLookup.publishingJob(unit, stored.copy(publishingJob = None)).map(_.id))
+      // A retired generation is identity only (no reader serves it and an import never serves it): it may carry no job where one is named,
+      // but never another job, and never one beside no run.
+      ensure(stored.publishingJob == named || (stored.retired && record.run.nonEmpty && stored.publishingJob.isEmpty), Refusal.ManifestMismatch, key.kind, Some(key))
       if (GenerationDocs.pieceForm(document) != ManifestVectorForm.Float32) {
         val owner = Sources.source(found(unit, Sources.collection, record.id.session.toString, key, Some(room)))
         ensure(!owner.tombstone && owner.published.exists(_.generation == record.id.id), Refusal.ManifestMismatch, key.kind, Some(key))
