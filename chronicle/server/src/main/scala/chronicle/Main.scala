@@ -64,7 +64,8 @@ object Main extends IOApp {
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
         served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production)
       }
-    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | search-fill CONFIG.json [PACE_MS] | search-verify CONFIG.json [pieces] | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
+    case "migrate-store"::_ => TransferCommand.run(args)
+    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | search-fill CONFIG.json [PACE_MS] | search-verify CONFIG.json [pieces] | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | migrate-store CONFIG.json {run|resume|cancel} UUID | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
     * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of
