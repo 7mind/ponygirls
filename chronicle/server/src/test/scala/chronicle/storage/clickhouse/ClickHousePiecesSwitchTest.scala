@@ -324,7 +324,8 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   test(s"$mixedEvidence: its claim took longer than the short unit lasts")(ClickHouseFixture(mixed(_, delayed = true)))
 
   private def mixed(fixture: ClickHouseFixture, delayed: Boolean): Unit = {
-    val w = bounded(fixture)
+    // The world's work runs under the store's ordinary limits; the case relies on no block being refused for its age.
+    val w = world(fixture)
     // With `delayed`, the claim's unit takes longer than the short unit lasts, as a slow disk or a cold JVM would.
     val slow = new AtomicBoolean(!delayed)
     w.gate.inside = name => if (name == Units.Claim && slow.compareAndSet(false, true)) Thread.sleep(Short.duration.toMillis + 500)
