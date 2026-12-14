@@ -37,9 +37,13 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
   def publish(claim: Claim, rows: ProblemRows)(prepare: StoredStaging => Option[Attempt]): Boolean =
     storage.publishContinuing(claim, rows) { (staged, finish) => completeOn(claim, staged.flatMap(prepare))(finish) }
 
-  private def completeOn(claim: Claim, prepared: Option[Attempt])(finish: Publication.Completion => Boolean): Boolean =
+  private def completeOn(claim: Claim, prepared: Option[Attempt])(finish: Publication.Completion => Boolean): Boolean = {
+    // What the completion itself threw. The engine calls the unit's work once, before any block of the unit exists, and
+    // commits nothing of a unit whose work threw (ClickHouseFailure.scala:9; Units.scala, run). Only this same instance
+    // proves that: an error raised after the callback returned (the handle's `left`, a lost answer) does not.
+    val escaped = new java.util.concurrent.atomic.AtomicReference[Throwable]
     PiecesSwitch.run { switching =>
-      finish(Publication.Completion((view, landing) => units.writeJoinedOn(view) { (archive, pieces) =>
+      finish(Publication.Completion((view, landing) => try units.writeJoinedOn(view) { (archive, pieces) =>
         val staging = landing.staging
         Check(staging.job == claim.jobId && staging.run == claim.runId && landing.described.id == staging.generation && landing.described.source == claim.sessionId,
           "internal", "the staged generation is not the claim's")
@@ -48,12 +52,13 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
           "internal", "the switch's generation does not agree with its staged counts and parent")
         switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, prepared,
           ClickHousePiecesJournal.write(archive), pieces, ClickHouseHeldOmissionReconcile.reader(archive, storage, claim.sessionId))(landing.live())
-      }, prepared = prepared.nonEmpty))
-    }((key, number, restored, failure) => observe(claim)(key, number, restored, failure))
+      } catch { case error: Throwable => escaped.set(error); throw error }, prepared = prepared.nonEmpty))
+    }((key, number, restored, failure) => observe(claim)(key, number, restored, failure, failure eq escaped.get()))
+  }
 
   /** The fresh readback: the attempt `number` of `key`, the job when it is bound to the claim's coordinates, the
     * source's pointer, the index's life and head, in one snapshot. */
-  private def observe(claim: Claim)(key: Key, number: Int, restored: Option[HeldRestoreJournal.Row], failure: Throwable): PiecesSwitch.Observed = units.readSnapshot { (view, _, pieces, _) =>
+  private def observe(claim: Claim)(key: Key, number: Int, restored: Option[HeldRestoreJournal.Row], failure: Throwable, workThrew: Boolean): PiecesSwitch.Observed = units.readSnapshot { (view, _, pieces, _) =>
     val found = Reads.all(view, Vector(Job.name -> Job.key(claim.jobId), Src.name -> Src.key(claim.sessionId)))
     val source = found.rows(1).map(SrcRow.value).filterNot(_.tombstone).getOrElse(throw DomainError("internal", "publication switch source disappeared"))
     val pointer = source.published.map(_.generation)
@@ -72,10 +77,12 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
       }))
     val tuple = PiecesSwitch.Observation(attempt, job, pointer, PiecesSwitch.point(pieces, key.session.toString))
     restored.foreach(row => ClickHouseHeldOmissionReconcile.reader(view, storage, key.session).confirm(row, tuple, pieces)(stillValid))
-    // The native failure proves absence; the Chronicle class alone is also used by other layers.
+    // The native failure proves absence, and so does the error that left the unit's own work; the Chronicle class alone,
+    // also used by other layers, does not.
     val evidence = failure match {
       case StorageFailure(StorageFailureClass.Unavailable, _, ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, _)) =>
         PiecesSwitch.RollbackEvidence.ExcludesPendingWriter
+      case _ if workThrew => PiecesSwitch.RollbackEvidence.ExcludesPendingWriter
       case _ => PiecesSwitch.RollbackEvidence.SnapshotOnly
     }
     PiecesSwitch.Observed(tuple, evidence)
