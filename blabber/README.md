@@ -164,6 +164,85 @@ and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-ev
 `agentic-services-credentials`, `service-accounts`, `shared-services-modules`, `shared-postgres-modules`,
 `hm-service-unit-graph-vm`).
 
+### Upgrading a PostgreSQL store
+
+A start of this build converts a populated index in the shared library's tables. `shared/retrieval-postgres/README.md`
+("Direct entry upgrade") says what the conversion does and what it refuses. It is registered: nothing enables or skips
+it. Blabber's search stays exact whatever happens to the entries index ("Search": the semantic leg is exact).
+
+**Establish before the day, on an isolated copy of the real store.** None of this is known for the deployment.
+
+1. *The role's `TEMPORARY` privilege.* As the service's login, on this database, run
+   `SELECT has_database_privilege(current_user,current_database(),'TEMPORARY')`. If it is false, the administrator
+   grants `TEMPORARY` on this database to this role. The provider in this repository (`nix/postgres/provider.py`) grants
+   `CONNECT, TEMPORARY` to the role it creates, but whether the deployed role holds it has not been read. Both `serve`
+   and `migrate` check it, at stage `migrate`, **after** the service step and the conversion have committed (below), so
+   a start is not a safe way to find out.
+2. *The inventory.* The physical chunks (`SELECT count(*) FROM pony_retrieval_chunks`), their dimensions, the indexes
+   on that table that use `hnsw` (only `pony_retrieval_hnsw_d<dimension>` graphs are retired; any other refuses the
+   start) and the lexical rows still to rebuild.
+3. *The times.* With the real role, the pool's limits (by default statement 30 s, lock 5 s, idle in transaction 30 s,
+   socket 40 s) and the real start unit, time `check-config`, `migrate` to its exit and `serve` to `blabber: ready`,
+   separately. The migrate unit ends a start after 180 s (`TimeoutStartSec`, `nix/hm/agentic-services-server.nix`), and
+   the lexical rebuild is inside it. **No Blabber chunk count, conversion time or stop-to-ready time is established.**
+   The only completed conversions are the library's, at 6,564, 43,844 and 50,000 physical chunks, plants of 768
+   dimensions without lexical backlog (`shared/retrieval-postgres/README.md`, "Offline conversion of populated Direct
+   stores"); none is Blabber's inventory or start. Do not schedule the upgrade unless the owner accepts the rehearsed
+   stop with margin. Raising the unit's limit for one upgrade is the owner's decision; no database limit is
+   lengthened.
+
+**Where a start commits.** `migrate`, and the first step of `serve` (stage `migrate`), run separate transactions in
+this order: the service's own ledger step `0002-direct-ann-compat`, which changes no data, then the account tables; the
+library's migrations, the conversion among them; the lexical rebuild, in batches; the opening of the index, where the
+privilege is checked. So the service step can be committed while the conversion has not (a limit or a lock timeout in
+the transaction of the library's migrations), and the conversion can be committed while the start fails at the privilege. In both cases an
+earlier build refuses the store from then on.
+
+**The order.**
+
+1. Stop `serve` and every other process that uses this database: a second Blabber, a stand-by, workers, the units of
+   `migrate-store`, index builders. Keep the units from restarting by themselves.
+2. Take a consistent backup (a dump keeps messages past their retention; see "Deployment") and have it restored once,
+   as the rehearsal.
+3. Install the new build. Start only it: the migrate unit (`check-config`, then `migrate`), then `serve`.
+4. Wait for `blabber: ready` on standard output. It follows the layout, the identity of the embedding service and the
+   projection of every retained message. A successful exit of `migrate` is not readiness.
+5. Search by words and, with an endpoint, by meaning. Both answer exactly.
+
+**If a start fails**, keep `serve` stopped and read its line, `blabber failure stage=… code=…`, and the unit status. A
+start that a unit's limit ended is a failure of the unit, not a `config` error of the library.
+
+- `stage=migrate code=config` with the message "Grant TEMPORARY on the database to the service role.": the service
+  step and the conversion have committed. Grant the privilege and start the new build again.
+- `stage=migrate code=internal error=RetrievalError message="unexpected failure"`: Blabber does not name the cause of
+  this refusal. The conversion refused a graph, the lexical constraint or a profile's policy. Another sign is
+  `code=jdbc-23514`: a chunk does not match its generation and profile, or a link failed its byte check. In both the
+  conversion committed nothing, and the service step is already committed. Do not start the earlier build, and do
+  not drop the object a refusal names. The owner decides.
+- `stage=migrate code=jdbc-57014` (a statement over its limit) or `code=jdbc-55P03` (a lock wait over its limit): the
+  conversion committed nothing, and the service step is already committed. A lock wait can clear once the blocker
+  is found; then start the new build again, which runs the conversion from the beginning. A statement that ran past its
+  limit with no blocker will run past it again: repeating the start is not a remedy, no limit is lengthened, the
+  earlier build refuses the store and the new one cannot finish. The owner decides.
+- A connection lost at the COMMIT of the conversion, or a start killed by the unit's limit: the outcome is unknown.
+  Look at both ledgers. The conversion is committed if `SELECT to_regclass('pony_retrieval_direct_ann_fence')` is not
+  NULL. The service step is committed if `SELECT version,name FROM ponygirls_runtime_migrations WHERE
+  namespace='blabber' ORDER BY version` ends with `0002-direct-ann-compat`. The service step can be committed without
+  the conversion, never the reverse. Then start the new build again. Each step is one transaction, so a library run finds it done or runs it from the
+  beginning. That was observed for a cancel, a backend termination, a disconnect and a lost COMMIT acknowledgement. A
+  native start killed by the unit's limit was not observed, and what a database session does after its client was
+  killed was not measured.
+- `stage=migrate code=migration-history-mismatch` is the earlier build refusing the store, as it should. Never start it
+  against a store whose service step is committed, never delete a ledger row, never drop a foreign index. After the
+  commit a way back is the restore of the backup, with the writes made since reconciled by hand. The refusal is tested
+  with the predecessor's declared migrations, not with an archived executable.
+
+**There is nothing to provision or activate for Blabber.** The conversion links Blabber's chunks to entries, and
+nothing reads the entries: the handle is `Exact`, for privacy. A graph walk would be steered by rows hidden from the
+caller (other accounts' direct messages), so the choice is not interim, and it holds after Haystack or Manure change
+theirs. An entries index that exists in Blabber's database, whoever built it, changes no answer; do not build one for
+Blabber, and do not enable the adaptive scan.
+
 ## A throwaway server: `pilot-server.sh`
 
 For tests and trials on one host, not for deployment ("Deployment"). The pilot instance ran on it; the real-server
@@ -633,7 +712,7 @@ meaning with a configured embedding endpoint (design section 8; rulings R37 to R
   rank by an exact scan over the published chunks the caller may see, so no row hidden from the caller chooses the
   path or takes part in an index walk, and the hidden rows change no hit, score, `total` or `pending`. The cost is a
   cosine distance for every published chunk in the query's scope per semantic query (and the authorisation join over
-  the namespace's chunks): linear in that scope, without the HNSW index. It is meant to hold to about the library's own
+  the namespace's chunks): linear in that scope, without any approximate index. This is permanent, not an interim setting: a graph walk would be steered by rows hidden from the caller (other accounts' direct messages), so the handle stays `Exact` whatever the library's entries index holds and whatever Haystack or Manure select ("Upgrading a PostgreSQL store"). It is meant to hold to about the library's own
   exact-scan bound, 20000 published chunks in one caller's scope, at interactive latency; beyond it a search slows in
   proportion. Scores are comparable within one answer only (R47).
 - **The result.** `countScope` is the library's: `ExactMatches` for Lexical (`total` counts every match, `rankingLimit`
@@ -671,8 +750,8 @@ meaning with a configured embedding endpoint (design section 8; rulings R37 to R
     service is bound to the manifest, and the binding's watch runs, before the projection at start, so that a line
     of the watch can precede `blabber: ready`.
   - *An adoption is written in the unit of work that initialises the index under the manifest's profile*
-    (`Adoption.record` of the shared layer): on PostgreSQL the transaction that registers the profile's row and
-    makes the vector index of its dimension, after it has taken the library's lock; on ClickHouse the unit that
+    (`Adoption.record` of the shared layer): on PostgreSQL the transaction that registers the profile's row,
+    after it has taken the library's lock; on ClickHouse the unit that
     settles the layouts of the storage with the profile (its staged table of vectors is made before that unit, by
     statements no unit holds). A start that is refused or fails there leaves the record as it was, and its log names
     no decision. Where the record no longer holds the adoption the start read before it asked the service (another
@@ -751,8 +830,8 @@ meaning with a configured embedding endpoint (design section 8; rulings R37 to R
   `bodyBytes` and `maxChunkBytes`) refuses the start (F10): `blabber failure stage=projection code=config ...
   message="retrieval.maxChunkBytes: a retained message needs N chunks, at most 100000"`, without text or ids.
 - **The schema.** The library's tables are created by its own checksummed ledger (`pony_retrieval_migrations`) in the
-  `migrate` step, after Blabber's, as Haystack and Manure carry them; the row of an index profile and the vector
-  index of its dimension are made by the `serve` that goes on with that profile, in its second `migrate` stage. Its first statement is
+  `migrate` step, after Blabber's, as Haystack and Manure carry them; the row of an index profile
+  is made by the `serve` that goes on with that profile, in its second `migrate` stage. Its first statement is
   `CREATE EXTENSION IF NOT EXISTS vector`, which needs no right when the extension exists: the database's provisioning
   creates `vector` (and `pg_trgm`) as the cluster's administrator (`nix/postgres/provider.py`, also for the owned test
   fixture); the service's role stays without superuser rights. The cluster of `pilot-server.sh` is initialised with the
