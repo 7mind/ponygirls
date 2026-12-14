@@ -4,7 +4,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, RecordingWire}
+import ponygirls.clickhouse.{ClickHouseEngine, RecordingWire, Wire as EngineWire}
 import scala.concurrent.duration.{Duration, FiniteDuration}
 
 private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearchAdapter(ClickHouseAdapter) {
@@ -32,6 +32,11 @@ private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearc
     val index = reader.manifestSearch(source.catalog.preferred, contractDeadline, clock, event => { fetches += event; () })
     run(index, () => fetches.toList, wire)
   }
+  /** An index of the store's deployment whose statements pass through `wrap` of the database's wire. */
+  def indexOver(store: ContractStore, within: FiniteDuration, wrap: EngineWire => EngineWire): SearchIndex = {
+    val source = dark(store)
+    source.over(wrap).manifestSearch(source.catalog.preferred, within, clock, _ => ())
+  }
   def unpublishedNames(store: ContractStore, owner: String, identity: SourceIdentity, count: Int): Unit = {
     dark(store).storage.writing { view =>
       (0 until count).foreach { _ =>
@@ -54,6 +59,7 @@ private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearc
       val (engine, wire) = fixture.recorded()
       on(engine) -> wire
     }
+    def over(wrap: EngineWire => EngineWire): ClickHouseStorage = on(fixture.over(wrap))
     val storage: ClickHouseStorage = open()
     private val base = new ClickHouseStore(settings, storage, () => open())
     storage.start(base.declaration(settings), _ => ())
