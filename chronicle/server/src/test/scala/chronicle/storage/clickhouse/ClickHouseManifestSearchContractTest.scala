@@ -226,7 +226,9 @@ private[clickhouse] object ClickHouseManifestSearchPartitions {
   def tags(name: String): Boolean = starting("tag catalog:", "facets list a field's 100 values")(name)
   def paging(name: String): Boolean = starting("a lexical search counts exactly", "a publication without pieces", "a semantic or hybrid search finds and counts",
     "a semantic leg is refused", "the owner's indexing choice gates the corpus")(name)
-  def remainder(name: String): Boolean = !(heavy(name) || corpus(name) || scopes(name) || tags(name) || paging(name))
+  // The one case that registers through the Archive part: it ingests 1,000 heads, which is long.
+  def combined(name: String): Boolean = starting("a scope names at most 1,000 sessions")(name)
+  def remainder(name: String): Boolean = !(heavy(name) || corpus(name) || scopes(name) || tags(name) || paging(name) || combined(name))
 }
 
 abstract class ClickHouseManifestSearchUnplacedCase(name: String) extends ClickHouseManifestSearchCases(_ == name) {
@@ -254,4 +256,8 @@ final class ClickHouseManifestSearchCorpusTest extends ClickHouseManifestSearchC
 final class ClickHouseManifestSearchScopeTest extends ClickHouseManifestSearchCases(Parts.scopes)
 final class ClickHouseManifestSearchTagsTest extends ClickHouseManifestSearchCases(Parts.tags)
 final class ClickHouseManifestSearchPagingTest extends ClickHouseManifestSearchCases(Parts.paging)
+final class ClickHouseManifestSearchCombinedTest extends ClickHouseManifestSearchCases(Parts.combined) {
+  // PROVISIONAL (ruling D, 14 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout = 45.minutes
+}
 final class ClickHouseManifestSearchContractTest extends ClickHouseManifestSearchCases(Parts.remainder)

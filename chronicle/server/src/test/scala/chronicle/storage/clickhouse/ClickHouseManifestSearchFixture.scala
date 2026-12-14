@@ -10,7 +10,9 @@ import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearchAdapter(ClickHouseAdapter) {
   import ManifestSearchAdapter.{clock, contractDeadline}
 
-  override val parts: Set[StorePart] = ClickHouseAdapter.parts
+  // The Archive part is the joined door that `Dark` assembles on its own storage, units, catalog and deployment, beside
+  // its MCP reader; the plain adapter advertises none.
+  override val parts: Set[StorePart] = ClickHouseAdapter.parts + StorePart.Archive
   override def lastPhase: Boolean = ClickHouseAdapter.lastPhase
   override def caseBound(own: Duration): Duration = ClickHouseAdapter.caseBound(own)
   override def form(config: Config): SpaceForm = SpaceForm.Piece
@@ -72,7 +74,7 @@ private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearc
     private val base = new ClickHouseStore(settings, storage, () => open())
     storage.start(base.declaration(settings), _ => ())
 
-    export base.{storage as _, archive as _, opened as _, search as _, under as _, storePublication as _, form as _,
+    export base.{storage as _, archive as _, archiveIndex as _, opened as _, search as _, under as _, storePublication as _, form as _,
       share as _, revokeSharing as _, disable as _, enable as _, *}
     def form: SpaceForm = SpaceForm.Piece
     def share(owner: String, reader: String): Unit = ManifestSearchAdapter.share(this, owner, reader)
@@ -81,6 +83,10 @@ private[clickhouse] object ClickHouseManifestSearchFixture extends ManifestSearc
     def enable(user: String): Unit = ManifestSearchAdapter.enable(this, user, true)
     def under(declared: Config): ContractStore = new Dark(fixture, declared)
     def search: SearchIndex = index(contractDeadline, _ => ())
+    // Lazy: the joined reader needs the started storage's units. Its lookup and its ranks read this storage's snapshot.
+    lazy val archiveIndex: ArchiveIndex = new ManifestArchiveDoor(
+      new ManifestArchiveClickHouseJoined(storage, storage.searchUnits.get, deployed.preferred, ManifestArchiveClickHouseFixture.options, clock),
+      new ManifestArchiveClickHouseLookup(storage).apply)
     def index(within: FiniteDuration, fetched: String => Unit): SearchIndex =
       storage.manifestSearch(deployed.preferred, within, clock, fetched)
 
