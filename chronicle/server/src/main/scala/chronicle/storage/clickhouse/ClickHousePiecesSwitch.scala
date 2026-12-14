@@ -27,8 +27,11 @@ import ponygirls.clickhouse.ClickHouseFailure
   * (`PiecesSwitch.run`). The exact committed tuple is success. An unchanged Running tuple is a retryable conflict
   * only when the runtime proved the control unit absent. After `OutcomeUnknown`, the caller's deadline does not
   * fence a pending block; an unchanged snapshot leaves the original failure standing. */
-private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorage, units: ClickHouseSearchUnits) {
+private[clickhouse] final class ClickHousePiecesSwitch private (storage: ClickHouseStorage, units: ClickHouseSearchUnits, around: (() => Unit) => Unit) {
   import ChronicleKinds.*
+
+  /** The completion makes its install call as it is: the production entrance. */
+  def this(storage: ClickHouseStorage, units: ClickHouseSearchUnits) = this(storage, units, ClickHousePiecesSwitch.plain)
 
   def complete(claim: Claim, rows: ProblemRows, prepared: Attempt): Boolean =
     completeOn(claim, Some(prepared))(storage.publishWith(claim, rows, _))
@@ -50,8 +53,8 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
         val counts = staging.counts.getOrElse(throw DomainError("internal", "staged generation without its counts"))
         Check(landing.described.pieces == counts.pieces && landing.parent.forall(parent => landing.pointer.contains(parent.generation)),
           "internal", "the switch's generation does not agree with its staged counts and parent")
-        switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, prepared,
-          ClickHousePiecesJournal.write(archive), pieces, ClickHouseHeldOmissionReconcile.reader(archive, storage, claim.sessionId))(landing.live())
+        around(() => switching.install(claim, Key(claim.sessionId, staging.generation), ClickHousePiecesSwitch.basis(landing.pointer, staging), counts.pieces, prepared,
+          ClickHousePiecesJournal.write(archive), pieces, ClickHouseHeldOmissionReconcile.reader(archive, storage, claim.sessionId))(landing.live()))
       } catch { case error: Throwable => escaped.set(error); throw error }, prepared = prepared.nonEmpty))
     }((key, number, restored, failure) => observe(claim)(key, number, restored, failure, failure eq escaped.get()))
   }
@@ -90,6 +93,13 @@ private[clickhouse] final class ClickHousePiecesSwitch(storage: ClickHouseStorag
 }
 
 private[clickhouse] object ClickHousePiecesSwitch {
+  private val plain: (() => Unit) => Unit = install => install()
+
+  /** The entrance of a case that stands around the completion's install call, inside the scope of the index views: `seam` is
+    * given the call and answers by making it, or by swallowing what it throws. Production never makes it. */
+  def around(storage: ClickHouseStorage, units: ClickHouseSearchUnits)(seam: (() => Unit) => Unit): ClickHousePiecesSwitch =
+    new ClickHousePiecesSwitch(storage, units, seam)
+
   /** The candidate tuple an attempt is bound to: the source's prior generation and the hash of the staged generation's row. */
   def basis(pointer: Option[UUID], staging: StoredStaging): PublicationPieces.Basis = PublicationPieces.Basis(pointer, Some(Wire.hash(SGenRow.row(staging).body)))
 
