@@ -245,7 +245,14 @@ private[chronicle] object MongoCollectionControl {
   /** Authority first, then the strict reopen inside it, one bounded pass of the retained upkeep, the proof again, and only
     * then the release of the reopen and of the authority. A lost proof before the pass refuses with nothing collected. */
   private[mongodb] def once(target: Target, offline: Offline, open: Resource[IO, MongoSearchReady], steps: Int,
-      logger: IzLogger, clock: Clock): IO[Passed] = {
+      logger: IzLogger, clock: Clock): IO[Passed] = reported(target, offline, open, steps, logger, clock)(IO.pure)
+
+  /** [[once]] with the operator's report made INSIDE the bracket: `report` receives the pass and runs while the reopened
+    * handle and the authority are both still held, and what it raises or its cancellation releases them in the same order
+    * (the reopen, then the authority). Nothing is reported where the authority could not be taken, did not cover the target,
+    * the reopen failed or the proof was already lost before the pass: those raise and no pass ran. */
+  private[mongodb] def reported[A](target: Target, offline: Offline, open: Resource[IO, MongoSearchReady], steps: Int,
+      logger: IzLogger, clock: Clock)(report: Passed => IO[A]): IO[A] =
     IO.defer(offline.exclusive(target).adaptError {
       case refused: Refused => refused
       case other if scala.util.control.NonFatal(other) => Refused(Reason.AuthorityUnavailable, Some(other))
@@ -256,11 +263,10 @@ private[chronicle] object MongoCollectionControl {
         held.flatMap {
           case false => lost
           case true => IO.defer(ready.storage.upkeep.fold(IO.raiseError[Outcome](new NotBuilt("collection", None)))(_.pass(steps, logger, clock)))
-            .flatMap(outcome => held.map(Passed(outcome, _)))
+            .flatMap(outcome => held.map(Passed(outcome, _))).flatMap(report)
         }
       }
     })
-  }
 
   /** What the operator's command answers and tells for a pass: `true` only for an idle pass, which is also told as idle where
     * it collected nothing; `false` where work is left (behind or busy); a typed failure for a pass that failed or whose outcome
@@ -278,12 +284,17 @@ private[chronicle] object MongoCollectionControl {
 
   /** The strict action of `StoreLaunch.Open.strict`; admission of the same command is [[admit]]. The caller supplies the
     * settings and the saved resolution that its launch holds and the installed provider.
-    * Call order: admit (before readiness or identity) → `exclusive` → strict reopen → proof → pass → proof → report → release. */
+    * Call order: admit (before readiness or identity) → `exclusive` → strict reopen → proof → pass → proof → report and
+    * verdict → release the reopen → release the authority. The operator receives the result while both are held. */
   def command(settings: MongoSearchReady.Settings, resolved: MongoSearchStartup.Resolved, operation: StoreLaunch.Command,
       installed: Option[Offline], told: String => Unit): Resource[IO, IO[Boolean]] =
+    commandOver(settings, MongoSearchReady.reopen(settings, resolved), operation, installed, told)
+
+  /** [[command]] over the given strict reopen. */
+  private[mongodb] def commandOver(settings: MongoSearchReady.Settings, open: Resource[IO, MongoSearchReady],
+      operation: StoreLaunch.Command, installed: Option[Offline], told: String => Unit): Resource[IO, IO[Boolean]] =
     Resource.eval(admit(settings.config.nativeStore, operation, installed)).map { offline =>
-      IO.defer(once(Target.of(settings), offline, MongoSearchReady.reopen(settings, resolved), PiecesCollection.stepsPerNamespace,
-        IzLogger(), Clock.systemUTC())).flatMap(conclude(_, told))
+      IO.defer(reported(Target.of(settings), offline, open, PiecesCollection.stepsPerNamespace, IzLogger(), Clock.systemUTC())(conclude(_, told)))
     }
 
   val known: StartFailure.Known = {

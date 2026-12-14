@@ -70,7 +70,18 @@ private[chronicle] object MongoSelectedStore {
     s"search-verify-held $result $where"
   }
 
-  def launch(selected: NativeStoreSettings): StoreLaunch = selected match {
+  /** The launch without a stopped-store authority: `collect-store` is refused typed (`collection-unavailable`) at admission,
+    * before readiness, identity or any database access, and again, without any, at the strict action. */
+  def launch(selected: NativeStoreSettings): StoreLaunch = launching(selected, None)
+
+  /** The launch whose process holds `offline`, the provider of stopped-store authority that `collect-store` requires. There is
+    * no default provider: only a caller that names one reaches the collection control. */
+  def launchCollecting(selected: NativeStoreSettings, offline: MongoCollectionControl.Offline): StoreLaunch =
+    launching(selected, Some(offline))
+
+  private def collecting(command: StoreLaunch.Command): Boolean = command.name == MongoCollectionControl.CommandName
+
+  private def launching(selected: NativeStoreSettings, installed: Option[MongoCollectionControl.Offline]): StoreLaunch = selected match {
     case NativeStoreSettings.Mongo(endpoint, startWait, placement) =>
       val runtime = MongoLimits.production
       val probe = runtime.copy(selection = startWait, connect = runtime.connect.min(startWait))
@@ -86,19 +97,24 @@ private[chronicle] object MongoSelectedStore {
           val declared = resolution.source == ManifestSource.Declared
           new StoreLaunch.Open(
             (config, _) => serving(settings(config), resolved, declared),
-            (config, command, report) => {
-              val verify = operation(command)
-              val commands = new MongoSearchCommands(settings(config), resolved)
-              Resource.pure(verify match {
-                case Verification.Ordinary(pieces) =>
-                  IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
-                case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
-                case Verification.Fill(pace) => commands.fill(pace, report)
+            (config, command, report) =>
+              // The control judges its own arguments, store and provider again: a caller that bypasses `admit` is still guarded.
+              if (collecting(command)) MongoCollectionControl.command(settings(config), resolved, command, installed, report)
+              else {
+                val verify = operation(command)
+                val commands = new MongoSearchCommands(settings(config), resolved)
+                Resource.pure(verify match {
+                  case Verification.Ordinary(pieces) =>
+                    IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
+                  case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
+                  case Verification.Fill(pace) => commands.fill(pace, report)
+                })
               })
-            })
         })
       }
-      new StoreLaunch(Resource.pure(observe), command => IO { operation(command); () })
+      new StoreLaunch(Resource.pure(observe), command =>
+        if (collecting(command)) MongoCollectionControl.admit(Some(selected), command, installed).void
+        else IO { operation(command); () })
     case _ => throw DomainError("config", "the MongoDB module requires MongoDB settings")
   }
 
