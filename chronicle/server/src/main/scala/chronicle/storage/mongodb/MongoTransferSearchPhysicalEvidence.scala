@@ -5,7 +5,7 @@ import chronicle.storage.transfer.Manifest.*
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import ponygirls.mongodb.{Doc, Query, ReadUnit}
-import ponygirls.retrieval.{ManifestHead, ManifestRecord, RetrievalError, StageToken, UnavailableReason}
+import ponygirls.retrieval.{Incarnation, ManifestHead, ManifestRecord, RetrievalError, StageToken, UnavailableReason}
 import ponygirls.retrieval.mongodb.{MongoManifestImportEvidence as Evidence, MongoManifestNamespaceBinding, MongoRetrieval}
 import ponygirls.retrieval.mongodb.MongoManifestReverse.{ByteBudget, PageRequest, RowLimit, SlotCount}
 
@@ -71,6 +71,12 @@ private[mongodb] final class MongoTransferSearchPhysicalEvidence(spaces: Vector[
         need(rows.isEmpty, expectation(space, None), Refusal.ManifestMismatch)
         false
     }
+  /** Every stored life is one the forward walks export: they export the expectation of each source whose life is not the initial
+    * one, with the epoch and liveness that the adapter reports for it by point. The stored row, read by the reverse scan, must be
+    * that life; a row equal to the initial life is none that the product writes and no walk exports. */
+  private def forward(unit: ReadUnit, space: Space, stored: Evidence.StoredLife): Unit =
+    need(stored.incarnation != Incarnation.Initial && space.retrieval.reads(unit).incarnation(stored.source) == stored.incarnation,
+      expectation(space, canonical(stored.source)), Refusal.ManifestMismatch)
   private def nextSpace(unit: ReadUnit, i: Int, limits: Bounds): Option[State] =
     if (i + 1 < spaces.size) run(unit, State.Lives(i + 1, None), limits) else None
 
@@ -83,12 +89,15 @@ private[mongodb] final class MongoTransferSearchPhysicalEvidence(spaces: Vector[
       else {
         // A stored row of a source that is not in this archive is not the default the forward readers report. With an
         // installed head it is the orphan installation, which the page read of the installations refuses by that name.
+        // A row of a source that is in it, a dead life as well as a live one, is compared with the record the forward walks
+        // export for the source.
         page.foreach { life =>
           val id = canonical(life.source)
           if (!id.exists(u => Sources.collection.in(unit).get(u.toString).nonEmpty)) {
             val headed = space.retrieval.reads(unit).manifestHead(life.source).nonEmpty
             fail(named(space, if (headed) Kind.IndexInstallation else Kind.IndexExpectation, id), Refusal.MissingLink)
           }
+          forward(unit, space, life)
         }
         Some(State.Lives(i, Some(page.last.position)))
       }
