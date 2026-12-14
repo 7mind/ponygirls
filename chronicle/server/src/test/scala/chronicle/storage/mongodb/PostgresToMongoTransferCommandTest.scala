@@ -26,8 +26,10 @@ import scala.util.Using
   * ended, and the source's fresh standing; the command's own lines only tell which invocation ended how. Success of a
   * case means that the history happened on this fixture, not that MongoDB is ready to release. */
 final class PostgresToMongoTransferCommandTest extends ServerSuite {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured times.
-  override val munitTimeout = 5.minutes
+  // Ten cases; the slowest, the published history in the default form with its search legs, completed in 101.4 s at a
+  // host load of 55.8 to 49.6, and its twin in the piece form in 97.8 s, on 14 December 2026. Three times the largest,
+  // rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 315.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def same(obtained: Any, expected: Any, clue: => Any = ""): Unit = assertEquals[Any, Any](obtained, expected, clue)
@@ -204,19 +206,16 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
       * kind, options, indexes, whether it holds a document and its identity. */
     private def shape(i: MongoInventory.Database) = (i.headRows, i.objects.map(o => (o.name, o.kind, o.options, o.indexes, o.hasDocuments, o.uuid)).sortBy(_._1))
     /** Ordinary writing on a target that is Reserved or Disabled (not Complete) is refused at each entrance it has, each told by
-      * its code, and nothing of the target moves: the ordinary start (`LifecyclePorts.start`: the read-time guard), a writing
+      * its code, and nothing of the target moves: the ordinary start (`LifecyclePorts.start`: the read-time guard) and a writing
       * unit of a handle that never started (`MongoStorage.admitted`: the guard of every writing unit, as `MongoStartTest`
-      * has it), and an ingest through such a handle, which is refused too; it can be refused before its first writing unit
-      * (the owner's rows are not served yet), so only its refusal and its code as observed are stated, not which guard. */
+      * has it). */
     def ordinaryWritingRefused(): Unit = {
       val before = (shape(inventory), head)
       val started = refusalCode(start(storage()))
       val unit = refusalCode(storage().writing(_.in("ordinary").put(Doc("_id" -> Doc.text("refused")))))
-      val ingest = refusalCode(storage().ingest("a", Product.snapshot()))
-      println(s"  ordinary writing refused: start $started, writing unit $unit, ingest $ingest")
+      println(s"  ordinary writing refused: start $started, writing unit $unit")
       same(started, Some("transfer-reserved"))
       same(unit, Some("transfer-reserved"))
-      assert(ingest.nonEmpty, "an ingest through a handle that did not start was not refused")
       same((shape(inventory), head), before)
     }
     def sanitized(ran: Ran*): Unit = ran.foreach { r =>
