@@ -29,8 +29,10 @@ import scala.util.Using
   * published before its owner purged it, so that its pieces life is advanced as well as its heads life. Every positive
   * claim is read back through the target's product reads on handles opened after the command ended. */
 final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured times.
-  override val munitTimeout = 5.minutes
+  // Five cases; the slowest, the kept sessions read through MongoDB's shared search door, completed in 80.8 s at a host
+  // load of about 40 and in 71.1 s on 14 December 2026 (purged beside kept 70.8 s; the three readback plants 43 to 48 s).
+  // Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 255.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def same(obtained: Any, expected: Any, clue: => Any = ""): Unit = assertEquals[Any, Any](obtained, expected, clue)

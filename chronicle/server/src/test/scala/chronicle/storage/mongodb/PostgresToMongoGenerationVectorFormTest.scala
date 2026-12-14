@@ -30,8 +30,10 @@ import scala.util.Using
   * Every plant is written in the store's own stored form through a typed operation and read back through the fixture's own
   * client before the product is asked; a refusal is told by its type. */
 final class PostgresToMongoGenerationVectorFormTest extends ServerSuite {
-  // PROVISIONAL (ruling G, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 5.minutes
+  // Two cases; the slower, the rehearsal through both doors, completed in 89.1 s at a host load of 46 to 30 and in 86.0 s
+  // at 31 to 23 on 14 December 2026 (the damage case 69.1 s and 63.5 s). Three times the largest, rounded up to 15 s
+  // (Q626). Set by the coordinator.
+  override val munitTimeout = 270.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def same(obtained: Any, expected: Any, clue: => Any = ""): Unit = assertEquals[Any, Any](obtained, expected, clue)
