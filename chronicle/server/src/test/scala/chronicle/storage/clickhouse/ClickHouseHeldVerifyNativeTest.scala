@@ -64,6 +64,20 @@ final class ClickHouseHeldVerifyNativeTest extends munit.FunSuite {
       named(omitted.session, 2, OrdinaryOmission(PiecesPreparationJournal.Reason.Count)),
       named(empty.session, 0, HeldResolvedPrefix), named(empty.session, 0, MissingPartition)))
     assertEquals(state(f, w), before)
+
+    val original = w.seen(ordinary)
+    val pin = original.point.head.get.pin
+    substituteHeadToken(w, ordinary.session)
+    assertEquals(w.seen(ordinary), original)
+    val refusal = intercept[ponygirls.retrieval.RetrievalError] {
+      w.independent.readSnapshot((_, _, ix, _) => ix.manifestPieces(ordinary.session.toString, pin, 0, 1))
+    }
+    assertEquals(refusal.reason, Some(ponygirls.retrieval.UnavailableReason.Incomplete))
+    val damaged = state(f, w)
+    val (_, after) = run(lane(e.storage, catalog))
+    assertEquals(after.collect { case Finding(Address.Publication(id, _, _), result) if id == ordinary.session.toString => result }.toSet,
+      Set(IndexHeader))
+    assertEquals(state(f, w), damaged)
   }
 
   check("a resolved prefix with an inside-count overlap never certifies the stored partition") { f =>

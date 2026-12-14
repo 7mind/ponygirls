@@ -76,6 +76,23 @@ private[clickhouse] object ClickHouseHeldVerifyFixture {
     () => put(w, ClickHouseHeldRestoreRows.anchorEntry(id, token))
   }
 
+  def substituteHeadToken(w: World, source: UUID): Unit = {
+    val head = read(w, Head, base(source.toString)).get
+    val body = io.circe.parser.parse(head.body).toOption.get
+    val token = body.hcursor.downField("token").focus.get
+    val changed = token.mapObject(_.add("id", io.circe.Json.fromString(UUID.randomUUID().toString)))
+    put(w, head.copy(body = body.mapObject(_.add("token", changed)).noSpaces))
+  }
+
+  def removePublishedTags(w: World, id: UUID): () => Unit = {
+    val kind = ChronicleKinds.PubTag
+    val key = PubTagRow.key(Owner, id)
+    val row = read(w, kind.name, key).get
+    w.storage.writing(_.delete(kind.name, key))
+    require(read(w, kind.name, key).isEmpty)
+    () => put(w, row)
+  }
+
   def installedAttribute(w: World, receipt: HeldRestoreJournal.Receipt): () => Unit = {
     val head = read(w, Head, base(receipt.at.session.toString)).get
     val pair = read(w, Pair, s"${head.columns.s1}/0000000000").get

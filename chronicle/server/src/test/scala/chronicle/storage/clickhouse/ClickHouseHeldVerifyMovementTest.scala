@@ -33,6 +33,22 @@ final class ClickHouseHeldVerifyMovementTest extends munit.FunSuite {
     val catalog = IndexProfileCatalog.current(e.config)
     val receipt = new HeldRestoreSwitch(e.lane()).install(e.seal(id))
     val reading = lane(e.storage, catalog)
+    val restoreTags = removePublishedTags(w, id)
+    val repairedLegacy = run(new Lane {
+      private var restored = false
+      def read[A](step: Step)(work: Reading => A): A =
+        try reading.read(step)(work) finally if (step == Step.Header && !restored) {
+          restoreTags()
+          restored = true
+        }
+    })
+    assert(!repairedLegacy._1)
+    assert(repairedLegacy._2.exists {
+      case Finding(Address.Publication(source, _, _), Moved) => source == id.toString
+      case _ => false
+    }, repairedLegacy._2.toString)
+    assert(!repairedLegacy._2.exists(_.result == Legacy(HeldPiecesProof.Reason.Attributes)))
+
     val orphan = UUID.randomUUID()
     e.units.writeJoined((_, _, ix, _) => HeadDualWrite.install(ix, Owner, orphan, 1, input, None))
     assert(e.units.readSnapshot((_, _, ix, _) => ix.manifestHead(orphan.toString)).nonEmpty)
