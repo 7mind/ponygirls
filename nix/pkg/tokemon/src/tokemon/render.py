@@ -45,6 +45,7 @@ PROVIDER_STYLES: Mapping[str, str] = {
     "openai-codex": "#10A37F",
     "openai-api-key": "#10A37F",
     "github-copilot": "#D946EF",
+    "google-ai-ultra": "#4285F4",
     "kimi-coding": "#B58900",
     "meta": "#0082FB",
     "minimax": "#EF4444",
@@ -70,6 +71,7 @@ _PROVIDER_PREFIX_STYLES: tuple[tuple[str, str], ...] = (
     ("minimax", "#EF4444"),
     ("zai", "#6366F1"),
     ("openai", "#10A37F"),
+    ("google", "#4285F4"),
     ("xai", "#F8FAFC"),
 )
 _FALLBACK_STYLES: tuple[str, ...] = (

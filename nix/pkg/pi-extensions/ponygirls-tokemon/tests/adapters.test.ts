@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CodexQuota } from "../src/adapters/codex.ts";
 import { CopilotQuota } from "../src/adapters/copilot.ts";
+import { GOOGLE_AI_ULTRA_USAGE_URL, GOOGLE_USERINFO_URL, GoogleAiUltraQuota } from "../src/adapters/google-ai-ultra.ts";
 import { KimiQuota } from "../src/adapters/kimi.ts";
 import { MetaQuota, MUSE_KEY_URL } from "../src/adapters/meta.ts";
 import { MinimaxQuota } from "../src/adapters/minimax.ts";
@@ -339,4 +340,73 @@ test("meta: refusals raise; an API key is a note without network; 429 carries Re
   assert.match(key.s.note ?? "", /API key/);
   const http = new ScriptedHttp([["POST", MUSE_KEY_URL, json(429, {}, "60")]]);
   await assert.rejects(() => new MetaQuota().fetch(META_OAUTH, http), (e: unknown) => e instanceof RateLimitedError && e.retryAfter === "60");
+});
+
+// -- Google AI Ultra -----------------------------------------------------------------------
+
+async function googleUltra(
+  usage: unknown,
+  userinfo: Route | null = null,
+  credential = OAUTH,
+  status = 200,
+): Promise<{ s: QuotaSnapshot; http: ScriptedHttp }> {
+  const routes: Array<["GET", string, Route]> = [["GET", GOOGLE_AI_ULTRA_USAGE_URL, json(status, usage)]];
+  if (userinfo !== null) routes.push(["GET", GOOGLE_USERINFO_URL, userinfo]);
+  const http = new ScriptedHttp(routes);
+  return { s: await new GoogleAiUltraQuota().fetch(credential, http), http };
+}
+
+test("google-ai-ultra: the observed schema and OIDC userinfo", async () => {
+  const { s, http } = await googleUltra(fixture("google_ai_ultra_usage.json"), json(200, fixture("google_userinfo.json")));
+  assert.deepEqual([s.plan, s.identity, s.note], [null, "user@example.test", "gemini-4-neon 100%"]);
+  assert.deepEqual(rows(s), [["monthly (1mo)", 1.8, 100, "%"]]);
+  assert.equal(s.windows[0]!.resetsAt?.toISOString(), "2027-01-01T08:00:00.000Z");
+  assert.deepEqual(http.calls, [["GET", GOOGLE_AI_ULTRA_USAGE_URL], ["GET", GOOGLE_USERINFO_URL]]);
+  assert.equal(http.headers[0]!["Authorization"], "Bearer test-access");
+  assert.equal(http.headers[0]!["DPoP"], undefined);
+});
+
+test("google-ai-ultra: model shares sort descending, omit at 0% used, and handle 0% remaining", async () => {
+  const mixed = (await googleUltra({
+    remainingPercentage: 24.3,
+    resetTime: "2027-01-01T08:00:00Z",
+    modelUsages: [
+      { modelId: "gemini-4-hydrogen", usedPercentage: 37.5 },
+      { modelId: "gemini-4-neon", usedPercentage: 62.5 },
+      { modelId: "gemini-4-carbon", usedPercentage: 0 },
+      { modelId: "", usedPercentage: 10 },
+    ],
+  })).s;
+  assert.equal(mixed.windows[0]!.used, 75.7);
+  assert.equal(mixed.note, "gemini-4-neon 62.5%, gemini-4-hydrogen 37.5%");
+
+  const unused = (await googleUltra({
+    remainingPercentage: 100,
+    modelUsages: [{ modelId: "gemini-4-neon", usedPercentage: 100 }],
+  })).s;
+  assert.deepEqual([unused.windows[0]!.used, unused.note], [0, null]);
+
+  const exhausted = (await googleUltra({ remainingPercentage: 0, resetTime: "2027-01-01T08:00:00Z" })).s;
+  assert.deepEqual([exhausted.windows[0]!.used, exhausted.note], [100, null]);
+});
+
+test("google-ai-ultra: userinfo falls back to name and failures do not hide usage", async () => {
+  const named = fixture("google_userinfo.json");
+  delete named["email"];
+  assert.equal((await googleUltra(fixture("google_ai_ultra_usage.json"), json(200, named))).s.identity, "Test User");
+
+  const failed = (await googleUltra(fixture("google_ai_ultra_usage.json"), json(403, { error: "denied" }))).s;
+  assert.deepEqual([failed.identity, failed.windows[0]!.used], [null, 1.8]);
+});
+
+test("google-ai-ultra: malformed payloads, auth rejection, and 429 raise; API key skips network", async () => {
+  for (const payload of [{}, { remainingPercentage: true }, { remainingPercentage: "50" }, { remainingPercentage: -1 }, { remainingPercentage: 100.1 }]) {
+    await assert.rejects(() => googleUltra(payload), QuotaFetchError);
+  }
+  await assert.rejects(() => googleUltra({ error: { code: 401 } }, null, OAUTH, 401), QuotaFetchError);
+  const key = await googleUltra({}, null, API_KEY);
+  assert.deepEqual([key.http.calls, key.s.windows], [[], []]);
+  assert.match(key.s.note ?? "", /API key/);
+  const http = new ScriptedHttp([["GET", GOOGLE_AI_ULTRA_USAGE_URL, json(429, {}, "90")]]);
+  await assert.rejects(() => new GoogleAiUltraQuota().fetch(OAUTH, http), (e: unknown) => e instanceof RateLimitedError && e.retryAfter === "90");
 });

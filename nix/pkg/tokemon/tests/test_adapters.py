@@ -28,6 +28,8 @@ Fixture origins:
   (2026-10-01), invoice lines trimmed.
 - xai_api_key.json, xai_management_key_validation.json, xai_prepaid_balance.json
   — the example responses of the xAI REST API reference (docs.x.ai).
+- google_ai_ultra_usage.json, google_userinfo.json — sanitized live responses
+  (2026-12-14).
 """
 
 from __future__ import annotations
@@ -42,6 +44,11 @@ from dummy_transport import ScriptedTransport, json_response
 from tokemon.adapters.claude import ClaudeQuota
 from tokemon.adapters.codex import CodexQuota
 from tokemon.adapters.copilot import CopilotQuota
+from tokemon.adapters.google_ai_ultra import (
+    GOOGLE_AI_ULTRA_USAGE_URL,
+    GOOGLE_USERINFO_URL,
+    GoogleAiUltraQuota,
+)
 from tokemon.adapters.kimi import KimiQuota
 from tokemon.adapters.meta import MUSE_KEY_URL, MetaQuota
 from tokemon.adapters.minimax import MinimaxQuota
@@ -788,6 +795,102 @@ class MetaAdapterTests(unittest.TestCase):
         )
         with self.assertRaises(RateLimitedError):
             MetaQuota().fetch(META_OAUTH, transport)
+
+
+class GoogleAiUltraAdapterTests(unittest.TestCase):
+    def _fetch(
+        self,
+        usage: object,
+        userinfo: object | None = None,
+        credential: Credential = OAUTH,
+        status: int = 200,
+    ):
+        routes: dict[tuple[str, str], object] = {("GET", GOOGLE_AI_ULTRA_USAGE_URL): json_response(status, usage)}
+        if userinfo is not None:
+            routes[("GET", GOOGLE_USERINFO_URL)] = (
+                userinfo if isinstance(userinfo, (HttpResponse, Exception)) else json_response(200, userinfo)
+            )
+        transport = ScriptedTransport(routes)
+        return GoogleAiUltraQuota().fetch(credential, transport), transport
+
+    def test_parses_observed_schema_and_userinfo(self):
+        usage = fixture("google_ai_ultra_usage.json")
+        snapshot, transport = self._fetch(usage, fixture("google_userinfo.json"))
+        self.assertEqual(snapshot.identity, "user@example.test")
+        self.assertIsNone(snapshot.plan_name)
+        self.assertEqual([(w.name, w.used, w.limit, w.unit) for w in snapshot.windows], [("monthly (1mo)", 1.8, 100.0, "%")])
+        self.assertEqual(snapshot.windows[0].resets_at, datetime(2027, 1, 1, 8, 0, tzinfo=timezone.utc))
+        self.assertEqual(snapshot.note, "gemini-4-neon 100%")
+        self.assertEqual(transport.calls, [("GET", GOOGLE_AI_ULTRA_USAGE_URL), ("GET", GOOGLE_USERINFO_URL)])
+        self.assertEqual(transport.headers[0]["Authorization"], "Bearer test-access")
+        self.assertNotIn("DPoP", transport.headers[0])
+
+    def test_model_shares_sort_descending_and_omit_when_unused(self):
+        snapshot, _ = self._fetch(
+            {
+                "remainingPercentage": 24.3,
+                "resetTime": "2027-01-01T08:00:00Z",
+                "modelUsages": [
+                    {"modelId": "gemini-4-hydrogen", "usedPercentage": 37.5},
+                    {"modelId": "gemini-4-neon", "usedPercentage": 62.5},
+                    {"modelId": "gemini-4-carbon", "usedPercentage": 0},
+                    {"modelId": "", "usedPercentage": 10},
+                ],
+            }
+        )
+        self.assertEqual(snapshot.windows[0].used, 75.7)
+        self.assertEqual(snapshot.note, "gemini-4-neon 62.5%, gemini-4-hydrogen 37.5%")
+
+        unused, _ = self._fetch(
+            {
+                "remainingPercentage": 100,
+                "modelUsages": [{"modelId": "gemini-4-neon", "usedPercentage": 100}],
+            }
+        )
+        self.assertEqual(unused.windows[0].used, 0.0)
+        self.assertIsNone(unused.note)
+
+    def test_exhausted_zero_remaining_maps_to_full_usage(self):
+        snapshot, _ = self._fetch({"remainingPercentage": 0, "resetTime": "2027-01-01T08:00:00Z"})
+        self.assertEqual(snapshot.windows[0].used, 100.0)
+        self.assertIsNone(snapshot.note)
+
+    def test_userinfo_falls_back_to_name_and_failures_do_not_hide_usage(self):
+        named = fixture("google_userinfo.json")
+        del named["email"]
+        snapshot, _ = self._fetch(fixture("google_ai_ultra_usage.json"), named)
+        self.assertEqual(snapshot.identity, "Test User")
+
+        failed, _ = self._fetch(fixture("google_ai_ultra_usage.json"), json_response(403, {"error": "denied"}))
+        self.assertIsNone(failed.identity)
+        self.assertEqual(failed.windows[0].used, 1.8)
+
+    def test_missing_or_invalid_remaining_percentage_raises(self):
+        for payload in (
+            {},
+            {"remainingPercentage": True},
+            {"remainingPercentage": "50"},
+            {"remainingPercentage": -1},
+            {"remainingPercentage": 100.1},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(QuotaFetchError):
+                    self._fetch(payload)
+
+    def test_api_key_reports_note_without_network(self):
+        snapshot, transport = self._fetch({}, credential=API_KEY)
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(snapshot.windows, ())
+        self.assertIn("API key", snapshot.note)
+
+    def test_auth_rejection_and_rate_limit_raise(self):
+        with self.assertRaises(QuotaFetchError):
+            self._fetch({"error": {"code": 401}}, status=401)
+        transport = ScriptedTransport(
+            {("GET", GOOGLE_AI_ULTRA_USAGE_URL): HttpResponse(status=429, body=b"{}", retry_after="90")}
+        )
+        with self.assertRaises(RateLimitedError):
+            GoogleAiUltraQuota().fetch(OAUTH, transport)
 
 
 if __name__ == "__main__":

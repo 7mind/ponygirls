@@ -81,7 +81,7 @@ implemented by the shared `@ponygirls/pi-ui` kit.
 
 | Package | What it is |
 |---|---|
-| `tokemon` | A terminal dashboard (Python + rich) showing **quota and billing state across every provider account you use** — Claude, Codex/ChatGPT, GitHub Copilot, Kimi, MiniMax, OpenRouter, Vercel, xAI, ZAI — including accounts discovered through yolo profiles and Pi's credential store. Live polling, colourised state (`ok` / `low` / `EXHAUSTED` / unlimited), reset times. |
+| `tokemon` | A terminal dashboard (Python + rich) showing **quota and billing state across every provider account you use** — Claude, Codex/ChatGPT, GitHub Copilot, Google AI Ultra, Kimi, MiniMax, OpenRouter, Vercel, xAI, ZAI — including accounts discovered through yolo profiles and Pi's credential store. Live polling, colourised state (`ok` / `low` / `EXHAUSTED` / unlimited), reset times. |
 
 ### The sandbox and web tooling
 

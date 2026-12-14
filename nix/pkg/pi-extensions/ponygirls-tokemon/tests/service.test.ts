@@ -6,6 +6,8 @@ import { ScriptedHttp, fixture, json } from "./scripted-http.ts";
 
 const ZAI_URL = "https://api.z.ai/api/monitor/usage/quota/limit";
 const COPILOT_URL = "https://api.github.com/copilot_internal/user";
+const GOOGLE_ULTRA_URL = "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota";
+const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 const MINIMAX_URL = "https://api.minimax.io/v1/token_plan/remains";
 const OR_KEY = "https://openrouter.ai/api/v1/key";
 const OR_CREDITS = "https://openrouter.ai/api/v1/credits";
@@ -133,4 +135,23 @@ test("two credentials reporting the same account merge into one row", async () =
   });
   const report = await service.report(auth({ "kimi-coding": "a" }), 0);
   assert.deepEqual(report.results.map((r) => [r.target.label, r.snapshot?.identity]), [["~/.pi/agent/auth.json, KIMI_API_KEY", "same@example.test"]]);
+});
+
+test("google-ai-ultra resolves a refreshed access token through pi rather than using the stored one", async () => {
+  const http = new ScriptedHttp([
+    ["GET", GOOGLE_ULTRA_URL, json(200, fixture("google_ai_ultra_usage.json"))],
+    ["GET", GOOGLE_USERINFO_URL, json(200, fixture("google_userinfo.json"))],
+  ]);
+  const asked: string[] = [];
+  const service = new QuotaService({
+    discover: () => [target("google-ai-ultra", "auth.json", { kind: "oauth", secret: "stored-stale", refreshToken: "google-refresh", accountId: null })],
+    http,
+    now: new Clock().now,
+  });
+  const report = await service.report(auth({ "google-ai-ultra": "google-fresh" }, asked), 0);
+  assert.deepEqual(asked, ["google-ai-ultra"]);
+  assert.equal(http.headers[0]!["Authorization"], "Bearer google-fresh");
+  assert.equal(report.results[0]!.error, null);
+  assert.equal(report.results[0]!.snapshot?.identity, "user@example.test");
+  assert.equal(report.results[0]!.snapshot?.windows[0]!.used, 1.8);
 });

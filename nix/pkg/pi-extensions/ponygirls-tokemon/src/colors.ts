@@ -30,6 +30,7 @@ const LIGHTNESS_SEARCH_STEPS = 16;
 
 const PROVIDER_COLORS = new Map([
   ["github-copilot", "#D946EF"],
+  ["google-ai-ultra", "#4285F4"],
   ["kimi-coding", "#B58900"],
   ["meta", "#0082FB"],
   ["minimax", "#EF4444"],
@@ -45,7 +46,7 @@ const PROVIDER_COLORS = new Map([
   ["qwen-token-plan-cn", "#7C3AED"],
 ]);
 /** Family fallbacks for future provider ids (e.g. a new xiaomi-* plan). */
-const PREFIX_COLORS: ReadonlyArray<[string, string]> = [["xiaomi", "#FF6900"], ["qwen", "#7C3AED"], ["minimax", "#EF4444"], ["zai", "#6366F1"], ["xai", "#F8FAFC"]];
+const PREFIX_COLORS: ReadonlyArray<[string, string]> = [["xiaomi", "#FF6900"], ["qwen", "#7C3AED"], ["minimax", "#EF4444"], ["zai", "#6366F1"], ["google", "#4285F4"], ["xai", "#F8FAFC"]];
 /** Deterministic picks for anything unknown. */
 const FALLBACK_COLORS = ["#22D3EE", "#E879F9", "#4ADE80", "#FACC15", "#60A5FA", "#67E8F9", "#F0ABFC", "#86EFAC"];
 

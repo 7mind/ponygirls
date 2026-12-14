@@ -347,6 +347,7 @@ class ResponsiveColumnsTests(unittest.TestCase):
             "anthropic",
             "openai-codex",
             "github-copilot",
+            "google-ai-ultra",
             "kimi-coding",
             "meta",
             "minimax",

@@ -1,0 +1,8 @@
+{
+  "sub": "100000000000000000001",
+  "name": "Test User",
+  "given_name": "Test",
+  "picture": "https://lh3.googleusercontent.com/a/example",
+  "email": "user@example.test",
+  "email_verified": true
+}

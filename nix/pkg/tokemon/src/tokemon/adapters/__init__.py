@@ -7,6 +7,7 @@ from typing import Mapping
 from tokemon.adapters.claude import ClaudeQuota, ClaudeTokenEndpoint
 from tokemon.adapters.codex import CodexQuota
 from tokemon.adapters.copilot import CopilotQuota
+from tokemon.adapters.google_ai_ultra import GoogleAiUltraQuota
 from tokemon.adapters.kimi import KimiQuota, KimiTokenEndpoint
 from tokemon.adapters.meta import MetaQuota, MetaTokenEndpoint
 from tokemon.adapters.minimax import MinimaxQuota
@@ -23,6 +24,7 @@ _ADAPTERS: dict[str, QuotaAdapter] = {
     "anthropic": ClaudeQuota(),
     "openai-codex": CodexQuota(),
     "github-copilot": CopilotQuota(),
+    "google-ai-ultra": GoogleAiUltraQuota(),
     "kimi-coding": KimiQuota(),
     "meta": MetaQuota(),
     "minimax": MinimaxQuota(),

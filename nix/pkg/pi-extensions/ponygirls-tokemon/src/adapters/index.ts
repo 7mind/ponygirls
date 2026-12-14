@@ -6,6 +6,7 @@ import { NoQuotaEndpoint, type QuotaAdapter } from "../quota.ts";
 import { ClaudeQuota } from "./claude.ts";
 import { CodexQuota } from "./codex.ts";
 import { CopilotQuota } from "./copilot.ts";
+import { GoogleAiUltraQuota } from "./google-ai-ultra.ts";
 import { KimiQuota } from "./kimi.ts";
 import { MetaQuota } from "./meta.ts";
 import { MinimaxQuota } from "./minimax.ts";
@@ -20,6 +21,7 @@ const ADAPTERS = new Map<string, QuotaAdapter>([
   ["anthropic", new ClaudeQuota("plain")],
   ["claude-code", new ClaudeQuota("cli")],
   ["github-copilot", new CopilotQuota()],
+  ["google-ai-ultra", new GoogleAiUltraQuota()],
   ["kimi-coding", new KimiQuota()],
   ["meta", new MetaQuota()],
   ["minimax", new MinimaxQuota()],

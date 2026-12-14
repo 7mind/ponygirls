@@ -1,0 +1,10 @@
+{
+  "remainingPercentage": 98.2,
+  "resetTime": "2027-01-01T08:00:00Z",
+  "modelUsages": [
+    {
+      "modelId": "gemini-4-neon",
+      "usedPercentage": 100
+    }
+  ]
+}

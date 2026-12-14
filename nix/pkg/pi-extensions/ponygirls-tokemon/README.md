@@ -35,7 +35,8 @@ stored refresh/identity token instead, as tokemon does.
 
 Quota adapters, ported from tokemon: `anthropic` (Claude OAuth personal
 quota/spend; API keys have no subscription quota endpoint), `zai`, `kimi-coding`, `minimax`,
-`openrouter`, `vercel-ai-gateway`, `github-copilot`, `openai-codex` (ChatGPT
+`openrouter`, `vercel-ai-gateway`, `github-copilot`, `google-ai-ultra` (Google AI Ultra
+pooled monthly allowance; pi handles DPoP OAuth refresh), `openai-codex` (ChatGPT
 plan; the `ChatGPT-Account-Id` header is sent when the login carries an
 account id), `xai` (Grok
 subscription; inference-key status), `xai-management`, and `meta` (Muse; one

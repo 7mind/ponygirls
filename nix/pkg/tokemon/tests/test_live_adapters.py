@@ -21,6 +21,7 @@ ADAPTER_PROVIDERS = {
     "anthropic",
     "openai-codex",
     "github-copilot",
+    "google-ai-ultra",
     "kimi-coding",
     "minimax",
     "openrouter",

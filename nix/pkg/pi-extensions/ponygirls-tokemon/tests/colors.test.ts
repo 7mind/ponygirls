@@ -4,7 +4,7 @@ import { colorToOklch, parseColor } from "@earendil-works/pi-tui";
 import { contrastRatio, MIN_CONTRAST, providerColor, readableColor, readableProviderColor, REFERENCE_BACKGROUND, type Appearance } from "../src/colors.ts";
 
 const APPEARANCES: Appearance[] = ["dark", "light"];
-const PROVIDERS = ["github-copilot", "kimi-coding", "meta", "minimax", "openrouter", "vercel-ai-gateway", "xai", "zai", "xiaomi", "qwen-token-plan", "some-new-provider", "another-one"];
+const PROVIDERS = ["github-copilot", "google-ai-ultra", "kimi-coding", "meta", "minimax", "openrouter", "vercel-ai-gateway", "xai", "zai", "xiaomi", "qwen-token-plan", "some-new-provider", "another-one"];
 /** OKLCH hue in degrees, wrapped. */
 const hueDistance = (a: number, b: number): number => Math.abs(((a - b + 540) % 360) - 180);
 /** Below this chroma a colour is grey and its hue is noise. */
