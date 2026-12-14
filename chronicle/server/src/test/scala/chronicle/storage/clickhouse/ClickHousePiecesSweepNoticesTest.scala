@@ -291,7 +291,21 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     assertEquals(w.seen(second) -> noticed(second), before)
   }
 
-  check("an unchanged read of an in-flight prune returns unknown and does not resubmit it") { f =>
+  private val inFlightPrune = "an unchanged read of an in-flight prune returns unknown and does not resubmit it"
+  check(inFlightPrune)(pruneInFlight(_, delayed = false))
+  check(s"$inFlightPrune: a later pass's read took longer than the short unit lasts")(pruneInFlight(_, delayed = true))
+
+  /** Holds the next data read that `proxy` passes for longer than the short unit lasts, as a slow disk or a cold JVM
+    * would; true once one was held. */
+  private def slowRead(proxy: FaultProxy): () => Boolean = {
+    val (slow, open) = (new CountDownLatch(1), new CountDownLatch(1))
+    proxy.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH ") || call.parameter("param_kind").nonEmpty,
+      Fault.Pause(slow, open))
+    Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(2500); open.countDown() })
+    () => slow.getCount == 0
+  }
+
+  private def pruneInFlight(f: ClickHouseFixture, delayed: Boolean): Unit = {
     val engine = f.engine()
     val w = new World(f, engine, new UnitGate)
     val first = w.request(1, None, 0, "first")
@@ -303,7 +317,7 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
     assert(w.storage.publishProblems(b, work(w, b)))
     val notice = ClickHousePiecesSweepNotices.Subject.Candidate(key)
     val before = w.seen(key) -> noticeRow(w.storage, notice)
-    def loseReply(unit: String, session: UUID)(unchanged: => Unit): ClickHousePiecesSweep = {
+    def loseReply(unit: String, session: UUID)(unchanged: => Unit): (ClickHousePiecesSweep, FaultProxy) = {
       val (short, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
       val gate = new UnitGate
       val calls = new AtomicInteger(0)
@@ -330,23 +344,29 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
         assert(reported.exists(_.contains(s"class=${StorageFailureClass.OutcomeUnknown}")))
         assert(!reported.exists(_.contains(" refused ")))
       } finally release.countDown()
-      sweep
+      sweep -> proxy
     }
-    val sweep = loseReply(ClickHousePiecesSweepNotices.ReceiptUnit, key.session) {
+    /** A later pass; with `delayed`, one of its data reads is held longer than the short unit lasts. */
+    def later(sweep: ClickHousePiecesSweep, proxy: FaultProxy): Unit = {
+      val slow = if (delayed) slowRead(proxy) else () => true
+      sweep.pass()
+      assert(slow(), "a read of the later pass was held longer than the short unit lasts")
+    }
+    val (sweep, sweepProxy) = loseReply(ClickHousePiecesSweepNotices.ReceiptUnit, key.session) {
       assertEquals(w.seen(key) -> noticeRow(w.storage, notice), before)
     }
     // Later writer admission, not the unchanged observation above, is what allows another pass.
-    sweep.pass()
+    later(sweep, sweepProxy)
     assertEquals(w.seen(key).history, Vector.empty)
     assertEquals(w.seen(key).point, before._1.point)
 
     val open = ClickHouseSweepFixture.pendingFill(Key(UUID.randomUUID(), UUID.randomUUID()), 1)
     val wide = joinedOn(w, engine, UnitSeam.none, f.limits)
     ClickHouseSweepFixture.seed(wide, open)
-    val settlement = loseReply(ClickHousePiecesSweep.SettleUnit, open.key.session) {
+    val (settlement, settlementProxy) = loseReply(ClickHousePiecesSweep.SettleUnit, open.key.session) {
       assertEquals(w.seen(open.key).history, Vector(open))
     }
-    settlement.pass()
+    later(settlement, settlementProxy)
     assertEquals(w.seen(open.key).history, Vector(open.retired(false)))
   }
 
