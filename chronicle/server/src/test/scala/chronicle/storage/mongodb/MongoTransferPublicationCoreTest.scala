@@ -31,7 +31,7 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     }
     assert(done, "the native census and group comparison reached EOF")
     println(s"chronicle-mongodb core: charged order ${order.bytes} bytes")
-    new MongoTransferPublicationCore(Some(order.result()))
+    new MongoTransferPublicationCore(Some(order.result()), retiredWithoutJob = true)
   }
   private def readback(storage: MongoStorage, reader: MongoTransferPublicationCore, at: ExportWitness.Target, kind: Kind, expected: Vector[Record]): Unit = {
     val sorted = expected.sortBy(key)(using keyOrder)
@@ -118,9 +118,9 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     import cats.effect.unsafe.implicits.global
     storage.maintenance.deletePurged.unsafeRunSync()
     val gone = witness(storage)
-    assertEquals(storage.reading(new MongoTransferPublicationCore().page(_, gone, Kind.Passage, None, one)), Page(Vector.empty, None))
+    assertEquals(storage.reading(new MongoTransferPublicationCore(None, retiredWithoutJob = true).page(_, gone, Kind.Passage, None, one)), Page(Vector.empty, None))
     assertEquals(storage.reading(SpanDocs.collection.in(_).count(new org.bson.BsonDocument(), None)), 0L)
-    assertEquals(storage.reading(new MongoTransferPublicationCore().page(_, gone, Kind.Generation, None, one)), Page(Vector.empty, None))
+    assertEquals(storage.reading(new MongoTransferPublicationCore(None, retiredWithoutJob = true).page(_, gone, Kind.Generation, None, one)), Page(Vector.empty, None))
   } }}
 
   test("a flat default view stays on its own revision until replaced; span seek orders passage UUIDs, not their ordinals") { timed("flat pin, wire seek") { MongoFixture { fixture =>
@@ -202,7 +202,7 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     }
     val reopened = beside(fixture)
     val at = witness(storage)
-    assertEquals(intercept[TransferFailure](reopened.reading(new MongoTransferPublicationCore().page(_, at, Kind.StagedGeneration, None, one))).code, Refusal.UnrepresentableStaging)
+    assertEquals(intercept[TransferFailure](reopened.reading(new MongoTransferPublicationCore(None, retiredWithoutJob = true).page(_, at, Kind.StagedGeneration, None, one))).code, Refusal.UnrepresentableStaging)
     assertEquals(code(reopened.passages("a", made.session, 0, 10, Some(ContentView(claim.revision, Some(id))))), "not-found")
     assertEquals(reopened.reading(unit => StagedDocs.get(unit, claim.jobId, claim.runId)).flatMap(_.openings.headOption).map(_.payload),
       Some(Wire.encode(chronicle.api.PassageInfo.codecJson, PassageStorage.info(opened)).noSpaces))
@@ -225,7 +225,7 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     val published = witness(reopened)
     assertEquals(viewOf(reopened, made.session).generationId, Some(id))
     assertEquals(reopened.reading(StagedDocs.get(_, first.job, first.run)), None)
-    readback(reopened, new MongoTransferPublicationCore(), published, Kind.Passage, Vector(passage(id, closed)))
+    readback(reopened, new MongoTransferPublicationCore(None, retiredWithoutJob = true), published, Kind.Passage, Vector(passage(id, closed)))
     appended(reopened, made, 5)
     val next = claimed(reopened)
     val cut = reopened.publicationParent(next).get.cut
@@ -246,11 +246,11 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     val child = viewOf(reopened, made.session).generationId.get
     val finalWitness = witness(reopened)
     val expected = Vector(passage(id, closed), passage(child, p0), passage(child, p1)).sortBy(key)(using keyOrder).map(encode)
-    readback(reopened, new MongoTransferPublicationCore(), finalWitness, Kind.Passage, Vector(passage(id, closed), passage(child, p0), passage(child, p1)))
+    readback(reopened, new MongoTransferPublicationCore(None, retiredWithoutJob = true), finalWitness, Kind.Passage, Vector(passage(id, closed), passage(child, p0), passage(child, p1)))
     val changed = p0.copy(initialSummary = "a different valid opening")
     reopened.writing(PassageDocs.collection.in(_).put(PassageDocs.document(child, changed)))
     val fresh = witness(reopened)
-    val actual = reopened.reading(new MongoTransferPublicationCore().page(_, fresh, Kind.Passage, None, Bounds.Production)).records.map(encode)
+    val actual = reopened.reading(new MongoTransferPublicationCore(None, retiredWithoutJob = true).page(_, fresh, Kind.Passage, None, Bounds.Production)).records.map(encode)
     assertNotEquals(actual, expected)
     assert(actual.contains(encode(passage(child, changed))) && !actual.contains(encode(passage(child, p0))))
   } }}
@@ -554,7 +554,7 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     val tooLarge = intercept[TransferFailure](storage.writing(unit => GenerationDocs.collection.in(unit).put(
       GenerationDocs.withMembership(base, membership, documentBytes = combinedBytes - 1))))
     assertEquals((tooLarge.code, tooLarge.kind, tooLarge.range), (Refusal.Limit, Some(Kind.Generation), Some(rangeOf(parent))))
-    val reader = new MongoTransferPublicationCore()
+    val reader = new MongoTransferPublicationCore(None, retiredWithoutJob = true)
     val bytes = encode(expected)
     assertEquals(storage.reading(reader.page(_, original, Kind.Generation, None, Bounds(2, bytes.size.toLong))).records.map(encode), Vector(bytes))
     assertEquals(intercept[TransferFailure](storage.reading(reader.page(_, original, Kind.Generation, None, Bounds(2, bytes.size.toLong - 1L)))).code, Refusal.Limit)
@@ -601,7 +601,7 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     } finally log.close()
     assert(done)
     assertEquals(compared, SegmentKind.values.length * 2)
-    val reader = new MongoTransferPublicationCore(Some(builder.result()))
+    val reader = new MongoTransferPublicationCore(Some(builder.result()), retiredWithoutJob = true)
     val end = PublicationMembership.record(parent, lane, evolved.of(lane).last, None)
     val before = PublicationMembership.record(parent, lane, carried.last, Some(1))
     val cursor = Cursor(Kind.Interval, at.snapshot, CursorPosition.Keyset(key(before)))

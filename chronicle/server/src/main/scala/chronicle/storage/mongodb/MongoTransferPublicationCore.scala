@@ -16,7 +16,7 @@ import scala.collection.mutable
   *
   * Readback only. The caller opens the short majority read and authenticates the target witness. No data
   * is read or written on the importer stage. The optional prepared order contains locators, not records. */
-private[mongodb] final class MongoTransferPublicationCore(order: Option[MongoTransferPublicationCore.Order] = None, retiredWithoutJob: Boolean = true) {
+private[mongodb] final class MongoTransferPublicationCore(order: Option[MongoTransferPublicationCore.Order] = None, retiredWithoutJob: Boolean) {
   import MongoTransferPublicationCore.*
 
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page = checked(kind) {
