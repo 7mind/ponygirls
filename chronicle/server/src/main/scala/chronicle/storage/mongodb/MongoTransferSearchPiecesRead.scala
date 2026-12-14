@@ -43,7 +43,7 @@ private[mongodb] final class MongoTransferSearchPiecesRead(pieces: MongoTransfer
       h.head.pin == ManifestPin(t.version, t.id) && reads.manifestHead(h.source).contains(h.head) && h.incarnation == i.incarnation &&
       reads.incarnation(h.source) == i.incarnation && h.incarnation.live && h.owners == Set(c.source.owner) &&
       h.admissionOwner.contains(c.source.owner) && h.mode == m && b.owner == c.source.owner && b.revision == g.revision &&
-      b.revisionBinding == c.revision.binding && h.digest == i.digest && b.count == h.chunkCount && b.count == g.pieces,
+      b.revisionBinding == c.revision.binding && b.profile == g.profile && (b.origin == J.Origin.PublishedFill) == b.pointer.contains(g.id) && h.digest == i.digest && b.count == h.chunkCount && b.count == g.pieces,
       at, Refusal.ManifestMismatch)
     val actual = MongoTransferSearchHeadsRows.description(h.description)
     need(actual == c.desc && i.pairDigest == MongoTransferSearchPieces.pairDigest(h.description.attributes) && a.appended == StageProgress(h.chunkCount, h.digest) && a.pairs == actual.pairCount &&

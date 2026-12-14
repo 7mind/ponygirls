@@ -51,7 +51,7 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
         val metadata = p.iterator.map(a => PairFraming + utf8(a.key.value).size + utf8(a.value.value).size).sum + LeafFraming
         // Switch reserves seven header images. Other units write at most four header images, with
         // one pair page or one fresh piece, charged at its own kind along with its staged singleton.
-        val terminal = ContentRows.size(MongoPiecesJournalDocs.document(seeded(i, J.Origin.PublishedFill, None, None))) + LeafFraming
+        val terminal = ContentRows.size(MongoPiecesJournalDocs.document(seeded(i, J.Origin.PublishedFill, i.profile.get, None, None))) + LeafFraming
         Cost(BeginWrites.max(SwitchWrites + 1L), BeginWrites.max(SwitchWrites + MongoPiecesJournalDocs.collection.entries),
           (SwitchWrites * HeaderBytes + terminal).max(BeginWrites * HeaderBytes + metadata), metadata.max(HeaderBytes), continuationBytes = CursorBytes)
       }
@@ -203,7 +203,7 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
           g.pieces == i.pieceCount && b.revision.revision == g.revision && b.revisionBinding == context.revision.binding, at, Refusal.ManifestMismatch)
         val current = Incarnation(i.incarnation, true)
         val origin = b.resumed.fold[J.Origin](J.Origin.PublishedFill)(r => J.Origin.Claimed(r.job, r.run, b.fence.get, g.id.toString))
-        val a = seeded(i, origin, g.parent, None)
+        val a = seeded(i, origin, g.profile, g.parent, None)
         val spec = RestoreSpec(StageSpec(sid, current, id.version, None, ManifestAuthority(view.binding.hex, None), LexicalRule.id,
           m, i.pieceCount, DescriptionToken(namespace, sid, current, a.request), i.owners.toSet, i.admissionOwner, None,
           i.projectionDigest.hex, None), HeldPublication(namespace, sid, current, ManifestPin(id.version, id.version), i.owners.toSet,
@@ -298,11 +298,16 @@ private[mongodb] object MongoTransferSearchPieces {
     }
     java.util.HexFormat.of().formatHex(digest.digest())
   }
-  private def seeded(r: Record.IndexInstallation, origin: J.Origin, prior: Option[UUID], token: Option[StageToken]): J.Attempt = {
+  /** The attempt a native preparation of the installation would have left. Its binding names the GENERATION's profile (the name
+    * of the publication, which the shared search door compares with its generation's), not the retrieval profile that the
+    * installation's manifest carries. */
+  private def seeded(r: Record.IndexInstallation, origin: J.Origin, profile: String, prior: Option[UUID], token: Option[StageToken]): J.Attempt = {
     val b = r.binding.get
+    // A native attempt of origin published fill names THIS publication as its pointer; a claimed one names its parent publication.
+    val pointer = if (origin == J.Origin.PublishedFill) Some(candidate(r.id, key(r))) else prior
     val i = J.Indexed(Incarnation(r.incarnation, true), None, form(r.vectorForm.get), r.projectionDigest.hex, r.description.pairCount,
       pairDigest(pairs(r.description, key(r))), None)
-    val j = J.Binding(origin, r.owners.head, b.targetEpoch, b.indexingEpoch, r.profile.get, b.revision.revision, b.revisionBinding, prior, r.pieceCount, Some(i))
+    val j = J.Binding(origin, r.owners.head, b.targetEpoch, b.indexingEpoch, profile, b.revision.revision, b.revisionBinding, pointer, r.pieceCount, Some(i))
     J.pending(J.Key(r.id.session, candidate(r.id, key(r))), 1, j).copy(state = J.State.Sealed, stage = token,
       pairs = r.description.pairCount, appended = StageProgress(r.pieceCount, r.projectionDigest.hex))
   }
