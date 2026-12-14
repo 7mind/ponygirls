@@ -79,8 +79,8 @@ final class PostgresTransferHeldRestoreRefusalTest extends munit.FunSuite {
   private def sourceFor(fence: PostgresTransferFence,archive: PostgresArchive,config: Config,base: Path): StoreRetirement =
     new StoreRetirement {
       export fence.{standing,freeze,beginCancel,thaw,retire,terminalEvidence}
-      // This source has no preparation directory: nothing to clean.
-      def finishPreparation(decision: TransferTerminal): IO[Unit] = IO.unit
+      def finishPreparation(decision: TransferTerminal): IO[Unit] =
+        PostgresTransferPreparation.finish(fence,decision,base,archive.db.profiles,config.indexingPolicy.defaultEnabled)
       def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = fence.standing.flatMap {
         case SourceStanding.Frozen(frozen) => work(new ExportView {
           val witness: ExportWitness = ExportWitness.Source(frozen)

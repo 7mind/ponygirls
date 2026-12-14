@@ -512,6 +512,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       }
       (out,seal)
     }
+    private var created: Option[Digest] = None
     private def initial(): (State,Digest) = {
       // Before the first valid coverage stamp there is no ownership witness for this base.
       files.removeEmptyAfter(StateFile) { check(names() == Set(LockFile,StateFile),Refusal.SourceLayout) }
@@ -522,6 +523,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         val bytes = stateBytes(got); val seal = sha(bytes)
         create(StateFile) { c => put(c,0,stamp(got.identity,"blocks",StateFile)); writeState(c,bytes,seal,force=true) }
         sync(anchor)
+        created = Some(seal)
         (got,seal)
       }
     }
@@ -954,6 +956,16 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         files.removeIfPresent(StateFile,StateFile)
       }
       check(names() == Set(LockFile),Refusal.SourceLayout)
+    }}
+    def abandonCreated(): Unit = synchronized { disk {
+      // Only the coverage this handle wrote and nothing since: still its first seal, no log, range or order artifact.
+      if (created.contains(committed) && !closed && !failed) {
+        active(); checkCoverage()
+        check(names() == Set(LockFile,StateFile),Refusal.SourceLayout)
+        files.removeIfPresent(StateFile,StateFile)
+        check(names() == Set(LockFile),Refusal.SourceLayout)
+        created = None
+      }
     }}
     def close(): Unit = synchronized {
       if (!closed) {

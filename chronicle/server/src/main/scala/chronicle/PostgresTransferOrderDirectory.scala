@@ -895,6 +895,7 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
     }
     def seek(a: Option[Cursor]): Option[B.Selection] = synchronized { active(); authorized(); if(scope!=null) blocks.authenticateRanges(); check(ordersCompared,Refusal.NotReady); blocks.seek(a) }
     def cleanup(s: SourceStanding,t: TargetStanding): Unit = synchronized { admittedThread(); blocks.cleanup(s,t); dead=true }
+    def abandonCreated(): Unit = synchronized { blocks.abandonCreated(); dead=true }
     def close(): Unit = synchronized { admittedThread(); dead=true; blocks.close() }
   }
 }

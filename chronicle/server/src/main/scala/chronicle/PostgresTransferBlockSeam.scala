@@ -83,5 +83,8 @@ private[chronicle] object PostgresTransferBlockSeam {
     /** The caller independently observes both terminal standings. Delete only matching owned state; an
       * interruption or either endpoint alone is not terminal. Repeating successful cleanup is harmless. */
     def cleanup(source: SourceStanding, target: TargetStanding): Unit
+    /** For the creator of this handle, before it leaves with a failure, while the handle still holds the lock: remove
+      * the coverage THIS handle created if it has not been used since. Never anything it found; a no-op otherwise. */
+    def abandonCreated(): Unit
   }
 }

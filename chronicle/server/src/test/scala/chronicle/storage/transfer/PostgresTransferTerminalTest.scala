@@ -301,13 +301,15 @@ final class PostgresTransferTerminalTest extends munit.FunSuite {
     }}}
   }
 
-  test("a directory step that outlives its transaction closes its handle before the failure leaves") {
-    timed("outlived transaction") { owned { f => DiskByteFixture.fresh { base =>
+  for (existing <- Vector(false,true)) test(
+      s"a directory step that outlives its transaction closes its handle and removes only the coverage it created (${if (existing) "existing" else "fresh"} directory)") {
+    timed(s"outlived transaction, existing=$existing") { owned { f => DiskByteFixture.fresh { base =>
       f.db.initialize()
       val fence = current(f.db)
       withPair(f,fence) { (pair,_) =>
         val frozen = run(fence.freeze(request().copy(successor=pair.targetId)))
-        val kinds = prepared(f,fence,frozen,base)
+        val kinds = if (existing) prepared(f,fence,frozen,base) else Set.empty[Kind]
+        val before = contents(base)
         val entered = new CountDownLatch(1); val release = new CountDownLatch(1)
         val holding = new Factory {
           def open(path: Path,witness: Frozen,blocks: Set[Kind],orders: Set[Kind]): CombinedDirectory = {
@@ -326,9 +328,18 @@ final class PostgresTransferTerminalTest extends munit.FunSuite {
           }
         } finally release.countDown()
         assert(task.get(5,TimeUnit.SECONDS).isLeft)
-        // the handle was closed with the failure: the lock is free and the same coverage is accepted whole
-        Using.resource(PostgresTransferBlockDirectory.open(base,frozen,kinds))(d => assert(Set(DirectoryState.Building,DirectoryState.Checking)(d.prepareStep())))
         run(fence.standing)
+        if (existing) {
+          // coverage that was found is kept, whole; the handle was closed: its lock is free
+          assertEquals(contents(base),before)
+          Using.resource(PostgresTransferBlockDirectory.open(base,frozen,kinds))(d => assert(Set(DirectoryState.Building,DirectoryState.Checking)(d.prepareStep())))
+        } else {
+          // coverage that this call created is removed before the failure leaves, the lock is kept and free
+          assertEquals(names(base),Set("lock"))
+          val again = run(PostgresTransferPreparation.openWith(fence,frozen,base,f.db.profiles,
+            f.config.indexingPolicy.defaultEnabled,None,PostgresTransferOrderDirectory).use(_ => IO.unit).attempt)
+          assertEquals(again,Right(()))
+        }
       }
     }}}
   }

@@ -250,16 +250,23 @@ private[chronicle] object PostgresTransferPreparation {
   /** Acquisition inside the fence's read exclusion (rulings B and C).
     *
     * The directory's acquisition (its lock and, for a fresh directory, the initial coverage write) runs INSIDE the
-    * same `readFrozen` transaction that checked the freeze is still Frozen, so a runner that is slow here cannot create
-    * coverage for a freeze that became terminal and was cleaned meanwhile: the exclusive decisions wait for it.
-    * The Readers' construction, the recovery steps and every later long step stay outside.
+    * same `readFrozen` transaction that checked the freeze is still Frozen, so while that transaction lives the
+    * exclusive decisions wait for it and no terminal decision can commit. The Readers' construction, the recovery
+    * steps and every later long step stay outside.
     *
     * Bounds. The transaction keeps the fence's existing read bound (`transaction_timeout`, ReadWaitMillis) and its lock
-    * wait (LockWaitMillis). A directory step that fails ends the transaction with its own typed failure and closes
-    * the handle; one that outlives the transaction's bound makes the commit fail typed (SourceBusy) and the handle is
-    * closed before the failure leaves: no open transaction and no held lock remain. The coverage is created by one
-    * atomic, stamped replacement (`initial`), so an interrupted creation leaves nothing a later open accepts as
-    * half-made (an empty leftover is removed, anything else is refused).
+    * wait (LockWaitMillis). A directory step that fails ends the transaction with its own failure and closes the
+    * handle. A step that outlives the transaction (a stalled process, a lost backend) cannot be noticed by the step
+    * itself: the commit that follows fails (SourceBusy for the deadline codes, the connection's StorageFailure when
+    * the backend is lost), and before that failure leaves, the handle, which still holds the directory's lock, removes
+    * the coverage it created itself (`abandonCreated`) and is closed. So a runner that honours the lock file named
+    * leaves no coverage of its own creation behind whenever its transaction did not commit; coverage it found is
+    * kept. The coverage is created in place (a new file: stamp, then data and seal, then forced); a torn creation
+    * fails its seal or size check and an empty leftover is removed, so a later open never accepts a half-made one.
+    *
+    * Outside the claim, stated once: a process that dies between creating the coverage and the removal, or one that
+    * holds a REPLACED lock's old inode, can leave authenticated scratch of a terminal freeze; it commits no logical
+    * step, and every replay of a terminal transfer cleans again (`finish`).
     *
     * Lock discipline: a waiting graph, not an acquisition order.
     *  1. This acquisition holds the SHARED fence read and takes the directory's lock only non-blocking: a held lock is
@@ -284,7 +291,7 @@ private[chronicle] object PostgresTransferPreparation {
       fence.readFrozen(frozen) { _ =>
         val d = acquire(); held.set(Some(d)); d
       }.map(readers -> _).handleErrorWith { e =>
-        IO.blocking(held.get.foreach(_.close())) *> IO.raiseError(e)
+        IO.blocking(held.get.foreach(d => try d.abandonCreated() finally d.close())) *> IO.raiseError(e)
       }
     }) { case (_,d) => IO.blocking(d.close()) }
     volume.map { (readers,d) =>
