@@ -80,6 +80,20 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
       val through = meter.measure("Table at 263 carried pieces")(listed(d.archive, q, Owner))
       assertEquals(through.rows.map(_.matchedView), List(Some(t.view)))
       assertEquals(d.bodies.toVector, Vector.empty)
+      val controlText = "dense finding 0 control"
+      val request = PublicationFixtures.request(List(PublicationFixtures.message("m0", 0, controlText)))
+      val control = w.claim(request.copy(metadata = request.metadata.copy(title = "aaa ordinary")))
+      val plain = new SyntheticRows(control, 1, 1, w.config.embedding.dimensions, text = controlText.length)
+      val rows = new ProblemRows {
+        export plain.{parent, passages}
+        def pieces(from: Int, stored: ProblemRows.Stored)(append: (Int, Vector[ProblemRows.Piece]) => Unit): Unit =
+          plain.pieces(from, stored)((step, ps) => append(step, ps.map(p => p.copy(chunk = p.chunk.copy(text = controlText)))))
+      }
+      assert(w.storage.publishProblems(control, rows))
+      assertEquals(w.fill(w.key(control.sessionId)), PiecesFill.Outcome.Installed)
+      val first = q.copy(sort = ArchiveSort.Title, direction = SortDirection.Asc, limit = 1, preferRelevance = false)
+      val beforeDamage = listed(d.archive, first, Owner)
+      assertEquals((beforeDamage.rows.map(_.head.id), beforeDamage.total), (List(control.sessionId), 2L))
       val changed = healthy.copy(runs = healthy.runs.map(r => if (r == run) r.copy(vectors = childRun.vectors) else r))
       t.earlier.storage.writing(_.put(PubRow.row(changed)))
       assertEquals(scope, changed)
@@ -89,6 +103,11 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
       val wrong = original.copy(id = UUID.randomUUID())
       at.replace(f, wrong)
       assertEquals(at.read(f), Some(wrong))
+      assertEquals(t.earlier.row(t.id).flatMap(_.receipt), Some(t.receipt))
+      val token = t.receipt.token.stage
+      assertEquals(t.earlier.storage.reading(v => ClickHouseHeldRestoreJournal.read(v, t.id).anchor(token.incarnation, token.version)), Some(token))
+      val not = coded(listed(d.archive, card(s"mode:lexical NOT $needle"), Owner).total)
+      val offPage = coded(listed(d.archive, first, Owner).total)
       val noAdmission = ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit = fail("unbound reference admitted") })
       assertEquals(coded(d.search.search(Owner, lex.copy(query = needle), SessionScope.none, None, noAdmission)), Left("projection"))
       assertEquals(coded(listed(d.archive, q, Owner)), Left("projection"))
@@ -97,6 +116,7 @@ final class ClickHouseRestoredWitnessTest extends munit.FunSuite with ClauseSear
       assertEquals(at.read(f), None)
       assertEquals(coded(listed(d.archive, q, Owner)), Left("projection"))
       assertEquals(d.bodies.toVector, Vector.empty)
+      assertEquals((not, offPage), (Left("projection"), Left("projection")))
     }}
   }
 
