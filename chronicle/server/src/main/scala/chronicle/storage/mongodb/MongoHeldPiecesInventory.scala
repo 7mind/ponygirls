@@ -118,10 +118,9 @@ private[mongodb] object MongoHeldPiecesInventory {
     PieceDocs.collection.in(unit).foreach(keys)(doc => requireFact(declared.contains(Stored(PieceDocs.collection.name, doc).id), Reason.Coverage))
   }
 
-  private def posting(row: Stored, b: Binding, run: PieceRun, slot: Int): Unit =
-    requireFact(row.id == PieceDocs.key(run.origin, slot) && row.text(SearchEntry.Owner) == b.source.owner &&
-      row.text(SearchEntry.Source) == b.source.session.toString && row.text(SearchEntry.Generation) == run.origin.toString &&
-      row.int(SearchEntry.Ordinal) == slot, Reason.Posting)
+  private def attributed(row: Stored, b: Binding, run: PieceRun, slot: Int): Boolean =
+    row.text(SearchEntry.Owner) == b.source.owner && row.text(SearchEntry.Source) == b.source.session.toString &&
+      row.text(SearchEntry.Generation) == run.origin.toString && row.int(SearchEntry.Ordinal) == slot
 
   def prove(unit: ReadUnit, b: Binding, m: Membership): Vector[RestorePiece] = {
     val budget = new Budget
@@ -145,7 +144,7 @@ private[mongodb] object MongoHeldPiecesInventory {
           byOrigin.get(row.text(SearchEntry.Generation)).foreach { runs =>
             val slot = row.int(SearchEntry.Ordinal)
             runs.find(r => r.lo <= slot && slot < r.hi).foreach { run =>
-              posting(row, b, run, slot)
+              requireFact(row.id == PieceDocs.key(run.origin, slot) && attributed(row, b, run, slot), Reason.Posting)
               words += row.id -> row
             }
           }
@@ -159,8 +158,10 @@ private[mongodb] object MongoHeldPiecesInventory {
           budget.charge(doc)
           val row = Stored(SearchDocs.vectors.name, doc)
           val slot = row.int(SearchEntry.Ordinal)
-          requireFact(run.lo <= slot && slot < run.hi, Reason.Posting)
-          posting(row, b, run, slot)
+          // A stray physical key is an extra posting. At the selected key, wrong attribution
+          // instead invalidates the vector of that slot, not its independent word posting.
+          requireFact(run.lo <= slot && slot < run.hi && row.id == PieceDocs.key(run.origin, slot), Reason.Posting)
+          checked(Reason.Vector)(requireFact(attributed(row, b, run, slot), Reason.Vector))
           vectors += row.id -> row
         }
       }
