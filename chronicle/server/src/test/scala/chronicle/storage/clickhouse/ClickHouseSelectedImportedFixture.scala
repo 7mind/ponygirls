@@ -48,9 +48,10 @@ private[clickhouse] object ClickHouseSelectedImportedFixture {
         Record.Adoption(EmbeddingLedger.namespace, 1L, manifest.id, Value.Opaque(utf8(manifest.json.noSpaces)), false, SourceFixture.now)) ++
         declared.users.map(u => Record.OwnerTarget(u.id, owned.profile, 7L))
       val earlier = retained.toVector.flatMap { width =>
-        val other = IndexProfileCatalog.current(deployed.copy(embedding = deployed.embedding.copy(dimensions = width))).preferred
+        val other = IndexProfileCatalog.current(deployed.copy(embedding = deployed.embedding.copy(dimensions = width, revision = "retained earlier width"))).preferred
         val kept: Record.Space = Record.Space(other.embedding.id, other.embedding.dimensions, Value.SemanticJson(other.embedding.json))
-        Vector[Record](kept, Record.Profile(other.profile, kept.id, other.policy.toString, Value.SemanticJson(other.descriptor)))
+        // Its own profile: the configured one is keyed by its name, which this space must not share.
+        Vector[Record](kept, Record.Profile("retained/earlier", kept.id, "retired policy", Value.SemanticJson(other.descriptor)))
       }
       val members = declared.users.take(2).map(_.id)
       val admission = Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace).flatMap { ns =>
