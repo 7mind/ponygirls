@@ -48,7 +48,7 @@ sealed abstract class EmbeddingSpaceSearchCommonClickHouseSuite private[clickhou
 
 private object EmbeddingSpaceSearchCommonClickHouseSuite {
   enum Part {
-    case StandingN13, Standing, RetryLong, Retry, MassRetry
+    case StandingN13, Standing, RetryLong, RetryChange, Retry, MassRetry
   }
   object Part {
     private val n13 = "N13, N15, N19, U7.R22: one pending session of another owner, seen through a group, refuses a reader " +
@@ -60,7 +60,8 @@ private object EmbeddingSpaceSearchCommonClickHouseSuite {
       "and is embedded and found once it has published; retried again and then given a newer revision, whose job is another " +
       "row that no retry took, it waits until its head is published"
     private val named = Map(n13 -> StandingN13, wrRetry -> RetryLong)
-    private val prefixes = List("N" -> Standing, "WR" -> Retry, "MR" -> MassRetry)
+    // The parenthesized change cases have their own lane before the general WR prefix.
+    private val prefixes = List("N" -> Standing, "WR (" -> RetryChange, "WR" -> Retry, "MR" -> MassRetry)
     // Any case outside the dedicated names and prefixes belongs to Rest.
     def of(name: String): Option[Part] =
       named.get(name).orElse(prefixes.collectFirst { case (prefix, part) if name.startsWith(prefix) => part })
@@ -81,6 +82,7 @@ final class EmbeddingSpaceSearchCommonClickHouseWRRetryTest extends EmbeddingSpa
   override val munitTimeout = 20.minutes
 }
 
+final class EmbeddingSpaceSearchCommonClickHouseWRChangeTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.RetryChange))
 final class EmbeddingSpaceSearchCommonClickHouseWRTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.Retry))
 final class EmbeddingSpaceSearchCommonClickHouseMRTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.MassRetry))
 final class EmbeddingSpaceSearchCommonClickHouseRestTest extends EmbeddingSpaceSearchCommonClickHouseSuite(None)
