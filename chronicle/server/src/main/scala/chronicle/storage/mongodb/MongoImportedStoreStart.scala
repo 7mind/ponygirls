@@ -5,6 +5,7 @@ import chronicle.{DomainError, EmbeddingResolution, IndexProfileCatalog, Transfe
 import chronicle.storage.transfer.{Complete, FreezeId, Refusal, Sequence, TargetStanding, TransferFailure}
 import chronicle.storage.transfer.Manifest.Bounds
 import ponygirls.mongodb.{MongoEndpoint, MongoFailure, MongoLimits, MongoStore}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import ponygirls.retrieval.{AdoptedManifest, Adoption, ManifestSource, RetrievalError}
 
 /** The checked, READ-ONLY start of a completed Store import into the MongoDB store (dark: nothing calls it yet, and no
@@ -126,6 +127,8 @@ private[mongodb] object MongoImportedStoreStart {
       case _ => Reason.Evidence
     }, error.code)
     case error: RetrievalError if error.code == "config" => Refused(Reason.Registry, "config")
+    case failure: StorageFailure if failure.failureClass == StorageFailureClass.UnitTooLarge || failure.failureClass == StorageFailureClass.UnitTooLong =>
+      Refused(Reason.Limit, failure.failureClass.toString)
     case failure: MongoFailure if failure.kind == MongoFailure.Kind.StoredRow => Refused(Reason.Evidence, "a stored row")
     case failure: MongoFailure if failure.kind == MongoFailure.Kind.Layout => Refused(Reason.NotImported, "the store has no layout")
     case _: IllegalArgumentException | _: NoSuchElementException => Refused(Reason.Evidence, "a stored value that no release writes")
