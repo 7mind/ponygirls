@@ -13,7 +13,7 @@ import java.lang.management.ManagementFactory
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import org.bson.BsonDocument
 import ponygirls.mongodb.{MongoFailure, ServerSuite, WriteUnit}
@@ -71,12 +71,14 @@ final class MongoSelectedCollectionTest extends munit.FunSuite {
     val asked = new AtomicInteger
     val acquired = new AtomicInteger
     val released = new AtomicInteger
+    /** Called as the authority is given back, before it can be taken again. */
+    @volatile var atGive: () => Unit = () => ()
     def take(): Unit = {
       if (standing.nonEmpty || !taken.compareAndSet(false, true)) throw Control.Refused(Control.Reason.Busy)
       acquired.incrementAndGet()
       ()
     }
-    def give(): Unit = { released.incrementAndGet(); taken.set(false) }
+    def give(): Unit = { atGive(); released.incrementAndGet(); taken.set(false) }
     /** What a second participant of the fixture sees right now; it gives back at once what it took. */
     def another(): Either[Throwable, Unit] = Try { take(); give() }.toEither
     def exclusive(wanted: Control.Target): Resource[IO, Control.Stopped] = {
@@ -96,8 +98,10 @@ final class MongoSelectedCollectionTest extends munit.FunSuite {
     val opened = new AtomicInteger
     val closed = new AtomicInteger
     def held: Int = opened.get - closed.get
+    /** Called once the reopened handle has closed. */
+    @volatile var atClose: () => Unit = () => ()
     val resource: Resource[IO, MongoSearchReady] =
-      Resource.make(IO { opened.incrementAndGet(); () })(_ => IO { closed.incrementAndGet(); () }).flatMap(_ => inner)
+      Resource.make(IO { opened.incrementAndGet(); () })(_ => IO { closed.incrementAndGet(); atClose() }).flatMap(_ => inner)
   }
 
   private final class FailAt(error: Throwable) extends UnitSeam {
@@ -380,7 +384,17 @@ final class MongoSelectedCollectionTest extends munit.FunSuite {
   test("the reopened handle and the authority are both held while the operator receives the result, and released in order after a report, a throwing reporter and a cancellation") {
     on("authority order", files = false) { site =>
       val boom = new IllegalStateException("fixture reporter")
-      def released(fixture: Fixture, counted: Counted): Unit = {
+      // What each release saw of the other: the handle closes while the authority is still held, the authority is given after.
+      val closing = "the authority was still held when the handle closed"
+      val giving = "the handle was still open when the authority was given"
+      def observing(fixture: Fixture, counted: Counted): Seen[(String, Boolean)] = {
+        val order = new Seen[(String, Boolean)]
+        counted.atClose = () => order.add((closing, busy(fixture.another()).nonEmpty))
+        fixture.atGive = () => order.add((giving, counted.held != 0))
+        order
+      }
+      def released(fixture: Fixture, counted: Counted, order: Seen[(String, Boolean)]): Unit = {
+        assertEquals(order.all, Vector((closing, true), (giving, false)))
         assertEquals(counted.held, 0)
         assertEquals(fixture.another(), Right(()))
         assertEquals(fixture.released.get, fixture.acquired.get)
@@ -389,35 +403,43 @@ final class MongoSelectedCollectionTest extends munit.FunSuite {
       // After a report: observed from inside the callback.
       val first = new Fixture(site.target)
       val one = new Counted(site.reopen)
+      val orderOne = observing(first, one)
       val seen = new Seen[(Int, Option[Control.Reason])]
       assert(command(site, first, _ => seen.add((one.held, busy(first.another()))), Some(one.resource)).unsafeRunSync())
       assertEquals(seen.all, Vector((1, Some(Control.Reason.Busy))))
       assertEquals((one.opened.get, one.closed.get, first.acquired.get), (1, 1, 1))
-      released(first, one)
+      released(first, one, orderOne)
 
       // After a throwing reporter: its own failure arrives, and nothing is stranded.
       val second = new Fixture(site.target)
       val two = new Counted(site.reopen)
+      val orderTwo = observing(second, two)
       val inside = new Seen[(Int, Option[Control.Reason])]
       val raised = failure(command(site, second, _ => { inside.add((two.held, busy(second.another()))); throw boom }, Some(two.resource)))
       assert(raised eq boom, raised.toString)
       assertEquals(inside.all, Vector((1, Some(Control.Reason.Busy))))
-      released(second, two)
+      released(second, two, orderTwo)
 
       // After a cancellation while the report is held open: still held until the report returns, then released.
       val third = new Fixture(site.target)
       val three = new Counted(site.reopen)
+      val orderThree = observing(third, three)
       val entered = new CountDownLatch(1)
       val release = new CountDownLatch(1)
       val within = new Seen[(Int, Option[Control.Reason])]
       val told: String => Unit = _ => {
         within.add((three.held, busy(third.another())))
         entered.countDown()
-        assert(release.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS), "the held report was not released")
+        release.await() // held open until the case lets it go, or its guarantee does
       }
       val ended = (for {
         fiber <- command(site, third, told, Some(three.resource)).start
-        _ <- IO.blocking(assert(entered.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS), "the command did not reach its report"))
+        // Two outcomes: the report is reached, or the command ends first, and then its own outcome fails the case.
+        reached <- IO.race(IO.interruptible(entered.await()), fiber.join)
+        _ <- reached match {
+          case Left(_) => IO.unit
+          case Right(outcome) => IO(fail(s"the command ended before its report: $outcome"))
+        }
         cancelling <- fiber.cancel.start
         _ <- IO.blocking {
           assertEquals(three.held, 1)
@@ -429,7 +451,7 @@ final class MongoSelectedCollectionTest extends munit.FunSuite {
       } yield ended).guarantee(IO(release.countDown())).unsafeRunSync()
       assert(ended.isCanceled, ended.toString)
       assertEquals(within.all, Vector((1, Some(Control.Reason.Busy))))
-      released(third, three)
+      released(third, three, orderThree)
     }
   }
 
@@ -559,8 +581,7 @@ final class MongoSelectedCollectionTest extends munit.FunSuite {
       val store = site.settings.copy(placement = MongoSearchReady.Placement.Native)
       val held = new Fixture(Control.Target.of(store))
       val refused = failure(Control.commandOver(store, MongoSearchReady.reopen(store, site.resolution), collect, Some(held), silent).use(identity))
-      println(s"MongoDB selected collection: a Store selection of a Files archive is refused with code ${codeOf(refused)}")
-      assert(codeOf(refused).nonEmpty, refused.toString)
+      assertEquals(codeOf(refused), Some("file-placement"))
       assertEquals((held.acquired.get, held.released.get), (1, 1))
       assertEquals(image(site, Some(planted)), start)
       assertEquals(bytesOf(root), stored)
