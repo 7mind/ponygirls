@@ -565,7 +565,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         val observed = new Observed(disk)
         val inventory = new Inventory(directory.path, disk)
         // A fresh scope: the frozen stream and a newly opened root alone; nothing of the first scope is reused.
-        val again = planFiles(fixture, files, files.stream(3), observed, inventory)
+        val again = planFiles(fixture, files, files.stream(2), observed, inventory)
         assertEquals(again.revisions, plan.revisions)
         assertEquals(again.prepared.rootProduct, plan.prepared.rootProduct)
         assertEquals(again.prepared.revisions.map((id, cut) => id -> (cut.row, cut.plan.inserts)),
