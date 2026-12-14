@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { JournalStore } from '../src/store.ts';
+import { acquireSessionLock, JournalStore, LockHeld } from '../src/store.ts';
 import { MAX_BATCH_EVENTS } from '../src/model.ts';
 import { HistorianController } from '../src/controller.ts';
 import { PreferenceStore } from '../src/preferences.ts';
@@ -41,6 +42,18 @@ test('per-session SQLite ownership excludes another process and is released by p
   assert.equal((await replacement.exited)[0], 0); assert.equal((await other.exited)[0], 0);
 });
 
+test('rejecting a local duplicate does not release the session lease to another process', { timeout: 15000 }, async t => {
+  const { directory, spawn } = fixture(t);
+  const release = acquireSessionLock(directory, 'root');
+  try {
+    assert.throws(() => acquireSessionLock(directory, 'root'), LockHeld);
+    const contender = spawn('lock', 'root');
+    const response = await contender.ready;
+    assert.equal(response.held, true, JSON.stringify(response));
+    assert.equal((await contender.exited)[0], 1);
+  } finally { release(); }
+});
+
 test('two OS processes publish into one journal without losing revisions or projection updates', { timeout: 15000 }, async t => {
   const { directory, spawn } = fixture(t);
   const first = spawn('commit', 'first'); const second = spawn('commit', 'second');
@@ -56,6 +69,49 @@ test('two OS processes publish into one journal without losing revisions or proj
     const markdown = readFileSync(join(directory, 'journal.md'), 'utf8');
     assert.match(markdown, /first/); assert.match(markdown, /second/);
   } finally { store.close(); }
+});
+
+test('a session can start and publish while another holds a journal read snapshot', { timeout: 15000 }, async t => {
+  const { directory, spawn } = fixture(t);
+  const path = join(directory, 'journal.sqlite');
+  new JournalStore(path, '/synthetic-project').close();
+  const reader = new DatabaseSync(path, { readOnly: true });
+  try {
+    reader.exec('BEGIN');
+    const count = () => reader.prepare('SELECT count(*) AS n FROM revisions').get().n;
+    assert.equal(count(), 0);
+    const writer = spawn('commit', 'publisher');
+    assert.deepEqual(await writer.ready, { ready: true });
+    writer.child.send('commit');
+    assert.equal((await writer.exited)[0], 0);
+    assert.equal(count(), 0);
+    reader.exec('COMMIT');
+    assert.equal(count(), 1);
+    assert.match(readFileSync(join(directory, 'journal.md'), 'utf8'), /publisher/);
+  } finally { reader.close(); }
+});
+
+test('a slow Markdown render neither blocks nor overwrites a newer publication, even after another coverage change', t => {
+  const { directory } = fixture(t);
+  const path = join(directory, 'journal.sqlite');
+  const slow = new JournalStore(path, '/synthetic-project'); t.after(() => slow.close());
+  const peer = new JournalStore(path, '/synthetic-project'); t.after(() => peer.close());
+  slow.capture('first', true, [], [], ['initial gap']);
+  const render = slow.render.bind(slow);
+  t.mock.method(slow, 'render', () => {
+    const stale = render();
+    peer.capture('second', true, [], [], ['published gap']);
+    peer.publishMarkdown();
+    peer.capture('second', true, [], [], ['pending gap']);
+    return stale;
+  }, { times: 1 });
+  const markdown = () => readFileSync(join(directory, 'journal.md'), 'utf8');
+  slow.publishMarkdown();
+  assert.match(markdown(), /published gap/);
+  slow.publishMarkdown();
+  assert.match(markdown(), /pending gap/);
+  assert.equal(markdown(), peer.render());
+  assert.deepEqual(readdirSync(directory).filter(name => name.endsWith('.tmp')), []);
 });
 
 test('controller cannot interrupt a live owner; process death leaves an unknown attempt and pending evidence', { timeout: 15000 }, async t => {

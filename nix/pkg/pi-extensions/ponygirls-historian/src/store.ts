@@ -2,6 +2,7 @@ import { constants, existsSync, closeSync, openSync, fchmodSync, fstatSync, mkdi
 import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { enableWal } from '@ponygirls/pi-search';
 import { digest, redact } from './evidence.ts';
 import { projectDisplayName } from '../../ponygirls-inbox/src/project.ts';
 import { CHRONICLE_MAX_ATTEMPTS, chronicleTarget, summaryDocument, type ChronicleBinding, type ChroniclePending, type ChronicleReceipt, type ChronicleStatus } from './chronicle-model.ts';
@@ -17,6 +18,13 @@ function privatePath(path: string): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!lstatSync(dir).isDirectory()) throw new Error('Historian directory must not be a symlink');
   chmodSync(dir, 0o700);
+  // Closing any descriptor for the inode drops this process's POSIX locks, even
+  // those held by SQLite on another connection. Leave private files to SQLite.
+  const existing = lstatSync(absolute, { throwIfNoEntry: false });
+  if (existing !== undefined) {
+    if (!existing.isFile()) throw new Error('Historian database must be a regular file');
+    if ((existing.mode & 0o7777) === 0o600) return absolute;
+  }
   const fd = openSync(absolute, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
   try { if (!fstatSync(fd).isFile()) throw new Error('Historian database must be a regular file'); fchmodSync(fd, 0o600); }
   finally { closeSync(fd); }
@@ -133,6 +141,9 @@ export class JournalStore implements JournalReader, JournalBrowser {
     this.path = privatePath(path); this.db = new DatabaseSync(this.path);
     try {
       this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;');
+      // The integrity scan needs a consistent read, not the project's only write slot.
+      const checks = this.db.prepare('PRAGMA quick_check').all();
+      if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error('Historian integrity check failed');
       this.transaction(() => {
         const version = this.db.prepare('PRAGMA user_version').get()!.user_version;
         if (version !== 0 && version !== 1 && version !== 2 && version !== 3) throw new Error(`Unsupported Historian schema ${version}`);
@@ -170,14 +181,21 @@ export class JournalStore implements JournalReader, JournalBrowser {
         }
         if (typeof this.db.prepare('SELECT journal FROM identity').get()!.journal !== 'string') throw new Error('Historian journal identity missing');
         this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS attempts_validation_tail ON attempts(${VALIDATION_SEQUENCE}) WHERE ${HAS_VALIDATION_DIAGNOSTIC}`);
-        this.db.exec('UPDATE projection SET dirty=1');
-        const checks = this.db.prepare('PRAGMA quick_check').all();
-        if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error('Historian integrity check failed');
+        // Count every invalidation and publication, even from sessions still running the previous build.
+        // The dirty bit alone can go from dirty to clean and back during one render.
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('projection') WHERE name='generation'").get()) {
+          this.db.exec('ALTER TABLE projection ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
+        }
+        this.db.exec(`CREATE TRIGGER IF NOT EXISTS projection_changed AFTER UPDATE OF dirty ON projection
+          BEGIN UPDATE projection SET generation=generation+1 WHERE id=NEW.id; END;
+          UPDATE projection SET dirty=1;`);
       });
+      // Journal mode persists: change it only after accepting the schema and project.
+      if (this.path !== ':memory:') enableWal(this.db);
     } catch (cause) { this.db.close(); throw cause; }
   }
-  private transaction<T>(work: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
+  private transaction<T>(work: () => T, mode: 'IMMEDIATE' | 'DEFERRED' = 'IMMEDIATE'): T {
+    this.db.exec(`BEGIN ${mode}`);
     try { const result = work(); this.db.exec('COMMIT'); return result; }
     catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
@@ -440,13 +458,14 @@ export class JournalStore implements JournalReader, JournalBrowser {
       for (const gap of state.gaps) lines.push(`- Session ${row.owner}: ${gap}`);
     }
     lines.push('');
+    const evidence = this.db.prepare('SELECT body FROM evidence WHERE ref=?');
     for (const row of this.db.prepare('SELECT body FROM revisions ORDER BY seq').all()) {
       const r = JSON.parse(String(row.body)) as Revision;
       lines.push(`## ${r.title} — ${r.status}`, '', `Episode ${r.episodeId}, revision ${r.revision}; recorded ${r.recordedAt}; session ${r.owner}`, '');
       for (const claim of r.claims) {
         lines.push(`### ${claim.section} (${claim.basis})`, '', claim.text, '');
         for (const ref of claim.evidence) {
-          const source = this.db.prepare('SELECT body FROM evidence WHERE ref=?').get(ref);
+          const source = evidence.get(ref);
           if (source === undefined || source.body === null) throw new Error('Journal evidence unavailable');
           const e = JSON.parse(String(source.body)) as Evidence;
           lines.push(`- Evidence ${ref}: ${e.at}, ${e.actor}, session ${e.nativeSessionId}, entry ${e.entryId}, SHA-256 ${e.digest}`);
@@ -459,22 +478,33 @@ export class JournalStore implements JournalReader, JournalBrowser {
   }
   publishMarkdown(): void {
     if (this.path === ':memory:') return;
-    // Serialize projection generation/publication with commits from other processes.
-    this.transaction(() => {
-      const path = join(dirname(this.path), 'journal.md');
-      if (this.db.prepare('SELECT dirty FROM projection WHERE id=1').get()!.dirty === 0 && existsSync(path)) return;
-      const temporary = `${path}.${randomUUID()}.tmp`;
-      const fd = openSync(temporary, 'wx', 0o600);
-      try {
-        try { writeFileSync(fd, this.render()); } finally { closeSync(fd); }
+    const path = join(dirname(this.path), 'journal.md');
+    const snapshot = this.transaction(() => {
+      const row = this.db.prepare('SELECT dirty,generation FROM projection WHERE id=1').get()!;
+      if (row.dirty === 0 && existsSync(path)) return null;
+      return { generation: row.generation, markdown: this.render() };
+    }, 'DEFERRED');
+    if (snapshot === null) return;
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    const fd = openSync(temporary, 'wx', 0o600);
+    let renamed = false;
+    try {
+      try { writeFileSync(fd, snapshot.markdown); } finally { closeSync(fd); }
+      // Only the conditional mark and rename need the writer. A superseded render leaves
+      // the newer publication or its pending work for the next reconciliation intact.
+      this.transaction(() => {
+        if (this.db.prepare('UPDATE projection SET dirty=0 WHERE id=1 AND generation=?').run(snapshot.generation).changes === 0) return;
         renameSync(temporary, path);
-      } catch (error) {
+        renamed = true;
+      });
+    } catch (error) {
+      if (!renamed) {
         try { unlinkSync(temporary); }
         catch (cleanup) { throw new AggregateError([error, cleanup], `Historian projection failed; cleanup failed for ${temporary}`); }
-        throw error;
       }
-      this.db.exec('UPDATE projection SET dirty=0');
-    });
+      throw error;
+    }
+    if (!renamed) unlinkSync(temporary);
   }
   close(): void { if (!this.closed) { this.closed = true; this.db.close(); } }
 }

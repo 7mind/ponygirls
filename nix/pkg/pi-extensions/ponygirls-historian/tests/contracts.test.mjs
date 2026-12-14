@@ -52,6 +52,20 @@ for (const memory of [true, false]) {
   });
 }
 
+test('refusing an unrelated database does not switch its journal mode', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'historian-foreign-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'journal.sqlite');
+  const foreign = new DatabaseSync(path);
+  foreign.exec('CREATE TABLE other(value TEXT)');
+  const mode = foreign.prepare('PRAGMA journal_mode').get().journal_mode;
+  foreign.close();
+  assert.throws(() => new JournalStore(path, 'project'), /Unversioned/);
+  const check = new DatabaseSync(path, { readOnly: true });
+  try { assert.equal(check.prepare('PRAGMA journal_mode').get().journal_mode, mode); }
+  finally { check.close(); }
+});
+
 test('shared project: concurrent sessions append and stale episode updates cannot overwrite', t => {
   const { store, path } = fixture(t, false); const second = new JournalStore(path, '/repo/.git'); t.after(() => second.close());
   const e1 = evidence('e1', 'First'); const e2 = evidence('e2', 'Second');

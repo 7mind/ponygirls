@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, mkdirSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
+import { enableWal } from '@ponygirls/pi-search';
 import type { FileStatus } from './discovery.ts';
 import { PART_KINDS, type PartKind } from './parts.ts';
 import { activityWanted, isSetting, type Origin, type Setting } from './setting.ts';
@@ -570,7 +571,8 @@ export function openCatalogue(root: string): Catalogue {
   privateRoot(root);
   const database = new DatabaseSync(join(root, CATALOGUE_FILE_NAME), { timeout: BUSY_TIMEOUT_MILLISECONDS });
   try {
-    database.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    enableWal(database);
+    database.exec('PRAGMA synchronous = NORMAL;');
     const made = (): boolean => database.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'version'`).get() !== undefined;
     if (!made()) {
       database.exec('BEGIN IMMEDIATE');

@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { acquireSessionLock, JournalStore } from '../../src/store.ts';
+import { acquireSessionLock, JournalStore, LockHeld } from '../../src/store.ts';
 import { MAX_BATCH_EVENTS } from '../../src/model.ts';
 import { digest, evidenceFromEntry } from '../../src/evidence.ts';
 const [mode, directory, owner] = process.argv.slice(2);
@@ -31,5 +31,5 @@ try {
     process.send({ ready: true });
   } else throw new Error('Unknown fixture mode');
 } catch (error) {
-  process.send({ error: error.message }, () => { process.exitCode = 1; process.disconnect(); });
+  process.send({ error: error.message, held: error instanceof LockHeld }, () => { process.exitCode = 1; process.disconnect(); });
 }

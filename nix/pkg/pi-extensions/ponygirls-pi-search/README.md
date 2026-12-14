@@ -157,7 +157,9 @@ directory is checked or changed, and the user's own processes are not defended a
 Several connections and processes may open one index (WAL). Every call is one transaction, a mutating one a write
 transaction; `transaction(body)` makes the calls of `body` one transaction that takes effect as a whole or, when
 `body` throws, not at all. A call waits up to five seconds for another connection's write transaction and then fails
-with SQLite's error.
+with SQLite's error. On a simultaneous first open SQLite can return `SQLITE_BUSY` immediately while switching to
+WAL. The index, session catalogue and Historian journal retry only that switch within the same five-second budget,
+not the caller's transaction.
 
 **`read(body)`** runs `body` in one read transaction: the reading members it calls (`digestOf`, `digests`,
 `counts`, `literalCandidates`, `words`, `wordKeys`, `anyWords`, and the synchronous reading calls of the vectors

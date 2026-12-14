@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite';
+import { enableWal } from './sqlite.ts';
 import { chunksOf } from './chunks.ts';
 import { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal } from './errors.ts';
 import { literalForm, trigramExpression } from './literal.ts';
@@ -85,7 +86,6 @@ const IN_MEMORY = ':memory:';
 const BUSY_TIMEOUT_MILLISECONDS = 5_000;
 const NULL_CHARACTER = '\u0000';
 
-const FILE_SETTINGS = 'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;';
 // Row ids are never used again (AUTOINCREMENT): an entry of a contentless FTS5 table is deleted by its row id alone.
 const SCHEMA = `
   CREATE TABLE version(format INTEGER NOT NULL, word_rule INTEGER NOT NULL, chunk_rule INTEGER NOT NULL) STRICT;
@@ -269,7 +269,10 @@ export function requirePrivate(directory: string): void {
 export function openSearchIndexOfVersions(directory: string | null, versions: IndexVersions): SearchIndex {
   const database = new DatabaseSync(directory === null ? IN_MEMORY : databaseIn(directory), { timeout: BUSY_TIMEOUT_MILLISECONDS });
   try {
-    if (directory !== null) database.exec(FILE_SETTINGS);
+    if (directory !== null) {
+      enableWal(database);
+      database.exec('PRAGMA synchronous = NORMAL;');
+    }
     const current = (): boolean => { const halves = currentHalves(database, versions); return halves.text && halves.vectors && halves.groups; };
     // Read first: opening an index that is current must not wait for another connection's write transaction.
     if (!current()) {

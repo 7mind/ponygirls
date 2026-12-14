@@ -731,6 +731,16 @@ OS processes. Process death releases the lease. Different roots publish under
 transactions and optimistic episode revisions; no publication transaction spans
 inference. Shared journal context contains only the latest 12 episode revisions.
 
+Concurrent sessions on one host share the SQLite journal in write-ahead logging
+(WAL) mode. Keep the journal on a local filesystem with its `-wal` and `-shm`
+sidecars. The integrity check and Markdown rendering read snapshots without
+holding the writer lock. After writing a temporary file, a session replaces
+`journal.md` only if no session has invalidated or published the projection since
+that snapshot. Otherwise it discards the temporary file; any outstanding change
+remains due at the next reconciliation. Markdown can lag during sustained writes.
+SQLite still serializes writers and reports contention that outlasts the
+five-second wait. The separate session lease remains exclusive and fail-fast.
+
 There is **no historical backfill**. Enablement, a changed or unreadable configuration,
 new attachments and late source availability establish discard boundaries. Captured
 pending evidence survives OFF, cancellation and restart; raw offline/disabled/preactivation history

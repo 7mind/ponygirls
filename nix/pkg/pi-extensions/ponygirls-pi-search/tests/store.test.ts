@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, MAX_NAME_UNITS, SearchRefusal, openSearchIndex, type SearchIndex } from '../src/index.ts';
 import { DATABASE_FILE_NAME, INDEX_VERSIONS, openSearchIndexOfVersions, type IndexVersions } from '../src/search-index.ts';
 import { EVERYWHERE, places, withIndex } from './support.ts';
@@ -113,6 +115,26 @@ for (const place of places()) {
     assert.deepEqual(index.counts(), { documents: 2, chunks: 2 });
   }));
 }
+
+test('the first open can switch to WAL after another connection releases its reserved lock', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pi-search-switch-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  // BEGIN IMMEDIATE permits a read but prevents its upgrade, for which SQLite can bypass busy_timeout.
+  const holder = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(workerData);
+    db.exec('BEGIN IMMEDIATE');
+    parentPort.postMessage('holding');
+    setTimeout(() => db.close(), 200);
+  `, { eval: true, workerData: join(directory, DATABASE_FILE_NAME) });
+  const exited = once(holder, 'exit');
+  try {
+    await once(holder, 'message');
+    putNote(directory);
+  } finally { assert.equal((await exited)[0], 0); }
+  assert.ok(holdsNote(directory));
+});
 
 test('an index on disk keeps its entries when it is closed and opened again', () => withDirectory((directory) => {
   const first = openSearchIndex({ directory });
