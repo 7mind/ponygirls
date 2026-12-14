@@ -94,6 +94,8 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
   private def state(fixture: ClickHouseFixture, engine: ClickHouseEngine) = (head(fixture), control(fixture), messages(fixture), checkpoints(engine))
 
   private def sampled(line: String): Unit = println(s"REPORT SAMPLE: $line")
+  private def refusal(error: Throwable): Unit =
+    println("REFUSAL SAMPLE: " + StartFailure.line("chronicle", ClickHouseCollectionControl.CommandName, StartFailure.classify(error, known), None))
 
   test("today's control refuses before any inventory; the stopped one-shot reports queue work and tables, then refuses deletion") { ClickHouseFixture { fixture =>
     val engine = fixture.engine()
@@ -148,6 +150,7 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
     assert(lines.head.contains(report.target.instance.toString))
     assert(!lines.head.contains(fixture.db.name) && !lines.head.contains(fixture.db.endpoint.uri.toString))
     sampled(lines.head)
+    refusal(result.swap.toOption.get)
     assertEquals(state(fixture, engine), before)
     assertEquals(parts(fixture).map((table, counts) => table -> counts._1), partsBefore.map((table, counts) => table -> counts._1))
   }}
@@ -356,9 +359,10 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
     assertEquals(opened.get, 0)
   }
 
-  /** What a statement of the engine's wire read, by the server's own summary. */
+  /** What a statement of the engine's wire read, by the server's own summary; the census's own wire (catalog, grants,
+    * three keyed reads) is not this engine's and is not metered. */
   private final class Meter(under: Wire) extends Wire {
-    final case class Seen(rows: Long, bytes: Long, millis: Double)
+    final case class Seen(name: String, snapshot: Option[(String, String)], rows: Long, bytes: Long, millis: Double)
     private val seen = new ConcurrentLinkedQueue[Seen]
     def statements: Vector[Seen] = seen.asScala.toVector
     def send(request: WireRequest): WireAnswer = {
@@ -367,7 +371,9 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
       val elapsed = (System.nanoTime() - start) / 1e6
       val summary = answer.summary.flatMap(io.circe.parser.parse(_).toOption).map(_.hcursor)
       def read(field: String): Long = summary.flatMap(c => c.get[Long](field).toOption.orElse(c.get[String](field).toOption.flatMap(_.toLongOption))).getOrElse(0L)
-      seen.add(Seen(read("read_rows"), read("read_bytes"), elapsed))
+      val parameters = request.query.toMap
+      val snapshot = for { kind <- parameters.get("param_snapshot_kind_0"); prefix <- parameters.get("param_snapshot_prefix_0") } yield kind -> prefix
+      seen.add(Seen(ClickHouseFixture.named(request), snapshot, read("read_rows"), read("read_bytes"), elapsed))
       answer
     }
   }
@@ -396,18 +402,18 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
       s"(planted 96000), queues ${report.queues.map(q => s"${q.index.label}=${q.items}").mkString(",")}, " +
       s"engine statements ${meter.statements.size}: ${meter.statements.map(_.rows).sum} rows/${meter.statements.map(_.bytes).sum} bytes, " +
       f"slowest ${meter.statements.map(_.millis).maxOption.getOrElse(0.0)}%.0f ms")
+    meter.statements.groupBy(_.name).toVector.sortBy(-_._2.map(_.rows).sum).take(8).foreach { (name, group) =>
+      println(s"FOOTPRINT statement $name: ${group.size} statements, ${group.map(_.rows).sum} rows/${group.map(_.bytes).sum} bytes, " +
+        f"peak ${group.map(_.rows).max} rows, slowest ${group.map(_.millis).max}%.0f ms")
+    }
     Try {
-      fixture.db.command("SYSTEM FLUSH LOGS")
-      val log = fixture.db.rows(
-        "SELECT count() AS n, sum(read_rows) AS rows, sum(read_bytes) AS bytes, max(query_duration_ms) AS slowest, max(read_rows) AS peak, " +
-          s"sum(ProfileEvents['SelectedMarks']) AS marks FROM system.query_log WHERE type = 'QueryFinish' AND current_database = '${fixture.db.name}' " +
-          s"AND event_time_microseconds >= fromUnixTimestamp64Micro(toInt64($mark)) AND query NOT LIKE '%system.query_log%'").head
-      println(s"FOOTPRINT query_log (every statement of the report, the census's own wire included): ${log.whole("n")} statements, " +
-        s"${log.whole("rows")} rows read, ${log.whole("bytes")} bytes read, peak ${log.whole("peak")} rows, ${log.whole("marks")} granules selected, " +
-        s"longest ${log.whole("slowest")} ms")
-      val total = fixture.db.rows("EXPLAIN indexes = 1 SELECT count() FROM control").map(_.text("explain").trim).filter(l => l.startsWith("Granules") || l.startsWith("Parts"))
-      println(s"FOOTPRINT control: ${total.mkString(" | ")}")
-    }.recover { case error => println(s"FOOTPRINT query_log unavailable: ${error.getClass.getSimpleName}") }
+      val whole = fixture.db.rows("SELECT sum(marks) AS marks, sum(rows) AS r FROM system.parts WHERE database = currentDatabase() AND table = 'control' AND active").head
+      println(s"FOOTPRINT control: ${whole.whole("r")} rows in ${whole.whole("marks")} granules (native parts)")
+      meter.statements.flatMap(_.snapshot).distinct.filter((kind, prefix) => (kind + prefix).forall(c => c.isLetterOrDigit || "/-_.:".contains(c))).foreach { (kind, prefix) =>
+        val plan = fixture.db.rows(s"EXPLAIN indexes = 1 SELECT key FROM control WHERE kind = '$kind' AND startsWith(key, '$prefix')").map(_.text("explain").trim)
+        println(s"FOOTPRINT granules kind=$kind prefix=$prefix: ${plan.filter(l => l.startsWith("Granules") || l.startsWith("Parts")).mkString(" | ")}")
+      }
+    }.recover { case error => println(s"FOOTPRINT granules unavailable: ${error.getClass.getSimpleName} ${Option(error.getMessage).fold("")(_.take(200))}") }
     assert(report.queues.forall(_.items >= 150L))
     assert(controlRows >= 96000L && controlRows <= ControlRowBudget)
     assert(elapsed.millis < Engines.Units.duration / 2)
@@ -419,6 +425,7 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
     val (result, told) = oneShot(fixture, Some(holding(reporter(fixture, engine, budget = controlRows - 1L))))
     val refused = (System.nanoTime() - refusing) / 1e6
     println(f"FOOTPRINT refusal: $refused%.0f ms at load ${load}")
+    refusal(result.swap.toOption.get)
     assertEquals(result.swap.toOption.collect { case ReportRefused(reason) => reason }, Some(ReportReason.OverBudget))
     refusedWith(result.swap.toOption.get, ReportReason.OverBudget.code)
     assertEquals(told, Nil)
