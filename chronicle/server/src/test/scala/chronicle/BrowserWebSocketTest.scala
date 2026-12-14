@@ -15,12 +15,16 @@ import org.http4s.ember.server.EmberServerBuilder
 import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.implicits.*
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 class BrowserWebSocketTest extends munit.FunSuite {
   override val munitTimeout=90.seconds
 
-  private final class Socket(val ws: WebSocket,val inbox: LinkedBlockingQueue[String],val closed: CompletableFuture[Int],val maximumFrameBytes: java.util.concurrent.atomic.AtomicLong) {
+  // What the client received, kept only to explain a failure of the Logout case: arrival time, size, request id and
+  // result kind of each frame. Never a payload.
+  private final case class Frame(arrivedNanos: Long,bytes: Int,requestId: String,kind: String)
+  private final class Socket(val ws: WebSocket,val inbox: LinkedBlockingQueue[String],val closed: CompletableFuture[Int],val maximumFrameBytes: java.util.concurrent.atomic.AtomicLong,val frames: java.util.concurrent.ConcurrentLinkedQueue[Frame]) {
     def send(operation: Operation,id: UUID): IO[Unit] = IO.blocking {
       ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(id,operation)).noSpaces,true).get(5,TimeUnit.SECONDS); ()
     }
@@ -38,6 +42,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       val inbox=new LinkedBlockingQueue[String]()
       val closed=new CompletableFuture[Int]()
       val maximumFrameBytes=new java.util.concurrent.atomic.AtomicLong(0L)
+      val frames=new java.util.concurrent.ConcurrentLinkedQueue[Frame]()
       val listener=new WebSocket.Listener {
         private val text=new java.lang.StringBuilder()
         override def onOpen(ws: WebSocket): Unit=ws.request(1)
@@ -45,8 +50,10 @@ class BrowserWebSocketTest extends munit.FunSuite {
           text.append(part)
           if(last) {
             val raw=text.toString; text.setLength(0)
-            maximumFrameBytes.accumulateAndGet(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong,(a,b) => a.max(b))
+            val size=raw.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+            maximumFrameBytes.accumulateAndGet(size.toLong,(a,b) => a.max(b))
             val json=Wire.parse(raw)
+            scala.util.Try(frames.add(Frame(System.nanoTime(),size,json.hcursor.get[String]("requestId").getOrElse("?"),json.hcursor.downField("result").keys.flatMap(_.headOption).getOrElse("?"))))
             if(json.hcursor.downField("result").downField("Ping").succeeded) {
               val envelope=Wire.decode(ServerEnvelope.codecJson,json)
               val nonce=envelope.result.asInstanceOf[Result.Ping].nonce
@@ -59,7 +66,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       }
       val ws=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"chronicle_session=$secret")
         .buildAsync(URI.create(url),listener).get(5,TimeUnit.SECONDS)
-      new Socket(ws,inbox,closed,maximumFrameBytes)
+      new Socket(ws,inbox,closed,maximumFrameBytes,frames)
     })(s => IO(s.ws.abort()))
   } yield connection
 
@@ -100,6 +107,58 @@ class BrowserWebSocketTest extends munit.FunSuite {
     plane <- http.accountPlane
     server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build
   } yield s"ws://127.0.0.1:${server.address.getPort}/api/ws"
+
+  // Failure-time diagnostic of the Logout case; it runs only when that case fails at or after its Logout was sent.
+  private final class LogoutDiagnostic(text: String) extends RuntimeException(text,null,false,false)
+  private final class CaseTimes {
+    val searchSent=new java.util.concurrent.atomic.AtomicLong(0L)
+    val embedderEntered=new java.util.concurrent.atomic.AtomicLong(0L)
+    val logoutSent=new java.util.concurrent.atomic.AtomicLong(0L)
+    @volatile var logoutId: UUID=null
+  }
+  private def threadStacks: String = {
+    val frameLimit=40
+    Thread.getAllStackTraces.asScala.toList.sortBy { case (thread,_) => (thread.getName,thread.threadId) }.map { case (thread,stack) =>
+      val shown=stack.take(frameLimit).map(frame => s"      at $frame").mkString("\n")
+      val more=if(stack.length>frameLimit) s"\n      ... ${stack.length-frameLimit} more frames" else ""
+      s"""    "${thread.getName}" id=${thread.threadId} state=${thread.getState} daemon=${thread.isDaemon}\n$shown$more"""
+    }.mkString("\n")
+  }
+  private def logoutDiagnostic(socket: Socket,times: CaseTimes,failure: Throwable): IO[Unit] = {
+    val observed=System.nanoTime()
+    val logout=times.logoutId.toString
+    def millis(at: Long): String = f"${(at-times.logoutSent.get).toDouble/1000000.0}%+.1f ms"
+    def stamp(label: String,at: Long): String = if(at==0L) s"$label: never reached" else s"$label: ${millis(at)}"
+    def reply: Option[Frame] = socket.frames.asScala.find(_.requestId==logout)
+    val stacks=scala.util.Try(threadStacks).fold(e => "    unavailable: "+e.getClass.getName,identity)
+    // Late or never: wait up to five seconds for the reply; it changes no verdict.
+    def waiting: IO[Unit] = IO(reply.isEmpty).flatMap(missing => if(missing) IO.sleep(50.millis) *> waiting else IO.unit)
+    val lateWait=waiting.timeout(5.seconds).attempt.void
+    (for {
+      _ <- lateWait
+      text=scala.util.Try {
+        val frames=socket.frames.asScala.toList.map { frame =>
+          val mark=if(frame.requestId==logout) "  <- the Logout's reply" else ""
+          s"    ${millis(frame.arrivedNanos)}  requestId=${frame.requestId}  kind=${frame.kind}  bytes=${frame.bytes}$mark"
+        }.mkString("\n")
+        val searchSent=stamp("Search sent",times.searchSent.get)
+        val embedderEntered=stamp("embedder entered",times.embedderEntered.get)
+        val verdict=reply.fold("the Logout's reply did not arrive within 5 s after the failure was observed")(frame => s"the Logout's reply arrived at ${millis(frame.arrivedNanos)}")
+        s"""Logout case diagnostic (times relative to the Logout's send; ${failure.getClass.getName} was observed first)
+           |  times:
+           |    $searchSent
+           |    $embedderEntered
+           |    Logout sent: +0.0 ms (requestId=$logout)
+           |    failure observed: ${millis(observed)}
+           |  $verdict
+           |  frames the client received in this case, in order of arrival:
+           |$frames
+           |  threads of this JVM at the moment of failure (at most 40 frames each):
+           |$stacks""".stripMargin
+      }.fold(e => s"Logout case diagnostic failed: ${e.getClass.getName}",identity)
+      _ <- IO { println(text); failure.addSuppressed(new LogoutDiagnostic(text)) }
+    } yield ()).timeout(10.seconds).attempt.void
+  }
 
   private val immediateEmbedder: Embedder = new Embedder {
     def query(owner: String,text: String): IO[List[Double]] = IO.pure(List(1.0,0.0,0.0))
@@ -173,8 +232,9 @@ class BrowserWebSocketTest extends munit.FunSuite {
     (for {
       entered <- Deferred[IO,Unit]
       release <- Deferred[IO,Unit]
+      times=new CaseTimes
       embedder=new Embedder {
-        def query(owner: String,text: String): IO[List[Double]] = entered.complete(()).void *> release.get.as(List(1.0,0.0,0.0))
+        def query(owner: String,text: String): IO[List[Double]] = IO(times.embedderEntered.compareAndSet(0L,System.nanoTime())) *> entered.complete(()).void *> release.get.as(List(1.0,0.0,0.0))
         def documents(owner: String,text: List[String]): IO[List[List[Double]]] = immediateEmbedder.documents(owner,text)
       }
       tools <- McpTestFixtures.ordinaryTools
@@ -184,13 +244,15 @@ class BrowserWebSocketTest extends munit.FunSuite {
           (for {
             hello <- socket.request(Operation.Hello(List("1.9.0")))
             _ <- IO(assert(hello.isInstanceOf[Result.Hello]))
+            _ <- IO(times.searchSent.set(System.nanoTime()))
             _ <- socket.send(Operation.Search(SearchQuery("blocked",SearchMode.Semantic,SearchFilter(None,None,None,None,Nil),1,0)),UUID.randomUUID())
             _ <- entered.get.timeout(2.seconds)
             id <- IO(UUID.randomUUID())
+            _ <- IO { times.logoutId=id; times.logoutSent.set(System.nanoTime()) }
             _ <- socket.send(Operation.Logout(),id)
             reply <- socket.receive.handleErrorWith(_ => IO.raiseError(new AssertionError("Logout response missing while semantic query is confirmed blocked"))).timeout(1.second)
             _ <- IO { assertEquals(reply.requestId,id); assert(reply.result.isInstanceOf[Result.Mutation]) }
-          } yield ()).guarantee(release.complete(()).void)
+          } yield ()).handleErrorWith(failure => (if(times.logoutSent.get==0L) IO.unit else logoutDiagnostic(socket,times,failure)) *> IO.raiseError(failure)).guarantee(release.complete(()).void)
         }}
       }}
     } yield ()).unsafeRunSync()
