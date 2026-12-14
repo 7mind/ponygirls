@@ -225,7 +225,8 @@ private[mongodb] object RetrievalScopePlan {
   }
 
   /** One account record and at most one edge witness per source. A source with many groups never joins an
-    * array of groups: its account index is walked until an exact reader edge is found. Each owner edge the walk
+    * array of groups: its account index is walked until an exact reader edge is found. A source the reader owns
+    * is admitted without walking any edge: no owner edge, and no stray one, is examined for it. Each owner edge the walk
     * examines must be able to name a group (text that has the shape of a canonical encoding); any other fails the
     * statement on the server, because the read cannot know that such an edge is unrelated. An edge whose group names
     * an existing edge of the reader is a candidate witness; before it grants, both ends are bound in this snapshot to
@@ -266,6 +267,10 @@ private[mongodb] object RetrievalScopePlan {
     // or null `_id` too, where `$toString` of one would be null and the refusal would silently drop the row.
     val refuse = Doc("$toInt" -> call("$concat", literal("malformed admission edge "), Doc("$type" -> Doc.text("$_id"))))
     def holds(condition: BsonValue): BsonDocument = matching(Doc("$expr" -> Doc("$cond" -> Doc.array(Vector(condition, Doc.flag(true), refuse)))))
+    // A lookup by `localField` with a null value joins every edge whose account is missing or null. The owner is also
+    // bound as a variable and compared first, so that a null owner makes the whole join match nothing and the server
+    // reads no edge for it; a bound owner is joined by the account index as before.
+    val onOwner = matching(Doc("$expr" -> call("$ne", Doc.text("$$owner"), org.bson.BsonNull.VALUE)))
     val groupWitness = Vector(
       holds(groupShaped),
       Doc("$set" -> Doc("readerEdge" -> Doc("$cond" -> Doc.array(Vector(typed("$group"),
@@ -278,9 +283,10 @@ private[mongodb] object RetrievalScopePlan {
       matching(Doc("admissionOwner" -> Doc("$type" -> Doc.text("string")))),
       lookup(AdmissionAccounts, "admissionOwner", "_id", "enabledOwner", Vector.empty),
       matching(Doc("enabledOwner.0" -> Exists)),
-      // Do not walk the reader's own groups to decide self-admission.
+      // A source the reader owns has no other owner: `otherOwner` is null, and the lookup below examines no edge for it.
       Doc("$set" -> Doc("otherOwner" -> call("$cond", call("$ne", Doc.text("$admissionOwner"), literal(reader)), Doc.text("$admissionOwner"), org.bson.BsonNull.VALUE))),
-      lookup(AdmissionEdges, "otherOwner", "account", "commonGroup", groupWitness),
+      Doc("$lookup" -> Doc("from" -> Doc.text(AdmissionEdges), "localField" -> Doc.text("otherOwner"), "foreignField" -> Doc.text("account"),
+        "let" -> Doc("owner" -> Doc.text("$otherOwner")), "as" -> Doc.text("commonGroup"), "pipeline" -> Doc.array(onOwner +: groupWitness))),
       matching(Doc("$or" -> Doc.array(Vector(Doc("admissionOwner" -> Doc.text(reader)), Doc("commonGroup.0" -> Exists)))))
     )
   }
