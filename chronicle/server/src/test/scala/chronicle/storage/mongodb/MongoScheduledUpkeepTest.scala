@@ -186,4 +186,40 @@ final class MongoScheduledUpkeepTest extends munit.FunSuite {
       }
     } yield ()).unsafeRunSync()
   }}
+
+  test("the scheduled turn keeps a typed account of what each queue did and the empty backlog it left") { MongoFixture { database =>
+    val quiet = logstage.IzLogger(Log.Level.Warn, Nil)
+    val f = new Joined(database, quiet, (_, _) => ())
+    val kept = f.start()
+    f.publish(kept)
+    val removed = f.start()
+    f.publish(removed)
+    f.purge(removed.sessionId)
+    val before = f.cursors
+    val queued = f.search.collectionBacklogs
+    assert(List(Pieces, Heads).forall(ns => queued(ns).items > 0L && queued(ns).oldestPurge.nonEmpty))
+    val upkeep = f.archive.upkeep.get
+    assertEquals(upkeep.last, None)
+    (for {
+      sleeps <- Queue.unbounded[IO, Tick]
+      _ <- EpochMaintenance.resource(f.archive.maintenance, quiet, interval, waitForTick(sleeps)).use { _ =>
+        for {
+          first <- sleeps.take
+          _ <- first.elapsed.complete(())
+          _ <- sleeps.take // The next sleep acknowledges the whole preceding pass.
+        } yield ()
+      }
+    } yield ()).unsafeRunSync()
+    val after = f.cursors
+    upkeep.last match {
+      case Some(MongoCollectionControl.Outcome.Ran(None, MongoCollectionControl.Collection.Turn(_, pieces, heads))) =>
+        assertEquals((pieces.advanced.toLong, heads.advanced.toLong), (after._1 - before._1, after._2 - before._2))
+        assert(pieces.advanced > 0 && heads.advanced > 0)
+        assertEquals((pieces.end, heads.end), (MongoCollectionControl.End.Idle, MongoCollectionControl.End.Idle))
+        assertEquals((pieces.queued, heads.queued), (Right(MongoCollectionControl.Queued(0L, None, None)), Right(MongoCollectionControl.Queued(0L, None, None))))
+      case other => fail(s"the scheduled turn left no typed account of a pass: $other")
+    }
+    assertEquals(upkeep.last.map(_.state), Some(MongoCollectionControl.State.Idle))
+    assertEquals(f.search.collectionBacklogs, Map(Pieces -> ponygirls.retrieval.CollectionBacklog(0L, None, None), Heads -> ponygirls.retrieval.CollectionBacklog(0L, None, None)))
+  }}
 }

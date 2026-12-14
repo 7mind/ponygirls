@@ -12,6 +12,11 @@ private[mongodb] final class MongoPiecesUpkeep(storage: MongoStorage, sweepBudge
   private val collection = storage.searchUnits.get.piecesCollection
   private val running = new AtomicBoolean
 
+  def last: Option[MongoCollectionControl.Outcome] = None
+
+  private[mongodb] def pass(steps: Int, logger: IzLogger, clock: Clock): IO[MongoCollectionControl.Outcome] =
+    IO.raiseError(new NotBuilt("the collection control", Some("m12c")))
+
   def run(logger: IzLogger, clock: Clock): IO[Unit] = run(PiecesCollection.stepsPerNamespace, logger, clock)
 
   private[mongodb] def run(steps: Int, logger: IzLogger, clock: Clock): IO[Unit] =

@@ -135,10 +135,10 @@ final class MongoStorage private[mongodb] (store: MongoStore, config: Config, ca
   private val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
   private[mongodb] lazy val searchUnits: Option[MongoSearchUnits] = searchHooks.map(hooks =>
     new MongoSearchUnits(this, accountUnits, chronicle.SearchUnits.profile(catalog.preferred), preferences, hooks))
-  // Keep the same sweep frontier and collection lane for every pass on this owning store. Building the IO starts no work.
-  override protected lazy val indexUpkeep: IO[Unit] = searchUnits.fold(IO.unit) { _ =>
-    new MongoPiecesUpkeep(this).run(upkeepLogger, upkeepClock)
-  }
+  // Keep the same sweep frontier and collection lane for every pass on this owning store, the scheduled turn and the
+  // control's one-shot alike. Building the IO starts no work.
+  private[mongodb] lazy val upkeep: Option[MongoPiecesUpkeep] = searchUnits.map(_ => new MongoPiecesUpkeep(this))
+  override protected lazy val indexUpkeep: IO[Unit] = upkeep.fold(IO.unit)(_.run(upkeepLogger, upkeepClock))
   override private[mongodb] def namingSearchUnits: Option[MongoSearchUnits] = searchUnits
   override private[mongodb] def searchAdmission: Option[MongoSearchAdmission] = searchUnits.map(_.admission)
   private lazy val piecesIndex = new ponygirls.retrieval.mongodb.MongoRetrieval(chronicle.SessionProjection.piecesNamespace,
