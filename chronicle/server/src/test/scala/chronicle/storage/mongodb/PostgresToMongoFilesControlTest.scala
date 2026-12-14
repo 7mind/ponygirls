@@ -352,7 +352,7 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
     }
     def put(data: Array[Byte]): ObjectId = {
       val token = MongoFilePlacement.fresh(OwnerIdentity(UUID.randomUUID(), OwnerScope.Writer, UUID.randomUUID()))
-      bytes.withStaging(token)(bytes.put(token, BoundedBlocks(data.length.toLong, None, Iterator(data)))).id
+      bytes.withStaging(token)(bytes.put(token, BoundedBlocks(data.length.toLong, None, data.grouped(ImmutableBytes.MaxBlockBytes)))).id
     }
   }
   private final class Held(disk: Disk, view: () => ExportView) extends RootLoan {
