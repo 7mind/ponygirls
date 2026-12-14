@@ -195,7 +195,10 @@ private[clickhouse] object ClickHousePiecesSweepNotices {
           val keepOrdinal = latest.number == a.number && (!obsolete || stillStaged)
           journal.prune(a, keepOrdinal)
         }
-        step(walk.advance(item, blocked), 1, remove, blocked, item.more)
+        // The end of the anchor walk is found by a step of its own, as in the neutral sweep: the notice is not acknowledged in the
+        // step that visits its last anchor, so a life that moves before the next step still finds it.
+        val walked = item.copy(more = true)
+        step(walk.advance(walked, blocked), 1, remove, blocked, walked.more)
     }
   }
 

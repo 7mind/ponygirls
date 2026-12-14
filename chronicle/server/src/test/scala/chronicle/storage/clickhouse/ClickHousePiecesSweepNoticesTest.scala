@@ -181,10 +181,8 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite with ShortUn
     val pin = w.seen(old).point
     val late = ClickHouseSweepFixture.pendingFill(old, 1)
     ClickHouseSweepFixture.seed(joined, late)
-    val refusal = chronicle.DomainError("conflict", "fixture parks pruning after the open turn")
-    seam.before = name => if (name == ClickHousePiecesSweepNotices.ReceiptUnit) throw refusal
-    try assertEquals(intercept[chronicle.DomainError](sweep.pass()).code, refusal.code)
-    finally seam.before = _ => ()
+    // The receipt turn comes before the open turn: the pass retires the late attempt and leaves the reopened notice for the next pass.
+    sweep.pass()
     assertEquals(w.seen(old).history, Vector(late.retired(false)))
     assert(noticeRow(w.storage, notice).nonEmpty)
     make().pass()
@@ -418,11 +416,13 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite with ShortUn
     val harmless = ClickHousePiecesSweepNotices.Subject.Candidate(first)
     assert(noticeRow(w.storage, harmless).nonEmpty)
     sweep.pass()
-    assertEquals(noticeRow(w.storage, harmless), None)
+    // The anchor walk acknowledges in a step of its own: this pass visited its last anchor, the next one finds none left.
+    assert(noticeRow(w.storage, harmless).nonEmpty)
     assertEquals(w.seen(liveAnchor.key).history, Vector(liveAnchor.retired(true)))
 
     move(other)
     sweep.pass()
+    assertEquals(noticeRow(w.storage, harmless), None)
     assertEquals(w.seen(detached.key).history, Vector(detached.retired(true)))
     replace(moving, rev + 1)
     assert(noticeRow(w.storage, ClickHousePiecesSweepNotices.Subject.Candidate(current)).nonEmpty)

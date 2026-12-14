@@ -555,9 +555,10 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
       f.archive.ingest(Owner,request(2,Some(original.source),1))
       val next=claim(f,config)
       assert(!f.expireAtCompletion(next)(f.archive.publishProblems(next,rows(next,1,leaseVector))))
-      assert(intercept[RuntimeException] {
+      val failure=intercept[RuntimeException] {
         f.verifyOwners.mutate(Owner) { unit => assert(unit.purge(id)); throw stopped }
-      } eq stopped)
+      }
+      assert(failure eq stopped)
       pass(store)
       assertEquals(publication(f,id),key)
       assertEquals(history(f,key),receipt)
@@ -712,9 +713,10 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
       f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
       store.sweepOnly
       assertEquals(anchor(),Some(a.retired(true)))
-      assert(intercept[RuntimeException] {
+      val failure=intercept[RuntimeException] {
         f.verifyOwners.mutate(Owner) { unit => assert(unit.purge(id)); throw stopped }
-      } eq stopped)
+      }
+      assert(failure eq stopped)
       store.sweepOnly
       assertEquals(anchor(),Some(a.retired(true)))
       store.purge(id)

@@ -57,6 +57,8 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
     @volatile var afterCheckpoint: () => Unit = () => ()
     @volatile var afterSwitch: () => Unit = () => ()
     @volatile var expiring = false
+    /** Set once the switch's unit has relied on the ended lease, after its work returned. */
+    @volatile var relied = false
     @volatile var commitsAtEntry = -1L
     @volatile var commits: () => Long = () => -1L
     val switching = new AtomicReference[WriteView]()
@@ -68,7 +70,7 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
         commitsAtEntry = commits()
         try {
           val answer = work(view)
-          if (expiring) view.relyOnLease(view.stamp - 1)
+          if (expiring) { view.relyOnLease(view.stamp - 1); relied = true }
           answer
         } catch { case error: Throwable => escaped.set(error); throw error }
         finally switching.set(null)
@@ -249,7 +251,14 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
         seam.afterSwitch = action
         try work finally seam.afterSwitch = () => ()
     }
-    def expireAtCompletion(claim: Claim)(work: => Boolean): Boolean = { seam.expiring = true; try work finally seam.expiring = false }
+    def expireAtCompletion(claim: Claim)(work: => Boolean): Boolean = {
+      seam.expiring = true; seam.relied = false
+      try {
+        val answer = work
+        assert(seam.relied, "the switch's unit did not reach the reliance on the ended lease")
+        answer
+      } finally seam.expiring = false
+    }
 
     /** The real switch, up to the end of its callback with the install and the withdrawal in the writer's overlay, then leaving with the
       * supplied failure before the engine has a block to submit: the overlay shows an installed head that no other handle sees, the
@@ -317,12 +326,15 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
     }
     def expire(claim: Claim): Unit = {
       val h = ClickHouseHeldProofLegFixture.archive(inner.competing)
-      h.native.writing { view =>
+      val changed = h.native.writing { view =>
         val job = stored(view, claim.jobId)
         assert(ClickHousePiecesSwitch.bound(claim, job) && job.owner == claim.owner && job.targetEpoch == claim.targetEpoch &&
           job.state == JobState.Running && job.until.nonEmpty, "the named claim does not own this lease")
-        JobRows.put(view, job.copy(until = Some(ClickHouseJobTimes.fromMillis(Math.addExact(view.stamp, -1000L)))))
+        val ended = job.copy(until = Some(ClickHouseJobTimes.fromMillis(Math.addExact(view.stamp, -1000L))))
+        JobRows.put(view, ended)
+        ended
       }
+      assertEquals(witnessJob(claim.jobId), changed)
     }
     def sweep(claim: Claim): Unit = {
       changeJob(claim.jobId)(_.copy(state = JobState.Failed, until = None))

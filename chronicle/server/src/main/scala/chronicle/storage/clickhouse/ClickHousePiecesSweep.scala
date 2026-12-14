@@ -35,9 +35,10 @@ private[clickhouse] final class ClickHousePiecesSweep(storage: ClickHouseStorage
       }
     }
     try {
-      phase(openPass())
+      // As the neutral sweep: the receipt and anchor notices first, so that an open attempt this pass retires is seen by them in a later one.
       phase(notices.receiptPass())
       phase(notices.anchorPass())
+      phase(openPass())
       failure.foreach(throw _)
     } finally running.set(false)
   } else logger.info("pieces sweep: busy=1")

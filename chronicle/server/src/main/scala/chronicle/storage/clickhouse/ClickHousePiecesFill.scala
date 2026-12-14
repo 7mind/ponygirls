@@ -173,7 +173,9 @@ private[clickhouse] final class ClickHousePiecesFill(storage: ClickHouseStorage,
           case _ => false
         })
       }
-      if (!conclusive) throw new Unsettled
+      // A pointer that names another generation is no outcome of this fill: the lane returns what it read, and the neutral
+      // caller, which needs the pointer to name the candidate to answer anything, rethrows the original error.
+      if (!conclusive && witness.pointer.contains(key.candidate)) throw new Unsettled
       PiecesFill.Observed(publication, profile, witness)
     }
   }
