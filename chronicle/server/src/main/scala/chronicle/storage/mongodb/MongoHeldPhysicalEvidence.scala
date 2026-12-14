@@ -101,10 +101,12 @@ private[mongodb] object MongoHeldPhysicalEvidence {
     def records(ordinary: RetrievalReads, native: Native, after: Option[String], limit: Int): List[ManifestRecord] = {
       val repeated = after == predecessor.map(_.source)
       val at = if (repeated) predecessor else Some(following.filter(p => after.contains(p.source)).getOrElse(incomplete()))
-      // An exclusive seek cannot attest to a boundary that moved behind it, unless that very movement of that
-      // source was already answered `stale-publication` in this walk: the caller has it, and the walk is not clean.
-      at.filterNot(saved => raised.contains(saved.source)).foreach { saved =>
-        if (!native.heads(saved.before, BoundaryRows).headOption.exists(saved.matches)) PublicationPieces.stale()
+      // An exclusive seek cannot attest to a boundary that moved behind it. The boundary is always read (a refusal
+      // of that read is its own answer); only the movement of a source this walk's reads already answered
+      // `stale-publication` for is not raised a second time: the caller has it, and the walk is not clean.
+      at.foreach { saved =>
+        if (!native.heads(saved.before, BoundaryRows).headOption.exists(saved.matches) && !raised.contains(saved.source))
+          PublicationPieces.stale()
       }
       val physical = native.heads(at.map(_.position), limit)
       val records = ordinary.manifestRecords(after, limit)
