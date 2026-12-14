@@ -72,7 +72,7 @@ final class PostgresPiecesCarryTest extends PiecesCarryContract(PostgresPiecesPr
   }
 }
 
-final class PostgresPiecesPreparationTest extends PiecesPreparationContract(PostgresPiecesPreparationFixture) {
+final class PostgresPiecesPreparationTest extends PiecesPreparationContract(PostgresPiecesPreparationFixture) with SwitchReachesFinalCompletionInsideGuardedScope {
   test("a joined reader still sees the previous publication after install, until the switch commits") {
     PostgresPiecesPreparationFixture.beforeSwitchCommit()
   }

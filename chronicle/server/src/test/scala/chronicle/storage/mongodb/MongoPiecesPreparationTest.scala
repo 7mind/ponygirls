@@ -8,7 +8,7 @@ import ponygirls.mongodb.{Doc, Query, Stored, WriteUnit}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.mongodb.MongoRetrieval
 
-final class MongoPiecesPreparationTest extends PiecesPreparationContract(MongoPiecesFixture)
+final class MongoPiecesPreparationTest extends PiecesPreparationContract(MongoPiecesFixture) with SwitchReachesFinalCompletionInsideGuardedScope
 
 private[mongodb] object MongoPiecesFixture extends PiecesPreparationContract.Backend {
   import PiecesPreparationContract.*

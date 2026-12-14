@@ -200,6 +200,9 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
   import PiecesPreparationJournal.*
   override val munitTimeout=2.minutes
 
+  /** The joint replacement's faults every store arranges. A method, not a value: the constructor reads it while it registers the cases. */
+  protected def jointFaults: List[String] = List("write refusal","final lease","lost rollback","lost commit","mixed recovery")
+
   private def lostPreparation[E <: Throwable: scala.reflect.ClassTag](f: PiecesPreparationContract.Fixture,supplied: E)(publish: => Boolean): Unit = {
     var events=0
     val failed=ProductCall.failed[E](run => f.afterCommit(() => { events+=1; throw supplied })(run()))(publish)(assertEquals(events,1))
@@ -736,7 +739,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
     }
   }
 
-  for(fault <- List("write refusal","caught stale refusal","final lease","lost rollback","lost commit","mixed recovery")) test(s"joint replacement: $fault") {
+  for(fault <- jointFaults) test(s"joint replacement: $fault") {
     val config=Fixtures.config()
     backend.use(config,SpaceForm.Piece) { f =>
       val source=request(1,None,0)
@@ -1042,4 +1045,10 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       }
     }
   }
+}
+
+/** The store's switch reaches its final completion inside the scope whose commit-time guard refuses: a refusal caught inside
+  * the scope still lets the switch write its last row, and only the guard stops the commit. This adds the case that arranges it. */
+trait SwitchReachesFinalCompletionInsideGuardedScope extends PiecesPreparationContract {
+  override protected def jointFaults: List[String] = List("write refusal","caught stale refusal","final lease","lost rollback","lost commit","mixed recovery")
 }

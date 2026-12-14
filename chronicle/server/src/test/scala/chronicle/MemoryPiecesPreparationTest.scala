@@ -48,7 +48,7 @@ final class MemoryPiecesCarryTest extends PiecesCarryContract(MemoryPiecesPrepar
   }
 }
 
-final class MemoryPiecesPreparationTest extends PiecesPreparationContract(MemoryPiecesPreparationFixture)
+final class MemoryPiecesPreparationTest extends PiecesPreparationContract(MemoryPiecesPreparationFixture) with SwitchReachesFinalCompletionInsideGuardedScope
 
 private object MemoryPiecesPreparationFixture extends MemoryPiecesPreparationBackend(identity,true)
 
