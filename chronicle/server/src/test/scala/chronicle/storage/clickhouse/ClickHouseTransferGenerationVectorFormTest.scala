@@ -156,7 +156,7 @@ final class ClickHouseTransferGenerationVectorFormTest extends munit.FunSuite wi
     println(s"fields that differ, native and importer's unmarked: ${differing(native, unmarked)}")
     println(s"columns: native ${native.columns}, importer's ${unmarked.columns}")
     // The importer's row is the native writer's, field for field, but for what the sealed record does not name.
-    assertEquals(differing(native, unmarked).keySet -- Set("publishedBy", "retiredBy"), Set.empty[String])
+    assertEquals(differing(native, unmarked).keySet, Set.empty[String])
     assertEquals(unmarked.columns, native.columns)
     assertEquals(unmarked.key, native.key)
     // The mark is the only difference of a half installation, and only the installation that the expectation names for it counts.

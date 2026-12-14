@@ -25,8 +25,9 @@ import scala.util.Using
   * ends at the stored generation row, the two-way readback, Verified and Complete. Every plant is made in the store's own stored
   * form and read back through an engine of the fixture before the product is asked; a refusal is told by its code. */
 final class PostgresToClickHouseGenerationVectorFormTest extends ClickHouseTransferFixture {
-  // PROVISIONAL (ruling H, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 20.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The two cases completed in 315.4 s and 303.1 s (14 Dec, host load 32 to 20 and 20 to 14).
+  override val munitTimeout = 960.seconds
 
   private val wide = Pair.Wide
   private val search = Vector(Logical.IndexExpectation, Logical.IndexInstallation, Logical.IndexPiece,
