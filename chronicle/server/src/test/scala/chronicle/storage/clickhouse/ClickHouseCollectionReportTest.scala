@@ -74,11 +74,13 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
     store.unit(_.describeManifest(source, head, offered.copy(audience = Set("reader")))).unsafeRunSync()
   }
 
-  /** `count` purge-origin queue items of `index`. */
+  /** `count` purge-origin queue items of `index`: a joint unit admits at most `ManifestWire.Switches` (16) switches. */
   private def purged(engine: ClickHouseEngine, index: ClickHouseRetrieval, count: Int): Unit = {
     val store = index.units(engine)
-    val lives = store.unit(unit => Vector.fill(count)(UUID.randomUUID().toString).map(id => id -> unit.createIncarnation(id, Incarnation.Initial)(true))).unsafeRunSync()
-    store.unit(unit => lives.foreach((id, life) => unit.purgeManifest(id, life))).unsafeRunSync()
+    Vector.fill(count)(UUID.randomUUID().toString).grouped(8).foreach { group =>
+      val lives = store.unit(unit => group.map(id => id -> unit.createIncarnation(id, Incarnation.Initial)(true))).unsafeRunSync()
+      store.unit(unit => lives.foreach((id, life) => unit.purgeManifest(id, life))).unsafeRunSync()
+    }
   }
 
   private def backlog(engine: ClickHouseEngine, index: ClickHouseRetrieval): CollectionBacklog = index.units(engine).read(_.collectionBacklog).unsafeRunSync()
