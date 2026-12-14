@@ -114,7 +114,8 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
 
   test("an archive kept by the declared start is reopened by the selected launcher") {
     ClickHouseFixture { fixture =>
-      val config = settings(Fixtures.config())
+      // The declared start takes a valid configuration of its own; the file carries the process settings.
+      val config = Fixtures.config()
       val content = UploadFixtures.header(3) ++ UploadFixtures.pi("u", "s", "user", "kept archive λ", 1)
       val engine = EngineConfig.production(fixture.db.endpoint)
       val resolution = EmbeddingResolution.declared(config, None)
@@ -126,7 +127,7 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
           uploads.commit("a", opened.uploadId)
         }
       }.unsafeRunSync()
-      file(config, fixture.db.endpoint, None) { path =>
+      file(settings(config), fixture.db.endpoint, None) { path =>
         EmberClientBuilder.default[IO].build.use { client =>
           serve(path).use { running =>
             val http = new Listener(running, client)
@@ -164,7 +165,8 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
   }
 
   test("every standing that is not a new, a prepared or a kept ordinary archive is refused with its own typed answer, by serving and by a strict verb, and nothing changes") {
-    val config = settings(Fixtures.config())
+    val valid = Fixtures.config()
+    val config = settings(valid)
     import ChronicleKinds.*
     def refusing(label: String)(build: ClickHouseFixture => Unit)(expected: Throwable => Unit): Unit = ClickHouseFixture { fixture =>
       build(fixture)
@@ -194,14 +196,14 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
       val catalog = IndexProfileCatalog.current(config)
       ClickHouseStorage.withHeadWrites(f.engine(), config, catalog, global, f.limits, UnitSeam.none, None, () => ()).start(ArchiveDeclaration.of(config, catalog), _ => ())
     }(answers(Reason.Unadopted))
-    refusing("a table of an established archive removed")(f => { archived(f, config); f.db.command("DROP TABLE ch_values SYNC") })(answers(Reason.Incomplete))
-    refusing("a counter of an established archive removed")(f => { archived(f, config); planted(f)(_.delete(Epoch.name, IndexingKey)) })(answers(Reason.Counters))
+    refusing("a table of an established archive removed")(f => { archived(f, valid); f.db.command("DROP TABLE ch_values SYNC") })(answers(Reason.Incomplete))
+    refusing("a counter of an established archive removed")(f => { archived(f, valid); planted(f)(_.delete(Epoch.name, IndexingKey)) })(answers(Reason.Counters))
     refusing("the profile of an established archive removed") { f =>
-      archived(f, config)
-      planted(f)(_.delete(Profile.name, Profile.key(IndexProfileCatalog.current(config).preferred.profile)))
+      archived(f, valid)
+      planted(f)(_.delete(Profile.name, Profile.key(IndexProfileCatalog.current(valid).preferred.profile)))
     }(answers(Reason.Registry))
-    refusing("the adoption of an established archive removed")(f => { archived(f, config); planted(f)(_.delete(ClickHouseManifestLedger.Kind, ledgerKey(f))) })(answers(Reason.Unadopted))
-    refusing("another layout number")(f => { archived(f, config); planted(f)(_.put(LayoutRow.row(LayoutVersion + 1))) })(answers(Reason.LayoutNumber))
+    refusing("the adoption of an established archive removed")(f => { archived(f, valid); planted(f)(_.delete(ClickHouseManifestLedger.Kind, ledgerKey(f))) })(answers(Reason.Unadopted))
+    refusing("another layout number")(f => { archived(f, valid); planted(f)(_.put(LayoutRow.row(LayoutVersion + 1))) })(answers(Reason.LayoutNumber))
   }
 
   test("the answers of the refusals have a code of their own each, and none is the generic one") {
