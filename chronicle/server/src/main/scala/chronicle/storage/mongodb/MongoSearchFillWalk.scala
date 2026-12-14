@@ -111,7 +111,7 @@ private[mongodb] final class MongoSearchFillWalk(storage: MongoStorage, catalog:
     Sources.get(unit, id).fold(PieceDecision.Absent)(decision(native, pieces, _))
   }
   def installPieces(id: UUID): PiecesFill.Outcome =
-    PiecesFill.run(id, new MongoPiecesFill(storage, catalog, id), RetrievalUnit.MaxManifestPieces)
+    PiecesFill.run(id, MongoPiecesFill.walked(storage, catalog, id, resolution), RetrievalUnit.MaxManifestPieces)
 
   private def safeLineage(unit: ReadUnit, source: StoredSource): Boolean = source.tombstone || source.published.forall { pointer =>
     GenerationDocs.forSwitch(unit, pointer.generation).exists { (gen, exact) =>

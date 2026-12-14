@@ -37,11 +37,10 @@ private[mongodb] final class MongoHeldFillWalk(storage: MongoStorage, catalog: I
     }
   }
 
-  // Like the ordinary walk, this relies on MongoPiecesFill's own publication/consent guards and
-  // the joined commit fence. The walk confirms again afterward; MongoPiecesFill cannot borrow
-  // the walk's exact ledger-occurrence check inside its deciding units yet.
+  // The ordinary fill confirms this walk's ledger occurrence inside every unit that decides (MongoPiecesFill.walked),
+  // beside its own publication and consent guards and the joined commit fence. The walk confirms again afterward.
   def ordinary(id: UUID): PiecesFill.Outcome =
-    PiecesFill.run(id, new MongoPiecesFill(storage, catalog, id), RetrievalUnit.MaxManifestPieces)
+    PiecesFill.run(id, MongoPiecesFill.walked(storage, catalog, id, resolution), RetrievalUnit.MaxManifestPieces)
 
   def cleanup(id: UUID, seen: HeldFillWalk.Seen): Unit = storage.unit(Retire) { unit =>
     search.jointOn(unit, Switches.Facts) { (scope, pieces, _) =>

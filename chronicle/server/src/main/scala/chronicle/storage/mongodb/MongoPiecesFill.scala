@@ -5,10 +5,19 @@ import chronicle.api.Metadata
 import java.util.UUID
 import ponygirls.mongodb.ReadUnit
 
-/** Dark maintenance entrance for a single published source. No claim, job or serving layout is acquired. */
-private[mongodb] final class MongoPiecesFill(storage: MongoStorage, catalog: IndexProfileCatalog, session: UUID) extends PiecesFill.Lane {
+/** Dark maintenance entrance for a single published source. No claim, job or serving layout is acquired.
+  *
+  * A caller that classified the source under a deployment it witnessed (the two fill walks) comes through
+  * `MongoPiecesFill.walked`, which confirms that same occurrence of the embedding ledger on the actual snapshot or
+  * writer of every unit that decides: the entrance reads, each checkpoint, the finish and the observation of a lost
+  * reply. The three-argument constructor is for a caller that witnessed nothing and states so by using it. */
+private[mongodb] final class MongoPiecesFill private (storage: MongoStorage, catalog: IndexProfileCatalog, session: UUID,
+    occurrence: MongoPiecesFill.Occurrence) extends PiecesFill.Lane {
   import MongoPiecesFill.*
   import MongoSearchUnits.Switches
+
+  def this(storage: MongoStorage, catalog: IndexProfileCatalog, session: UUID) =
+    this(storage, catalog, session, Occurrence.Unwitnessed)
 
   private val search = storage.searchUnits.getOrElse(throw new NotBuilt("published pieces fill", None))
   private val preparation = storage.joinedPublication.get._1
@@ -17,6 +26,7 @@ private[mongodb] final class MongoPiecesFill(storage: MongoStorage, catalog: Ind
     "published pieces fill requires the dark assembly's executable catalog")
 
   def read[A](work: PiecesFill.Entrance => A): A = preparation.read { (unit, native, pieces) =>
+    occurrence.confirm(unit)
     val journal = MongoPiecesJournal.read(native)
     work(PiecesFill.Entrance(live(unit), preparation.reader(unit), pieces, profile, catalog, journal.history, metadata(unit, _)))
   }
@@ -25,6 +35,8 @@ private[mongodb] final class MongoPiecesFill(storage: MongoStorage, catalog: Ind
   def finish[A](work: PiecesFill.Scope => A): A = writing(Finish, Switches(1, 0))(work)
 
   private def writing[A](name: String, switches: Switches)(work: PiecesFill.Scope => A): A = storage.unit(name) { unit =>
+    // Before any reservation or mutation of this unit. A refusal rolls the unit back whole and leaves every earlier unit.
+    occurrence.confirm(unit)
     search.jointOn(unit, switches) { (scope, pieces, _) =>
       SearchNative.writing(unit, scope) { native =>
         val publication = live(unit)
@@ -53,6 +65,8 @@ private[mongodb] final class MongoPiecesFill(storage: MongoStorage, catalog: Ind
     // Enter the writer queue so the runtime first settles its previous writer session. Fence the observation
     // too: an earlier unresolved commit holding the common head must not look like a definite rollback.
     storage.writing { unit =>
+      // A caller of an obsolete occurrence establishes nothing: the lost reply stays unknown to it, never a rollback.
+      occurrence.confirm(unit)
       search.jointOn(unit, Switches.Facts) { (scope, pieces, _) =>
         SearchNative.writing(unit, scope) { native =>
           val publication = live(unit)
@@ -69,6 +83,25 @@ private[mongodb] final class MongoPiecesFill(storage: MongoStorage, catalog: Ind
 private[mongodb] object MongoPiecesFill {
   val Checkpoint = "piecesFillCheckpoint"
   val Finish = "piecesFillFinish"
+
+  /** Whether the caller carries an occurrence of the embedding ledger that each deciding unit must still find. */
+  sealed trait Occurrence { def confirm(unit: ReadUnit): Unit }
+  object Occurrence {
+    /** A caller that witnessed no deployment (a test, a direct maintenance call). Only the three-argument constructor. */
+    case object Unwitnessed extends Occurrence { def confirm(unit: ReadUnit): Unit = () }
+    /** The same strict confirmation a joined reader makes: the kept occurrence is the ledger's latest and carries the
+      * installation receipt. It reads the actual unit it is given; it never refreshes the caller's resolution. */
+    final class Witnessed(check: ReadUnit => Unit) extends Occurrence { def confirm(unit: ReadUnit): Unit = check(unit) }
+  }
+
+  /** The entrance of a walk: every deciding unit confirms `resolution` first, and a stale one is refused with `config`. */
+  def walked(storage: MongoStorage, catalog: IndexProfileCatalog, session: UUID,
+      resolution: MongoSearchStartup.Resolved): MongoPiecesFill = {
+    val root = MongoFilePlacement.rootOf(storage.files)
+    new MongoPiecesFill(storage, catalog, session, new Occurrence.Witnessed(unit => {
+      val _ = MongoSearchStartup.reopenOn(unit, resolution, catalog, root)
+    }))
+  }
 }
 
 /** Read publication authority from the caller's snapshot, without entering the fill lane. */
