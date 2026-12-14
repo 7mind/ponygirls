@@ -11,37 +11,58 @@ import scala.util.Using
 final class DirectAnnPrivilegeTest extends munit.FunSuite {
   import Jdbc.*
 
-  /** The pgr-one cluster is disposable. Mirror the provider's non-owner login, database and public-schema ACLs,
-    * administrator-installed extensions, and per-role limits; omit TEMPORARY from the database grant. */
+  /** The suite's database is disposable. Mirror the provider's non-owner login, database and public-schema ACLs,
+    * administrator-installed extensions, and per-role limits; omit TEMPORARY from the database grant.
+    *
+    * The helper asks nothing of the suite's database's name or of the cluster's authentication: it bootstraps as
+    * `postgres` with an empty password through `PostgresBackend.url`, as the other suites of the module do (the
+    * inner-loop cluster trusts it everywhere; the shared lane trusts it for that one database only and demands
+    * SCRAM passwords elsewhere). The bootstrap role must be a superuser: from it the helper creates, per call, a
+    * temporary administrative role with a generated password, which is the one login into the new database that
+    * both authentication shapes accept; it sets the database up and holds no object of the restricted role. The
+    * restricted role, the administrative role and the database carry one name prefix unique to the call, and all
+    * are dropped when the case ends, also when it fails. Nothing in the suite's own database or for PUBLIC changes. */
   private def restricted(run: Connection => Unit): Unit = {
     val bootstrap = PostgresBackend.url
-    require(bootstrap.matches("jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/postgres"), "expected the owned bootstrap database")
+    val target = "^(jdbc:postgresql://[^/]+/)([^?]+)(.*)$".r
+    val (prefix, suffix) = bootstrap match {
+      case target(head, _, tail) => (head, tail)
+      case _ => throw new IllegalArgumentException("unexpected CHRONICLE_TEST_JDBC form")
+    }
     val name = "privilege_" + UUID.randomUUID().toString.replace("-", "")
-    val url = bootstrap.stripSuffix("postgres") + name
+    val administrator = name + "_adm"
+    val url = prefix + name + suffix
     val password = "synthetic-test-password"
-    Using.resource(DriverManager.getConnection(bootstrap, "postgres", "")) { admin =>
-      exec(admin, s"CREATE ROLE $name LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$password'")
+    val administratorPassword = UUID.randomUUID().toString.replace("-", "")
+    Using.resource(DriverManager.getConnection(bootstrap, "postgres", "")) { boot =>
+      val superuser = one(boot, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")(_.getBoolean(1)).contains(true)
+      if (!superuser)
+        fail("the bootstrap role of CHRONICLE_TEST_JDBC must be a superuser: it creates the administrative role that sets up the privilege fixture")
+      exec(boot, s"CREATE ROLE $administrator LOGIN SUPERUSER PASSWORD '$administratorPassword'")
       try {
-        exec(admin, s"CREATE DATABASE $name")
+        exec(boot, s"CREATE ROLE $name LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$password'")
         try {
-          exec(admin, s"REVOKE ALL ON DATABASE $name FROM PUBLIC")
-          exec(admin, s"GRANT CONNECT ON DATABASE $name TO $name")
-          exec(admin, s"ALTER ROLE $name CONNECTION LIMIT 12")
-          for ((key, value) <- List("statement_timeout" -> "30000ms", "lock_timeout" -> "5000ms",
-              "idle_in_transaction_session_timeout" -> "30000ms", "work_mem" -> "4MB"))
-            exec(admin, s"ALTER ROLE $name IN DATABASE $name SET $key = '$value'")
-          Using.resource(DriverManager.getConnection(url, "postgres", "")) { owner =>
-            exec(owner, "REVOKE ALL ON SCHEMA public FROM PUBLIC")
-            exec(owner, s"GRANT USAGE, CREATE ON SCHEMA public TO $name")
-            exec(owner, "CREATE EXTENSION IF NOT EXISTS vector")
-            exec(owner, "CREATE EXTENSION IF NOT EXISTS pg_trgm")
-          }
-          Using.resource(DriverManager.getConnection(url, name, password)) { c =>
-            c.setAutoCommit(false)
-            run(c)
-          }
-        } finally exec(admin, s"DROP DATABASE $name")
-      } finally exec(admin, s"DROP ROLE $name")
+          exec(boot, s"CREATE DATABASE $name")
+          try {
+            exec(boot, s"REVOKE ALL ON DATABASE $name FROM PUBLIC")
+            exec(boot, s"GRANT CONNECT ON DATABASE $name TO $name")
+            exec(boot, s"ALTER ROLE $name CONNECTION LIMIT 12")
+            for ((key, value) <- List("statement_timeout" -> "30000ms", "lock_timeout" -> "5000ms",
+                "idle_in_transaction_session_timeout" -> "30000ms", "work_mem" -> "4MB"))
+              exec(boot, s"ALTER ROLE $name IN DATABASE $name SET $key = '$value'")
+            Using.resource(DriverManager.getConnection(url, administrator, administratorPassword)) { owner =>
+              exec(owner, "REVOKE ALL ON SCHEMA public FROM PUBLIC")
+              exec(owner, s"GRANT USAGE, CREATE ON SCHEMA public TO $name")
+              exec(owner, "CREATE EXTENSION IF NOT EXISTS vector")
+              exec(owner, "CREATE EXTENSION IF NOT EXISTS pg_trgm")
+            }
+            Using.resource(DriverManager.getConnection(url, name, password)) { c =>
+              c.setAutoCommit(false)
+              run(c)
+            }
+          } finally exec(boot, s"DROP DATABASE $name")
+        } finally exec(boot, s"DROP ROLE $name")
+      } finally exec(boot, s"DROP ROLE $administrator")
     }
   }
 
