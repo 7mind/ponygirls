@@ -11,7 +11,7 @@ import java.time.Instant
 import org.bson.BsonDocument
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
 
-private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds) extends MongoTransferKindSeam with MongoTransferKindSeam.FileWindows {
+private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placement: Option[MongoTransferArchiveFiles.Placement] = None) extends MongoTransferKindSeam with MongoTransferKindSeam.FileWindows {
   import MongoTransferKindSeam.*
   import MongoTransferArchiveImport.*
   import MongoTransferArchiveImportValues.*
