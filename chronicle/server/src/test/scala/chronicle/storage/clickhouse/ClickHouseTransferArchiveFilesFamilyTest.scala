@@ -751,4 +751,181 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
       }
     }
   }}
+
+  /** A second archive whose one cut also ends 63 bytes into a block: another file with the same tail length. */
+  private def equalLength(disk: DiskImmutableBytes): Archive = {
+    val head = utf8("{\"id\":\"other\",\"pad\":\"")
+    val line = head ++ utf8("BTAIL-" + "y" * (127 - head.size - 3 - 6)) ++ utf8("\"}\n")
+    assertEquals(line.size, 127)
+    archive(disk, Vector(Vector(line)))
+  }
+  private def nativeOf(frame: String): io.circe.Json = io.circe.parser.parse(frame).toOption.get.hcursor.downField("native").focus.get
+  /** The stored frame with its native document changed. */
+  private def altered(frame: String)(change: io.circe.Json => io.circe.Json): String =
+    io.circe.parser.parse(frame).toOption.get.hcursor.downField("native").withFocus(change).top.get.noSpaces
+  private def continuationOf(frame: String): io.circe.Json = nativeOf(frame).hcursor.downField("prefix").downField("continuation").focus.get
+  private def withContinuation(frame: String, continuation: io.circe.Json): String =
+    altered(frame)(_.hcursor.downField("prefix").downField("continuation").withFocus(_ => continuation).top.get)
+  private def restoredFrame(fam: ClickHouseTransferArchiveFilesFamily, files: Sealed, kind: Kind, frame: String): Record =
+    ClickHouseTransferStage.restore(frame, kind, files.reservation.binding, _ => fam).row
+  /** What the controller does with the records its scratch frames restore to: validate each, cover the origins, promote. */
+  private def installRestored(engine: ClickHouseEngine, bound: Bound, fam: ClickHouseTransferArchiveFilesFamily, files: Sealed, restored: Vector[Record]): Unit = {
+    run(engine.write(v => bound.installRoot(v)))
+    val staged = new Staged(files.reservation.binding, restored)
+    restored.foreach(r => assertEquals(fam.validate(staged, r, None), None))
+    var position = Option.empty[Bytes]
+    var covering = true
+    while (covering) { position = fam.coverage(staged, position); covering = position.nonEmpty }
+    restored.filter(r => Set[Kind](Kind.Source, Kind.Revision, Kind.IngestReceipt)(r.kind))
+      .sortBy(key)(using keyOrder).sortBy(_.kind.id).foreach(promote(engine, fam, staged, _))
+  }
+
+  test("tf6 a plan from the same sealed source and a newly lent root restores the staged frames to the same records; a forged frame is refused") { timed("tf6 reopen and forged frames") {
+    ClickHouseFilesystemAdapter.withDisk { (fixture, directory) =>
+      val root = directory.reserve()
+      directory.adopt(root)
+      val engine = fixture.engine()
+      val db = native(fixture)
+      // The first borrow stages every frame and ends. Nothing of it is kept but the frames, as the table holds them.
+      val (a, b, files, frames) = Using.resource(directory.openExclusive(root)) { disk =>
+        val a = tailed(disk)
+        val b = equalLength(disk)
+        val files = new Sealed(root, db, Vector(a, b))
+        reserve(engine, files)
+        run(engine.createTables(List(ClickHouseTransferRows.FamilyTable)))
+        user(engine)
+        val lease = new Lease(disk, directory.path)
+        val fam = family(fixture, planned(fixture, files, lease), lease, db)
+        (a, b, files, stageFrames(engine, fam, files).map(s => s.record -> stored(fixture, s)))
+      }
+      Using.resource(directory.openExclusive(root)) { disk =>
+        val lease = new Lease(disk, directory.path)
+        val bound = planned(fixture, files, lease)
+        val fam = family(fixture, bound, lease, db)
+        val reads = lease.reader.reads
+        val binding = files.reservation.binding
+        val restored = frames.map((r, text) => restoredFrame(fam, files, r.kind, text))
+        assertEquals(restored.map(encode), frames.map(f => encode(f._1)))
+        assertEquals(lease.reader.reads, reads)
+        // Two cuts of the same length of tail, and an older cut of the archive that carries an append over a block boundary.
+        val (a1, a2) = (a.rows(0), a.rows(1))
+        val b1 = b.rows.head
+        val frameOf = frames.map((r, text) => key(r) -> text).toMap
+        val (frameA1, frameA2, frameB1) = (frameOf(key(a1)), frameOf(key(a2)), frameOf(key(b1)))
+        def refusedFrame(text: String): Unit = refused(Refusal.InvalidBytes)(restoredFrame(fam, files, Kind.Revision, text))
+        refusedFrame(withContinuation(frameA2, continuationOf(frameB1)))
+        refusedFrame(withContinuation(frameB1, continuationOf(frameA2)))
+        refusedFrame(withContinuation(frameA2, continuationOf(frameA1)))
+        val own = continuationOf(frameA2)
+        val words = java.util.Base64.getDecoder.decode(own.hcursor.get[String]("chaining").toOption.get)
+        words(0) = (words(0) ^ 1).toByte
+        refusedFrame(withContinuation(frameA2, own.mapObject(_.add("chaining", io.circe.Json.fromString(java.util.Base64.getEncoder.encodeToString(words))))))
+        refusedFrame(withContinuation(frameA2, own.mapObject(_.add("hashed", io.circe.Json.fromLong(own.hcursor.get[Long]("hashed").toOption.get + 64)))))
+        refusedFrame(io.circe.parser.parse(frameA2).toOption.get.mapObject(_.add("hash", io.circe.Json.fromString(hash(utf8("other")).hex))).noSpaces)
+        // A record that carries the tail of another file of the same length, or another cut's whole state, is not this cut.
+        val (pa, pb) = (a2.prefix.get, b1.prefix.get)
+        assertEquals(pa.rawState.size, pb.rawState.size)
+        assertNotEquals(pa.rawState.drop(40), pb.rawState.drop(40))
+        refused(Refusal.InvalidBytes)(ClickHouseTransferStage.prepare(a2.copy(prefix = Some(pa.copy(rawState = pa.rawState.take(40) ++ pb.rawState.drop(40)))), binding, _ => fam))
+        refused(Refusal.InvalidBytes)(ClickHouseTransferStage.prepare(a2.copy(prefix = Some(pa.copy(rawState = pb.rawState))), binding, _ => fam))
+        refusedAt(Refusal.MissingLink, Kind.Revision)(ClickHouseTransferStage.prepare(a2.copy(id = RevisionId(UUID.randomUUID(), 1)), binding, _ => fam))
+        // The two entrances do not read each other's frames, and the Store entrance reads what it always read.
+        val storeForm = ClickHouseTransferArchiveImportFrames.stage(a2).document
+        assertEquals(ClickHouseTransferArchiveImportFrames.restore(Kind.Revision, storeForm): Record, a2: Record)
+        refused(Refusal.InvalidBytes)(ClickHouseTransferArchiveImportFrames.restore(Kind.Revision, nativeOf(frameA2)))
+        refused(Refusal.InvalidBytes)(restoredFrame(fam, files, Kind.Revision, altered(frameA2)(_ => storeForm)))
+        assertEquals(lease.reader.reads, reads)
+        // What is restored installs and reads back to the sealed manifest, from the products and the directory's windows.
+        installRestored(engine, bound, fam, files, restored)
+        readback(engine, fam, files, db, bounds)
+        run(bound.verify(witness(db, files.reservation), engine, db, lease))
+      }
+    }
+  }}
+
+  /** The directory as a listing of its files and their sizes. */
+  private def listing(dir: Path): Vector[(String, Long)] =
+    Using.resource(Files.walk(dir))(_.iterator().asScala.filter(Files.isRegularFile(_)).map(p => dir.relativize(p).toString -> Files.size(p)).toVector.sorted)
+
+  test("tf6 the measured envelope stages, restores and installs through the Files frames; one object over is refused whole") { timed("tf6 envelope through frames") {
+    ClickHouseFilesystemAdapter.withDisk { (fixture, directory) =>
+      val root = directory.reserve()
+      directory.adopt(root)
+      val meter = new Meter(fixture.db.wire())
+      val engine = fixture.over(_ => meter)
+      val db = native(fixture)
+      val start = "{\"id\":\"next\",\"text\":\""
+      val end = "😀\"}\n"
+      val small = Vector.fill(5)(tiny)
+      val large = utf8(start + ("x" * (2 * bucket - base.size - small.flatten.size - utf8(start + end).size)) + end)
+      def scratchRows(): Long = fixture.db.rows(s"SELECT count() AS n FROM ${ClickHouseTransferRows.FamilyTable.name}").head.whole("n")
+      Using.resource(directory.openExclusive(root)) { disk =>
+        // The fixture of the joined envelope: seven objects, eight proofs, three cuts, eight inventory pages.
+        val a = archive(disk, Vector(Vector(base), small :+ large), hasMessage = true)
+        val empty = archive(disk, Vector(Vector.empty))
+        val files = new Sealed(root, db, Vector(a, empty))
+        Files.createDirectory(directory.path.resolve(FileLayout.Objects).resolve(Shard(a.extents.size).hex),
+          java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")))
+        reserve(engine, files)
+        run(engine.createTables(List(ClickHouseTransferRows.FamilyTable)))
+        user(engine)
+        val lease = new Lease(disk, directory.path)
+        val planning = System.nanoTime()
+        val bound = planned(fixture, files, lease)
+        val plannedMs = (System.nanoTime() - planning) / 1000000
+        val fam = family(fixture, bound, lease, db)
+        val planReads = lease.reader.reads
+        val own = files.records.filter(r => fam.kinds(r.kind))
+        val storeForm = own.map(r => ClickHouseTransferArchiveImportFrames.stage(r).document.noSpaces.length.toLong)
+        val filesForm = own.map(r => fam.stage(r).document.noSpaces.length.toLong)
+        val revisions = own.zipWithIndex.collect { case (r, i) if r.kind == Kind.Revision => i }
+        meter.reset()
+        val staging = System.nanoTime()
+        val scratch = stageFrames(engine, fam, files)
+        val stagedMs = (System.nanoTime() - staging) / 1000000
+        val frames = scratch.map(s => s.record -> stored(fixture, s))
+        println(s"tf6 stage: ${frames.size} frames, ${frames.map(_._2.length.toLong).sum} stored chars (the Store form's native documents ${storeForm.sum} chars, the Files form's ${filesForm.sum}; " +
+          s"the ${revisions.size} revision documents ${revisions.map(storeForm).sum} -> ${revisions.map(filesForm).sum}), ${meter.statements} statements, " +
+          s"${meter.inserts} inserts (${meter.stages} staged), longest statement ${meter.slowest} ms, $stagedMs ms; plan $plannedMs ms, ${lease.inventory.pages} inventory pages, " +
+          s"$planReads disk bytes, ${bound.planned.prepared.continuations.values.flatten.map(_.size).sum} B of continuation kept in the plan")
+        assertEquals(lease.reader.reads, planReads)
+        // The Store entrance reads what it always read: every record of the envelope in its Store form is itself again.
+        own.foreach { r =>
+          assertEquals(encode(ClickHouseTransferArchiveImportFrames.restore(r.kind, ClickHouseTransferArchiveImportFrames.stage(r).document)), encode(r))
+        }
+        val restored = frames.map((r, text) => restoredFrame(fam, files, r.kind, text))
+        assertEquals(restored.map(encode), own.map(encode))
+        assertEquals(lease.reader.reads, planReads)
+        meter.reset()
+        longestUnit = 0L
+        val installing = System.nanoTime()
+        installRestored(engine, bound, fam, files, restored)
+        println(s"tf6 install: ${meter.statements} statements, ${meter.inserts} inserts (${meter.stages} staged), largest control block ${meter.blockRows} rows / ${meter.blockBytes} B, " +
+          s"longest statement ${meter.slowest} ms, longest unit $longestUnit ms, ${(System.nanoTime() - installing) / 1000000} ms")
+        meter.reset()
+        val reading = System.nanoTime()
+        readback(engine, fam, files, db, bounds)
+        println(s"tf6 readback: ${meter.statements} statements, ${meter.rows} physical rows, ${meter.bytes} physical bytes, ${meter.reply} peak reply bytes, " +
+          s"longest statement ${meter.slowest} ms, ${(System.nanoTime() - reading) / 1000000} ms")
+        run(bound.verify(witness(db, files.reservation), engine, db, lease))
+      }
+      // One object over: eight objects whose proofs are nine. Refused whole at the planning, before a frame is staged, a page or a read.
+      ClickHouseFilesystemAdapter.withDirectory { over =>
+        val bound = over.reserve()
+        over.adopt(bound)
+        Using.resource(over.openExclusive(bound)) { disk =>
+          val large = utf8("{\"id\":\"base\",\"text\":\"" + ("x" * bucket) + "\"}\n")
+          val d = archive(disk, Vector(Vector.fill(MaxProofRows - 1)(tiny) :+ large))
+          val files = new Sealed(bound, db, Vector(d))
+          val lease = new Lease(disk, over.path)
+          val (rows, directoryBefore) = (scratchRows(), listing(over.path))
+          val refusing = System.nanoTime()
+          refusedAt(Refusal.Limit, Kind.FileExtent)(planned(fixture, files, lease))
+          println(s"tf6 over: ${d.extents.size} objects refused whole in ${(System.nanoTime() - refusing) / 1000000} ms, ${lease.inventory.pages} inventory pages, ${lease.reader.reads} disk bytes")
+          assertEquals((scratchRows(), listing(over.path)), (rows, directoryBefore))
+          assertEquals((lease.inventory.pages, lease.reader.reads), (0, 0L))
+        }
+      }
+    }
+  }}
 }
