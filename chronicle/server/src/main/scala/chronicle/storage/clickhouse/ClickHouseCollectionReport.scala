@@ -70,7 +70,7 @@ private[chronicle] final class ClickHouseCollectionReport(engine: ClickHouseEngi
     * missing name, an unknown number or another database is no occupancy. `observed` is the server's clock at the
     * catalog read. Each batch is one statement anchored in the unit's snapshot (`collection_layout`, one key). */
   private def occupancy(view: ReadView, names: List[String], target: Option[TargetId]): (Vector[Occupancy], Long) = {
-    val batches = names.grouped(ReadLimits.MaxKeys).toList.map { group =>
+    val batches = names.grouped(ReadLimits.MaxKeys).toList.flatMap { group =>
       val tables = "FROM system.tables WHERE database = currentDatabase() AND has(splitByChar(',', {targets:String}), name)"
       val query = ClickHouseCollectionInventory.anchored(
         "SELECT currentDatabase() AS db_name, currentUser() AS principal, " +
@@ -78,25 +78,28 @@ private[chronicle] final class ClickHouseCollectionReport(engine: ClickHouseEngi
           s"(SELECT groupArray(concat(name, ':', toString(ifNull(toInt64(total_rows), toInt64(-1))), ':', toString(ifNull(toInt64(total_bytes), toInt64(-1))))) $tables) AS tables, " +
           "toInt64(toUnixTimestamp64Milli(now64(3))) AS observed " +
           "FROM collection_layout WHERE key = {layout_key:String}", List("targets" -> Parameter.Text(group.mkString(","))))
-      val found = view.select(query) { row =>
+      val answer = view.select(query) { row =>
         (row.text("db_name"), row.text("principal"), row.texts("identity"), row.texts("tables"), row.whole("observed"))
       } match {
         case Vector((database, user, Vector(uuid), entries, observed)) if database == settings.endpoint.database &&
-            user == settings.endpoint.user && target.forall(_.instance.toString == uuid) => entries -> observed
+            user == settings.endpoint.user && target.forall(_.instance.toString == uuid) => Some(entries -> observed)
+        // Before the census only the size of `control` is wanted: a store without its layout row is the census's to judge.
+        case Vector() if target.isEmpty => None
         case _ => throw Refused(Reason.Occupancy)
       }
-      val (entries, observed) = found
-      val rows = entries.map { entry =>
-        entry.split(":", -1) match {
-          case Array(name, counted, sized) => (counted.toLongOption, sized.toLongOption) match {
-            case (Some(r), Some(b)) if r >= 0L && b >= 0L && group.contains(name) => Occupancy(name, GrossRows(r), GrossBytes(b))
+      answer.map { (entries, observed) =>
+        val rows = entries.map { entry =>
+          entry.split(":", -1) match {
+            case Array(name, counted, sized) => (counted.toLongOption, sized.toLongOption) match {
+              case (Some(r), Some(b)) if r >= 0L && b >= 0L && group.contains(name) => Occupancy(name, GrossRows(r), GrossBytes(b))
+              case _ => throw Refused(Reason.Occupancy)
+            }
             case _ => throw Refused(Reason.Occupancy)
           }
-          case _ => throw Refused(Reason.Occupancy)
         }
+        if (rows.map(_.table).sorted != group.sorted) throw Refused(Reason.Occupancy)
+        rows -> observed
       }
-      if (rows.map(_.table).sorted != group.sorted) throw Refused(Reason.Occupancy)
-      rows -> observed
     }
     batches.flatMap(_._1).toVector -> batches.map(_._2).maxOption.getOrElse(0L)
   }
