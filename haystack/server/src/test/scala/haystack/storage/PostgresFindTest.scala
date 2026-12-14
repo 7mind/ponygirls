@@ -7,6 +7,7 @@ import haystack.retrieval.HaystackRetrieval
 import haystack.storage.postgres.{Migrations, PostgresFind, PostgresItemRepository, Sql}
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, Driver, DriverManager}
+import java.time.Instant
 import java.util.Properties
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
@@ -144,10 +145,14 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
   // Blackbox-GoodCommunication below the port: the statements of a read by meaning through the storage as `Main`
   // opens it, and those of the same read over the shared index's adaptive scan at bound 0, which with published chunks
   // in scope is above its bound and takes the approximate path: the four settings of the scan, then one page that holds
-  // the count and the walk over the vector index, which is built for the control by the library's own statement. Before
-  // that build the control refuses, the index being absent: the page does reach the approximate leg. The second
-  // sending is the control: it shows that the kinds told apart here are those of the approximate path as the library
-  // sends it, so that the first sending is compared with one it must differ from. Nothing of what the second read returned is asserted. Each read is one page of the index:
+  // the count and the walk over the vector index, which is built for the control by the library's own statement. The
+  // statements of the adaptive page are the same whichever arm PostgreSQL then takes, so the statements alone do not
+  // show that a control reached the approximate leg; its refusal does. There are four controls, one for each read of
+  // the storage: the find by meaning, the hybrid find, the retrieve by meaning and the hybrid retrieve. Each is
+  // asked on its own before the index is built, and each must refuse, the index being absent: a control that
+  // answered there took the exact arm. After the build each must succeed. The second sending is the control: it
+  // shows that the kinds told apart here are those of the approximate path as the library sends it, so that the first
+  // sending is compared with one it must differ from. Nothing of what the second read returned is asserted. Each read is one page of the index:
   // the bounds are production's, and five records are fewer than a page.
   // The two sendings are also compared in what they send through the index's chunks, which is every statement that
   // names their table (the index's rule gate names it in each statement of the index, the reads after a page
@@ -163,6 +168,7 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
     }
     val finds = Vector("mode:semantic deploy", "deploy").map(input(_, bounds = FindBounds.Production))
     val modes = Vector(RetrievalMode.Semantic, RetrievalMode.Hybrid)
+    val reads = Vector("find by meaning", "hybrid find", "retrieve by meaning", "hybrid retrieve")
     val five = Vector("one", "two", "three", "four", "five").map("p:" + _)
     val walked = Vector("setting", "setting", "setting", "setting", "count+index")
     run(recorded.flatMap(recorder => postgresWithConfig.map(recorder -> _)).use { case (recorder, (config, store)) =>
@@ -171,12 +177,23 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
       val adaptive = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(0))
       /** Those of `statements` that name the table of the index's chunks. */
       def chunks(statements: Vector[String]): Vector[String] = statements.filter(_.contains("pony_retrieval_chunks"))
+      /** The control of each read of the storage, in the order of `reads`: the same ask, the same unit of work and, for a
+        * retrieve, the visibility read of each hit of the storage's page, before the index is built and after it. */
+      def controls(retrieved: Vector[RetrievalPage], now: Instant): Vector[IO[Vector[String]]] =
+        finds.map(asked => sent(atOneState(store)(c => PostgresFind.find(c, asked, Some(adaptive.reads(c)), Some(indexing)))).map(_._2)) ++
+          modes.zip(retrieved).map { case (mode, page) =>
+            val query = RetrievalQuery(Principals.one("authenticated"), "deploy", mode, Vector.empty, false, 0, 10, EpochSeconds.fromInstant(now))
+            sent(store.sql { c => val view = adaptive.reads(c); (view.search(query, Some(Rollback)), page.hits.map(view.visible(query, _))) }).map(_._2)
+          }
+      def refusal(result: Either[Throwable, ?]): Option[(String, Throwable)] = result.left.toOption.collect { case error: RetrievalError => (error.code, error.getCause) }
       for {
         storage <- loaded(store, tagged)
         retrieval = new HaystackRetrieval(policy, profile, storage.index, storage.background, Some(asking), 4)
         found <- finds.traverse(asked => sent(storage.items.find(asked)))
         retrieved <- modes.traverse(mode => sent(retrieval.search("deploy", mode, None, false, 0, 10)))
-        absent <- atOneState(store)(c => Try(PostgresFind.find(c, finds.head, Some(adaptive.reads(c)), Some(indexing))))
+        now <- IO.realTimeInstant
+        // Each control is run to its own end: one that answers, or fails otherwise, does not hide the others.
+        absent <- controls(retrieved.map(_._1), now).traverse(_.attempt)
         _ <- IO.blocking {
           // `CREATE INDEX CONCURRENTLY` needs an autocommit connection; it keeps the fixture's own connection bounds.
           val limits = config.limits
@@ -188,22 +205,21 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
           properties.setProperty("options", s"-c statement_timeout=${limits.statementTimeout.toMillis} -c lock_timeout=${limits.lockTimeout.toMillis}")
           Using.resource(DriverManager.getConnection(config.jdbcUrl, properties))(c => Using.resource(c.createStatement())(_.execute(ManifestAnnIndex.buildSql(space.dimensions))))
         }
-        foundOverTheIndex <- finds.traverse(asked => sent(atOneState(store)(c => PostgresFind.find(c, asked, Some(adaptive.reads(c)), Some(indexing)))))
-        now <- IO.realTimeInstant
-        retrievedOverTheIndex <- modes.zip(retrieved).traverse { case (mode, (page, _)) =>
-          val query = RetrievalQuery(Principals.one("authenticated"), "deploy", mode, Vector.empty, false, 0, 10, EpochSeconds.fromInstant(now))
-          sent(store.sql { c => val view = adaptive.reads(c); (view.search(query, Some(Rollback)), page.hits.map(view.visible(query, _))) })
-        }
+        overTheIndex <- controls(retrieved.map(_._1), now).traverse(_.attempt)
       } yield {
-        assertEquals(absent.failed.toOption.collect { case error: RetrievalError => (error.code, error.getCause) }, Some(("config", ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent))), "the control reaches the approximate leg: without the vector index it refuses")
+        for ((read, result) <- reads.zip(absent))
+          assertEquals(refusal(result), Some(("config", ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent))), s"the $read's control reaches the approximate leg: without the vector index it refuses")
         assertEquals(found.map((page, _) => scored(page)), Vector(five.zipWithIndex.map((key, index) => key -> sum(index + 1)), five.zipWithIndex.map((key, index) => key -> sum(1, index + 1))))
         assertEquals(retrieved.map((page, _) => page.total), Vector(5L, 5L))
         // Semantic: nearest first. Hybrid: the five titles hold the word alike, so the order of the five is the index's own.
         assertEquals(retrieved(0)._1.hits.map(_.id), five.toList)
         assertEquals(retrieved(1)._1.hits.map(_.id).sorted, five.sorted.toList)
-        val overTheIndex = foundOverTheIndex.map(_._2) ++ retrievedOverTheIndex.map(_._2)
-        for (statements <- overTheIndex) assertEquals(approximate(statements), walked, "the control: the adaptive scan above its bound")
-        for ((statements, control) <- (found.map(_._2) ++ retrieved.map(_._2)).zip(overTheIndex)) {
+        val controlled = reads.zip(overTheIndex).map {
+          case (_, Right(statements)) => statements
+          case (read, Left(failure)) => fail(s"the $read's control fails over the vector index", failure)
+        }
+        for (statements <- controlled) assertEquals(approximate(statements), walked, "the control: the adaptive scan above its bound")
+        for ((statements, control) <- (found.map(_._2) ++ retrieved.map(_._2)).zip(controlled)) {
           assertEquals(approximate(statements), Vector.empty, "the statements of the index's approximate path")
           val beside = chunks(control).filter(sql => approximate(Vector(sql)).isEmpty)
           val (shared, own) = chunks(statements).partition(beside.contains)
