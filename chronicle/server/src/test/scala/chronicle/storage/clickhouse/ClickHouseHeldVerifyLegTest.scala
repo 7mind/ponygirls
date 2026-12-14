@@ -67,36 +67,80 @@ private object ClickHouseHeldVerifyLegTest {
   }
 }
 
-/** The one answer this store gives that the common contract does not: the held-omission case of the contract
-  * ("a held proof omission is reported until its authority moves") is pinned here with the same plants and sequence. */
+/** What this store answers beside the common contract, and the one finding its verifier raises from two walks. */
 final class ClickHouseHeldVerifyLegNativeTest extends munit.FunSuite {
   import HeldSearchVerify.{Address, Finding}
-  import HeldSearchVerify.Result.{CheckpointMoved, HeldOmission}
+  import HeldSearchVerify.Result.{HeldOmission, Legacy, Missing}
   import PiecesPreparationContract.{Marker, Owner, claim, request, rows}
   override val munitTimeout = ClickHouseAdapter.LegBound
 
   private val config = PiecesCarryFixture.config
   private val next = config.copy(embedding = config.embedding.copy(revision = "held-verify-other-space"))
+  private val components = List(3d, 4d, 0d)
 
-  test("a held proof omission is reported until its authority moves, at an address without a count") {
+  private def run(backend: ClickHouseHeldVerifyLegFixture, a: SessionArchive): (Boolean, List[Finding]) = {
+    val found = scala.collection.mutable.ListBuffer.empty[Finding]
+    val clean = ClickHouseHeldVerifyLegFixture.invocation(backend.verifyLane(a), cats.effect.IO.unit, f => { found += f; () }).unsafeRunSync()
+    (clean, found.toList)
+  }
+
+  // This store's inventory answers a damaged posting as a bad subject: the preparation writes no proof, only the fill walk records
+  // the omission, and a bad subject's omission is exact by its reason alone, so the other stores' transient CheckpointMoved
+  // (policy changed, walk not yet run again) does not occur here.
+  test("a held proof omission is missing until the earlier-space fill walk records it, and stays reported when the owner's consent changes") {
     val backend = new ClickHouseHeldVerifyLegFixture
-    def run(a: SessionArchive): (Boolean, List[Finding]) = {
-      val found = scala.collection.mutable.ListBuffer.empty[Finding]
-      val clean = ClickHouseHeldVerifyLegFixture.invocation(backend.verifyLane(a), cats.effect.IO.unit, f => { found += f; () })
-        .unsafeRunSync()
-      (clean, found.toList)
-    }
     backend.use(config, SpaceForm.Piece) { f =>
       val id = f.archive.ingest(Owner, request(3, None, 0)).sessionId; val c = claim(f, config)
-      assert(f.withoutPreparation(f.archive.publishProblems(c, rows(c, 2, List(3d, 4d, 0d)))))
+      assert(f.withoutPreparation(f.archive.publishProblems(c, rows(c, 2, components))))
       val piece = f.legacy(id, Marker).head._2
       val generation = f.archive.session(Owner, id).view.generationId.get
       val a = f.startTransitionProfile(next)._1; backend.dropPosting(a, piece)
-      assertEquals(HeldSearchVerifyContract.prepare(backend.switchLane(a), id, 8), HeldRestorePreparation.Outcome.Omitted(id, generation, HeldPiecesProof.Reason.Posting))
-      // This store's inventory finds the damaged posting while it reads the pieces, so the subject is bad and no count is bound.
-      assertEquals(run(a), (false, List(Finding(Address.Publication(id.toString, None, None), HeldOmission(HeldPiecesProof.Reason.Posting)))))
+      val reason = HeldPiecesProof.Reason.Posting
+      val where = Address.Publication(id.toString, None, None)
+      val held = (false, List(Finding(where, HeldOmission(reason))))
+      val h = backend.handle(a)
+      def walked(): List[(UUID, HeldFillWalk.Result)] = {
+        val walk = new ClickHouseHeldFillWalk(h.native, h.catalog, ClickHouseHeldReading.observe(h.native, h.catalog))
+        val seen = scala.collection.mutable.ListBuffer.empty[(UUID, HeldFillWalk.Result)]
+        HeldFillWalk.run(walk, 128, 40, 0)((key, result) => { seen += key -> result; () }).unsafeRunSync()
+        seen.toList
+      }
+      // (i) the preparation omits, (ii) nothing is recorded yet
+      assertEquals(HeldSearchVerifyContract.prepare(backend.switchLane(a), id, 8), HeldRestorePreparation.Outcome.Omitted(id, generation, reason))
+      assertEquals(run(backend, a), (false, List(Finding(where, Missing))))
+      // (iii) the walk records the omission, (iv) the verifier reports it
+      assertEquals(walked(), List(id -> HeldFillWalk.Result.HeldOmission(reason)))
+      assertEquals(run(backend, a), held)
+      // (v) the owner's consent changes: the same finding; (vi) after the walk runs again: still that finding
       f.indexing(false)
-      assertEquals(run(a), (false, List(Finding(Address.Publication(id.toString, None, None), CheckpointMoved))))
+      assertEquals(run(backend, a), held)
+      assertEquals(walked().map(_._1), List(id))
+      assertEquals(run(backend, a), held)
+    }
+  }
+
+  // The source walk and the inverse walk raise one damaged posting identically, and that is one finding; the findings of two
+  // publications differ in address and are both reported.
+  test("a damaged posting is reported once for each installed publication that has one") {
+    val backend = new ClickHouseHeldVerifyLegFixture
+    backend.use(config, SpaceForm.Piece) { f =>
+      val published = List(3, 4).map { count =>
+        val id = f.archive.ingest(Owner, request(count, None, 0)).sessionId; val c = claim(f, config)
+        assert(f.withoutPreparation(f.archive.publishProblems(c, rows(c, 2, components))))
+        id -> f.legacy(id, Marker).head._2
+      }
+      val a = f.startTransitionProfile(next)._1; val lane = backend.switchLane(a)
+      published.foreach { (id, _) =>
+        HeldSearchVerifyContract.prepare(lane, id, 8) match {
+          case p: HeldRestorePreparation.Outcome.Prepared => new HeldRestoreSwitch(lane).install(p)
+          case other => fail(s"preparation refused: ${other.getClass.getSimpleName}")
+        }
+      }
+      published.foreach((_, piece) => backend.dropPosting(a, piece))
+      val (clean, found) = run(backend, a)
+      assert(!clean)
+      assertEquals(found.sortBy(_.address.toString),
+        published.map((id, _) => Finding(Address.Publication(id.toString, None, None), Legacy(HeldPiecesProof.Reason.Posting))).sortBy(_.address.toString))
     }
   }
 }
