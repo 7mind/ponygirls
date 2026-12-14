@@ -1,5 +1,6 @@
 package chronicle.storage.mongodb
 
+import chronicle.storage.files.{ByteFailure, ObjectId, RootBinding}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import java.time.Instant
@@ -69,6 +70,8 @@ private[mongodb] object MongoTransferArchiveImportRows {
       "path" -> Doc.text(r.path), "prefix" -> ref(r.prefix))
     case r: Record.File => Doc("file" -> file(r.id), "length" -> ref(r.length))
     case r: Record.FileBlock => Doc("file" -> file(r.file), "offset" -> Doc.long(r.offset), "bytes" -> Doc.bytes(r.bytes.toArray))
+    case r: Record.FileExtent => Doc("file" -> file(r.file), "offset" -> Doc.long(r.offset), "object" -> Doc.bytes(r.objectId.bytes),
+      "objectOffset" -> Doc.long(r.objectOffset), "length" -> Doc.long(r.length), "sha" -> hash(r.sha256), "root" -> Doc.bytes(r.root.encode))
     case r: Record.IngestReceipt => Doc("owner" -> Doc.text(r.owner), "sourceKey" -> Doc.text(r.sourceKey), "request" -> uuid(r.request),
       "digest" -> Doc.text(r.digest), "result" -> datum(r.result))
     case r: Record.TerminalUpload => Doc("upload" -> uuid(r.upload), "owner" -> Doc.text(r.owner), "sourceKey" -> Doc.text(r.sourceKey),
@@ -94,6 +97,8 @@ private[mongodb] object MongoTransferArchiveImportRows {
         in.text("path"), ref(in.nested("prefix")))
       case Kind.File => Record.File(file(in.nested("file")), ref(in.nested("length")))
       case Kind.FileBlock => Record.FileBlock(file(in.nested("file")), in.long("offset"), in.bytes("bytes").toVector)
+      case Kind.FileExtent => Record.FileExtent(file(in.nested("file")), in.long("offset"), ObjectId.fromBytes(in.bytes("object")), in.long("objectOffset"),
+        in.long("length"), hash(in, "sha"), RootBinding.decode(in.bytes("root")))
       case Kind.IngestReceipt => Record.IngestReceipt(in.text("owner"), in.text("sourceKey"), uuid(in, "request"), in.text("digest"), datum(in.nested("result"), kind))
       case Kind.TerminalUpload => Record.TerminalUpload(uuid(in, "upload"), in.text("owner"), in.text("sourceKey"), uuid(in, "request"), in.int("attempt"),
         uuid(in, "source"), uuid(in, "epoch"), in.flag("append"), datum(in.nested("declaration"), kind), in.text("digest"), base(in.nested("base")), prefix(in.nested("end")),
@@ -102,6 +107,6 @@ private[mongodb] object MongoTransferArchiveImportRows {
         in.textOption("failure"), Instant.parse(in.text("expires")), Instant.parse(in.text("ended")))
       case Kind.UploadPart => Record.UploadPart(uuid(in, "upload"), in.int("position"), in.text("digest"), in.int("messages"), in.long("raw"), in.int("records"))
       case _ => bad(kind)
-    } catch { case _: MongoFailure | _: IllegalArgumentException | _: java.time.DateTimeException => bad(kind) }
+    } catch { case _: MongoFailure | _: IllegalArgumentException | _: java.time.DateTimeException | _: ByteFailure => bad(kind) }
   }
 }

@@ -35,7 +35,8 @@ private[mongodb] object MongoTransferArchiveCensus {
     def key: Key = revisionKey(Kind.Revision, id)
   }
   final class Prepared private[MongoTransferArchiveCensus] (val snapshot: Digest, val limits: Limits, val revisions: Vector[RevisionSlot],
-    val origins: Vector[OriginSlot], val files: Vector[FileSlot], val recordRanges: Vector[RawRange], val blocks: Vector[BlockSlot], val examined: Work) {
+    val origins: Vector[OriginSlot], val files: Vector[FileSlot], val recordRanges: Vector[RawRange], val blocks: Vector[BlockSlot], val examined: Work,
+    val placement: Option[MongoTransferArchiveFiles.Placement] = None) {
     val revisionsWithFiles: Vector[RevisionSlot] = revisions.filter(_.fileCount != 0)
   }
   /** Archive-query results (not server keys examined or runtime/control reads), and separate value work. */
@@ -51,7 +52,7 @@ private[mongodb] object MongoTransferArchiveCensus {
 
   /** A builder is private to one preparation. The control checks the actual native witness and catalogue before
     * entering each short unit. On failure discard the builder; it never exposes a partially prepared plan. */
-  final class Builder(at: ExportWitness.Target, limits: Limits = production) {
+  final class Builder(at: ExportWitness.Target, limits: Limits = production, placement: Option[MongoTransferArchiveFiles.Placement] = None) {
     private final class Active(val id: RevisionId, val origin: ArchiveOrigin, val extent: RevisionExtent, val files: Int, var end: Frontier) {
       var file = 0
     }
@@ -81,7 +82,7 @@ private[mongodb] object MongoTransferArchiveCensus {
       work = work.copy(planBytes = work.planBytes + bytes)
     }
     private def metered[A](key: Key)(body: Meter => A): A = {
-      val meter = new Meter(key, limits)
+      val meter = new Meter(key, limits, placement)
       val result = checked(meter, Refusal.InvalidRecord)(body(meter))
       work = work.include(meter)
       result
@@ -95,7 +96,7 @@ private[mongodb] object MongoTransferArchiveCensus {
     /** Advances by one charge: one source, a revision's metadata, a bounded message batch or a bounded raw window.
       * True means the census still has a step to run. No unit lasts across a call. */
     def step(unit: ReadUnit, observed: ExportWitness.Target): Boolean = {
-      guard(unit, observed, at.snapshot)
+      guard(unit, observed, at.snapshot, placement)
       if (unusable) throw TransferFailure(Refusal.TargetChanged)
       try {
         work = work.copy(steps = work.steps + 1)
@@ -307,6 +308,8 @@ private[mongodb] object MongoTransferArchiveCensus {
         val fields = if (collection == Ingests.collection) ContentRows.only("source", "attempt") else ContentRows.keyAlone
         collection.in(unit).all(minimum.sorted(ContentRows.ascending).projected(fields).limited(count))
       }
+      // Native bytes beside a directory-placed archive are not its own: the archive's bytes are extents only.
+      if (collection == RawStrides.collection && placement.nonEmpty && rows.nonEmpty) refuse(Key(Kind.FileExtent, Vector.empty), Refusal.Placement)
       if (rows.isEmpty) {
         phase += 1
         reverseAfter = None
@@ -364,7 +367,7 @@ private[mongodb] object MongoTransferArchiveCensus {
       if (phase != 6 || unusable) throw TransferFailure(Refusal.NotReady)
       def ordered[A](rows: Iterable[A])(at: A => Key): Vector[A] = rows.iterator.toVector.sortBy(at)(using keyOrder)
       new Prepared(at.snapshot, limits, revisionIds.toVector, ordered(originSlots.values)(_.key),
-        ordered(fileSlots.values)(_.key), ordered(ranges)(_.key), ordered(blocks)(_.key), work)
+        ordered(fileSlots.values)(_.key), ordered(ranges)(_.key), ordered(blocks)(_.key), work, placement)
     }
   }
 }

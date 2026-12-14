@@ -20,7 +20,9 @@ private[mongodb] object MongoTransferArchiveNative {
   }
   val production: Limits = Limits(8 * BlockBytes, 4 * BlockBytes, 32L * BlockBytes, 4096, 128L * BlockBytes)
 
-  final class Meter(val focus: Key, val limits: Limits) {
+  /** `files` is the Files branch's held placement: raw windows then come from the committed extents of the target,
+    * read through the borrowed root, never from the native strides. */
+  final class Meter(val focus: Key, val limits: Limits, val files: Option[MongoTransferArchiveFiles.Placement] = None) {
     var rows = 0
     var nativeBytes = 0L
     var logicalBytes = 0L
@@ -49,7 +51,18 @@ private[mongodb] object MongoTransferArchiveNative {
   def guard(unit: ReadUnit, at: ExportWitness.Target, bound: Digest): Unit = {
     if (at.snapshot != bound || at.head.target != at.reservation.target || at.head.target.backend != Backend.MongoDB || unit.head != at.head.generation)
       throw TransferFailure(Refusal.TargetChanged)
-    if (at.header.placement != Placement.Store) throw TransferFailure(Refusal.Placement)
+  }
+  /** A reader of file bytes: the witness's placement is the reader's own, a Files witness is read only through the
+    * held root, and that root is still held. */
+  def guard(unit: ReadUnit, at: ExportWitness.Target, bound: Digest, files: Option[MongoTransferArchiveFiles.Placement]): Unit = {
+    guard(unit, at, bound)
+    (at.header.placement, files) match {
+      case (Placement.Store, None) => ()
+      case (Placement.Files(root), Some(held)) =>
+        if (held.root != root) throw MongoTransferArchiveFiles.refusal(Refusal.RootAuthority)
+        held.live()
+      case _ => throw TransferFailure(Refusal.Placement)
+    }
   }
 
   def checked[A](meter: Meter, code: Refusal)(work: => A): A = try work catch {
@@ -242,15 +255,19 @@ private[mongodb] object MongoTransferArchiveNative {
       meter.require(from >= 0 && from <= end && length >= 0 && length <= end - from, Refusal.InvalidBytes)
       meter.require(length <= meter.limits.valueBytes && length <= meter.limits.unitBytes - meter.logicalBytes - meter.productBytes, Refusal.Limit)
       meter.logicalBytes += length
-      val out = new Array[Byte](length)
-      var position = 0
-      val remaining = meter.limits.unitRows - meter.rows
-      MongoFileBytes.archive.readLimited(unit, MongoFileBytes.raw(epoch, file), from, from + length, remaining + 1)(meter.read) { (block, start, size) =>
-        System.arraycopy(block, start, out, position, size)
-        position += size
+      meter.files match {
+        case Some(held) => held.window(unit, epoch, file, end, from, length)
+        case None =>
+          val out = new Array[Byte](length)
+          var position = 0
+          val remaining = meter.limits.unitRows - meter.rows
+          MongoFileBytes.archive.readLimited(unit, MongoFileBytes.raw(epoch, file), from, from + length, remaining + 1)(meter.read) { (block, start, size) =>
+            System.arraycopy(block, start, out, position, size)
+            position += size
+          }
+          meter.require(position == length, Refusal.InvalidBytes)
+          out
       }
-      meter.require(position == length, Refusal.InvalidBytes)
-      out
     }
 
   def initRaw: Bytes = ResumableSha256().state.toVector

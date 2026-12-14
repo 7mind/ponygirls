@@ -20,7 +20,7 @@ private[mongodb] final class MongoTransferArchiveContent(val prepared: MongoTran
   private val blockFiles = prepared.files.filter(_.length != 0)
   private val byValue = prepared.blocks.iterator.map(slot => (slot.parent -> slot.field) -> slot).toMap
 
-  private def check(unit: ReadUnit, at: ExportWitness.Target): Unit = guard(unit, at, prepared.snapshot)
+  private def check(unit: ReadUnit, at: ExportWitness.Target): Unit = guard(unit, at, prepared.snapshot, prepared.placement)
   private def rev(unit: ReadUnit, slot: RevisionSlot, meter: Meter): StoredRevision = {
     val native = revision(unit, slot.id, meter)
     meter.require(native.files.size == slot.fileCount, Refusal.TargetChanged)
@@ -60,7 +60,7 @@ private[mongodb] final class MongoTransferArchiveContent(val prepared: MongoTran
     private var counted = Work()
     def result: Work = counted
     def spend[A](focus: Key)(body: Meter => A): A = {
-      val meter = new Meter(focus, limits)
+      val meter = new Meter(focus, limits, prepared.placement)
       val result = checked(meter, Refusal.InvalidRecord)(body(meter))
       counted = counted.include(meter).copy(steps = counted.steps + 1)
       result
@@ -258,7 +258,7 @@ private[mongodb] final class MongoTransferArchiveContent(val prepared: MongoTran
   }
   def valueBlock(unit: ReadUnit, at: ExportWitness.Target, parent: Key, field: ValueField, offset: Long): Record.ValueBlock = {
     check(unit, at)
-    val meter = new Meter(parent, limits)
+    val meter = new Meter(parent, limits, prepared.placement)
     val slot = byValue.getOrElse(parent -> field, meter.fail(Refusal.MissingLink))
     valueBlockAt(unit, slot, offset, meter)
   }
