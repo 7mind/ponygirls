@@ -189,7 +189,7 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
       scorebook.ordinal(ManifestArchiveRules.flatScore), cursor, cursorScore.map(scorebook.ordinal), replyBytes)
     // Refuse an oversized encoded request before issuing publication proof reads for it.
     admitRequest(selection)
-    ManifestPublicationAuthority.identities(facts).foreach((source, version, pin) => hydration.confirm(idOf(source), version, pin))
+    hydration.confirm(ManifestPublicationAuthority.identities(facts).map((source, version, pin) => (idOf(source), version, pin)))
     val found = select(selection) { row =>
       if (row.whole("admitted") == 0L) budget()
       val key = Option.when(row.whole("later") == 1L) {

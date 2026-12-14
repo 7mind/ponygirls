@@ -182,13 +182,18 @@ private[clickhouse] object ClickHouseManifestPayload {
   final case class RevisionKey(source: UUID, revision: Int) {
     def key: String = RevRow.key(source, revision)
   }
-  def revisions(work: Work, keys: Vector[RevisionKey]): Map[String, String] = {
+  def revisionRows(work: Work, keys: Vector[RevisionKey]): Map[String, Revision] = {
     val names = keys.map(_.key).distinct
     val q = SnapshotQuery("SELECT key, JSONExtractString(body,'binding') AS binding, n2 AS cost, length(body) AS bytes " +
       "FROM revisions WHERE has(JSONExtract({keys:String},'Array(String)'), key)",
       List(SnapshotTable.under("revisions", Rev.name, names.toList)), List("keys" -> packed(names.map(Json.fromString))))
-    complete(work.read(q) { r => requireProof(r.whole("cost") > 0L); r.text("key") -> r.text("binding") }, names.toSet)
+    complete(work.read(q) { r =>
+      val cost = r.whole("cost")
+      requireProof(cost > 0L)
+      r.text("key") -> Revision(r.text("binding"), cost, r.whole("bytes"))
+    }, names.toSet)
   }
+  def revisions(work: Work, keys: Vector[RevisionKey]): Map[String, String] = revisionRows(work, keys).view.mapValues(_.binding).toMap
 
   def slots(view: ReadView, work: Work, source: StoredSource, gen: StoredGeneration, refs: Vector[ManifestSearch.Ref]): Map[Int, Slot] = {
     val asked = refs.map(_.slot).toSet
@@ -244,5 +249,89 @@ private[clickhouse] object ClickHouseManifestPayload {
       requireProof(cost > 0L)
       at -> Slot(batches(at), at, cost, r.whole("bytes"))
     }, asked)
+  }
+
+  /** The slots asked of one publication: its source and generation, and a reference for each slot. */
+  final case class Wanted(source: StoredSource, gen: StoredGeneration, refs: Vector[ManifestSearch.Ref])
+  private final case class Request(at: Int, group: Int, wanted: Wanted, ref: ManifestSearch.Ref) {
+    def gen: StoredGeneration = wanted.gen
+    def slot: Int = ref.slot
+  }
+
+  /** `slots` over several publications: the same three statements (the segments of the versions, the batches, the
+    * staged postings), whatever the number of publications, so that what a restored Archive request meters to prove
+    * the locators of its contributors does not grow with the publications that it names. The requests, a slot of a
+    * publication each, are at most `SnapshotTable.MaxPrefixes`; the caller splits more. Every key predicate is the
+    * total one of `slots`: a segment under one of the lineages' prefixes, a batch under one of the origins', a
+    * posting by the whole of its key (namespace, source, stage, ordinal) and by a stage that a batch of the
+    * statement names. */
+  def slotsAcross(view: ReadView, work: Work, asked: Vector[Wanted]): Vector[Map[Int, Slot]] = {
+    val requests = asked.zipWithIndex.flatMap((w, group) => w.refs.map(ref => (group, w, ref))).zipWithIndex
+      .map { case ((group, w, ref), at) => Request(at, group, w, ref) }
+    requireProof(requests.nonEmpty && requests.size <= SnapshotTable.MaxPrefixes)
+    requireProof(asked.forall(w => w.refs.map(_.slot).distinct.size == w.refs.size) && asked.map(_.gen.source).distinct.size == asked.size)
+    val covered = Covers.replace("{slot:Int64}", "request.slot")
+    val byAt = requests.map(r => r.at -> r).toMap
+    val versioned = requests.filter(_.gen.version.isDefined)
+    val origins: Map[Int, UUID] = requests.filter(_.gen.version.isEmpty).map(r => r.at -> r.gen.id).toMap ++ (if (versioned.isEmpty) Map.empty[Int, UUID] else {
+      val prefix = (r: Request) => LSeg.prefix(r.gen.lineage, Lane.sql)
+      val q = SnapshotQuery("SELECT request.idx AS wanted, key,s1,n1,n2,a1 FROM segments CROSS JOIN " +
+        "(SELECT pair.1 AS idx, pair.2 AS prefix, pair.3 AS version, pair.4 AS slot FROM " +
+        "(SELECT arrayJoin(JSONExtract({choices:String},'Array(Tuple(UInt32,String,Int64,Int64))')) AS pair)) request " +
+        s"WHERE startsWith(key,request.prefix) AND n1 <= request.version AND n2 > request.version AND $covered LIMIT 2 BY wanted",
+        List(SnapshotTable.under("segments", LSeg.name, versioned.map(prefix).distinct.toList)),
+        List("choices" -> packed(versioned.map(r => Json.arr(Json.fromInt(r.at), Json.fromString(prefix(r)),
+          Json.fromLong(r.gen.version.getOrElse(mismatch()).toLong), Json.fromInt(r.slot))))))
+      complete(work.read(q) { r =>
+        val at = r.whole("wanted").toInt
+        val gen = byAt.getOrElse(at, mismatch()).gen
+        val segment = decode(LSegRow.value(Row(LSeg.name, r.text("key"), "", Columns.empty.copy(s1 = r.text("s1"), n1 = r.whole("n1"), n2 = r.whole("n2"), a1 = r.texts("a1")))))
+        requireProof(segment.lineage == gen.lineage && segment.kind == Lane && segment.lo._1 == 0 &&
+          (segment.hi == Points.Open || segment.hi._1 == 0) && (!gen.version.contains(0) || segment.origin == gen.id))
+        at -> segment.origin
+      }, versioned.map(_.at).toSet)
+    })
+    requests.filter(r => origins(r.at) != r.gen.id).groupBy(r => (r.group, origins(r.at))).foreach { case ((_, from), carried) =>
+      val gen = carried.head.gen
+      val ancestor = evidence(CohortRetirement.generation(view, gen.source, from)).getOrElse(mismatch())
+      requireProof(ancestor.id == from && ancestor.source == gen.source && ancestor.published && ancestor.lineage == gen.lineage &&
+        ancestor.profile == gen.profile && !ancestor.retired && ancestor.revision <= gen.revision && carried.map(_.slot).max < ancestor.pieces &&
+        ancestor.version.exists(v => v >= 0 && gen.version.exists(_ > v)))
+      lineage(view, ancestor)
+    }
+    val prefixes = requests.map(r => r.at -> BatchRow.of(r.gen.lineage, Lane, origins(r.at))).toMap
+    val q = SnapshotQuery("SELECT request.idx AS wanted, key,body,s1,s2,a1,a2 FROM batches CROSS JOIN " +
+      "(SELECT pair.1 AS idx, pair.2 AS slot, pair.3 AS prefix FROM (SELECT arrayJoin(JSONExtract({choices:String},'Array(Tuple(UInt32,Int64,String))')) AS pair)) request " +
+      s"WHERE startsWith(key,request.prefix) AND $covered LIMIT 2 BY wanted",
+      List(SnapshotTable.under("batches", Batch.name, prefixes.valuesIterator.toList.distinct)),
+      List("choices" -> packed(requests.map(r => Json.arr(Json.fromInt(r.at), Json.fromInt(r.slot), Json.fromString(prefixes(r.at)))))))
+    val batches = complete(work.read(q) { r =>
+      val at = r.whole("wanted").toInt
+      val gen = byAt.getOrElse(at, mismatch()).gen
+      val row = Row(Batch.name, r.text("key"), r.text("body"), Columns.empty.copy(s1 = r.text("s1"), s2 = r.text("s2"), a1 = r.texts("a1"), a2 = r.texts("a2")))
+      val b = decode(BatchRow.value(row))
+      requireProof(BatchRow.row(b) == row && b.lineage == gen.lineage && b.kind == Lane && b.origin == origins(at) &&
+        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && b.rows == b.hi._2 - b.lo._2 &&
+        ClickHouseTransferSources.stageName(b.stage) && ClickHouseTransferSources.stageName(b.second))
+      at -> b
+    }, requests.map(_.at).toSet)
+    val intended = requests.map(r => (r.wanted.source.id.toString, r.slot) -> r).toMap
+    // Each posting is pinned to its proved source and stage; LIMIT BY only bounds contradictory replies.
+    val pieces = SnapshotQuery(s"SELECT namespace AS owner, source AS origin, ordinal AS wanted, JSONExtractString(value,'id') AS id, JSONExtractString(value,'sessionId') AS session, " +
+      s"toInt64OrNull(cost) AS measured, length(value) AS bytes FROM ${ChronicleTables.Pieces.name} " +
+      "WHERE (namespace, source, stage, ordinal) IN (SELECT arrayJoin(JSONExtract({choices:String},'Array(Tuple(String,String,String,UInt32))'))) " +
+      "AND stage IN (SELECT s1 FROM named_batches) LIMIT 2 BY namespace, source, ordinal",
+      List(SnapshotTable.under("named_batches", Batch.name, batches.valuesIterator.map(b => BatchRow.row(b).key).toList.distinct)),
+      List("choices" -> packed(requests.map(r => Json.arr(Json.fromString(r.wanted.source.owner), Json.fromString(r.wanted.source.id.toString),
+        Json.fromString(batches(r.at).stage), Json.fromInt(r.slot))))))
+    val postings = complete(work.read(pieces) { r =>
+      val key = (r.text("origin"), r.whole("wanted").toInt)
+      val request = intended.getOrElse(key, mismatch())
+      requireProof(request.ref.chunk.toString == r.text("id") && r.text("session") == request.wanted.source.id.toString && r.text("owner") == request.wanted.source.owner)
+      val cost = decode(r.whole("measured"))
+      requireProof(cost > 0L)
+      key -> Slot(batches(request.at), request.slot, cost, r.whole("bytes"))
+    }, intended.keySet)
+    asked.indices.map(group => requests.filter(_.group == group).map(r => r.slot -> postings((r.wanted.source.id.toString, r.slot))).toMap).toVector
   }
 }

@@ -109,11 +109,17 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
       val gen = evidence(CohortRetirement.generation(view, session, pointer.generation)).getOrElse(mismatch())
       requireProof(gen.source == session && gen.id == pointer.generation && gen.published && (gen.flat || gen.version.exists(_ >= 0)) &&
         gen.pointer == pointer && slot >= 0 && slot < gen.pieces)
-      val revision = ClickHouseManifestPayload.revision(work, session, gen.revision)
       val life = pieces.incarnation(session.toString)
-      val ref = Ref(session, ContentView(gen.revision, Some(gen.id)), chunk, slot, score)
       val key = Key(session, gen.id)
-      ClickHouseRestoredPublicationRead.ordinary(key, evidence(journal.latest(key)), life, head) match {
+      val attempt = ClickHouseRestoredPublicationRead.ordinary(key, evidence(journal.latest(key)), life, head)
+      // A restored publication proves its birth and its published revision apart. Their two rows come in the
+      // one statement that an ordinary hit spends on its published revision, so that a re-published hit costs
+      // the page no more than any other and leaves its body allowance whole.
+      val held = if (attempt.isEmpty && gen.revision != 1) ClickHouseManifestPayload.revisionRows(work,
+        Vector(ClickHouseManifestPayload.RevisionKey(session, 1), ClickHouseManifestPayload.RevisionKey(session, gen.revision))) else Map.empty
+      val revision = held.getOrElse(ClickHouseManifestPayload.RevisionKey(session, gen.revision).key, ClickHouseManifestPayload.revision(work, session, gen.revision))
+      val ref = Ref(session, ContentView(gen.revision, Some(gen.id)), chunk, slot, score)
+      attempt match {
         case Some(attempt) =>
           val binding = attempt.binding
           val indexed = binding.indexed.getOrElse(mismatch())
@@ -136,7 +142,7 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
           ClickHouseManifestPayload.lineage(view, gen)
         case None =>
           val installation = restored.authenticate(source, gen, life, head,
-            n => if (n == gen.revision) revision else ClickHouseManifestPayload.revision(work, session, n))
+            n => if (n == gen.revision) revision else held.getOrElse(ClickHouseManifestPayload.RevisionKey(session, n).key, mismatch()))
           // Bind the physical locator before the neutral reader admits any hit references or payload.
           slots(ref) = restored.slot(work, source, gen, ref, installation)
       }

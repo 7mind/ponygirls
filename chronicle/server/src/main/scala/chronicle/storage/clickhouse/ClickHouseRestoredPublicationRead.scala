@@ -8,7 +8,16 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import scala.concurrent.duration.FiniteDuration
 
 /** The caller already admitted the reader and owner's consent. Neither the old preference and target
-  * fences nor the deployed embedding space are serving authority. There is no second snapshot. */
+  * fences nor the deployed embedding space are serving authority. There is no second snapshot.
+  *
+  * What a restored publication spends of a request's shared budget of 64 metered statements (`Work`), over what the
+  * same publication installed ordinarily spends: nothing for an MCP hit, whose birth and published revision share
+  * the one statement of an ordinary hit's revision; and, for an Archive request, one statement a hundred and
+  * twenty-eight revision keys (the birth and published revisions of every restored publication it identifies) and
+  * three statements a hundred and twenty-eight locators (every restored contributor, returned or not), not some
+  * for each publication. A request that identifies more than that is refused whole, `read-budget`. The witnesses
+  * that are no `Work` statement (the exact points and ranges of the rule, life, head, stage and receipt) are paid
+  * in time by each publication, under the caller's allowance. */
 private[clickhouse] object ClickHouseRestoredPublicationRead {
   import ManifestSearch.mismatch
   import PiecesPreparationJournal.{Attempt, Key, Receipt, State}

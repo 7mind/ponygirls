@@ -15,9 +15,9 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     pieces: RetrievalReads, heads: RetrievalReads, remaining: () => Option[FiniteDuration], budget: ReadBudget,
     fetched: UUID => Unit) extends Hydration {
   import ChronicleKinds.*
-  import ClickHouseManifestPayload.{evidence, one, requireProof, RevisionKey, Slot}
+  import ClickHouseManifestPayload.{evidence, one, requireProof, Revision, RevisionKey, Slot}
   import ManifestArchiveClickHouseHydration.{mismatch, uuid}
-  import PiecesPreparationJournal.{Key, Origin, Receipt, State}
+  import PiecesPreparationJournal.{Attempt, Key, Origin, Receipt, State}
 
   // The merged payload meter owns the physical SQL envelope. Refresh the time allowance at dispatch,
   // including when it follows more than one directory/origin proof. Point/range calls on the engine
@@ -47,6 +47,9 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
       restore: Option[ClickHouseRestoredPublicationRead.Installed]) {
     def content: ContentView = ContentView(gen.revision, Some(gen.id))
   }
+  /** What every publication shows before its revisions are read: its source, generation, life and head, and the
+    * ordinary installation's attempt (none: the restore path). */
+  private final case class Chosen(id: UUID, source: StoredSource, gen: StoredGeneration, life: Incarnation, head: ManifestHead, attempt: Option[Attempt])
   private final case class Located(bound: Bound, slot: ClickHouseManifestPayload.Slot)
   private val installed = scala.collection.mutable.Map.empty[UUID, Publication]
   private val lifetimes = scala.collection.mutable.Map.empty[(ValueCorpus, UUID), Incarnation]
@@ -112,60 +115,80 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     address
   }
 
-  /** Fields confirm only eligible identities, before issuing the mixed statement. For restores this
-    * includes the locators of negated and off-page contributors, not just those the page materializes.
-    * Keep their scalar proofs on this borrow so that delivery does not repeat the witnesses. */
-  def confirm(id: UUID, version: String, publication: Option[String]): Unit = {
-    val at = selected(id, version, publication)
-    if (at.restore.nonEmpty) {
-      val observed = contributors.flatMap(_.byPublication.get((id.toString, version, publication))).getOrElse(mismatch()).distinct
-      requireProof(observed.map(_._1).distinct.size == observed.size && observed.map(_._2).distinct.size == observed.size)
-      val addresses = observed.map((slot, chunk) => Address(ValueCorpus.Publications, id, version, publication, at.life, slot, chunk))
-      proveLocations(at, addresses.filterNot(locations.contains))
+  /** Fields confirm only eligible identities, all together, before issuing the mixed statement. For restores this
+    * includes the locators of negated and off-page contributors, not just those the page materializes. Their
+    * birth and published revisions come in one statement a hundred and twenty-eight keys, and their locators in the
+    * three statements of one batch of slots (`slotsAcross`), whatever the number of publications a request
+    * identifies. Keep their scalar proofs on this borrow so that delivery does not repeat the witnesses. */
+  def confirm(identities: Iterable[(UUID, String, Option[String])]): Unit = {
+    check()
+    val fresh = identities.toVector.distinctBy(_._1).filterNot(i => installed.contains(i._1)).map((id, version, publication) => chosen(id, version, publication))
+    val wanted = fresh.filter(_.attempt.isEmpty).flatMap(c => Vector(1, c.gen.revision).filter(_ > 0).distinct.map(RevisionKey(c.id, _)))
+    val held = wanted.grouped(SnapshotTable.MaxPrefixes).foldLeft(Map.empty[String, Revision])((all, batch) => all ++ ClickHouseManifestPayload.revisionRows(work, batch))
+    fresh.foreach(c => installed(c.id) = adopted(c, n => held.getOrElse(RevisionKey(c.id, n).key, mismatch())))
+    val proofs = identities.toVector.flatMap { (id, version, publication) =>
+      val at = selected(id, version, publication)
+      Option.when(at.restore.nonEmpty) {
+        val observed = contributors.flatMap(_.byPublication.get((id.toString, version, publication))).getOrElse(mismatch()).distinct
+        requireProof(observed.map(_._1).distinct.size == observed.size && observed.map(_._2).distinct.size == observed.size)
+        val addresses = observed.map((slot, chunk) => Address(ValueCorpus.Publications, id, version, publication, at.life, slot, chunk))
+        at -> addresses.filterNot(locations.contains)
+      }
+    }
+    proveRestored(proofs.filter(_._2.nonEmpty))
+  }
+  private def chosen(id: UUID, version: String, publication: Option[String]): Chosen = {
+    val s = source(id)
+    val pointer = s.published.filter(p => p.revision > 0 && p.revision <= s.head).getOrElse(mismatch())
+    val g = evidence(CohortRetirement.generation(native, id, pointer.generation)).getOrElse(mismatch())
+    requireProof(g.id == pointer.generation && g.source == id && g.published && (g.flat || g.version.exists(_ >= 0)) && g.pointer == pointer)
+    val life = lifetime(ValueCorpus.Publications, id)
+    val head = point(pieces.manifestHead(id.toString)).getOrElse(mismatch())
+    requireProof(life.live && life.epoch >= 0 && head.pin.version == version && publication.contains(head.pin.id))
+    val key = Key(id, g.id)
+    Chosen(id, s, g, life, head, ClickHouseRestoredPublicationRead.ordinary(key, evidence(journal.latest(key)), life, head))
+  }
+  private def adopted(c: Chosen, revisionOf: Int => Revision): Publication = {
+    val (id, s, g, life, head) = (c.id, c.source, c.gen, c.life, c.head)
+    val pin = head.pin
+    val key = Key(id, g.id)
+    c.attempt match {
+      case Some(attempt) =>
+        val binding = attempt.binding
+        val indexed = binding.indexed.getOrElse(mismatch())
+        val token = StageToken(SessionProjection.piecesNamespace, id.toString, life, pin.version, pin.id)
+        val progress = StageProgress(g.pieces, indexed.digest)
+        val origin = binding.origin match {
+          case Origin.Claimed(job, run, _, _) => g.publishingJob.contains(job) && g.publishingRun.contains(run) && g.parent.forall(binding.pointer.contains)
+          case Origin.PublishedFill => binding.pointer.contains(g.id)
+        }
+        requireProof(attempt.key == key && attempt.state == State.Sealed && attempt.reason.isEmpty && origin &&
+          binding.owner == s.owner && binding.count == g.pieces && binding.revision == g.revision && binding.profile == g.profile &&
+          indexed.incarnation == life && indexed.form == ManifestVectorForm.Float32 &&
+          attempt.receipt.contains(Receipt.Installed(pin)) && attempt.version.contains(pin.version) && attempt.stage.contains(token) &&
+          attempt.description.contains(DescriptionToken(token.namespace, token.source, life, attempt.request)) &&
+          attempt.pairs == indexed.pairCount && attempt.appended == progress && attempt.checked == g.pieces)
+        val status = try point(pieces.stageStatus(token)) catch { case e: RetrievalError if e.code == "stale-claim" => mismatch() }
+        requireProof(status == StageStatus(progress, Some(SealProgress(g.pieces, true)), Some(pin)))
+        ClickHouseManifestPayload.lineage(native, g)
+        val retired = evidence(CohortRetirement.retired(native, g))
+        requireProof(g.current || retired)
+        val revision = RevisionKey(id, g.revision)
+        val digest = binding.revisionBinding.toString
+        if (collecting) revisions(revision) = digest
+        else requireProof(ClickHouseManifestPayload.revision(work, id, g.revision).binding == digest)
+        Publication(s, g, life, pin, retired, None)
+      case None =>
+        val installation = restored.authenticate(s, g, life, head, revisionOf)
+        Publication(s, g, life, pin, retired = false, restore = Some(installation))
     }
   }
   private def selected(id: UUID, version: String, publication: Option[String]): Publication = {
     check()
-    val at = installed.getOrElseUpdate(id, {
-      val s = source(id)
-      val pointer = s.published.filter(p => p.revision > 0 && p.revision <= s.head).getOrElse(mismatch())
-      val g = evidence(CohortRetirement.generation(native, id, pointer.generation)).getOrElse(mismatch())
-      requireProof(g.id == pointer.generation && g.source == id && g.published && (g.flat || g.version.exists(_ >= 0)) && g.pointer == pointer)
-      val life = lifetime(ValueCorpus.Publications, id)
-      val head = point(pieces.manifestHead(id.toString)).getOrElse(mismatch())
-      val pin = head.pin
-      requireProof(life.live && life.epoch >= 0 && pin.version == version && publication.contains(pin.id))
-      val key = Key(id, g.id)
-      ClickHouseRestoredPublicationRead.ordinary(key, evidence(journal.latest(key)), life, head) match {
-        case Some(attempt) =>
-          val binding = attempt.binding
-          val indexed = binding.indexed.getOrElse(mismatch())
-          val token = StageToken(SessionProjection.piecesNamespace, id.toString, life, pin.version, pin.id)
-          val progress = StageProgress(g.pieces, indexed.digest)
-          val origin = binding.origin match {
-            case Origin.Claimed(job, run, _, _) => g.publishingJob.contains(job) && g.publishingRun.contains(run) && g.parent.forall(binding.pointer.contains)
-            case Origin.PublishedFill => binding.pointer.contains(g.id)
-          }
-          requireProof(attempt.key == key && attempt.state == State.Sealed && attempt.reason.isEmpty && origin &&
-            binding.owner == s.owner && binding.count == g.pieces && binding.revision == g.revision && binding.profile == g.profile &&
-            indexed.incarnation == life && indexed.form == ManifestVectorForm.Float32 &&
-            attempt.receipt.contains(Receipt.Installed(pin)) && attempt.version.contains(pin.version) && attempt.stage.contains(token) &&
-            attempt.description.contains(DescriptionToken(token.namespace, token.source, life, attempt.request)) &&
-            attempt.pairs == indexed.pairCount && attempt.appended == progress && attempt.checked == g.pieces)
-          val status = try point(pieces.stageStatus(token)) catch { case e: RetrievalError if e.code == "stale-claim" => mismatch() }
-          requireProof(status == StageStatus(progress, Some(SealProgress(g.pieces, true)), Some(pin)))
-          ClickHouseManifestPayload.lineage(native, g)
-          val retired = evidence(CohortRetirement.retired(native, g))
-          requireProof(g.current || retired)
-          val revision = RevisionKey(id, g.revision)
-          val digest = binding.revisionBinding.toString
-          if (collecting) revisions(revision) = digest
-          else requireProof(ClickHouseManifestPayload.revision(work, id, g.revision).binding == digest)
-          Publication(s, g, life, pin, retired, None)
-        case None =>
-          val installation = restored.authenticate(s, g, life, head, n => ClickHouseManifestPayload.revision(work, id, n))
-          Publication(s, g, life, pin, retired = false, restore = Some(installation))
-      }
+    val at = installed.getOrElse(id, {
+      val published = adopted(chosen(id, version, publication), n => ClickHouseManifestPayload.revision(work, id, n))
+      installed(id) = published
+      published
     })
     requireProof(at.pin.version == version && publication.contains(at.pin.id))
     at
@@ -218,6 +241,32 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
         val observed = Address(ValueCorpus.Publications, g.source, at.pin.version, Some(at.pin.id), at.life, slot.ordinal, ref.chunk.toString)
         val bound = ManifestArchiveRules.bind(address, Authority(observed, at.content, Some(at.pin), Some(at.pin), tied(slot.ordinal), true))
         locations(address) = Located(bound, slot)
+      }
+    }
+  }
+  /** The locators of the restored contributors of every publication the request identifies, in batches of at
+    * most `SnapshotTable.MaxPrefixes` slots: three metered statements a batch, not three a publication. */
+  private def proveRestored(wanted: Vector[(Publication, Vector[Address])]): Unit = {
+    wanted.foreach { (at, requested) =>
+      requested.foreach { address =>
+        requireProof(address.version == at.pin.version && address.publication.contains(at.pin.id) &&
+          address.incarnation == at.life && address.slot >= 0 && address.slot < at.gen.pieces)
+      }
+    }
+    wanted.flatMap((at, requested) => requested.map(at -> _)).grouped(SnapshotTable.MaxPrefixes).foreach { batch =>
+      val publications = batch.groupBy(_._1.gen.source).valuesIterator.map(items => items.head._1 -> items.map(_._2)).toVector
+      val asked = publications.map { (at, addresses) =>
+        ClickHouseManifestPayload.Wanted(at.source, at.gen, addresses.map(a => ManifestSearch.Ref(at.gen.source, at.content, uuid(a.id), a.slot, 0.0)))
+      }
+      val measured = ClickHouseManifestPayload.slotsAcross(native, work, asked)
+      publications.zip(asked).zip(measured).foreach { case (((at, addresses), group), slots) =>
+        val tied = restored.ties(at.restore.getOrElse(mismatch()), group.refs, slots)
+        addresses.zip(group.refs).foreach { (address, ref) =>
+          val slot = slots(ref.slot)
+          val observed = Address(ValueCorpus.Publications, at.gen.source, at.pin.version, Some(at.pin.id), at.life, slot.ordinal, ref.chunk.toString)
+          val bound = ManifestArchiveRules.bind(address, Authority(observed, at.content, Some(at.pin), Some(at.pin), tied(slot.ordinal), true))
+          locations(address) = Located(bound, slot)
+        }
       }
     }
   }
