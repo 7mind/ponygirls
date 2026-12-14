@@ -3,11 +3,13 @@ package chronicle.storage.mongodb
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as Product, *}
+import chronicle.Wire
 import chronicle.api.{IngestRequest, Message, RawFile}
 import chronicle.storage.files.{BoundedBlocks, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, ObjectId, ObservedImmutableBytes,
   OwnerIdentity, OwnerScope, RootBinding, Shard}
 import chronicle.storage.files.ObservedImmutableBytes.Operation
 import chronicle.storage.transfer.*
+import chronicle.storage.transfer.Admission
 import chronicle.storage.transfer.Manifest.*
 import com.mongodb.client.MongoClients
 import java.nio.charset.StandardCharsets.UTF_8
@@ -195,7 +197,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         val runner = new StoreMigration(pair.source, new Tap(native.importer, hooks), Option.when(placed)(roots(loan)), archiveId, asked, bounds, IO.pure(false), notice)
         runner.run.attempt
       }
-      opened.attempt.map(done => loan -> done.flatMap(identity))
+      opened.attempt.map(done => loan -> done.flatMap(inner => inner))
     }
     def attempt(resumed: Option[Frozen], hooks: Hooks): IO[(Loan, Either[Throwable, StoreMigration.Result])] = attempt(resumed, hooks, disk.root, _ => IO.unit)
     /** The importer a fresh open delivers, for the reads a case makes of it. */
