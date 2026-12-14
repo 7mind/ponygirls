@@ -334,8 +334,8 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
         StorageFailure.classOf(intercept[RuntimeException](sweep.pass()))
       }
       try {
-        Engines.await(parked)
-        assertEquals(answer.get(60, TimeUnit.SECONDS), Some(StorageFailureClass.OutcomeUnknown))
+        ClickHouseFixture.arriving(parked, answer, munitTimeout)
+        assertEquals(ClickHouseFixture.ended(answer, munitTimeout), Some(StorageFailureClass.OutcomeUnknown))
         assertEquals(calls.get(), 1)
         unchanged
         val definitive = "\\b(refused|busy|pruned|acknowledged|retired|removed)=(\\d+)".r
@@ -344,7 +344,11 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite {
         assert(reported.exists(_.contains(s"class=${StorageFailureClass.OutcomeUnknown}")))
         assert(!reported.exists(_.contains(" refused ")))
       } finally release.countDown()
-      sweep -> proxy
+      // The later healthy pass is another handle's, under the store's ordinary limits; only the unit whose reply is
+      // lost ran on the two-second engine. Its proxy can hold a read of the pass.
+      val (ordinary, passing) = f.proxied()
+      val healthy = joinedOn(w, ordinary, UnitSeam.none, f.limits)
+      new ClickHousePiecesSweep(healthy, healthy.searchUnits.get, 1, log.logger) -> passing
     }
     /** A later pass; with `delayed`, one of its data reads is held longer than the short unit lasts. */
     def later(sweep: ClickHousePiecesSweep, proxy: FaultProxy): Unit = {
