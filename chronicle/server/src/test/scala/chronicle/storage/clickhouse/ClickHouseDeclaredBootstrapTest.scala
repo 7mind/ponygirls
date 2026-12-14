@@ -131,6 +131,13 @@ final class ClickHouseDeclaredBootstrapTest extends ClickHouseAdmissionLoad {
         }
         assertEquals(image(fixture.db, directory), before)
         if (onDisk) {
+          // A second database cannot take this adopted directory, and nothing of it is made.
+          ClickHouseFixture { other =>
+            val untouched = image(other.db, None)
+            intercept[ByteFailure](started(other, Fixtures.config(), placement)(_ => fail("started on an adopted directory")))
+            assertEquals(image(other.db, None), untouched)
+            assertEquals(tableNames(other.db), Set.empty[String])
+          }
           // The ordinary root is held BEFORE a changed declaration can be written: a holder elsewhere refuses the start.
           val changed = config.copy(users = config.users.map(user => if (user.id == "b") user.copy(enabled = false) else user))
           val held = bound.getOrElse(fail("no root")).binding
@@ -253,6 +260,15 @@ final class ClickHouseDeclaredBootstrapTest extends ClickHouseAdmissionLoad {
       }
       assertEquals(reserved.ready, false)
       assertEquals(listing(root), Vector("" -> None), "the directory is untouched before activation")
+      // Interrupted again, after the directory was adopted and before its readiness was recorded: still the same reservation.
+      val adopted = new RuntimeException("stopped after the adoption")
+      val adopting = new Seam(IO.unit, IO.unit, IO.blocking(DiskImmutableBytes.adopt(root, reserved.binding)) *> IO.raiseError(adopted))
+      assert(intercept[RuntimeException](started(fixture, config, placement, adopting)(_ => ())) eq adopted)
+      assert(listing(root).size > 1, "the directory holds the adoption")
+      standing(fixture, config, placement) match {
+        case Standing.Archive(witness) => assertEquals(witness.root, Some(reserved))
+        case other => fail(s"expected the same pending reservation, found $other")
+      }
       // A substituted directory cannot be adopted; nothing changes.
       Files.move(root, away)
       Files.createDirectory(root, privateAccess)
