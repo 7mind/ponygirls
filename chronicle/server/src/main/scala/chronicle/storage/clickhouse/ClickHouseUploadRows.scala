@@ -256,6 +256,26 @@ private[clickhouse] object ClickHouseUploadRows {
     Vector(row, intentRow(a, record.declarationDigest))
   }
 
+  /** [[terminalRows]] for a directory archive. Its terminal frontier holds the compact hash state; the row keeps a state
+    * of its own only where that is the whole state (the stream ends on a block boundary), and otherwise derives it from
+    * the committed revision at every read. The ordinary decoder is not widened: what is written is what it already reads. */
+  def filesTerminalRows(record: M.Record.TerminalUpload, values: Values, related: Dependencies): Vector[Row] = {
+    import ClickHouseTransferUploadsChecks as check
+    val c = check.filesTerminal(record, values, related)
+    val b = record.base
+    val e = record.end
+    val history = UploadHistory(c.expires, c.ended, c.retainedBase, Option.unless(c.derivesState)(e.rawState))
+    val frontier = UploadFrontier(record.parts, Math.subtractExact(e.messageCount, b.messageCount), Math.subtractExact(e.rawBytes, b.rawBytes),
+      e.messageCount, e.rawBytes, e.recordCount, e.messageBytes, e.fragmentCount, 0, 0L, None, Content.hex(e.messageChain.bytes.toArray),
+      record.maxRecordIndex, None, e.messageTime.map(_.toString), Set.empty)
+    val a = StoredUpload(record.upload, record.owner, record.sourceKey, record.session, record.epoch, record.attempt, c.declaration,
+      check.phase(record.terminal), frontier, c.expires / MicrosPerMillis, Some(c.ended / MicrosPerMillis), cleaned = true,
+      c.receipt, record.failure, 0L, Some(history))
+    val row = attemptRow(a)
+    check.need(Measure.of(row) <= check.MaxRenderBytes, M.key(record), Refusal.Limit)
+    Vector(row, intentRow(a, record.declarationDigest))
+  }
+
   def terminalPartRow(parent: M.Record.TerminalUpload, marker: M.Record.UploadPart): Row = {
     import ClickHouseTransferUploadsChecks as check
     terminalPartRow(parent.upload, parent.parts, check.ends(parent.base), check.ends(parent.end), marker)

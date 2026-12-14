@@ -30,6 +30,11 @@ private[clickhouse] object ClickHouseTransferUploads {
     if (view.head != at.head.generation) throw TransferFailure(Refusal.TargetChanged)
     if (at.reservation.placement != Placement.Store) throw TransferFailure(Refusal.Placement)
   }
+  /** The Files entrances: a directory reservation and the parents built for exactly it; nothing else gets in. */
+  private def fixedFiles(view: ReadView, at: ExportWitness.Target, parents: ClickHouseTransferArchiveParents): Unit = {
+    if (view.head != at.head.generation) throw TransferFailure(Refusal.TargetChanged)
+    check.filesScope(at.reservation.placement, parents, None, None)
+  }
   private def space(kind: Logical): chronicle.storage.clickhouse.Kind = kind match {
     case Logical.TerminalUpload => Upload
     case Logical.UploadPart => Markers
@@ -145,6 +150,13 @@ private[clickhouse] object ClickHouseTransferUploads {
       }
     }
   }
+  /** The same dependency evidence for a directory archive: the parents say what the revision is, at the checked
+    * snapshot of this view; a revision of a source that carries a tombstone is absent there. */
+  private def parentCut(view: ReadView, parents: ClickHouseTransferArchiveParents, session: UUID, owner: String, source: String, epoch: UUID,
+    rev: Int, key: Key): Option[check.Cut] = if (rev <= 0) None else {
+    val id = RevisionId(session, rev)
+    parents.revision(view, id).map((revision, held) => check.cutOf(owner, source, id, epoch, revision, held, key))
+  }
   private def mapped(view: ReadView, a: StoredUpload): Boolean =
     view.get(Source.name, SourceRow.key(a.owner, a.key)).exists(r => SourceRow.source(r) == a.source)
 
@@ -156,15 +168,16 @@ private[clickhouse] object ClickHouseTransferUploads {
     else Value.Blocked(ValueForm.SemanticJson, ValueRef(bytes.size.toLong, Digest.hash(bytes)))
   }
 
-  private def header(view: ReadView, a: StoredUpload): Record.TerminalUpload = {
+  private def header(view: ReadView, a: StoredUpload, files: Option[ClickHouseTransferArchiveParents]): Record.TerminalUpload = {
     val at = forUpload(a.id)
+    def cutAt(n: Int): Option[check.Cut] = files.fold(cut(view, a.source, a.owner, a.key, n, at))(parentCut(view, _, a.source, a.owner, a.key, a.epoch, n, at))
     val terminal = check.terminal(a.phase, at)
     check.need(a.cleaned, at, Refusal.UnrepresentableStaging)
     val f = a.frontier
     check.need(f.parts <= check.MaxMarkers, at, Refusal.Limit)
     checkIntent(view, a, at)
-    val related = a.declaration.base.flatMap(_ => cut(view, a.source, a.owner, a.key, a.declaration.expectedRevision, at))
-    val revision = a.receipt.flatMap(r => cut(view, a.source, a.owner, a.key, r.revision, at))
+    val related = a.declaration.base.flatMap(_ => cutAt(a.declaration.expectedRevision))
+    val revision = a.receipt.flatMap(r => cutAt(r.revision))
     if (related.nonEmpty || revision.nonEmpty || a.receipt.nonEmpty) check.need(mapped(view, a), at, Refusal.MissingLink)
     val baseMessages = check.checked(at, Refusal.InvalidRecord)(Math.subtractExact(f.messageEnd, f.messages))
     val baseRaw = check.checked(at, Refusal.InvalidRecord)(Math.subtractExact(f.rawEnd, f.rawBytes))
@@ -186,8 +199,10 @@ private[clickhouse] object ClickHouseTransferUploads {
     }
     check.need(base.messageCount == baseMessages && base.rawBytes == baseRaw, at)
     val retainedSha = a.history.flatMap(_.retained)
-    for (c <- revision; bytes <- retainedSha) check.need(c.prefix.rawState == bytes, at, Refusal.InvalidBytes)
-    val raw = revision.map(_.prefix.rawState).orElse(retainedSha)
+    // A directory archive's frontier is compact: only the compact part of the stored whole state is compared and exported.
+    def form(state: Bytes): Bytes = if (files.nonEmpty) check.compact(state) else state
+    for (c <- revision; bytes <- retainedSha) check.need(form(c.prefix.rawState) == form(bytes), at, Refusal.InvalidBytes)
+    val raw = revision.map(c => form(c.prefix.rawState)).orElse(retainedSha.map(form))
       .orElse(Option.when(f.rawEnd == 0L)(ResumableSha256().state.toVector)).getOrElse(check.refuse(at, Refusal.InvalidBytes))
     val end = check.checked(at, Refusal.InvalidBytes)(M.Prefix(f.messageEnd, f.recordEnd, f.rawEnd, f.messageBytes, f.fragments, raw,
       Digest(Content.unhex(f.chain).toVector), f.messageTime.map(Instant.parse)))
@@ -202,7 +217,8 @@ private[clickhouse] object ClickHouseTransferUploads {
       check.need(digest == receiptDigest(record.declarationDigest) && result == expected, at, Refusal.MissingLink)
       check.ReceiptBinding(a.owner, a.key, a.requestId, record.declarationDigest, result)
     }
-    check.terminal(record, values, check.Dependencies(related, revision, receipt))
+    val dependencies = check.Dependencies(related, revision, receipt)
+    if (files.isEmpty) check.terminal(record, values, dependencies) else check.filesTerminal(record, values, dependencies)
     record
   }
 
@@ -226,13 +242,17 @@ private[clickhouse] object ClickHouseTransferUploads {
     if (a.history.nonEmpty) check.need(held == ClickHouseUploadRows.intentRow(a, expected.digest), at)
   }
 
-  def installedDependencies(view: ReadView, r: Record.TerminalUpload, v: check.Values): check.Dependencies = {
+  def installedDependencies(view: ReadView, r: Record.TerminalUpload, v: check.Values): check.Dependencies = installedDependenciesIn(view, r, v, None)
+  /** The Files entrance: the same checks with the parents' view of the revisions. */
+  def installedDependencies(view: ReadView, r: Record.TerminalUpload, v: check.Values, parents: ClickHouseTransferArchiveParents): check.Dependencies =
+    installedDependenciesIn(view, r, v, Some(parents))
+  private def installedDependenciesIn(view: ReadView, r: Record.TerminalUpload, v: check.Values, files: Option[ClickHouseTransferArchiveParents]): check.Dependencies = {
     val at = key(r)
     val open = check.declaration(r, v.declaration)
     val result = v.receipt.map(check.result(r, _))
     def revision(n: Int): Option[check.Cut] = {
       check.need(view.get(Source.name, SourceRow.key(r.owner, r.sourceKey)).exists(SourceRow.source(_) == r.session), at, Refusal.MissingLink)
-      val observed = cut(view, r.session, r.owner, r.sourceKey, n, at)
+      val observed = files.fold(cut(view, r.session, r.owner, r.sourceKey, n, at))(parentCut(view, _, r.session, r.owner, r.sourceKey, r.epoch, n, at))
       val tombstone = view.get(Tombstone.name, Tombstone.key(r.session))
       check.need(n > 0 && (observed.isDefined != tombstone.isDefined) && tombstone.forall(_.body == r.owner), at, Refusal.MissingLink)
       observed
@@ -252,6 +272,14 @@ private[clickhouse] object ClickHouseTransferUploads {
 
   def page(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): Page = {
     fixed(view, at)
+    pageIn(view, at, kind, after, bounds, None)
+  }
+  def page(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds, parents: ClickHouseTransferArchiveParents): Page = {
+    fixedFiles(view, at, parents)
+    pageIn(view, at, kind, after, bounds, Some(parents))
+  }
+  private def pageIn(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds,
+    files: Option[ClickHouseTransferArchiveParents]): Page = {
     space(kind)
     after.foreach(_.check(kind, at.snapshot))
     val seek = after.map(_.position match {
@@ -270,7 +298,7 @@ private[clickhouse] object ClickHouseTransferUploads {
       val k = logical(kind, next.next())
       val id = k.parts.head.asInstanceOf[Component.Id].value
       val a = byId(view, id, k)
-      val r = if (kind == Logical.TerminalUpload) header(view, a) else marker(view, k, a)
+      val r = if (kind == Logical.TerminalUpload) header(view, a, files) else marker(view, k, a)
       val measured = check.checked(k, Refusal.Limit)(M.encode(r).size.toLong)
       if (measured > left) {
         check.need(count != 0, k, Refusal.Limit)
@@ -322,14 +350,27 @@ private[clickhouse] object ClickHouseTransferUploads {
   }
 
   /** A reverse sweep is necessary even at an empty kind's EOF: a rogue marker or intent has no parent page. */
-  def checkProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] =
-    audit(view, at, after, bounds, None)
-
-  def checkImportedProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, maximum: Int): Option[Bytes] =
-    audit(view, at, after, bounds, Some(maximum))
-
-  private def audit(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, maximum: Option[Int]): Option[Bytes] = {
+  def checkProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
     fixed(view, at)
+    audit(view, at, after, bounds, None, None)
+  }
+  def checkProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, parents: ClickHouseTransferArchiveParents): Option[Bytes] = {
+    fixedFiles(view, at, parents)
+    audit(view, at, after, bounds, None, Some(parents))
+  }
+
+  def checkImportedProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, maximum: Int): Option[Bytes] = {
+    fixed(view, at)
+    audit(view, at, after, bounds, Some(maximum), None)
+  }
+  def checkImportedProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, maximum: Int,
+    parents: ClickHouseTransferArchiveParents): Option[Bytes] = {
+    fixedFiles(view, at, parents)
+    audit(view, at, after, bounds, Some(maximum), Some(parents))
+  }
+
+  private def audit(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, maximum: Option[Int],
+    files: Option[ClickHouseTransferArchiveParents]): Option[Bytes] = {
     val (index, previous) = resume(at, after)
     if (after.isEmpty) {
       checkPrivateBindings(view, MaxLocatorVersions)
@@ -363,7 +404,7 @@ private[clickhouse] object ClickHouseTransferUploads {
         val a = byId(view, id, k)
         if (kind == Logical.UploadPart) marker(view, k, a)
         else {
-          val parent = header(view, a)
+          val parent = header(view, a, files)
           val first = forPart(id, 0)
           val parts = check.checked(first, Refusal.InvalidDensity)(ClickHouseUploadRows.partsOf(view, a))
           val observed = parts.map(p => marker(forPart(id, p.ordinal), a, p))
@@ -380,6 +421,13 @@ private[clickhouse] object ClickHouseTransferUploads {
 
   def productBlock(view: ReadView, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes = {
     fixed(view, at)
+    productBlockIn(at, obligation, offset)
+  }
+  def productBlock(view: ReadView, at: ExportWitness.Target, obligation: BlockObligation, offset: Long, parents: ClickHouseTransferArchiveParents): Bytes = {
+    fixedFiles(view, at, parents)
+    productBlockIn(at, obligation, offset)
+  }
+  private def productBlockIn(at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes = {
     val key = obligation.parent
     key.parts match {
       case Vector(Component.Id(_)) if key.kind == Logical.TerminalUpload => ()

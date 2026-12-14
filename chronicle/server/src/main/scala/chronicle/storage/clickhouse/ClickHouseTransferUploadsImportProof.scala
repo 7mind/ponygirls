@@ -19,6 +19,14 @@ private[clickhouse] object ClickHouseTransferUploadsImportProof {
   def headerKey(id: java.util.UUID): Key = Key(Logical.TerminalUpload, Vector(Part.Id(id)))
   def admit(manifest: SealedManifest): Unit = {
     ClickHouseTransferArchiveProducts.placement(manifest.header.placement)
+    admitKinds(manifest)
+  }
+  /** The Files entrance: a directory reservation, and the parents built for exactly it. */
+  def admit(manifest: SealedManifest, parents: ClickHouseTransferArchiveParents): Unit = {
+    check.filesScope(manifest.header.placement, parents, Some(Logical.FileExtent), None)
+    admitKinds(manifest)
+  }
+  private def admitKinds(manifest: SealedManifest): Unit = {
     Kinds.foreach { kind =>
       val ranges = manifest.kinds(kind.ordinal).ranges
       check.census(kind, ranges)
@@ -95,6 +103,13 @@ private[clickhouse] object ClickHouseTransferUploadsImportProof {
   }
   def frozen(view: ExportView, manifest: SealedManifest, bounds: Bounds): IO[Vector[Record.TerminalUpload]] = IO.defer {
     admit(manifest)
+    scanTerminals(view, manifest, bounds)
+  }
+  def frozen(view: ExportView, manifest: SealedManifest, bounds: Bounds, parents: ClickHouseTransferArchiveParents): IO[Vector[Record.TerminalUpload]] = IO.defer {
+    admit(manifest, parents)
+    scanTerminals(view, manifest, bounds)
+  }
+  private def scanTerminals(view: ExportView, manifest: SealedManifest, bounds: Bounds): IO[Vector[Record.TerminalUpload]] = {
     val summary = manifest.kinds(Logical.TerminalUpload.ordinal)
     val rows = Vector.newBuilder[Record.TerminalUpload]
     val proof = new KindAccumulator(Logical.TerminalUpload)

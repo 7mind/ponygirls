@@ -9,14 +9,18 @@ import io.circe.Json
 import scala.collection.mutable
 import ponygirls.clickhouse.{EngineConfig, ReadView, Row}
 
-private[clickhouse] final class ClickHouseTransferUploadsImport(config: EngineConfig, bounds: Bounds)
-    extends ClickHouseTransfer.FrozenAdmission {
+/** Two entrances. `new ClickHouseTransferUploadsImport(config, bounds)` serves a database archive and refuses a
+  * directory reservation. [[ClickHouseTransferUploadsImport.files]] takes the Archive family's reading of the revisions
+  * for the ONE selected placement and reservation that the controller built, and serves exactly that directory archive. */
+private[clickhouse] final class ClickHouseTransferUploadsImport private (config: EngineConfig, bounds: Bounds,
+    parents: Option[ClickHouseTransferArchiveParents]) extends ClickHouseTransfer.FrozenAdmission {
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferArchiveProducts.revisionKey
   import ClickHouseTransferUploadsImportProof.*
   import ClickHouseTransferUploadsImportRows.values
   import ClickHouseTransferUploadsChecks as check
 
+  def this(config: EngineConfig, bounds: Bounds) = this(config, bounds, None)
   val family = FamilyOrder.Archive
   val kinds = Set(Logical.TerminalUpload, Logical.UploadPart)
   val tables = Vector.empty
@@ -26,11 +30,13 @@ private[clickhouse] final class ClickHouseTransferUploadsImport(config: EngineCo
   def restore(kind: Logical, native: Json): Record = ClickHouseTransferUploadsImportRows.restore(kind, native)
   def cost(row: Record, in: FrozenRecord): IO[Cost] = IO(check.refuse(key(row), Refusal.NotReady))
 
+  private def terminalRowsOf(r: Record.TerminalUpload, v: check.Values, related: check.Dependencies): Vector[Row] =
+    if (parents.isEmpty) ClickHouseUploadRows.terminalRows(r, v, related) else ClickHouseUploadRows.filesTerminalRows(r, v, related)
   private def markerGroup(parent: Record.TerminalUpload, stage: StageView): Vector[Record.UploadPart] =
     stage.group(Logical.UploadPart, key(parent).parts).map(_.asInstanceOf[Record.UploadPart])
 
   def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] = source.requireUnchanged *>
-    frozen(source, manifest, bounds).flatMap { headers =>
+    parents.fold(frozen(source, manifest, bounds))(frozen(source, manifest, bounds, _)).flatMap { headers =>
       val binding = source.witness.snapshot
       val proof = census(headers, binding, bounds)
       val indexed = headers.iterator.map(r => r.upload -> r).toMap
@@ -97,7 +103,7 @@ private[clickhouse] final class ClickHouseTransferUploadsImport(config: EngineCo
           }
           check.need(loaded + markerBytes + locator <= bounds.bytes, at, Refusal.Limit)
           check.forgetCost(r, group, config.units)
-          priced(r, ClickHouseUploadRows.terminalRows(r, v, related))
+          priced(r, terminalRowsOf(r, v, related))
         }
         val exact = prices.toMap
         new ClickHouseTransfer.FrozenPlan {
@@ -117,7 +123,7 @@ private[clickhouse] final class ClickHouseTransferUploadsImport(config: EngineCo
       case r: Record.TerminalUpload =>
         val v = values(r)
         val related = dependencies(r, v, k => stage.get(Link.Exact(k)))
-        ClickHouseUploadRows.terminalRows(r, v, related)
+        terminalRowsOf(r, v, related)
         check.forgetCost(r, markerGroup(r, stage), config.units)
       case p: Record.UploadPart =>
         val parent = stage.get(Link.Exact(headerKey(p.upload))).collect { case r: Record.TerminalUpload => r }
@@ -137,13 +143,23 @@ private[clickhouse] final class ClickHouseTransferUploadsImport(config: EngineCo
     val rows = row match {
       case r: Record.TerminalUpload =>
         val v = values(r)
-        ClickHouseUploadRows.terminalRows(r, v, ClickHouseTransferUploads.installedDependencies(unit, r, v))
+        terminalRowsOf(r, v, parents.fold(ClickHouseTransferUploads.installedDependencies(unit, r, v))(ClickHouseTransferUploads.installedDependencies(unit, r, v, _)))
       case p: Record.UploadPart => Vector(ClickHouseTransferUploads.installedMarker(unit, p))
       case _ => check.refuse(key(row), Refusal.InvalidRecord)
     }
     Promotion(Vector.empty, (write, _) => rows.foreach(write.put), None, Vector.empty)
   }
-  export ClickHouseTransferUploads.{page, productBlock}
+  def page(unit: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], b: Bounds): Page =
+    parents.fold(ClickHouseTransferUploads.page(unit, at, kind, after, b))(ClickHouseTransferUploads.page(unit, at, kind, after, b, _))
+  def productBlock(unit: ReadView, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes =
+    parents.fold(ClickHouseTransferUploads.productBlock(unit, at, obligation, offset))(ClickHouseTransferUploads.productBlock(unit, at, obligation, offset, _))
   def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] =
-    ClickHouseTransferUploads.checkImportedProducts(unit, at, after, bounds, MaxAttempts)
+    parents.fold(ClickHouseTransferUploads.checkImportedProducts(unit, at, after, bounds, MaxAttempts))(
+      ClickHouseTransferUploads.checkImportedProducts(unit, at, after, bounds, MaxAttempts, _))
+}
+
+private[clickhouse] object ClickHouseTransferUploadsImport {
+  /** The Files entrance: `parents` is built for the selected directory placement and reservation, not for a database one. */
+  def files(config: EngineConfig, bounds: Bounds, parents: ClickHouseTransferArchiveParents): ClickHouseTransferUploadsImport =
+    new ClickHouseTransferUploadsImport(config, bounds, Some(parents))
 }

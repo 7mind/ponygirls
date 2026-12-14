@@ -5,10 +5,11 @@ import chronicle.api.{IngestReceipt, UploadOpen, UploadPhase}
 import chronicle.storage.transfer.{Manifest, Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
+import java.nio.ByteBuffer
 import java.time.Instant
 import java.util.UUID
 import scala.util.control.NonFatal
-import ponygirls.clickhouse.{Row, UnitLimits}
+import ponygirls.clickhouse.{ReadView, Row, UnitLimits}
 
 /** Shared admission for costing, installation and the checked product inverse; no native authority. */
 private[clickhouse] object ClickHouseTransferUploadsChecks {
@@ -59,6 +60,41 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     val state = checked(at, Refusal.InvalidBytes)(ResumableSha256.resume(raw.toArray))
     need(state.length == end && (end != 0L || ResumableSha256().state.iterator.sameElements(raw)), at, Refusal.InvalidBytes)
     state
+  }
+
+  /** A directory archive keeps the hash state of a terminal upload's raw stream in its compact form: the eight chaining
+    * values and the length hashed so far, without the bytes of the block in progress, which only the directory holds.
+    * A database archive keeps the whole continuation. Both are 40 bytes when the stream ends on a block boundary. */
+  val CompactStateBytes = 40
+  private val ShaBlock = 64L
+  def compact(state: Bytes): Bytes = state.take(CompactStateBytes)
+  def compactState(raw: Bytes, end: Long, at: Key): Unit = need(raw.size == CompactStateBytes &&
+    ByteBuffer.wrap(raw.toArray).getLong(CompactStateBytes - java.lang.Long.BYTES) == end &&
+    (end != 0L || ResumableSha256().state.iterator.sameElements(raw)), at, Refusal.InvalidBytes)
+
+  /** The one gate of every Files entrance: the reservation's placement is a directory and the parents are those built
+    * for exactly that placement. A database reservation is not served by it. */
+  def filesScope(placement: Placement, parents: ClickHouseTransferArchiveParents, kind: Option[Kind], range: Option[Int]): Unit = placement match {
+    case _: Placement.Files if parents.placement == placement => ()
+    case _ => throw TransferFailure(Refusal.Placement, kind, range)
+  }
+
+  /** The cut that the parents give for a revision of an upload's source, in the form of an upload's dependency
+    * evidence. Anything that is not exactly the one-file epoch revision of this upload is a missing link. */
+  def cutOf(owner: String, sourceKey: String, id: RevisionId, epoch: UUID, revision: Record.Revision, held: Vector[Record.RevisionFile], at: Key): Cut = {
+    val file = held.headOption.getOrElse(refuse(at, Refusal.MissingLink))
+    val end = revision.prefix.getOrElse(refuse(at, Refusal.MissingLink))
+    need(revision.id == id && revision.origin == ArchiveOrigin.Epoch(epoch) && revision.files == 1 && held.size == 1 && file.revision == id &&
+      file.file == 0 && file.origin == FileId(revision.origin, 0) && file.prefix.length == end.rawBytes &&
+      revision.digest.contains(file.prefix.sha256.hex) && end.messageCount == revision.messages, at, Refusal.MissingLink)
+    Cut(owner, sourceKey, id, epoch, file.path, file.prefix.sha256.hex, end)
+  }
+  /** The revision `id` of the parents, checked against the extent that the native row of the same revision states
+    * (the epoch and the count of messages). A parent that is not there, or is another revision, is a missing link. */
+  def identify(view: ReadView, parents: ClickHouseTransferArchiveParents, id: RevisionId, extent: RevisionExtent, at: Key): Unit = {
+    val (revision, held) = parents.revision(view, id).getOrElse(refuse(at, Refusal.MissingLink))
+    need(revision.id == id && revision.origin == ArchiveOrigin.Epoch(extent.epoch) && revision.messages == extent.messages &&
+      revision.files == held.size, at, Refusal.MissingLink)
   }
 
   final case class Ends(messages: Int, raw: Long, records: Int) {
@@ -242,7 +278,10 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
 
   /** Only a bound committed revision (or the genuinely empty stream) can stand in for the retained SHA state.
     * Without a base cut, unchanged raw/message frontiers still give back their respective base measures. */
-  def inverses(record: Record.TerminalUpload, open: UploadOpen, baseCut: Option[Cut], committedCut: Option[Cut]): (Option[UploadBaseMeasures], Boolean) = {
+  def inverses(record: Record.TerminalUpload, open: UploadOpen, baseCut: Option[Cut], committedCut: Option[Cut]): (Option[UploadBaseMeasures], Boolean) =
+    inversesIn(record, open, baseCut, committedCut, files = false)
+  private def inversesIn(record: Record.TerminalUpload, open: UploadOpen, baseCut: Option[Cut], committedCut: Option[Cut],
+    files: Boolean): (Option[UploadBaseMeasures], Boolean) = {
     val at = key(record)
     val b = record.base
     val e = record.end
@@ -262,7 +301,8 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     val derivesState = if (record.terminal == Terminal.Committed) committedCut.exists { cut =>
       val next = checked(at, Refusal.InvalidRecord)(Math.incrementExact(open.expectedRevision))
       bound(cut, record, next, open.rawPath, open.digest, at)
-      need(cut.prefix == record.end, at, Refusal.InvalidBytes)
+      // A directory archive's terminal frontier is compact; the committed revision's own continuation is whole.
+      need((if (files) cut.prefix.copy(rawState = compact(cut.prefix.rawState)) else cut.prefix) == record.end, at, Refusal.InvalidBytes)
       true
     } else { need(committedCut.isEmpty, at); false }
     // A measure is retained only when neither the bound revision, the frontiers nor an empty base gives it.
@@ -278,9 +318,30 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
   final case class Values(declaration: Json, receipt: Option[Json])
   final case class Checked(declaration: UploadOpen, receipt: Option[IngestReceipt], expires: Long, ended: Long, retainedBase: Option[UploadBaseMeasures], derivesState: Boolean)
 
+  /** The hash of a directory archive's terminal stream, from what of it survives. The frontier holds the compact
+    * state only. A committed revision that is there gives the whole continuation (the parents authenticated its tail
+    * against the directory) and its compact part must be the frontier's. Without that revision only a stream that ends
+    * on a block boundary is represented: it has no tail to lose, and the compact state is the whole state. Any other
+    * ended attempt has bytes that no longer exist anywhere; it is refused, not given an invented tail or digest. */
+  private def filesState(record: Record.TerminalUpload, committed: Option[Cut], at: Key): ResumableSha256 = {
+    val end = record.end
+    compactState(end.rawState, end.rawBytes, at)
+    committed.fold {
+      need(end.rawBytes % ShaBlock == 0L, at, Refusal.UnrepresentableStaging)
+      sha(end.rawState, end.rawBytes, at)
+    } { cut =>
+      val whole = sha(cut.prefix.rawState, end.rawBytes, at)
+      need(compact(cut.prefix.rawState) == end.rawState, at, Refusal.InvalidBytes)
+      whole
+    }
+  }
+
   /** A direct receipt can coexist with an abandoned attempt. Only the exact committed attempt is evidence for
     * treating a kind-27 bare digest as an upload digest. The caller also checks native intent uniqueness. */
-  def terminal(record: Record.TerminalUpload, values: Values, related: Dependencies): Checked = {
+  def terminal(record: Record.TerminalUpload, values: Values, related: Dependencies): Checked = terminalIn(record, values, related, files = false)
+  /** The same admission for a directory archive: the frontier is compact, the whole state is the revision's. */
+  def filesTerminal(record: Record.TerminalUpload, values: Values, related: Dependencies): Checked = terminalIn(record, values, related, files = true)
+  private def terminalIn(record: Record.TerminalUpload, values: Values, related: Dependencies, files: Boolean): Checked = {
     val at = key(record)
     charge(record)
     need(record.attempt > 0 && record.parts >= 0 && record.maxRecordIndex >= -1, at)
@@ -289,7 +350,8 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     binding(record.owner, record.sourceKey, record.request, record.declarationDigest, open, at)
     base(open, record.append, record.base, at)
     coordinates(record.base, record.end, at)
-    val raw = sha(record.end.rawState, record.end.rawBytes, at)
+    val raw = if (files) filesState(record, Option.when(record.terminal == Terminal.Committed)(related.committed).flatten, at)
+      else sha(record.end.rawState, record.end.rawBytes, at)
     val expires = micros(record.expiresAt, at)
     val ended = micros(record.terminalAt, at)
     val committed = record.terminal == Terminal.Committed
@@ -302,7 +364,7 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
       need(open.rawBytes == record.end.rawBytes && open.messageCount == record.end.messageCount && open.digest == Content.hex(raw.digest) &&
         open.messageChain == Content.hex(record.end.messageChain.bytes.toArray) && record.maxRecordIndex < record.end.recordCount && record.failure.isEmpty, at)
     }
-    val (retainedBase, derivesState) = inverses(record, open, related.base, related.committed)
+    val (retainedBase, derivesState) = inversesIn(record, open, related.base, related.committed, files)
     Checked(open, accepted, expires, ended, retainedBase, derivesState)
   }
 
