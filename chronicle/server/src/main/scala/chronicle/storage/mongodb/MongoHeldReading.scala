@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{HeldPiecesWork, HeldRestoreJournal, HeldSearchVerify, IndexProfileCatalog, PiecesFill, PiecesPreparationJournal, PublicationPieces, SearchFill}
+import chronicle.{DomainError, HeldPiecesWork, HeldRestoreJournal, HeldSearchVerify, IndexProfileCatalog, PiecesFill, PiecesPreparationJournal, PublicationPieces, SearchFill}
 import java.util.UUID
 import ponygirls.retrieval.{Incarnation, ManifestRecord, RetrievalReads, StageToken}
 
@@ -37,7 +37,8 @@ private[mongodb] object MongoHeldReading extends MongoHeldReading {
       val witness = MongoSearchStartup.reopenOn(unit, resolution, catalog, root)
       val ordinaryJournal = MongoPiecesJournal.read(native)
       scoped { page =>
-        work(new Reading {
+        var touched = Option.empty[UUID]
+        try work(new Reading {
           private var rangeSubject = Option.empty[UUID]
           private lazy val inverseIndex = new RetrievalReads {
             export pieces.{accepted, requireCurrent, search, rank, members, visible, outstanding, values, facets}
@@ -54,7 +55,7 @@ private[mongodb] object MongoHeldReading extends MongoHeldReading {
             if (step == Step.SourceSeek && after.isEmpty) seek.reset()
             MongoSearchVerify.sources(unit, after)
           }
-          def source(id: UUID): Option[SearchFill.Source] = page(MongoSearchVerify.source(unit, id))
+          def source(id: UUID): Option[SearchFill.Source] = page { touched = Some(id); MongoSearchVerify.source(unit, id) }
           def publicationOf(row: SearchFill.Source): Option[PiecesFill.Publication] = page {
             MongoPublishedPiecesAuthority.read(storage, unit, row.id)
           }
@@ -71,6 +72,7 @@ private[mongodb] object MongoHeldReading extends MongoHeldReading {
 
           def borrow[B](id: UUID)(use: (HeldPiecesWork.View, HeldRestoreJournal.Reader) => B): B = page {
             if (step == Step.Ranges) rangeSubject = Some(id)
+            touched = Some(id)
             legacy.joinedVerifyView(unit, id, pieces, witness) { view =>
               val restore = MongoHeldRestoreJournal.read(unit, id)
               scoped { borrow =>
@@ -88,7 +90,11 @@ private[mongodb] object MongoHeldReading extends MongoHeldReading {
               }
             }
           }
-        })
+        }) catch {
+          case e: DomainError if e.code == "stale-publication" && step != Step.Header && step != Step.SourceSeek =>
+            touched.foreach(id => seek.raise(id.toString))
+            throw e
+        }
       }
     }
   }
