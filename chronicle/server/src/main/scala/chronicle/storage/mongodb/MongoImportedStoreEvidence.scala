@@ -1,0 +1,183 @@
+package chronicle.storage.mongodb
+
+import chronicle.{DomainError, IndexProfileCatalog, PostgresLifecycle}
+import chronicle.storage.transfer.{Backend, CommitEvidence, JournalEntry, Phase, Refusal, Reservation, Sequence, TargetId, TransferFailure}
+import chronicle.storage.transfer.Manifest.Placement
+import com.mongodb.MongoClientSettings
+import org.bson.BsonDocument
+import ponygirls.auth.mongodb.MongoAccountTransferData
+import ponygirls.mongodb.{Doc, Index, MongoEndpoint, MongoFailure, MongoInventory, MongoStore, ReadUnit}
+import ponygirls.retrieval.AdoptedManifest
+import ponygirls.retrieval.mongodb.MongoRetrieval
+import scala.jdk.CollectionConverters.*
+
+/** What the checked reopen of a completed Store import reads from the database itself ([[Completion]]) and what it
+  * reads of the serving state against a trusted configuration ([[Serving]]). Nothing here writes, binds, adopts,
+  * prepares a collection or opens a directory. Every refusal is [[MongoImportedStoreStart.Refused]].
+  *
+  * '''One observation''' ([[read]]): the physical catalogue and the store's own collection identity (the incarnation)
+  * before; ONE snapshot that reads everything else (the control document, the anchor, the negative decision, the last
+  * journal receipt, the layout, the ledger, and for a start the counters, the registry, each namespace's rule and the
+  * installation receipt); the physical catalogue and the incarnation again. The head the snapshot read is the physical
+  * head on both sides, or the observation is [[MongoImportedStoreStart.Reason.Moved]].
+  *
+  * '''What has independent evidence and what has only the control document.''' The target incarnation, the anchor, the
+  * reservation's binding digest, the last journal receipt (its generation, its nonce and the measured cost) and the head
+  * rows are separate documents, written by other statements than the control row. The inspected head is therefore
+  * compared with the last journal receipt. The Verified head and the Complete head (generation and nonce) are recorded
+  * ONLY in the control document: nothing else holds them, and this proves only that they are distinct, successive and not
+  * ahead of today's head; no event record is invented for them.
+  *
+  * '''Stated limit.''' A consistent rewrite of the control document, the journal receipt and the ledger before the first
+  * observation cannot be detected: it is a database with another history. */
+private[mongodb] object MongoImportedStoreEvidence {
+  import MongoImportedStoreStart.{Reason, Refused}
+
+  /** One completed import and none of its later life: no head (today's head moves with every serving write) and no
+    * counter. The ledger's newest adoption and its ordinal are part of it, so that a ledger that moved after the probe
+    * is another occurrence. */
+  final case class Completion(target: TargetId, state: MongoTransferJournal.State, last: JournalEntry, ordinal: Long, adoption: AdoptedManifest) {
+    override def toString: String = "Completion(<opaque>)"
+  }
+  /** The serving state that a start compares against its trusted configuration. `rules`: per namespace, true where the rule
+    * is present and exact, false where it is absent and the namespace holds nothing that needs one. `installed`: the joined
+    * installation receipt, when one exists. `absent`: the collections of the release's catalogue that this database does not
+    * hold yet (the first start of a native store makes them). */
+  final case class Serving(rules: Vector[(String, Boolean)], installed: Option[MongoSearchStartup.Witness], absent: Vector[String])
+  /** What a start compares: the configured profiles and the caller's resolution. */
+  final case class Wanted(catalog: IndexProfileCatalog, resolved: MongoSearchStartup.Resolved)
+  final class Read(val completion: Completion, val serving: Option[Serving], val saved: MongoSearchStartup.Saved, val head: Long) {
+    def same(other: Read): Boolean = completion == other.completion && serving == other.serving
+  }
+
+  private def refuse(reason: Reason, detail: String): Nothing = throw Refused(reason, detail)
+
+  private def physical(endpoint: MongoEndpoint, store: MongoStore): MongoInventory.Database = MongoInventory.read(endpoint, store.limits)
+
+  /** The incarnation of the database: the identity of the store's own collection, never a name or an archive id. */
+  private def incarnation(observed: MongoInventory.Database, endpoint: MongoEndpoint): TargetId =
+    observed.runtime.flatMap(_.uuid).map(TargetId(_, endpoint.database, Backend.MongoDB))
+      .filter(_ => observed.generation.nonEmpty).getOrElse(refuse(Reason.NotImported, "the database holds no store"))
+
+  /** The observation, as described above. `wanted` None reads the completion alone (the probe). */
+  def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted]): Read = {
+    val before = physical(endpoint, store)
+    val target = incarnation(before, endpoint)
+    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted)) catch {
+      case failure: MongoFailure if failure.kind == MongoFailure.Kind.Layout => refuse(Reason.NotImported, "the store has no head")
+    }
+    val after = physical(endpoint, store)
+    if (incarnation(after, endpoint) != target) refuse(Reason.Moved, "the database was replaced during the observation")
+    if (!before.exactHead(head) || !after.exactHead(head)) refuse(Reason.Moved, "the head moved during the observation")
+    val serving = served.map { (rules, installed) =>
+      val absent = catalogue(before)
+      if (catalogue(after) != absent) refuse(Reason.Moved, "the catalogue changed during the observation")
+      Serving(rules, installed, absent)
+    }
+    new Read(completion, serving, saved, head)
+  }
+
+  private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted]): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness])], MongoSearchStartup.Saved, Long) = {
+    val head = unit.head
+    val state = MongoTransferJournal.current(unit).getOrElse {
+      if (MongoTransferJournal.anchored(unit)) refuse(Reason.Evidence, "an anchor without a control document")
+      else refuse(Reason.NotImported, "no transfer left a reservation here")
+    }
+    val reservation = state.reservation
+    // Placement is known from the reservation alone and from the file kinds' rows: no directory is named or opened.
+    reservation.placement match {
+      case Placement.Store => ()
+      case _: Placement.Files => refuse(Reason.Placement, "a Files reservation")
+    }
+    MongoFilePlacement.requirePlacement(unit, None)
+    if (state.mode != MongoTransferJournal.Mode.Complete) refuse(Reason.Standing, "a transfer that is not complete")
+    if (reservation.target != target) refuse(Reason.Evidence, "the reservation names another incarnation")
+    MongoTransferJournal.checkAnchor(unit, reservation)
+    if (MongoTransferJournal.negative(unit, reservation.id).nonEmpty) refuse(Reason.Standing, "a negative decision")
+    val done = try state.completed catch {
+      case TransferFailure(Refusal.RootAuthority, _, _) => refuse(Reason.Placement, "a hand-off")
+      case _: NoSuchElementException => refuse(Reason.Evidence, "a completion without its heads")
+    }
+    val progress = state.progress
+    if (progress.phase != Phase.Ready || progress.sequence.value <= 0L) refuse(Reason.Evidence, "the journal does not end ready")
+    // Verified and Complete are recorded in the control document only: distinct, successive, and not ahead of today's head.
+    val inspected = done.verified.readHead
+    val verifiedAt = done.verified.verifiedHead
+    val completeAt = done.head
+    val heads = Vector(inspected, verifiedAt, completeAt)
+    if (!heads.forall(h => h.target == target && h.token.nonEmpty) || inspected.generation <= 0L ||
+        inspected.generation + 1L != verifiedAt.generation || verifiedAt.generation + 1L != completeAt.generation ||
+        heads.map(_.token).distinct.size != heads.size || completeAt.generation > head) refuse(Reason.Evidence, "the chain of the inspected, verified and complete heads")
+    // The last receipt is a separate document of the journal, with its own nonce and generation.
+    val previous = Sequence(progress.sequence.value - 1L)
+    val last = MongoTransferJournal.entry(unit, reservation, previous).getOrElse(refuse(Reason.Evidence, "no last journal receipt"))
+    last.evidence match {
+      case CommitEvidence.Mongo(measured, _) if measured == inspected && last.next == progress && last.expected.sequence == previous => ()
+      case _ => refuse(Reason.Evidence, "the last journal receipt is not the inspected head")
+    }
+    if (!Layout.held(unit).contains(Layout.Number.toString)) refuse(Reason.Registry, "the Chronicle layout")
+    val (ordinal, adoption) = MongoSearchStartup.newestOn(unit).getOrElse(refuse(Reason.Adoption, "the ledger holds no adoption"))
+    val saved = MongoSearchStartup.savedOn(unit)
+    val serving = wanted.map { w =>
+      val profile = w.catalog.preferred
+      try MongoSearchStartup.requireCurrentDecision(unit, w.resolved, profile) catch {
+        case error: DomainError if error.code == "config" => refuse(Reason.Declaration, "the resolution does not follow from the saved adoption")
+      }
+      if (Epochs.security(unit) < 0L || Epochs.indexing(unit) < 0L) refuse(Reason.Registry, "a counter")
+      if (Registry.registering(unit, w.catalog.profiles).nonEmpty) refuse(Reason.Registry, "a configured profile or space is not registered as configured")
+      val rules = MongoSearchStartup.rulesOn(unit, profile)
+      val installed = MongoSearchStartup.installationOn(unit, w.resolved, profile)
+      if (installed.nonEmpty && !rules.forall(_._2)) refuse(Reason.Registry, "an installation receipt without both rules")
+      (rules, installed)
+    }
+    (Completion(target, state, last, ordinal, adoption), serving, saved, head)
+  }
+
+  /** The reservation that Complete recorded is the trusted bindings': the layout the source ended at, the Store placement,
+    * the account key, the deployment, the adoption and the policy (never taken from the row being checked). The archive
+    * identifier in the header has no trusted value here and is not compared. */
+  def bound(reservation: Reservation, expected: chronicle.PostgresTransferFence.Bindings): Unit = {
+    val header = reservation.frozen.header
+    val agreed = header.sourceLayout == PostgresLifecycle.searchFillSchema._2 && header.placement == Placement.Store &&
+      reservation.frozen.request.placement == Placement.Store && header.freeze == reservation.id.value &&
+      header.accountKeyIdentity == expected.accountKeyIdentity && header.deployment == expected.deployment &&
+      header.adoption == expected.adoption && header.policy == expected.policy
+    if (!agreed) refuse(Reason.Declaration, "the reservation's header is not the trusted deployment's")
+  }
+
+  // Every collection of the release that a serving store holds, by name, with its declared indexes: Chronicle's catalogue,
+  // the retrieval library's, the accounts' and the three of the transfer's control. Declared once by their owners.
+  private lazy val known: Map[String, Vector[Index]] = Catalogue.all.map(c => c.name -> c.indexes).toMap ++
+    MongoRetrieval.Collections.map((name, indexes) => name -> indexes.toVector) ++ MongoAccountTransferData.catalogue ++
+    Vector(MongoTransferJournal.control, MongoTransferJournal.journal, MongoTransferJournal.anchor).map(c => c.name -> c.indexes) ++
+    Vector(Layout.collection, MongoPiecesJournalDocs.collection, MongoPiecesSweepNotices.collection, MongoHeldPiecesJournal.collection,
+      MongoHeldRestoreJournal.collection).map(c => c.name -> c.indexes)
+
+  private def matches(listed: BsonDocument, name: String, key: BsonDocument, unique: Boolean): Boolean = {
+    val expected = Doc("name" -> Doc.text(name), "key" -> key)
+    if (unique) expected.append("unique", Doc.flag(true))
+    // Ignore only the server-added version. BSON document equality does not check compound key order.
+    val options = listed.clone()
+    options.remove("v")
+    options == expected && options.getDocument("key").entrySet().asScala.toVector == key.entrySet().asScala.toVector
+  }
+
+  /** Each collection of [[known]] that this database holds has exactly its declared shape (a collection of another
+    * shape is [[Reason.Catalogue]]); the names it does not hold yet, sorted, are the answer. */
+  def catalogue(observed: MongoInventory.Database): Vector[String] = {
+    val codecs = MongoClientSettings.getDefaultCodecRegistry
+    val held = observed.objects.iterator.map(obj => obj.name -> obj).toMap
+    known.toVector.sortBy(_._1).flatMap { (name, declared) =>
+      held.get(name) match {
+        case None => Some(name)
+        case Some(obj) =>
+          val indexes = obj.indexes.iterator.map(index => index.getString("name").getValue -> index).toMap
+          val shaped = obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation") &&
+            indexes.get("_id_").exists(matches(_, "_id_", Doc("_id" -> Doc.int(1)), false)) &&
+            declared.forall(index => indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique)))
+          if (!shaped) refuse(Reason.Catalogue, s"the collection $name is not as the release declares it")
+          None
+      }
+    }
+  }
+}

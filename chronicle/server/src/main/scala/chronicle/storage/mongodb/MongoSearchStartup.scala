@@ -224,4 +224,37 @@ private[chronicle] object MongoSearchStartup {
       Registry.registering(unit, catalog.profiles).isEmpty, "config", StartFirst)
     Witness(entry.adoption, profile.profile, entry.ordinal)
   }
+
+  // Read-only observations on the caller's snapshot, for the checked start of a completed Store import
+  // (`MongoImportedStoreStart`). None binds, writes, adopts or installs; none replaces what `reopenOn` decides.
+
+  /** The newest adoption of the ledger and its ordinal, as `saved` reads it, in the caller's snapshot. */
+  private[mongodb] def newestOn(unit: ReadUnit): Option[(Long, AdoptedManifest)] = latest(unit).map(entry => entry.ordinal -> entry.adoption)
+
+  /** What `saved` answers, in the caller's snapshot, with no layout or guard decision of its own. */
+  private[mongodb] def savedOn(unit: ReadUnit): Saved = new Saved(latest(unit))
+
+  /** The joined installation receipt, when this snapshot holds one: the witness it names for `resolved`'s occurrence,
+    * or `config` where the receipt is another one. None where no receipt was ever written. Nothing is written. */
+  private[mongodb] def installationOn(unit: ReadUnit, resolved: Resolved, profile: IndexProfile): Option[Witness] =
+    Layout.collection.in(unit).get(Receipt).map { row =>
+      val _ = installed(unit, None)
+      val entry = resolved.entry.getOrElse(throw DomainError("config", StartFirst))
+      Check(row == receipt(entry, profile, None), "config", StartFirst)
+      Witness(entry.adoption, profile.profile, entry.ordinal)
+    }
+
+  /** Per namespace of the joined search (the pieces', then the heads'), whether its explicit rule is bound. True: the
+    * rule is present and exact (`MongoManifestNamespaceBinding.requireBound`). False: the rule is absent AND the library's
+    * own bounded check finds nothing in the namespace that needs one (`collectionCheckpoint` runs it: the layout marker,
+    * the sources of the namespace and its staged key families). A rule that is present and different, another layout or an
+    * unbound namespace that holds rows is the library's `config` refusal, never an absence. */
+  private[mongodb] def rulesOn(unit: ReadUnit, profile: IndexProfile): Vector[(String, Boolean)] = layouts(profile).map { index =>
+    val bound = try { MongoManifestNamespaceBinding.requireBound(unit, Vector(index)); true } catch {
+      case error: RetrievalError if error.code == "config" =>
+        val _ = index.reads(unit).collectionCheckpoint
+        false
+    }
+    index.namespace -> bound
+  }
 }
