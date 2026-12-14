@@ -21,6 +21,13 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
   protected def beforeProof(a: SessionArchive,generation: UUID,count: Int): Unit
   protected def legacyState(a: SessionArchive,generation: UUID): Any
 
+  /** Installs a live head of each source in the pieces namespace, directly, in one joint unit of the fixture: the
+    * arrangement of the cases that need a head without its source. The neutral installer seals in one call; a store
+    * whose seal is opaque overrides this with its own installer and the same requests. */
+  protected def installHeads(f: PublicationFixture,sources: UUID*): Unit = f.verifyWrite { (pieces,_) =>
+    sources.foreach(id => HeadDualWrite.install(pieces,Owner,id,1,request(1,None,0),None))
+  }
+
   protected def prepared(lane: HeldRestoreSwitch.Lane,id: UUID): Outcome.Prepared =
     HeldSearchVerifyContract.prepare(lane,id,8) match {
       case p: Outcome.Prepared => p
@@ -105,10 +112,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
       val missing=publish(2); val ordinary=publish(4)
       assertEquals(f.fill(ordinary,100),PiecesFill.Outcome.Installed)
       val orphan=UUID.randomUUID(); val tomb=f.archive.ingest(Owner,request(0,None,0)).sessionId; f.purgeFilled(tomb)
-      f.verifyWrite { (pieces,_) =>
-        HeadDualWrite.install(pieces,Owner,orphan,1,request(1,None,0),None)
-        HeadDualWrite.install(pieces,Owner,tomb,1,request(1,None,0),None)
-      }
+      installHeads(f,orphan,tomb)
       val (clean,observed)=run(f.archive)
       assert(!clean)
       assertEquals(observed.map {
@@ -122,7 +126,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
         else { pieces.createIncarnation(source,life)(true); () }
       }
       assert(run(f.archive)._2.exists(f => f.address==Address.Publication(omitted.toString,None,Some(3)) && f.result==StaleInstallation))
-      f.verifyWrite((pieces,_) => HeadDualWrite.install(pieces,Owner,omitted,1,request(1,None,0),None))
+      installHeads(f,omitted)
       assert(run(f.archive)._2.exists(f => f.address==Address.Publication(omitted.toString,None,Some(3)) && f.result==Unexpected))
     }
   }
