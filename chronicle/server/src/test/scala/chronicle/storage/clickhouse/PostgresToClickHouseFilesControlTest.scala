@@ -26,8 +26,11 @@ import scala.util.Using
   * directory is compared through an independent recursive listing that follows no link (names, device and inode, lengths and
   * digests), before the first failure, after each resume and after success. */
 final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
-  // PROVISIONAL (ruling H, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 15.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The one case completed in 1,553 s, 1,378 s and 1,365 s (14 Dec, host load 42 to 48, 44 to 32, 34 to 33);
+  // each resumed invocation seals the frozen source in the runner (109 to 143 s) and once more in the control's
+  // replan, inside the first commit (105 s) or the readback (174 s) of that invocation.
+  override val munitTimeout = 4665.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
