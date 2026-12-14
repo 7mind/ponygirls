@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.*
-import chronicle.plugins.{MongoStore, StoreLaunch}
+import chronicle.plugins.{StoreLaunch, StoreModules}
 import distage.*
 import io.circe.Json
 import java.nio.file.{Files, Path}
@@ -19,7 +19,7 @@ private[mongodb] object MongoSelectedFixture {
   final class Ports(val auth: Auth, val authorization: RunAuthorization, val archive: SessionArchive, val reads: SessionReads,
       val worker: WorkerArchive, val collectors: CollectorProgressStore, val selected: MongoSelectedStore)
 
-  private val module: Module = MongoStore ++ new ModuleDef { make[Ports] }
+  private val graph: Module = StoreModules.production ++ new ModuleDef { make[Ports] }
 
   def config(): Config = {
     val port = ModelsMountCases.freePort()
@@ -54,10 +54,10 @@ private[mongodb] object MongoSelectedFixture {
   }
 
   def serve(path: String, inspect: Set[DIKey] => IO[Unit] = _ => IO.unit): Resource[IO, DarkStoreProcess.Running[Ports]] =
-    DarkStoreProcess.serve[Ports](path, module, workersEnabled = false, watch, inspect)
+    DarkStoreProcess.serve[Ports](path, graph, workersEnabled = false, watch, inspect)
 
   def command(path: String, operation: StoreLaunch.Command, report: String => Unit): IO[Boolean] =
-    DarkStoreProcess.command(path, module, operation, watch, report)
+    DarkStoreProcess.command(path, graph, operation, watch, report)
 
   def prepared(config: Config)(run: Ports => IO[Unit]): Unit = MongoFixture { fixture => directory { dir =>
     prepare(fixture, config)

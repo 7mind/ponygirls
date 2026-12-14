@@ -35,7 +35,7 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
     def exclusive(selected: Config): Resource[IO, Owner] = authority
   }
 
-  private def process(installed: Option[Offline], probes: AtomicInteger): Module = new ModuleDef {
+  private def simulatedGraph(installed: Option[Offline], probes: AtomicInteger): Module = new ModuleDef {
     tag(Store.ClickHouse)
     make[StoreLaunch].from { (selected: NativeStoreSettings) =>
       val waited = Resource.pure[IO, IO[StoreLaunch.Observation]](IO {
@@ -68,7 +68,7 @@ final class ClickHouseCollectionControlTest extends munit.FunSuite {
 
   private def strict(fixture: ClickHouseFixture, installed: Option[Offline], path: Option[java.nio.file.Path], probes: AtomicInteger,
       operation: StoreLaunch.Command, told: String => Unit): Either[Throwable, Boolean] = IdentityCases.written(file(fixture, path)) { input =>
-    DarkStoreProcess.command(input, process(installed, probes), operation, EmbeddingIdentity.Watch.production, told).attempt.unsafeRunSync()
+    DarkStoreProcess.command(input, simulatedGraph(installed, probes), operation, EmbeddingIdentity.Watch.production, told).attempt.unsafeRunSync()
   }
 
   test("dark strict command runs one non-deleting simulated pass and does not acknowledge simulated loss or incompleteness") { ClickHouseFixture { fixture =>

@@ -4,7 +4,7 @@ import cats.effect.{Deferred,IO,Outcome,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.{LoginRequest,RawManifest}
-import chronicle.plugins.StoreLaunch
+import chronicle.plugins.{ChroniclePlugin,MemoryStore,PostgresStore,StoreLaunch}
 import chronicle.storage.memory.{MemoryManifestSearch,MemoryStorage}
 import distage.*
 import io.circe.Json
@@ -21,6 +21,12 @@ import scala.concurrent.duration.FiniteDuration
 
 final class StoreLaunchTest extends munit.FunSuite {
   import IdentityCases.{declared,json,reported,written}
+  // Keep the deployed baseline for the simulation without installing competing native bindings.
+  private val simulatedBase: Module = new ModuleDef {
+    include(ChroniclePlugin)
+    include(PostgresStore)
+    include(MemoryStore)
+  }
   private val watch = EmbeddingIdentity.Watch.production
   private val jdbc = List("jdbcUrl","databaseUser","databasePasswordFile","databaseLimits")
   private val mongo = Json.obj("url" -> Json.fromString("mongodb://127.0.0.1:1/?replicaSet=owned"),"database" -> Json.fromString("archive"))
@@ -128,7 +134,7 @@ final class StoreLaunchTest extends munit.FunSuite {
       val fixture=new Fixture(Store.Mongo)
       (unsupported ++ invalidEndpoints.map(section => base.mapObject(_.add("mongodb",section)))).foreach { input =>
         written(input) { path =>
-          val result=DarkStoreProcess.command(path,fixture.module,strict,watch,_ => ()).attempt.unsafeRunSync()
+          val result=DarkStoreProcess.command(path,simulatedBase ++ fixture.module,strict,watch,_ => ()).attempt.unsafeRunSync()
           refused(result,"config","config")
         }
       }
@@ -144,12 +150,12 @@ final class StoreLaunchTest extends munit.FunSuite {
       val fixture=new Fixture(Store.Mongo)
       written(mongoFile(cfg,reported(cfg,stub.manifestUrl))) { path =>
         val bad=StoreLaunch.Command("migrate",Nil)
-        val run=DarkStoreProcess.command(path,fixture.module,bad,watch,_ => ())
+        val run=DarkStoreProcess.command(path,simulatedBase ++ fixture.module,bad,watch,_ => ())
         refused(run.attempt.unsafeRunSync(),bad.name,"unavailable")
         assertEquals(stub.manifestCalls.get,0)
         assertEquals(fixture.reads.get,0)
         val report=List.newBuilder[String]
-        val completed=DarkStoreProcess.command(path,fixture.module,strict,watch,text => { report += text; () }).unsafeRunSync()
+        val completed=DarkStoreProcess.command(path,simulatedBase ++ fixture.module,strict,watch,text => { report += text; () }).unsafeRunSync()
         assert(completed)
         assertEquals(report.result(),strict.arguments)
         assertEquals((fixture.reads.get,stub.manifestCalls.get,fixture.strictOpens.get,fixture.starts.get),(1,1,1,0))
@@ -174,9 +180,9 @@ final class StoreLaunchTest extends munit.FunSuite {
       written(mongoFile(cfg,reported(cfg,stub.manifestUrl))) { path =>
         val check=(which: Int) => {
           fixture.ledger.set(1 -> Some(savedManifest))
-          val result=if(which==0) DarkStoreProcess.serve[Roots](path,fixture.module,false,watch,_ => IO.unit)
+          val result=if(which==0) DarkStoreProcess.serve[Roots](path,simulatedBase ++ fixture.module,false,watch,_ => IO.unit)
             .use(_ => IO(unopened.incrementAndGet()).as(true)).attempt.unsafeRunSync()
-          else DarkStoreProcess.command(path,fixture.module,strict,watch,_ => ()).attempt.unsafeRunSync()
+          else DarkStoreProcess.command(path,simulatedBase ++ fixture.module,strict,watch,_ => ()).attempt.unsafeRunSync()
           refused(result,if(which==0) "migrate" else strict.name,"conflict")
           assertEquals(fixture.owners.get,0)
         }
@@ -196,7 +202,7 @@ final class StoreLaunchTest extends munit.FunSuite {
       DIKey[UploadStore],DIKey[SearchIndex],DIKey[ArchiveIndex],DIKey[ActivityIndex],DIKey[ExpressionHintIndex],DIKey[CollectorProgressStore],
       DIKey[AccessEpochs],DIKey[Auth],DIKey[RunAuthorization],DIKey[StorageMaintenance],DIKey[ModelsMount],DIKey[EpochMaintenance])
     def start(path: String,fixture: Fixture,unselected: Fixture) =
-      DarkStoreProcess.serve[Roots](path,fixture.module ++ unselected.module,false,watch,found => IO {
+      DarkStoreProcess.serve[Roots](path,simulatedBase ++ fixture.module ++ unselected.module,false,watch,found => IO {
         assertEquals(fixture.owners.get,0)
         assertEquals(keys.diff(found),Set.empty[DIKey])
         assertEquals(found.intersect(Set[DIKey](DIKey[Database],DIKey[MemoryStorage],DIKey[ServingModels])),Set.empty[DIKey])
@@ -217,7 +223,7 @@ final class StoreLaunchTest extends munit.FunSuite {
   test("cancellation while waiting or planning releases ownership, and a failed listener bind leaves no owner") {
     written(mongoFile()) { path =>
       val fixture=new Fixture(Store.Mongo)
-      def start(inspect: Set[DIKey] => IO[Unit])=DarkStoreProcess.serve[Roots](path,fixture.module,false,watch,inspect)
+      def start(inspect: Set[DIKey] => IO[Unit])=DarkStoreProcess.serve[Roots](path,simulatedBase ++ fixture.module,false,watch,inspect)
       val noInspect: Set[DIKey] => IO[Unit] = _ => IO.unit
       val occupied=Resource.fromAutoCloseable(IO.blocking(new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))))
       (for {
@@ -235,7 +241,7 @@ final class StoreLaunchTest extends munit.FunSuite {
         _ <- occupied.use { socket => IO.blocking {
           val at=config.copy(listenPort=socket.getLocalPort)
           written(mongoFile(at)) { stuck =>
-            val failed=DarkStoreProcess.serve[Roots](stuck,fixture.module,false,watch,noInspect).use(_ => IO.unit).attempt.unsafeRunSync()
+            val failed=DarkStoreProcess.serve[Roots](stuck,simulatedBase ++ fixture.module,false,watch,noInspect).use(_ => IO.unit).attempt.unsafeRunSync()
             failed match {
               case Left(error) => assertEquals(unstage(error)._1,"bind"); assert(unstage(error)._3.isInstanceOf[java.net.BindException])
               case Right(_) => fail("the already-owned address admitted a second listener")
@@ -262,7 +268,7 @@ final class StoreLaunchTest extends munit.FunSuite {
           // Ember may drain the in-flight response. Unblock it only once the store has raised the fault.
           fixture.faulted=fired.get.flatMap(IO.raiseError[Nothing]).onError { case _ => finishRead.complete(()).void }
         }
-        _ <- DarkStoreProcess.serve[Roots](path,fixture.module,true,watch,_ => IO.unit).use { running =>
+        _ <- DarkStoreProcess.serve[Roots](path,simulatedBase ++ fixture.module,true,watch,_ => IO.unit).use { running =>
           val signedIn=Resource.fromAutoCloseable(IO(HttpClient.newHttpClient())).use { client => IO.blocking {
             val reply=client.send(loginRequest(running.address.getPort),HttpResponse.BodyHandlers.discarding())
             assertEquals(reply.statusCode(),200)
@@ -347,7 +353,7 @@ final class StoreLaunchTest extends munit.FunSuite {
         _ <- IO {
           fixture.faulted=(watching.complete(()) *> IO.never[Nothing]).onCancel(stopped.complete(()).void)
         }
-        running <- DarkStoreProcess.serve[Roots](path,fixture.module,false,watch,_ => IO.unit).use(r => watching.get.as(r))
+        running <- DarkStoreProcess.serve[Roots](path,simulatedBase ++ fixture.module,false,watch,_ => IO.unit).use(r => watching.get.as(r))
         _ <- running.ended.flatMap {
           case Outcome.Canceled() => IO.unit
           case other => IO(fail(s"expected cancellation, got $other"))
@@ -362,7 +368,7 @@ final class StoreLaunchTest extends munit.FunSuite {
   private def caseWait: FiniteDuration = FiniteDuration(munitTimeout.toNanos,NANOSECONDS)
   private def runFaultCase(test: IO[Unit]): Unit = test.timeout(caseWait).unsafeRunSync()
   private def beforeListening(path: String,fixture: Fixture): IO[Either[Throwable,Unit]] =
-    DarkStoreProcess.observe[Roots](path,fixture.module,false,watch,_ => IO.unit,_ => IO(fixture.admissions.incrementAndGet()).void)
+    DarkStoreProcess.observe[Roots](path,simulatedBase ++ fixture.module,false,watch,_ => IO.unit,_ => IO(fixture.admissions.incrementAndGet()).void)
       .use(_ => IO.unit).attempt
   private def failedBeforeListening(result: Either[Throwable,Unit],fatal: Throwable,fixture: Fixture): Unit = {
     result match {

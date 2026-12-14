@@ -35,7 +35,7 @@ private[clickhouse] final class ClickHouseSelectedFixture(val selected: ClickHou
 
 private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
   type Running = DarkStoreProcess.Running[ClickHouseSelectedFixture]
-  private val module: Module = Plugin ++ new ModuleDef { make[ClickHouseSelectedFixture] }
+  private val graph: Module = StoreModules.production ++ Plugin ++ new ModuleDef { make[ClickHouseSelectedFixture] }
   private val watch = EmbeddingIdentity.Watch.production
   private val Verify = StoreLaunch.Command("search-verify", List("pieces"))
   val Origin = "http://127.0.0.1"
@@ -81,14 +81,14 @@ private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
   }
 
   def serve(path: String, inspect: Set[DIKey] => IO[Unit]): Resource[IO, Running] =
-    DarkStoreProcess.serve[ClickHouseSelectedFixture](path, module, workersEnabled = false, watch, inspect)
+    DarkStoreProcess.serve[ClickHouseSelectedFixture](path, graph, workersEnabled = false, watch, inspect)
 
   def serve(path: String): Resource[IO, Running] = serve(path, _ => IO.unit)
 
-  def verify(path: String, print: String => Unit): IO[Boolean] = DarkStoreProcess.command(path, module, Verify, watch, print)
+  def verify(path: String, print: String => Unit): IO[Boolean] = DarkStoreProcess.command(path, graph, Verify, watch, print)
 
   def started(path: String): Resource[IO, StoreLaunch.Started[?]] = Resource.eval(IO.blocking(DarkStoreProcess.read(path))).flatMap { parsed =>
-    StoreModules.launch(parsed, module, Store.activation(parsed.storage)).flatMap { launch =>
+    StoreModules.launch(parsed, graph, Store.activation(parsed.storage)).flatMap { launch =>
       Resource.eval(launch.waited.use(identity)).flatMap { observed =>
         val config = parsed.embedding match {
           case EmbeddingBlock.Declared(embedding) => parsed.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding), None))

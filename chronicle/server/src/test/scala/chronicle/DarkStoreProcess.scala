@@ -2,7 +2,7 @@ package chronicle
 
 import cats.effect.{Deferred,ExitCode,IO,Outcome,Resource}
 import cats.syntax.all.*
-import chronicle.plugins.{StoreLaunch,StoreModules}
+import chronicle.plugins.StoreLaunch
 import distage.{DIKey,Module,Tag}
 import io.circe.{Decoder,DecodingFailure,HCursor}
 import java.net.InetSocketAddress
@@ -10,17 +10,17 @@ import java.nio.file.{Files,Path}
 import ponygirls.runtime.StartFailure.stage
 import ponygirls.storage.Store
 
-/** An owned test fixture supplies its store module, never an activation. The configuration path chooses the
+/** An owned test fixture supplies its complete graph, never an activation. The configuration path chooses the
   * store and settings. The test owns the backing server, and the Resource owns the graph and listener. */
 private[chronicle] trait DarkStoreProcess {
   def read(path: String): ConfigFile
 
   /** Inspect the exact serving plan before its resources are produced. Root `A` is read from the serving
     * graph itself; it may be used for contracts only while the resource is held. */
-  def serve[A: Tag](path: String,plugins: Module,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,
+  def serve[A: Tag](path: String,graph: Module,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,
       inspect: Set[DIKey] => IO[Unit]): Resource[IO,DarkStoreProcess.Running[A]]
 
-  def command(path: String,plugins: Module,operation: StoreLaunch.Command,watch: EmbeddingIdentity.Watch,
+  def command(path: String,graph: Module,operation: StoreLaunch.Command,watch: EmbeddingIdentity.Watch,
       report: String => Unit): IO[Boolean]
 }
 
@@ -37,16 +37,16 @@ private[chronicle] object DarkStoreProcess extends DarkStoreProcess {
     }.toRight(DecodingFailure(StorageSelection.invalid,key.history))
   }
 
-  def serve[A: Tag](path: String,plugins: Module,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,
+  def serve[A: Tag](path: String,graph: Module,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,
       inspect: Set[DIKey] => IO[Unit]): Resource[IO,Running[A]] =
-    observe[A](path,plugins,workersEnabled,watch,inspect,_ => IO.unit)
+    observe[A](path,graph,workersEnabled,watch,inspect,_ => IO.unit)
 
-  def observe[A: Tag](path: String,plugins: Module,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,
+  def observe[A: Tag](path: String,graph: Module,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,
       inspect: Set[DIKey] => IO[Unit],admitted: InetSocketAddress => IO[Unit]): Resource[IO,Running[A]] = for {
     file <- Resource.eval(stage("config",IO.blocking(read(path))))
     ready <- Resource.eval(Deferred[IO,Running[A]])
     ended <- Resource.eval(Deferred[IO,Outcome[IO,Throwable,ExitCode]])
-    serve = Main.servedOwned[A](file,workersEnabled,watch,StoreModules.production ++ plugins,inspect,
+    serve = Main.servedOwned[A](file,workersEnabled,watch,graph,inspect,
       (address,root) => admitted(address) *> ready.complete(new Running(address,root,ended.get)).void)
       .redeem[Outcome[IO,Throwable,ExitCode]](error => Outcome.errored(error),code => Outcome.succeeded(IO.pure(code)))
       .flatMap(ended.complete(_).void).onCancel(ended.complete(Outcome.canceled).void)
@@ -58,7 +58,7 @@ private[chronicle] object DarkStoreProcess extends DarkStoreProcess {
     })
   } yield running
 
-  def command(path: String,plugins: Module,operation: StoreLaunch.Command,watch: EmbeddingIdentity.Watch,
+  def command(path: String,graph: Module,operation: StoreLaunch.Command,watch: EmbeddingIdentity.Watch,
       report: String => Unit): IO[Boolean] =
-    stage("config",IO.blocking(read(path))).flatMap(file => Main.strict(file,StoreModules.production ++ plugins,operation,watch,report))
+    stage("config",IO.blocking(read(path))).flatMap(file => Main.strict(file,graph,operation,watch,report))
 }
