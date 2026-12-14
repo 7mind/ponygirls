@@ -4,7 +4,7 @@ import chronicle.*
 import java.util.UUID
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Columns, KeyRange, Parameter, ReadView, Record, Row, SnapshotQuery, SnapshotTable}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseManifestLedger, ClickHouseRetrieval, ManifestCollectionTables}
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseManifestLedger, ClickHouseManifestReverse, ClickHouseRetrieval, ManifestCollectionTables}
 
 /** A verifier page is one repeatable, caller-scoped snapshot; it acquires no serving or writer fence. */
 private[clickhouse] object ClickHouseHeldReading {
@@ -15,6 +15,15 @@ private[clickhouse] object ClickHouseHeldReading {
       private[ClickHouseHeldReading] val change: Option[Row], private[ClickHouseHeldReading] val ledger: Option[ClickHouseManifestHistory.Entry])
 
   val OccurrenceChanged = "clickhouse-held-deployment-changed"
+
+  enum Damage {
+    case Legacy(reason: HeldPiecesProof.Reason)
+    case HeadToken, RangeSurplus
+  }
+  final case class DamagedPoint(step: Step, id: UUID, damage: Damage, source: Option[SearchFill.Source],
+      point: PiecesSwitch.IndexPoint, ordinary: Option[PiecesPreparationJournal.Attempt], restore: Option[HeldRestoreJournal.Row],
+      anchor: Option[StageToken], checkpoint: Option[HeldPiecesWork.Row], legacyBindings: Vector[Option[String]])
+  final class NeedsSecondLook(val at: DamagedPoint) extends RuntimeException(null, null, false, false)
 
   /** The caller keeps this occurrence; it is not re-adopted or silently replaced at the next page. */
   def observe(storage: ClickHouseStorage, catalog: IndexProfileCatalog): Witness = {
@@ -89,11 +98,40 @@ private[clickhouse] object ClickHouseHeldReading {
                   def current: Option[HeldRestoreJournal.Row] = borrow(held)
                   def anchor(life: Incarnation, version: String): Option[StageToken] = borrow(restore.anchor(life, version))
                 }
-                def installed(generation: UUID): Boolean = (step == Step.Header || step == Step.ManifestSeek) && pieces.manifestHead(id.toString).exists { head =>
-                  reader.current.exists(r => r.seal.binding.source.generation == generation && r.receipt.exists(_.head == head)) ||
-                    ordinary(PiecesPreparationJournal.Key(id, generation)).exists(_.receipt.contains(PiecesPreparationJournal.Receipt.Installed(head.pin)))
+                import PiecesPreparationJournal.{Key, Receipt, State}
+                lazy val walked = source(id)
+                lazy val point = PiecesSwitch.point(pieces, id.toString)
+                lazy val attempt = walked.flatMap(_.published).flatMap(g => ordinary(Key(id, g)).reverseIterator.find(_.receipt.nonEmpty))
+                def damage(found: Damage): Nothing = {
+                  // Content and description pages already rebind the point; a newly damaged point there moved.
+                  if (step != Step.Header && step != Step.ManifestSeek) PublicationPieces.stale()
+                  val held = reader.current
+                  val anchor = held.flatMap(_.stage).flatMap(t => reader.anchor(t.stage.incarnation, t.stage.version))
+                  val kind = ChronicleKinds.HeldPieces
+                  val checkpoint = view.get(kind.name, kind.key(id)).flatMap(ClickHouseHeldPiecesRows.checkpoint(id, _))
+                  throw new NeedsSecondLook(DamagedPoint(step, id, found, walked, point, attempt, held, anchor, checkpoint,
+                    legacyBindings(view, id)))
                 }
-                ClickHouseHeldPiecesProof.verifyOn(view, pieces, id, storage, expected.deployed, installed)(use(_, reader))
+                // The neutral stage-status check starts at the receipt's token. An independently stored head can
+                // point at a different token while keeping that pin. The reverse reader binds the
+                // actual token even for an empty publication. Its tail probe is not a partition proof.
+                for {
+                  a <- attempt if a.state == State.Sealed && a.binding.indexed.exists(_.incarnation == point.life) && point.life.live
+                  head <- point.head if a.receipt.contains(Receipt.Installed(head.pin))
+                  token <- a.stage if token == StageToken(SessionProjection.piecesNamespace, id.toString, point.life, head.pin.version, head.pin.id)
+                } {
+                  val tail = try ClickHouseManifestReverse.probeRangeEnd(view, assembly.bindings.head, id.toString, token.incarnation,
+                    ManifestPin(token.version, token.id))
+                  catch { case e: RetrievalError if e.reason.contains(UnavailableReason.Incomplete) => damage(Damage.HeadToken) }
+                  if (tail.nonEmpty) damage(Damage.RangeSurplus)
+                }
+                def legacyDamage(generation: UUID, reason: HeldPiecesProof.Reason): Unit = {
+                  if ((step == Step.Header || step == Step.ManifestSeek) && point.head.exists { head =>
+                    reader.current.exists(r => r.seal.binding.source.generation == generation && r.receipt.exists(_.head == head)) ||
+                      attempt.exists(a => a.key.candidate == generation && a.receipt.contains(Receipt.Installed(head.pin)))
+                  }) damage(Damage.Legacy(reason))
+                }
+                ClickHouseHeldPiecesProof.verifyOn(view, pieces, id, storage, expected.deployed, legacyDamage)(use(_, reader))
               }
             }
           })
@@ -103,6 +141,21 @@ private[clickhouse] object ClickHouseHeldReading {
         case failure: ClickHouseFailure => throw DomainError(failure.code, "ClickHouse held read failed")
       }
     }
+  }
+
+  // Even a broken publication can have observed revision identities. Keep commitments to the
+  // exact keys, not raw archive payloads, and never reconstruct them from the receipt being checked.
+  private def legacyBindings(view: ReadView, id: UUID): Vector[Option[String]] = {
+    import ChronicleKinds.{Gen, Rev, Src}
+    val source = view.get(Src.name, Src.key(id))
+    val keys = Vector(Rev.name -> Rev.key(id, 1)) ++ source.flatMap(SrcRow.value(_).published).toVector.flatMap { p =>
+      Vector(Gen.name -> Gen.key(id, p.generation), Rev.name -> Rev.key(id, p.revision))
+    }
+    (source +: view.getAll(keys, Nil).rows).map(_.map { row =>
+      val c = row.columns
+      ClickHouseHeldPiecesRows.commitment(Iterator(row.key, row.body, c.s1, c.s2, c.n1.toString, c.n2.toString, c.t1.toString,
+        ClickHouseHeldPiecesRows.commitment(c.a1), ClickHouseHeldPiecesRows.commitment(c.a2)))
+    })
   }
 
   private final class Assembly(storage: ClickHouseStorage, deployed: IndexProfile) {

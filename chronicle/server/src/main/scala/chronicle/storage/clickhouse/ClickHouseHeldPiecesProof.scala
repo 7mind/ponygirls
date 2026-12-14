@@ -97,13 +97,13 @@ private[clickhouse] object ClickHouseHeldPiecesProof {
   /** A verifier compares separately reopened pages. Within one page no fresh external probe may
     * replace evidence from this joined snapshot. The producer's borrow above is unchanged. */
   def verifyOn[A](view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits, deployed: IndexProfile,
-      installed: UUID => Boolean)(work: View => A): A = {
+      onDamage: (UUID, Reason) => Unit)(work: View => A): A = {
     val inventory = ClickHouseHeldPiecesInventory.forVerify(view, index, session, storage, deployed)
     val before = Observation(view.head, inventory.subject, view.get(HeldPieces.name, HeldPieces.key(session)))
     val verified = new JournalView(session, inventory, before, () => before) {
       override def subject(): Subject = inventory.subject match {
         // A bad state without an installation participates in omission classification instead.
-        case Subject.Bad(generation, reason) if installed(generation) => throw new Invalid(reason)
+        case bad @ Subject.Bad(generation, reason) => onDamage(generation, reason); bad
         case subject => subject
       }
     }
