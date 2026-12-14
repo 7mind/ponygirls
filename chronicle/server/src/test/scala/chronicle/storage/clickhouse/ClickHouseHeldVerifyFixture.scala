@@ -38,16 +38,6 @@ private[clickhouse] object ClickHouseHeldVerifyFixture {
     e.storage.start(ArchiveDeclaration.of(e.config, catalog), _ => ())
     catalog
   }
-  def prepare(e: Earlier, id: UUID, page: Int): HeldRestorePreparation.Outcome.Prepared = {
-    val lane = e.lane().preparation
-    @scala.annotation.tailrec
-    def until(outcome: HeldRestorePreparation.Outcome, left: Int): HeldRestorePreparation.Outcome.Prepared = outcome match {
-      case prepared: HeldRestorePreparation.Outcome.Prepared => prepared
-      case HeldRestorePreparation.Outcome.More(cursor) if left > 0 => until(lane.advance(cursor, page), left - 1)
-      case other => throw new AssertionError(s"held restore could not prepare: $other")
-    }
-    until(lane.open(id), 40)
-  }
 
   /** Independent control and staged evidence. Include native/Manifest contents, not just head counts. */
   def state(f: ClickHouseFixture, w: World): Vector[(Long, Long)] = {
@@ -129,7 +119,7 @@ private[clickhouse] object ClickHouseHeldVerifyFixture {
   def interiorOverlap(w: World, token: StageToken): Unit = {
     val original = ranges(w, token)
     val first = original.head
-    require(first.columns.n1 == 0L && first.columns.n2 == 2L && original(1).columns.n1 == 2L)
+    require(original.size == 2 && first.columns.n1 == 0L && first.columns.n2 > 1L && original(1).columns.n1 == first.columns.n2)
     val body = io.circe.parser.parse(first.body).toOption.get
     val json = body.mapObject { fields =>
       val shifted = fields.add("partFirst", io.circe.Json.fromInt(1))

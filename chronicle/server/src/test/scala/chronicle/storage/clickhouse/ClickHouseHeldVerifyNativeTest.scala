@@ -68,13 +68,14 @@ final class ClickHouseHeldVerifyNativeTest extends munit.FunSuite {
 
   check("a resolved prefix with an inside-count overlap never certifies the stored partition") { f =>
     val w = world(f)
-    val (key, _) = w.root(3)
+    val count = 129 // Cross the real restore append page, leaving a separate tail range.
+    val (key, _) = w.root(count)
     val e = new Earlier(f, w)
     val catalog = start(e)
-    val receipt = new HeldRestoreSwitch(e.lane()).install(prepare(e, key.session, 2))
+    val receipt = new HeldRestoreSwitch(e.lane()).install(e.seal(key.session))
     interiorOverlap(w, receipt.token.stage)
     val before = state(f, w)
-    assertEquals(run(lane(e.storage, catalog)), (false, Vector(named(key.session, 3, HeldResolvedPrefix), named(key.session, 3, MissingPartition))))
+    assertEquals(run(lane(e.storage, catalog)), (false, Vector(named(key.session, count, HeldResolvedPrefix), named(key.session, count, MissingPartition))))
     assertEquals(state(f, w), before)
   }
 
