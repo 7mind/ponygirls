@@ -1,10 +1,12 @@
 package chronicle.storage.clickhouse
 
+import chronicle.storage.files.{ObjectId, RootBinding}
 import chronicle.storage.transfer.Refusal
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import io.circe.{Codec, Decoder, Encoder, Json}
 import java.time.Instant
-import java.util.{Base64, UUID}
+import java.util.{Base64, HexFormat, UUID}
+import scala.util.Try
 
 private[clickhouse] object ClickHouseTransferArchiveImportFrames {
   import ClickHouseTransferArchiveValues.*
@@ -24,6 +26,10 @@ private[clickhouse] object ClickHouseTransferArchiveImportFrames {
     })
   private given Codec[FileId] = Codec.forProduct2("origin", "file")(FileId.apply)(f => (f.origin, f.file))
   private given Codec[ValueRef] = Codec.forProduct2("length", "sha256")(ValueRef.apply)(v => (v.length, v.sha256))
+  // A physical extent frame keeps every coordinate: the object, its offset inside the object, and the whole root binding.
+  private given Codec[ObjectId] = Codec.from(Decoder.decodeString.emapTry(s => Try(ObjectId.fromHex(s))), Encoder.encodeString.contramap(_.hex))
+  private given Codec[RootBinding] = Codec.from(Decoder.decodeString.emapTry(s => Try(RootBinding.decode(HexFormat.of().parseHex(s)))),
+    Encoder.encodeString.contramap(r => HexFormat.of().formatHex(r.encode)))
   private given Codec[Prefix] = Codec.forProduct8("messages", "records", "rawBytes", "messageBytes", "fragments", "state", "chain", "time")(Prefix.apply)(p =>
     (p.messageCount, p.recordCount, p.rawBytes, p.messageBytes, p.fragmentCount, p.rawState, p.messageChain, p.messageTime))
   private given Codec[Value] = Codec.from(Decoder.instance { c =>
@@ -48,6 +54,8 @@ private[clickhouse] object ClickHouseTransferArchiveImportFrames {
     (r.revision, r.file, r.origin, r.path, r.prefix))
   private val files = Codec.forProduct2("id", "length")(new Record.File(_, _))(r => (r.id, r.length))
   private val windows = Codec.forProduct3("file", "offset", "bytes")(new Record.FileBlock(_, _, _))(r => (r.file, r.offset, r.bytes))
+  private val extents = Codec.forProduct7("file", "offset", "object", "objectOffset", "length", "sha256", "root")(new Record.FileExtent(_, _, _, _, _, _, _))(r =>
+    (r.file, r.offset, r.objectId, r.objectOffset, r.length, r.sha256, r.root))
   private val receipts = Codec.forProduct5("owner", "sourceKey", "request", "digest", "result")(new Record.IngestReceipt(_, _, _, _, _))(r =>
     (r.owner, r.sourceKey, r.request, r.digest, r.result))
 
@@ -64,6 +72,7 @@ private[clickhouse] object ClickHouseTransferArchiveImportFrames {
     case r: Record.RevisionFile => NativeRow(cuts(r), Vector.empty)
     case r: Record.File => NativeRow(files(r), Vector.empty)
     case r: Record.FileBlock => NativeRow(windows(r), Vector.empty)
+    case r: Record.FileExtent => NativeRow(extents(r), Vector.empty)
     case r: Record.IngestReceipt => NativeRow(receipts(r), Vector.empty)
     case _ => refuse(key(row), Refusal.InvalidRecord)
   }
@@ -77,6 +86,7 @@ private[clickhouse] object ClickHouseTransferArchiveImportFrames {
       case Logical.RevisionFile => cuts.map(r => r: Record)
       case Logical.File => files.map(r => r: Record)
       case Logical.FileBlock => windows.map(r => r: Record)
+      case Logical.FileExtent => extents.map(r => r: Record)
       case Logical.IngestReceipt => receipts.map(r => r: Record)
       case _ => refuse(Key(kind, Vector.empty), Refusal.InvalidRecord)
     }
