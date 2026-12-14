@@ -2,7 +2,8 @@ package chronicle.storage
 
 package clickhouse {
   import cats.effect.{IO, Resource}
-  import chronicle.storage.files.*
+  import chronicle.storage.files.{BoundedBlocks, ByteFailure, DiskByteFixture, FileLayout, OwnerIdentity, OwnerScope,
+    RootBinding, Sha256, Shard, WriterGeneration, WriterToken}
   import chronicle.storage.transfer.*
   import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
   import java.lang.management.ManagementFactory
