@@ -33,7 +33,9 @@ package clickhouse {
       val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
       val id = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
       val store = new FrozenMemory(id, authority ++ registry)
-      val control: Resource[IO, StoreImport] = ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches)
+      def controlFor(placement: Placement): Resource[IO, StoreImport] =
+        ClickHouseTransfer.resource(cfg, deployment, placement, digest, digest, digest, batches)
+      val control: Resource[IO, StoreImport] = controlFor(Placement.Store)
       def enter(dir: DiskByteFixture.Root, root: RootBinding): Resource[IO, ClickHouseFilePlacement] =
         enterVia(cfg, dir, root)
       def enterVia(endpoint: EngineConfig, dir: DiskByteFixture.Root, root: RootBinding): Resource[IO, ClickHouseFilePlacement] =
@@ -292,8 +294,9 @@ package clickhouse {
           val retired = retire(verified)
           t.complete(verified, retired, Some(RootAuthority.handoff(root, retired)))
         }
-        run(a.control.use(t => IO.blocking {
+        run(a.controlFor(Placement.Files(root)).use(t => IO.blocking {
           val before = run(t.standing(None))
+          assertEquals(before, TargetStanding.Verified(verified))
           refused(Refusal.Placement)(run(if (operation == "verify") verify(t).void else complete(t).void))
           assertEquals(run(t.standing(None)), before)
         }))
