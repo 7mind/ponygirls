@@ -798,6 +798,13 @@ private[mongodb] object MongoTransfer {
       new MongoTransfer(store, endpoint, config, bounds, seam, composition(bounds, config, Some(new MongoTransferArchiveImport(bounds, Some(placement)))), Some(join))
     } }
 
+  /** The default composition (the one [[open]] builds without a family list), over a store the CALLER holds and identified: the
+    * reader that the checked start of a completed import requires (`MongoImportedStoreStart.Reader`). It prepares nothing: no
+    * genesis (which [[open]] makes on an empty database), no client of its own, no collection, no file loan. The deployment and
+    * the bounds are the caller's trusted ones. A required entrance: it has no default of its own. */
+  def over(store: MongoStore, endpoint: MongoEndpoint, config: Deployment, bounds: Bounds): MongoTransfer =
+    new MongoTransfer(store, endpoint, config, bounds, Seam.none, composition(bounds, config, None), None)
+
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
     open(endpoint, limits, config, bounds, seam, composition(bounds, config, None))
 

@@ -61,6 +61,21 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
     witness
   }
 
+  /** The first serving of a completed import: `startJoined` requires the whole bare catalogue, which an import leaves incomplete
+    * (it wrote no search content and not every collection of the release). The caller reads the occurrence again; then the
+    * collections that are absent are made (statements that leave what exists as it is), the occurrence is read again, and the
+    * joined start follows with its own guard, ledger and receipt checks inside its unit. Nothing is made by the caller's
+    * strict entrances. An interruption leaves collections that the next call finds and keeps. */
+  private[mongodb] def activateImported(resolution: MongoSearchStartup.Resolved, reconfirm: () => Unit, verifyBare: () => Unit,
+      prepareRetrieval: () => Unit, report: String => Unit): MongoSearchStartup.Witness = {
+    reconfirm()
+    reading(MongoTransferJournal.guard)
+    direct(Catalogue.ensure)
+    prepareAccounts()
+    reconfirm()
+    startJoined(resolution, verifyBare, prepareRetrieval, report)
+  }
+
   private def finishStart(at: Instant, changed: Option[EmbeddingSpaceChange.Record], report: String => Unit): Unit = {
     installation.archiveInstalled()
     report(ArchiveLifecycle.startFillLine(startJobs(at)))

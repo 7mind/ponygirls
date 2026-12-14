@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
 import cats.effect.{IO, Resource}
+import cats.syntax.monadError.*
 import chronicle.*
 import chronicle.plugins.StoreLaunch
 import java.time.Clock
@@ -12,7 +13,7 @@ import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
 
 /** The one joined archive acquired by the selected process. The module derives its ports from this handle only. */
-private[chronicle] final class MongoSelectedStore private (ready: MongoSearchReady) {
+private[chronicle] final class MongoSelectedStore private[mongodb] (ready: MongoSearchReady) {
   val storage: MongoStorage = ready.storage
 
   def search(settings: SearchDoor.SharedIndex, clock: Clock): SearchIndex = storage.manifestSearch(settings.within, clock)
@@ -72,16 +73,25 @@ private[chronicle] object MongoSelectedStore {
 
   /** The launch without a stopped-store authority: `collect-store` is refused typed (`collection-unavailable`) at admission,
     * before readiness, identity or any database access, and again, without any, at the strict action. */
-  def launch(selected: NativeStoreSettings): StoreLaunch = launching(selected, None)
+  def launch(selected: NativeStoreSettings): StoreLaunch = launching(selected, None, MongoTransfer.over)
 
   /** The launch whose process holds `offline`, the provider of stopped-store authority that `collect-store` requires. There is
     * no default provider: only a caller that names one reaches the collection control. */
   def launchCollecting(selected: NativeStoreSettings, offline: MongoCollectionControl.Offline): StoreLaunch =
-    launching(selected, Some(offline))
+    launching(selected, Some(offline), MongoTransfer.over)
+
+  /** The launch over a reader that the caller names: the composition the checked start of a completed import builds over the store
+    * it identified. The two entrances above name the product's own (`MongoTransfer.over`). */
+  private[mongodb] def launchOver(selected: NativeStoreSettings, offline: Option[MongoCollectionControl.Offline],
+      reader: MongoImportedStoreStart.Reader): StoreLaunch = launching(selected, offline, reader)
 
   private def collecting(command: StoreLaunch.Command): Boolean = command.name == MongoCollectionControl.CommandName
 
-  private def launching(selected: NativeStoreSettings, installed: Option[MongoCollectionControl.Offline]): StoreLaunch = selected match {
+  /** The observation takes ONE route ([[MongoSelectedImported.observe]]): the ordinary declared one, or the checked start of a
+    * completed import. The route is fixed by the observation; serving, the strict verbs and the collection control are
+    * continuations of it and neither observes again nor tries the other route. */
+  private def launching(selected: NativeStoreSettings, installed: Option[MongoCollectionControl.Offline],
+      reader: MongoImportedStoreStart.Reader): StoreLaunch = selected match {
     case NativeStoreSettings.Mongo(endpoint, startWait, placement) =>
       val runtime = MongoLimits.production
       val probe = runtime.copy(selection = startWait, connect = runtime.connect.min(startWait))
@@ -90,26 +100,41 @@ private[chronicle] object MongoSelectedStore {
         case NativeStoreSettings.Placement.OnDisk(root) => MongoSearchReady.Placement.Disk(root)
       }
       def settings(config: Config) = MongoSearchReady.Settings(endpoint, config, runtime, Limits.production, bytes)
-      val observe = MongoSearchReady.saved(endpoint, probe).map { saved =>
-        new StoreLaunch.Observation(saved.adoption, resolution => {
-          val resolved = saved.resolve(resolution)
-          // Only a declared identity may start a new archive; a reported one keeps the joined start's policy.
-          val declared = resolution.source == ManifestSource.Declared
-          new StoreLaunch.Open(
-            (config, _) => serving(settings(config), resolved, declared),
-            (config, command, report) =>
-              // The control judges its own arguments, store and provider again: a caller that bypasses `admit` is still guarded.
-              if (collecting(command)) MongoCollectionControl.command(settings(config), resolved, command, installed, report)
-              else {
-                val verify = operation(command)
-                val commands = new MongoSearchCommands(settings(config), resolved)
-                Resource.pure(verify match {
-                  case Verification.Ordinary(pieces) =>
-                    IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
-                  case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
-                  case Verification.Fill(pace) => commands.fill(pace, report)
-                })
-              })
+      // The strict verbs, over the strict reopen the route gives; the collection control judges its own arguments, store and
+      // provider again, so a caller that bypasses `admit` is still guarded.
+      def strict(command: StoreLaunch.Command, report: String => Unit, commands: MongoSearchCommands,
+          collection: => Resource[IO, IO[Boolean]]): Resource[IO, IO[Boolean]] =
+        if (collecting(command)) collection
+        else {
+          val verify = operation(command)
+          Resource.pure(verify match {
+            case Verification.Ordinary(pieces) =>
+              IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
+            case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
+            case Verification.Fill(pace) => commands.fill(pace, report)
+          })
+        }
+      def ordinary(saved: MongoSearchStartup.Saved, resolution: EmbeddingResolution): StoreLaunch.Open = {
+        val resolved = saved.resolve(resolution)
+        // Only a declared identity may start a new archive; a reported one keeps the joined start's policy.
+        val declared = resolution.source == ManifestSource.Declared
+        new StoreLaunch.Open(
+          (config, _) => serving(settings(config), resolved, declared),
+          (config, command, report) => strict(command, report, new MongoSearchCommands(settings(config), resolved),
+            MongoCollectionControl.command(settings(config), resolved, command, installed, report)))
+      }
+      def imported(probed: MongoImportedStoreStart.Probe, resolution: EmbeddingResolution): StoreLaunch.Open = {
+        val resolved = probed.saved.resolve(resolution)
+        def checked(config: Config) = MongoSelectedImported.strict(settings(config), resolution, probed, reader)
+        new StoreLaunch.Open(
+          (config, _) => servingImported(settings(config), resolution, probed, reader),
+          (config, command, report) => strict(command, report, new MongoSearchCommands(settings(config), resolved, checked(config)),
+            MongoCollectionControl.commandOver(settings(config), checked(config), command, installed, report)))
+      }
+      val observe = MongoSelectedImported.observe(endpoint, probe).map { route =>
+        new StoreLaunch.Observation(route.adoption, resolution => route match {
+          case MongoSelectedImported.Route.Ordinary(saved) => ordinary(saved, resolution)
+          case MongoSelectedImported.Route.Imported(probed) => imported(probed, resolution)
         })
       }
       new StoreLaunch(Resource.pure(observe), command =>
@@ -122,8 +147,22 @@ private[chronicle] object MongoSelectedStore {
       declared: Boolean): StoreLaunch.Serving[MongoSelectedStore] =
     new StoreLaunch.Serving(Resource.suspend(IO {
       val lines = ListBuffer.empty[String]
-      MongoDeclaredBootstrap.launch(settings, resolved, declared, line => { lines += line; () }).map { ready =>
-        // MongoDB reports failures per operation; its runtime has no fatal process signal.
+      MongoDeclaredBootstrap.launch(settings, resolved, declared, line => { lines += line; () })
+        // A completed import that appeared after the observation chose this route is a change since, never a start.
+        .adaptError { case refused: MongoDeclaredBootstrap.Refused if MongoSelectedFailures.afterObservation(refused.standing).nonEmpty =>
+          MongoSelectedFailures.afterObservation(refused.standing).get }
+        .map { ready =>
+          // MongoDB reports failures per operation; its runtime has no fatal process signal.
+          new StoreLaunch.Started(new MongoSelectedStore(ready), lines.toList, IO.never)
+        }
+    }))
+
+  /** The serving of a completed import: the checked handle, activated where it holds no installation. */
+  private def servingImported(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: MongoImportedStoreStart.Probe,
+      reader: MongoImportedStoreStart.Reader): StoreLaunch.Serving[MongoSelectedStore] =
+    new StoreLaunch.Serving(Resource.suspend(IO {
+      val lines = ListBuffer.empty[String]
+      MongoSelectedImported.serve(settings, resolution, probed, reader, line => { lines += line; () }).map { ready =>
         new StoreLaunch.Started(new MongoSelectedStore(ready), lines.toList, IO.never)
       }
     }))

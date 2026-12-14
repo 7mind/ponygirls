@@ -137,4 +137,35 @@ final class PostgresToMongoImportedStoreStartTest extends ServerSuite {
       declared(bounds = Bounds(Bounds.Production.records / 2, Bounds.Production.bytes))
     } }
   }
+  // The selected launcher over the same real pair: the whole process-side path (observe, resolve, serve) over a completed Store import.
+  private def launched(mongo: TestDatabase) = MongoSelectedStore.launch(NativeStoreSettings.Mongo(mongo.endpoint, 30.seconds, NativeStoreSettings.Placement.InStore))
+
+  database.test("the selected launcher delivers a serving graph for a real completed import, and the source's retirement is unchanged") { mongo =>
+    timed("selected launcher over the real pair") { inWorld(mongo) { w =>
+      assertEquals(w.invoke("run"), 0)
+      val retired = w.sourceNow() match {
+        case SourceStanding.Retired(r) => r
+        case other => throw new AssertionError(s"the source is not Retired: $other")
+      }
+      val control = mongo.rows(MongoTransferJournal.control.name)
+      val occurrence = w.probe().occurrence
+      val observed = run(launched(mongo).waited.use(identity))
+      val resolution = EmbeddingResolution.declared(w.resolved, observed.saved)
+      val open = observed.resolve(resolution)
+      val started = run(open.serving(w.resolved, EmbeddingIdentity.declared(resolution, _ => ())).start.use(started => IO.blocking {
+        // The one handle serves the imported archive: the counters it reads are the ones the import wrote.
+        started.value.asInstanceOf[MongoSelectedStore].storage.security()
+        started.lines
+      }))
+      assert(started.nonEmpty)
+      // The first serving installed the joined search: the strict reopen of the database now finds its receipt, for the adoption the import carries.
+      val saved = mongo.store().read(MongoSearchStartup.savedOn)
+      val chosen = saved.resolve(EmbeddingResolution.declared(w.resolved, saved.adoption))
+      assertEquals(mongo.store().read(unit => MongoSearchStartup.reopenOn(unit, chosen, IndexProfileCatalog.current(w.resolved))).adoption, observed.saved.get)
+      assertEquals(w.probe().occurrence, occurrence)
+      // The completed import is as the transfer left it, and the source is still the retirement of the same decision.
+      assertEquals(mongo.rows(MongoTransferJournal.control.name), control)
+      assertEquals(w.sourceNow(), SourceStanding.Retired(retired))
+    } }
+  }
 }

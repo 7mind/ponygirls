@@ -8,16 +8,21 @@ import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 
 /** Mongo-local command operations; the CLI and the active StoreProcess are not assembled here. */
-private[chronicle] final class MongoSearchCommands(settings: MongoSearchReady.Settings, resolution: MongoSearchStartup.Resolved) {
+private[chronicle] final class MongoSearchCommands(settings: MongoSearchReady.Settings, resolution: MongoSearchStartup.Resolved,
+    open: cats.effect.Resource[IO, MongoSearchReady]) {
+  /** The ordinary strict reopen of the deployment: every walk opens its own. */
+  def this(settings: MongoSearchReady.Settings, resolution: MongoSearchStartup.Resolved) =
+    this(settings, resolution, MongoSearchReady.reopen(settings, resolution))
+
   val verify: (Boolean, SearchVerify.Reporting) => IO[Boolean] = (pieces, report) =>
-    MongoSearchReady.reopen(settings, resolution).use { ready =>
+    open.use { ready =>
       val lane = new MongoSearchVerify(ready.storage, ready.startup.catalog, ready.confirm)
       new SearchVerify(lane, IO.sleep(SearchVerify.SecondLookPause)).run(pieces, report)
     }
 
   /** Independent held verdict; ordinary verification keeps its own admission, namespace and piece checks. */
   val verifyHeld: (chronicle.HeldSearchVerify.Finding => Unit) => IO[Boolean] = report =>
-    MongoSearchReady.reopen(settings, resolution).use { ready =>
+    open.use { ready =>
       val lane = MongoHeldReading.open(ready.storage, ready.startup.catalog, resolution)
       new MongoHeldSearchVerify(lane, IO.sleep(SearchVerify.SecondLookPause)).run(report)
     }
@@ -33,12 +38,12 @@ private[chronicle] final class MongoSearchCommands(settings: MongoSearchReady.Se
     case _: MongoSearchReady.Placement.Disk =>
       IO.raiseError(DomainError("file-placement", "search-fill requires native MongoDB placement"))
     case MongoSearchReady.Placement.Native =>
-      val ordinary = MongoSearchReady.reopen(settings, resolution).use { ready =>
+      val ordinary = open.use { ready =>
         val lane = new MongoSearchFillWalk(ready.storage, ready.startup.catalog, resolution)
         SearchFillWalk.run(lane, SearchFill.Retries, SearchFill.RetryPause, pace, report, _ => IO.unit, _ => IO.unit, IO.sleep)
       }
       val results = mutable.TreeMap.empty[String, Int]
-      def held = new MongoHeldFillCommands(settings, resolution, MongoHeldReading).fill(MongoSearchCommands.HeldTurn) { (id, result) =>
+      def held = new MongoHeldFillCommands(settings, resolution, MongoHeldReading, open).fill(MongoSearchCommands.HeldTurn) { (id, result) =>
         val line = MongoSearchCommands.heldLine(id, result)
         val _ = results.updateWith(line.name)(count => Some(count.getOrElse(0) + 1))
         if (!MongoSearchCommands.quiet(result)) report(line.text)

@@ -19,15 +19,26 @@ private[chronicle] final class MongoSearchStartup private (store: MongoStore, en
 
   def saved(): MongoSearchStartup.Saved = MongoSearchStartup.saved(store)
 
+  private def verifyBare(): Unit = {
+    val observed = MongoInventory.read(endpoint, store.limits)
+    Catalogue.requireBare(observed)
+    MongoFilePlacement.rootOf(files).foreach { binding =>
+      Catalogue.requireExternal(observed)
+      MongoFilePlacement.requireSelection(observed.runtime.flatMap(_.uuid).contains(binding.archive))
+    }
+  }
+
   def start(resolution: MongoSearchStartup.Resolved, report: String => Unit): MongoSearchStartup.Witness =
-    storage.startJoined(resolution, () => {
-      val observed = MongoInventory.read(endpoint, store.limits)
-      Catalogue.requireBare(observed)
-      MongoFilePlacement.rootOf(files).foreach { binding =>
-        Catalogue.requireExternal(observed)
-        MongoFilePlacement.requireSelection(observed.runtime.flatMap(_.uuid).contains(binding.archive))
-      }
-    }, () => MongoRetrieval.prepareCollections(store), report)
+    storage.startJoined(resolution, () => verifyBare(), () => MongoRetrieval.prepareCollections(store), report)
+
+  /** The store this handle owns: the checked start of an imported archive reads it again before it decides a write. */
+  private[mongodb] def held: MongoStore = store
+
+  /** The first serving of a completed import (`MongoSelectedImported`): the joined start for a database whose catalogue is not
+    * bare yet. `reconfirm` is the caller's reading of the occurrence, called before the catalogue is completed and again before
+    * the installation unit. */
+  private[mongodb] def activate(resolution: MongoSearchStartup.Resolved, reconfirm: () => Unit, report: String => Unit): MongoSearchStartup.Witness =
+    storage.activateImported(resolution, reconfirm, () => verifyBare(), () => MongoRetrieval.prepareCollections(store), report)
 
   def reopen(resolution: MongoSearchStartup.Resolved): MongoSearchStartup.Witness =
     storage.reading(confirm(_, resolution))
