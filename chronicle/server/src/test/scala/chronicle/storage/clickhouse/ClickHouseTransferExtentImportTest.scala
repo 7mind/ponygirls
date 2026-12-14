@@ -296,6 +296,15 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         val objectFile = objectPath(directory.path, extent.objectId)
         def check(inv: DirectoryInventory = inventory): Unit = run(plan.verify(witness(db, root), reader, inv))
         check()
+        val revision = plan.revisions(source.rows.head.id).row
+        val r = RevRow.value(revision)
+        val segment = run(engine.read(v => SegRow.value(v.get(SegRow.kind.name, SegRow.kind.key(r.source, r.epoch, 0)).get)))
+        run(engine.write { v =>
+          v.put(RevRow.row(r.copy(files = r.files :+ StoredFile("surplus.jsonl", hash(base).hex, base.size.toLong))))
+          v.put(SegRow.row(segment.copy(raw = segment.raw :+ RawRange(1, 0L, base.size.toLong))))
+        })
+        refusal(Refusal.ManifestMismatch)(check())
+        run(engine.write { v => v.put(revision); v.put(SegRow.row(segment)) })
         val extra = put(disk, UUID.randomUUID(), Vector(next), _ => Shard(0)).head.objectId
         assertEquals(intercept[UnownedObjects](check()), UnownedObjects(1, extra))
         Files.delete(objectPath(directory.path, extra))
