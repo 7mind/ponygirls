@@ -438,4 +438,90 @@ final class MongoHeldPhysicalVerdictTest extends munit.FunSuite {
       }
     }
   }
+
+  /** A lane that runs `moved` once after the first content page was answered: the caller has seen a clean page. */
+  private def movingAfterFirstContent(real: Lane)(moved: => Unit): Lane = new Lane {
+    private var pages = 0
+    def read[A](step: Step)(work: Reading => A): A = {
+      val answer = real.read(step)(work)
+      if (step == Step.Content) {
+        pages += 1
+        if (pages == 1) moved
+      }
+      answer
+    }
+  }
+
+  test("a source reported moved at its content page is not reported again at the next seek") {
+    timed("moved once") {
+      planted(4) { (on, ids) =>
+        val id = ids.head
+        val head = headRow(on, id, install(on, id).head)
+        var image = Option.empty[Image]
+        val lane = movingAfterFirstContent(on.lane) {
+          delete(on, head)
+          require(on.head(id).isEmpty)
+          image = Some(on.snapshot)
+        }
+        val result = checked(new HeldSearchVerify(lane, IO.unit, 2).run)
+        assertEquals(image, Some(on.snapshot))
+        assertEquals(result, false -> Vector(Finding(Address.Publication(id.toString, Some(2), Some(4)), Moved)))
+      }
+    }
+  }
+
+  test("a boundary that moved without any report to the caller is raised by the next seek") {
+    timed("unreported moved boundary") {
+      planted(2) { (on, ids) =>
+        val id = ids.head
+        val head = headRow(on, id, install(on, id).head)
+        var image = Option.empty[Image]
+        val (clean, findings) = checked { report =>
+          new MongoHeldSearchVerify(on.lane, IO.unit).run { finding =>
+            report(finding)
+            if (finding.result == HeldResolvedPrefix) {
+              delete(on, head)
+              require(on.head(id).isEmpty)
+              image = Some(on.snapshot)
+            }
+          }
+        }
+        assertEquals(image, Some(on.snapshot))
+        assert(!clean)
+        assertEquals(findings, Vector(Finding(Address.Publication(id.toString, None, Some(2)), HeldResolvedPrefix),
+          Finding(Address.Manifest(Some(id.toString)), Moved)))
+      }
+    }
+  }
+
+  test("a reported movement of one source does not excuse the moved boundary of another") {
+    timed("moved boundary of another source") {
+      planted(4, 4) { (on, ids) =>
+        val Vector(first, second) = ids.sortBy(_.toString): @unchecked
+        val firstHead = headRow(on, first, install(on, first).head)
+        val secondHead = headRow(on, second, install(on, second).head)
+        var image = Option.empty[Image]
+        val lane = movingAfterFirstContent(on.lane) {
+          delete(on, firstHead)
+          require(on.head(first).isEmpty)
+        }
+        val (clean, findings) = checked { report =>
+          new HeldSearchVerify(lane, IO.unit, 2).run { finding =>
+            report(finding)
+            if (finding.result == HeldResolvedPrefix) {
+              delete(on, secondHead)
+              require(on.head(second).isEmpty)
+              image = Some(on.snapshot)
+            }
+          }
+        }
+        assertEquals(image, Some(on.snapshot))
+        assert(!clean)
+        assertEquals(findings, Vector(
+          Finding(Address.Publication(first.toString, Some(2), Some(4)), Moved),
+          Finding(Address.Publication(second.toString, None, Some(4)), HeldResolvedPrefix),
+          Finding(Address.Manifest(Some(second.toString)), Moved)))
+      }
+    }
+  }
 }
