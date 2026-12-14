@@ -30,8 +30,9 @@ import scala.util.Using
   * (without touching the database). Both databases are read on newly acquired connections before the loss, after the
   * declaration and after every forbidden continuation; the command's lines only tell which invocation ended how. */
 final class PostgresToMongoLostTargetCancelTest extends ServerSuite {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The seven cases completed in 20.5 to 36.2 s (14 Dec, host load 28 to 44).
+  override val munitTimeout: Duration = 120.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def same(obtained: Any, expected: Any, clue: => Any = ""): Unit = assertEquals[Any, Any](obtained, expected, clue)

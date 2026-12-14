@@ -685,8 +685,9 @@ final class PostgresLostFilesCancelTest extends munit.FunSuite {
 final class PostgresLostFilesCancelRunsTest extends munit.FunSuite {
   import LostFilesDisk.*
 
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 3.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The one case completed in 17.1 s (14 Dec, host load 29 to 37).
+  override val munitTimeout = 60.seconds
 
   private def timed[A](name: String)(body: => A): A = {
     val before = load; val started = System.nanoTime()

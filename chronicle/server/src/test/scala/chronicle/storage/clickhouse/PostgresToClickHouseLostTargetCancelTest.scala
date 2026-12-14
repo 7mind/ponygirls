@@ -467,8 +467,9 @@ final class PostgresToClickHouseLostTargetCancelTest extends munit.FunSuite {
 }
 
 final class PostgresToClickHouseLostTargetVerifiedTest extends munit.FunSuite {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The one case completed in 125.9 s (14 Dec, host load 35.6 to 35.4).
+  override val munitTimeout: Duration = 390.seconds
 
   test("Verified before the source's retirement, the run parked after verification; the target returns just before the declaration") {
     LostTargetClickHouse.scenario("verified, parked, restored before", verified = true, restoredBefore = true, parked = true)

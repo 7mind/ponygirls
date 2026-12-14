@@ -905,6 +905,8 @@ final class PostgresLostTargetCancelTest extends munit.FunSuite {
       val injected = calls.get
       val done = w.call(w.json, locate, around(production.lostRoot), "cancel", id, Flag, h)
       assertEquals(calls.get, injected + 1)
+      // the flagged call never opens the target: the opener count is what it was before the declaration
+      assertEquals(w.opened.get, 1)
       assertEquals((done.code, done.out.size), (0, 1))
       assertEquals(run(w.fence.standing), SourceStanding.Active(w.archive): SourceStanding)
       run(w.fence.closedStanding(w.id))._2 match {
@@ -929,8 +931,9 @@ final class PostgresLostTargetCancelTest extends munit.FunSuite {
 final class PostgresLostTargetCancelRunsTest extends munit.FunSuite {
   import LostTargetWorld.*
 
-  // PROVISIONAL (ruling H, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 3.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The two cases completed in 33.3 to 37.6 s over three runs (14 Dec, host load 27 to 38).
+  override val munitTimeout = 120.seconds
 
   private def timed[A](name: String)(body: => A): A = {
     val before = load; val started = System.nanoTime()
