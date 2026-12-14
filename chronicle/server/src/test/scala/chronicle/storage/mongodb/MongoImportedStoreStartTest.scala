@@ -47,7 +47,7 @@ final class MongoImportedStoreStartTest extends ServerSuite {
       during.getAndSet(None).foreach(_())
       new MongoTransfer(store, endpoint, deployment, bounds, MongoTransfer.Seam.none, Vector(new MongoTransferRegistryImport(bounds),
         new MongoTransferArchiveImport(bounds), new MongoTransferWorkImport(bounds), new MongoTransferPublicationImport(bounds),
-        new MongoTransferSearchAdmission(bounds).configured(deployment)))
+        new MongoTransferSearchAdmission(bounds).configured(deployment)), None)
     }
   }
 

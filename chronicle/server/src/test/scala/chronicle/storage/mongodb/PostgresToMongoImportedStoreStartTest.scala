@@ -40,7 +40,7 @@ final class PostgresToMongoImportedStoreStartTest extends ServerSuite {
   private val reader: MongoImportedStoreStart.Reader = (store, endpoint, deployment, bounds) =>
     new MongoTransfer(store, endpoint, deployment, bounds, MongoTransfer.Seam.none, Vector(new MongoTransferRegistryImport(bounds),
       new MongoTransferArchiveImport(bounds), new MongoTransferWorkImport(bounds), new MongoTransferPublicationImport(bounds),
-      new MongoTransferSearchAdmission(bounds).configured(deployment)))
+      new MongoTransferSearchAdmission(bounds).configured(deployment)), None)
 
   private type Image = (Vector[BsonDocument], Vector[(String, String, BsonDocument, Vector[BsonDocument], Option[UUID], Vector[BsonDocument])])
   private def image(db: TestDatabase): Image = {
