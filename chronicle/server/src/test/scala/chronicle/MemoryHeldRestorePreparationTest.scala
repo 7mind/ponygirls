@@ -4,7 +4,7 @@ import chronicle.storage.memory.{MemoryArchive,MemoryHeldRestorePreparation}
 
 final class MemoryHeldRestorePreparationTest extends MemoryHeldRestoreCases(MemoryPiecesPreparationFixture)
 
-private abstract class MemoryHeldRestoreCases(backend: PiecesPreparationContract.Backend) extends HeldRestorePreparationContract(backend) {
+private abstract class MemoryHeldRestoreCases(backend: PiecesPreparationContract.Backend) extends HeldRestorePreparationContract(backend) with PhysicallyReclaimedHeldRestoreCases {
   def lane(a: SessionArchive)=new MemoryHeldRestorePreparation(a.asInstanceOf[MemoryArchive])
   def maintenance(a: SessionArchive): Unit = { import cats.effect.unsafe.implicits.global; val m=a.asInstanceOf[MemoryArchive]; (m.sweepStaged *> m.collectIndex).unsafeRunSync() }
   def ordinals(a: SessionArchive,g: java.util.UUID,n: Int)=Vector.tabulate(n)(Some(_))

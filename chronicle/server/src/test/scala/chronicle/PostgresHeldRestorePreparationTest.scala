@@ -1,6 +1,6 @@
 package chronicle
 
-final class PostgresHeldRestorePreparationTest extends HeldRestorePreparationContract(PostgresPiecesPreparationFixture) {
+final class PostgresHeldRestorePreparationTest extends HeldRestorePreparationContract(PostgresPiecesPreparationFixture) with PhysicallyReclaimedHeldRestoreCases {
   def lane(a: SessionArchive)=new PostgresHeldRestorePreparation(a.asInstanceOf[PostgresArchive].db)
   def maintenance(a: SessionArchive): Unit = { import cats.effect.unsafe.implicits.global; val m=new PostgresMaintenance(a.asInstanceOf[PostgresArchive].db.maintenance,logstage.IzLogger()); (m.sweepStaged *> m.collectIndex).unsafeRunSync() }
   def ordinals(a: SessionArchive,g: java.util.UUID,n: Int) = {

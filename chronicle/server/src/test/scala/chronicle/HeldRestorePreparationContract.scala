@@ -11,21 +11,19 @@ import HeldRestoreJournal.{Row,Phase}
 
 private[chronicle] abstract class HeldRestorePreparationContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
   override val munitTimeout=2.minutes
-  protected def lane(a: SessionArchive): HeldRestoreWork.Lane
-  protected def maintenance(a: SessionArchive): Unit
-  /** Complete any physical collection still needed for this exact stage after ordinary maintenance. */
-  protected def completePhysicalCollection(a: SessionArchive,token: StageToken): Unit
-  protected def firstPart(a: SessionArchive,token: StageToken): () => Boolean
+  private[chronicle] final def heldBackend=backend
+  private[chronicle] def lane(a: SessionArchive): HeldRestoreWork.Lane
+  private[chronicle] def maintenance(a: SessionArchive): Unit
   protected def damagePosting(a: SessionArchive,chunk: UUID): Unit
   protected def ordinals(a: SessionArchive,generation: UUID,count: Int): Vector[Option[Int]]
-  protected val config=PiecesCarryFixture.config
-  protected val next=config.copy(embedding=config.embedding.copy(revision="restore-same-width"))
+  private[chronicle] val config=PiecesCarryFixture.config
+  private[chronicle] val next=config.copy(embedding=config.embedding.copy(revision="restore-same-width"))
   private val direction=List(0.6251234,-0.75,0.0)
-  protected final case class Plant(id: UUID,g: UUID,job: Claim,chunks: Vector[Chunk]) {
+  private[chronicle] final case class Plant(id: UUID,g: UUID,job: Claim,chunks: Vector[Chunk]) {
     def key=PiecesPreparationJournal.Key(id,g)
     def pairs=SessionProjection.publishedAttributes(SessionProjection.Publication(g,1,None,job.snapshot.metadata,chunks.flatMap(_.tags).distinct.toList)).sorted(using ProjectionAttribute.ordering)
   }
-  private def plant(f: PublicationFixture,n: Int,v: List[Double]=direction,labels: Int=3): Plant = {
+  private[chronicle] def plant(f: PublicationFixture,n: Int,v: List[Double]=direction,labels: Int=3): Plant = {
     val id=f.archive.ingest(Owner,request(n,None,0)).sessionId; val c=claim(f,config)
     val made=Vector.newBuilder[Chunk]; val actual=rows(c,labels,v)
     assert(f.withoutPreparation(f.archive.publishProblems(c,new ProblemRows {
@@ -35,18 +33,18 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     })))
     Plant(id,f.archive.session(Owner,id).view.generationId.get,c,made.result())
   }
-  protected def fixture(test: (PublicationFixture,Plant,SessionArchive,HeldRestoreWork.Lane) => Unit,count: Int=2): Unit = backend.use(config,SpaceForm.Piece) { f =>
+  private[chronicle] def fixture(test: (PublicationFixture,Plant,SessionArchive,HeldRestoreWork.Lane) => Unit,count: Int=2): Unit = backend.use(config,SpaceForm.Piece) { f =>
     val h=plant(f,count); val a=f.startTransitionProfile(next)._1; test(f,h,a,lane(a))
   }
-  private def saved(l: HeldRestoreWork.Lane,id: UUID)=l.unit(id,false)(_.journal.current)
+  private[chronicle] def saved(l: HeldRestoreWork.Lane,id: UUID)=l.unit(id,false)(_.journal.current)
   private def durable(l: HeldRestoreWork.Lane,id: UUID) = l.unit(id,false)(s =>
     (s.journal.current,s.source.checkpoint(),s.index.incarnation(id.toString)))
-  private def drive(p: HeldRestorePreparation,initial: Outcome,width: Int)(stop: Outcome => Boolean): Outcome = {
+  private[chronicle] def drive(p: HeldRestorePreparation,initial: Outcome,width: Int)(stop: Outcome => Boolean): Outcome = {
     var out=initial; var i=0
     while(!stop(out) && out.isInstanceOf[Outcome.More] && i<10000) { out=p.advance(out.asInstanceOf[Outcome.More].cursor,width); i+=1 }
     assert(i<10000); out
   }
-  protected def at(id: UUID,real: HeldRestoreWork.Lane,phase: Phase): Row = {
+  private[chronicle] def at(id: UUID,real: HeldRestoreWork.Lane,phase: Phase): Row = {
     val p=new HeldRestoreWriter(real)
     drive(p,p.open(id),16) {
       case Outcome.More(Cursor.Preparing(cursor)) => saved(real,id).exists(r => r.phase==phase && r.cursor==cursor)
@@ -90,7 +88,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       assertEquals(observations,1)
     }
   }
-  private def loseAfterCommit(real: HeldRestoreWork.Lane,after: () => Unit=() => (),supplied: => StorageFailure=unknown): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
+  private[chronicle] def loseAfterCommit(real: HeldRestoreWork.Lane,after: () => Unit=() => (),supplied: => StorageFailure=unknown): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
     var fault=true
     def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A = {
       val answer=real.unit(id,writing)(action)
@@ -119,7 +117,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       Vector(FacetField(0,SessionProjection.Keys.publishedTag.key,5)),ValuesBudget.Unrestricted)),Nil)
     assertEquals(index.manifestHead(id.toString),None)
   }
-  private def sealedCheckpoint(f: PublicationFixture,end: Outcome.Prepared,progress: StageProgress,count: Int): Unit = {
+  private[chronicle] def sealedCheckpoint(f: PublicationFixture,end: Outcome.Prepared,progress: StageProgress,count: Int): Unit = {
     assertEquals(end.row.appended.next,count)
     assert(end.row.verification.exists(_.sealedVersion))
     if(backend.pieceCountSealCursor) assertEquals(end.row.verification,Some(SealProgress(count,true)))
@@ -220,26 +218,6 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     val written=drive(p,p.open(h.id),2)(_ => false).asInstanceOf[Outcome.Prepared]; assertNotEquals(written.token,token)
     assertEquals(written.row.effective.target.replaces,Some(token.stage)); assertEquals(written.row.appended.digest,old.effective.held.contentDigest)
   })}
-  test("a physically collected restore leaf retains its exact replacement anchor, then the next cycle names only its successor") { fixture({ (f,h,a,l) =>
-    val old=at(h.id,l,Phase.Verify); val t=old.stage.get.stage; val present=firstPart(a,t); assert(present())
-    // The consent changes invalidate authority; the named retirement and the ordinary collector are
-    // separate committed steps. Read the actual old payload address, not just its retired status.
-    f.indexing(false); f.indexing(true); val fresh=at(h.id,l,Phase.Description)
-    assertEquals(fresh.effective.target.replaces,Some(t)); maintenance(a)
-    completePhysicalCollection(a,t); assert(!present())
-    assertEquals(saved(l,h.id),Some(fresh)); assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(t))
-    val next=at(h.id,l,Phase.Append); val assigned=next.stage.get.stage; assertNotEquals(assigned,t)
-    assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(assigned))
-    f.indexing(false); f.indexing(true); assertEquals(at(h.id,l,Phase.Description).effective.target.replaces,Some(assigned))
-  })}
-  test("abandonment and physical collection before fresh binding preserve the exact predecessor") { fixture({ (f,h,a,l) =>
-    val old=at(h.id,l,Phase.Verify); val token=old.stage.get.stage; val present=firstPart(a,token); assert(present())
-    f.indexing(false); f.indexing(true)
-    f.verifyWrite((i,_) => i.abandonStage(token)); maintenance(a)
-    completePhysicalCollection(a,token); assert(!present())
-    assertEquals(saved(l,h.id),Some(old)); assertEquals(l.unit(h.id,false)(_.journal.anchor(token.incarnation,token.version)),Some(token))
-    val fresh=at(h.id,l,Phase.Append); assertEquals(fresh.effective.target.replaces,Some(token)); assertNotEquals(fresh.stage,old.stage)
-  })}
   for(kind <- List("identical","different","split")) test(s"rolled-back description begin and a contested $kind page") { fixture({ (f,h,a,l) =>
     val before=at(h.id,l,Phase.Description); val target=before.effective.target
     val offer=kind match {
@@ -267,40 +245,6 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assert(competed)
     fault.assertRecovered()
   })}
-  /** Install a supported historical state, then lend a storage-only substitution and its undo. */
-  protected def changeHeldLeaf(a: SessionArchive,id: UUID): () => (() => Unit)
-  for(lost <- List(false,true)) test(s"restoring original evidence cannot repair the persisted append fold, lost end reply=$lost") {
-    backend.use(config,backend.heldEvidenceForm) { f =>
-      val h=plant(f,129); val change=changeHeldLeaf(f.archive,h.chunks.head.id)
-      val a=f.startTransitionProfile(next)._1; val l=lane(a); val p=new HeldRestoreWriter(l)
-      val old=at(h.id,l,Phase.Append); val token=old.stage.get.stage; val original=old.seal.request.held.contentDigest
-      val undo=change()
-      val continued=try p.advance(Cursor.Preparing(old.cursor),3) finally undo()
-      val mid=saved(l,h.id).get; val port=f.readIndex((i,_) => i.stageStatus(token))
-      assert(mid.appended.next>0 && mid.appended.next<h.chunks.size); assertEquals(port,StageStatus(mid.appended,None,None))
-      val present=firstPart(a,token); assert(present()); val resumed=new HeldRestoreWriter(l); assertEquals(resumed.open(h.id),continued)
-      val verifying=drive(resumed,continued,3) { _ => saved(l,h.id).exists(_.phase==Phase.Verify) }
-      val full=saved(l,h.id).get; assertEquals(full.appended.next,h.chunks.size); assertNotEquals(full.appended.digest,original)
-      val last=if(lost) new HeldRestoreWriter(loseAfterCommit(l)) else resumed
-      val rejected=last.advance(verifying.asInstanceOf[Outcome.More].cursor,1)
-      val ended=saved(l,h.id).get
-      assertEquals(rejected,Outcome.Rejected(ended.cursor,HeldRestoreJournal.Refusal.ContentChanged)); assertEquals(ended.phase,Phase.ContentChanged)
-      assertEquals(ended.appended,full.appended); assertEquals(ended.stage,old.stage)
-      assertEquals(resumed.advance(Cursor.Preparing(ended.cursor),2),rejected)
-      assertEquals(resumed.advance(Cursor.Preparing(full.cursor),2),Outcome.Stale)
-      assertEquals(resumed.advance(Cursor.Start(old.seal),2),Outcome.Stale)
-      assertEquals(intercept[RetrievalError](f.readIndex((i,_) => i.stageStatus(token))).code,"stale-claim")
-      assertEquals(f.readIndex((i,_) => i.manifestHead(h.id.toString)),None)
-      maintenance(a)
-      completePhysicalCollection(a,token); assert(!present())
-      assertEquals(saved(l,h.id),Some(ended)); assertEquals(l.unit(h.id,false)(_.journal.anchor(token.incarnation,token.version)),Some(token))
-      val fresh=drive(resumed,resumed.open(h.id),16)(_ => false).asInstanceOf[Outcome.Prepared]
-      assertNotEquals(fresh.row.seal.attempt,old.seal.attempt); assertNotEquals(fresh.token.stage,token)
-      assertEquals(fresh.token.stage.incarnation,token.incarnation); assertEquals(fresh.row.effective.target.replaces,Some(token))
-      assertEquals(fresh.row.appended.digest,original)
-      sealedCheckpoint(f,fresh,fresh.row.appended,h.chunks.size)
-    }
-  }
   test("a replacement-bearing begin probe refuses another predecessor differing only in token ID") { fixture({ (f,h,_,l) =>
     val old=at(h.id,l,Phase.Append).stage.get.stage; f.indexing(false); f.indexing(true)
     val before=at(h.id,l,Phase.Begin); assertEquals(before.effective.target.replaces,Some(old))
@@ -538,4 +482,66 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     }
   }
   protected def clearDisabledTarget(a: SessionArchive): Unit
+}
+
+/** The cases that assert physical absence of collected rows. Only stores that reclaim mix this in. */
+private[chronicle] trait PhysicallyReclaimedHeldRestoreCases extends munit.FunSuite { self: HeldRestorePreparationContract =>
+  /** Complete any physical collection still needed for this exact stage after ordinary maintenance. */
+  protected def completePhysicalCollection(a: SessionArchive,token: StageToken): Unit
+  protected def firstPart(a: SessionArchive,token: StageToken): () => Boolean
+  private def backend=heldBackend
+  test("a physically collected restore leaf retains its exact replacement anchor, then the next cycle names only its successor") { fixture({ (f,h,a,l) =>
+    val old=at(h.id,l,Phase.Verify); val t=old.stage.get.stage; val present=firstPart(a,t); assert(present())
+    // The consent changes invalidate authority; the named retirement and the ordinary collector are
+    // separate committed steps. Read the actual old payload address, not just its retired status.
+    f.indexing(false); f.indexing(true); val fresh=at(h.id,l,Phase.Description)
+    assertEquals(fresh.effective.target.replaces,Some(t)); maintenance(a)
+    completePhysicalCollection(a,t); assert(!present())
+    assertEquals(saved(l,h.id),Some(fresh)); assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(t))
+    val next=at(h.id,l,Phase.Append); val assigned=next.stage.get.stage; assertNotEquals(assigned,t)
+    assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(assigned))
+    f.indexing(false); f.indexing(true); assertEquals(at(h.id,l,Phase.Description).effective.target.replaces,Some(assigned))
+  })}
+  test("abandonment and physical collection before fresh binding preserve the exact predecessor") { fixture({ (f,h,a,l) =>
+    val old=at(h.id,l,Phase.Verify); val token=old.stage.get.stage; val present=firstPart(a,token); assert(present())
+    f.indexing(false); f.indexing(true)
+    f.verifyWrite((i,_) => i.abandonStage(token)); maintenance(a)
+    completePhysicalCollection(a,token); assert(!present())
+    assertEquals(saved(l,h.id),Some(old)); assertEquals(l.unit(h.id,false)(_.journal.anchor(token.incarnation,token.version)),Some(token))
+    val fresh=at(h.id,l,Phase.Append); assertEquals(fresh.effective.target.replaces,Some(token)); assertNotEquals(fresh.stage,old.stage)
+  })}
+  /** Install a supported historical state, then lend a storage-only substitution and its undo. */
+  protected def changeHeldLeaf(a: SessionArchive,id: UUID): () => (() => Unit)
+  for(lost <- List(false,true)) test(s"restoring original evidence cannot repair the persisted append fold, lost end reply=$lost") {
+    backend.use(config,backend.heldEvidenceForm) { f =>
+      val h=plant(f,129); val change=changeHeldLeaf(f.archive,h.chunks.head.id)
+      val a=f.startTransitionProfile(next)._1; val l=lane(a); val p=new HeldRestoreWriter(l)
+      val old=at(h.id,l,Phase.Append); val token=old.stage.get.stage; val original=old.seal.request.held.contentDigest
+      val undo=change()
+      val continued=try p.advance(Cursor.Preparing(old.cursor),3) finally undo()
+      val mid=saved(l,h.id).get; val port=f.readIndex((i,_) => i.stageStatus(token))
+      assert(mid.appended.next>0 && mid.appended.next<h.chunks.size); assertEquals(port,StageStatus(mid.appended,None,None))
+      val present=firstPart(a,token); assert(present()); val resumed=new HeldRestoreWriter(l); assertEquals(resumed.open(h.id),continued)
+      val verifying=drive(resumed,continued,3) { _ => saved(l,h.id).exists(_.phase==Phase.Verify) }
+      val full=saved(l,h.id).get; assertEquals(full.appended.next,h.chunks.size); assertNotEquals(full.appended.digest,original)
+      val last=if(lost) new HeldRestoreWriter(loseAfterCommit(l)) else resumed
+      val rejected=last.advance(verifying.asInstanceOf[Outcome.More].cursor,1)
+      val ended=saved(l,h.id).get
+      assertEquals(rejected,Outcome.Rejected(ended.cursor,HeldRestoreJournal.Refusal.ContentChanged)); assertEquals(ended.phase,Phase.ContentChanged)
+      assertEquals(ended.appended,full.appended); assertEquals(ended.stage,old.stage)
+      assertEquals(resumed.advance(Cursor.Preparing(ended.cursor),2),rejected)
+      assertEquals(resumed.advance(Cursor.Preparing(full.cursor),2),Outcome.Stale)
+      assertEquals(resumed.advance(Cursor.Start(old.seal),2),Outcome.Stale)
+      assertEquals(intercept[RetrievalError](f.readIndex((i,_) => i.stageStatus(token))).code,"stale-claim")
+      assertEquals(f.readIndex((i,_) => i.manifestHead(h.id.toString)),None)
+      maintenance(a)
+      completePhysicalCollection(a,token); assert(!present())
+      assertEquals(saved(l,h.id),Some(ended)); assertEquals(l.unit(h.id,false)(_.journal.anchor(token.incarnation,token.version)),Some(token))
+      val fresh=drive(resumed,resumed.open(h.id),16)(_ => false).asInstanceOf[Outcome.Prepared]
+      assertNotEquals(fresh.row.seal.attempt,old.seal.attempt); assertNotEquals(fresh.token.stage,token)
+      assertEquals(fresh.token.stage.incarnation,token.incarnation); assertEquals(fresh.row.effective.target.replaces,Some(token))
+      assertEquals(fresh.row.appended.digest,original)
+      sealedCheckpoint(f,fresh,fresh.row.appended,h.chunks.size)
+    }
+  }
 }

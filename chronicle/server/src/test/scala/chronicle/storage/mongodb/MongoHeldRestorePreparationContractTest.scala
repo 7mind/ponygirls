@@ -11,7 +11,7 @@ final class MongoHeldRestorePreparationContractTest
     extends MongoHeldRestorePreparationCases(new MongoHeldRestorePreparationContractFixture.Backend)
 
 private abstract class MongoHeldRestorePreparationCases(backend: MongoHeldRestorePreparationContractFixture.Backend)
-    extends HeldRestorePreparationContract(backend) {
+    extends HeldRestorePreparationContract(backend) with PhysicallyReclaimedHeldRestoreCases {
   import MongoHeldRestorePreparationContractFixture as Fixture
 
   private def mongo(a: SessionArchive): MongoStorage = a.asInstanceOf[MongoStorage]
