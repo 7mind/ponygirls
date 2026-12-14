@@ -87,8 +87,9 @@ LEG_STATEMENTS = {'retrieval index': RETRIEVAL_INDEX, 'retrieval exact': RETRIEV
 # PostgresCandidatePolicy (maxScanTuples, scanMemoryMultiplier), in a second from its budget (SemanticLegBudget:
 # secondScanTuples, secondScanMemoryMultiplier). The script has no copy of their values: it reads from the log what
 # each pass ran under, and holds a request's later pass to settings that are each larger than its first pass's
-# (`passes`, `wider`). The second pass's deadline (secondPassMillis) is not among them: its statement is the one
-# that tightens any transaction's statement timeout, and its value is a parameter, which the log does not have.
+# (`passes`, `later_passes_larger`). The second pass's deadline (secondPassMillis) is not among them: its statement
+# is the one that tightens any transaction's statement timeout, and its value is a parameter, which the log does not
+# have.
 BUDGET = ('max_scan_tuples', 'scan_mem_multiplier')
 # A pass through the index as `legs` names it where each of its two settings has a whole number: its kind, and the two.
 INDEX_PASS = re.compile(r'(\w+ index) (\d+)/(\d+)')
@@ -457,7 +458,7 @@ def passes(sent):
     return [match[1] if match else entry for match, entry in zip(found, sent)], [(int(match[2]), int(match[3])) for match in found if match]
 
 
-def wider(budgets):
+def later_passes_larger(budgets):
     """Whether each pass through the index after a request's first (`passes`) ran under scan settings that are each
     larger than the first pass's: the second pass is sent to reach what the first did not, under more entries and
     more memory. A request of one pass, or of none, has nothing to compare."""
@@ -467,8 +468,9 @@ def wider(budgets):
 def due(door, crowded, filtered):
     """What `passes` is to give of a request's statements, by SemanticLeg under SemanticLegBudget.production: each
     sequence of statements that the rule allows, by their kinds, and the sentence of them. Under which scan
-    settings a pass through the index ran is not here: `wider` holds the later pass of a request to its first.
-    `door`: whose statements answer it, 'retrieval' or 'operand'. A request under a filter whose sessions' recorded pieces sum to at most gatePieces (the copies of
+    settings a pass through the index ran is not here: `later_passes_larger` holds the later pass of a request to
+    its first. `door`: whose statements answer it, 'retrieval' or 'operand'.
+    A request under a filter whose sessions' recorded pieces sum to at most gatePieces (the copies of
     this fixture record none, and a session without a number adds none) and which leaves at most
     exactScanChunks pieces, through the retrieval, which counts before it ranks (SemanticLeg.counted): the count,
     then the leg exactly, and no pass through the index. That is so of the project of 10 sessions and of the one of
@@ -712,7 +714,8 @@ def measure(label, server, log, crowded):
     check(f'{label}: the Archive\'s list under a project filter of {len(rare)} sessions is exact', 'failure' not in record['rareList'] and record['rareList']['sessions'] and record['rareList']['total'] == len(rare), record['rareList'])
     for key, (name, door, narrowed) in REQUESTS.items():
         statements, sentence = due(door, crowded, narrowed); sent = record[key]['sent']; kinds, budgets = passes(sent)
-        check(f'{label}: for {name} the service sent {sentence}', kinds in statements and wider(budgets), sent if kinds in statements and wider(budgets) else
+        held = kinds in statements and later_passes_larger(budgets)
+        check(f'{label}: for {name} the service sent {sentence}', held, sent if held else
               f'it sent {sent}, not one of {statements} with each later pass through the index under scan settings larger than its first\'s; the fragments: {named(key)[0]}')
 
 
