@@ -1,7 +1,10 @@
 package chronicle.storage.clickhouse
 
+import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
+import java.util.UUID
+import ponygirls.retrieval.{RetrievalUnit, ValueCorpus}
 import scala.concurrent.duration.Duration
 
 final class ClickHouseRestoredRoutesTest extends munit.FunSuite with ClauseSearchFixtures {
@@ -21,6 +24,117 @@ final class ClickHouseRestoredRoutesTest extends munit.FunSuite with ClauseSearc
       val table = coded(listed(d.archive, archive, Owner).rows.map(_.matchedView))
       val cards = coded(searched(d.archive, archive, Owner).page.rows.map(_.matchedView))
       assertEquals((mcp, table, cards), (Right(List(t.view)), Right(List(Some(t.view))), Right(List(Some(t.view)))))
+      val next = t.earlier.world.request(2, Some(t.claim.snapshot.source), t.claim.revision, "only the new ingest")
+      assertEquals(t.earlier.world.storage.ingest(Owner, next).sessionId, t.id)
+      val published = d.search.search(Owner, lex, None).hits.head.session
+      assertEquals((published.view, published.metadata.title), (t.view, t.claim.snapshot.metadata.title))
+      assertEquals(listed(d.archive, archive, Owner).rows.head.head.view, ContentView(t.claim.revision + 1, None))
+      val semantic = lex.copy(query = "observation", mode = SearchMode.Semantic)
+      val meaning = card("mode:semantic observation")
+      val direction = List(0d, 1d, 2d)
+      val vectors = Map("observation" -> direction)
+      assertEquals(d.profile.embedding.dimensions, t.original.profile.embedding.dimensions)
+      assertNotEquals(d.profile.embedding.id, t.original.profile.embedding.id)
+      assertEquals(d.search.search(Owner, semantic, Some(direction)).total, 0)
+      assertEquals(searched(d.archive, meaning, Owner, vectors).page.total, 0L)
+      val back = t.original
+      val hit = back.search.search(Owner, semantic, Some(direction)).hits.head
+      assertEquals(hit.session.view, t.view)
+      assert(hit.score > 0.999999)
+      assertEquals(searched(back.archive, meaning, Owner, vectors).evidence.flatMap(_.matches.map(_.view)).distinct, List(t.view))
+      assertEquals(back.index(_.manifestHead(t.id.toString)), Some(t.receipt.head))
+    }}
+  }
+
+  test("sharing changes deliver the admitted restored page, but the final indexing fence vetoes it") {
+    timed("admission and final indexing fence") { restore { t =>
+      t.indexing(true)
+      val w = t.earlier.world
+      val d = t.active
+      val reader = "b"
+      val group = UUID.randomUUID()
+      val invitation = UUID.randomUUID()
+      val q = card(s"mode:lexical $marker")
+      def read(budget: ReadBudget) = d.archive.planSearch(reader, q, budget).execute(reader, Nil)
+      def admitted(change: => Unit) = ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit = change })
+      val writer = ClickHouseStorage.withHeadWrites(t.fixture.engine(), w.config, w.catalog, global, t.fixture.limits,
+        UnitSeam.none, None, () => ())
+      writer.searchUnits.get.write { (_, pieces, heads) =>
+        pieces.setAdmissionEnabled(reader, true)
+        heads.setAdmissionEnabled(reader, true)
+      }
+      def share(): Unit = {
+        writer.mutations.mutate(Owner) { account => account.created(group, "restored readers"); account.invited(invitation, group, reader) }
+        writer.mutations.mutate(reader)(_.accepted(invitation, group))
+      }
+      def projectTotal(reader: String): Int = d.search.facets(reader, filter, SessionScope.none, ReadBudget.unrestricted).projects.map(_.count).sum
+      assertEquals(read(ReadBudget.unrestricted).page.total, 0L)
+      assertEquals(projectTotal(reader), 0)
+      share()
+      assertEquals(projectTotal(reader), 1)
+      val healthy = read(ReadBudget.unrestricted)
+      assertEquals(healthy.page.rows.map(_.head.id), List(t.id))
+      assertEquals(healthy.evidence.flatMap(_.matches.map(_.view)), List(t.view))
+      var revoked = false
+      val delivered = read(admitted { writer.mutations.mutate(Owner)(_.removed(group, reader)); revoked = true })
+      assert(revoked)
+      assertEquals(delivered, healthy)
+      assertEquals(read(ReadBudget.unrestricted).page.total, 0L)
+      assertEquals(projectTotal(reader), 0)
+      val own = d.archive.planSearch(Owner, q, admitted(t.indexing(false)))
+      assertEquals(coded(own.execute(Owner, Nil)), Left("unavailable"))
+      assertEquals(d.archive.planSearch(Owner, q, ReadBudget.unrestricted).execute(Owner, Nil).page.total, 0L)
+      t.indexing(true)
+      val fenced = new Deployment(t.earlier.storage, t.earlier.deployed, () => t.indexing(false))
+      assertEquals(coded(fenced.search.facets(Owner, filter, SessionScope.none, ReadBudget.unrestricted)), Left("unavailable"))
+      assertEquals(projectTotal(Owner), 0)
+    }}
+  }
+
+  test("ended ordinary evidence permits restore; a later ordinary switch never hydrates the old locator") {
+    timed("ordinary equivalence and succession") { ClickHouseFixture { f =>
+      import ManifestArchiveInterfaces.{Address, Surface}
+      val w = ClickHouseHeldInstallFixture.world(f)
+      val (key, claim) = w.root(2)
+      w.units.write((_, pieces, _) => pieces.setAdmissionEnabled(Owner, true))
+      assertEquals(w.fill(key), PiecesFill.Outcome.Installed)
+      val other = w.claim(w.request(1, None, 0, "aaa ordinary"))
+      assert(w.storage.publishProblems(other, new SyntheticRows(other, 1, 1, w.config.embedding.dimensions)))
+      assertEquals(w.fill(w.key(other.sessionId)), PiecesFill.Outcome.Installed)
+      val d = new Deployment(w.storage, w.catalog.preferred)
+      val lex = SearchQuery(marker, SearchMode.Lexical, filter, 1, 0)
+      val q = ArchiveQuery(s"mode:lexical $marker", ArchiveSort.Title, SortDirection.Asc, None, 1, false)
+      def answers() = {
+        val first = listed(d.archive, q, Owner)
+        val cards = searched(d.archive, q, Owner)
+        val ranked = List(0, 1).map(offset => d.search.search(Owner, lex.copy(offset = offset), None))
+        (ranked, first, listed(d.archive, q.copy(cursor = first.nextCursor), Owner), cards,
+          searched(d.archive, q.copy(cursor = cards.page.nextCursor), Owner))
+      }
+      val control = answers()
+      assertEquals(control._1.map(_.total), List(2, 2))
+      assertEquals((control._2.rows.map(_.head.id), control._3.rows.map(_.head.id), control._3.total),
+        (List(other.sessionId), List(key.session), 2L))
+      assert(control._2.nextCursor.nonEmpty && control._4.page.nextCursor.nonEmpty)
+      val ordinaryLife = d.index(_.incarnation(key.session.toString))
+      w.units.write((_, pieces, _) => pieces.purgeManifest(key.session.toString, ordinaryLife))
+      val t = install(f, w, claim)
+      t.indexing(true)
+      assert(t.receipt.life.epoch > ordinaryLife.epoch)
+      assertEquals(answers(), control)
+      val id = control._1.flatMap(_.hits).find(_.session.id == t.id).get.chunks.head.id
+      val pin = t.receipt.head.pin
+      val address = Address(ValueCorpus.Publications, t.id, pin.version, Some(pin.id), t.receipt.life, 0, id.toString)
+      val page = ManifestArchiveRules.page(Surface.Table, Owner, q)
+      def bind() = d.joined.joined(Owner, page, ReadBudget.unrestricted)(_.hydration.bind(address))
+      assertEquals(bind().view, t.view)
+      val after = w.claim(w.request(1, Some(claim.snapshot.source), claim.revision, "ordinary successor"))
+      val rows = new SyntheticRows(after, 1, 1, w.config.embedding.dimensions)
+      val prep = new ClickHousePiecesPreparation(w.storage, w.units, w.catalog)
+      assert(new ClickHousePiecesSwitch(w.storage, w.units).publish(after, rows)(prep.prepare(after, _, RetrievalUnit.MaxManifestPieces)))
+      assertEquals(coded(bind()), Left("projection"))
+      assertEquals(d.search.search(Owner, lex.copy(limit = 2), None).hits.find(_.session.id == t.id).map(_.session.view),
+        Some(w.storage.session(Owner, t.id).view))
     }}
   }
 }

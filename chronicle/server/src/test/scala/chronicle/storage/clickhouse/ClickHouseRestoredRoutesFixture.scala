@@ -5,7 +5,7 @@ import chronicle.api.*
 import java.util.UUID
 import ponygirls.auth.IndexingChoice
 import ponygirls.clickhouse.{Wire as NativeWire, WireAnswer, WireRequest}
-import ponygirls.retrieval.RetrievalReads
+import ponygirls.retrieval.{RetrievalReads, StageProgress, StageToken}
 import scala.collection.mutable.ArrayBuffer
 
 private[clickhouse] object ClickHouseRestoredRoutesFixture {
@@ -43,23 +43,72 @@ private[clickhouse] object ClickHouseRestoredRoutesFixture {
     def view: ContentView = earlier.world.storage.session(Owner, id).view
     def active: Deployment = new Deployment(earlier.storage, earlier.deployed)
     def original: Deployment = new Deployment(earlier.world.storage, earlier.world.catalog.preferred)
+    def observed(meter: Meter): Deployment = new Deployment(earlier.handle(fixture.over(_ => meter)), earlier.deployed)
     def indexing(on: Boolean): Unit = choice(earlier.world.storage, if (on) IndexingChoice.Enable else IndexingChoice.Disable)
   }
 
   def restore[A](work: Plant => A): A = ClickHouseFixture { f =>
     val w = world(f)
     val (_, claim) = w.root(2)
-    w.units.write((_, pieces, _) => pieces.setAdmissionEnabled(Owner, true))
-    choice(w.storage, IndexingChoice.Disable)
-    val e = new Earlier(f, w)
-    val prepared = e.seal(claim.sessionId)
-    val receipt = new HeldRestoreSwitch(e.lane()).install(prepared)
-    work(Plant(f, e, claim, prepared, receipt))
+    work(install(f, w, claim))
   }
 
-  private final class Meter(under: NativeWire) extends NativeWire {
+  def install(f: ClickHouseFixture, w: ClickHousePiecesFillFixtures.World, claim: Claim): Plant = {
+    w.units.write((_, pieces, _) => pieces.setAdmissionEnabled(Owner, true))
+    choice(w.storage, IndexingChoice.Disable)
+    val earlier = new Earlier(f, w)
+    val prepared = earlier.seal(claim.sessionId)
+    val receipt = new HeldRestoreSwitch(earlier.lane()).install(prepared)
+    Plant(f, earlier, claim, prepared, receipt)
+  }
+
+  def terminal(t: Plant, row: HeldRestoreJournal.Row): HeldRestoreJournal.Row = {
+    val at = ClickHouseHeldRestoreRows.entry(t.id, UUID.randomUUID(), row)
+    t.earlier.storage.writing(_.put(at))
+    t.earlier.row(t.id).get
+  }
+
+  def anchor(t: Plant, stage: StageToken): Option[StageToken] = {
+    t.earlier.storage.writing(_.put(ClickHouseHeldRestoreRows.anchorEntry(t.id, stage)))
+    t.earlier.storage.reading(v => ClickHouseHeldRestoreJournal.read(v, t.id).anchor(stage.incarnation, stage.version))
+  }
+
+  def rebound(row: HeldRestoreJournal.Row, binding: HeldPiecesProof.Binding): HeldRestoreJournal.Row = {
+    val seal = HeldPiecesWork.seal(binding, HeldPiecesWork.Row(
+      HeldPiecesJournal.Cursor(binding.source.session, row.seal.attempt, 0L, HeldPiecesJournal.Phase.Seal),
+      binding.source.generation, "", 0L, StageProgress(binding.count, row.seal.request.held.contentDigest),
+      row.seal.pairs, "", 0, true, None))
+    val wanted = row.receipt.get
+    val changed = row.copy(seal = seal, effective = seal.request.copy(target = seal.request.target.copy(replaces = row.effective.target.replaces)))
+    changed.copy(receipt = Some(changed.installed(wanted.life, wanted.head)))
+  }
+
+  final case class NativePosting(owner: String, source: UUID, stage: String, slot: Int) {
+    require(ClickHouseTransferSources.stageName(stage) && slot >= 0)
+    private def text(raw: String): String = s"unhex('${java.util.HexFormat.of().formatHex(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8))}')"
+    private def key: String = s"namespace=${text(owner)} AND source=${text(source.toString)} AND stage=${text(stage)} AND ordinal=$slot"
+    def read(f: ClickHouseFixture): Option[Chunk] = f.db.rows(s"SELECT value FROM ${ChronicleTables.Pieces.name} WHERE $key LIMIT 2") match {
+      case Vector(row) => Some(chronicle.Wire.decode(Chunk.codecJson, chronicle.Wire.parse(row.text("value"))))
+      case Vector() => None
+      case _ => throw new AssertionError("duplicate fixture posting")
+    }
+    def delete(f: ClickHouseFixture): Unit =
+      f.db.command(s"ALTER TABLE ${ChronicleTables.Pieces.name} DELETE WHERE $key SETTINGS mutations_sync=2")
+    def replace(f: ClickHouseFixture, chunk: Chunk): Unit =
+      f.db.command(s"ALTER TABLE ${ChronicleTables.Pieces.name} UPDATE value=${text(chronicle.Wire.encode(Chunk.codecJson, chunk).noSpaces)} WHERE $key SETTINGS mutations_sync=2")
+  }
+
+  final class Meter(under: NativeWire) extends NativeWire {
     private var samples = Vector.empty[(String, Long, Long, Double)]
     def drain(): Vector[(String, Long, Long, Double)] = synchronized { val found = samples; samples = Vector.empty; found }
+    def measure[A](name: String)(read: => A): A = {
+      drain()
+      timed(name) { try read finally {
+        val all = drain()
+        println(f"$name: ${all.size} statements, ${all.map(_._2).sum} physical rows/${all.map(_._3).sum} bytes, " +
+          f"slowest ${all.map(_._4).maxOption.getOrElse(0.0)}%.2f ms")
+      }}
+    }
     def send(request: WireRequest): WireAnswer = {
       val start = System.nanoTime()
       val answer = under.send(request)
