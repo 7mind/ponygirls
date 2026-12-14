@@ -113,9 +113,11 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }
   }
 
-  private def checkDeployment(header: Header): Unit = {
+  // A file placement is admitted only where the caller has proved the exact hand-off of the Verified standing it completes.
+  private def checkDeployment(header: Header): Unit = checkDeployment(header, files = false)
+  private def checkDeployment(header: Header, files: Boolean): Unit = {
     check(config.sourceLayouts(header.sourceLayout), Refusal.SourceLayout)
-    check(header.placement == Placement.Store, Refusal.Placement)
+    check(header.placement == Placement.Store || files, Refusal.Placement)
     check(header.accountKeyIdentity == config.accounts, Refusal.AccountKey)
     check(header.deployment == config.declaration && header.adoption == config.adoption && header.policy == config.policy, Refusal.Deployment)
   }
@@ -128,9 +130,9 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }))))
   private lazy val accountIdentity = Digest.hash(canonicalJson(config.accountKeyId.fold(Json.Null)(Json.fromString)))
   private def checkRun(state: State): Unit = check(state.admitted.bounds == runBounds, Refusal.Deployment)
-  private def checkDeployment(state: State): Unit = {
+  private def checkDeployment(state: State, files: Boolean = false): Unit = {
     checkRun(state)
-    checkDeployment(state.reservation.frozen.header)
+    checkDeployment(state.reservation.frozen.header, files)
     check(state.admitted.declaration == declarationIdentity, Refusal.Deployment)
     check(state.admitted.accountKey == accountIdentity, Refusal.AccountKey)
   }
@@ -564,11 +566,15 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   }
 
   def complete(v: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] = backend() {
-    check(root.isEmpty, Refusal.RootAuthority)
     check(retirement.verified == v && retirement.reservation == v.reservation, Refusal.WrongRetirement)
+    // The exact hand-off of this retirement, in full: deriving it proves no commit, the decision below does.
+    check(v.reservation.placement match {
+      case Placement.Store => root.isEmpty
+      case Placement.Files(binding) => root.contains(RootAuthority.handoff(binding, retirement))
+    }, Refusal.RootAuthority)
     val found = store.read(unit => matching(unit, v.reservation))
     if (found.mode == Mode.Verified && found.verified == v) {
-      checkDeployment(found)
+      checkDeployment(found, files = true)
       val observed = inventory.inspect()
       checkCatalogue(found, observed)
       inventory.requireReserved(observed, v.reservation.target, v.verifiedHead.generation, afterRetirement = true)
@@ -577,13 +583,15 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       val held = matching(unit, v.reservation)
       check(held.mode != Mode.Disabled, Refusal.Disabled)
       if (held.mode == Mode.Complete) {
-        check(held.completed.retirement == retirement, Refusal.WrongRetirement)
-        held.completed -> false
+        // The stored decision, with its own head, is the answer: no other decision, no live data, not today's head.
+        val saved = held.completed
+        check(saved.verified == v && saved.retirement == retirement && saved.handoff == root, Refusal.WrongRetirement)
+        saved -> false
       } else {
         check(held.mode == Mode.Verified && held.verified == v && held.head == v.verifiedHead, Refusal.WrongRetirement)
-        checkDeployment(held)
+        checkDeployment(held, files = true)
         boundHead(unit, held)
-        val next = held.copy(mode = Mode.Complete, head = newHead(unit), transition = Some(retirement.transition))
+        val next = held.copy(mode = Mode.Complete, head = newHead(unit), transition = Some(retirement.transition), handoff = root.map(_.transition))
         unit.admit(3, 3)
         Layout.write(unit)
         put(unit, next)

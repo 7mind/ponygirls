@@ -20,9 +20,24 @@ private[mongodb] object MongoTransferJournal {
   enum Mode { case Reserved, Verified, Disabled, Complete }
   final case class State(reservation: Reservation, progress: Progress, head: NativeHead, mode: Mode,
     certificate: Map[Kind, Certificate], admitted: Admitted, catalogue: Option[Digest] = None,
-    inspected: Option[NativeHead] = None, verifiedAt: Option[NativeHead] = None, transition: Option[UUID] = None) {
+    inspected: Option[NativeHead] = None, verifiedAt: Option[NativeHead] = None, transition: Option[UUID] = None,
+    handoff: Option[UUID] = None) {
     def verified: Verified = Verified(reservation, inspected.get, verifiedAt.get)
-    def completed: Complete = Complete(verified, Retirement(reservation, verified, transition.get), head, None)
+    /** The decision this row delivers. A file-placed archive needs the stored hand-off to be the exact one of its own
+      * binding and retirement; a database-placed one carries none. Anything else is not a valid Complete. */
+    def completed: Complete = {
+      val retirement = Retirement(reservation, verified, transition.get)
+      val proof = reservation.placement match {
+        case Placement.Files(binding) =>
+          val stored = RootHandoff(binding, retirement, handoff.getOrElse(throw TransferFailure(Refusal.RootAuthority)))
+          if (stored != RootAuthority.handoff(binding, retirement)) throw TransferFailure(Refusal.RootAuthority)
+          Some(stored)
+        case Placement.Store =>
+          if (handoff.nonEmpty) throw TransferFailure(Refusal.RootAuthority)
+          None
+      }
+      Complete(verified, retirement, head, proof)
+    }
   }
   final case class Admitted(declaration: Digest, accountKey: Digest, linkDocuments: Long, linkKeys: Long, bounds: Bounds)
   final case class Certificate(count: Long, bytes: Long, sum: Digest) {
@@ -101,18 +116,24 @@ private[mongodb] object MongoTransferJournal {
     val admitted = in.nested("admitted")
     State(reservation, progress(in.nested("progress")), native(in.nested("head"), reservation.target), Mode.valueOf(in.text("mode")),
       certificates(in), Admitted(digest(admitted, "declaration"), digest(admitted, "accountKey"), admitted.long("documents"), admitted.long("keys"), Bounds(admitted.int("rows"),admitted.long("bytes"))),
-      optional(in, "catalogue")(v => Digest(v.asBinary().getData.toVector)), witness("inspected"), witness("verified"), in.textOption("transition").map(UUID.fromString))
+      optional(in, "catalogue")(v => Digest(v.asBinary().getData.toVector)), witness("inspected"), witness("verified"), in.textOption("transition").map(UUID.fromString),
+      optional(in, "handoff")(value => UUID.fromString(value.asString().getValue)))
   }
   def put(unit: WriteUnit, state: State): Unit = control.in(unit).put(document(state))
-  def document(state: State): BsonDocument = Doc(
-    "_id" -> Doc.text(StateId), "source" -> frozen(state.reservation.frozen), "root" -> digest(state.reservation.root),
-    "progress" -> progress(state.progress), "head" -> native(state.head), "mode" -> Doc.text(state.mode.toString),
-    "certificate" -> certificates(state.certificate), "catalogue" -> Doc.optional(state.catalogue)(digest),
-    "admitted" -> Doc("declaration" -> digest(state.admitted.declaration), "accountKey" -> digest(state.admitted.accountKey),
-      "documents" -> Doc.long(state.admitted.linkDocuments), "keys" -> Doc.long(state.admitted.linkKeys),
-      "rows" -> Doc.int(state.admitted.bounds.records), "bytes" -> Doc.long(state.admitted.bounds.bytes)),
-    "inspected" -> Doc.optional(state.inspected)(native), "verified" -> Doc.optional(state.verifiedAt)(native),
-    "transition" -> Doc.optional(state.transition)(uuid))
+  /** The hand-off is one more field of this document, present only when there is one: a Store control keeps its form. */
+  def document(state: State): BsonDocument = {
+    val doc = Doc(
+      "_id" -> Doc.text(StateId), "source" -> frozen(state.reservation.frozen), "root" -> digest(state.reservation.root),
+      "progress" -> progress(state.progress), "head" -> native(state.head), "mode" -> Doc.text(state.mode.toString),
+      "certificate" -> certificates(state.certificate), "catalogue" -> Doc.optional(state.catalogue)(digest),
+      "admitted" -> Doc("declaration" -> digest(state.admitted.declaration), "accountKey" -> digest(state.admitted.accountKey),
+        "documents" -> Doc.long(state.admitted.linkDocuments), "keys" -> Doc.long(state.admitted.linkKeys),
+        "rows" -> Doc.int(state.admitted.bounds.records), "bytes" -> Doc.long(state.admitted.bounds.bytes)),
+      "inspected" -> Doc.optional(state.inspected)(native), "verified" -> Doc.optional(state.verifiedAt)(native),
+      "transition" -> Doc.optional(state.transition)(uuid))
+    state.handoff.foreach(proof => doc.append("handoff", uuid(proof)))
+    doc
+  }
 
   def anchorReservation(unit: WriteUnit, r: Reservation): Unit =
     anchor.in(unit).insert(Doc("_id" -> Doc.text(StateId), "binding" -> digest(r.binding)))
