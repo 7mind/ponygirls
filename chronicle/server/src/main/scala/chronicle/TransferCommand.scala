@@ -77,16 +77,7 @@ private[chronicle] object TransferCommand {
           outcome <- held.get.map(_.getOrElse(Left(closed.left.toOption.getOrElse(TransferFailure(Refusal.Interrupted)))))
           last <- phase.get
           sealedCounts <- counts.get
-          code <- outcome match {
-            case Right(result) => conclude(mode, head, result, sealedCounts, out, err)
-            case Left(Invalid(member)) => invalid(member, err)
-            case Left(TransferFailure(Refusal.Interrupted, _, _)) =>
-              err(s"$head interrupted status=unknown${last.fold("")(p => s" phase=$p")}").as(ExitCode.Error)
-            case Left(TransferFailure(code, kind, range)) =>
-              err(s"$head refused code=$code${kind.fold("")(k => s" kind=$k")}${range.fold("")(r => s" range=$r")}${last.fold("")(p => s" phase=$p")}").as(ExitCode.Error)
-            case Left(NonFatal(_)) => err(s"$head interrupted status=unknown${last.fold("")(p => s" phase=$p")}").as(ExitCode.Error)
-            case Left(fatal) => IO.raiseError(fatal)
-          }
+          code <- conclude(mode, spec.invocation.id.value, outcome, last, sealedCounts, out, err)
         } yield code
     }
 
@@ -99,25 +90,35 @@ private[chronicle] object TransferCommand {
   private def invalid(member: String, err: String => IO[Unit]): IO[ExitCode] =
     err(s"$Prefix invalid member=$member") *> err(Usage).as(ExitCode(2))
 
-  private def conclude(mode: Mode, head: String, result: Result, counts: Option[(Long, Long)],
-    out: String => IO[Unit], err: String => IO[Unit]): IO[ExitCode] = {
+  /** The one place where a result becomes lines and an exit status. */
+  private[chronicle] def conclude(mode: Mode, freeze: java.util.UUID, outcome: Either[Throwable, Result], phase: Option[String],
+    counts: Option[(Long, Long)], out: String => IO[Unit], err: String => IO[Unit]): IO[ExitCode] = {
+    val head = s"$Prefix mode=${name(mode)} id=$freeze"
+    val at = phase.fold("")(p => s" phase=$p")
     val sized = counts.fold("")((records, bytes) => s" records=$records bytes=$bytes")
-    result match {
-      case Result.Finished(c) if mode != Mode.Cancel =>
+    def refused(code: Refusal, detail: String = ""): IO[ExitCode] = err(s"$head refused code=$code$detail$at").as(ExitCode.Error)
+    outcome match {
+      case Right(Result.Finished(c)) if mode != Mode.Cancel =>
         out(s"$head completed source=retired target=complete$sized root=${c.retirement.reservation.root.hex}").as(ExitCode.Success)
-      case Result.Cancelled(_) if mode == Mode.Cancel => out(s"$head cancelled source=active target=disabled").as(ExitCode.Success)
+      case Right(Result.Cancelled(_)) if mode == Mode.Cancel => out(s"$head cancelled source=active target=disabled").as(ExitCode.Success)
       // The other side's decision was already durable when this request was made: it is told, never relabelled.
-      case Result.Finished(c) =>
-        out(s"$head completed source=retired target=complete root=${c.retirement.reservation.root.hex}") *>
-          err(s"$head refused code=${Refusal.WrongRetirement}").as(ExitCode.Error)
-      case Result.Cancelled(_) =>
-        out(s"$head cancelled source=active target=disabled") *> err(s"$head refused code=${Refusal.Disabled}").as(ExitCode.Error)
-      case Result.CleanupIncomplete(decision, failure) =>
+      case Right(Result.Finished(c)) =>
+        out(s"$head completed source=retired target=complete root=${c.retirement.reservation.root.hex}") *> refused(Refusal.WrongRetirement)
+      case Right(Result.Cancelled(_)) =>
+        out(s"$head cancelled source=active target=disabled") *> refused(Refusal.Disabled)
+      case Right(Result.CleanupIncomplete(decision, failure)) =>
         val (decided, retry) = decision match {
           case TransferTerminal.Completed(_) => ("completed source=retired target=complete", "resume")
           case TransferTerminal.Cancelled(_) => ("cancelled source=active target=disabled", "cancel")
         }
         err(s"$head cleanup-pending decision=$decided code=${failure.code} retry=$retry").as(ExitCode.Error)
+      case Left(Invalid(member)) => invalid(member, err)
+      // The unit in progress may or may not have committed: the status is unknown, and so it is said.
+      case Left(TransferFailure(Refusal.Interrupted, _, _)) => err(s"$head interrupted status=unknown$at").as(ExitCode.Error)
+      case Left(TransferFailure(code, kind, range)) =>
+        refused(code, s"${kind.fold("")(k => s" kind=$k")}${range.fold("")(r => s" range=$r")}")
+      case Left(NonFatal(_)) => err(s"$head interrupted status=unknown$at").as(ExitCode.Error)
+      case Left(fatal) => IO.raiseError(fatal)
     }
   }
 }
