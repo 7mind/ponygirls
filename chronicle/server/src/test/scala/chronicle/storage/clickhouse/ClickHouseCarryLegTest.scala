@@ -2,11 +2,18 @@ package chronicle.storage.clickhouse
 
 import chronicle.PiecesCarryContract
 import java.lang.management.ManagementFactory
+import scala.concurrent.duration.*
 
 /** `PiecesCarryContract` whole, as classes by case-name prefix; the last takes every case no other class selects. */
 sealed abstract class ClickHouseCarryLegTest private[clickhouse] (part: Option[ClickHouseCarryLegTest.Part])
     extends PiecesCarryContract(ClickHouseCarryLegFixture) {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Two classes hold a case longer than a third of the leg bound. Origins (its one case): 122.4 s at a host load of 26 to 43
+  // and 107.9 s at 17, on 14 December 2026. Capacity ("carried append capacity splits without advancing"): 101.8 s at 26 to 43
+  // and 87.1 s at 16 to 12. Three times the largest completed time, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout =
+    if (part.contains(ClickHouseCarryLegTest.Part.Origins)) 375.seconds
+    else if (part.contains(ClickHouseCarryLegTest.Part.Capacity)) 315.seconds
+    else ClickHouseAdapter.LegBound
 
   private lazy val registered = {
     val tests = super.munitTests().filter(test => ClickHouseCarryLegTest.Part.of(test.name) == part)
