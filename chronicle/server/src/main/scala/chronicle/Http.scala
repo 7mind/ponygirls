@@ -503,9 +503,9 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       frame match {
         case WebSocketFrame.Text(text,true) =>
           if(text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>math.min(config.maxBodyBytes,Http.socketFrameBytes)) error(new UUID(0,0),DomainError("protocol-error","frame too large"))
-          else negotiated.get.flatMap { version => scala.util.Try(protocol.decodeClient(version.getOrElse(Wire.versions.current),Wire.parse(text))).toEither match {
+          else negotiated.get.flatMap { version => scala.util.Try { val json=Wire.parse(text); (protocol.decodeClient(version.getOrElse(Wire.versions.current),json),Http.offersArchiveReader(json)) }.toEither match {
             case Left(_) => error(new UUID(0,0),DomainError("protocol-error","invalid frame"))
-            case Right(envelope) =>
+            case Right((envelope,offered)) =>
               (IO.blocking(auth.browser(cookie(r))).flatMap { identity =>
                 negotiated.get.flatMap { ready =>
                   if(ready.isEmpty && !envelope.operation.isInstanceOf[Operation.Hello]) IO.raiseError(DomainError("protocol-error","Hello required"))
@@ -517,7 +517,8 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
                     case Operation.Hello(versions) =>
                       Check(ready.isEmpty,"protocol-error","Hello already negotiated")
                       val selected=Wire.negotiate(versions)
-                      rpc.ordinary(identity,envelope,selected).flatMap(result => negotiated.set(Some(selected)) *> enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity))))
+                      // Only the first Hello of a socket can ask; the answer is the ordinary, authority-bound reply of the same request.
+                      rpc.ordinary(identity,envelope,selected).map(result => if(offered) Http.withArchiveReader(result,config.search) else result).flatMap(result => negotiated.set(Some(selected)) *> enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity))))
                     case _: Operation.Ping => rpc.ordinary(identity,envelope,ready.get).flatMap(result => enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity))))
                     case operation =>
                       val selected=if(rpc.isControl(operation)) controlQueue else operations
@@ -588,6 +589,20 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
 
 object Http {
   val sessionTtlHeader = "X-Chronicle-Session-Ttl-Seconds"
+  /** The Archive reader a process serves, as a client is told (the Hello's `archiveReader`): one word for each of the two
+    * readers `search.index` selects. */
+  def archiveReader(search: SearchDoor.Settings): String = search match {
+    case SearchDoor.LegacyIndex => "legacy"
+    case _: SearchDoor.SharedIndex => "shared"
+  }
+  /** Whether a frame is the opt-in spelling of a Hello (`ArchiveHelpOffer`) that asks. A frame that is no offer, or
+    * carries `false`, is an ordinary envelope; the offer never makes a frame invalid. */
+  private[chronicle] def offersArchiveReader(frame: io.circe.Json): Boolean =
+    scala.util.Try(Wire.decode(ArchiveHelpOffer.codecJson,frame)).toOption.exists(_.wantArchiveReader)
+  private[chronicle] def withArchiveReader(result: Result,search: SearchDoor.Settings): Result = result match {
+    case Result.Hello(versions,user) => Result.HelloWithArchiveReader(versions,user,archiveReader(search))
+    case other => other
+  }
   val loginBodyBytes = 16*1024
   val mcpBodyBytes = 64*1024
   val jobsPath = "/api/jobs/v1"
