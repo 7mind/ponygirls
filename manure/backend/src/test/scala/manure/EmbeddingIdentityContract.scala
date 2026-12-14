@@ -773,11 +773,10 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
   }
 
   // PostgreSQL only: the statements a search sends are recorded. Beside them the control: the question the service
-  // asks its index, asked of the shared index's adaptive scan at bound 0. Published chunks put it above that bound:
-  // it sends the four settings, then a single page with the bounded count and the walk over the provisioned index.
-  // It shows that the kinds told apart here are those of the approximate path as the library
-  // sends it, so that the service's sending is compared with one it must differ from. Nothing of what the second
-  // read returned is asserted.
+  // asks its index, asked of the shared index's adaptive scan at bound 0. The prepared page contains both legs,
+  // so before provisioning, each control query must refuse because the ANN index is absent. Once provisioned,
+  // the same queries send four settings and one page combining the bounded count and the walk. The service's
+  // trace is compared with this confirmed approximate path.
   // The two sendings are also compared in what they send through the index's chunks, which is every statement that
   // names their table (the index's rule gate names it in each statement of the index, the read of a hit too):
   // beside its path the control sends what the service sends beside its one ranked page, statement for statement,
@@ -792,6 +791,21 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
     ControlledEmbedding.serving(served).use { service => sc.start(sc.reported(service),idle).use { s => for
       ids <- List("one","two").traverse(sc.upload(s,_)).map(_.map(_.id).toSet)
       _ <- sc.drain(s).map(assertEquals(_,2))
+      adaptive = new PostgresRetrieval(PostgresSearch.Namespace,Some(SearchProjection.profile(served)),IndexingService.Manure,sc.config.indexingPolicy,SemanticScan.Adaptive(0))
+      now <- IO.realTimeInstant
+      // The queries of `Search.query` for the reader, and the one vector the controlled service gives every text.
+      queries = List(RetrievalMode.Semantic,RetrievalMode.Hybrid).map(mode =>
+        RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),keyword,mode,Vector.empty,false,0,20,EpochSeconds.fromInstant(now)))
+      vector = Some(List(1.0,0.0,0.0))
+      _ <- queries.traverse_ { query =>
+        sql(sc)(c => adaptive.reads(c).search(query,vector)).attempt.map {
+          case Left(refused: RetrievalError) =>
+            assertEquals(refused.code,"config")
+            assertEquals(refused.getCause,ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent))
+          case Left(unexpected) => throw unexpected
+          case Right(_) => fail(s"the ${query.mode} adaptive control answered without the Direct ANN index")
+        }
+      }
       // The concurrent build needs an autocommit connection; keep the scene's configured JDBC bounds.
       _ <- IO.blocking {
         val db = sc.config.database
@@ -807,14 +821,9 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
         }
       }
       found <- List(wire.SearchMode.Semantic,wire.SearchMode.Hybrid).traverse(mode => sent(sc.search(s,mode)))
-      adaptive = new PostgresRetrieval(PostgresSearch.Namespace,Some(SearchProjection.profile(served)),IndexingService.Manure,sc.config.indexingPolicy,SemanticScan.Adaptive(0))
-      now <- IO.realTimeInstant
-      // The query of `Search.query` for the reader's search, and the one vector the controlled service gives every text.
-      asked = (mode: RetrievalMode) => RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),keyword,mode,Vector.empty,false,0,20,EpochSeconds.fromInstant(now))
-      vector = Some(List(1.0,0.0,0.0))
       exact = PostgresSearch.retrieval(sc.config.indexingPolicy,Some(SearchProjection.profile(served)))
-      overTheIndex <- List(RetrievalMode.Semantic,RetrievalMode.Hybrid).traverse(mode => sql(sc)(c => exact.reads(c).search(asked(mode),vector).hits).flatMap(hits =>
-        sent(sql(sc) { c => val view = adaptive.reads(c); (view.search(asked(mode),vector),hits.map(view.visible(asked(mode),_))) })))
+      overTheIndex <- queries.traverse(query => sql(sc)(c => exact.reads(c).search(query,vector).hits).flatMap(hits =>
+        sent(sql(sc) { c => val view = adaptive.reads(c); (view.search(query,vector),hits.map(view.visible(query,_))) })))
       _ <- IO {
         /** Those of `statements` that name the table of the index's chunks. */
         def chunks(statements: Vector[String]): Vector[String] = statements.filter(_.contains("pony_retrieval_chunks"))
