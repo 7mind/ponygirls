@@ -82,6 +82,12 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   // Measured 14 December 2026, 10:47-11:40 UTC, ten runs (.local/ch-repeat-measure, UnitClock): the largest honest unit under the short duration before a held switch, over the bounded, troubled, held-switch and reclaim cases, 1058 ms at load 59.4 (host load 11.6 to 64.7); 3 x 1.058 s rounded up: 4 s. Not counted: the reclaim case's segment after its held switch (the queued failure record and the engine's close, 8.7 to 10.2 s), which is not a unit before the held one.
   private val Short = Engines.Units.copy(duration = 4.seconds)
   protected def shortUnits: FiniteDuration = Short.duration
+  // Ruling G, for the reclaim cases alone: their held switch's short unit is their own measured value. Measured 14
+  // December 2026, 10:47-11:40 UTC, ten runs of the four reclaim cases (.local/ch-repeat-measure, UnitClock): the honest
+  // units under it before the held switch (PublishStart, PrepareUnit) took at most 90 ms, at load 55.3 (host load 11.6
+  // to 64.4); 3 x 0.09 s rounded up is below the 2 s floor: 2 s. It leaves the reads after the unknown switch the
+  // base's window under the case's 6 s lease, which [[Short]] (4 s) would halve.
+  private val ReclaimShort = Engines.Units.copy(duration = 2.seconds)
   private def bounded(fixture: ClickHouseFixture): World = new World(fixture, fixture.over(clock.wrap(subject = false), Short), fixture.limits, Short)
 
   /** What a reader of another handle finds of a publication: the job's state, the source's pointer, whether the
@@ -298,7 +304,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       val (answer, elapsed) = timed(ClickHouseFixture.ended(pending, munitTimeout))
       val after = seen(w.other, claim, attempt.key.candidate)
       assertEquals((answer, slots(fixture), after.job, after.pointer, after.receipt.nonEmpty, after.pin.nonEmpty), (Right(true), slotsAtLanding, JobState.Complete, Some(attempt.key.candidate), true, true))
-      println(s"chronicle-clickhouse time: a lost acknowledgement of the dark completion resolved by readback: told at the unit's 2 s deadline, answered $elapsed ms after the block landed (load $load)")
+      println(s"chronicle-clickhouse time: a lost acknowledgement of the dark completion resolved by readback: told at the unit's ${Short.duration} deadline, answered $elapsed ms after the block landed (load $load)")
     } finally open.countDown()
     assertEquals(proxy.unused, 0)
   }}
@@ -434,7 +440,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
 
   /** The reclaim case's scenario. The worker claims, stages and prepares on the world's storage, whose units last as
     * long as the store's ordinary ones; only the switch, which the case holds, is sent by a storage over an engine
-    * whose units last [[Short]], and so is the failure record. With `delayed`, the first unit of that name that the
+    * whose units last [[ReclaimShort]], and so is the failure record. With `delayed`, the first unit of that name that the
     * worker opens before its switch takes longer than the short unit lasts; with `slowly`, every unit before the switch
     * takes 1.5 s: under the short duration, and together above ten seconds. */
   private def reclaiming(delayed: Option[String], slowly: Boolean = false, lateReads: Boolean = false): Unit = {
@@ -442,7 +448,8 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       val w = world(fixture)
       val queued = w.storage.ingest(owner, PublicationFixtures.request(PublicationFixtures.passages(1), Some(identity())))
       val requests = new SwitchRequests
-      val engine = fixture.over(wire => clock.wrap(subject = true)(requests.wrap(wire)), Short)
+      val engine = fixture.over(wire => clock.wrap(subject = true)(requests.wrap(wire)), ReclaimShort)
+      clock.under = Some(ReclaimShort.duration)
       val gate = new UnitGate
       val storage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, fixture.limits, gate, None, () => ())
       def worker(archive: SessionArchive): Worker = new Worker(archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors,
@@ -461,7 +468,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       val slow = new AtomicBoolean(false)
       val lagging = new AtomicBoolean(slowly)
       w.gate.inside = name => {
-        if (delayed.contains(name) && slow.compareAndSet(false, true)) Thread.sleep(Short.duration.toMillis + 500)
+        if (delayed.contains(name) && slow.compareAndSet(false, true)) Thread.sleep(ReclaimShort.duration.toMillis + 500)
         if (lagging.get) Thread.sleep(1500)
       }
       val entry = new ClickHousePiecesSwitch(storage, new ClickHouseSearchUnits(storage, catalog.preferred))
@@ -637,6 +644,8 @@ private[clickhouse] final class UnitClock {
   }
   private val wires = new java.util.concurrent.CopyOnWriteArrayList[Timed]
   private val marks = new java.util.concurrent.CopyOnWriteArrayList[java.lang.Long]
+  /** The short unit of the case's clocked engines, where it is not its suite's. */
+  @volatile var under: Option[scala.concurrent.duration.FiniteDuration] = None
   def wrap(subject: Boolean)(inner: Wire): Wire = {
     val timed = new Timed(subject)
     wires.add(timed)
@@ -667,7 +676,7 @@ private[clickhouse] final class UnitClock {
   def report(name: String, duration: scala.concurrent.duration.FiniteDuration): Unit = if (!marks.isEmpty) {
     val times = honest
     val load = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
-    println(s"chronicle-clickhouse short units: $name: ${times.size} honest units under $duration, largest ${times.maxOption.getOrElse(0L)} ms; " +
+    println(s"chronicle-clickhouse short units: $name: ${times.size} honest units under ${under.getOrElse(duration)}, largest ${times.maxOption.getOrElse(0L)} ms; " +
       s"slowest ${times.sorted.reverse.take(5).mkString(" ")} ms (load $load)")
   }
 }
