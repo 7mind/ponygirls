@@ -14,7 +14,8 @@ import scala.util.Try
 
 /** The strict maintenance commands of the selected ClickHouse launcher that act on a held deployment: `search-fill
   * [PACE_MS]` (the ordinary fill walk, then the held fill walk) and `search-verify-held`. A strict command never
-  * bootstraps, adopts, repairs a layout or issues DDL: it reopens the archive the launcher observed.
+  * bootstraps, adopts, repairs a layout or issues DDL: it reopens the archive the launcher observed, in its store or on its
+  * ordinary disk (an ordinary root, ready and held by the caller; a transferred directory is never accepted).
   *
   * One command binds ONE occurrence of the deployment: the one the launcher's probe saw (the placed ledger entry or its
   * absence and the newest space change), compared in a single snapshot with the occurrence the command's own witness is
@@ -106,15 +107,20 @@ private[clickhouse] object ClickHouseStrictSearchCommands {
     }
   }
 
-  /** Binds the command's one occurrence, in ONE snapshot and before anything is written: the launcher's ledger check,
-    * the probe's occurrence, a native placement (no archive root), and then the witness of the current layout, profile and
+  /** Binds the command's one occurrence, in ONE snapshot and before anything is written: the launcher's check, the
+    * probe's occurrence, a native placement (no archive root), and then the witness of the current layout, profile and
     * space, which refuses a database that was never prepared. Nothing here writes or prepares. */
   def bind(storage: ClickHouseStorage, catalog: IndexProfileCatalog, saved: Option[AdoptedManifest], probed: Occurrence,
-      confirm: ReadView => Unit): ClickHouseStrictSearchCommands = {
+      confirm: ReadView => Unit): ClickHouseStrictSearchCommands = bindOn(storage, catalog, saved, probed, None, confirm)
+
+  /** As [[bind]] on a deployment whose archive root is `root` exactly: none (a native placement), or the ready root that the
+    * caller holds. Any other root row, a root that was not ready included, is a binding failure and the command binds nothing. */
+  def bindOn(storage: ClickHouseStorage, catalog: IndexProfileCatalog, saved: Option[AdoptedManifest], probed: Occurrence,
+      root: Option[ClickHouseFileRows.Root], confirm: ReadView => Unit): ClickHouseStrictSearchCommands = {
     val witness = storage.reading { view =>
       confirm(view)
       Check(occurrence(view) == probed, ClickHouseHeldReading.OccurrenceChanged, "the deployment moved after the launcher observed it")
-      if (ClickHouseFileRows.archiveRoot(view).nonEmpty) ClickHouseFileRows.bindingFailure()
+      if (ClickHouseFileRows.archiveRoot(view) != root) ClickHouseFileRows.bindingFailure()
       ClickHouseHeldReading.witnessOn(storage, view, catalog.preferred)
     }
     new ClickHouseStrictSearchCommands(storage, catalog, saved, witness)
@@ -122,8 +128,12 @@ private[clickhouse] object ClickHouseStrictSearchCommands {
 
   /** The two commands that act on a held deployment, from the observation of the launcher to the verdict. */
   def run(verb: Verb, storage: ClickHouseStorage, catalog: IndexProfileCatalog, saved: Option[AdoptedManifest], probed: Occurrence,
-      confirm: ReadView => Unit, print: String => Unit): IO[Boolean] =
-    IO.blocking(bind(storage, catalog, saved, probed, confirm)).flatMap { commands =>
+      confirm: ReadView => Unit, print: String => Unit): IO[Boolean] = runOn(verb, storage, catalog, saved, probed, None, confirm, print)
+
+  /** As [[run]] under the root `root` of [[bindOn]]. */
+  def runOn(verb: Verb, storage: ClickHouseStorage, catalog: IndexProfileCatalog, saved: Option[AdoptedManifest], probed: Occurrence,
+      root: Option[ClickHouseFileRows.Root], confirm: ReadView => Unit, print: String => Unit): IO[Boolean] =
+    IO.blocking(bindOn(storage, catalog, saved, probed, root, confirm)).flatMap { commands =>
       verb match {
         case Verb.Fill(pace) => commands.fill(pace, print)
         case Verb.VerifyHeld => commands.verifyHeld(print)
