@@ -321,24 +321,19 @@ final class MongoTransferSearchLivesTest extends ServerSuite {
     }
   }
 
-  database.test("an interrupted promotion and one that finds foreign work store nothing of their unit; the import goes on from its saved progress") { db =>
-    timed("interrupted and foreign") {
-      val (first, second, foreign) = (F.id(830), F.id(831), F.id(899))
+  database.test("an interrupted promotion stores nothing of its unit; a reopened importer goes on from the saved progress") { db =>
+    timed("interrupted") {
+      val (first, second) = (F.id(830), F.id(831))
+      val input = seed(Vector(Purged(first, None, Some(dead(2))), Purged(second, None, Some(dead(3)))))
       val abort = new AtomicBoolean(false)
       val seam = new MongoTransfer.Seam {
         override def after(step: MongoTransfer.Step): Unit =
           if (step == MongoTransfer.Step.Products && abort.compareAndSet(true, false)) throw TransferFailure(Refusal.Interrupted)
       }
-      fixture(db, seed(Vector(Purged(first, None, Some(dead(2))), Purged(second, None, Some(dead(3))))), seam) { (target, slice) =>
+      fixture(db, input, seam) { (target, slice) =>
         val r = slice.reservation
         def untilFirst(at: Progress): IO[Progress] =
           IO.blocking(livesNow(db, piecesIndex).size).flatMap(n => if (n == 1) IO.pure(at) else target.fill(r, at, Wide).flatMap(e => IO.defer(untilFirst(e.next))))
-        def untilRefused(at: Progress): IO[(Progress, TransferFailure)] = target.fill(r, at, Wide).attempt.flatMap {
-          case Right(entry) => if (entry.next.phase == Phase.Ready) IO.raiseError(new AssertionError("the import ended: foreign work was not found"))
-            else IO.defer(untilRefused(entry.next))
-          case Left(e: TransferFailure) => IO.pure(at -> e)
-          case Left(e) => IO.raiseError(e)
-        }
         for {
           copied <- Pair.copy(target, slice, Wide)
           one <- untilFirst(copied)
@@ -352,37 +347,45 @@ final class MongoTransferSearchLivesTest extends ServerSuite {
           }
           saved <- target.journal(r)
           _ <- IO(assertEquals(saved, one))
-          // Another namespace user left work queued: the promotion refuses and stores nothing.
-          _ <- IO.blocking(db.store().write(unit => MongoRetrieval.joint(unit, Vector(piecesIndex)) { views =>
-            val open = views.head.createIncarnation(foreign.toString, Incarnation.Initial)(true)
-            views.head.purgeManifest(foreign.toString, open)
-          }))
-          _ <- IO(assertEquals((livesNow(db, piecesIndex), backlog(db, piecesIndex)), (Map(first -> dead(2), foreign -> dead(1)), 1L)))
-          stopped <- untilRefused(one)
-          _ <- IO {
-            assertEquals(stopped._2.code, Refusal.TargetChanged)
-            assertEquals(livesNow(db, piecesIndex), Map(first -> dead(2), foreign -> dead(1)))
-            assertEquals((backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (1L, 2L))
+          // A reopened importer continues from the saved progress to a verified import.
+          _ <- MongoTransferProtocolTest.open(db, input, bounds = Wide).use { fresh =>
+            val units = ListBuffer.empty[Measure]
+            for {
+              _ <- filling(db, fresh, r, one, units)
+              _ <- new Imported(fresh, slice, units.toVector).verify
+            } yield ()
           }
-          // The foreign work is taken by whoever owns it; the import resumes from the progress it saved.
-          _ <- IO.blocking(assertEquals(db.store().write(unit => piecesIndex.on(unit).collectManifest(2L)), ManifestCollection(3L, true, 0)))
-          units = ListBuffer.empty[Measure]
-          _ <- filling(db, target, r, stopped._1, units)
-          in = new Imported(target, slice, units.toVector)
-          // The life of a source that the archive does not hold is a stray one: the readback refuses it by its address.
-          stray <- refused(in.readback(), Refusal.MissingLink)
-          _ <- IO.blocking {
-            assertEquals((stray.kind, stray.range), (Some(Kind.IndexExpectation), Some(rangeOf(expectationKey(Pieces, foreign)))))
-            val row = lifeRow(db, Pieces, foreign).getString("_id").getValue
-            db.store().write(unit => { unit.in(Staged).delete(row); () })
-          }
-          _ <- in.verify
           _ <- IO {
             assertEquals(livesNow(db, piecesIndex), Map(first -> dead(2), second -> dead(3)))
-            assertEquals((backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (0L, 6L))
+            assertEquals((backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (0L, 5L))
           }
         } yield ()
       }
+    }
+  }
+
+  database.test("foreign queued work refuses the establishment of a life, and an occupied slot is no replay; neither stores anything of its unit") { db =>
+    timed("foreign work") {
+      val (foreign, owned) = (F.id(899), F.id(898))
+      val store = db.store()
+      MongoRetrieval.prepare(store)
+      // Another user of the namespace purged a life and left its work queued.
+      store.write(unit => MongoRetrieval.joint(unit, Vector(piecesIndex)) { views =>
+        val open = views.head.createIncarnation(foreign.toString, Incarnation.Initial)(true)
+        views.head.purgeManifest(foreign.toString, open)
+      })
+      assertEquals((livesNow(db, piecesIndex), backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (Map(foreign -> dead(1)), 1L, 0L))
+      def establish(life: Incarnation): Unit =
+        db.store().write(unit => MongoTransferSearchLives.establish(unit, piecesIndex, owned, life, expectationKey(Pieces, owned)))
+      assertEquals(intercept[TransferFailure](establish(dead(2))).code, Refusal.TargetChanged)
+      assertEquals((livesNow(db, piecesIndex), backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (Map(foreign -> dead(1)), 1L, 0L))
+      // The owner of that work takes it; now the life is established, with the settling of each of its two cycles.
+      assertEquals(db.store().write(unit => piecesIndex.on(unit).collectManifest(0L)), ManifestCollection(1L, true, 0))
+      establish(dead(2))
+      assertEquals((livesNow(db, piecesIndex), backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (Map(foreign -> dead(1), owned -> dead(2)), 0L, 3L))
+      // The slot is occupied: the same life again is refused, not taken for a replay.
+      assertEquals(intercept[TransferFailure](establish(dead(2))).code, Refusal.TargetChanged)
+      assertEquals((livesNow(db, piecesIndex), backlog(db, piecesIndex), checkpoint(db, piecesIndex)), (Map(foreign -> dead(1), owned -> dead(2)), 0L, 3L))
     }
   }
 }
