@@ -31,9 +31,10 @@ private[mongodb] object Catalogue {
     * stays, and the next call uses it. */
   def ensure(direct: Direct): Unit = all.foreach(collection => direct.ensure(collection.name, collection.indexes))
 
-  /** Dark joined startup owns the preparation journal and its notice queue; bare startup creates neither. */
-  def ensureJoined(direct: Direct): Unit =
-    Vector(MongoPiecesJournalDocs.collection, MongoPiecesSweepNotices.collection).foreach(c => direct.ensure(c.name, c.indexes))
+  /** Dark joined startup owns the preparation journal, its notice queue and the two held journals; bare startup
+    * creates none of them, and neither does a command or a strict reopen. */
+  def ensureJoined(direct: Direct): Unit = Vector(MongoPiecesJournalDocs.collection, MongoPiecesSweepNotices.collection,
+    MongoHeldPiecesJournal.collection, MongoHeldRestoreJournal.collection).foreach(c => direct.ensure(c.name, c.indexes))
 
   def ensureExternal(direct: Direct): Unit =
     MongoExternalFileRows.collections.foreach(c => direct.ensure(c.name, c.indexes))

@@ -65,6 +65,10 @@ private[chronicle] object MongoSearchReady {
       deliver(files, store, settings, seam, resolved)(_.start(resolved, report))
     }
 
+  /** The handle that a joined start the caller ran itself (the declared bootstrap's) delivers; the store stays the caller's. */
+  private[mongodb] def delivered(startup: MongoSearchStartup, resolved: MongoSearchStartup.Resolved,
+      witness: MongoSearchStartup.Witness): MongoSearchReady = new MongoSearchReady(startup, resolved, witness)
+
   def reopen(settings: Settings, resolved: MongoSearchStartup.Resolved): Resource[IO, MongoSearchReady] =
     reopenWith(settings, resolved, DiskAccess.confined)
 
