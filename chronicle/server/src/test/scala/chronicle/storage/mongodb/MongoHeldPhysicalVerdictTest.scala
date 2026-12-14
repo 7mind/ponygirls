@@ -1,0 +1,232 @@
+package chronicle.storage.mongodb
+
+import cats.effect.IO
+import chronicle.*
+import java.util.UUID
+import org.bson.BsonDocument
+import ponygirls.mongodb.Doc
+import ponygirls.retrieval.{ManifestHead, RestorePiece, UnavailableReason}
+import ponygirls.retrieval.mongodb.MongoRetrieval
+
+final class MongoHeldPhysicalVerdictTest extends munit.FunSuite {
+  import HeldSearchVerify.{Address, Failure, Finding, Lane, Reading, Step}
+  import HeldSearchVerify.Result.*
+  import MongoHeldVerifyFixture.*
+
+  private val staged = MongoRetrieval.Staged
+  private def key(row: BsonDocument): String = row.getString("_id").getValue
+
+  private def put(on: Started, row: BsonDocument): Unit = {
+    on.storage.writing(unit => unit.in(staged).put(row))
+    require(on.db.db.rows(staged).find(key(_) == key(row)).contains(row))
+  }
+  private def delete(on: Started, row: BsonDocument): Unit = {
+    require(on.storage.writing(unit => unit.in(staged).delete(key(row))))
+    require(!on.db.db.rows(staged).exists(key(_) == key(row)))
+  }
+  private def headRow(on: Started, id: UUID, head: ManifestHead): BsonDocument =
+    on.db.db.rows(staged).find { row =>
+      row.containsKey("head") && row.getString("source").getValue == id.toString &&
+        row.getDocument("head").getDocument("pin").getString("id").getValue == head.pin.id
+    }.get
+
+  private def ranges(on: Started, head: ManifestHead): Map[Int, BsonDocument] =
+    on.db.db.rows(staged).filter(row => row.containsKey("summary") && key(row).contains(head.pin.id))
+      .map(row => row.getInt32("first").getValue -> row).toMap
+
+  private def transplant(on: Started, row: BsonDocument, from: ManifestHead, to: ManifestHead): BsonDocument = {
+    val changed = row.clone()
+    changed.put("_id", Doc.text(key(row).replace(from.pin.id, to.pin.id)))
+    put(on, changed)
+    changed
+  }
+
+  /** The writer's replay width is fixed. Give the fixture's append borrow a shorter source page
+    * so real restore writes make separate ranges without 129 postings. Proof and install are unchanged. */
+  private def shortRestore(on: Started, id: UUID, width: Int): HeldRestoreJournal.Receipt = {
+    import HeldRestorePreparation.Outcome
+    val switch = on.switch
+    val lane = new HeldRestoreWork.Lane {
+      def unit[A](session: UUID, proofWrite: Boolean)(work: HeldRestoreWork.Scope => A): A =
+        switch.preparation.unit(session, proofWrite) { scope =>
+          if (proofWrite || !scope.journal.current.exists(_.phase == HeldRestoreJournal.Phase.Append)) work(scope)
+          else work(new HeldRestoreWork.Scope {
+            export scope.{source as _, *}
+            private val original = scope.source
+            val source: HeldPiecesWork.View = new HeldPiecesWork.View {
+              export original.{pieces as _, *}
+              def pieces(b: HeldPiecesProof.Binding, first: Int, limit: Int): Vector[RestorePiece] =
+                original.pieces(b, first, limit.min(width))
+            }
+          })
+        }
+    }
+    val writer = new HeldRestoreWriter(lane)
+    @annotation.tailrec def next(at: Outcome): Outcome.Prepared = at match {
+      case Outcome.More(cursor) => next(writer.advance(cursor, width))
+      case prepared: Outcome.Prepared => prepared
+      case other => fail(s"short restore did not prepare: $other")
+    }
+    new HeldRestoreSwitch(switch).install(next(writer.open(id)))
+  }
+
+  private def stable(on: Started)(run: => (Boolean, Vector[Finding])): (Boolean, Vector[Finding]) = {
+    val before = on.snapshot
+    val result = run
+    assertEquals(on.snapshot, before)
+    result
+  }
+
+  private val badSeek = Unproved(Step.ManifestSeek, Failure.Port("unavailable", Some(UnavailableReason.Incomplete)))
+
+  test("physical EOF refuses a hidden tail or a sole misbound head, unlike an empty store") {
+    timed("physical head and EOF") {
+      MongoFixture { db =>
+        MongoSelectedFixture.prepare(db, earlier)
+        started(db, earlier) { empty =>
+          assertEquals(stable(empty)(verify(empty)), true -> Vector.empty[Finding])
+        }
+      }
+      planted(0) { (on, ids) =>
+        val id = ids.head
+        val receipt = install(on, id)
+        val head = headRow(on, id, receipt.head)
+        val hidden = head.clone()
+        hidden.put("_id", Doc.text(key(head).take(key(head).lastIndexOf('/') + 1) + "~hidden"))
+        put(on, hidden)
+        assertEquals(on.index(_.manifestRecords(Some(id.toString), 1)), Nil)
+        val tail = stable(on)(verify(on))
+        delete(on, head)
+        assert(on.storage.writing(unit => Sources.collection.in(unit).delete(id.toString)))
+        assertEquals(on.lane.read(Step.Header)(_.source(id)), None)
+        assertEquals(on.index(_.manifestRecords(None, 1)), Nil)
+        val sole = stable(on)(verify(on))
+        assertEquals(sole, false -> Vector(Finding(Address.Manifest(None), badSeek)))
+        assertEquals(tail._1, false)
+        assert(tail._2.contains(Finding(Address.Manifest(Some(id.toString)), badSeek)), tail.toString)
+      }
+    }
+  }
+
+  test("a physical range at the exact end invalidates both a zero-slot and an ordinary installation") {
+    timed("exact-end ranges") {
+      val count = 2
+      planted(0, count + 1) { (on, ids) =>
+        val Vector(held, donor) = ids: @unchecked
+        val zero = install(on, held)
+        val additional = shortRestore(on, donor, count)
+        val rows = ranges(on, additional.head)
+        assertEquals(rows.keySet, Set(0, count))
+        started(on.db, earlier) { back =>
+          back.preference(ponygirls.auth.IndexingChoice.Enable)
+          val ordinary = publish(back.storage, earlier, count)(run => run())
+          val normal = back.head(ordinary).get
+          val headers = back.index(_.manifestRecords(None, 8))
+          val heldTail = transplant(back, rows(0), additional.head, zero.head)
+          val ordinaryTail = transplant(back, rows(count), additional.head, normal)
+          assertEquals(back.index(_.manifestRecords(None, 8)), headers)
+          val (clean, findings) = stable(back)(verify(back))
+          val heldAt = Address.Publication(held.toString, None, Some(0))
+          val ordinaryAt = Address.Publication(ordinary.toString, None, Some(count))
+          assert(!clean)
+          assertEquals(findings.filter(f => f.address == heldAt || f.address == ordinaryAt).toSet,
+            Set(Finding(heldAt, RangeSurplus), Finding(ordinaryAt, RangeSurplus)))
+          delete(back, heldTail)
+          delete(back, ordinaryTail)
+          assert(stable(back)(verify(back))._1)
+        }
+      }
+    }
+  }
+
+  test("missing and overlapping physical ranges are diagnosed before held content is sampled") {
+    timed("physical gap and overlap") {
+      planted(3) { (on, ids) =>
+        val id = ids.head
+        val receipt = shortRestore(on, id, 2)
+        val rows = ranges(on, receipt.head)
+        assertEquals(rows.keySet, Set(0, 2))
+        val where = Address.Publication(id.toString, None, Some(3))
+        delete(on, rows(0))
+        val gap = stable(on)(verify(on))
+        val overlapping = rows(0).clone()
+        overlapping.put("count", Doc.int(3))
+        put(on, overlapping)
+        val overlap = stable(on)(verify(on))
+        assertEquals(gap, false -> Vector(Finding(where, RangeGap)))
+        assertEquals(overlap, false -> Vector(Finding(where, RangeOverlap)))
+      }
+    }
+  }
+
+  test("installed attribute damage is reported without certifying the address or repairing it") {
+    timed("installed attributes") {
+      planted(1) { (on, ids) =>
+        val id = ids.head
+        val receipt = install(on, id)
+        val original = on.index(_.manifestRecords(None, 1)).head
+        val pairs = on.db.db.rows(staged).find(row => row.containsKey("pairs") &&
+          row.get("pairs").isArray && Option(row.getString("root")).exists(_.getValue == receipt.head.metadataRevision)).get
+        val damaged = pairs.clone()
+        damaged.getArray("pairs").get(0).asDocument().put("v", Doc.text("damaged pair"))
+        put(on, damaged)
+        val changed = on.index(_.manifestRecords(None, 1)).head
+        assertEquals(changed.copy(description = original.description), original)
+        assertNotEquals(changed.description.attributes, original.description.attributes)
+        assertEquals(stable(on)(verify(on)), false -> Vector(Finding(
+          Address.Publication(id.toString, None, Some(1)), IndexAttributes)))
+      }
+    }
+  }
+
+  test("a pin replaced after a nonempty range page cannot certify its old continuation") {
+    timed("range reopen movement") {
+      planted(1) { (on, ids) =>
+        val id = ids.head
+        val receipt = install(on, id)
+        val head = headRow(on, id, receipt.head)
+        val pin = receipt.head.pin.copy(id = UUID.randomUUID().toString)
+        val moved = head.clone()
+        moved.getDocument("head").getDocument("pin").put("id", Doc.text(pin.id))
+        val real = on.lane
+        var pages = 0
+        var image = Option.empty[Image]
+        val lane = new Lane {
+          def read[A](step: Step)(work: Reading => A): A = {
+            if (step == Step.Ranges) pages += 1
+            val answer = real.read(step)(work)
+            if (step == Step.Ranges && pages == 1) {
+              put(on, moved)
+              require(on.head(id).contains(receipt.head.copy(pin = pin)))
+              image = Some(on.snapshot)
+            }
+            answer
+          }
+        }
+        val result = checked(new MongoHeldSearchVerify(lane, IO.unit).run)
+        assertEquals(pages, 2)
+        assertEquals(result, false -> Vector(Finding(Address.Publication(id.toString, None, Some(1)), Moved)))
+        assertEquals(image, Some(on.snapshot))
+      }
+    }
+  }
+
+  test("a refusal on the second checked seek never emits the first look as success") {
+    timed("second seek refusal") {
+      planted(0) { (on, ids) =>
+        val id = ids.head
+        val receipt = install(on, id)
+        val head = headRow(on, id, receipt.head)
+        val damaged = head.clone()
+        damaged.put("source", Doc.text(UUID.randomUUID().toString))
+        var image = Option.empty[Image]
+        val replace = IO.blocking {
+          put(on, damaged)
+          image = Some(on.snapshot)
+        }
+        assertEquals(verify(on, replace), false -> Vector(Finding(Address.Manifest(None), badSeek)))
+        assertEquals(image, Some(on.snapshot))
+      }
+    }
+  }
+}

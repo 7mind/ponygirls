@@ -35,29 +35,22 @@ final class MongoHeldVerifyCommandTest extends munit.FunSuite {
           val ordinary = publish(back.storage, earlier, Ordinary)(run => run())
           val normal = back.head(ordinary).get
           val headers = back.index(_.manifestRecords(None, 8))
-          back.storage.writing { unit =>
-            val rows = unit.in(MongoRetrieval.Staged)
-            Vector(restored.head.pin.id, normal.pin.id).foreach { token =>
-              val tail = tails.head.clone()
-              tail.put("_id", Doc.text(tail.getString("_id").getValue.replace(source, token)))
-              rows.insert(tail)
-            }
+          val transplants = Vector(restored.head.pin.id, normal.pin.id).map { token =>
+            val tail = tails.head.clone()
+            tail.put("_id", Doc.text(tail.getString("_id").getValue.replace(source, token)))
+            tail
           }
+          back.storage.writing { unit => transplants.foreach(unit.in(MongoRetrieval.Staged).insert) }
+          val stored = back.db.db.rows(MongoRetrieval.Staged)
+          assert(transplants.forall(stored.contains))
           assertEquals(back.index(_.manifestRecords(None, 8)), headers)
           val before = back.snapshot
           val (clean, findings) = checked(back.command.verifyHeld)
           assert(!clean)
           val heldAt = Address.Publication(held.toString, None, Some(Held))
           val ordinaryAt = Address.Publication(ordinary.toString, None, Some(Ordinary))
-          assert(findings.contains(Finding(heldAt, HeldResolvedPrefix)), findings.toString)
-          assert(findings.contains(Finding(ordinaryAt, OrdinaryInstalled)), findings.toString)
-          def unproved(at: Address, step: Step): Unit = assert(findings.exists(f => f.address == at && (f.result match {
-            case Unproved(s, _) => s == step
-            case _ => false
-          })), findings.toString)
-          unproved(heldAt, Step.Ranges)
-          unproved(ordinaryAt, Step.Ranges)
-          unproved(Address.Manifest(None), Step.ManifestSeek)
+          assertEquals(findings.filter(f => f.address == heldAt || f.address == ordinaryAt).toSet,
+            Set(Finding(heldAt, RangeSurplus), Finding(ordinaryAt, RangeSurplus)))
           assertEquals(back.snapshot, before)
         }
       }

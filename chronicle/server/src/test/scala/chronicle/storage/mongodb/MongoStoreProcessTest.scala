@@ -234,14 +234,14 @@ final class MongoStoreProcessTest extends munit.FunSuite {
         assert(a.publishProblems(claim, rows(claim, 1, List(1.0, 0.0, 0.0))))
         receipt.sessionId
       }}.unsafeRunSync()
-      def verifyHeld(): Vector[String] = {
+      def verifyHeld(): (Boolean, Vector[String]) = {
         val output = Vector.newBuilder[String]
-        assert(!command(path, Command("search-verify-held", Nil), line => { output += line; () }).unsafeRunSync())
-        output.result()
+        val clean = command(path, Command("search-verify-held", Nil), line => { output += line; () }).unsafeRunSync()
+        clean -> output.result()
       }
       val before = image(f)
       assert(command(path, verify, _ => ()).unsafeRunSync())
-      assert(verifyHeld().exists(_.contains(session.toString)))
+      val (good, findings) = verifyHeld()
       assertEquals(image(f), before)
 
       val heads = MongoRetrieval.Staged
@@ -250,18 +250,24 @@ final class MongoStoreProcessTest extends munit.FunSuite {
       val head = f.db.rows(heads).find(_.getString("_id").getValue.startsWith(prefix)).get
       val privateText = "zz-private-canary"
       val secondLine = "search-verify-held final clean=true"
-      // The corrupt source sorts before the real head key, so seeking past it also reports a non-advancing cursor.
-      val damage = head.clone().append("source", Doc.text(s"!$privateText\n$secondLine"))
+      val untrusted = s"!$privateText\n$secondLine"
+      val damage = head.clone().append("source", Doc.text(untrusted))
       val store = f.store()
       store.write(unit => unit.in(heads).put(damage))
+      assert(f.db.rows(heads).contains(damage))
       val corrupt = image(f)
-      val output = verifyHeld()
-      assert(output.exists(_.contains("Orphan")), "the malformed stored address must be reported as an orphan")
-      assert(output.exists(_.contains("NonAdvancingSeek")), "the scan must report the cursor that failed to advance")
-      val leaked = output.exists(line => line.contains(privateText) || line.contains(secondLine))
-      assert(!leaked, s"stored address text escaped into the report: $output")
-      assertEquals(output.flatMap(_.linesIterator).size, output.size, s"a finding must not add another line: $output")
-      assert(output.forall(_.matches("search-verify-held [A-Z][A-Za-z]*.*")), s"every line is one typed finding: $output")
+      val (clean, output) = verifyHeld()
+      val rendered = MongoSelectedStore.render(HeldSearchVerify.Finding(
+        HeldSearchVerify.Address.Publication(untrusted, None, None), HeldSearchVerify.Result.Orphan))
+      val lines = output :+ rendered
+      val leaked = lines.exists(line => line.contains(privateText) || line.contains(secondLine))
+      assert(!leaked, s"stored address text escaped into the report: $lines")
+      assertEquals(lines.flatMap(_.linesIterator).size, lines.size, s"a finding must not add another line: $lines")
+      assert(lines.forall(_.matches("search-verify-held [A-Z][A-Za-z]*.*")), s"every line is one typed finding: $lines")
+      assert(!clean)
+      assert(output.exists(line => line.contains("Unproved(step=ManifestSeek") && line.contains("reason=Incomplete")), output.toString)
+      assert(good, findings.toString)
+      assert(findings.exists(_.contains(session.toString)))
       assertEquals(image(f), corrupt)
       store.write(unit => unit.in(heads).put(head))
 
