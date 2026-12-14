@@ -185,6 +185,11 @@ private[chronicle] object PostgresTransferRoot {
     target: Target): IO[PostgresTransferRoot] = ensure(bindings.placement == Placement.Files(selected)) *>
     IOLocal(Option.empty[Lender]).map(new PostgresTransferRoot(location,selected,db,bindings,target,_))
 
+  /** Holds the UNSTAMPED upload directory `selected` names, exclusively and without creating anything, while the
+    * caller's `checkCandidates` and then `decide` run; the lease ends when `decide` has ended. Not yet built. */
+  private[chronicle] def underLostRoot[A](location: Location, selected: RootBinding, checkCandidates: IO[Unit])(decide: IO[A]): IO[A] =
+    IO.raiseError(TransferFailure(Refusal.NotReady))
+
   private def reject(): Nothing = throw TransferFailure(Refusal.RootAuthority)
   private def requireAuthority(ok: Boolean): Unit = if (!ok) reject()
   private def denied[A]: IO[A] = IO.raiseError(TransferFailure(Refusal.RootAuthority))
