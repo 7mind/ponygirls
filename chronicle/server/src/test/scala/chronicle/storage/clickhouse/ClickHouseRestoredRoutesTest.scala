@@ -212,7 +212,7 @@ final class ClickHouseRestoredCostTest extends munit.FunSuite with ClauseSearchF
     private lazy val switch = new HeldRestoreSwitch(lane)
     def apply(ids: Seq[UUID]): Unit = {
       choice(w.storage, IndexingChoice.Disable)
-      w.units.write { (_, pieces, _) => ids.foreach(id => pieces.purgeManifest(id.toString, pieces.incarnation(id.toString))) }
+      ids.foreach(id => w.units.write((_, pieces, _) => pieces.purgeManifest(id.toString, pieces.incarnation(id.toString))))
       ids.foreach { id => val _ = switch.install(earlier.seal(id, lane)) }
       choice(w.storage, IndexingChoice.Enable)
     }

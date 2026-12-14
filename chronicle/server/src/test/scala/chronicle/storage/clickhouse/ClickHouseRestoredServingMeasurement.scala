@@ -64,7 +64,7 @@ object ClickHouseRestoredServingMeasurement {
       }
     }
     val ordinary = report("table ordinary", meter)(shown)(listed(d, q))
-    w.units.write { (_, pieces, _) => roots.foreach(id => pieces.purgeManifest(id.toString, pieces.incarnation(id.toString))) }
+    roots.foreach(id => w.units.write((_, pieces, _) => pieces.purgeManifest(id.toString, pieces.incarnation(id.toString))))
     choice(w.storage, IndexingChoice.Disable)
     val earlier = new ClickHouseHeldInstallFixture.Earlier(f, w)
     val lane = earlier.lane()
@@ -106,7 +106,7 @@ object ClickHouseRestoredServingMeasurement {
     }
     val ordinary = report("mcp ordinary", meter)(shown)(d.search.search(Owner, query, None))
     val ids = roots.map(_._1)
-    w.units.write { (_, pieces, _) => ids.foreach(id => pieces.purgeManifest(id.toString, pieces.incarnation(id.toString))) }
+    ids.foreach(id => w.units.write((_, pieces, _) => pieces.purgeManifest(id.toString, pieces.incarnation(id.toString))))
     choice(w.storage, IndexingChoice.Disable)
     val earlier = new ClickHouseHeldInstallFixture.Earlier(f, w)
     val lane = earlier.lane()
