@@ -81,9 +81,11 @@ test("a child's wait ends while the prompt cache of its latest provider request 
 });
 
 test("the governing session's wait ends while the prompt cache of its latest request is alive", async (t) => {
-  const requestStartedAt = Date.now();
+  let requestStartedAt: number | null = null;
   const { sup } = admitting(WINDOW_MS, () => requestStartedAt);
   t.after(() => sup.shutdown());
+  // Supervisor setup can outlast the short test window; the request starts only once the session exists.
+  requestStartedAt = Date.now();
   const result = await sup.wait("governor", sup.runStore.durableSeq(), ASKED_MS, null, "activity");
   const waited = Date.now() - requestStartedAt;
   assert.equal(result.reason, "timeout");
