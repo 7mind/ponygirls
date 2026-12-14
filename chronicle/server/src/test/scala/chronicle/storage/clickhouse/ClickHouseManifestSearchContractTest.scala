@@ -257,7 +257,9 @@ final class ClickHouseManifestSearchScopeTest extends ClickHouseManifestSearchCa
 final class ClickHouseManifestSearchTagsTest extends ClickHouseManifestSearchCases(Parts.tags)
 final class ClickHouseManifestSearchPagingTest extends ClickHouseManifestSearchCases(Parts.paging)
 final class ClickHouseManifestSearchCombinedTest extends ClickHouseManifestSearchCases(Parts.combined) {
-  // PROVISIONAL (ruling D, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 45.minutes
+  // One case: 999 real ingests and a published session, then both doors at the bound of 1,000 names. It completed in
+  // 587.3 s at a host load of 38 to 45 on 14 December 2026. Three times that, rounded up to 15 s (Q626). Set by the
+  // coordinator.
+  override val munitTimeout = 1770.seconds
 }
 final class ClickHouseManifestSearchContractTest extends ClickHouseManifestSearchCases(Parts.remainder)
