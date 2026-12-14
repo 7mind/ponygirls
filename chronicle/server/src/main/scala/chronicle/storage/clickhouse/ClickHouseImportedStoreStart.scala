@@ -152,7 +152,7 @@ private[chronicle] object ClickHouseImportedStoreStart {
     *
     * @param resolution `EmbeddingResolution.declared(config, Some(probed.adoption))`, made by the caller
     * @param bounds the bounds the import's run was made under (the transfer command's; production's by default) */
-  def start(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds = Bounds.Production): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
+  def start(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
     for {
       seen <- Resource.eval(observe(settings, config, resolution, probed, bounds))
       engine <- ClickHouseEngine.resource(settings)
