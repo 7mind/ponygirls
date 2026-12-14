@@ -222,4 +222,44 @@ final class MongoScheduledUpkeepTest extends munit.FunSuite {
     assertEquals(upkeep.last.map(_.state), Some(MongoCollectionControl.State.Idle))
     assertEquals(f.search.collectionBacklogs, Map(Pieces -> ponygirls.retrieval.CollectionBacklog(0L, None, None), Heads -> ponygirls.retrieval.CollectionBacklog(0L, None, None)))
   }}
+
+  test("a refused sweep is told typed beside a collection that still ran, and the failure the schedule reports is still the sweep's own") { MongoFixture { database =>
+    val refusal = RetrievalError("conflict", "native stage abandonment refused")
+    val warnings = new ConcurrentLinkedQueue[Throwable]
+    val logger = logstage.IzLogger(Log.Level.Warn, List(new LogSink {
+      def flush(entry: Log.Entry): Unit = entry.message.args.foreach { arg => arg.value match {
+        case error: Throwable => warnings.add(error); ()
+        case _ => ()
+      }}
+    }))
+    val f = new Joined(database, logger, (ns, op) => if (ns == Pieces.label && op == "abandonStage") throw refusal)
+    val ended = f.endedStage(f.start())
+    val removed = f.start()
+    f.publish(removed)
+    f.purge(removed.sessionId)
+    val before = f.cursors
+    val upkeep = f.archive.upkeep.get
+    (for {
+      sleeps <- Queue.unbounded[IO, Tick]
+      _ <- EpochMaintenance.resource(f.archive.maintenance, logger, interval, waitForTick(sleeps)).use { _ =>
+        for {
+          first <- sleeps.take
+          _ <- first.elapsed.complete(())
+          _ <- sleeps.take // The next sleep acknowledges the whole preceding pass.
+        } yield ()
+      }
+    } yield ()).unsafeRunSync()
+    val after = f.cursors
+    assert(warnings.iterator().asScala.exists(_ eq refusal))
+    assertEquals(f.latest(ended.key), Some(ended)) // the refused abandonment retired nothing
+    upkeep.last match {
+      case Some(MongoCollectionControl.Outcome.Ran(Some(sweep), MongoCollectionControl.Collection.Turn(_, pieces, heads))) =>
+        assertEquals((sweep.unit, sweep.cause), ("sweep", MongoCollectionControl.Cause.Fault))
+        assertEquals((pieces.advanced.toLong, heads.advanced.toLong), (after._1 - before._1, after._2 - before._2))
+        assert(pieces.advanced > 0 && heads.advanced > 0)
+        assertEquals((pieces.failure, heads.failure), (None, None))
+      case other => fail(s"the scheduled turn did not account for its refused sweep: $other")
+    }
+    assertEquals(upkeep.last.map(_.state), Some(MongoCollectionControl.State.Failed))
+  }}
 }

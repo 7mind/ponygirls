@@ -337,6 +337,7 @@ final class MongoCollectionControlTest extends munit.FunSuite {
       assertEquals(h1.queued, Right(Control.Queued.of(middle.backlogs(Heads))))
       assert(middle.backlogs.values.forall(b => b.items > 0L && b.oldestPurge.nonEmpty))
       assertEquals(p1.queued.toOption.flatMap(_.oldestPurgeAge(at1)), middle.backlogs(Pieces).oldestPurge.map(Duration.between(_, now)))
+      assertEquals(Control.conclude(first, _ => ()).unsafeRunSync(), false) // work is left: the strict action does not say it collected
 
       // The pass that collects the rest: idle at its final probe, and the obsolete payload is gone from the rows.
       val second = once(site, provider)
@@ -439,6 +440,58 @@ final class MongoCollectionControlTest extends munit.FunSuite {
       assertEquals(last.map(_.state), Some(Control.State.Failed))
       assertEquals(last.flatMap(_.decisive), Some(privilege))
     }}
+  }
+
+  test("a writer conflict at a unit is busy, not a failure: the other queue still ran, and the strict action answers false") {
+    timed("busy") { MongoFixture { f =>
+      val site = new Site(f)
+      val planted = plant(site)
+      val provider = new Provider(site)
+      val seam = new AroundStep
+      val start = image(site, Some(planted))
+      seam.beforeCommit = (name, unit) => if (name == piecesStep && unit.wrote)
+        throw ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.ConflictWithWriter, None)
+      val busy = once(site, provider, open = Some(site.seamed(seam)))
+      val (_, p, h) = turn(busy)
+      val after = image(site, Some(planted))
+      assertEquals(busy.outcome.state, Control.State.Busy)
+      assertEquals((p.end, p.advanced, p.failure), (Control.End.Busy, 0, None))
+      assertEquals(h.end, Control.End.Idle)
+      assert(h.advanced > 0)
+      assertEquals(after.cursors, (start.cursors._1, start.cursors._2 + h.advanced))
+      assertEquals(after.backlogs(Pieces), start.backlogs(Pieces))
+      assertEquals(p.queued, Right(Control.Queued.of(after.backlogs(Pieces))))
+      assertEquals(Control.conclude(busy, _ => ()).unsafeRunSync(), false)
+    }}
+  }
+
+  test("the state of a pass is told from what its queues and failures say; an outcome that was not settled is unknown, and a failure outranks it") {
+    val at = Instant.parse("2026-12-14T00:00:00Z")
+    val empty: Either[Control.Diagnostic, Control.Queued] = Right(Control.Queued(0L, None, None))
+    val pending: Either[Control.Diagnostic, Control.Queued] = Right(Control.Queued(3L, Some(at), None))
+    val denied = Control.Diagnostic("unit", Control.Cause.MissingPrivilege, None, None, Some(13))
+    val fault = Control.Diagnostic("unit", Control.Cause.Fault, None, None, None)
+    val lost = Control.Diagnostic("unit", Control.Cause.OutcomeUnknown, None, None, None)
+    def lane(namespace: Namespace, end: Control.End, queued: Either[Control.Diagnostic, Control.Queued] = empty, failure: Option[Control.Diagnostic] = None) =
+      Control.Lane(namespace, 1, 0, 0, end, failure, queued)
+    def ran(pieces: Control.Lane, heads: Control.Lane = lane(Heads, Control.End.Idle), sweep: Option[Control.Diagnostic] = None) =
+      Control.Outcome.Ran(sweep, Control.Collection.Turn(at, pieces, heads))
+    val idlePieces = lane(Pieces, Control.End.Idle)
+    val states = List(
+      ran(idlePieces).state -> Control.State.Idle,
+      ran(lane(Pieces, Control.End.Behind)).state -> Control.State.Behind,
+      ran(lane(Pieces, Control.End.Idle, pending)).state -> Control.State.Behind, // work that arrived after the final probe is still work
+      ran(lane(Pieces, Control.End.Busy)).state -> Control.State.Busy,
+      Control.Outcome.Ran(None, Control.Collection.Skipped).state -> Control.State.Busy,
+      Control.Outcome.Overlapped.state -> Control.State.Busy,
+      ran(lane(Pieces, Control.End.Idle, Left(fault))).state -> Control.State.Failed, // no count at all: not a zero count
+      ran(lane(Pieces, Control.End.Failed, failure = Some(lost))).state -> Control.State.Unknown,
+      ran(lane(Pieces, Control.End.Failed, failure = Some(denied))).state -> Control.State.Failed,
+      ran(lane(Pieces, Control.End.Failed, failure = Some(fault))).state -> Control.State.Failed,
+      ran(idlePieces, sweep = Some(fault)).state -> Control.State.Failed,
+      ran(lane(Pieces, Control.End.Failed, failure = Some(lost)), lane(Heads, Control.End.Failed, failure = Some(denied))).state -> Control.State.Failed)
+    for ((told, expected) <- states) assertEquals(told, expected)
+    assertEquals(ran(lane(Pieces, Control.End.Failed, failure = Some(lost)), lane(Heads, Control.End.Failed, failure = Some(denied))).decisive, Some(denied))
   }
 
   test("a refusal that the server itself makes at a statement is a fault with its own number, not a missing privilege, and commits nothing") {
