@@ -29,6 +29,10 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     def handle(engine: ClickHouseEngine, seam: UnitSeam): ClickHouseStorage = f.storage(engine, config, f.limits, seam)
     def units(storage: ClickHouseStorage): ClickHouseSearchUnits = new ClickHouseSearchUnits(storage, catalog.preferred)
     def proof(on: ClickHouseStorage): ClickHouseHeldPiecesProof = new ClickHouseHeldPiecesProof(on, units(on), catalog.preferred)
+    /** A proof whose checkpoint unit runs on `writing` and whose reads, the observation that settles an uncertain
+      * checkpoint among them, run on `reading`. */
+    def proof(writing: ClickHouseStorage, reading: ClickHouseStorage): ClickHouseHeldPiecesProof =
+      new ClickHouseHeldPiecesProof(writing, units(reading), catalog.preferred)
     def reopen(): ClickHouseHeldPiecesProof = proof(handle(f.engine(), UnitSeam.none))
     def row(id: UUID): Option[ponygirls.clickhouse.Row] = w.storage.reading(_.get(HeldPieces.name, HeldPieces.key(id)))
   }
@@ -246,17 +250,20 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     val (key, _) = w.root(1)
     val earlier = new Earlier(f, w)
     val (engine, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
-    val client = earlier.proof(earlier.handle(engine, UnitSeam.none))
+    // Only the checkpoint unit, whose reply is lost, runs on the two-second engine; the observation that confirms it
+    // runs under the store's ordinary limits, over a proxy that can hold one of its reads.
+    val (ordinary, observing) = f.proxied()
+    val client = earlier.proof(earlier.handle(engine, UnitSeam.none), earlier.handle(ordinary, UnitSeam.none))
     val parked = new CountDownLatch(1); val release = new CountDownLatch(1); val landed = new CountDownLatch(1)
     // The confirming read follows the lost reply: its first data read is held once the block has landed.
     val slow = new java.util.concurrent.atomic.AtomicReference[() => Boolean](() => !delayed)
-    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) slow.set(slowRead(proxy)); landed.countDown() }))
+    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) slow.set(slowRead(observing)); landed.countDown() }))
     proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     val (_, result) = UploadHooks.started("held-checkpoint-landed")(client.open(key.session))
     try {
-      Engines.await(landed); Engines.await(parked)
+      ClickHouseFixture.arriving(landed, result, munitTimeout); ClickHouseFixture.arriving(parked, result, munitTimeout)
       val at = slots(f)
-      val answer = result.get(60, TimeUnit.SECONDS)
+      val answer = ClickHouseFixture.ended(result, munitTimeout)
       assertEquals(answer, earlier.reopen().open(key.session))
       assertEquals(slots(f), at)
       assert(slow.get()(), "the confirming read was held longer than the short unit lasts")
