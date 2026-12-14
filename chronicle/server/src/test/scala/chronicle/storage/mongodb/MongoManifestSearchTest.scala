@@ -6,7 +6,7 @@ import java.util.UUID
 import ponygirls.mongodb.{Doc, Stored}
 import scala.concurrent.duration.FiniteDuration
 
-final class MongoManifestSearchTest extends SearchIndexContract(MongoManifestSearchFixture) {
+final class MongoManifestSearchTest extends SearchIndexContract(MongoJoinedCapabilityAdapter.ManifestReader) {
   test("a substituted chunk at the right slot and pin refuses before payload fetch") { MongoFixture { fixture =>
     import PiecesPreparationContract.{Owner, claim, request, rows}
     val config = Fixtures.config()

@@ -34,4 +34,6 @@ final class MongoOwnerProfilesTest extends OwnerProfileContract(MongoAdapter) {
 }
 final class MongoOwnerOperationBoundTest extends OwnerOperationBoundContract(MongoAdapter)
 final class MongoRebuildRetirementTest extends RebuildRetirementContract(MongoAdapter)
-final class MongoIndexingReadPolicyTest extends IndexingReadPolicyContract(MongoAdapter)
+// The case of the Archive needs the joined adapter's door; the ordinary store keeps its own run of the contract.
+final class MongoIndexingReadPolicyTest extends IndexingReadPolicyContract(ManifestArchiveMongoDoorAdapter)
+final class MongoBareIndexingReadPolicyTest extends IndexingReadPolicyContract(MongoAdapter)
