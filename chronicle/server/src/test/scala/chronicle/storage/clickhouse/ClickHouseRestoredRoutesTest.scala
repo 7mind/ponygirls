@@ -5,7 +5,7 @@ import chronicle.*
 import chronicle.api.*
 import java.util.UUID
 import ponygirls.retrieval.{RetrievalUnit, ValueCorpus}
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration.*
 
 final class ClickHouseRestoredRoutesTest extends munit.FunSuite with ClauseSearchFixtures {
   override val munitTimeout: Duration = ClickHouseAdapter.LegBound
@@ -146,6 +146,51 @@ final class ClickHouseRestoredRoutesTest extends munit.FunSuite with ClauseSearc
       assertEquals(coded(bind()), Left("projection"))
       assertEquals(d.search.search(Owner, lex.copy(limit = 2), None).hits.find(_.session.id == t.id).map(_.session.view),
         Some(w.storage.session(Owner, t.id).view))
+    }}
+  }
+}
+
+final class ClickHouseRestoredPageTest extends munit.FunSuite {
+  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time
+  override val munitTimeout = 20.minutes
+  import ClickHousePiecesFillFixtures.Owner
+  import ClickHouseRestoredRoutesFixture.*
+
+  test("ten restored native locators fit the same MCP page as ten ordinary installations") {
+    timed("full ordinary and restored MCP page") { ClickHouseFixture { f =>
+      val w = ClickHouseHeldInstallFixture.world(f)
+      val meter = new Meter(f.db.wire())
+      val d = new Deployment(f.storage(f.over(_ => meter), w.config), w.catalog.preferred)
+      w.units.write((_, pieces, _) => pieces.setAdmissionEnabled(Owner, true))
+      val query = SearchQuery(marker, SearchMode.Lexical, filter, 10, 0)
+      val roots = timed("ten ordinary roots and fills") {
+        Vector.fill(query.limit) {
+          val (key, _) = w.root(1)
+          assertEquals(w.fill(key), PiecesFill.Outcome.Installed)
+          key.session
+        }
+      }
+      val ordinary = meter.measure("ordinary ten-hit page")(d.search.search(Owner, query, None))
+      assertEquals(ordinary.total, roots.size)
+      assertEquals(ordinary.hits.map(_.session.id).toSet, roots.toSet)
+      w.units.write { (_, pieces, _) =>
+        roots.foreach { id =>
+          val key = id.toString
+          pieces.purgeManifest(key, pieces.incarnation(key))
+        }
+      }
+      ClickHousePiecesFillFixtures.choice(w.storage, ponygirls.auth.IndexingChoice.Disable)
+      val earlier = new ClickHouseHeldInstallFixture.Earlier(f, w)
+      val lane = earlier.lane()
+      val switch = new HeldRestoreSwitch(lane)
+      timed("ten held seals and installs") {
+        roots.foreach { id =>
+          val _ = switch.install(earlier.seal(id, lane))
+        }
+      }
+      ClickHousePiecesFillFixtures.choice(w.storage, ponygirls.auth.IndexingChoice.Enable)
+      val restored = meter.measure("restored ten-hit page")(coded(d.search.search(Owner, query, None)))
+      assertEquals(restored, Right(ordinary))
     }}
   }
 }
