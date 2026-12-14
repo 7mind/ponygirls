@@ -10,6 +10,9 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.HexFormat
 import DiskByteFixture.TransferStep
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import PostgresTransferRoot.RootInventory
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 private[transfer] object RootDiskFixture {
@@ -633,6 +636,224 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       val h = run(handoff(root,b,t,r)); t.complete(h); t.write()
       f.db.transaction(c => Sql.exec(c,s"UPDATE ${quote(f.outside)}.successor SET complete_token=encode(uuid_send(gen_random_uuid()),'hex')"))
       authority(PostgresTransferRoot.successor(root.location,b,t.local).use(_ => IO.blocking(t.write())))
+    }
+  }
+
+  // ---- the inventory facet lent beside the point reads -------------------------------------------------------------
+  // A frozen source with an empty directory is admitted without an audit; the objects are planted afterwards through the
+  // root's own writer (final objects) and as fixture files (temporaries, an empty shard), then listed independently.
+  private val ownerDir = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+  private val ownerFile = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+  private final class Lab(val roots: PostgresTransferRoot, val asked: FreezeRequest, val standing: AtomicReference[TargetStanding],
+    val shard: Shard, val finals: Map[ObjectId,Array[Byte]], val temps: Vector[ObjectId], val far: Shard,
+    val farFinal: Option[ObjectId], val empty: Shard)
+  private def planted(plant: Boolean = true)(body: (PostgresTransferFenceFixture.Fixture,DiskByteFixture.Root,RootBinding,PostgresTransferFence,Lab) => Unit): Unit =
+    installed { (f,root,b,fence) =>
+      val asked = request(Manifest.Placement.Files(b))
+      run(inspecting(f,root,b,asked)(fence.freeze(asked)))
+      val (shard,far,empty) = (Shard(19),Shard(200),Shard(77))
+      val objects = root.path.resolve(FileLayout.Objects)
+      def put(disk: DiskImmutableBytes,at: Shard,raw: Array[Byte]): ObjectId = {
+        val token = WriterToken(OwnerIdentity(uuid(),OwnerScope.Writer,uuid()),WriterGeneration(uuid()),at)
+        disk.withStaging(token)(disk.put(token,BoundedBlocks(raw.length.toLong,None,Iterator(raw)))).id
+      }
+      val (finals,farFinal): (Map[ObjectId,Array[Byte]],Option[ObjectId]) = if (!plant) (Map.empty,None) else Using.resource(root.openExclusive(b)) { disk =>
+        (1 to 5).map { i => val raw = Array.fill[Byte](2 + i)(i.toByte); put(disk,shard,raw) -> raw }.toMap -> Some(put(disk,far,Array[Byte](9)))
+      }
+      val temps = if (!plant) Vector.empty else Vector(1L,2L).map { n =>
+        val id = ObjectId(0x1300000000000000L | n,n)
+        Files.write(Files.createFile(objects.resolve(shard.hex).resolve(FileLayout.temporaryName(id)),ownerFile),Array[Byte](n.toByte))
+        id
+      }
+      if (plant) Files.createDirectory(objects.resolve(empty.hex),ownerDir)
+      val head = NativeHead(asked.successor,0,Vector(0.toByte))
+      val standing = new AtomicReference[TargetStanding](TargetStanding.Empty(RuntimeInventory(head,head,Vector(RuntimeObject.RequiredHead("fixture",1)))))
+      body(f,root,b,fence,new Lab(run(port(root.location,b,f.db,IO(standing.get))),asked,standing,shard,finals,temps,far,farFinal,empty))
+    }
+
+  private def refused(work: => Any): Unit = assertEquals(intercept[TransferFailure](work).code,Refusal.RootAuthority)
+  private def onDisk(root: DiskByteFixture.Root,at: Shard): Set[String] =
+    Using.resource(Files.list(root.path.resolve(FileLayout.Objects).resolve(at.hex)))(_.iterator().asScala.map(_.getFileName.toString).toSet)
+  private def named(c: Candidate): String = c match {
+    case Candidate.Final(id) => FileLayout.finalName(id)
+    case Candidate.Temporary(id) => FileLayout.temporaryName(id)
+  }
+  private def walk(inv: RootInventory,at: Shard,limit: Int): Vector[Vector[Candidate]] = {
+    val pages = Vector.newBuilder[Vector[Candidate]]
+    var after = Option.empty[Cursor]; var more = true
+    while (more) { val p = inv.page(at,after,limit); pages += p.entries; after = p.next; more = p.next.nonEmpty }
+    pages.result()
+  }
+
+  test("the point-only borrow still reads, refuses enumeration, staging and erasure, and keeps the one root lock") {
+    planted() { (f,root,b,_,lab) =>
+      val (id,raw) = lab.finals.head
+      val token = WriterToken(OwnerIdentity(uuid(),OwnerScope.Writer,uuid()),WriterGeneration(uuid()),lab.shard)
+      run(lab.roots.exclusively(lab.asked)(_ => lab.roots.borrowing { held => IO.blocking {
+        val bytes = held.root.bytes
+        assertEquals(bytes.read(id,0,raw.length).toVector,raw.toVector)
+        refused(bytes.candidates(lab.shard,None,3))
+        refused(bytes.withStaging(token)(()))
+        refused(bytes.tryReclaim(lab.shard)(()))
+        refused(bytes.put(token,BoundedBlocks(1,None,Iterator(Array[Byte](1)))))
+        refused(bytes.erase(id))
+        intercept[ByteFailure.Busy](root.open(b))
+      }}))
+      Using.resource(root.open(b))(_ => ())
+      assertEquals(onDisk(root,lab.shard).size,lab.finals.size + lab.temps.size)
+    }
+  }
+
+  test("the inventory facet lends shards and pages of the held directory across a page boundary, beside the point reads") {
+    planted() { (f,root,b,_,lab) =>
+      val calls = Vector.newBuilder[Long]
+      def timed[A](work: => A): A = { val t = System.nanoTime; try work finally calls += System.nanoTime - t }
+      val started = System.nanoTime
+      val (shardsSeen,pages,again,farPages,checkNanos,rejected,resumed) = run(lab.roots.exclusively(lab.asked) { _ =>
+        lab.roots.borrowingInventory { (held,inv) => held.requireUnchanged.timed.flatMap { (check,_) => IO.blocking {
+          val shards = timed(inv.shards())
+          val first = walk(inv,lab.shard,3)
+          val second = walk(inv,lab.shard,3)
+          val far = walk(inv,lab.far,3)
+          // a rejected limit is a typed refusal and no partial page: the continuation still serves its own page
+          val head = inv.page(lab.shard,None,3)
+          Vector(0,-1,ImmutableBytes.MaxPageSize + 1).foreach(n => intercept[ByteFailure.Invalid](inv.page(lab.shard,head.next,n)))
+          val rest = inv.page(lab.shard,head.next,3)
+          // point read of the independently identified final object through the same borrow
+          val (id,raw) = lab.finals.head
+          assertEquals(held.root.bytes.read(id,0,raw.length).toVector,raw.toVector)
+          // the facet holds the one root lock: no second acquisition, shared or exclusive, in this process
+          intercept[ByteFailure.Busy](root.open(b)); intercept[ByteFailure.Busy](root.openExclusive(b))
+          (shards,first,second,far,check.toNanos,head.entries.size,rest)
+        }}}})
+      val elapsed = System.nanoTime - started
+      assertEquals(shardsSeen.map(_.hex).toSet,Set(lab.shard,lab.far,lab.empty).map(_.hex))
+      assertEquals(pages.map(_.size),Vector(3,3,1))
+      assertEquals(pages.flatten.map(named).toSet,onDisk(root,lab.shard))
+      assertEquals(pages.flatten.collect { case Candidate.Final(id) => id }.toSet,lab.finals.keySet)
+      assertEquals(pages.flatten.collect { case Candidate.Temporary(id) => id }.toSet,lab.temps.toSet)
+      assertEquals(again.flatten.map(named).sorted,pages.flatten.map(named).sorted)
+      assertEquals(farPages.flatten.map(named),Vector(FileLayout.finalName(lab.farFinal.get)))
+      assertEquals(rejected,3); assertEquals(resumed.entries.size,3)
+      Using.resource(root.open(b))(_ => ())
+      val longest = calls.result().maxOption.getOrElse(0L)
+      println(s"m11c inventory measurement: shards=${shardsSeen.size} pagesOfShard=${pages.size} objectsListed=${pages.flatten.size} " +
+        s"peakPage=${pages.map(_.size).max} longestFacetCallMs=${longest / 1000000.0} standingCheckMs=${checkNanos / 1000000.0} wholeBorrowMs=${elapsed / 1000000.0}")
+    }
+  }
+
+  test("an escaped inventory facet refuses a shard listing, a page and an end-of-shard page, during its outer lease and after it") {
+    planted() { (f,root,b,_,lab) =>
+      val (id,_) = lab.finals.head
+      val kept = run(lab.roots.exclusively(lab.asked) { _ =>
+        for {
+          a <- lab.roots.borrowingInventory { (held,inv) => IO.blocking {
+            val first = inv.page(lab.shard,None,3)
+            assertEquals(inv.page(lab.empty,None,3),CandidatePage(Vector.empty,None))
+            (held,inv,first.next.get)
+          }}
+          // the borrow ended but the invocation's lease lives
+          _ <- IO {
+            refused(a._2.shards()); refused(a._2.page(lab.shard,Some(a._3),3)); refused(a._2.page(lab.shard,None,3))
+            refused(a._2.page(lab.empty,None,3)); refused(a._1.root.bytes.read(id,0,1))
+          }
+          _ <- IO(authority(a._1.requireUnchanged))
+          // another borrow of the same invocation cannot continue a cursor the first facet issued
+          _ <- lab.roots.borrowingInventory((_,inv) => IO(intercept[ByteFailure.Invalid](inv.page(lab.shard,Some(a._3),3))))
+        } yield a
+      })
+      refused(kept._2.shards()); refused(kept._2.page(lab.shard,Some(kept._3),3)); refused(kept._2.page(lab.empty,None,3))
+      refused(kept._1.root.bytes.read(id,0,1))
+    }
+  }
+
+  test("an empty inventory also needs live authority") {
+    planted(plant = false) { (f,root,b,_,lab) =>
+      val kept = run(lab.roots.exclusively(lab.asked) { _ =>
+        for {
+          a <- lab.roots.borrowingInventory((_,inv) => IO.blocking { assertEquals(inv.shards(),Vector.empty[Shard]); inv })
+          _ <- IO(refused(a.shards()))
+        } yield a
+      })
+      refused(kept.shards())
+    }
+  }
+
+  test("a cancelled inventory borrower cannot page again, and a pending one never runs through a later holder") {
+    planted() { (f,root,b,_,lab) =>
+      val kept = new AtomicReference[(RootInventory,Cursor)]()
+      val touched = new AtomicBoolean(false)
+      val gate = run(cats.effect.Deferred[IO,Unit])
+      val pending = run(lab.roots.exclusively(lab.asked) { _ =>
+        for {
+          started <- cats.effect.Deferred[IO,Unit]; exit <- cats.effect.Deferred[IO,Unit]
+          between <- lab.roots.borrowingInventory { (_,inv) =>
+            IO.blocking(inv.page(lab.shard,None,3)).flatMap(p => IO(kept.set(inv -> p.next.get)) *> started.complete(()) *> IO.never[Unit])
+              .guarantee(exit.complete(()).void) }.attempt.start
+          _ <- started.get *> between.cancel *> exit.get
+          outcome <- between.join
+          _ <- IO(assert(outcome.isCanceled))
+          _ <- IO(refused(kept.get._1.page(lab.shard,Some(kept.get._2),3)))
+          ready <- cats.effect.Deferred[IO,Unit]
+          later <- lab.roots.borrowingInventory { (_,inv) =>
+            ready.complete(()) *> gate.get *> IO.blocking { touched.set(true); inv.page(lab.shard,None,3) } }.attempt.start
+          _ <- ready.get
+        } yield later
+      })
+      run(gate.complete(()))
+      assertEquals(run(pending.joinWithNever).left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.RootAuthority))
+      assert(!touched.get())
+      run(lab.roots.exclusively(lab.asked)(_ => lab.roots.borrowingInventory { (_,inv) => IO.blocking {
+        refused(kept.get._1.page(lab.shard,Some(kept.get._2),3))
+        intercept[ByteFailure.Invalid](inv.page(lab.shard,Some(kept.get._2),3))
+        assertEquals(walk(inv,lab.shard,3).flatten.map(named).toSet,onDisk(root,lab.shard))
+      }}))
+    }
+  }
+
+  test("a shard directory replaced between pages is no complete inventory and retires nothing") {
+    planted() { (f,root,b,fence,lab) =>
+      val dir = root.path.resolve(FileLayout.Objects).resolve(lab.shard.hex)
+      val out = run(lab.roots.exclusively(lab.asked)(_ => lab.roots.borrowingInventory { (_,inv) => IO.blocking {
+        val first = inv.page(lab.shard,None,3)
+        assert(first.next.nonEmpty)
+        Files.move(dir,root.base.resolve("aside-shard")); Files.createDirectory(dir,ownerDir)
+        inv.page(lab.shard,first.next,3)
+      }}.attempt))
+      assertEquals(out.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.RootAuthority))
+      assert(run(fence.rootStanding)._1.isInstanceOf[SourceStanding.Frozen])
+    }
+  }
+
+  test("a replaced objects directory or a foreign stamp refuses even the end-of-shard page of an empty shard") {
+    planted() { (f,root,b,_,lab) =>
+      val objects = root.path.resolve(FileLayout.Objects)
+      def attempt(change: => Unit): Option[Refusal] = {
+        val out = run(lab.roots.exclusively(lab.asked)(_ => lab.roots.borrowingInventory { (_,inv) => IO.blocking {
+          assertEquals(inv.page(lab.empty,None,3),CandidatePage(Vector.empty,None))
+          change
+          (inv.shards(),inv.page(lab.empty,None,3))
+        }}.attempt))
+        out.left.toOption.collect { case e: TransferFailure => e.code }
+      }
+      assertEquals(attempt { Files.createLink(root.path.resolve(".handoff-v1-" + "0" * 64),root.path.resolve(FileLayout.Marker)); () },Some(Refusal.RootAuthority))
+      Files.delete(root.path.resolve(".handoff-v1-" + "0" * 64))
+      assertEquals(attempt {
+        Files.move(objects,root.base.resolve("aside-objects")); Files.createDirectory(objects,ownerDir)
+        Files.createDirectory(objects.resolve(lab.empty.hex),ownerDir); ()
+      },Some(Refusal.RootAuthority))
+    }
+  }
+
+  test("a role change during the walk fails the whole inventory borrow even after a complete walk") {
+    planted() { (f,root,b,_,lab) =>
+      val elsewhere = NativeHead(TargetId(uuid(),"elsewhere",Backend.MongoDB),0,Vector(0.toByte))
+      val out = run(lab.roots.exclusively(lab.asked)(_ => lab.roots.borrowingInventory { (_,inv) => IO.blocking {
+        val seen = walk(inv,lab.shard,3).flatten.size
+        lab.standing.set(TargetStanding.Empty(RuntimeInventory(elsewhere,elsewhere,Vector(RuntimeObject.RequiredHead("fixture",1)))))
+        seen
+      }}.attempt))
+      assertEquals(out.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.RootAuthority))
     }
   }
 }
