@@ -2,7 +2,8 @@ package chronicle.storage.mongodb
 
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
-import chronicle.{DeclaredUser, IndexProfileCatalog}
+import chronicle.{DeclaredUser, IndexProfileCatalog, PostgresTransferPreparation, TransferCommandBindings}
+import chronicle.storage.files.{ByteFailure, CandidatePage, Cursor as DiskCursor, ObjectId, RootBinding, Shard}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.ImportClosure
@@ -10,15 +11,19 @@ import io.circe.Json
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import org.bson.BsonDocument
 import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Doc, MeasuredResult, MeasuredWrite, MongoEndpoint, MongoFailure, MongoLimits, MongoStore, Query, ReadUnit, Stored, WriteUnit}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.collection.mutable
+import MongoTransferArchiveExtents.{RevisionCut, RootBorrow as ReadBorrow}
+import MongoTransferExtentImport.{ImportLimits, Inventory}
 
 /** Import-only capability: it prepares the runtime, never Chronicle's ordinary bootstrap. The source's witnesses
   * are the runner's authority. The database, reservation, catalogues and progress are verified here, independently. */
-private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEndpoint, config: MongoTransfer.Deployment, runBounds: Bounds, seam: MongoTransfer.Seam, extra: Vector[MongoTransferKindSeam])
+private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEndpoint, config: MongoTransfer.Deployment, runBounds: Bounds, seam: MongoTransfer.Seam, extra: Vector[MongoTransferKindSeam],
+    files: Option[MongoTransfer.Join])
     extends StoreImport {
   import MongoTransfer.*
   import MongoTransferJournal.*
@@ -31,7 +36,16 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private val firstCopy = families.flatMap(_.firstCopy)
   require(families.map(_.family).distinct == families.map(_.family))
   require(byKind.size == families.map(_.kinds.size).sum && families.forall(f => f.kinds.forall(k => ImportClosure.family(k).contains(f.family))))
-  private def supported(k: Kind) = (byKind.contains(k) && k != Kind.FileExtent) || k == Kind.ValueBlock
+  // The extents of a directory-placed archive are native to the ONE placement-specific Archive family of a Files control, never to a Store one.
+  require(byKind.contains(Kind.FileExtent) == files.nonEmpty)
+  private val filesArchive: Option[MongoTransferArchiveImport] = if (files.isEmpty) None else Some(families.collect { case a: MongoTransferArchiveImport => a } match {
+    case Vector(only) => only
+    case _ => throw new IllegalArgumentException("a Files control holds exactly one Archive family")
+  })
+  private def supported(k: Kind) = byKind.contains(k) || k == Kind.ValueBlock
+  /** The directory is lent for the duration of `work` only, by the command's loan, and only to a Files control; the standing of both
+    * sides is read at its entry and again at its exit (the lender's own), and the Archive family reads through it only meanwhile. */
+  private def inLoan[A](work: IO[A]): IO[A] = files.fold(work)(_.within(work))
   private def owner(k: Kind): MongoTransferKindSeam = byKind.getOrElse(k, unsupported(k))
   private val inventory = new MongoTransferInventory(store, endpoint, families.flatMap(_.collections).distinct)
   // Admission itself is not a durable write. A crash before reserve can redo preflight; after it, the certificate
@@ -62,7 +76,13 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }
     check(state.reservation == r, Refusal.WrongReservation)
     checkRun(state)
+    bindingOf(unit, state)
     state
+  }
+  /** A Files target holds the binding row of ITS root from the first copy on (before it, none), whatever the archive holds. */
+  private def bindingOf(unit: ReadUnit, state: State): Unit = files.foreach { join =>
+    if (state.mode != Mode.Disabled)
+      check(MongoFilePlacement.binding(unit) == Option.when(!(state.mode == Mode.Reserved && state.progress == Progress.Initial))(join.pin), Refusal.RootAuthority)
   }
   private def observedHead(unit: ReadUnit, state: State): NativeHead = state.head.copy(generation = unit.head)
   private def boundHead(unit: ReadUnit, state: State): Unit = check(observedHead(unit, state) == state.head, Refusal.TargetChanged)
@@ -113,11 +133,19 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }
   }
 
-  // A file placement is admitted only where the caller has proved the exact hand-off of the Verified standing it completes.
-  private def checkDeployment(header: Header): Unit = checkDeployment(header, files = false)
-  private def checkDeployment(header: Header, files: Boolean): Unit = {
+  /** A control admits the placement it was made for: a Store one only a Store archive, a Files one only a Files archive over ITS
+    * independently selected root (a wrong or missing selection refuses even when the archive holds no file). The completion
+    * of a Verified standing is the one other place: it needs no directory and carries its exact hand-off (`complete`). */
+  private def checkPlacement(header: Header, terminal: Boolean): Unit = header.placement match {
+    case Placement.Store => check(files.isEmpty, Refusal.Placement)
+    case Placement.Files(binding) => files match {
+      case Some(join) => check(join.pin == binding, Refusal.RootAuthority)
+      case None => check(terminal, Refusal.Placement)
+    }
+  }
+  private def checkDeployment(header: Header, terminal: Boolean): Unit = {
     check(config.sourceLayouts(header.sourceLayout), Refusal.SourceLayout)
-    check(header.placement == Placement.Store || files, Refusal.Placement)
+    checkPlacement(header, terminal)
     check(header.accountKeyIdentity == config.accounts, Refusal.AccountKey)
     check(header.deployment == config.declaration && header.adoption == config.adoption && header.policy == config.policy, Refusal.Deployment)
   }
@@ -130,9 +158,9 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }))))
   private lazy val accountIdentity = Digest.hash(canonicalJson(config.accountKeyId.fold(Json.Null)(Json.fromString)))
   private def checkRun(state: State): Unit = check(state.admitted.bounds == runBounds, Refusal.Deployment)
-  private def checkDeployment(state: State, files: Boolean = false): Unit = {
+  private def checkDeployment(state: State, terminal: Boolean): Unit = {
     checkRun(state)
-    checkDeployment(state.reservation.frozen.header, files)
+    checkDeployment(state.reservation.frozen.header, terminal)
     check(state.admitted.declaration == declarationIdentity, Refusal.Deployment)
     check(state.admitted.accountKey == accountIdentity, Refusal.AccountKey)
   }
@@ -142,7 +170,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   def preflight(r: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] = for {
     admission <- backend() {
       r.matches(manifest)
-      checkDeployment(manifest.header)
+      checkDeployment(manifest.header, terminal = false)
       check(source.witness == ExportWitness.Source(r.frozen) && r.target == identity, Refusal.WrongReservation)
       manifest.kinds.foreach { s =>
         if (s.count != 0 && !supported(s.kind)) throw TransferFailure(Refusal.UnrepresentableStaging, Some(s.kind), Some(s.ranges.head.range))
@@ -154,7 +182,8 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       Admission(r, visible)
     }
     walk = new MongoTransferPreflight(r, source, owner, store.limits, runBounds, firstCopy)
-    observed <- ExportView.scan(walk.view, runBounds)
+    // The directory is lent for the whole walk: the complete sealed source and the physical directory are checked before reserve.
+    observed <- inLoan(ExportView.scan(walk.view, runBounds))
     _ <- IO {
       manifest.requireSame(observed)
       val (cert, docs, keys) = walk.totals
@@ -223,7 +252,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       val held = writable(unit, reservation)
       check(held.progress == progress, Refusal.TargetChanged)
       checkAnchor(unit, reservation)
-      checkDeployment(held)
+      checkDeployment(held, terminal = false)
       held
     }
     val observed = inspectReserved(state)
@@ -243,7 +272,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       check(state.mode == Mode.Verified && state.verified == v, Refusal.TargetChanged)
       boundHead(unit, state)
       checkAnchor(unit, v.reservation)
-      checkDeployment(state)
+      checkDeployment(state, terminal = false)
       state
     }
     val observed = inventory.inspect()
@@ -260,7 +289,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       val state = matching(unit, c.verified.reservation)
       check(state.mode == Mode.Complete && state.completed == c, Refusal.TargetChanged)
       checkAnchor(unit, c.verified.reservation)
-      checkDeployment(state)
+      checkDeployment(state, terminal = false)
     }
     identity
   }
@@ -268,7 +297,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private def ensurePrepared(r: Reservation): Digest = prepared.get().collect { case (`r`, digest) => digest }.getOrElse {
     val seen = store.read { unit =>
       val state = writable(unit, r)
-      checkDeployment(state)
+      checkDeployment(state, terminal = false)
       state
     }
     val observed = inspectReserved(seen)
@@ -326,7 +355,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         case None =>
           check(held.progress.sequence == expected.sequence, Refusal.JournalGap)
           check(held.progress == expected, Refusal.JournalDivergence)
-          checkDeployment(held)
+          checkDeployment(held, terminal = false)
           if (step != Step.Copy) checkLinkLimits(held)
           check(held.catalogue.forall(_ == catalogue), Refusal.TargetChanged)
           val record = run(unit, held.copy(catalogue = Some(catalogue)))
@@ -381,7 +410,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       case _ => throw TransferFailure(Refusal.NotImporting)
     }
     check(bounds == runBounds, Refusal.Deployment)
-    runUnit(r, progress, step, None, runBounds.bytes)(_ => ()) { (unit, held) =>
+    val committed = runUnit(r, progress, step, None, runBounds.bytes)(_ => ()) { (unit, held) =>
       val staging = new MongoTransferStage(r.binding, owner)
       val view = new staging.View(unit, bounds)
       def fail(): Nothing = throw TransferFailure(Refusal.TargetChanged)
@@ -428,6 +457,8 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         case _ => throw TransferFailure(Refusal.NotImporting)
       }
     }
+    // Only the link step installs the extents of an origin, in its own promotion unit, from the lent directory.
+    if (step == Step.Link) inLoan(committed) else committed
   }
 
   def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = backend() {
@@ -464,17 +495,63 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private def checkCatalogue(state: State, observed: ponygirls.mongodb.MongoInventory.Database): Unit =
     check(state.catalogue.contains(inventory.catalogue(observed)), Refusal.TargetChanged)
 
+  /** The revision cuts the SEALED SOURCE authorizes: the exact frozen source, read through the loan (on every resume, never from a
+    * process-local copy and never from the target) and sealed again; the reservation's own seal must be the one it reads. Every
+    * revision of a live source, its binding, its origin, and the cut of each of its files, in the order of the manifest. */
+  private def sourceCuts(r: Reservation, join: MongoTransfer.Join): IO[Vector[RevisionCut]] = join.reading(runBounds) { view =>
+    val owners = mutable.Map.empty[java.util.UUID, String]
+    val revisions = mutable.ArrayBuffer.empty[Record.Revision]
+    val parts = mutable.Map.empty[RevisionId, mutable.ArrayBuffer[Record.RevisionFile]]
+    val tapped: ExportView = new ExportView {
+      def witness: ExportWitness = view.witness
+      def requireUnchanged: IO[Unit] = view.requireUnchanged
+      def validateClosure: IO[Unit] = view.validateClosure
+      def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = view.fileWindow(file, offset, length)
+      def page(kind: Kind, after: Option[Cursor]): IO[Page] = view.page(kind, after).flatTap { page =>
+        IO(page.records.foreach {
+          case s: Record.Source => owners.put(s.session, s.owner)
+          case v: Record.Revision => revisions += v
+          case f: Record.RevisionFile => parts.getOrElseUpdate(f.revision, mutable.ArrayBuffer.empty) += f
+          case _ => ()
+        })
+      }
+    }
+    def refuse(code: Refusal): Nothing = throw MongoTransferArchiveFiles.refusal(code)
+    for {
+      _ <- IO(check(view.witness == ExportWitness.Source(r.frozen), Refusal.SourceChanged))
+      sealedSource <- ExportView.scan(tapped, runBounds)
+      cuts <- IO {
+        r.matches(sealedSource)
+        revisions.toVector.map { v =>
+          val own = parts.get(v.id).fold(Vector.empty[Record.RevisionFile])(_.toVector.sortBy(_.file))
+          if (own.size != v.files || !own.zipWithIndex.forall((f, i) => f.file == i && f.origin.origin == v.origin)) refuse(Refusal.InvalidDensity)
+          RevisionCut(v.id, owners.getOrElse(v.id.session, refuse(Refusal.MissingLink)), v.binding, v.origin, own.map(_.prefix))
+        }
+      }
+    } yield cuts
+  }
+
   def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = backend() {
     val (at, state) = store.read { unit =>
       val state = current(unit).getOrElse(throw TransferFailure(if (anchored(unit)) Refusal.TargetChanged else Refusal.NotImporting))
       check(state.reservation.target == identity, Refusal.TargetChanged)
       check(state.mode != Mode.Disabled && state.progress.phase == Phase.Ready, Refusal.NotReady)
-      checkDeployment(state)
+      checkDeployment(state, terminal = false)
       ExportWitness.Target(state.reservation, observedHead(unit, state)) -> state
     }
     checkCatalogue(state, inventory.inspect())
     at -> state
   }.flatMap { (at, captured) =>
+    // A Files readback at its Ready head is the only walk that can lead to Verified: it takes the source's own cuts through the
+    // loan (also on a fresh resume), lists the directory afresh, and holds the lent root for the whole walk. A Verified standing
+    // answers its witness and nothing more: no walk of a directory, and no frozen source, is demanded of it.
+    val witnessOnly = files.nonEmpty && captured.mode != Mode.Reserved
+    def around[B](walking: IO[B]): IO[B] = files match {
+      case Some(join) if !witnessOnly => sourceCuts(captured.reservation, join).flatMap { cuts =>
+        Resource.make(IO { join.sealedCuts.set(Some(cuts)); filesArchive.foreach(_.beginWalk()) })(_ => IO(join.sealedCuts.set(None))).use(_ => join.within(walking))
+      }
+      case _ => walking
+    }
     def held[A](f: ReadUnit => A): IO[A] = backend() {
       store.read { unit =>
         val state = matching(unit, at.reservation)
@@ -498,7 +575,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         loop(None)
       }.as(directory)
     }
-    buildDirectory.memoize.flatMap { directory => work(new ExportView {
+    buildDirectory.memoize.flatMap { directory => val full: ExportView = new ExportView {
       def witness: ExportWitness = at
       def requireUnchanged: IO[Unit] = held(_ => ()) *> backend()(checkCatalogue(captured, inventory.inspect()))
       def validateClosure: IO[Unit] = families.traverse_ { family =>
@@ -527,14 +604,22 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
           case _ => throw TransferFailure(Refusal.InvalidBytes, Some(Kind.File))
         }
       }
-    }) }
+    }
+    val offered: ExportView = if (!witnessOnly) full else new ExportView {
+      def witness: ExportWitness = full.witness
+      def requireUnchanged: IO[Unit] = full.requireUnchanged
+      def validateClosure: IO[Unit] = IO.raiseError(TransferFailure(Refusal.NotReady))
+      def page(kind: Kind, after: Option[Cursor]): IO[Page] = IO.raiseError(TransferFailure(Refusal.NotReady))
+      def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO.raiseError(TransferFailure(Refusal.NotReady))
+    }
+    around(work(offered)) }
   }
 
-  def verifyAt(r: Reservation, witness: ReadbackWitness): IO[Verified] = backend() {
+  def verifyAt(r: Reservation, witness: ReadbackWitness): IO[Verified] = inLoan(IO.unit) *> backend() {
     check(witness.reservation == r, Refusal.WrongReservation)
     val found = store.read { unit => matching(unit, r) }
     if (found.mode == Mode.Reserved) {
-      checkDeployment(found)
+      checkDeployment(found, terminal = false)
       val observed = inventory.inspect()
       checkCatalogue(found, observed)
       inventory.requireReserved(observed, r.target, witness.readHead.generation)
@@ -550,7 +635,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         held.verified -> false
       } else {
         check(held.mode == Mode.Reserved && held.progress.phase == Phase.Ready, Refusal.NotReady)
-        checkDeployment(held)
+        checkDeployment(held, terminal = false)
         val observed = observedHead(unit, held)
         check(observed == witness.readHead, Refusal.TargetChanged)
         val result = held.copy(mode = Mode.Verified, inspected = Some(observed), verifiedAt = Some(newHead(unit)))
@@ -574,7 +659,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }, Refusal.RootAuthority)
     val found = store.read(unit => matching(unit, v.reservation))
     if (found.mode == Mode.Verified && found.verified == v) {
-      checkDeployment(found, files = true)
+      checkDeployment(found, terminal = true)
       val observed = inventory.inspect()
       checkCatalogue(found, observed)
       inventory.requireReserved(observed, v.reservation.target, v.verifiedHead.generation, afterRetirement = true)
@@ -589,7 +674,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         saved -> false
       } else {
         check(held.mode == Mode.Verified && held.verified == v && held.head == v.verifiedHead, Refusal.WrongRetirement)
-        checkDeployment(held, files = true)
+        checkDeployment(held, terminal = true)
         boundHead(unit, held)
         val next = held.copy(mode = Mode.Complete, head = newHead(unit), transition = Some(retirement.transition), handoff = root.map(_.transition))
         unit.admit(3, 3)
@@ -624,29 +709,104 @@ private[mongodb] object MongoTransfer {
   )
   private[mongodb] lazy val installedKinds: Set[Kind] = installed.flatMap(_(Bounds.Production).kinds).toSet - Kind.FileExtent
 
-  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
-    open(endpoint, limits, config, bounds, seam, installed.map(_(bounds)).map {
+  /** The sum of the objects' lengths (one more for each) that one origin of a directory-placed archive may name; one more refuses the
+    * whole admission, `Limit`, before any write. Stated after one origin was measured at exactly this size (PostgresToMongoFilesControlTest). */
+  private[mongodb] val FilesPhysicalBytes: Long = 256L * BlockBytes
+  /** The longest object of the directory that the readback hashes in one page. */
+  private[mongodb] val FilesObjectBytes: Long = 64L * BlockBytes
+  /** A runaway guard of the directory's listing (pages of [[FilesPageSize]] names), not a measured promise. */
+  private[mongodb] val FilesInventoryPages = 100000
+  private[mongodb] val FilesPageSize = 128
+
+  private[mongodb] def importLimits(bounds: Bounds): ImportLimits = ImportLimits(MongoExtentRows.Budget(Limits.production.unit, Limits.production.content.unitBytes),
+    FilesPhysicalBytes, FilesInventoryPages, FilesPageSize, MongoTransferArchiveExtents.Budget(MongoTransferArchiveNative.production, FilesObjectBytes), bounds)
+
+  /** What a Files control holds of the command's loan: its own pin, and the lent root, only while a callback of the loan is
+    * live. The Archive family reads the directory through [[borrow]] and [[inventory]], which answer only inside [[within]];
+    * every other time they refuse (`RootAuthority`). The loan itself works only while the runner holds its exclusion. */
+  private[mongodb] final class Join(val pin: RootBinding, loan: TransferCommandBindings.RootLoan) {
+    private final class Scope(val borrow: PostgresTransferPreparation.RootBorrow, val listing: PostgresTransferRoot.RootInventory) {
+      val live = new AtomicBoolean(true)
+    }
+    private val scope = new AtomicReference[Scope]()
+    private def held(): Scope = Option(scope.get()).filter(_.live.get()).getOrElse(throw ByteFailure.Binding("the lent root is not held"))
+    /** The revision cuts of the walk in progress, read from the sealed source for it alone. */
+    val sealedCuts = new AtomicReference[Option[Vector[RevisionCut]]](None)
+
+    /** A revocation flag, for the units of the Archive family: PostgreSQL's own standing is read by [[within]] around the work. */
+    val borrow: ReadBorrow = new ReadBorrow {
+      def binding: RootBinding = pin
+      def requireUnchanged(): Unit = { held(); () }
+      def read(id: ObjectId, offset: Long, count: Int): Array[Byte] = held().borrow.root.bytes.read(id, offset, count)
+    }
+    val inventory: Inventory = new Inventory {
+      def shards(): Vector[Shard] = held().listing.shards()
+      def page(shard: Shard, after: Option[DiskCursor], limit: Int): CandidatePage = held().listing.page(shard, after, limit)
+    }
+
+    /** Lends the directory for `work` (and nothing else): both standings are read at the entry and at the exit by the lender and
+      * again here, around the work. One scope at a time: a second is refused. */
+    def within[A](work: IO[A]): IO[A] = loan.borrowing { (lent, listing) =>
+      val entered = IO.defer {
+        val mine = new Scope(lent, listing)
+        if (lent.root.binding == pin && scope.compareAndSet(null, mine)) IO.pure(mine) else IO.raiseError[Scope](TransferFailure(Refusal.RootAuthority))
+      }
+      Resource.make(entered)(mine => IO { mine.live.set(false); scope.compareAndSet(mine, null); () }).use { _ =>
+        lent.requireUnchanged *> work <* lent.requireUnchanged
+      }
+    }
+    def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A] = loan.reading(bounds)(use)
+  }
+
+  /** The family's own check of the target at every snapshot of its readback: the control's state of THIS reservation, at the head
+    * it observed, with its nonce, still Reserved, and the anchor of the reservation. */
+  private def bindState(unit: ReadUnit, at: ExportWitness.Target): Unit = {
+    val state = MongoTransferJournal.current(unit).getOrElse(throw TransferFailure(Refusal.TargetChanged))
+    MongoTransferJournal.checkAnchor(unit, at.reservation)
+    if (state.reservation != at.reservation || state.mode != MongoTransferJournal.Mode.Reserved || state.head.copy(generation = unit.head) != at.head)
+      throw TransferFailure(Refusal.TargetChanged)
+  }
+
+  /** The default composition, complete; where `archive` is given it takes the place of the one Archive family. */
+  private def composition(bounds: Bounds, config: Deployment, archive: Option[MongoTransferArchiveImport]): Vector[MongoTransferKindSeam] = {
+    val made = installed.map(_(bounds)).map {
       case search: MongoTransferSearchAdmission => search.configured(config)
       case other => other
-    })
+    }
+    archive.fold(made) { placed =>
+      require(made.count(_.isInstanceOf[MongoTransferArchiveImport]) == 1)
+      made.map { case _: MongoTransferArchiveImport => placed; case other => other }
+    }
+  }
+  private def genesis(store: MongoStore, endpoint: MongoEndpoint): Unit = {
+    // A genesis is the only initialization prior to admission; no account, adoption, layout or product row.
+    val inventory = new MongoTransferInventory(store, endpoint)
+    val observed = inventory.inspect()
+    if (observed.objects.isEmpty) store.direct.prepare()
+  }
 
-  /** The bytes a joined origin may name in the directory (the sum of its objects' lengths, one more for each) and the
-    * objects one page of the readback may hash. Stated after one origin was measured at exactly this size. */
-  private[mongodb] val FilesPhysicalBytes: Long = 256L * BlockBytes
-
-  /** STUB of the red commit: the Files entrance does not exist yet, and a Files archive is refused like today. */
+  /** THE Files entrance: the one capability that admits an archive whose upload bytes lie in a directory, dark, inside the otherwise
+    * complete default composition, with the command's loan and the pin (the root this endpoint selected) as REQUIRED arguments. A
+    * Store entrance never admits it, and this one never admits a Store archive. */
   def openFiles(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam,
-    files: chronicle.TransferCommandBindings.FilesPlacement): Resource[IO, MongoTransfer] = open(endpoint, limits, config, bounds, seam)
+    files: TransferCommandBindings.FilesPlacement): Resource[IO, MongoTransfer] =
+    MongoStore.resource(endpoint, limits, "chronicle-transfer").evalMap { store => IO.blocking {
+      genesis(store, endpoint)
+      val join = new Join(files.pin, files.loan)
+      val placement = new MongoTransferArchiveFiles.Placement(files.pin, store, join.borrow, join.inventory, importLimits(bounds),
+        new MongoTransferArchiveFiles.Cuts.Sealed(IO(join.sealedCuts.get().getOrElse(throw MongoTransferArchiveFiles.refusal(Refusal.NotReady))), bindState))
+      new MongoTransfer(store, endpoint, config, bounds, seam, composition(bounds, config, Some(new MongoTransferArchiveImport(bounds, Some(placement)))), Some(join))
+    } }
+
+  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
+    open(endpoint, limits, config, bounds, seam, composition(bounds, config, None))
 
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, families: Vector[MongoTransferKindSeam]): Resource[IO, MongoTransfer] =
     open(endpoint, limits, config, bounds, Seam.none, families)
 
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam, families: Vector[MongoTransferKindSeam]): Resource[IO, MongoTransfer] =
     MongoStore.resource(endpoint, limits, "chronicle-transfer").evalMap { store => IO.blocking {
-      // A genesis is the only initialization prior to admission; no account, adoption, layout or product row.
-      val inventory = new MongoTransferInventory(store, endpoint)
-      val observed = inventory.inspect()
-      if (observed.objects.isEmpty) store.direct.prepare()
-      new MongoTransfer(store, endpoint, config, bounds, seam, families)
+      genesis(store, endpoint)
+      new MongoTransfer(store, endpoint, config, bounds, seam, families, None)
     } }
 }
