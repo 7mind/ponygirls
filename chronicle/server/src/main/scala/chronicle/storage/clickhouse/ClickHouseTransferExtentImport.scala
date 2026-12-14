@@ -17,7 +17,7 @@ private[clickhouse] object ClickHouseTransferExtentImport {
   import ClickHouseTransferArchiveFiles.{fileKey, recordDigests}
   import ClickHouseTransferArchiveImportPlan.{Cut as ImportCut, Input, Plan, body, epoch, origin, revisions, validateOrigin}
   import ClickHouseTransferArchiveProducts.*
-  import ClickHouseTransferArchiveValues.{check, checked, refuse}
+  import ClickHouseTransferArchiveValues.{check, checked, nativeRowRoom, refuse}
   import ClickHouseTransferFileExtentsRead.{BoundReader, Cut as ReadCut}
   import ClickHouseTransferKindSeam.{Acknowledged, ProductInsert}
 

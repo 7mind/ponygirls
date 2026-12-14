@@ -247,7 +247,7 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(engine: ClickH
     val k = ClickHouseTransferArchiveFiles.fileKey(Logical.FileExtent, FileId(ArchiveOrigin.Epoch(binding.archive), 0), Some(0L))
     checkedRoot(at, k) { (v, root) =>
       check(k, root == binding, Refusal.RootAuthority)
-      val kinds = Vector(FileObject, FileOwned, FileSpan)
+      val kinds = Vector(ChronicleKinds.FileObject, ChronicleKinds.FileOwned, ChronicleKinds.FileSpan)
       kinds.foreach { kind =>
         val actual = rows(v, k, kind, List("")).map(_.key).toSet
         check(k, actual == expected.getOrElse(kind.name, Set.empty), Refusal.ManifestMismatch)
