@@ -11,15 +11,60 @@ import java.util.UUID
 import ponygirls.storage.{StorageFailure as CommonFailure,StorageFailureClass as CommonClass}
 import scala.concurrent.duration.*
 
+/** What the contract reads of a store beside its routes, outside the failure decorators: the ports of the store itself,
+  * each as the same store answers it. */
+trait StoreFailureObservations {
+  /** The jobs the store holds. */
+  def jobs(): Int
+  /** The owner's live upload attempts. */
+  def liveUploads(owner: String): Int
+  /** The stored phase of an upload attempt; None for one the store does not keep. */
+  def uploadPhase(upload: UUID): Option[UploadPhase]
+}
+/** What the routes of one case are assembled over: the store's ports (the ones the failure decorators wrap, the ones
+  * that stay as they are for the case's own arrangements and readings), the ports that its application is given, and
+  * what the routes' authentication stands on. `uploads` is asked for each use: a store that makes a new view of its
+  * attempts for each use gives a new one. */
+final class StoreFailureHttpPorts(val config: Config,val auth: Auth,val accounts: AccountUnits,val mutations: OwnerMutations,
+    val archive: SessionArchive,val uploads: () => UploadStore,val collectors: CollectorProgressStore,val observed: StoreFailureObservations,
+    val reads: SessionReads,val raw: RawStore,val search: SearchIndex,val epochs: AccessEpochs,val archiveIndex: ArchiveIndex,
+    val activity: ActivityIndex,val hints: ExpressionHintIndex,val runs: RunAuthorization)
+/** A store under the contract's routes: the ports of one empty store, alive while `scoped` runs its case. */
+trait StoreFailureHttpFixture {
+  def scoped(run: StoreFailureHttpPorts => Unit): Unit
+}
+object StoreFailureHttpFixture {
+  /** PostgreSQL's ports. The in-memory leg is `memory` and takes the ports of the archive, the uploads and the
+    * collectors from the in-memory archive; everything else stays PostgreSQL's, authentication included. */
+  private final class OnPostgres(memory: Boolean) extends StoreFailureHttpFixture {
+    def scoped(run: StoreFailureHttpPorts => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { pg =>
+      val config=pg.config; val db=pg.db
+      val store: ContractStore = if(memory) new MemoryStore(config) else pg
+      val auth=pg.auth(config)
+      val observed=new StoreFailureObservations {
+        def jobs(): Int = store.queue.rows.size
+        def liveUploads(owner: String): Int = store.liveUploads(owner)
+        def uploadPhase(upload: UUID): Option[UploadPhase] = store.uploadRecord(upload).map(_.phase)
+      }
+      run(new StoreFailureHttpPorts(config,auth,pg.accounts,pg.mutations,store.archive,() => store.uploads(config,UploadPolicy.production),store.collectors,observed,
+        pg.postgres,pg.postgres,pg.search,pg.epochs,pg.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,pg.postgres,Clock.systemUTC()),
+        new PostgresRunAuthorization(db,auth)))
+    }
+  }
+  val postgres: StoreFailureHttpFixture = new OnPostgres(memory=false)
+  val memory: StoreFailureHttpFixture = new OnPostgres(memory=true)
+}
+
 /** What the routes answer when the store itself fails a request's unit with a class that only a second store raises,
   * and with the class of a unit that ran too long ([[StorageFailureClass]]; Http.handle): for each route whose store
   * is a port the HTTP layer is given (the ingest; an upload's open, part, commit, abort and status; a collector's
   * report), over a store that fails where a case says, under which the store's real one works ([[FailingArchive]],
-  * [[FailingUploads]], [[FailingCollectors]]). Written once and run with those ports on PostgreSQL and on the
-  * in-memory archive. Both legs use PostgreSQL for authentication. The profile-switch case injects the failure
+  * [[FailingUploads]], [[FailingCollectors]]). Written once over a [[StoreFailureHttpFixture]], which supplies the ports
+  * of one store: PostgreSQL's, the in-memory archive's (both legs use PostgreSQL for authentication), and the
+  * registered MongoDB and ClickHouse stores' (their own accounts and authorization). The profile-switch case injects the failure
   * through `Auth`'s owner-mutation port and checks the account route's separate error handler.
   * What the worker does is StoreFailureContract's. */
-abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite {
+abstract class StoreFailureHttpContract(fixture: StoreFailureHttpFixture) extends munit.FunSuite {
   import PortOperation.*
   import UploadFixtures.*
   override val munitTimeout=3.minutes
@@ -32,8 +77,8 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
     * took effect (`before`) and after it. `settle` ends the upload attempt the call worked on, so that the owner's
     * live attempts stay below their bound over the calls of one case. */
   private final case class Call(operation: PortOperation,request: Request[IO],effect: () => String,before: String,after: String,settle: () => Unit=() => ())
-  private final class Routes(val store: ContractStore,val failures: ArmedFailures,val log: WorkerLog,app: HttpApp[IO],token: String,cookie: String) {
-    private val uploads=store.uploads(store.config,UploadPolicy.production)
+  private final class Routes(val store: StoreFailureHttpPorts,val failures: ArmedFailures,val log: WorkerLog,app: HttpApp[IO],token: String,cookie: String) {
+    private val uploads=store.uploads()
     private val head=header(3)++pi("u1","s","user","question",1)
     def send(request: Request[IO]): Reply = app(request).flatMap(response => response.as[String].map { body =>
       val failure=Option.when(!response.status.isSuccess)(Wire.decode(Failure.codecJson,Wire.parse(body)))
@@ -41,14 +86,14 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
     }).unsafeRunSync()
     private def request(method: Method,path: String,body: String): Request[IO] =
       Request[IO](method,Uri.unsafeFromString(path)).withEntity(body).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"))
-    private def phase(id: UUID): String = store.uploadRecord(id).fold("none")(_.phase.toString)
+    private def phase(id: UUID): String = store.observed.uploadPhase(id).fold("none")(_.toString)
     /** A request of `operation`'s route, on state of its own that the store's ports arranged. */
     def call(operation: PortOperation): Call = operation match {
       case Ingest =>
-        val jobs=() => store.queue.rows.size.toString; val before=jobs()
+        val jobs=() => store.observed.jobs().toString; val before=jobs()
         Call(operation,request(Method.POST,"/api/ingest",Wire.encode(IngestRequest.codecJson,Fixtures.snapshot()).noSpaces),jobs,before,(before.toInt+1).toString)
       case PortOperation.UploadOpen =>
-        val live=() => store.liveUploads("a").toString; val before=live()
+        val live=() => store.observed.liveUploads("a").toString; val before=live()
         val declared=declaration(source(),0,head,None)
         Call(operation,request(Method.POST,"/api/ingest/uploads",Wire.encode(chronicle.api.UploadOpen.codecJson,declared).noSpaces),live,before,(before.toInt+1).toString,() => { uploads.abort("a",uploads.open("a",declared).uploadId); () })
       case PortOperation.UploadPart =>
@@ -83,30 +128,29 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
   }
   private val operations=List(Ingest,PortOperation.UploadOpen,PortOperation.UploadPart,UploadCommit,UploadAbort,UploadStatus,CollectorReport)
   private def withRoutes(run: Routes => Unit): Unit = withRoutes(None)(run)
-  private def withRoutes(refuseSwitch: Option[() => Throwable])(run: Routes => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { pg =>
-    val config=pg.config; val db=pg.db
-    val store: ContractStore = if(memory) new MemoryStore(config) else pg
+  private def withRoutes(refuseSwitch: Option[() => Throwable])(run: Routes => Unit): Unit = fixture.scoped { store =>
+    val config=store.config
     val failures=new ArmedFailures; val log=new WorkerLog
-    val auth=pg.auth(config)
+    val auth=store.auth
     val httpAuth=refuseSwitch.fold(auth) { failure =>
-      val actual=pg.mutations
+      val actual=store.mutations
       val failing=new OwnerMutations {
         export actual.{mutate as _, *}
         def mutate[A](owner: String)(work: OwnerUnit => A): A = throw failure()
       }
-      Auth.over(pg.accounts,failing,config,auth.jobs,auth.clock)
+      Auth.over(store.accounts,failing,config,auth.jobs,auth.clock)
     }
     val collectors=new CollectorProgress(new FailingCollectors(store.collectors,failures),Clock.systemUTC())
-    val app=new Application(pg.postgres,pg.postgres,pg.search,embedder,auth,pg.epochs,collectors,pg.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,pg.postgres,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=new Application(store.reads,store.raw,store.search,embedder,auth,store.epochs,collectors,store.archiveIndex,store.activity,store.hints,ModelFixtures.usage(config))
     val protocol=new VersionedWire; val wire=new McpTestWire(protocol)
     (for {
       tools <- Resource.eval(McpTestFixtures.ordinaryTools)
       model <- Resource.eval(McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("unused by the cases of a store's failures"))))
-      runs <- McpTestRuns.resource(tools,model,new PostgresRunAuthorization(db,auth),new SystemMcpRunClock(Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
+      runs <- McpTestRuns.resource(tools,model,store.runs,new SystemMcpRunClock(Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
       http = new Http(config,httpAuth,app,new FailingArchive(store.archive,failures),new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),log.logger,Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
-        new FailingUploads(store.uploads(config,UploadPolicy.production),failures),new RawStream(pg.postgres,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]),ModelFixtures.noModels)
+        new FailingUploads(store.uploads(),failures),new RawStream(store.raw,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]),ModelFixtures.noModels)
       plane <- http.accountPlane
       ws <- Resource.eval(WebSocketBuilder2[IO])
     } yield http.routes(ws,plane).orNotFound).use { routes => IO.blocking {
@@ -198,6 +242,6 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
   }}
 }
 /** The routes over PostgreSQL's ports. */
-final class StoreFailureHttpPostgresTest extends StoreFailureHttpContract(memory=false)
+final class StoreFailureHttpPostgresTest extends StoreFailureHttpContract(StoreFailureHttpFixture.postgres)
 /** The routes over the in-memory archive's ports (the bearer resolved on PostgreSQL: see the contract). */
-final class StoreFailureHttpMemoryTest extends StoreFailureHttpContract(memory=true)
+final class StoreFailureHttpMemoryTest extends StoreFailureHttpContract(StoreFailureHttpFixture.memory)
