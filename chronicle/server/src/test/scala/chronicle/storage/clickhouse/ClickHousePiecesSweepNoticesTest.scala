@@ -15,6 +15,8 @@ import java.time.Clock
 final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite with ShortUnitsClocked {
   import ClickHousePiecesFillFixtures.{Owner, World}
 
+  // Ruling G: the in-flight prune case's short duration is a measured value, three times the largest honest unit that
+  // ran under it, rounded up to a whole second. Measured 14 December 2026, 10:47-11:40 UTC, ten runs (.local/ch-repeat-measure, UnitClock): largest 353 ms of 5 honest units at load 54.3 (host load 10.9 to 54.3); 3 x 0.353 s rounded up is 2 s, the floor.
   private val short = Engines.Units.copy(duration = 2.seconds)
   protected def shortUnits: FiniteDuration = short.duration
   private def check(name: String)(work: ClickHouseFixture => Unit): Unit = test(name) {
@@ -303,7 +305,7 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite with ShortUn
     val (slow, open) = (new CountDownLatch(1), new CountDownLatch(1))
     proxy.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH ") || call.parameter("param_kind").nonEmpty,
       Fault.Pause(slow, open))
-    Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(2500); open.countDown() })
+    Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(short.duration.toMillis + 500); open.countDown() })
     () => slow.getCount == 0
   }
 

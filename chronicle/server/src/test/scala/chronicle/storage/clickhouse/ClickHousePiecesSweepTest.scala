@@ -19,7 +19,9 @@ final class ClickHousePiecesSweepTest extends munit.FunSuite with ShortUnitsCloc
   import ClickHouseSweepFixture.*
   import ChronicleKinds.{Job, SGen, Src}
 
-  private val short = Engines.Units.copy(duration = 2.seconds)
+  // Ruling G: the unknown-answer case's short duration is a measured value, three times the largest honest unit that
+  // ran under it, rounded up to a whole second. Measured 14 December 2026, 10:47-11:40 UTC, ten runs (.local/ch-repeat-measure, UnitClock): largest 862 ms of 28 honest units at load 71.3 (host load 12.9 to 71.3); 3 x 0.862 s rounded up: 3 s.
+  private val short = Engines.Units.copy(duration = 3.seconds)
   protected def shortUnits: FiniteDuration = short.duration
   private def key(n: Long): Key = Key(new UUID(0L, n), new UUID(1L, n))
   private def sweep(s: ClickHouseStorage): ClickHousePiecesSweep = new ClickHousePiecesSweep(s, s.searchUnits.get)
@@ -200,8 +202,8 @@ final class ClickHousePiecesSweepTest extends munit.FunSuite with ShortUnitsCloc
     proxy.arm(FaultProxy.commit, Fault.Pause(now, release))
     val (_, first) = UploadHooks.started("lost-sweep-reply")(typed(work.pass()))
     try {
-      Engines.await(landed)
-      assertEquals(first.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.OutcomeUnknown))
+      ClickHouseFixture.arriving(landed, first, munitTimeout)
+      assertEquals(ClickHouseFixture.ended(first, munitTimeout), Left(StorageFailureClass.OutcomeUnknown))
       assertEquals(latest(store, a.key), Some(a.retired(true)))
       assertEquals(queue(store).items, 2L)
     } finally release.countDown()
@@ -216,8 +218,8 @@ final class ClickHousePiecesSweepTest extends munit.FunSuite with ShortUnitsCloc
     proxy.arm(FaultProxy.commit, Fault.Pause(parked, deliver))
     val (_, second) = UploadHooks.started("sweep-in-flight")(typed(work.pass()))
     try {
-      Engines.await(parked)
-      assertEquals(second.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.OutcomeUnknown))
+      ClickHouseFixture.arriving(parked, second, munitTimeout)
+      assertEquals(ClickHouseFixture.ended(second, munitTimeout), Left(StorageFailureClass.OutcomeUnknown))
       assertEquals(latest(store, b.key), Some(b))
     } finally deliver.countDown()
     work.pass()

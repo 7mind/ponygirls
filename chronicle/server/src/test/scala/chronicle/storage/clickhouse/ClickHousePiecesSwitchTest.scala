@@ -75,10 +75,12 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     def pointer(claim: Claim): Option[UUID] = storage.reading(view => SrcRow.value(view.get(Src.name, Src.key(claim.sessionId)).get).published.map(_.generation))
   }
   private def world(fixture: ClickHouseFixture): World = new World(fixture, fixture.engine(), fixture.limits, Engines.Units)
-  /** The units of every engine of a case that waits out a unit's deadline: two seconds. The table's `not_stale` bound is
+  /** The units of every engine of a case that waits out a unit's deadline: [[Short]]. The table's `not_stale` bound is
     * the first engine's unit duration (or production's, under shorter units), so a case that relies on a block being
     * refused after the deadline makes its first engine, the world's, of this duration. */
-  private val Short = Engines.Units.copy(duration = 2.seconds)
+  // Ruling G: a measured value, three times the largest honest unit that ran under it, rounded up to a whole second.
+  // Measured 14 December 2026, 10:47-11:40 UTC, ten runs (.local/ch-repeat-measure, UnitClock): the largest honest unit under the short duration before a held switch, over the bounded, troubled, held-switch and reclaim cases, 1058 ms at load 59.4 (host load 11.6 to 64.7); 3 x 1.058 s rounded up: 4 s. Not counted: the reclaim case's segment after its held switch (the queued failure record and the engine's close, 8.7 to 10.2 s), which is not a unit before the held one.
+  private val Short = Engines.Units.copy(duration = 4.seconds)
   protected def shortUnits: FiniteDuration = Short.duration
   private def bounded(fixture: ClickHouseFixture): World = new World(fixture, fixture.over(clock.wrap(subject = false), Short), fixture.limits, Short)
 
@@ -228,7 +230,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     assertEquals((last.job, last.pointer, last.receipt.isEmpty, last.pin.map(_.version)), (JobState.Complete, Some(fitting.key.candidate), false, fitting.version))
   }}
 
-  /** A storage over an engine whose units last two seconds and whose statements pass through a proxy, with the dark
+  /** A storage over an engine whose units last [[Short]] and whose statements pass through a proxy, with the dark
     * entry over it: another process than `w`'s, whose block the case can hold or lose. */
   private def troubled(fixture: ClickHouseFixture): (ClickHousePiecesSwitch, UnitGate, FaultProxy, ClickHouseStorage) = {
     val (engine, proxy) = clockedProxy(fixture, Short, subject = true)
@@ -432,7 +434,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
 
   /** The reclaim case's scenario. The worker claims, stages and prepares on the world's storage, whose units last as
     * long as the store's ordinary ones; only the switch, which the case holds, is sent by a storage over an engine
-    * whose units last two seconds, and so is the failure record. With `delayed`, the first unit of that name that the
+    * whose units last [[Short]], and so is the failure record. With `delayed`, the first unit of that name that the
     * worker opens before its switch takes longer than the short unit lasts; with `slowly`, every unit before the switch
     * takes 1.5 s: under the short duration, and together above ten seconds. */
   private def reclaiming(delayed: Option[String], slowly: Boolean = false): Unit = {
