@@ -459,7 +459,8 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     * a leg, for the list and of three for the search too, are of that unit's tree, and each is the digest that
     * stood here before it once the count's rows are written as they were. And since unit MF of the same campaign
     * (the medium filter) that count stops at the cap of an exact bound of 125,000 pieces, the product's bound on
-    * that unit's tree, its last bound value, where it stopped at 20,001: the same fourteen digests are of that unit's tree, and each is the digest
+    * that unit's tree, its last bound value, where it stopped at 20,001: the same fourteen digests are of that
+    * unit's tree, and each is the digest
     * that stood here before it once the count's cap is 20,001 again. The product's bound is another since
     * (SemanticLegBudget.exactPieces), and no digest was taken again for it: the index whose statements are recorded
     * here has a budget that this suite states, the product's with the exact bound and the gate at those 125,000
