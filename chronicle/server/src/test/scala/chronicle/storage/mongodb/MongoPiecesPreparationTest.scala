@@ -29,6 +29,7 @@ private[mongodb] object MongoPiecesFixture extends PiecesPreparationContract.Bac
     private var committed = () => ()
     private var switched = () => ()
     private var writeStop = () => ()
+    private var partChecked = () => ()
     private var completing: WriteUnit => Unit = _ => ()
     private var journalRecord = () => ()
     private var catchStale = false
@@ -53,6 +54,7 @@ private[mongodb] object MongoPiecesFixture extends PiecesPreparationContract.Bac
         if (name == Units.PublishSwitch) switched()
       }
       def part(part: StagedPart): Unit = faults.part(part)
+      override def uploadPartChecked(): Unit = partChecked()
     }
     private val hooks = MongoSearchUnits.Hooks((namespace, op) => {
       transition(namespace, op)
@@ -172,6 +174,8 @@ private[mongodb] object MongoPiecesFixture extends PiecesPreparationContract.Bac
       case SwitchStop.Written => writeStop = action; try work finally writeStop = () => ()
       case SwitchStop.Committed => switched = action; try work finally switched = () => ()
     }
+    /** The upload part's unit has read and checked its upload and has written nothing yet: it holds the store's writer. */
+    def atUploadPart[A](action: () => Unit)(work: => A): A = { partChecked = action; try work finally partChecked = () => () }
     def limitCount(limit: Int)(work: => Boolean): Boolean = { countLimit = limit; try work finally countLimit = RetrievalUnit.MaxManifestPieces }
     def refuseSingleton(work: => Boolean): Boolean = {
       mutation = op => if (op == "stagePart") throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
