@@ -79,6 +79,20 @@ final class AnsweredWire(inner: Wire) extends Wire {
 }
 object ClickHouseFixture {
   def apply[A](work: ClickHouseFixture => A): A = { val fixture = new ClickHouseFixture; try work(fixture) finally fixture.close() }
+  /** Waits for the other side of a case: a hook its product thread reaches, or the end of that thread. A thread that
+    * ended without the hook fails the case at once, with its outcome; the only time bound is `within`, the case's own. */
+  def arriving(reached: => Boolean, product: java.util.concurrent.Future[?], within: scala.concurrent.duration.Duration): Unit = {
+    val deadline = System.nanoTime() + within.toNanos
+    while (!reached && !product.isDone && System.nanoTime() < deadline) Thread.sleep(2)
+    if (!reached) throw new AssertionError(
+      if (product.isDone) s"the product thread ended before its hook: ${scala.util.Try(product.get())}" else s"the product thread did not reach its hook within $within")
+  }
+  def arriving(latch: java.util.concurrent.CountDownLatch, product: java.util.concurrent.Future[?], within: scala.concurrent.duration.Duration): Unit =
+    arriving(latch.getCount == 0, product, within)
+  /** What the product thread ended with, waited for as long as `within`, the case's own bound. */
+  def ended[A](product: java.util.concurrent.Future[A], within: scala.concurrent.duration.Duration): A =
+    try product.get(within.toNanos, java.util.concurrent.TimeUnit.NANOSECONDS) catch { case failed: java.util.concurrent.ExecutionException => throw failed.getCause }
+
   /** The suites' configuration, for a storage whose case gives none. */
   lazy val config: Config = Fixtures.config()
 
