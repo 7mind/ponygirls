@@ -33,12 +33,11 @@ private[clickhouse] final class ClickHouseStrictSearchCommands private (storage:
       new ClickHouseSearchFillWalk(storage, catalog, saved, RetrievalUnit.MaxManifestPieces, SearchFill.Retries, SearchFill.RetryPause, Some(kept))
         .run(pace, print)
     }
-    _ <- IO(print(s"search-fill-ordinary complete=$ordinary"))
+    _ <- IO(print(ordinaryLine(ordinary)))
     _ <- between
     held <- heldFill(print)
-    complete = ordinary && held
-    _ <- IO(print(s"search-fill final ordinary=$ordinary held=$held complete=$complete"))
-  } yield complete
+    _ <- IO(print(finalLine(ordinary, held)))
+  } yield ordinary && held
 
   private def heldFill(print: String => Unit): IO[Boolean] = IO.defer {
     var examined = 0L
@@ -50,7 +49,7 @@ private[clickhouse] final class ClickHouseStrictSearchCommands private (storage:
     }.flatTap { done =>
       IO {
         print(s"search-fill-held results examined=$examined quiet=$quiet")
-        print(s"search-fill-held complete=$done")
+        print(heldLine(done))
       }
     }
   }
@@ -131,6 +130,11 @@ private[clickhouse] object ClickHouseStrictSearchCommands {
         case Verb.Verify(_) => IO.raiseError(DomainError("internal", "ordinary verification is not a held command"))
       }
     }
+
+  /** The three lines that end a fill: what each walk answered, then the conjunction that the command answers. */
+  private[clickhouse] def ordinaryLine(done: Boolean): String = s"search-fill-ordinary complete=$done"
+  private[clickhouse] def heldLine(done: Boolean): String = s"search-fill-held complete=$done"
+  private[clickhouse] def finalLine(ordinary: Boolean, held: Boolean): String = s"search-fill final ordinary=$ordinary held=$held complete=${ordinary && held}"
 
   private def silent(result: HeldFillWalk.Result): Boolean = result match {
     case HeldFillWalk.Result.OrdinaryCurrent | HeldFillWalk.Result.RestoredCurrent | HeldFillWalk.Result.NoPublication => true
