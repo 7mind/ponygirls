@@ -33,6 +33,11 @@ private[clickhouse] final class ClickHouseHeldRestorePreparation(storage: ClickH
   def joined[A](view: ClickHouseSearchUnits.ArchiveWrite, index: RetrievalUnit, id: UUID)(work: HeldRestoreWork.Scope => A): A =
     scope(view, index, id, proofWrite = false, successor = true, () => (), () => ())(work)
 
+  /** The held fill walk's retirement of stale work: the successor's borrow (the block's own inventory, never an
+    * earlier callback's) with the erase of an obsolete checkpoint enabled. Only the retiring writer's block names it. */
+  def retiring[A](view: ClickHouseSearchUnits.ArchiveWrite, index: RetrievalUnit, id: UUID)(work: HeldRestoreWork.Scope => A): A =
+    scope(view, index, id, proofWrite = true, successor = true, () => (), () => ())(work)
+
   def unit[A](id: UUID, proofWrite: Boolean)(work: HeldRestoreWork.Scope => A): A = {
     val pending = new AtomicReference[Option[(Witness, A)]](None)
     try storage.unit(Checkpoint) { raw => units.writeJoinedOn(raw) { (view, index) =>
