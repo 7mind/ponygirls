@@ -52,6 +52,16 @@ private[clickhouse] object ClickHouseTransferFileExtentsRead {
   private def focus(cut: Cut): Key = extentKey(cut, 0L)
   private def extentKey(cut: Cut, offset: Long): Key = ClickHouseTransferArchiveFiles.fileKey(Logical.FileExtent, cut.file, Some(offset))
 
+  private def room(answerBytes: Long, keys: Int): Long =
+    ((answerBytes - 256L) / ((keys + 1L) * 8L) - 128L).max(0L).min(MaxRowBytes)
+
+  /** Preflight the same text charge used by the largest keyed extent reads. */
+  private[clickhouse] def readable(answerBytes: Long, row: Row): Boolean = {
+    val c = row.columns
+    val text = List(row.key, row.body, c.s1, c.s2).iterator.map(utf8(_).size.toLong).sum
+    text + (c.a1.iterator ++ c.a2.iterator).map(s => utf8(s).size.toLong + 8L).sum <= room(answerBytes, MaxKeys)
+  }
+
   /** Each snapshot query may read all versions under its prefixes, plus adjacent granules. LIMIT bounds
     * returned keys, not that physical scan. Apply both ceilings to every statement, also on point misses.
     * Variable-width rows are refused before transferring their bodies to this process. */
@@ -60,8 +70,8 @@ private[clickhouse] object ClickHouseTransferFileExtentsRead {
     val names = if (points) prefixes.indices.map(i => s"{point$i:String}").mkString(",") else ""
     val where = if (points) s" WHERE key IN ($names)" else ""
     val limit = if (points) prefixes.size else MaxKeys
-    val room = ((v.maxAnswerBytes - 256L) / ((limit + 1L) * 8L) - 128L).max(0L).min(MaxRowBytes)
-    val args = List("room" -> Parameter.Whole(room)) ++ Option.when(points)(prefixes.zipWithIndex.map((p, i) => s"point$i" -> Parameter.Text(p))).toList.flatten
+    val textRoom = room(v.maxAnswerBytes, limit)
+    val args = List("room" -> Parameter.Whole(textRoom)) ++ Option.when(points)(prefixes.zipWithIndex.map((p, i) => s"point$i" -> Parameter.Text(p))).toList.flatten
     val charge = "length(key)+length(body)+length(s1)+length(s2)+arraySum(arrayMap(x -> length(x)+8,a1))+arraySum(arrayMap(x -> length(x)+8,a2))"
     // The snapshot CTE already projects t1 as integer microseconds, like the point decoder.
     val sql = s"SELECT if(ok,key,'') AS locator,if(ok,body,'') AS payload,if(ok,s1,'') AS first,if(ok,s2,'') AS second, " +
@@ -213,8 +223,7 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(engine: ClickH
     val current = native.current().map(h => NativeHead(target, h.sequence, utf8(h.id)))
     check(k, at.reservation.target == target && current.contains(at.head), Refusal.TargetChanged)
   }
-  private def inspecting[A](at: ExportWitness.Target, cut: Cut)(run: Inventory => A): IO[A] = engine.read { v =>
-    val k = focus(cut)
+  private def checkedRoot[A](at: ExportWitness.Target, k: Key)(run: (ReadView, RootBinding) => A): IO[A] = engine.read { v =>
     val root = at.reservation.placement match {
       case Placement.Files(binding) => binding
       case _ => refuse(k, Refusal.Placement)
@@ -223,9 +232,28 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(engine: ClickH
     confirm(v, at, k)
     val row = point(v, k, ChronicleKinds.FileRoot, ClickHouseFileRows.RootKey, Refusal.RootAuthority)
     check(k, row == ClickHouseFileRows.rootRow(ClickHouseFileRows.Root(root, ready = true)), Refusal.RootAuthority)
-    val result = run(inventory(v, cut, root))
+    val result = run(v, root)
     confirm(v, at, k)
     result
+  }
+
+  private def inspecting[A](at: ExportWitness.Target, cut: Cut)(run: Inventory => A): IO[A] =
+    checkedRoot(at, focus(cut))((v, root) => run(inventory(v, cut, root)))
+
+  /** Offline whole-kind complement: an empty prefix is intentional and even sees malformed keys outside every
+    * source/file prefix. Each scan still caps physical rows, bytes and memory, irrespective of active key count. */
+  private[clickhouse] def checkCoverage(at: ExportWitness.Target, binding: RootBinding, expected: Map[String, Set[String]],
+      directory: BoundReader => Unit): IO[Unit] = {
+    val k = ClickHouseTransferArchiveFiles.fileKey(Logical.FileExtent, FileId(ArchiveOrigin.Epoch(binding.archive), 0), Some(0L))
+    checkedRoot(at, k) { (v, root) =>
+      check(k, root == binding, Refusal.RootAuthority)
+      val kinds = Vector(FileObject, FileOwned, FileSpan)
+      kinds.foreach { kind =>
+        val actual = rows(v, k, kind, List("")).map(_.key).toSet
+        check(k, actual == expected.getOrElse(kind.name, Set.empty), Refusal.ManifestMismatch)
+      }
+      directory(reader)
+    }
   }
 
   /** Metadata-only admission for a future importer; the prefix census is complete but it certifies no bytes. */

@@ -100,6 +100,14 @@ private[clickhouse] object ClickHouseTransferArchiveImportPlan {
     files
   }
 
+  /** Shared logical file addresses only; Files placement gets bytes from the held immutable objects. */
+  private[clickhouse] def filesMetadata(in: Input, row: Record.Revision): (Vector[Record.RevisionFile], Vector[Record.File]) = {
+    val files = revisionFiles(in, row)
+    val finalFiles = in.group(Logical.File, originKey(Logical.Origin, row.origin).parts).map(_.asInstanceOf[Record.File])
+    check(key(row), finalFiles.size == files.size && finalFiles.zipWithIndex.forall((f, i) => f.id == FileId(row.origin, i)), Refusal.InvalidDensity)
+    files -> finalFiles
+  }
+
   /** Build one revision delta. Older prefixes are rehashed from the wire bytes, but only the new
     * content goes into product INSERTs. A complete plan fitting memory is never authority to name a stage. */
   def cut(in: Input, src: Record.Source, row: Record.Revision, previous: Option[StoredRevision], storage: StorageLimits): Cut = {
