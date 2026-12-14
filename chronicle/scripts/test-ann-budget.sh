@@ -45,8 +45,10 @@
 # script is its server's only client, one request at a time). For each request the statements of a vector leg that the
 # service sent, up to the end of the request's transaction in the log, must be what SemanticLeg gives: before the
 # entries each leg once through the index, no count, no second execution; with them the leg through the index, the
-# count of its visible set and the leg again under the second pass's two scan settings (hnsw.max_scan_tuples,
-# hnsw.scan_mem_multiplier; the pass's deadline is not read), and, where that pass did not fill the leg, the count
+# count of its visible set and the leg through the index again, the second pass, under two scan settings
+# (hnsw.max_scan_tuples, hnsw.scan_mem_multiplier) that are each larger than the ones the request's first pass ran
+# under, as the log has both (the script holds no copy of their values; the pass's deadline is not read), and,
+# where that pass did not fill the leg, the count
 # once more and the leg exactly, whether the request is then answered or fails; under each project filter, in every
 # state, through MCP the count and then the leg exactly, with no pass through the index (the medium project's 30,000
 # pieces are within the 125,000 up to which a counted set is ranked exactly, SemanticLegBudget.exactPieces, and above

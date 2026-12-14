@@ -83,13 +83,15 @@ OPERAND_COUNT = 'SELECT 1 FROM corpus c CROSS JOIN LATERAL'
 SCAN_SETTING = 'SET LOCAL hnsw.'
 LEG_STATEMENTS = {'retrieval index': RETRIEVAL_INDEX, 'retrieval exact': RETRIEVAL_EXACT, 'retrieval count': RETRIEVAL_COUNT,
                   'operand index': OPERAND_INDEX, 'operand exact': OPERAND_EXACT, 'operand count': OPERAND_COUNT, 'setting': SCAN_SETTING}
-# The two scan settings by which a pass through the index is told, and their values in the first pass
-# (PostgresCandidatePolicy.maxScanTuples and scanMemoryMultiplier) and in the second (SemanticLegBudget.production:
-# secondScanTuples and secondScanMemoryMultiplier). The second pass's deadline (secondPassMillis) is not among them:
-# its statement is the one that tightens any transaction's statement timeout, and its value is a parameter, which
-# the log does not have.
+# The two scan settings by which a pass through the index is told: in a first pass the service sets them from
+# PostgresCandidatePolicy (maxScanTuples, scanMemoryMultiplier), in a second from its budget (SemanticLegBudget:
+# secondScanTuples, secondScanMemoryMultiplier). The script has no copy of their values: it reads from the log what
+# each pass ran under, and holds a request's later pass to settings that are each larger than its first pass's
+# (`passes`, `wider`). The second pass's deadline (secondPassMillis) is not among them: its statement is the one
+# that tightens any transaction's statement timeout, and its value is a parameter, which the log does not have.
 BUDGET = ('max_scan_tuples', 'scan_mem_multiplier')
-FIRST_PASS, SECOND_PASS = ('200000', '4'), ('1000000', '64')
+# A pass through the index as `legs` names it where each of its two settings has a whole number: its kind, and the two.
+INDEX_PASS = re.compile(r'(\w+ index) (\d+)/(\d+)')
 # The statements that end a transaction, as the service's driver sends them, and the seconds for which `asked` waits
 # for the one of a request's transaction after the request's answer.
 TRANSACTION_ENDS = ('COMMIT', 'ROLLBACK')
@@ -408,7 +410,9 @@ def legs(statements):
     several; a setting that is not of SCAN_SETTING's form; a pass through the index after its transaction rolled
     back to a savepoint, which makes the settings in force unknown (after a second pass that its deadline ended
     the product sends the count and the leg exactly, which no scan setting bears on, and no pass through the
-    index); statements of a leg from more than one backend."""
+    index); statements of a leg from more than one backend. A pass through the index of which a setting was never
+    set in its transaction is named with `unset` in that setting's place, and equals nothing that `due` gives
+    either (`passes`)."""
     sent, settings, unknown, backends = [], {}, set(), set()
     for backend, text in statements:
         if text in TRANSACTION_ENDS: settings.pop(backend, None); unknown.discard(backend)
@@ -444,10 +448,27 @@ def asked(log, where, request):
     return *answer, legs(statements) + ([] if ended(statements) else [f'no end, within {WINDOW_SECONDS} s of the answer, of a transaction with statements of a leg'])
 
 
+def passes(sent):
+    """What `legs` gave, with the scan settings apart: its entries in their order, a pass through the index by its
+    kind alone, and of each such pass the two settings of BUDGET that it ran under, as whole numbers. An entry of a
+    pass that has no whole number for a setting, or that follows a rollback to a savepoint, stays as it is: it is
+    no kind that `due` names."""
+    found = [INDEX_PASS.fullmatch(entry) for entry in sent]
+    return [match[1] if match else entry for match, entry in zip(found, sent)], [(int(match[2]), int(match[3])) for match in found if match]
+
+
+def wider(budgets):
+    """Whether each pass through the index after a request's first (`passes`) ran under scan settings that are each
+    larger than the first pass's: the second pass is sent to reach what the first did not, under more entries and
+    more memory. A request of one pass, or of none, has nothing to compare."""
+    return all(later > first for budget in budgets[1:] for first, later in zip(budgets[0], budget))
+
+
 def due(door, crowded, filtered):
-    """What `legs` is to give for a request, by SemanticLeg under SemanticLegBudget.production: each sequence of
-    statements that the rule allows, and the sentence of them. `door`: whose statements answer it, 'retrieval' or
-    'operand'. A request under a filter whose sessions' recorded pieces sum to at most gatePieces (the copies of
+    """What `passes` is to give of a request's statements, by SemanticLeg under SemanticLegBudget.production: each
+    sequence of statements that the rule allows, by their kinds, and the sentence of them. Under which scan
+    settings a pass through the index ran is not here: `wider` holds the later pass of a request to its first.
+    `door`: whose statements answer it, 'retrieval' or 'operand'. A request under a filter whose sessions' recorded pieces sum to at most gatePieces (the copies of
     this fixture record none, and a session without a number adds none) and which leaves at most
     exactScanChunks pieces, through the retrieval, which counts before it ranks (SemanticLeg.counted): the count,
     then the leg exactly, and no pass through the index. That is so of the project of 10 sessions and of the one of
@@ -457,17 +478,17 @@ def due(door, crowded, filtered):
     expression, under which the list counts before it ranks too (PostgresArchiveIndex.execute, by the same
     SemanticLeg.counted and behind the same gate): the count, then the leg exactly, and no pass through the index,
     in every phase, whatever a walk would have returned. A request without a filter
-    (SemanticLeg.complete): the leg through the index under the first pass's scan settings and nothing more where it
-    came back full; where the invisible entries crowd it (`crowded`), then the count of its visible set, which is
-    above exactScanChunks, and the leg through the index again under the second pass's two scan settings. Where
+    (SemanticLeg.complete): the leg through the index and nothing more where it came back full; where the
+    invisible entries crowd it (`crowded`), then the count of its visible set, which is above exactScanChunks, and
+    the leg through the index again, the second pass. Where
     that pass fills the leg, nothing more is sent. Where it leaves the leg short, or its deadline ends it, the
     visible set is counted once more, which finds it within completedScanChunks (it is the archive's pieces), and
     the leg is run exactly, whether the request is then answered or fails."""
-    first, second = (f'{door} index ' + '/'.join(budget) for budget in (FIRST_PASS, SECOND_PASS))
+    index = f'{door} index'
     if filtered: return [[f'{door} count', f'{door} exact']], 'the count of its visible set and then its leg exactly, with no pass through the index'
-    if crowded: return [[first, f'{door} count', second], [first, f'{door} count', second, f'{door} count', f'{door} exact']], \
-        'its leg through the index, the count of its visible set and the leg again under the second pass\'s two scan settings, and where that pass did not fill the leg the count once more and the leg exactly'
-    return [[first]], 'its leg once, through the index, with no count and no second execution'
+    if crowded: return [[index, f'{door} count', index], [index, f'{door} count', index, f'{door} count', f'{door} exact']], \
+        'its leg through the index, the count of its visible set and the leg through the index again under two scan settings that are each larger than the first pass\'s, and where that pass did not fill the leg the count once more and the leg exactly'
+    return [[index]], 'its leg once, through the index, with no count and no second execution'
 
 
 # ---------------------------------------------------------------- data
@@ -690,8 +711,9 @@ def measure(label, server, log, crowded):
     check(f'{label}: the Archive\'s list, which the Archive\'s own operand statements answer, is the complete window or unavailable', answered(record['list'], lambda v: v['total'] >= 0.9 * len(window)), record['list'])
     check(f'{label}: the Archive\'s list under a project filter of {len(rare)} sessions is exact', 'failure' not in record['rareList'] and record['rareList']['sessions'] and record['rareList']['total'] == len(rare), record['rareList'])
     for key, (name, door, narrowed) in REQUESTS.items():
-        statements, sentence = due(door, crowded, narrowed); sent = record[key]['sent']
-        check(f'{label}: for {name} the service sent {sentence}', sent in statements, sent if sent in statements else f'it sent {sent}, not one of {statements}; the fragments: {named(key)[0]}')
+        statements, sentence = due(door, crowded, narrowed); sent = record[key]['sent']; kinds, budgets = passes(sent)
+        check(f'{label}: for {name} the service sent {sentence}', kinds in statements and wider(budgets), sent if kinds in statements and wider(budgets) else
+              f'it sent {sent}, not one of {statements} with each later pass through the index under scan settings larger than its first\'s; the fragments: {named(key)[0]}')
 
 
 def main():
