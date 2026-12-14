@@ -319,9 +319,17 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     } finally requests.abandon()
   }}
 
-  test("a switch whose block never reached the server, while the job ended Failed beside it: mixed evidence is neither success nor conflict, the unknown outcome stands, and nothing of the attempt appears") { ClickHouseFixture { fixture =>
+  private val mixedEvidence = "a switch whose block never reached the server, while the job ended Failed beside it: mixed evidence is neither success nor conflict, the unknown outcome stands, and nothing of the attempt appears"
+  test(mixedEvidence)(ClickHouseFixture(mixed(_, delayed = false)))
+  test(s"$mixedEvidence: its claim took longer than the short unit lasts")(ClickHouseFixture(mixed(_, delayed = true)))
+
+  private def mixed(fixture: ClickHouseFixture, delayed: Boolean): Unit = {
     val w = bounded(fixture)
+    // With `delayed`, the claim's unit takes longer than the short unit lasts, as a slow disk or a cold JVM would.
+    val slow = new AtomicBoolean(!delayed)
+    w.gate.inside = name => if (name == Units.Claim && slow.compareAndSet(false, true)) Thread.sleep(Short.duration.toMillis + 500)
     val claim = w.claimed()
+    assert(slow.get(), "the claim took longer than the short unit lasts")
     val rows = w.staged(claim)
     val attempt = prepared(w, claim, 1, omit = false)
     val (entry, gate, proxy, _) = troubled(fixture)
@@ -336,7 +344,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     } finally open.countDown()
     val after = seen(w.other, claim, attempt.key.candidate)
     assertEquals((after.job, after.pointer, after.receipt, after.pin), (JobState.Failed, None, None, None))
-  }}
+  }
 
   private def measured(name: String)(run: ClickHouseFixture => Unit): Unit = {
     val host = load
