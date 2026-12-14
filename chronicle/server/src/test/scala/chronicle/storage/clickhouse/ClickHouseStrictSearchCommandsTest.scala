@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.HeldFillWalk.MissingAuthority
 import chronicle.plugins.{StoreLaunch, StoreModules}
+import chronicle.storage.files.ByteFailure
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
@@ -142,8 +143,10 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
       val (key, claim) = w.root(2)
       val id = key.session
       file(settings(w.config), f.db.endpoint, None) { path =>
+        // The launcher's own start leaves the admission facts that a fixture's storage does not write; verification judges them.
+        serve(path).use(_ => IO.unit).unsafeRunSync()
         assert(!ok(path, "search-verify", "pieces")._1, "the unfilled archive verified clean")
-        assert(ok(path, "search-fill")._1)
+        assert(ok(path, "search-fill", "2")._1)
         installed(w, key)
         assertEquals(readIndex(w, id)._2.head.map(_.pin.version), Some(claim.revision.toString))
         val (piecesPoint, _) = readIndex(w, id)
@@ -165,6 +168,30 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
         assert(ok(path, "search-verify", "pieces")._1)
         val (clean, printed) = ok(path, "search-verify-held")
         installedHeldVerdict(clean, printed, List(id))
+      }
+    }
+  }
+
+  test("an ordinary walk that is incomplete still lets the held walk run; the fill answers false until the open upload is gone") {
+    ClickHouseFixture { f =>
+      import UploadFixtures.*
+      val w = world(f)
+      val named = source()
+      val base = header(3) ++ pi("m1", "s", "user", "base", 1)
+      val next = base ++ pi("m2", "m1", "user", "extension", 2)
+      val id = w.storage.ingest(Owner, request(named, 0, base)).sessionId
+      val uploads = w.storage.uploadStore(UploadPolicy.production)
+      val upload = uploads.open(Owner, declaration(named, 1, next, Some(base))).uploadId
+      file(settings(w.config), f.db.endpoint, None) { path =>
+        val landed = slots(f)
+        val (answer, lines) = ok(path, "search-fill")
+        assert(!answer)
+        assert(lines.contains(ClickHouseStrictSearchCommands.finalLine(ordinary = false, held = true)), "the held walk did not run behind the incomplete ordinary walk")
+        assertEquals(slots(f), landed, "the deferred repair wrote")
+        assert(readIndex(w, id)._2.head.isEmpty)
+        uploads.abort(Owner, upload)
+        assert(ok(path, "search-fill")._1)
+        assertEquals(readIndex(w, id)._2.head.map(_.pin.version), Some("1"))
       }
     }
   }
@@ -364,6 +391,24 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
         assertEquals(engine.read(_.head).unsafeRunSync(), head)
         assertEquals(tableNames(fixture), tables)
         assertEquals(listing, files)
+        // Verification stays on the root it is bound to: another directory in its place is refused by the binding, and
+        // the right one is verified again. Nothing is written either way.
+        val away = parent.resolve("held")
+        Files.move(root, away)
+        Files.createDirectory(root, privateAccess)
+        try run(path, "search-verify", "pieces")._1 match {
+          case Failure(error) =>
+            val (where, _, cause) = unstage(error)
+            assertEquals(where, "search-verify")
+            assert(cause.isInstanceOf[ByteFailure.Binding], cause.toString)
+          case Success(done) => fail(s"verification answered $done over another root")
+        } finally {
+          assertEquals(listing, 0L)
+          Files.delete(root)
+          Files.move(away, root)
+        }
+        assert(ok(path, "search-verify", "pieces")._1)
+        assertEquals(engine.read(_.head).unsafeRunSync(), head)
       }
     }}
   }
@@ -384,14 +429,18 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
     }
   }
 
-  // The held directory reads every physical version of four kinds in one statement, bound at ScanRows. Versions of a kind
-  // that only the held walk reads reach it through the command after the ordinary walk has completed: the largest scan
-  // that the plant leaves under the bound is admitted, one version over it is refused whole. The numbers are printed.
-  for (refused <- List(false, true)) {
-    val versions = ClickHouseSearchFillRows.ScanRows.toInt + (if (refused) 1 else -1024)
-    test(s"limit: the held directory scan over $versions physical versions is ${if (refused) "refused whole" else "admitted"} through the command") {
+  // The held directory reads every physical version of four kinds in one statement, bound at ScanRows, and the ordinary
+  // page every version of two. The largest plant that c11a measured admitted (a kind both walks read) is admitted through
+  // the command; one version over the bound in a kind that only the held walk reads is refused whole by the held directory
+  // after the ordinary walk completed; one over in a kind the ordinary walk reads is refused by it, and no held statement
+  // follows. The numbers are printed.
+  for ((kind, versions, refused, held) <- List(
+      (ChronicleKinds.Tombstone.name, ClickHouseSearchFillRows.ScanRows.toInt - 1024, false, true),
+      (ChronicleKinds.HeldPieces.name, ClickHouseSearchFillRows.ScanRows.toInt + 1, true, true),
+      (ChronicleKinds.Tombstone.name, ClickHouseSearchFillRows.ScanRows.toInt + 1, true, false))) {
+    test(s"limit: $versions physical versions of $kind are ${if (!refused) "admitted" else if (held) "refused whole by the held directory" else "refused whole by the ordinary walk, before the held walk"}") {
       ClickHouseFixture { f =>
-        new Planted(f.db).generated(ChronicleKinds.HeldPieces.name, versions, deleted = true, body = "")
+        new Planted(f.db).generated(kind, versions, deleted = true, body = "")
         val w = world(f)
         val meter = new Meter(f.db.wire())
         val on = f.storage(f.over(_ => meter), w.config)
@@ -404,10 +453,12 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
         val elapsed = (System.nanoTime() - begin) / 1e6
         val statements = meter.drain()
         val pages = statements.filter(_.kind == "held key page")
-        println(f"held fill over $versions planted versions: $answer after $elapsed%.1f ms at load $host to $load; ${statements.size} statements; " +
-          s"${pages.size} key pages: ${pages.map(p => s"${p.rows} rows/${p.bytes} bytes/${p.elapsed / 1000000L} ms").mkString(", ")}; " +
-          s"slowest statement ${statements.maxByOption(_.elapsed).fold(0L)(_.elapsed / 1000000L)} ms")
+        println(f"fill over $versions planted versions of $kind: $answer after $elapsed%.1f ms at load $host to $load; ${statements.size} statements; " +
+          s"${pages.size} held key pages: ${pages.map(p => s"${p.rows} rows/${p.bytes} bytes/${p.elapsed / 1000000L} ms").mkString(", ")}; " +
+          s"slowest statement ${statements.maxByOption(_.elapsed).fold(0L)(_.elapsed / 1000000L)} ms (${statements.maxByOption(_.elapsed).fold("")(_.kind)}), " +
+          s"most rows ${statements.maxByOption(_.rows).fold(0L)(_.rows)}")
         assertEquals(slots(f), before, "a command over an empty archive wrote")
+        assertEquals(pages.nonEmpty, held)
         if (refused) answer match {
           case Failure(error: DomainError) => assertEquals(error.code, "read-budget")
           case other => fail(s"the scan over the bound was not refused whole: $other")
