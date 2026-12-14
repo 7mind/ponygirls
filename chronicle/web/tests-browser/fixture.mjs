@@ -71,6 +71,8 @@ export class ChronicleFixture {
   }
   user = new api.UserInfo('alice', 'alice', [api.Scope.Read, api.Scope.Raw]);
   version = new api.VersionInfo(api.ClientEnvelope.BaboonDomainVersion, api.ClientEnvelope.BaboonDomainVersion, [api.ClientEnvelope.BaboonDomainVersion]);
+  // The Archive reader a Hello that asks is told (the server's `search.index`); undefined: a server that predates the question answers the ordinary Hello.
+  archiveReader = undefined;
   sockets = []; calls = []; requests = []; receipts = new Map(); tokens = []; staticTokens = []; collectors = []; collectionDenied = false;
   groups = [new api.GroupInfo(ID.group, 'Systems workshop', 'alice', ['alice', 'bob']), new api.GroupInfo(ID.otherGroup, 'Research circle', 'bob', ['bob', 'alice'])];
   invitations = [new api.InviteInfo(ID.invitation, ID.otherGroup, 'alice', '2030-01-01T00:00:00Z')];
@@ -344,7 +346,7 @@ export class ChronicleFixture {
         const send = result => socket.send(JSON.stringify(api.ServerEnvelope_JsonCodec.instance.encode(context, new api.ServerEnvelope(envelope.requestId, result))));
         if (this.mode === 'unauthorized' || !this.signedIn) { send(new api.Result_Error(new api.Failure('unauthorized', 'Your session expired. Sign in again.'))); return; }
         if (this.mode === 'version') { send(new api.Result_Error(new api.Failure('version-mismatch', 'Dashboard update required'))); return; }
-        if (operation instanceof api.Operation_Hello) { send(new api.Result_Hello(this.version, this.user)); return; }
+        if (operation instanceof api.Operation_Hello) { send(this.archiveReader !== undefined && JSON.parse(String(data)).wantArchiveReader === true ? new api.Result_HelloWithArchiveReader(this.version, this.user, this.archiveReader) : new api.Result_Hello(this.version, this.user)); return; }
         if (operation instanceof api.Operation_Ping) { send(new api.Result_Pong(operation.nonce)); return; }
         if (operation instanceof api.Operation_Pong) return;
         if (operation instanceof api.Operation_Whoami) { send(this.whoamiFailure === null ? new api.Result_Whoami(this.user) : new api.Result_Error(new api.Failure('unavailable', this.whoamiFailure))); return; }

@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { baboonProtocol } from '../src/transport/baboon.ts';
 import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.ts';
 import { ClientEnvelope, ClientEnvelope_JsonCodec } from '../../generated/typescript/chronicle/api/ClientEnvelope.ts';
+import { ArchiveHelpOffer_JsonCodec } from '../../generated/typescript/chronicle/api/ArchiveHelpOffer.ts';
 import { ServerEnvelope, ServerEnvelope_JsonCodec } from '../../generated/typescript/chronicle/api/ServerEnvelope.ts';
-import { Result_Hello, Result_Pong, Result_Ping, Result_Search, Result_Archive } from '../../generated/typescript/chronicle/api/Result.ts';
+import { Result_Hello, Result_HelloWithArchiveReader, Result_Pong, Result_Ping, Result_Search, Result_Archive } from '../../generated/typescript/chronicle/api/Result.ts';
 import { Operation_Hello, Operation_Pong } from '../../generated/typescript/chronicle/api/Operation.ts';
 import { VersionInfo } from '../../generated/typescript/chronicle/api/VersionInfo.ts';
 import { UserInfo } from '../../generated/typescript/chronicle/api/UserInfo.ts';
@@ -83,4 +84,32 @@ test('BG specified: an Archive frame is admitted only with a present boolean rel
     if (event.kind !== 'reply' || !(event.result instanceof Result_Archive)) throw new Error('Expected typed Archive reply');
     assert.equal(event.result.result.relevanceOrdered, relevanceOrdered);
   }
+});
+const current = new VersionInfo(ClientEnvelope.BaboonDomainVersion, ClientEnvelope.BaboonDomainVersion, [ClientEnvelope.BaboonDomainVersion]);
+const alice = new UserInfo('a', 'alice', [Scope.Read]);
+test('BG: the Hello asks which Archive reader serves, and the unchanged request decoder reads it as the same Hello', () => {
+  const adapter = baboonProtocol(() => '00000000-0000-4000-8000-000000000001');
+  const wire = JSON.parse(adapter.hello());
+  const offer = ArchiveHelpOffer_JsonCodec.instance.decode(ctx, wire);
+  assert.equal(offer.wantArchiveReader, true);
+  const old = ClientEnvelope_JsonCodec.instance.decode(ctx, wire);
+  assert.equal(old.requestId, offer.requestId); assert.ok(old.operation instanceof Operation_Hello);
+  assert.deepEqual(old.operation.versions, [ClientEnvelope.BaboonDomainVersion]);
+});
+for (const word of ['legacy', 'shared'] as const) test(`BG: an enriched Hello naming the ${word} reader negotiates with that reader, under the checks of the ordinary Hello`, () => {
+  const adapter = baboonProtocol(() => '00000000-0000-4000-8000-000000000001');
+  const hello = ClientEnvelope_JsonCodec.instance.decode(ctx, JSON.parse(adapter.hello()));
+  assert.throws(() => adapter.decode(frame('00000000-0000-4000-8000-0000000000ff', new Result_HelloWithArchiveReader(current, alice, word))), /Unsolicited Hello/);
+  assert.deepEqual(adapter.decode(frame(hello.requestId, new Result_HelloWithArchiveReader(current, alice, word))), { kind: 'negotiated', archiveReader: word });
+  assert.throws(() => adapter.decode(frame(hello.requestId, new Result_HelloWithArchiveReader(current, alice, word))), /Unsolicited Hello/);
+});
+test('BG: an enriched Hello naming a reader this dashboard does not know negotiates as the ordinary Hello does', () => {
+  const adapter = baboonProtocol(() => '00000000-0000-4000-8000-000000000001');
+  const hello = ClientEnvelope_JsonCodec.instance.decode(ctx, JSON.parse(adapter.hello()));
+  assert.deepEqual(adapter.decode(frame(hello.requestId, new Result_HelloWithArchiveReader(current, alice, 'a-future-reader'))), { kind: 'negotiated' });
+});
+test('BG: an enriched Hello of a server that does not speak the version stops as the ordinary Hello does', () => {
+  const adapter = baboonProtocol(() => '00000000-0000-4000-8000-000000000001');
+  const hello = ClientEnvelope_JsonCodec.instance.decode(ctx, JSON.parse(adapter.hello()));
+  assert.deepEqual(adapter.decode(frame(hello.requestId, new Result_HelloWithArchiveReader(new VersionInfo('2.0.0', '2.0.0', ['2.0.0']), alice, 'shared'))), { kind: 'stop', reason: 'update-required', message: 'The server no longer supports this dashboard. Reload to update.' });
 });

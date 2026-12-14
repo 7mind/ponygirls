@@ -157,3 +157,41 @@ test('BA specified: one-shot deadline uncertainty never directs transient work t
   const failure = assert.rejects(request, cause => cause instanceof RequestFailure && cause.outcome === 'uncertain' && cause.receiptId === null && !cause.message.includes('receipt'));
   clock.advance(config.requestTimeout); await failure; manager.dispose();
 });
+
+test('BA: the manager exposes the Archive reader of the ACTIVE channel only: none before it is ALIVE, none for a Hello that named none', () => {
+  const { manager, first } = fixture(); first.open();
+  first.receive('negotiated shared');
+  assert.equal(manager.stats().archiveReader, null, 'negotiated is not live');
+  first.receive(first.ping().replace('ping ', 'pong '));
+  assert.equal(manager.stats().archiveReader, 'shared'); manager.dispose();
+  const plain = fixture(); plain.first.alive();
+  assert.equal(plain.manager.stats().archiveReader, null); plain.manager.dispose();
+});
+test('BA: a stale channel shows no reader, its revival shows its own again, and a replacement shows only its own', () => {
+  const { manager, first, clock, sockets } = fixture(); first.open(); first.receive('negotiated legacy'); first.receive(first.ping().replace('ping ', 'pong '));
+  assert.equal(manager.stats().archiveReader, 'legacy');
+  clock.advance(90);
+  assert.equal(manager.stats().sockets[0]?.state, 'STALE'); assert.equal(manager.stats().archiveReader, null);
+  first.receive(first.ping().replace('ping ', 'pong '));
+  assert.equal(manager.stats().archiveReader, 'legacy', 'the same socket, revived by its pong');
+  clock.advance(90);
+  assert.equal(manager.stats().archiveReader, null);
+  const second = sockets.at(-1)!; assert.notEqual(second, first);
+  second.open(); second.receive('negotiated shared');
+  assert.equal(manager.stats().archiveReader, null, 'the replacement is not live yet; the stale channel is not shown');
+  second.receive(second.ping().replace('ping ', 'pong '));
+  assert.equal(manager.stats().activeId, sockets.indexOf(second) + 1); assert.equal(manager.stats().archiveReader, 'shared');
+  first.receive('negotiated legacy'); first.receive('pong stray 0');
+  assert.equal(manager.stats().archiveReader, 'shared', 'late traffic of the superseded channel changes nothing'); manager.dispose();
+});
+test('BA: a dead channel shows no reader, and a reconnect shows what the new server says, not the last answer', () => {
+  const { manager, first, clock, sockets } = fixture(); first.open(); first.receive('negotiated legacy'); first.receive(first.ping().replace('ping ', 'pong '));
+  first.close(1012, 'restart');
+  assert.equal(manager.stats().activeId, null); assert.equal(manager.stats().archiveReader, null);
+  clock.advance(100);
+  const second = sockets.at(-1)!; second.open(); second.receive('negotiated shared'); second.receive(second.ping().replace('ping ', 'pong '));
+  assert.equal(manager.stats().archiveReader, 'shared');
+  second.close(1012, 'restart'); clock.advance(100);
+  const third = sockets.at(-1)!; third.alive();
+  assert.equal(manager.stats().archiveReader, null, 'a server that names none leaves no reader of an earlier one'); manager.dispose();
+});

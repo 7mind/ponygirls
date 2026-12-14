@@ -1,5 +1,6 @@
 import type { Scheduler, Lifecycle, LifecycleEvent, Socket, Protocol, ConnectionConfig } from '../src/transport/types.ts';
 import { connectionConfig } from '../src/transport/types.ts';
+import type { ArchiveReader } from '../src/archive-reader-help.ts';
 export class Clock implements Scheduler {
   time = 0; nextId = 0;
   timers = new Map<number, { at: number; callback: () => void }>();
@@ -49,7 +50,7 @@ export const protocol: Protocol<string, string> = {
   request: (id, op) => `request ${id} ${op}`,
   decode(data) {
     const [kind, a, b] = data.split(' ');
-    if (kind === 'negotiated') return { kind };
+    if (kind === 'negotiated') return a === undefined ? { kind } : { kind, archiveReader: a as ArchiveReader };
     if (kind === 'pong') return { kind, nonce: a!, at: Number(b) };
     if (kind === 'ping') return { kind, id: 'server-id', nonce: a!, at: Number(b) };
     if (kind === 'reply') return { kind, id: a!, result: b! };

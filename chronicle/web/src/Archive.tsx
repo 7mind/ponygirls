@@ -212,7 +212,7 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
         <button type="button" aria-pressed={archive.preferRelevance} title="Order expressions with positive text by relevance. Metadata-only expressions keep the column order." onClick={() => setArchive(value => value.preferRelevance ? value : { ...value, preferRelevance: true, selection: null })}>Relevance</button>
         <button type="button" aria-pressed={!archive.preferRelevance} onClick={() => setArchive(value => value.preferRelevance ? { ...value, preferRelevance: false, selection: null } : value)}>{columnLabel(archive.sort)}</button>
       </div></>}
-      <SyntaxHelp extra={boundedHelp}/>
+      <SyntaxHelp extra={boundedHelp} reader={stats.archiveReader}/>
     </div>}/>
     {failed && <div className="page archive-notice"><div className="notice notice-danger" role="alert"><Icon name="alert" small={false}/><div><div className="notice-title">Conversations could not be loaded</div>{results.error} No fallback search was used.<div className="notice-actions"><button type="button" className="btn btn-sm" onClick={refreshArchive}>Retry</button><button type="button" className="btn btn-sm btn-ghost" onClick={showConnection}>Connection details</button></div></div></div></div>}
     {results.updateAvailable && <div className="update-pill"><button type="button" onClick={results.applyUpdates}><Icon name="arrow-up" small={true}/>Updates available · show latest</button></div>}

@@ -1,3 +1,4 @@
+import type { ArchiveReader } from '../archive-reader-help.ts';
 export type SocketState = 'NEW' | 'ALIVE' | 'STALE' | 'DEAD';
 export type StopReason = 'stopped' | 'unauthorized' | 'update-required' | 'protocol-error';
 export type LifecycleEvent = 'focus' | 'visible' | 'hidden' | 'online' | 'offline' | 'network-change' | 'freeze' | 'resume' | 'pagehide' | 'pageshow';
@@ -20,7 +21,7 @@ export interface Socket {
   close(code: number, reason: string): void;
 }
 export type Inbound<Result> =
-  | { kind: 'negotiated' }
+  | { kind: 'negotiated'; archiveReader?: ArchiveReader }
   | { kind: 'pong'; nonce: string; at: number }
   | { kind: 'ping'; id: string; nonce: string; at: number }
   | { kind: 'reply'; id: string; result: Result }
@@ -75,6 +76,8 @@ export interface ManagerStats {
   rtt: readonly RttSample[];
   events: readonly TransportEvent[];
   generation: number;
+  /** The Archive reader the ACTIVE channel's server named when it was asked; null while there is no active channel and when it named none this dashboard knows. */
+  archiveReader: ArchiveReader | null;
 }
 export interface Dependencies<Operation, Result> {
   scheduler: Scheduler;

@@ -13,7 +13,7 @@ class ResourceFixture {
   onInvalidate(callback: () => void) { this.listeners.add(callback); return () => { this.listeners.delete(callback); }; }
   invalidate() { for (const listener of this.listeners) listener(); }
 }
-const stats: ManagerStats = { sockets: [], activeId: 1, generation: 1, attempts: 0, maxAttempts: 3, retryAt: null, retryStartedAt: null, deferred: false, frozen: false, terminal: null, lastClose: null, sentPings: 0, lostPings: 0, rtt: [], events: [] };
+const stats: ManagerStats = { sockets: [], activeId: 1, generation: 1, attempts: 0, maxAttempts: 3, retryAt: null, retryStartedAt: null, deferred: false, frozen: false, terminal: null, lastClose: null, sentPings: 0, lostPings: 0, rtt: [], events: [], archiveReader: null };
 function Resources() {
   const [connection] = useState(() => new ResourceFixture());
   const [key, setKey] = useState('alice'), [refresh, setRefresh] = useState(0), [requests, setRequests] = useState<PendingRead[]>([]);

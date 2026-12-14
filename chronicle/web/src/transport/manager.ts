@@ -1,8 +1,9 @@
 import { RequestFailure } from './types.ts';
+import type { ArchiveReader } from '../archive-reader-help.ts';
 import type { Dependencies, ManagerStats, RequestOptions, Socket, SocketState, Protocol, StopReason, LifecycleEvent, RttSample, TransportEvent } from './types.ts';
 interface Channel<Operation, Result> {
   id: number; socket: Socket; protocol: Protocol<Operation, Result>; state: SocketState;
-  negotiated: boolean; staleEpoch: number; createdAt: number; deadline: number; deadlineStartedAt: number;
+  negotiated: boolean; archiveReader: ArchiveReader | null; staleEpoch: number; createdAt: number; deadline: number; deadlineStartedAt: number;
   heartbeatTimer: number | null; timers: Set<number>; pings: Map<string, number>;
 }
 interface Pending<Result> {
@@ -57,6 +58,7 @@ export class ConnectionManager<Operation, Result> {
       maxAttempts: this.deps.config.maxAttempts, retryAt: this.retryAt, retryStartedAt: this.retryStartedAt,
       deferred: this.deferred, frozen: this.frozen, terminal: this.terminal, lastClose: this.lastClose,
       sentPings: this.sentPings, lostPings: this.lostPings, rtt: [...this.rtt], events: [...this.events], generation: this.generation,
+      archiveReader: this.active === null ? null : this.active.archiveReader,
     };
   }
   request(operation: Operation, options: RequestOptions): Promise<Result> {
@@ -122,7 +124,7 @@ export class ConnectionManager<Operation, Result> {
     try { socket = this.deps.socket(); }
     catch { this.log('Socket construction failed'); this.scheduleRetry(); return; }
     const channel: Channel<Operation, Result> = {
-      id: ++this.nextId, socket, protocol: this.deps.protocol(), state: 'NEW', negotiated: false, staleEpoch: 0,
+      id: ++this.nextId, socket, protocol: this.deps.protocol(), state: 'NEW', negotiated: false, archiveReader: null, staleEpoch: 0,
       createdAt: this.now(), deadlineStartedAt: this.now(), deadline: this.now() + this.deps.config.connectTimeout,
       heartbeatTimer: null, timers: new Set(), pings: new Map(),
     };
@@ -152,7 +154,7 @@ export class ConnectionManager<Operation, Result> {
       if (message.kind === 'stop') { this.stop(message.reason, message.message); return; }
       if (message.kind === 'negotiated') {
         if (channel.negotiated) throw new Error('Duplicate negotiation');
-        channel.negotiated = true; this.ping(channel); return;
+        channel.negotiated = true; channel.archiveReader = message.archiveReader ?? null; this.ping(channel); return;
       }
       if (!channel.negotiated) throw new Error('Message before negotiation');
       if (message.kind === 'ping') { channel.socket.send(channel.protocol.pong(message.id, message.nonce, message.at)); return; }
