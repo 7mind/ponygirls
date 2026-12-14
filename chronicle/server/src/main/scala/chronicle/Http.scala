@@ -247,7 +247,8 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         json(Status.Ok,request.success)
       }}
     }
-    case r @ GET -> Root / "api" / "versions" => IO(json(Status.Ok,Wire.encode(VersionInfo.codecJson,Wire.versions)))
+    // Public. The body stays the generated VersionInfo; the header names the Archive reader the process serves (`search.index`), on this answer only.
+    case r @ GET -> Root / "api" / "versions" => IO(json(Status.Ok,Wire.encode(VersionInfo.codecJson,Wire.versions)).putHeaders(Header.Raw(CIString(Http.archiveReaderHeader),Http.archiveReader(config.search))))
     // Every 503 of the sign-in carries Retry-After.
     case r @ POST -> Root / "api" / "login" => handle {
       IO { noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only") } *> legacyLogin(r,plane)
@@ -589,6 +590,8 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
 
 object Http {
   val sessionTtlHeader = "X-Chronicle-Session-Ttl-Seconds"
+  /** The header of the public versions route that names the Archive reader (see [[archiveReader]]). */
+  val archiveReaderHeader = "X-Chronicle-Archive-Reader"
   /** The Archive reader a process serves, as a client is told (the Hello's `archiveReader`): one word for each of the two
     * readers `search.index` selects. */
   def archiveReader(search: SearchDoor.Settings): String = search match {

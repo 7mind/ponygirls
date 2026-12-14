@@ -5,6 +5,7 @@ import io.circe.Json
 import java.net.URI
 import java.net.http.{HttpClient,WebSocket}
 import java.util.UUID
+import scala.jdk.CollectionConverters.*
 import java.util.concurrent.{CompletableFuture,CompletionStage,LinkedBlockingQueue,TimeUnit}
 
 /** A client that asks which Archive reader serves is told what `search.index` REQUESTED, by a real server booted from
@@ -107,6 +108,23 @@ final class ArchiveReaderHelpTest extends munit.FunSuite {
             assertEquals(client.code(),4401)
           }
         }
+
+        // The public versions route: the body unchanged, and the header names the reader; no other answer carries it.
+        val http=HttpClient.newHttpClient()
+        try {
+          def call(method: String,path: String): java.net.http.HttpResponse[String] = http.send(
+            java.net.http.HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:${running.port}$path")).method(method,java.net.http.HttpRequest.BodyPublishers.noBody()).build(),
+            java.net.http.HttpResponse.BodyHandlers.ofString())
+          val versions=call("GET","/api/versions")
+          assertEquals(versions.statusCode,200)
+          assertEquals(versions.body,Wire.encode(VersionInfo.codecJson,Wire.versions).noSpaces,"the body is unchanged")
+          assertEquals(versions.headers.allValues("X-Chronicle-Archive-Reader").asScala.toList,List(word))
+          assertEquals(versions.headers.allValues("Cache-Control").asScala.toList,List("no-store"))
+          List(call("POST","/api/versions"),call("GET","/api/not-a-route")).foreach { refused =>
+            assert(refused.statusCode!=200,s"${refused.statusCode} is no refusal")
+            assertEquals(refused.headers.allValues("X-Chronicle-Archive-Reader").size,0,s"${refused.statusCode}")
+          }
+        } finally http.close()
       }
     }
   }
