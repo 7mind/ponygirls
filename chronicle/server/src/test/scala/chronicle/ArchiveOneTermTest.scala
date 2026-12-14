@@ -364,8 +364,8 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   }}
 
   /** A pool on the case's database that records the text and the bound values of every statement prepared while it is
-    * armed, in the order they are prepared. */
-  private final class Recorded(s: PostgresStore) extends ponygirls.runtime.JdbcConnectionFactory {
+    * armed, in the order they are prepared. `budget`: the budget of the index whose statements it records. */
+  private final class Recorded(s: PostgresStore,budget: SemanticLegBudget=SemanticLegBudget.production) extends ponygirls.runtime.JdbcConnectionFactory {
     import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method,Proxy}
     import java.sql.{Connection,DriverManager,PreparedStatement}
     private val statements=scala.collection.mutable.ListBuffer.empty[(String,scala.collection.mutable.SortedMap[Int,String])]
@@ -391,7 +391,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     }
     val db: Database = Database.withFactory(s.config,s.catalog,this)
     private val archive=new PostgresArchive(db,s.config)
-    val index=new PostgresArchiveIndex(db,archive,s.config)
+    val index=new PostgresArchiveIndex(db,archive,s.config,budget)
     /** What `read` sent: each statement's text and bound values. */
     def sent(read: PostgresArchiveIndex => Unit): List[(String,List[String])] = {
       statements.clear(); armed=true
@@ -444,6 +444,11 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     val q=query(expression,relevance=true,limit=10); val parsed=ArchiveExpression.parse(expression)
     Option.when(ArchiveClauses.route(q,parsed)==ClauseRoute.Statements)(sentDigest(recorded,expression)(_.sourceSearch("a",q,parsed,vectors(parsed),ReadBudget.unrestricted)))
   }
+  /** The budget of the index whose statements the digests of [[oneItemTerms]] are of: the product's, with the exact
+    * bound and the gate at the 125,000 pieces under which those digests were taken. A digest holds the bound values
+    * of a statement, and the cap of the count that follows a short leg is one of them (one piece past the exact
+    * bound, SemanticLeg.visibleCap); the case states the bound here and does not follow the product's. */
+  private val digestBudget=SemanticLegBudget.production.copy(exactScanChunks=125000,gatePieces=125000)
   /** Expressions whose every term has one item, with the digests of what this tree sends for each over this case's
     * corpus: for its list, and for its search where the search is not answered by clauses (ArchiveClauses.route).
     * They are the statements of the tree before terms (aff4db316), except that since unit D4 an expression that
@@ -453,9 +458,13 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     * count for a leg of fewer rows than a window, as every leg is here: the digests of the eleven expressions with
     * a leg, for the list and of three for the search too, are of that unit's tree, and each is the digest that
     * stood here before it once the count's rows are written as they were. And since unit MF of the same campaign
-    * (the medium filter) that count stops at the cap of the product's exact bound of 125,000 pieces, its last bound
-    * value, where it stopped at 20,001: the same fourteen digests are of that unit's tree, and each is the digest
-    * that stood here before it once the count's cap is 20,001 again.
+    * (the medium filter) that count stops at the cap of an exact bound of 125,000 pieces, the product's bound on
+    * that unit's tree, its last bound value, where it stopped at 20,001: the same fourteen digests are of that unit's tree, and each is the digest
+    * that stood here before it once the count's cap is 20,001 again. The product's bound is another since
+    * (SemanticLegBudget.exactPieces), and no digest was taken again for it: the index whose statements are recorded
+    * here has a budget that this suite states, the product's with the exact bound and the gate at those 125,000
+    * pieces ([[digestBudget]]). The digests' subject is the statements' texts and their other bound values, which
+    * the bound's change left as they were, and the fourteen that stand show that.
     * Until the search by clauses one digest held the three reads of an expression; the two that replace it were
     * taken on the tree before that search, where the one digest held too
     * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, OR.R25, OR.R36). A search that is answered by
@@ -503,7 +512,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   test("specified: for an expression whose every term has one item every statement sent for its list, and for its search where that is not answered by clauses, is the one that was sent before terms") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { s =>
     val request=snapshot("needle ledger",List("a needle here","amber and a copper bridge","the ArchiveIndex of needles"))
     publish(s,"a",request,ordinal => List(-1.0,0.1*ordinal,0.0))
-    val recorded=new Recorded(s)
+    val recorded=new Recorded(s,digestBudget)
     try {
       val digests=oneItemTerms.map((expression,_) => expression -> (listDigest(recorded,expression),searchDigest(recorded,expression)))
       assertEquals(digests.map(_._2),oneItemTerms.map(_._2),digests.map { case (expression,(list,search)) => s"${literal(expression)} -> (\"$list\",${search.fold("None")(value => s"Some(\"$value\")")})" }.mkString("\n","\n","\n"))

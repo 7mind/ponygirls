@@ -460,15 +460,22 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     List("no filter" -> admission(s,"a"),"a project" -> admission(s,"a",project("rare")),"a tag" -> admission(s,"c",none.copy(tags=List("wordtag"))),
       "a project and a branch" -> admission(s,"b",none.copy(project=Some("main"),gitBranch=Some("no such branch"))),"a scope" -> admission(s,"a",none,scope),"a scope and a filter" -> admission(s,"a",project("main"),scope))
   }
+  /** The budget of the pinned builds: the product's, with the exact bound and the gate at the 125,000 pieces under
+    * which the digests of [[PieceRetrievalPins]] were taken. A digest holds the arguments of the count, and the
+    * gate's pieces and the limit one past the exact bound are two of them. The pins' subject is the statements'
+    * texts and their other arguments, not the product's number: the builds state these two here and do not follow
+    * [[SemanticLegBudget.exactPieces]]. So no digest was taken again when that number became another, and the
+    * digests that stand show that nothing else of what the retrieval builds changed with it. */
+  private val pinnedBudget=SemanticLegBudget.production.copy(exactScanChunks=125000,gatePieces=125000)
   /** What the case of W-4 (8) pins of `admissions`: for each ranking or budget and each admission, one digest of
     * the count and of the statements of every text of the case in every way that is `taken`, texts and arguments;
-    * that case takes every way. */
+    * that case takes every way. The builds are under [[pinnedBudget]]. */
   private def pinnedBuilds(s: PostgresStore,admissions: List[(String,Admission)],taken: VectorWay => Boolean): List[(String,String)] = {
     val vectors=stored(s)
     val texts=List("semantic" -> semantic,"hybrid, no word" -> wordless,"hybrid, a word" -> hybrid("half"),"hybrid, a negated word beside one" -> hybrid("needle -half"),"hybrid, a phrase" -> hybrid("\"amber lantern\""),
       "hybrid, no indexable part" -> hybrid("-needle"),"hybrid, two exclusions" -> PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("tenth"),words("the"))),
       "semantic, an exclusion" -> PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,List(words("tenth"))))
-    val modules=List("the product's" -> retrieval(s),"the bound 3" -> retrieval(s,bounded(3)),"the largest bound" -> retrieval(s,bounded(Int.MaxValue)),"an exact bound of 5000" -> retrieval(s,budget=SemanticLegBudget.production.copy(exactScanChunks=5000)))
+    val modules=List("the product's" -> retrieval(s,budget=pinnedBudget),"the bound 3" -> retrieval(s,bounded(3),pinnedBudget),"the largest bound" -> retrieval(s,bounded(Int.MaxValue),pinnedBudget),"an exact bound of 5000" -> retrieval(s,budget=pinnedBudget.copy(exactScanChunks=5000)))
     for((ranking,module) <- modules; (admitted,built) <- admissions) yield {
       val ways=VectorWay.values.toList.filter(way => (way!=VectorWay.Scope || built.scope.isDefined) && taken(way))
       val statements=module.count(built,vectors) :: (for((_,text) <- texts; way <- ways) yield module.candidates(built,text,vectors,way))
@@ -1771,10 +1778,10 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         * that the admitted sessions' publications recorded were within the gate. */
       def count(budget: SemanticLegBudget,built: Admission): (Long,Boolean) = countRow(s,retrieval(s,budget=budget).count(built,form))
       def route(budget: SemanticLegBudget,built: Admission): (List[String],Either[(String,String),Int]) = { val (kinds,answer)=reads.sent(budget,built,semantic); (kinds,answer.map(_.size)) }
-      // The product's count: the space, by which the gate tests a session's publication; a gate of 125,000 recorded
-      // pieces; the space, by which the count tests a row; the limit within the gate past the exact bound of
-      // 125,000 pieces, the limit above it today's 20,001.
-      assertEquals(retrieval(s).count(wide,form).args.takeRight(5),List[Sql.Param](space,125000,space,125001,ponygirls.retrieval.CandidatePolicy.exactScanChunks+1))
+      // The product's count: the space, by which the gate tests a session's publication; a gate of as many recorded
+      // pieces as the product's exact bound (SemanticLegBudget.exactPieces); the space, by which the count tests a
+      // row; the limit within the gate one piece past that bound, the limit above it today's 20,001.
+      assertEquals(retrieval(s).count(wide,form).args.takeRight(5),List[Sql.Param](space,SemanticLegBudget.exactPieces,space,SemanticLegBudget.exactPieces+1,ponygirls.retrieval.CandidatePolicy.exactScanChunks+1))
       // The archive is planted without a recorded number, and a session without one adds nothing to the gate's sum
       // (the case of a missing figure, below). Here each of the reader's 96 sessions has the number that its
       // publication would have recorded: its 300 pieces.
@@ -1801,7 +1808,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // number below every sum, whatever the budget's gate.
         val ungated=retrieval(s,budget=product.copy(gatePieces=0))
         val (first,after)=(ungated.count(wide,form),ungated.count(wide,form,25001))
-        assertEquals((after.sql,after.args.takeRight(5),first.args.takeRight(5)),(first.sql,List[Sql.Param](space,-1,space,25001,25001),List[Sql.Param](space,0,space,125001,20001)))
+        assertEquals((after.sql,after.args.takeRight(5),first.args.takeRight(5)),(first.sql,List[Sql.Param](space,-1,space,25001,25001),List[Sql.Param](space,0,space,SemanticLegBudget.exactPieces+1,20001)))
         assertEquals((countRow(s,first),countRow(s,after)),((20001L,false),(25001L,false)))
       }
     }},
@@ -2711,13 +2718,14 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(leg,Right(every.take(window)))
       }
     }},
-    "unit MF (the medium filter), ruling 3, the gate stops: where the publications of the same 1,001 sessions recorded 1,000 pieces each, the count's gate reads the admitted relation as far as the session that takes the sum of the recorded numbers past the product's 125,000 and no farther, at most 127 sessions in one scan; the count then stops at 20,001 and the set is walked; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) => reading(s) { reads =>
+    "unit MF (the medium filter), ruling 3, the gate stops: where the publications of the same 1,001 sessions recorded 1,000 pieces each, the count's gate reads the admitted relation as far as the session that takes the sum of the recorded numbers past the product's exact bound and no farther, in one scan: at most the sessions that sum to the bound, the one that passes it and the one that the scan reads ahead; the count then stops at 20,001 and the set is walked; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) => reading(s) { reads =>
       val form=stored(s); val module=retrieval(s)
       val built=admission(s,"a",project("small"))
       val said=1000
       // The sessions whose numbers take the sum past the bound, and the one that the window's node reads ahead.
       val needed=SemanticLegBudget.production.exactScanChunks/said+1+1
-      assertEquals((admittedRows(s,built).size,needed),(smallSessions,127),"the fixture")
+      assertEquals(admittedRows(s,built).size,smallSessions,"the fixture")
+      assert(needed<smallSessions,s"the fixture: its $smallSessions sessions are no more than the $needed that the gate may read, and a gate that read them all would pass")
       recording(s,f,said) {
         assertEquals(countRow(s,module.count(built,form)),(ponygirls.retrieval.CandidatePolicy.exactScanChunks+1L,false),"the count's row under the product's budget")
         val (sent,leg)=reads.sent(SemanticLegBudget.production,built,semantic)
@@ -2814,6 +2822,10 @@ class PieceRetrievalPieceTest extends PieceRetrievalCases(SpaceForm.Piece)
   * their select for one session not given, each is the digest of unit MF's own tree. [[byRelation]] was taken
   * again with them, for the count alone: its twelve of each form are now the digests of unit MF's own tree for
   * those admissions.
+  *
+  * The builds are under a budget that their case states (`pinnedBudget` of the cases): the product's, with the
+  * exact bound and the gate at the 125,000 pieces of the tree on which these digests were taken. The product's
+  * bound is another since; no digest here was taken again for it.
   *
   * Since unit FR of that campaign (the filter's relation, its second group; migration 045) the sixteen digests of
   * an admission under a filter, in each form, and the twelve of [[byRelation]] are of that unit's tree: there the

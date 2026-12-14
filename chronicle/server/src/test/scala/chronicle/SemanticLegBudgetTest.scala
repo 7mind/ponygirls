@@ -328,10 +328,15 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
   }
 
   test("Effectual-GoodCommunication: production semantic leg budgets") {
-    assertEquals(SemanticLegBudget.production,SemanticLegBudget(200000,125000,1000000,64,5000,125000,20000,500000))
+    // The exact bound and the gate are the product's own number, by its name: its value is stated once, where it is
+    // defined and reasoned (SemanticLegBudget.exactPieces).
+    assertEquals(SemanticLegBudget.production,SemanticLegBudget(200000,SemanticLegBudget.exactPieces,1000000,64,5000,SemanticLegBudget.exactPieces,20000,500000))
     assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.gatedScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
     // The gate asks whether the recorded pieces are within the bound of the exact ranking: its number is that bound.
     assertEquals(SemanticLegBudget.production.gatePieces,SemanticLegBudget.production.exactScanChunks)
+    // The completion ranks a set above the exact bound: a bound of it that is no more than that one completes nothing
+    // (SemanticLeg.again).
+    assert(SemanticLegBudget.production.completedScanChunks>SemanticLegBudget.production.exactScanChunks)
   }
 }
 class SemanticLegBudgetTest extends SemanticLegBudgetCases(SpaceForm.Text)

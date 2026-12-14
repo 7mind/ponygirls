@@ -46,10 +46,12 @@
 # service sent, up to the end of the request's transaction in the log, must be what SemanticLeg gives: before the
 # entries each leg once through the index, no count, no second execution; with them the leg through the index, the
 # count of its visible set and the leg again under the second pass's two scan settings (hnsw.max_scan_tuples,
-# hnsw.scan_mem_multiplier; the pass's deadline is not read), and, where that pass did not fill the leg, the count
+# hnsw.scan_mem_multiplier; the pass's deadline is not read; the archive's 300,000 visible pieces are above the
+# 250,000 of SemanticLegBudget.exactPieces, and an archive within that bound would have its leg ranked exactly after
+# the count, which is not the sequence asserted here), and, where that pass did not fill the leg, the count
 # once more and the leg exactly, whether the request is then answered or fails; under each project filter, in every
 # state, through MCP the count and then the leg exactly, with no pass through the index (the medium project's 30,000
-# pieces are within the 125,000 up to which a counted set is ranked exactly, SemanticLegBudget.exactPieces, and above
+# pieces are within the 250,000 up to which a counted set is ranked exactly, SemanticLegBudget.exactPieces, and above
 # the 20,000 of before 2026-12-09, when the count of such a filter was followed by the leg through the index), and of
 # the list the same two statements, the count and then the leg exactly, with no pass through the index: the project is
 # a required field of the list's expression, under which its operand is counted before it is ranked (the list without
