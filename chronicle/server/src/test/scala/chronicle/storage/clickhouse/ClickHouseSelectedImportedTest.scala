@@ -15,7 +15,6 @@ import java.net.{InetAddress, ServerSocket}
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
-import org.http4s.ember.client.EmberClientBuilder
 import ponygirls.clickhouse.{Columns, Row}
 import ponygirls.retrieval.{EmbeddingManifest, ManifestSource}
 import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval}
@@ -88,17 +87,6 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
   private def serving(path: String): (String, Throwable) = failed(Try(serve(path).use(_ => IO.unit).unsafeRunSync()))
   private val Verbs = List("search-verify" -> List("pieces"), "search-fill" -> List.empty[String], "search-verify-held" -> List.empty[String])
 
-  private def ingest(running: Running, client: org.http4s.client.Client[IO], request: IngestRequest): IO[(IngestReceipt, String)] = {
-    val http = new Listener(running, client)
-    for {
-      cookie <- http.login()
-      token <- http.token(cookie)
-      json <- http.post("/api/ingest", Some(Wire.encode(IngestRequest.codecJson, request)), token)
-      receipt = Wire.decode(IngestReceipt.codecJson, json)
-      raw <- http.raw(receipt, cookie)
-    } yield (receipt, raw)
-  }
-
   private val Evidence = ClickHouseSelectedFailures.importedAnswer(ClickHouseImportedStoreStart.Reason.Evidence).code
   private val Declaration = ClickHouseSelectedFailures.importedAnswer(ClickHouseImportedStoreStart.Reason.Declaration).code
   private val InheritedFiles = ClickHouseSelectedFailures.importedAnswer(ClickHouseImportedStoreStart.Reason.Placement).code
@@ -127,7 +115,7 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
-        val world = new Import(f, resolved(path), production)
+        val world = new Import(f, resolved(path), production, None)
         val done = timed("real import")(world.complete())
         val probed = run(ClickHouseImportedStoreStart.probe(world.settings))
         assert(!bound(world), "the import leaves both namespaces unbound")
@@ -135,22 +123,17 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
         val request = Fixtures.snapshot()
         val began = System.nanoTime()
         def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
-        EmberClientBuilder.default[IO].build.use { client =>
-          for {
-            first <- serve(path).use { running =>
-              IO(println(f"selected imported: complete startup with the first binding ${(System.nanoTime() - began) / 1e9}%.3f s; load $load%.2f")) *>
-                ingest(running, client, request)
-            }
-            _ <- IO(assertEquals(first._2, request.files.head.content))
-            _ <- IO(assert(bound(world), "the first serving binds both namespaces"))
-            _ <- IO(assert(head(f) > completed, "the binding and the write follow the completion"))
-            again <- serve(path).use { running =>
-              val http = new Listener(running, client)
-              http.login().flatMap(http.raw(first._1, _))
-            }
-            _ <- IO(assertEquals(again, request.files.head.content))
-          } yield ()
-        }.unsafeRunSync()
+        // The selected ports of the first start: an ordinary write by the owner and a read of it. (The account projection of
+        // a login is the ordinary start's own; this import's source has no accounts, so no sign-in is made here.)
+        val receipt = serve(path).use { running => IO.blocking {
+          println(f"selected imported: complete startup with the first binding ${(System.nanoTime() - began) / 1e9}%.3f s; load $load%.2f")
+          val written = running.root.archive.ingest("a", request)
+          assertEquals(running.root.reads.messages("a", written.sessionId, 0, 10, None).messages, request.messages)
+          written
+        }}.unsafeRunSync()
+        assert(bound(world), "the first serving binds both namespaces")
+        assert(head(f) > completed, "the binding and the write follow the completion")
+        serve(path).use(running => IO.blocking(assertEquals(running.root.reads.messages("a", receipt.sessionId, 0, 10, None).messages, request.messages))).unsafeRunSync()
         // A listener that cannot bind: the start of a bound store writes nothing and releases what it held.
         val settled = head(f)
         Using.resource(new ServerSocket(0, 1, InetAddress.getLoopbackAddress)) { occupied =>
@@ -174,7 +157,7 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
-        val world = new Import(f, resolved(path), production)
+        val world = new Import(f, resolved(path), production, None)
         world.complete()
         val unstarted = image(f)
         // Before: the stopped report's inventory refuses a store whose namespaces are unbound, and prints nothing. No
@@ -185,7 +168,7 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
           case other => fail(s"expected the inventory's refusal of an unbound namespace, got $other")
         }
         assertEquals(none, Vector.empty[String])
-        for ((name, arguments) <- Verbs) command(path, name, arguments*)
+        for ((name, arguments) <- Verbs) assert(!command(path, name, arguments*)._1.toOption.contains(true), s"$name answered clean on an unbound store")
         assertEquals(image(f), unstarted, "a strict command on an unstarted import wrote")
         assert(!bound(world))
 
@@ -220,7 +203,7 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
-        val world = new Import(f, resolved(path), production)
+        val world = new Import(f, resolved(path), production, None)
         val done = world.complete()
         val probed = run(ClickHouseImportedStoreStart.probe(world.settings))
         val parsed = DarkStoreProcess.read(path)
@@ -319,7 +302,7 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
-        val world = new Import(f, resolved(path), production)
+        val world = new Import(f, resolved(path), production, None)
         world.reserve()
         // A reservation is a reservation: the transfer owns the database.
         val before = image(f)
@@ -347,6 +330,27 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
         val files = world.filesReservation(RootBinding(FileLayout.Version, UUID.randomUUID(), UUID.randomUUID(), 1L, 1L))
         run(world.engine.write(_.put(ClickHouseTransferRows.state(files, serving = true))))
         refuses(f, path, InheritedFiles, observation = true, report = true)
+      }
+    }
+  }
+
+  test("a completed import that retains an earlier width is continued by the same observation") {
+    ClickHouseFixture { f =>
+      val config = settings(ClickHouseSelectedImportedFixture.configuration())
+      file(config, f.db.endpoint, None) { path =>
+        val world = new Import(f, resolved(path), production, Some(5))
+        world.complete()
+        // The import made the tables of the retained width, which are not the declaration's: the declared probe's standing is
+        // nevertheless the completed import, and the launcher continues it.
+        run(ClickHouseDeclaredBootstrap.probe(world.settings, resolved(path), chronicle.NativeStoreSettings.Placement.InStore)).standing match {
+          case ClickHouseDeclaredBootstrap.Standing.Transfer(_, ClickHouseDeclaredBootstrap.Mode.Complete) => ()
+          case other => fail(s"expected the completed import, got $other")
+        }
+        val request = Fixtures.snapshot()
+        val receipt = serve(path).use(running => IO.blocking(running.root.archive.ingest("a", request))).unsafeRunSync()
+        assert(bound(world), "the first serving binds both namespaces")
+        serve(path).use(running => IO.blocking(assertEquals(running.root.reads.messages("a", receipt.sessionId, 0, 10, None).messages, request.messages))).unsafeRunSync()
+        assert(command(path, "search-verify", "pieces")._1.get)
       }
     }
   }

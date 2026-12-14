@@ -28,7 +28,9 @@ private[clickhouse] object ClickHouseSelectedImportedFixture {
     made.copy(users = List("a", "reserved", "zz134").map(id => UserConfig(id, id, hash, id == "a", id == "a")))
   }
 
-  final class Import(val f: ClickHouseFixture, val deployed: Config, val bounds: Bounds) extends ClickHouseTransferFixtureData {
+  /** `retained`: the width of an earlier space that the source's registry also holds (its tables are made by the import and
+    * are not the configured declaration's), or none. */
+  final class Import(val f: ClickHouseFixture, val deployed: Config, val bounds: Bounds, retained: Option[Int]) extends ClickHouseTransferFixtureData {
     val catalogue: IndexProfileCatalog = IndexProfileCatalog.current(deployed)
     val declared: ArchiveDeclaration = ArchiveDeclaration.of(deployed, catalogue)
     val manifest: EmbeddingManifest = EmbeddingManifest(EmbeddingSpaceDescriptor.from(deployed.embedding), None)
@@ -45,11 +47,16 @@ private[clickhouse] object ClickHouseSelectedImportedFixture {
         Record.Profile(owned.profile, space.id, owned.policy.toString, Value.SemanticJson(owned.descriptor)),
         Record.Adoption(EmbeddingLedger.namespace, 1L, manifest.id, Value.Opaque(utf8(manifest.json.noSpaces)), false, SourceFixture.now)) ++
         declared.users.map(u => Record.OwnerTarget(u.id, owned.profile, 7L))
+      val earlier = retained.toVector.flatMap { width =>
+        val other = IndexProfileCatalog.current(deployed.copy(embedding = deployed.embedding.copy(dimensions = width))).preferred
+        val kept: Record.Space = Record.Space(other.embedding.id, other.embedding.dimensions, Value.SemanticJson(other.embedding.json))
+        Vector[Record](kept, Record.Profile(other.profile, kept.id, other.policy.toString, Value.SemanticJson(other.descriptor)))
+      }
       val members = declared.users.take(2).map(_.id)
       val admission = Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace).flatMap { ns =>
         Record.AdmissionAccount(ns, first) +: members.toVector.map(user => Record.AdmissionMember(ns, user, group.toString))
       }
-      people ++ Vector[Record](Record.Group(group, first, "friends")) ++ members.map(Record.Member(group, _)) ++ Vector[Record](Record.Epochs(53L, 28L)) ++ registry ++ admission
+      people ++ Vector[Record](Record.Group(group, first, "friends")) ++ members.map(Record.Member(group, _)) ++ Vector[Record](Record.Epochs(53L, 28L)) ++ registry ++ earlier ++ admission
     }
 
     private final class Source(target: TargetId) extends ExportView {
