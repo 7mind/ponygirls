@@ -5,9 +5,10 @@ import chronicle.{DomainError, GenerationRows, ProblemRows, StagedGeneration, St
 import chronicle.storage.transfer.Manifest
 import com.mongodb.client.model.{Aggregates, Filters}
 import java.util.UUID
-import org.bson.{BsonArray, BsonDocument, BsonInt32, BsonInt64, BsonValue}
+import org.bson.{BsonArray, BsonDocument, BsonInt32, BsonInt64, BsonString, BsonValue}
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, MongoFailure, Query, ReadUnit, Stored, WriteUnit}
+import ponygirls.retrieval.ManifestVectorForm
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -190,9 +191,15 @@ private[mongodb] object StoredVersion {
   * @param version its version of its lineage, absent while staged or for a flat publication
   * @param parent the published generation that it continues; None for a root
   * @param retired an explicit rebuild retired it: a view of it is refused
-  * @param held what it holds, from its switch on ([[Held]]) */
+  * @param held what it holds, from its switch on ([[Held]])
+  * @param pieceForm the vector form that this generation's pieces projection is in: `Float32` for what this store
+  *                  publishes natively, `Float16` for a generation that a store transfer imported from a `text`
+  *                  space (each piece's vector is a single-precision cell that holds the exact half-precision value).
+  *                  It is a fact of the generation, set only by [[GenerationDocs.withPieceForm]]; a new generation
+  *                  is always `Float32`, whatever its parent is. */
 private[mongodb] final case class StoredGeneration(id: UUID, source: UUID, profile: String, format: String | Null, lineageId: Option[UUID], publishingRun: Option[UUID],
-  publishingJob: Option[UUID], revision: Int, passages: Int, pieces: Int, version: Option[Int], parent: Option[UUID], retired: Boolean, held: Option[Held]) extends ViewedGeneration {
+  publishingJob: Option[UUID], revision: Int, passages: Int, pieces: Int, version: Option[Int], parent: Option[UUID], retired: Boolean, held: Option[Held],
+  pieceForm: ManifestVectorForm = ManifestVectorForm.Float32) extends ViewedGeneration {
   /** A flat singleton may use its own UUID in a serving projection. It still has no wire lineage. */
   def lineage: UUID = lineageId.getOrElse(id)
   def flat: Boolean = version.isEmpty && held.contains(Runs.root(id)) && parent.isEmpty && lineageId.forall(_ == id)
@@ -226,6 +233,7 @@ private[mongodb] object StoredGeneration {
   * | `held` | document or null | active membership, null while staged. The three serving lanes contain the origin and half-open points; exact version membership additionally has the Context lane and each interval's introduction and provenance. An ordinary root's intervals are implicit in its ownership. |
   * | `closedIntervals` | document, optional | that version's closed intervals, under their lane; their exclusive end version is the enclosing generation's version |
   * | `lastWindow` | int or null, optional | the historical decision boundary, only when it is not the cut's window |
+  * | `pieceForm` | text, optional | `Float16` when the pieces projection is in the imported half form; absent for the native single form, which is never written as a value. Any other stored value is `stored-row` |
   *
   * The index [[Lineage]] (`lineage`, `version`) answers the versions of a lineage in their order, and its latest. A
   * staged generation has no version and is none of them.
@@ -238,6 +246,8 @@ private[mongodb] object GenerationDocs {
   val HeldField = "held"
   val Cut = "cut"
   private val LastWindow = "lastWindow"
+  /** The generation's mark of the imported half form ([[StoredGeneration.pieceForm]]). */
+  val PieceForm = "pieceForm"
   private val Version = "version"
   private val LineageOf = "lineage"
   private val Closed = "closedIntervals"
@@ -263,12 +273,34 @@ private[mongodb] object GenerationDocs {
     Doc(PublicationMembership.lanes.map(kind => kind.sql -> Doc.array(of.closed.collect { case PublicationMembership.Closed(`kind`, row) => interval(row) }))*)
   private def held(of: Held): BsonValue = Doc(Points.kinds.map(kind => kind.sql -> runs(of.of(kind)))*)
   /** A generation's document, with its cut. */
-  def document(generation: StoredGeneration, cut: Option[String]): BsonDocument = Doc("_id" -> Doc.text(generation.id.toString), "source" -> Doc.text(generation.source.toString),
-    "profile" -> Doc.text(generation.profile), "format" -> Doc.optional(generation.formatLabel)(Doc.text), LineageOf -> Doc.optional(generation.lineageId)(id => Doc.text(id.toString)),
-    "run" -> Doc.optional(generation.publishingRun)(id => Doc.text(id.toString)), "job" -> Doc.optional(generation.publishingJob)(id => Doc.text(id.toString)),
-    "revision" -> Doc.int(generation.revision), "passages" -> Doc.int(generation.passages), "pieces" -> Doc.int(generation.pieces),
-    Version -> Doc.optional(generation.version)(Doc.int), "parent" -> Doc.optional(generation.parent)(parent => Doc.text(parent.toString)), Cut -> Doc.optional(cut)(Doc.text),
-    "retired" -> Doc.flag(generation.retired), HeldField -> Doc.optional(generation.held)(held))
+  def document(generation: StoredGeneration, cut: Option[String]): BsonDocument = {
+    val native = Doc("_id" -> Doc.text(generation.id.toString), "source" -> Doc.text(generation.source.toString),
+      "profile" -> Doc.text(generation.profile), "format" -> Doc.optional(generation.formatLabel)(Doc.text), LineageOf -> Doc.optional(generation.lineageId)(id => Doc.text(id.toString)),
+      "run" -> Doc.optional(generation.publishingRun)(id => Doc.text(id.toString)), "job" -> Doc.optional(generation.publishingJob)(id => Doc.text(id.toString)),
+      "revision" -> Doc.int(generation.revision), "passages" -> Doc.int(generation.passages), "pieces" -> Doc.int(generation.pieces),
+      Version -> Doc.optional(generation.version)(Doc.int), "parent" -> Doc.optional(generation.parent)(parent => Doc.text(parent.toString)), Cut -> Doc.optional(cut)(Doc.text),
+      "retired" -> Doc.flag(generation.retired), HeldField -> Doc.optional(generation.held)(held))
+    withPieceForm(native, generation.pieceForm)
+  }
+  /** The form of the pieces projection that a generation document records: `Float32` where the field is absent
+    * (every document this store wrote before the mark), `Float16` where it holds exactly that name. Anything else
+    * (null, another name, another type, `Float32` written out) is `stored-row`, never absence. */
+  def pieceForm(document: BsonDocument): ManifestVectorForm = document.get(PieceForm) match {
+    case null => ManifestVectorForm.Float32
+    case value: BsonString if value.getValue == ManifestVectorForm.Float16.toString => ManifestVectorForm.Float16
+    case _ => PublicationRows.broken(collection, PieceForm)
+  }
+  /** `document` as a copy that records its pieces projection in `form`. `Float32` is the absence of the field, so
+    * a document with it is the document that was written before the mark existed, byte for byte; `Float16` is the
+    * mark of a generation that a transfer imported in the half form. Nothing else of the document changes. */
+  def withPieceForm(document: BsonDocument, form: ManifestVectorForm): BsonDocument = {
+    val marked = document.clone()
+    form match {
+      case ManifestVectorForm.Float32 => marked.remove(PieceForm)
+      case ManifestVectorForm.Float16 => marked.put(PieceForm, Doc.text(form.toString))
+    }
+    marked
+  }
   /** The generation that a document of the collection holds, whole or without its cut. */
   def generation(document: BsonDocument): StoredGeneration = {
     import PublicationRows.*
@@ -280,7 +312,7 @@ private[mongodb] object GenerationDocs {
     }
     StoredGeneration(ContentRows.uuid(collection, "_id", stored.id), id(collection, stored, "source"), stored.text("profile"), stored.textOption("format").orNull, idOption(collection, stored, LineageOf),
       idOption(collection, stored, "run"), idOption(collection, stored, "job"), stored.int("revision"), stored.int("passages"), stored.int("pieces"), stored.intOption(Version),
-      idOption(collection, stored, "parent"), stored.flag("retired"), holds)
+      idOption(collection, stored, "parent"), stored.flag("retired"), holds, pieceForm(document))
   }
   private val PublicationTags = "publicationTags"
   val PublicationTagRows: Int = 12000
