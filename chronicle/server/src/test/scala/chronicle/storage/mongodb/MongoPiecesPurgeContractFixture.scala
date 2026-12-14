@@ -46,10 +46,20 @@ private[mongodb] trait MongoPiecesPurgeContractFixture extends PiecesPurgeContra
     def archive: SessionArchive & SessionReads = storage
     def index: SearchUnits = storage.searchUnits.get
     def accounts: AccountUnits = storage.accounts
-    def mutations: OwnerMutations = storage.mutations
+    def mutations: OwnerMutations = timed(storage.mutations)
     def auth: Auth = {
       val current = storage
-      Auth.over(current.accounts, current.mutations, setup, new JobBudget(JobLimits.production, current.accountClock), current.accountClock)
+      Auth.over(current.accounts, timed(current.mutations), setup, new JobBudget(JobLimits.production, current.accountClock), current.accountClock)
+    }
+
+    // The owner's unit is the purge's whole cost: both detaches, the sweep notices and the receipt commit in it. Its wall
+    // time, from the call to the commit (a contender's includes its wait for the store's writer), is printed for the report.
+    private def timed(current: OwnerMutations): OwnerMutations = new OwnerMutations {
+      export current.{groups, receipt, retryFailedPlan, massRetryPlan, reindexPlan, profileSwitchPlan, reindexStatus}
+      def mutate[A](owner: String)(work: OwnerUnit => A): A = {
+        val start = System.nanoTime()
+        try current.mutate(owner)(work) finally println(f"MongoDB purge contract owner unit: ${(System.nanoTime() - start) / 1e6}%.1f ms")
+      }
     }
     def uploads: UploadStore = storage.uploads(setup, UploadPolicy.production)
 
