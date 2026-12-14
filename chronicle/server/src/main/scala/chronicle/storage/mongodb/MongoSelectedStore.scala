@@ -6,6 +6,7 @@ import chronicle.plugins.StoreLaunch
 import java.time.Clock
 import java.util.UUID
 import ponygirls.mongodb.MongoLimits
+import ponygirls.retrieval.ManifestSource
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
@@ -81,8 +82,10 @@ private[chronicle] object MongoSelectedStore {
       val observe = MongoSearchReady.saved(endpoint, probe).map { saved =>
         new StoreLaunch.Observation(saved.adoption, resolution => {
           val resolved = saved.resolve(resolution)
+          // Only a declared identity may start a new archive; a reported one keeps the joined start's policy.
+          val declared = resolution.source == ManifestSource.Declared
           new StoreLaunch.Open(
-            (config, _) => serving(settings(config), resolved),
+            (config, _) => serving(settings(config), resolved, declared),
             (config, command, report) => {
               val verify = operation(command)
               val commands = new MongoSearchCommands(settings(config), resolved)
@@ -99,10 +102,11 @@ private[chronicle] object MongoSelectedStore {
     case _ => throw DomainError("config", "the MongoDB module requires MongoDB settings")
   }
 
-  private def serving(settings: MongoSearchReady.Settings, resolved: MongoSearchStartup.Resolved): StoreLaunch.Serving[MongoSelectedStore] =
+  private def serving(settings: MongoSearchReady.Settings, resolved: MongoSearchStartup.Resolved,
+      declared: Boolean): StoreLaunch.Serving[MongoSelectedStore] =
     new StoreLaunch.Serving(Resource.suspend(IO {
       val lines = ListBuffer.empty[String]
-      MongoSearchReady.start(settings, resolved, line => { lines += line; () }).map { ready =>
+      MongoDeclaredBootstrap.launch(settings, resolved, declared, line => { lines += line; () }).map { ready =>
         // MongoDB reports failures per operation; its runtime has no fatal process signal.
         new StoreLaunch.Started(new MongoSelectedStore(ready), lines.toList, IO.never)
       }
