@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as Product, *}
 import chronicle.Wire
+import chronicle.storage.transfer.Manifest.IndexPolicy
 import chronicle.api.{IngestRequest, Message, RawFile}
 import chronicle.storage.files.{BoundedBlocks, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, ObjectId, ObservedImmutableBytes,
   OwnerIdentity, OwnerScope, RootBinding, Shard}
@@ -169,13 +170,13 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
     }
     // A live source carries its search head: the importer's own projection of the archived revision, as the family's cases do.
     val projected = MongoTransferSearchHeadsRows.projection(id.session, 1, owner, request, None)
-    val named = MongoTransferSearchHeadsRows.index(id.session, 1)
+    val searchId = MongoTransferSearchHeadsRows.index(id.session, 1)
     val described = MongoTransferSearchHeadsRows.description(projected)
     rows ++= Vector(
-      Record.IndexExpectation(MongoTransferSearchHeadsRows.namespace, id.session, 0L, true, Some(owner), None, None, IndexPolicy.Install, Some(named), Some(described)),
-      Record.IndexInstallation(named, 0L, None, None, projected.owners.toVector, projected.admissionOwner, InstallationState.Installed,
+      Record.IndexExpectation(MongoTransferSearchHeadsRows.namespace, id.session, 0L, true, Some(owner), None, None, IndexPolicy.Install, Some(searchId), Some(described)),
+      Record.IndexInstallation(searchId, 0L, None, None, projected.owners.toVector, projected.admissionOwner, InstallationState.Installed,
         projected.chunks.size, Digest.parse(MongoTransferSearchHeadsRows.progress(projected).digest), described, None, LexicalRule.id, None)) ++
-      projected.chunks.zipWithIndex.map((c, slot) => MongoTransferSearchHeadsRows.piece(named, slot, c, owner))
+      projected.chunks.zipWithIndex.map((c, slot) => MongoTransferSearchHeadsRows.piece(searchId, slot, c, owner))
     rows.result() -> held.result()
   }
 

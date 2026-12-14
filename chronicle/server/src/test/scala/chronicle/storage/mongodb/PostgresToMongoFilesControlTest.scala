@@ -4,6 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as Product, *}
 import chronicle.Wire
+import chronicle.storage.transfer.Manifest.IndexPolicy
 import chronicle.api.{IngestRequest, Message}
 import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, ImmutableBytes, ObjectId,
   ObservedImmutableBytes, OwnerIdentity, OwnerScope, Prepared, RootBinding, Shard, WriterToken}
