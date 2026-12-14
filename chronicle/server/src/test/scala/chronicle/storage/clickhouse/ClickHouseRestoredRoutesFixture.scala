@@ -98,16 +98,21 @@ private[clickhouse] object ClickHouseRestoredRoutesFixture {
       f.db.command(s"ALTER TABLE ${ChronicleTables.Pieces.name} UPDATE value=${text(chronicle.Wire.encode(Chunk.codecJson, chunk).noSpaces)} WHERE $key SETTINGS mutations_sync=2")
   }
 
+  /** One statement as the wire carried it. `metered` marks the statements of the payload reader's own meter
+    * (`ClickHouseManifestPayload.Work`, the request's shared budget of 64): they carry its physical limits. */
+  final case class Sample(kind: String, rows: Long, bytes: Long, millis: Double, metered: Boolean)
+
   final class Meter(under: NativeWire) extends NativeWire {
-    private var samples = Vector.empty[(String, Long, Long, Double)]
-    def drain(): Vector[(String, Long, Long, Double)] = synchronized { val found = samples; samples = Vector.empty; found }
+    private var samples = Vector.empty[Sample]
+    def drain(): Vector[Sample] = synchronized { val found = samples; samples = Vector.empty; found }
+    /** What `read` sent, without a report of its own. */
+    def taken[A](read: => A): (A, Vector[Sample]) = { drain(); val result = read; (result, drain()) }
+    def summary(all: Vector[Sample]): String =
+      s"${all.count(_.metered)} metered of ${all.size} statements, ${all.map(_.rows).sum} physical rows/${all.map(_.bytes).sum} bytes, " +
+        f"slowest ${all.map(_.millis).maxOption.getOrElse(0.0)}%.2f ms"
     def measure[A](name: String)(read: => A): A = {
       drain()
-      timed(name) { try read finally {
-        val all = drain()
-        println(f"$name: ${all.size} statements, ${all.map(_._2).sum} physical rows/${all.map(_._3).sum} bytes, " +
-          f"slowest ${all.map(_._4).maxOption.getOrElse(0.0)}%.2f ms")
-      }}
+      timed(name) { try read finally println(s"$name: ${summary(drain())}") }
     }
     def send(request: WireRequest): WireAnswer = {
       val start = System.nanoTime()
@@ -115,7 +120,8 @@ private[clickhouse] object ClickHouseRestoredRoutesFixture {
       val elapsed = (System.nanoTime() - start) / 1e6
       val attrs = answer.summary.flatMap(io.circe.parser.parse(_).toOption).map(_.hcursor)
       def counter(key: String) = attrs.flatMap(c => c.get[Long](key).toOption.orElse(c.get[String](key).toOption.flatMap(_.toLongOption)))
-      synchronized { samples :+= ((ClickHouseFixture.named(request), counter("read_rows").getOrElse(0L), counter("read_bytes").getOrElse(0L), elapsed)) }
+      val metered = ClickHouseFixture.text(request).contains(ClickHouseManifestPayload.Settings)
+      synchronized { samples :+= Sample(ClickHouseFixture.named(request), counter("read_rows").getOrElse(0L), counter("read_bytes").getOrElse(0L), elapsed, metered) }
       answer
     }
   }
@@ -134,13 +140,9 @@ private[clickhouse] object ClickHouseRestoredRoutesFixture {
       val live = timed("one native publication witness") { ClickHouseHeldInstallRead.publication(view, handle, shape.key.session).get }
       require(live.binds(installed.binding))
       val samples = meter.drain()
-      require(samples.exists(_._2 > 0L))
-      println(s"Publication witness, ${installed.binding.count} pieces: ${samples.size} statements, ${samples.map(_._2).sum} physical rows/${samples.map(_._3).sum} bytes")
-      samples.foreach { (kind, rows, bytes, millis) => println(f"  $kind: $rows rows/$bytes bytes in $millis%.2f ms") }
+      require(samples.exists(_.rows > 0L))
+      println(s"Publication witness, ${installed.binding.count} pieces: ${samples.size} statements, ${samples.map(_.rows).sum} physical rows/${samples.map(_.bytes).sum} bytes")
+      samples.foreach(s => println(f"  ${s.kind}: ${s.rows} rows/${s.bytes} bytes in ${s.millis}%.2f ms"))
     }
   }
-}
-
-object ClickHouseRestoredServingMeasurement {
-  def main(args: Array[String]): Unit = ClickHouseRestoredRoutesFixture.measurePublication()
 }

@@ -4,6 +4,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
 import java.util.UUID
+import ponygirls.auth.IndexingChoice
 import ponygirls.retrieval.{RetrievalUnit, ValueCorpus}
 import scala.concurrent.duration.*
 
@@ -191,6 +192,91 @@ final class ClickHouseRestoredPageTest extends munit.FunSuite {
       ClickHousePiecesFillFixtures.choice(w.storage, ponygirls.auth.IndexingChoice.Enable)
       val restored = meter.measure("restored ten-hit page")(coded(d.search.search(Owner, query, None)))
       assertEquals(restored, Right(ordinary))
+    }}
+  }
+}
+
+/** The cost of a restored page over an ordinary page of the same publications, counted by the reader's own meter
+  * (the statements that carry the payload reader's limits, of its request budget of 64): it must not grow with the
+  * number of restored contributors or of re-published hits, or a healthy restored page is refused `read-budget`
+  * where the same page of ordinary publications fits. */
+final class ClickHouseRestoredCostTest extends munit.FunSuite with ClauseSearchFixtures {
+  override val munitTimeout: Duration = ClickHouseAdapter.LegBound
+  import ClickHousePiecesFillFixtures.{Owner, World, choice}
+  import ClickHouseRestoredRoutesFixture.*
+
+  /** Purges the ordinary installations of `ids` and installs each earlier-space publication again, indexing off meanwhile. */
+  private final class Restoring(f: ClickHouseFixture, w: World) {
+    private lazy val earlier = new ClickHouseHeldInstallFixture.Earlier(f, w)
+    private lazy val lane = earlier.lane()
+    private lazy val switch = new HeldRestoreSwitch(lane)
+    def apply(ids: Seq[UUID]): Unit = {
+      choice(w.storage, IndexingChoice.Disable)
+      w.units.write { (_, pieces, _) => ids.foreach(id => pieces.purgeManifest(id.toString, pieces.incarnation(id.toString))) }
+      ids.foreach { id => val _ = switch.install(earlier.seal(id, lane)) }
+      choice(w.storage, IndexingChoice.Enable)
+    }
+  }
+  private def metered(samples: Vector[Sample]): Int = samples.count(_.metered)
+
+  private def rooted(w: World, project: String): Claim = {
+    val c = w.claim(w.request(1, None, 0, project))
+    assert(w.storage.publishProblems(c, new SyntheticRows(c, 1, 1, w.config.embedding.dimensions)))
+    assertEquals(w.fill(w.key(c.sessionId)), PiecesFill.Outcome.Installed)
+    c
+  }
+  private def republished(w: World, from: Claim, project: String): Unit = {
+    val after = w.claim(w.request(1, Some(from.snapshot.source), from.revision, project))
+    val prep = new ClickHousePiecesPreparation(w.storage, w.units, w.catalog)
+    assert(new ClickHousePiecesSwitch(w.storage, w.units).publish(after, new SyntheticRows(after, 1, 1, w.config.embedding.dimensions))(
+      prep.prepare(after, _, RetrievalUnit.MaxManifestPieces)))
+  }
+
+  test("an Archive page meters the same extra statements for two and for three identified restored contributors") {
+    timed("Table statements by restored contributors") { ClickHouseFixture { f =>
+      val w = ClickHouseHeldInstallFixture.world(f)
+      val meter = new Meter(f.db.wire())
+      val d = new Deployment(f.storage(f.over(_ => meter), w.config), w.catalog.preferred)
+      w.units.write((_, pieces, _) => pieces.setAdmissionEnabled(Owner, true))
+      val roots = Vector.fill(3)(rooted(w, "legacy root").sessionId)
+      val q = ArchiveQuery(s"mode:lexical $marker", ArchiveSort.Title, SortDirection.Asc, None, 1, false)
+      val (ordinary, plain) = meter.taken(listed(d.archive, q, Owner))
+      val lead = ordinary.rows.map(_.head.id)
+      assertEquals((lead.size, ordinary.total), (1, roots.size.toLong))
+      assert(metered(plain) > 0, "the meter knows no statement of the reader")
+      val restoring = new Restoring(f, w)
+      val rest = roots.filterNot(lead.contains)
+      restoring(lead ++ rest.take(1))
+      val (two, ofTwo) = meter.taken(listed(d.archive, q, Owner))
+      restoring(rest.drop(1))
+      val (three, ofThree) = meter.taken(listed(d.archive, q, Owner))
+      assertEquals(metered(ofTwo) - metered(plain), metered(ofThree) - metered(plain))
+      assertEquals((two, three), (ordinary, ordinary))
+    }}
+  }
+
+  test("an MCP page meters the same extra statements for one and for two re-published hits") {
+    timed("MCP statements by re-published hits") { ClickHouseFixture { f =>
+      val w = ClickHouseHeldInstallFixture.world(f)
+      val meter = new Meter(f.db.wire())
+      val d = new Deployment(f.storage(f.over(_ => meter), w.config), w.catalog.preferred)
+      w.units.write((_, pieces, _) => pieces.setAdmissionEnabled(Owner, true))
+      // Page x: one re-published hit and one of the first revision. Page y: two re-published hits.
+      val x = Vector(rooted(w, "x"), rooted(w, "x"))
+      val y = Vector(rooted(w, "y"), rooted(w, "y"))
+      republished(w, x.head, "x")
+      y.foreach(republished(w, _, "y"))
+      def page(project: String) = SearchQuery(marker, SearchMode.Lexical, SearchFilter(Some(project), None, None, None, Nil), 10, 0)
+      val (ordinaryX, plainX) = meter.taken(coded(d.search.search(Owner, page("x"), None)))
+      val (ordinaryY, plainY) = meter.taken(coded(d.search.search(Owner, page("y"), None)))
+      assertEquals(ordinaryX.map(_.hits.size), Right(2))
+      assertEquals(ordinaryY.map(_.hits.size), Right(2))
+      assert(metered(plainX) > 0 && metered(plainY) > 0, "the meter knows no statement of the reader")
+      new Restoring(f, w)((x ++ y).map(_.sessionId))
+      val (restoredX, ofX) = meter.taken(coded(d.search.search(Owner, page("x"), None)))
+      val (restoredY, ofY) = meter.taken(coded(d.search.search(Owner, page("y"), None)))
+      assertEquals(metered(ofX) - metered(plainX), metered(ofY) - metered(plainY))
+      assertEquals((restoredX, restoredY), (ordinaryX, ordinaryY))
     }}
   }
 }

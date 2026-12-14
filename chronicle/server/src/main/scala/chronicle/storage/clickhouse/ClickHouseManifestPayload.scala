@@ -19,7 +19,8 @@ private[clickhouse] object ClickHouseManifestPayload {
   private val AnswerBytes = 32L * 1024 * 1024
   private val StatementBudget = 64
   private val LimitCodes = Set(158, 241, 307)
-  private val Settings = s" SETTINGS max_threads=1, max_rows_to_read=$ScanRows, max_bytes_to_read=$ScanBytes, " +
+  /** The physical limits that every statement of the payload reader carries; the meter of a test knows its statements by them. */
+  private[clickhouse] val Settings = s" SETTINGS max_threads=1, max_rows_to_read=$ScanRows, max_bytes_to_read=$ScanBytes, " +
     s"max_memory_usage=$MemoryBytes, read_overflow_mode='throw'"
 
   private def refuse(): Nothing = throw DomainError("read-budget", "search payload exceeds the native read envelope")
