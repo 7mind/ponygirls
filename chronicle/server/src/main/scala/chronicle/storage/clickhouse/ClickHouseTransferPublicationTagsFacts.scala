@@ -134,8 +134,6 @@ private[clickhouse] object ClickHouseTransferPublicationTagsFacts {
       row match {
         case r: Record.Generation =>
           requireAt(!generations.contains(r.id.id), k, Refusal.Duplicate)
-          // Gen's native row contains the cut itself, not just the portable window reference.
-          requireAt(!r.lineage.flatMap(_.cut).exists(_.isInstanceOf[Value.Blocked]), k, Refusal.Limit)
           generations(r.id.id) = generation(r); portable(r.id.id) = r
           sourceIds += r.id.session
           if (!r.retired) revisionIds += RevisionId(r.id.session, r.revision)
@@ -167,9 +165,8 @@ private[clickhouse] object ClickHouseTransferPublicationTagsFacts {
         requireAt(generations.get(id).exists(!_.retired), groupKey(Logical.PublicationTag, id), Refusal.MissingLink)
       }
       generations.valuesIterator.foreach { g =>
-        val k = groupKey(Logical.PublicationTag, g.id)
-        // A live flat pointer needs the joined flat search/pin representation, not an invented version zero.
-        requireAt(g.retired || g.version.nonEmpty || !current.contains(g.id), k, Refusal.SourceLayout)
+        // No generation-owned native tag relation: refuse even a single exceptional historical flat
+        // tag that the retained payload cannot give back, before a reservation or any promotion.
         equal(Logical.PublicationTag, g.id, if (g.retired) Set.empty else membership(g, pass, ps), publication.getOrElse(g.id, Set.empty))
       }
       val latest = generations.valuesIterator.filter(g => g.version.nonEmpty && !g.retired).toVector.groupBy(_.lineage).map { (id, history) =>
@@ -181,7 +178,7 @@ private[clickhouse] object ClickHouseTransferPublicationTagsFacts {
         val k = groupKey(Logical.LineageTag, id)
         val g = generations.getOrElse(id, refuse(k, Refusal.MissingLink))
         requireAt(g.source == s.session && !s.tombstone, k, Refusal.MissingLink)
-        requireAt(g.retired || latest.get(g.lineage).exists(_.id == id), k, Refusal.InvalidInterval)
+        requireAt(g.retired || g.version.isEmpty || latest.get(g.lineage).exists(_.id == id), k, Refusal.InvalidInterval)
       }
       lineage.keysIterator.foreach { id =>
         requireAt(generations.get(id).exists(g => !g.retired && g.lineage == id && g.version.contains(0)),

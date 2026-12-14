@@ -6,9 +6,12 @@ import java.nio.ByteBuffer
 import java.nio.channels.{FileChannel, ServerSocketChannel}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, StandardCopyOption}
+import java.nio.file.{LinkOption, NoSuchFileException}
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.{HexFormat, UUID}
 import java.util.concurrent.{CompletableFuture, TimeUnit}
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 abstract class DiskByteFaults extends munit.FunSuite {
@@ -45,6 +48,92 @@ abstract class DiskByteFaults extends munit.FunSuite {
     buffer.limit(math.min(limit, buffer.position() + atMost))
     try file.read(buffer, offset) finally buffer.limit(limit)
   }
+
+  private def snapshot(path: Path): Map[Path, (AnyRef, Option[Vector[Byte]])] = Using.resource(Files.walk(path)) { walk =>
+    walk.iterator().asScala.map { entry =>
+      val attrs = Files.readAttributes(entry, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      // Do not open the empty service or shard lock files: closing another fd can release a held lock.
+      val bytes = Option.when(attrs.isRegularFile)(if (attrs.size() == 0L) Vector.empty else Files.readAllBytes(entry).toVector)
+      path.relativize(entry) -> (attrs.fileKey(), bytes)
+    }.toMap
+  }
+
+  test("a foreign root is refused before recording its candidate") { bound { (root, owner) =>
+    val keep = Using.resource(root.open(owner))(disk => put(disk, token(shard), left).id)
+    val before = snapshot(root.path)
+    var recorded = Option.empty[RootBinding]
+    val candidate = root.reserve(UUID.randomUUID())
+    assertNotEquals(candidate.archive, owner.archive)
+    intercept[ByteFailure.Binding] {
+      root.checkAdoptable(candidate)
+      recorded = Some(candidate)
+    }
+    assert(clue(recorded).isEmpty)
+    assertEquals(snapshot(root.path), before)
+    intercept[ByteFailure.Binding](root.adopt(candidate))
+    Using.resource(root.open(owner))(assertOriginal(_, keep))
+  }}
+
+  test("an unexplained entry is refused without changing the root") { unbound { root =>
+    val entry = Files.createFile(root.path.resolve("unexplained"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+    Files.write(entry, left)
+    val binding = root.reserve()
+    val before = snapshot(root.path)
+    intercept[ByteFailure.Binding](root.checkAdoptable(binding))
+    assertEquals(snapshot(root.path), before)
+  }}
+
+  private def substituteDirectory(path: Path, parked: Path)(body: => Unit): Unit = {
+    Files.move(path, parked, StandardCopyOption.ATOMIC_MOVE)
+    try {
+      Files.createDirectory(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+      try body finally Files.delete(path)
+    } finally Files.move(parked, path, StandardCopyOption.ATOMIC_MOVE)
+  }
+
+  test("a substituted root is refused before delivery of the held handle") { bound { (root, binding) =>
+    var delivered = Option.empty[DiskImmutableBytes]
+    Using.resource(root.open(binding)) { disk =>
+      substituteDirectory(root.path, root.base.resolve("parked")) {
+        intercept[ByteFailure.Binding] {
+          disk.confirmOrdinaryRoot()
+          delivered = Some(disk)
+        }
+        assert(clue(delivered).isEmpty)
+      }
+      intercept[ByteFailure.Binding](disk.confirmOrdinaryRoot())
+    }
+    Using.resource(root.open(binding))(_.confirmOrdinaryRoot())
+  }}
+
+  test("ordinary confirmation refuses replacement of just the held objects directory") { bound { (root, binding) =>
+    Using.resource(root.open(binding)) { disk =>
+      substituteDirectory(root.path.resolve(FileLayout.Objects), root.base.resolve("parked")) {
+        intercept[ByteFailure.Binding](disk.confirmOrdinaryRoot())
+      }
+    }
+    Using.resource(root.open(binding))(_.confirmOrdinaryRoot())
+  }}
+
+  test("ordinary confirmation cannot revalidate a closed handle") { bound { (root, binding) =>
+    val closed = Using.resource(root.open(binding))(disk => disk)
+    Using.resource(root.open(binding)) { reopened =>
+      reopened.confirmOrdinaryRoot()
+      intercept[ByteFailure.Binding](closed.confirmOrdinaryRoot())
+    }
+  }}
+
+  test("a real hand-off stamp refuses ordinary eligibility and held confirmation without changing bytes") { bound { (root, binding) =>
+    Using.resource(root.open(binding)) { disk =>
+      val prepared = put(disk, token(shard), left)
+      root.publishHandoff(binding, prepared.sha256)
+      val before = snapshot(root.path)
+      intercept[ByteFailure.Binding](root.checkAdoptable(binding))
+      assertEquals(snapshot(root.path), before)
+      intercept[ByteFailure.Binding](disk.confirmOrdinaryRoot())
+      assertEquals(snapshot(root.path), before)
+    }
+  }}
 
   test("partial regular-file writes and reads complete the exact content") { bound { (root, binding) =>
     val io = new ByteDiskIo {
@@ -356,6 +445,45 @@ abstract class DiskByteFaults extends munit.FunSuite {
       }
     }}
   }
+
+  test("eligibility leaves a matching partial reservation for adoption to resume") { unbound { root =>
+    val binding = root.reserve()
+    val stop = new ByteDiskIo {
+      private var written = false
+      override def write(file: FileChannel, buffer: ByteBuffer): Int = {
+        if (written) throw failure
+        written = true
+        writing(file, buffer, Integer.BYTES)
+      }
+    }
+    injected(root.adopt(binding, stop))
+    val before = snapshot(root.path)
+    intercept[ByteFailure.Binding](root.checkAdoptable(root.reserve(binding.archive)))
+    root.checkAdoptable(binding)
+    assertEquals(snapshot(root.path), before)
+    root.adopt(binding)
+    Using.resource(root.open(binding))(_.confirmOrdinaryRoot())
+  }}
+
+  test("eligibility does not read a matching reservation's damaged recovery prefix") { unbound { root =>
+    val binding = root.reserve()
+    val stop = new ByteDiskIo { override def point(at: DiskPoint): Unit = if (at == DiskPoint.ReservationReady) throw failure }
+    injected(root.adopt(binding, stop))
+    val reservation = Using.resource(Files.list(root.path))(_.filter(_ != root.path.resolve(FileLayout.ServiceLock)).findFirst().orElseThrow())
+    Files.write(reservation, Array((binding.encode.head ^ 0xff).toByte))
+    val before = snapshot(root.path)
+    root.checkAdoptable(binding)
+    assertEquals(snapshot(root.path), before)
+    intercept[ByteFailure.Binding](root.adopt(binding))
+  }}
+
+  test("eligibility does not recover the objects directory of an already linked marker") { bound { (root, binding) =>
+    Files.delete(root.path.resolve(FileLayout.Objects))
+    val before = snapshot(root.path)
+    root.checkAdoptable(binding)
+    assertEquals(snapshot(root.path), before)
+    assert(intercept[ByteFailure.Io](root.adopt(binding)).getCause.isInstanceOf[NoSuchFileException])
+  }}
 
   for (oversize <- Vector(false, true)) {
     test(if (oversize) "adoption preserves and refuses an oversized reservation" else "adoption preserves and refuses a foreign reservation prefix") { unbound { root =>

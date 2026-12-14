@@ -52,6 +52,7 @@ private object PostgresHeldRestoreJournal {
   private def encode(row: Row): Json = {
     val seal=row.seal; val b=seal.binding; val s=b.source; val f=b.fence; val p=b.profile; val r=seal.request
     require(row.effective==r.copy(target=r.target.copy(replaces=row.effective.target.replaces)))
+    require(row.receipt.forall(v => v==row.installed(v.life,v.head)))
     require(row.description.forall(_==r.target.description))
     val h=r.held; val t=r.target
     // Shared columns really are equal for this mapping. Never normalize a different supplied spec.
@@ -69,6 +70,7 @@ private object PostgresHeldRestoreJournal {
       "checkpoint"->str(r.checkpoint),"content"->str(r.held.contentDigest),"publicationPairs"->pairs(seal.pairs),"replaces"->opt(row.effective.target.replaces)(token),
       "description"->bool(row.description.nonEmpty),"pairs"->pairs(row.pairs),"seek"->opt(row.seek)(v => Json.arr(opt(v.fixed)(i => n(i)),str(v.tag),str(v.digest))),
       "stage"->opt(row.stage)(x => token(x.stage)),"appended"->Json.arr(n(row.appended.next),str(row.appended.digest)),
+      "receipt"->opt(row.receipt)(v => Json.arr(life(v.life),head(v.head))),
       "verification"->opt(row.verification)(v => Json.arr(n(v.checked),bool(v.sealedVersion))))
   }
   private def decode(j: Json): Row = {
@@ -98,9 +100,11 @@ private object PostgresHeldRestoreJournal {
     val description=DescriptionToken(dst(4).text,dst(0).text,fence.incarnation,dst(5).text)
     val t=StageSpec(dst(0).text,fence.incarnation,dst(1).text,fence.expected,ManifestAuthority(dst(2).text,dst(3).option(_.text)),b.rule,mode,b.count,description,owners,admission,None,digest,None)
     val seal=HeldPiecesProof.Seal(at,b,get("publicationPairs").commitment,RestoreSpec(t,held,get("checkpoint").text))
-    Row(Cursor(source.session,at,get("sequence").long),seal,seal.request.copy(target=t.copy(replaces=get("replaces").option(_.stage))),Phase.valueOf(get("phase").text),
+    val row=Row(Cursor(source.session,at,get("sequence").long),seal,seal.request.copy(target=t.copy(replaces=get("replaces").option(_.stage))),Phase.valueOf(get("phase").text),
       Option.when(get("description").flag)(t.description),get("pairs").commitment,get("seek").option(x => Seek(x.a(0).option(_.int),x.a(1).text,x.a(2).text)),
       get("stage").option(x => RestoreToken(x.stage)),StageProgress(fields("appended")(0).int,fields("appended")(1).text),
-      get("verification").option(x => SealProgress(x.a(0).int,x.a(1).flag)))
+      get("verification").option(x => SealProgress(x.a(0).int,x.a(1).flag)),
+      None)
+    row.copy(receipt=j.asObject.get.apply("receipt").flatMap(_.option(x => { val h=x.a(1).a; row.installed(x.a(0).incarnation,ManifestHead(ManifestPin(h(0).text,h(1).text),h(2).text)) })))
   }
 }

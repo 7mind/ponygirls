@@ -4,7 +4,7 @@ import chronicle.*
 import chronicle.api.SearchHit
 import java.time.Clock
 import java.util.UUID
-import ponygirls.retrieval.{ManifestPin,RetrievalReads}
+import ponygirls.retrieval.{ManifestHead,RetrievalReads}
 import scala.concurrent.duration.FiniteDuration
 
 private[chronicle] class MemoryManifestSearch(storage: MemoryStorage,within: FiniteDuration,clock: Clock)
@@ -16,9 +16,9 @@ private[chronicle] class MemoryManifestSearch(storage: MemoryStorage,within: Fin
   protected def fetched(selection: String): Unit = ()
 
   protected def joined[A](budget: ReadBudget)(work: Snapshot => A): A =
-    storage.searchUnits.readManifestJoined(() => beforeFence())((archive,pieces,history) => work(new Reading(archive,pieces,history,budget)))
+    storage.searchUnits.readServingJoined(() => beforeFence())((archive,pieces,_,history,restore) => work(new Reading(archive,pieces,history,restore,budget)))
 
-  private final class Reading(archive: MemoryArchive,val pieces: RetrievalReads,history: Key => Vector[Attempt],budget: ReadBudget)
+  private final class Reading(archive: MemoryArchive,val pieces: RetrievalReads,history: Key => Vector[Attempt],restore: MemoryManifestPublicationAuthority.Restore,budget: ReadBudget)
       extends Snapshot {
     override def values[A](read: RetrievalReads => List[A]): List[A] = {
       val result=read(pieces)
@@ -30,14 +30,24 @@ private[chronicle] class MemoryManifestSearch(storage: MemoryStorage,within: Fin
     def progress(reader: String): EmbeddingProgress =
       MemoryManifestSearch.standing(archive.embeddingStandingRows(MemoryEmbeddingStanding.Selection.Visible(reader))).sessions
     def requireCurrent(reader: String): Unit = archive.manifestRequireCurrent(reader)
-    def bind(reader: String,session: UUID,generation: UUID,chunk: UUID,slot: Int,pin: ManifestPin,score: Double): Ref = {
-      val (owner,view)=archive.manifestView(reader,session,generation)
-      val installed=history(Key(session,generation)).exists(a => a.binding.owner==owner && a.binding.revision==view.revision &&
-        a.receipt.contains(Receipt.Installed(pin)))
-      if(!installed) mismatch()
+    private val held=scala.collection.mutable.Map.empty[UUID,(ManifestArchiveHydration.Publication,Int)]
+    private def checkMember(p: ManifestArchiveHydration.Publication,count: Int,slot: Int,chunk: UUID): Unit =
+      if(slot<0 || slot>=count || !p.member(slot).exists(_.id==chunk)) mismatch()
+    def bind(reader: String,session: UUID,chunk: UUID,slot: Int,head: ManifestHead,score: Double): Ref = {
+      val source=archive.archiveDoorSource(reader,session).filter(_.consenting).getOrElse(mismatch())
+      val p=source.serving.getOrElse(mismatch()); val view=p.view
+      val installed=history(Key(session,view.generationId.get)).exists(a => a.binding.owner==source.owner && a.binding.revision==view.revision &&
+        a.receipt.contains(Receipt.Installed(head.pin)))
+      if(!installed) {
+        val authority=MemoryManifestPublicationAuthority.restored(archive,session,source,p,pieces.incarnation(session.toString),head,restore,pieces)
+        checkMember(p,authority.count,slot,chunk); held(session)=(p,authority.count)
+      }
       Ref(session,view,chunk,slot,score)
     }
-    def checkView(reader: String,ref: Ref): Unit = archive.manifestCheckView(reader,ref,budget)
+    def checkView(reader: String,ref: Ref): Unit = {
+      held.get(ref.session).foreach((p,count)=>checkMember(p,count,ref.slot,ref.chunk))
+      archive.manifestCheckView(reader,ref,budget)
+    }
     def payloadBytes(reader: String,refs: List[Ref]): Long = ReadSources.sum(refs.map(ref => archive.manifestPayloadBytes(reader,ref)))
     def fetch(reader: String,refs: List[Ref]): List[SearchHit] = refs.map { ref =>
       fetched("description and chunk")

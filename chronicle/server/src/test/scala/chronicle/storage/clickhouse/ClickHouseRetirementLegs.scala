@@ -1,0 +1,5 @@
+package chronicle.storage.clickhouse
+
+import chronicle.EmbeddingPartRetirementContract
+
+final class EmbeddingPartRetirementClickHouseTest extends EmbeddingPartRetirementContract(ClickHouseAdapter)

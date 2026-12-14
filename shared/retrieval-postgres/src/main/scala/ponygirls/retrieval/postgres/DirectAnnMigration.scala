@@ -10,6 +10,38 @@ private[postgres] object DirectAnnMigration {
   private val stored=RetrievalPlan("""SELECT ch.namespace,ch.id AS ref_key,ch.profile,g.space,ch.embedding
     FROM pony_retrieval_chunks ch JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation""",Nil)
 
+  // JSON strings in the JVM encoder escape ISO control characters, including DELETE and C1; PostgreSQL's
+  // to_json leaves those last two ranges literal. Each remaining codepoint has PostgreSQL's JSON escaping.
+  // Use ordinality so astral characters stay in place as one UTF-8 codepoint, not two UTF-16 units.
+  private[postgres] val policyDigestSql="""encode(sha256(convert_to('["retrieval-profile-v1","'||p.space||'","'||
+    (SELECT coalesce(string_agg(CASE WHEN ascii(ch) BETWEEN 127 AND 159 THEN chr(92)||'u'||lpad(to_hex(ascii(ch)),4,'0')
+      ELSE substring(to_json(ch)::text FROM 2 FOR length(to_json(ch)::text)-2) END,'' ORDER BY ord),'')
+      FROM string_to_table(convert_from(p.policy,'UTF8'),NULL) WITH ORDINALITY AS chars(ch,ord))||'"]','UTF8')),'hex')"""
+
+  // PG text cannot hold NUL. For JSON decoding only, shield escaped backslashes first (so a
+  // literal backslash followed by u0000 is not a NUL); encode SOH as SOH/SOH and NUL as SOH/STX.
+  // The resulting strings are reversible and never used as identities themselves.
+  private val descriptorDocSql="""replace(replace(replace(p.descriptor,repeat(chr(92),2),chr(92)||'u005c'),
+    chr(92)||'u0001',repeat(chr(92)||'u0001',2)),chr(92)||'u0000',chr(92)||'u0001'||chr(92)||'u0002')::json"""
+
+  // Circe's compact UTF-8 string print, one decoded codepoint per token except the two protected
+  // pairs above. No locale-dependent character classes or PostgreSQL JSON pretty-printing.
+  private val descriptorStringSql="""(SELECT '"'||coalesce(string_agg(CASE ch COLLATE "C"
+    WHEN chr(1)||chr(2) THEN chr(92)||'u0000' WHEN chr(1)||chr(1) THEN chr(92)||'u0001'
+    WHEN '"' THEN chr(92)||'"' WHEN chr(92) THEN repeat(chr(92),2)
+    WHEN chr(8) THEN chr(92)||'b' WHEN chr(9) THEN chr(92)||'t' WHEN chr(10) THEN chr(92)||'n'
+    WHEN chr(12) THEN chr(92)||'f' WHEN chr(13) THEN chr(92)||'r'
+    ELSE CASE WHEN ascii(ch)<32 OR ascii(ch) BETWEEN 127 AND 159 THEN chr(92)||'u'||lpad(to_hex(ascii(ch)),4,'0')
+      ELSE ch END END,'' ORDER BY seq),'')||'"' FROM (SELECT token[1] AS ch,seq FROM
+      regexp_matches((elem #>> '{}') COLLATE "C",chr(1)||'['||chr(1)||chr(2)||']|[^'||chr(1)||']','g')
+      WITH ORDINALITY chars(token,seq)) decoded)"""
+
+  // Fingerprints of pg_get_expr(conbin,conrelid,false) for the actual lexical-v6.sql chunks CHECK
+  // on the pinned server, with quote_all_identifiers off and on. These recognize the predicate;
+  // neither a sibling table nor a reconstructed SQL string supplies the definition we reinstall.
+  private val lexicalPredicate="47dd047b88f6c0222cf64192cb5fc6ee977272e6fd560b22b583c486e5df2e3f"
+  private val quotedLexicalPredicate="f092d9ba8b13db8f4ff93ae91a4fa5121de1c8a4d2c9113f5e2203ff93e740cc"
+
   // Registry identifiers hash the stored compact UTF-8 JSON, not a PostgreSQL jsonb re-rendering. Check
   // the referenced descriptors once per binding, including the retired descriptor's extra identity field.
   val step: (Int,String) = 13 -> s"""
@@ -21,26 +53,53 @@ END $$$$;
 LOCK TABLE pony_retrieval_chunks IN ACCESS EXCLUSIVE MODE;
 DO $$$$ BEGIN
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_constraint ch
-    JOIN pg_catalog.pg_constraint h ON h.conrelid='pony_retrieval_head_chunks'::regclass AND h.contype='c'
-      AND h.conname='pony_retrieval_head_chunks_check'
     WHERE ch.conrelid='pony_retrieval_chunks'::regclass AND ch.conname='pony_retrieval_chunks_check'
       AND ch.contype='c' AND ch.conenforced AND NOT ch.connoinherit
-      AND pg_catalog.pg_get_expr(ch.conbin,ch.conrelid)=pg_catalog.pg_get_expr(h.conbin,h.conrelid)
+      AND pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.pg_get_expr(ch.conbin,ch.conrelid,false),'UTF8'))
+        IN (pg_catalog.decode('$lexicalPredicate','hex'),pg_catalog.decode('$quotedLexicalPredicate','hex'))
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_constraint'::regclass
+        AND d.objid=ch.oid AND (d.refclassid<>'pg_catalog.pg_class'::regclass OR d.refobjid<>ch.conrelid))
       AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint x WHERE x.conrelid=ch.conrelid AND x.contype='c' AND x.oid<>ch.oid)) THEN
     RAISE EXCEPTION 'unrecognized Direct lexical constraint' USING ERRCODE='PGD01';
   END IF;
 END $$$$;
+DO $$$$ BEGIN
+  IF EXISTS (SELECT FROM pony_retrieval_profiles p
+    WHERE (p.namespace,p.id) IN (SELECT ch.namespace,ch.profile FROM pony_retrieval_chunks ch)
+      AND p.id IS DISTINCT FROM $policyDigestSql) THEN
+    RAISE EXCEPTION 'stored Direct policy does not hash to its binding' USING ERRCODE='PGD01';
+  END IF;
+EXCEPTION WHEN character_not_in_repertoire THEN
+  RAISE EXCEPTION 'invalid stored Direct policy encoding' USING ERRCODE='PGD01';
+END $$$$;
 ALTER TABLE pony_retrieval_chunks ADD COLUMN $EntryId bigint;
 DO $$$$ BEGIN
   IF EXISTS (WITH bindings AS MATERIALIZED (
-    SELECT p.*,replace(p.descriptor,'\\u0000','\\u0001')::json AS doc FROM pony_retrieval_profiles p
+    SELECT p.*,$descriptorDocSql AS doc FROM pony_retrieval_profiles p
     WHERE (p.namespace,p.id) IN (SELECT ch.namespace,ch.profile FROM pony_retrieval_chunks ch)
+  ), layouts AS (
+    SELECT b.*,CASE WHEN json_typeof(doc)='array' THEN CASE
+      WHEN json_array_length(doc)=8 AND (doc->>0) COLLATE "C"='embedding-space-v2' THEN 1
+      WHEN json_array_length(doc)=9 AND (doc->>0) COLLATE "C"='embedding-space-v1' AND json_typeof(doc->1)='string'
+        AND (doc->>1) COLLATE "C" ~ '^[0-9a-f]{64}$$' THEN 2 END END AS model_pos
+    FROM bindings b
+  ), typed AS MATERIALIZED (
+    SELECT p.*,
+      CASE WHEN json_typeof(doc->(model_pos+2))='number' THEN (doc->>(model_pos+2))::numeric END AS dims
+    FROM layouts p WHERE model_pos IS NOT NULL AND json_typeof(doc->model_pos)='string' AND length(doc->>model_pos)>0
+      AND json_typeof(doc->(model_pos+1))='string' AND length(doc->>(model_pos+1))>0
+      AND json_typeof(doc->(model_pos+3))='boolean'
+      AND json_typeof(doc->(model_pos+4))='string' AND json_typeof(doc->(model_pos+5))='string'
+      AND (doc->>(model_pos+6)) COLLATE "C"='cosine'
+  ), rebuilt AS MATERIALIZED (
+    SELECT p.*,(SELECT '['||string_agg(CASE json_typeof(elem)
+      WHEN 'string' THEN $descriptorStringSql WHEN 'number' THEN trunc(p.dims)::text
+      WHEN 'boolean' THEN (elem::text)::boolean::text END,',' ORDER BY pos)||']'
+      FROM json_array_elements(p.doc) WITH ORDINALITY a(elem,pos)) AS canonical
+    FROM typed p WHERE p.dims BETWEEN 1 AND ${ponygirls.retrieval.Vectors.maxDimensions} AND trunc(p.dims)=p.dims
   ), checked AS MATERIALIZED (
-    SELECT p.namespace,p.id,p.space,p.policy,
-      CASE WHEN p.doc->>0='embedding-space-v2' AND json_array_length(p.doc)=8 THEN (p.doc->>3)::int
-           WHEN p.doc->>0='embedding-space-v1' AND json_array_length(p.doc)=9 THEN (p.doc->>4)::int END AS dims
-    FROM bindings p WHERE p.space=encode(sha256(convert_to(p.descriptor,'UTF8')),'hex')
-      AND p.id=encode(sha256(convert_to('["retrieval-profile-v1","'||p.space||'",'||to_json(convert_from(p.policy,'UTF8'))::text||']','UTF8')),'hex')
+    SELECT namespace,id,space,policy,dims FROM rebuilt WHERE convert_to(descriptor,'UTF8')=convert_to(canonical,'UTF8')
+      AND space COLLATE "C"=encode(sha256(convert_to(canonical,'UTF8')),'hex')
   ) SELECT FROM pony_retrieval_chunks ch WHERE NOT EXISTS (
     SELECT FROM pony_retrieval_generations g JOIN pony_retrieval_sources s ON s.namespace=g.namespace AND s.id=g.source_id
     JOIN checked p ON p.namespace=g.namespace AND p.id=g.profile AND p.space=g.space AND p.policy=g.policy
@@ -48,6 +107,8 @@ DO $$$$ BEGIN
       AND p.dims=vector_dims(ch.embedding))) THEN
     RAISE EXCEPTION 'Direct physical chunk does not match stored generation and profile' USING ERRCODE='23514';
   END IF;
+EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range OR untranslatable_character OR character_not_in_repertoire THEN
+  RAISE EXCEPTION 'invalid stored Direct descriptor encoding or width' USING ERRCODE='23514';
 END $$$$;
 ${DirectAnnContracts.insertion(stored).sql};
 DO $$$$ DECLARE
@@ -71,21 +132,26 @@ BEGIN
   END IF;
 END $$$$;
 DO $$$$ BEGIN
-  IF EXISTS (SELECT FROM pony_retrieval_chunks ch WHERE NOT EXISTS (
-    SELECT FROM pony_retrieval_generations g JOIN $Entries e ON e.namespace=g.namespace AND e.profile=g.profile AND e.space=g.space
-    WHERE g.namespace=ch.namespace AND g.id=ch.generation AND g.source_id=ch.source_id AND g.profile=ch.profile
-      AND e.id=ch.$EntryId AND e.digest=sha256(vector_send(ch.embedding)) AND vector_send(e.embedding)=vector_send(ch.embedding))) THEN
+  -- Each predecessor key admits at most one witness. Join by those keys before testing the binding
+  -- and wire bytes; no witness or an unknown comparison must be rejected as well as a mismatch.
+  IF EXISTS (
+    SELECT FROM pony_retrieval_chunks ch
+    LEFT JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation
+    LEFT JOIN $Entries e ON e.namespace=g.namespace AND e.id=ch.$EntryId
+    WHERE (g.source_id=ch.source_id AND g.profile=ch.profile AND e.profile=g.profile AND e.space=g.space
+      AND e.digest=sha256(vector_send(ch.embedding)) AND vector_send(e.embedding)=vector_send(ch.embedding)) IS NOT TRUE
+  ) THEN
     RAISE EXCEPTION 'Direct physical chunk lacks a byte-verified entry' USING ERRCODE='23514';
   END IF;
 END $$$$;
-ALTER TABLE pony_retrieval_chunks ALTER COLUMN $EntryId SET NOT NULL,
-  ADD FOREIGN KEY (namespace,$EntryId) REFERENCES $Entries(namespace,id) ON DELETE RESTRICT;
+ALTER TABLE pony_retrieval_chunks ALTER COLUMN $EntryId SET NOT NULL;
+ALTER TABLE pony_retrieval_chunks ADD FOREIGN KEY (namespace,$EntryId) REFERENCES $Entries(namespace,id) ON DELETE RESTRICT;
 CREATE INDEX pony_retrieval_direct_ann_refs ON pony_retrieval_chunks(namespace,$EntryId);
 """
 
   def apply(c: Connection): Unit = {
     RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
     try Schema.migrate(c,Schema.migrations.takeWhile(_._1<step._1) :+ step)
-    catch { case e: SQLException if e.getSQLState=="PGD01" => throw RetrievalError("config","unrecognized lexical constraint on Direct chunks") }
+    catch { case e: SQLException if e.getSQLState=="PGD01" => throw RetrievalError("config","incompatible Direct schema or registry policy") }
   }
 }

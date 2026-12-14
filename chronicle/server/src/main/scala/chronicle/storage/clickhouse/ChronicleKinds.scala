@@ -208,6 +208,7 @@ object ChronicleKinds {
     * job's rows. `a1`: the source, the class (`bulk`, `fresh`, or the empty text of a job without one), since when it
     * waits (milliseconds, or the empty text), its window count (the empty text: none), its attempts, its indexing
     * epoch, and the name of its owner and profile as a claim asks for them, each as text. */
+  // Fractional waits carry a `u` before the signed epoch microseconds; whole milliseconds keep their old spelling.
   val JobQ: Kind = kind("jobq", List(Id("job")), "none; present while the job is Queued or Running",
     "s1 owner, s2 profile, n1 state, n2 revision, t1 end of lease or hold (0: none), a1 source, class, waiting since, window count, attempts, indexing epoch, owner and profile",
     "what ClaimOrder selects by", "A1, A2")
@@ -327,6 +328,11 @@ object ChronicleKinds {
   val PiecesPrep: Kind = kind("piecesprep", List(Id("session"), Id("candidate"), Number("attempt", 10)), "pieces preparation checkpoint and switch receipt", "", "pieces preparation journal", "H8b")
   val PiecesPrepOpen: Kind = kind("piecesprepopen", List(Id("session"), Id("candidate"), Text("seek"), Number("attempt", 10)), "checkpoint key (open count or unsettled replacement)", "", "pieces preparation journal seeks", "H8b")
 
+  val HeldPieces: Kind = kind("heldpieces", List(Id("session")), "held proof checkpoint (no payload)", "s1 transition nonce", "earlier-space publication proof", "H8b")
+  val HeldRestore: Kind = kind("heldrestore", List(Id("session")), "held restore checkpoint and eventual receipt (no payload)", "s1 transition nonce", "earlier-space restore preparation", "H8b")
+  val HeldRestoreAnchor: Kind = kind("heldrestoreanchor", List(Id("session"), Number("life epoch", 19), Text("version commitment")),
+    "exact stage token", "", "earlier-space restore replacement anchor", "H8b")
+
   /** Every kind of Chronicle's own, in the order of the design's table. */
   val All: Vector[Kind] = Vector(FileRoot, FileObject, FileSpan, FileObserved, FileOrphan, FileOwned) ++
     Vector(UploadFileProof) ++
@@ -336,7 +342,7 @@ object ChronicleKinds {
     Vector(UploadPurge)
     ++ Vector(Continue, SpaceChange)
     ++ Vector(PartPosition)
-    ++ Vector(PiecesPrep, PiecesPrepOpen)
+    ++ Vector(PiecesPrep, PiecesPrepOpen, HeldPieces, HeldRestore, HeldRestoreAnchor)
 
   val AccountFenceKey: String = AccountFence.key("account")
   val LayoutKey: String = Layout.key("chronicle")

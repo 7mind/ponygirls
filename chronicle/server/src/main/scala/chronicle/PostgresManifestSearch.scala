@@ -4,7 +4,7 @@ import chronicle.api.*
 import java.sql.Connection
 import java.time.Clock
 import java.util.UUID
-import ponygirls.retrieval.{ManifestPin,RetrievalError,RetrievalReads}
+import ponygirls.retrieval.{ManifestHead,RetrievalError,RetrievalReads}
 import ponygirls.retrieval.postgres.ManifestAnnIndex
 
 private[chronicle] final class PostgresManifestSearch(archive: PostgresArchive,settings: SearchDoor.SharedIndex,clock: Clock)
@@ -50,17 +50,34 @@ private[chronicle] final class PostgresManifestSearch(archive: PostgresArchive,s
     }
     def requireCurrent(reader: String): Unit = PassageStorage.requireCurrentPublications(c,archive.indexVisible,reader)
 
-    def bind(reader: String,session: UUID,generation: UUID,chunk: UUID,slot: Int,pin: ManifestPin,score: Double): Ref = {
-      val revision=Sql.one(c,s"""SELECT g.revision FROM ch_sources s JOIN ch_generations g ON g.id=s.published AND g.session_id=s.id
-        WHERE s.id=? AND g.id=? AND ${archive.indexVisible}
+    private val held=scala.collection.mutable.Map.empty[UUID,ManifestPublicationAuthority.Installed]
+    private def member(binding: ManifestPublicationAuthority.Installed,slot: Int,chunk: UUID): Unit = {
+      if(slot<0 || slot>=binding.count) mismatch()
+      val q=PostgresManifestArchiveHydration.slotQuery(binding.view.generationId.get,slot)
+      val rows=Sql.rows(c,q.sql,q.args*)(r => r.getObject("id",classOf[UUID])==chunk && r.getLong("members")==1L &&
+        r.getObject("posting_id",classOf[UUID])==chunk)
+      if(rows!=List(true)) mismatch()
+    }
+    def bind(reader: String,session: UUID,chunk: UUID,slot: Int,head: ManifestHead,score: Double): Ref = {
+      val view=Sql.one(c,s"""SELECT g.id,g.revision FROM ch_sources s JOIN ch_generations g ON g.id=s.published AND g.session_id=s.id
+        WHERE s.id=? AND ${archive.indexVisible}
         AND EXISTS(SELECT 1 FROM ch_pieces_preparation p WHERE p.session_id=s.id AND p.candidate=g.id
           AND p.revision=g.revision AND p.owner=s.owner AND p.version=? AND p.installed_pin=?)""",
-        session,generation,reader,reader,reader,pin.version,pin.id)(_.getInt(1)).getOrElse(mismatch())
-      Ref(session,ContentView(revision,Some(generation)),chunk,slot,score)
+        session,reader,reader,reader,head.pin.version,head.pin.id)(r=>ContentView(r.getInt(2),Some(r.getObject(1,classOf[UUID])))).getOrElse {
+          val binding=PostgresManifestPublicationAuthority.restored(c,archive,reader,session,pieces.incarnation(session.toString),head,pieces)
+          member(binding,slot,chunk); held(session)=binding; binding.view
+        }
+      Ref(session,view,chunk,slot,score)
     }
     def checkView(reader: String,ref: Ref): Unit = {
       try archive.selectView(c,reader,ref.session,Some(ref.view),materialization)
       catch { case e: DomainError if e.code=="not-found" || e.code=="indexed-view-disabled" => mismatch() }
+      held.get(ref.session) match {
+        case Some(binding) => member(binding,ref.slot,ref.chunk)
+        case None => ordinaryMember(ref)
+      }
+    }
+    private def ordinaryMember(ref: Ref): Unit = {
       val slots=GenerationRows.members(GenerationRows.Kind.Piece)
       val found=Sql.rows(c,s"""SELECT ch.id FROM ($slots) m JOIN ch_chunks ch ON ch.generation=m.origin
         AND ch.ordinal>=m.lo AND ch.ordinal<m.hi WHERE ch.ordinal=? LIMIT 2""",

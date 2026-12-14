@@ -41,11 +41,12 @@ private[clickhouse] object ClickHouseTransferPublicationCoreInventory {
     * crosses the wire. The audit covers exactly the complement of the prefix partitions; the
     * inventory codecs check the rest of each address. Bad first bytes, including an empty key,
     * have no logical UUID, so there is no truthful manifest range. */
-  def audit(view: ReadView, kind: Kind, logical: M.Kind, limits: Limits): Unit = {
-    val n = try view.select(SnapshotQuery(s"SELECT countIf($outsidePrefixes) AS malformed FROM pub_key_audit${limits.settings}",
-      List(SnapshotTable("pub_key_audit", kind.name, "")), List("alphabet" -> Parameter.Text(prefixAlphabet))))(_.whole("malformed")).head
+  def audit(view: ReadView, kind: Kind, logical: M.Kind, limits: Limits): Long = {
+    val (total,n) = try view.select(SnapshotQuery(s"SELECT count() AS total, countIf($outsidePrefixes) AS malformed FROM pub_key_audit${limits.settings}",
+      List(SnapshotTable("pub_key_audit", kind.name, "")), List("alphabet" -> Parameter.Text(prefixAlphabet))))(r => r.whole("total") -> r.whole("malformed")).head
     catch { case e: ClickHouseFailure if e.exception.exists(Set(158, 159, 241, 307)) => throw TransferFailure(Refusal.Limit, Some(logical)) }
     if (n != 0L) throw TransferFailure(Refusal.InvalidRecord, Some(logical))
+    total
   }
 
   /** Fixed leading UUID-hex prefixes. Native result limits are not physical scan limits. */

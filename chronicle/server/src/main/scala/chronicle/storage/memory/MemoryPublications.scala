@@ -358,8 +358,9 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
         if(!stagings.get(generation).contains(staging)) throw new Stale
         owned(claim,staging)
       })
-      archive.switchPieces(claim) { (switching,pieces,journal) =>
-        switch(claim,staging,parent,searched,stamp,prepared,switching,pieces,journal)
+      archive.switchPieces(claim,() => stagings.get(generation).contains(staging) && staging.run.contains(claim.runId) &&
+        (staging.point eq searched) && staging.stamp==stamp && MemoryPublicationPieces.ready(searched)) { (switching,pieces,journal,held) =>
+        switch(claim,staging,parent,searched,stamp,prepared,switching,pieces,journal,held)
       }
     }
   } catch { case _: Stale => false }
@@ -568,7 +569,7 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     * lineage or as the next version of its parent's. */
   private def switch(claim: Claim,staging: Staging,parent: Option[PublicationParent],searched: StagedGeneration,stamp: UUID,
     prepared: Option[PiecesPreparationJournal.Attempt],switching: PiecesSwitch.Switch,pieces: ponygirls.retrieval.RetrievalUnit,
-    journal: PiecesPreparationJournal.Journal): Boolean = {
+    journal: PiecesPreparationJournal.Journal,held: HeldOmissionReconcile.Reader): Boolean = {
     val authorized=archive.current(claim); val published=archive.published(claim.sessionId)
     val newer=authorized && published.exists(_.revision>claim.revision)
     PublicationRules.switch(authorized,newer,published.map(_.generation),parent) match {
@@ -585,7 +586,7 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
         val key=PiecesPreparationJournal.Key(claim.sessionId,generation)
         archive.installPieces {
           switching.install(claim,key,PublicationPieces.Basis(published.map(_.generation),Some(stamp.toString)),searched.counts.get.pieces,
-            prepared,journal,pieces)(archive.current(claim))
+            prepared,journal,pieces,held)(archive.current(claim))
         }
         val rows=parent.fold(root(staging))(version(staging,_))
         if(!archive.switch(claim,generation,rows)) throw new PiecesSwitch.Refused
@@ -617,7 +618,7 @@ private[chronicle] object MemoryPublications {
     /** The claim is current (SessionArchive): the authority of a publication's start and of its switch. */
     def current(claim: Claim): Boolean
     def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Option[PiecesPreparationJournal.Attempt]
-    def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,ponygirls.retrieval.RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean
+    def switchPieces(claim: Claim,validStage: () => Boolean)(work: (PiecesSwitch.Switch,ponygirls.retrieval.RetrievalUnit,PiecesPreparationJournal.Journal,HeldOmissionReconcile.Reader) => Boolean): Boolean
     def installPieces(work: => Unit): Unit
     def completePublication(claim: Claim): Unit
     /** The claim's job is Running under the claim's fence and run with the lease not ended. */

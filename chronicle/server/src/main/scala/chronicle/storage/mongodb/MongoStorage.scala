@@ -4,6 +4,7 @@ import cats.effect.IO
 import chronicle.{AccountUnits, Check, Config, Credentials, Identity, IndexProfileCatalog, RawStore, RunAuthority, RunAuthorization, StorageFailure, StorageFailureClass, UploadPolicy, UploadStore}
 import java.time.Clock
 import java.util.concurrent.{ExecutionException, FutureTask, TimeUnit, TimeoutException}
+import logstage.IzLogger
 import ponygirls.auth.IndexingService
 import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Direct, MongoStore, ReadUnit, WriteUnit}
@@ -57,7 +58,9 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   *   `IllegalArgumentException` ([[Limits]])
   * @param seam a case's place around the units it exercises ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
 final class MongoStorage private[mongodb] (store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam,
-    override private[mongodb] val files: MongoFilePlacement, searchHooks: Option[MongoSearchUnits.Hooks]) extends StorageUnits
+    override private[mongodb] val files: MongoFilePlacement, searchHooks: Option[MongoSearchUnits.Hooks],
+    preparationHooks: MongoPiecesPreparation.Hooks = MongoPiecesPreparation.Hooks(), switchHooks: MongoPiecesSwitch.Hooks = MongoPiecesSwitch.Hooks(),
+    upkeepLogger: => IzLogger = IzLogger(), upkeepClock: => Clock = Clock.systemUTC()) extends StorageUnits
   with LifecyclePorts(seam) with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
   private[mongodb] def this(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam, files: MongoFilePlacement) =
     this(store, config, catalog, limits, seam, files, None)
@@ -132,8 +135,24 @@ final class MongoStorage private[mongodb] (store: MongoStore, config: Config, ca
   private val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
   private[mongodb] lazy val searchUnits: Option[MongoSearchUnits] = searchHooks.map(hooks =>
     new MongoSearchUnits(this, accountUnits, chronicle.SearchUnits.profile(catalog.preferred), preferences, hooks))
+  // Keep the same sweep frontier and collection lane for every pass on this owning store. Building the IO starts no work.
+  override protected lazy val indexUpkeep: IO[Unit] = searchUnits.fold(IO.unit) { _ =>
+    new MongoPiecesUpkeep(this).run(upkeepLogger, upkeepClock)
+  }
   override private[mongodb] def namingSearchUnits: Option[MongoSearchUnits] = searchUnits
   override private[mongodb] def searchAdmission: Option[MongoSearchAdmission] = searchUnits.map(_.admission)
+  private lazy val piecesIndex = new ponygirls.retrieval.mongodb.MongoRetrieval(chronicle.SessionProjection.piecesNamespace,
+    Some(chronicle.SearchUnits.profile(catalog.preferred)), chronicle.SearchPolicy.candidatesPerLeg, Some(preferences),
+    ponygirls.retrieval.mongodb.RetrievalLimits.production, ponygirls.retrieval.RetrievalLayout.Manifest)
+  override private[mongodb] lazy val joinedPublication: Option[(MongoPiecesPreparation, MongoPiecesSwitch)] = searchUnits.map { search =>
+    val preparation = new MongoPiecesPreparation(this, catalog, search, piecesIndex, preparationHooks)
+    preparation -> new MongoPiecesSwitch(this, search, switchHooks)
+  }
+  private[mongodb] def manifestSearch(within: FiniteDuration, clock: Clock, fetched: String => Unit = _ => (),
+      beforeFence: () => Unit = () => ()): chronicle.SearchIndex = {
+    val preparation = joinedPublication.map(_._1).getOrElse(throw new NotBuilt("ManifestSearch", None))
+    new MongoManifestSearch(this, preparation, catalog.preferred, within, clock, () => { searchHooks.foreach(_.beforeFence()); beforeFence() }, fetched)
+  }
   private[mongodb] lazy val embeddingStanding: MongoEmbeddingStanding = {
     val timing = chronicle.ModelsTiming.production
     new MongoEmbeddingStanding(this, catalog.preferred, preferences, timing.probeDeadline, timing.readDeadline, MongoStandingRows.production, _ => ())
@@ -166,10 +185,13 @@ final class MongoStorage private[mongodb] (store: MongoStore, config: Config, ca
   def knownProfiles: Set[String] = catalog.knownProfiles
 }
 object MongoStorage {
-  /** Dark assembly on an already prepared runtime and retrieval layout. Opens no units and installs nothing. */
+  /** Dark assembly on an already prepared runtime and retrieval layout. Opens no units and installs nothing.
+    * Only the owning process may attach this store's maintenance to a scheduler. */
   private[mongodb] def withSearchUnits(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam,
-      hooks: MongoSearchUnits.Hooks, files: MongoFilePlacement): MongoStorage =
-    new MongoStorage(store, config, catalog, limits, seam, files, Some(hooks))
+      hooks: MongoSearchUnits.Hooks, files: MongoFilePlacement, preparation: MongoPiecesPreparation.Hooks = MongoPiecesPreparation.Hooks(),
+      switching: MongoPiecesSwitch.Hooks = MongoPiecesSwitch.Hooks(), upkeepLogger: => IzLogger = IzLogger(),
+      upkeepClock: => Clock = Clock.systemUTC()): MongoStorage =
+    new MongoStorage(store, config, catalog, limits, seam, files, Some(hooks), preparation, switching, upkeepLogger, upkeepClock)
 
   /** The state of a storage failure that the deadline of a try raised ([[StorageUnits.within]]). */
   val DeadlineState = "deadline"

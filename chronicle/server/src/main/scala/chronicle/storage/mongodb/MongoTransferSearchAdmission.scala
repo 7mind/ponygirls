@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
+import cats.syntax.all.*
 import chronicle.{SearchPolicy, SessionProjection}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
@@ -13,29 +14,38 @@ import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored, WriteUnit}
 import ponygirls.retrieval.{AdmissionEdge, AdmissionPage, RetrievalChecks, RetrievalError, RetrievalLayout}
 import ponygirls.retrieval.mongodb.{MongoRetrieval, RetrievalLimits}
 
-/** The installed metadata heads and the search admission facts. A fact is written through the shared
-  * adapter's admission writes and read back through its admission reads; nothing here writes or parses the
-  * adapter's documents (the BSON built below only costs them). The facts are proved against the staged directory
-  * in both directions before any is promoted, and against the native directory again at readback. */
-private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extends MongoTransferKindSeam {
+/** One Search owner for metadata, publication evidence and the admission directory in both namespaces. */
+private[mongodb] final class MongoTransferSearchAdmission private (bounds: Bounds, val deployment: Option[MongoTransfer.Deployment]) extends MongoTransferKindSeam {
   import MongoTransferKindSeam.*
   import MongoTransferSearchAdmission.*
 
+  def this(bounds: Bounds) = this(bounds, None)
+  def configured(config: MongoTransfer.Deployment): MongoTransferSearchAdmission = new MongoTransferSearchAdmission(bounds, Some(config))
+
   val family = FamilyOrder.Search
   private val admissionKinds = Set(Kind.AdmissionAccount, Kind.AdmissionMember)
-  val kinds = admissionKinds ++ MongoTransferSearchHeadsRows.kinds
-  val collections = Vector(Accounts, Edges, Layouts) ++ MongoTransferSearchHeads.collections
+  val kinds = admissionKinds ++ MongoTransferSearchHeadsRows.kinds + Kind.IndexOmission
+  val collections = Vector(Accounts, Edges, Layouts) ++ MongoTransferSearchHeads.collections ++ MongoTransferSearchPieces.collections
   private val heads = new MongoTransferSearchHeads(bounds)
   private val readHeads = new MongoTransferSearchHeadsRead
-  private def headKind(kind: Kind): Boolean = MongoTransferSearchHeadsRows.kinds(kind)
+  private val pieces = deployment.map(new MongoTransferSearchPieces(_, bounds))
+  private val readPieces = pieces.map(new MongoTransferSearchPiecesRead(_))
+  private def evidence(kind: Kind): Boolean = MongoTransferSearchHeadsRows.kinds(kind)
+  private def optionalPieces(row: Record): Boolean = row.kind == Kind.IndexOmission || MongoTransferSearchPiecesRows.owns(row)
+  private def publication(row: Record): MongoTransferSearchPieces = pieces.getOrElse(throw failure(row, Refusal.UnrepresentableStaging))
   // One fixed _id and an int32, including BSON framing. The adapter declares the document and its primary key.
   override val firstCopy = Some(FirstCopy(1, 1, 64, MongoRetrieval.initialize(_: WriteUnit)))
   /** One census of a namespace's keys is held in memory at readback, ordered by the manifest. */
   private val census = GroupLimit(1, bounds.records, bounds.bytes / 3)
   override val groups = admissionKinds.map(_ -> census).toMap
 
-  def stage(row: Record): NativeRow = if (headKind(row.kind)) NativeRow(MongoTransferSearchHeadsRows.stage(row), Vector.empty)
-  else checked(row) {
+  def stage(row: Record): NativeRow = row match {
+    case o: Record.IndexOmission => NativeRow(MongoTransferSearchOmissions.stage(o), Vector.empty)
+    case r if MongoTransferSearchPiecesRows.owns(r) => NativeRow(MongoTransferSearchPiecesRows.stage(r), Vector.empty)
+    case r if evidence(r.kind) => NativeRow(MongoTransferSearchHeadsRows.stage(r), Vector.empty)
+    case r => stageFact(r)
+  }
+  private def stageFact(row: Record): NativeRow = checked(row) {
     admissible(row)
     NativeRow(row match {
       case r: Record.AdmissionAccount => Doc("namespace" -> Doc.text(r.namespace), "account" -> Doc.text(r.account))
@@ -43,8 +53,11 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
       case _ => throw failure(row, Refusal.UnrepresentableStaging)
     }, Vector.empty)
   }
-  def restore(kind: Kind, native: BsonDocument): Record = if (headKind(kind)) MongoTransferSearchHeadsRows.restore(kind, native)
-  else {
+  def restore(kind: Kind, native: BsonDocument): Record = if (kind == Kind.IndexOmission) MongoTransferSearchOmissions.restore(native)
+  else if (evidence(kind)) {
+    if (native.containsKey(MongoTransferSearchPiecesRows.Namespace)) MongoTransferSearchPiecesRows.restore(kind, native)
+    else MongoTransferSearchHeadsRows.restore(kind, native)
+  } else {
     val held = Stored(MongoTransferStage.collection.name, native)
     val row = kind match {
       case Kind.AdmissionAccount => Record.AdmissionAccount(held.text("namespace"), held.text("account"))
@@ -55,7 +68,8 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
     row
   }
 
-  def cost(row: Record, source: FrozenRecord): IO[Cost] = if (headKind(row.kind)) heads.cost(row, source)
+  def cost(row: Record, source: FrozenRecord): IO[Cost] = if (optionalPieces(row)) IO.defer(publication(row).cost(row, source))
+  else if (evidence(row.kind)) heads.cost(row, source)
   else IO(checked(row) {
     admissible(row)
     val (collection, document) = native(row)
@@ -69,7 +83,8 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
   })
 
   def validate(view: StageView, row: Record, position: Option[Bytes]): Option[Bytes] =
-    if (headKind(row.kind)) heads.validate(view, row, position) else validateFact(view, row, position)
+    if (optionalPieces(row)) publication(row).validate(view, row, position)
+    else if (evidence(row.kind)) heads.validate(view, row, position) else validateFact(view, row, position)
 
   private def validateFact(view: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = checked(row) {
     need(position.isEmpty, Refusal.InvalidCursor, row)
@@ -118,12 +133,23 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
     at match {
       case Some(last) if last.kind == Kind.Member => members(Some(last), CoverageParents)
       case Some(last) if last.kind == Kind.User => users(Some(last), CoverageParents)
-      case other => heads.coverage(view, other).orElse(users(None, CoverageParents))
+      case other => heads.coverage(view, other).map { next =>
+        val c = decodeCursor(new String(next.toArray, UTF_8))
+        c.position match {
+          case CursorPosition.Keyset(k) => view.get(Link.Exact(k)) match {
+            case Some(s: Record.Source) => pieces.foreach(_.requireExpected(view, s))
+            case _ => throw TransferFailure(Refusal.MissingLink, Some(Kind.Source), Some(rangeOf(k)))
+          }
+          case _ => throw TransferFailure(Refusal.InvalidCursor, Some(Kind.Source))
+        }
+        next
+      }.orElse(users(None, CoverageParents))
     }
   }
 
   def promote(unit: WriteUnit, view: StageView, row: Record, position: Option[Bytes]): Promotion =
-    if (headKind(row.kind)) heads.promote(unit, row, position) else promoteFact(unit, row, position)
+    if (optionalPieces(row)) publication(row).promote(unit, view, row, position)
+    else if (evidence(row.kind)) heads.promote(unit, row, position) else promoteFact(unit, row, position)
 
   private def promoteFact(unit: WriteUnit, row: Record, position: Option[Bytes]): Promotion = checked(row) {
     need(position.isEmpty, Refusal.InvalidCursor, row)
@@ -136,12 +162,29 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
     Promotion(None, Vector.empty)
   }
 
+  private def inPieces(after: Option[Cursor]): Boolean = after.exists(_.position match {
+    case CursorPosition.Keyset(k) => k.parts.headOption.contains(Part.Text(SessionProjection.piecesNamespace))
+    case _ => false
+  })
   override def preparePage(at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds)(
-    held: (ReadUnit => Boolean) => IO[Boolean]): IO[Unit] =
-    if (kind == Kind.IndexExpectation) readHeads.prepare(at, after)(held) else IO.unit
+    held: (ReadUnit => Boolean) => IO[Boolean]): IO[Unit] = {
+    def next(cursor: Option[Cursor]): IO[Unit] = readPieces.fold(IO.unit)(_.prepare(at, kind, cursor)(held))
+    if (kind == Kind.IndexOmission || evidence(kind) && inPieces(after)) next(after)
+    else if (evidence(kind)) {
+      val prepareHead = if (kind == Kind.IndexExpectation) readHeads.prepare(at, after)(held) else IO.unit
+      prepareHead *> readPieces.fold(IO.unit)(_ => held(u => readHeads.page(u, at, kind, after, bounds).records.isEmpty)
+        .flatMap(empty => if (empty) next(None) else IO.unit))
+    } else IO.unit
+  }
 
-  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page =
-    if (headKind(kind)) readHeads.page(unit, at, kind, after, limits) else factsPage(unit, at, kind, after, limits)
+  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page = {
+    def next(cursor: Option[Cursor]): Page = readPieces.fold(Page(Vector.empty, None))(_.page(unit, at, kind, cursor, limits))
+    if (kind == Kind.IndexOmission || evidence(kind) && inPieces(after)) next(after)
+    else if (evidence(kind)) {
+      val h = readHeads.page(unit, at, kind, after, limits)
+      if (h.records.nonEmpty) h else next(None)
+    } else factsPage(unit, at, kind, after, limits)
+  }
 
   /** The facts the adapter reports, in the manifest's order (the adapter's own order is that of its encoded keys). */
   private def factsPage(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page = {

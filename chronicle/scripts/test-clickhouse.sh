@@ -10,16 +10,31 @@
 # The suites run in groups, side by side: one owned server and one forked test JVM a group, the suites of a group one
 # after the other on its server. CHRONICLE_CLICKHOUSE_TEST_GROUPS is the number of groups (1: the serial lane); without
 # it there are as many as processors (NIX_BUILD_CORES, else nproc), at most max_groups. The number is taken only as
-# decimal digits and from 1 to 64: a group is a server and a JVM (about 1.3 GiB), the default is at most 6, and two
+# decimal digits and from 1 to 64: a group is a server and a JVM (about 1.3 GiB), the default is at most max_groups, and two
 # digits keep every later arithmetic on it far from an overflow. Anything else is refused (status 2) before the lane's
 # lock is taken and before the earlier reports are moved. Which suites share a group is
-# sbt's, and so is the one group that runs while no other does, before the others or after them: the group of the suite
+# sbt's, from the suites' names and group_seed (CHRONICLE_TEST_GROUP_SEED, which this script sets for its sbt), and so
+# is the one group that runs while no other does, before the others or after them: the group of the suite
 # with a case that comes near its bound beside them (chronicleClickHouseSerialSuites in build.sbt, with what was
 # measured). The servers of the groups that have ended stay, idle, until the lane ends.
 # Every run of the fixture gets lane_seconds as its bound on a command, in place of the fixture's default of an hour:
 # the bound is the guard against a lane that never ends, and the suites alone come near an hour once the account legs
 # run (11 December, host load 100 to 150, six groups: 8,843 s of suites beside the serial one, 2,506 s in the fullest
 # of the five side-by-side groups, then the serial suite's 958 to 1,283 s). Groups are filled by name, not by time.
+# Ten groups since 13 December (six before): the lane had grown from 114 to about 150 suites. With six groups it took
+# 78 minutes at 114 suites (12,262 s of suites beside the serial one, 1,119 s for the serial suite), and the first 51
+# suites of the larger lane ran 1.3 times slower beside the other checks of a verification: about 125 minutes were
+# to be expected against lane_seconds. Nine side-by-side groups bring the fullest group back to under an hour; the
+# bound is unchanged.
+# Fourteen groups, a group seed and a bound of 220 minutes since 14 December. The lane of 148 suites took 89.7 and
+# 93.4 minutes with ten groups on 13 December (its serial suite 1,418 and 2,056 s of that). Since then it has grown to
+# 176 suites; taking each suite's largest completed time, that is 33,862 s beside the serial suite (an estimate:
+# the times were measured at host loads of 20 to 80, not in one run). Filled by name alone (seed 0), the fullest of the
+# thirteen side-by-side groups would hold 4,938 s; with group_seed it holds 3,208 s (mean 2,605 s): about
+# 110 minutes for the lane with its compile and the serial suite. The bound is twice that estimate (the owner's rule
+# for a lane's guard is about twice its largest measured whole-lane time; this lane has not been measured yet). The
+# seed was chosen by trying seeds against those times; choose it again when the lane's suites change much, and set the
+# bound again from the lane's next measured time.
 #
 # A server is one run of the fixture (nix/tests/with-owned-clickhouse.py): it starts the server, gives it to one command
 # and removes it when that command has ended, after it has stopped whatever the command left running. This script
@@ -87,8 +102,9 @@ usage='Usage: chronicle/scripts/test-clickhouse.sh [--docker]'
 owner=()
 if (( $# == 1 )) && [[ $1 == --docker ]]; then owner=(--docker); elif (( $# != 0 )); then echo "$usage" >&2; exit 2; fi
 if (( ${#owner[@]} == 0 )); then : "${CLICKHOUSE_BIN:?use the pinned shell (nix develop .#chronicle), or pass --docker}"; fi
-max_groups=6
-lane_seconds=7200
+max_groups=14
+lane_seconds=13200
+group_seed=4575
 if [[ -v CHRONICLE_CLICKHOUSE_TEST_GROUPS ]]; then
   groups=$CHRONICLE_CLICKHOUSE_TEST_GROUPS
 else
@@ -132,6 +148,7 @@ exec "$@"'
 in_session='import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])'
 
 export CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS=$report/groups
+export CHRONICLE_TEST_GROUP_SEED=$group_seed
 mkdir "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS"
 # What the runs print goes through one tee, which no signal ends: it ends when the last of them has closed its end of
 # the pipe.

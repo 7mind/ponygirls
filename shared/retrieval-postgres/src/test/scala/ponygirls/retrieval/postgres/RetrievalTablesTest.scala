@@ -6,13 +6,13 @@ import ponygirls.retrieval.RetrievalChecks
 import scala.util.Using
 
 final class RetrievalTablesTest extends munit.FunSuite {
-  test("offline layout follows the exact checksummed current or preceding migration ledger") {
+  test("offline layout follows the exact checksummed histories supported for offline transfer") {
     import RetrievalTables.TransferLayout.*
     val schema = "retrieval_transfer_" + UUID.randomUUID().toString.replace("-", "")
     PostgresBackend.tx { c =>
-      val current = Schema.migrations
-      val predecessor = current.init
-      val (version, ddl) = predecessor.last
+      val older = Schema.migrations.takeWhile(_._2 != ManifestSchema.backlogDdl)
+      val (version, ddl) = Schema.migrations.find(_._2 == ManifestSchema.backlogDdl).get
+      val ann = Schema.migrations.find(_._2 == ManifestSchema.annDdl).get
       def install(migrations: List[(Int, String)]): Unit = {
         Jdbc.exec(c, s"SET LOCAL search_path TO $schema,public")
         migrations.foreach { (v, sql) =>
@@ -26,9 +26,9 @@ final class RetrievalTablesTest extends munit.FunSuite {
       Jdbc.exec(c, s"SET LOCAL search_path TO $schema")
       assertEquals(RetrievalTables.transferLayout(c), Uninstalled)
       Jdbc.exec(c, "CREATE TABLE pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
-      install(predecessor.init)
+      install(older)
       assertEquals(RetrievalTables.transferLayout(c), Unsupported)
-      install(List(predecessor.last))
+      install(List(version -> ddl))
       val inventory = RetrievalTables.transferLayout(c) match {
         case Installed(found) => found
         case other => fail(s"complete predecessor is not exportable: $other")
@@ -48,11 +48,15 @@ final class RetrievalTablesTest extends munit.FunSuite {
       Jdbc.exec(c, "UPDATE pony_retrieval_migrations SET version=version+0.5 WHERE version=?", version)
       assertEquals(RetrievalTables.transferLayout(c), Unsupported)
       c.rollback(wholeVersions)
-      install(current.drop(predecessor.size))
+      install(List(ann))
       assert(RetrievalTables.transferLayout(c).isInstanceOf[Installed])
-      Jdbc.exec(c, "INSERT INTO pony_retrieval_migrations(version,digest) VALUES(?,?)", current.last._1 + 1, "foreign")
+      Jdbc.exec(c, s"SET LOCAL search_path TO $schema,public")
+      DirectAnnMigration(c)
+      Jdbc.exec(c, s"SET LOCAL search_path TO $schema")
+      assert(RetrievalTables.transferLayout(c).isInstanceOf[Installed])
+      Jdbc.exec(c, "INSERT INTO pony_retrieval_migrations(version,digest) VALUES(?,?)", Int.MaxValue, "foreign")
       assertEquals(RetrievalTables.transferLayout(c), Unsupported)
-      Jdbc.exec(c, "DELETE FROM pony_retrieval_migrations WHERE version>?", current.last._1)
+      Jdbc.exec(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", Int.MaxValue)
       Jdbc.exec(c, "ALTER TABLE " + ManifestAnn.Entries + " RENAME TO hidden_ann_entries")
       assertEquals(RetrievalTables.transferLayout(c), Unsupported)
       Jdbc.exec(c, s"DROP SCHEMA $schema CASCADE")

@@ -44,13 +44,16 @@ private[clickhouse] object Generations {
       * the range its part adds and the range of the segment that holds it. */
     private val entries: String = {
       val part = "(toInt64(p.a1[1]), toInt64(p.a1[2])) < ({um:Int64}, {uo:Int64}) AND (toInt64(p.a1[3]), toInt64(p.a1[4])) > ({fm:Int64}, {fo:Int64})"
-      val range = "p.s1 AS stage, p.s2 AS second, toInt64(p.a1[1]) AS pm1, toInt64(p.a1[2]) AS po1, toInt64(p.a1[3]) AS pm2, toInt64(p.a1[4]) AS po2"
+      val range = "p.s1 AS stage, p.s2 AS second, toInt64(p.a1[1]) AS pm1, toInt64(p.a1[2]) AS po1, toInt64(p.a1[3]) AS pm2, toInt64(p.a1[4]) AS po2, p.key AS batch, p.a2[1] AS origin"
       version match {
         case None => s"SELECT $range, toInt64(0) AS sm1, toInt64(-1) AS so1, toInt64(${GenerationRows.openMajor}) AS sm2, toInt64(${GenerationRows.openEnd}) AS so2 FROM parts AS p WHERE $part"
         case Some(_) => s"SELECT $range, toInt64(s.a1[1]) AS sm1, toInt64(s.a1[2]) AS so1, toInt64(s.a1[3]) AS sm2, toInt64(s.a1[4]) AS so2 FROM segs AS s ALL INNER JOIN parts AS p ON p.a2[1] = s.s1 " +
           s"WHERE s.n1 <= {version:Int64} AND s.n2 > {version:Int64} AND (toInt64(s.a1[1]), toInt64(s.a1[2])) < ({um:Int64}, {uo:Int64}) AND (toInt64(s.a1[3]), toInt64(s.a1[4])) > ({fm:Int64}, {fo:Int64}) AND $part"
       }
     }
+    /** A slot projection checks the batch/segment claims before relying on any staged-table matches. Uses the
+      * same snapshot tables and point/version parameters as query. */
+    def projectionEntries: String = entries
     private def point: String = if (kind == Kind.Span) "(toInt64(r.passage), toInt64(r.span))" else "(toInt64(0), toInt64(r.ordinal))"
     /** A statement over the staged rows at the points from `from` to below `until`, at most `count` of them:
       * `selected` of each row `r`, in the order `order`; `vectors`: of the vectors of the pieces. */

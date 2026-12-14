@@ -20,7 +20,11 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
       case Reads.Postgres(read) => ManifestArchiveRanks.postgres(new PostgresArchive(read,store.config),
         store.config.indexingPolicy,settings,store.readClock)
     }
-    val archive = new ManifestArchiveDoor(joined,store.index.producerSessions)
+    sharedRequest(joined,store.index.producerSessions)
+  }
+
+  private def sharedRequest(joined: ManifestArchiveInterfaces.Joined,producer: (String,String,ReadBudget) => List[ProducerSession]): Request = {
+    val archive = new ManifestArchiveDoor(joined,producer)
     (surface,reader,q,budget,lookup) => refused {
       def execute[A](plan: ManifestArchiveDoor.Prepared[A]): A = {
         val vectors = plan.embed((_,text) => IO.fromOption(lookup(text))(DomainError("unavailable","fixture vector absent"))).unsafeRunSync()
@@ -188,6 +192,127 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
   private def payloadDifference(p: AnswerPage,q: AnswerPage): String = {
     val x = p.rows.toMap; val y = q.rows.toMap
     (x.keySet intersect y.keySet).toList.sorted.filter(k => x(k)!=y(k)).map(k => s"$k Legacy=${x(k)} Shared=${y(k)}").mkString("; ")
+  }
+
+  protected def heldBackend: PiecesPreparationContract.Backend
+
+  test("rollback: replay the same earlier held installation, including its publication pins and ranked cursors") {
+    import HeldArchiveReplay.{direction,joined,lane,legacyIndex,legacyState,ordinary,plant,prepare,verifier}
+    import PiecesPreparationContract.{Owner,request,rows}
+    import ponygirls.retrieval.ValueCorpus
+    val load=java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+    val a=PiecesCarryFixture.config
+    val b=a.copy(embedding=a.embedding.copy(revision="archive-replay-other-space"))
+    println(s"RR load held Archive replay: $load")
+    heldBackend.use(a,SpaceForm.Piece) { f =>
+      val state=plant(f,a)
+      val id=state.id; val published=state.published
+      val generation=published.generationId.get
+      val raw=PublicationFixtures.request(List(PublicationFixtures.message("later",0,"aheadonly")),Some(state.source),published.revision)
+      val ingested=f.archive.ingest(Owner,raw.copy(metadata=raw.metadata.copy(title="A restored")))
+      assertEquals(ingested.sessionId,id)
+      val head=ContentView(ingested.revision,None)
+      assertNotEquals(head.revision,published.revision)
+      assertEquals(f.readIndex((pieces,_)=>pieces.manifestHead(id.toString)),None)
+
+      val inB=f.startTransitionProfile(b)._1
+      val l=lane(inB)
+      val installed=new HeldRestoreSwitch(l).install(prepare(l,id))
+      assertEquals(installed.binding.source.generation,generation)
+      assertEquals(installed.binding.source.revision,published.revision)
+      val findings=mutable.ListBuffer.empty[HeldSearchVerify.Finding]
+      assert(new HeldSearchVerify(verifier(inB),IO.unit,2).run(x=>{findings+=x; ()}).unsafeRunSync())
+      val where=HeldSearchVerify.Address.Publication(id.toString,None,Some(state.pieces.size))
+      assertEquals(findings.toList,List(HeldSearchVerify.Finding(where,HeldSearchVerify.Result.HeldResolvedPrefix)))
+
+      def shared(archive: SessionArchive,c: Config): Request = {
+        val index=legacyIndex(archive,c)
+        sharedRequest(joined(archive,c),index.producerSessions)
+      }
+      def reopenedLegacy(archive: SessionArchive,c: Config): Request = legacy(legacyIndex(archive,c))
+      def execute(door: Request,surface: Surface,q: ArchiveQuery,vectors: Vectors = _ => Some(direction)) = {
+        val looked=List.newBuilder[String]
+        val result=door(surface,Owner,q,ReadBudget.unrestricted,text=>{ looked+=text; vectors(text) })
+        (result,looked.result())
+      }
+      def ok(door: Request,surface: Surface,q: ArchiveQuery): ArchiveSearchResult =
+        execute(door,surface,q)._1.fold(error=>fail(s"$surface ${q.expression}: ${error.code}"),identity)
+      def shape(r: ArchiveSearchResult)=(r.page.total,r.page.textScope,r.page.annChunkLimitPerOperand,r.page.relevanceOrdered,r.page.nextCursor.nonEmpty)
+      def delivered(r: ArchiveSearchResult)=(r.page.rows,r.evidence,shape(r))
+      def empty(r: ArchiveSearchResult): Unit=assertEquals((r.page.rows,r.page.total,r.evidence),(Nil,0L,Nil))
+      val semantic=ArchiveQuery("mode:semantic observation",ArchiveSort.LastTimestamp,SortDirection.Desc,None,1,true)
+      val lexical=ArchiveQuery(s"mode:lexical ${state.oldWord}",ArchiveSort.Title,SortDirection.Asc,None,10,false)
+      val page=ManifestArchiveRules.page(Table,Owner,lexical)
+      val sharedB=shared(inB,b); val legacyB=reopenedLegacy(inB,b)
+      for(surface <- List(Table,Cards)) {
+        val restored=ok(sharedB,surface,lexical)
+        assertEquals(restored.page.total,1L)
+        assertEquals(restored.page.rows.map(r=>(r.head.id,r.head.view,r.publishedView,r.matchedView)),List((id,head,Some(published),Some(published))))
+        if(surface==Cards) assertEquals(restored.evidence.flatMap(_.matches.map(m=>(m.view,m.span.messageId))),List(published->state.pieces.head.message))
+        // D8: the old door looks at the raw body; the shared door finds the restored body.
+        empty(ok(legacyB,surface,lexical))
+        val ahead=lexical.copy(expression="mode:lexical aheadonly")
+        empty(ok(sharedB,surface,ahead))
+        val rawAnswer=ok(legacyB,surface,ahead)
+        assertEquals(rawAnswer.page.rows.map(r=>(r.head.id,r.matchedView)),List(id->Some(head)))
+        if(surface==Cards) assertEquals(rawAnswer.evidence.flatMap(_.matches.map(m=>(m.view,m.span.messageId))),List(head->"later"))
+        empty(ok(sharedB,surface,semantic)); empty(ok(legacyB,surface,semantic))
+      }
+      println("held-replay D8: Table/Cards shared publication-only old word, legacy raw-only ahead word")
+      joined(inB,b).joined(Owner,page,ReadBudget.unrestricted) { read =>
+        state.pieces.zipWithIndex.foreach { (piece,slot) =>
+          val address=ManifestArchiveInterfaces.Address(ValueCorpus.Publications,id,installed.head.pin.version,Some(installed.head.pin.id),installed.life,slot,piece.id.toString)
+          val bound=read.hydration.bind(address)
+          assertEquals((bound.view,bound.tieOrdinal),(published,piece.tie))
+        }
+      }
+
+      // Return to A without rewriting the installation or its vectors. The second row is an
+      // ordinary A publication with a distinct score, so both ranked doors issue a real cursor.
+      val again=f.startTransitionProfile(a)._1
+      val other=ordinary(f,again,a)
+      val common=shared(again,a); val firstLegacy=reopenedLegacy(again,a)
+      def unchanged = (l.read(id,None)(v=>(v.journal.current,v.index.manifestHead(id.toString),
+        v.index.incarnation(id.toString),v.index.stageStatus(installed.token.stage))),f.archive.session(Owner,id),
+        f.transitionJob(ingested.jobId),legacyState(again,state))
+      val before=unchanged
+      assertEquals(before._1._1.flatMap(_.receipt),Some(installed))
+      val column=ArchiveQuery("",ArchiveSort.Title,SortDirection.Asc,None,1,false)
+      def token(r: ArchiveSearchResult)=r.page.nextCursor.getOrElse(fail("expected a genuine next cursor"))
+      val ranked=List(Table,Cards).map { surface =>
+        val prior=ok(firstLegacy,surface,semantic); val current=ok(common,surface,semantic)
+        assertEquals(delivered(current),delivered(prior))
+        assertEquals(current.page.rows.map(r=>(r.head.id,r.matchedView)),List(id->Some(published)))
+        if(surface==Cards) {
+          val evidence=current.evidence.flatMap(_.matches)
+          val expected=state.pieces.sortBy(p=>(p.tie.isEmpty,p.tie)).take(2)
+          assertEquals(evidence.map(m=>(m.view,m.span.messageId)),expected.map(p=>published->p.message))
+          assert(evidence.forall(_.kind==ArchiveMatchKind.Semantic))
+        }
+        (surface,prior,current)
+      }
+      val leftColumn=ok(firstLegacy,Table,column); val rightColumn=ok(common,Table,column)
+      assertEquals(delivered(leftColumn),delivered(rightColumn))
+      assertEquals(rightColumn.page.rows.map(_.head.id),List(id))
+
+      val rollback=reopenedLegacy(again,a)
+      for((surface,prior,current) <- ranked) {
+        for((reader,foreign) <- List(rollback->token(current),common->token(prior))) {
+          val (refused,looked)=execute(reader,surface,semantic.copy(cursor=Some(foreign)),missingVectors)
+          assertEquals(refused.left.toOption.map(_.code),Some("invalid")); assertEquals(looked,Nil)
+        }
+        assertEquals(delivered(ok(rollback,surface,semantic)),delivered(prior))
+        val last=ok(rollback,surface,semantic.copy(cursor=Some(token(prior))))
+        val sharedLast=ok(common,surface,semantic.copy(cursor=Some(token(current))))
+        assertEquals(delivered(last),delivered(sharedLast))
+        assertEquals(last.page.rows.map(_.head.id),List(other)); assertEquals(last.page.nextCursor,None)
+      }
+      val rollbackSuffix=ok(rollback,Table,column.copy(cursor=Some(token(rightColumn))))
+      val sharedSuffix=ok(common,Table,column.copy(cursor=Some(token(leftColumn))))
+      assertEquals(delivered(rollbackSuffix),delivered(sharedSuffix))
+      assertEquals(rollbackSuffix.page.rows.map(_.head.id),List(other)); assertEquals(rollbackSuffix.page.nextCursor,None)
+      assertEquals(unchanged,before)
+    }
   }
 
   test("rollback: exchange genuine ranked and column cursors between reader handles") { backend { store =>

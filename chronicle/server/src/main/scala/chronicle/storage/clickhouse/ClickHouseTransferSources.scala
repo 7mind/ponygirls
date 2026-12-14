@@ -164,17 +164,20 @@ private[clickhouse] object ClickHouseTransferSources {
     }
   }
 
-  /** Flat published is a temporary *layout* refusal at the SOURCE range, not a staging refusal.
-    * The publication family must replace this arm with a checked native flat pointing to its own revision. */
-  final class Publication private[ClickHouseTransferSources] (val source: Record.Source, val pointer: PublishedGeneration.Lineage)
+  /** A checked pointer to the generation's own assigned revision, which may be older than the live head. */
+  final class Publication private[ClickHouseTransferSources] (val source: Record.Source, val pointer: PublishedGeneration)
   def publication(source: Record.Source, generation: Record.Generation, revision: StoredRevision): Publication = {
     val key = sourceKey(source.session)
     check(key, !source.tombstone && source.published.contains(generation.id.id) && generation.id.session == source.session &&
       revision.source == source.session && revision.revision == generation.revision && !generation.retired &&
       generation.revision > 0 && generation.revision <= source.revision, Refusal.MissingLink)
-    val lineage = generation.lineage.getOrElse(refuse(key, Refusal.SourceLayout))
-    check(key, lineage.version >= 0)
-    new Publication(source, PublishedGeneration.Lineage(generation.id.id, generation.revision, lineage.id, lineage.version))
+    val pointer = generation.lineage match {
+      case Some(lineage) =>
+        check(key, lineage.version >= 0)
+        PublishedGeneration.Lineage(generation.id.id, generation.revision, lineage.id, lineage.version)
+      case None => PublishedGeneration.Flat(generation.id.id, generation.revision)
+    }
+    new Publication(source, pointer)
   }
 
   private[clickhouse] def request(id: UUID, sourceDigest: String, cut: StoredRevision, limits: Limits): chronicle.api.IngestRequest = {

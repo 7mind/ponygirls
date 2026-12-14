@@ -143,7 +143,7 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
       // A unit that only takes exclusion still has to participate in the runtime's commit fence.
       if (excludes && !view.wrote) {
         changes.admit(1, MongoAccountUnits.exclusion.entries)
-        MongoAccountUnits.exclusion.in(view).put(Doc("_id" -> Doc.text(MongoAccountUnits.ExclusionId)))
+        MongoAccountUnits.touchExclusion(view)
       }
     }
   }
@@ -153,6 +153,7 @@ private[mongodb] object MongoAccountUnits {
   private val ActivationRefused = "account-activation-refused"
   private val ExclusionId = "account"
   val exclusion: Collection = Collection("ch_account_exclusion", Vector.empty)
+  def touchExclusion(unit: WriteUnit): Unit = exclusion.in(unit).put(Doc("_id" -> Doc.text(ExclusionId)))
 
 }
 
@@ -162,6 +163,7 @@ private[mongodb] final class AccountWrites(view: WriteUnit, bounds: UnitBounds, 
   def this(view: WriteUnit, bounds: UnitBounds) = this(view, bounds, MongoSearchAdmission.Effects.Absent)
   def tracksAdmission: Boolean = admission.attached
   def enlist(fact: AccountAdmission.Fact): Unit = required(admission.enlist(fact))
+  def purgeIndex(source: java.util.UUID): Unit = required(admission.purge(source))
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = admission.attempt(view)(step)(refusal)
   private var documents = 0L
   private var entries = 0L

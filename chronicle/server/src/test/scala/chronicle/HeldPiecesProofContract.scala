@@ -8,12 +8,71 @@ import HeldPiecesProof.*
 import Outcome.*
 import PiecesPreparationContract.{Owner,Fixture as PublicationFixture,request,claim,rows}
 
+private[chronicle] object HeldPiecesProofContract {
+  enum EvidenceDamage(val label: String) {
+    case MissingDisabledTarget extends EvidenceDamage("missing-disabled-target")
+    case MissingPosting extends EvidenceDamage("missing-posting")
+    case WrongVectorProvenance extends EvidenceDamage("foreign-reference")
+    case ForeignVectorOwner extends EvidenceDamage("foreign-owner")
+    case MissingVector extends EvidenceDamage("missing-vector")
+    case MissingProfile extends EvidenceDamage("missing-profile")
+    case WrongDescriptor extends EvidenceDamage("wrong-descriptor")
+  }
+}
+
 private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
+  import HeldPiecesProofContract.EvidenceDamage
+  import EvidenceDamage.*
+  private enum ReplyLoss { case BeforeSubmit, AfterCommit }
   override val munitTimeout=2.minutes
   protected val config=PiecesCarryFixture.config
   protected val next=config.copy(embedding=config.embedding.copy(revision="same-width-successor"))
   protected def store(a: SessionArchive): HeldPiecesWork.Store
   protected def change(a: SessionArchive,session: UUID,generation: UUID,piece: UUID,damage: String): () => Unit
+  /** Mutate physical evidence in the selected form; do not make the reader return an omission. */
+  protected def damageEvidence(a: SessionArchive,form: SpaceForm,session: UUID,generation: UUID,piece: UUID,damage: EvidenceDamage): () => Unit =
+    change(a,session,generation,piece,damage.label)
+  /** Run the checkpoint write in the real scope, then fail before submission, never after a request
+    * has been sent. Recovery and subsequent reads use the original store. */
+  protected def abortProofBeforeSubmit[A](a: SessionArchive,real: HeldPiecesWork.Store,id: UUID)(action: HeldPiecesWork.View => A)
+    (simulated: => StorageFailure): Nothing = real.unit[Nothing](id,true) { v => action(v); throw simulated }
+
+  private final class AbortedProof(a: SessionArchive,real: HeldPiecesWork.Store,simulated: () => StorageFailure) extends HeldPiecesWork.Store {
+    private var writes=0
+    private var observations=0
+    private var requests=0
+    private var injected=Option.empty[StorageFailure]
+
+    def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A =
+      if(writing) {
+        val supplied=simulated()
+        try abortProofBeforeSubmit(a,real,id) { v =>
+          val answer=action(v); writes+=1; answer
+        } {
+          // Complete the checkpoint action in the open unit before asking for the pre-submit failure.
+          requests+=1
+          assertEquals(writes,1)
+          supplied
+        } catch { case e: StorageFailure =>
+          assert(e eq supplied)
+          injected=Some(e); throw e
+        }
+      } else {
+        val answer=real.unit(id,false)(action)
+        if(injected.nonEmpty) observations+=1
+        answer
+      }
+
+    def assertRollback(work: => Any): Unit = {
+      writes=0; observations=0; requests=0; injected=None
+      val retry=intercept[StorageFailure](work)
+      assertEquals(writes,1)
+      assertEquals(requests,1)
+      assertEquals(observations,1)
+      assertEquals(retry.failureClass,StorageFailureClass.ConflictWithWriter)
+      assert(injected.exists(retry.origin eq _))
+    }
+  }
   protected def ties(a: SessionArchive,generation: UUID): Vector[Option[Int]]
   protected val offered=List(0.6251234,-0.75,0.0)
   protected final case class Plant(id: UUID,generation: UUID,job: Claim,chunks: Vector[Chunk])
@@ -59,7 +118,7 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   private def expected(chunk: Chunk,ordinal: Option[Int],values: List[Double]): RestorePiece = RestorePiece(
     InputChunk.withSegments(chunk.id.toString,chunk.text,ChunkProvenance("piece",None,None,None),Vector(chunk.text,chunk.summary,chunk.tags.mkString(" "))),HeldOrdinal.Legacy(ordinal),Some(values))
 
-  for(form <- SpaceForm.values) test(s"$form: original registry, published attributes, winner bits and explicit ties at two page widths") {
+  for(form <- backend.forms) test(s"$form: original registry, published attributes, winner bits and explicit ties at two page widths") {
     backend.use(config,form) { f =>
       val winner=List(3.0,4.0,0.0)
       if(form==SpaceForm.Text) plant(f,4,winner)
@@ -95,7 +154,8 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
     }
   }
   test("an empty named publication still binds its header and pairs with indexing off or its owner disabled") {
-    scenario(0,SpaceForm.Text) { (f,h,_,p) =>
+    val form=backend.heldEvidenceForm
+    scenario(0,form) { (f,h,_,p) =>
       f.indexing(false)
       val s=proof(p,h.id,1); assert(!s.binding.fence.consent.enabled)
       assertEquals(s.request.held.chunkCount,0); assertEquals(s.request.held.contentDigest,StageProgress.Empty.digest)
@@ -104,7 +164,7 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
       val disabled=f.startTransitionProfile(next.copy(users=next.users.map(u => u.copy(enabled=u.id!=Owner))))._1
       val other=proof(new HeldPiecesProducer(store(disabled)),h.id,2)
       assert(!other.binding.fence.enabled); assertEquals(other.request.held.vectors,s.request.held.vectors)
-      val restoreTarget=change(disabled,h.id,h.generation,h.generation,"missing-disabled-target")
+      val restoreTarget=damageEvidence(disabled,form,h.id,h.generation,h.generation,MissingDisabledTarget)
       try {
         val without=proof(new HeldPiecesProducer(store(disabled)),h.id,2)
         assertEquals(without.binding.fence.target,None); assert(!without.binding.fence.enabled)
@@ -183,10 +243,11 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
     assertEquals(actual.map(_.chunk.id),(0 until 6).map(i => ProblemPassages.pieceId(if(i<3) root.runId else child.runId,i.toLong).toString).toVector)
     assertEquals(actual.map(_.ordinal),(0 until 6).map(i => HeldOrdinal.Legacy(Some(i))).toVector)
   }}
-  for((damage,why) <- List("missing-posting" -> Reason.Posting,"foreign-reference" -> Reason.Vector,"foreign-owner" -> Reason.Vector,"missing-vector" -> Reason.Vector,
-    "missing-profile" -> Reason.Profile,"wrong-descriptor" -> Reason.Profile)) test(s"$damage omits only named content without a usable prefix") {
-    scenario(3,SpaceForm.Text) { (f,h,a,p) =>
-      val undo=change(a,h.id,h.generation,h.chunks.last.id,damage)
+  for((damage,why) <- List(MissingPosting -> Reason.Posting,WrongVectorProvenance -> Reason.Vector,ForeignVectorOwner -> Reason.Vector,MissingVector -> Reason.Vector,
+    MissingProfile -> Reason.Profile,WrongDescriptor -> Reason.Profile)) test(s"${damage.label} omits only named content without a usable prefix") {
+    val form=backend.heldEvidenceForm
+    scenario(3,form) { (f,h,a,p) =>
+      val undo=damageEvidence(a,form,h.id,h.generation,h.chunks.last.id,damage)
       try {
       assertEquals(finish(p,h.id,1),Omitted(h.id,h.generation,why)); assertEquals(finish(p,h.id,2),Omitted(h.id,h.generation,why))
       val before=state(f,h); assert(before._1.isEmpty && before._2.head.isEmpty && before._3.head.nonEmpty)
@@ -237,7 +298,7 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   }}
   test("a stable gap leaves the head alone and does not obstruct the next fitting publication") {
     scenario(2,SpaceForm.Piece) { (f,h,a,p) =>
-      val undo=change(a,h.id,h.generation,h.chunks.last.id,"missing-posting")
+      val undo=damageEvidence(a,SpaceForm.Piece,h.id,h.generation,h.chunks.last.id,MissingPosting)
       val before=state(f,h)
       try assertEquals(finish(p,h.id,1),Omitted(h.id,h.generation,Reason.Posting)) finally undo()
       assertEquals(state(f,h),before)
@@ -292,24 +353,22 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
     scenario(3,SpaceForm.Piece) { (f,h,a,p) =>
       val real=store(a); val original=p.open(h.id).asInstanceOf[More].cursor
       f.indexing(false); f.indexing(true)
-      val stopped=new HeldPiecesProducer(new HeldPiecesWork.Store {
-        def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A = real.unit(id,writing) { v =>
-          val result=action(v); if(writing) throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("aborted replacement")); result
-        }
-      })
-      assertEquals(intercept[StorageFailure](stopped.open(h.id)).failureClass,StorageFailureClass.ConflictWithWriter)
+      val aborted=new AbortedProof(a,real,() => StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("aborted replacement")))
+      val stopped=new HeldPiecesProducer(aborted)
+      aborted.assertRollback(stopped.open(h.id))
       assertEquals(real.unit(h.id,false)(_.checkpoint().map(_.cursor)),Some(original))
       val replaced=p.open(h.id).asInstanceOf[More].cursor; assertEquals(p.advance(original,1),Stale)
+      val supplied=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("peer advanced before observation"))
       val lost=new HeldPiecesProducer(new HeldPiecesWork.Store {
         def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A = {
           val result=real.unit(id,writing)(action)
           if(writing) {
             val later=p.open(id).asInstanceOf[More].cursor; assert(p.advance(later,1)!=Stale)
-            throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("peer advanced before observation"))
+            throw supplied
           }; result
         }
       })
-      assertEquals(intercept[StorageFailure](lost.advance(replaced,1)).failureClass,StorageFailureClass.OutcomeUnknown)
+      assert(intercept[StorageFailure](lost.advance(replaced,1)) eq supplied)
       assertEquals(proof(p,h.id,2).binding.source.generation,h.generation)
     }
   }
@@ -346,30 +405,35 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   }
   test("unavailability before a page does not certify bad evidence") { scenario(1,SpaceForm.Piece) { (_,h,a,p) =>
     val real=store(a); val c=p.open(h.id).asInstanceOf[More].cursor
+    val supplied=StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("database unavailable"))
     val broken=new HeldPiecesProducer(new HeldPiecesWork.Store {
       def unit[A](id: UUID,writing: Boolean)(work: HeldPiecesWork.View => A): A =
-        if(writing) throw StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("database unavailable")) else real.unit(id,false)(work)
+        if(writing) throw supplied else real.unit(id,false)(work)
     })
-    assertEquals(intercept[StorageFailure](broken.advance(c,1)).failureClass,StorageFailureClass.Unavailable)
+    assert(intercept[StorageFailure](broken.advance(c,1)) eq supplied)
     assertEquals(p.open(h.id),More(c)); assertEquals(proof(p,h.id,1).binding.count,1)
   }}
   for(count <- List(0,3)) test(s"$count pieces: one checkpoint decides lost replies at every boundary without side effects") {
     scenario(count,SpaceForm.Piece) { (f,h,a,_) =>
-      val real=store(a); var stop=0
+      val real=store(a); var loss=ReplyLoss.BeforeSubmit
+      def lost(): StorageFailure=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("simulated lost acknowledgement"))
+      val aborted=new AbortedProof(a,real,() => lost())
       val fault=new HeldPiecesWork.Store {
-        def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A = {
-          val result=real.unit(id,writing) { v => val answer=action(v); if(writing && stop==1) lost(); answer }
-          if(writing && stop==2) lost(); result
+        def unit[A](id: UUID,writing: Boolean)(action: HeldPiecesWork.View => A): A = loss match {
+          case ReplyLoss.BeforeSubmit => aborted.unit(id,writing)(action)
+          case ReplyLoss.AfterCommit =>
+            val answer=real.unit(id,writing)(action)
+            if(writing) throw lost()
+            answer
         }
-        private def lost(): Nothing=throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("simulated lost acknowledgement"))
       }
       val p=new HeldPiecesProducer(fault); val snap=state(f,h); val job=f.transitionJob(h.job.jobId)
-      def rollback(work: => Any): Unit = { stop=1; assertEquals(intercept[StorageFailure](work).failureClass,StorageFailureClass.ConflictWithWriter); assertEquals(state(f,h),snap) }
-      rollback(p.open(h.id)); stop=2; var result=p.open(h.id); var steps=0
+      def rollback(work: => Any): Unit = { loss=ReplyLoss.BeforeSubmit; aborted.assertRollback(work); assertEquals(state(f,h),snap) }
+      rollback(p.open(h.id)); loss=ReplyLoss.AfterCommit; var result=p.open(h.id); var steps=0
       while(result.isInstanceOf[More] && steps<100) {
         val c=result.asInstanceOf[More].cursor; val peer=new HeldPiecesProducer(real)
         assertEquals(peer.open(h.id),result); rollback(p.advance(c,1)); assertEquals(peer.open(h.id),result)
-        stop=2; result=p.advance(c,1); assertEquals(peer.advance(c,1),Stale); assertEquals(peer.open(h.id),result)
+        loss=ReplyLoss.AfterCommit; result=p.advance(c,1); assertEquals(peer.advance(c,1),Stale); assertEquals(peer.open(h.id),result)
         assertEquals(state(f,h),snap); assertEquals(f.transitionJob(h.job.jobId),job); steps+=1
       }
       assert(result.isInstanceOf[Proven]); assertEquals(state(f,h),snap)

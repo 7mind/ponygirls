@@ -175,10 +175,15 @@ private[mongodb] object PieceDocs {
       Record.PieceLink(id.origin, id.id, id.ordinal, passage)
     }
   def independent(stored: Stored): Boolean = stored.document.containsKey(Archive)
-  def archive(stored: Stored, borrowed: => Option[Array[Float]]): Option[Array[Float]] =
+  private def archiveWith(stored: Stored, borrowed: => Option[Array[Float]])(decode: => Array[Float]): Option[Array[Float]] =
     if (!independent(stored)) borrowed
     else if (stored.document.get(Archive).isNull) None
-    else Some(readVector(stored, Archive))
+    else Some(decode)
+  def archive(stored: Stored, borrowed: => Option[Array[Float]]): Option[Array[Float]] =
+    archiveWith(stored, borrowed)(readVector(stored, Archive))
+  /** The projection classifies the exact stored Float32 bits, before the legacy serving validator. */
+  def projectionVector(stored: Stored, borrowed: => Option[Array[Float]]): Option[Array[Float]] =
+    archiveWith(stored, borrowed)(stored.vector(Archive))
 
   def readVector(stored: Stored, field: String): Array[Float] = {
     val values = try stored.vector(field) catch { case scala.util.control.NonFatal(_) => throw ponygirls.mongodb.MongoFailure.stored(stored.collection, field) }
@@ -300,6 +305,16 @@ private[mongodb] object Generations {
   }
   /** The key of the piece at `ordinal` of what `runs` hold; None beyond what they hold. */
   private def pieceKey(runs: Vector[Run], ordinal: Long): Option[String] = Runs.ordinals(runs, ordinal, ordinal + 1L).headOption.map(run => PieceDocs.key(run.origin, whole(ordinal)))
+  /** The ordinal of an already staged closure when a later part supplies its final spans. Read only
+    * this stage's row, so a matching passage in the predecessor cannot satisfy a missing closure. */
+  def stagedPassageOrdinal(unit: ReadUnit, generation: UUID, id: UUID): Option[Int] = {
+    val query = PassageDocs.ofId(id)
+    val filter = Filters.and(query.filter, Keys.under(Keys.id(generation)))
+    val found = PassageDocs.collection.in(unit).all(query.copy(filter = filter).projected(ContentRows.keyAlone).limited(2))
+    if (found.size > 1) missing
+    found.headOption.map(doc => PublicationRows.ordinal(PassageDocs.collection, Stored(PassageDocs.collection.name, doc).id, 2))
+  }
+
   /** The chunks of the pieces at `ordinals` of what `parent` holds, each that it holds. */
   def carried(unit: ReadUnit, parent: StoredGeneration, ordinals: Vector[Long]): Map[Long, Chunk] = {
     val keys = ordinals.distinct.flatMap(ordinal => pieceKey(parent.holds.piece, ordinal))

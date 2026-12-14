@@ -6,15 +6,21 @@ import io.circe.Json
 import java.time.Instant
 import java.util.UUID
 import ponygirls.clickhouse.{Columns, ReadView, Row, WriteView}
+import ponygirls.retrieval.RetrievalError
 
 private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStorage, catalog: IndexProfileCatalog) extends OwnerMutations {
   private val mass = new ClickHouseMassRetry(catalog, storage.indexingPolicy, CohortRetirement)
   private val switch = new ClickHouseProfileSwitch(catalog)
+  // The writer's admission to dark publication is not a proof that this database has no Manifest lives.
+  private lazy val search = new ClickHouseSearchUnits(storage, catalog.preferred)
 
   def mutate[A](owner: String)(work: OwnerUnit => A): A = storage.writing { raw =>
     storage.accountUnits.joining(raw) { (view, joined) =>
       joined.mutex(owner)
-      work(new Owning(view, joined, owner))
+      val owning = new Owning(view, joined, owner)
+      val result = work(owning)
+      owning.flushPurges(raw)
+      result
     }
   }
   def groups(user: String): GroupsResult = storage.reading(Sharing.list(_, user))
@@ -35,6 +41,30 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
       var bindingFailure = Option.empty[DomainError]
     }
     private var executingReceipt = Option.empty[ReceiptExecution]
+    private var pendingPurges = Vector.empty[UUID]
+
+    private def savepoint[A](step: => A): A = {
+      val before = pendingPurges
+      var kept = false
+      try {
+        val result = view.attempt(step)
+        kept = true
+        result
+      } finally if (!kept) pendingPurges = before
+    }
+
+    // Run after the last owner/receipt savepoint: a retrieval refusal cannot become a handled step refusal.
+    def flushPurges(raw: WriteView): Unit = if (pendingPurges.nonEmpty) view.required {
+      try search.writeIndexesOn(raw) { (pieces, heads) =>
+        pendingPurges.foreach { source =>
+          val id = source.toString
+          PiecesPurge.detach(pieces, id)
+          PiecesPurge.detach(heads, id)
+          ClickHousePiecesSweepNotices.purged(view, source)
+        }
+      } catch { case error: RetrievalError => throw PiecesPreparation.storageFailure(error) }
+    }
+
     def receipted(request: UUID, digest: String, token: Option[UUID])(execute: => Result): Receipted = MutationRow.get(view, owner, request) match {
       case Some(prior) =>
         OwnerMutations.bound(prior.digest, digest)
@@ -43,16 +73,15 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
         val outer = executingReceipt
         val receipt = new ReceiptExecution(request)
         executingReceipt = Some(receipt)
-        val response = try view.attempt {
+        try savepoint {
           val result = execute
           // Even if an inner attempt handled the conflict, undo this receipt's whole callback before it can be kept.
           receipt.bindingFailure.foreach(throw _)
-          result
+          view.required(view.put(MutationRow.row(owner, request, StoredMutation(digest, OwnerMutations.kept(result), token))))
+          Receipted(result, false, token)
         } finally executingReceipt = outer
-        view.required(view.put(MutationRow.row(owner, request, StoredMutation(digest, OwnerMutations.kept(response), token))))
-        Receipted(response, false, token)
     }
-    def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = try view.attempt(step) catch {
+    def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = try savepoint(step) catch {
       case failure if refusal.isDefinedAt(failure) => refusal(failure)
     }
     def memberships(user: String): Int = Sharing.groups(view, user).size
@@ -96,7 +125,13 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
     }
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit =
       switch.applyWithCompanions(view, owner, request, Iterator.single(fence))
-    def purge(source: UUID): Boolean = PurgedSources.mark(view, owner, source)
+    def purge(source: UUID): Boolean = {
+      val hadSource = view.get(ChronicleKinds.Src.name, ChronicleKinds.Src.key(source)).nonEmpty
+      val marked = PurgedSources.mark(view, owner, source)
+      // A permanent-tombstone replay also returns true. Only the live transition queues a detach.
+      if (hadSource && marked) pendingPurges :+= source
+      marked
+    }
   }
 }
 
@@ -173,16 +208,19 @@ private[clickhouse] object Sharing {
     Row(MemberOf.name, MemberOf.key(user, group), "", Columns.empty))
   def add(view: AccountWrites, group: UUID, user: String): Unit = if (view.get(Member.name, Member.key(group, user)).isEmpty) changed(view, 1) {
     transferredMember(group, user).foreach(view.put)
+    view.admissionMembership(user, group, true)
   }
   def remove(view: AccountWrites, group: UUID, user: String): Unit = if (Keys.fits(user) && view.get(Member.name, Member.key(group, user)).nonEmpty) changed(view, 1) {
     view.delete(Member.name, Member.key(group, user))
     view.delete(MemberOf.name, MemberOf.key(user, group))
+    view.admissionMembership(user, group, false)
   }
   def delete(view: AccountWrites, group: UUID): Unit = {
     val users = members(view, group).toVector
     changed(view, users.size) {
       users.foreach { user =>
         view.delete(Member.name, Member.key(group, user)); view.delete(MemberOf.name, MemberOf.key(user, group))
+        view.admissionMembership(user, group, false)
       }
       invites(view, InviteByGroup, group).foreach { invite =>
         view.delete(Invite.name, Invite.key(invite.id))

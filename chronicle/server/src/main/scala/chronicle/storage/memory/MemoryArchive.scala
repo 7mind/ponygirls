@@ -1225,17 +1225,27 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         def requireStaging(): Unit = locked(guard())
       }),piecesCountLimit)
     }
-    def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean = {
-      val seam=publicationSearchUnits
+    def switchPieces(claim: Claim,validStage: () => Boolean)(work: (PiecesSwitch.Switch,RetrievalUnit,PiecesPreparationJournal.Journal,HeldOmissionReconcile.Reader) => Boolean): Boolean = {
+      val seam=publicationSearchUnits; val id=claim.sessionId; val omission=new MemoryHeldOmissionReconcile(MemoryArchive.this)
       PiecesSwitch.run { switching =>
-        val answer=seam.switchPublicationJoined((pieces,journal) => work(switching,pieces,journal))
+        val answer=seam.switchPublicationJoined(id)((pieces,journal,restore) => work(switching,pieces,journal,omission.reader(id,restore)))
         if(answer) afterPiecesSwitchUnit()
         answer
-      } { (key,attempt) =>
-        seam.observePublicationJoined { (pieces,journal) =>
+      } { (key,attempt,held,_) =>
+        def observe(pieces: ponygirls.retrieval.RetrievalReads,journal: PiecesPreparationJournal.Journal) = {
           val job=jobs.get(claim.jobId).filter(_.claim==claim).map(_.state)
-          PiecesSwitch.observation(key,attempt,journal,job,published(key.session).map(_.generation),pieces)
+          PiecesSwitch.switchObservation(key,attempt,journal,job,published(key.session).map(_.generation),pieces,held.nonEmpty)
         }
+        val seen=held.fold(seam.observePublicationJoined(observe)) { expected => admitHeldProof {
+          seam.observeHeldRestore(id) { (pieces,journal,_,restore) =>
+            val seen=observe(pieces,journal)
+            omission.reader(id,restore).confirm(expected,seen,pieces) {
+              valid(claim) && validStage()
+            }
+            seen
+          }
+        }}
+        PiecesSwitch.Observed(seen,PiecesSwitch.RollbackEvidence.ExcludesPendingWriter)
       }
     }
     def installPieces(work: => Unit): Unit = installPreparedPieces(work)
@@ -1754,7 +1764,13 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
 
   private[memory] def searchVerifySource(id: UUID): Option[SearchFill.Source] =
-    searchVerifyIds.get(id.toString).map(searchVerifyRow)
+    searchVerifyIds.get(id.toString).filter(sources.contains).map(searchVerifyRow)
+
+  /** The source-directory leg; heldWorkIds supplies independent proof/restore keys. */
+  private[memory] def heldFillIds(after: Option[UUID],limit: Int): List[UUID] = {
+    val keys=after.fold(searchVerifyIds.keysIterator)(id => searchVerifyIds.keysIteratorFrom(id.toString).dropWhile(_==id.toString))
+    keys.take(limit).map(UUID.fromString).toList
+  }
 
   private[memory] def searchVerifySources(after: Option[UUID]): List[SearchFill.Source] = {
     val rows=after.fold(searchVerifyIds.iterator)(id => searchVerifyIds.iteratorFrom(id.toString).dropWhile(_._1==id.toString))

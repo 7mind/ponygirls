@@ -23,9 +23,14 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
   val kinds: Set[Kind] = Set(Kind.Generation, Kind.Interval, Kind.Passage, Kind.Span, Kind.Context, Kind.PublicationTag, Kind.LineageTag, Kind.Piece, Kind.PieceLink)
   val collections: Vector[Collection] = Vector(GenerationDocs.collection, PassageDocs.collection, SpanDocs.collection, Published.collection,
     TagCounts.counts.collection, PieceDocs.collection, SearchDocs.words, SearchDocs.vectors)
+  private val TagGroup = GroupLimit(1, MongoTransferPublicationTags.GroupRows, bounds.bytes)
   override val groups = Map(Kind.Interval -> GroupLimit(2, MongoTransferPublicationCoreOrder.IntervalGroup, bounds.bytes),
-    Kind.LineageTag -> GroupLimit(1, MongoTransferPublicationTags.GroupRows, bounds.bytes))
+    Kind.LineageTag -> TagGroup, Kind.PublicationTag -> TagGroup)
   private val NativeInverse: Bytes = Vector(0.toByte)
+  private val FlatPositionBytes = Integer.BYTES + 2 * java.lang.Long.BYTES
+  private def liveFlat(r: Record.Generation): Boolean = !r.retired && r.lineage.isEmpty
+  private def taggedFlat(row: Record.Generation, document: BsonDocument, tags: Vector[String]): BsonDocument =
+    if (liveFlat(row)) GenerationDocs.withPublicationTags(document, tags, bounds.bytes) else document
 
   def stage(row: Record): NativeRow = {
     val document = row.kind match {
@@ -38,7 +43,11 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
     case Kind.Piece | Kind.PieceLink => MongoTransferPublicationImportPieceRows.restore(kind, native)
     case _ => MongoTransferPublicationImportRows.restore(kind, native)
   }
-  private def stageBytes(row: Record): Long = ContentRows.size(MongoTransferStage.envelope(Shape, row, stage(row)))
+  private lazy val archiveStages = new MongoTransferArchiveImport(bounds)
+  private def stageBytes(row: Record): Long = {
+    val native = if (row.kind == Kind.Source) archiveStages.stage(row) else stage(row)
+    ContentRows.size(MongoTransferStage.envelope(Shape, row, native))
+  }
 
   // Cache only a completed sparse census, not a cursor/read unit. Identity of the source handle ties it
   // to a single frozen walk; a new view gets a new census even when the freeze witness is the same.
@@ -59,30 +68,37 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
   private def measured(row: Record, collection: Collection, doc: BsonDocument): Cost = {
     val bytes = ContentRows.size(doc)
     need(bytes + encode(row).size <= bounds.bytes, row, Refusal.Limit)
-    val position = if (row.kind == Kind.Generation) MongoTransferPublicationImportCoverage.ContinuationBytes
-      else if (hasBlocks(row)) NativeInverse.size else 0
+    val position = row match {
+      case r: Record.Generation if liveFlat(r) => MongoTransferPublicationImportCoverage.ContinuationBytes.max(FlatPositionBytes)
+      case _: Record.Generation => MongoTransferPublicationImportCoverage.ContinuationBytes
+      case _ => if (hasBlocks(row)) NativeInverse.size else 0
+    }
     Cost(1L, collection.entries.toLong, bytes, bytes, continuationBytes = position)
   }
   private val NoProduct = Cost(0L, 0L, 0L, 0L)
   def cost(row: Record, input: FrozenRecord): IO[Cost] = IO.defer {
     row match {
       case r: Record.Generation =>
-        need(r.retired || r.lineage.nonEmpty, r, Refusal.UnrepresentableStaging)
         directory(input.source).flatMap { order =>
           val history = r.lineage.toVector.flatMap(l => order.core.byParent.getOrElse(l.id, Vector.empty))
           val stageReads = r.lineage.flatMap(l => order.core.stageBytes.get(l.id)).getOrElse(0L)
-          val tagReads = r.lineage.flatMap(l => order.tags.countStageBytes.get(l.id)).getOrElse(0L)
+          val tagReads = order.tags.scopeStageBytes(r)
+          val head = order.core.heads.get(r.id.session).filter(_.id == r.id.id)
+          if (liveFlat(r)) need(head.exists(h => h.stageBytes + stageBytes(r) <= bounds.bytes), r, Refusal.Limit)
           val payloadReads = values(r).collect { case (_, Value.Blocked(_, ref)) => ref.length }.sum
           need(stageReads + payloadReads + stageBytes(r) <= bounds.bytes, r, Refusal.Limit)
           MongoTransferPublicationImportValues.frozen(r, input, bounds).flatMap { data =>
-            val document = Core.generation(r, data.get(ValueField.Cut), Core.membership(r, history))
+            val tags = order.tags.scopeTags(r)
+            val document = taggedFlat(r, Core.generation(r, data.get(ValueField.Cut), Core.membership(r, history), order.pieces.flatCount(r)), tags)
             val generation = measured(r, GenerationDocs.collection, document)
-            order.core.heads.get(r.id.session).filter(_.id == r.id.id) match {
+            head match {
               case None => IO.pure(generation)
               case Some(head) => order.core.described(input.source, r, bounds).map { request =>
                 need(stageReads + tagReads + payloadReads + stageBytes(r) <= bounds.bytes, r, Refusal.Limit)
-                val scope = MongoTransferPublicationImportScope.versioned(r, document, head.owner, request, order.tags.scopeTags(r))
+                val revision = DescribedRevision(r.id.session, r.revision, request, None)
+                val scope = MongoTransferPublicationImportScope(r, document, head.owner, revision, tags)
                 val bytes = ContentRows.size(Published.document(scope))
+                if (liveFlat(r)) need(generation.bsonBytes + bytes + stageBytes(r) <= bounds.bytes, r, Refusal.Limit)
                 generation.copy(documents = generation.documents + 1L, indexEntries = generation.indexEntries + Published.collection.entries,
                   bsonBytes = generation.bsonBytes + bytes, largestDocument = generation.largestDocument.max(bytes))
               }
@@ -112,8 +128,30 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
         }
       }
     }
-  private def generation(view: StageView, r: Record.Generation): BsonDocument =
-    Core.generation(r, staged(r, view).get(ValueField.Cut), Core.membership(r, history(view, r)))
+  private def generation(view: StageView, r: Record.Generation, count: Option[Int]): BsonDocument =
+    Core.generation(r, staged(r, view).get(ValueField.Cut), Core.membership(r, history(view, r)), count)
+
+  /** The count is not on the wire. Walk staged ordinals one at a time before installing the flat;
+    * the only saved state is the last ordinal and its actual chunk identity. */
+  private def countFlat(view: StageView, r: Record.Generation, position: Option[Bytes]): Either[Bytes, Int] = {
+    val prefix = Vector(Part.Id(r.id.id))
+    val last = position.map { bytes =>
+      need(bytes.size == FlatPositionBytes, r, Refusal.InvalidCursor)
+      val in = ByteBuffer.wrap(bytes.toArray)
+      val ordinal = in.getInt()
+      need(ordinal >= 0 && ordinal < Int.MaxValue, r, Refusal.InvalidCursor)
+      ordinal -> new UUID(in.getLong(), in.getLong())
+    }
+    val next = last.fold(0)(_._1 + 1)
+    view.next(Kind.Piece, prefix, last.map((n, id) => Key(Kind.Piece, prefix ++ Vector(Part.Num(n), Part.Id(id))))) match {
+      case None => Right(next)
+      case Some(p: Record.Piece) =>
+        need(p.id.ordinal == next && next < Int.MaxValue, p, Refusal.InvalidDensity)
+        Left(ByteBuffer.allocate(FlatPositionBytes).putInt(next).putLong(p.id.id.getMostSignificantBits)
+          .putLong(p.id.id.getLeastSignificantBits).array().toVector)
+      case Some(other) => fail(other, Refusal.InvalidRecord)
+    }
+  }
   private def passageOf(view: StageView, r: Record.Span): Record.Passage = view.get(Link.PassageId(r.origin, r.passage)).collect {
     case p: Record.Passage => p
   }.getOrElse(fail(r, Refusal.MissingLink))
@@ -131,7 +169,10 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
     else {
       need(position == Option.when(hasBlocks(row))(NativeInverse), row, Refusal.InvalidCursor)
       row match {
-        case r: Record.Generation => generation(view, r); ()
+        case r: Record.Generation if liveFlat(r) =>
+          val source = view.get(Link.Exact(Key(Kind.Source, Vector(Part.Id(r.id.session))))).collect { case s: Record.Source => s }
+          need(source.exists(s => !s.tombstone && s.published.contains(r.id.id) && s.revision >= r.revision), r, Refusal.UnrepresentableStaging)
+        case r: Record.Generation => generation(view, r, None); ()
         case r: Record.Interval => Core.interval(r)
         case r: Record.Passage =>
           val gen = own(view, r, r.origin, chronicle.GenerationRows.Kind.Passage, (0, r.position.toLong))
@@ -154,7 +195,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
         case r: Record.PublicationTag =>
           need(TagCounts.valid(r.tag), r, Refusal.InvalidRecord)
           val gen = view.get(Link.Generation(r.generation)).collect { case g: Record.Generation => g }
-          need(gen.exists(g => !g.retired && g.lineage.nonEmpty), r, Refusal.MissingLink)
+          need(gen.exists(g => !g.retired), r, Refusal.MissingLink)
         case r: Record.LineageTag =>
           val gen = view.get(Link.Generation(r.lineage)).collect { case g: Record.Generation => g }
           need(gen.exists(g => !g.retired && g.lineage.exists(l => l.id == r.lineage && l.version == 0)), r, Refusal.MissingLink)
@@ -178,18 +219,29 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
     PassageDocs.named(found.head)._2
   }
   def promote(unit: WriteUnit, view: StageView, row: Record, position: Option[Bytes]): Promotion = checked(row) {
-    need(position.isEmpty, row, Refusal.InvalidCursor)
-    row match {
+    val count = row match {
+      case r: Record.Generation if liveFlat(r) => countFlat(view, r, position).map(Some(_))
+      case _ => need(position.isEmpty, row, Refusal.InvalidCursor); Right(None)
+    }
+    count match {
+      case Left(more) => Promotion(Some(more), Vector.empty)
+      case Right(pieces) => write(unit, view, row, pieces); Promotion(None, Vector.empty)
+    }
+  }
+  private def write(unit: WriteUnit, view: StageView, row: Record, flatPieces: Option[Int]): Unit = row match {
       case r: Record.Generation =>
-        val document = generation(view, r)
-        GenerationDocs.collection.in(unit).insert(document)
+        val raw = generation(view, r, flatPieces)
         val source = Sources.get(unit, r.id.session).getOrElse(fail(r, Refusal.MissingLink))
-        source.published.filter(_.generation == r.id.id).foreach { point =>
-          need(r.lineage.exists(l => point == PublishedGeneration.Lineage(r.id.id, r.revision, l.id, l.version)) && !source.tombstone,
-            r, Refusal.InvalidRecord)
+        val point = source.published.filter(_.generation == r.id.id)
+        need(!liveFlat(r) || point.nonEmpty, r, Refusal.UnrepresentableStaging)
+        val tags = point.toVector.flatMap(_ => Tags.scopeTags(view, r))
+        val document = taggedFlat(r, raw, tags)
+        GenerationDocs.collection.in(unit).insert(document)
+        point.foreach { pin =>
+          need(pin == MongoTransferPublicationImportScope.pointer(r) && !source.tombstone, r, Refusal.InvalidRecord)
           val revision = Revisions.collection.in(unit).first(Query.id(Revisions.key(r.id.session, r.revision)).projected(Revisions.describedFields))
             .getOrElse(fail(r, Refusal.MissingLink))
-          Published.put(unit, MongoTransferPublicationImportScope.versioned(r, document, source.owner, Revisions.described(revision).request, Tags.scopeTags(view, r)))
+          Published.put(unit, MongoTransferPublicationImportScope(r, document, source.owner, Revisions.described(revision), tags))
         }
       case _: Record.Interval => () // Its binding is now part of its generation's native membership.
       case r: Record.Passage => PassageDocs.collection.in(unit).insert(Core.passage(r, staged(r, view)))
@@ -203,8 +255,6 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
       case _: Record.PublicationTag => () // The own-origin inverse was checked by preflight.
       case r: Record.LineageTag => Tags.write(unit, r, bounds)
       case r => fail(r, Refusal.UnrepresentableStaging)
-    }
-    Promotion(None, Vector.empty)
   }
 
   // Only completed locator directories survive the reads that prepared them. An export at a different

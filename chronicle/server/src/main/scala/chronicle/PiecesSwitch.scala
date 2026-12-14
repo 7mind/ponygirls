@@ -17,13 +17,27 @@ private[chronicle] object PiecesSwitch {
   final case class IndexPoint(life: Incarnation,head: Option[ManifestHead])
   def point(index: RetrievalReads,source: String): IndexPoint = IndexPoint(index.incarnation(source),index.manifestHead(source))
   final case class Observation(attempt: Option[Attempt],job: Option[JobState],pointer: Option[UUID],index: IndexPoint)
+  /** Whether this readback excludes any later publication by the failed writer. */
+  enum RollbackEvidence {
+    case ExcludesPendingWriter, SnapshotOnly
+  }
+  final case class Observed(tuple: Observation,evidence: RollbackEvidence)
+
   def observation(key: Key,attempt: Int,journal: Journal,job: Option[JobState],pointer: Option[UUID],index: RetrievalReads): Observation =
     Observation(journal.history(key).find(_.number==attempt),job,pointer,point(index,key.session.toString))
 
-  private def withdrawal(a: Attempt,before: IndexPoint): Receipt.NotIndexed = {
-    val ownsDraft=a.binding.indexed.exists(i => i.incarnation==before.life && i.expected.isEmpty &&
+  /** A competing preparation can advance the ordinal without moving the publication, stage identity,
+    * or installed pin. Finding the older attempt somewhere in history is not an exact rollback. */
+  def switchObservation(key: Key,attempt: Int,journal: Journal,job: Option[JobState],pointer: Option[UUID],index: RetrievalReads,held: Boolean): Observation =
+    if(held) Observation(journal.latest(key).filter(_.number==attempt),job,pointer,point(index,key.session.toString))
+    else observation(key,attempt,journal,job,pointer,index)
+
+  private[chronicle] def ownsDraft(a: Attempt,life: Incarnation): Boolean =
+    a.binding.indexed.exists(i => i.incarnation==life && i.expected.isEmpty &&
       a.description.contains(DescriptionToken(SessionProjection.piecesNamespace,a.key.session.toString,i.incarnation,a.request)))
-    if(before.life.live && (before.head.nonEmpty || ownsDraft))
+
+  private def withdrawal(a: Attempt,before: IndexPoint): Receipt.NotIndexed = {
+    if(before.life.live && (before.head.nonEmpty || ownsDraft(a,before.life)))
       Receipt.NotIndexed(Some(Detached(before.life,before.head.map(_.pin))),Incarnation(Math.addExact(before.life.epoch,1L),false))
     else Receipt.NotIndexed(None,before.life)
   }
@@ -48,9 +62,10 @@ private[chronicle] object PiecesSwitch {
   final class Switch private[PiecesSwitch] () {
     private[PiecesSwitch] var pending=Option.empty[Pending]
     private[PiecesSwitch] var outcome=Option.empty[Receipt]
+    private[PiecesSwitch] var restored=Option.empty[HeldRestoreJournal.Row]
 
     def install(claim: Claim,key: Key,basis: PublicationPieces.Basis,count: Int,prepared: Option[Attempt],
-      journal: Journal,index: RetrievalUnit)(live: => Boolean): Unit = {
+      journal: Journal,index: RetrievalUnit,held: => HeldOmissionReconcile.Reader)(live: => Boolean): Unit = {
       val ready=prepared.getOrElse(race("publication preparation lost its authority"))
       val a=journal.history(key).lastOption.getOrElse(throw DomainError("internal","terminal pieces preparation is missing"))
       if(a.number>ready.number) race("terminal pieces preparation was replaced")
@@ -75,13 +90,26 @@ private[chronicle] object PiecesSwitch {
           }
         case (State.NotIndexable,Some(reason)) =>
           Check((reason==Reason.Piece)==b.indexed.nonEmpty,"internal","not-indexable reason does not match its preparation binding")
+          if(before.head.isEmpty) basis.pointer.foreach { g =>
+            pending=None
+            held.requireNoInstallation(Key(key.session,g))
+            pending=Some(Pending(a,before))
+          }
           before.head.foreach { head =>
             Check(before.life.live,"internal","detached pieces incarnation has a pin")
             val predecessor=basis.pointer.flatMap(generation => journal.history(Key(key.session,generation)).lastOption)
-            val installed=predecessor.flatMap(_.receipt.collect { case Receipt.Installed(pin) => pin })
-              .getOrElse(throw DomainError("internal","pieces predecessor has no journal binding for the current pin"))
-            val held=predecessor.flatMap(_.binding.indexed).getOrElse(throw DomainError("internal","installed predecessor lacks an incarnation"))
-            if(before.life!=held.incarnation || head.pin!=installed) race("pieces predecessor incarnation or pin changed before detach")
+            predecessor.flatMap(_.receipt) match {
+              case Some(Receipt.Installed(pin)) =>
+                val i=predecessor.flatMap(_.binding.indexed).getOrElse(throw DomainError("internal","installed predecessor lacks an incarnation"))
+                if(before.life!=i.incarnation || head.pin!=pin) race("pieces predecessor incarnation or pin changed before detach")
+              case Some(_: Receipt.NotIndexed) => race("omitted predecessor has an unexpected head")
+              case None =>
+                val old=Key(key.session,basis.pointer.getOrElse(race("unbound predecessor head")))
+                pending=None // recovery cannot certify the before-state until this witness is authenticated
+                restored=Some(held.forDetach(old,before,index))
+                if(b.indexed.exists(_.expected!=Some(head))) race("held metadata changed after omission preparation")
+                pending=Some(Pending(a,before))
+            }
             if(b.indexed.exists(i => i.incarnation!=before.life || !i.expected.exists(_.pin==head.pin)))
               race("prepared pieces incarnation or pin changed before detach")
           }
@@ -98,7 +126,7 @@ private[chronicle] object PiecesSwitch {
   }
 
   /** Recovery runs outside the rolled-back (or committed) scope and never calls its write callback again. */
-  def run(write: Switch => Boolean)(observe: (Key,Int) => Observation): Boolean = {
+  def run(write: Switch => Boolean)(observe: (Key,Int,Option[HeldRestoreJournal.Row],Throwable) => Observed): Boolean = {
     val switch=new Switch
     try write(switch) catch {
       case _: Refused => false
@@ -107,7 +135,7 @@ private[chronicle] object PiecesSwitch {
       case NonFatal(e) if switch.pending.nonEmpty && StorageFailure.classOf(e).exists(c =>
         c==StorageFailureClass.OutcomeUnknown || c==StorageFailureClass.Unavailable) =>
         val Pending(before,point)=switch.pending.get
-        val seen=try observe(before.key,before.number) catch { case NonFatal(read) => if(read ne e) e.addSuppressed(read); throw e }
+        val Observed(seen,evidence)=try observe(before.key,before.number,switch.restored,e) catch { case NonFatal(read) => if(read ne e) e.addSuppressed(read); throw e }
         val current=seen.attempt.filter(a => a.copy(receipt=None)==before).flatMap(_.receipt)
         val committed=current.exists {
           case Receipt.Installed(pin) => before.state==State.Sealed && before.version.contains(pin.version) &&
@@ -116,9 +144,9 @@ private[chronicle] object PiecesSwitch {
             seen.index==IndexPoint(receipt.remaining,None)
         }
         if(committed && switch.outcome.forall(current.contains) && seen.job.contains(JobState.Complete) && seen.pointer.contains(before.key.candidate)) true
-        else if(seen.attempt.contains(before) && seen.job.contains(JobState.Running) && seen.pointer==before.binding.basis.pointer && seen.index==point)
+        else if(evidence==RollbackEvidence.ExcludesPendingWriter && seen.attempt.contains(before) && seen.job.contains(JobState.Running) && seen.pointer==before.binding.basis.pointer && seen.index==point)
           throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,e)
-        else throw e // Mixed or already superseded: do not claim success or authorize another switch.
+        else throw e // Unproven rollback, mixed or superseded: do not authorize another switch.
     }
   }
 }

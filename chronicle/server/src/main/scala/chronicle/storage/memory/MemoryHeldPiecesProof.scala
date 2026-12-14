@@ -20,7 +20,10 @@ private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) ext
   }
   private[memory] def joinedRestoreView[A](id: UUID,index: RetrievalReads,journal: MemoryHeldPiecesJournal,writing: Boolean)(work: View => A): A =
     scoped(new ReadingUnit(id,index,journal,writing),writing)(work)
-  private final class ReadingUnit(session: UUID,index: RetrievalReads,journal: MemoryHeldPiecesJournal,writing: Boolean) extends View {
+  private[memory] def joinedVerifyView[A](id: UUID,index: RetrievalReads,journal: MemoryHeldPiecesJournal)(work: View => A): A =
+    scoped(new ReadingUnit(id,index,journal,false,true),false)(work)
+
+  private final class ReadingUnit(session: UUID,index: RetrievalReads,journal: MemoryHeldPiecesJournal,writing: Boolean,verifying: Boolean = false) extends View {
     private val source=session.toString
     private var seen=journal.get.fold(Set.empty[UUID])(_._2)
     def checkpoint()=journal.get.map(_._1)
@@ -35,7 +38,7 @@ private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) ext
       case Some(p) => try {
         val registered=archive.heldRegistry(p.profile).getOrElse(throw new Invalid(Reason.Profile))
         val deployed=archive.piecesFillCatalog.preferred
-        if(registered.embedding.id==deployed.embedding.id) Subject.SameSpace else {
+        if(!verifying && registered.embedding.id==deployed.embedding.id) Subject.SameSpace else {
           requireFact(p.current,Reason.Form)
           requireFact(archive.heldView(p.generation).contains(session -> api.ContentView(p.revision,Some(p.generation))),Reason.Identity)
           requireFact(archive.heldSearchSequence(p.generation),Reason.Posting)
@@ -70,6 +73,9 @@ private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) ext
         val indexed=c.chunkSlots.lift(slot).getOrElse(throw new Invalid(Reason.Coverage)); val chunk=indexed.chunk
         requireFact(c.links.lift(slot).exists(_.chunkId==chunk.id),Reason.Identity)
         val posting=archive.heldPosting(chunk.id).getOrElse(throw new Invalid(Reason.Posting))
+        // The memory publisher writes explicit dense ties. Each ID has one posting; requiring its
+        // actual tie at this slot also rules out duplicate IDs across pages without a retained set.
+        if(verifying) requireFact(posting.ordinal.contains(slot),Reason.Posting)
         val origin=posting.origin
         val v=archive.heldVersion(origin).getOrElse(throw new Invalid(Reason.Lineage))
         requireFact(v.session==session && v.lineage==pin.id && v.version<=pin.version && archive.heldJob(v.job).contains(session -> b.profile.profile),Reason.Lineage)

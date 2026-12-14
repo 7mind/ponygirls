@@ -96,7 +96,7 @@ final class PostgresToMongoCohortsTest extends ServerSuite {
         val inputs = Pair.inputs(config, db)
         val b = inputs.binding
         val deployment = MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), b.deployment, b.accountKeyIdentity,
-          b.adoption, b.policy, inputs.declaration.users, inputs.keyId)
+          b.adoption, b.policy, inputs.declaration.users, inputs.keyId, config.indexingPolicy.defaultEnabled, inputs.declaration.profiles)
         val fence = new PostgresTransferFence(db, b)
         val open = MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, deployment, Wide)
         val prepared = for {

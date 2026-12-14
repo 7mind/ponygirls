@@ -20,10 +20,14 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
     Logical.RevisionFile, Logical.File, Logical.FileBlock, Logical.IngestReceipt)
   private val Zero = Cost(0, 0, 0, 0, 0, Vector.empty, 0, Set.empty, 0)
 
+  // One staged RecordKey group reads the whole origin prefix. This is neither the raw frontier
+  // nor the manifest-wide census: the historical Payload pair consumes eight keys in this prefix.
+  private val StagedRecordKeysPerOrigin = 8
+
   def groups(bounds: Bounds): Map[Logical, GroupLimit] = {
     def rule(parts: Int, rows: Int): GroupLimit = GroupLimit(parts, rows, bounds.bytes)
     Map(Logical.Source -> rule(1, 1), Logical.Revision -> rule(1, 319), Logical.Origin -> rule(1, 1),
-      Logical.Message -> rule(1, measuredPopulation.originMessages), Logical.RecordKey -> rule(1, 4),
+      Logical.Message -> rule(1, measuredPopulation.originMessages), Logical.RecordKey -> rule(1, StagedRecordKeysPerOrigin),
       Logical.RevisionFile -> rule(2, 319), Logical.File -> rule(1, 319), Logical.FileBlock -> rule(2, 162),
       Logical.IngestReceipt -> rule(2, 319))
   }
@@ -44,11 +48,6 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
   def certify(manifest: SealedManifest, view: ExportView, config: EngineConfig, bounds: Bounds): IO[Certified] = IO.defer {
     val storage = StorageLimits.of(config)
     admitMeasuredManifest(manifest)
-    Vector(Logical.TerminalUpload, Logical.UploadPart).foreach { kind =>
-      manifest.kinds(kind.ordinal).ranges.headOption.foreach { r =>
-        throw chronicle.storage.transfer.TransferFailure(Refusal.InvalidRecord, Some(kind), Some(r.range))
-      }
-    }
     val census = ClickHouseTransferSources.startCensus(manifest.header.placement, limits, storage.answerBytes)
     val population = new FrozenPopulation(measuredPopulation)
     val rows = mutable.LinkedHashMap.empty[Key, Record]
@@ -88,18 +87,40 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
       row match {
         case r: Record.Source =>
           ClickHouseTransferSources.admitSource(census, r)
-          check(key(r), r.published.isEmpty, Refusal.SourceLayout)
         case _ => ()
       }
       retain(row)
     })
-    view.requireUnchanged *> all *> scan(Logical.User) {
+    val selected = mutable.Set.empty[Key]
+    def published: IO[Unit] = IO.defer {
+      rows.valuesIterator.collect { case s: Record.Source => s }.foreach(s => s.published.foreach(id =>
+        selected += ClickHouseTransferPublicationCoreValues.generationKey(s.session, id)))
+      if (selected.isEmpty) IO.unit else {
+        var scanned = 0
+        scan(Logical.Generation) { r =>
+          val k = key(r)
+          scanned += 1
+          check(k, scanned <= ClickHouseTransferPublicationCoreImport.CoreRows, Refusal.Limit)
+          if (selected(k)) {
+            val charge = encode(r).size.toLong + ScratchRoom + encodeKey(k).size
+            check(k, charge <= room, Refusal.Limit)
+            room -= charge
+            check(k, rows.put(k, r).isEmpty, Refusal.Duplicate)
+          }
+        }
+      }
+    }
+    val uploadCensus = ClickHouseTransferUploadsImportProof.frozen(view, manifest, bounds).map { uploads =>
+      ClickHouseTransferUploadsImportProof.census(uploads, view.witness.snapshot, bounds)
+    }
+    val readArchive = all *> published *> scan(Logical.User) {
       case r: Record.User => census.owner(r.id)
       case row => refuse(key(row), Refusal.InvalidRecord)
     } *> scan(Logical.ValueBlock) {
       case b: Record.ValueBlock if kinds(b.parent.kind) => retain(b)
       case _ => ()
-    } *> view.requireUnchanged *> IO {
+    }
+    (view.requireUnchanged *> uploadCensus <* readArchive <* view.requireUnchanged).map { uploadProof =>
       val byGroup = rows.valuesIterator.filter(r => kinds(r.kind)).flatMap { r =>
         groups(bounds).get(r.kind).map(rule => key(r).copy(parts = key(r).parts.take(rule.prefixParts)) -> r)
       }.toVector.groupMap(_._1)(_._2)
@@ -129,7 +150,10 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
             cost(k) = Zero.copy(continuationBytes = utf8(ClickHouseTransferStage.keyToken(k, view.witness.snapshot)).size)
           case r: Record.IngestReceipt =>
             val src = census.source(r.owner, r.sourceKey).getOrElse(refuse(k, Refusal.MissingLink))
-            cost(k) = receipt(input, r, src)._3.cost(k, storage, additionalConsumed = 0)
+            val retained = uploadProof.frameBytes + Vector(r, src).iterator.map(
+              ClickHouseTransferUploadsImportProof.frameBytes(_, view.witness.snapshot)).sum
+            check(k, retained <= bounds.bytes, Refusal.Limit)
+            cost(k) = receipt(input, r, src, uploadProof.forReceipt(k))._3.cost(k, storage, additionalConsumed = 0)
           case _ => ()
         }
       }
@@ -142,7 +166,7 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
         } else {
           val all = revisions(input, s.session)
           check(k, all.size == s.revision && all.indices.forall(i => all(i).id.revision == i + 1), Refusal.InvalidDensity)
-          val plan = live(input, s, assigned(all.head.id), assigned(all.last.id))
+          val plan = live(input, s, assigned(all.head.id), assigned(all.last.id), assigned.apply)
           census.live(plan, storage)
           Plan(plan.inserts, plan.control)
         }
@@ -199,7 +223,6 @@ private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeI
     val in = new Scratch(stage)
     row match {
       case r: Record.Source =>
-        check(k, r.published.isEmpty, Refusal.SourceLayout)
         sourcePlan(in, r, storage)
       case r: Record.Revision =>
         val src = source(in, r.id.session)
@@ -207,7 +230,8 @@ private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeI
       case r: Record.IngestReceipt =>
         val result = body(in, r, ValueField.Result, r.result, ClickHouseTransferArchiveImportPlan.limits.envelopeBytes)
         val answer = checked(k, Refusal.InvalidRecord)(chronicle.Wire.decode(chronicle.api.IngestReceipt.codecJson, result))
-        receipt(in, r, source(in, answer.sessionId))
+        val uploads = ClickHouseTransferUploadsImportProof.staged(stage)
+        receipt(in, r, source(in, answer.sessionId), uploads.forReceipt(k))
       case _ => ()
     }
     None
@@ -244,7 +268,8 @@ private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeI
       case r: Record.IngestReceipt =>
         val id = unit.get(ChronicleKinds.Source.name, SourceRow.key(r.owner, r.sourceKey)).map(SourceRow.source).getOrElse(refuse(k, Refusal.MissingLink))
         val value = body(in, r, ValueField.Result, r.result, headers.envelopeBytes)
-        Plan(Vector.empty, _ => Vector(receiptRow(r, id, value, Vector.empty, headers.envelopeBytes)))
+        val uploads = ClickHouseTransferUploadsImportProof.staged(stage)
+        Plan(Vector.empty, _ => Vector(receiptRow(r, id, value, uploads.forReceipt(k), headers.envelopeBytes)))
       case _ => empty
     }
     Promotion(plan.inserts, (write, ack) => plan.control(ack).foreach(write.put), None, Vector.empty)

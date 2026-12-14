@@ -10,6 +10,33 @@ package ponygirls.retrieval.postgres {
   object HaystackLegacyCutoverCorpus {
     import Jdbc.*
 
+    // The service corpus was committed by real service calls. Copy its Direct rows into a clean layout
+    // created from the historical SQL (not a current table made to look older by removing columns).
+    // The role can create tables in its schema but need not have database CREATE or TEMPORARY.
+    private def replaceRetrieval(c: Connection,end: String): Unit = {
+      require(RetrievalTables.transferLayout(c)==RetrievalTables.TransferLayout.Installed(RetrievalTables.current))
+      val tables=List("lex_rules","profiles","sources","manifests","model_minutes","model_hours","model_adoptions",
+        "head_chunks","parked_chunks","jobs","accepted","generations","chunks","attributes","extra_attributes","audience",
+        "enabled_accounts","memberships","source_admission").map("pony_retrieval_"+_)
+      val tag="donor_"+java.util.UUID.randomUUID().toString.replace("-","").take(12)+"_"
+      tables.foreach(t => exec(c,s"CREATE TABLE $tag$t AS TABLE ONLY $t"))
+      exec(c,s"DROP VIEW ${RetrievalTables.views.toList.sorted.mkString(",")}")
+      exec(c,s"DROP TABLE ${RetrievalTables.tables.toList.sorted.mkString(",")}")
+      exec(c,s"DROP FUNCTION ${RetrievalTables.functions.mkString(",")}")
+      val last=Schema.migrations.find(_._2==end).get
+      Schema.migrate(c,Schema.migrations.takeWhile(_!=last) :+ last)
+      tables.foreach { t =>
+        val cols=rows(c,"SELECT quote_ident(attname) FROM pg_attribute WHERE attrelid=to_regclass(?) AND attnum>0 AND NOT attisdropped ORDER BY attnum",t)(_.getString(1)).mkString(",")
+        exec(c,s"INSERT INTO $t($cols) SELECT $cols FROM $tag$t"); exec(c,s"DROP TABLE $tag$t")
+      }
+    }
+    def linkPublications(c: Connection): Unit=DirectAnnMigration(c)
+    def backlogStore(c: Connection): Unit=replaceRetrieval(c,ManifestSchema.backlogDdl)
+    def manifestAnnStore(c: Connection): Unit=replaceRetrieval(c,ManifestSchema.annDdl)
+    def unsupportedHeldStore(c: Connection): Unit=replaceRetrieval(c,ManifestSchema.heldDdl)
+    def scopedStore(c: Connection): Unit=replaceRetrieval(c,Schema.v7)
+
+
     private val provenance = ChunkProvenance("body",None,None,None)
     private val owner = "legacy-owner"
     private val reader = "legacy-reader"
@@ -76,7 +103,7 @@ package ponygirls.retrieval.postgres {
       ()
     }
     def snapshot(c: Connection, namespace: String): List[List[String]] = paths.map { suffix =>
-      rows(c,s"SELECT (to_jsonb(t)-$lexFields)::text AS row FROM pony_retrieval_$suffix t WHERE namespace=? ORDER BY row",key(namespace))(_.getString(1))
+      rows(c,s"SELECT (to_jsonb(t)-$lexFields-'${ManifestAnn.EntryId}')::text AS row FROM pony_retrieval_$suffix t WHERE namespace=? ORDER BY row",key(namespace))(_.getString(1))
     }
 
 
@@ -95,7 +122,7 @@ package ponygirls.retrieval.postgres {
         for {
           _ <- db.transaction { c => layout(c); plant(c,index.namespace,profile,item) }
           old <- held
-          _ <- db.transaction(PostgresRetrieval.migrate)
+          _ <- db.transaction(DirectAnnMigration.apply)
           failed <- PostgresLexicalRebuild.run(index.namespace,tx)(p => IO {
             assertEquals(p.done,PostgresLexicalRebuild.BatchRows.toLong)
             assert(!p.complete)
@@ -112,6 +139,10 @@ package ponygirls.retrieval.postgres {
       }
 
       def verify(old: List[List[String]], opened: RetrievalStore): IO[Unit] = for {
+        linked <- db.transaction(c => rows(c,s"""SELECT e.profile,e.space,vector_send(ch.embedding)=vector_send(e.embedding) AND e.digest=sha256(vector_send(ch.embedding))
+          FROM pony_retrieval_chunks ch LEFT JOIN ${ManifestAnn.Entries} e ON e.namespace=ch.namespace AND e.id=ch.${ManifestAnn.EntryId}
+          WHERE ch.namespace=? AND ch.generation=?""",key(index.namespace),Generation)(r => (r.getString(1),r.getString(2),r.getBoolean(3))))
+        _ = assertEquals(linked,List((profile.id,profile.space.id,true)))
         stemming <- page(opened,"runs running run",RetrievalMode.Lexical)
         phrase <- page(opened,"\"red the fox\"",RetrievalMode.Lexical)
         published <- page(opened,"\"red the fox\"",RetrievalMode.Hybrid)

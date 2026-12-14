@@ -85,7 +85,7 @@ final class PostgresToMongoSearchHeadsTest extends ServerSuite {
       val source = Pair.inputs(config, db)
       val b = source.binding
       val deployment = MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), b.deployment, b.accountKeyIdentity,
-        b.adoption, b.policy, source.declaration.users, source.keyId)
+        b.adoption, b.policy, source.declaration.users, source.keyId, config.indexingPolicy.defaultEnabled, source.declaration.profiles)
       val fence = new PostgresTransferFence(db, b)
       val abort = new AtomicBoolean(false)
       val lost = new AtomicBoolean(false)

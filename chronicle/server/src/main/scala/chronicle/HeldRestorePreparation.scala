@@ -12,6 +12,7 @@ private[chronicle] trait HeldRestorePreparation {
 }
 
 private[chronicle] object HeldRestorePreparation {
+  val ForwardBasis="/forward-posting-admission"
   enum Cursor {
     case Target(binding: HeldPiecesProof.Binding)
     case Proof(at: HeldPiecesJournal.Cursor)
@@ -88,7 +89,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
   }
   /** Check even an existing checkpoint against a live, empty target, in the very unit in which ADH
     * opens/advances. Its own recovery will start another such unit, never borrow a committing view. */
-  private final class Refusal(val result: Outcome) extends RuntimeException(null,null,false,false)
+  private final class Refusal(val result: Outcome) extends RuntimeException(null,null,true,false)
   private def producer(binding: Option[Binding]): HeldPiecesProducer = new HeldPiecesProducer(new HeldPiecesWork.Store {
     def unit[A](id: UUID,writing: Boolean)(work: HeldPiecesWork.View => A): A = lane.unit(id,writing) { s =>
       val b=ready(s,id).fold(r => throw new Refusal(r),identity)
@@ -105,7 +106,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     case HeldPiecesProof.Outcome.Stale => Stale
     case HeldPiecesProof.Outcome.Absent => Absent
     case HeldPiecesProof.Outcome.SameSpace => SameSpace
-  } catch { case r: Refusal => r.result }
+  } catch { case r: Refusal if r.getSuppressed.isEmpty => r.result }
   private def identityOf(r: Row): Unit = {
     val t=r.effective.target; val d=t.description
     check(r.cursor.session==r.seal.binding.source.session && r.cursor.attempt==r.seal.attempt &&
@@ -120,7 +121,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
   }
   private def result(r: Row): Outcome = if(r.phase==Phase.Sealed) Prepared(r,r.stage.get) else More(Cursor.Preparing(r.cursor))
   private def current(s: Scope,r: Row): Unit = {
-    identityOf(r); check(s.journal.current.contains(r)); exactStatus(s,r)
+    identityOf(r); check(r.receipt.isEmpty && s.journal.current.contains(r)); exactStatus(s,r)
     val t=r.effective.target
     check(s.journal.anchor(t.incarnation,t.version)==r.stage.map(_.stage).orElse(t.replaces))
   }
@@ -151,7 +152,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     }
     val proof=s.source.checkpoint()
     val status=row.flatMap(r => r.stage.flatMap { t =>
-      val current=r.phase!=Phase.ContentChanged && proof.exists(_.cursor.attempt==r.seal.attempt) && (sub match {
+      val current= !r.ended && proof.exists(_.cursor.attempt==r.seal.attempt) && (sub match {
         case Subject.Ready(b,_,_) => r.seal.binding==b
         case _ => false
       })
@@ -172,8 +173,8 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
       if(before.nonEmpty) after=Some(observe(s,id) -> out)
       out
     } catch {
-      case e: DomainError if e.code=="stale-publication" => Stale
-      case NonFatal(e) if before.nonEmpty && StorageFailure.classOf(e).exists(k => k==StorageFailureClass.OutcomeUnknown || k==StorageFailureClass.Unavailable) =>
+      case e: DomainError if e.code=="stale-publication" && e.getSuppressed.isEmpty => Stale
+      case NonFatal(e) if before.nonEmpty && e.getSuppressed.isEmpty && StorageFailure.classOf(e).exists(k => k==StorageFailureClass.OutcomeUnknown || k==StorageFailureClass.Unavailable) =>
         var compared=false
         var nextPage=Option.empty[Row]
         try {
@@ -245,17 +246,18 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
             prior.foreach { old =>
               identityOf(old)
               old.stage.foreach(token => check(s.journal.anchor(token.stage.incarnation,token.stage.version).contains(token.stage)))
-              old.stage match {
+              if(!old.ended) old.stage match {
               case Some(token) => s.index.abandonStage(token.stage)
               case None => old.description.foreach(s.index.abandonDescription)
             }}
             val replaces=s.journal.anchor(t.incarnation,t.version)
             val effective=seal.request.copy(target=t.copy(replaces=replaces))
-            val r=Row(HeldRestoreJournal.Cursor(seal.binding.source.session,seal.attempt,0),seal,effective,Phase.Description,None,HeldPiecesWork.EmptyPairs,None,None,StageProgress.Empty,None)
+            val r=Row(HeldRestoreJournal.Cursor(seal.binding.source.session,seal.attempt,0),seal,effective,Phase.Description,None,HeldPiecesWork.EmptyPairs,None,None,StageProgress.Empty,None,None)
             s.journal.save(r); if(!read.verify(HeldAccess.Import(seal.request))) PublicationPieces.stale(); result(r)
         }
       }}
       case Cursor.Preparing(at) => guarded(at.session) { (s,mark) => s.journal.current match {
+        case Some(r) if r.phase==Phase.Retired => Stale
         case Some(r) if r.cursor==at && r.phase==Phase.ContentChanged => Rejected(at,HeldRestoreJournal.Refusal.ContentChanged)
         case Some(r) if r.cursor==at => borrow(s,r.seal)(read => step(s,r,read,mark))
         case _ => Stale
@@ -290,7 +292,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     val r=h.row
     borrow(s,r.seal) { read =>
       current(s,r)
-      check(r.phase==Phase.Sealed && r.stage.contains(h.token) && r.verification.exists(_.sealedVersion) &&
+      check(r.receipt.isEmpty && r.phase==Phase.Sealed && r.stage.contains(h.token) && r.verification.exists(_.sealedVersion) &&
         r.appended==StageProgress(r.seal.binding.count,r.seal.request.held.contentDigest))
       val probe=mapping(s,r,read); work(probe,() => Option.when(probe.verify(HeldAccess.Import(r.effective)))(r.effective.target.authority))
     }

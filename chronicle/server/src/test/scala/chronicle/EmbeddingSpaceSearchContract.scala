@@ -79,7 +79,7 @@ object EmbeddingSpaceSearchCases extends munit.Assertions {
   * by every route of [[routes]], by the lexical mode of the search and of the archive, and the three counts. The
   * routes that only PostgreSQL has (the MCP tool, the statement for many matches), the wires, and a published
   * generation of a profile that is not registered are EmbeddingSpaceSearchPostgresTest's. */
-abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit.FunSuite {
+sealed abstract class EmbeddingSpaceSearchContractBase(adapter: StoreAdapter,includeUnpublishedBodies: Boolean) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(2.minutes)
   import ArchiveStateFixtures.claim
   import EmbeddingSpaceCases.{annotated,failed,headJob,space}
@@ -101,10 +101,14 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     Route("the search by clauses, mode:semantic",Reach.Embedded,(reader,_) => byClauses(s.archiveIndex,reader,s"mode:semantic $word")),
     Route("the search by clauses, mode:hybrid, a clause whose word the sessions hold",Reach.Worded,(reader,_) => byClauses(s.archiveIndex,reader,s"mode:hybrid $word")),
     Route("the search by clauses, mode:hybrid, a clause whose word no session holds",Reach.Embedded,(reader,_) => byClauses(s.archiveIndex,reader,s"mode:hybrid $absent")))
+  private def assertArchiveLexical(answer: Either[(String,String),Set[UUID]],seen: Seen,clue: String): Unit = {
+    val published=seen.embedded++seen.pending++seen.waiting
+    assertEquals(answer,Right(if(includeUnpublishedBodies) published++seen.unpublished else published),clue)
+  }
   /** What `reader` is answered at one moment. Every route by meaning is refused, with the moment's two numbers, while
     * a session is pending, and otherwise finds what it reaches; the scope is of the embedded sessions, or of the
-    * others where none is embedded. The lexical mode of the search finds every published session and that of the
-    * archive every head, whatever the moment (N19). */
+    * others where none is embedded. Both lexical reads find every published session in this fixture; only the
+    * legacy archive also finds matches in never-published message bodies (N19). */
   protected def asked(s: ContractStore,reader: String,seen: Seen,clue: String): Unit = {
     val scope=(if(seen.embedded.nonEmpty) seen.embedded else seen.pending++seen.waiting).toList
     routes(s).foreach { route =>
@@ -112,7 +116,7 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
       assertEquals(answered(route.ask(reader,scope)),expected,s"$clue: ${route.name}, asked by $reader")
     }
     assertEquals(answered(hits(s.search.search(reader,asking(SearchMode.Lexical),None))),Right(seen.embedded++seen.pending++seen.waiting),s"$clue: the search, Lexical, asked by $reader")
-    assertEquals(answered(rows(s.archiveIndex,reader,s"mode:lexical $word")),Right(seen.embedded++seen.pending++seen.waiting++seen.unpublished),s"$clue: the archive, mode:lexical, asked by $reader")
+    assertArchiveLexical(answered(rows(s.archiveIndex,reader,s"mode:lexical $word")),seen,s"$clue: the archive, mode:lexical, asked by $reader")
     assertEquals(s.search.embeddingProgress(reader),EmbeddingProgress(seen.embedded.size,seen.pending.size,seen.waiting.size),s"$clue: the three counts of $reader")
   }
   /** A new session of `owner` of one message that holds the word, ingested by the process of `s`. */
@@ -677,6 +681,12 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     assert(math.abs(score-0.6)<1e-3,score.toString)
   }}
 }
+abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter)
+  extends EmbeddingSpaceSearchContractBase(adapter,includeUnpublishedBodies=true)
+
+abstract class EmbeddingSpaceSearchCommonContract(adapter: StoreAdapter)
+  extends EmbeddingSpaceSearchContractBase(adapter,includeUnpublishedBodies=false)
+
 final class EmbeddingSpaceSearchDummyTest extends EmbeddingSpaceSearchContract(MemoryAdapter)
 /** The contract on stores whose spaces are of the form `text`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R14, SV.R24, SV.R26). */

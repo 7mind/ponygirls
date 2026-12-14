@@ -433,6 +433,13 @@ unchanged, and in Lexical every item counts as a term and a node, as before. The
 Activity views' expressions keep their rule: operators in any letter case, every
 item an operand, no mode.
 
+On PostgreSQL and memory, `search.index` selects the reader for both Archive presentations at boot;
+omitted or `legacy` keeps the legacy semantics described here. On `shared`, Lexical matches stemmed words
+in published pieces (text, summaries and tags) and head metadata; within-word substrings, stop-only or
+punctuation-only operands do not match. Unpublished, ahead-of-publication and Context-only message text do
+not match by their content; an unpublished title can match. A piece match pins the publication; metadata
+alone pins the head. List and clause relevance cursors name their respective ranking rules. Find stays literal.
+
 In the Archive list, and in a search that is not answered by clauses, text
 membership is exact normalized HEAD literal matching in Lexical and bounded
 published ANN membership in Semantic. In Hybrid it is that ANN membership or a
@@ -726,6 +733,11 @@ Browser `Operation.ArchiveSearch{query:ArchiveQuery}` returns
 `page:ArchiveResult` and one ordered `ArchiveSearchEvidence{sessionId,matches}`
 per page row. Existing `Operation.Search`, `SearchQuery`, structured `SearchFilter`
 and all MCP tools are unchanged; no Archive-expression MCP tool is added.
+
+The request path chooses by the bound reader's type; a reader that does not present the shared door's type, including a forwarding wrapper, uses the legacy request path and its preflight.
+For the unwrapped shared reader, the application prepares the selected Table or Cards route and validates its
+cursor before requesting embeddings, then executes that same plan. Cards preserves the caller's budget and
+rechecks read identity and authority, returning no partial data and never trying the legacy index after a refusal.
 
 The application shares Archive expression parsing and validation with ordinary
 Archive browsing, and for a request that is not answered by clauses the query

@@ -173,7 +173,8 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
           assertEquals((result.hits, result.total), (Nil, 0))
         }),
         sig("facets", stringType, classOf[SearchFilter], classOf[SessionScope], classOf[ReadBudget]) -> (() => assertEquals(storage.facets(reader, noFilter, SessionScope.none, budget).projects, Nil)),
-        sig("tags", stringType, classOf[TagSearchQuery], classOf[ReadBudget]) -> (() => assertEquals(storage.tags(reader, tagQuery, budget), Nil))),
+        sig("tags", stringType, classOf[TagSearchQuery], classOf[ReadBudget]) -> (() => assertEquals(storage.tags(reader, tagQuery, budget), Nil)),
+        sig("embeddingProgress", stringType) -> (() => List(owner, reader).foreach(who => assertEquals(storage.embeddingProgress(who), EmbeddingProgress(0, 0, 0))))),
       classOf[ExpressionHintStore] -> List(sig("read", stringType, classOf[ExpressionHintTarget], optionType, stringType, intType) -> (() => {
         List(owner, reader).foreach(who => assertEquals(hints.read(who, ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 10).values, Nil))
         assertEquals(hints.read(owner, ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), Some(HintField.Project), "", 10).values, Nil)
@@ -268,8 +269,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       classOf[MessageSearchReader] -> Set(sig("searchSessionMessages", stringType, uuidType, classOf[ContentView], stringType, optionType, intType)),
       classOf[ContextReader] -> Set(sig("readMessageContext", stringType, uuidType, classOf[ContentView], classOf[Span], intType, intType)),
       classOf[SearchIndex] -> Set(sig("search", stringType, classOf[SearchQuery], optionType, classOf[ReadBudget]), sig("search", stringType, classOf[SearchQuery], optionType),
-        sig("facets", stringType, classOf[SearchFilter], classOf[ReadBudget]), sig("facets", stringType, classOf[SearchFilter]), sig("tags", stringType, classOf[TagSearchQuery]),
-        sig("embeddingProgress", stringType)), // Deferred on this store.
+        sig("facets", stringType, classOf[SearchFilter], classOf[ReadBudget]), sig("facets", stringType, classOf[SearchFilter]), sig("tags", stringType, classOf[TagSearchQuery])),
       classOf[JobClaims] -> Set(sig("claim", classOf[Set[?]], classOf[ClaimScope], intType)),
       // Not source reads/writes.
       classOf[SessionArchive] -> Set(sig("knownProfiles")),
@@ -297,7 +297,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assertEquals(sourceRows(state(fixture)), sourceRows(purged), "none of the stale writers committed a source change")
   }}
 
-  test("reseed and status use the live relation with identical SQL and round trips while purges await erasure") { ClickHouseFixture { fixture =>
+  test("reseed and status use the live relation while purges await erasure: only the exact-head request changes") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
     val storage = started(fixture, engine)
     val live = storage.ingest(owner, Fixtures.snapshot())
@@ -310,12 +310,20 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       val result = storage.statuses(owner, 0, 1, budget)
       assertEquals((result.total, result.jobs.map(_.id)), (1, List(live.jobId)))
     }
-    def reseed(): List[String] = measured { assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)) }
-    val (beforePage, beforeSeed) = (listing(), reseed())
+    def reseed(sources: Set[UUID]): List[String] = {
+      val before = wire.requests.size
+      assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0))
+      val sent = wire.requests.drop(before)
+      val (heads, remaining) = sent.partition(QueueGuardTrace.heads)
+      assertEquals(heads.size, 1)
+      assertEquals(QueueGuardTrace.sourcePrefixes(heads.head).toSet, sources.map(ChronicleKinds.SrcBy.key(owner, _)))
+      remaining.map(ClickHouseFixture.text)
+    }
+    val (beforePage, beforeSeed) = (listing(), reseed(Set(live.sessionId)))
     val pending = Vector.fill(24)(storage.ingest(owner, Fixtures.snapshot()))
     pending.foreach(done => assert(purge(storage, done.sessionId)))
     assertEquals(listing(), beforePage)
-    assertEquals(reseed(), beforeSeed)
+    assertEquals(reseed(pending.map(_.sessionId).toSet + live.sessionId), beforeSeed)
     assertEquals(take(storage).map(_.jobId), Some(live.jobId))
   }}
 
@@ -329,7 +337,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         ordered.foreach { receipt =>
           val key = ChronicleKinds.Job.key(receipt.jobId)
           val job = JobRows.value(ChronicleKinds.Job, view.get(ChronicleKinds.Job.name, key).get.body)
-          JobRows.put(view, job.copy(waitingSince = Some(view.stamp)))
+          JobRows.put(view, job.copy(waitingSince = Some(JobWait.fromMillis(view.stamp))))
         }
       }
       purged.foreach(receipt => assert(purge(storage, receipt.sessionId)))

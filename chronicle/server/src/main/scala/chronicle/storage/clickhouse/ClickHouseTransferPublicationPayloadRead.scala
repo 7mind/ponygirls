@@ -50,7 +50,7 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadRead {
       // Cut data belongs to 41; only its native coordinates and counts are used here.
       val g = decode(k)(GenRow.value(row))
       val p = pin(g)
-      check(p.key, row.key == GenRow.key(g.source, g.id) && g.published && row.columns.s2 == g.run.toString,
+      check(p.key, row.key == GenRow.key(g.source, g.id) && g.published && row.columns.s2 == g.publishingRun.fold("")(_.toString),
         Refusal.UnrepresentableStaging)
       p
     }

@@ -14,12 +14,18 @@ private[clickhouse] object CollectorRow extends RowCodec[StoredReport] {
   val kind: Kind = ChronicleKinds.Collector
   def row(value: StoredReport): Row = Row(kind.name, kind.key(value.owner, value.report.collectorId),
     Json.obj("report" -> Wire.encode(CollectorProgressUpdate.codecJson, value.report), "received" -> Json.fromString(value.received.toString)).noSpaces, Columns.empty.copy(n1 = value.report.sequence))
-  def value(row: Row): StoredReport = {
-    val body = fields(kind, row.body)
-    val report = try Wire.decode(CollectorProgressUpdate.codecJson, body.json(kind, "report")) catch { case _: chronicle.DomainError => broken(kind) }
+  private val strict = new io.circe.jawn.JawnParser(None, allowDuplicateKeys = false)
+  def value(row: Row): StoredReport = checked(row, _ => ())._1
+  def checked[A](row: Row, admit: Json => A): (StoredReport, A) = {
+    val body = strict.parse(row.body).toOption.flatMap(_.asObject).getOrElse(broken(kind))
+    val raw = body.json(kind, "report")
+    val proof = admit(raw)
+    val report = try Wire.decode(CollectorProgressUpdate.codecJson, raw) catch { case _: chronicle.DomainError => broken(kind) }
     val received = try Instant.parse(body.text(kind, "received")) catch { case _: java.time.format.DateTimeParseException => broken(kind) }
-    if (report.sequence != row.columns.n1) broken(kind)
-    StoredReport(text(kind, parts(kind, row.key).head), report, received)
+    val components = parts(kind, row.key)
+    val owner = text(kind, components.head)
+    if (report.sequence != row.columns.n1 || row.key != kind.key(owner, report.collectorId)) broken(kind)
+    StoredReport(owner, report, received) -> proof
   }
 }
 

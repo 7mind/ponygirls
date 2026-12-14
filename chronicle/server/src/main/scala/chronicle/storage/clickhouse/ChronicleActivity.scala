@@ -176,9 +176,9 @@ private[clickhouse] object ActivitySelection {
   def jobFields(allowed: Boolean, epoch: Long, at: Instant, p: Params, needsTimeText: Boolean): String = {
     val now = p.instant(at)
     s"${state(allowed, epoch)} AS parked, if(parked, 0, job_state) AS shown_state, " +
-      "if(parked, NULL, JSONExtract(job_body, 'until', 'Nullable(Int64)')) AS lease_ms, " +
-      "toDecimal128(lease_ms, 9) / 1000 AS lease_time, " +
-      s"multiIf(isNull(lease_ms), 'unleased', shown_state != 1, 'inactive', lease_time > $now, 'active', 'expired') AS lease_state, " +
+      s"if(parked, NULL, ${ClickHouseJobTimes.bodySql("job_body", "until")}) AS lease_us, " +
+      "toDecimal128(lease_us, 9) / 1000000 AS lease_time, " +
+      s"multiIf(isNull(lease_us), 'unleased', shown_state != 1, 'inactive', lease_time > $now, 'active', 'expired') AS lease_state, " +
       "if(parked, greatest(JSONExtractInt(job_body, 'attempts') - 1, 0), JSONExtractInt(job_body, 'attempts')) AS attempts, " +
       "if(parked, 0, JSONExtractInt(job_body, 'completed')) AS completed, if(parked, NULL, JSONExtract(job_body, 'total', 'Nullable(Int64)')) AS total_windows, " +
       "arrayElement(['queued','running','failed','complete'], shown_state + 1) AS state_key, " +
@@ -252,7 +252,7 @@ private[clickhouse] object ActivitySelection {
   * source/profile; the rank is an exact prefix count of candidates, not an ordering of the selected page. */
 private[clickhouse] object ActivityQueueProjection {
   import ActivityProjections.Plan
-  import ChronicleKinds.{Job, JobQ, SrcBy, Target, User}
+  import ChronicleKinds.{Job, JobQ, Target, User}
   import ponygirls.auth.IndexingPolicy
   import ponygirls.auth.clickhouse.IndexingPreferenceLayout
   def directory: List[SnapshotTable] = {
@@ -277,23 +277,22 @@ private[clickhouse] object ActivityQueueProjection {
         val ranked = if (order.lanes <= 1) "candidate" else s"candidate AND (sized OR total_windows > ${LargeJobs.windows})"
         s"if($ranked, toInt64(sum(toInt64(candidate)) OVER (ORDER BY queue_owner, source_id, claim_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) - 1, -1)"
       case ClaimOrderMode.Waiting(_, _) =>
-        "if(candidate AND preferred != '', toInt64(sum(toInt64(candidate)) OVER (PARTITION BY preferred ORDER BY isNull(waiting_ms), waiting_ms, source_id, claim_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) - 1, -1)"
+        "if(candidate AND preferred != '', toInt64(sum(toInt64(candidate)) OVER (PARTITION BY preferred ORDER BY isNull(waiting_us), waiting_us, source_id, claim_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) - 1, -1)"
     }
     val zeroIsAmbiguous = s"t1 = 0 AND (n1 = 1 OR $at < 0)"
     val reasons = ActivityQueueSql.reasonOrder.map(reason => s"'$reason'").mkString("[", ",", "]")
-    val tables = directory ++ List(SnapshotTable("unfinished_index", JobQ.name, ""), SnapshotTable("queue_source_index", SrcBy.name, ""), SnapshotTable("queue_job_index", Job.name, ""))
+    val tables = directory ++ List(SnapshotTable("unfinished_index", JobQ.name, ""), SnapshotTable("queue_job_index", Job.name, ""))
     val ctes = List(
-      "queue_sources AS (SELECT key, n1 AS queue_head FROM queue_source_index)",
       "queue_authority AS (SELECT t.key AS target_owner, t.s1 AS target_profile, JSONExtractBool(u.body, 'enabled') AS enabled FROM queue_targets AS t INNER JOIN queue_users AS u ON t.key = u.key)",
       s"queue_choices AS (SELECT key, (${IndexingPreferenceLayout.Enabled}) AS choice_enabled, n1 AS indexing_epoch FROM queue_preferences)",
-      s"queue_zero_lease AS (SELECT key, ifNull(toString(JSONExtract(body, 'until', 'Nullable(Int64)')), '') AS epoch_ms FROM queue_job_index " +
+      s"queue_zero_lease AS (SELECT key, ifNull(toString(${ClickHouseJobTimes.bodySql("body", "until")}), '') AS epoch_us FROM queue_job_index " +
         s"WHERE key IN (SELECT key FROM unfinished_index WHERE $zeroIsAmbiguous))",
-      s"queue_joined AS (SELECT q.key AS claim_id, q.a1[1] AS source_id, q.s1 AS queue_owner, s.queue_head AS queue_head, q.s2 AS queue_profile, q.n2 AS queue_revision, q.n1 AS queue_state, " +
-        s"q.a1[2] AS bulk_class, toInt64OrNull(q.a1[3]) AS waiting_ms, toInt64OrNull(q.a1[4]) AS total_windows, toInt64OrZero(q.a1[5]) AS attempts, " +
+      s"queue_joined AS (SELECT q.key AS claim_id, q.a1[1] AS source_id, q.s1 AS queue_owner, q.live_head AS queue_head, q.s2 AS queue_profile, q.n2 AS queue_revision, q.n1 AS queue_state, " +
+        s"q.a1[2] AS bulk_class, ${JobWait.queueSql("q.a1[3]")} AS waiting_us, toInt64OrNull(q.a1[4]) AS total_windows, toInt64OrZero(q.a1[5]) AS attempts, " +
         s"toInt64OrZero(q.a1[6]) AS attempt_epoch, $encodedOwner AS owner_key, d.target_profile AS queue_target, d.enabled AS owner_enabled, " +
         s"if(c.key = '', $policyDefault, ifNull(c.choice_enabled, $policyDefault)) AS indexing_on, c.indexing_epoch AS policy_epoch, " +
-        s"if(q.t1 = 0, toDecimal128(toInt64OrNull(z.epoch_ms), 9) / 1000, toDecimal128(q.t1, 9) / 1000000) AS lease_time " +
-        "FROM unfinished_index AS q INNER JOIN queue_sources AS s ON concat(owner_key,'/',q.a1[1]) = s.key " +
+        s"if(q.t1 = 0, toDecimal128(toInt64OrNull(z.epoch_us), 9) / 1000000, toDecimal128(q.t1, 9) / 1000000) AS lease_time " +
+        "FROM unfinished_index AS q " +
         s"LEFT JOIN queue_authority AS d ON owner_key = d.target_owner LEFT JOIN queue_choices AS c ON $preference = c.key " +
         "LEFT JOIN queue_zero_lease AS z ON q.key = z.key)",
       s"queue_flags AS (SELECT *, queue_state = 1 AS running, running AND ifNull(lease_time > $at, 0) AS leased, " +
@@ -307,7 +306,7 @@ private[clickhouse] object ActivityQueueProjection {
         s"if(sized, 'sized', bulk_class) AS preferred, multiIf(NOT current_job, '', NOT indexing_on, 'IndexingOff', NOT executed, 'ProfileNotRun', " +
         s"invalidated, 'AwaitingReclaim', leased, '', running AND isNull(lease_time), 'RunningWithoutLease', running AND attempts >= ${Jobs.attemptLimit}, 'LeaseExhaustedPending', " +
         s"running, 'LeaseExpiredAwaitingReclaim', held, 'Held', older > 0, 'BlockedByOlderRevision', sized, '$largeReason', claimable, 'Queued', '') AS waiting FROM queue_flags)",
-      s"queue_ranked AS (SELECT claim_id, queue_owner, waiting, waiting_ms, bulk_class, current_job, running, leased, older, candidate, " +
+      s"queue_ranked AS (SELECT claim_id, queue_owner, waiting, waiting_us, bulk_class, current_job, running, leased, older, candidate, " +
         s"indexOf($reasons, waiting) AS reason_ordinal, $ranks AS rank FROM queue_reasons)")
     Plan(tables, ctes, p.parameters)
   }
@@ -318,7 +317,7 @@ private[clickhouse] object ActivityQueueProjection {
   * the store fetches the selected job descriptions at that same snapshot. */
 final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, catalog: IndexProfileCatalog, order: ActivityClaimOrderView, clock: Clock) extends ActivityIndex {
   import ChronicleKinds.{Collector, JobBy, Profile, Rev, Src, SrcBy, Target, User}
-  private def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
+  private def instant(us: Long): Instant = ClickHouseJobTimes.instant(us)
   /** The viewing owner: `unauthorized` unless it is an enabled user with a target; where the read is Activity's own
     * (`registered`), `unavailable` when its target is no profile the store has registered: the profile's row
     * (`ch.profile`), which a start of some deployment put, read in this unit. Whether this deployment executes the
@@ -378,7 +377,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     import ActivitySelection.*
     val sort = claim.flatten match {
       case None => ActivitySelection.jobs(q.sort)
-      case Some(ActivityClaimOrderSort.WaitingSince) => Sort("toDecimal128(JSONExtract(job_body, 'waitingSince', 'Nullable(Int64)'), 9) / 1000", ActivityPositionKind.Time, true)
+      case Some(ActivityClaimOrderSort.WaitingSince) => Sort(s"toDecimal128(${JobWait.bodySql("job_body")}, 9) / 1000000", ActivityPositionKind.Time, true)
       case Some(ActivityClaimOrderSort.JobClass) => Sort("transform(JSONExtractRaw(job_body, 'bulk'), ['true','false'], ['bulk','fresh'], CAST(NULL AS Nullable(String)))", ActivityPositionKind.Text, true)
       case Some(ActivityClaimOrderSort.WaitingReason) => Sort("nullIf(toInt64(reason_ordinal), 0)", ActivityPositionKind.Count, true)
     }
@@ -427,7 +426,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
       ActivityCursor.encodeJob(q, of.id, sort.cursor, claim, ActivityPosition(position, ref.id.toString), ref.revision)
     }
     val ranks = if (queue.isEmpty) Nil else kept.zip(rows).map { case (ref, (_, job)) =>
-      ActivityJobClaimOrder(job.id, job.waitingSince.map(instant(_).toString), job.bulk,
+      ActivityJobClaimOrder(job.id, job.waitingSince.map(_.instant.toString), job.bulk,
         ActivityQueueSql.waiting(Option.when(ref.waiting.nonEmpty)(ref.waiting), job.until.filter(_ => job.state == JobState.Queued).map(instant), Option.when(ref.older > 0)(ref.older)),
         Option.when(ref.rank >= 0)(ref.rank))
     }.toList
@@ -501,7 +500,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
       val countCtes = List(
         s"summary_jobs AS (SELECT substring(key,-36) AS jid, s2 AS job_source, JSONExtractInt(body,'revision') AS revision, JSONExtractString(body,'profile') AS profile, " +
           s"body AS job_body, n1 AS job_state, $stateSql AS parked, if(parked, 0, job_state) AS shown_state, " +
-          "toDecimal128(JSONExtract(body,'until','Nullable(Int64)'),9)/1000 AS lease_time FROM summary_job_index)",
+          s"toDecimal128(${ClickHouseJobTimes.bodySql("body", "until")},9)/1000000 AS lease_time FROM summary_job_index)",
         s"source_counts AS (SELECT h.sid AS source_id, any(h.collector_id) AS cid, ${counts(s"revision = h.head AND profile = $target")} AS current_counts, " +
           s"${counts(s"revision != h.head OR profile != $target")} AS old_counts FROM head_collectors AS h LEFT JOIN summary_jobs AS j ON h.sid = j.job_source GROUP BY h.sid)",
         s"summary_reports AS (SELECT $rawReportKey AS cid, pg_fold(JSONExtractString(body,'report','phase')) AS report_phase, " +
@@ -551,7 +550,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
       val group = s"bulk_class = '$kind'"
       s"[countIf($group AND waiting != ''), countIf($group AND candidate), countIf($group AND waiting = 'Held'), " +
         s"countIf($group AND waiting IN ('AwaitingReclaim','LeaseExpiredAwaitingReclaim'))] AS ${alias}_counts, " +
-        s"ifNull(toString(minOrNullIf(waiting_ms, $group AND waiting != '')), '') AS ${alias}_oldest"
+        s"ifNull(toString(minOrNullIf(waiting_us, $group AND waiting != '')), '') AS ${alias}_oldest"
     }
     val sql = s"SELECT /* Activity queue counts */ ${counters("fresh", "fresh")}, ${counters("bulk", "bulk")}, ${counters("", "unclassified")}, " +
       s"countIf($large) AS awaiting, countIf(current_job AND running AND waiting = '') AS active, ifNull(minOrNullIf(rank, $large AND rank >= 0), -1) AS ahead " +
@@ -559,7 +558,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     val result = view.select(queue.copy(parameters = args).query(sql)) { r =>
       def group(kind: String): ActivityClassQueue = {
         val n = r.wholes(kind + "_counts")
-        ActivityClassQueue(n(0), n(1), n(2), n(3), r.text(kind + "_oldest").toLongOption.map(instant(_).toString))
+        ActivityClassQueue(n(0), n(1), n(2), n(3), Option(r.text(kind + "_oldest")).filter(_.nonEmpty).map(s => JobWait.instant(BigInt(s)).toString))
       }
       ActivityQueue(ActivityQueueSql.claimOrder(order.mode), group("fresh"), group("bulk"), group("unclassified"), r.whole("awaiting"), Option.when(r.whole("ahead") >= 0)(r.whole("ahead")), r.whole("active"))
     }.head

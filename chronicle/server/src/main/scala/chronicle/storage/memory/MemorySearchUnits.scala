@@ -35,6 +35,18 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       work(archive,scope.reads(selected.piecesView(joint)),scope.reads(joint.view(selected.heads)),journal.history)
     }
 
+  private[memory] def readServingJoined[A](beforeFence: () => Unit)(work: (MemoryArchive,RetrievalReads,RetrievalReads,
+      PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt],MemoryManifestPublicationAuthority.Restore) => A): A =
+    readJoinedUsing(archive.publicationSearchUnits,beforeFence) { (selected,_,joint,scope) =>
+      val pieces=scope.reads(selected.piecesView(joint))
+      val ordinary=new MemoryPiecesPreparation(joint,state.preparation)
+      work(archive,pieces,scope.reads(joint.view(selected.heads)),k => { pieces.layout; ordinary.history(k) },
+        id => new HeldRestoreJournal.Reader {
+          private val row=new MemoryHeldRestoreJournal(joint,state.heldRestore,id,() => { pieces.layout; () })
+          export row.{current,anchor}
+        })
+    }
+
   private def readJoinedUsing[A](selected: => MemorySearchUnits,beforeFence: () => Unit)
       (work: (MemorySearchUnits,AccountReading,Joint,SearchUnitsViews.Scope) => A): A = {
     val (answer,observed)=archive.committed {
@@ -98,6 +110,11 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       }
     }
 
+  private[memory] def switchPublicationJoined[A](id: java.util.UUID)(work: (RetrievalUnit,PiecesPreparationJournal.Journal,HeldRestoreJournal.Reader) => A): A =
+    archive.committed { archive.undoArchive { archive.accounts.read { _ =>
+      heldRestoreUnit(id)((index,ordinary,_,restore) => work(index,ordinary,restore))
+    }}}
+
   private[memory] def observePublicationJoined[A](work: (RetrievalReads,PiecesPreparationJournal.Journal) => A): A =
     archive.committed {
       archive.accounts.read { _ =>
@@ -123,6 +140,21 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
   }
 
+  /** A source may be gone even from the archive directory. Both journals keep their own
+    * ordered roots on the same joint store as their checkpoints, not a scan of all keys. */
+  private[memory] def heldWorkIds(after: Option[java.util.UUID],limit: Int): List[java.util.UUID] = rows.unit { joint =>
+    def page[A](root: scala.collection.immutable.TreeMap[java.util.UUID,A]) =
+      after.fold(root.keysIterator)(k => root.keysIteratorFrom(k).dropWhile(_==k)).take(limit).toList
+    page(joint.get(state.heldProof)) ++ page(joint.get(state.heldRestore).latest)
+  }
+
+  /** Archive admission and handle selection enclose this read. No policy refresh in observation. */
+  private[memory] def observeHeldRestore[A](id: java.util.UUID)(work: (RetrievalReads,PiecesPreparationJournal.Journal,MemoryHeldPiecesJournal,MemoryHeldRestoreJournal) => A): A = scopedRows { (joint,scope) =>
+    val index=scope.reads(piecesView(joint)); val check=() => { index.layout; () }
+    work(index,new MemoryPiecesPreparation(joint,state.preparation),new MemoryHeldPiecesJournal(joint,state.heldProof,id,check),
+      new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
+  }
+
   private[memory] def readCandidate[A](work: (PublicationPieces,RetrievalReads,
     PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = archive.committed {
     scopedRows { (joint,scope) =>
@@ -135,6 +167,14 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
     val journal=new MemoryPiecesPreparation(joint,state.preparation)
     // No refresh or write view: the joint reads the already committed root.
     work(scope.reads(piecesView(joint)),scope.reads(joint.view(heads)),journal.history)
+  }
+
+  private[memory] def readForHeldVerify[A](work: (RetrievalReads,PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt],
+      java.util.UUID => MemoryHeldPiecesJournal,java.util.UUID => HeldRestoreJournal.Reader) => A): A = scopedRows { (joint,scope) =>
+    val index=scope.reads(piecesView(joint)); val check=() => { index.layout; () }
+    work(index,new MemoryPiecesPreparation(joint,state.preparation).history,
+      id => new MemoryHeldPiecesJournal(joint,state.heldProof,id,check),
+      id => new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
   }
 
   /** The caller holds the archive lock and undo scope (also the account undo for owner units).
@@ -195,7 +235,7 @@ private[chronicle] object MemorySearchUnits {
     import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
     private[MemorySearchUnits] val rows=new MemoryRetrieval.Rows
     private[MemorySearchUnits] val preparation=rows.cell(MemoryPiecesPreparation.State.empty)
-    private[MemorySearchUnits] val heldProof=rows.cell(Map.empty[java.util.UUID,(HeldPiecesWork.Row,Set[java.util.UUID])])
+    private[MemorySearchUnits] val heldProof=rows.cell(scala.collection.immutable.TreeMap.empty[java.util.UUID,(HeldPiecesWork.Row,Set[java.util.UUID])](using MemoryHeldRestoreJournal.keyOrder))
     private[MemorySearchUnits] val heldRestore=rows.cell(MemoryHeldRestoreJournal.empty)
     // Derived from the archive's preferences under its lock, at entry and on preference writes. Enablement
     // and groups are admission facts, not inputs to Manifest's consent check.

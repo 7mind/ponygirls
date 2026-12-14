@@ -10,7 +10,9 @@ private abstract class MemoryHeldRestoreCases(backend: PiecesPreparationContract
   def ordinals(a: SessionArchive,g: java.util.UUID,n: Int)=Vector.tabulate(n)(Some(_))
   def firstPart(a: SessionArchive,token: ponygirls.retrieval.StageToken): () => Boolean = {
     import chronicle.storage.memory.MemorySearchUnits
-    val archive=a.asInstanceOf[MemoryArchive]; val field=classOf[MemorySearchUnits].getDeclaredField("state"); field.setAccessible(true)
+    // The compiler may give the private member a qualified name (it does once an inner class reads it).
+    val archive=a.asInstanceOf[MemoryArchive]
+    val field=classOf[MemorySearchUnits].getDeclaredFields.find(f => f.getName=="state" || f.getName.endsWith("$$state")).getOrElse(throw new NoSuchFieldException("state")); field.setAccessible(true)
     val state=field.get(archive.publicationSearchUnits); val rows=state.getClass.getMethod("rows").invoke(state)
     val has=classOf[ponygirls.retrieval.MemoryRetrieval.Rows].getMethod("hasManifestPart",classOf[ponygirls.retrieval.StageToken],classOf[Int])
     () => archive.locked(has.invoke(rows,token,Integer.valueOf(0)).asInstanceOf[Boolean])

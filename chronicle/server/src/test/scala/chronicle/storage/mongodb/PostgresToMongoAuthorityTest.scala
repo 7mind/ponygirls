@@ -15,16 +15,16 @@ import ponygirls.auth.mongodb.MongoAccountTransferData
 import ponygirls.mongodb.{ServerSuite, TestDatabase}
 
 final class PostgresToMongoAuthorityTest extends ServerSuite {
-  private def deployment(source: Inputs): MongoTransfer.Deployment = {
+  private def deployment(source: Inputs, indexingDefault: Boolean): MongoTransfer.Deployment = {
     val b = source.binding
     MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), b.deployment, b.accountKeyIdentity,
-      b.adoption, b.policy, source.declaration.users, source.keyId)
+      b.adoption, b.policy, source.declaration.users, source.keyId, indexingDefault, source.declaration.profiles)
   }
 
   /** Authority kinds only, with the extra family list replaced by none. This is not the normal transfer entrance:
     * the installed registry family requires an OwnerTarget for every staged User. */
-  private def openAuthorityOnly(db: TestDatabase, source: Inputs): Resource[IO, MongoTransfer] =
-    MongoTransfer.open(db.endpoint, ServerSuite.Limits, deployment(source), Wide, families = Vector.empty)
+  private def openAuthorityOnly(db: TestDatabase, source: Inputs, indexingDefault: Boolean): Resource[IO, MongoTransfer] =
+    MongoTransfer.open(db.endpoint, ServerSuite.Limits, deployment(source, indexingDefault), Wide, families = Vector.empty)
 
   database.test("the authority-only frozen PostgreSQL slice survives native MongoDB import with no extra families") { mongo =>
     postgres { config =>
@@ -41,7 +41,7 @@ final class PostgresToMongoAuthorityTest extends ServerSuite {
       val disabled = config.copy(users = config.users.map(_.copy(enabled = false)))
       started(disabled) { db =>
         val source = inputs(disabled, db)
-        openAuthorityOnly(mongo, source).use { target => for {
+        openAuthorityOnly(mongo, source, config.indexingPolicy.defaultEnabled).use { target => for {
           empty <- pristine(target)
           slice <- capture(db, source.binding, empty.head.target, Authority)
           _ <- IO {
@@ -170,7 +170,7 @@ final class PostgresToMongoAuthorityTest extends ServerSuite {
             if (next.contains(step) && armed.compareAndSet(next, None)) throw TransferFailure(Refusal.Interrupted)
           }
         }
-        val open = MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, deployment(source), Wide, fault)
+        val open = MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, deployment(source, disabled.indexingPolicy.defaultEnabled), Wide, fault)
         Hotswap.create[IO, MongoTransfer].use { handles =>
           val reopen = handles.swap(open)
           val prepared = for {

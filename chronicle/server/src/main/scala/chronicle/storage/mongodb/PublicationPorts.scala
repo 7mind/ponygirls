@@ -1,5 +1,6 @@
 package chronicle.storage.mongodb
 
+import cats.effect.IO
 import chronicle.{Check, Claim, DomainError, IndexPolicy, PassageStorage, ProblemRows, PublicationParent, PublicationRules, ReadBudget, SessionArchive, SessionReads, StagedPhase, StorageMaintenance}
 import chronicle.api.{Chunk, ContentView, PassageFormat, PassageSpansResult, PassagesResult}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -30,8 +31,11 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     * it: the jobs' concern (`CheckpointPorts.clearEnded`), which the upkeep calls. */
   private[mongodb] def clearEnded(): Boolean
   private[mongodb] def purgedSources: PurgedSources
+  private[mongodb] def joinedPublication: Option[(MongoPiecesPreparation, MongoPiecesSwitch)] = None
+  protected def indexUpkeep: IO[Unit]
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, partRetiring, purgedSources, () => clearEnded(), new UploadSweep(this))
+  lazy val maintenance: StorageMaintenance =
+    new MongoMaintenance(retiring, partRetiring, purgedSources, () => clearEnded(), new UploadSweep(this), indexUpkeep)
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
@@ -55,9 +59,14 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
         // answers abandoned, superseded or refused; and the step of the pieces is below the publication's steps,
         // which a completed switch refuses before it writes.
         val whole = if (valid.step < counts.steps) writePieces(claim, attempt, valid, counts, rows) else valid
-        unit(Units.PublishSwitch) { unit =>
-          Publication.switch(unit, standing(unit, claim), StagedDocs.get(unit, claim.jobId, claim.runId), whole, rows.parent, limits.publications, limits.unit,
-            job => { supersedeLeased(unit, job, job); () })
+        joinedPublication match {
+          case Some((prepare, switch)) =>
+            val prepared = Option.when(MongoPublicationPieces.ready(whole))(prepare.prepare(claim, whole)).flatten
+            switch(claim, whole, rows.parent, prepared)((unit, job) => { supersedeLeased(unit, job, job); () })
+          case None => unit(Units.PublishSwitch) { unit =>
+            Publication.switch(unit, standing(unit, claim), StagedDocs.get(unit, claim.jobId, claim.runId), whole, rows.parent, limits.publications, limits.unit,
+              job => { supersedeLeased(unit, job, job); () })
+          }
         }
     }
   } catch { case _: Publication.Stale | _: Publication.Lapsed => false }
@@ -89,14 +98,13 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
 
   private def writePassages(claim: Claim, attempt: MongoAttempt, start: StoredStaging, rows: ProblemRows): StoredStaging = {
     var current = start
-    // The passages that this publication may still be given spans of: those open, and those that closed in the step at hand.
+    // Open passages, and closures in the step at hand, can supply spans' ordinals without another lookup.
     val known = mutable.Map.from(start.open)
     val closedAt = mutable.Map.empty[UUID, Int]
     // The ordinal of each span's passage, found when the span is given and kept until its part is recorded: a part
     // is recorded in a later step than the one that closed the passages of its first spans.
     val placed = mutable.Map.empty[(UUID, Long), Int]
     def record(batch: Vector[ProblemRows.Passages], step: Int, last: Option[(ProblemRows.Counts, Option[ProblemRows.Cut])]): Unit = {
-      val spans = batch.flatMap(_.spans).map(span => placed.remove((span.passageId, span.ordinal)).getOrElse(throw DomainError("internal", "a publication's span without its passage")) -> span)
       val open = known.iterator.filterNot((id, _) => closedAt.contains(id)).toVector.sortBy(_._2)
       val told = StagedPart.Passages(batch.flatMap(row => (row.opened ++ row.closed).map(_.ordinal)).toSet)
       val cut = last.map((counts, cut) => counts -> cut.map(ProblemRows.Cut.json(_).noSpaces))
@@ -104,7 +112,15 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
         Publication.tooLarge(Publication.Beyond.CutBytes, s"the cut of a generation would measure $bytes bytes, and a generation of this store holds at most ${limits.publications.cutBytes}"))
       current = part(claim, current, Units.PublishPassages) { (unit, staging) =>
         refusing(told)
-        Publication.passages(unit, claim, staging, Publication.PassagePart(step, batch.flatMap(_.closed), spans, open, cut, batch.flatMap(_.opened), batch.flatMap(_.context)), limits.unit)
+        val closed = batch.flatMap(_.closed)
+        val ordinals = mutable.Map.from(closed.iterator.map(p => p.id -> p.ordinal))
+        val spans = batch.flatMap(_.spans).map { span =>
+          val ordinal = placed.remove((span.passageId, span.ordinal)).getOrElse(ordinals.getOrElseUpdate(span.passageId,
+            Generations.stagedPassageOrdinal(unit, staging.generation, span.passageId)
+              .getOrElse(throw DomainError("internal", "a publication's span without its passage"))))
+          ordinal -> span
+        }
+        Publication.passages(unit, claim, staging, Publication.PassagePart(step, closed, spans, open, cut, batch.flatMap(_.opened), batch.flatMap(_.context)), limits.unit)
       }
       attempt.advance()
     }
@@ -117,7 +133,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
         batches.add(step, ProblemRows.Passages(Vector.empty, Vector(passage), Vector.empty, Vector.empty))
       }
       value.spans.foreach { span =>
-        placed((span.passageId, span.ordinal)) = known.getOrElse(span.passageId, throw DomainError("internal", "a publication's span without its passage"))
+        known.get(span.passageId).foreach(ordinal => placed((span.passageId, span.ordinal)) = ordinal)
         batches.add(step, ProblemRows.Passages(Vector.empty, Vector.empty, Vector(span), Vector.empty))
       }
       value.context.foreach(span => batches.add(step, ProblemRows.Passages(Vector.empty, Vector.empty, Vector.empty, Vector(span))))
@@ -137,7 +153,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   /** The parts of the pieces from the step of `start` on; the staged generation as the last of them leaves it. */
   private def writePieces(claim: Claim, attempt: MongoAttempt, start: StoredStaging, counts: ProblemRows.Counts, rows: ProblemRows): StoredStaging = {
     var current = start
-    val dimensions = deployment.embedding.dimensions
+    val dimensions = executable.resolve(claim.profile).embedding.dimensions
     def parentOf(unit: ReadUnit, parent: PublicationParent): StoredGeneration =
       GenerationDocs.get(unit, parent.generation, None).filter(found => found.source == claim.sessionId && found.lineage == parent.lineage && found.version.contains(parent.version))
         .getOrElse(throw DomainError("internal", "a publication's parent is not the version of its lineage that the publication names"))

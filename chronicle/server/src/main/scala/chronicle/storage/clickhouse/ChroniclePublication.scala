@@ -1,10 +1,10 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, Claim, Config, DomainError, GenerationRows, IndexPolicy, IndexProfileCatalog, PassageStorage, ProblemPassages, ProblemRows, PublicationParent, PublicationRules,
+import chronicle.{Check, Claim, Config, DomainError, GenerationRows, IndexPolicy, IndexProfileCatalog, PassageStorage, PiecesSwitch, ProblemPassages, ProblemRows, PublicationParent, PublicationRules,
   SessionArchive, StagedPhase, StorageFailure, StorageFailureClass}
 import chronicle.api.{JobState, PassageFormat}
 import java.util.UUID
-import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable, Stage, WriteView}
+import ponygirls.clickhouse.{ClickHouseFailure, Columns, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable, Stage, WriteView}
 import scala.collection.mutable
 
 /** A part of a publication, as a case's place around its record is told it ([[UnitSeam.part]]): the ordinals of the
@@ -252,7 +252,7 @@ private[clickhouse] object Publication {
       ranges.foreach((from, until) => view.put(LSegRow.row(Segment(parent.lineage, kind, next, from, until, staging.generation, Segment.Open))))
     }
   }
-  private def whole(staging: StoredStaging): Boolean =
+  def whole(staging: StoredStaging): Boolean =
     staging.phase == StagedPhase.Pieces && !staging.invalid && staging.counts.exists(_.steps <= staging.step)
 
   /** The preparation is disposable until the switch writes publishedBy, and only the switch holding this
@@ -279,6 +279,34 @@ private[clickhouse] object Publication {
     }).getOrElse(Preparation.Refused)
   }
 
+  /** What an accepted Complete hands to an entry that takes up an index change in the same unit
+    * ([[ClickHousePiecesSwitch]]), all read at the unit's head: the claim, the staged generation and its generation's
+    * row as the switch holds them, the source's published generation, the parent, and whether the claim's standing at
+    * that head still holds. */
+  final case class Landing(claim: Claim, staging: StoredStaging, described: StoredGeneration, pointer: Option[UUID], parent: Option[PublicationParent], live: () => Boolean)
+  /** What an accepted Complete does before it writes; a terminal preparation also binds the call's staged row. */
+  final case class Completion(consume: (WriteView, Landing) => Unit, prepared: Boolean)
+  val Ordinary: Completion = Completion((_, _) => (), prepared = false)
+
+  private val LeaseScanRows = 65536L
+  private val LeaseScanBytes = 32L * 1024 * 1024
+  private val LeaseMemoryBytes = 64L * 1024 * 1024
+  private val LeaseLimitCodes = Set(158, 241, 307)
+
+  /** The writer's fixed head binds the job; the server's clock is sampled when the install calls its by-name probe.
+    * This is not the final lease fence: the block still relies on the same lease at commit. */
+  private def liveLease(view: WriteView, job: StoredJob): Boolean = job.until.exists { until =>
+    val key = Job.key(job.id)
+    val statement = SnapshotQuery("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp FROM held_job " +
+      "WHERE key = {held_key:String} AND t1 = {held_until:Int64} LIMIT 1 " +
+      s"SETTINGS max_threads=1, max_rows_to_read=$LeaseScanRows, max_bytes_to_read=$LeaseScanBytes, max_memory_usage=$LeaseMemoryBytes, read_overflow_mode='throw'",
+      List(SnapshotTable("held_job", Job.name, key)), List("held_key" -> Parameter.Text(key), "held_until" -> Parameter.Whole(until)))
+    try view.select(statement)(_.whole("stamp")).exists(stamp => until > ClickHouseJobTimes.fromMillis(stamp))
+    catch { case failure: ClickHouseFailure if failure.exception.exists(LeaseLimitCodes) =>
+      throw DomainError("read-budget", "publication lease probe exceeds its native read envelope")
+    }
+  }
+
   def priorKeys(source: UUID, id: UUID): Vector[(String, String)] =
     Vector(Gen.name -> GenRow.key(source, id), PinRetirement.name -> PinRetirement.key(source, id))
 
@@ -293,12 +321,19 @@ private[clickhouse] object Publication {
     * that replaces a published generation of another lineage leaves that lineage's retirement. */
   def switch(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], call: StoredStaging, parent: Option[PublicationParent],
     run: Option[Row], hasTarget: Boolean, preparation: Preparation, segments: Int, counts: => Vector[(String, String, Long)],
-    parentRows: Vector[Option[Row]]): Boolean = {
+    parentRows: Vector[Option[Row]], completion: Completion): Boolean = {
     val claim = standing.claim
     val current = standing.current
     val published = standing.source.flatMap(_.published)
     val generation = call.generation
     val own = staged.filter(staging => !staging.abandoned && SGenRow.same(staging, call))
+    // The old row can prove what would have passed the cohort gate, but never names a writable candidate.
+    def completionCandidate: Option[(StoredStaging, Boolean)] = own.map(_ -> false).orElse {
+      val rewritten = completion.prepared && preparation != Preparation.Refused && whole(call) && staged.exists { now =>
+        !now.abandoned && now.generation == generation && now.job == call.job && now.run == call.run && now.source == call.source && now.parent == call.parent
+      }
+      Option.when(rewritten)(call -> true)
+    }
     // A prior pointer confers authority over its batch namespace, so bind it at THIS head.
     // Retirement ends pin/parent authority, not the source's ability to replace that exact pin
     // with a root. Only a proposed parent needs its conditional retirement marker checked.
@@ -320,12 +355,14 @@ private[clickhouse] object Publication {
       case PublicationRules.Switch.Abandoned =>
         for ((job, _) <- current; staging <- own) { Authority.rely(view, job); view.put(SGenRow.row(staging.copy(abandoned = true))) }
         false
-      case PublicationRules.Switch.Complete => (for { (job, _) <- current; staging <- own; row <- described if !row.published; source <- standing.source } yield
-        (job, staging, row, source)).exists { (job, staging, row, source) =>
+      case PublicationRules.Switch.Complete => (for {
+        (job, _) <- current; (staging, rewritten) <- completionCandidate; row <- described if !row.published; source <- standing.source
+      } yield (job, staging, rewritten, row, source)).exists { (job, staging, rewritten, row, source) =>
         Check(whole(staging), "internal", "a switch to a generation whose parts are not all recorded")
         val retirement = CohortRetirement.plan(view, claim, run, hasTarget)
-        retirement.requireRoot(parent.nonEmpty)
+        if (!rewritten) retirement.requireRoot(parent.nonEmpty)
         val accepted: Option[Option[UUID]] = preparation match {
+          case _ if rewritten && parent.nonEmpty && retirement.rootRequired => None
           case Preparation.Unneeded if !retirement.needsPrepare =>
             Some(None)
           case Preparation.Ticket(held) if CohortRetirement.installed(view, claim, staging, row, published, retirement, held) =>
@@ -333,6 +370,9 @@ private[clickhouse] object Publication {
           case _ => None
         }
         accepted.foreach { publishingTicket =>
+          if (rewritten) PiecesSwitch.race("prepared publication stage changed before completion")
+          // Before any legacy write: an index change that this unit takes up observes the state the switch decided from.
+          completion.consume(view, Landing(claim, staging, row, published.map(_.generation), parent, () => liveLease(view, job)))
           if (publishingTicket.isEmpty) retirement.inline(view, generation)
           val version = parent.fold(0)(_.version + 1)
           parent match {
@@ -379,7 +419,16 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part staged before its unit ([[Publication]]). This store has no last phase:
     * a piece is found by a search when a published generation holds it, and its resume hint names nothing. */
-  def publishProblems(claim: Claim, rows: ProblemRows): Boolean = try {
+  def publishProblems(claim: Claim, rows: ProblemRows): Boolean = publishWith(claim, rows, Publication.Ordinary)
+
+  /** `publishProblems` whose accepted Complete also runs its completion in the switch's unit, before the legacy writes. */
+  private[clickhouse] def publishWith(claim: Claim, rows: ProblemRows, completion: Publication.Completion): Boolean =
+    publishContinuing(claim, rows)((_, finish) => finish(completion))
+
+  /** With the legacy parts recorded, hand the caller a synchronous, switch-only continuation. Partial or refused
+    * work has no candidate to prepare but still goes to the same switch to classify the publication. */
+  private[clickhouse] def publishContinuing(claim: Claim, rows: ProblemRows)(
+    continue: (Option[StoredStaging], Publication.Completion => Boolean) => Boolean): Boolean = try {
     start(claim, rows.parent) match {
       case None => false
       case Some((staging, deleted, needsPrepare)) =>
@@ -401,12 +450,18 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
           val (found, read, ranges) = standing(view, claim, selected, target)
           Publication.prepare(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, read.lift(2).flatten, ranges.exists(_.nonEmpty))
         })
-        leased(false)(unit(Units.PublishSwitch) { view =>
-          val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
-          val (found, read, ranges) = standing(view, claim, selected ++ prior, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
-          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
-            ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size))
-        })
+        continue(Option.when(Publication.whole(whole) && preparation != Publication.Preparation.Refused)(whole), completion =>
+          leased(false)(unit(Units.PublishSwitch) { view =>
+            val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
+            val spans = (Vector(TagCounts.page(GCount, whole.generation)) ++ target) :+ ClickHousePiecesSweepNotices.historyProbe(claim.sessionId)
+            val (found, read, ranges) = standing(view, claim, selected ++ prior, spans)
+            val switched = Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
+              ranges.slice(1, spans.size - 1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size), completion)
+            if (switched && ranges.last.nonEmpty) found.source.flatMap(_.published).foreach { previous =>
+              ClickHousePiecesSweepNotices.replaced(view, chronicle.PiecesPreparationJournal.Key(claim.sessionId, previous.generation))
+            }
+            switched
+          }))
     }
   } catch { case _: Publication.Stale => false }
 

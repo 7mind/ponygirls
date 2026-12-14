@@ -36,7 +36,11 @@ private[chronicle] object PostgresStore extends ModuleDef {
   make[SearchIndex].from[PostgresSearch].tagged(SearchDoor.Legacy)
   make[PostgresManifestSearch].tagged(SearchDoor.Shared)
   make[SearchIndex].using[PostgresManifestSearch].tagged(SearchDoor.Shared)
-  make[ArchiveIndex].from[PostgresArchiveIndex]
+  make[ArchiveIndex].from[PostgresArchiveIndex].tagged(SearchDoor.Legacy)
+  make[ArchiveIndex].from { (archive: PostgresArchive,config: Config,settings: SearchDoor.SharedIndex,clock: java.time.Clock) =>
+    val lookup=new PostgresArchiveIndex(archive.db,archive,config)
+    new ManifestArchiveDoor(ManifestArchiveRanks.postgres(archive,config.indexingPolicy,settings,clock),lookup.producerSessions)
+  }.tagged(SearchDoor.Shared)
   make[ActivityIndex].from { (db: Database,clock: java.time.Clock,config: Config) => new PostgresActivity(db,clock,ActivityClaimOrderView.of(config)) }
   make[ExpressionHintIndex].from[PostgresExpressionHintIndex]
   make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy,raws: RawStream.Policy,logger: logstage.IzLogger) => WorkerArchive(new PostgresArchive(db.background,config,layout,raws,logger)) }

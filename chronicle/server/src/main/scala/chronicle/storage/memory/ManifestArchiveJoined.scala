@@ -39,7 +39,7 @@ private[chronicle] class ManifestArchiveJoined(units: MemorySearchUnits,clock: C
       }
     }
     try {
-      val answer=units.readArchiveJoined(admit) { (archive,pieces,heads,history) =>
+      val answer=units.readServingJoined(admit) { (archive,pieces,heads,history,restore) =>
         val thread=Thread.currentThread(); var open=true
         var statement=Option.empty[ManifestArchiveDeadline]
         def left(): Long = {
@@ -58,7 +58,7 @@ private[chronicle] class ManifestArchiveJoined(units: MemorySearchUnits,clock: C
             statement=outer
           }
         }
-        val hydrate=new ManifestArchiveHydration(archive,reader,heads,pieces,history,check,measured,fetchedPiece)
+        val hydrate=new ManifestArchiveHydration(archive,reader,heads,pieces,history,restore,check,measured,fetchedPiece)
         val field=new ManifestArchiveFields(archive,reader,page,hydrate,check,measured)
         val fieldsView=new Fields {
           def browse()=operation(field.browse())

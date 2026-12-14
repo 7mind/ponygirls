@@ -590,7 +590,7 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
       val frozen = run(fence.freeze(first))
       val c = run(fence.beginCancel(first.id))
       val d = negative(c)
-      val reclaim = RootReclaim(binding,c,d,uuid())
+      val reclaim = run(fence.recordReclaim(binding,c,d))
       Using.resource(new Database(f.config,IndexProfileCatalog.current(f.config))) { db =>
         val reopened = current(db,bindings)
         assertEquals(run(reopened.standing),SourceStanding.Cancelling(c))

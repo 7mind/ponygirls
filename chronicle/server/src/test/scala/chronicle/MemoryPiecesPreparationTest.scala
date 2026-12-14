@@ -281,7 +281,8 @@ private class MemoryPiecesPreparationBackend(decorate: RetrievalUnit => Retrieva
     // The port only reads installed metadata. Use the memory adapter's structural test witness inside the
     // same lock to observe unassigned drafts too, without adding a product read API for private rows.
     private def transitionRowsHeld(seam: MemorySearchUnits): AnyRef = {
-      val field=classOf[MemorySearchUnits].getDeclaredField("state")
+      // The compiler may give the private member a qualified name (it does once an inner class reads it).
+      val field=classOf[MemorySearchUnits].getDeclaredFields.find(f => f.getName=="state" || f.getName.endsWith("$$state")).getOrElse(throw new NoSuchFieldException("state"))
       field.setAccessible(true)
       val state=field.get(seam)
       val rows=state.getClass.getMethod("rows").invoke(state)

@@ -34,6 +34,34 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
         writing(installation.archiveInstallation(unit => admission.installing(unit)(install(unit, declaration))))
       }
     }
+    finishStart(at, changed, report)
+  }
+
+  /** The bare archive must already make this a non-pristine target; a reservation cannot win while its nonempty
+    * layout and committed head remain. The joined DDL is never the operation that takes a pristine target. */
+  private[mongodb] def startJoined(resolution: MongoSearchStartup.Resolved, verifyBare: () => Unit,
+      prepareRetrieval: () => Unit, report: String => Unit): MongoSearchStartup.Witness = {
+    val admission = searchAdmission.getOrElse(throw DomainError("config", "joined MongoDB search is not attached"))
+    val declaration = ArchiveDeclaration.of(deployment, executable)
+    val root = MongoFilePlacement.rootOf(files)
+    reading { unit =>
+      MongoSearchStartup.requireBareOn(unit)
+      MongoFilePlacement.requirePlacement(unit, root)
+      val _ = MongoSearchStartup.installed(unit, root)
+    }
+    direct(_ => verifyBare())
+    direct(Catalogue.ensureJoined)
+    direct(_ => prepareRetrieval())
+    val ((at, changed), witness) = writing(installation.archiveInstallation { unit =>
+      MongoSearchStartup.installing(unit, resolution, executable.preferred, root) {
+        AccountAdmission.boundary(admission.installing(unit)(install(unit, declaration)))
+      }
+    })
+    finishStart(at, changed, report)
+    witness
+  }
+
+  private def finishStart(at: Instant, changed: Option[EmbeddingSpaceChange.Record], report: String => Unit): Unit = {
     installation.archiveInstalled()
     report(ArchiveLifecycle.startFillLine(startJobs(at)))
     changed.foreach(record => report(record.line))

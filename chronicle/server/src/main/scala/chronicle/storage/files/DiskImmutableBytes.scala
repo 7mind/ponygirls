@@ -1,5 +1,7 @@
 package chronicle.storage.files
 
+import chronicle.storage.transfer.PostgresTransferRoot.{OfflineOpening, ServingOpening}
+import cats.effect.{IO, Resource}
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.{FileChannel, FileLock}
@@ -7,6 +9,7 @@ import java.nio.file.{FileAlreadyExistsException, NoSuchFileException, Path}
 import java.security.SecureRandom
 import java.util.UUID
 import scala.util.Using
+import scala.jdk.CollectionConverters.*
 
 /** Internal placement capability; ordinary byte-store puts do not convey archive inventory authority. */
 private[chronicle] trait ReservedObjectBytes extends ImmutableBytes {
@@ -24,7 +27,7 @@ private[chronicle] trait UnnamedReclaimBytes {
 
 private[chronicle] final class DiskImmutableBytes private (
     val binding: RootBinding,
-    root: ByteFileRoot,
+    private val root: ByteFileRoot,
     service: FileChannel,
     objects: ByteFileRoot.Dir
 ) extends ReservedObjectBytes with UnnamedReclaimBytes with AutoCloseable {
@@ -78,6 +81,16 @@ private[chronicle] final class DiskImmutableBytes private (
     finally synchronized { active -= 1 }
   }
   private def usingRoot[A](operation: String)(body: => A): A = withActive { io(operation)(body) }
+  /** Last check on this held handle before ordinary delivery, not protection against later changes. */
+  def confirmOrdinaryRoot(): Unit = usingRoot("confirm ordinary file root") {
+    if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
+    try {
+      root.checkServing(binding)
+      confirmObjects()
+    } catch { case failure: ByteFailure.Binding => bindingFailed = true; throw failure }
+    if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
+  }
+
   private def checkBoundRoot(): Unit = {
     if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
     try root.expectMarker(binding)
@@ -367,6 +380,19 @@ private[chronicle] object DiskImmutableBytes {
     }
   }
 
+  /** Check identity, marker and entries without adopting. A pass means no root entry
+    * contradicts this binding or indicates a hand-off. This neither excludes other
+    * actors across the caller's commit nor validates recovery contents of an interrupted
+    * adoption. Adoption can still refuse with a ByteFailure.
+    */
+  def checkAdoptable(path: Path, binding: RootBinding): Unit =
+    checkAdoptableOpened(binding)(ByteFileRoot.open(path, ByteDiskIo))
+  private[files] def checkAdoptableFrom(base: Path, path: Path, binding: RootBinding): Unit =
+    checkAdoptableOpened(binding)(ByteFileRoot.openFrom(base, path, ByteDiskIo))
+  private def checkAdoptableOpened(binding: RootBinding)(opened: => ByteFileRoot): Unit = io("check file root eligibility") {
+    Using.resource(opened)(_.checkAdoptable(binding))
+  }
+
   def adopt(path: Path, binding: RootBinding): Unit = adoptOpened(binding)(ByteFileRoot.open(path, ByteDiskIo))
   private[files] def adoptFrom(base: Path, path: Path, binding: RootBinding, disk: ByteDiskIo): Unit =
     adoptOpened(binding)(ByteFileRoot.openFrom(base, path, disk))
@@ -385,17 +411,60 @@ private[chronicle] object DiskImmutableBytes {
   def openExclusive(path: Path, binding: RootBinding): DiskImmutableBytes = openServing(binding, shared = false)(ByteFileRoot.open(path, ByteDiskIo))
   private[files] def openFrom(base: Path, path: Path, binding: RootBinding, shared: Boolean, disk: ByteDiskIo): DiskImmutableBytes =
     openServing(binding, shared)(ByteFileRoot.openFrom(base, path, disk))
-  private def openServing(binding: RootBinding, shared: Boolean)(opened: => ByteFileRoot): DiskImmutableBytes = io("open file root") {
+  // The checked opener consumes the database witnesses. The path-only byte backend has no
+  // authority to decide whether a stamp should be present, or whether the archive may write.
+  final class Location private[files](opened: () => ByteFileRoot) {
+    def offline(role: OfflineOpening): Offline = new Offline(acquire(role.binding,false,root => {
+      root.checkTransfer(role.binding,role.allowed); ()
+    })(opened()))
+    def serving(role: ServingOpening): Resource[IO,DiskImmutableBytes] = {
+      def check(root: ByteFileRoot): Unit = {
+        if (root.checkTransfer(role.binding,role.required) != role.required.nonEmpty) throw ByteFailure.Binding("missing hand-off link")
+      }
+      Resource.fromAutoCloseable(IO.blocking(acquire(role.binding,true,check)(opened()))).evalTap { disk =>
+        role.admit.flatMap(_ => IO.blocking(disk.usingRoot("confirm serving authority")(check(disk.root))))
+      }
+    }
+  }
+  def location(path: Path): Location = new Location(() => ByteFileRoot.open(path, ByteDiskIo))
+  private[files] def locationFrom(base: Path,path: Path,io: ByteDiskIo): Location = new Location(() => ByteFileRoot.openFrom(base,path,io))
+
+  final class Offline private[files](disk: DiskImmutableBytes) extends AutoCloseable {
+    private def use[A](action: => A): A = synchronized { disk.usingRoot("check transfer root")(action) }
+    def check(allowed: Option[Sha256]): Boolean = use(disk.root.checkTransfer(disk.binding,allowed))
+    def publish(digest: Sha256): Unit = use(disk.root.publish(disk.binding,digest))
+    def read(id: ObjectId,offset: Long,count: Int): Array[Byte] = synchronized { disk.read(id,offset,count) }
+    // There are exactly 256 possible canonical shard names. Never silently omit a non-shard.
+    def shards(): Vector[Shard] = use {
+      disk.confirmObjects()
+      Using.resource(child(disk.root.dir,FileLayout.Objects)) { objects =>
+        objects.iterator().asScala.map { path =>
+          val name = path.getFileName.toString
+          val octet = try ObjectId.canonicalHex(name,1).head catch {
+            case _: ByteFailure.Invalid => throw ByteFailure.Binding("unexpected object shard")
+          }
+          val shard = Shard(octet & 255)
+          Using.resource(disk.openShard(shard))(_ => ())
+          shard
+        }.toVector
+      }
+    }
+    def page(shard: Shard,after: Option[Cursor],limit: Int): CandidatePage = synchronized { disk.candidates(shard,after,limit) }
+    def close(): Unit = synchronized { disk.close() }
+  }
+  private def openServing(binding: RootBinding, shared: Boolean)(opened: => ByteFileRoot): DiskImmutableBytes =
+    acquire(binding,shared,_.checkServing(binding))(opened)
+  private def acquire(binding: RootBinding, shared: Boolean, check: ByteFileRoot => Unit)(opened: => ByteFileRoot): DiskImmutableBytes = io("open file root") {
     val root = opened
     try {
-      root.checkServing(binding)
+      check(root)
       claim(root.physical)
       try {
         val service = absent(lockFile(root.dir, FileLayout.ServiceLock, mayCreate = false))
           .getOrElse(throw ByteFailure.Binding("service lock missing from adopted root"))
         try {
           lock(service, shared).getOrElse(throw ByteFailure.Busy("file root is in use"))
-          root.checkServing(binding)
+          check(root)
           val objects = absent(child(root.dir, FileLayout.Objects))
             .getOrElse(throw ByteFailure.Binding("objects directory missing from adopted root"))
           try {

@@ -1,6 +1,8 @@
 package chronicle.storage.clickhouse
 
+import cats.{Defer, Monad}
 import cats.effect.IO
+import cats.syntax.all.*
 import chronicle.{DomainError, JsonUtf8Size, ProblemRows, StorageFailure}
 import chronicle.storage.transfer.{Manifest as M, Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -72,7 +74,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
     val extra = p.compact - 2 + f.fold(0L)(_.compact - 2) + c.compact - Null.compact
     val nested = p.escapes - 2 + f.fold(0L)(_.escapes - 2) + c.escapes
     val one = Measure.of(small) + extra; val two = ver.fold(0L)(Measure.of)
-    Charge(1 + ver.size, one + two, one.max(two), (RawFiles.maxControlLine(small) + extra + nested).max(ver.fold(0L)(RawFiles.maxControlLine)))
+    Charge(ver.fold(1)(_ => 2), one + two, one.max(two), (RawFiles.maxControlLine(small) + extra + nested).max(ver.fold(0L)(RawFiles.maxControlLine)))
   }
   private def utf8Size(s: String): Long = {
     var bytes = 0L; var i = 0
@@ -127,27 +129,35 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
 
   /** A blocked value's length does not price the escaping in its native row. Count escapes while
     * checking the fixed grid and digest, before allocating it; check the same binding on replay. */
-  private def blocks(f: FrozenRecord, k: Key, ref: ValueRef)(visit: (Int, Bytes) => Unit): IO[Unit] = IO.defer {
+  private def blocks[F[_]: Monad: Defer](fetch: Long => F[Record.ValueBlock], k: Key, ref: ValueRef)(visit: (Int, Bytes) => Unit): F[Unit] = Defer[F].defer {
     val hash = new ByteCheck(ref)
-    def next: IO[Unit] = IO.defer {
-      if (hash.offset == ref.length) IO(local(k)(hash.finish()))
-      else { val offset = hash.offset; f.block(ValueField.Cut, offset).flatMap { b => IO {
+    def next: F[Unit] = Defer[F].defer {
+      if (hash.offset == ref.length) local(k)(hash.finish()).pure[F]
+      else { val offset = hash.offset; fetch(offset).map { b =>
         need(b.parent == k && b.field == ValueField.Cut && b.offset == offset, k, Refusal.InvalidBytes)
         local(k)(hash.block(offset, b.bytes)); visit(offset.toInt, b.bytes)
-      } *> next } }
+      }.flatMap(_ => next) }
     }; next
   }
 
   def admitGeneration(r: Record.Generation, source: FrozenRecord, job: Option[Record.Job], flat: Option[FlatPieces],
     units: UnitLimits, nativeRowBytes: Long, bounds: Bounds): IO[Admitted] = IO.defer {
     effectivePlacement(source.source.witness.header.placement)
+    val k = key(r)
+    need(job.forall(j => j.profile == r.profile && j.revision == RevisionId(r.id.session, r.revision)), k, Refusal.MissingLink)
+    admit[IO](r, r.run.flatMap(_ => job.map(_.job)), flat, units, nativeRowBytes, bounds)(source.block(ValueField.Cut, _))
+  }
+
+  /** The frozen and restored steps price and install the very same product codec. */
+  def admit[F[_]: Monad: Defer](r: Record.Generation, job: Option[UUID], flat: Option[FlatPieces], units: UnitLimits,
+    nativeRowBytes: Long, bounds: Bounds)(fetch: Long => F[Record.ValueBlock]): F[Admitted] = Defer[F].defer {
     val k = key(r); val l = r.lineage
     need(r.revision > 0 && r.passageCount >= 0 && l.forall(v => v.pieces >= 0 && v.version >= 0), k, Refusal.InvalidRecord)
     need(r.passageCount.isValidInt && l.forall(_.pieces.isValidInt) && Keys.fits(r.profile), k, Refusal.Limit)
     need(l.forall(v => if (v.version == 0) v.id == r.id.id && v.parent.isEmpty else v.id != r.id.id && v.parent.exists(_ != r.id.id)), k, Refusal.InvalidRecord)
-    need(job.forall(j => j.profile == r.profile && j.revision == RevisionId(r.id.session, r.revision)), k, Refusal.MissingLink)
+    need(job.isEmpty || r.run.nonEmpty, k, Refusal.MissingLink)
     need(flat.map(_.id) == Option.when(l.isEmpty && !r.retired)(r.id), k, Refusal.InvalidDensity)
-    val g = StoredGeneration(r.id.session, r.id.id, r.revision, r.profile, r.format.orNull, l.fold(r.id.id)(_.id), l.map(_.version), r.run, r.run.flatMap(_ => job.map(_.job)), l.flatMap(_.parent),
+    val g = StoredGeneration(r.id.session, r.id.id, r.revision, r.profile, r.format.orNull, l.fold(r.id.id)(_.id), l.map(_.version), r.run, job, l.flatMap(_.parent),
       r.passageCount.toInt, l.fold(flat.fold(0)(_.count))(_.pieces.toInt), None, r.retired, true, None, None)
     val ver = versionRow(g).filterNot(_ => r.retired)
     def price(s: Option[Size]): Charge = {
@@ -164,22 +174,23 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
       new Admitted(value, rows, c, cutRenderBytes(plain, framed = true))
     }
     l.flatMap(_.cut) match {
-      case None => IO(admitted(None, price(None), None))
-      case Some(Value.SemanticJson(j)) => IO { val s = shape(j,k); need(s.plain <= BlockBytes,k,Refusal.InvalidBytes); admitted(Some(j), price(Some(s)), Some(s.plain)) }
+      case None => admitted(None, price(None), None).pure[F]
+      case Some(Value.SemanticJson(j)) =>
+        val s = shape(j,k); need(s.plain <= BlockBytes,k,Refusal.InvalidBytes); admitted(Some(j), price(Some(s)), Some(s.plain)).pure[F]
       case Some(Value.Blocked(ValueForm.SemanticJson, ref)) =>
         need(ref.length > BlockBytes, k, Refusal.InvalidBytes); need(ref.length <= Blocks.ValueBytes, k, Refusal.Limit)
         price(Some(Size(ref.length, ref.length, 0)))
         var escapes = 0L
-        blocks(source,k,ref)((_, bytes) => bytes.foreach(b => if (b == 34 || b == 92) escapes += 1)).flatMap { _ =>
+        blocks(fetch,k,ref)((_, bytes) => bytes.foreach(b => if (b == 34 || b == 92) escapes += 1)).flatMap { _ =>
           val c = price(Some(Size(ref.length, ref.length, escapes))); val buffer = new Array[Byte](ref.length.toInt)
-          blocks(source,k,ref)((off, bytes) => bytes.copyToArray(buffer,off)).map { _ =>
+          blocks(fetch,k,ref)((off, bytes) => bytes.copyToArray(buffer,off)).map { _ =>
             val bytes = buffer.toVector; val text = Blocks.text(bytes,k); checkSyntax(text,k)
             val j = io.circe.parser.parse(text).getOrElse(throw TransferFailure(Refusal.InvalidBytes,Some(k.kind),Some(rangeOf(k))))
             val measured = shape(j,k); need(measured.plain == ref.length && canonicalJson(j) == bytes,k,Refusal.InvalidBytes)
             admitted(Some(j), if (measured == Size(ref.length,ref.length,escapes)) c else price(Some(measured)), Some(measured.plain))
           }
         }
-      case _ => IO.raiseError(TransferFailure(Refusal.InvalidBytes, Some(k.kind), Some(rangeOf(k))))
+      case _ => throw TransferFailure(Refusal.InvalidBytes, Some(k.kind), Some(rangeOf(k)))
     }
   }
   /** Bound parsing separately from the rendering of a parsed tree. Long arrays in a lineage cut

@@ -256,9 +256,9 @@ indexing workers. Sessions, uploads, account state, indexing and other writes ar
 a restart begins empty. There is no Models view (no routes or readings loop). `migrate`, `reseed-claim-order` and
 `count-embedding-change` refuse with `config` in their own stages: the memory store keeps nothing between processes.
 A declared embedding identity is adopted at each start. A reported block asks its service at each start and, with
-no saved adoption to fall back to, fails `model-identity-unknown` if the service does not answer. Until Chronicle
-moves search to the shared port, memory keeps its own simple rules: folded unstemmed words without query syntax in
-the published-piece index, and folded substring matching in the Archive's Lexical mode.
+no saved adoption to fall back to, fails `model-identity-unknown` if the service does not answer. With the default
+`search.index: legacy`, memory uses folded unstemmed words without query syntax in the published-piece index and
+folded substring matching in Archive Lexical. With `shared` both readers use the shared index and exact scans.
 
 The `config` refusals for the unfinished stores list the remaining work:
 
@@ -291,6 +291,13 @@ Transfer verification compares the stored vector bits and actual posting words, 
 lexical and known-vector searches are only smoke checks: different query-vector conversions can order exact ties
 when comparing stores, even when the stored vectors agree.
 
+PostgreSQL transfer does not support a source with a current completed held restore. Source preparation
+reports `UnrepresentableStaging` on the index installation before any target is reserved. Leave the archive
+on PostgreSQL; there is no supported source-side remedy today. Held proofs and sealed but uninstalled
+preparations do not block preparation. The receipt probe compares only the current installation's keyed
+checkpoint, with the exporter's 2 MiB native JSONB bound; a checkpoint over that bound reports `Limit`.
+For a compressed checkpoint this check uses the codec's worst-case expansion, before expanding the value.
+
 ### PostgreSQL transfer source fence (internal)
 
 This is the source decision only: there is no transfer command, exporter, or supported cutover yet. Before a
@@ -300,6 +307,11 @@ guards and the freeze marker together. A process left running is not stopped by 
 Cancellation leaves the source fenced until a matching durable target disable and, for files, a matching root
 reclaim. Retirement leaves the fence in place; recovery is forward-only. The fence does not defend against a
 superuser, a restore, or uncoordinated DDL (including modifying or disabling the guards by hand).
+
+Finish an in-flight Store transfer on the old release, or cancel and thaw before upgrading: the upgrade requires
+an Active source. Cancel before taking a logical dump. Frozen or Cancelling recovery requires a physical
+PostgreSQL restore preserving the guarded tables’ identities; there is no supported in-flight recovery after a
+logical restore changes them.
 
 The internal PostgreSQL reader supports legacy snapshot-only files up to **146,057,486 UTF-8 bytes per file**,
 based on the assembled page and window measurements below. This is not a limit on the containing snapshot,
@@ -460,7 +472,17 @@ observe or resume unnamed work. Known (named) retirement is unchanged.
 pair.** Restore offline from a verified quiescent pair; a matching root marker is not pairing evidence. Quarantine an
 unpaired root rather than running either cleanup path. No unreserved files are adopted. A private regular file replaced
 by the service user at a reserved name can be indistinguishable from the original; modifying the private root behind
-Chronicle is unsupported. Filesystem export still needs exclusive root handoff and a decision about pending tickets.
+Chronicle is unsupported.
+
+Transfer neither drains nor erases. Run the Active service’s ordinary upkeep on a verified pair until pending
+obligations finish, then freeze. Unnamed reclaim stays operator-armed and waits seven days from first database
+observation. Files transfer is not enabled.
+
+After Complete, restore only a verified current successor database/directory pair taken after hand-off. Verify it
+offline and reconcile subsequent writes and purges before exposure. Neither side admits a pre-hand-off directory
+beneath Complete. Restore that pair; without it recovery is unavailable. The stamp is a hard link checked by
+device and inode. Copying, or rsync without preserving links, does not carry it; even preserving links does not
+rebind the root. Storage without stable inodes or directory forcing is unsupported.
 
 ## Chronicle in-memory storage
 
@@ -483,7 +505,7 @@ PostgreSQL prepares the retrieval schema at startup. Its one head part and one p
 adapter's 8 MiB encoded limit, including framing and (for the part) lexical analysis; the largest field varies
 with the rest of the head. Capacity refusal leaves both stores of the revision unchanged and returns store
 unavailability, without truncating fields. Memory has no encoded-byte ceiling. By default neither search door reads the
-new index (`search.index: shared` moves the MCP door to it; see the paragraphs on `search.index` under
+new index (`search.index: shared` moves the MCP and Archive doors to it; see the paragraphs on `search.index` under
 [Shared-index collection](#shared-index-collection)); publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery).
 
 On PostgreSQL, run `chronicle-server search-fill CONFIG.json [PACE_MS]` to backfill existing session heads and
@@ -634,6 +656,16 @@ header and any draft are not portable restore authority. Before connecting any p
 an installation receipt atomic with the switch, reconciliation of ordinary omissions, and discovery and
 bounded cleanup of interrupted work even if nobody revisits that session. Neither selector changes here.
 
+**Held switch (internal; not wired).** PostgreSQL and memory can install one sealed earlier-space publication
+without embedding or granting consent. Its restore checkpoint binds the attempt and token, source birth,
+owner, published revision and generation, lineage, original descriptor and form, count/digest, and installed
+Manifest life and head. A changed publication refuses; a substituted mapping conflicts. After a lost reply,
+a fresh view confirms the exact installation, reports a clean writer conflict for the unchanged preparation,
+or leaves the outcome uncertain. On a durable three-piece × 256 Float32 PostgreSQL plant (load 76.30),
+receipt lookup, joined write and recovery observation used 3/56/13 JDBC executions, 3,827/92,904/21,789
+socket bytes and 1.89/54.48/7.58 ms from the publication-table lock reply through commit, respectively.
+These are one run's costs, not bounds. The receipt is maintenance evidence, not reader authorization.
+
 Both passes page by `ch_sources.id`. For heads, a read-only snapshot compares the current revision with the installed head's
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
@@ -738,7 +770,7 @@ ordinary lock with read-only views; memory has no persistent one-shot command.
 | `SearchIndex` | `MemorySearch.scala`, mixed into `DummyArchive` → `MemorySearch` over the same archive | **Stand-in** against the campaign's common lexical rule. `search` uses folded unstemmed words, no syntax, and its own score; lexical and hybrid must use the shared terms, query syntax, stemming, and stop words. `SearchIndexContract` and `EmbeddingSpaceSearchContract`; `MemorySearchRulesTest` (the “words: a piece matches…” and “scores: semantic…” cases) pins today's behavior. |
 | `SearchUnits` | New joint seam → `MemorySearchUnits` | **Head writes wired**: Chronicle rows, accounts and both Manifest namespaces share the archive lock and undo scope. A read rechecks the indexing epoch after leaving its snapshot. Serving account enablement and group membership changes commit admission facts in both search namespaces with the legacy rows; startup and restart do not yet mirror the directory, and legacy search does not read those facts. `SearchUnitsContract`, `HeadDualWriteContract`, `AccountAdmissionContract`. |
 | `EmbeddingStanding` | New read port → `MemoryEmbeddingStanding` over the same archive | **Whole**: reader and archive-wide standing and effective head-job status use live authority, publications and jobs under one lock. `EmbeddingStandingContract`; neither search door nor Models uses the new port yet. |
-| `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and, in the list and in a search that is not answered by clauses, the memory-specific leg-count ranking and cursor. A search that is answered by clauses has a ranking and a cursor of its own (`chronicle-memory/clauses/v1`), adds in Hybrid a clause's best 1,000 pieces by its words whatever the number of pieces that hold them (no bound of 10,000 pieces), and reads one snapshot of the archive under the archive's lock, not a transaction of a database. Move both doors to the shared retrieval rule and use the persisted revision projection wherever required. `ArchiveIndexContract`, `ArchiveClauseSearchContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
+| `ArchiveIndex` | `MemorySearch` (legacy), `ManifestArchiveDoor` (shared) | The boot selector chooses both Table and Cards. Legacy keeps folded Lexical substrings and its memory-specific ranking. Shared uses published stemmed words and head metadata; its list and clause cursors name separate ranking rules. Both read the same process's archive, without a second memory state. |
 | `ActivityIndex` | `MemoryActivity.scala` and seed-backed `DummyActivity` → `MemoryActivity` over the archive | **Whole**: owner authority, the stored target and profile, live heads, jobs and revisions, publications and collector reports share one snapshot. The claim-order views use the same snapshot with the deployment's claim rules; receipt order and cursors use PostgreSQL's microsecond precision. `ActivityContract` and `ActivityClaimOrderContract` exercise this index. |
 | `ExpressionHintIndex` | Seed-backed `DummyHints` → `CorpusExpressionHintIndex` over `MemoryExpressionHints` | **Whole**: authorized live head metadata and generated tags, owner reports and collector assignment, and scoped job descriptions are read from the archive. Candidates are bounded and ordered by fold, then by their stored value. `ExpressionHintsContract` exercises the product index, including a live ingest. |
 | `CollectorProgressStore` | `DummyCollectorProgressStore` in `CollectorProgressTest.scala` → the archive's `collectors` port | **Whole**: enabled-owner admission, per-owner capacity and monotone sequences are checked in one write unit. `status` reads the reports Activity and hints use, under the archive's lock. `CollectorProgressContract` covers authority and report rules. |
@@ -870,6 +902,26 @@ Registry charges both complete scratch frames for each descriptor window, includ
 read: installation reconstructs the descriptor, then reads the same windows again to consume them. At a
 2,820,000-byte run bound, a blocked profile with a 4,096-byte ID refuses before reservation, not during install.
 
+**Retarget history (kind 17).** The earlier refusal of this kind no longer applies at the default entrance.
+Registry now installs the original positive IDs (including gaps), absolute microseconds and all seven counts
+using the existing retarget row. It checks the historical registration, not the current owner target, and
+neither runs retargeting nor inserts a product stage. Readback inventories the whole native kind and validates
+canonical keys and bodies even when the expected kind is empty. The next ordinary retarget uses the highest
+installed ID; an input ending at `Long.MaxValue` is refused before reservation.
+
+The native census admits at most 64 changes, with 32 KiB per encoded frame or control row and a 128 KiB
+weighted native total, lowered to the configured native answer allowance if smaller. A small page still reads
+the whole kind prefix. The snapshot queries throw past 65,536 physical rows, 32 MiB read or 96 MiB of query
+memory. The 65th individually small row refused `Limit` at kind 17 and its manifest range in 0.333 s with
+one-record pages; the target remained pristine. The other Registry bounds are unchanged.
+
+The owned PostgreSQL → ClickHouse pair at 64 events measured 54,336 weighted native row bytes in total,
+849 per largest row and a largest encoded control-line bound of 1,141 bytes. Copy (including admission and
+reservation), validation/install and readback took 29.682, 84.030 and 16.086 s respectively (2.16 / 0.76 /
+3.98 history rows/s including the other slice work). Scratch and product coexist until collection after Complete;
+sampled active parts peaked at 135,799 bytes across the fixture. A hardening review of the importers must
+precede any production transfer.
+
 **Store-placement Archive extension.** In addition to the authority-only control described above, the dark
 import resource installs the Archive family (18–25 and 27). It has a bounded frozen census
 and a separate product readback. A live source uses its first revision's producer and its assigned head epoch;
@@ -898,6 +950,19 @@ Ready sample. The Ready active parts held 160,311 bytes of control, scratch and 
 lost-INSERT/replay fixture reached 91,311 active bytes, including abandoned scratch. Neither observation bounds merge
 space or rehearses the complete manifest. The pair test in its registry-joined form (real owner target, then the
 ordinary append that consumes a raw-only record key) has not been run: it needs the Registry family beside this one.
+
+**Terminal upload extension (28–29).** This lifts the Archive upload veto above for Store placement only.
+The frozen and restored receipt proofs bound the complete attempt census to eight terminal headers; smaller
+pages do not reduce that work. The native row and semantic render ceiling is 4 KiB, with up to 256 accepted
+ordinals per header and 1,024 surviving markers per two-hex-digit UUID prefix. History keeps only surviving
+markers with their absolute ends. The pair test admits exactly eight headers and two surviving markers and
+refuses a ninth header with `Limit` before the target is reserved. In that run (the whole pair, with its
+other kinds, at a host one-minute load of 65 to 90) preflight and stage took 58 s, validate and promote 114 s and
+independent readback 53 s; the sampled peak of active bytes with scratch and products coexisting was 166,686.
+Only the exact committed attempt can bind a kind-27 receipt as upload
+replay. A cleaned terminal never installs a writer, files or stage names. Native readback checks both kinds
+and rejects unexplained intents and markers even when there are no headers. Forgetting a history removes
+only its surviving markers and own intent. A hardening review of the importers must precede any production transfer.
 
 **Accepted-work extension (kinds 34–39).** The default dark entrance also registers run continuations,
 checkpoints, references, attempts, kept partials and active-chain markers. It does not supply their Job or
@@ -1005,6 +1070,46 @@ reported control inventory scan was 2,804 rows / 750,705 bytes, and the named ph
 of 3,020 rows / 1,800,515 bytes. The separately bounded 14-row functional pair took 129.36 s at start load 52.87;
 one row beyond the cap refused with the target still pristine. These are fixture measurements, not an outage
 estimate. PostgreSQL remains the production store; a hardening review is owed before any production transfer.
+
+**Publication pieces and links (46–47).** The offline part installs each authored piece and its unique link
+once; a carried version points to the same named batch through its intervals. The link's transfer position is
+the piece ordinal, not the native message position. Admission checks both passage and piece identities and
+resolves the passage's spans at the piece author's lineage version, including spans carried from an earlier
+origin. It then binds the chunk's byte span to the message in its authoring revision. The current scope's
+existing metadata stays; only its runs come from the installed intervals and named batches. Verification hashes actual stored
+word multiplicities and reads the native Float32 bits as integers. Search is a smoke check, not an equality test.
+
+The part bounds the census at **six authored pieces total**, charging payload, vectors, locators and exact
+joint writes against a 4 MiB directory budget further restricted by the transfer and native answer bounds.
+Parent kinds are bounded at 128 records each; linked message and scope metadata values must be inline.
+Each physical query reads a bounded prefix or performs a separate bounded complement audit (65,536 read
+rows, 32 MiB read bytes, 64 MiB query memory). Smaller result pages do not raise these limits. Other parts'
+limits still apply. The piece's own windows are control-priced; this part prices the link's locator and name
+removals. The piece and link commit in the same acknowledging block after their product INSERTs. A lost reply
+leaves an unnamed stage, not a second result.
+
+Vectors are per piece, including expansions of PostgreSQL text vectors, without embedding again. The native
+serving path admits the coupled archive/legacy vector option with an ordinal rank. A different rank, divergent
+bits, an archive-only vector, or a vector of an explicitly retired pin refuses before reservation. A wrong width
+or missing passage binding also refuses; a valid retained width not declared for INSERT refuses `Deployment`.
+The frozen PostgreSQL reader excludes explicitly retired generations' children; ordinary retirement removes
+legacy search and the old archive vector together, not the pinned chunk. On ClickHouse the old pin likewise
+keeps its chunks but the vector stage name disappears at ordinary root retirement; no product reader can
+recover its bits then (owned reproduction `.local/pieces-inverse.2jDKiM/run.log`).
+
+The Store Archive part still refuses real published sources before reservation. The owned pair enters through
+explicit families with bounded test-only Source, Revision, Origin, Message, Generation and Interval parents;
+the default entrance is not yet a full publication transfer. No shared search evidence or serving activation is
+added. Scratch and products coexist until collection after Complete. A hardening review of the importers must
+precede any production transfer.
+
+The owned six-piece, six-link slice (75 records with its parents) completed in 280.79 s at start load
+69.03. Copy averaged 1.68 records/s and validation plus promotion 0.51 records/s. The sampled coexisting
+scratch and product peak was 184,581 bytes. It recovered a lost vector INSERT reply, rejected a substituted
+stored word of equal multiplicity and a flipped vector bit, verified a fresh readback, and served both pins
+after Complete. A seven-piece probe (1,911 wire bytes in one-record pages) refused `Limit` at the Piece range
+in 0.212 s, before reservation. These are fixture measurements, not an outage estimate. The proposed 32-piece
+run did not finish its payload promotion within the unchanged case bound under higher host load.
 
 **Work cohorts.** The same dark entrance admits rebuild and mass-retry request and member kinds (32–33).
 The owner-qualified request keeps the original replay binding and result independently of current progress.
@@ -1181,6 +1286,53 @@ ClickHouse refuses a field whose escaped Manifest pair row exceeds 131,072 bytes
 neither revision nor head: one `producer` of 6,850 U+0001 characters fit at 131,067 charged bytes, while 6,851
 refused at 131,086 bytes (8,192 ordinary bytes or double quotes fit); PostgreSQL and memory accept the same upload,
 and production's largest escaped field was not measured.
+
+Ordinary checkpoint reuse on ClickHouse folds 256-posting pages at a fixed head and repeats the selection before
+naming a reference. It prefers proved historical work of the selected lineage through that version (or of the
+selected flat) and the exact coordinates named by its root. Each selection admits at most 4,096 ranking rows in
+all: postings, root references for the stage, and intermediate version locators. A keyed page may read the
+remaining prefix and full granules; this is a logical work limit, not a physical read or latency guarantee. In
+an owned-server fixture, 259 postings, with the winning reference beyond page one, took 285 ms (load 78.66).
+A prefix of 4,099 postings refused `read-budget` in 434 ms (load 71.47), without naming any reference. The
+engine's unit, statement and answer limits still apply. ClickHouse remains unselectable, and a hardening review
+of the importers is required before any production transfer.
+
+The dark native publication reader binds a reusable plan to the source pointer and, before switch, the
+claim and whole staged row. It reads named batches for exact logical slots, preserving raw per-piece Float32
+words (including signed zero) and distinguishing missing vectors. Tag pages continue in Unicode scalar order
+through removed keys. Flat batch membership can be proved, but the batch alone establishes neither historical
+ranking ordinals nor generated tags; unsupported tag evidence refuses `projection`. No Piece/PieceLink importer
+parity, completion switch or serving activation is implied. A hardening review of the importers is required
+before any production transfer; production stays on PostgreSQL.
+
+Each projection statement guards 65,536 physically read rows, 32 MiB scanned and 64 MiB query memory, including
+versions under the prefixes and the granules touched. A reply is priced before decoding, capped at 16 MiB and
+8,192 rows including lookahead; `facts` shares a 64-statement and 32 MiB projected-byte budget across its pages.
+A real owned-server fixture read 256 pieces (67,474 encoded bytes) in 225 ms; adding 70,000 tag counters to
+its prefix made a one-tag page refuse whole with `read-budget` in 88 ms (suite start load 64.08). Reducing the
+answer size does not shrink the scanned prefix. These are fixture measurements, not production sizing.
+
+The dark completion entry (`ClickHousePiecesSwitch`, nothing selects it; ordinary `publishProblems` is unchanged) takes a
+materialized terminal pieces preparation and runs the same `PublishSwitch` unit; inside accepted Complete, before any
+legacy write, it borrows the unit's own journal and pieces index and calls `PiecesSwitch.install`. The legacy pointer,
+the job Complete, the staged generation's removal, the index's install or withdrawal and the journal receipt are one
+block. Pointer, piece count and the staged basis (the prior generation with the hash of the staged generation's row,
+after the job and run are bound by key) come from the tuple the switch just read, never from the attempt; a rewritten
+staged row or a moved incarnation makes an older preparation `ConflictWithWriter`. An unknown outcome is resolved by one
+fresh readback (journal, job bound to the claim's fence and run, source pointer, index life and head) and never by a
+second write: the committed tuple is success, the unchanged Running tuple `ConflictWithWriter`, anything else stays
+unknown. That conflict is sound only where the `control` table's `not_stale` bound equals the engine's unit duration,
+as in production: an engine of shorter units beside a longer table bound can still land a block after its caller was
+told, which the suite avoids by giving the case's first engine the short duration. First measurement of a root of one
+piece: one block of **24 versions including the header** (a legacy switch of 18 row versions plus the index's two stage
+rows and the journal's three), 15,828 request-body bytes, 524 to 702 ms (loads 75.50 and 155.97, one run each); a
+lost acknowledgement resolved by readback 1,653 to 2,358 ms after the block landed, with a 2 s unit deadline (loads
+119.83 and 73.69); at a scaled unit bound of 23 versions the same switch refused `UnitTooLarge` whole, with no journal,
+index, pointer or job change, where the legacy switch alone fit. By the counts of that block (18 legacy
+versions, two of them for each distinct tag, and 5 of the index and the journal), the production bound of 1,048,448
+versions would admit about 524,000 distinct tags in one combined switch; that is arithmetic, not a measurement, and
+other bounds may refuse earlier. No capacity-raising index, layout or protocol is added. Importers need a
+hardening review before any production transfer.
 
 - `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (56: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
@@ -2039,6 +2191,46 @@ The claim summary served a directory of 6,142 rows / 4,003,329 bytes, and then o
 examined rows / 7,802,900 bytes in 117 ms at that load. The native threshold case independently crosses
 the data-byte limit by one byte and verifies that the page selection never runs on refusal.
 
+**Exact JobQ live-source preflight.** Claims census the unfinished index for their eligible owner/profile
+pairs; claim-order Activity and start/reseed census the whole unfinished index. They price a distinct raw
+owner/source census before any queue count, seek, selection or repair. Both the census and exact `SrcBy`
+probes read the same snapshot, including the writer's overlay. Counts, ranks and claim rules use only the
+resulting live keys and their head revisions; a claim writer prepares them again at its own head. Purged
+keys may cost a probe but cannot count, block, win or be repaired. The guard does not follow erasure progress.
+
+The census accepts at most 10,000 distinct raw keys; wider identities can hit its answer or request envelope
+sooner. A statement may examine up to 65,536 rows and 32 MiB with a 64 MiB memory guard; these are physical
+read guards, not counts of live sources. The guard bounds each census/probe answer to 4 MiB (or the
+engine's smaller answer limit) and accepts at most 640 KiB of URL-encoded live proofs. After the census
+there is one probe per group of up to 128 full keys (at most 79), or a refusal if a group does not fit
+its request or answer budget. Each successful native read has its own engine floor check.
+Exceeding the preflight envelope refuses `read-budget` whole. An engine error or expired snapshot does not
+answer an empty queue. Physical granules and retained versions still cost reads even for one exact key.
+
+On an owned server, the 10,000-key single-owner claim took the last due job: census plus 79 probes on
+both reader and writer, 5.950 s and 4.390 s to selection against the 60 s unit bound. The preflights
+examined 2,588,197 rows / 257,090,691 bytes in total, at most 32,662 rows and 10,723,436 bytes per
+statement. The complete call took 11.231 s (one-minute load 84.73 to 79.38; run launched at 65.33).
+At 10,001 keys, one census examined 24,578 rows / 7,294,470 bytes and returned one refusal marker;
+the call refused `read-budget` in 151 ms at load 79.38, before a probe, selection, repair or write.
+
+With one unfinished job, adding 12,000 and then 24,000 completed heads for an unrelated owner left
+both complete Activity answers unchanged. Each read still made one exact `SrcBy` probe for the same key;
+no queue projection needed an archive-wide `SrcBy` table. Observed rows / bytes examined:
+
+| Added live heads | Summary census + probe | Page census + probe | Summary projection | Page projection |
+|---|---|---|---|---|
+| 0 | 68 / 12,318 | 30 / 11,508 | 134 / 20,372 | 346 / 58,034 |
+| 12,000 | 27,192 / 4,280,803 | 16,386 / 5,851,389 | 29,461 / 11,641,973 | 86,805 / 25,960,663 |
+| 24,000 | 32,770 / 7,583,031 | 16,386 / 6,635,959 | 42,469 / 11,664,533 | 148,965 / 24,637,038 |
+
+The sampled read latencies were 384–488 ms for the summary and 481–591 ms for the page (load
+119.44–135.20 at the samples' ends). These are not timing guarantees or an archive-size bound: sparse
+index granules and other projections, such as the page's revision lookup, still cost reads.
+
+Neither this change nor the measurements make ClickHouse selectable. PostgreSQL stays in production; a
+hardening review of the importers is required before any production transfer.
+
 *Historical figures from before H10a.1 follow.*
 
 **An Activity page by the jobs of its owner** (`ActivityMeasurement`, run by hand on the suites' owned server: an
@@ -2709,7 +2901,7 @@ so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that
 took 27 minutes in the same hours (1,603 s at 21 to 102). With the three suites of the search index (slice A4b-1:
 49 suites and 496 cases then, 498 since the first review) the lane took 31 minutes on a busy host (1,863 s at a load of 32 to 137: the five groups side
 by side 813 s, then that suite alone 1,048 s). Every run of the fixture lasts as long
-as the lane, so the bound on a command that the lane gives the fixture (two hours; the fixture's own default is one) bounds the lane. Every server
+as the lane, so the bound on a command that the lane gives the fixture (lane_seconds in the lane's script; the fixture's own default is an hour) bounds the lane. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
 script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. A signal that the script inherited as ignored ends
 nothing: a shell without job control starts a background command with SIGINT and SIGQUIT ignored, and a caller that
@@ -3119,6 +3311,29 @@ Measured once on an owned store: 10,000 intervals of one group fit at 7,147,807 
 bytes. A pointed retired pin refuses the frozen preflight as `ManifestMismatch` at kind 41: finish the
 replacement before freezing. A hardening review of the importers is required before any production transfer.
 
+**Dark importer extension.** The default Store entrance now registers kinds 41 and 42 as one Publication
+part. It installs generations, live lineage versions and exact interval endpoints (including exclusive
+version ends and adjacent equal-origin boundaries), without consuming other families' frames. The source
+pointer, scope and metadata tags name the generation's own revision, not the source's later head. Tags
+supplies counted tags and Pieces must supply named runs. Verification re-reads native generations, versions,
+interval groups and cut windows at the checked target head, including reverse coverage on empty streams.
+
+Historical flat pins retain their optional format and run without inventing a lineage. A pin without a
+stored format answers `unavailable` on both stores. The joined entrance still refuses a live flat pointer,
+a flat stage/open resume, and blocked cuts (Tags' frozen census). Blocked-cut readback is checked in isolation;
+job and piece-bearing transfers require those import parts, not the test-only job parent.
+A hardening review of the importers must precede any production transfer.
+
+The offline core admits at most 32 generation-plus-interval records; an over-cap small-page stream requires
+`Limit` at kind 42 before reservation. The owned 32-row isolated run installed and read back a 1,051,309-byte
+cut in two windows (1.02 s install, 10.62 s readback, 79,250 active bytes). Other guards bound the dependency census
+(256 records, 6 MiB charged), the native directory (128 locators), a flat pin's pieces (64), and the work of a
+native scan (32,768 physical rows / 8 MiB); these are guards, not independent measured capacities.
+The owned five-core-row PostgreSQL pair recorded 0.063 / 0.121 / 0.182 / 0.151 core rows/s across copy,
+validation, promotion and independent readback (including the other parts' work), with a sampled peak of
+131,396 coexisting scratch and product bytes. Both coexist until collection after Complete. No production
+sizing is inferred from this run.
+
 ## Storage on MongoDB
 
 `chronicle.storage.mongodb` (main sources of the server) is Chronicle's storage in one database of a MongoDB replica
@@ -3199,6 +3414,21 @@ val storage = new MongoStorage(store, config, catalog, Limits.production, UnitSe
 storage.maintenance; storage.collectors; storage.activity(order, clock); storage.hints(order, clock)
 storage.uploads(config, UploadPolicy.production); storage.raws(windowBytes)
 ```
+
+### MongoDB Manifest collection (not selected for serving)
+
+The dark MongoDB collector paces both Manifest queues of the shared index in the adapter's queue order, up to
+256 steps a namespace a pass, on the owning runtime's writer queue. It reports the backlog and the ages of the
+oldest work and of the oldest purge from one majority snapshot; there is no erasure deadline. Serving
+constructs exactly one collection lane per MongoDB store in one process: the lane holds a permit of its own
+through the recovery of an unknown outcome, and a second lane object over the same store, like a second
+writing process, is unsupported during collection and can report one commit twice. Upkeep composes
+`MongoSearchUnits.piecesCollection.run(logger, clock)` with the sweep; scheduling and the refusal of the
+standalone command while a service holds the store belong to the serving unit.
+
+Measured once: reclaiming an origin of 1,024 Float32 pieces charged 1,027 documents and 1,027 index entries and
+took 26.17 ms through commit; a budget of 1,026 documents returned `UnitTooLarge` with the task and the
+checkpoint unchanged. The runtime's limits are 25,000 documents, 100,000 index entries and 45 seconds a unit.
 
 **What every concern stands on** (unit S0 of the storage's build; the units after it built one concern each, and each
 has a part of its own below):
@@ -4807,7 +5037,8 @@ namespace at these shapes. The 256-step budget gives about 369,000 steps/day per
 or about 351,000 at 63 seconds between pass starts. That leaves margin for the measured workload. Actual
 throughput depends on the work mix, the duration of all maintenance steps and consecutive successful passes.
 
-In a hand-written server configuration, `search.index` selects `legacy` (the default) or `shared` at process start.
+In a hand-written PostgreSQL or memory server configuration, `search.index` selects `legacy` (the default) or
+`shared` at process start for session search and both Archive presentations (Table and Cards).
 `search.indexDeadlineMs` is an integer from 1 to 9,223,372,036,854 milliseconds (the largest whole millisecond
 value representable by the reader’s duration type), with no default. It is required for `shared`. `search.indexScan`
 is `exact` (the default) or `approximate`. `legacy` validates both settings but uses neither, so switching back
@@ -4816,7 +5047,7 @@ The shared reader uses the same `chronicle-pieces` namespace and deployment prof
 initializes and checks on PostgreSQL and prepares in the same archive on memory; an exact reader can serve a fresh
 empty index. On PostgreSQL an incompatible namespace marker or profile prevents startup before listening. A successful
 shared start logs `search index=shared indexDeadlineMs=<value>`, appending `indexScan=approximate` only when
-selected. Its lexical rule matches Unicode words rather than substrings, applies English stemming and stop words,
+selected. The shared session search matches Unicode words rather than substrings, applies English stemming and stop words,
 and understands quoted phrases, `or`, and leading minus.
 The shared search index serves production-size corpora on PostgreSQL only; see [Corpus limits by store](../shared/retrieval-core/README.md#corpus-limits-by-store).
 
@@ -4832,11 +5063,15 @@ piece, and a window still short after the wider pass is refused, never returned 
 
 This selects `search_sessions`, `related_sessions`, `list_facets` and `search_tags` in MCP (including the MCP test
 model's tools), and `Search`, `ScopedSearch`, `Related`, `Facets` and `ScopedFacets` on the versioned socket. The
-MCP catalog follows the selected reader. The dashboard's Archive uses its own `ArchiveIndex` and does not follow
-`search.index`; neither does Find within a session. One-shot commands do not build a session search reader.
+MCP catalog follows the selected reader. Archive `Archive` (Table) and `ArchiveSearch` (Cards, also used by CLI `archive`) follow the same boot choice.
+Legacy Archive Lexical matches case-insensitive literal substrings in source and metadata.
+Shared Archive Lexical matches stemmed words in published piece text, summaries, tags and head metadata, not substrings within words; stop-only and punctuation-only operands match nothing.
+Unpublished titles can match, but unpublished, ahead-of-publication and context-only message text does not; Find remains literal.
+One-shot commands do not build a session search reader.
 
-The joined Archive reader (not selected by `search.index`) binds every returned evidence address before
-choosing pieces. PostgreSQL takes the tie from `ch_search_chunks.ordinal`, distinguishing an unknown ordinal
+The shared Archive reader binds every returned evidence address before choosing pieces.
+The request path chooses by the bound reader's type; a reader that does not present the shared door's type, including a forwarding wrapper, uses the legacy request path and its preflight.
+ PostgreSQL takes the tie from `ch_search_chunks.ordinal`, distinguishing an unknown ordinal
 from a missing or misattributed posting. Binding makes one pass over the serving lineage's piece-range
 metadata, keeping only version-valid ranges that contain a requested slot. That pass scales with the range
 rows for the lineage, not the number of pieces they cover; only the named chunk and posting keys are probed.
@@ -4847,17 +5082,16 @@ the tested row comparison to a generation-only scan, discarding 23,999 chunks on
 scalar form used both keys of `ch_chunks_order`; the posting probes used `ch_search_chunks_pkey`. These are
 fixture observations, not production ceilings; the 80,096-piece plans were deferred under the host hold.
 
-**What the shared index does not do yet in this release** (the owner's decisions of 11 December 2026). With
-`search.index: shared`:
+**Production activation is separate from making the reader selectable.** Before switching, measure representative
+PostgreSQL recall, latency and completion against legacy (including selective exact ranking and rescue after a short
+approximate window), the Archive's cost at production corpus size, and the installation write hold for the largest
+production publication. Fixture verification does not establish those bounds.
 
-- **Semantic and Hybrid opt-in requires real-data checks.** An exact scan does not finish at production corpus
-  size. Fixture results for the entries index do not establish production readiness; check recall, latency and
-  completion on representative real queries and scopes before selecting approximate shared search. Lexical search
-  is not affected.
-- **Sessions published under an earlier embedding space are not in the shared index.** `search-fill` holds them
-  and counts them under the hold for the embedding space. Neither door's search reaches them; the difference is
-  that the legacy door's facet counts and tag lists count every published session, and the shared door's do not
-  count these. Their fill is due with the Archive door.
+The shipped `search-fill` still holds and counts earlier-space publications it cannot install. The separate held
+walk is not invoked by that command. Where a proved earlier-space installation exists, shared Lexical can read
+its words, and shared Hybrid can match those words; its earlier vectors are not used in semantic ranking.
+Per Q620, aggregates of restored publications rely on live index admission and the atomic publication of installation
+and receipt; the verifier reports a lost receipt.
 
 Bounded PostgreSQL worker lanes claim `FOR UPDATE SKIP LOCKED`, increment a fencing token, renew300s leases every30s and perform bounded requests. Under the default claim order (`indexing.claimOrder` `source-id`: owners by id, then sources by id) a claim that finds a job and cannot take it, because another lane claimed it first or another transaction holds its row, passes it and asks the same owner for its next job; it tries at most eight jobs of one owner (`ClaimOrder.maxProbes`) before it goes on to the next owner. Short of that bound a lane neither idles nor serves a later owner while an earlier owner has work that this lane's claim may take and that stays free for the whole claim. Five automatic job claims maximum for infrastructure recovery; expired last-attempt leases become visible Failed. Annotation validation has its own durable, per-window limit of five rejected responses, rather than spending one job claim for each rejection at a different window. Raw/status reads do not depend on the index. New archive heads fence unfinished older jobs with `superseded-revision`, except a job Running with a valid lease, which finishes and publishes its own revision; the head job of that source and profile waits for it, and the next claim supersedes an older job whose lease ended. A job of an older revision is never queued again (a retryable failure or large-job deferral ends it superseded), and a publication never replaces a newer revision's published generation. A server start supersedes every unfinished older job, as their leases belong to the previous process. Failed retry preserves its run UUID, accepted work and historical error/stage, advances the annotation retry epoch, and retains prior reservation rows for audit; deliberate Complete recompute and confirmed force-all owner rebuild rotate runs. Every checkpoint read/write and final publication rechecks live owner, target/profile/epoch, immutable source binding, job/run/fence and lease. Accepted annotation decisions and exact-source vector batches survive reclaim/restart; response-before-commit crashes can still repeat an uncommitted provider call. Publication, search replacement and one-shot retirement are atomic and roll back together on lease loss. Ordinary future publications preserve current-policy history; explicit accepted rebuilds may retire obsolete derived pins, never raw revisions/receipts/job IDs.
 
@@ -5461,11 +5695,15 @@ Versioned generation tags must equal the own-origin inverse; discrepant historic
 `ManifestMismatch` before reservation. A replaced pin remains a pin. An already-retired pin (including
 flat identity-only history) needs no `Leftover.Rebuilt` or live scope and has no retained payload to copy.
 
-A live flat pin temporarily refuses `UnrepresentableStaging` before reservation. Enable it only once
-ordinary rebuild selection includes flat pins and an imported flat pin is proved to retire through that
-path. A queued flat stage (40) also refuses: the MongoDB stage infers horizon presence and lineage-tag
-mode rather than retaining their independent wire values. Nonempty tag deltas (50) are refused while
-flat stages are unsupported. Refusals identify the kind and manifest range; keep the frozen source.
+A non-retired flat generation is imported only when its source points to it. Its scope uses its own
+revision and exact generated tag set (including an authoritative empty set), not the latest revision or
+its remaining pieces. It has no lineage. The ordinary rebuild can replace it and retire the original pin.
+A flat pin does not import a shared-pieces installation or omission receipt. An unpointed live flat,
+a queued flat stage (40) or nonempty tag deltas (50) still refuse `UnrepresentableStaging` before
+reservation. Refusals identify the kind and manifest range; keep the frozen source.
+The one-piece Store rehearsal wrote 1,285 BSON bytes in the generation and scope; its journaled
+promotion charged 6 documents, 11 index entries, and 7,138 BSON bytes. This is a sample, not a
+maximum flat archive size.
 
 Import keeps the existing native limits. The publication view measured 10,000 intervals in one lane
 at 1,229,955 BSON bytes and 1,480,750 charged directory bytes, and refused 10,001. It measured 100,000

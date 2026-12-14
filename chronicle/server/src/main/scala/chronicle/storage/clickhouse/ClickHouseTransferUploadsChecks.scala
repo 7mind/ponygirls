@@ -88,6 +88,23 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     need(previous == ends(parent.end), group.lastOption.fold(first)(key), Refusal.InvalidDensity)
   }
 
+  /** Cleaned imported history preserves the observed marker set, not a reconstruction of past density. */
+  def survivingMarkers(parent: Record.TerminalUpload, group: Vector[Record.UploadPart]): Unit = {
+    val first = Key(Kind.UploadPart, Vector(Part.Id(parent.upload), Part.Num(0)))
+    need(parent.parts <= MaxMarkers && group.size <= MaxMarkers, first, Refusal.Limit)
+    var previous = ends(parent.base)
+    var ordinal = -1
+    group.foreach { p =>
+      val at = key(p)
+      val current = ends(p)
+      need(p.upload == parent.upload && p.position > ordinal && p.position < parent.parts && previous.precedes(current) &&
+        current.precedes(ends(parent.end)) && digest(p.sha256) && (p.position != parent.parts - 1 || current == ends(parent.end)),
+        at, Refusal.InvalidDensity)
+      ordinal = p.position
+      previous = current
+    }
+  }
+
   /** During the frozen census group by (owner, source key, request), ordered by attempt, using identities alone.
     * Gaps are allowed; duplicates, mixed declarations and anything after a committing attempt are not. */
   final case class IntentProof(owner: String, sourceKey: String, request: UUID, serial: Int, upload: UUID, digest: String, committed: Boolean)
@@ -100,9 +117,9 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     need(!previous.committed && previous.digest == current.digest, at)
   }
 
-  /** The dense history is an indivisible forget block. Preflight charges it separately from promotion. */
+  /** The observed history is an indivisible forget block. Preflight charges it separately from promotion. */
   def forgetCost(parent: Record.TerminalUpload, group: Vector[Record.UploadPart], limits: UnitLimits): (Long, Long) = {
-    markers(parent, group)
+    survivingMarkers(parent, group)
     import ChronicleKinds.{Part as Marker, Upload, Intent}
     val bytes = Measure.HeaderBytes + Measure.deletion(Upload.name, Upload.key(parent.upload)) +
       Measure.deletion(Intent.name, Intent.key(parent.owner, parent.sourceKey, parent.request, parent.attempt)) +
@@ -116,8 +133,7 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     val largest = rows.iterator.map(RawFiles.maxControlLine).maxOption.getOrElse(0L)
     val bytes = rows.iterator.map(Measure.of).sum
     need(rows.size + 1 <= limits.rows && Measure.HeaderBytes + bytes <= limits.bytes && largest <= limits.rowJson, key(record), Refusal.Limit)
-    // No import family promotes these records yet: the unit that adds one declares what its promotion
-    // consumes beside the focus; control refuses an under-declared promotion before any product INSERT.
+    // Upload promotion never co-consumes another focus.
     ClickHouseTransferKindSeam.Cost(rows.size.toLong, bytes, largest, 0L, 0L, Vector.empty, 0, Set.empty, additionalConsumed = 0)
   }
 

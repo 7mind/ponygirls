@@ -45,7 +45,8 @@ object SearchDoor extends Axis {
   private val invalidScan = s"""search.indexScan must be "${Scan.Exact.word}" or "${Scan.Approximate.word}""""
   private val memoryExact = "search.indexScan approximate is unsupported: the in-memory index ranks exactly"
   private val postgresOnly = "search.indexScan approximate requires storage: postgresql"
-  val namedFailures: Set[String] = Set(invalidSection,invalidIndex,invalidDeadline,missingDeadline,invalidScan,memoryExact,postgresOnly)
+  private val nativeShared = s"search.index must be $sharedWord on the selected storage"
+  val namedFailures: Set[String] = Set(invalidSection,invalidIndex,invalidDeadline,missingDeadline,invalidScan,memoryExact,postgresOnly,nativeShared)
 
   def read(cursor: HCursor,storage: Store.AxisChoiceDef): Decoder.Result[Settings] = {
     val section=cursor.downField("search")
@@ -60,6 +61,7 @@ object SearchDoor extends Axis {
         .filter(ms => ms>0 && ms<=maxDeadlineMs).map(Some(_)).toRight(DecodingFailure(invalidDeadline,deadline.history)))
       policy <- scan.focus.fold[Decoder.Result[Scan]](Right(Scan.Exact))(_.asString.flatMap(word => Scan.values.find(_.word==word))
         .toRight(DecodingFailure(invalidScan,scan.history)))
+      _ <- Either.cond(choice==Shared || (storage!=Store.Mongo && storage!=Store.ClickHouse),(),DecodingFailure(nativeShared,index.history))
       settings <- if(choice==Legacy) Right(LegacyIndex) else milliseconds.map(ms => SharedIndex(ms.millis,policy))
         .toRight(DecodingFailure(missingDeadline,deadline.history))
       _ <- Either.cond(choice==Legacy || policy==Scan.Exact || storage==Store.Postgres,(),

@@ -206,21 +206,24 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     cut
   }
   private def readPointer(view: ReadView, a: Address, source: StoredSource, limits: Limits): Option[UUID] =
-    source.published.map {
-      case PublishedGeneration.Flat(_, _) => refuse(a.key, Refusal.SourceLayout)
-      case PublishedGeneration.Lineage(id, contentRevision, lineage, version) =>
-        val held = GenRow.value(required(view, a.key, Gen, GenRow.key(a.session, id)))
-        check(a.key, held.source == a.session && held.id == id && held.revision == contentRevision && held.lineage == lineage &&
-          held.version.contains(version) && version >= 0 && held.published && !held.retired &&
-          contentRevision > 0 && contentRevision <= source.head, Refusal.MissingLink)
-        val retired = point(view, a.key, PinRetirement, PinRetirement.key(a.session, id)).exists { row =>
-          val marker = PinRetirementRow.value(row)
-          check(a.key, marker.prior == id && marker.source == a.session)
-          point(view, a.key, Gen, GenRow.key(a.session, marker.witness.root)).map(GenRow.value).exists(_.activates(marker.witness))
-        }
-        check(a.key, !retired, Refusal.MissingLink)
-        if (contentRevision != source.head && contentRevision != 1) { revision(view, a, contentRevision, limits); () }
-        id
+    source.published.map { pointer =>
+      val id = pointer.generation
+      val genKey = ClickHouseTransferPublicationCoreValues.generationKey(a.session, id)
+      val raw = ClickHouseTransferPublicationCoreInventory.point(view, Gen, GenRow.key(a.session, id), genKey,
+        ClickHouseTransferPublicationCoreImport.limits.scan, ClickHouseTransferRegistryBlocks.BodyBytes)
+        .getOrElse(refuse(a.key, Refusal.MissingLink))
+      ClickHouseTransferPublicationCoreValues.checkSyntax(raw.body, genKey)
+      val held = GenRow.value(raw)
+      check(a.key, held.source == a.session && held.id == id && held.published && !held.retired &&
+        (held.flat || held.version.exists(_ >= 0)) && held.pointer == pointer && held.revision > 0 && held.revision <= source.head, Refusal.MissingLink)
+      val retired = point(view, a.key, PinRetirement, PinRetirement.key(a.session, id)).exists { row =>
+        val marker = PinRetirementRow.value(row)
+        check(a.key, marker.prior == id && marker.source == a.session)
+        point(view, a.key, Gen, GenRow.key(a.session, marker.witness.root)).map(GenRow.value).exists(_.activates(marker.witness))
+      }
+      check(a.key, !retired, Refusal.MissingLink)
+      if (held.revision != source.head && held.revision != 1) { revision(view, a, held.revision, limits); () }
+      id
     }
 
   private def readMetadata(view: ReadView, a: Address, description: HeadDescription,

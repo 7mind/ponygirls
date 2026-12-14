@@ -3,22 +3,20 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{Fixtures as Product, *}
+import chronicle.*
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.TransferPairSupport as Pair
 import io.circe.Json
 import java.nio.file.{Files, Path}
 import java.util.UUID
-import ponygirls.clickhouse.Engines
+import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical}
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
   override val munitTimeout = ClickHouseAdapter.LegBound
-  import ClickHouseTransferWorkAcceptedParents as Parents
-  private val kinds = (Pair.Authority.toSet ++ Set(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget,
-    Logical.Job, Logical.ValueBlock) ++ Parents.ArchiveKinds ++ ClickHouseTransferWorkAcceptedRows.kinds).toVector.sortBy(_.id)
+  import JoinedTransferPairMeter.{activeBytes, load}
   private def directory: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-accepted-pair"))) { p =>
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
   }
@@ -33,9 +31,10 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
         val all = captured.valuesIterator.flatten.toVector
         val keys = all.map(key).toSet
         demand(keys.size == all.size, Refusal.Duplicate)
+        // This slice has no publication: archive files and receipts are kept, and all strong links are exact.
         all.foreach(r => links(r).foreach {
-          case Link.Exact(k) => demand(keys(k), Refusal.MissingLink, Some(r.kind))
-          case _ => throw TransferFailure(Refusal.MissingLink, Some(r.kind))
+          case Link.Exact(k) if keys(k) => ()
+          case _ => throw TransferFailure(Refusal.MissingLink, Some(r.kind), Some(rangeOf(key(r))))
         })
         val blocks = captured(Logical.ValueBlock).collect { case b: Record.ValueBlock => b }.groupBy(b => b.parent -> b.field)
         val expected = all.flatMap(obligations(witness.snapshot, _))
@@ -50,7 +49,7 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
       }
       def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = read.fileWindow(file, offset, length)
       def page(k: Logical, after: Option[Cursor]): IO[Page] =
-        if (kinds.contains(k)) read.page(k, after, bounds) else IO.pure(Page(Vector.empty, None))
+        if (captured.contains(k)) read.page(k, after, bounds) else IO.pure(Page(Vector.empty, None))
     })
   }
   private def drain(read: PostgresTransferPreparation, kind: Logical, bounds: Bounds): IO[Vector[Record]] = {
@@ -66,10 +65,13 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
   }
 
   test("real frozen PostgreSQL accepted evidence and windows survive native promotion, Verified and serving") {
+    println(s"accepted work pair start load=$load")
     Pair.postgres { config => Pair.started(config) { db =>
       val owner = config.users.head.id
       val pg = new PostgresArchive(db, config, RevisionLayoutPolicy.Epochs)
-      val receipt = pg.ingest(owner, Parents.empty(Product.snapshot()))
+      val raw = UploadFixtures.header(3) ++ UploadFixtures.pi("m", "s", "user", "accepted work source", 1)
+      val request = UploadFixtures.request(UploadFixtures.source(), 0, raw)
+      val receipt = pg.ingest(owner, request)
       val claim = pg.claim(pg.knownProfiles, ClaimScope.Owner(owner), 300).get
       assertEquals(claim.jobId, receipt.jobId)
       val input = Json.obj("transcript" -> Json.fromString("unchanged window input"))
@@ -91,19 +93,21 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
       val unkept = IndexCheckpoints.annotation(claim, 2, input)
       // A boundary stop can be rejected without a kept answer when the continuation budget is exhausted.
       pg.rejectAnnotation(claim, unkept, reserved(pg.reserveAnnotation(claim, unkept)), AnnotationAttempts.continuedReason)
+      val expectedPartial = pg.loadPartial(claim, key1)
       assert(pg.defer(claim, 3))
-      // Queue precision belongs to the Job unit. This narrow parent uses the base codec's millisecond form.
-      db.transaction(c => Sql.exec(c, "UPDATE ch_jobs SET waiting_since=date_trunc('milliseconds',waiting_since) WHERE id=?", claim.jobId))
       val inputs = Pair.inputs(config, db)
       val binding = inputs.binding
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
-        def opened = {
-          val work = new Parents.Work(cfg, Pair.Wide)
-          new ClickHouseTransfer(f.engine(), new ponygirls.clickhouse.RuntimeInventory(f.db.direct, f.db.name, Engines.Units), cfg,
-            inputs.declaration, Placement.Store, binding.accountKeyIdentity, binding.adoption, binding.policy, Pair.Wide,
-            Vector(new ClickHouseTransferRegistryImport(inputs.declaration, cfg, Pair.Wide), new Parents.Archive, work))
-        }
+        val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
+        val parts = Vector(new ClickHouseTransferRegistryImport(inputs.declaration, cfg, Pair.Wide),
+          new ClickHouseTransferArchiveImport(physical, cfg, Pair.Wide), new ClickHouseTransferUploadsImport(cfg, Pair.Wide),
+          new ClickHouseTransferWorkQueueImport(inputs.declaration, cfg, Pair.Wide), new ClickHouseTransferWorkAccepted(cfg, Pair.Wide))
+        val kinds = (Pair.Authority ++ parts.flatMap(_.kinds) :+ Logical.ValueBlock).distinct.sortBy(_.id)
+        val extensions = ClickHouseTransferParts.compose(parts)
+        val meter = new JoinedTransferPairMeter("accepted work")
+        def opened = new ClickHouseTransfer(f.over(meter.wrap), physical, cfg, inputs.declaration, binding.placement,
+          binding.accountKeyIdentity, binding.adoption, binding.policy, Pair.Wide, extensions)
         val fence = new PostgresTransferFence(db, binding)
         val resource = for {
           path <- directory
@@ -116,6 +120,11 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
           small <- kinds.traverse(k => drain(read, k, Pair.Single).map(k -> _)).map(_.toMap)
           source = slice(read, small)
           _ <- IO {
+            assert(small(Logical.FileBlock).exists { case b: Record.FileBlock => b.bytes == utf8(raw.raw); case _ => false })
+            assert(small(Logical.IngestReceipt).exists { case r: Record.IngestReceipt => r.request == request.requestId; case _ => false })
+            val annotation = CheckpointId(Run(claim.jobId, claim.runId), Stage.Annotation, 0, 0)
+            assertEquals(small(Logical.Checkpoint).collectFirst { case c: Record.Checkpoint if c.id == annotation => c.payload },
+              Some(Value.Opaque(utf8(accepted.noSpaces))))
             assert(small(Logical.Checkpoint).nonEmpty && small(Logical.Partial).nonEmpty && small(Logical.ValueBlock).nonEmpty)
             assert(small(Logical.Attempt).exists { case a: Record.Attempt => a.acceptedContinuations.contains(1); case _ => false })
             assert(small(Logical.Attempt).exists { case a: Record.Attempt => a.window.window == 2 &&
@@ -124,7 +133,11 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
           }
           manifest <- source.exporting(Pair.Wide)(ExportView.scan(_, Pair.Wide))
           transfer = Pair.Slice(source, manifest, Reservation(read.frozen, manifest.root), small)
+          _ <- IO(meter.begin())
           staged <- Pair.copy(opened, transfer, Pair.Wide)
+          _ <- IO(meter.finish(s"copy and admission through sequence ${staged.sequence.value}"))
+          scratch <- IO(activeBytes(f))
+          _ <- IO(meter.begin())
           middle <- IO.blocking {
             val t = opened
             var at = staged
@@ -141,9 +154,18 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
             assert(sawInstall)
             at
           }
+          _ <- IO(meter.finish(s"restored validation and first checkpoint through sequence ${middle.sequence.value}"))
+          _ <- IO(meter.begin())
           target = opened
+          _ <- target.journal(transfer.reservation).map(assertEquals(_, middle))
           _ <- Pair.fill(target, transfer.reservation, Pair.Wide, middle)
+          _ <- IO(meter.finish("promotion after reopen"))
+          _ <- IO(meter.begin())
           verified <- Pair.verify(opened, transfer, Pair.Single)
+          _ <- IO {
+            meter.finish("native readback and Verified")
+            println(s"accepted work pair sampled active bytes ${activeBytes(f).max(scratch)}")
+          }
           _ <- opened.complete(verified, Retirement(verified.reservation, verified, UUID.randomUUID()), None)
           _ <- IO.blocking {
             val serving = f.storage(f.engine(), config)
@@ -152,8 +174,10 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
             assertEquals(serving.windowWork(worker, IndexCheckpoints.annotation(worker, 0, input)), Some(WindowWork.Accepted(accepted)))
             val embedded = IndexCheckpoints.key(worker, IndexingStage.Embedding, 0, 0, "embedding payload", input)
             assertEquals(serving.checkpoint(worker, embedded), Some(embedding))
-            serving.loadPartial(worker, IndexCheckpoints.annotation(worker, 1, input)) match {
-              case PartialLoad.Found(p, _, None) => assertEquals(p.keptHash, Some(part.keptHash))
+            (serving.loadPartial(worker, IndexCheckpoints.annotation(worker, 1, input)), expectedPartial) match {
+              case (PartialLoad.Found(p, ledger, None), PartialLoad.Found(_, expectedLedger, None)) =>
+                assertEquals(p.keptHash, Some(part.keptHash))
+                assertEquals(ledger, expectedLedger)
               case _ => fail("the worker lost the kept parts or found a reactivated chain")
             }
           }

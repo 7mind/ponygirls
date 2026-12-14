@@ -1086,3 +1086,77 @@ nix develop .#chronicle --command python3 nix/tests/with-owned-mongodb.py \
   --child-timeout-seconds=14400 bash scripts/backend-sbt.sh \
   'retrievalMongodb/Test/runMain ponygirls.retrieval.mongodb.MongoRankRestrictionMeasurement'
 ```
+
+### Physical Manifest evidence for a verifier
+
+`MongoManifestReverse.reader` takes an explicitly bound Manifest `MongoRetrieval` and the caller's
+`MongoStore.read` unit. It neither prepares nor writes. In the prepared simple-collation layout,
+`heads` seeks the physical `_id` directory, checks canonical UTF-8 key, encoded source, and installed
+root/pin agreement, and returns the source/incarnation/token and head without hydrating attributes.
+`ranges` rechecks the exact head, live incarnation and installed sealed stage, then seeks that
+root's whole directory, not the declared interval of slots. It checks each key against the stored
+first slot and validates count/arithmetic; gaps, overlap and surplus remain visible to the caller.
+The upper key is the successor of the directory prefix, not a suffix sentinel that can miss corrupt
+rows. A continuation is exclusive; **only a successful empty page** proves that seek's exhaustion.
+
+One call admits up to 1,024 rows and 2 MiB of projected BSON including binding/anchor facts and the
+server-side size summaries. Both passes are bounded `_id` seeks in the same snapshot. The byte bound
+is on materialized BSON, not bytes of unprojected fields read by the server. No separate lookahead
+is needed: the next call is the proof, and an index stop key is charged on each seek. A range page,
+including binding and anchors, reserves at most 2,058 documents and 2,070 keys, within the runtime's
+25,000/100,000 limits. That budget is for one reverse page, not for other reads made by the borrower.
+A call is bounded by the shortest of the caller's deadline, the configured statement limit (20 s
+in production), and the runtime unit deadline (45 s in production, including any earlier work).
+Excess and corrupt evidence refuse the whole page with `CapacityExceeded` and `Incomplete`;
+deadlines stay typed. This reader does not certify anything about rows of a different snapshot.
+
+In the owned-server boundary case (one-minute load 34.48), a late 1,024-head page at exactly
+2,097,152 bytes took 22 ms (2,052 documents / 2,052 keys); one byte less budget caused a whole
+refusal in 8 ms (sizing only for the page: 1,028 documents / 1,028 keys including binding).
+A 1,024-range page took 14 ms (2,058 documents / 2,058 keys). Requests for 1,025 rows or
+2,097,153 bytes refused before examining any evidence. The server used `_id` seeks; neither
+accepted maximum approached half the production statement deadline. These counts describe the
+fixture, not all possible command or network delays.
+
+The caller must rebind the occurrence, source/incarnation, head and exact installed token on every
+reopen; do not move a position to a different store. In one borrow compare each reverse head with
+`manifestRecords(after, 1)`, including EOF. Walk ranges through an empty page, even for zero slots,
+and check contiguity and the final end against the declaration. Missing evidence (`None`) is not
+EOF. Until the join is wired and tested, the consumer has an unproved result, not a clean verdict.
+
+#### Reviewed anchor and unit accounting bounds
+
+The scan ceilings and per-page unit accounting above describe the initial reader; the following
+supersedes them. Both witnesses now compare the exact token to independent live-fence, sealed
+stage, and installed-version records. Head pages batch those exact `_id` reads and refuse the
+whole page if even one anchor disagrees. BSON admission covers the projected anchors and their
+sizing replies. A failing statement preserves the underlying error unless the caller deadline
+has already expired, in which case the page reports `DeadlineExceeded`.
+
+Document and key reservations are cumulative across reverse calls on the same borrowed unit,
+including unsuccessful reads already sent. They do not account for reads made by other adapters.
+The first reverse binding probe reserves an extra document and two keys because snapshot
+selection may discard that probe's first reply and replay it at the committed floor. Including
+this replay and index stop keys, a full range page reserves at most 2,061 documents / 2,076 keys;
+a full head page reserves at most 8,197 documents / 14,354 keys. These are conservative ceilings,
+not ordinary profiler counts. In one borrow, twelve full range pages fit but a thirteenth does
+not; after twelve, 133 more ranges fit while 134 cross the 25,000-document bound once the replay
+reservation is included.
+
+In the owned-server fixture at load 43.03, a 1,024-head page at the inclusive 2 MiB limit took
+63 ms with 8,196 documents and 8,196 keys examined, including anchors. A 1,024-range page took
+13 ms with 2,060 documents and 2,060 keys examined. The fixture did not replay the binding probe.
+Requests for 1,025 rows or 2 MiB plus one byte refused before any evidence scan. All accepted
+maxima remained below half the production statement deadline.
+
+The preceding caller-only deadline wording is superseded: at statement success or failure,
+expiry of either the caller timer or the page's store timer gives `DeadlineExceeded`. A statement
+that fails before either timer expires keeps its original failure.
+
+The first probe now admits the possible discarded size summary before sending the statement,
+alongside the replay's reserved document and keys. The unchanged reserved scan ceilings are
+2,061 documents / 2,076 keys for a range page and 8,197 documents / 14,354 keys for a head page.
+On the ordinary fixture, the exact-fit head page reserves 2,097,152 BSON bytes; the projected
+BSON and sizing replies observed there account for 2,097,117 bytes, with the remaining 35 bytes
+reserved for a replay. One byte less than the reservation refuses the whole page. A first probe
+with room for fewer than both possible summaries is refused before it sends a statement.

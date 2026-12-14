@@ -363,16 +363,15 @@ private[chronicle] final class StoreMigration(source: StoreRetirement, target: S
       c <- begin
       t <- targetStanding
       _ <- IO(checkPair((SourceStanding.Cancelling(c), t), cancelling = true))
-      d <- t match {
-        case TargetStanding.Disabled(d) => IO.pure(d)
-        case _ => for {
-          _ <- at(Step.Disable, root)
-          _ <- expectSource(SourceStanding.Cancelling(c))
-          claim <- target.disable(c)
-          _ <- IO(checkDisabled(claim))
-          _ <- expectTarget(TargetStanding.Disabled(claim), Refusal.Disabled)
-        } yield claim
+      _ <- at(Step.Disable, root)
+      _ <- expectSource(SourceStanding.Cancelling(c))
+      d <- target.disable(c) // D alone does not identify which C won; both native adapters compare C on replay.
+      _ <- IO(checkDisabled(d))
+      _ <- t match {
+        case TargetStanding.Disabled(prior) => check(d == prior, Refusal.Disabled)
+        case _ => IO.unit
       }
+      _ <- expectTarget(TargetStanding.Disabled(d), Refusal.Disabled)
       reclaimed <- root.traverse { view => for {
         _ <- at(Step.Reclaim, root)
         _ <- expectSource(SourceStanding.Cancelling(c))

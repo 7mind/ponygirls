@@ -176,8 +176,8 @@ final class ClickHouseTransferWorkCohortsTest extends ClickHouseTransferFixture 
     // Exercise the sole Work part's frozen pass: this branch does not register Job or its archive parents.
     val requestRow = store.reading(v => ClickHouseTransferWorkCohortsProducts.project(CohortRows.request(v, "a", id).get))
     val job = Record.Job(jobB.id, RevisionId(b.sessionId, b.revision), jobB.profile, jobB.run, JobState.Queued, jobB.attempts,
-      jobB.fence, jobB.until.map(Instant.ofEpochMilli), jobB.error, jobB.failureStage, jobB.completed, jobB.total,
-      jobB.retryEpoch, jobB.consecutive, None, jobB.indexingEpoch, jobB.waitingSince.map(Instant.ofEpochMilli), jobB.bulk)
+      jobB.fence, jobB.until.map(ClickHouseJobTimes.instant), jobB.error, jobB.failureStage, jobB.completed, jobB.total,
+      jobB.retryEpoch, jobB.consecutive, None, jobB.indexingEpoch, jobB.waitingSince.map(_.instant), jobB.bulk)
     val sources = Vector(a, b).map { ingest => store.reading { view =>
       val kind = SrcRow.kind
       val row = SrcRow.value(view.get(kind.name, kind.key(ingest.sessionId)).get)

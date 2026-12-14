@@ -5,8 +5,8 @@ import cats.effect.unsafe.IORuntime
 import chronicle.{MessageContextPolicy, MessageSearchCursors, SessionMessageSearchPolicy, TextFold}
 import chronicle.api.{MessageContextResult, MessageSearchHit, SessionMessageSearchResult, Span}
 import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, ArchiveDeclaration, ArchiveLifecycle, Check, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome,
-  ClaimScope, Config, DeclaredDirectoryRule, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
-  ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
+  ClaimScope, Config, DeclaredDirectoryRule, DeclaredUser, DomainError, EmbeddingProgress, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
+  ProblemRows, ReadBudget, SearchIndex, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
 import java.time.Clock
@@ -14,6 +14,7 @@ import java.util.UUID
 import ponygirls.auth.{AccountFailure, ManagedToken}
 import ponygirls.auth.clickhouse.{ClickHouseAccountLifecycle, ClickHouseAccounts}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Collected, CollectionNotPermitted, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
+import ponygirls.retrieval.RetrievalUnit
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
@@ -312,13 +313,36 @@ private[clickhouse] trait StorageUnits {
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
 final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
-  seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: Option[() => Unit]) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
+  seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: Option[() => Unit],
+  upkeepSettings: => ClickHousePiecesUpkeep.Settings) extends ArchiveLifecycle with AccessEpochs with SessionArchive with SessionReads with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
   with PublicationPorts with SearchPorts {
   def this(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
     seam: UnitSeam = UnitSeam.none, files: Option[ClickHouseFilePlacement.Selection] = None) =
-    this(engine, config, catalog, runtime, limits, seam, files, None)
+    this(engine, config, catalog, runtime, limits, seam, files, None, ClickHousePiecesUpkeep.Settings.production)
 
   private[clickhouse] lazy val searchUnits: Option[ClickHouseSearchUnits] = afterHeadWrite.map(_ => new ClickHouseSearchUnits(this, catalog.preferred))
+  private lazy val embeddingStanding = new ClickHouseEmbeddingStanding(this, catalog.preferred)
+  def embeddingProgress(reader: String): EmbeddingProgress = embeddingStanding.visible(reader).sessions
+
+  /** A dark reader over an already prepared joined layout. Verification does not prepare tables or write a marker.
+    * Standing borrows exactly the snapshot of rank, ACL, native names and payload proofs. */
+  private[clickhouse] def manifestSearch(deployed: IndexProfile, within: FiniteDuration, clock: Clock, fetched: String => Unit): SearchIndex = {
+    val units = searchUnits.getOrElse(throw DomainError("config", "pieces search requires the Manifest binding"))
+    Check(deployed == catalog.preferred, "config", "pieces reader deployment differs from the store")
+    run(engine.verifyCollectionTables(units.tables))
+    new ClickHouseManifestSearch(this, units, deployed, embeddingStanding.on, within, clock, fetched)
+  }
+
+  /** Dark opt-in to candidate checkpointing and the joined completion. The port still publishes legacy rows only. */
+  private[clickhouse] def publishWithPieces(claim: Claim, rows: ProblemRows): Boolean =
+    publishWithPieces(claim, rows, RetrievalUnit.MaxManifestPieces)
+
+  private[clickhouse] def publishWithPieces(claim: Claim, rows: ProblemRows, countLimit: Int): Boolean = {
+    Check(countLimit >= 0 && countLimit <= RetrievalUnit.MaxManifestPieces, "invalid", "invalid candidate pieces count limit")
+    val units = searchUnits.getOrElse(throw DomainError("config", "pieces publication requires the Manifest binding"))
+    val preparation = new ClickHousePiecesPreparation(this, units, catalog)
+    new ClickHousePiecesSwitch(this, units).publish(claim, rows)(staged => preparation.prepare(claim, staged, countLimit))
+  }
   private[clickhouse] def nameHead(view: WriteView, owner: String, revision: StoredRevision, last: Option[String]): Unit =
     searchUnits.zip(afterHeadWrite).foreach { (units, installed) => ClickHouseHeadWrite.install(units, view, owner, revision, last)(installed) }
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
@@ -409,7 +433,11 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     seam.left(Units.DeletePurged)
     more
   }, files.map(selection => () => new ClickHouseFileRecovery(this, selection.placement)))
-  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged).withUploadSweep(ClickHouseUploadMaintenance.sweep(this))
+  lazy val maintenance: chronicle.StorageMaintenance = {
+    val indexUpkeep = searchUnits.fold(IO.unit)(units => new ClickHousePiecesUpkeep(this, units, upkeepSettings).run)
+    new ClickHouseMaintenance(retiring, purged, indexUpkeep)
+      .withUploadSweep(ClickHouseUploadMaintenance.sweep(this))
+  }
 
   /** Physical upkeep, separately from `StorageMaintenance`: a failed or slow mutation must not stop logical
     * cleanup. Use the writer's engine for the floor's unit; the engine serializes passes. The scheduler calls again
@@ -452,7 +480,7 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
   private[clickhouse] def indexingPolicy: ponygirls.auth.IndexingPolicy = config.indexingPolicy
-  private[clickhouse] val accountUnits = new ClickHouseAccountUnits(this, Clock.systemUTC(), () => catalog.preferred.profile)
+  private[clickhouse] val accountUnits = new ClickHouseAccountUnits(this, Clock.systemUTC(), () => catalog.preferred.profile, () => searchUnits)
   def accounts: chronicle.AccountUnits = accountUnits
   private[clickhouse] val rebuilds = new ClickHouseOwnerReindex(catalog, indexingPolicy, CohortRetirement)
   val mutations: chronicle.OwnerMutations = new ClickHouseOwnerMutations(this, catalog)
@@ -743,11 +771,11 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     if (serving.get().isEmpty) run(engine.laidOut.flatMap { tables =>
       if (tables.control && tables.incarnation) engine.read(view => admitted(view.get(transferKey._1, transferKey._2))).void else IO.unit
     })
-    run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
+    val search = searchUnits
+    run(engine.createTables((ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions)) ++ search.toList.flatMap(_.tables)).distinct))
     val (filled, changed) = writing { view =>
       val profiles = declaration.profiles
       val prepared = prepare(view, profiles)
-      val writes = new AccountWrites(view)
       lazy val targets = Users.rest(view, ChronicleKinds.Target, prepared.targets).map(TargetRow.value).toMap
       val declared = declaration.users
       DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
@@ -755,13 +783,16 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
       val enabled = declaration.accountsEnabled
       val managed = declaration.tokens.map(token => ManagedToken(token.id.toString, token.owner, token.hash, token.name,
         chronicle.ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
-      try {
-        ClickHouseAccounts.initialize(view)
-        ClickHouseAccounts.writing(writes, Clock.systemUTC(), identity, chronicle.ChronicleAccounts.rules,
-          writes.effects(() => project(view, prepared, targets, profiles.preferred.profile, declared, enabled)))(
-          _.install(enabled, directory, directory.users, Some(managed)))
-        writes.usable()
-      } catch { case failure: AccountFailure => throw DomainError(failure.code, chronicle.PostgresLifecycle.installationRefused) }
+      accountUnits.installingAdmission(view, declared.size) { accountView =>
+        val writes = new AccountWrites(accountView)
+        try {
+          ClickHouseAccounts.initialize(accountView)
+          ClickHouseAccounts.writing(writes, Clock.systemUTC(), identity, chronicle.ChronicleAccounts.rules,
+            writes.effects(() => project(accountView, prepared, targets, profiles.preferred.profile, declared, enabled)))(
+            _.install(enabled, directory, directory.users, Some(managed)))
+          writes.usable()
+        } catch { case failure: AccountFailure => throw DomainError(failure.code, chronicle.PostgresLifecycle.installationRefused) }
+      }
       // Capture the ordinary repair inputs before changing any job's state or run. The switch classifies jobs
       // from that same before-image; ordinary supersession must not first turn an unfinished job into Failed.
       val queue = if (prepared.hasQueue) QueueStart.unfinished(view, limits.rowBytes) else Vector.empty
@@ -887,7 +918,12 @@ object ClickHouseStorage {
   /** Dark construction only. The caller must bind the real Manifest layout before ingest. */
   private[clickhouse] def withHeadWrites(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
     seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: () => Unit): ClickHouseStorage =
-    new ClickHouseStorage(engine, config, catalog, runtime, limits, seam, files, Some(afterHeadWrite))
+    withHeadWrites(engine, config, catalog, runtime, limits, seam, files, afterHeadWrite, ClickHousePiecesUpkeep.Settings.production)
+
+  private[clickhouse] def withHeadWrites(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
+    seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: () => Unit,
+    upkeep: => ClickHousePiecesUpkeep.Settings): ClickHouseStorage =
+    new ClickHouseStorage(engine, config, catalog, runtime, limits, seam, files, Some(afterHeadWrite), upkeep)
 
   /** One slot horizon, or ten production epoch-maintenance intervals. Mutations can rewrite large parts, so do not
     * start a collection on each logical cleanup tick. */

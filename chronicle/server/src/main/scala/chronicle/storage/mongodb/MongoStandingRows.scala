@@ -148,7 +148,7 @@ private[mongodb] final class MongoStandingRows(unit: SearchNative.Reading, prefe
     val named = sources.flatMap(source => source.published.map(source -> _))
     val c = GenerationDocs.collection
     // The projected flag proves self-root membership on flat rows; no membership array or cut is returned.
-    val projection = Doc(Vector("source", "revision", "profile", "version", "lineage", "parent", "retired").map(_ -> Doc.int(1))*)
+    val projection = Doc(Vector("source", "revision", "profile", "version", "lineage", "parent").map(_ -> Doc.int(1))*)
     val hasFlat = named.exists {
       case (_, _: PublishedGeneration.Flat) => true
       case _ => false
@@ -164,7 +164,8 @@ private[mongodb] final class MongoStandingRows(unit: SearchNative.Reading, prefe
         case PublishedGeneration.Lineage(_, _, id, v) => v >= 0 && version.contains(v) && lineage.contains(id.toString)
         case _: PublishedGeneration.Flat => version.isEmpty && lineage.isEmpty && row.textOption("parent").isEmpty
       }
-      if (!coords || !row.flag(HasMembership) || row.flag("retired") || row.text("source") != source.id.toString || row.int("revision") != pin.revision)
+      // Standing classifies the still-named publication. Its retired payload is refused on hydration.
+      if (!coords || !row.flag(HasMembership) || row.text("source") != source.id.toString || row.int("revision") != pin.revision)
         ContentRows.broken(c, "published")
       val pieces = if (weigh) row.int("pieces") else 0
       if (pieces < 0) ContentRows.broken(c, "pieces")

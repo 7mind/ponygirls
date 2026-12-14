@@ -4,7 +4,7 @@ import chronicle.*
 import chronicle.api.*
 import java.time.{Clock, Instant, ZoneOffset}
 import java.util.UUID
-import ponygirls.clickhouse.{Wire, WireAnswer, WireRequest}
+import ponygirls.clickhouse.{SnapshotTable, Wire, WireAnswer, WireRequest}
 import scala.concurrent.duration.*
 
 /** Rows of an owner as an ingest of every revision and a start leave them, written without content: what a case of
@@ -27,7 +27,7 @@ private[clickhouse] object ActivityPlanting {
           view.put(RevRow.row(StoredRevision(source, revision, UUID.randomUUID(), epoch, 0, 0, 0, 0L, 0L, Nil, "0" * 64, None, None, RevRow.described(request), chronicle.Wire.parse(EpochWriter.envelope(request)))))
           val (job, head) = (UUID.randomUUID(), revision == revisions)
           JobRows.put(view, StoredJob(job, source, owner, revision, profile, if (head) JobState.Queued else JobState.Failed, if (head) 1L else 2L, UUID.randomUUID(), 0, None,
-            if (head) None else Some(Jobs.supersededRevision), None, 0, None, 0L, 0L, if (head) Some(view.stamp) else None, if (head) Some(false) else None, 0))
+            if (head) None else Some(Jobs.supersededRevision), None, 0, None, 0L, 0L, if (head) Some(JobWait.fromMillis(view.stamp)) else None, if (head) Some(false) else None, 0))
           job
         }.toVector
         planted += source -> jobs
@@ -325,11 +325,11 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     val index = activity(storage)
     val viewer = List("opening read", "several reads", "key of ch.profile")
     val reports = List(Directory, floor, "range of ch.collector")
-    def cost(expected: List[String])(read: => Any): Unit = assertEquals(statements(wire)(read).map(_.name), expected)
+    def cost(expected: List[String])(read: => Any): Unit = assertEquals(statements(wire)(read).map(line => QueueGuardTrace.name(line.name)), expected)
     cost(viewer ++ reports ++ List(SelectedJobs, floor, "several reads", "opening read"))(assertEquals(index.jobs("a", jobs(50)).total, 5L))
     cost(viewer ++ reports ++ List(SelectedCollectors, floor, "opening read"))(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
-    cost(viewer ++ List(Directory, floor, QueueCounts, floor, "opening read"))(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
-    cost(viewer ++ reports ++ List(SelectedJobs, floor, "several reads", "opening read"))(assertEquals(index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(50), None)).jobs.size, 5))
+    cost(viewer ++ List(Directory, floor) ++ QueueGuardTrace.WithHeads ++ List(QueueCounts, floor, "opening read"))(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
+    cost(viewer ++ reports ++ QueueGuardTrace.WithHeads ++ List(SelectedJobs, floor, "several reads", "opening read"))(assertEquals(index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(50), None)).jobs.size, 5))
   }}
 
   test("a directory at its data-byte threshold serves the whole claim read and one byte over refuses before selection") { ClickHouseFixture { fixture =>
@@ -366,18 +366,33 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     val ranksByJob = inClaimOrder.zipWithIndex.toMap
     ActivityPlanting.plant(storage, "b", config.profile, 10, 2, 100)
     val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), Clock.systemUTC())
-    def checkCost(run: => Any): Unit = {
-      val sent = statements(wire)(run)
-      val selected = sent.filter(_.name == SelectedJobs)
+    def checkCost(expectedKeys: Int)(run: => Any): Unit = {
+      val all = statements(wire)(run)
+      val selected = all.filter(_.name == SelectedJobs)
       assertEquals(selected.map(_.answers), List(11L))
       assert(selected.forall(s => s.examined > planted.size && s.examined < 150000L), selected.toString)
+
+      val batches = (0 until expectedKeys).grouped(SnapshotTable.MaxPrefixes).map(_.size.toLong).toList
+      val steps = if (batches.isEmpty) Nil else QueueGuardTrace.Census :: batches.map(_ => QueueGuardTrace.Heads)
+      val expected = steps.flatMap(name => List(name, floor))
+      val (before, fromGuard) = all.splitAt(all.indexOf(selected.head) - expected.size)
+      val (guard, page) = fromGuard.splitAt(expected.size)
+      assertEquals(guard.map(line => QueueGuardTrace.name(line.name)), expected)
+      val rows = if (batches.isEmpty) Nil else (expectedKeys.toLong :: batches).flatMap(n => List(n, 1L))
+      assertEquals(guard.map(_.answers), rows)
+      // Compact JSON replies: owner and UUID in the census, full key and revision in probes, one keep flag per floor.
+      val preflightBytes = expectedKeys * (96L + 80L) + steps.size * 64L
+      assert(guard.map(_.answered).sum <= preflightBytes, s"oversized queue preflight: $guard")
+
+      val sent = before ++ page
+      assert(!sent.exists(QueueGuardTrace.isPreflight), s"extra queue preflight outside the expected trace: $sent")
       assert(sent.size <= 12 && sent.map(_.answered).sum < 32L * 1024L)
     }
-    checkCost {
+    checkCost(0) {
       val page = index.jobs("a", jobs(10))
       assertEquals((page.total, page.jobs.map(_.job.id)), (planted.size.toLong, planted.sortBy(_.toString).take(10).toList))
     }
-    checkCost {
+    checkCost(bySource.size + 10) {
       val page = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10).copy(scope = ActivityJobScope.Current), None))
       val expected = inClaimOrder.sortBy(_.toString).take(10).toList
       assertEquals(page.page.total, inClaimOrder.size.toLong)
@@ -386,22 +401,50 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     }
   }}
 
-  test("another owner's completed archive leaves the claim-order answers unchanged and adds examined rows a live head, within the measured band") { ClickHouseFixture { fixture =>
-    val (storage, wire) = measured(fixture, fixture.limits)
+  test("another owner's completed archive leaves claim-order answers and exact queue-head probes unchanged") { ClickHouseFixture { fixture =>
+    import ChronicleKinds.SrcBy
+    var wire: ActivityReadWire = null
+    @volatile var observe: WireRequest => Unit = _ => ()
+    val engine = fixture.over { inner =>
+      wire = new ActivityReadWire(new Wire {
+        def send(request: WireRequest): WireAnswer = { observe(request); inner.send(request) }
+      })
+      wire
+    }
+    val storage = started(fixture, engine)
     val receipt = storage.ingest("a", Fixtures.snapshot())
     val beforeClock = Clock.fixed(Instant.now(), ZoneOffset.UTC)
     val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), beforeClock)
-    def measure(): ((ActivityReadWire.Sent, ActivityReadWire.Sent), (ActivityClaimOrderSummaryResult, ActivityClaimOrderJobsResult)) = {
-      var summary: ActivityClaimOrderSummaryResult = null
-      var page: ActivityClaimOrderJobsResult = null
-      val summaryWork = statements(wire) { summary = index.claimOrderSummary(user) }.find(_.name == QueueCounts).get
-      val pageWork = statements(wire) { page = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10), None)) }.find(_.name == SelectedJobs).get
+    def measure[A](phase: String, kind: String)(read: => A): A = {
+      val (before, at) = (wire.sent.size, load)
+      val heads = Vector.newBuilder[String]
+      val other = Vector.newBuilder[String]
+      observe = request => {
+        val prefixes = QueueGuardTrace.sourcePrefixes(request)
+        if (QueueGuardTrace.heads(request)) heads ++= prefixes else other ++= prefixes
+        ()
+      }
+      val (answer, elapsed) = try timed(read) finally { observe = _ => () }
+      val sent = wire.sent.drop(before)
+      val preflight = sent.filter(QueueGuardTrace.isPreflight)
+      assertEquals(preflight.map(_.answers), List(1L, 1L))
+      assertEquals(heads.result(), Vector(SrcBy.key("a", receipt.sessionId)))
+      assert(other.result().forall(_ == SrcBy.prefix("a")), "only the ordinary owner-scoped projections may still read SrcBy")
+      val product = sent.find(_.name == kind).get
+      assert(preflight.forall(line => line.examined > 0L && line.readBytes > 0L), preflight.toString)
+      println(s"chronicle-clickhouse completed-history isolation: $phase $kind: $elapsed ms at load $at–$load; " +
+        s"census and exact head probe $preflight; business projection $product")
+      answer
+    }
+    def answers(phase: String): (ActivityClaimOrderSummaryResult, ActivityClaimOrderJobsResult) = {
+      val summary = measure(phase, QueueCounts)(index.claimOrderSummary(user))
+      val page = measure(phase, SelectedJobs)(index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10), None)))
       assertEquals(summary.queue.fresh.claimable, 1L)
       assertEquals(page.page.jobs.map(_.job.id), List(receipt.jobId))
       assertEquals(page.jobs.map(job => job.jobId -> job.ahead), List(receipt.jobId -> Some(0L)))
-      (summaryWork -> pageWork) -> (summary -> page)
+      summary -> page
     }
-    val before = measure()
+    val before = answers("no extra heads")
     val base = Fixtures.snapshot()
     def addCompleted(from: Int, through: Int): Unit = (from to through).grouped(300).foreach { batch => storage.writing { view => batch.foreach { n =>
       val source = new UUID(6L, n.toLong)
@@ -417,19 +460,11 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     }}}
     val counts = List(12000, 24000)
     addCompleted(1, counts.head)
-    val middle = measure()
+    val middle = answers(s"${counts.head} extra heads")
     addCompleted(counts.head + 1, counts.last)
-    val after = measure()
-    val load = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
-    for ((heads, ((summary, page), answers)) <- counts.zip(List(middle, after))) {
-      assertEquals(answers, before._2)
-      val (smallSummary, smallPage) = before._1
-      val perHead = ((summary.examined - smallSummary.examined).toDouble / heads, (page.examined - smallPage.examined).toDouble / heads)
-      println(s"chronicle-clickhouse completed-history isolation: $heads extra completed heads, summary/page $summary / $page vs ${before._1}; incremental rows per head $perHead, load $load")
-      // The guard is linear in live heads, including across part/granule boundaries, not in just the one unfinished row.
-      def inBand(rows: Double): Boolean = rows >= 5.0 && rows <= 12.0
-      assert(inBand(perHead._1) && inBand(perHead._2), s"$heads extra live heads: examined rows per head $perHead")
-    }
+    val after = answers(s"${counts.last} extra heads")
+    assertEquals(middle, before)
+    assertEquals(after, before)
   }}
 }
 

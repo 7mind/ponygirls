@@ -11,7 +11,7 @@ import chronicle.storage.transfer.TransferPairSupport.*
 import java.nio.file.{Files, Path}
 import java.time.Instant
 import java.util.UUID
-import ponygirls.clickhouse.{Engines, RuntimeInventory}
+import ponygirls.clickhouse.Engines
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -83,13 +83,12 @@ final class PostgresToClickHouseWorkCohortsTest extends munit.FunSuite {
         val fence = new PostgresTransferFence(db, binding)
         ClickHouseFixture { f =>
           def head: Long = f.db.rows("SELECT max(seq) AS h FROM control").head.whole("h")
-          def opened: Resource[IO, StoreImport] = Resource.eval(IO {
-            val cfg = Engines.config(f.db, Engines.Units)
-            val native = new RuntimeInventory(f.db.direct, f.db.name, Engines.Units)
-            new ClickHouseTransfer(f.engine(), native, cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
-              binding.adoption, binding.policy, Wide, Vector(new ClickHouseTransferRegistryImport(input.declaration, cfg, Wide),
-                new ClickHouseTransferWorkCohortsParents(native), new ClickHouseTransferWorkCohorts(input.declaration, cfg, Wide)))
-          })
+          val opened = ClickHouseTransfer.resource(Engines.config(f.db, Engines.Units), input.declaration,
+            binding.placement, binding.accountKeyIdentity, binding.adoption, binding.policy, Wide)
+          def footprint: IO[Long] = IO.blocking {
+            f.db.rows("SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database=currentDatabase() AND active").head.whole("bytes")
+          }
+          def elapsed(from: Long, until: Long): Double = (until - from) / 1e9
           val prepared = for {
             path <- directory
             empty <- Resource.eval(opened.use(pristine))
@@ -105,17 +104,36 @@ final class PostgresToClickHouseWorkCohortsTest extends munit.FunSuite {
               val oldFailed = members.find(m => m.request == older && m.session == failed.sessionId).get
               assert(oldFailed.completed.isEmpty && oldFailed.retirement.nonEmpty && oldFailed.previous.nonEmpty)
             }
-            // Every cohort identity in this slice has already been purged. The closure has no live archive parent.
+            // The real Archive needs only tombstones and permanent ingest receipts for these purged sessions.
             source = TransferFixtures.frozenSlice(read.frozen, small,
               (k, after, bounds) => read.page(k, after, bounds), read.requireUnchanged)
             manifest <- source.exporting(Wide)(ExportView.scan(_, Wide))
             slice = Slice(source, manifest, Reservation(read.frozen, manifest.root), small)
+            from <- IO.monotonic
             staged <- opened.use(copy(_, slice, Wide))
+            copiedAt <- IO.monotonic
+            copyBytes <- footprint
             done <- opened.use { t => for {
+              start <- IO.monotonic
               _ <- fill(t, slice.reservation, Wide, staged)
+              ready <- IO.monotonic
+              readyBytes <- footprint
               verified <- verify(t, slice, Single)
+              checked <- IO.monotonic
               retired = Retirement(slice.reservation, verified, UUID.randomUUID())
               result <- t.complete(verified, retired, None)
+              _ <- IO {
+                val archive = ClickHouseTransferArchiveImport.kinds.toVector.sortBy(_.id).flatMap { k =>
+                  small.get(k).filter(_.nonEmpty).map(rows => s"$k=${rows.size}/${rows.iterator.map(encode(_).size.toLong).sum}B")
+                }.mkString(", ")
+                val rows = small.valuesIterator.map(_.size).sum
+                val copySeconds = elapsed(from.toNanos, copiedAt.toNanos)
+                val fillSeconds = elapsed(start.toNanos, ready.toNanos)
+                val readSeconds = elapsed(ready.toNanos, checked.toNanos)
+                println(f"cohorts pair: $archive; $rows rows total; copy ${rows / copySeconds}%.2f rows/s; " +
+                  f"validate+promote ${rows / fillSeconds}%.2f rows/s; readback ${rows / readSeconds}%.2f rows/s; " +
+                  s"sampled active-part peak ${copyBytes.max(readyBytes)} bytes")
+              }
             } yield (verified, retired, result) }
             beforeComplete <- IO.blocking(head)
             _ <- opened.use(t => t.complete(done._1, done._2, None).map(r => assertEquals(r, done._3)))

@@ -244,4 +244,50 @@ final class MongoTransferArchiveImportTest extends ServerSuite {
       println(s"archive line refusal: ${utf8(line).size + 1} bytes, file ${file.length.length} bytes")
     }
   }
+
+  private def publishedRoot(version: Int): (F.Seed, Record.Source, Record.Generation) = {
+    val base = fixture("root publication")
+    val source = base.records.collectFirst { case r: Record.Source if r.revision == 2 && !r.tombstone => r }.get
+    val profile = base.records.collectFirst { case r: Record.Profile => r.id }.get
+    val id = UUID.randomUUID()
+    val pointer: Record.Source = source.copy(published = Some(id))
+    val generation: Record.Generation = Record.Generation(GenerationId(pointer.session, id), pointer.revision, profile,
+      Some(chronicle.api.PassageFormat.ContextAwareProblems.toString), 0L, false, None,
+      Some(Lineage(id, version, None, None, None, 0L)))
+    val lanes = SegmentKind.values.toVector.map(lane => Record.Interval(id, lane, Some(0), Some(id), Position(0, 0L), id,
+      None, Position(chronicle.GenerationRows.openMajor, chronicle.GenerationRows.openEnd)))
+    val seed = base.replace { case r if key(r) == key(source) => pointer }
+    (seed.copy(records = seed.records ++ (generation +: lanes)), pointer, generation)
+  }
+
+  database.test("the archive publishes and re-emits a versioned root pointer at version zero") { db =>
+    val (seed, pointer, generation) = publishedRoot(0)
+    val families = Vector(new MongoTransferRegistryImport(Wide), new MongoTransferArchiveImport(Wide), new MongoTransferPublicationImport(Wide))
+    val deployed = MongoTransferProtocolTest.deployment(seed)
+    F.memory(seed, F.Options()).use { pair =>
+      MongoTransfer.open(db.endpoint, ServerSuite.Limits, deployed, Wide, families).use { target => for {
+        agreed <- preflight(pair.source, target, seed, Wide)
+        (admission, manifest) = agreed
+        _ <- target.reserve(admission)
+        progress <- until(target, pair.source, admission.reservation, Wide, Progress.Initial)(_ => false)
+        _ <- IO(assertEquals(progress.phase, Phase.Ready))
+        _ <- IO.blocking(db.store().read { unit =>
+          assertEquals(Sources.get(unit, pointer.session).flatMap(_.published),
+            Some(PublishedGeneration.Lineage(generation.id.id, generation.revision, generation.lineage.get.id, generation.lineage.get.version)))
+        })
+        _ <- target.exporting(Wide) { view => for {
+          _ <- ReadbackWitness.scan(manifest, view, Wide)
+          sources <- pages(view, Kind.Source)
+          generations <- pages(view, Kind.Generation)
+          _ <- IO { assert(sources.contains(pointer)); assertEquals(generations, Vector(generation)) }
+        } yield () }
+      } yield () }
+    }.unsafeRunSync()
+  }
+
+  database.test("a negative publication version is refused at the source pointer before reservation") { db =>
+    val (seed, pointer, _) = publishedRoot(-1)
+    refuseBeforeReservation(db, seed, key(pointer), Refusal.InvalidRecord)
+  }
+
 }

@@ -672,7 +672,8 @@ private[mongodb] object MongoTransferProtocolTest {
     val h = seed.header
     val users = seed.records.collect { case u: Record.User => DeclaredUser(u.id, u.login, u.enabled, u.id == TransferFixtures.owner, u.credentialIdentity) }.toList
     MongoTransfer.Deployment(Set(h.sourceLayout), h.deployment, h.accountKeyIdentity, h.adoption, h.policy, users,
-      Some(Digest.hash(Vector.fill(32)(0.toByte)).hex.take(16)))
+      Some(Digest.hash(Vector.fill(32)(0.toByte)).hex.take(16)), MongoTransferRegistryImportFixtures.config.indexingPolicy.defaultEnabled,
+      chronicle.IndexProfileCatalog.current(MongoTransferRegistryImportFixtures.config))
   }
   def open(db: TestDatabase, seed: TransferFixtures.Seed = defaultSeed, limits: MongoLimits = ServerSuite.Limits,
     seam: MongoTransfer.Seam = MongoTransfer.Seam.none, bounds: Bounds = Single): Resource[IO, MongoTransfer] = MongoTransfer.open(db.endpoint, limits, deployment(seed), bounds, seam)

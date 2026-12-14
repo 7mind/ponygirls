@@ -41,10 +41,19 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private def tables(retained: Vector[Int]) = (ordinaryTables(retained) ++ families.flatMap(_.tables) ++ importTables).distinct
   require(tables(Vector.empty).map(_.name).distinct == tables(Vector.empty).map(_.name), "ambiguous import table")
   // Splitting a family changes its cursor format and hence its identity; never reopen an in-flight singleton as parts.
-  private val runIdentity = Digest.hash(utf8(s"${runBounds.records}:${runBounds.bytes}:" + families.map { f =>
-    val format = if (ClickHouseTransferParts.tagBytes(f) == 0) "" else ":parts"
-    s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}$format"
-  }.mkString("/"))).hex
+  private val runIdentity = {
+    val legacy = Digest.hash(utf8(s"${runBounds.records}:${runBounds.bytes}:" + families.map { f =>
+      val format = if (ClickHouseTransferParts.tagBytes(f) == 0) "" else ":parts"
+      s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}$format"
+    }.mkString("/")))
+    val parts = families.flatMap(ClickHouseTransferParts.partsOf)
+    val defaults = parts.collect { case p: ClickHouseTransferSearchPieces => p.indexingDefault }
+    val piecesBinding = if (defaults.isEmpty) legacy
+      else Digest.hash(utf8("chronicle-transfer-pieces-indexing-default-v1:") ++ legacy.bytes ++ utf8(defaults.mkString(",")))
+    val dispatch = parts.collect { case p: ClickHouseTransferSearchDispatch => p.indexingDefault }
+    if (dispatch.isEmpty) piecesBinding.hex
+    else Digest.hash(utf8(s"${ClickHouseTransferSearchDispatch.Format}:") ++ piecesBinding.bytes ++ utf8(dispatch.mkString(","))).hex
+  }
   private def runRow(r: Reservation, retained: Vector[Int]): Row = {
     val widths = retained.map(_.toString)
     val binding = Digest.hash(utf8(r.binding.hex + ":" + widths.mkString(","))).hex
@@ -873,12 +882,17 @@ private[chronicle] object ClickHouseTransfer {
 
   private def installed(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, native: Physical,
     bounds: Bounds): Vector[ClickHouseTransferKindSeam] = ClickHouseTransferParts.compose(Vector(
+    new ClickHouseTransferWorkQueueImport(declaration, config, bounds),
     new ClickHouseTransferWorkAccepted(config, bounds),
     new ClickHouseTransferWorkCohorts(declaration, config, bounds),
     new ClickHouseTransferRegistryImport(declaration, config, bounds),
+    new ClickHouseTransferSpaceChanges(config, bounds),
     new ClickHouseTransferArchiveImport(native, config, bounds),
+    new ClickHouseTransferUploadsImport(config, bounds),
+    new ClickHouseTransferPublicationCoreImport(config, bounds),
     new ClickHouseTransferPublicationTags(config, bounds),
     new ClickHouseTransferPublicationPayload(config, bounds),
+    new ClickHouseTransferPublicationPieces(declaration, config, bounds),
   ))
 
   /** Open the engine and its offline reader at one configured endpoint. */
