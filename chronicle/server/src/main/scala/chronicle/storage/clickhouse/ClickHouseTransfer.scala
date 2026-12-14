@@ -3,6 +3,8 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import chronicle.PostgresLifecycle
+import chronicle.TransferCommandBindings.RootLoan
+import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -31,18 +33,21 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private val authority = new ClickHouseTransferAuthority(deployment,config,runBounds)
   private val families = ClickHouseTransferParts.compose(authority +: extensions)
   private val registered = families.flatMap(f => f.kinds.map(_ -> f)).toMap
+  /** Present exactly for the composition of a file-placed archive: its Archive part, which is the control join. */
+  private val control: Option[ClickHouseTransferFilesControl] = families.flatMap(ClickHouseTransferParts.partsOf).collectFirst { case c: ClickHouseTransferFilesControl => c }
   require(families.map(_.family).distinct == families.map(_.family) && families.forall(f => f.kinds.forall(k => ImportClosure.family(k).contains(f.family))), "ambiguous import family")
   private def owner(k: LogicalKind): ClickHouseTransferKindSeam = registered.getOrElse(k,throw TransferFailure(Refusal.InvalidRecord,Some(k)))
   private def supported(k: LogicalKind) = registered.contains(k) || k == LogicalKind.ValueBlock
   private def requireSupported(k: LogicalKind): Unit = check(supported(k),Refusal.InvalidRecord,Some(k))
   require(families.forall(f => f.groups.forall { (k,g) => f.kinds(k) && g.prefixParts > 0 && g.bytes > 0 && g.rows > 0 }),"invalid family group declaration")
-  require(!registered.contains(LogicalKind.FileExtent),"filesystem handoff is not an implemented import family")
+  require(registered.contains(LogicalKind.FileExtent) == control.nonEmpty,"filesystem handoff is an import family of a file-placed composition only")
+  require(control.forall(c => placement == Placement.Files(c.root)),"a file-placed composition names the placement it was selected with")
   private val importTables = List(AuthorityTable,FamilyTable)
   private val registryInstalled = families.flatMap(ClickHouseTransferParts.partsOf).exists(_.isInstanceOf[ClickHouseTransferRegistryImport])
   private def tables(retained: Vector[Int]) = (ordinaryTables(retained) ++ families.flatMap(_.tables) ++ importTables).distinct
   require(tables(Vector.empty).map(_.name).distinct == tables(Vector.empty).map(_.name), "ambiguous import table")
   // Splitting a family changes its cursor format and hence its identity; never reopen an in-flight singleton as parts.
-  private val runIdentity = {
+  private[clickhouse] val runIdentity = {
     val legacy = Digest.hash(utf8(s"${runBounds.records}:${runBounds.bytes}:" + families.map { f =>
       val format = if (ClickHouseTransferParts.tagBytes(f) == 0) "" else ":parts"
       s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}$format"
@@ -160,14 +165,15 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     result <- saved.fold(catalog(retained).flatMap(pristine(_, retained)).map[TargetStanding](TargetStanding.Empty.apply))(IO.pure)
   } yield result).recover { case e: TransferFailure if e.code == Refusal.TargetOccupied => TargetStanding.Occupied }
 
-  /** `files` admits a Files placement, and only the exact completion of [[complete]] passes it: preflight, `reserve`
-    * and every other step keep refusing it. The placement is always the one this handle was selected with. */
+  /** A Files placement is admitted to the steps of an import only by a composition that holds the loan of its directory;
+    * `files` admits it to the exact completion of [[complete]] alone, which needs no directory. The placement is always
+    * the one this handle was selected with. */
   private def bindings(r: Reservation, files: Boolean = false): Unit = {
     val h = r.frozen.header
     // The layout a frozen source carries is the last migration a completed start leaves, which the fence reads
     // from the same place; the fence's own marker was that migration only until a later one was added.
     check(h.sourceLayout == PostgresLifecycle.searchFillSchema._2, Refusal.SourceLayout)
-    check(r.placement == placement && (files || r.placement == Placement.Store), Refusal.Placement)
+    check(r.placement == placement && (files || r.placement == Placement.Store || control.exists(_.loaned)), Refusal.Placement)
     check(h.accountKeyIdentity == accountKey, Refusal.AccountKey)
     check(h.deployment == deployment.identity && h.adoption == adoption && h.policy == policy, Refusal.Deployment)
   }
@@ -185,6 +191,9 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       check(manifest.kinds(LogicalKind.Epochs.ordinal).count == 1L, Refusal.MissingLink, Some(LogicalKind.Epochs))
       check(manifest.kinds(LogicalKind.Enrollment.ordinal).count <= ClickHouseTransfer.EnrollmentRows, Refusal.Limit, Some(LogicalKind.Enrollment))
     }
+    // A file-placed archive is planned first, from this very view of the frozen source and through the loan of its
+    // directory: its Archive part prices from that plan, and the first copy installs what was priced.
+    _ <- control.fold(IO.unit)(_.plan(r, manifest, source, runBounds))
     plans <- families.collect { case f: ClickHouseTransfer.FrozenAdmission => f }
       .traverse(f => f.admitFrozen(source, manifest).map(f.family -> _)).map(_.toMap)
     emptyBefore <- if (registryInstalled) physicalTarget.flatMap(id => IO(pins(r, id))).as(None)
@@ -405,6 +414,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       rows += ClickHouseTransferBlocks.state(o,b.offset+b.bytes.size,Some(ImportClosure.begin(o).sha))
     }
     if (items.nonEmpty) rows += empty(KindSpan,kind.toString)
+    // A file-placed archive installs its ready root with the first receipt, whether that page is empty or not.
+    if (expected == Progress.Initial) control.foreach(c => rows += c.rootProduct(r))
     val next = Progress.copied(expected,page.next)
     rows += data(State,ProgressKey,next); rows += data(Journal,slot(expected.sequence),Receipt(expected,next,r.root,names.result(),items.size,items.iterator.map(_.value.length.toLong).sum))
     fitsBlock(rows.result(),runBounds.bytes,Some(kind))
@@ -462,7 +473,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
         if (old.isEmpty) fresh(view, r, expected)
         old
       }
-      result <- prior.fold {
+      result <- prior.fold(control.fold(IO.unit)(_.first(r, expected)) *> IO.defer {
         val projected = unit.page.records.map(ClickHouseTransferStage.prepare(_,r.binding,owner))
         priceCopy(r,expected,unit.page,projected)
         val payload = groups(projected.map(_.value), kind)
@@ -506,12 +517,13 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
                   val first = view.get(KindSpan,kind.toString).fold(expected.sequence.value)(_.columns.n1)
                   view.put(empty(KindSpan,kind.toString).copy(columns = Columns.empty.copy(n1 = first,n2 = expected.sequence.value)))
                 }
+                if (expected == Progress.Initial) control.foreach(_.install(view, r))
                 record(view, Receipt(expected, unit.next, unit.digest, names, stages.map(_._1.rows).sum, stages.map(_._3).sum), runBounds.bytes, Some(kind))
             }
           }, Some(kind))
           written <- committed(r, expected.sequence).map(_.fold(refuse(Refusal.JournalGap))(replay))
         } yield written
-      }(old => IO(replay(old)))
+      })(old => IO(replay(old)))
     } yield result
   }
 
@@ -646,7 +658,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
           record(view,Receipt(expected,next,digest,names,sent.map(_.stage.rows).sum,sent.map(_.characters).sum,sent.map(_.proof)),bytes,change.kind,versions)
       }
     },None)
-    for {
+    // What a file-placed archive validates, links and promotes it reads from its directory, inside ONE borrow of it.
+    def work: IO[JournalEntry] = for {
       id <- physicalTarget; _ <- IO(pins(r,id)); _ <- approve(r)
       _ <- step(Vector.empty).handleErrorWith {
         case need: ClickHouseTransferPromotion.Required => need.inserts.traverse(stageProduct(r,expected,need.kind,_,bounds)).flatMap(step)
@@ -654,6 +667,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       }
       done <- committed(r,expected.sequence).map(_.getOrElse(refuse(Refusal.JournalGap)))
     } yield done
+    control.fold(work)(_.scoped(r)(work))
   }
 
   private def maintenance(view: TransferChanges,r: Reservation,expected: Progress,bounds: Bounds,sent: Vector[ClickHouseTransferPromotion.Sent]): Transition = expected.phase match {
@@ -782,7 +796,9 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     id <- physicalTarget
     _ <- IO { pins(r, id); check(observed.reservation == r && observed.readHead.target == id, Refusal.WrongReservation) }
     before <- read { view => matching(view, r); verifiedAt(view, r) }
-    _ <- before.fold(inspectReserved(r, observed.readHead) *> write({ view =>
+    // A file-placed archive is proved against the real directory inventory at the head that was read back, fresh at every
+    // call and before Verified is written: no witness of another export path stands in for it.
+    _ <- before.fold(inspectReserved(r, observed.readHead) *> control.fold(IO.unit)(_.verify(r, observed.readHead, engine)) *> write({ view =>
       importing(view, r); check(accepted(view, r) && progress(view).phase == Phase.Ready, Refusal.NotReady)
       check(at(id, view) == observed.readHead, Refusal.TargetChanged)
       check(CompleteRows.fits(r, view), Refusal.Limit)
@@ -838,13 +854,14 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     val bounds = Bounds(requested.records.min(runBounds.records),requested.bytes.min(runBounds.bytes))
     for {
     id <- physicalTarget
-    fixed <- read[ExportWitness.Target] { view =>
+    seen <- read[(ExportWitness.Target, Boolean)] { view =>
       val r = reservation(view.get(State, Archive).getOrElse(refuse(Refusal.NotReady)))
       pins(r, id); matching(view, r)
       check(view.get(CompleteEvent, Archive).isEmpty && progress(view).phase == Phase.Ready, Refusal.NotReady)
-      ExportWitness.Target(r, at(id, view))
+      ExportWitness.Target(r, at(id, view)) -> verifiedAt(view, r).nonEmpty
     }
-    result <- work(new ExportView {
+    fixed = seen._1
+    view = new ExportView {
       val witness: ExportWitness = fixed
       private def checked[B](run: ReadView => B): IO[B] = physicalTarget.flatMap(id => read { view =>
         check(id == fixed.head.target, Refusal.TargetChanged)
@@ -885,7 +902,10 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
         }
       }
 
-    })
+    }
+    // The readback of a file-placed archive reads its directory, inside ONE borrow of it. The post-Verified observation
+    // of the head (before the retirement, the hand-off and the completion) reads nothing of it and opens none.
+    result <- control.filter(_ => !seen._2).fold(work(view))(_.scoped(fixed.reservation)(work(view)))
     } yield result
   }
 
@@ -927,21 +947,64 @@ private[chronicle] object ClickHouseTransfer {
     ClickHouseTransferSearchDispatch(declaration, indexingDefault, config, bounds),
   ))
 
-  // RED: the Files entrances of the control join. Each refuses until the join exists (the cases that need it are red).
-  def filesResource(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, binding: chronicle.storage.files.RootBinding, accountKey: Digest,
-    adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean, loan: chronicle.TransferCommandBindings.RootLoan): Resource[IO, StoreImport] =
-    Resource.eval(IO.raiseError[StoreImport](TransferFailure(Refusal.NotReady)))
-  private[clickhouse] def filesOver(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
-    binding: chronicle.storage.files.RootBinding, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean,
-    loan: chronicle.TransferCommandBindings.RootLoan): IO[ClickHouseTransfer] = IO.raiseError(TransferFailure(Refusal.NotReady))
-  private[clickhouse] def filesIdentity(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
-    binding: chronicle.storage.files.RootBinding, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean): String = ""
+  /** The default composition of a file-placed archive: the Store's, with the Files Archive part (`control`, which carries
+    * the loan of the directory or none) in place of the Store's Archive family, and the dependent families reading
+    * revisions through that part's parents. It differs from the Store's composition in exactly that part, and so does its
+    * run identity: a Store run is not a Files run and neither is recognized as the other. */
+  private[clickhouse] def installedFiles(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, bounds: Bounds,
+    indexingDefault: Boolean, control: ClickHouseTransferFilesControl): Vector[ClickHouseTransferKindSeam] = {
+    val parents = control.parents
+    ClickHouseTransferParts.compose(Vector(
+      ClickHouseTransferWorkQueueImport.files(declaration, config, bounds, parents),
+      new ClickHouseTransferWorkAccepted(config, bounds),
+      new ClickHouseTransferWorkCohorts(declaration, config, bounds),
+      new ClickHouseTransferRegistryImport(declaration, config, bounds),
+      new ClickHouseTransferSpaceChanges(config, bounds),
+      control,
+      ClickHouseTransferUploadsImport.files(config, bounds, parents),
+      ClickHouseTransferPublicationCoreImport.files(config, bounds, parents),
+      new ClickHouseTransferPublicationTags(config, bounds),
+      ClickHouseTransferPublicationPayload.files(config, bounds, parents),
+      ClickHouseTransferPublicationPieces.files(declaration, config, bounds, parents),
+      ClickHouseTransferSearchDispatch.files(declaration, indexingDefault, config, bounds, parents),
+    ))
+  }
+  private def filesComposition(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, bounds: Bounds, indexingDefault: Boolean,
+    binding: RootBinding, loan: Option[RootLoan])(native: Physical): Vector[ClickHouseTransferKindSeam] =
+    installedFiles(declaration, config, bounds, indexingDefault, new ClickHouseTransferFilesControl(binding, loan, native, config, bounds))
+  private def composition(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, bounds: Bounds, indexingDefault: Boolean,
+    placement: Placement)(native: Physical): Vector[ClickHouseTransferKindSeam] = placement match {
+    case Placement.Store => installed(declaration, config, native, bounds, indexingDefault)
+    case Placement.Files(binding) => filesComposition(declaration, config, bounds, indexingDefault, binding, None)(native)
+  }
 
-  /** Open the engine and its offline reader at one configured endpoint, with the complete default composition.
-    * `indexingDefault` is the trusted default of the command's authority: it is never read from rows. */
+  /** Open the engine and its offline reader at one configured endpoint, with the complete default composition of the
+    * selected placement. `indexingDefault` is the trusted default of the command's authority: it is never read from rows.
+    * A Files placement opens here WITHOUT the loan of its directory: this entrance observes (standings, the negative
+    * decision, Disable and the exact Complete) and refuses every step that reads the directory, `Placement`. */
   def resource(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest,
     adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean): Resource[IO, StoreImport] =
-    assembled(config, declaration, placement, accountKey, adoption, policy, bounds)(native => installed(declaration, config, native, bounds, indexingDefault))
+    assembled(config, declaration, placement, accountKey, adoption, policy, bounds)(composition(declaration, config, bounds, indexingDefault, placement))
+
+  /** The entrance of a file-placed transfer: the same importer, with the loan of the held directory, which every step that
+    * reads it takes per operation, through the command's frozen interface. Every argument is the caller's. */
+  def filesResource(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, binding: RootBinding, accountKey: Digest,
+    adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean, loan: RootLoan): Resource[IO, StoreImport] =
+    assembled(config, declaration, Placement.Files(binding), accountKey, adoption, policy, bounds)(
+      filesComposition(declaration, config, bounds, indexingDefault, binding, Some(loan)))
+
+  /** [[filesResource]] over an engine and reader the caller made (a wire that injects faults). */
+  private[clickhouse] def filesOver(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
+    binding: RootBinding, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean,
+    loan: RootLoan): IO[ClickHouseTransfer] =
+    opened(engine, native, config, declaration, Placement.Files(binding), accountKey, adoption, policy, bounds,
+      filesComposition(declaration, config, bounds, indexingDefault, binding, Some(loan))(native))
+
+  /** The run identity of the composition of a file-placed archive, as its importer stores and compares it. */
+  private[clickhouse] def filesIdentity(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
+    binding: RootBinding, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean): String =
+    new ClickHouseTransfer(engine, native, config, declaration, Placement.Files(binding), accountKey, adoption, policy, bounds,
+      filesComposition(declaration, config, bounds, indexingDefault, binding, None)(native)).runIdentity
 
   /** The same opening with a composition the caller names: for isolated slices of tests, which are not a default. */
   private[clickhouse] def assembled(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest,
@@ -957,7 +1020,7 @@ private[chronicle] object ClickHouseTransfer {
     * construction and the same reopening check as `resource`. */
   private[clickhouse] def over(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
     placement: Placement, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean): IO[ClickHouseTransfer] =
-    opened(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds, installed(declaration, config, native, bounds, indexingDefault))
+    opened(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds, composition(declaration, config, bounds, indexingDefault, placement)(native))
 
   private def opened(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
     placement: Placement, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds,
