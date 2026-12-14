@@ -30,6 +30,10 @@ private[mongodb] final class MongoTransferSearchAdmission private (bounds: Bound
   private val readHeads = new MongoTransferSearchHeadsRead
   private val pieces = deployment.map(new MongoTransferSearchPieces(_, bounds))
   private val readPieces = pieces.map(new MongoTransferSearchPiecesRead(_))
+  // The physical readback of both namespaces, in the order the evidence is swept.
+  private val physical = new MongoTransferSearchPhysicalEvidence(
+    MongoTransferSearchPhysicalEvidence.Space(MongoTransferSearchHeads.retrieval, readHeads.rootExpectation) +:
+      pieces.zip(readPieces).map((p, r) => MongoTransferSearchPhysicalEvidence.Space(p.retrieval, r.rootExpectation)).toVector)
   private def evidence(kind: Kind): Boolean = MongoTransferSearchHeadsRows.kinds(kind)
   private def optionalPieces(row: Record): Boolean = row.kind == Kind.IndexOmission || MongoTransferSearchPiecesRows.owns(row)
   private def publication(row: Record): MongoTransferSearchPieces = pieces.getOrElse(throw failure(row, Refusal.UnrepresentableStaging))
@@ -221,8 +225,10 @@ private[mongodb] final class MongoTransferSearchAdmission private (bounds: Bound
           if (!edges(key(expected))) throw failure(expected, Refusal.MissingLink)
         }
       }
-      rows.lastOption.map(doc => utf8(MemberPosition + Stored(Sharing.members.name, doc).id))
+      rows.lastOption.map(doc => utf8(MemberPosition + Stored(Sharing.members.name, doc).id)).orElse(sweep(None))
     }
+    // The physical readback follows the directory: lives, ranges and addresses of what the namespaces hold.
+    def sweep(token: Option[String]): Option[Bytes] = physical.step(unit, at, token, limits).map(next => utf8(PhysicalPosition + next))
     def users(last: Option[String]): Option[Bytes] = {
       val rows = batch(Users.collection, Seq("_id", "enabled"), last)
       if (rows.isEmpty) members(None)
@@ -242,6 +248,7 @@ private[mongodb] final class MongoTransferSearchAdmission private (bounds: Bound
         case None => users(None)
         case Some(s) if s.startsWith(UserPosition) => users(Some(s.stripPrefix(UserPosition)))
         case Some(s) if s.startsWith(MemberPosition) => members(Some(s.stripPrefix(MemberPosition)))
+        case Some(s) if s.startsWith(PhysicalPosition) => sweep(Some(s.stripPrefix(PhysicalPosition)))
         case _ => throw TransferFailure(Refusal.InvalidCursor)
       }
     } catch { case e if locate(None).isDefinedAt(e) => throw locate(None)(e) }
@@ -296,6 +303,7 @@ private[mongodb] object MongoTransferSearchAdmission {
   private val Shape = Digest.hash(Vector.empty)
   private val UserPosition = "user:"
   private val MemberPosition = "member:"
+  private val PhysicalPosition = "physical:"
   private def retrieval(namespace: String): MongoRetrieval =
     new MongoRetrieval(namespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLimits.production, RetrievalLayout.Manifest)
 

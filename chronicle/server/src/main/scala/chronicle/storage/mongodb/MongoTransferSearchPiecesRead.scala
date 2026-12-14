@@ -123,6 +123,24 @@ private[mongodb] final class MongoTransferSearchPiecesRead(pieces: MongoTransfer
     admissible(p); p
   }
 
+  /** The importer's own expectation of the installed root of `h`, for the physical evidence: the stage token the journal
+    * names, the head as the adapter reports it, the archive's piece count, and for each slot `first` until `first + count`
+    * the chunk id of the archived piece that the generation's runs place there. */
+  def rootExpectation(unit: ReadUnit, h: ManifestRecord, first: Int, count: Int): MongoTransferSearchPhysicalEvidence.Expected = {
+    val (r, c, _) = installed(unit, retrieval.reads(unit), h, UUID.fromString(h.source), Kind.IndexInstallation)
+    val at = installation(r.id)
+    val stage = c.attempt.flatMap(_.stage).getOrElse(fail(at, Refusal.MissingLink))
+    val slots = (first until first + count).toVector.map { slot =>
+      val k = Key(Kind.IndexPiece, at.parts :+ Part.Num(slot))
+      val runs = Runs.ordinals(c.generation.holds.piece, slot.toLong, slot.toLong + 1)
+      need(runs.size == 1, k, Refusal.InvalidDensity)
+      val meter = new MongoTransferArchiveNative.Meter(k, MongoTransferArchiveNative.production)
+      val row = MongoTransferArchiveNative.point(unit, PieceDocs.collection, PieceDocs.key(runs.head.origin, slot), meter)
+      k -> SessionProjection.pieceChunk(PieceDocs.chunk(Stored(PieceDocs.collection.name, row))).id
+    }
+    MongoTransferSearchPhysicalEvidence.Expected(stage, h.head, r.pieceCount, at, slots)
+  }
+
   def prepare(at: ExportWitness.Target, kind: Kind, after: Option[Cursor])(held: (ReadUnit => Boolean) => IO[Boolean]): IO[Unit] = {
     val start = previous(at, kind, after)
     var from = start.map(id)

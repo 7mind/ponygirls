@@ -94,6 +94,16 @@ private[mongodb] final class MongoTransferSearchHeadsRead {
       case _ => fail(Key(kind, Vector(Part.Text(namespace))), Refusal.UnrepresentableStaging)
     }
   }
+
+  /** The importer's own expectation of the installed root of `actual`, for the physical evidence: the archive's version and
+    * declared count, the head as the adapter reports it, and the ids of the chunks `first` until `first + count`. */
+  def rootExpectation(unit: ReadUnit, actual: ManifestRecord, first: Int, count: Int): MongoTransferSearchPhysicalEvidence.Expected = {
+    val (row, p) = installed(unit, retrieval.reads(unit), actual)
+    val named = row.id
+    val slots = p.chunks.slice(first, first + count).zipWithIndex.map((c, i) => slotKey(named, first + i, c.id) -> c.id)
+    MongoTransferSearchPhysicalEvidence.Expected(StageToken(namespace, actual.source, actual.incarnation, named.version, actual.head.pin.id),
+      actual.head, row.pieceCount, installationKey(named), slots.toVector)
+  }
 }
 
 private[mongodb] object MongoTransferSearchHeadsRead {
