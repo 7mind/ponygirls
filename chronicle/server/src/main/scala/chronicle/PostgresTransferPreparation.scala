@@ -265,8 +265,9 @@ private[chronicle] object PostgresTransferPreparation {
     * fails its seal or size check and an empty leftover is removed, so a later open never accepts a half-made one.
     *
     * Outside the claim, stated once: a process that dies between creating the coverage and the removal, or one that
-    * holds a REPLACED lock's old inode, can leave authenticated scratch of a terminal freeze; it commits no logical
-    * step, and every replay of a terminal transfer cleans again (`finish`).
+    * holds a REPLACED lock's old inode, can leave authenticated scratch of a terminal freeze; it can make no step of
+    * this freeze's SOURCE succeed (the fence refuses them), though a native unit of a target that was already issued
+    * may still commit on its own side. Every replay of a terminal transfer cleans again (`finish`, `finishLost`).
     *
     * Lock discipline: a waiting graph, not an acquisition order.
     *  1. This acquisition holds the SHARED fence read and takes the directory's lock only non-blocking: a held lock is
@@ -303,12 +304,22 @@ private[chronicle] object PostgresTransferPreparation {
     * state, rebuilds no index and opens no archive bytes. */
   private[chronicle] def finish(fence: PostgresTransferFence, decision: TransferTerminal, base: Path,
     catalog: IndexProfileCatalog, defaultIndexing: Boolean): IO[Unit] = IO.blocking {
-    val kinds = new Readers(fence,decision.frozen,new Index {
+    PostgresTransferBlockDirectory.finish(base,decision,terminalKinds(fence,decision.frozen,catalog,defaultIndexing))
+  }
+
+  /** The same, for a freeze the operator declared lost (`LostTargetCancellation`): the caller certified the Active
+    * source and its tagged receipt from PostgreSQL; no target is read, and the scratch is authenticated by this
+    * freeze's own coverage alone. */
+  private[chronicle] def finishLost(fence: PostgresTransferFence, decision: LostTargetCancellation.Decision, base: Path,
+    catalog: IndexProfileCatalog, defaultIndexing: Boolean): IO[Unit] = IO.blocking {
+    PostgresTransferBlockDirectory.finishLost(base,decision,terminalKinds(fence,decision.frozen,catalog,defaultIndexing))
+  }
+
+  private def terminalKinds(fence: PostgresTransferFence, frozen: Frozen, catalog: IndexProfileCatalog, defaultIndexing: Boolean): Set[Kind] =
+    new Readers(fence,frozen,new Index {
       def partition(observed: Frozen, kind: Kind, locked: Long => Option[HeapFile]): PostgresTransferOrderSeam.Partition =
         throw TransferFailure(Refusal.NotReady)
     },catalog,defaultIndexing,None).blockKinds
-    PostgresTransferBlockDirectory.finish(base,decision,kinds)
-  }
 
   private def assemble(fence: PostgresTransferFence, frozen: Frozen, base: Path, catalog: IndexProfileCatalog,
     defaultIndexing: Boolean, root: Option[RootBytes], factory: Factory): (Readers,() => CombinedDirectory) = {

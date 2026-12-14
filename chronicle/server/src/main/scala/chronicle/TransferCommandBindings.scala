@@ -3,9 +3,10 @@ package chronicle
 import cats.effect.{IO, Resource}
 import chronicle.PostgresTransferPreparation.RootBorrow
 import chronicle.storage.clickhouse.ClickHouseTransfer
-import chronicle.storage.files.{BoundedBlocks, CandidatePage, DiskImmutableBytes, ImmutableBytes, ObjectId, Prepared, RootBinding, Shard, WriterToken}
+import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, DiskImmutableBytes, ImmutableBytes, ObjectId, Prepared, RootBinding, Shard, WriterToken}
 import chronicle.storage.files.{Cursor as DiskCursor}
 import chronicle.storage.transfer.*
+import chronicle.storage.transfer.LostTargetCancellation.{Confirmation, DeclaredLost, Decision, TargetUnobserved}
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
 import java.nio.file.{Files, LinkOption, Path, SecureDirectoryStream}
@@ -81,9 +82,20 @@ private[chronicle] object TransferCommandBindings {
     }
   }
 
+  /** How the command opens its source's database. */
+  type OpenDatabase = (Config, IndexProfileCatalog) => Database
+  /** The root interlock's entrance as the flagged call uses it: the lease of a file-placed source's directory around the
+    * one decision (location, the pin, the comparison of both candidate directories, the decision). */
+  type LostRoot = (DiskImmutableBytes.Location, RootBinding, IO[Unit], IO[Decision]) => IO[Decision]
+  /** The three seams of a command run. Production passes [[productionSeams]]; only a test passes others. `closing` is
+    * held around the whole run and released after the outcome was kept. */
+  final case class Seams(closing: Resource[IO, Unit], database: OpenDatabase, lostRoot: LostRoot)
+  val productionSeams: Seams = Seams(Resource.unit[IO], (config, profiles) => new Database(config, profiles),
+    (location, selected, candidates, decide) => PostgresTransferRoot.underLostRoot(location, selected, candidates)(decide))
+
   final class Source private[TransferCommandBindings] (val archive: UUID, val observed: SourceStanding,
     val authority: Authority, private val fence: PostgresTransferFence, private[TransferCommandBindings] val recheckActiveRun: IO[Unit],
-    val closed: Option[Frozen], private[TransferCommandBindings] val db: Database,
+    val closed: Option[Frozen], val lost: Option[Decision], private[TransferCommandBindings] val db: Database,
     private[TransferCommandBindings] val lent: Option[Lent], private val invocation: TransferCommandConfig.Invocation) {
     /** D must call this after the freeze and before trusting observations used to open the resources. The
       * comparison and the reads are under the fence's checked frozen read, not under a pre-freeze snapshot. */
@@ -109,6 +121,69 @@ private[chronicle] object TransferCommandBindings {
         case _ => IO.unit
       })
     })
+
+    /** The flagged call, after this source was observed. PostgreSQL alone decides: no opener, no importer, no inspection
+      * of the target and (for a file-placed source) no byte root beyond the interlock around the one transaction.
+      * `slot` is whether the selected release has the opener of this placement; `scratch` is the checked scratch path;
+      * `around` is the interlock the decision runs under.
+      *
+      * An Active source declares nothing new: it replays exactly its own lost receipt (then the confirmation must be
+      * its freeze's) and finishes the scratch; an ordinary receipt or no history is `WrongReservation`. A Frozen or
+      * Cancelling source is decided once, in the fence's one transaction, from what this observation saw; if its
+      * reply is lost or fails, PostgreSQL is read again on a fresh connection: the decision committed (exactly this
+      * freeze's keyed lost receipt, however it was won and whatever PostgreSQL stands at since), or the guarded state is unchanged and the failure
+      * stands, or the reread itself fails and the outcome is unknown. Active alone is never taken for success. */
+    private[TransferCommandBindings] def declare(confirmation: Confirmation, slot: Boolean, scratch: IO[Path],
+        around: IO[Decision] => IO[Decision]): IO[LostTargetCancellation.Outcome] = {
+      def cleanup(decision: Decision, base: Path, unknown: Boolean): IO[LostTargetCancellation.Outcome] =
+        IO.defer(PostgresTransferPreparation.finishLost(fence, decision, base, authority.declaration.profiles, authority.defaultIndexing.enabled))
+          .attempt.flatMap {
+            case Right(_) => IO.pure(if (unknown) LostTargetCancellation.Outcome.DeclaredAfterUnknown(decision) else LostTargetCancellation.Outcome.Declared(decision))
+            case Left(e: TransferFailure) => IO.pure(LostTargetCancellation.Outcome.CleanupIncomplete(decision, StoreMigration.CleanupFailure(e.code)))
+            case Left(NonFatal(_)) => IO.pure(LostTargetCancellation.Outcome.CleanupIncomplete(decision, StoreMigration.CleanupFailure(Refusal.Interrupted)))
+            case Left(fatal) => IO.raiseError(fatal)
+          }
+      // The keyed row is the decision, whatever PostgreSQL stands at now: a new freeze may have followed the commit.
+      def reread(frozen: Frozen): IO[Either[Throwable, Option[Decision]]] = fence.closedStanding(frozen.request.id).attempt.map(_.map {
+        case (_, Some(LostTargetCancellation.Closed.Lost(d))) if d.frozen == frozen => Some(d)
+        case _ => None
+      })
+      def certified(frozen: Frozen, reply: Either[Throwable, Decision]): IO[(Decision, Boolean)] = reply match {
+        case Right(made) => reread(frozen).flatMap {
+          case Right(Some(d)) if d == made => IO.pure((d, false))
+          case Right(_) => IO.raiseError(TransferFailure(Refusal.SourceChanged))
+          case Left(_) => IO.raiseError(TransferFailure(Refusal.Interrupted))
+        }
+        case Left(failure) => reread(frozen).flatMap {
+          // Committed though the call did not answer cleanly: the lease's release after the commit, a lost reply, or
+          // a concurrent identical declaration. Never a failed decision; told as unknown, then as a replay.
+          case Right(Some(d)) => IO.pure((d, true))
+          case Right(None) => IO.raiseError(failure)
+          case Left(_) => IO.raiseError(TransferFailure(Refusal.Interrupted))
+        }
+      }
+      def decide(expected: SourceStanding, frozen: Frozen): IO[LostTargetCancellation.Outcome] = for {
+        _ <- IO(check(slot, Refusal.NotReady))
+        _ <- IO(check(Confirmation.of(frozen) == confirmation, Refusal.WrongReservation))
+        base <- scratch
+        reply <- around(fence.declareLost(expected, confirmation) { (session, found) =>
+          requireHeader(found.header, archive, found.request.id, authority.bindings)
+          isolate(session.connection, session.schema)
+          verifyStored(session.connection, session.table, authority)
+        }).attempt
+        made <- certified(frozen, reply)
+        out <- cleanup(made._1, base, made._2)
+      } yield out
+      sanitized(observed match {
+        case _: SourceStanding.Active => lost match {
+          case Some(d) => IO(check(d.confirmation == confirmation, Refusal.WrongReservation)) *> scratch.flatMap(cleanup(d, _, false))
+          case None => IO.raiseError(TransferFailure(Refusal.WrongReservation))
+        }
+        case SourceStanding.Frozen(f) => decide(observed, f)
+        case SourceStanding.Cancelling(c) => decide(observed, c.frozen)
+        case _: SourceStanding.Retired => IO.raiseError(TransferFailure(Refusal.WrongRetirement))
+      })
+    }
 
     private def exporter(scratch: Path, bounds: Bounds): PostgresTransferExport = new PostgresTransferExport(fence, scratch,
       authority.declaration.profiles, authority.defaultIndexing.enabled, bounds, bounds, lent.map(_.borrow),
@@ -212,12 +287,14 @@ private[chronicle] object TransferCommandBindings {
     * enters the exclusion, so it never reads the directory either. */
   private def candidates(selected: Selection.Files, base: StoreRootTransfer, recheck: IO[Unit]): StoreRootTransfer = new StoreRootTransfer {
     def exclusively[A](request: FreezeRequest)(work: RootTransferView => IO[A]): IO[A] = base.exclusively(request) { view =>
-      IO.blocking {
-        List(selected.source, selected.target).foreach { path =>
-          val found = try physical(path) catch { case NonFatal(_) => throw TransferFailure(Refusal.RootAuthority) }
-          check(found == ((selected.pin.device, selected.pin.inode)), Refusal.RootAuthority)
-        }
-      } *> recheck *> work(view)
+      checkCandidates(selected) *> recheck *> work(view)
+    }
+  }
+  /** Both candidate locations against the pins the operator configured independently, read without following a link. */
+  private def checkCandidates(selected: Selection.Files): IO[Unit] = IO.blocking {
+    List(selected.source, selected.target).foreach { path =>
+      val found = try physical(path) catch { case NonFatal(_) => throw TransferFailure(Refusal.RootAuthority) }
+      check(found == ((selected.pin.device, selected.pin.inode)), Refusal.RootAuthority)
     }
   }
 
@@ -266,13 +343,40 @@ private[chronicle] object TransferCommandBindings {
   private val LayoutStates = Set("42P01", "42703", "42804", "3F000")
   private val Layout = PostgresLifecycle.searchFillSchema._2
   private def check(ok: Boolean, code: Refusal): Unit = if (!ok) throw TransferFailure(code)
-  private[chronicle] def sanitized[A](io: IO[A]): IO[A] = io.adaptError {
+  private val sanitizing: PartialFunction[Throwable, Throwable] = {
     case e: Invalid => e
+    // The command's own two private outcomes carry nothing but a decision or a sanitized failure and a freeze.
+    case e: DeclaredLost => e
+    case e: TargetUnobserved => e
     case e: TransferFailure => TransferFailure(e.code, e.kind, e.range)
     case e: StorageFailure if e.state.exists(LayoutStates) => TransferFailure(Refusal.SourceLayout)
     case e: java.sql.SQLException if LayoutStates(e.getSQLState) => TransferFailure(Refusal.SourceLayout)
     case e: StorageFailure if e.state.exists(Set("55P03", "57014", "40P01")) => TransferFailure(Refusal.SourceBusy)
     case NonFatal(_) => TransferFailure(Refusal.Interrupted)
+  }
+  private[chronicle] def sanitized[A](io: IO[A]): IO[A] = io.adaptError(sanitizing)
+
+  /** Tag the failure of the opener's own acquisition and first observation, and nothing else: not its use, not its
+    * release, not the caller's checks before or after. The tag carries the sanitized failure and the exact freeze the
+    * source was observed in, so that, after the failure, PostgreSQL can be read again independently and the operator
+    * be offered the declaration; it is never itself a verdict about the target. Only a Frozen or Cancelling source
+    * has a freeze to carry. */
+  private def tagged(open: Resource[IO, Native], standing: SourceStanding): Resource[IO, Native] = {
+    val frozen = standing match {
+      case SourceStanding.Frozen(f) => Some(f)
+      case SourceStanding.Cancelling(c) => Some(c.frozen)
+      case _ => None
+    }
+    frozen.fold(open) { f =>
+      open.attempt.evalMap {
+        case Right(native) => IO.pure(native)
+        case Left(e) => sanitizing.lift(e) match {
+          case Some(failure: TransferFailure) => IO.raiseError[Native](TargetUnobserved(failure, f))
+          case Some(other) => IO.raiseError[Native](other)
+          case None => IO.raiseError[Native](e)
+        }
+      }
+    }
   }
 
   // The SQL exporter reads owner admission using this default; profile selection and descriptors give the
@@ -337,22 +441,34 @@ private[chronicle] object TransferCommandBindings {
     * importer's [[RootLoan]]; the loan is revoked before the importer closes.
     * `checkScratch` is the production check of the scratch path; only a test replaces it. This is the Store entrance. */
   def executing(spec: Spec, release: Release, bounds: Bounds = Bounds.Production,
-    checkScratch: Path => Path = checkedScratch): Resource[IO, Execution] = execution(spec, release, bounds, checkScratch, None)
+    checkScratch: Path => Path = checkedScratch): Resource[IO, Execution] =
+    untagged(execution(spec, release, bounds, checkScratch, None, productionSeams.database))
 
   /** The entrance of a file-placed request: the opening of the source's directory is REQUIRED, as is every other
     * argument. The Store entrance `executing` refuses a Files request (and this one a Store request), typed and before
     * anything is read, opened or frozen. */
   def executingFiles(spec: Spec, release: Release, bounds: Bounds, checkScratch: Path => Path,
-    locate: Path => DiskImmutableBytes.Location): Resource[IO, Execution] = execution(spec, release, bounds, checkScratch, Some(locate))
+    locate: Path => DiskImmutableBytes.Location): Resource[IO, Execution] =
+    untagged(execution(spec, release, bounds, checkScratch, Some(locate), productionSeams.database))
 
-  private def execution(spec: Spec, release: Release, bounds: Bounds, checkScratch: Path => Path,
-    entrance: Option[Path => DiskImmutableBytes.Location]): Resource[IO, Execution] = (for {
+  /** The tag of an unobserved target belongs to the command's own path (`TransferCommand.ordinary` calls `execution`): the
+    * two public entrances above fail as they always did, with the typed failure the tag carries. */
+  private def untagged(open: Resource[IO, Execution]): Resource[IO, Execution] =
+    open.handleErrorWith(error => Resource.eval(IO.raiseError[Execution](error match {
+      case tag: TargetUnobserved => tag.failure
+      case other => other
+    })))
+
+  private[chronicle] def execution(spec: Spec, release: Release, bounds: Bounds, checkScratch: Path => Path,
+    entrance: Option[Path => DiskImmutableBytes.Location], database: OpenDatabase): Resource[IO, Execution] = (for {
     chosen <- Resource.eval(sanitized(IO {
       val selected = select(spec)
       check((selected == Selection.Store) == entrance.isEmpty, Refusal.Placement)
       selected
     }))
-    from <- source(spec, chosen)
+    from <- source(spec, chosen, database)
+    // The durable declaration is told before anything is opened, whatever the release says.
+    _ <- Resource.eval(from.lost.fold(IO.unit)(d => IO.raiseError[Unit](DeclaredLost(d))))
     launch <- Resource.eval(IO(chosen match {
       case Selection.Store =>
         val store = release.opener(spec.target).getOrElse(throw TransferFailure(Refusal.NotReady))
@@ -365,7 +481,7 @@ private[chronicle] object TransferCommandBindings {
     scratch <- Resource.eval(IO.blocking(checkScratch(spec.scratch)))
     frozen = frozenOf(from.observed).orElse(from.closed)
     native = new NativeRequest(from.authority, from.archive, spec.invocation.id, frozen, bounds)
-    to <- launch(native)
+    to <- tagged(Resource.suspend(IO(launch(native))), from.observed)
     _ <- Resource.eval(IO(checkPair(spec.invocation.mode, from.observed, to.observed.standing, from.closed)))
     _ <- Resource.eval(IO.whenA(spec.invocation.mode == Mode.Run)(from.recheckActiveRun))
     request = FreezeRequest(spec.invocation.id, to.observed.identity, chosen.placement)
@@ -384,6 +500,54 @@ private[chronicle] object TransferCommandBindings {
   } yield new Execution(from.archive, request, mode, retirement,
     if (mode == Mode.Cancel) new CancelOnly(to.importer) else to.importer, native.bounds, roots))
     .handleErrorWith(error => Resource.eval(sanitized(IO.raiseError[Execution](error))))
+
+  /** Whether the release has the opener of this selection's placement. It is never invoked by a declaration; its
+    * existence is the only thing of the release that a declaration needs. */
+  private def released(spec: Spec, chosen: Selection, release: Release): Boolean = chosen match {
+    case Selection.Store => release.opener(spec.target).nonEmpty
+    case _: Selection.Files => release.filesOpener(spec.target).nonEmpty
+  }
+
+  /** The flagged call `cancel UUID --target-is-lost H`: the checked source (PostgreSQL only: nothing else is read or
+    * opened, and no target capability exists in this function's reach), then the decision the delivered IO takes.
+    * A file-placed source additionally holds its byte root through the interlock around the one decision, and only
+    * there: a replay of an ID already declared lost never calls the interlock and opens no directory. The answers of
+    * the interlock keep their meaning: its acquisition refusals pass as they are, a busy root is the command's
+    * `SourceBusy`, and an unknown failure of the directory stays unknown (it is sanitized, never a verdict). */
+  private[chronicle] def declaring(spec: Spec, confirmation: Confirmation, release: Release, checkScratch: Path => Path,
+    entrance: Option[Path => DiskImmutableBytes.Location], seams: Seams): Resource[IO, IO[LostTargetCancellation.Outcome]] = (for {
+    chosen <- Resource.eval(sanitized(IO {
+      val selected = select(spec)
+      check((selected == Selection.Store) == entrance.isEmpty, Refusal.Placement)
+      selected
+    }))
+    from <- source(spec, chosen, seams.database)
+  } yield {
+    val around: IO[Decision] => IO[Decision] = chosen match {
+      case Selection.Store => decide => decide
+      case files: Selection.Files => decide => IO.defer {
+        val locate = entrance.getOrElse(throw TransferFailure(Refusal.Placement))
+        seams.lostRoot(locate(files.source), files.pin, checkCandidates(files), decide).adaptError {
+          case _: ByteFailure.Busy => TransferFailure(Refusal.SourceBusy)
+        }
+      }
+    }
+    from.declare(confirmation, released(spec, chosen, release), IO.blocking(checkScratch(spec.scratch)), around)
+  }).handleErrorWith(error => Resource.eval(sanitized(IO.raiseError[IO[LostTargetCancellation.Outcome]](error))))
+
+  /** After an ordinary cancel failed at its target's acquisition or first observation: read PostgreSQL again,
+    * independently, and give the confirmation only if the source still stands Frozen or Cancelling in exactly the freeze
+    * the failure carried, its checked authority still holds and the release still has the opener. Any failure of
+    * this read, a stop, a retirement or a thaw in between gives none. It never opens the target. */
+  private[chronicle] def offer(spec: Spec, release: Release, frozen: Frozen, database: OpenDatabase): IO[Option[Confirmation]] =
+    IO(select(spec)).flatMap { chosen =>
+      if (!released(spec, chosen, release)) IO.pure(Option.empty[Confirmation])
+      else source(spec, chosen, database).use(from => IO(from.observed match {
+        case SourceStanding.Frozen(f) if f == frozen => Option(Confirmation.of(f))
+        case SourceStanding.Cancelling(c) if c.frozen == frozen => Option(Confirmation.of(c.frozen))
+        case _ => Option.empty[Confirmation]
+      }))
+    }.handleError(_ => Option.empty[Confirmation])
 
   private def checkPair(mode: Mode, source: SourceStanding, target: TargetStanding, closed: Option[Frozen]): Unit = (mode, source, target) match {
     case (Mode.Run, _: SourceStanding.Active, _: TargetStanding.Empty) => ()
@@ -408,7 +572,9 @@ private[chronicle] object TransferCommandBindings {
   private[chronicle] def source(spec: Spec): Resource[IO, Source] =
     Resource.eval(sanitized(IO(select(spec)))).evalTap(chosen => sanitized(IO(check(chosen == Selection.Store, Refusal.Placement)))).flatMap(source(spec, _))
 
-  private[chronicle] def source(spec: Spec, chosen: Selection): Resource[IO, Source] = (for {
+  private[chronicle] def source(spec: Spec, chosen: Selection): Resource[IO, Source] = source(spec, chosen, productionSeams.database)
+
+  private[chronicle] def source(spec: Spec, chosen: Selection, database: OpenDatabase): Resource[IO, Source] = (for {
     saved <- Resource.eval(sanitized(bootstrap(spec)))
     config <- Resource.eval(IO {
       val manifest = spec.source.embedding match {
@@ -423,7 +589,7 @@ private[chronicle] object TransferCommandBindings {
       configured("embedding")(spec.source.resolved(manifest))
     })
     trusted <- Resource.eval(IO.blocking(authority(config, saved, chosen.placement)))
-    db <- Resource.fromAutoCloseable(IO.blocking(new Database(config, trusted.declaration.profiles)))
+    db <- Resource.fromAutoCloseable(IO.blocking(database(config, trusted.declaration.profiles)))
     fence = new PostgresTransferFence(db, trusted.bindings)
     standing <- Resource.eval(sanitized(fence.standing))
     _ <- Resource.eval(sanitized(IO.blocking(db.transaction { c =>
@@ -435,9 +601,9 @@ private[chronicle] object TransferCommandBindings {
       verifyStored(c, table, trusted)
     })))
     _ <- Resource.eval(sanitized(fence.standing.flatMap(s => IO(check(s == standing, Refusal.SourceChanged)))))
-    closed <- Resource.eval(sanitized(standing match {
-      case _: SourceStanding.Active if spec.invocation.mode == Mode.Cancel => closedCancellation(fence, spec, trusted)
-      case _ => IO.pure(None)
+    history <- Resource.eval(sanitized(standing match {
+      case _: SourceStanding.Active if spec.invocation.mode == Mode.Cancel => closedHistory(fence, spec, trusted)
+      case _ => IO.pure[History]((None, None))
     }))
     _ <- Resource.eval(IO {
       val frozen = frozenOf(standing)
@@ -455,7 +621,7 @@ private[chronicle] object TransferCommandBindings {
       case files: Selection.Files => Some(new Lent(files.pin))
       case Selection.Store => None
     }
-    from = new Source(spec.sourceArchive, standing, trusted, fence, recheck, closed, db, lent, spec.invocation)
+    from = new Source(spec.sourceArchive, standing, trusted, fence, recheck, history._1, history._2, db, lent, spec.invocation)
     _ <- Resource.eval(standing match {
       case SourceStanding.Frozen(f) => from.recheckFrozen(f, f.request)
       case _ => IO.unit
@@ -472,19 +638,30 @@ private[chronicle] object TransferCommandBindings {
     check((f.request.successor.backend, f.request.successor.database) == backend, Refusal.TargetChanged)
   }
 
-  /** An Active source with a closed row for this ID: the row's own evidence (what the fence stored when it thawed)
-    * must name this archive, this request ID and the configured target before any native store is opened, so that a
-    * replacement database is never opened for it. It returns the frozen request the closed cancellation carried. */
-  private def closedCancellation(fence: PostgresTransferFence, spec: Spec, trusted: Authority): IO[Option[Frozen]] =
-    fence.terminalEvidence(spec.invocation.id).flatMap(evidence => IO {
-      check(evidence.standing == SourceStanding.Active(spec.sourceArchive), Refusal.SourceChanged)
-      val saved = evidence.cancellation.getOrElse(throw TransferFailure(Refusal.WrongReservation))
-      val frozen = saved.negative.cancelling.frozen
-      check(frozen.request.id == spec.invocation.id && saved.negative.disabled.id == spec.invocation.id &&
-        saved.negative.disabled.target == frozen.request.successor, Refusal.WrongReservation)
-      bound(frozen, spec, trusted)
-      Some(frozen)
-    })
+  /** What an Active source's closed row for this ID says: the frozen request of an ordinary cancellation, or the
+    * decision of a declaration that the target is lost. */
+  private type History = (Option[Frozen], Option[Decision])
+
+  /** An Active source with a closed row for this ID: the row's own evidence (what the fence stored when it thawed, or
+    * when it declared the loss) must name this archive, this request ID and the configured target before any native
+    * store is opened, so that a replacement database is never opened for it. The standing and the row are one
+    * observation. */
+  private def closedHistory(fence: PostgresTransferFence, spec: Spec, trusted: Authority): IO[History] =
+    fence.closedStanding(spec.invocation.id).flatMap { (standing, row) => IO {
+      check(standing == SourceStanding.Active(spec.sourceArchive), Refusal.SourceChanged)
+      row.getOrElse(throw TransferFailure(Refusal.WrongReservation)) match {
+        case LostTargetCancellation.Closed.Ordinary(saved) =>
+          val frozen = saved.negative.cancelling.frozen
+          check(frozen.request.id == spec.invocation.id && saved.negative.disabled.id == spec.invocation.id &&
+            saved.negative.disabled.target == frozen.request.successor, Refusal.WrongReservation)
+          bound(frozen, spec, trusted)
+          (Option(frozen), Option.empty[Decision])
+        case LostTargetCancellation.Closed.Lost(decision) =>
+          check(decision.frozen.request.id == spec.invocation.id, Refusal.WrongReservation)
+          bound(decision.frozen, spec, trusted)
+          (Option.empty[Frozen], Option(decision))
+      }
+    }}
 
   private def bootstrap(spec: Spec): IO[AdoptedManifest] = Resource.fromAutoCloseable(IO.interruptibleMany(
     DatabaseWait.connection(spec.source.jdbcConfig, spec.source.databaseStartWait, _ => ()))).use { c => IO.blocking {
@@ -527,7 +704,7 @@ private[chronicle] object TransferCommandBindings {
     val closed = Sql.one(c, s"SELECT 1 FROM ONLY $past WHERE freeze_id=?", invocation.id.value)(_ => true).nonEmpty
     invocation.mode match {
       case Mode.Run => check(!closed, Refusal.SourceChanged)
-      // A closed row consumes the ID but certifies nothing. `closedCancellation` binds the row's own evidence to
+      // A closed row consumes the ID but certifies nothing. `closedHistory` binds the row's own evidence to
       // this archive, request and target, and D's `cancelled` alone compares it with the target's negative.
       case Mode.Cancel => check(closed, Refusal.WrongReservation)
       case Mode.Resume => throw TransferFailure(Refusal.SourceChanged)

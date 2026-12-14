@@ -232,15 +232,17 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   /** Finish removing this transfer's preparation scratch after its terminal decision was recovered from committed
     * evidence of both sides (the caller's job: nothing here proves a decision).
     *
-    * Why no proof of the original lock inode is needed. A terminal decision is final: the source's fence and both
-    * targets refuse every further committing step of this freeze, whichever lock inode a runner of this transfer
-    * holds. Removing derived scratch under such a runner can make its next step fail, never succeed wrongly. What is
-    * removed is decided by the coverage's authentication alone (its stamp, the snapshot of THIS frozen witness and
+    * Why no proof of the original lock inode is needed. A terminal decision is final for the SOURCE: after it, this
+    * freeze's retirement cannot be obtained and the source never serves from it again, whichever lock inode a runner
+    * of this transfer holds. A native unit of a target that was already issued may still commit on its own side (a
+    * Disabled target refuses it, a lost one cannot be told); it cannot make this freeze's source or any serving
+    * standing. Removing derived scratch under such a runner can make its next step fail, never succeed wrongly. What
+    * is removed is decided by the coverage's authentication alone (its stamp, the snapshot of THIS frozen witness and
     * the registered kinds); never an unauthenticated file, never another freeze's, never the lock. The flock on the
     * lock file currently named serializes cleaners as far as it can; two cleaners that both run are harmless because
     * every removal is idempotent (an absent file is not an error and widens nothing). A runner that still holds a
-    * REPLACED lock's old inode honours no lock and can leave derived scratch behind; it can commit no logical step,
-    * and every replay of a terminal transfer cleans again.
+    * REPLACED lock's old inode honours no lock and can leave derived scratch behind; the source refuses every
+    * further step of this freeze, and every replay of a terminal transfer cleans again.
     *
     * Terminal-only: a lock-only (or empty) directory is already clean and is not populated; the lock is never
     * unlinked. The caller holds no fence lock: the fence is not read here at all. */
@@ -255,6 +257,17 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       try handle.cleanup(standing._1,standing._2) finally handle.close()
     }
   }
+
+  /** The same terminal-only cleanup for a freeze the operator declared lost: its PostgreSQL decision (Active, with the
+    * tagged receipt under this freeze's ID) was certified by the caller; no target is asked, and none is named here.
+    * The arm is authenticated by this freeze's own coverage alone, exactly as `finish` is: another freeze's coverage
+    * is refused (`SourceChanged`) and kept byte for byte, an unauthenticated file is never removed, the lock is never
+    * created or unlinked, a directory without coverage is already clean, and every removal is idempotent. */
+  def finishLost(base: Path, decision: LostTargetCancellation.Decision, kinds: Set[Kind], cut: String => Unit = _ => ()): Unit =
+    hold(base,decision.frozen,kinds,terminalOnly=true).foreach { handle =>
+      handle.terminalCut = cut
+      try handle.cleanupLost(SourceStanding.Active(decision.frozen.header.archive)) finally handle.close()
+    }
 
   /** Composition uses a single handle. The namespace accessor takes no second lock and must not outlive it. */
   def openTogether(base: Path, frozen: Frozen, kinds: Set[Kind], cut: String => Unit = _ => ()): (Directory,() => Storage) =
@@ -933,6 +946,15 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         case _ => false
       }
       check(terminal,Refusal.WrongRetirement)
+      clean()
+    }}
+    /** The declared-lost arm: the source is Active again and nothing of a target is consulted. */
+    def cleanupLost(source: SourceStanding): Unit = synchronized { disk {
+      active()
+      check(source == SourceStanding.Active(frozen.header.archive),Refusal.WrongRetirement)
+      clean()
+    }}
+    private def clean(): Unit = {
       if (!state.terminal) {
         // Terminal authority permits authentication and deletion, not serving or dereferencing a heap.
         if (!ready && (terminalOnly || state.ranges.nonEmpty || exists(RangeFile))) checkedRanges { while(prepareStep()==DirectoryState.Checking) () }
@@ -956,7 +978,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         files.removeIfPresent(StateFile,StateFile)
       }
       check(names() == Set(LockFile),Refusal.SourceLayout)
-    }}
+    }
     def abandonCreated(): Unit = synchronized { disk {
       // Only the coverage this handle wrote and nothing since: still its first seal, no log, range or order artifact.
       if (created.contains(committed) && !closed && !failed) {

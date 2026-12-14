@@ -40,11 +40,24 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
   private def decision[A](work: (Connection, Schema, State) => A): IO[A] = IO.blocking(transact(work))
 
   def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = decision { (c,schema,state) =>
-    val closed = schema.closed(c,id).map(r => ClosedCancellation(NegativeDecision(r.cancelling,r.disabled),r.root))
+    // Ordinary evidence only: a freeze declared lost has no negative decision to certify, and is never one.
+    val closed = schema.closed(c,id).collect { case Closure.Ordinary(r) => ClosedCancellation(NegativeDecision(r.cancelling,r.disabled),r.root) }
     val handoff = state.receipt.collect { case RootReceipt.Handoff(h) => h }
     SourceTerminalEvidence(state.standing,closed,handoff)
   }
   def standing: IO[SourceStanding] = decision((_,_,state) => state.standing)
+
+  /** The standing and the keyed closed row of `id` from one committed observation under the decision exclusion, so that
+    * an ID declared lost and an ID that ended in an ordinary cancellation are told apart without a second read. */
+  def closedStanding(id: FreezeId): IO[(SourceStanding, Option[LostTargetCancellation.Closed])] = decision { (c,schema,state) =>
+    val row = schema.closed(c,id).map {
+      case Closure.Ordinary(r) => LostTargetCancellation.Closed.Ordinary(ClosedCancellation(NegativeDecision(r.cancelling,r.disabled),r.root))
+      case Closure.Lost(d) =>
+        check(d.frozen.header.archive == state.archive,Refusal.SourceLayout)
+        LostTargetCancellation.Closed.Lost(d)
+    }
+    (state.standing,row)
+  }
 
   /** Observe both members from the same committed control row; separate reads are not a decision witness. */
   def rootStanding: IO[(SourceStanding, Option[RootReceipt])] = decision((_,_,s) => (s.standing,s.receipt))
@@ -168,20 +181,69 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
     },Refusal.RootAuthority)
     val receipt = Cancellation(cancelling,disabled,root)
     state.standing match {
-      case active: SourceStanding.Active if active.archive == cancelling.frozen.header.archive && schema.closed(c,request.id).contains(receipt) => active
+      case active: SourceStanding.Active if active.archive == cancelling.frozen.header.archive && schema.closed(c,request.id).contains(Closure.Ordinary(receipt)) => active
       case SourceStanding.Cancelling(found) if found == cancelling =>
         check(state.receipt == root.map(RootReceipt.Reclaim.apply) &&
           root.forall(_ => bindings.matches(cancelling.frozen.header)),Refusal.RootAuthority)
         check(schema.lockTables(c) == state.tables,Refusal.SourceLayout)
         schema.requireGuards(c,state.tables)
         state.tables.foreach(t => Sql.exec(c,s"DROP TRIGGER $Guard ON ${schema.table(t.name)}"))
-        val written = Sql.exec(c,s"INSERT INTO ${schema.table(Closed)} (freeze_id,receipt) VALUES (?,?::jsonb)",request.id.value,encode(receipt))
+        val written = Sql.exec(c,s"INSERT INTO ${schema.table(Closed)} (freeze_id,receipt) VALUES (?,?::jsonb)",request.id.value,encode[Closure](Closure.Ordinary(receipt)))
         check(written == 1,Refusal.SourceChanged)
         val active = SourceStanding.Active(cancelling.frozen.header.archive)
         schema.write(c,state,State(active,Nil,None))
         active
       case _ => throw TransferFailure(Refusal.SourceChanged)
     }
+  }
+
+  /** The explicit declaration that the target of this freeze is lost: ONE transaction that thaws exactly this freeze
+    * and records the tagged receipt under its ID. Nothing observed before it elects the winner; it re-decides everything
+    * itself, and neither a target nor the root is read. `expected` is the Frozen or Cancelling standing the caller
+    * observed, `confirmation` the value the operator gave, and `stored` the caller's check of the archive's stored
+    * authority (header, declaration, adoption, policy, placement facts) on this transaction's connection, called
+    * only after the complete content inventory is locked `ACCESS EXCLUSIVE`.
+    *
+    * In order, under the lifecycle then the transfer lock (`transact`): the control row equals `expected` exactly
+    * (a Retired source is `WrongRetirement`, anything else `SourceChanged`); the confirmation names its freeze
+    * (`WrongReservation`); the ID is unused; the root receipt is none, or exactly the valid Files reclaim of that very
+    * cancellation (never a hand-off). Then the inventory is locked and compared again (identities, control row, ledger,
+    * guards that are unconditional and enabled for every session), `stored` runs, and only then are the guards dropped,
+    * the receipt inserted with a fresh decision ID and the control row compare-and-set to Active with no witness and
+    * no root receipt, all in the one commit. A retirement that committed first leaves this refusing, and a declaration
+    * that committed first leaves no retirement to replay: both are decided by the same locks and the same compare. */
+  def declareLost(expected: SourceStanding, confirmation: LostTargetCancellation.Confirmation)(
+      stored: (ReadSession, Frozen) => Unit): IO[LostTargetCancellation.Decision] = decision { (c,schema,state) =>
+    val (frozen,prior) = expected match {
+      case SourceStanding.Frozen(f) => (f,Option.empty[Cancelling])
+      case SourceStanding.Cancelling(p) => (p.frozen,Some(p))
+      case _ => throw TransferFailure(Refusal.SourceChanged)
+    }
+    state.standing match {
+      case now if now == expected => ()
+      case _: SourceStanding.Retired => throw TransferFailure(Refusal.WrongRetirement)
+      case _ => throw TransferFailure(Refusal.SourceChanged)
+    }
+    check(LostTargetCancellation.Confirmation.of(frozen) == confirmation,Refusal.WrongReservation)
+    check(schema.closed(c,frozen.request.id).isEmpty,Refusal.SourceChanged)
+    val reclaim = state.receipt match {
+      case None => Option.empty[RootReclaim]
+      case Some(RootReceipt.Reclaim(q)) if prior.contains(q.cancelling) => Some(q)
+      case _ => throw TransferFailure(Refusal.SourceLayout)
+    }
+    check(schema.lockTables(c) == state.tables,Refusal.SourceLayout)
+    check(schema.readState(c) == state,Refusal.SourceChanged)
+    schema.requireReadLedger(c,frozen.header.sourceLayout)
+    schema.requireGuards(c,state.tables)
+    schema.guardedReadTables(c,state.tables)
+    stored(schema.lockedSession(c,state.tables),frozen)
+    check(state.archive == frozen.header.archive && bindings.matches(frozen.header),Refusal.SourceChanged)
+    val declared = LostTargetCancellation.Decision(frozen,prior,reclaim,frozen.header.placement,UUID.randomUUID())
+    state.tables.foreach(t => Sql.exec(c,s"DROP TRIGGER $Guard ON ${schema.table(t.name)}"))
+    val written = Sql.exec(c,s"INSERT INTO ${schema.table(Closed)} (freeze_id,receipt) VALUES (?,?::jsonb)",frozen.request.id.value,encode[Closure](Closure.Lost(declared)))
+    check(written == 1,Refusal.SourceChanged)
+    schema.write(c,state,State(SourceStanding.Active(frozen.header.archive),Nil,None))
+    declared
   }
 
   /** Bracket the independent sealed scan, not its individual read transactions. A heap rewrite
@@ -315,6 +377,12 @@ private[chronicle] object PostgresTransferFence {
     */
   private final case class ReadMember(table: Table, kind: String, owned: Boolean, guarded: Boolean)
   private final case class Cancellation(cancelling: Cancelling, disabled: Disabled, root: Option[RootReclaim])
+  /** The two disjoint receipts a closed ID can hold: the untagged ordinary one (strictly its three members), and the
+    * `lost` one of the explicit declaration. */
+  private enum Closure {
+    case Ordinary(receipt: Cancellation)
+    case Lost(decision: LostTargetCancellation.Decision)
+  }
   private final case class State(standing: SourceStanding, tables: List[Table], receipt: Option[RootReceipt]) {
     def archive: UUID = standing match {
       case SourceStanding.Active(id) => id
@@ -358,6 +426,15 @@ private[chronicle] object PostgresTransferFence {
     case RootReceipt.Reclaim(q) => io.circe.Json.obj("reclaim" -> summon[Codec[RootReclaim]].apply(q))
   })
   private given Codec[Cancellation] = Codec.forProduct3("cancelling","disabled","root")(Cancellation.apply)(r => (r.cancelling,r.disabled,r.root))
+  private given Codec[LostTargetCancellation.Decision] = Codec.forProduct5("frozen","prior","reclaim","placement","transition")(
+    LostTargetCancellation.Decision.apply)(d => (d.frozen,d.prior,d.reclaim,d.placement,d.transition))
+  private given Codec[Closure] = Codec.from(Decoder.instance { c => c.keys.map(_.toList) match {
+    case Some(List("lost")) => c.get[LostTargetCancellation.Decision]("lost").map(Closure.Lost.apply)
+    case _ => summon[Decoder[Cancellation]].apply(c).map(Closure.Ordinary.apply)
+  }}, Encoder.instance {
+    case Closure.Ordinary(r) => summon[Codec[Cancellation]].apply(r)
+    case Closure.Lost(d) => io.circe.Json.obj("lost" -> summon[Codec[LostTargetCancellation.Decision]].apply(d))
+  })
   private given Codec[Table] = Codec.forProduct2("oid","name")(Table.apply)(t => (t.oid,t.name))
   private given [A: Codec]: Codec[Detail[A]] = Codec.forProduct2("witness","tables")(Detail.apply[A])(d => (d.witness,d.tables))
   private def encode[A: Codec](v: A): String = summon[Codec[A]].apply(v).noSpaces
@@ -499,8 +576,16 @@ private[chronicle] object PostgresTransferFence {
         content.map(_.table) == frozenTables && content.forall(_.guarded),Refusal.SourceLayout)
       content.map(_.table.name).toSet
     }
-    def closed(c: Connection, id: FreezeId): Option[Cancellation] =
-      Sql.one(c,s"SELECT receipt::text FROM ONLY ${table(Closed)} WHERE freeze_id=?",id.value)(r => decode[Cancellation](r.getString(1)))
+    /** The row keyed by `id`. A tagged receipt must keep its own relationships and be keyed by its own freeze. */
+    def closed(c: Connection, id: FreezeId): Option[Closure] =
+      Sql.one(c,s"SELECT receipt::text FROM ONLY ${table(Closed)} WHERE freeze_id=?",id.value) { r =>
+        val found = decode[Closure](r.getString(1))
+        found match {
+          case Closure.Lost(d) => check(d.consistent && d.frozen.request.id == id,Refusal.SourceLayout)
+          case _: Closure.Ordinary => ()
+        }
+        found
+      }
     private def stored(state: State): (String, String) = state.standing match {
       case _: SourceStanding.Active => "Active" -> "null"
       case SourceStanding.Frozen(f) => "Frozen" -> encode(Detail(f,state.tables))

@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.IO
 import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.FreezeId
+import chronicle.storage.transfer.LostTargetCancellation.Confirmation
 import io.circe.{HCursor, Json, JsonObject, Decoder}
 import java.net.URI
 import java.nio.file.{Files, Path}
@@ -16,7 +17,8 @@ import scala.util.control.NonFatal
 /** Command-only grammar. The serving configuration decoder never sees a native selector. */
 private[chronicle] object TransferCommandConfig {
   enum Mode { case Run, Resume, Cancel }
-  final class Invocation private[TransferCommandConfig] (val config: Path, val mode: Mode, val id: FreezeId)
+  /** `lost` is the confirmation of `cancel UUID --target-is-lost H`; it exists only with `Mode.Cancel`. */
+  final class Invocation private[TransferCommandConfig] (val config: Path, val mode: Mode, val id: FreezeId, val lost: Option[Confirmation])
   final case class Invalid(member: String) extends RuntimeException(s"invalid transfer member: $member")
   enum Target {
     case Mongo(endpoint: MongoEndpoint, waitFor: FiniteDuration)
@@ -45,6 +47,12 @@ private[chronicle] object TransferCommandConfig {
     parsed
   }
 
+  /** The flag that turns `cancel` into the declaration that the reserved target is lost. */
+  val LostFlag = "--target-is-lost"
+
+  /** `run|resume|cancel UUID`, or `cancel UUID --target-is-lost H` with H exactly 64 lowercase hexadecimal digits. Any
+    * other shape (a missing, repeated or misplaced flag, an extra token, the flag with `run` or `resume`) is
+    * `arguments`; a flag in its place with a malformed H is `confirmation`. */
   def arguments(args: List[String]): Invocation = args match {
     case List("migrate-store", config, action, id) =>
       val mode = action match {
@@ -55,7 +63,12 @@ private[chronicle] object TransferCommandConfig {
       }
       val freeze = FreezeId(uuid(id, "freeze-id"))
       require(config.nonEmpty && !config.startsWith("-"), "CONFIG.json")
-      new Invocation(at("CONFIG.json")(Path.of(config)), mode, freeze)
+      new Invocation(at("CONFIG.json")(Path.of(config)), mode, freeze, None)
+    case List("migrate-store", config, "cancel", id, LostFlag, confirmation) =>
+      val freeze = FreezeId(uuid(id, "freeze-id"))
+      require(config.nonEmpty && !config.startsWith("-"), "CONFIG.json")
+      val lost = Confirmation.parse(confirmation).getOrElse(invalid("confirmation"))
+      new Invocation(at("CONFIG.json")(Path.of(config)), Mode.Cancel, freeze, Some(lost))
     case _ => invalid("arguments")
   }
 
