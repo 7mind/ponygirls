@@ -53,7 +53,12 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
         fetch(v)
       }
       def intervals(b: Binding, after: Long, limit: Int): Option[Long] = page(_.intervals(b, after, limit))
-      def pieces(b: Binding, first: Int, limit: Int): Vector[RestorePiece] = page(_.pieces(b, first, limit))
+      // A page's bits must be those the seal committed. An ordinary row's vector has no second copy to compare with.
+      def pieces(b: Binding, first: Int, limit: Int): Vector[RestorePiece] = page { v =>
+        val all = v.pieces(b, 0, Int.MaxValue)
+        seen._2.filter(inSeal).foreach(r => if (!commits(r, all)) PublicationPieces.stale())
+        all.slice(first, first + limit)
+      }
       def tags(b: Binding, locator: String, limit: Int): Vector[(ProjectionAttribute, String)] = page(_.tags(b, locator, limit))
       def afterTag(b: Binding, after: Option[String], limit: Int): Vector[ProjectionAttribute] = page(_.afterTag(b, after, limit))
     }
@@ -154,7 +159,7 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
           val pieces = evidence(at)
           // On sealing a still-open proof, compare the fold to the same snapshot as the reverse inventory.
           // Once sealed the restore writer compares the independent fold of the actual port appends.
-          if (!r.done) requireFact(pieces.foldLeft(StageProgress.Empty)(HeldProgress.append) == r.content, Reason.Piece)
+          if (!r.done) requireFact(commits(r, pieces), Reason.Piece)
         }
         Subject.Ready(at.binding, at.fixed, at.layout)
       } catch { case e: Invalid => Subject.Bad(at.binding.source.generation, e.reason) }
@@ -175,6 +180,9 @@ private[mongodb] object MongoHeldPiecesProof {
   val Checkpoint = "heldPiecesCheckpoint"
   private final case class Bound(binding: HeldPiecesProof.Binding, fixed: Vector[ProjectionAttribute],
     membership: MongoHeldPiecesInventory.Membership, layout: String)
+  private def inSeal(r: HeldPiecesJournal.Row): Boolean = r.omission.isEmpty && r.cursor.phase == HeldPiecesJournal.Phase.Seal
+  private def commits(r: HeldPiecesJournal.Row, pieces: Vector[RestorePiece]): Boolean =
+    pieces.foldLeft(StageProgress.Empty)(HeldProgress.append) == r.content
   private def need[A](a: Option[A], reason: HeldPiecesProof.Reason): A = a.getOrElse(throw new HeldPiecesWork.Invalid(reason))
   def tagPage(generated: Vector[String], after: Option[String], limit: Int): Vector[ProjectionAttribute] = {
     val pair = SessionProjection.Keys.publishedTag.pair
