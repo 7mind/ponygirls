@@ -266,6 +266,8 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
       var after = Option.empty[Cursor]
       var more = true
       while (more) {
+        // as the control's page: the family's own preparation first, outside any unit, then the page in a checked one
+        family.preparePage(at, kind, after, Wide)(f => cats.effect.IO.blocking(lab.store.read(f))).unsafeRunSync()
         val page = lab.store.read(unit => family.page(unit, at, kind, after, Wide))
         out ++= page.records
         after = page.next.map(c => decodeCursor(encodeCursor(c)))
@@ -411,7 +413,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     lab.settle()
     val before = lab.listing()
     assert(before.exists(_._1.endsWith(stray.hex)))
-    refusal(Refusal.UnnamedErasePending)(readback(lab, built, family))
+    refusal(Refusal.UnnamedErasePending)(readback(lab, built, family).pages(Kind.FileExtent))
     assertEquals(lab.listing(), before)
     assertEquals(lab.writes, Vector.empty)
   }}
@@ -434,7 +436,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     whole(lab, built, family)
     lengthen(lab, built.extents.head.objectId)
     lab.settle()
-    refusal(Refusal.InvalidBytes)(readback(lab, built, family))
+    refusal(Refusal.InvalidBytes)(readback(lab, built, family).pages(Kind.FileExtent))
     assertEquals(lab.writes, Vector.empty)
   }}
 
@@ -470,10 +472,11 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     copy(lab, built, first)
     promote(lab, built, first, () => objectRows(lab).nonEmpty)
     val installed = objectRows(lab)
-    assertEquals(installed.size, built.extents.size)
+    assert(installed.nonEmpty && installed.size < built.extents.size) // one origin's extents are in, the other's are not
     val resumed = lab.family(borrowed = lab.borrow())
     promote(lab, built, resumed)
-    assertEquals(objectRows(lab), installed)
+    assertEquals(objectRows(lab).size, built.extents.size)
+    assert(installed.forall(objectRows(lab).contains))
     val back = readback(lab, built, resumed)
     assertEquals(back.pages(Kind.FileExtent), built.extents.sortBy(key)(using keyOrder))
     built.manifest.requireSame(back.rebuilt(built))
@@ -482,7 +485,8 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
   }}
 
   test("a joined budget that does not hold the install and the control's own writes installs nothing") { using { lab =>
-    val built = build(lab, usual)
+    val one = Spec(epoch = false, Some(Vector(Vector.empty, Vector(twin, twin))))
+    val built = build(lab, one)
     val family = lab.family()
     whole(lab, built, family)
     val planned = MongoExtentRows.collections.flatMap(c => lab.dst.db.rows(c.name)).map(ContentRows.size).sum
@@ -490,7 +494,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
       DiskByteFixture.bound { (dir, root) => Using.resource(dir.openExclusive(root)) { disk =>
         val tight = new Lab(other, dir, root, disk)
         val small = limits.copy(writes = MongoExtentRows.Budget(Limits.production.unit, planned))
-        val again = build(tight, usual)
+        val again = build(tight, one)
         val bound = tight.family(spec = small)
         tight.prepare(bound)
         tight.settle()

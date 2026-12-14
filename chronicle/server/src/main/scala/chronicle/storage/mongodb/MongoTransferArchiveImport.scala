@@ -18,9 +18,12 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
   import MongoTransferArchiveNative.*
 
   val family = FamilyOrder.Archive
-  val kinds = MongoTransferArchiveImport.kinds
+  /** A directory-placed archive has extents where the native store has blocks: the one family serves either, never both. */
+  val kinds = if (placement.isEmpty) MongoTransferArchiveImport.kinds else MongoTransferArchiveImport.kinds - Kind.FileBlock + Kind.FileExtent
   val collections = Vector(Sources.collection, Revisions.collection, Heads.collection, Pieces.collection, RawStrides.collection, Ingests.collection) ++
-    MongoTransferArchiveImportReceipts.collections
+    MongoTransferArchiveImportReceipts.collections ++ placement.fold(Vector.empty[Collection])(_ => MongoExtentRows.collections :+ MongoFilePlacement.bindingRows)
+  /** The binding of the archive to its root is the layout of a directory-placed target, written before any product. */
+  override val firstCopy: Option[FirstCopy] = placement.map(held => MongoTransferArchiveFiles.firstCopy(held.root))
   private val content = ContentLimits.production
   private val units = UnitBounds.production
   private val shape = Digest.hash(Vector.empty)
@@ -40,7 +43,7 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
   private def frozen(source: ExportView): IO[MongoTransferArchiveImportProof.Plan] = IO.defer {
     synchronized { frozenPlan.collect { case (ref, plan) if ref.get() eq source => plan } } match {
       case Some(plan) => IO.pure(plan)
-      case None => MongoTransferArchiveImportProof.prepare(source, bounds, stageBytes).flatTap(plan => IO {
+      case None => MongoTransferArchiveImportProof.prepare(source, bounds, stageBytes, placement).flatTap(plan => IO {
         synchronized { frozenPlan = Some(new WeakReference(source) -> plan) }
       })
     }
@@ -105,14 +108,25 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
           room(r, scratch + math.max(held.messageStageBytes, math.max(joins, source + stageBytes(origin)) + held.envelopeWindows))
           product(Revisions.collection, doc, MaxPosition)
         }
-        case r: Record.Origin => IO {
+        case r: Record.Origin => placement.fold(IO {
           room(r, scratch + stageBytes(plan.sourceRows(r.session)))
           Cost(0, 0, 0, 0, continuationBytes = MaxPosition)
-        }
+        }) { held => IO.blocking {
+          room(r, scratch + stageBytes(plan.sourceRows(r.session)))
+          // The origin's extents are installed in one unit with the control's own writes: the plan before reserve
+          // prices that join, from the bytes the root holds, and the unit installs only what this plan priced.
+          val made = MongoTransferArchiveFiles.price(held, MongoTransferArchiveFiles.frozen(plan, r.id))
+          Cost(made.documents, made.entries, made.bytes, math.min(made.bytes, ponygirls.mongodb.MongoStore.DocumentBytes.toLong), continuationBytes = MaxPosition)
+        }}
         case r: Record.Message => ownBytes(r, ValueField.Message, r.message, input).map { canonical =>
           val origin = plan.origins.getOrElse(r.origin, refuse(key(r), Refusal.MissingLink))
           room(r, stageBytes(origin) + 2 * scratch + blocksCharge(r, ValueField.Message, r.message))
           product(MongoTransferArchiveAdmission.message(r, canonical, plan.epoch(r.origin, r), content, units))
+        }
+        case r: Record.FileBlock if placement.nonEmpty => IO.raiseError(TransferFailure(Refusal.Placement, Some(r.kind), Some(rangeOf(key(r)))))
+        case r: Record.FileExtent if placement.nonEmpty => IO {
+          room(r, scratch + stageBytes(plan.files.getOrElse(r.file, refuse(key(r), Refusal.MissingLink))))
+          Cost(0, 0, 0, 0)
         }
         case r: Record.FileBlock => IO {
           val origin = plan.origins.getOrElse(r.file.origin, refuse(key(r), Refusal.MissingLink))
@@ -243,6 +257,7 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
             Promotion(Some(originPosition(FilesPhase, coordinate, 0L)), Vector.empty)
           case _ => refuse(key(row), Refusal.InvalidRecord)
         }
+      case FilesPhase if placement.nonEmpty => installExtents(unit, view, row, coordinate, placement.get)
       case FilesPhase =>
         val epoch = ContentEpoch(row.session, coordinate)
         view.next(Kind.FileBlock, Vector(Part.Archive(row.id)), None) match {
@@ -257,6 +272,17 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
     }
   }
 
+  /** The origin's bytes are in the directory: nothing is copied. The extents, the cuts and the files of this origin are
+    * read from the stage and the revisions already installed, planned again from the root (no preflight object is
+    * kept), and installed FIRST in this unit, with the control's own writes charged beside them. */
+  private def installExtents(unit: WriteUnit, view: StageView, row: Record.Origin, base: Int, held: MongoTransferArchiveFiles.Placement): Promotion = {
+    val input = MongoTransferArchiveFiles.staged(view, row, base, id => storedRevision(unit, id, row).binding)
+    val doc = staging.document(row)
+    val others = MongoExtentRows.Cost(4L, 4L + doc.getArray("unique").size(), ContentRows.size(doc))
+    MongoTransferArchiveFiles.install(MongoTransferArchiveFiles.plan(held, input), unit, others)
+    Finished
+  }
+
   def promote(unit: WriteUnit, view: StageView, row: Record, position: Option[Bytes]): Promotion = located(row) {
     row match {
       case r: Record.Source =>
@@ -266,6 +292,9 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
       case r: Record.Revision => promoteRevision(unit, view, r, position)
       case r: Record.Origin => promoteOrigin(unit, view, r, position)
       case _: Record.RecordKey | _: Record.RevisionFile | _: Record.File =>
+        need(position.isEmpty, row, Refusal.InvalidCursor)
+        Finished
+      case _: Record.FileExtent if placement.nonEmpty =>
         need(position.isEmpty, row, Refusal.InvalidCursor)
         Finished
       case r if MongoTransferArchiveImportReceipts.kinds(r.kind) =>
@@ -279,13 +308,13 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
 
   // Views of the same checked head share one bounded census. A lagging view can catch up to the
   // shared frontier without restarting the walk or stepping a builder that has already finished.
-  private final case class Building(snapshot: Digest, position: Long, builder: MongoTransferArchiveImportReceipts.Readback)
-  private final case class Built(position: Long, readers: MongoTransferArchiveImportReceipts.Readers)
+  private final case class Building(snapshot: Digest, position: Long, builder: MongoTransferArchiveFiles.Readback)
+  private final case class Built(position: Long, readers: MongoTransferArchiveImportReceipts.Readers, extents: Option[Vector[Record.FileExtent]])
   private var building = Option.empty[Building]
   private var built = Option.empty[Built]
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], limits: Bounds): Option[Bytes] = synchronized {
     val snapshot = at.snapshot
-    guard(unit, at, snapshot)
+    guard(unit, at, snapshot, placement)
     val stamp = snapshot.bytes
     def invalid(): Nothing = throw TransferFailure(Refusal.InvalidCursor)
     def cursor(position: Long): Bytes = stamp ++ ByteBuffer.allocate(java.lang.Long.BYTES).putLong(position).array().toVector
@@ -305,14 +334,14 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
         if (position > frontier) invalid()
         if (position < frontier) Some(cursor(frontier))
         else {
-          val builder = pending.fold(new MongoTransferArchiveImportReceipts.Readback(at))(_.builder)
+          val builder = pending.fold(new MongoTransferArchiveFiles.Readback(at, placement))(_.builder)
           building = None // An unsuccessful step cannot leave a partially advanced builder behind.
           if (builder.step(unit, at, limits)) {
             val next = Math.incrementExact(frontier)
             building = Some(Building(snapshot, next, builder))
             Some(cursor(next))
           } else {
-            built = Some(Built(frontier, builder.finish()))
+            built = Some(Built(frontier, builder.finish(), None))
             None
           }
         }
@@ -321,11 +350,53 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
   private def readers(at: ExportWitness.Target): MongoTransferArchiveImportReceipts.Readers = synchronized {
     built.map(_.readers).filter(_.archive.prepared.snapshot == at.snapshot).getOrElse(throw TransferFailure(Refusal.NotReady))
   }
-  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page = {
-    val held = readers(at)
-    if (MongoTransferArchiveImportReceipts.kinds(kind)) held.receipts.page(unit, at, kind, after, limits)
-    else held.archive.page(unit, at, kind, after, limits)
+  /** Files only: the independent readback of the extents, before the first of their pages, OUTSIDE any unit (it takes
+    * its own, and a unit inside a unit is refused): the target's cuts are read in the control's checked unit. */
+  override def preparePage(at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds)(
+    held: (ReadUnit => Boolean) => IO[Boolean]): IO[Unit] = placement match {
+    case Some(files) if kind == Kind.FileExtent => IO.defer {
+      val content = readers(at).archive
+      if (synchronized(built.exists(_.extents.nonEmpty))) IO.unit
+      else {
+        val cuts = Vector.newBuilder[MongoTransferArchiveExtents.RevisionCut]
+        held { unit => cuts ++= MongoTransferArchiveFiles.cuts(unit, content); true } *>
+          IO.blocking(MongoTransferArchiveFiles.extents(files, at, cuts.result())).flatMap { found =>
+            IO(synchronized { built = built.map(_.copy(extents = Some(found))) })
+          }
+      }
+    }
+    case _ => IO.unit
   }
+  /** The extents as the independent readback found them: whole records, in key order, served by cursor. */
+  private def extentPage(unit: ReadUnit, at: ExportWitness.Target, after: Option[Cursor], limits: Bounds): Page = {
+    readers(at)
+    guard(unit, at, at.snapshot, placement)
+    val all = synchronized { built.flatMap(_.extents).getOrElse(throw TransferFailure(Refusal.NotReady)) }
+    val from = after.map { cursor =>
+      cursor.check(Kind.FileExtent, at.snapshot)
+      cursor.position match {
+        case CursorPosition.Keyset(last) => last
+        case _ => throw TransferFailure(Refusal.InvalidCursor, Some(Kind.FileExtent))
+      }
+    }
+    val rest = from.fold(all)(last => all.dropWhile(extent => keyOrder.lteq(key(extent), last)))
+    var bytes = 0L
+    val taken = rest.take(limits.records).takeWhile { extent =>
+      val size = encode(extent).size.toLong
+      val fits = size <= limits.bytes - bytes
+      if (fits) bytes += size
+      fits
+    }
+    if (taken.isEmpty && rest.nonEmpty) throw TransferFailure(Refusal.Limit, Some(Kind.FileExtent), Some(rangeOf(key(rest.head))))
+    Page(taken, Option.when(taken.size < rest.size)(Cursor(Kind.FileExtent, at.snapshot, CursorPosition.Keyset(key(taken.last)))))
+  }
+  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page =
+    if (kind == Kind.FileExtent && placement.nonEmpty) extentPage(unit, at, after, limits)
+    else {
+      val held = readers(at)
+      if (MongoTransferArchiveImportReceipts.kinds(kind)) held.receipts.page(unit, at, kind, after, limits)
+      else held.archive.page(unit, at, kind, after, limits)
+    }
   def productBlock(unit: ReadUnit, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes = {
     val held = readers(at)
     if (MongoTransferArchiveImportReceipts.kinds(obligation.parent.kind)) held.receipts.productBlock(unit, at, obligation, offset)

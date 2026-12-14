@@ -19,13 +19,14 @@ private[mongodb] object MongoTransferArchiveImportProof {
   private val RequestIdentityBytes = 40L
 
   final class Cut(val id: RevisionId, val requestId: UUID, val origin: ArchiveOrigin, val messages: Int, val base: Int, val files: Vector[Record.RevisionFile],
-    val prefix: Option[Prefix], val envelopeStage: Long, val envelopeWindows: Long) {
+    val prefix: Option[Prefix], val envelopeStage: Long, val envelopeWindows: Long, val binding: UUID) {
     var observedMessages: Messages = emptyMessages
     var messageStageBytes: Long = 0L
   }
   final class Plan private[MongoTransferArchiveImportProof] (
     val sources: Map[UUID, StoredSource], val cuts: Map[RevisionId, Cut], val origins: Map[ArchiveOrigin, Record.Origin],
-    val files: Map[FileId, Record.File], val owners: Map[String, Long], val sourceRows: Map[UUID, Record.Source]) {
+    val files: Map[FileId, Record.File], val owners: Map[String, Long], val sourceRows: Map[UUID, Record.Source],
+    val extents: Map[FileId, Vector[Record.FileExtent]]) {
     def epoch(origin: ArchiveOrigin, focus: Record): ContentEpoch = origin match {
       case ArchiveOrigin.Legacy(id) => ContentEpoch(id.session, id.revision)
       case ArchiveOrigin.Epoch(_) => ContentEpoch(origins.getOrElse(origin, refuse(key(focus), Refusal.MissingLink)).session, 1)
@@ -53,7 +54,7 @@ private[mongodb] object MongoTransferArchiveImportProof {
     }
   }
 
-  private final class Scan(source: ExportView, bounds: Bounds, stageBytes: Record => Long) {
+  private final class Scan(source: ExportView, bounds: Bounds, stageBytes: Record => Long, placement: Option[MongoTransferArchiveFiles.Placement]) {
     private val sources = mutable.LinkedHashMap.empty[UUID, Record.Source]
     private val nativeSources = mutable.HashMap.empty[UUID, StoredSource]
     private val owners = mutable.HashMap.empty[String, Long]
@@ -63,6 +64,7 @@ private[mongodb] object MongoTransferArchiveImportProof {
     private val origins = mutable.LinkedHashMap.empty[ArchiveOrigin, Record.Origin]
     private val revisionFiles = mutable.LinkedHashMap.empty[RevisionId, mutable.ArrayBuffer[Record.RevisionFile]]
     private val files = mutable.LinkedHashMap.empty[FileId, Record.File]
+    private val extents = mutable.LinkedHashMap.empty[FileId, mutable.ArrayBuffer[Record.FileExtent]]
     private val rawCuts = mutable.HashMap.empty[FileId, mutable.ArrayBuffer[(Cut, Record.RevisionFile)]]
     private val blocks = new Rows(source, Kind.ValueBlock, bounds)
     private var retained = 0L
@@ -133,6 +135,20 @@ private[mongodb] object MongoTransferArchiveImportProof {
       charge(row, stageBytes(row) + 96L, 128L)
       need(files.put(row.id, row).isEmpty, row, Refusal.Duplicate)
     }
+    /** The family's placement is the manifest's: a Store family reads no extents, a Files family only its own root. */
+    private def placementPass: IO[Unit] = IO {
+      (source.witness.header.placement, placement) match {
+        case (Placement.Store, None) => ()
+        case (Placement.Files(root), Some(held)) => if (held.root != root) throw MongoTransferArchiveFiles.refusal(Refusal.RootAuthority)
+        case _ => throw TransferFailure(Refusal.Placement)
+      }
+    }
+    private def extentPass: IO[Unit] = if (placement.isEmpty) IO.unit else one[Record.FileExtent](Kind.FileExtent) { row =>
+      need(files.contains(row.file), row, Refusal.MissingLink)
+      need(row.root == placement.get.root, row, Refusal.RootAuthority)
+      charge(row, stageBytes(row) + 96L)
+      extents.getOrElseUpdate(row.file, mutable.ArrayBuffer.empty) += row
+    }
     private def revisionPass: IO[Unit] = new Rows(source, Kind.Revision, bounds).foreach { record =>
       val row = record.asInstanceOf[Record.Revision]
       bytes(row, ValueField.Envelope, row.envelope).map { canonical => located(row) {
@@ -164,7 +180,7 @@ private[mongodb] object MongoTransferArchiveImportProof {
         // Hash the full SHA state proof: the logical cut keeps no pending raw bytes.
         val prefix = row.prefix.map(p => p.copy(rawState = Digest.hash(p.rawState).bytes))
         val windows = windowCharge(row, ValueField.Envelope, row.envelope)
-        val cut = new Cut(row.id, request.requestId, row.origin, row.messages, base, parts, prefix, stageBytes(row), windows)
+        val cut = new Cut(row.id, request.requestId, row.origin, row.messages, base, parts, prefix, stageBytes(row), windows, row.binding)
         charge(row, 400L + RequestIdentityBytes, 304L + (if (windows > 0) 192L else 0L))
         cuts.put(row.id, cut)
         group += cut
@@ -298,12 +314,14 @@ private[mongodb] object MongoTransferArchiveImportProof {
         def add(row: Record.FileBlock): Unit = {
           need(hash.length == row.offset && row.offset < file.length.length && row.offset % BlockBytes == 0 &&
             row.bytes.size.toLong == (file.length.length - row.offset).min(BlockBytes), row, Refusal.InvalidBytes)
-          val bytes = row.bytes.toArray
+          feed(row.bytes.toArray)
+        }
+        def feed(bytes: Array[Byte]): Unit = {
           var at = 0
           compare()
           while (at < bytes.length) {
             val size = cuts.headOption.fold(bytes.length - at)((_, cut) => (cut.prefix.length - hash.length).min(bytes.length - at).toInt)
-            need(size > 0, row, Refusal.InvalidBytes)
+            need(size > 0, file, Refusal.InvalidBytes)
             write(bytes, at, size)
             at += size
             compare()
@@ -316,7 +334,28 @@ private[mongodb] object MongoTransferArchiveImportProof {
         }
       }
       var current = Option.empty[Raw]
-      new Rows(source, Kind.FileBlock, bounds).foreach { record =>
+      // The bytes of a file in a directory are the borrowed objects the extents name, in extent order: no block of the
+      // manifest stands for them, and the same prefix, line and record-key proofs are drawn from what the root holds.
+      def borrowed(held: MongoTransferArchiveFiles.Placement): IO[Unit] = IO.blocking {
+        files.valuesIterator.foreach { file => located(file) {
+          val raw = new Raw(file)
+          var at = 0L
+          extents.get(file.id).fold(Vector.empty[Record.FileExtent])(_.toVector).foreach { e =>
+            need(e.offset == at && e.length > 0L && e.objectOffset == 0L && e.length <= file.length.length - at, file, Refusal.InvalidDensity)
+            var done = 0L
+            while (done < e.length) {
+              val size = math.min(BlockBytes.toLong, e.length - done).toInt
+              val got = MongoTransferArchiveFiles.boundary { held.live(); held.borrow.read(e.objectId, done, size) }
+              need(got.length == size, file, Refusal.InvalidBytes)
+              raw.feed(got)
+              done += size
+            }
+            at += e.length
+          }
+          raw.finish()
+        }}
+      }
+      val pass: IO[Unit] = placement.fold(new Rows(source, Kind.FileBlock, bounds).foreach { record =>
         val row = record.asInstanceOf[Record.FileBlock]
         IO(located(row) {
           if (!current.exists(_.file.id == row.file)) {
@@ -327,7 +366,8 @@ private[mongodb] object MongoTransferArchiveImportProof {
           }
           current.get.add(row)
         })
-      } *> IO { current.foreach(_.finish()); while (expected.hasNext) new Raw(expected.next()).finish() } *> IO.defer {
+      } *> IO { current.foreach(_.finish()); while (expected.hasNext) new Raw(expected.next()).finish() })(borrowed)
+      pass *> IO.defer {
         val wanted = observed.finish()
         val claimed = new KindAccumulator(Kind.RecordKey)
         one[Record.RecordKey](Kind.RecordKey)(claimed.add) *> IO {
@@ -339,12 +379,19 @@ private[mongodb] object MongoTransferArchiveImportProof {
       }
     }
 
-    def build: IO[Plan] = sourcesPass *> ownersPass *> originPass *> filePass *> revisionPass *> messagePass *> rawPass *> IO {
-      new Plan(nativeSources.toMap, cuts.toMap, origins.toMap, files.toMap, owners.toMap, sources.toMap)
+    /** Before reserve, the whole directory against the extents the manifest names: an object no extent owns vetoes the
+      * admission (nothing is erased, adopted or copied), and the root is held and listed page by page. */
+    private def directoryPass: IO[Unit] = placement.fold(IO.unit) { held =>
+      IO.blocking { MongoTransferArchiveFiles.directory(held, extents.valuesIterator.flatMap(_.iterator.map(_.objectId)).toSet); () }
+    }
+
+    def build: IO[Plan] = placementPass *> sourcesPass *> ownersPass *> originPass *> filePass *> extentPass *> revisionPass *> messagePass *> rawPass *>
+      directoryPass *> IO {
+      new Plan(nativeSources.toMap, cuts.toMap, origins.toMap, files.toMap, owners.toMap, sources.toMap, extents.view.mapValues(_.toVector).toMap)
     }
   }
 
-  def prepare(source: ExportView, bounds: Bounds, stageBytes: Record => Long): IO[Plan] = IO.defer {
-    new Scan(source, bounds, stageBytes).build
+  def prepare(source: ExportView, bounds: Bounds, stageBytes: Record => Long, placement: Option[MongoTransferArchiveFiles.Placement] = None): IO[Plan] = IO.defer {
+    new Scan(source, bounds, stageBytes, placement).build
   }
 }
