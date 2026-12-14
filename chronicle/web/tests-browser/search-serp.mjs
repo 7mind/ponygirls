@@ -344,6 +344,7 @@ try {
     const paragraphs = async state => {
       await help.click(); const shown = await helpParagraphs(page); await page.keyboard.press('Escape');
       assert.equal(shown.length, SYNTAX_HELP.length + 1, `${state}: one paragraph after the help's`); assert.deepEqual(shown.slice(0, -1), SYNTAX_HELP, state);
+      assert.notEqual(shown.at(-1).text.trim(), '', `${state}: the paragraph after the help's has text`);
       return shown;
     };
     assert.equal(await page.locator('[data-state="intro"]').count(), 1); const first = await paragraphs('before the first submit');
