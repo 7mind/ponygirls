@@ -8,6 +8,10 @@ import ponygirls.retrieval.{ManifestAuthority,RestoreSpec}
 import ponygirls.retrieval.MemoryRetrieval.{Cell,Joint}
 import HeldRestoreJournal.Row
 
+/** The damages of the omission contract, each the change of one stored component of the installed restoration. Neither
+  * the contract nor a fixture writes a row through the product journal: a store plants the component in its own stored
+  * form. The origin pin and the attempt authority are components only of a store that records them as fields of its own
+  * (SeparatelyStoredHeldOmissionMapping); a store that derives them from the seal inputs has no such damage. */
 private[chronicle] enum HeldOmissionDamage {
   case MissingReceipt
   case Birth(revision: UUID)
@@ -25,8 +29,11 @@ private[chronicle] trait HeldOmissionDamageFixture extends munit.Assertions {
 
   def plant(archive: SessionArchive,lane: HeldRestoreSwitch.Lane,original: Row,damage: HeldOmissionDamage): Unit
 
-  /** Capture the independent readback before the plant. Invoke it both before the writer and after its refusal.
-    * A store can override this for a native field that makes its decoded row unreadable (receipt life). */
+  /** Capture what the store holds before the plant, and return the one operation that witnesses the stored damage: the
+    * contract calls it right after the plant, before the ordinary writer, and again after the writer's refusal. This
+    * default compares the row the product reads with the expected row. A store whose canonical decoder refuses the
+    * damaged row (a receipt life that is not the target's) overrides it with a witness of the native stored field and
+    * of every other stored field unchanged; it never turns the decoder's refusal into a typed answer. */
   def witness(archive: SessionArchive,lane: HeldRestoreSwitch.Lane,original: Row,damage: HeldOmissionDamage,expected: Row): () => Unit =
     () => assertEquals(lane.read(original.cursor.session,None)(_.journal.current),Some(expected))
 
