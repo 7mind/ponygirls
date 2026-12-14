@@ -932,7 +932,7 @@ it, and it does not make this server read the new entries index (the semantic le
    separately. Under Home Manager the migrate unit ends a start after 180 s (`TimeoutStartSec`,
    `nix/hm/agentic-services-server.nix`). The NixOS unit `haystack-setup` sets none in this repository
    (`nix/nixos/haystack.nix`): read the effective unit with `systemctl show`. The only completed conversions are the
-   library's, at 6,564 physical chunks (the count Haystack's index held on the day of the page measurements below)
+   library's, at 6,564 chunks (the number of published chunks Haystack's index held on the day of the page measurements above)
    1.806 s with no old graph and 1.725 s with one retired, plants of 768 dimensions (the recorded model has 256),
    without lexical backlog, under a role with the ordinary deadlines
    (`shared/retrieval-postgres/README.md`, "Offline conversion of populated Direct stores"). They are not this
@@ -967,13 +967,16 @@ start that a unit's limit ended is a failure of the unit, not a `config` error o
   profile's policy. `code=jdbc-23514`: a chunk does not match its generation and profile, or a link failed its byte
   check. Nothing committed, the service step with it. The store is still the earlier build's, but do not start that
   build. Do not drop the object a refusal names. The owner decides.
-- `code=jdbc-57014` (a statement over its limit) or `code=jdbc-55P03` (a lock wait over its limit): nothing committed.
-  Find the blocking statement or session before the next start.
+- `code=jdbc-57014` (a statement over its limit) or `code=jdbc-55P03` (a lock wait over its limit): nothing committed;
+  both ledgers are at the earlier build's. A lock wait can clear once the blocker is found. A statement that ran past
+  its limit with no blocker will run past it again: repeating the start is not a remedy, and no limit is lengthened.
+  The owner decides.
 - A connection lost at the COMMIT, or a start killed by the unit's limit: the outcome is unknown. Look at both ledgers:
   `SELECT to_regclass('pony_retrieval_direct_ann_fence')` and `SELECT 1 FROM schema_migrations WHERE
   version='0008-direct-ann-compat'`. On an installed store both are present or neither is. Then start the new build
-  again. It finds the step done or runs it from the beginning; it never finds half of it. What a database session does
-  after its client was killed was not measured.
+  again. The step is one transaction, so a library run finds it done or runs it from the beginning. That was observed
+  for a cancel, a backend termination, a disconnect and a lost COMMIT acknowledgement. A native start killed by the
+  unit's limit was not observed, and what a database session does after its client was killed was not measured.
 - Never start the earlier build, never delete a ledger row, never drop a foreign index. An earlier build that meets the
   service step refuses to start (`unknown database migration`, `Migrations.scala`); the refusal is tested with the
   predecessor's declared migrations, not with an archived executable. After the commit a way back is the restore of

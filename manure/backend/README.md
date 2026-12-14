@@ -902,8 +902,8 @@ it, and it does not make this service read the new entries index (the semantic l
    socket 40 s), the real payload root and the real start unit, time `check-config`, `migrate` to its exit and `serve`
    to `MANURE_READY`, separately. The migrate unit ends a start after 180 s under Home Manager and under NixOS
    (`TimeoutStartSec`; `nix/hm/agentic-services-server.nix`, `nix/nixos/manure.nix`), and the lexical rebuild is inside
-   it. The only completed conversions are the library's, at 43,844 physical chunks (the count Manure's index held on
-   the day of the page measurements above) 14.140 s with no old graph and 10.061 s with one retired, plants of 768
+   it. The only completed conversions are the library's, at 43,844 chunks (the number of published chunks Manure's
+   index held on the day of the page measurements above) 14.140 s with no old graph and 10.061 s with one retired, plants of 768
    dimensions (the recorded model has 256), without lexical backlog, under a role with the ordinary deadlines
    (`shared/retrieval-postgres/README.md`, "Offline conversion of populated Direct stores"). They are not this
    service's start. **No stop-to-ready time of this service is established.** Do not schedule the upgrade unless the
@@ -943,14 +943,18 @@ start that a unit's limit ended is a failure of the unit, not a `config` error o
   check. The conversion committed nothing, and the service step is already committed. Do not start the earlier build,
   and do not drop the object a refusal names. The owner decides.
 - `stage=schema code=jdbc-57014` (a statement over its limit) or `code=jdbc-55P03` (a lock wait over its limit): the
-  conversion committed nothing. Find the blocking statement or session, then start the new build again: it finds the
-  service step done and runs the conversion from the beginning.
+  conversion committed nothing, and the service step is already committed. A lock wait can clear once the blocker is
+  found; then start the new build again, which runs the conversion from the beginning. A statement that ran past its
+  limit with no blocker will run past it again: repeating the start is not a remedy, no limit is lengthened, the
+  earlier build refuses the store and the new one cannot finish. The owner decides.
 - A connection lost at the COMMIT of the conversion, or a start killed by the unit's limit: the outcome is unknown.
   Look at both ledgers. The conversion is committed if `SELECT to_regclass('pony_retrieval_direct_ann_fence')` is not
   NULL. The service step is committed if `SELECT version,name FROM ponygirls_runtime_migrations WHERE
   namespace='manure' ORDER BY version` ends with `direct-ann-compat`. The service step can be committed without the
-  conversion, never the reverse. Then start the new build again. It finds each step done or runs it from the beginning; it never finds half of one. What a
-  database session does after its client was killed was not measured.
+  conversion, never the reverse. Then start the new build again. Each step is one transaction, so a library run finds it done or runs it from the
+  beginning. That was observed for a cancel, a backend termination, a disconnect and a lost COMMIT acknowledgement. A
+  native start killed by the unit's limit was not observed, and what a database session does after its client was
+  killed was not measured.
 - `stage=schema code=migration-history-mismatch` is the earlier build refusing the store, as it should. Never start it
   against a store whose service step is committed, never delete a ledger row, never drop a foreign index. After the
   commit a way back is the restore of the backup, with the writes made since reconciled by hand. The refusal is tested
