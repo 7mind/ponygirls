@@ -26,8 +26,8 @@ final class ClickHouseTransferSearchAdmissionTest extends ClickHouseTransferFixt
   private def default(f: ClickHouseFixture, rows: Vector[Record])(check: (StoreImport, FrozenMemory) => Unit): Unit = {
     val cfg = Engines.config(f.db, Engines.Units)
     val physical = new ponygirls.clickhouse.RuntimeInventory(f.db.direct, f.db.name, Engines.Units)
-    val source = new FrozenMemory(TargetId(physical.identity(), f.db.name, Backend.ClickHouse), authority ++ rows)
-    run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { importer =>
+    val source = new FrozenMemory(TargetId(physical.identity(), f.db.name, Backend.ClickHouse), authority ++ ClickHouseTransferSliceOpen.directory(deployment) ++ rows)
+    run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches, indexingDefault = false).use { importer =>
       cats.effect.IO.blocking(check(importer, source))
     })
   }

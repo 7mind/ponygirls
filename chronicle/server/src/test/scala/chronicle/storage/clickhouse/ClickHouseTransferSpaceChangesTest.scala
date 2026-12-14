@@ -15,7 +15,7 @@ final class ClickHouseTransferSpaceChangesTest extends ClickHouseTransferFixture
   private def change(id: Long): Record.SpaceChange = Record.SpaceChange(id, chronicle.storage.transfer.Fixtures.now.plusNanos(1000L),
     base.profile, space.id, 1, 2, 3, 4, 5, 6, 7)
   private def open(f: ClickHouseFixture, b: Bounds): Resource[IO, StoreImport] =
-    ClickHouseTransfer.resource(Engines.config(f.db, Engines.Units), deployment, Placement.Store, digest, digest, digest, b)
+    ClickHouseTransferSliceOpen.resource(Engines.config(f.db, Engines.Units), deployment, Placement.Store, digest, digest, digest, b)
   private def source(f: ClickHouseFixture, extra: Vector[Record]) = {
     val native = new Physical(f.db.direct, f.db.name, Engines.Units)
     new FrozenMemory(TargetId(native.identity(), f.db.name, Backend.ClickHouse), authority ++ registry ++ extra, one, Placement.Store)

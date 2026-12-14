@@ -110,7 +110,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       val input = inputs(config, db); val binding = input.binding
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
-        def enter(of: EngineConfig) = ClickHouseTransfer.resource(of, input.declaration, binding.placement, binding.accountKeyIdentity,
+        def enter(of: EngineConfig) = ClickHouseTransferSliceOpen.resource(of, input.declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, Wide)
         val fence = new PostgresTransferFence(db, binding)
         val setup = for {
@@ -261,7 +261,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       val input = inputs(config, db); val binding = input.binding
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
-        val default = ClickHouseTransfer.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
+        val default = ClickHouseTransferSliceOpen.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, limits)
         val fence = new PostgresTransferFence(db, binding)
         (for {
@@ -344,7 +344,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
         val open = ClickHouseTransfer.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
-          binding.adoption, binding.policy, Wide)
+          binding.adoption, binding.policy, Wide, config.indexingPolicy.defaultEnabled)
         val fence = new PostgresTransferFence(db, binding)
         val deltas = Authority.toSet ++ registry + Logical.TagDelta
         open.use { t => (for {
@@ -377,7 +377,7 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
           _ <- IO {
             val zero = Record.TagDelta(gen, "a-zero", 0L)
             val stageKey = key(whole.rows(Logical.StagedGeneration).head)
-            assertEquals(stageRefusal, TransferFailure(Refusal.InvalidRecord, Some(Logical.StagedGeneration), Some(rangeOf(stageKey))))
+            assertEquals(stageRefusal, TransferFailure(Refusal.UnrepresentableStaging, Some(Logical.StagedGeneration), Some(rangeOf(stageKey))))
             assertEquals(slice.rows(Logical.TagDelta), whole.rows(Logical.TagDelta))
             assertEquals((e.code, e.kind, e.range), (Refusal.UnrepresentableStaging, Some(Logical.TagDelta), Some(rangeOf(key(zero)))))
             assertEquals(stageAfter, before)

@@ -110,7 +110,7 @@ final class PostgresToClickHouseUploadsTest extends munit.FunSuite with ClickHou
             rows <- kinds.toVector.traverse(k => drain(view, k, None).map(k -> _)).map(_.toMap)
             reservation = Reservation(read.frozen, manifest.root)
             data = Pair.Slice(source, manifest, reservation, rows)
-            open = ClickHouseTransfer.resource(engineConfig, input.declaration, Placement.Store,
+            open = ClickHouseTransferSliceOpen.resource(engineConfig, input.declaration, Placement.Store,
               binding.accountKeyIdentity, binding.adoption, binding.policy, wide)
             _ <- open.use { target =>
               val actual = rows(Logical.TerminalUpload).map(_.asInstanceOf[Record.TerminalUpload])

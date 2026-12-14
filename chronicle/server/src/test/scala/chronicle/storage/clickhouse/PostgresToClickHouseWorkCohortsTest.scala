@@ -83,7 +83,7 @@ final class PostgresToClickHouseWorkCohortsTest extends munit.FunSuite {
         val fence = new PostgresTransferFence(db, binding)
         ClickHouseFixture { f =>
           def head: Long = f.db.rows("SELECT max(seq) AS h FROM control").head.whole("h")
-          val opened = ClickHouseTransfer.resource(Engines.config(f.db, Engines.Units), input.declaration,
+          val opened = ClickHouseTransferSliceOpen.resource(Engines.config(f.db, Engines.Units), input.declaration,
             binding.placement, binding.accountKeyIdentity, binding.adoption, binding.policy, Wide)
           def footprint: IO[Long] = IO.blocking {
             f.db.rows("SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE database=currentDatabase() AND active").head.whole("bytes")

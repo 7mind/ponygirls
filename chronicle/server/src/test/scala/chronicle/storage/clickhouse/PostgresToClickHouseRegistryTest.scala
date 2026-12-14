@@ -80,7 +80,7 @@ final class PostgresToClickHouseRegistryTest extends munit.FunSuite {
         val binding = source.binding
         ClickHouseFixture { f =>
           val cfg = Engines.config(f.db, Engines.Units)
-          def opened = ClickHouseTransfer.resource(cfg, source.declaration, binding.placement, binding.accountKeyIdentity,
+          def opened = ClickHouseTransferSliceOpen.resource(cfg, source.declaration, binding.placement, binding.accountKeyIdentity,
             binding.adoption, binding.policy, Wide)
           val fence = new PostgresTransferFence(db, binding)
           val fixture = for {

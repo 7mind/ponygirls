@@ -14,7 +14,8 @@ import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseEngine, ClickHouseFailure
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** Dark import-only handle. Callers must give the engine and the physical reader the same endpoint. This handle
-  * never goes through ordinary start, account reconciliation, indexing or file placement. */
+  * never goes through ordinary start, account reconciliation, indexing or file placement. Its default composition
+  * ([[ClickHouseTransfer.installed]]) is complete: every family, Search included. */
 private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, native: Physical, config: EngineConfig,
   declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest, adoption: Digest, policy: Digest, runBounds: Bounds, extensions: Vector[ClickHouseTransferKindSeam] = Vector.empty) extends StoreImport {
   import ClickHouseTransfer.{CertifiedAdmission, CompleteRows, Continue, PhysicalCatalog, Transition, stageDigest}
@@ -166,6 +167,12 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     _ <- IO {
       r.matches(manifest); bindings(r)
       check(source.witness == ExportWitness.Source(r.frozen), Refusal.WrongReservation)
+      // A sealed staged generation is a frontier this import cannot represent. Name it, with its first range, before
+      // the generic test below would call the same rows an unregistered kind.
+      manifest.kinds(LogicalKind.StagedGeneration.ordinal) match {
+        case s if s.count != 0 => throw TransferFailure(Refusal.UnrepresentableStaging, Some(LogicalKind.StagedGeneration), s.ranges.headOption.map(_.range))
+        case _ => ()
+      }
       manifest.kinds.filter(s => s.count != 0 && !supported(s.kind)).foreach(s => throw TransferFailure(Refusal.InvalidRecord,Some(s.kind),s.ranges.headOption.map(_.range)))
       check(manifest.kinds(LogicalKind.Epochs.ordinal).count == 1L, Refusal.MissingLink, Some(LogicalKind.Epochs))
       check(manifest.kinds(LogicalKind.Enrollment.ordinal).count <= ClickHouseTransfer.EnrollmentRows, Refusal.Limit, Some(LogicalKind.Enrollment))
@@ -890,8 +897,10 @@ private[chronicle] object ClickHouseTransfer {
     export plan.cost
   }
 
-  private def installed(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, native: Physical,
-    bounds: Bounds): Vector[ClickHouseTransferKindSeam] = ClickHouseTransferParts.compose(Vector(
+  /** The one default composition. The Search family is registered here once, with the command's trusted indexing
+    * default; heads, pieces and admission are never registered again beside it. */
+  private[clickhouse] def installed(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, native: Physical,
+    bounds: Bounds, indexingDefault: Boolean): Vector[ClickHouseTransferKindSeam] = ClickHouseTransferParts.compose(Vector(
     new ClickHouseTransferWorkQueueImport(declaration, config, bounds),
     new ClickHouseTransferWorkAccepted(config, bounds),
     new ClickHouseTransferWorkCohorts(declaration, config, bounds),
@@ -903,19 +912,35 @@ private[chronicle] object ClickHouseTransfer {
     new ClickHouseTransferPublicationTags(config, bounds),
     new ClickHouseTransferPublicationPayload(config, bounds),
     new ClickHouseTransferPublicationPieces(declaration, config, bounds),
+    ClickHouseTransferSearchDispatch(declaration, indexingDefault, config, bounds),
   ))
 
-  /** Open the engine and its offline reader at one configured endpoint. */
+  /** Open the engine and its offline reader at one configured endpoint, with the complete default composition.
+    * `indexingDefault` is the trusted default of the command's authority: it is never read from rows. */
   def resource(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest,
-    adoption: Digest, policy: Digest, bounds: Bounds): Resource[IO, StoreImport] = for {
+    adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean): Resource[IO, StoreImport] =
+    assembled(config, declaration, placement, accountKey, adoption, policy, bounds)(native => installed(declaration, config, native, bounds, indexingDefault))
+
+  /** The same opening with a composition the caller names: for isolated slices of tests, which are not a default. */
+  private[clickhouse] def assembled(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest,
+    adoption: Digest, policy: Digest, bounds: Bounds)(compose: Physical => Vector[ClickHouseTransferKindSeam]): Resource[IO, StoreImport] = for {
     engine <- ClickHouseEngine.resource(config)
     wire <- Resource.fromAutoCloseable(IO(HttpWire(config.endpoint, config.connectTimeout, config.maxAnswerBytes)))
     client = new ponygirls.clickhouse.ClickHouseClient(wire, config.endpoint.database, config.statements, () => UUID.randomUUID().toString)
     native = new Physical(client, config.endpoint.database, config.units)
-    transfer = new ClickHouseTransfer(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds,
-      installed(declaration, config, native, bounds))
-    _ <- Resource.eval(transfer.inspectReopen)
+    transfer <- Resource.eval(opened(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds, compose(native)))
   } yield transfer
+
+  /** The default composition over an engine and reader the caller made (a wire that injects faults): the same
+    * construction and the same reopening check as `resource`. */
+  private[clickhouse] def over(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
+    placement: Placement, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds, indexingDefault: Boolean): IO[ClickHouseTransfer] =
+    opened(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds, installed(declaration, config, native, bounds, indexingDefault))
+
+  private def opened(engine: ClickHouseEngine, native: Physical, config: EngineConfig, declaration: chronicle.ArchiveDeclaration,
+    placement: Placement, accountKey: Digest, adoption: Digest, policy: Digest, bounds: Bounds,
+    extensions: Vector[ClickHouseTransferKindSeam]): IO[ClickHouseTransfer] =
+    IO(new ClickHouseTransfer(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds, extensions)).flatTap(_.inspectReopen)
 
   private object CompleteRows {
     import ClickHouseTransferRows.{given, *}

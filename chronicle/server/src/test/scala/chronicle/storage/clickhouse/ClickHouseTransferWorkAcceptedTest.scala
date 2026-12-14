@@ -69,7 +69,7 @@ final class ClickHouseTransferWorkAcceptedTest extends ClickHouseTransferFixture
       val acc = new KindAccumulator(k); rows.filter(_.kind == k).foreach(acc.add); acc.finish()
     })
     val reservation = Reservation(source.frozen, manifest.root)
-    run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { t => IO.blocking {
+    run(ClickHouseTransferSliceOpen.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { t => IO.blocking {
       val empty = stood(t)
       val start = System.nanoTime()
       val e = refused(Refusal.Limit, Some(Logical.ActiveChain))(run(t.preflight(reservation, manifest, source)))

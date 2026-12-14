@@ -27,6 +27,13 @@ final class ClickHouseCommandEndpointTest extends ServerSuite {
     val before = db.rows("SHOW TABLES")
     val observed = see(fresh)
     assert(observed.standing.isInstanceOf[TargetStanding.Empty])
+    // The scoped form hands out the importer that made the observation; the observation-only form is its projection.
+    val seen = ClickHouseCommandEndpoint.inspected(
+      new ClickHouseCommandEndpoint.Request(db.endpoint, 3.seconds, fresh, trusted.defaultIndexing)).use { (seen, importer) =>
+      importer.standing(Some(freeze)).map(standing => assertEquals(standing, seen.standing)).as(seen)
+    }.unsafeRunSync()
+    assertEquals((seen.identity, seen.standing), (observed.identity, observed.standing))
+    assertEquals(db.rows("SHOW TABLES"), before)
     assertEquals(see(fresh).identity, observed.identity)
     assertEquals(db.rows("SHOW TABLES"), before)
     val header = trusted.bindings.header(PostgresLifecycle.searchFillSchema._2, archive, freeze, Instant.EPOCH)

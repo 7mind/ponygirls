@@ -89,7 +89,7 @@ final class PostgresToClickHouseSpaceChangesTest extends munit.FunSuite {
         val binding = source.binding
         ClickHouseFixture { f =>
           val config = Engines.config(f.db, Engines.Units)
-          def opened = ClickHouseTransfer.resource(config, source.declaration, binding.placement, binding.accountKeyIdentity,
+          def opened = ClickHouseTransferSliceOpen.resource(config, source.declaration, binding.placement, binding.accountKeyIdentity,
             binding.adoption, binding.policy, Wide)
           val run = for {
             empty <- opened.use(pristine)

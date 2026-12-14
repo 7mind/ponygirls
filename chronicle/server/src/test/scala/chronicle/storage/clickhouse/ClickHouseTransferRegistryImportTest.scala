@@ -21,7 +21,7 @@ final class ClickHouseTransferRegistryImportTest extends ClickHouseTransferFixtu
   private val registry = Vector(currentSpace, currentProfile) ++ targets
   private def open(f: ClickHouseFixture, b: Bounds, proxy: Option[FaultProxy] = None): Resource[IO, StoreImport] = {
     val cfg = Engines.config(f.db, Engines.Units)
-    ClickHouseTransfer.resource(cfg.copy(endpoint = proxy.fold(cfg.endpoint)(p => cfg.endpoint.copy(uri = p.uri))),
+    ClickHouseTransferSliceOpen.resource(cfg.copy(endpoint = proxy.fold(cfg.endpoint)(p => cfg.endpoint.copy(uri = p.uri))),
       deployment, Placement.Store, digest, digest, digest, b)
   }
   private def native(f: ClickHouseFixture) = new Physical(f.db.direct, f.db.name, Engines.Units)

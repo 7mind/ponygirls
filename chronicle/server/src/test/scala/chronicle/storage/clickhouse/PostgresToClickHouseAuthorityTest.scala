@@ -43,7 +43,7 @@ final class PostgresToClickHouseAuthorityTest extends munit.FunSuite {
         val binding = source.binding
         ClickHouseFixture { targetFixture =>
           val engine = Engines.config(targetFixture.db, Engines.Units)
-          ClickHouseTransfer.resource(engine, source.declaration, binding.placement, binding.accountKeyIdentity, binding.adoption, binding.policy, Wide)
+          ClickHouseTransferSliceOpen.resource(engine, source.declaration, binding.placement, binding.accountKeyIdentity, binding.adoption, binding.policy, Wide)
             .use { target => for {
               empty <- pristine(target)
               slice <- capture(db, binding, empty.head.target, Authority ++ Vector(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget))

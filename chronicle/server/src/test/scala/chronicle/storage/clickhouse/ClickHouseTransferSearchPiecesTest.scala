@@ -122,7 +122,7 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
     assertEquals(error.range, Some(rangeOf(key(i))))
     assertEquals(run(TransferPairSupport.pristine(t.importer)), initial)
     // The registered default refuses the same installation whole, by the same limit, and installs nothing.
-    run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { ordinary =>
+    run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches, indexingDefault = false).use { ordinary =>
       ordinary.preflight(Reservation(frozen.frozen, seal.root), seal, view).attempt.flatMap { result =>
         cats.effect.IO {
           result match {

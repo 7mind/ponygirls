@@ -209,7 +209,7 @@ final class PostgresToClickHousePublicationPiecesTest extends munit.FunSuite {
       val binding = in.binding.copy(deployment = ClickHouseTransfer.deploymentWitness(declaration))
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
-        def enter(of: EngineConfig) = ClickHouseTransfer.resource(of, declaration, binding.placement, binding.accountKeyIdentity,
+        def enter(of: EngineConfig) = ClickHouseTransferSliceOpen.resource(of, declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, Wide)
         val fence = new PostgresTransferFence(db, binding)
         def pin(target: StoreImport, slice: Slice) = target.exporting(Wide)(ReadbackWitness.scan(slice.manifest, _, Wide))

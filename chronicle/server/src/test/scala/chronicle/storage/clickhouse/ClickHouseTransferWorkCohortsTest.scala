@@ -25,7 +25,7 @@ final class ClickHouseTransferWorkCohortsTest extends ClickHouseTransferFixture 
     Record.Profile(base.profile, base.embedding.id, base.policy.toString, Value.SemanticJson(base.descriptor))) ++
     deployment.users.toVector.map(u => Record.OwnerTarget(u.id, base.profile, 7L))
   private def open(f: ClickHouseFixture, b: Bounds): Resource[IO, StoreImport] =
-    ClickHouseTransfer.resource(Engines.config(f.db, Engines.Units), deployment, Placement.Store, digest, digest, digest, b)
+    ClickHouseTransferSliceOpen.resource(Engines.config(f.db, Engines.Units), deployment, Placement.Store, digest, digest, digest, b)
   private def native(f: ClickHouseFixture) = new Physical(f.db.direct, f.db.name, Engines.Units)
   private def targetId(f: ClickHouseFixture) = TargetId(native(f).identity(), f.db.name, Backend.ClickHouse)
   private def q(who: String, request: UUID, n: Long): Record.CohortRequest = Record.CohortRequest(who, request, base.profile, Wire.hash(request.toString),

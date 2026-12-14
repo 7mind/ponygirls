@@ -102,7 +102,7 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
       val LegacyInput(source, records, _, _, _) = legacyInput(target, "x" * (ClickHouseTransferArchiveValues.nativeRowRoom(cap) / 2 + 1024).toInt)
       val message = records.collectFirst { case row: Record.Message => key(row) }.get
       val r = source.reservation
-      val open = ClickHouseTransfer.resource(engineConfig, deployment, Placement.Store, digest, digest, digest, batches)
+      val open = ClickHouseTransferSliceOpen.resource(engineConfig, deployment, Placement.Store, digest, digest, digest, batches)
       val failure = run(open.use(_.preflight(r, source.manifest, source)).attempt).swap.toOption
       assertEquals(failure, Some(TransferFailure(Refusal.Limit, Some(Kind.Message), Some(rangeOf(message)))))
       assert(run(open.use(_.standing())).isInstanceOf[TargetStanding.Empty])

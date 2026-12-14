@@ -93,7 +93,7 @@ final class PostgresToClickHousePublicationJoinTest extends munit.FunSuite {
       val binding = input.binding
       ClickHouseFixture { f =>
         val cfg = Engines.config(f.db, Engines.Units)
-        val open = ClickHouseTransfer.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
+        val open = ClickHouseTransferSliceOpen.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
           binding.adoption, binding.policy, Pair.Wide)
         val fence = new PostgresTransferFence(db, binding)
         prepared(config, db, open, fence).use { read => for {
@@ -227,7 +227,7 @@ final class PostgresToClickHousePublicationJoinTest extends munit.FunSuite {
       val b = input.binding
       val fence = new PostgresTransferFence(db, b)
       ClickHouseFixture { f =>
-        val open = ClickHouseTransfer.resource(Engines.config(f.db, Engines.Units), input.declaration, b.placement,
+        val open = ClickHouseTransferSliceOpen.resource(Engines.config(f.db, Engines.Units), input.declaration, b.placement,
           b.accountKeyIdentity, b.adoption, b.policy, Pair.Wide)
         prepared(config, db, open, fence).use { read =>
           read.prepareForSeal(Pair.Wide, Pair.Wide) *> view(read).exporting(Pair.Wide) { v => for {

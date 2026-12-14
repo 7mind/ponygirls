@@ -41,7 +41,7 @@ final class ClickHouseTransferPublicationPiecesTest extends ClickHouseTransferFi
       Record.Revision(revision, UUID.randomUUID(), legacy, Some(ask.digest),
         Value.SemanticJson(Wire.parse(chronicle.EpochWriter.envelope(ask))), None, 0, 0),
       Record.Origin(legacy, session, None, 0, 0))
-    val open = ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches)
+    val open = ClickHouseTransferSliceOpen.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches)
     run(open.use { importer => IO.blocking {
       val before = run(importer.standing())
       before match {
@@ -144,7 +144,7 @@ final class ClickHouseTransferPublicationPiecesTest extends ClickHouseTransferFi
     }
     val manifest = run(ExportView.scan(stream, batches))
     val reservation = Reservation(src.frozen, manifest.root)
-    val open = ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches)
+    val open = ClickHouseTransferSliceOpen.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches)
     run(open.use { importer => IO.blocking {
       val before = run(importer.standing())
       val started = System.nanoTime()

@@ -169,19 +169,44 @@ final class ClickHouseTransferSearchDispatchTest extends ClickHouseTransferFixtu
         Value.SemanticJson(Json.obj("step" -> Json.fromInt(2))))
       val stages = Vector(staged(9L), staged(3L), staged(5L))
       val delta = Record.TagDelta(new UUID(0L, 3L), "a-zero", 0L)
-      run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { importer =>
+      // The parents of these rows are not the subject: the closure is the real source's, and is not walked here.
+      def admit(importer: StoreImport, rows: Vector[Record]): Admission = {
+        val frozen = new FrozenMemory(id, authority ++ ClickHouseTransferSliceOpen.directory(deployment) ++ rows)
+        val view = new ExportView {
+          export frozen.{witness, requireUnchanged, fileWindow, page}
+          def validateClosure = requireUnchanged
+        }
+        val seal = run(ExportView.scan(view, batches))
+        run(importer.preflight(Reservation(frozen.frozen, seal.root), seal, view))
+      }
+      run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches, indexingDefault = false).use { importer =>
         cats.effect.IO.blocking {
           val before = run(TransferPairSupport.pristine(importer))
           val first = stages.map(key).sorted(using keyOrder).head
           assertEquals(first, key(staged(3L)))
-          Vector(authority ++ stages, authority ++ stages :+ delta).foreach { rows =>
-            assertAt(Refusal.UnrepresentableStaging, first)(new FrozenMemory(id, rows).admit(importer))
+          Vector(stages, stages :+ delta).foreach { rows =>
+            assertAt(Refusal.UnrepresentableStaging, first)(admit(importer, rows))
             assertEquals(run(TransferPairSupport.pristine(importer)), before)
           }
-          assertAt(Refusal.UnrepresentableStaging, key(delta))(new FrozenMemory(id, authority :+ delta).admit(importer))
+          assertAt(Refusal.UnrepresentableStaging, key(delta))(admit(importer, Vector(delta)))
           assertEquals(run(TransferPairSupport.pristine(importer)), before)
         }
       })
+    }}
+  }
+
+  test("the default entrance carries the command's indexing default in its run: the run reopens with it and not with the other") {
+    elapsed("default in the run") { ClickHouseFixture { f =>
+      val cfg = Engines.config(f.db, Engines.Units)
+      val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
+      val source = new FrozenMemory(TargetId(physical.identity(), f.db.name, Backend.ClickHouse), authority ++ ClickHouseTransferSliceOpen.directory(deployment) ++ facts)
+      def open(indexing: Boolean) = ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches, indexing)
+      run(open(false).use(t => t.reserve(source.admit(t))))
+      assertEquals(run(open(false).use(_.journal(source.reservation))), Progress.Initial)
+      // The reopening check fails at acquisition, the journal read would fail in any case: the other default is refused
+      // whole and cannot resume the cursor of this run.
+      refused(Refusal.Deployment)(run(open(true).use(_.journal(source.reservation))))
+      assertEquals(run(open(false).use(_.journal(source.reservation))), Progress.Initial)
     }}
   }
 

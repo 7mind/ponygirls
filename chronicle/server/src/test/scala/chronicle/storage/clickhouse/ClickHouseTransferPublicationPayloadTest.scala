@@ -88,7 +88,7 @@ final class ClickHouseTransferPublicationPayloadTest extends munit.FunSuite with
         Record.Context(archive, n.toLong, SpanBytes("context only", n, 0, 1))
       }
       val source = new FrozenMemory(native.id, rows :+ Record.Epochs(0L, 0L), narrow)
-      run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, narrow).use { importer => IO.blocking {
+      run(ClickHouseTransferSliceOpen.resource(cfg, deployment, Placement.Store, digest, digest, digest, narrow).use { importer => IO.blocking {
         val empty = run(importer.standing())
         val expected = seal(source.witness.header, Logical.values.toVector.map { k =>
           val acc = new KindAccumulator(k)

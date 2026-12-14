@@ -98,7 +98,7 @@ final class PostgresToClickHouseArchiveTest extends munit.FunSuite with ClickHou
                 })
               }
             }
-            open = ClickHouseTransfer.resource(engineConfig, input.declaration, Placement.Store,
+            open = ClickHouseTransferSliceOpen.resource(engineConfig, input.declaration, Placement.Store,
               binding.accountKeyIdentity, binding.adoption, binding.policy, wide)
             improper <- ExportView.scan(wrongTombstone, wide)
             failure <- open.use(_.preflight(Reservation(read.frozen, improper.root), improper, wrongTombstone)).attempt

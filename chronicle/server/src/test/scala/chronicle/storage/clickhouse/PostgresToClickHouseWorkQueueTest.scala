@@ -147,7 +147,7 @@ final class PostgresToClickHouseWorkQueueTest extends munit.FunSuite {
           val native = new Physical(f.db.direct, f.db.name, Engines.Units)
           val id = TargetId(native.identity(), f.db.name, Backend.ClickHouse)
           val fence = new PostgresTransferFence(db, binding)
-          val open = ClickHouseTransfer.resource(config, input.declaration, binding.placement, binding.accountKeyIdentity,
+          val open = ClickHouseTransferSliceOpen.resource(config, input.declaration, binding.placement, binding.accountKeyIdentity,
             binding.adoption, binding.policy, Pair.Wide)
           val prep = for {
             path <- folder

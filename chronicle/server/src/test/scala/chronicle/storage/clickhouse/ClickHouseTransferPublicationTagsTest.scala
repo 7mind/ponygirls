@@ -81,7 +81,7 @@ final class ClickHouseTransferPublicationTagsTest extends ClickHouseTransferFixt
         ClickHouseTransferPublicationTagsFacts.orderBytes(key(r)) + Measure.of(ClickHouseTransferPublicationTagsRead.address(r).get))
       val crossed = weight.scanLeft(0L)(_ + _).drop(1).indexWhere(_ > limit)
       val started = System.nanoTime()
-      run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, one).use { importer => IO.blocking {
+      run(ClickHouseTransferSliceOpen.resource(cfg, deployment, Placement.Store, digest, digest, digest, one).use { importer => IO.blocking {
         val before = run(importer.standing())
         val denied = refused(Refusal.Limit, Some(Logical.LineageTag))(admitSlice(importer, pre, one))
         assertEquals(denied.range, Some(rangeOf(key(rows(crossed)))))
@@ -125,7 +125,7 @@ final class ClickHouseTransferPublicationTagsTest extends ClickHouseTransferFixt
       val id = TargetId(native.identity(), f.db.name, Backend.ClickHouse)
       val row = Record.TagDelta(UUID.randomUUID(), "outstanding", 0L)
       val frozen = new FrozenMemory(id, Vector(Record.Epochs(1L, 1L), row))
-      run(ClickHouseTransfer.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { importer => IO.blocking {
+      run(ClickHouseTransferSliceOpen.resource(cfg, deployment, Placement.Store, digest, digest, digest, batches).use { importer => IO.blocking {
         val before = run(importer.standing())
         val denied = refused(Refusal.UnrepresentableStaging, Some(Logical.TagDelta))(admitSlice(importer, frozen, batches))
         assertEquals(denied.range, Some(rangeOf(key(row))))
