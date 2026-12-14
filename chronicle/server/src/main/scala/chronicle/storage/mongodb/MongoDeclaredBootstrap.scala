@@ -94,7 +94,6 @@ private[mongodb] object MongoDeclaredBootstrap {
   /** Read-only: opens a store, creates nothing. */
   def observe(endpoint: MongoEndpoint, runtime: MongoLimits): IO[Standing] = observe(endpoint, runtime, disk = false)
 
-  /** `disk`: the standing as a selection of a file root sees it (the binding and the receipt must name a root). */
   def observe(endpoint: MongoEndpoint, runtime: MongoLimits, disk: Boolean): IO[Standing] =
     Resource.fromAutoCloseable(IO.blocking(MongoStore.open(endpoint, runtime, "chronicle-declared-observe")))
       .use(store => IO.blocking(standing(store, endpoint, disk)))
@@ -124,7 +123,7 @@ private[mongodb] object MongoDeclaredBootstrap {
     * anything is made, then the same fenced bare declaration, then the joined start, which reserves, adopts and opens
     * the root as for any bare archive); a bare, reserved or joined one is started by the joined start, which
     * reconciles a changed declaration and never recreates a root; every other standing, a transfer's and a finished
-    * import's among them, is refused by its type, and nothing is made. */
+    * import's among them, is refused by its type (a placement that is not the archive's: `file-placement`), and nothing is made. */
   def launch(settings: MongoSearchReady.Settings, resolved: MongoSearchStartup.Resolved, declared: Boolean,
       report: String => Unit): Resource[IO, MongoSearchReady] =
     launchWith(settings, resolved, declared, report, Hooks.none, UnitSeam.none, IO.unit, MongoSearchReady.DiskAccess.confined)
@@ -142,15 +141,15 @@ private[mongodb] object MongoDeclaredBootstrap {
           Resource.eval(IO.blocking(eligible(path, access)).flatMap(_ => declaring(settings, resolved, hooks, seam))).flatMap(_ => joined)
       }
       case Standing.Bare | Standing.Reserved | Standing.Joined => joined
+      case Standing.Unsafe(Reason.Placement) => Resource.eval(IO.blocking(MongoFilePlacement.invalidSelection()))
       case other => refuse(other)
     }
   }
 
   private def onDisk(settings: MongoSearchReady.Settings): Boolean = settings.placement.isInstanceOf[MongoSearchReady.Placement.Disk]
 
-  /** Whether a root could take a first binding: its identity and entries are looked at, nothing is made or written.
-    * A root that holds a marker (another archive's, or this one's) or anything foreign is refused here, before the
-    * archive is committed to a placement; the binding that is later reserved is another one for the same inode. */
+  /** Whether a root could take a first binding, by a throwaway one for the same inode: nothing is made or written. A root
+    * with a marker or anything foreign is refused here, before the archive is committed to a placement. */
   private def eligible(path: Path, access: MongoSearchReady.DiskAccess): Unit =
     access.checkAdoptable(path, access.reserve(path, UUID.randomUUID()))
 
@@ -233,9 +232,8 @@ private[mongodb] object MongoDeclaredBootstrap {
     else Standing.Unsafe(Reason.Foreign)
   }
 
-  /** Laid out. What the archive holds of a placement is judged against the selected one: a disk selection needs the
-    * binding (and a receipt that names its root) or neither; a missing or damaged binding of an installed disk archive
-    * is `Placement`, and is never made again from a path. */
+  /** Laid out, judged against the selected placement: a disk selection needs the binding (and a receipt that names its
+    * root) or neither; a missing or damaged binding of an installed disk archive is `Placement`, never made again. */
   private def laid(unit: ReadUnit, observed: MongoInventory.Database, disk: Boolean): Standing = {
     def holds(code: String)(check: => Unit): Boolean = try { check; true } catch { case error: DomainError if error.code == code => false }
     val complete = holds(MongoSearchStartup.BareLayoutRequired)(Catalogue.requireBare(observed))

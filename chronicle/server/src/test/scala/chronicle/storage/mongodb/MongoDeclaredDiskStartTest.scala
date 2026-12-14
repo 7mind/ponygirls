@@ -65,6 +65,12 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
     case refused: Refused => refused.standing
     case other => fail(s"expected a typed refusal of the launcher, got $other")
   }
+  /** A placement that is not the archive's is refused by the code that the joined start always answered; every other
+    * standing by the launcher's own typed refusal. */
+  private def refusedBy(run: IO[?], expected: Standing): Unit = expected match {
+    case Standing.Unsafe(Reason.Placement) => assertEquals(code(run), "file-placement")
+    case other => assertEquals(refusedAs(run), other)
+  }
   private def code(run: IO[?]): String = failure(run) match {
     case error: DomainError => error.code
     case other => fail(s"expected a domain refusal, got $other")
@@ -242,13 +248,12 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
       val before = image(f)
       val files = diskImage(root.path)
       assertEquals(standing(target), expected)
-      assertEquals(refusedAs(launch(target, root, resolved)), expected)
+      refusedBy(launch(target, root, resolved), expected)
       assertEquals(image(f), before)
       assertEquals(diskImage(root.path), files)
       if (alsoNative) {
         assertEquals(nativeStanding(target), expected)
-        assertEquals(refusedAs(MongoDeclaredBootstrap.launch(native(target), resolved, declared = true, _ => ())
-          .use(ready => IO.pure(ready.witness))), expected)
+        refusedBy(MongoDeclaredBootstrap.launch(native(target), resolved, declared = true, _ => ()).use(ready => IO.pure(ready.witness)), expected)
         assertEquals(image(f), before)
       }
     }}}
@@ -315,10 +320,9 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
     }.unsafeRunSync()
   }
 
-  test("a resolution kept across A to B to A cannot start, bind a root, write a receipt or adopt, on a reserved or a joined archive") {
+  test("a resolution kept across A to B to A cannot start, bind a root, write a receipt or adopt; a reserved archive that a rival wrote to is not a fresh one") {
     timed("stale resolution") { f => DiskByteFixture.unbound { root =>
       val target = onDisk(f, root)
-      val resolved = resolution(target)
       val declared = EmbeddingResolution.declared(base, None).manifest
       val rival = EmbeddingResolution.declared(base.copy(embedding = base.embedding.copy(revision = "other-space")), None).manifest
       val competing = f.store()
@@ -327,15 +331,9 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
         competing.write(unit => ledger.on(unit).adopt(declared, ManifestSource.Declared, unit.now))
         ()
       }
-      assert(failure(launch(target, root, resolved, after = IO.raiseError(new Interrupted))).isInstanceOf[Interrupted])
-      assertEquals(standing(target), Standing.Reserved)
-      around()
-      val reserved = image(f)
-      assertEquals(code(launch(target, root, resolved)), "conflict")
-      assertEquals(image(f), reserved)
-      assertEquals(diskImage(root.path), NoFiles, "the root was not adopted for a stale resolution")
-      val fresh = resolution(target)
-      val witness = launch(target, root, fresh).unsafeRunSync()
+      // A joined archive: the kept resolution is judged against the ledger before anything is bound, written or opened.
+      val first = resolution(target)
+      val witness = launch(target, root, first).unsafeRunSync()
       assertEquals(standing(target), Standing.Joined)
       val kept = resolution(target)
       around()
@@ -344,6 +342,24 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
       assertEquals(code(launch(target, root, kept)), "conflict")
       assertEquals(image(f), joined)
       assertEquals(diskImage(root.path), files)
+      assertEquals(history(f).size, 3, "the rival's two adoptions and the first one")
+      assertEquals(witness.ordinal, history(f).head)
+      MongoFixture { g => DiskByteFixture.unbound { second =>
+        // A reserved archive whose ledger a rival wrote to has retrieval data: no file root is adopted for it.
+        val again = onDisk(g, second)
+        val stale = resolution(again)
+        assert(failure(launch(again, second, stale, after = IO.raiseError(new Interrupted))).isInstanceOf[Interrupted])
+        assertEquals(standing(again), Standing.Reserved)
+        val rivals = g.store()
+        rivals.write(unit => ledger.on(unit).adopt(rival, ManifestSource.Declared, unit.now))
+        rivals.write(unit => ledger.on(unit).adopt(declared, ManifestSource.Declared, unit.now))
+        val reserved = image(g)
+        assertEquals(standing(again), Standing.Unsafe(Reason.Placement))
+        refusedBy(launch(again, second, stale), Standing.Unsafe(Reason.Placement))
+        refusedBy(launch(again, second, resolution(again)), Standing.Unsafe(Reason.Placement))
+        assertEquals(image(g), reserved)
+        assertEquals(diskImage(second.path), NoFiles, "the root was not adopted")
+      }}
     }}
   }
 
@@ -397,16 +413,24 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
   private final case class Measured(units: Vector[Long], statement: Long, bare: Map[String, Set[BsonDocument]],
       bound: Map[String, Set[BsonDocument]], full: Map[String, Set[BsonDocument]], indexes: Map[String, Int])
   private def rowsOf(f: MongoFixture) = f.collections.iterator.filterNot(_ == Profile).map(name => name -> f.db.rows(name).toSet).toMap
+  /** One installation: the bare declaration first (a hook ends that start, as an interruption would), then the rest,
+    * which is where the profiler can run (it makes a collection of its own, which a new database may not hold). */
   private def attempt(limits: Limits): Either[Throwable, Measured] = MongoFixture { f => DiskByteFixture.unbound { root =>
     val target = onDisk(f, root, limits = limits)
     val resolved = resolution(target)
-    val seam = new Recording
+    val first = new Recording
+    val second = new Recording
     var bare = Map.empty[String, Set[BsonDocument]]
     var bound = Map.empty[String, Set[BsonDocument]]
     try {
-      val (_, statement) = profiled(f)(launch(target, root, resolved, hooks = Hooks(laid = () => bare = rowsOf(f)), seam = seam,
-        after = IO.blocking { bound = rowsOf(f) }).unsafeRunSync())
-      Right(Measured(seam.millis, statement, bare, bound, rowsOf(f), f.collections.iterator.filterNot(_ == Profile).map(name => name -> f.indexes(name).size).toMap))
+      launch(target, root, resolved, hooks = Hooks(laid = () => { bare = rowsOf(f); throw new Interrupted }), seam = first).attempt.unsafeRunSync() match {
+        case Left(_: Interrupted) => ()
+        case Left(error) => throw error
+        case Right(_) => fail("the declaration was not interrupted")
+      }
+      val (_, statement) = profiled(f)(launch(target, root, resolved, seam = second, after = IO.blocking { bound = rowsOf(f) }).unsafeRunSync())
+      Right(Measured(first.millis ++ second.millis, statement, bare, bound, rowsOf(f),
+        f.collections.iterator.filterNot(_ == Profile).map(name => name -> f.indexes(name).size).toMap))
     } catch { case NonFatal(error) => Left(error) }
   }}
   private def cost(rows: Map[String, Set[BsonDocument]], indexes: Map[String, Int]): (Int, Int, Long) = {
@@ -427,7 +451,7 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
     val (joinedDocuments, joinedEntries, joinedBytes) = cost(minus(first.full, first.bound), first.indexes)
     println(s"MongoDB declared disk start (${base.users.size} declared users, no sessions): bare unit $bareDocuments documents / $bareEntries index entries / " +
       s"$bareBytes BSON bytes; binding $bindDocuments / $bindEntries / $bindBytes; joined unit (extent catalogue, receipt and the rest) $joinedDocuments / " +
-      s"$joinedEntries / $joinedBytes; units ${first.units.mkString("/")} ms, longest statement ${first.statement} ms")
+      s"$joinedEntries / $joinedBytes; units ${first.units.mkString("/")} ms, longest statement after the bare unit ${first.statement} ms")
     val documents = math.max(math.max(bareDocuments, bindDocuments), joinedDocuments)
     val entries = math.max(math.max(bareEntries, bindEntries), joinedEntries)
     val edge = Limits.production.copy(unit = UnitBounds(documents, entries))
@@ -471,7 +495,7 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
       }
       // The strict maintenance command never bootstraps.
       refusedAtStage(command(path, Command("search-fill", Nil), _ => fail("reported fill")), "search-fill",
-        cause => assertEquals(cause.asInstanceOf[DomainError].code, "migration-required"))
+        cause => assertEquals(cause.asInstanceOf[DomainError].code, "file-placement"))
       assertEquals(image(f), before)
       assertEquals(diskImage(root), NoFiles)
       val offered = request(1, None, 0)
@@ -490,7 +514,7 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
       val files = diskImage(root)
       List(path, nativePath).foreach { selected =>
         refusedAtStage(serve(selected).use(_ => IO(fail("served without a binding"))), "migrate",
-          cause => assertEquals(cause.asInstanceOf[Refused].standing, Standing.Unsafe(Reason.Placement)))
+          cause => assertEquals(cause.asInstanceOf[DomainError].code, "file-placement"))
         assertEquals(image(f), removed)
         assertEquals(diskImage(root), files)
       }
@@ -505,7 +529,7 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
       val before = image(f)
       List(file(dir.resolve("disk.json"), f, c, Some(root)), file(dir.resolve("native.json"), f, c, None)).foreach { path =>
         val (stage, _, cause) = unstage(failure(serve(path).use(_ => IO(fail("served a reserved archive")))))
-        assertEquals(stage, "migrate")
+        assertEquals(stage, "identity")
         assertEquals(cause.asInstanceOf[DomainError].code, "transfer-reserved")
         assertEquals(image(f), before)
         assertEquals(diskImage(root), NoFiles)

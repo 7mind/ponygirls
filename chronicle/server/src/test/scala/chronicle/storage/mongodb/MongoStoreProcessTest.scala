@@ -197,10 +197,12 @@ final class MongoStoreProcessTest extends munit.FunSuite {
   }
 
   test("shipped entrances make no archive calls and the test entrance declares an archive on a fresh database") {
-    timed("shipped refusals and declared first start") { f => directory { dir =>
+    timed("declared first start and shipped refusals") { f => directory { dir =>
       val c = config()
       val path = file(dir.resolve("same.json"), f, c, None)
-      val before = image(f)
+      // The owned entrance first: the statement log below makes collections of its own, which are not a fresh database.
+      serve(path).use(_ => IO.unit).unsafeRunSync()
+      assertEquals(MongoDeclaredBootstrap.observe(f.db.endpoint, ponygirls.mongodb.ServerSuite.Limits).unsafeRunSync(), MongoDeclaredBootstrap.Standing.Joined)
       Using.resource(new StatementLog(f)) { log =>
         val operations = log.during {
           List("serve", "serve-standby", "migrate").foreach { entrance =>
@@ -211,9 +213,6 @@ final class MongoStoreProcessTest extends munit.FunSuite {
         }
         assertEquals(operations, Vector.empty[Statement])
       }
-      assertEquals(image(f), before)
-      serve(path).use(_ => IO.unit).unsafeRunSync()
-      assertEquals(MongoDeclaredBootstrap.observe(f.db.endpoint, ponygirls.mongodb.ServerSuite.Limits).unsafeRunSync(), MongoDeclaredBootstrap.Standing.Joined)
     }}
   }
 
