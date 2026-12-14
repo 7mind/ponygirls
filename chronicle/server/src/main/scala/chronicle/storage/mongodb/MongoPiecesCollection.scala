@@ -21,11 +21,18 @@ private[mongodb] final class MongoPiecesCollection private[mongodb] (search: Mon
   def run(logger: IzLogger, clock: Clock): IO[Unit] = run(PiecesCollection.stepsPerNamespace, clock, logger)
 
   private[mongodb] def run(steps: Int, clock: Clock, logger: IzLogger): IO[Unit] =
+    observed(steps, clock, logger).flatMap((_, result) => IO.fromEither(result))
+
+  /** The same turn as `run`, with the typed account of what its calls did beside the failure that `run` raises. The account
+    * is recorded from the very steps and backlog reads that the neutral loop makes, so it cannot differ from that loop. */
+  private[mongodb] def observed(steps: Int, clock: Clock, logger: IzLogger): IO[(MongoCollectionControl.Collection, Either[Throwable, Unit])] =
     // Coalesce overlapping ticks, holding collector ownership through commit observation and reporting, not the writer queue.
     IO(running.compareAndSet(false, true)).bracket { acquired =>
-      if (!acquired) IO.unit
+      if (!acquired) IO.pure(MongoCollectionControl.Collection.Skipped -> Right(()))
       else IO.blocking(search.collectionBacklogs).memoize.flatMap { backlog =>
-        new PiecesCollection(steps, clock, ns => IO.blocking(step(ns)), ns => backlog.map(_(ns))).run(logger)
+        val recorded = new MongoCollectionControl.Recorder(steps, clock)
+        new PiecesCollection(steps, clock, ns => IO.blocking(step(ns)).attemptTap(done => IO(recorded.step(ns, done))),
+          ns => backlog.map(_(ns)).attemptTap(done => IO(recorded.backlog(ns, done)))).run(logger).attempt.map(recorded.turn -> _)
       }
     } { acquired => IO { if (acquired) running.set(false) } }
 

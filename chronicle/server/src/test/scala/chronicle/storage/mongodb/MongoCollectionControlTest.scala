@@ -72,17 +72,21 @@ final class MongoCollectionControlTest extends munit.FunSuite {
     val target: Control.Target = Control.Target.of(settings)
     f.storage(config).start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
     private var installed = false
+    private var kept = Option.empty[MongoSearchStartup.Resolved]
 
-    def resolution: MongoSearchStartup.Resolved = {
+    private def resolve(): MongoSearchStartup.Resolved = {
       val saved = MongoSearchReady.saved(settings.endpoint, settings.runtime).unsafeRunSync()
       saved.resolve(EmbeddingResolution.declared(config, saved.adoption))
     }
+    /** The resolution that a launch holds before it asks for the command: read once after the installation, never by the control. */
+    def resolution: MongoSearchStartup.Resolved = kept.getOrElse(resolve())
     def reopen: Resource[IO, MongoSearchReady] = MongoSearchReady.reopen(settings, resolution)
 
     /** The first call installs the joined search; every later call is the strict reopen. */
     def served[A](work: MongoStorage => A): A = {
-      val ready = if (installed) reopen else MongoSearchReady.start(settings, resolution, _ => ())
+      val ready = if (installed) reopen else MongoSearchReady.start(settings, resolve(), _ => ())
       val answer = ready.use(handle => IO.blocking(work(handle.storage))).unsafeRunSync()
+      if (!installed) kept = Some(resolve())
       installed = true
       answer
     }
@@ -234,6 +238,7 @@ final class MongoCollectionControlTest extends munit.FunSuite {
       assertEquals(admitted(collect, None, Some(provider)), Control.Reason.WrongStore)
       assertEquals(admitted(collect, Some(site.selected), None), Control.Reason.Unavailable)
       val settings = site.settings
+      val resolved = site.resolution
       val requests = List(
         (Command("search-verify", Nil), settings, Some(provider), Control.Reason.Arguments),
         (Command(Control.CommandName, List("now")), settings, Some(provider), Control.Reason.Arguments),
@@ -242,7 +247,7 @@ final class MongoCollectionControlTest extends munit.FunSuite {
       Using.resource(new StatementLog(f)) { log =>
         val statements = log.during {
           for ((operation, at, installed, reason) <- requests) {
-            val refused = intercept[Control.Refused](Control.command(at, site.resolution, operation, installed, _ => fail("told")).use(_ => IO.unit).unsafeRunSync())
+            val refused = intercept[Control.Refused](Control.command(at, resolved, operation, installed, _ => fail("told")).use(_ => IO.unit).unsafeRunSync())
             assertEquals(refused.reason, reason)
           }
         }

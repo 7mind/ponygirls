@@ -1,13 +1,14 @@
 package chronicle.storage.mongodb
 
 import cats.effect.{IO, Resource}
+import cats.syntax.all.*
 import chronicle.{NativeStoreSettings, PiecesCollection, StorageFailure, StorageFailureClass}
 import chronicle.PiecesCollection.Namespace
 import chronicle.plugins.StoreLaunch
 import java.time.{Clock, Duration, Instant}
 import logstage.IzLogger
 import ponygirls.mongodb.{MongoEndpoint, MongoFailure}
-import ponygirls.retrieval.CollectionBacklog
+import ponygirls.retrieval.{CollectionBacklog, ManifestCollection}
 import ponygirls.runtime.StartFailure
 
 /** The typed account and the strict one-shot of the index collection that [[MongoPiecesUpkeep]] already runs on the
@@ -64,7 +65,17 @@ private[chronicle] object MongoCollectionControl {
     def remedy: Option[String] = Option.when(cause == Cause.MissingPrivilege)(Remedy)
   }
   object Diagnostic {
-    def of(unit: String, error: Throwable): Diagnostic = throw new NotBuilt("the collection control", Some("m12c"))
+    def of(unit: String, error: Throwable): Diagnostic = {
+      val failure = StorageFailure.classOf(error)
+      val store = Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(8).collectFirst { case found: MongoFailure => found }
+      val server = store.flatMap(_.server)
+      val denied = store.exists(found => found.kind == MongoFailure.Kind.Fault && found.server.contains(Unauthorized))
+      val cause =
+        if (failure.contains(StorageFailureClass.OutcomeUnknown)) Cause.OutcomeUnknown
+        else if (denied) Cause.MissingPrivilege
+        else Cause.Fault
+      Diagnostic(unit, cause, failure, StorageFailure.state(error), server)
+    }
   }
 
   /** The logical queue at the pass's snapshot. Empty is `Queued(0, None, None)`, never missing; unknown is a [[Diagnostic]]. */
@@ -95,10 +106,84 @@ private[chronicle] object MongoCollectionControl {
     case Overlapped
     case Ran(sweep: Option[Diagnostic], collection: Collection)
 
-    def diagnostics: List[Diagnostic] = throw new NotBuilt("the collection control", Some("m12c"))
-    def state: State = throw new NotBuilt("the collection control", Some("m12c"))
-    def decisive: Option[Diagnostic] = throw new NotBuilt("the collection control", Some("m12c"))
-    def line: String = throw new NotBuilt("the collection control", Some("m12c"))
+    def diagnostics: List[Diagnostic] = this match {
+      case Overlapped => Nil
+      case Ran(sweep, Collection.Turn(_, pieces, heads)) =>
+        sweep.toList ++ List(pieces, heads).flatMap(lane => lane.failure.toList ++ lane.queued.left.toOption)
+      case Ran(sweep, Collection.Skipped) => sweep.toList
+    }
+
+    def state: State = this match {
+      case Overlapped => State.Busy
+      case Ran(_, collection) =>
+        val found = diagnostics
+        val lanes = collection match {
+          case Collection.Turn(_, pieces, heads) => List(pieces, heads)
+          case Collection.Skipped => Nil
+        }
+        if (found.exists(_.cause != Cause.OutcomeUnknown)) State.Failed
+        else if (found.nonEmpty) State.Unknown
+        else if (collection == Collection.Skipped || lanes.exists(_.end == End.Busy)) State.Busy
+        else if (lanes.exists(l => l.end == End.Behind || l.queued.exists(_.items > 0L))) State.Behind
+        else State.Idle
+    }
+
+    /** The diagnostic a refusal names: a missing privilege first, then another failure, then an unknown outcome. */
+    def decisive: Option[Diagnostic] = {
+      val found = diagnostics
+      found.find(_.cause == Cause.MissingPrivilege).orElse(found.find(_.cause == Cause.Fault)).orElse(found.headOption)
+    }
+
+    /** One line of fixed tokens: no stored payload, path, URL, credential or driver text. */
+    def line: String = this match {
+      case Overlapped => s"Chronicle index collection state=${state.code} pass=overlapped"
+      case ran @ Ran(sweep, collection) =>
+        def failed(found: Option[Diagnostic]): String = found.fold("none")(d => s"${d.cause.code}@${d.unit}")
+        val lanes = collection match {
+          case Collection.Skipped => "collection=held-by-another-turn"
+          case Collection.Turn(at, pieces, heads) =>
+            def age(found: Option[Duration]): String = found.fold("none")(_.getSeconds.toString)
+            def lane(l: Lane): String = {
+              val queued = l.queued.fold(_ => "items=unknown", q => s"items=${q.items} oldest-age-s=${age(q.oldestAge(at))} oldest-purge-age-s=${age(q.oldestPurgeAge(at))}")
+              s"${l.namespace.label}[steps=${l.steps} advanced=${l.advanced} reclaimed-parts=${l.reclaimedParts} end=${l.end.label} $queued failure=${failed(l.failure)}]"
+            }
+            s"${lane(pieces)} ${lane(heads)}"
+        }
+        val privilege = ran.decisive.filter(_.cause == Cause.MissingPrivilege).fold("") { d =>
+          s" missing-privilege unit=${d.unit} server=${d.server.fold("none")(_.toString)} required-actions=${RequiredActions.mkString(",")} remedy=\"$Remedy\""
+        }
+        s"Chronicle index collection state=${state.code} sweep=${failed(sweep)} $lanes$privilege"
+    }
+  }
+
+  /** Records what the neutral pacing loop did, from the very calls it makes, so that the typed account cannot differ from
+    * the loop that ran. One recorder is one turn. */
+  private[mongodb] final class Recorder(budget: Int, clock: Clock) {
+    private final class Tally { var steps = 0; var advanced = 0; var reclaimed = 0; var end = End.Failed; var failure = Option.empty[Diagnostic]
+      var queued: Either[Diagnostic, Queued] = Left(Diagnostic("collectionBacklog", Cause.Fault, None, None, None)) }
+    private val tallies = Namespace.values.map(_ -> new Tally).toMap
+
+    def step(namespace: Namespace, result: Either[Throwable, ManifestCollection]): Unit = synchronized {
+      val tally = tallies(namespace)
+      result match {
+        case Right(done) if !done.progressed => tally.steps += 1; tally.end = End.Idle
+        case Right(done) =>
+          tally.steps += 1; tally.advanced += 1; tally.reclaimed += done.reclaimedParts
+          if (tally.steps == budget) tally.end = End.Behind
+        case Left(error) if StorageFailure.classOf(error).contains(StorageFailureClass.ConflictWithWriter) => tally.end = End.Busy
+        case Left(error) => tally.end = End.Failed; tally.failure = Some(Diagnostic.of(MongoPiecesCollection.stepName(namespace), error))
+      }
+    }
+    def backlog(namespace: Namespace, result: Either[Throwable, CollectionBacklog]): Unit = synchronized {
+      tallies(namespace).queued = result.fold(error => Left(Diagnostic.of("collectionBacklog", error)), found => Right(Queued.of(found)))
+    }
+    def turn: Collection = synchronized {
+      def lane(namespace: Namespace): Lane = {
+        val t = tallies(namespace)
+        Lane(namespace, t.steps, t.advanced, t.reclaimed, t.end, t.failure, t.queued)
+      }
+      Collection.Turn(clock.instant(), lane(Namespace.Pieces), lane(Namespace.Heads))
+    }
   }
 
   /** A pass or a command that a privilege or another failure ended: the typed diagnostic, with the ordinary first failure of
@@ -145,18 +230,61 @@ private[chronicle] object MongoCollectionControl {
     def exclusive(target: Target): Resource[IO, Stopped]
   }
 
-  def admit(selected: Option[NativeStoreSettings], operation: StoreLaunch.Command, installed: Option[Offline]): IO[Offline] = IO.defer(throw new NotBuilt("the collection control", Some("m12c")))
+  /** Store and arguments before any I/O. */
+  def admit(selected: Option[NativeStoreSettings], operation: StoreLaunch.Command, installed: Option[Offline]): IO[Offline] = IO.defer {
+    if (operation.name != CommandName || operation.arguments.nonEmpty) IO.raiseError(Refused(Reason.Arguments))
+    else selected match {
+      case Some(_: NativeStoreSettings.Mongo) => IO.fromOption(installed)(Refused(Reason.Unavailable))
+      case _ => IO.raiseError(Refused(Reason.WrongStore))
+    }
+  }
 
   /** The pass and whether the authority still held when it ended. */
   final case class Passed(outcome: Outcome, held: Boolean)
 
-  private[mongodb] def conclude(passed: Passed, told: String => Unit): IO[Boolean] = IO.defer(throw new NotBuilt("the collection control", Some("m12c")))
-
+  /** Authority first, then the strict reopen inside it, one bounded pass of the retained upkeep, the proof again, and only
+    * then the release of the reopen and of the authority. A lost proof before the pass refuses with nothing collected. */
   private[mongodb] def once(target: Target, offline: Offline, open: Resource[IO, MongoSearchReady], steps: Int,
-      logger: IzLogger, clock: Clock): IO[Passed] = IO.defer(throw new NotBuilt("the collection control", Some("m12c")))
+      logger: IzLogger, clock: Clock): IO[Passed] = {
+    IO.defer(offline.exclusive(target).adaptError {
+      case refused: Refused => refused
+      case other if scala.util.control.NonFatal(other) => Refused(Reason.AuthorityUnavailable, Some(other))
+    }.use { authority =>
+      def held: IO[Boolean] = authority.proof.attempt.map(_.isRight)
+      def lost: IO[Nothing] = IO.raiseError(Refused(Reason.AuthorityLost))
+      IO.raiseUnless(authority.target == target)(Refused(Reason.Target)) *> open.use { ready =>
+        held.flatMap {
+          case false => lost
+          case true => IO.defer(ready.storage.upkeep.fold(IO.raiseError[Outcome](new NotBuilt("collection", None)))(_.pass(steps, logger, clock)))
+            .flatMap(outcome => held.map(Passed(outcome, _)))
+        }
+      }
+    })
+  }
 
+  /** What the operator's command answers and tells for a pass: `true` only for an idle pass, which is also told as idle where
+    * it collected nothing; `false` where work is left (behind or busy); a typed failure for a pass that failed or whose outcome
+    * is unknown; and a lost authority is never success. */
+  private[mongodb] def conclude(passed: Passed, told: String => Unit): IO[Boolean] = IO(told(passed.outcome.line + s" authority=${if (passed.held) "held" else "lost"}")) *> {
+    if (!passed.held) IO.raiseError(Refused(Reason.AuthorityLost))
+    else passed.outcome.state match {
+      case State.Idle => IO.pure(true)
+      case State.Behind | State.Busy => IO.pure(false)
+      case State.Failed | State.Unknown =>
+        val found = passed.outcome.decisive.get
+        IO.raiseError(Failure(found))
+    }
+  }
+
+  /** The strict action of `StoreLaunch.Open.strict`; admission of the same command is [[admit]]. The caller supplies the
+    * settings and the saved resolution that its launch holds and the installed provider.
+    * Call order: admit (before readiness or identity) → `exclusive` → strict reopen → proof → pass → proof → report → release. */
   def command(settings: MongoSearchReady.Settings, resolved: MongoSearchStartup.Resolved, operation: StoreLaunch.Command,
-      installed: Option[Offline], told: String => Unit): Resource[IO, IO[Boolean]] = Resource.eval(IO.defer(throw new NotBuilt("the collection control", Some("m12c"))))
+      installed: Option[Offline], told: String => Unit): Resource[IO, IO[Boolean]] =
+    Resource.eval(admit(settings.config.nativeStore, operation, installed)).map { offline =>
+      IO.defer(once(Target.of(settings), offline, MongoSearchReady.reopen(settings, resolved), PiecesCollection.stepsPerNamespace,
+        IzLogger(), Clock.systemUTC())).flatMap(conclude(_, told))
+    }
 
   val known: StartFailure.Known = {
     case Refused(reason, _) => reason.code -> reason.text
