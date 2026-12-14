@@ -7,12 +7,12 @@ import ponygirls.mongodb.ServerSuite
 import scala.util.Using
 
 /** The held walk on the real reader (`MongoHeldReading`, whose binding is read where preparation would say SameSpace)
-  * and the real verifier, both as merged. Nothing here is a header assembled by a fixture. A verdict the verifier
-  * reports as `Unproved` today is asserted as `Unproved` (`unproved`): the unit that proves it makes it clean, and
-  * that change is made in that one place. */
+  * and the real verifier, both as merged. Nothing here is a header assembled by a fixture. The verifier proves the
+  * ranges and the seek keys of a resolved publication by physical witnesses, so each resolved publication is asserted
+  * as exactly its one finding in a clean run (`resolved`). */
 final class MongoHeldRealWalkTest extends munit.FunSuite {
   import HeldFillWalk.Result as Walk
-  import HeldSearchVerify.{Address, Failure, Finding, Step}
+  import HeldSearchVerify.{Address, Finding}
   import HeldSearchVerify.Result as Verdict
   import MongoHeldVerifyFixture.*
   import PiecesPreparationContract.Owner
@@ -53,17 +53,13 @@ final class MongoHeldRealWalkTest extends munit.FunSuite {
     case _ => false
   })
 
-  /** What the verifier says today of one resolved publication: the resolved finding itself, and the two facts the
-    * MongoDB port cannot show yet, each as a typed `Unproved`. Nothing else, and the run is not clean. */
-  private def unproved(clean: Boolean, findings: Vector[Finding], id: UUID): Unit = {
-    assert(!clean, findings.toString)
-    val resolved = about(findings, id).filter(f => f.result == Verdict.HeldResolvedPrefix || f.result == Verdict.OrdinaryInstalled)
-    assertEquals(resolved.size, 1, findings.toString)
-    val at = resolved.head.address
-    assertEquals(findings.toSet, Set(resolved.head,
-      Finding(at, Verdict.Unproved(Step.Ranges, Failure.Domain(MongoHeldSearchVerify.Unproved.Ranges))),
-      Finding(Address.Manifest(None), Verdict.Unproved(Step.ManifestSeek, Failure.Domain(MongoHeldSearchVerify.Unproved.SeekKeys)))), findings.toString)
-    assertEquals(findings.size, 3, findings.toString)
+  /** What the verifier says of one resolved publication now that its ranges and its seek keys are witnessed
+    * physically: the resolved finding itself, nothing else, and the run is clean. */
+  private def resolved(clean: Boolean, findings: Vector[Finding], id: UUID): Unit = {
+    val found = about(findings, id).filter(f => f.result == Verdict.HeldResolvedPrefix || f.result == Verdict.OrdinaryInstalled)
+    assertEquals(found.size, 1, findings.toString)
+    assertEquals(findings, Vector(found.head), findings.toString)
+    assert(clean, findings.toString)
   }
 
   test("same space: the real reader sees the ordinary installation, replays it, and the verifier finds it resolved") {
@@ -82,7 +78,7 @@ final class MongoHeldRealWalkTest extends munit.FunSuite {
         assertEquals(scan(walk), (true, Vector(id -> Walk.OrdinaryCurrent)))
         assertEquals(on.snapshot, committed)
         val (clean, findings) = verify(on)
-        unproved(clean, findings, id)
+        resolved(clean, findings, id)
         assertEquals(on.snapshot, committed)
       }
     }}
@@ -107,7 +103,7 @@ final class MongoHeldRealWalkTest extends munit.FunSuite {
         assertEquals(on.head(id), Some(receipt.head))
         assertEquals(MongoHeldSwitchFixture.row(on.switch, id).get.receipt, Some(receipt))
         val (clean, findings) = verify(on)
-        unproved(clean, findings, id)
+        resolved(clean, findings, id)
         assertEquals(on.snapshot, committed)
       }
     }
