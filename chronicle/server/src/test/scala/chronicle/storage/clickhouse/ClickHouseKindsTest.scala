@@ -281,12 +281,12 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     assertEquals((fresh.point.lineageTags, fresh.added(GenerationRows.Kind.Span), Points.after(fresh.added(GenerationRows.Kind.Span))), (true, (0, -1L), (0, 0L)))
     val cut = Json.obj("window" -> Json.fromInt(3))
     for ((published, version) <- List(true -> Some(4), false -> None); stored <- List(Some(cut), None)) {
-      val value = StoredGeneration(source, generation, 6, "profile", "ContextAwareProblemsLineage", lineage, version, run, job, Some(ids(0)), 8, 42, stored, retired = !published, published)
+      val value = StoredGeneration(source, generation, 6, "profile", "ContextAwareProblemsLineage", lineage, version, run, job, Some(ids(0)), 8, 42, stored, retired = !published, published, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
       val row = GenRow.row(value)
       assertEquals((row.key, row.columns.s1, row.columns.s2), (s"$source/$generation", if (published) "published" else "staged", run.toString))
       assertEquals((GenRow.value(row), value.current), (value, true))
     }
-    assert(!StoredGeneration(source, generation, 6, "profile", "LegacyAnnotations", lineage, Some(4), run, job, None, 0, 0, None, retired = false, published = true).current)
+    assert(!StoredGeneration(source, generation, 6, "profile", "LegacyAnnotations", lineage, Some(4), run, job, None, 0, 0, None, retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32).current)
     val segment = Segment(lineage, GenerationRows.Kind.Span, 4, (7, 3L), Points.Open, generation, Segment.Open)
     val closed = segment.copy(until = 6L, hi = (9, 0L))
     List(segment, closed).foreach { value =>
@@ -307,7 +307,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       val entry = Retirement(source, what, generation, lineage)
       assertEquals((RetireRow.row(entry).key, RetireRow.value(RetireRow.row(entry))), (s"$source/$what/$generation", entry))
     }
-    List[() => Any](() => SGenRow.value(SGenRow.row(staging).copy(body = "{}")), () => GenRow.value(GenRow.row(StoredGeneration(source, generation, 6, "p", "f", lineage, Some(4), run, job, None, 0, 0, None, false, true)).copy(columns = Columns.empty)),
+    List[() => Any](() => SGenRow.value(SGenRow.row(staging).copy(body = "{}")), () => GenRow.value(GenRow.row(StoredGeneration(source, generation, 6, "p", "f", lineage, Some(4), run, job, None, 0, 0, None, false, true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)).copy(columns = Columns.empty)),
       () => LSegRow.value(LSegRow.row(segment).copy(columns = Columns.empty.copy(s1 = generation.toString, a1 = Vector("7", "3")))), () => BatchRow.value(batched.copy(columns = batched.columns.copy(a2 = Vector(lineage.toString)))),
       () => RetireRow.value(RetireRow.row(Retirement(source, "other", generation, lineage)))).foreach { read =>
       assertEquals(chronicle.StorageFailure.classOf(intercept[Throwable](read())), Some(chronicle.StorageFailureClass.Fault))

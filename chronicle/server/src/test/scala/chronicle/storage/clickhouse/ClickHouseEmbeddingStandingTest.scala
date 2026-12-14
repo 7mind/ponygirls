@@ -171,7 +171,7 @@ final class ClickHouseEmbeddingStandingTest extends EmbeddingStandingContract(Cl
         val jobId = new UUID(2L, i.toLong)
         val carriedProfile = if (i % 2 == 0) declaration.preferred.profile else earlier.profile
         val published = StoredGeneration(id, generation, revision, carriedProfile, GenerationRows.formats.head, generation,
-          Some(0), zero, jobId, None, 1, pieces, None, retired = false, published = true)
+          Some(0), zero, jobId, None, 1, pieces, None, retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
         view.put(SrcRow.row(StoredSource(id, owner, Wire.hash(id.toString), revision, zero, Some(published.pointer), tombstone = false)))
         view.put(SrcByRow.row(HeadDescription(owner, id, revision, 1, None, "")))
         view.put(GenRow.row(published))

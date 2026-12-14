@@ -161,7 +161,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
     need(job.isEmpty || r.run.nonEmpty, k, Refusal.MissingLink)
     need(flat.map(_.id) == Option.when(l.isEmpty && !r.retired)(r.id), k, Refusal.InvalidDensity)
     val g = StoredGeneration(r.id.session, r.id.id, r.revision, r.profile, r.format.orNull, l.fold(r.id.id)(_.id), l.map(_.version), r.run, job, l.flatMap(_.parent),
-      r.passageCount.toInt, l.fold(flat.fold(0)(_.count))(_.pieces.toInt), None, r.retired, true, None, None)
+      r.passageCount.toInt, l.fold(flat.fold(0)(_.count))(_.pieces.toInt), None, r.retired, true, None, None, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
     val ver = versionRow(g).filterNot(_ => r.retired)
     def price(s: Option[Size]): Charge = {
       val c = cost(g, s, ver, k); c.fits(units, nativeRowBytes, k)

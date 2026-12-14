@@ -103,7 +103,7 @@ final class ClickHouseSearchCostsTest extends munit.FunSuite {
         val (stage, second) = (view.record(held), view.record(vectors))
         view.put(BatchRow.row(StoredBatch(generation, GenerationRows.Kind.Piece, generation, 0, stage, second, (0, 0L), (0, pieces.toLong), 0, held.rows)))
         view.put(LSegRow.row(Segment(generation, GenerationRows.Kind.Piece, 0, (0, 0L), Points.Open, generation, Segment.Open)))
-        view.put(GenRow.row(StoredGeneration(id, generation, 1, profile, PassageFormat.ContextAwareProblems.toString, generation, Some(0), UUID.randomUUID(), UUID.randomUUID(), None, 0, pieces, None, retired = false, published = true)))
+        view.put(GenRow.row(StoredGeneration(id, generation, 1, profile, PassageFormat.ContextAwareProblems.toString, generation, Some(0), UUID.randomUUID(), UUID.randomUUID(), None, 0, pieces, None, retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)))
         view.put(PubRow.row(PublishedScope(owner, id, generation, 1, generation, 0, profile, current = true, retired = false, RevRow.described(request), SearchPolicy.microsecond("2026-02-03T00:00:00Z"),
           request.metadata.project, request.metadata.gitBranch, Vector(PieceRun(stage, second, 0L, pieces.toLong)))))
         view.put(PubTagRow.row(PubTagRow.of(owner, id, rows.flatMap(_.chunk.tags), request.metadata.tags)))

@@ -68,7 +68,7 @@ private[clickhouse] object ClickHouseTransferPublicationTagsParents {
       case g: Record.Generation =>
         val l = g.lineage.get; val run = g.run.get
         Vector(GenRow.row(StoredGeneration(g.id.session, g.id.id, g.revision, g.profile, g.format.get, l.id, Some(l.version), run, run,
-          l.parent, g.passageCount.toInt, l.pieces.toInt, l.cut.map(semantic), g.retired, published = true)),
+          l.parent, g.passageCount.toInt, l.pieces.toInt, l.cut.map(semantic), g.retired, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)),
           LVerRow.row(StoredVersion(l.id, l.version, g.id.id, run, run)))
       case i: Record.Interval =>
         val lane = GenerationRows.Kind.values.find(_.sql.equalsIgnoreCase(i.segment.toString)).get

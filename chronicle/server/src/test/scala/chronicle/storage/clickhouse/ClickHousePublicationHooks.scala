@@ -31,7 +31,7 @@ trait ClickHousePublicationHooks { self: ClickHouseStore =>
       Points.kinds.foreach(kind => view.put(LSegRow.row(Segment(generation, kind, 0, (0, 0L), Points.Open, generation, Segment.Open))))
       view.put(LVerRow.row(StoredVersion(generation, 0, generation, claim.runId, claim.jobId)))
       val row = StoredGeneration(source.id, generation, claim.revision, claim.profile, PassageFormat.ContextAwareProblems.toString, generation, Some(0), claim.runId, claim.jobId, None, 0,
-        pieces.size, None, retired = false, published = true)
+        pieces.size, None, retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
       view.put(GenRow.row(row))
       // What a switch writes for search: the lineage's tag counts and the source's scope row and tags. The counts of
       // the lineage this one replaces go here, where a switch leaves them to a retirement.

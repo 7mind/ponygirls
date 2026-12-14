@@ -285,7 +285,7 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     val member = members(other.jobId)
     val witness = TicketWitness(UUID.randomUUID(), UUID.randomUUID())
     val gen = StoredGeneration(other.sessionId, witness.root, 1, profile, PassageFormat.ContextAwareProblems.toString, witness.root,
-      Some(0), member.run, member.job, None, 0, 0, None, retired = false, published = false, publishedBy = Some(witness.ticket))
+      Some(0), member.run, member.job, None, 0, 0, None, retired = false, published = false, publishedBy = Some(witness.ticket), pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
     val otherJob = job(storage, other.jobId)
     storage.writing { view =>
       JobRows.put(view, otherJob.copy(state = JobState.Failed, until = None, error = Some("synthetic-failure")))
@@ -594,7 +594,7 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
         val id = new UUID(1L, index.toLong)
         val generation = StoredGeneration(id, new UUID(6L, index.toLong), 1, profile, GenerationRows.formats.head, new UUID(6L, index.toLong), None,
           Option.when(index % 2 == 0)(new UUID(7L, index.toLong)), Option.when(index % 2 == 0)(new UUID(4L, index.toLong)), None, 0, 0, None,
-          retired = false, published = true, None, None)
+          retired = false, published = true, None, None, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
         view.put(GenRow.row(generation))
         view.put(SrcRow.row(SrcRow.value(view.get(Src.name, Src.key(id)).get).copy(published = Some(generation.pointer))))
       }

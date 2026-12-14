@@ -72,7 +72,7 @@ private final class ClickHouseMaintenanceStore(fixture: ManifestArchiveClickHous
         PieceRun(batch.stage, batch.second, batch.lo._2, batch.hi._2)
       }
       val generation = StoredGeneration(source.id, id, claim.revision, claim.profile, PassageFormat.ContextAwareProblems.toString,
-        id, None, claim.runId, claim.jobId, None, 0, pieces.size, None, retired = false, published = true)
+        id, None, claim.runId, claim.jobId, None, 0, pieces.size, None, retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
       view.put(GenRow.row(generation))
       view.put(SrcRow.row(source.copy(published = Some(flat))))
       val metadata = claim.snapshot.metadata

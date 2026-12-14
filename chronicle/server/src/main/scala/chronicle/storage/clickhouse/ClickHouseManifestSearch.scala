@@ -6,7 +6,7 @@ import io.circe.Json
 import java.time.Clock
 import java.util.UUID
 import ponygirls.clickhouse.{Parameter, ReadView, SnapshotQuery, SnapshotTable}
-import ponygirls.retrieval.{DescriptionToken, ManifestHead, ManifestVectorForm, RetrievalReads, SealProgress, StageProgress, StageToken}
+import ponygirls.retrieval.{DescriptionToken, ManifestHead, RetrievalReads, SealProgress, StageProgress, StageToken}
 import scala.concurrent.duration.FiniteDuration
 
 /** Dark pieces-only MCP reader. The standing supplied by the caller must borrow this view, not open another unit. */
@@ -130,7 +130,7 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
             case Origin.Claimed(job, run, _, _) => gen.publishingJob.contains(job) && gen.publishingRun.contains(run) && gen.parent.forall(binding.pointer.contains)
             case Origin.PublishedFill => binding.pointer.contains(gen.id)
           }
-          requireProof(life.live && life.epoch >= 0 && indexed.incarnation == life && indexed.form == ManifestVectorForm.Float32 &&
+          requireProof(life.live && life.epoch >= 0 && indexed.incarnation == life && indexed.form == gen.pieceForm &&
             attempt.key == Key(session, gen.id) && attempt.state == State.Sealed && attempt.reason.isEmpty && publication &&
             binding.owner == source.owner && binding.count == gen.pieces &&
             binding.revision == gen.revision && revision.binding == binding.revisionBinding.toString && binding.profile == gen.profile &&

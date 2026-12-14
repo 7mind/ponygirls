@@ -343,7 +343,7 @@ private object ClickHousePublicationPiecesFixture extends PublicationPiecesContr
       val source = v.get(SrcRow.kind.name, SrcRow.kind.key(session)).map(SrcRow.value).get
       val job = v.get(JobRows.kind.name, JobRows.kind.key(claim.jobId)).map(r => JobRows.value(JobRows.kind, r.body)).get
       val g = StoredGeneration(session, id, claim.revision, claim.profile, PassageFormat.ContextAwareProblems.toString, id, Option.unless(flat)(0), claim.runId,
-        claim.jobId, None, 0, count, None, retired = false, published = true)
+        claim.jobId, None, 0, count, None, retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
       val batch = StoredBatch(id, lane, id, 0, v.record(content), v.record(vectors), (0, 0L), (0, count.toLong), 0, count.toLong)
       v.put(BatchRow.row(batch)); v.put(GenRow.row(g)); v.put(SrcRow.row(source.copy(published = Some(g.pointer))))
       JobRows.put(v, job.copy(state = JobState.Complete, until = None))

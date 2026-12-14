@@ -37,7 +37,7 @@ private[clickhouse] object ClickHouseHeldRestoreRows {
     val fresh = proof.request; val t = row.effective.target; val content = fresh.held.contentDigest
     val complete = row.appended == StageProgress(b.count, content)
     require(row.cursor.session == id && s.session == id && row.cursor.attempt == proof.attempt && row.cursor.sequence >= 0 &&
-      s.revision > 0 && s.lineage.exists(_.version >= 0) && b.form == ManifestVectorForm.Float32 &&
+      s.revision > 0 && s.lineage.exists(_.version >= 0) &&
       b.count >= 0 && f.incarnation.live && f.incarnation.epoch >= 0 && f.expected.isEmpty &&
       f.consent.epoch >= 0 && f.target.forall(_.epoch >= 0) && digest(content) && proof.pairs.count >= 0 && digest(proof.pairs.digest))
     require(proof == seal(b, row.cursor.attempt, proof.pairs, content) && row.effective == fresh.copy(target = fresh.target.copy(replaces = t.replaces)))

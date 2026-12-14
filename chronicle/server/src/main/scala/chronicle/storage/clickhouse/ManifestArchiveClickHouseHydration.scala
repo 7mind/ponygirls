@@ -164,7 +164,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
         }
         requireProof(attempt.key == key && attempt.state == State.Sealed && attempt.reason.isEmpty && origin &&
           binding.owner == s.owner && binding.count == g.pieces && binding.revision == g.revision && binding.profile == g.profile &&
-          indexed.incarnation == life && indexed.form == ManifestVectorForm.Float32 &&
+          indexed.incarnation == life && indexed.form == g.pieceForm &&
           attempt.receipt.contains(Receipt.Installed(pin)) && attempt.version.contains(pin.version) && attempt.stage.contains(token) &&
           attempt.description.contains(DescriptionToken(token.namespace, token.source, life, attempt.request)) &&
           attempt.pairs == indexed.pairCount && attempt.appended == progress && attempt.checked == g.pieces)

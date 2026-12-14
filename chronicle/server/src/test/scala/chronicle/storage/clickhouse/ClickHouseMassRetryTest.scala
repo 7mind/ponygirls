@@ -432,7 +432,7 @@ final class ClickHouseMassRetryTest extends munit.FunSuite {
       val priorPins = Vector.tabulate(limits.rows - 3)(i => uuid(100L + i))
       seedStore.writing { view =>
         priorPins.foreach { gen => view.put(GenRow.row(StoredGeneration(prior.source, gen, prior.revision, prior.profile,
-          PassageFormat.ContextAwareProblems.toString, gen, Some(0), prior.run, prior.id, None, 1, 1, None, retired = false, published = true))) }
+          PassageFormat.ContextAwareProblems.toString, gen, Some(0), prior.run, prior.id, None, 1, 1, None, retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32))) }
       }
       var budgeted = 0L
       def reserving = handler(store, (view, executing, prospective) => {

@@ -4,6 +4,7 @@ import chronicle.{GenerationRows, ProblemRows, PublicationRules, StagedGeneratio
 import io.circe.Json
 import java.util.UUID
 import ponygirls.clickhouse.{Columns, Row}
+import ponygirls.retrieval.ManifestVectorForm
 
 /** A position in the rows of one kind that a generation holds (`PublicationRules.Point`): (major, ordinal), the major
   * the passage's ordinal of a span and 0 for every other kind. A range of points is written into a typed column as
@@ -89,11 +90,13 @@ private[clickhouse] object SGenRow extends RowCodec[StoredStaging] {
   def ofJob(job: UUID): ponygirls.clickhouse.KeyRange = kind.page(job)(None, OfJob)
 }
 
-/** A generation ([[ChronicleKinds.Gen]]). `published`: a switch made it its source's published generation; it stays
+/** A generation ([[ChronicleKinds.Gen]]). `pieceForm`: the vector form that its pieces projection is in, as a fact of the
+  * generation: `Float32` for what this store builds, `Float16` for the pieces of a publication that a transfer imported in
+  * the half form. It has no default: whoever builds a generation says which. `published`: a switch made it its source's published generation; it stays
   * so for the views that name it when a later switch replaces it. `version`: its version of its lineage, from its
   * switch on. `cut`: where its lineage's next version continues, as `ProblemRows.Cut.json` wrote it. */
 private[clickhouse] final case class StoredGeneration(source: UUID, id: UUID, revision: Int, profile: String, format: String | Null, lineage: UUID, version: Option[Int], publishingRun: Option[UUID], publishingJob: Option[UUID],
-  parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID], retiredBy: Option[UUID]) {
+  parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID], retiredBy: Option[UUID], pieceForm: ManifestVectorForm) {
   def formatLabel: Option[String] = Option(format)
   // Ordinary staging always knows both. Historical work readers test their presence before use.
   def run: UUID = publishingRun.getOrElse(Stored.broken(ChronicleKinds.Gen))
@@ -112,17 +115,24 @@ private[clickhouse] final case class StoredGeneration(source: UUID, id: UUID, re
 
   /** In a format that this release's readers answer. */
   def current: Boolean = formatLabel.exists(GenerationRows.formats.contains)
+
+  /** This generation with its pieces projection marked as in `form`: the one way to set the mark ([[pieceForm]]).
+    * `Float32` is the absence of the mark; nothing else of the generation changes. */
+  def withPieceForm(form: ManifestVectorForm): StoredGeneration = copy(pieceForm = form)
 }
 private[clickhouse] object StoredGeneration {
   def apply(source: UUID, id: UUID, revision: Int, profile: String, format: String, lineage: UUID, version: Option[Int], run: UUID, job: UUID,
-    parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID] = None, retiredBy: Option[UUID] = None): StoredGeneration =
-    StoredGeneration(source, id, revision, profile, format, lineage, version, Some(run), Some(job), parent, passages, pieces, cut, retired, published, publishedBy, retiredBy)
+    parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID] = None, retiredBy: Option[UUID] = None, pieceForm: ManifestVectorForm): StoredGeneration =
+    StoredGeneration(source, id, revision, profile, format, lineage, version, Some(run), Some(job), parent, passages, pieces, cut, retired, published, publishedBy, retiredBy, pieceForm)
 }
 private[clickhouse] object GenRow extends RowCodec[StoredGeneration] {
   import Stored.*
   val kind: Kind = ChronicleKinds.Gen
   val Staged = "staged"
   val Published = "published"
+  /** The member of the body that marks the half form; the native form is its absence, so that every row written before the
+    * mark decodes and encodes as it did. */
+  val PieceForm = "pieceForm"
   def key(source: UUID, generation: UUID): String = kind.key(source, generation)
   /** The unique job of a pin's coordinates, with its HISTORICAL publishing run. A retry of
     * that job can have a different run today. Missing evidence is not publishing authority. */
@@ -138,7 +148,11 @@ private[clickhouse] object GenRow extends RowCodec[StoredGeneration] {
     "run" -> maybe(value.publishingRun.map(_.toString)), "job" -> maybe(value.publishingJob.map(_.toString)), "parent" -> maybe(value.parent.map(_.toString)),
     "passages" -> Json.fromInt(value.passages), "pieces" -> Json.fromInt(value.pieces), "cut" -> value.cut.getOrElse(Json.Null), "retired" -> Json.fromBoolean(value.retired)).mapObject { fields =>
       val publishing = value.publishedBy.fold(fields)(ticket => fields.add("publishedBy", Json.fromString(ticket.toString)))
-      value.retiredBy.fold(publishing)(ticket => publishing.add("retiredBy", Json.fromString(ticket.toString)))
+      val retiring = value.retiredBy.fold(publishing)(ticket => publishing.add("retiredBy", Json.fromString(ticket.toString)))
+      value.pieceForm match {
+        case ManifestVectorForm.Float32 => retiring
+        case form @ ManifestVectorForm.Float16 => retiring.add(PieceForm, Json.fromString(form.toString))
+      }
     }.noSpaces,
     Columns.empty.copy(s1 = if (value.published) Published else Staged, s2 = value.publishingRun.fold("")(_.toString)))
   def value(row: Row): StoredGeneration = {
@@ -149,10 +163,16 @@ private[clickhouse] object GenRow extends RowCodec[StoredGeneration] {
     def optionalId(name: String): Option[UUID] = body.json(kind, name).as[Option[String]].getOrElse(broken(kind)).map(id(kind, _))
     val (run, job) = optionalId("run") -> optionalId("job")
     if (row.columns.s2 != run.fold("")(_.toString) || (row.columns.s1 == Staged && (run.isEmpty || job.isEmpty || format.isEmpty))) broken(kind)
+    // Absent is the native form; present is only the text of the half form. Null, another text or another type is a bad row.
+    val form = body(PieceForm) match {
+      case None => ManifestVectorForm.Float32
+      case Some(mark) if mark.asString.contains(ManifestVectorForm.Float16.toString) => ManifestVectorForm.Float16
+      case Some(_) => broken(kind)
+    }
     StoredGeneration(id(kind, key(0)), id(kind, key(1)), body.number(kind, "revision"), body.text(kind, "profile"), format.orNull, body.id(kind, "lineage"),
       body.maybeWhole(kind, "version").map(version => if (version.isValidInt) version.toInt else broken(kind)), run, job,
       body.maybeText(kind, "parent").map(id(kind, _)), body.number(kind, "passages"), body.number(kind, "pieces"), body("cut").filterNot(_.isNull), body.flag(kind, "retired"),
-      row.columns.s1 == Published, body.maybeText(kind, "publishedBy").map(id(kind, _)), body.maybeText(kind, "retiredBy").map(id(kind, _)))
+      row.columns.s1 == Published, body.maybeText(kind, "publishedBy").map(id(kind, _)), body.maybeText(kind, "retiredBy").map(id(kind, _)), form)
   }
 }
 

@@ -28,7 +28,7 @@ private[clickhouse] object ClickHouseHeldInstallRead {
       if registered.profile == gen.profile && registered.space == space.id
       profile = HeldPiecesWork.profile(gen.profile, space.id, space.json, registered.policy, registered.descriptor)
     } yield Publication(HeldPiecesProof.Source(id, birth.binding, source.owner, gen.id, gen.revision, published.binding,
-      plan.publication.lineage), profile, ManifestVectorForm.Float32, gen.pieces)
+      plan.publication.lineage), profile, gen.pieceForm, gen.pieces)
   } catch {
     case e: DomainError if e.code == "stale-publication" => None
     case _: HeldPiecesWork.Invalid => None

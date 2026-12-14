@@ -103,7 +103,7 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     val newer = UUID.randomUUID()
     storage.writing { unit =>
       unit.put(GenRow.row(StoredGeneration(held.id, newer, 3, later.profile, PassageFormat.ContextAwareProblems.toString, newer, Some(0), UUID.randomUUID(), UUID.randomUUID(), None, 0, 0, None,
-        retired = false, published = true)))
+        retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)))
       unit.put(SrcRow.row(held.copy(published = Some(PublishedGeneration(newer, 3, newer, 0)))))
     }
     assertEquals((held.head, held.published.map(_.generation), read(later)), (3, Some(generation), None))

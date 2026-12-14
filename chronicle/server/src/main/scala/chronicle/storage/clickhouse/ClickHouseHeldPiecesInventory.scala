@@ -118,7 +118,7 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
     val fence = Fence(enabled, target, ChronicleIndexing.Eligibility(pref.allowed, pref.epoch), deployed.profile,
       index.incarnation(session.toString), index.manifestHead(session.toString))
     val key = Source(session, birth.binding, owner, g.id, g.revision, rev.binding, Some(SessionProjection.LineagePin(g.lineage, v)))
-    val b = Binding(key, original, ManifestVectorForm.Float32, LexicalRule.id, g.pieces, fence)
+    val b = Binding(key, original, g.pieceForm, LexicalRule.id, g.pieces, fence)
     val fixedPairs = attributes(fixed(key, metadata))
     val (runs, physical) = directoryProof(view, b, g, v, parent)
     val pub = publication(view, key, g, v, rev, metadata)
@@ -126,13 +126,18 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
 
     val native = new ClickHousePublicationPieces(view, storage.indexingPolicy, storage.knownProfiles)
     val plan = evidence(Reason.Lineage)(native.plan(PublicationPieces.Target.Published(session, g.id)))
-    requireFact(plan.count == b.count && plan.publication.lineage == key.lineage && evidence(Reason.Form)(native.vectorForm(plan)) == b.form, Reason.Form)
+    requireFact(plan.count == b.count && plan.publication.lineage == key.lineage && evidence(Reason.Form)(native.vectorForm(plan)) == ManifestVectorForm.Float32 && b.form == g.pieceForm, Reason.Form)
     val held = Generations.Held.version(owner, g, lane)
     evidence(Reason.Coverage)(ClickHousePublicationPiecesRows.pastEnd(view, new ClickHousePublicationPiecesRows.Work, held, b.count))
     val selected = evidence(Reason.Coverage)(native.pieces(plan, 0, b.count.max(1), PublicationPieces.Selection.Whole))
     requireFact(selected.iterator.map(_.slot).sameElements(0 until b.count), Reason.Coverage)
     requireFact(selected.map(_.id).distinct.size == b.count, Reason.Identity)
     val pieces = compareLegs(view, b, runs, selected)
+    // A marked generation's pieces are single-precision cells that must be exactly widened halves: no word is rounded.
+    requireFact(b.form != ManifestVectorForm.Float16 || selected.forall(_.vector match {
+      case PublicationPieces.VectorBits.Piece(bits) => bits.forall(isExactHalf)
+      case _ => false
+    }), Reason.Vector)
     val tags = generatedTags(view, b, selected.map(_.value.chunk), metadata)
     val digest = pieces.foldLeft(StageProgress.Empty)(HeldProgress.append).digest
     val layout = commitment(Iterator(physical, digest, Wire.hash(Wire.encode(Metadata.codecJson, metadata).noSpaces),
@@ -246,6 +251,11 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
       }
       piece(b, chunk, p.id, Some(l.slot), p.vector)
     }.toVector
+  }
+
+  private def isExactHalf(word: Int): Boolean = {
+    val x = java.lang.Float.intBitsToFloat(word)
+    java.lang.Float.floatToRawIntBits(java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x))) == word
   }
 
   private def attributes[A](read: => A): A = evidence(Reason.Attributes) {

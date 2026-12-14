@@ -207,7 +207,7 @@ final class ClickHouseTransferPublicationCoreReaderTest extends munit.FunSuite w
     def point(i: Int) = if (i<n/2) i.toLong else Int.MaxValue.toLong + i
     val born=System.nanoTime(); var total=0
     ids.foreach { id =>
-      val body=StoredGeneration(id,id,1,"profile",null,id,Some(0),None,None,None,0,0,None,false,true,None,None)
+      val body=StoredGeneration(id,id,1,"profile",null,id,Some(0),None,None,None,0,0,None,false,true,None,None, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
       db.write { v => v.put(GenRow.row(body)); v.put(LVerRow.row(StoredVersion(id,0,id,None,None))); v.put(SrcRow.row(StoredSource(id,"a",id.toString,1,id,Some(body.pointer),false)))
         Points.kinds.filterNot(_==lane).foreach(k => v.put(LSegRow.row(Segment(id,k,0,(0,0L),Points.Open,id,Segment.Open)))) }.unsafeRunSync()
       val count=if(id==ids.last) n else 1

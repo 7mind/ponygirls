@@ -54,7 +54,7 @@ trait ClickHouseHintSeed { self: StoreAdapter =>
           val first = head.revisions.minBy(_.number)
           val request = Fixtures.snapshot().copy(source = first.source, metadata = first.metadata, completion = Completion.Quiescent, redacted = false, messages = Nil, files = Nil)
           view.put(GenRow.row(StoredGeneration(head.id, published.generation, published.revision, HintTestData.target, PassageFormat.ContextAwareProblems.toString, published.lineage, Some(0),
-            UUID.randomUUID(), UUID.randomUUID(), None, 0, 0, None, retired = false, published = true)))
+            UUID.randomUUID(), UUID.randomUUID(), None, 0, 0, None, retired = false, published = true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)))
           head.publishedTags.distinct.foreach(tag => view.put(TagCounts.row(ChronicleKinds.LTag, published.lineage, tag, 1L)))
           view.put(PubRow.row(PublishedScope(head.owner, head.id, published.generation, published.revision, published.lineage, 0, HintTestData.target, current = true, retired = false,
             RevRow.described(request), first.metadata.startedAt.flatMap(SearchPolicy.microsecond), first.metadata.project, first.metadata.gitBranch, Vector.empty)))

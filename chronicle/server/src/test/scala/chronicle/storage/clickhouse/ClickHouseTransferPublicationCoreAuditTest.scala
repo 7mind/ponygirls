@@ -56,7 +56,7 @@ final class ClickHouseTransferPublicationCoreAuditTest extends munit.FunSuite wi
     val props = Vector(Gen -> M.Kind.Generation, LVer -> M.Kind.Generation, LSeg -> M.Kind.Interval, Src -> M.Kind.Source, SGen -> M.Kind.StagedGeneration)
     (0 until n).grouped(250).foreach { batch => engine.write { v => batch.foreach { i =>
       val id = new UUID(0L, i.toLong); val run = new UUID(1L, i.toLong)
-      v.put(GenRow.row(StoredGeneration(id,id,1,"profile","test",id,Some(0),run,id,None,0,0,None,false,true)))
+      v.put(GenRow.row(StoredGeneration(id,id,1,"profile","test",id,Some(0),run,id,None,0,0,None,false,true, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)))
       v.put(LVerRow.row(StoredVersion(id,0,id,run,id)))
       v.put(LSegRow.row(Segment(id,GenerationRows.Kind.Context,0,(0,0L),Points.Open,id,Segment.Open)))
       v.put(SrcRow.row(StoredSource(id,"owner","key",1,id,Some(PublishedGeneration(id,1,id,0)),false)))

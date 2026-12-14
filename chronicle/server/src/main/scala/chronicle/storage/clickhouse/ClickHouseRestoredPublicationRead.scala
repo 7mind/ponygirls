@@ -112,7 +112,7 @@ private[clickhouse] final class ClickHouseRestoredPublicationRead(view: ReadView
     requireProof(registered.profile == g.profile && registered.space == space.id)
     val profile = HeldPiecesWork.profile(g.profile, space.id, space.json, registered.policy, registered.descriptor)
     val live = ManifestPublicationAuthority.Live(HeldPiecesProof.Source(source.id, birth, source.owner, g.id, g.revision, published,
-      g.version.map(SessionProjection.LineagePin(g.lineage, _))), profile, ManifestVectorForm.Float32, g.pieces)
+      g.version.map(SessionProjection.LineagePin(g.lineage, _))), profile, g.pieceForm, g.pieces)
     val _ = ManifestPublicationAuthority.restored(live, life, head, new HeldRestoreJournal.Reader {
       def current = Some(row)
       def anchor(l: Incarnation, version: String) = journal.anchor(l, version)

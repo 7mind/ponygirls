@@ -157,7 +157,7 @@ private[clickhouse] object Publication {
       case Some((counts, cut)) =>
         view.put(GenRow.row(StoredGeneration(staging.source, staging.generation, claim.revision, claim.profile,
           if (staging.parent.isEmpty) PassageFormat.ContextAwareProblems.toString else GenerationRows.lineageFormat, staging.lineage, None, claim.runId, claim.jobId, staging.parent,
-          counts.passages, counts.pieces, cut.map(ProblemRows.Cut.json), retired = false, published = false)))
+          counts.passages, counts.pieces, cut.map(ProblemRows.Cut.json), retired = false, published = false, pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)))
         staging.copy(phase = StagedPhase.Pieces, step = 0, counts = Some(counts), last = added, open = Vector.empty, parts = parts, described = true)
     }
     if (next != staging) view.put(SGenRow.row(next))

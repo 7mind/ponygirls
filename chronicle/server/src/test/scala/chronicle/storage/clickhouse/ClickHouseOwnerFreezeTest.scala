@@ -129,7 +129,7 @@ package chronicle.storage.clickhouse {
         val ticket = RetirementTicket(source, binding)
         val pin = PinRetirementMarker(source, id(9), a)
         val original = StoredGeneration(source, a.root, 2, profile, PassageFormat.ContextAwareProblems.toString, a.root, Some(0), witnessMember.run,
-          witnessMember.job, None, 1, 2, None, retired = false, published = true, publishedBy = Some(a.ticket))
+          witnessMember.job, None, 1, 2, None, retired = false, published = true, publishedBy = Some(a.ticket), pieceForm = ponygirls.retrieval.ManifestVectorForm.Float32)
         val retired = original.copy(retired = true, retiredBy = Some(b.ticket), passages = 0, pieces = 0)
         val rows = Vector(PinRetirementRow.row(pin), RetirementGuardRow.row(guard), RetirementTicketRow.row(ticket), GenRow.row(original)) ++
           CohortRows.memberRows(witnessMember)
