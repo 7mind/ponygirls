@@ -78,23 +78,44 @@ private object EmbeddingSpaceSearchCommonClickHouseSuite {
 import EmbeddingSpaceSearchCommonClickHouseSuite.Part
 
 final class EmbeddingSpaceSearchCommonClickHouseN13Test extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.StandingN13)) {
-  // Limit from the first measurement (Q604, Q626): completed in 276.180 s at host load 31.33 to 35.26 on 13 December,
-  // 92 % of the leg's 300 s; three times that, rounded up to 15 s. Set by the coordinator (rulings B and C).
-  override val munitTimeout = 840.seconds
+  // Limit from measurements (Q604, Q626): completed in 276.180 s at host load 31.33 to 35.26 on 13 December and in
+  // 300.553 s at load 51.13 to 33.14 on 14 December; three times the larger, rounded up to 15 s. Set by the coordinator.
+  override val munitTimeout = 915.seconds
 }
 
-final class EmbeddingSpaceSearchCommonClickHouseNTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.Standing))
+// The limits of the classes below are the coordinator's (Q626): three times the largest COMPLETED time of a case of the
+// class on 14 December 2026, rounded up to 15 s, with the one-minute host load of that run.
+final class EmbeddingSpaceSearchCommonClickHouseNTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.Standing)) {
+  // Six cases, 32.9 to 206.503 s (the N16 case, load 36.25 to 50.09); the class 629.8 s.
+  override val munitTimeout = 630.seconds
+}
 final class EmbeddingSpaceSearchCommonClickHouseWRRetryTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.RetryLong)) {
-  // PROVISIONAL (ruling D, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 20.minutes
+  // One case: 583.922 s at load 63.06 to 61.95.
+  override val munitTimeout = 1755.seconds
 }
 
-final class EmbeddingSpaceSearchCommonClickHouseWRChangeTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.RetryChange))
-final class EmbeddingSpaceSearchCommonClickHouseWRTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.Retry))
+final class EmbeddingSpaceSearchCommonClickHouseWRChangeTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.RetryChange)) {
+  // Two cases: "WR (a), (b), (g)" 182.140 s at load 24.34 to 15.88 and 225.487 s at load 61.95 to 65.77; "WR (j)"
+  // 125.027 s and 163.499 s.
+  override val munitTimeout = 690.seconds
+}
+
+final class EmbeddingSpaceSearchCommonClickHouseWRTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.Retry)) {
+  // Five cases, 37.0 to 192.368 s (ruling 4, a second start; load 68.46 to 66.87); the class 510.0 s at load 16 to 32.
+  override val munitTimeout = 585.seconds
+}
+
 final class EmbeddingSpaceSearchCommonClickHouseMRRetryTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.MassRetryLong)) {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 45.minutes
+  // One case: 1,460.643 s at load 41.17 to 31.11: 1,441.6 s of it in 52,302 synchronous wire calls, none waiting for a
+  // lease. An earlier run beside the class's other cases did not complete under the leg's bound and is no measurement.
+  override val munitTimeout = 4395.seconds
 }
 
-final class EmbeddingSpaceSearchCommonClickHouseMRTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.MassRetry))
+final class EmbeddingSpaceSearchCommonClickHouseMRTest extends EmbeddingSpaceSearchCommonClickHouseSuite(Some(Part.MassRetry)) {
+  // Four cases, 130.3 to 237.584 s (MR.R8 (A3.3), a session published below its head; load 33.31 to 38.51); the class
+  // 776.8 s.
+  override val munitTimeout = 720.seconds
+}
+
+// One case of 13.1 s: the leg's standing bound.
 final class EmbeddingSpaceSearchCommonClickHouseRestTest extends EmbeddingSpaceSearchCommonClickHouseSuite(None)
