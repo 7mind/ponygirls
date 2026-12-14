@@ -92,4 +92,75 @@ private[clickhouse] object ClickHouseTransferArchiveImportFrames {
     }
     decoder.decodeJson(native).getOrElse(refuse(Key(kind, Vector.empty), Refusal.InvalidBytes))
   }
+
+  // ---- The Files entrance ----
+
+  /** The compact continuation of the hash of a directory cut: the eight chaining words and the count of bytes hashed, the
+    * first 40 bytes of `ResumableSha256.state`. The up to 63 bytes after them are the unfinished block, which are bytes of
+    * a file that lies in a directory; a transfer into a store never persists those, so a Files frame never holds them. */
+  final case class HashContinuation(chaining: Bytes, hashed: Long) {
+    /** Whether `state`, a whole resumable state, continues from exactly this: same words, same count, and exactly the
+      * pending bytes of that count after them. It is no statement about what those bytes are. */
+    def continuedBy(state: Bytes): Boolean = HashContinuation.of(state).contains(this)
+  }
+  object HashContinuation {
+    private val Words = 32
+    private val Block = 64L
+    private val Compact = Words + java.lang.Long.BYTES
+    /** The compact part of a whole resumable state; None for anything that is not one. */
+    def of(state: Bytes): Option[HashContinuation] =
+      Option.when(state.size >= Compact && state.size < Compact + Block) {
+        HashContinuation(state.take(Words), java.nio.ByteBuffer.wrap(state.slice(Words, Compact).toArray).getLong)
+      }.filter(c => c.hashed >= 0L && state.size == Compact + (c.hashed % Block).toInt)
+    given Codec[HashContinuation] = Codec.forProduct2("chaining", "hashed")(HashContinuation.apply)(c => (c.chaining, c.hashed))
+  }
+
+  /** The Files form of a frame: every kind as the Store entrance writes it, but a revision's prefix names its continuation
+    * instead of holding the state. `state` is the whole resumable state of each planned revision as the caller's plan has
+    * authenticated it from the directory (None for a legacy cut): a frame whose revision does not carry exactly that is
+    * refused, and the Store frame, which holds the tail, is not this form. */
+  def stageFiles(row: Record, state: RevisionId => Option[Bytes]): NativeRow = row match {
+    case r: Record.Revision =>
+      val k = key(row)
+      check(k, state(r.id) == r.prefix.map(_.rawState), Refusal.InvalidBytes)
+      val native = stage(row)
+      r.prefix.fold(native) { p =>
+        val compact = HashContinuation.of(p.rawState).getOrElse(refuse(k, Refusal.InvalidBytes))
+        check(k, compact.hashed == p.rawBytes, Refusal.InvalidBytes)
+        val shorter = native.document.mapObject { o =>
+          o.add("prefix", o("prefix").getOrElse(Json.Null).mapObject(_.remove("state").add("continuation", Encoder[HashContinuation].apply(compact))))
+        }
+        NativeRow(shorter, native.identities)
+      }
+    case other => stage(other)
+  }
+  /** The record of a Files frame. A revision's whole state is taken from `state` (the plan's, read from the directory),
+    * after the frame's continuation is found to be exactly the one that state continues from and the state's digest is
+    * the revision's. A frame of the Store form, or one with anything else in its prefix, is not read. */
+  def restoreFiles(kind: Logical, native: Json, state: RevisionId => Option[Bytes]): Record = {
+    val bad = Key(kind, Vector.empty)
+    if (kind != Logical.Revision) restore(kind, native)
+    else {
+      val id = native.hcursor.get[RevisionId]("id").getOrElse(refuse(bad, Refusal.InvalidBytes))
+      val prefix = native.hcursor.downField("prefix").focus.getOrElse(refuse(bad, Refusal.InvalidBytes))
+      val held = state(id)
+      val whole = prefix.asObject match {
+        case None =>
+          check(bad, prefix.isNull && held.isEmpty, Refusal.InvalidBytes)
+          native
+        case Some(fields) =>
+          check(bad, !fields.contains("state") && held.nonEmpty, Refusal.InvalidBytes)
+          val continuation = fields("continuation").flatMap(_.as[HashContinuation].toOption).getOrElse(refuse(bad, Refusal.InvalidBytes))
+          val bytes = held.get
+          check(bad, continuation.continuedBy(bytes), Refusal.InvalidBytes)
+          native.mapObject(_.add("prefix", Json.fromJsonObject(fields.remove("continuation").add("state", Encoder[Bytes].apply(bytes)))))
+      }
+      val record = restore(kind, whole).asInstanceOf[Record.Revision]
+      record.prefix.foreach { p =>
+        val sha = checked(bad, Refusal.InvalidBytes)(chronicle.ResumableSha256.resume(p.rawState.toArray))
+        check(bad, sha.length == p.rawBytes && record.digest.contains(java.util.HexFormat.of().formatHex(sha.digest)), Refusal.InvalidBytes)
+      }
+      record
+    }
+  }
 }

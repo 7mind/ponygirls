@@ -171,8 +171,14 @@ private[clickhouse] final class ClickHouseTransferArchiveFilesFamily private[cli
   private val rootKey: Option[RootBinding] = Some(root)
   private val witness = Key(Logical.FileExtent, Vector.empty)
 
-  def stage(row: Record): NativeRow = ClickHouseTransferArchiveImportFrames.stage(row)
-  def restore(kind: Logical, native: Json): Record = ClickHouseTransferArchiveImportFrames.restore(kind, native)
+  /** The scratch frame of a Files revision holds the compact continuation of its hash, never the pending bytes of the
+    * unfinished block: those are bytes of a file in the directory, and the whole state is rebuilt for each revision from
+    * the directory by this invocation's plan (`Prepared.continuations`). A restore under a fresh plan from the same
+    * sealed source and a newly lent root gives the same record; under any other plan it gives none. */
+  def stage(row: Record): NativeRow = ClickHouseTransferArchiveImportFrames.stageFiles(row, continuation)
+  def restore(kind: Logical, native: Json): Record = ClickHouseTransferArchiveImportFrames.restoreFiles(kind, native, continuation)
+  private def continuation(id: RevisionId): Option[Bytes] =
+    planned.prepared.continuations.getOrElse(id, refuse(revisionKey(id), Refusal.MissingLink))
   def cost(row: Record, in: FrozenRecord): IO[Cost] = IO(refuse(key(row), Refusal.NotReady))
 
   // ---- costing: the frozen stream priced once, before any stage is named ----
