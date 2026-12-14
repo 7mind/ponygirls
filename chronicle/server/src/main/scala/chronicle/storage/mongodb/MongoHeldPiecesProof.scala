@@ -180,8 +180,8 @@ private[mongodb] object MongoHeldPiecesProof {
   val Checkpoint = "heldPiecesCheckpoint"
   private final case class Bound(binding: HeldPiecesProof.Binding, fixed: Vector[ProjectionAttribute],
     membership: MongoHeldPiecesInventory.Membership, layout: String)
-  private def inSeal(r: HeldPiecesJournal.Row): Boolean = r.omission.isEmpty && r.cursor.phase == HeldPiecesJournal.Phase.Seal
-  private def commits(r: HeldPiecesJournal.Row, pieces: Vector[RestorePiece]): Boolean =
+  private def inSeal(r: HeldPiecesWork.Row): Boolean = r.omission.isEmpty && r.cursor.phase == HeldPiecesJournal.Phase.Seal
+  private def commits(r: HeldPiecesWork.Row, pieces: Vector[RestorePiece]): Boolean =
     pieces.foldLeft(StageProgress.Empty)(HeldProgress.append) == r.content
   private def need[A](a: Option[A], reason: HeldPiecesProof.Reason): A = a.getOrElse(throw new HeldPiecesWork.Invalid(reason))
   def tagPage(generated: Vector[String], after: Option[String], limit: Int): Vector[ProjectionAttribute] = {
