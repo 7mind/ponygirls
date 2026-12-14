@@ -157,9 +157,12 @@ private[chronicle] object PostgresTransferRoot {
   }
 
   /** Physical listing of the held directory: shaped as `Offline.shards/page` (and as the importers' own
-    * `Inventory` and `DirectoryInventory`). Every call re-proves the lent authority before and after the
-    * directory is touched, also for an empty directory and an end-of-shard page. A cursor belongs to the
-    * facet that issued it. An incomplete walk is the caller's: only a page with no `next` ends a shard. */
+    * `Inventory` and `DirectoryInventory`). Every call checks, before and after the directory is touched, that
+    * the borrow is live and that the root, its stamp and its entries are unchanged (as the point reads do),
+    * also for an empty directory and an end-of-shard page. It does NOT re-read the PostgreSQL standing: that
+    * is read at the borrow's entry and exit and by `RootBorrow.requireUnchanged`, which a consumer calls
+    * before each page it relies on. A cursor belongs to the facet that issued it. An incomplete walk is the
+    * caller's: only a page with no `next` ends a shard. */
   trait RootInventory {
     def shards(): Vector[Shard]
     def page(shard: Shard,after: Option[Cursor],limit: Int): CandidatePage

@@ -710,8 +710,12 @@ final class PostgresTransferRootTest extends munit.FunSuite {
       def timed[A](work: => A): A = { val t = System.nanoTime; try work finally calls += System.nanoTime - t }
       val started = System.nanoTime
       val (shardsSeen,pages,again,farPages,checkNanos,rejected,resumed) = run(lab.roots.exclusively(lab.asked) { _ =>
-        lab.roots.borrowingInventory { (held,inv) => held.requireUnchanged.timed.flatMap { (check,_) => IO.blocking {
-          val shards = timed(inv.shards())
+        lab.roots.borrowingInventory { (held,plain) => held.requireUnchanged.timed.flatMap { (check,_) => IO.blocking {
+          val inv = new RootInventory {
+            def shards() = timed(plain.shards())
+            def page(shard: Shard,after: Option[Cursor],limit: Int) = timed(plain.page(shard,after,limit))
+          }
+          val shards = inv.shards()
           val first = walk(inv,lab.shard,3)
           val second = walk(inv,lab.shard,3)
           val far = walk(inv,lab.far,3)
@@ -832,7 +836,9 @@ final class PostgresTransferRootTest extends munit.FunSuite {
         val out = run(lab.roots.exclusively(lab.asked)(_ => lab.roots.borrowingInventory { (_,inv) => IO.blocking {
           assertEquals(inv.page(lab.empty,None,3),CandidatePage(Vector.empty,None))
           change
-          (inv.shards(),inv.page(lab.empty,None,3))
+          // each call is observed on its own inside the callback, so the borrow's exit check cannot supply the result
+          refused(inv.page(lab.empty,None,3))
+          refused(inv.shards())
         }}.attempt))
         out.left.toOption.collect { case e: TransferFailure => e.code }
       }
