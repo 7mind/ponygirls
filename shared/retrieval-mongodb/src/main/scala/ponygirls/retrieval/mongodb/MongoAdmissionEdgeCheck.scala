@@ -39,18 +39,20 @@ private[mongodb] object MongoAdmissionEdgeCheck {
   def bound(account: String): BsonDocument =
     Doc("group" -> Doc.int(1), "bound" -> Doc("$eq" -> Doc.array(Vector(Doc.text("$account"), Doc("$literal" -> Doc.text(account))))))
 
-  /** The group a read would pair with the reader's edge; none where the field cannot name one. */
-  def group(row: BsonDocument): Option[String] = row.get("group") match {
-    case text: BsonString => Some(text.getValue)
-    case _ => None
+  /** The group of an owner's edge that a read examines: it must be able to name a group, that is text that is the
+    * canonical encoding of a bounded key. Any other `group` is malformed contributing evidence: the read cannot know
+    * that the edge is unrelated, so it ends `stored-row`. */
+  def group(row: BsonDocument): String = {
+    val named = Stored(AdmissionEdges, row).text("group")
+    try decode(AdmissionEdges, named) catch { case _: MongoFailure => malformed("group") }
+    named
   }
 
-  /** The owner's edge that is about to contribute to a grant: `account` is the owner's key, `group` a canonical
-    * group and the key is exactly `<account>/<group>`. */
+  /** The owner's edge that is about to contribute to a grant: `account` is the owner's key and the key is exactly
+    * `<account>/<group>`. */
   def contributing(row: BsonDocument, account: String, group: String): Unit = {
     val stored = Stored(AdmissionEdges, row)
     if (!stored.flag("bound")) malformed("account")
-    try decode(AdmissionEdges, group) catch { case _: MongoFailure => malformed("group") }
     if (stored.id != account + "/" + group) malformed("_id")
   }
 

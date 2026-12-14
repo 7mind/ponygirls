@@ -64,7 +64,7 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
       change(edge, value.fold(Doc("$unset" -> Doc(field -> Doc.int(1))))(planted => Doc("$set" -> Doc(field -> planted))))
       assertEquals(Option(stored(edge).get(field)), value, s"$field of $edge as stored")
     }
-    def rewrite(edge: String, field: String, value: BsonValue): Unit = change(edge, Doc("$set" -> Doc(field -> value)))
+    def rewrite(edge: String, field: String, value: BsonValue): Unit = put(edge, field, Some(value))
     /** The stored edge as a client of the fixture's own reads it. */
     def stored(edge: String): BsonDocument = db.rows(AdmissionEdges).find(_.get("_id") == Doc.text(edge)).getOrElse(fail(s"no stored edge $edge"))
 
@@ -213,22 +213,24 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
     val honest = Vector(AdmissionEdge("other", "g"), AdmissionEdge("owner", "g"), AdmissionEdge("owner", "h")).sortBy(e => w.key(e.account, e.group))
     assertEquals(w.inventory(None, 10), Right(AdmissionPage(honest, None)))
     val edge = w.key("owner", "h")
-    val damage: Vector[(String, BsonDocument, BsonDocument)] = Vector(
-      ("group", Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("g")))), Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h"))))),
-      ("account", Doc("$set" -> Doc("account" -> Doc.text(w.accountKey("other")))), Doc("$set" -> Doc("account" -> Doc.text(w.accountKey("owner"))))),
-      ("missing account", Doc("$unset" -> Doc("account" -> Doc.int(1))), Doc("$set" -> Doc("account" -> Doc.text(w.accountKey("owner"))))),
-      ("missing group", Doc("$unset" -> Doc("group" -> Doc.int(1))), Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h"))))),
-      ("integer group", Doc("$set" -> Doc("group" -> new BsonInt32(7))), Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h"))))),
-      ("array account", Doc("$set" -> Doc("account" -> new BsonArray(java.util.List.of(Doc.text(w.accountKey("owner")))))), Doc("$set" -> Doc("account" -> Doc.text(w.accountKey("owner"))))),
-      ("unpadded form", Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h") + "="))), Doc("$set" -> Doc("group" -> Doc.text(Keys.base64("h"))))))
-    damage.foreach { (name, planted, repaired) =>
-      w.change(edge, planted)
-      assertEquals(w.stored(edge).getString("_id").getValue, edge, name)
+    val owner = Doc.text(w.accountKey("owner"))
+    val groupH = Doc.text(Keys.base64("h"))
+    // (name, field, the planted value or None for a removed field, the honest value put back)
+    val damage: Vector[(String, String, Option[BsonValue], BsonValue)] = Vector(
+      ("group", "group", Some(Doc.text(Keys.base64("g"))), groupH),
+      ("account", "account", Some(Doc.text(w.accountKey("other"))), owner),
+      ("missing account", "account", None, owner),
+      ("missing group", "group", None, groupH),
+      ("integer group", "group", Some(new BsonInt32(7)), groupH),
+      ("array account", "account", Some(new BsonArray(java.util.List.of(owner))), owner),
+      ("padded group", "group", Some(Doc.text(Keys.base64("h") + "=")), groupH))
+    damage.foreach { (name, field, planted, repaired) =>
+      w.put(edge, field, planted)
       assertEquals(w.inventory(None, 10), Left(MongoFailure.Kind.StoredRow -> None), name)
       assertEquals(w.inventory(None, 1).map(_.rows), Right(Vector(honest.head)), name) // the page before the row is honest
       assertEquals(w.inventory(Some(honest(1)), 1), Left(MongoFailure.Kind.StoredRow -> None), name)
       assertEquals(attempt(w.store.read(_.in(AdmissionAccounts).all(ponygirls.mongodb.Query.all).size)), Right(2), name)
-      w.change(edge, repaired)
+      w.put(edge, field, Some(repaired))
       assertEquals(w.inventory(None, 10), Right(AdmissionPage(honest, None)), name)
     }
   }

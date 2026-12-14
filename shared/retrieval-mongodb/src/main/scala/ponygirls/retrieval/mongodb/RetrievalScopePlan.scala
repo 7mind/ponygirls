@@ -225,11 +225,19 @@ private[mongodb] object RetrievalScopePlan {
   }
 
   /** One account record and at most one edge witness per source. A source with many groups never joins an
-    * array of groups: its account index is walked until an exact reader edge is found. An owner edge whose `group`
-    * names an existing edge of the reader is a candidate witness; before it grants, both ends are bound in this
-    * snapshot to the account, group and key they state ([[MongoAdmissionEdgeCheck]]), and a pair that is not
-    * bound fails the statement on the server: a conversion that cannot succeed, which no document survives. An edge
-    * that names no edge of the reader is not evidence of this read and is passed over as before. */
+    * array of groups: its account index is walked until an exact reader edge is found. Each owner edge the walk
+    * examines must be able to name a group (text that has the shape of a canonical encoding); any other fails the
+    * statement on the server, because the read cannot know that such an edge is unrelated. An edge whose group names
+    * an existing edge of the reader is a candidate witness; before it grants, both ends are bound in this snapshot to
+    * the account, group and key they state ([[MongoAdmissionEdgeCheck]]), and a pair that is not bound fails the
+    * statement the same way. The refusal is a conversion that cannot succeed and that no document survives; it
+    * is `store-fault` (server code 241) here, where Manifest serving and the inventory say `stored-row`.
+    *
+    * Stated limits, in each of which nothing is granted and the inventory names the row:
+    *  - a well-formed owner edge whose fields name another group or account than its key is passed over for the
+    *    readers its key names; it refuses only where the group its fields name is held by the reader;
+    *  - this layout checks a group by shape (url-safe base64 without padding and stray bits), not as UTF-8;
+    *  - the two layouts refuse with different codes. */
   private def admission(ns: String, reader: String): Vector[BsonDocument] = {
     import MongoRetrieval.{AdmissionAccounts, AdmissionEdges}
     def lookup(collection: String, local: String, foreign: String, as: String, pipeline: Seq[BsonDocument]): BsonDocument =
@@ -242,26 +250,29 @@ private[mongodb] object RetrievalScopePlan {
     val group = Doc.text("$group")
     val readerEdge = Doc.text("$shared")
     val ends = call("$arrayElemAt", readerEdge, Doc.int(0))
-    // The owner's edge: its account a string of this namespace, its group the canonical encoding of a bounded key,
-    // and its key exactly their concatenation. The reader's edge: its account the reader's and its group the same.
+    // The shape of a group: text that is the canonical encoding of a bounded key.
+    val groupShaped = call("$and", typed("$group"), Doc("$regexMatch" -> Doc("input" -> group, "regex" -> Doc.text(MongoAdmissionEdgeCheck.CanonicalGroup))),
+      call("$gte", call("$strLenBytes", group), Doc.int(1)), call("$lte", call("$strLenBytes", group), Doc.int(MongoAdmissionEdgeCheck.MaxEncodedGroup)))
+    // The owner's edge: its account a string of this namespace, its group of that shape, and its key exactly their
+    // concatenation. The reader's edge: its account the reader's and its group the same.
     val ownerBound = Doc("$cond" -> Doc.array(Vector(typed("$account"),
-      call("$and", is(call("$indexOfBytes", account, literal(ns + "/")), Doc.int(0)),
-        Doc("$regexMatch" -> Doc("input" -> group, "regex" -> Doc.text(MongoAdmissionEdgeCheck.CanonicalGroup))),
-        call("$gte", call("$strLenBytes", group), Doc.int(1)),
-        call("$lte", call("$strLenBytes", group), Doc.int(MongoAdmissionEdgeCheck.MaxEncodedGroup)),
+      call("$and", is(call("$indexOfBytes", account, literal(ns + "/")), Doc.int(0)), groupShaped,
         is(Doc.text("$_id"), call("$concat", account, literal("/"), group))),
       Doc.flag(false))))
     val readerBound = call("$and", is(Doc("$getField" -> Doc("field" -> Doc.text("account"), "input" -> ends)), literal(reader)),
       is(Doc("$getField" -> Doc("field" -> Doc.text("group"), "input" -> ends)), group))
-    // Not a number, so the conversion fails (code 241) for exactly the pair that is not bound; the text varies by
-    // the row so that the server cannot fold it before any row is read.
-    val refuse = Doc("$toInt" -> call("$concat", literal("malformed admission edge "), Doc("$toString" -> Doc.text("$_id"))))
+    // Not a number, so the conversion fails (code 241) wherever it is evaluated. Its text varies by the row, so that
+    // the server cannot fold it before any row is read, and it is never null: `$type` names every value, a missing
+    // or null `_id` too, where `$toString` of one would be null and the refusal would silently drop the row.
+    val refuse = Doc("$toInt" -> call("$concat", literal("malformed admission edge "), Doc("$type" -> Doc.text("$_id"))))
+    def holds(condition: BsonValue): BsonDocument = matching(Doc("$expr" -> Doc("$cond" -> Doc.array(Vector(condition, Doc.flag(true), refuse)))))
     val groupWitness = Vector(
+      holds(groupShaped),
       Doc("$set" -> Doc("readerEdge" -> Doc("$cond" -> Doc.array(Vector(typed("$group"),
         call("$concat", literal(reader + "/"), group), org.bson.BsonNull.VALUE))))),
       lookup(AdmissionEdges, "readerEdge", "_id", "shared", Vector.empty),
       matching(Doc("shared.0" -> Exists)),
-      matching(Doc("$expr" -> Doc("$cond" -> Doc.array(Vector(call("$and", ownerBound, readerBound), Doc.flag(true), refuse))))),
+      holds(call("$and", ownerBound, readerBound)),
       joined, keep("_id"))
     Vector(
       matching(Doc("admissionOwner" -> Doc("$type" -> Doc.text("string")))),
