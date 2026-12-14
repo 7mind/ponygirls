@@ -97,6 +97,20 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       if(fault) { fault=false; after(); throw supplied }; answer
     }
   }
+  /** The joined call can verify several real pages before it returns the first completed seal. */
+  private def loseFinalSealReply(real: HeldRestoreWork.Lane,supplied: StorageFailure)
+    (after: Outcome.Prepared => Unit)(observe: HeldRestoreWork.Lane): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
+    private var lost=false
+    def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A =
+      if(lost) observe.unit(id,writing)(action)
+      else {
+        val answer=real.unit(id,writing)(action)
+        answer match {
+          case done: Outcome.Prepared => lost=true; after(done); throw supplied
+          case _ => answer
+        }
+      }
+  }
   private def dark(index: RetrievalReads,id: UUID): Unit = for(reader <- List(Owner,"b")) {
     val admitted=SourceAdmission.Reader(reader); val among=Some(SourceIds.of(Set(id.toString))); val now=EpochSeconds.fromInstant(MemoryStore.start)
     val q=RetrievalQuery(admitted,"finding",RetrievalMode.Lexical,Vector.empty,false,0,10,now,None,among)
@@ -409,23 +423,28 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
   })}
   test("lost final seal reply plus a superseding publication preserves uncertainty") { fixture({ (f,h,a,l) =>
     val r=at(h.id,l,Phase.Verify); val supplied=unknown
-    val writer=new HeldRestoreWriter(loseAfterCommit(l,() => {
+    val writer=new HeldRestoreWriter(loseFinalSealReply(l,supplied) { done =>
+      sealedCheckpoint(f,done,done.row.appended,h.chunks.size)
       a.ingest(Owner,request(3,Some(h.job.snapshot.source),1)); val c=a.claim(Set(next.profile),ClaimScope.Owner(Owner),300).get
       assert(a.publishProblems(c,rows(c,2,direction)))
-    },supplied))
-    assert(intercept[StorageFailure](writer.advance(Cursor.Preparing(r.cursor),3)) eq supplied)
+    }(l))
+    assert(intercept[StorageFailure](drive(writer,Outcome.More(Cursor.Preparing(r.cursor)),3)(_ => false)) eq supplied)
     assertEquals(new HeldRestoreWriter(l).advance(Cursor.Preparing(r.cursor),3),Outcome.Stale)
     assert(f.readIndex((i,_) => i.manifestHead(h.id.toString)).forall(_.pin.id!=r.stage.get.stage.id))
   })}
-  test("fresh observation failure after seal cannot turn an unknown into success") { fixture({ (_,h,_,l) =>
-    val r=at(h.id,l,Phase.Verify); val u=unknown; var writes=true
-    val p=new HeldRestoreWriter(new HeldRestoreWork.Lane {
-      def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A = {
-        if(writes) { writes=false; l.unit(id,writing)(action); throw u }
-        else throw StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("not observable"))
-      }
-    }); assert(intercept[StorageFailure](p.advance(Cursor.Preparing(r.cursor),2)) eq u)
-    assert(new HeldRestoreWriter(l).open(h.id).isInstanceOf[Outcome.Prepared])
+  test("fresh observation failure after seal cannot turn an unknown into success") { fixture({ (f,h,_,l) =>
+    val r=at(h.id,l,Phase.Verify); val u=unknown
+    val unavailable=new HeldRestoreWork.Lane {
+      def unit[A](id: UUID,writing: Boolean)(action: HeldRestoreWork.Scope => A): A =
+        throw StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("not observable"))
+    }
+    var committed=Option.empty[Outcome.Prepared]
+    val p=new HeldRestoreWriter(loseFinalSealReply(l,u)(done => committed=Some(done))(unavailable))
+    assert(intercept[StorageFailure](drive(p,Outcome.More(Cursor.Preparing(r.cursor)),2)(_ => false)) eq u)
+    val reopened=new HeldRestoreWriter(l).open(h.id)
+    assert(reopened.isInstanceOf[Outcome.Prepared])
+    val done=committed.get; assertEquals(reopened,done)
+    sealedCheckpoint(f,done,done.row.appended,h.chunks.size)
   })}
   test("journal failure after real restore append rolls back both participants") { fixture({ (f,h,_,l) =>
     val r=at(h.id,l,Phase.Append); def index=f.readIndex((i,_) => i.stageStatus(r.stage.get.stage)); val before=index
