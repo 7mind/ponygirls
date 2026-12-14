@@ -82,16 +82,18 @@ final class ClickHouseHeldWalkLegNativeTest extends munit.FunSuite {
   private val next = config.copy(embedding = config.embedding.copy(revision = "walk-other-space"))
   private val os = ManagementFactory.getOperatingSystemMXBean
 
-  private def historical(f: ArchiveFixture, c: Claim): Unit = assert(f.withoutPreparation(f.archive.publishProblems(c, rows(c, 2, List(3d, 4d, 0d)))))
+  private def historical(f: ArchiveFixture, c: Claim, published: ProblemRows): Unit = assert(f.withoutPreparation(f.archive.publishProblems(c, published)))
+  /** A root of four pieces, and with `child` a child that inherits from it (the lineage the proof contract's inheritance
+    * case builds), both historical publications of the earlier space. */
   private def published(f: ArchiveFixture, child: Boolean): UUID = {
-    val id = f.archive.ingest(Owner, request(3, None, 0)).sessionId
-    val first = claim(f, config)
-    historical(f, first)
+    val line = new PiecesCarryFixture.Line(f, config, List(0.6251234, -0.75, 0.0), Vector(4, 6), true)
+    val root = line.next(1)
+    historical(f, root, line.root(root, 4, Vector(0, 3)))
     if (child) {
-      f.archive.ingest(Owner, request(2, Some(first.snapshot.source), 1))
-      historical(f, claim(f, config))
+      val second = line.next(2)
+      historical(f, second, line.child(second, 6, Vector.empty, Vector.empty))
     }
-    id
+    line.session
   }
   private def produced(a: SessionArchive, id: UUID): HeldPiecesProof.Outcome = {
     val producer = new HeldPiecesProducer(ClickHouseHeldProofLegFixture.archive(a).proof.journalStore)
