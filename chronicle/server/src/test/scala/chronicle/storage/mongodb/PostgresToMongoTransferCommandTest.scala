@@ -14,7 +14,7 @@ import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import ponygirls.mongodb.{MongoInventory, MongoLimits, ServerSuite, TestDatabase}
+import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, ServerSuite, TestDatabase}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -199,11 +199,25 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
         case _ => false
       }, s"expected the fence's refusal of a source write, got ${error.map(_.getClass.getName)}")
     }
-    /** The ordinary start of the target, the only entrance of an ordinary writer, before its Complete: refused by its
-      * reservation or negative, told by code. */
-    def targetWriteRefused(): Unit = {
-      val code = try { start(storage()); None } catch { case e: DomainError => Some(e.code) }
-      same(code, Some("transfer-reserved"))
+    private def refusalCode(attempt: => Any): Option[String] = try { attempt; None } catch { case e: DomainError => Some(e.code) }
+    /** What the target's inventory holds, without what a read cannot keep still: the head rows and, of every object, its
+      * kind, options, indexes, whether it holds a document and its identity. */
+    private def shape(i: MongoInventory.Database) = (i.headRows, i.objects.map(o => (o.name, o.kind, o.options, o.indexes, o.hasDocuments, o.uuid)).sortBy(_._1))
+    /** Ordinary writing on a target that is Reserved or Disabled (not Complete) is refused at each entrance it has, each told by
+      * its code, and nothing of the target moves: the ordinary start (`LifecyclePorts.start`: the read-time guard), a writing
+      * unit of a handle that never started (`MongoStorage.admitted`: the guard of every writing unit, as `MongoStartTest`
+      * has it), and an ingest through such a handle, which is refused too; it can be refused before its first writing unit
+      * (the owner's rows are not served yet), so only its refusal and its code as observed are stated, not which guard. */
+    def ordinaryWritingRefused(): Unit = {
+      val before = (shape(inventory), head)
+      val started = refusalCode(start(storage()))
+      val unit = refusalCode(storage().writing(_.in("ordinary").put(Doc("_id" -> Doc.text("refused")))))
+      val ingest = refusalCode(storage().ingest("a", Product.snapshot()))
+      println(s"  ordinary writing refused: start $started, writing unit $unit, ingest $ingest")
+      same(started, Some("transfer-reserved"))
+      same(unit, Some("transfer-reserved"))
+      assert(ingest.nonEmpty, "an ingest through a handle that did not start was not refused")
+      same((shape(inventory), head), before)
     }
     def sanitized(ran: Ran*): Unit = ran.foreach { r =>
       assert(!r.text.contains(Product.databasePassword) && !r.text.contains(scratch.toString) && !r.text.contains(mongo.endpoint.uri), "the lines name a secret or a location")
@@ -248,7 +262,10 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
   database.test("an undisturbed run moves a real PostgreSQL archive to a real MongoDB; the shipped entrance refuses the same configuration") { mongo =>
     timed("run") { inWorld(mongo) { w =>
       val expected = w.pgFacts()
-      assert(expected.users.nonEmpty && expected.targets.nonEmpty)
+      // What makes the equality with MongoDB's answer distinguishing: an empty target answers no login and no credential
+      // for every user, so some user of PostgreSQL's answer must have one, and the targets must not be empty either.
+      assert(expected.users.exists((_, login, _, credential) => login.nonEmpty || credential.nonEmpty), "no user of the source has a login or a credential")
+      assert(expected.targets.nonEmpty, "the source has no owner target")
       // The shipped entrance, for the very configuration that succeeds below: refused before anything is frozen or opened.
       assert(w.inventory.objects.isEmpty, "the database of the case is not empty before the command")
       w.refused(w.invoke("run", via = TransferCommand.shipped), Refusal.NotReady)
@@ -307,7 +324,7 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
       same(reservation.frozen, frozen)
       same(progress.sequence.value, 2L)
       println(s"  saved progress: sequence ${progress.sequence.value}")
-      w.targetWriteRefused()
+      w.ordinaryWritingRefused()
       def entries(): (Option[JournalEntry], Option[JournalEntry]) = w.native(Some(frozen))(n => for {
         zero <- n.committed(reservation, Sequence(0))
         one <- n.committed(reservation, Sequence(1))
@@ -377,7 +394,7 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
       } yield (s, d))
       same(negative, Some(closed.negative))
       same(standing, TargetStanding.Disabled(closed.negative.disabled))
-      w.targetWriteRefused()
+      w.ordinaryWritingRefused()
       val head = w.head
 
       // Replay after every resource closed: the same terminal decision, no new write anywhere.
