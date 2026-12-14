@@ -20,6 +20,8 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
   import ClickHousePiecesFillFixtures.{Limit, Owner, World}
   import ClickHouseSearchFillFixture.*
   override val munitTimeout = ClickHouseAdapter.LegBound
+  /** The short unit of the late-detach case's held repair. */
+  private val short = Engines.Units.copy(duration = 2.seconds)
 
   private def check(name: String)(work: (ClickHouseFixture, World) => Unit): Unit = test(name) {
     val start = System.nanoTime()
@@ -279,7 +281,7 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
     val (slow, open) = (new CountDownLatch(1), new CountDownLatch(1))
     proxy.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH ") || call.parameter("param_kind").nonEmpty,
       Fault.Pause(slow, open))
-    Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(2500); open.countDown() })
+    Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(short.duration.toMillis + 500); open.countDown() })
     () => slow.getCount == 0
   }
 
@@ -289,7 +291,7 @@ final class ClickHouseSearchFillWalkTest extends munit.FunSuite {
       List(pieces, heads).foreach(index => index.createIncarnation(id.toString, index.incarnation(id.toString))(true))
     }
     markPurged(w, id)
-    val (engine, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
+    val (engine, proxy) = f.proxied(short)
     val gate = new UnitGate
     val storage = f.storage(engine, w.config, f.limits, gate)
     val held = new HeldRequest

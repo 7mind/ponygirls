@@ -364,7 +364,8 @@ final class ClickHousePiecesSweepNoticesTest extends munit.FunSuite with ShortUn
     val (sweep, sweepProxy) = loseReply(ClickHousePiecesSweepNotices.ReceiptUnit, key.session) {
       assertEquals(w.seen(key) -> noticeRow(w.storage, notice), before)
     }
-    // Later writer admission, not the unchanged observation above, is what allows another pass.
+    // A later writer, not the unchanged observation above, is what allows another pass: here another handle's, under
+    // the store's ordinary limits, which meets the released block as a writer of another process would.
     later(sweep, sweepProxy)
     assertEquals(w.seen(key).history, Vector.empty)
     assertEquals(w.seen(key).point, before._1.point)
