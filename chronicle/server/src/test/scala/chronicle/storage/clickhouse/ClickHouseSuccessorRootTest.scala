@@ -212,6 +212,17 @@ package clickhouse {
       }
     }
 
+    test("a serving reservation witness beyond the read's answer bound refuses by limit") {
+      archiveWithFiles("oversized serving witness") { (a, dir, root, verified) =>
+        val r = retire(verified)
+        stamp(dir, root, r)
+        val done = a.complete(r, Some(RootAuthority.handoff(root, r)))
+        a.f.db.command(s"ALTER TABLE control UPDATE commit_id = repeat('x', 8192) WHERE kind = '$State' AND key = '$Archive' AND seq = ${done.head.generation} SETTINGS mutations_sync = 2")
+        assertEquals(a.standing, TargetStanding.Complete(done))
+        refused(Refusal.Limit)(run(a.enter(dir, root).use(_ => IO(fail("delivered a placement")))))
+      }
+    }
+
     private def duringSecondObservation(a: Archive, dir: DiskByteFixture.Root, root: RootBinding)(change: => Unit): Unit =
       Using.resource(new FaultProxy(a.f.db.server.uri)) { proxy =>
         val parked = new CountDownLatch(1)

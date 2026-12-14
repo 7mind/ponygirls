@@ -49,6 +49,9 @@ private[clickhouse] object ClickHouseSuccessorRoot {
     }
   }
 
+  // The reply is two rows of about 100 bytes at most. Measured on an owned server: a completed archive's reservation key
+  // holds 3 versions; the read reports 42 rows for a 21-row table and, with 20,000 neighbouring keys merged into one part,
+  // 16,226 rows (two granules, 183 KB) for the same two-row reply.
   private val ServingCommitAnswer = 4096L
 
   private def requireServingCommit(client: ClickHouseClient, at: Long, event: RuntimeInventory.Commit): Unit = {
