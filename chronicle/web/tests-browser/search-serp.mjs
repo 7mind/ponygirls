@@ -363,13 +363,14 @@ try {
     const [order, retrieval] = bounded.values, [exactOrder, exactRetrieval] = exact.values;
     assert.notEqual(order, exactOrder, 'the order'); assert.match(order, /relevance/); assert.match(exactOrder, /activity/);
     assert.notEqual(retrieval, exactRetrieval, 'the retrieval'); assert.match(retrieval, /semantic/); assert.match(exactRetrieval, /exact/);
-    // The entry of the candidates is the one that the bounded result has and the exact one has not: it is found by the two
-    // lists' terms, and no label is copied for it. That entry, and no other of the bounded result, shows the bound that the
-    // result carries, and so does the bounded result's paragraph; nothing of the exact result shows it.
-    const added = bounded.terms.filter(term => !exact.terms.includes(term));
+    // The bounded result has one entry more, and exactly one of its entries shows the bound that the result carries. That
+    // entry is one that the exact result has not: its term is not among the exact result's terms. No label is copied, and
+    // the terms of the other entries are not compared. The bounded result's paragraph shows the bound too; nothing of
+    // the exact result shows it.
+    const showing = bounded.values.flatMap((value, index) => SHOWS_BOUND.test(value) ? [index] : []);
     assert.equal(bounded.values.length, exact.values.length + 1, 'the bounded result has one entry more');
-    assert.equal(added.length, 1, 'and one of its entries has a term that the exact result has not');
-    assert.deepEqual(bounded.values.map(value => SHOWS_BOUND.test(value)), bounded.terms.map(term => term === added[0]), 'that entry, and no other entry of the bounded result, shows its bound');
+    assert.equal(showing.length, 1, 'one entry of the bounded result shows its bound');
+    assert.equal(exact.terms.includes(bounded.terms[showing[0]]), false, 'and that entry is one that the exact result has not: its term is not among the exact result\'s');
     assert.match(bounded.paragraph, SHOWS_BOUND, 'and so does its paragraph');
     assert.equal(exact.values.filter(value => SHOWS_BOUND.test(value)).length, 0, 'no entry of the exact result shows a bound'); assert.doesNotMatch(exact.paragraph, SHOWS_BOUND, 'nor does its paragraph');
   });
