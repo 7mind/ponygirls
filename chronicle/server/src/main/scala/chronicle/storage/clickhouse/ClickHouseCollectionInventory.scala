@@ -22,7 +22,12 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(profile), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
   private val heads = new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
 
-  def read: IO[Snapshot] = withPhysical { physical =>
+  def read: IO[Snapshot] = observing(_ => (), (_, _) => ()).map(_._1)
+
+  /** [[read]] with the caller's own reads on the SAME view (one engine unit, never a second opening): `before` runs
+    * first, on the opening view, and `after` runs on it once the census is built. What `after` answers is returned
+    * only when the collection tables are also verified, so a refused census yields no partial observation. */
+  private[clickhouse] def observing[A](before: ReadView => Unit, after: (ReadView, Snapshot) => A): IO[(Snapshot, A)] = withPhysical { physical =>
     for {
       id <- IO.blocking {
         physical.requireUnfilteredControl()
@@ -30,9 +35,13 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
       }
       runtimeTables <- engine.laidOut
       _ <- IO.raiseUnless(runtimeTables.control && runtimeTables.incarnation)(Refused(Reason.Unprepared))
-      found <- engine.read(inventory(_, TargetId(id, endpoint.database, Backend.ClickHouse), physical))
+      found <- engine.read { view =>
+        before(view)
+        val snapshot = inventory(view, TargetId(id, endpoint.database, Backend.ClickHouse), physical)
+        snapshot -> after(view, snapshot)
+      }
       // Do not let a same-name replacement inherit the owning engine's definition cache.
-      _ <- ClickHouseEngine.resource(settings).use(_.verifyCollectionTables(found.staged))
+      _ <- ClickHouseEngine.resource(settings).use(_.verifyCollectionTables(found._1.staged))
     } yield found
   }
 
@@ -171,7 +180,7 @@ private[chronicle] object ClickHouseCollectionInventory {
 
   private def refuse(reason: Reason): Nothing = throw Refused(reason)
 
-  private def anchored(sql: String, parameters: List[(String, Parameter)]): SnapshotQuery = {
+  private[clickhouse] def anchored(sql: String, parameters: List[(String, Parameter)]): SnapshotQuery = {
     import ChronicleKinds.{Layout, LayoutKey}
     SnapshotQuery(sql, List(SnapshotTable("collection_layout", Layout.name, LayoutKey)),
       ("layout_key" -> Parameter.Text(LayoutKey)) :: parameters)
