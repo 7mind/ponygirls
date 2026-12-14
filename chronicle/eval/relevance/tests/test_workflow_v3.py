@@ -12,7 +12,7 @@ from workflow_v3 import (BoundFile, WorkflowManifest, IngestLimits, SetupFailure
     prepare_ingest, source_fingerprints, validate_candidate_stats, validate_coverage, fixed_with_bridge,
     provision_with_client, verify_with_bridge, fingerprint, provenance, FINGERPRINT_TABLES, literal, models)
 from workflow_cases_v3 import (Case, MemoryIngest, MemoryOpener, MemoryPublication, MemoryReadBridge, MemoryFingerprint, bound_file, sha,
-    current_model_catalog, SOURCE_POLICY_IDENTITY)
+    current_model_catalog, legacy_fingerprint_tables, SOURCE_POLICY_IDENTITY)
 
 
 class TrustedWorkflowContract(unittest.TestCase):
@@ -197,10 +197,7 @@ class TrustedWorkflowContract(unittest.TestCase):
         # ch_revision_info.superseded (migration 045) is upkeep that the server writes at its own time. The statement
         # hashes a row of that table as the row's JSON text rebuilt from its own members without that one, and a row
         # of every other table as row_to_json's text; it asks `*` of every table but the jobs', as before.
-        import ast
-        tree=ast.parse((Path(__file__).resolve().parents[1]/'run_real.py').read_text())
-        function=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='fingerprint')
-        legacy=ast.literal_eval(next(node for node in function.body if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='tables' for t in node.targets)).value)
+        legacy=legacy_fingerprint_tables()
         whole="row_to_json(t)::text"
         rebuilt=("(SELECT '{'||string_agg(to_json(m.key)::text||':'||m.value::text,',' ORDER BY m.ordinality)||'}' "
                  "FROM json_each(row_to_json(t)) WITH ORDINALITY m WHERE m.key<>'superseded')")
@@ -348,10 +345,6 @@ class TrustedWorkflowContract(unittest.TestCase):
         self.assertNotEqual(self.case.manifest.fixture_sha256,sha(json.dumps(reordered).encode()))
 
     def test_fingerprint_scope_matches_actual_unchanged_legacy_function(self):
-        import ast
-        tree=ast.parse((Path(__file__).resolve().parents[1]/'run_real.py').read_text())
-        function=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='fingerprint')
-        assignment=next(node for node in function.body if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='tables' for t in node.targets))
-        legacy=ast.literal_eval(assignment.value)
+        legacy=legacy_fingerprint_tables()
         self.assertEqual({table.label:(table.table,table.order) for table in FINGERPRINT_TABLES},legacy)
         self.assertEqual(next(table.columns for table in FINGERPRINT_TABLES if table.label=='jobs'),'id,session_id,revision,profile,state,run_id')

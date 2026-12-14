@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import runner_integration_v3 as integration
 import run_real
 from v3_cases import cell
-from workflow_cases_v3 import current_model_catalog
+from workflow_cases_v3 import current_model_catalog, legacy_fingerprint_tables
 
 
 def binding():
@@ -246,6 +246,22 @@ class RunnerIntegrationContracts(unittest.TestCase):
                 self.assertNotEqual(taken('ch_revision_info', [dict(row, superseded=True, **{member: value})])['sha256'], without['sha256'])
         # A member of that name in a row of another table is state, as every member is.
         self.assertEqual(len({taken('ch_sources', [source])['sha256'] for source in ({'id': 'a'}, {'id': 'a', 'superseded': False}, {'id': 'a', 'superseded': True})}), 3)
+
+    def test_legacy_fingerprint_takes_the_rows_of_every_table_that_it_declares_as_state(self):
+        # A fingerprint that does not read a table does not see a change of it. The tables are those of the function's
+        # own declaration. For each: a database with one row in that table alone has that row as the table's member
+        # of the state and nothing in any other member, and its fingerprint is another than an empty database's.
+        # The double answers a statement by the table that it names and evaluates no SQL: which columns a statement
+        # asks of a table, and in which order it asks the rows, is not held here.
+        tables = legacy_fingerprint_tables()
+        self.assertTrue(tables)
+        empty = run_real.fingerprint(lambda statement: '[]')
+        for label, (table, _) in tables.items():
+            row = {'of': label}
+            taken = run_real.fingerprint(lambda statement: json.dumps([row]) if re.search(rf'\b{re.escape(table)}\b', statement) else '[]')
+            with self.subTest(table=table):
+                self.assertNotEqual(taken['sha256'], empty['sha256'])
+                self.assertEqual({member: rows for member, rows in taken['state'].items() if rows}, {label: [row]})
 
     def test_setup_rejection_is_not_agent_start_or_fixed_retrieval(self):
         class RejectedPublication:

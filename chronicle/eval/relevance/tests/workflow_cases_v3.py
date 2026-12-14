@@ -1,4 +1,5 @@
 """Manual controlled stores/transports. No SQL engine, provider or native process."""
+import ast
 import hashlib
 import json
 import math
@@ -10,6 +11,15 @@ from workflow_v3 import BoundFile, WorkflowManifest, IngestLimits, IngestReceipt
 
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def legacy_fingerprint_tables():
+    """The tables that run_real.fingerprint declares, read from the function's own declaration (its local `tables`):
+    for each label the table and the columns of its order."""
+    tree = ast.parse((Path(__file__).resolve().parents[1] / 'run_real.py').read_text())
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'fingerprint')
+    return ast.literal_eval(next(node for node in function.body if isinstance(node, ast.Assign)
+                                 and any(isinstance(target, ast.Name) and target.id == 'tables' for target in node.targets)).value)
 
 
 def bound_file(root, name, value):
