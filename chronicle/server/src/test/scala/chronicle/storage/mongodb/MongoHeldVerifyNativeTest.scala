@@ -196,22 +196,32 @@ final class MongoHeldVerifyNativeTest extends munit.FunSuite {
           Vector(SearchDocs.words, SearchDocs.vectors, PieceDocs.collection).map(_.in(unit).all(Query.all.limited(size + 1)).map(MongoTransferAuthority.size).sum)
         }
         val where = Address.Publication(id.toString, None, Some(size))
-        val real = on.lane
-        var longestNs = 0L
-        val measured = new HeldSearchVerify.Lane {
-          def read[A](step: Step)(use: HeldSearchVerify.Reading => A): A = {
-            val begin = System.nanoTime()
-            try real.read(step)(use) finally longestNs = longestNs.max(System.nanoTime() - begin)
+        def measure(label: String): (Boolean, Vector[Finding]) = {
+          val real = on.lane
+          var longestNs = 0L
+          val measured = new HeldSearchVerify.Lane {
+            def read[A](step: Step)(use: HeldSearchVerify.Reading => A): A = {
+              val begin = System.nanoTime()
+              try real.read(step)(use) finally longestNs = longestNs.max(System.nanoTime() - begin)
+            }
           }
+          val before = on.snapshot
+          val started = System.nanoTime()
+          val verdict = checked(new MongoHeldSearchVerify(measured, IO.unit).run)
+          println(f"MongoDB held verify $label: wall ${(System.nanoTime() - started) / 1e9}%.3f s; longest unit ${longestNs / 1e9}%.3f s")
+          assertEquals(on.snapshot, before)
+          verdict
         }
-        val started = System.nanoTime()
-        val (_, findings) = checked(new MongoHeldSearchVerify(measured, IO.unit).run)
-        assert(findings.contains(Finding(where, HeldResolvedPrefix)), findings.toString)
-        println(f"MongoDB held verify envelope: $size pieces/vectors/words; BSON ${bytes.mkString("/")} bytes; wall ${(System.nanoTime() - started) / 1e9}%.3f s; longest unit ${longestNs / 1e9}%.3f s")
+        println(s"MongoDB held verify envelope: $size pieces/vectors/words; BSON ${bytes.mkString("/")} bytes")
+        val (clean, findings) = measure(s"$size words fit")
+        assert(clean && findings.contains(Finding(where, HeldResolvedPrefix)), findings.toString)
         val another = SearchDocs.word(Owner, UUID.randomUUID(), UUID.randomUUID(), 0, SearchEntry(UUID.randomUUID(), Vector("unrelated" -> 1)))
         on.storage.writing(unit => SearchDocs.words.in(unit).insert(another))
-        val (clean, refused) = verify(on)
-        assert(!clean && !refused.contains(Finding(where, HeldResolvedPrefix)))
+        val words = on.db.db.rows(SearchDocs.words.name)
+        assertEquals(words.size, size + 1)
+        assert(words.contains(another))
+        val (tooMany, refused) = measure(s"${size + 1} words refuse")
+        assert(!tooMany && !refused.contains(Finding(where, HeldResolvedPrefix)))
         assert(refused.contains(Finding(where, Legacy(HeldPiecesProof.Reason.Count))), refused.toString)
       }
     }
