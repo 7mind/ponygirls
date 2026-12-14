@@ -327,14 +327,20 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     } finally release.countDown()
   }
 
-  check("a receipt with a moved incarnation does not resolve an unknown outcome") { f =>
+  private val movedIncarnation = "a receipt with a moved incarnation does not resolve an unknown outcome"
+  check(movedIncarnation)(incarnationMoved(_, delayed = false))
+  check(s"$movedIncarnation: the read that resolves it took longer than the short unit lasts")(incarnationMoved(_, delayed = true))
+
+  private def incarnationMoved(f: ClickHouseFixture, delayed: Boolean): Unit = {
     val w = world(f)
     val (key, _) = w.root(1)
     val seal = stopAtSeal(w, key)
     val (storage, gate, proxy) = troubled(w)
     val (landed, parked, release) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+    // With `delayed`, the first data read of the resolving read is held once the block has landed.
+    val held = new java.util.concurrent.atomic.AtomicReference(new AtomicBoolean(!delayed))
     gate.before = name => if (name == ClickHousePiecesFill.Finish) {
-      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
+      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) held.set(holdingRead(proxy)); landed.countDown() }))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
     // What the resolving read ended with: the lane's own refusal of what the store answered, or a failure of the read.
@@ -350,6 +356,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       ClickHouseFixture.arriving(landed, result, munitTimeout)
       ClickHouseFixture.arriving(parked, result, munitTimeout)
       assertEquals(ClickHouseFixture.ended(result, munitTimeout), Some(StorageFailureClass.OutcomeUnknown))
+      assert(held.get.get, "the resolving read was held longer than the short unit lasts")
       val mixed = w.seen(key)
       assert(mixed.history.last.receipt.exists { case Receipt.Installed(_) => true; case _ => false })
       assert(!mixed.point.life.live)
