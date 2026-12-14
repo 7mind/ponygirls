@@ -185,10 +185,25 @@ private[chronicle] object PostgresTransferRoot {
     target: Target): IO[PostgresTransferRoot] = ensure(bindings.placement == Placement.Files(selected)) *>
     IOLocal(Option.empty[Lender]).map(new PostgresTransferRoot(location,selected,db,bindings,target,_))
 
-  /** Holds the UNSTAMPED upload directory `selected` names, exclusively and without creating anything, while the
-    * caller's `checkCandidates` and then `decide` run; the lease ends when `decide` has ended. Not yet built. */
+  /** The lease of an UNSTAMPED upload directory under which a caller decides, for a declaration that the target is
+    * lost: no target, no `Offline`, no bytes and no inventory leave it, and nothing in the directory is created,
+    * removed or rewritten. Under it, in this order, `checkCandidates`, one more look that the root is still
+    * unstamped and unreplaced, then `decide`, which runs once; the lease ends after `decide` has ended, its commit
+    * included, whether by success, failure or cancellation. What PostgreSQL stands at is `decide`'s to re-read.
+    *
+    * Refusals: a directory that is not exactly the one `selected` names (another inode, a copied marker, a missing
+    * or aliased marker, lock or objects directory, an unexplained name, any hand-off stamp), at the acquisition or
+    * at the look before `decide`, is `TransferFailure(RootAuthority)`. A directory another opener holds, serving
+    * or offline, is the root's own typed `ByteFailure.Busy`, unmapped. Any other failure, an I/O failure of the
+    * disk included, is no verdict about the binding and stays itself, as do the failures of the caller's own
+    * `checkCandidates` and `decide`. */
   private[chronicle] def underLostRoot[A](location: Location, selected: RootBinding, checkCandidates: IO[Unit])(decide: IO[A]): IO[A] =
-    IO.raiseError(TransferFailure(Refusal.NotReady))
+    // The private opening allows no stamp; opening it creates nothing, takes the service lock exclusively and
+    // checks the root before and after taking it. Closing it only gives the lock back.
+    Resource.fromAutoCloseable(physical(location.offline(new OfflineOpening(selected,None)))).use { lease =>
+      val unstamped = physical(lease.check(None)).flatMap(stamped => ensure(!stamped))
+      unstamped *> checkCandidates *> unstamped *> decide
+    }
 
   private def reject(): Nothing = throw TransferFailure(Refusal.RootAuthority)
   private def requireAuthority(ok: Boolean): Unit = if (!ok) reject()
