@@ -367,6 +367,8 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
       println(s"m9f self-access read examined with no stray edge=$none with 200=$many")
       assert(none.exists(_._2 > 0L), s"the explain reports what was examined: $none")
       assertEquals(many, none)
+      // The last counted stage is the edge lookup: a self-access read examines no edge document and no index key of it.
+      assertEquals(none.takeRight(2).map(_._2), Vector(0L, 0L), s"$none")
     } finally client.close()
   }
 
