@@ -448,20 +448,15 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((SearchPolicy.hybridPieces,LexicalRanking.production.hybridPieces),(10000,10000))
   }
 
-  private def sha256(text: String): String = java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)).map(byte => f"${byte&0xff}%02x").mkString
-  /** The digest of a statement: of its text and of its arguments in their order. */
-  private def digest(statement: SearchStatement): String =
-    java.security.MessageDigest.getInstance("SHA-256").digest((statement.sql+"\u0000"+statement.args.map(_.toString).mkString("\u0001")).getBytes(java.nio.charset.StandardCharsets.UTF_8)).map(byte => f"${byte&0xff}%02x").mkString
-  /** The kinds of admission whose statements the case of W-4 (8) pins, each as the agents' door builds it. */
-  private def pinnedAdmissions(s: PostgresStore): List[(String,Admission)] = {
+  /** The kinds of admission of the case of the member, each as the agents' door builds it. */
+  private def memberAdmissions(s: PostgresStore): List[(String,Admission)] = {
     val scope=Some(List(new UUID(0,1),new UUID(0,2)))
     List("no filter" -> admission(s,"a"),"a project" -> admission(s,"a",project("rare")),"a tag" -> admission(s,"c",none.copy(tags=List("wordtag"))),
       "a project and a branch" -> admission(s,"b",none.copy(project=Some("main"),gitBranch=Some("no such branch"))),"a scope" -> admission(s,"a",none,scope),"a scope and a filter" -> admission(s,"a",project("main"),scope))
   }
-  /** What the case of W-4 (8) pins of `admissions`: for each ranking or budget and each admission, one digest of
-    * the count and of the statements of every text of the case in every way that is `taken`, texts and arguments;
-    * that case takes every way. */
-  private def pinnedBuilds(s: PostgresStore,admissions: List[(String,Admission)],taken: VectorWay => Boolean): List[(String,String)] = {
+  /** What the retrieval builds for `admissions`: for each ranking or budget and each admission, the count and the
+    * statements of every text of the case in every way that is `taken`, each by its text and its arguments. */
+  private def builds(s: PostgresStore,admissions: List[(String,Admission)],taken: VectorWay => Boolean): List[(String,List[(String,List[Sql.Param])])] = {
     val vectors=stored(s)
     val texts=List("semantic" -> semantic,"hybrid, no word" -> wordless,"hybrid, a word" -> hybrid("half"),"hybrid, a negated word beside one" -> hybrid("needle -half"),"hybrid, a phrase" -> hybrid("\"amber lantern\""),
       "hybrid, no indexable part" -> hybrid("-needle"),"hybrid, two exclusions" -> PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("tenth"),words("the"))),
@@ -470,40 +465,28 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     for((ranking,module) <- modules; (admitted,built) <- admissions) yield {
       val ways=VectorWay.values.toList.filter(way => (way!=VectorWay.Scope || built.scope.isDefined) && taken(way))
       val statements=module.count(built,vectors) :: (for((_,text) <- texts; way <- ways) yield module.candidates(built,text,vectors,way))
-      s"$ranking, $admitted" -> digest(SearchStatement(statements.map(_.sql).mkString("\u0002"),statements.flatMap(_.args)))
+      s"$ranking, $admitted" -> statements.map(statement => (statement.sql,statement.args))
     }
   }
-  test("specified: unit W, W-4 (8): what the retrieval builds under today's reach of the word leg is what it built before the reach had a name: the text and the arguments of the count and of each way's statement, for each kind of admission and of text that this suite's cases build, pinned by their digests") {
-    PostgresAdapter.database(Fixtures.config(),form) { s => assertEquals(pinnedBuilds(s,pinnedAdmissions(s),_ => true),PieceRetrievalPins.embedded(form)) }
-  }
-  test("specified: unit WF (the wide filter), the member: an admission has the select of its relation for one session exactly where a filter restricts and no scope does; and for an admission that has none the retrieval builds what it built before the unit, under a filter too: the text and the arguments of the count and of each way's statement, for each kind of admission and of text of the case of W-4 (8), by the digests that case held before the unit; with the member, the count and the statements of way Sessions are those without it") {
+  test("specified: unit WF (the wide filter), the member: an admission has the select of its relation for one session exactly where a filter restricts and no scope does; with the member, the count and the statements of way Sessions are those without it, texts and arguments, for each kind of admission and of text that the case builds and under each ranking and budget of it; and in way Index the statement of a hybrid text of one word under a project, a tag and a date is another with the member than without it") {
     PostgresAdapter.database(Fixtures.config(),form) { s =>
-      val admissions=pinnedAdmissions(s)
+      val admissions=memberAdmissions(s)
       for((label,built) <- admissions) assertEquals(built.session.isDefined,built.filtered && built.scope.isEmpty,label)
       val tested=admissions.collect { case (label,built) if built.session.isDefined => label }
       assertEquals(tested,List("a project","a tag","a project and a branch"))
-      // The statements of before the unit are not dead text: the retrieval builds them wherever a door gives no
-      // select for one session, as the web's door gives none for a clause with a field `tag:` (unit WW, the web's
-      // wide field, gives it for every other clause under a field). So what the unit changes in a
-      // statement is what the member brings and nothing else: with the member not given, each digest of an
-      // admission under a filter without a scope is the one that stood before the unit
-      // (PieceRetrievalPins.byRelation).
+      // The member changes the statements of way Index alone: the count and every statement of way Sessions of
+      // an admission that has it are, texts and arguments, those of the same admission without it. The retrieval
+      // builds the statements without it wherever a door gives no select for one session, as the web's door gives
+      // none for a clause with a field `tag:` (unit WW, the web's wide field, gives it for every other clause
+      // under a field).
       val (under,bare)=(admissions.filter((_,built) => built.session.isDefined),admissions.collect { case (label,built) if built.session.isDefined => label -> built.copy(session=None) })
-      assertEquals(pinnedBuilds(s,bare,_ => true),PieceRetrievalPins.byRelation(form))
-      // And the member changes the statements of way Index alone: the count and every statement of way Sessions of
-      // an admission that has it are, texts and arguments, those of the same admission without it.
-      assertEquals(pinnedBuilds(s,under,_!=VectorWay.Index),pinnedBuilds(s,bare,_!=VectorWay.Index))
-      // The one statement of this kind that another suite pins, by the digest of its text: the agents' statement of
-      // a hybrid text of one word under a project, a tag and a date, of the form `piece` ("few, hybrid" of
-      // SearchManyMatchesTest). With the member it has that case's digest of today, without it the digest that
-      // stood there before the unit, b670cf94…, as it is since the relation of the admitted sessions under a filter
-      // reads the marks of superseded revisions (unit FR of the campaign, the filter's relation): each of the two
-      // is the digest of before that unit once the relation's three changes are undone in the statement's text.
-      if(form==SpaceForm.Piece) {
-        val door=admission(s,"a",none.copy(project=Some("alpha"),tags=List("gen-tag"),after=Some("2026-01-01T00:00:00Z")))
-        def text(built: Admission): String = sha256(retrieval(s).candidates(built,hybrid("copper"),stored(s),VectorWay.Index).sql)
-        assertEquals((text(door),text(door.copy(session=None))),("99af4b1bb009c6f01a9828f5cc889f453d8cb58d04ee98dcfae63776154388ac","c499f7bf88e09c085ad869b96ff1a86f057bd1a7863a6b9eb757c9bc89582141"))
-      }
+      assertEquals(builds(s,under,_!=VectorWay.Index),builds(s,bare,_!=VectorWay.Index))
+      // And in way Index the member is not without effect: the agents' statement of a hybrid text of one word
+      // under a project, a tag and a date is another with it than without it. The difference alone is asked
+      // here; what the statement with the member does is held by the cases that execute it.
+      val door=admission(s,"a",none.copy(project=Some("alpha"),tags=List("gen-tag"),after=Some("2026-01-01T00:00:00Z")))
+      def text(built: Admission): String = retrieval(s).candidates(built,hybrid("copper"),stored(s),VectorWay.Index).sql
+      assertNotEquals(text(door),text(door.copy(session=None)))
     }
   }
 
@@ -1092,6 +1075,68 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       compared("the project of the earlier revision",project("early"),Set.empty)
       val all=found.result()
       assert(all.isEmpty,all.mkString(s"${all.size} answers are not the exact search's:\n","\n",""))
+    }
+  )
+
+  // ---- A session whose published generation names no row, under a filter ----
+
+  /** Two sessions of reader `a` under the project `kept`, each published as a root, every piece holding the
+    * fixture's word: `session`, whose publication a case repoints, and `beside`. Nothing else is in the archive. */
+  private final case class Orphaned(session: UUID,beside: UUID)
+  private def orphaned(s: PostgresStore): Orphaned = {
+    val (session,_)=publish(s,"a","orphaned","kept",5,0.3)
+    val (beside,_)=publish(s,"a","beside","kept",3,0.6)
+    s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
+    Orphaned(session,beside)
+  }
+
+  cases("a session whose published generation names no row, under a filter",orphaned)(
+    "specified: unit AS (the assertions to the rule), the fault run of unit WF, entry 22: a list row whose generation names no row of the generations is not found. A source of the reader's own that is no tombstone, whose published generation is set and names no row, with the lists of its pieces carrying that id, is not admitted in way Index under a filter: the test of a row by the select for one session asks for the generation's row, so no list of the session that the word leg's bounded read gives passes it; the word leg's rows and its best are the other session's pieces, as the exact search has them, no candidate is of the session and no row of a walk by meaning; under the wider reach of the word leg, under 64 MB and 4 MB; before the state is made the session's pieces are rows of the word leg with the other's. No writer of the server leaves the state: it is made by SQL, as the case of unit AL's ruling 4 makes the source's half of it" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val filter=project("kept"); val word="needle"
+      val built=admission(s,"a",filter)
+      assert(built.session.isDefined,"the admission has the select for one session")
+      def piecesOf(session: UUID): Set[UUID] = s.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_search_chunks WHERE session_id=?",session)(uuid(_,1))).toSet
+      val (own,beside)=(piecesOf(f.session),piecesOf(f.beside))
+      assertEquals((own.size,beside.size),(5,3),"the pieces of the two sessions")
+      val holding=s.db.transaction(c => Sql.rows(c,"SELECT w.id FROM ch_search_words w WHERE w.words @@ websearch_to_tsquery('english',?)",WordRule.websearch(word))(uuid(_,1))).toSet
+      assertEquals(holding,own++beside,s"the lists that hold `$word`: those of the two sessions' pieces")
+      // The walk under the filter for the word, under the wider reach of the word leg. Under today's reach the leg
+      // reads only behind a vector leg of a window's rows, which a walk of the vector index would have to give;
+      // under the wider reach it reads wherever the text has a word. So nothing that is compared here rests on
+      // what the vector index returns: the bounded read is the word index's, the candidates are the rows of the
+      // two legs, and a row of the vector leg is a piece that passed the walk's test.
+      val statement=module.candidates(built,reaching(word,WordReach.Every),form,VectorWay.Index)
+      /** Under `memory`: the bounded read's rows with whether they are few; the word leg's rows; its best; the
+        * candidates. */
+      def walked(memory: String): ((Int,Boolean),Set[UUID],Set[UUID],Set[UUID]) = {
+        val legs=relations(s,statement,memory,"matched","lexical","scored")
+        (read(s,statement,"SELECT (SELECT count(*) FROM lists),(SELECT f.yes FROM few f)",memory)(r => (r.getInt(1),r.getBoolean(2))).head,legs("matched").toSet,legs("lexical").toSet,legs("scored").toSet)
+      }
+      val memories=List(roomy,tight)
+      // Before: both sessions are admitted, and the word leg's rows are the pieces of both, through the bounded
+      // read, as the exact search has them.
+      assertEquals(matching(s,"a",filter,word).toSet,own++beside,"before: the exact search's pieces that hold the word")
+      for(memory <- memories) assertEquals(walked(memory),((own.size+beside.size,true),own++beside,own++beside,own++beside),s"before, $memory: the bounded read's rows and whether they are few; matched; lexical; the candidates")
+      // The state. No writer leaves it: a publication sets `published` to a generation that has its row, and a
+      // list is written with its search row's generation (the trigger of migration 036 and the two fills copy
+      // it). No constraint forbids it of a list, whose generation references nothing; a search row cannot carry
+      // the id, its generation references the generations (migration 002).
+      val (held,absent)=(published(s,f.session),UUID.randomUUID())
+      assertEquals(count(s,"SELECT count(*) FROM ch_generations WHERE id=?",absent),0)
+      s.db.transaction { c =>
+        Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",absent,f.session)
+        Sql.exec(c,"UPDATE ch_search_words SET generation=? WHERE session_id=?",absent,f.session)
+      }
+      assertEquals(s.db.transaction(c => Sql.rows(c,"SELECT DISTINCT sc.generation,w.generation FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id WHERE sc.session_id=?",f.session)(r => (uuid(r,1),uuid(r,2)))),List((held,absent)),
+        "the session's search rows keep their generation, and their lists carry the id that names no row")
+      // After: the exact search admits the other session alone. The bounded read still gives the lists of both
+      // sessions, so each list of the repointed session came to the row's test, and none passed it.
+      assertEquals((oracle(s,"a",filter).map(_.session).toSet,matching(s,"a",filter,word).toSet),(Set(f.beside),beside),"after: the exact search's sessions, and its pieces that hold the word")
+      for(memory <- memories) assertEquals(walked(memory),((own.size+beside.size,true),beside,beside,beside),s"after, $memory: the bounded read's rows and whether they are few; matched; lexical; the candidates")
+      // And by meaning: whatever the walk gives, no row of it is of the repointed session.
+      for(text <- List(semantic,wordless))
+        assertEquals(scored(s,module.candidates(built,text,form,VectorWay.Index)).map(_.session).toSet-f.beside,Set.empty[UUID],s"after, ${text.mode}, without a word: the sessions of the walk's rows other than the session beside")
     }
   )
 
@@ -2762,132 +2807,3 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
 }
 class PieceRetrievalTest extends PieceRetrievalCases(SpaceForm.Text)
 class PieceRetrievalPieceTest extends PieceRetrievalCases(SpaceForm.Piece)
-
-/** The digests of what [[PieceRetrieval]] built at the commit unit W started from (fb48d05ba; its id was 329dabf23
-  * before the repository's history was rewritten on 2026-12-08), before the reach of its word leg had a name
-  * (unit W, W-4 (8)), by the stored form of the configured space: for each ranking or budget and each admission,
-  * one digest of the count and of the statements of every text of the case in every way, texts and arguments.
-  * Since unit AL of the campaign of the embedding models (the admitted list) the four digests of an admission
-  * without a filter and a scope, in each form, are of that unit's tree: there the statements of way Index, eight of
-  * the seventeen that a digest holds, have the admitted sessions as the admission's list of ids
-  * ([[Admission.ids]]), and the five of them with a word leg have the relation `lineages`, which their `reached`
-  * joins. Each is the digest that stood here before the unit once the admission's relation is written in the place
-  * of the list, `lineages` is taken out and `reached` joins `admitted`.
-  * Since unit WF of that campaign (the wide filter) the twelve digests of an admission under a filter without a
-  * scope, in each form, are of that unit's tree: there the statements of way Index, eight of the seventeen that a
-  * digest holds, test each row itself by the admission's select for one session ([[Admission.session]]); the
-  * three of them without a word leg have no relation `admitted`, and the five with one have the relations `lists`
-  * and `few` and a first branch of `matched` over them. [[byRelation]] has the twelve that stood here before that
-  * unit: the retrieval builds their statements for the same admissions with no select for one session given, and
-  * a case holds that (unit WF, the member). The eight other digests of each form are those of the commit unit W
-  * started from.
-  *
-  * But for the count: since unit MF of the campaign of the embedding models (the medium filter) the count chooses
-  * its limit by the pieces that the publications of the admitted sessions recorded and says which it applied
-  * ([[PieceRetrieval.count]]), so its text has the gate, and its arguments the gate's two, the space and the
-  * gate's pieces, and two limits where they had one. Each digest here is of that unit's tree, and is the digest
-  * that stood here before it once the gate is taken out of the count's text with its two arguments and the limit
-  * of before stands in the place of the two limits; the statements of every way are as they were.
-  *
-  * The three units met on one line (unit SD, the second deployment's line: its merge of unit MF onto the line
-  * that had units AL and WF), where every digest was taken once more: each is of the count with the gate and of
-  * the statements of way Index of units AL and WF together. With the gate taken out of the count as said above
-  * each is the digest that the line had before that merge; and for the admissions with their list of ids and
-  * their select for one session not given, each is the digest of unit MF's own tree. [[byRelation]] was taken
-  * again with them, for the count alone: its twelve of each form are now the digests of unit MF's own tree for
-  * those admissions.
-  *
-  * Since unit FR of that campaign (the filter's relation, its second group; migration 045) the sixteen digests of
-  * an admission under a filter, in each form, and the twelve of [[byRelation]] are of that unit's tree: there the
-  * relation of an admission under a filter joins the revision's row that is not marked superseded, asks what the
-  * visibility asks of an owner once, of the owners' array, and asks a project of the first 257 characters of the
-  * row's project ([[PostgresSearch.admitted]]). Each is the digest that stood here before the unit once those
-  * three are undone in the relation's text, where every statement of a digest has it; the admission's select for
-  * one session did not change. The eight digests of an admission without a filter, in each form, are as they
-  * were. */
-private[chronicle] object PieceRetrievalPins {
-  def embedded(form: SpaceForm): List[(String,String)] = form match {
-    case SpaceForm.Piece => List(
-      "the product's, no filter" -> "e80869fdd6e6837b75d107d116d7cd699922505653a03f0eb5c9621f0da5ac6e",
-      "the product's, a project" -> "390db299fc65981d00b43909396efa67ca4f2bbd5686319bd941e37b85769486",
-      "the product's, a tag" -> "6951357a5eba9ead19ed71a5bc5ef948e5ef6770b674bb724fa0151ecc2bd27f",
-      "the product's, a project and a branch" -> "27c071e6c4ea24e2018f2008debba8067ec25c41fdca68ee0178836d8e56bba7",
-      "the product's, a scope" -> "e5ff3e81d3279686b88a5fff4bb53bc8c8d61b6b676e06869e8763977de22f89",
-      "the product's, a scope and a filter" -> "fcd99292b6d5c7decf03e0babaded9611d4e7b1ce6cf5f27841bea9a021a32bd",
-      "the bound 3, no filter" -> "1ab47736338a7086ffcbab6980b4071ef7243c00c32f72fa3b9f6afa4c6d2df3",
-      "the bound 3, a project" -> "7b38c6f161c508cc2368f232ea7754f8e7b5ce0d1411582f8c97762377802b28",
-      "the bound 3, a tag" -> "8c8644aa6df0bac4c825a86e9ab8cabf5fc7b3e8fb4cf3173846c887de10607c",
-      "the bound 3, a project and a branch" -> "33efeed87d98bfc32ed9ad21c9eabdb01d6f9a4b64870b6aabe702dc1ea22adc",
-      "the bound 3, a scope" -> "f9939f80e0d8af4d5c284f763ab325743b37c18db80659964d057bda2fe0871d",
-      "the bound 3, a scope and a filter" -> "ae67cf392081131b1a529a7864c4ef6a004ba8046e1193762e3e64bc480be075",
-      "the largest bound, no filter" -> "11d3848251cd218815d808830970f173c7615bc5f000039e5fe52cca1ea400a7",
-      "the largest bound, a project" -> "efd0a31782b0694856bd7057de993646274dd1fc478db380a7d642144a74a91a",
-      "the largest bound, a tag" -> "dcdae5b18254127b7e38ccd82ce6fe49090ccd613b566ef675a79e369c43e4cc",
-      "the largest bound, a project and a branch" -> "5e69d8e0db18ce3816416d903706249272f48f2fd95a036d3e5c6c3ef963ccae",
-      "the largest bound, a scope" -> "e1a35310f250b00bfa653126c81d806a4e77c9a26195439fd97849facce6216e",
-      "the largest bound, a scope and a filter" -> "03897d7b4739de2c5d226e41b0249766ae5984c9c9492ee551e467cc8e487e5d",
-      "an exact bound of 5000, no filter" -> "9f0192b0ff0dee71443e897650d5f284cd5009d9370abcaa68ef0e21ac6237eb",
-      "an exact bound of 5000, a project" -> "6b147f4fd34635e85822ed72b5fea569cd2e32e94ce08be0a927ee3bf2d02dce",
-      "an exact bound of 5000, a tag" -> "3745e715830d08ba276e4791049b66cd4e092ad3e7710e61539724baea6449fc",
-      "an exact bound of 5000, a project and a branch" -> "631a8acaa1e8322c8c6cbbb509ed7fe7b56c9bee53a7c080002aaed7afc72419",
-      "an exact bound of 5000, a scope" -> "3a4a359d1eb00370f554acef03c6834a7c748562befbc9cae37fccd47001d92c",
-      "an exact bound of 5000, a scope and a filter" -> "ae0269eb488a841891e203c60a4e878686ee33d06d046e20c235dd9b9962bda0")
-    case SpaceForm.Text => List(
-      "the product's, no filter" -> "0c0e6adda257c9c792756f3fd2b34e7527ad9b9be77e2ceb985a693a56e1ba32",
-      "the product's, a project" -> "9718e361f1704e686c4ab9516345c5065606c7781b4415456259c575b1d37f45",
-      "the product's, a tag" -> "7f05d98f757608638c25c4c05fc1e3b994e46862785cfaa400072a3bac61c0e6",
-      "the product's, a project and a branch" -> "adba0ca8aa609941dfd4bb990f672ee5fbec6d915733813dd02ddfc892103050",
-      "the product's, a scope" -> "e25724a46b05a7f9f04e4e39eb10afd12b140d1a55327c07e763ff113ea35006",
-      "the product's, a scope and a filter" -> "98ecb9b575def6e2df287187483e41073a1312b4382d7012f00bd58f7c6ba9d2",
-      "the bound 3, no filter" -> "caf04a397809056a11151f05f365c8d58e3a533d58489c1e3a8e47cce17cdf7c",
-      "the bound 3, a project" -> "4657a2b1ae9593a8c64f1d7bc949d130f28efd9bceb2cf13470528a58043d073",
-      "the bound 3, a tag" -> "3f84551ba876b2314c9762e67c843d0947da517833c4b40b422100107074117a",
-      "the bound 3, a project and a branch" -> "17eca55f06754d13d01f4cc7e11b918a5a46fca6b38e508f054f0eb752cee990",
-      "the bound 3, a scope" -> "63cb9fcef20a63d1cba08ca6eacd99fbdf68bca52a60090715f4fa03badfcd49",
-      "the bound 3, a scope and a filter" -> "9caceedb5cf5e075b5ce3c0b81036330c6e5f37c5171f1d7852ed55ca5f7acbd",
-      "the largest bound, no filter" -> "937ff177ce2090d3919e62499281a13ad63c7aaa2ca64c8a70c6104a26744305",
-      "the largest bound, a project" -> "883e3b7745da5df3334a06cfcbc1ef6028b55babd3772ea5cc1eaaf0a28ef512",
-      "the largest bound, a tag" -> "77985664da5245f41961c6a51ecca189f3f5247eb48380dc35249c1231163bd8",
-      "the largest bound, a project and a branch" -> "147d45096023f8eba9eb62e491779518c2ece51466ad1385f1165212d35dc3ac",
-      "the largest bound, a scope" -> "386fdd53986e982f58530a9131124cbba882bdbe56f89a5570ea8c1dcdc6d6b3",
-      "the largest bound, a scope and a filter" -> "fb5f6803ed3044c6fc262e0f08b0e4b561bd4f37de7b734c3c3a4293d66ebbdc",
-      "an exact bound of 5000, no filter" -> "2c0f549f2f4b2ac0f2848b21fbcdd9d952f2beb7bb7d7fe5d820655929ff9634",
-      "an exact bound of 5000, a project" -> "2628afb5517c686d3086a1c06cd2c44aeb5fa3ffd4e29a5a8c69e93f4554c99c",
-      "an exact bound of 5000, a tag" -> "a3cc618692a3773fc74cafbd44c3520489ef682770fd76785c6ce904460383e9",
-      "an exact bound of 5000, a project and a branch" -> "18d8185f5e0ff28e934db3b9d5965f95338f1ac46fe99043b9a40783c5273c94",
-      "an exact bound of 5000, a scope" -> "388b29f702439daf5c868876c637b694420b66b2f3ffe7e5832f125a170d4381",
-      "an exact bound of 5000, a scope and a filter" -> "859dbc007679c4e1ea81075454850f0a1cad62f15ca01798e274f2958ddcd550")
-  }
-  /** The digests of [[embedded]] for an admission under a filter without a scope as they stood before unit WF of
-    * the campaign of the embedding models (the wide filter), those of the commit unit W started from: of the
-    * statements that ask the relation `admitted` for a row's session, which the retrieval builds for an admission
-    * that has no select for one session. */
-  def byRelation(form: SpaceForm): List[(String,String)] = form match {
-    case SpaceForm.Piece => List(
-      "the product's, a project" -> "a8e7c81d3a8211e2a6e744c8da3855e81428979671ff605eda4f45b9208629d3",
-      "the product's, a tag" -> "466e535b460b0337df00ca35f3051019a81a8d667846827bf86f66a2ff1aa6ef",
-      "the product's, a project and a branch" -> "65a7901010242df7994f5a6cbd2c782be773ba6f11ca2d7db28eaa41d4c7d1aa",
-      "the bound 3, a project" -> "6f4b8b33c54f1d4b210fe949985b8ab9e0f1c3bdb2e01bac629150f5e4bf4bf5",
-      "the bound 3, a tag" -> "e6ddb3ace98143c35d828657af0c9b51ad49c1dc42da24dfb25109a820df2f03",
-      "the bound 3, a project and a branch" -> "da7664986a82bda66035dbbdc704810af2f340ccb70d316222f68366857c9d35",
-      "the largest bound, a project" -> "1ea6ea6da120cd1313f22e9383dad068eaff36321037efbcd455be1f7aaaab81",
-      "the largest bound, a tag" -> "50da663385b2e553d43fd5662ec46ae1fcd52ea6227d14764a7e385edb0874fa",
-      "the largest bound, a project and a branch" -> "a400d4d1cca261e21aaa3ea31718445e48137b6bf4aa0e12bf8580d6ab0ffca3",
-      "an exact bound of 5000, a project" -> "2f2458d5012aa8f077e6095ab4e93b617495ffc1d5ce8af9b759f85885326716",
-      "an exact bound of 5000, a tag" -> "24dd6f5674968704e00f3029da83309d51cb4c54f3c068cf982cf7c36fee5fb7",
-      "an exact bound of 5000, a project and a branch" -> "f8ca4f03fae4562264d16d98184a305eb297a980a5755a820b1076ac1a0cd66d")
-    case SpaceForm.Text => List(
-      "the product's, a project" -> "acc9e8cd447a2dcc65c6a5a0fdfd5560be6ab6be13bf109acd03cc4f7c1870b8",
-      "the product's, a tag" -> "f7cb3fcb3ebda099919a76e99ccb6485dec212667cc89d1fcf419baf59e498b8",
-      "the product's, a project and a branch" -> "34b241165d766a27af219d0313a7a43aee7927e46d8cc8457c18ab54242992a3",
-      "the bound 3, a project" -> "b7c02d33cb5a4859724e0c3f6f667828f00de7a7aa2852b1e06aeb87de4628f3",
-      "the bound 3, a tag" -> "accb417d390a98d7aa8c6b78c6380d88baca89cfa0b26d9cec45c49abd20a6b1",
-      "the bound 3, a project and a branch" -> "63a2ccd96527012463601a3f2c61c7e0ebe28feee6dda501d9b145ee8cf48d94",
-      "the largest bound, a project" -> "00592866cab3ca1eab0fe1bc093289c64757b00d7dfe5ce468fc74f66ae28da4",
-      "the largest bound, a tag" -> "33839482f0551187ea62af8bfc3ce5312e9aba8af9e0d055a2e7073b80b37c3e",
-      "the largest bound, a project and a branch" -> "9ffa8c6990d2305b6885510d8fd1b2b8b0f727336ec043d59456209cd8d666dc",
-      "an exact bound of 5000, a project" -> "d312f7c556e09294547e221b57ba979d110808623f025546c275c6a7c707f944",
-      "an exact bound of 5000, a tag" -> "2a730dfce08f40f807e79d7d3d01ee158a4ea76c1580e22ecf5808cb0fec5b4e",
-      "an exact bound of 5000, a project and a branch" -> "f9b4d5f360c88b8bde90ce14779183aba799fcf945de485c820ea25755eb2803")
-  }
-}

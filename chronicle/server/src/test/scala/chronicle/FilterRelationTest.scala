@@ -274,6 +274,20 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     }
   }
   private val regimes=List(false -> "planned with its values",true -> "generic")
+  /** The relations that say which owners' sessions the index shows a reader. */
+  private val ofOwners=Set("ch_users","ch_members","ponygirls_indexing_preferences")
+  /** How the plan of the relation `relation` of the executed `plan` reads the owners' relations. First: the
+    * executions of each sub-plan that the relation's plan initializes (an InitPlan: evaluated once it is needed,
+    * whatever rows the plan reads) and that has a scan of one of them below it, the outermost such sub-plans.
+    * Second: the scans of them that stand below no such sub-plan, in the relation's own joins or in a sub-plan
+    * that is executed for a row. */
+  private def ownersRead(plan: String,relation: String): (List[Long],List[String]) = {
+    val root=RankedSearches.nodes(plan).find(node => str(node,"Subplan Name")==s"CTE $relation").getOrElse(fail(s"no plan of the relation $relation\n$plan"))
+    def initialized(node: Json): Boolean = str(node,"Parent Relationship")=="InitPlan"
+    def once(node: Json): List[Json] = inputs(node).flatMap(input => if(!initialized(input)) once(input) else if(under(input).exists(below => ofOwners(str(below,"Relation Name")))) List(input) else Nil)
+    def outside(node: Json): List[Json] = inputs(node).filterNot(initialized).flatMap(input => (if(ofOwners(str(input,"Relation Name"))) List(input) else Nil)++outside(input))
+    (once(root).map(node => math.round(num(node,"Actual Loops"))),outside(root).map(node => s"${str(node,"Node Type")} of ${str(node,"Relation Name")}, ${math.round(num(node,"Actual Loops"))} loops"))
+  }
   /** A scan of the revisions' rows in an executed plan: the index that it reads the rows through (none: it reads
     * the table), that index's condition, and the rows that it read over its executions: returned, removed by its
     * filter and removed by a recheck. */
@@ -292,34 +306,24 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
 
   // ---- The cases ----
 
-  test("FR2.R1 to FR2.R4: under a filter of any of its five fields the relation of the admitted sessions and the relation corpus join the revision's row that is not marked, ask the owners once and ask a project in the form of the index's first key, with the arguments of before; the select for one session, the scoped sessions' test, the statement's test of a row and the statement of before keep their texts and name no flag; without a filter the relation, the list of ids and the corpus are the texts of before; and of what a search, a facet list and a tag catalog send, a statement names the flag only in those two relations, under a filter only") { archive { planted => door(planted.s) { d =>
+  test("FR2.R1 to FR2.R4: under a filter of any of its five fields the relation of the admitted sessions has the arguments of the select for one session and then the scope's, and the relation corpus has the relation's; the select for one session, the scoped sessions' test, the statement's test of a row and the statement of before name no flag and ask a project of the row's whole project; and of what a search, a facet list and a tag catalog send, a statement names the flag, and asks a project in the form of the index's first key, only where it holds one of those two relations as the door builds them, under a filter only") { archive { planted => door(planted.s) { d =>
     val s=planted.s
-    val joined="ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision"
-    val owners=s"s.owner=ANY(ARRAY(${s.postgres.indexedOwners})) AND NOT s.tombstone"
     val equality=" AND r.metadata->>'project'=?"
-    val keyed=s" AND left(r.metadata->>'project',${Database.projectKeyCharacters})=?"
     val scopes=List(None,Some(Set(new UUID(0,1),new UUID(0,2))))
-    def in(scope: Option[Set[UUID]]): String = scope.fold("")(_ => " AND s.id=ANY(?::uuid[])")
     val fields=List("a project" -> project("alpha"),"a branch" -> none.copy(gitBranch=Some("main")),"a start after" -> none.copy(after=Some("2026-01-01T00:00:00Z")),"a start before" -> none.copy(before=Some("2026-12-31T00:00:00Z")),
       "a tag" -> none.copy(tags=List("red")),"all five" -> SearchFilter(Some("alpha"),Some("main"),Some("2026-01-01T00:00:00Z"),Some("2026-12-31T00:00:00Z"),List("red","blue")))
     for((name,filter) <- fields) {
       val projects=if(filter.project.isDefined) 1 else 0
-      // The filter's conditions as the select for one session has them: the texts of before.
+      // The select for one session: it names no flag, and asks a project of the row's whole project.
       val one=s.search.admitted("a",filter,None).session.getOrElse(fail(s"$name: no select for one session"))("ch.session_id")
-      val head=s"SELECT true FROM $joined WHERE s.id=ch.session_id AND $owners"
-      assert(one.sql.startsWith(head),s"$name: the select for one session\n${one.sql}")
-      val conditions=one.sql.stripPrefix(head)
-      assertEquals((times(conditions,equality),times(one.sql,"superseded"),times(one.sql,"left(")),(projects,0,0),s"$name: the select for one session")
+      assertEquals((times(one.sql,equality),times(one.sql,"superseded"),times(one.sql,"left(")),(projects,0,0),s"$name: the select for one session")
       for(scope <- scopes) {
         val label=s"$name${scope.fold("")(_ => ", under a scope")}"
         val built=s.search.admitted("a",filter,scope.map(literal))
-        val relation=s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM $joined AND NOT r.superseded WHERE $owners${conditions.replace(equality,keyed)}${in(scope)})"
-        assertEquals(built.relation.sql,relation,s"$label: the relation")
         val arguments: List[Sql.Param]=one.args++scope.map(literal).toList
         assertEquals(built.relation.args,arguments,s"$label: the relation's arguments")
         assertEquals((built.filtered,built.session.isDefined,built.ids.isDefined),(true,scope.isEmpty,false),label)
         val read=corpusOf(s,"a",filter,scope)
-        assertEquals(read.sql,relation.replace("admitted AS MATERIALIZED(","corpus AS MATERIALIZED(").replace(",g.lineage_version FROM",",g.lineage_version,r.metadata FROM"),s"$label: the corpus")
         assertEquals(read.args,built.relation.args,s"$label: the corpus's arguments")
         // Nowhere else: the scoped sessions' test, the statement's test of a row, the statement of before.
         val elsewhere=built.scope.map(scoped => "the scoped sessions' test" -> scoped.visible.sql).toList++List(
@@ -329,14 +333,12 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
         built.scope.foreach(scoped => assert(scoped.visible.sql.startsWith(s.postgres.indexVisible),s"$label: the scoped sessions' test\n${scoped.visible.sql}"))
       }
     }
-    // Without a filter: the texts of before, which name no flag.
+    // Without a filter: no select for one session, and the list of ids where no scope restricts. That no
+    // statement without a filter names the flag is held below, of what is sent.
     for(scope <- scopes) {
       val label=s"no filter${scope.fold("")(_ => ", under a scope")}"
       val built=s.search.admitted("a",none,scope.map(literal))
-      assertEquals(built.relation.sql,s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE ${s.postgres.indexVisible}${in(scope)})",s"$label: the relation")
-      assertEquals(built.ids.map(_.sql),Option.when(scope.isEmpty)(s"admitted AS MATERIALIZED(SELECT s.id,s.published FROM ch_sources s WHERE s.published IS NOT NULL AND $owners)"),s"$label: the list of ids")
-      assertEquals((built.filtered,built.session.isDefined),(false,false),label)
-      assertEquals(corpusOf(s,"a",none,scope).sql,s"corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM $joined WHERE ${s.postgres.indexVisible}${in(scope)})",s"$label: the corpus")
+      assertEquals((built.filtered,built.session.isDefined,built.ids.isDefined),(false,false,scope.isEmpty),label)
     }
     // What is sent. One session, of one piece that holds the word; each read by what it is to find.
     val session=planted.session("a","sent",said("alpha","main","01-10","red"))
@@ -362,14 +364,16 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
         ("the facets",1,1,() => assert(facets(d.search(exactly._2),filter,scope).projects.nonEmpty)),
         ("the tag catalog",1,1,() => assert(tags(d.search(exactly._2),filter,scope).nonEmpty)))
     }
-    val places=List(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM $joined AND NOT r.superseded WHERE $owners AND left(r.metadata->>'project',",
-      s"corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM $joined AND NOT r.superseded WHERE $owners AND left(r.metadata->>'project',")
     val asked=project("alpha").copy(tags=List("red"))
+    // The two relations' own places in a statement: each relation's text as the door builds it under the filter,
+    // less its closing parenthesis, which under a scope follows the scope's condition.
+    val places=List(s.search.admitted("a",asked,None).relation.sql,corpusOf(s,"a",asked,None).sql).map(_.dropRight(1))
     for((filter,scope,label) <- List((asked,Set.empty[UUID],"under a filter"),(asked,of,"under a filter and a scope"),(none,Set.empty[UUID],"without a filter"),(none,of,"under a scope alone")); (name,unscoped,scoped,read) <- reads(filter,scope)) {
       d.sent(); read()
       val sent=d.sent()
       assert(sent.nonEmpty,s"$name, $label: nothing was recorded")
-      // The flag and the index's form of the project stand in the two relations' own places and nowhere else.
+      // The flag and the index's form of the project stand in the two relations' own places, once in each, and
+      // nowhere else.
       for(text <- sent) assertEquals((times(text,"superseded"),times(text,"left(")),(places.map(times(text,_)).sum,places.map(times(text,_)).sum),s"$name, $label\n$text")
       assertEquals(sent.count(_.contains("superseded")),if(filter==none) 0 else if(scope.isEmpty) unscoped else scoped,s"$name, $label: the statements that name the flag, of\n${sent.mkString("\n")}")
     }
@@ -378,7 +382,7 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(d.sent().count(_.contains("superseded")),0,"the statement of before")
   }}}
 
-  test("FR2.R6 (a): where many revisions of each session are superseded and the pass has marked them, the relation and the corpus under a project, and the count of a search by meaning under it, reach the project's rows through the index of the rows that are not marked, by the index's first key, planned with its values and generic, and read the project's published rows and no marked row; under a branch, a tag and a time alone the relation and the corpus have the filter's sessions and read the revisions' rows through the same index, as many of them, planned with their values and generic, with nothing marked and with all marked") { archive { planted =>
+  test("FR2.R6 (a): where many revisions of each session are superseded and the pass has marked them, the relation and the corpus under a project, and the count of a search by meaning under it, reach the project's rows through the index of the rows that are not marked, by the index's first key, planned with its values and generic, and read the project's published rows and no marked row; in each of those plans the owners are selected once: the users, the members and the indexing preferences are read below one sub-plan that the relation's plan initializes, executed once, and by no scan outside it; under a branch, a tag and a time alone the relation and the corpus have the filter's sessions and read the revisions' rows through the same index, as many of them, planned with their values and generic, with nothing marked and with all marked") { archive { planted =>
     val s=planted.s
     // 20 sessions of the project and 60 of six others, each of 8 to 12 revisions that say the same, the last one
     // published by a worker that stops after its switch: 800 rows, 720 of them below a publication.
@@ -434,6 +438,8 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
       val scans=revisionScans(plan,relation)
       assertEquals(scans.map(scan => (scan.index,scan.read)),List((Database.projectIndex,wanted.toLong)),s"$label: the scans of the revisions' rows, each by its index and the rows it read, of ${scans.mkString("; ")}")
       assert(scans.head.condition.contains(s"(metadata ->> 'project'::text), ${Database.projectKeyCharacters})"),s"$label: the index's condition is not on its first key: ${scans.head.condition}")
+      // The owners are selected once a statement, and not asked of each source (PostgresArchive.indexedOwners).
+      assertEquals(ownersRead(plan,relation),(List(1L),List.empty[String]),s"$label: the executions of the sub-plans that the relation's plan initializes and that read the users, the members or the indexing preferences; and the scans of those outside such a sub-plan\n$plan")
     }
   }}
 

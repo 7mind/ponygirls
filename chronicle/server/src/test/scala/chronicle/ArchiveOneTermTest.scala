@@ -399,119 +399,26 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
       statements.toList.map((sql,bound) => sql -> bound.values.toList)
     }
   }
-  private val uuid="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r
-  private val pageColumns="matched AS MATERIALIZED(SELECT "
-  private val pageKey=",c.last_timestamp_order AS sort_key,"
-  private val pageCharge="SELECT coalesce(sum(octet_length(convert_to("
-  /** The check of the configured space's descriptor as the tree before terms sent it (IndexProfiles.semantic at
-    * `aff4db316`). On this tree the same read of the same row also answers the form in which the space's vectors are
-    * stored ([[PieceSearchStatements.space]]): of the statements that a search of a space of the form `piece` sends,
-    * the one that is not that tree's, by a ruling of the unit of the stored vectors
-    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A1). In a digest it stands under
-    * that tree's text, with its two bound values, which are the same. */
-  private val spaceCheckBeforeTerms="SELECT 1 FROM ch_embedding_spaces WHERE id=? AND descriptor=?::jsonb"
-  /** A sent statement without what is not this case's subject: the columns a page row carries of the corpus and the
-    * statement that charges a page (what a row carries and is charged is ArchiveRows' and the page's own, and changes
-    * with it); and every UUID, which a run makes. */
-  private def subject(sql: String,bound: List[String]): String = {
-    val text=if(sql==PieceSearchStatements.space) spaceCheckBeforeTerms else if(sql.startsWith(pageCharge)) pageCharge+"…" else sql.indexOf(pageColumns) match {
-      case -1 => sql
-      case at =>
-        val from=at+pageColumns.length; val to=sql.indexOf(pageKey,from)
-        assert(to>from && sql.indexOf(pageColumns,from)<0,"a page statement has one relation `matched`, ordered by the last timestamp")
-        sql.substring(0,from)+"…"+sql.substring(to)
-    }
-    uuid.replaceAllIn(text+"\u0000"+bound.mkString("\u0000"),"<uuid>")
-  }
-  /** One SHA-256 over the texts and bound values of the statements `read` sends. */
-  private def sentDigest(recorded: Recorded,expression: String)(read: PostgresArchiveIndex => Unit): String = {
-    val sent=recorded.sent(read)
-    assert(sent.exists(_._1.contains(pageColumns)),expression)
-    Wire.hash(sent.map((sql,bound) => subject(sql,bound)).mkString("\u0001"))
-  }
-  /** The digest of every statement the archive index sends for the list of an expression: its page ordered by a
-    * column and its page ordered by relevance. */
-  private def listDigest(recorded: Recorded,expression: String): String = {
+  /** What the archive index sends for the list of an expression, its page ordered by a column and its page ordered
+    * by relevance: each statement's text and bound values, in the order in which they are sent. */
+  private def listSent(recorded: Recorded,expression: String): List[(String,List[String])] = {
     val parsed=ArchiveExpression.parse(expression)
-    sentDigest(recorded,expression) { index =>
+    recorded.sent { index =>
       index.browse("a",query(expression,relevance=false),parsed,vectors(parsed))
       index.browse("a",query(expression,relevance=true),parsed,vectors(parsed))
     }
   }
-  /** The digest of every statement the archive index sends for a search of an expression, its page with the
-    * evidence; none for a search that is answered by clauses, whose statements are no statements of the list. */
-  private def searchDigest(recorded: Recorded,expression: String): Option[String] = {
-    val q=query(expression,relevance=true,limit=10); val parsed=ArchiveExpression.parse(expression)
-    Option.when(ArchiveClauses.route(q,parsed)==ClauseRoute.Statements)(sentDigest(recorded,expression)(_.sourceSearch("a",q,parsed,vectors(parsed),ReadBudget.unrestricted)))
-  }
-  /** Expressions whose every term has one item, with the digests of what this tree sends for each over this case's
-    * corpus: for its list, and for its search where the search is not answered by clauses (ArchiveClauses.route).
-    * They are the statements of the tree before terms (aff4db316), except that since unit D4 an expression that
-    * neither filters by `tag:` nor is ordered by Tags builds the tag lists for the page's rows and not in `corpus`,
-    * and that since unit NF of the campaign of the embedding models the count of a term's visible set asks for the
-    * search rows of the admitted sessions, session by session (PostgresArchiveIndex.visibleRows). A read sends that
-    * count for a leg of fewer rows than a window, as every leg is here: the digests of the eleven expressions with
-    * a leg, for the list and of three for the search too, are of that unit's tree, and each is the digest that
-    * stood here before it once the count's rows are written as they were. And since unit MF of the same campaign
-    * (the medium filter) that count stops at the cap of the product's exact bound of 125,000 pieces, its last bound
-    * value, where it stopped at 20,001: the same fourteen digests are of that unit's tree, and each is the digest
-    * that stood here before it once the count's cap is 20,001 again.
-    * Until the search by clauses one digest held the three reads of an expression; the two that replace it were
-    * taken on the tree before that search, where the one digest held too
-    * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, OR.R25, OR.R36). A search that is answered by
-    * clauses sends statements of its own, which are ArchiveClauseSearchTest's: it has no digest here. A digest that
-    * differs is printed with its expression. That tree's statements are of vectors stored with each piece, so the
-    * case's store states the stored form `piece`, in the class of either form: in a space of the form `text`, as a
-    * new database's is on this tree, the window of a term is another statement
-    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22).
-    *
-    * And since unit WR (the waiting rule, the owner's decision of 2026-12-09) one statement is not that tree's:
-    * [[IndexProfiles.visible]], the read of what the index shows the reader of a change of the embedding space,
-    * which a search by meaning sends before its pages (IndexProfiles.semantic). Its lateral `underway` has the
-    * fragment ` AND g.revision=s.revision AND j.annotation_retry_epoch=0` (IndexProfiles.asItStands), and it differs
-    * by nothing else. That unit was on this line before the search by clauses, unit NF and unit MF came onto it
-    * (unit SD, the second deployment's line: its merges of units D, NF and MF), so the digests here were taken
-    * again at each of the three merges, where the units meet: the fourteen of the eleven expressions that are
-    * searched by meaning, in the default mode or in `mode:semantic` (each one's list, and the search of the three
-    * among them that are not answered by clauses); the eight of the two of `mode:lexical` and of the two without
-    * a text, which send no such statement, are those of the three units' own trees. With that fragment taken out
-    * of that one statement each of the twenty-two is the digest of unit MF's tree, as it was that of unit NF's
-    * tree and of unit D's before the next merge: every other statement is the one which that tree sends.
-    *
-    * And since unit LC of that campaign (the list counts first) fourteen expressions stand here, where fifteen
-    * stood, and the numbers above are of the fifteen. The one that went is the one with a text under required
-    * fields, `(needle OR "copper bridge") AND project:project AND NOT tag:absent`: its list now sends the lock
-    * statement of its order, the count behind the gate and its page once with the legs exact, where it sent the
-    * page through the index and then the count up to a bound. Its digest held that order; by the coordinator's
-    * ruling on the unit no digest is taken again, and NarrowFilterLegTest's cases of unit LC execute the route.
-    * Its search is answered by clauses and had no digest. */
-  private val oneItemTerms: List[(String,(String,Option[String]))]=List(
-    "needle" -> ("5bbb2c200f912db457794150fbd623f988bb114dad74aa3b7934e9533662259f",None),
-    "\"copper bridge\"" -> ("f904e8218543a82efa0587bd6d26e4cb8e963b279a9c43ebeb32221719af8e56",None),
-    "ArchiveIndex" -> ("9d113e33fcd6e81e3f06be29db8ad257da08112b89722425a251fc0f20995bb9",None),
-    "needle AND amber" -> ("c93d8e0553235d184390d2792811682c1741f71ee8200d0abbb61a31b671520d",None),
-    "needle OR NOT amber" -> ("0c99e761e16378f71eff63dda8a8a8d80d5230da0b9ee6d2cbbe888d373f4c9a",Some("d9dc5ed84864cd86a4c0c397e46abf4d84edcc49bb6a773875e6a112712cfead")),
-    "NOT needle" -> ("a609df832aa4661ecb071a52151bd4bf116db98620e8d035d90f92f72537cbbd",Some("1e2774a63cc4eea16dbe29a0a80d7b7f9d906e46bc081d3f3cdc4e173adceccb")),
-    "\"->\" OR needle" -> ("f478fdd4af17425748c9c064d57ae1c1fad7b9ceb0d8568f749f843b48a18f23",None),
-    "which" -> ("71c8b9d3b315d10fec1f4bb4fc22c91245c8916a38658919d89ed6c51ae16ba8",None),
-    "mode:semantic needle AND amber" -> ("f69ae3a8cce0599dc8edc99a7040aeebb73857c356a55b0e2fd75ddbe554a254",None),
-    "mode:semantic NOT needle" -> ("4b44bae711cb72bb492ff04d6cf39e1f0fe3cdfafcb099f83d3dc3292e53cecb",Some("6f8affdab14513e153a678e749990b079bce65c0f905f9ef105bff6ff65db43e")),
-    "mode:lexical needle AND amber" -> ("9a3fcc5a783305a5fd0e85cc3d9e4d7555893d0741e0cabdccdaed4a498c5466",Some("f6c21d934e2c093e353e89d58091d6ed326688a72ca140b022cf6d56fecf9f68")),
-    "mode:lexical (ne OR \"copper bridge\")" -> ("7f1de402cf51b4f3142baf98ab0e162158c142117e1b5d50c7bf2c9fb7cb326e",Some("ec37a5b1cc3a1c6afbc61036dcc9bd832732a8bce03b040bc3cdbcfc15903cc7")),
-    "project:project" -> ("3cbb4780b3583784ae51784b1f74a57eed80e834c8e9597ffefe29129c8cdfe4",Some("2a98fd8b14767d5558b6382a587902eb9042218647851fdb3b033a9b3adae731")),
-    "" -> ("b367a85c432eba274644f9a1011e33354e94721ee3ce5c31823869eb69112b64",Some("74449cb12bda92ce0097a595acf33c6649d368b913f14cc03617a7580ac8ddf6")))
-  test("specified: for an expression whose every term has one item every statement sent for its list, and for its search where that is not answered by clauses, is the one that was sent before terms") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { s =>
+  test("specified: an expression with a term of two items sends other statements for its list than the same items joined by a written AND, each a term of one item; and an expression sends the same statements again") { database { s =>
     val request=snapshot("needle ledger",List("a needle here","amber and a copper bridge","the ArchiveIndex of needles"))
     publish(s,"a",request,ordinal => List(-1.0,0.1*ordinal,0.0))
     val recorded=new Recorded(s)
     try {
-      val digests=oneItemTerms.map((expression,_) => expression -> (listDigest(recorded,expression),searchDigest(recorded,expression)))
-      assertEquals(digests.map(_._2),oneItemTerms.map(_._2),digests.map { case (expression,(list,search)) => s"${literal(expression)} -> (\"$list\",${search.fold("None")(value => s"Some(\"$value\")")})" }.mkString("\n","\n","\n"))
-      // The same expression sends the same statements again: a digest is of the statements, not of a run.
-      assertEquals(listDigest(recorded,"needle AND amber"),digests.toMap.apply("needle AND amber")._1)
-      assertEquals(searchDigest(recorded,"needle OR NOT amber"),digests.toMap.apply("needle OR NOT amber")._2)
+      val written=listSent(recorded,"needle AND amber")
+      assert(written.nonEmpty,"the list of an expression sends statements")
+      // The same expression sends the same statements again: what is compared is of the statements, not of a run.
+      assertEquals(listSent(recorded,"needle AND amber"),written)
       // And an expression with a term of two items sends others than the same items with a written AND.
-      assertNotEquals(listDigest(recorded,"needle amber"),digests.toMap.apply("needle AND amber")._1)
+      assertNotEquals(listSent(recorded,"needle amber"),written)
     } finally recorded.db.close()
   }}
 

@@ -39,7 +39,8 @@ object TestPublications {
     // go with them, as a retirement takes both (SV.R16).
     form match { case text: StoredVector.Text => Sql.exec(c,s"DELETE FROM ${text.pieces} r USING ch_search_chunks s WHERE s.id=r.chunk AND s.session_id=? AND s.generation<>?",claim.sessionId,generation); case StoredVector.Piece => () }
     Sql.exec(c,"DELETE FROM ch_search_chunks WHERE session_id=?",claim.sessionId)
-    Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=?",generation)
+    // A search row has its chunk's ordinal, as the production writer copies it (PassageStorage.writeSearchRows).
+    Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=?",generation)
     Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",generation,claim.sessionId)
     Check(Sql.exec(c,"UPDATE ch_jobs SET state='Complete',error=NULL,failure_stage=NULL,lease_until=NULL WHERE id=? AND state='Running' AND run_id=?",claim.jobId,claim.runId)==1,"test","stored publication fixture job missing")
   }

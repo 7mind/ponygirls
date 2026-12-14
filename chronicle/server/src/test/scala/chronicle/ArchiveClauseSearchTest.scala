@@ -254,20 +254,26 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     val within=door(s,bounded(4))(d => searched(d.index,card("copper")))
     assertEquals((ids(within).toSet,within.page.total),(Set(w.embedded,w.both,w.waiting,w.last),4L),"at the bound every one is found")
   }}
-  test("F8 (OR.R52; the owner's answer Q142), who may be found where a clause's statement reads the relation of the admitted sessions: a session that waits after a change of the embedding space, of an owner whom the reader may not read, is no row and is not counted, although its piece holds the word and its head has the field's project: the request, under a project, where the clause is counted and then ranked exactly through its sessions, is answered with the reader's own two sessions, the one that is embedded again and the one that waits and is found by its words; the owner of the hidden session finds it under the project, and neither of the reader's; in the default mode") { PostgresAdapter.database(Fixtures.config(),form) { first =>
-    // Published under the first space, each of one piece that holds the word, in one project: two sessions of the
-    // reader's own, and one of an owner whom the reader may not read.
+  /** F8's state. Published under the first space, each of one piece that holds the word, in one project: two
+    * sessions of the reader's own, `own` and `mine`, and one of an owner whom the reader may not read, `hidden`.
+    * The start under another embedding space queues every session again: `own` is embedded again, and the other
+    * two sessions fail and wait. `store` is the store under that space. */
+  private final case class HiddenWaiting(store: PostgresStore,own: UUID,mine: UUID,hidden: UUID)
+  private def hiddenWaiting(first: PostgresStore): HiddenWaiting = {
     val own=publish(first,"a",head("kettle notes",List("a copper kettle"),project="rare"),_ => east)
     val mine=publish(first,"a",head("lamp notes",List("a copper lamp"),project="rare"),_ => east)
     val hidden=publish(first,"c",head("coin notes",List("a copper coin"),project="rare"),_ => east)
-    // The start under another embedding space queues every session again: one of the reader's is embedded again,
-    // and the other two sessions fail and wait.
     val s=first.under(EmbeddingSpaceCases.space(first.config,"space-2"))
     for(owner <- List("a","c")) Iterator.continually(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner(owner),300)).takeWhile(_.nonEmpty).flatten.foreach { taken =>
       if(taken.sessionId==own) assert(s.postgres.publish(taken,Fragments.split(taken.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=own,summary=passage),at(0.3)))))
       else s.postgres.fail(taken,"annotation-decision-unmatched",IndexingStage.Annotation)
     }
     assertEquals((s.search.embeddingProgress("a"),s.search.embeddingProgress("c")),(EmbeddingProgress(1,0,1),EmbeddingProgress(0,0,1)))
+    HiddenWaiting(s,own,mine,hidden)
+  }
+  test("F8 (OR.R52; the owner's answer Q142), who may be found where a clause's statement reads the relation of the admitted sessions: a session that waits after a change of the embedding space, of an owner whom the reader may not read, is no row and is not counted, although its piece holds the word and its head has the field's project: the request, under a project, where the clause is counted and then ranked exactly through its sessions, is answered with the reader's own two sessions, the one that is embedded again and the one that waits and is found by its words; the owner of the hidden session finds it under the project, and neither of the reader's; in the default mode") { PostgresAdapter.database(Fixtures.config(),form) { first =>
+    val state=hiddenWaiting(first); val s=state.store
+    val (own,mine,hidden)=(state.own,state.mine,state.hidden)
     // Under the project the clause is counted and ranked exactly, under the product's budget: it does not walk.
     // A clause without a field walks first and is ranked exactly only where its walk came back short, and what a
     // walk reaches is the vector index's to say: that route is not asked here.
@@ -278,6 +284,36 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     assertEquals(clauseStatements(sentFielded),List("count","sessions"),"`project:rare copper`: the count and the exact ranking")
     // The owner of the session that reader a may not read finds it, by its words: it is hidden from a, not lost.
     assertEquals(answer(search(s,card("project:rare copper"),reader="c")),Right((List(hidden),1L,false)),"the owner of the hidden session, under the project")
+  }}
+  test("F8, the clause without a field (OR.R52; the owner's answer Q142), who may be found where a clause without a field is ranked exactly, as it is after a walk that came back short: on F8's state the clause's admission and its text, built as the door builds them, are executed directly: the count of its admitted pieces has the one piece of the reader's that is embedded under the space, and the statement that ranks its pieces exactly through its sessions has as its candidates a piece of each of the reader's own two sessions, the embedded one with its distance and the waiting one by its words alone; nothing is of the session that waits and that the reader may not read, whose list holds the word as theirs do; no vector index is read") { PostgresAdapter.database(Fixtures.config(),form) { first =>
+    val state=hiddenWaiting(first); val s=state.store
+    // The clause without a field as the door gives it to the retrieval of pieces: its admission, and its text in
+    // the default mode, the clause's word query under the web's reach of the word leg (PostgresArchiveIndex,
+    // searchByClauses).
+    val typed="copper"
+    val clause=ArchiveClauses.route(card(typed),ArchiveExpression.parse(typed)) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"`$typed`: not one clause: $other") }
+    val built=s.archiveIndex.admitted("a",clause.filter)
+    assertEquals((built.filtered,built.scope.isDefined,built.session.isDefined),(false,false,false),s"`$typed`: a clause without a field has no filter, no scope and no select for one session")
+    val asked=OperandWords.query(TextTerm(clause.items)).getOrElse(fail(s"`$typed`: a clause without a word"))
+    val text=PieceText(SearchMode.Hybrid,east,Some(WordQuery(asked.text,asked.args)),WordReach.Every,Nil)
+    val module=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production)
+    val vectors=PostgresAdapter.stored(s.db,s.config)
+    // The fixture: the list of each session's piece holds the clause's word, the hidden session's as the reader's.
+    def holding(session: UUID): Int = s.db.transaction(c => Sql.one(c,s"SELECT count(*) FROM ch_search_words w WHERE w.session_id=? AND w.words @@ ${asked.text}",(List[Sql.Param](session)++asked.args)*)(_.getInt(1)).get)
+    assertEquals((holding(state.own),holding(state.mine),holding(state.hidden)),(1,1,1),"the lists that hold the word, of each session")
+    // The count of the clause's admitted pieces: the one piece that is embedded under the space, of sessions whose
+    // recorded pieces are within the gate.
+    val count=module.count(built,vectors)
+    assertEquals(s.db.transaction(c => Sql.one(c,count.sql,count.args*)(r => (r.getLong(1),r.getBoolean(2)))),Some((1L,true)),s"`$typed`: the count of the admitted pieces, and whether the recorded pieces are within the gate")
+    // The exact ranking through the clause's sessions: its candidates, the best first, each with whether it has no
+    // distance.
+    val ranked=module.candidates(built,text,vectors,VectorWay.Sessions)
+    val candidates=IndexedRead.transaction(s.db) { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      Sql.rows(c,ranked.sql+" SELECT session_id,distance IS NULL FROM scored ORDER BY score DESC",ranked.args*)(r => (r.getObject(1,classOf[UUID]),r.getBoolean(2)))
+    }
+    assertEquals(candidates,List((state.own,false),(state.mine,true)),
+      s"`$typed`: the candidates of the exact ranking are a piece of each of the reader's own two sessions, the embedded one first and with its distance, the waiting one without; none is of the session that the reader may not read, ${state.hidden}")
   }}
 
   // ---- What a request sends beside its clauses' statements ----

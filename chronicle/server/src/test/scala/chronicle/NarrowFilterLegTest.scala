@@ -306,11 +306,13 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * of the lists' working memory, 16 MB, where the expression's mode reads lists (`lists`: every mode but
     * `mode:semantic`), as the product raises it before it plans; with the scan's settings; planned with its values,
     * or (`generic`) prepared and executed under `plan_cache_mode = force_generic_plan`, the plan that serves every
-    * execution of a cached statement (PieceRetrievalTest's `plan`). */
-  private def plan(s: PostgresStore,statement: SentStatements.Sent,lists: Boolean,generic: Boolean,memory: String): String = IndexedRead.transaction(s.db) { c =>
+    * execution of a cached statement (PieceRetrievalTest's `plan`). `settings`: statements of the case's own that
+    * the transaction executes before the statement is planned. */
+  private def plan(s: PostgresStore,statement: SentStatements.Sent,lists: Boolean,generic: Boolean,memory: String,settings: List[String]=Nil): String = IndexedRead.transaction(s.db) { c =>
     Sql.exec(c,s"SET LOCAL work_mem='$memory'")
     if(lists) ArchiveSearchPolicy.configureLexical(c)
     SemanticLeg.configure(c,SemanticLegBudget.production)
+    settings.foreach(Sql.exec(c,_))
     val args=bound(statement)
     if(!generic) Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+statement.sql,args*)(_.getString(1)).get else {
       val parts=statement.sql.split("\\?",-1)
@@ -331,6 +333,35 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   /** What decides whether a session is admitted: no part of a statement that runs once a search row may read
     * these (NF.R4). */
   private val ofSession=Set("ch_sources","ch_revision_info","ch_generations","ch_lineage_tags","ch_generation_tags","ch_users","ch_members","ponygirls_indexing_preferences","ch_owner_targets","ch_jobs")
+  /** The conditions by which a lookup names the row of the outer side that it is asked for, as a plan writes them:
+    * a column of the table, with its alias or without, equal to a column of another row. Of a reference the
+    * chunk's id; of a vector the owner and the text's key, both members of the vectors' key. An equality is the
+    * same condition whichever of its sides is written first, and a plan writes the two sides as the statement
+    * has them where it filters a scan of the table, and the index's column first where it reads an index: each
+    * condition is read in either order of its sides ([[equated]]), the same two columns and nothing else. */
+  private val byChunk=equated("chunk","id")
+  private val byOwner=equated("owner","owner")
+  private val byTextKey=equated("text_key","text_key")
+  /** The equality of the table's column `own`, with its alias or without, and the column `outer` of another row,
+    * as a plan writes it, in either order of the two sides. */
+  private def equated(own: String,outer: String): scala.util.matching.Regex = raw"""\(((\w+\.)?$own = \w+\.$outer|\w+\.$outer = (\w+\.)?$own)\)""".r
+  /** A scan of `table` in the plan of a leg, read as the lookup of a row: `scan`, its kind; `conditions`, what it
+    * applies, wherever the plan states it (an index's condition, a recheck's, a filter; of a bitmap's heap scan
+    * also the conditions of the index scans below it); `top`, the kind of the lookup's topmost node, and `asked`,
+    * that node's loops: how often the outer side asked for a row. The topmost node is the scan itself, or, where
+    * the plan keeps a lookup's answers by its key, the Memoize node between the scan and the join that asks. How
+    * often a scan below such a node runs is PostgreSQL's own matter, and nothing is read of it. */
+  private final case class Lookup(scan: String,top: String,conditions: String,asked: Long) {
+    def described: String = s"$scan${if(top==scan) "" else s" below $top"}, conditions [$conditions], asked for $asked times"
+  }
+  private def lookups(nodes: List[Json],table: String): List[Lookup] = nodes.filter(node => str(node,"Relation Name")==table).map { scan =>
+    val conditions=(List("Index Cond","Recheck Cond","Filter").map(str(scan,_))++inputs(scan).map(str(_,"Index Cond"))).filter(_.nonEmpty).mkString(" ")
+    def above(node: Json): Option[Json] = nodes.find(parent => inputs(parent).contains(node))
+    // From the scan up to the join that asks for it, the nodes with one input: a Memoize node among them is the
+    // lookup's topmost node.
+    val top=Iterator.iterate(above(scan))(_.flatMap(above)).takeWhile(_.isDefined).flatten.takeWhile(node => inputs(node).size==1).find(node => str(node,"Node Type")=="Memoize").getOrElse(scan)
+    Lookup(str(scan,"Node Type"),str(top,"Node Type"),conditions,loops(top))
+  }
   /** What a plan shows of the search rows it read for a leg: `nodes`, the nodes of the plan that are the leg's (of
     * a count every node outside the plan of `corpus`, of a page statement the plan of the leg's relation). */
   /** The condition of a scan of the sessions' index that asks for the rows of the session of a row `c` (a plan
@@ -377,11 +408,12 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     case refused: StorageFailure => throw new AssertionError(s"$what: the store failed, ${refused.failureClass}, SQLSTATE ${refused.state.getOrElse("none")}",refused)
   }
   /** The cases of one fixture: each runs on the fixture's store when the first of them is run, in the order given,
-    * and is reported under its own name (PieceRetrievalTest's `cases`). */
-  private def cases[F](fixture: String,made: PostgresStore => F)(checks: (String,(PostgresStore,F) => Unit)*): Unit = {
+    * and is reported under its own name (PieceRetrievalTest's `cases`). `users`: the users that the fixture's store
+    * has beside a, b and c. */
+  private def cases[F](fixture: String,made: PostgresStore => F,users: List[String]=Nil)(checks: (String,(PostgresStore,F) => Unit)*): Unit = {
     lazy val outcomes: Try[Map[String,Try[Unit]]] = Try {
       var results=Map.empty[String,Try[Unit]]
-      PostgresAdapter.database(Fixtures.config(),form) { s =>
+      PostgresAdapter.database(ClaimOrderFixtures.withUsers(Fixtures.config(),users*),form) { s =>
         val state=stated(s"the fixture $fixture")(made(s))
         checks.foreach((name,check) => results+=name -> Try(stated("the case")(check(s,state))))
       }
@@ -529,6 +561,9 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   private val each=300
   private val metaTag="nfmeta"
   private val madeTag="nfmade"
+  /** The owner whose indexing is off, and the pieces of each of its sessions ([[planted]]). */
+  private val unindexedOwner="d"
+  private val unindexedRows=5
   private val madeTagged=4
   /** PieceRetrievalTest's archive ([[PieceArchive.plant]]: 31,800 pieces in 106 sessions of 300, and 20 rows that are
     * no reader's pieces), each published generation made the root of a lineage of its own, as a publication of this
@@ -541,8 +576,16 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * The lineages, and not the archive's size, are what made the statements of before the unit scan every search
     * row here: while the table of the segments is empty a plan prices the probe of a row's test (whether the row is
     * a piece of the published generation) at nothing, and those statements took the loop through the sessions'
-    * index. */
-  private def planted(s: PostgresStore): archive.Archive = {
+    * index.
+    *
+    * Beside the archive, three sessions of owner `d`, who is in a group with reader `a` and in another with reader
+    * `c`, and whose indexing is off: one of each project that a case restricts by (`main`, `rare` and `narrow`, the
+    * last with both tags in its metadata), each published through the archive's ports with `unindexedRows` pieces
+    * while the owner's indexing was on, farther from `east` than every piece of the archive. Turning indexing off
+    * deletes nothing of what is stored: the sessions stay rows of the corpus of a reader of the group, with their
+    * search rows, and no reader is admitted to them. They are the second of what is returned, in the order of the
+    * projects above. */
+  private def planted(s: PostgresStore): (archive.Archive,List[UUID]) = {
     val made=archive.plant(s)
     s.db.transaction { c =>
       val roots=Sql.exec(c,"UPDATE ch_generations g SET lineage=g.id,lineage_version=0 WHERE EXISTS(SELECT 1 FROM ch_sources s WHERE s.published=g.id)")
@@ -560,11 +603,40 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(Sql.exec(c,"UPDATE ch_chunks ch SET value=jsonb_set(ch.value,'{spans}',?::jsonb) WHERE ch.generation IN (SELECT s.published FROM ch_sources s WHERE s.id=ANY(?::uuid[]))",place,literal(made.rare)),made.rare.size*each)
       Sql.exec(c,"ANALYZE")
     }
-    made
+    val unindexed=List("main","rare","narrow").zipWithIndex.map { (project,n) =>
+      val base=thread(s"unindexed $project",project,unindexedRows)
+      publish(s,unindexedOwner,if(project=="narrow") base.copy(metadata=base.metadata.copy(tags=List(metaTag,madeTag))) else base,1.5+0.01*n,0.001)
+    }
+    s.share(unindexedOwner,"a"); s.share(unindexedOwner,"c")
+    s.chooseIndexing(unindexedOwner,false)
+    // As the archive's planting ends: no entry of the word index stays pending, and the statistics are of these rows.
+    s.db.transaction { c =>
+      Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
+      Sql.exec(c,"ANALYZE")
+    }
+    assertEquals(count(s,"SELECT count(*) FROM ch_search_chunks WHERE session_id=ANY(?::uuid[])",literal(unindexed)),unindexed.size*unindexedRows,"the stored search rows of the sessions of the owner whose indexing is off")
+    (made,unindexed)
   }
 
-  cases("the archive of a size",planted)(
-    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone; nothing of a session is read outside corpus by the count's rows and by the leg; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reads a passing row's reference and its vector by their keys and the count reads neither; under a required field the count stands first and behind the gate (unit LC), which is made once and reads, of each admitted session, the published generation's row, the space of its profile and the recorded number, and no search row, while the count's limit is computed once and stands above the scan of the search rows; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,made) =>
+  cases("the archive of a size",planted,List(unindexedOwner))(
+    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone, so for no session of an owner whose indexing is off, of which the reader's corpus has one or more under every restriction; nothing of a session is read outside corpus by the count's rows and by the leg; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reaches a passing row's reference and its vector each by one lookup that names the row and is asked for once a piece, whichever scan the planner takes for it, also in the plan that it makes where it may keep no lookup's answers and in the one where it is offered no nested loop, and the count reads neither; under a required field the count stands first and behind the gate (unit LC), which is made once and reads, of each admitted session, the published generation's row, the space of its profile and the recorded number, and no search row, while the count's limit is computed once and stands above the scan of the search rows; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,sized) =>
+      val (made,unindexed)=sized
+      // The sessions of owner `d`, whose indexing is off ([[planted]]), are there for the loops that this case holds
+      // of the count and of the exact leg: "it is executed for an admitted session and for no other"
+      // (PostgresArchiveIndex.visibleRows, of the subquery that reads a session's search rows). A statement that
+      // did not ask the owner's indexing of the corpus's row (`c.indexing_allowed`) would read the stored search rows
+      // of every such session that the reader's corpus has, to pass none of them: no answer shows that, and the
+      // number of loops does, one more for each such session. Three sessions and not one, because a session is of
+      // one project and the requests restrict by three: so every request whose loops the case holds has such a
+      // session in its reader's corpus under its restriction. The premise, by the product's list: each of the
+      // case's readers has the three sessions as heads of its archive, and under each restriction of the case's
+      // requests the one of them that is of that project or has that tag in its metadata.
+      door(s,oneBatch) { d =>
+        def heads(reader: String,restriction: String): Set[UUID] = Request(reader,s"$restriction user:$unindexedOwner".trim,east,false).send(d.index).rows.map(_.head.id).toSet
+        val (ofMain,ofRare,ofNarrow)=(unindexed(0),unindexed(1),unindexed(2))
+        assertEquals(List(heads("a",""),heads("c",""),heads("a","project:main"),heads("a","project:rare"),heads("a","project:narrow"),heads("a",s"tag:$metaTag"),heads("a",s"tag:$madeTag")),
+          List(unindexed.toSet,unindexed.toSet,Set(ofMain),Set(ofRare),Set(ofNarrow),Set(ofNarrow),Set(ofNarrow)),"the sessions of the owner whose indexing is off, in the archive of each reader and under each restriction of the case")
+      }
       val failures=List.newBuilder[String]
       var shown=Set.empty[String]
       /** Holds `holds`, or records what the plan showed; the first plan of each statement that fails a check is
@@ -603,9 +675,12 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       //   the default mode (narrow)                         3     900  the count behind the gate and the exact leg
       //
       // In the first four the corpus admits one session more, the reader's head without a published generation, which
-      // has rows and no piece. Each published generation has the number of its pieces recorded (`planted`), and under
-      // every field here they sum to less than the product's gate: the gate reads every admitted session, and the
-      // count is taken to the limit of the exact bound.
+      // has rows and no piece. Under every request the corpus has, beside the admitted sessions, the sessions of
+      // owner `d` that pass its restriction (three without a restriction, one under each restriction): they are in
+      // no column of this table, and a loop for one of them is a loop more than the sessions' column allows. Each
+      // published generation has the number of its pieces recorded (`planted`), and under every field here they
+      // sum to less than the product's gate: the gate reads every admitted session, and the count is taken to
+      // the limit of the exact bound.
       val requests=List[(String,SemanticLegBudget,Request,Long,Long,Long)](
         ("no restriction",oneBatch,Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
         ("no restriction, an exact bound of 20,000",oneBatch.copy(exactScanChunks=20000),Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
@@ -667,10 +742,49 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
                 s"the exact leg, $label: $sessions admitted sessions of $pieces pieces and $failing other rows: ${exact.described}",ranking)
               stored(s) match {
                 case text: StoredVector.Text =>
-                  val references=nodes.filter(node => str(node,"Relation Name")==text.pieces).map(node => (str(node,"Index Name"),str(node,"Index Cond").startsWith("(chunk = ch"),loops(node)<=pieces))
-                  val vectors=nodes.filter(node => str(node,"Relation Name")==text.vectors).map(node => (str(node,"Index Name"),str(node,"Index Cond").contains("text_key = "),loops(node)<=pieces))
-                  check((references,vectors)==(List((s"${text.pieces}_pkey",true,true)),List((s"${text.vectors}_pkey",true,true))),"the exact leg",
-                    s"the exact leg, $label: a passing row's reference and its vector by their keys, each at most once a row (index, its condition, its loops): $references $vectors",ranking)
+                  // The leg reaches a passing row's reference and its vector by two lookups (StoredVector.Text.keyed):
+                  // in the plan each of the space's two tables is read by one scan that names the outer row, the
+                  // reference's by the chunk's id, the vector's by the owner and the text's key, and each lookup
+                  // is asked for once for each row that reaches it, which are the leg's pieces: in this archive
+                  // every piece has its reference and its vector. That is the statement's shape. Which scan the
+                  // planner takes for a lookup, an index's or the table's, and whether it keeps a lookup's
+                  // answers by its key, are its choices by cost and no part of what is held: no index is named.
+                  def keyed(of: List[Json]): (List[(Boolean,Boolean)],List[(Boolean,Boolean)],String) = {
+                    val (references,vectors)=(lookups(of,text.pieces),lookups(of,text.vectors))
+                    (references.map(one => (byChunk.findFirstIn(one.conditions).isDefined,one.asked==pieces)),
+                      vectors.map(one => (byOwner.findFirstIn(one.conditions).isDefined && byTextKey.findFirstIn(one.conditions).isDefined,one.asked==pieces)),
+                      s"the reference's: ${references.map(_.described).mkString("; ")}; the vector's: ${vectors.map(_.described).mkString("; ")}")
+                  }
+                  val once=List((true,true))
+                  val (references,vectors,lookedUp)=keyed(nodes)
+                  check((references,vectors)==(once,once),"the exact leg",
+                    s"the exact leg, $label: a passing row's reference and its vector, each by one scan that names the outer row and is asked for once for each of the $pieces pieces: $lookedUp",ranking)
+                  // The same two lookups in the plan that the planner makes of the statement where it is offered no
+                  // nested loop (`enable_nestloop` off). The setting takes the planner's choice away, so that the
+                  // verdict is of the statement's shape and not of the fixture's size: a lookup behind a fence
+                  // that names the piece is a nested loop whatever is estimated, and two tables that are merely
+                  // joined are then hashed or merged whole, by scans that name no outer row and run once (unit
+                  // NF, ruling 7; StoredVector.Text.keyed). Nothing else is asked of that plan.
+                  val unlooped=plan(s,pages.last,lists,generic,memory,List("SET LOCAL enable_nestloop = off"))
+                  val fenced=RankedSearches.placed(unlooped).collect { case ("a0",node) => node }
+                  val (fencedReferences,fencedVectors,fencedLookedUp)=keyed(fenced)
+                  check((fencedReferences,fencedVectors)==(once,once),"the exact leg, no nested loop offered",
+                    s"the exact leg, $label, planned where no nested loop is offered: a passing row's reference and its vector, each by one scan that names the outer row and is asked for once for each of the $pieces pieces: $fencedLookedUp",unlooped)
+                  // The ordinary plan once more where the planner may keep no lookup's answers (`enable_memoize` off
+                  // in the plan's own transaction). A lookup's topmost node has two forms, the scan itself and a
+                  // Memoize node above it, and which of them a plan has is the planner's choice: with this
+                  // archive's statistics it keeps the answers of both lookups, so that without this plan a run
+                  // would read the one form alone. With the setting off the planner builds no such node: the case
+                  // holds that premise, and then the same shape, read at the scans themselves. Nothing else is
+                  // asked of that plan.
+                  val unkept=plan(s,pages.last,lists,generic,memory,List("SET LOCAL enable_memoize = off"))
+                  val bare=RankedSearches.placed(unkept).collect { case ("a0",node) => node }
+                  val tops=(lookups(bare,text.pieces)++lookups(bare,text.vectors)).map(_.top)
+                  check(!tops.contains("Memoize"),"the exact leg, no lookup's answers kept",
+                    s"the exact leg, $label, planned where no lookup's answers may be kept: a Memoize node stands above a lookup's scan (the lookups' topmost nodes: ${tops.mkString(", ")})",unkept)
+                  val (bareReferences,bareVectors,bareLookedUp)=keyed(bare)
+                  check((bareReferences,bareVectors)==(once,once),"the exact leg, no lookup's answers kept",
+                    s"the exact leg, $label, planned where no lookup's answers may be kept: a passing row's reference and its vector, each by one scan that names the outer row and runs once for each of the $pieces pieces: $bareLookedUp",unkept)
                   check(!counts.head.sql.contains(text.pieces) && !counts.head.sql.contains(text.vectors) && !RankedSearches.nodes(counting).exists(node => Set(text.pieces,text.vectors)(str(node,"Relation Name"))),"the count",
                     s"the count, $label: it names a table of the space's vectors",counting)
                 case StoredVector.Piece => ()
@@ -707,7 +821,8 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       val found=failures.result()
       assert(found.isEmpty,found.mkString(s"${found.size} of the plans' checks do not hold:\n","\n",""))
     },
-    "unit LC (the list counts first), the gate and the bound through the port: the count that a request under a required field sends before its legs is taken to the limit of the exact bound where the pieces that the publications of the admitted sessions recorded sum to at most the gate's pieces, and to the limit of the bound of before unit MF where they sum to more, a bound's limit being one piece above the larger of the bound and a window (SemanticLeg.visibleCap; every bound of this case is above a window, so one piece above the bound); the statement says which limit it applied and the read decides by the bound of that limit: a set that the count found within it is ranked exactly in one page statement, with no pass through the index; a count that went to the exact bound's limit and found more is walked, and completed where both walks come back short; one that stopped at the limit above the gate is walked and then counted against the exact bound, as a read without a count before its walk; at the exact bound's edge a set of the bound's pieces is ranked exactly and a set of one piece more is walked; a recorded number chooses the limit and never the route: where the numbers say less than the rows, the gate holds, the count goes to the exact bound's limit and finds the set above the bound, and the set is walked; the answer is the exact ranking's wherever both walks end after one batch; for the list and for a search in a column's order" -> { (s,made) =>
+    "unit LC (the list counts first), the gate and the bound through the port: the count that a request under a required field sends before its legs is taken to the limit of the exact bound where the pieces that the publications of the admitted sessions recorded sum to at most the gate's pieces, and to the limit of the bound of before unit MF where they sum to more, a bound's limit being one piece above the larger of the bound and a window (SemanticLeg.visibleCap; every bound of this case is above a window, so one piece above the bound); the statement says which limit it applied and the read decides by the bound of that limit: a set that the count found within it is ranked exactly in one page statement, with no pass through the index; a count that went to the exact bound's limit and found more is walked, and completed where both walks come back short; one that stopped at the limit above the gate is walked and then counted against the exact bound, as a read without a count before its walk; at the exact bound's edge a set of the bound's pieces is ranked exactly and a set of one piece more is walked; a recorded number chooses the limit and never the route: where the numbers say less than the rows, the gate holds, the count goes to the exact bound's limit and finds the set above the bound, and the set is walked; the answer is the exact ranking's wherever both walks end after one batch; for the list and for a search in a column's order" -> { (s,sized) =>
+      val (made,_)=sized
       // Both passes through the index end after one batch of the scan, which holds rows of sessions that are not
       // admitted alone (the group `hidden` and the rows that are no pieces stand nearest the query): a set above
       // its bound is walked twice, counted once more and ranked exactly in a third execution (unit MF).
@@ -762,7 +877,8 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         } finally said(each)
       }
     },
-    "unit LC (the list counts first), after a count that stopped at the limit above the gate: the gate lets the count before the walk stop early and decides nothing of what follows a short walk, so the read goes on as a read does that sends no count before its walk: the page through the index, and where a leg comes back short the count against the exact bound and, the set being within it, the page once more with the leg exact; the answer is the exact ranking's, also where the completion's bound is below the set; of the list and of a search in a column's order" -> { (s,made) =>
+    "unit LC (the list counts first), after a count that stopped at the limit above the gate: the gate lets the count before the walk stop early and decides nothing of what follows a short walk, so the read goes on as a read does that sends no count before its walk: the page through the index, and where a leg comes back short the count against the exact bound and, the set being within it, the page once more with the leg exact; the answer is the exact ranking's, also where the completion's bound is below the set; of the list and of a search in a column's order" -> { (s,sized) =>
+      val (made,_)=sized
       val pieces=made.rare.size*each
       // The first pass ends after one batch of the scan, which holds no admitted row. The project's 9,000 recorded
       // pieces are one above the gate, so the count stops at the limit above the gate, of 5,000 pieces; the exact
@@ -791,7 +907,8 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         }
       }
     },
-    "unit LC (the list counts first), who may be found above the bound through the product's scan: a request under a required field whose set the count found above the bound of its limit sends its page through the index, and the walk fills its window: the page is of the sessions that the field admits, each row one of the project's sessions and none twice, with as many rows as the total or as a page holds, and the total is of at least as many sessions as a window's pieces need of the archive's sessions and of no more than the project has; no nearest neighbour is named; of the list and of a search in a column's order; where the count went to the exact bound's limit and where it stopped at the limit above the gate" -> { (s,made) =>
+    "unit LC (the list counts first), who may be found above the bound through the product's scan: a request under a required field whose set the count found above the bound of its limit sends its page through the index, and the walk fills its window: the page is of the sessions that the field admits, each row one of the project's sessions and none twice, with as many rows as the total or as a page holds, and the total is of at least as many sessions as a window's pieces need of the archive's sessions and of no more than the project has; no nearest neighbour is named; of the list and of a search in a column's order; where the count went to the exact bound's limit and where it stopped at the limit above the gate" -> { (s,sized) =>
+      val (made,_)=sized
       val pieces=made.rare.size*each
       // A window's pieces lie in at least this many of the archive's sessions, which hold `each` pieces.
       val fewest=(SearchPolicy.candidatesPerLeg+each-1)/each
@@ -1151,11 +1268,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     List.fill(4)(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner("a"),300).getOrElse(fail("no job to claim"))).foreach { taken =>
       s.storePublication(taken,pieces(taken.sessionId).map(id => IndexedChunk(Chunk(id,taken.sessionId,s"a text of the ties $id","synthetic",Nil,Nil,0.0),at(0.5,0.0))))
     }
-    s.db.transaction { c =>
-      // A search row's place, which a publication of the product writes with the row and this fixture's does not.
-      assertEquals(Sql.exec(c,"UPDATE ch_search_chunks s SET ordinal=ch.ordinal FROM ch_chunks ch WHERE ch.id=s.id AND s.session_id=ANY(?::uuid[])",literal(heads)),heads.size*tied)
-      Sql.exec(c,"ANALYZE")
-    }
+    s.db.transaction(c => Sql.exec(c,"ANALYZE"))
     (heads,pieces)
   }
 
