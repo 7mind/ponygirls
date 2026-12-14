@@ -2,13 +2,18 @@ package chronicle.storage.clickhouse
 
 import chronicle.*
 import java.lang.management.ManagementFactory
+import scala.concurrent.duration.*
 
 /** The store-neutral job contract (EmbeddingSpaceJobContract) on ClickHouse, behind the shared door
   * ([[ClickHouseSharedDoorAdapter]]): its 25 common cases, partitioned by case-name prefix into classes, the last
   * taking what no other selects. The PostgreSQL cases of the neutral file are not a part of the contract. */
 sealed abstract class ClickHouseEmbeddingJobLeg private[clickhouse] (part: Option[ClickHouseEmbeddingJobLeg.Part])
     extends EmbeddingSpaceJobContract(ClickHouseSharedDoorAdapter) {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // The Resized part's one case completed in 178 s at a host load of 34 and in 165 s in an earlier run on 14 December
+  // 2026: three times the largest, rounded up to 15 s (Q626). Set by the coordinator. Every other part's slowest case
+  // (81 s) stays under a third of the leg's standing bound.
+  override val munitTimeout =
+    if (part.contains(ClickHouseEmbeddingJobLeg.Part.Resized)) 540.seconds else ClickHouseAdapter.LegBound
   override final def munitTests() = super.munitTests().filter(test => ClickHouseEmbeddingJobLeg.Part.of(test.name) == part)
 
   protected def resized(dimensions: Int)(run: (ContractStore, ContractStore => Unit) => Unit): Unit =
