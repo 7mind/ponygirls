@@ -7,6 +7,7 @@ import java.time.Clock
 import java.util.UUID
 import ponygirls.mongodb.MongoLimits
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
 
 /** The one joined archive acquired by the selected process. The module derives its ports from this handle only. */
@@ -22,12 +23,15 @@ private[chronicle] object MongoSelectedStore {
   private enum Verification {
     case Ordinary(pieces: Boolean)
     case Held
+    case Fill(pace: FiniteDuration)
   }
 
   private def operation(command: StoreLaunch.Command): Verification = command match {
     case StoreLaunch.Command("search-verify", Nil) => Verification.Ordinary(false)
     case StoreLaunch.Command("search-verify", List("pieces")) => Verification.Ordinary(true)
     case StoreLaunch.Command("search-verify-held", Nil) => Verification.Held
+    // The pace is judged here, before readiness, identity or any database work.
+    case StoreLaunch.Command("search-fill", arguments) => Verification.Fill(SearchFill.pace(arguments))
     case StoreLaunch.Command("search-verify" | "search-verify-held", _) =>
       throw DomainError("invalid", "invalid verification arguments")
     case _ => throw new NotBuilt("the selected MongoDB command", None)
@@ -86,6 +90,7 @@ private[chronicle] object MongoSelectedStore {
                 case Verification.Ordinary(pieces) =>
                   IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
                 case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
+                case Verification.Fill(pace) => IO(report("search-fill scope=ordinary,held")) *> commands.fill(pace, report)
               })
             })
         })
