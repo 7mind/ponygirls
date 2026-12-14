@@ -72,8 +72,9 @@ private[mongodb] final class MongoTransferSearchHeads(bounds: Bounds) {
       case r: Record.IndexExpectation => frozenSource(source, r.session, at).flatMap { s =>
         need(r.owner.contains(s.owner) && s.tombstone == (r.policy == IndexPolicy.Absent), at, Refusal.MissingLink)
         r.installation.foreach(current(s, _, at))
-        val docs = if (r.live && r.installation.isEmpty) LifeWrites else 0L
-        val charge = Cost(docs, docs, docs * HeaderBytes, HeaderBytes, continuationBytes = CursorBytes)
+        val life = Incarnation(r.incarnation, r.live)
+        val written = if (r.installation.isEmpty && MongoTransferSearchLives.written(life)) MongoTransferSearchLives.cost(life, at) else Cost(0L, 0L, 0L, 0L)
+        val charge = written.copy(largestDocument = written.largestDocument.max(HeaderBytes), continuationBytes = CursorBytes)
         r.description.fold(IO.pure(charge)) { d =>
           frozenRevision(source, RevisionId(s.session, s.revision), at).map { rev => located(at) {
             matches(d, proof(s, rev, at), at, rev.prefix.nonEmpty || rev.messages == 0)
@@ -179,12 +180,8 @@ private[mongodb] final class MongoTransferSearchHeads(bounds: Bounds) {
     val at = key(row)
     need(position.isEmpty, at, Refusal.InvalidCursor)
     row match {
-      case r: Record.IndexExpectation if r.live && r.installation.isEmpty =>
-        val reads = retrieval.on(unit)
-        need(reads.incarnation(r.session.toString) == Incarnation.Initial && reads.manifestHead(r.session.toString).isEmpty,
-          at, Refusal.TargetChanged)
-        val made = reads.createIncarnation(r.session.toString, Incarnation.Initial)(true)
-        need(made == Incarnation(r.incarnation, r.live), at, Refusal.ManifestMismatch)
+      case r: Record.IndexExpectation if r.installation.isEmpty && MongoTransferSearchLives.written(Incarnation(r.incarnation, r.live)) =>
+        MongoTransferSearchLives.establish(unit, retrieval, r.session, Incarnation(r.incarnation, r.live), at)
       case r: Record.IndexInstallation =>
         val (s, rev, p) = MongoTransferSearchHeadsRead.projected(unit, r.id.session, at)
         need(s.head == number(r.id, at), at, Refusal.MissingLink)
@@ -212,7 +209,6 @@ private[mongodb] object MongoTransferSearchHeads {
   // Adapter's HeaderBytes, also used to reserve the seven-image switch. Charge all available
   // fixed images at that ceiling: life/rule 2, describe 2+3, begin 4, append 4, seal 2+2, switch 7.
   private val HeaderBytes = BlockBytes / 4L
-  private val LifeWrites = 2L
   private val FixedWrites = 26L
   private val SlotFraming = 1024L
   private val PairFraming = 128L

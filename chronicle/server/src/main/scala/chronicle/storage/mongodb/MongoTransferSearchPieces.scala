@@ -41,7 +41,10 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
   def cost(r: Record, input: FrozenRecord): IO[Cost] = IO.defer {
     val at = key(r)
     r match {
-      case e: Record.IndexExpectation => admissible(e); policy.frozen(input.source, e).as(NoProduct)
+      case e: Record.IndexExpectation =>
+        admissible(e)
+        val life = Incarnation(e.incarnation, e.live)
+        policy.frozen(input.source, e).map(_ => if (MongoTransferSearchLives.written(life)) MongoTransferSearchLives.cost(life, at) else NoProduct)
       case i: Record.IndexInstallation => IO {
         admissible(i)
         val p = pairs(i.description, at)
@@ -65,7 +68,7 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
       }
       case o: Record.IndexOmission => IO {
         val bytes = ContentRows.size(MongoPiecesJournalDocs.document(MongoTransferSearchOmissions.assemble(o, scratch = false)))
-        val writes = if (o.receipt.detached.nonEmpty) 2L + SwitchWrites else 2L
+        val writes = 2L
         Cost(writes + 1, writes + MongoPiecesJournalDocs.collection.entries, writes * HeaderBytes + bytes, bytes.max(HeaderBytes))
       }
       case _ => IO(fail(at, Refusal.InvalidRecord))
@@ -182,8 +185,11 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
   def promote(unit: WriteUnit, view: StageView, row: Record, more: Option[Bytes]): Promotion = located(key(row)) {
     val at = key(row)
     row match {
-      case _: Record.IndexExpectation =>
+      case e: Record.IndexExpectation =>
         need(more.isEmpty, at, Refusal.InvalidCursor)
+        // The only place a life is written: installations and omissions find it established.
+        val life = Incarnation(e.incarnation, e.live)
+        if (MongoTransferSearchLives.written(life)) MongoTransferSearchLives.establish(unit, retrieval, e.session, life, at)
         Promotion(None, Vector.empty)
       case i: Record.IndexInstallation => MongoRetrieval.joint(unit, Vector(retrieval), Map(namespace -> 1)) { handles =>
         val index = handles.head
@@ -207,8 +213,7 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
         val pos = more.map(readCursor(_, at))
         val progress = pos match {
           case None =>
-            need(index.manifestHead(sid).isEmpty && index.incarnation(sid) == Incarnation.Initial, at, Refusal.TargetChanged)
-            index.createIncarnation(sid, Incarnation.Initial)(true)
+            need(index.manifestHead(sid).isEmpty && index.incarnation(sid) == current, at, Refusal.TargetChanged)
             val t = index.beginDescription(DescriptionSpec(sid, current, DescriptionTarget.Install(id.version, None, spec.target.owners),
               a.request, Header, i.description.pairCount))
             val ps = pairs(i.description, at)
@@ -242,7 +247,7 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
       }
       case o: Record.IndexOmission =>
         need(more.isEmpty, at, Refusal.InvalidCursor)
-        MongoRetrieval.joint(unit, Vector(retrieval), Map(namespace -> 1)) { handles =>
+        MongoRetrieval.joint(unit, Vector(retrieval), Map(namespace -> 0)) { handles =>
           MongoTransferSearchOmissions.promote(unit, handles.head, o)
         }
         Promotion(None, Vector.empty)

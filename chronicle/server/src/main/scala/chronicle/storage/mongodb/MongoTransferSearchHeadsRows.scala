@@ -58,6 +58,14 @@ private[mongodb] object MongoTransferSearchHeadsRows {
     need(life.epoch >= Incarnation.Initial.epoch, at, Refusal.InvalidRecord)
     need(life.epoch == Incarnation.Initial.epoch, at, Refusal.UnrepresentableStaging)
   }
+  /** The lives an expectation of the heads namespace may carry. PostgreSQL detaches a heads life only under a tombstone, so
+    * a heads life is the initial one or live, or the one advanced life: the dead successor of an absent source. Every other
+    * advanced life is a state this importer cannot have reached and refuses; there is no cap to raise. */
+  def advanced(r: Record.IndexExpectation, at: Key): Unit = {
+    need(r.incarnation >= Incarnation.Initial.epoch, at, Refusal.InvalidRecord)
+    need(r.incarnation == Incarnation.Initial.epoch || r.policy == IndexPolicy.Absent && !r.live && r.incarnation == Incarnation.Initial.epoch + 1L,
+      at, Refusal.UnrepresentableStaging)
+  }
   private def semantic(v: Value, at: Key): Json = v match {
     case Value.SemanticJson(json) => json
     case Value.Blocked(ValueForm.SemanticJson, _) => fail(at, Refusal.UnrepresentableStaging)
@@ -122,11 +130,12 @@ private[mongodb] object MongoTransferSearchHeadsRows {
     row match {
       case r: Record.IndexExpectation =>
         need(r.namespace == namespace, at, Refusal.UnrepresentableStaging)
-        attained(Incarnation(r.incarnation, r.live), at)
+        advanced(r, at)
         owner(r.owner, at)
         need(r.publication.isEmpty && r.profile.isEmpty, at, Refusal.UnrepresentableStaging)
         r.policy match {
-          case IndexPolicy.Absent => need(r.live && r.installation.isEmpty && r.description.isEmpty, at, Refusal.InvalidRecord)
+          case IndexPolicy.Absent =>
+            need((r.live || r.incarnation > Incarnation.Initial.epoch) && r.installation.isEmpty && r.description.isEmpty, at, Refusal.InvalidRecord)
           case IndexPolicy.Install =>
             r.installation.foreach { id =>
               number(id, at)
@@ -172,7 +181,7 @@ private[mongodb] object MongoTransferSearchHeadsRows {
   def stage(row: Record): BsonDocument = {
     admissible(row)
     row match {
-      case r: Record.IndexExpectation => Doc("source" -> Doc.text(r.session.toString), "live" -> Doc.flag(r.live), "owner" -> Doc.text(r.owner.get),
+      case r: Record.IndexExpectation => Doc("source" -> Doc.text(r.session.toString), "epoch" -> Doc.long(r.incarnation), "live" -> Doc.flag(r.live), "owner" -> Doc.text(r.owner.get),
         "install" -> Doc.optional(r.installation)(name), "description" -> Doc.optional(r.description)(desc))
       case r: Record.IndexInstallation => Doc("name" -> name(r.id), "owner" -> Doc.text(r.admissionOwner.get),
         "count" -> Doc.int(r.pieceCount), "digest" -> Doc.bytes(r.projectionDigest.bytes.toArray), "description" -> desc(r.description))
@@ -187,7 +196,7 @@ private[mongodb] object MongoTransferSearchHeadsRows {
     val row = kind match {
       case Kind.IndexExpectation =>
         val d = opt(in, "description")(desc)
-        Record.IndexExpectation(namespace, UUID.fromString(in.text("source")), Incarnation.Initial.epoch, in.flag("live"), Some(in.text("owner")),
+        Record.IndexExpectation(namespace, UUID.fromString(in.text("source")), in.long("epoch"), in.flag("live"), Some(in.text("owner")),
           None, None, if (d.nonEmpty) IndexPolicy.Install else IndexPolicy.Absent, opt(in, "install")(name), d)
       case Kind.IndexInstallation =>
         val owner = in.text("owner")

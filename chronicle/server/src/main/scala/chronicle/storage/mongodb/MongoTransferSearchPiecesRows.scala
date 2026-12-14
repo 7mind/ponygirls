@@ -105,7 +105,10 @@ private[mongodb] object MongoTransferSearchPiecesRows {
     permitInline(row)
     row match {
       case r: Record.IndexExpectation =>
-        need(r.incarnation == Initial || r.incarnation == Initial + 1L && !r.live && r.installation.isEmpty, at, Refusal.UnrepresentableStaging)
+        need(r.incarnation >= Initial, at, Refusal.InvalidRecord)
+        // An epoch never decreases: a life above the measured cap cannot be carried by any action of an operator.
+        need(r.incarnation <= MongoTransferSearchLives.MaxEpoch, at, Refusal.Limit)
+        need(r.incarnation == Initial || !r.live && r.installation.isEmpty, at, Refusal.UnrepresentableStaging)
         need(r.owner.exists(o => o.nonEmpty && RetrievalChecks.idWithinBound(o)), at, Refusal.InvalidRecord)
         r.installation.foreach(i => need(r.live && i.session == r.session && r.publication.contains(candidate(i, at)), at, Refusal.InvalidRecord))
         r.description.foreach(pairs(_, at))

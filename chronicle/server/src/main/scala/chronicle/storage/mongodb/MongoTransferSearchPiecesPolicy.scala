@@ -27,7 +27,7 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
     else reason.orElse(Option.when(count > RetrievalUnit.MaxManifestPieces)(Omission.Count))
       .fold(IndexPolicy.Install)(IndexPolicy.MetadataOnly.apply)
 
-  private final case class Source(owner: String, published: Option[UUID])
+  private final case class Source(owner: String, published: Option[UUID], tombstone: Boolean)
   private final case class Publication(profile: String, current: Boolean, count: Long, flat: Boolean)
   private final case class Census(accounts: Map[String, Boolean], preferences: MemoryAccountStorage,
     sources: Map[UUID, Source], publications: Map[GenerationId, Publication], installations: Set[IndexId], reasons: Map[(UUID, UUID), Omission])
@@ -58,7 +58,7 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
         } *> walk(Kind.Source) {
           case r: Record.Source =>
             charge(128L + utf8(r.owner).size)
-            sources(r.session) = Source(r.owner, r.published.filterNot(_ => r.tombstone))
+            sources(r.session) = Source(r.owner, r.published.filterNot(_ => r.tombstone), r.tombstone)
           case _ => fail(at, Refusal.InvalidRecord)
         } *> walk(Kind.Generation) {
           case r: Record.Generation if sources.get(r.id.session).exists(_.published.contains(r.id.id)) =>
@@ -99,13 +99,21 @@ private[mongodb] final class MongoTransferSearchPiecesPolicy(deploy: MongoTransf
       val s = data.sources.getOrElse(r.session, fail(at, Refusal.MissingLink))
       need(r.owner.contains(s.owner) && r.publication == s.published, at, Refusal.MissingLink)
       val omission = s.published.flatMap(g => data.reasons.get(r.session -> g))
+      val life = Incarnation(r.incarnation, r.live)
       // A standalone life can belong to discarded PostgreSQL preparation. Neither the archive alone
       // nor the expectation is authority to create it as a new target incarnation.
-      need(Incarnation(r.incarnation, r.live) == Incarnation.Initial || r.installation.exists(data.installations) || omission.nonEmpty,
+      need(life == Incarnation.Initial || s.tombstone || r.installation.exists(data.installations) || omission.nonEmpty,
         at, Refusal.UnrepresentableStaging)
       s.published match {
+        // A purged session: the owner's purge tombstoned the source, cleared its publication and detached each live life. What
+        // the sealed record carries is the dead life and nothing else; no draft, pin or receipt can stand under it.
+        case None if s.tombstone =>
+          need(r.policy == IndexPolicy.Absent && r.profile.isEmpty && r.installation.isEmpty && r.description.isEmpty && !life.live &&
+            life.epoch > Incarnation.Initial.epoch, at, Refusal.UnrepresentableStaging)
         case None => fail(at, Refusal.UnrepresentableStaging)
         case Some(g) =>
+          // PostgreSQL's omissions of a kept session reach epoch one; a later epoch of a kept session needs history this importer does not carry.
+          need(life.epoch <= Incarnation.Initial.epoch + 1L, at, Refusal.UnrepresentableStaging)
           val pub = data.publications.getOrElse(GenerationId(r.session, g), fail(at, Refusal.MissingLink))
           // A flat archive pin does not supply the lineage binding used by the shared installation
           // or omission codecs. A held expectation alone is not write authority for either.

@@ -85,16 +85,8 @@ private[mongodb] object MongoTransferSearchOmissions {
   }
   def promote(unit: WriteUnit, reads: RetrievalUnit, row: Record.IndexOmission): Unit = {
     val at = key(row); val source = row.session.toString
-    need(reads.manifestHead(source).isEmpty && reads.incarnation(source) == Incarnation.Initial, at, Refusal.TargetChanged)
-    row.receipt.detached match {
-      case Some(d) =>
-        val opened = reads.createIncarnation(source, Incarnation.Initial)(true)
-        need(opened == life(d.life), at, Refusal.ManifestMismatch)
-        reads.purgeManifest(source, opened)
-      case None if row.receipt.remaining.live => reads.createIncarnation(source, Incarnation.Initial)(true)
-      case None => ()
-    }
-    need(reads.incarnation(source) == life(row.receipt.remaining), at, Refusal.ManifestMismatch)
+    // The life the receipt leaves was established by the promotion of the sealed expectation: neither opened nor detached here.
+    need(reads.manifestHead(source).isEmpty && reads.incarnation(source) == life(row.receipt.remaining), at, Refusal.TargetChanged)
     MongoPiecesJournal.adopt(unit, assemble(row, scratch = false), reads)
   }
 }

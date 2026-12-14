@@ -66,8 +66,9 @@ private[mongodb] final class MongoTransferSearchPiecesRead(pieces: MongoTransfer
     val life = reads.incarnation(sid.toString)
     val h = reads.manifestHead(sid.toString)
     val c = pieces.policy.current(unit, sid, at)
-    val owner = c.map(_.source.owner).getOrElse(MongoTransferArchiveNative.source(unit, sid,
-      new MongoTransferArchiveNative.Meter(at, MongoTransferArchiveNative.production)).owner)
+    val source = c.map(_.source).getOrElse(MongoTransferArchiveNative.source(unit, sid,
+      new MongoTransferArchiveNative.Meter(at, MongoTransferArchiveNative.production)))
+    val owner = source.owner
     val pin = h.map { head =>
       val current = c.getOrElse(fail(at, Refusal.MissingLink))
       val journal = current.attempt.getOrElse(fail(at, Refusal.MissingLink))
@@ -75,7 +76,9 @@ private[mongodb] final class MongoTransferSearchPiecesRead(pieces: MongoTransfer
       index(sid, current.generation.id, head.pin.version)
     }
     val omitted = c.flatMap(_.attempt).exists(_.receipt.exists(_.isInstanceOf[J.Receipt.NotIndexed]))
-    need(life == Incarnation.Initial || pin.nonEmpty || omitted, at, Refusal.ManifestMismatch)
+    // A purged session: the tombstoned source has no publication, and its life is the dead one that the purge left.
+    val purged = c.isEmpty && source.tombstone && !life.live && life.epoch > Incarnation.Initial.epoch
+    need(life == Incarnation.Initial || pin.nonEmpty || omitted || purged, at, Refusal.ManifestMismatch)
     val p = c.fold(IndexPolicy.Absent)(_.policy)
     val d = c.filter(_ => hasDescription(p)).map(_.desc)
     val r: Record.IndexExpectation = Record.IndexExpectation(namespace, sid, life.epoch, life.live, Some(owner), c.map(_.generation.id), c.map(_.generation.profile), p, pin, d)
