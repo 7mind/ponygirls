@@ -658,4 +658,97 @@ final class ClickHouseTransferArchiveFilesFamilyTest extends munit.FunSuite with
       }
     }
   }}
+
+  // ---- 5. unit tf6: what the staged revision frame keeps of the file ----
+
+  /** The last 63 bytes of the one file of a cut that ends inside a hash block are file content. Nothing of the structured
+    * message, the envelope or any other record has these bytes, so a copy of them anywhere in a frame is a copy of the file. */
+  private val Marker = "TAILMARK-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ".take(56)
+  private val Older = utf8("{\"id\":\"OLDCUT-0123456789abcdef\"}\n")
+  /** An archive of two cuts: the first is a whole short file, the second appends one object over a block boundary and ends
+    * 63 bytes into a block, with the marker as its last bytes. */
+  private def tailed(disk: DiskImmutableBytes): Archive = {
+    val start = utf8("{\"id\":\"next\",\"text\":\"")
+    val last = utf8(Marker + "😀\"}\n")
+    assertEquals(last.size, 63)
+    val total = 2 * bucket - 1
+    val large = start ++ utf8("x" * (total - Older.size - start.size - last.size)) ++ last
+    val made = archive(disk, Vector(Vector(Older), Vector(large)), hasMessage = true)
+    assertEquals(made.raw.size, total)
+    made
+  }
+  /** What each cut of `a` ends with inside its last hash block, from the bytes themselves. */
+  private def tails(a: Archive): Vector[Bytes] = a.rows.map { r =>
+    val length = r.prefix.get.rawBytes.toInt
+    assert(length % 64 != 0)
+    a.raw.slice(length - length % 64, length)
+  }
+
+  private final case class Scratch(record: Record, namespace: String, source: String, stage: String)
+  /** Every record of the Files family through the production frame wrapper into the native scratch table, as the
+    * controller's staging does before it names or acknowledges anything. */
+  private def stageFrames(engine: ClickHouseEngine, fam: ClickHouseTransferArchiveFilesFamily, files: Sealed): Vector[Scratch] = {
+    val table = ClickHouseTransferRows.FamilyTable
+    files.records.filter(r => fam.kinds(r.kind)).zipWithIndex.map { (r, i) =>
+      val frame = ClickHouseTransferStage.prepare(r, files.reservation.binding, _ => fam)
+      val opened = run(engine.staging(_.open(table, files.reservation.id.value.toString, f"$i%020d")))
+      opened.insert(Vector(ponygirls.clickhouse.StagedRow(0L, List(ponygirls.clickhouse.StagedValue.Text(frame.value)))))
+      Scratch(r, opened.namespace, opened.source, opened.id)
+    }
+  }
+  /** The stored frame, read from the table at its physical coordinates by a statement of the test's own. */
+  private def stored(fixture: ClickHouseFixture, at: Scratch): String = {
+    val found = fixture.db.rows(s"SELECT record FROM ${ClickHouseTransferRows.FamilyTable.name} WHERE namespace = '${at.namespace}' " +
+      s"AND source = '${at.source}' AND stage = '${at.stage}' ORDER BY ordinal")
+    assertEquals(found.size, 1)
+    found.head.text("record")
+  }
+  /** Every byte string a reader of the stored frame can read out of it: each text, and each text that is Base64 or hex. */
+  private def readable(frame: String): Vector[Bytes] = {
+    def leaves(json: io.circe.Json): Vector[String] =
+      json.fold[Vector[String]](Vector.empty, _ => Vector.empty, _ => Vector.empty, Vector(_), _.flatMap(leaves), _.values.toVector.flatMap(leaves))
+    Vector(utf8(frame)) ++ leaves(io.circe.parser.parse(frame).toOption.get).flatMap { text =>
+      Vector(utf8(text)) ++ scala.util.Try(java.util.Base64.getDecoder.decode(text).toVector).toOption ++
+        scala.util.Try(java.util.HexFormat.of().parseHex(text).toVector).toOption
+    }
+  }
+  /** Whether any 12 consecutive bytes of `secret` are in what the frame can be read as: a prefix of the tail is a leak too. */
+  private def reveals(frame: String, secret: Bytes): Boolean = {
+    val windows = secret.sliding(12).toVector
+    readable(frame).exists(blob => windows.exists(w => blob.indexOfSlice(w) >= 0))
+  }
+
+  test("tf6 a staged revision frame whose cut ends inside a hash block keeps none of the file's bytes") { timed("tf6 frame holds no file byte") {
+    ClickHouseFilesystemAdapter.withDisk { (fixture, directory) =>
+      val root = directory.reserve()
+      directory.adopt(root)
+      val engine = fixture.engine()
+      val db = native(fixture)
+      Using.resource(directory.openExclusive(root)) { disk =>
+        val a = tailed(disk)
+        val files = new Sealed(root, db, Vector(a))
+        reserve(engine, files)
+        run(engine.createTables(List(ClickHouseTransferRows.FamilyTable)))
+        val lease = new Lease(disk, directory.path)
+        val fam = family(fixture, planned(fixture, files, lease), lease, db)
+        val secrets = tails(a)
+        assertEquals(secrets.map(_.size), Vector(Older.size, 63))
+        val scratch = stageFrames(engine, fam, files)
+        // Read back by a reader that shares nothing with the writer, one stored frame per revision, and decode it.
+        val revisions = scratch.collect { case s @ Scratch(r: Record.Revision, _, _, _) => r.id.revision -> stored(fixture, s) }.sortBy(_._1)
+        assertEquals(revisions.map(_._1), Vector(1, 2))
+        revisions.foreach { (revision, frame) =>
+          val secret = secrets(revision - 1)
+          val seen = readable(frame).find(blob => blob.indexOfSlice(secret) >= 0)
+          println(s"tf6 revision $revision: stored frame ${frame.length} chars; its decoded bytes " +
+            seen.fold("hold no copy of the cut's tail")(b => s"hold the cut's last ${secret.size} file bytes: ${new String(secret.toArray, UTF_8)}"))
+        }
+        // No frame of the archive, of any kind, holds a byte string of any cut's tail.
+        scratch.foreach { at =>
+          val frame = stored(fixture, at)
+          secrets.zipWithIndex.foreach((secret, i) => assert(!reveals(frame, secret), s"${at.record.kind} frame holds file bytes of revision ${i + 1}"))
+        }
+      }
+    }
+  }}
 }
