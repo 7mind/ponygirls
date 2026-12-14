@@ -497,6 +497,9 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
     def stream(size: Int, rows: Vector[Record] = records, witness: ExportWitness = ExportWitness.Source(frozen)): FrozenStream =
       new FrozenStream(witness, inOrder(rows), size)
   }
+  /** What a refusal must leave as it was: the committed head, and whether the control table or any stage table holds a physical row. */
+  private def physical(db: RuntimeInventory) =
+    (db.current(), ("control" +: ChronicleTables.SegmentTables.map(_.name)).map(name => name -> db.occupied(name)))
   private def reserveSealed(engine: ClickHouseEngine, files: SealedFiles): Unit = {
     run(engine.createTables(ChronicleTables.SegmentTables))
     run(engine.write { v =>
@@ -603,7 +606,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
       directory.adopt(root)
       started(fixture)
       val db = native(fixture)
-      val original = db.current()
+      val original = physical(db)
       Using.resource(directory.openExclusive(root)) { disk =>
         val made = put(disk, UUID.randomUUID(), Vector(base, next), Shard.apply)
         val d = distinct(disk, UUID.randomUUID(), Vector(Vector(base), Vector(next)), made, hasMessage = false)
@@ -617,7 +620,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         def untouched(): Unit = {
           assertEquals(observed.reads, reads)
           assertEquals(inventory.pages, listed)
-          assertEquals(db.current(), original)
+          assertEquals(physical(db), original)
         }
         // The seal stays the original; the stream differs in one extent of the same count and length.
         val last = d.extents.last
@@ -659,7 +662,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         refusedAt(Refusal.MissingLink, Kind.FileExtent)(attempt(files.stream(2)))
         Files.move(away, owned)
         attempt(files.stream(2))
-        assertEquals(db.current(), original)
+        assertEquals(physical(db), original)
       }
       // An archive without a record is still bound to its whole selected root.
       ClickHouseFilesystemAdapter.withDirectory { emptyDirectory =>
@@ -681,7 +684,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
             refusedAt(Refusal.RootAuthority, Kind.FileExtent)(planFiles(fixture, wrong, wrong.stream(2), observed, inventory))
           }
           assertEquals(inventory.pages, listed)
-          assertEquals(db.current(), original)
+          assertEquals(physical(db), original)
         }
       }
     }
@@ -693,7 +696,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
       directory.adopt(root)
       started(fixture)
       val db = native(fixture)
-      val original = db.current()
+      val original = physical(db)
       Using.resource(directory.openExclusive(root)) { disk =>
         val bucket = RawFiles.BucketBytes.toInt
         // Eight objects whose proofs are one more than the planner's eight.
@@ -709,7 +712,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         refusedAt(Refusal.Limit, Kind.FileExtent)(planFiles(fixture, files, stream, observed, inventory))
         println(s"c14b proof over: ${made.size} extents, ${stream.pages} stream pages, ${inventory.pages} inventory pages, ${observed.reads} disk bytes, " +
           s"0 physical rows/bytes and 0 versions, ${(System.nanoTime() - before) / 1000000} ms")
-        assertEquals(db.current(), original)
+        assertEquals(physical(db), original)
         assertEquals((inventory.pages, observed.reads), (0, 0L))
         assertEquals(made.map(e => disk.read(e.objectId, 0L, e.length.toInt).toVector).flatten, parts.flatten)
       }
@@ -748,7 +751,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
           refusedAt(Refusal.Limit, Kind.FileExtent)(planFiles(fixture, files, files.stream(2), observed, inventory))
           println(s"c14b complement byte over: ${inventory.pages} pages, ${observed.reads} disk bytes, 0 physical rows/bytes and 0 versions, " +
             s"${(System.nanoTime() - before) / 1000000} ms")
-          assertEquals(db.current(), original)
+          assertEquals(physical(db), original)
         }
       }
     }
