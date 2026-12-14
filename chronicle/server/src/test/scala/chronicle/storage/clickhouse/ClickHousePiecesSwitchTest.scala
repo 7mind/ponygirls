@@ -419,7 +419,9 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     }
   }
 
-  test(reclaimCase) {
+  /** The reclaim case's scenario. With `delayed`, the first unit of that name that the worker's storage opens takes
+    * longer than the short unit lasts. */
+  private def reclaiming(delayed: Option[String]): Unit = {
     measured("worker reclaim after unknown switch") { fixture =>
       val w = world(fixture)
       val queued = w.storage.ingest(owner, PublicationFixtures.request(PublicationFixtures.passages(1), Some(identity())))
@@ -439,7 +441,11 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
         assert(w.storage.renew(offered.get, 6))
         requests.arm()
       }
-      gate.inside = name => if (name == Units.Fail) failureOpened.countDown()
+      val slow = new AtomicBoolean(false)
+      gate.inside = name => {
+        if (name == Units.Fail) failureOpened.countDown()
+        if (delayed.contains(name) && slow.compareAndSet(false, true)) Thread.sleep(Short.duration.toMillis + 500)
+      }
       val interrupted = new ForwardingArchive(storage) {
         override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = {
           assertEquals(offered, None)
@@ -460,7 +466,11 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       }
       val (_, pending) = UploadHooks.started("worker-switch-in-flight")(worker(interrupted).once.unsafeRunSync())
       try {
-        requests.awaitOriginal()
+        try requests.awaitOriginal() catch {
+          case lost: java.util.concurrent.TimeoutException =>
+            println(s"REPRODUCTION ${delayed}: no held block; the worker thread is done=${pending.isDone}, ended with ${scala.util.Try(pending.get(1, TimeUnit.SECONDS))}; answer=$answer")
+            throw lost
+        }
         Engines.await(failureQueued)
         assertEquals(answer, Some(Left(StorageFailureClass.OutcomeUnknown)))
         val claim = offered.get
@@ -501,6 +511,10 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       } finally requests.resume()
     }
   }
+
+  test(reclaimCase)(reclaiming(None))
+  test(s"$reclaimCase: its claim took longer than the short unit lasts")(reclaiming(Some(Units.Claim)))
+  test(s"$reclaimCase: its preparation took longer than the short unit lasts")(reclaiming(Some(ClickHousePiecesPreparation.Checkpoint)))
 
   private val leaseWindow = 6000L
   private def expiring(w: World, claim: Claim): Long = {

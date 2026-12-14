@@ -361,7 +361,11 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
     } finally release.countDown()
   }
 
-  check("a held request can still land after the caller was told unknown: the next fill only reads its receipt") { f =>
+  private val lateLanding = "a held request can still land after the caller was told unknown: the next fill only reads its receipt"
+  check(lateLanding)(landing(_, delayed = false))
+  check(s"$lateLanding: its validation took longer than the short unit lasts")(landing(_, delayed = true))
+
+  private def landing(f: ClickHouseFixture, delayed: Boolean): Unit = {
     val w = world(f)
     val (key, _) = w.root(1)
     val seal = stopAtSeal(w, key)
@@ -372,9 +376,19 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, release)))
     }
     val before = w.seen(key)
+    if (delayed) {
+      // The first statement of the validation after its opening read reaches the server later than the unit lasts.
+      val (slow, open) = (new CountDownLatch(1), new CountDownLatch(1))
+      proxy.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH "), Fault.Pause(slow, open))
+      Thread.ofPlatform().daemon().start(() => { slow.await(20, TimeUnit.SECONDS); Thread.sleep(2500); open.countDown() })
+    }
     val (_, result) = UploadHooks.started("published-fill-late-block")(failure(w.fill(key, storage))._1)
     try {
-      Engines.await(held.arrived)
+      try Engines.await(held.arrived) catch {
+        case lost: AssertionError =>
+          println(s"REPRODUCTION delayed=$delayed: no held request; the fill is done=${result.isDone}, ended with ${scala.util.Try(result.get(1, TimeUnit.SECONDS))}")
+          throw lost
+      }
       Engines.await(parked)
       assertEquals(result.get(60, TimeUnit.SECONDS), Some(StorageFailureClass.OutcomeUnknown))
       assertEquals(w.seen(key), before)
