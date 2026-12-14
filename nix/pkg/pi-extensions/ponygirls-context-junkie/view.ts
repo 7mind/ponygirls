@@ -7,7 +7,7 @@ import type { PaneInventory } from "./view-contract.ts";
 
 export async function openContextJunkie(ctx: ExtensionCommandContext, settings: ScopedSettingsPort, inventory: () => PaneInventory, signal: AbortSignal): Promise<void> {
   if (ctx.mode !== "tui" || signal.aborted) return;
-  const view = new CustomViewToggle();
+  const view = new CustomViewToggle("fullscreen");
   const dismiss = () => view.dispose();
   signal.addEventListener("abort", dismiss, { once: true });
   try {

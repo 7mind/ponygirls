@@ -60,7 +60,7 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
       // that cannot be read now leaves the tool as it was offered; the Historian reports such a fault itself.
     }
   };
-  let pane = new CustomViewToggle();
+  let pane = new CustomViewToggle('fullscreen');
   let context: ExtensionContext | null = null;
   let settingsView = newHistorianSettingsView();
   let chronicleDialog: AbortController | null = null;
@@ -124,7 +124,7 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
     const selected = controller;
     if (selected === null) throw new Error('Historian session initialization failed');
     const current = currentOwner(selected, ctx);
-    cancelChronicleDialog(); pane.dispose(); pane = new CustomViewToggle();
+    cancelChronicleDialog(); pane.dispose(); pane = new CustomViewToggle('fullscreen');
     await settingsView.show(ctx, () => createHistorianSettingsController({
       current, read: () => selected.settingsSnapshot(),
       apply: (scope, changes, signal, target) => selected.applyScopedSettings(scope, changes, signal, target),
@@ -139,7 +139,7 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
     if (command === '' || command === 'status') { ctx.ui.notify(selected.chronicleStatus(), 'info'); return; }
     if (command === 'settings') {
       if (ctx.mode !== 'tui' || !ctx.hasUI) throw new Error('Chronicle settings dialog requires interactive TUI mode; use chronicle configure/on/off/status/retry');
-      settingsView.dispose(); settingsView = newHistorianSettingsView(); pane.dispose(); pane = new CustomViewToggle(); cancelChronicleDialog();
+      settingsView.dispose(); settingsView = newHistorianSettingsView(); pane.dispose(); pane = new CustomViewToggle('fullscreen'); cancelChronicleDialog();
       const operation = new AbortController(); chronicleDialog = operation;
       const signal = ctx.signal === undefined ? operation.signal : AbortSignal.any([operation.signal, ctx.signal]);
       try {
@@ -241,7 +241,7 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
     await retire();
     if (revision !== generation) return;
     settingsView = newHistorianSettingsView();
-    context = ctx; pane = new CustomViewToggle();
+    context = ctx; pane = new CustomViewToggle('fullscreen');
     const started = new HistorianController(pi, preferences, ctx, publish);
     const searching = new JournalSearch(searchPorts, join(started.directory, SEARCH_DIRECTORY_NAME));
     controller = started; search = searching;

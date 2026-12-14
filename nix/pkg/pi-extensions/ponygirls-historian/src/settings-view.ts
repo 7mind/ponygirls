@@ -289,5 +289,5 @@ export function createHistorianSettingsController(
 }
 
 export function newHistorianSettingsView(): ScopedSettingsView {
-  return new ScopedSettingsView();
+  return new ScopedSettingsView('fullscreen');
 }

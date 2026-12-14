@@ -472,7 +472,7 @@ export function createSettingsController(
 }
 
 export class CuckooSettingsView {
-  private readonly view = new ScopedSettingsView();
+  private readonly view = new ScopedSettingsView('fullscreen');
 
   show(
     context: ExtensionContext,

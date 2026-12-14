@@ -28,7 +28,7 @@ export type ProcessOutput = (text: string) => void;
 export function toolsExplorer(write: ProcessOutput): (pi: ExtensionAPI) => void {
   return (pi) => {
     // pi runs this factory again for every session and reload, so the view is one session's.
-    const view = new CustomViewToggle();
+    const view = new CustomViewToggle("fullscreen");
     pi.on("session_shutdown", () => { view.dispose(); });
 
     pi.registerCommand(COMMAND, {

@@ -148,6 +148,8 @@ buildNpmPackage (finalAttrs: {
     # scrolls it to the user message of a session entry (the inbox's answers jump to
     # the question they answer). Local, not filed upstream.
     ./patches/reveal-entry.patch
+    # Give opted-in extension panes a fixed terminal-sized root without displacing nested dialogs.
+    ./patches/fullscreen-extension-dialog.patch
   ] ++ lib.optional loginModelWorkaround ./patches/startup-model-refresh.patch;
 
   npmDepsHash = "sha256-Y9cQ9Ow4hC/nY7fxpDziEPU3BNVZXsWXYHvYQGI7X30=";
@@ -216,6 +218,7 @@ buildNpmPackage (finalAttrs: {
       test/interactive-mode-widget-placement.test.ts \
       test/interactive-widget-reconciliation.test.ts \
       test/interactive-mode-extension-dialogs.test.ts \
+      test/fullscreen-extension-dialog.test.ts \
       test/extension-editor-paging.test.ts \
       test/interactive-mode-status.test.ts \
       test/interactive-retained-viewport.test.ts \

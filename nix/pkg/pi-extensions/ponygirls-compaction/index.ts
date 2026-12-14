@@ -51,7 +51,7 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
   const { stores, clock } = options;
   const configuration = new CompactionSettings(pi, stores);
   let statusView = new CustomViewToggle();
-  let settingsView = new ScopedSettingsView();
+  let settingsView = new ScopedSettingsView("fullscreen");
   /** A stored value that could not be read at the last resolution; while set, nothing is given to Pi. */
   let fault: string | null = null;
   let started: Started | null = null;
@@ -208,7 +208,7 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
 
   pi.on("session_start", (_event, ctx) => {
     statusView.dispose(); statusView = new CustomViewToggle();
-    settingsView.dispose(); settingsView = new ScopedSettingsView();
+    settingsView.dispose(); settingsView = new ScopedSettingsView("fullscreen");
     started = null; resumeAtTokens = null; lastWarning = null;
     refresh(ctx, true);
   });

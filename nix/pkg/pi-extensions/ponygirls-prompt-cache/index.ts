@@ -95,8 +95,8 @@ function overview(ctx: ExtensionContext, preferences: PromptCachePreferences): P
 export default function promptCacheExtension(pi: ExtensionAPI): void {
   const env = process.env["PI_CACHE_RETENTION"];
   const preferences = new PromptCachePreferences(filePreferences, resolve(getAgentDir(), PREFERENCE_FILE), env === undefined ? undefined : env === "long" ? "long" : "short", entry => pi.appendEntry(SESSION_SETTING, entry));
-  let pane = new ScopedSettingsView();
-  const reset = () => { pane.dispose(); pane = new ScopedSettingsView(); };
+  let pane = new ScopedSettingsView("fullscreen");
+  const reset = () => { pane.dispose(); pane = new ScopedSettingsView("fullscreen"); };
   pi.on("session_start", reset);
   pi.on("session_tree", reset);
   pi.on("session_shutdown", () => pane.dispose());

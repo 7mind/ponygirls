@@ -69,7 +69,7 @@ const NO_PANE: InlinePane = { capturesViewportInput: false, render: () => [], in
 
 export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): void {
   let pane = new CustomViewToggle();
-  let settingsView = new ScopedSettingsView();
+  let settingsView = new ScopedSettingsView('fullscreen');
   /** The settings pane that is being opened or is open: its reading of the index, and whether its view is shown yet. */
   let opening: { readonly abort: AbortController; shown: boolean } | null = null;
 
@@ -139,7 +139,7 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
     }
     const mine = { abort: new AbortController(), shown: false };
     opening = mine;
-    const close = (): void => { mine.abort.abort(); view.dispose(); if (settingsView === view) settingsView = new ScopedSettingsView(); };
+    const close = (): void => { mine.abort.abort(); view.dispose(); if (settingsView === view) settingsView = new ScopedSettingsView('fullscreen'); };
     const release = [pi.on('session_shutdown', close), pi.on('session_start', close), pi.on('session_tree', close)];
     try {
       const first = await gather(ctx, mine.abort.signal, false);

@@ -43,6 +43,10 @@ implements the pane parts; use it instead of formatting by hand.
   paging, or a getter when it depends on the current mode. Set it on the
   component Pi focuses, not on a layout child. Focused overlays already own
   viewport input.
+- If scrolling or changing the selection resizes a pane, open it with
+  `CustomViewToggle("fullscreen")` (or `ScopedSettingsView("fullscreen")`
+  for settings). Pi gives the pane the whole viewport and restores the editor
+  on close. Leave stable inline views and short pickers as they are.
 
 ## Commands
 

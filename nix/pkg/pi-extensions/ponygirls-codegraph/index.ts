@@ -50,7 +50,7 @@ function isDirectory(path: string): boolean {
 
 export default function codegraphExtension(pi: ExtensionAPI): void {
   const configuration = codegraphSettings(pi);
-  let statusView = new CustomViewToggle();
+  let statusView = new CustomViewToggle("fullscreen");
   let settingsView = new ScopedSettingsView();
   let showingSettings: ScopedSettingsView | undefined;
   let launchDisabled = false;
@@ -126,7 +126,7 @@ export default function codegraphExtension(pi: ExtensionAPI): void {
   };
   pi.on("session_start", (_event, ctx) => {
     statusView.dispose();
-    statusView = new CustomViewToggle();
+    statusView = new CustomViewToggle("fullscreen");
     resetSettingsView();
     settingsError = null;
     launchDisabled = process.env.SMIND_CODEGRAPH_DISABLED === "1";
@@ -245,7 +245,7 @@ export default function codegraphExtension(pi: ExtensionAPI): void {
       return;
     }
     statusView.dispose();
-    statusView = new CustomViewToggle();
+    statusView = new CustomViewToggle("fullscreen");
     const view = settingsView;
     showingSettings = view;
     try {

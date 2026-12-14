@@ -211,7 +211,7 @@ export default function (pi: ExtensionAPI): void {
   const bindings = new Map<string, SessionBinding>();
   const durableBindings = processRuntime().bindings;
   const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
-  let settingsView = new ScopedSettingsView();
+  let settingsView = new ScopedSettingsView("fullscreen");
   let currentBinding: SessionBinding | null = null;
   let contextHost: ReturnType<typeof hostChildContext> | undefined;
   pi.events.on(HISTORY_CHANNEL, (value) => {
@@ -939,7 +939,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("session_tree", () => {
     settingsView.dispose();
-    settingsView = new ScopedSettingsView();
+    settingsView = new ScopedSettingsView("fullscreen");
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
