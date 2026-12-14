@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { CliError, embeddingFailure, RemoteError, uncertain } from './errors.js';
 import { ArgumentError, flag, searchMode, integer, makeOperation, option, parseArgs, validateInvocation, type Arguments } from './commands.js';
 import { help, helpHint } from './help.js';
+import { ARCHIVE_READER_HEADER, archiveReaderOf, type ArchiveReader } from './archive-reader-help.js';
 import { bearer, checkSecretDestination, exclusiveSecret, MAX_BYTES, readBounded, readStdin, SessionStore, type Environment } from './files.js';
 import { Presentation, useColor } from './output.js';
 import { isObject, parseJson, type JsonObject } from './json.js';
@@ -86,10 +87,26 @@ export async function run(args: Arguments, env: Environment, notify: (line: stri
     return { ...await runOnce(lexical, env, notify), mode: 'lexical' };
   }
 }
+/** The one deadline and the one bound of the probe of a targeted `archive` help: it is help, so it never waits for the command's 30 s. */
+const PROBE_MS = 2000; const PROBE_BYTES = 4096;
+/** The Archive reader that the origin of `--url` says serves, for `chronicle archive --help --url ORIGIN` and `chronicle help archive --url ORIGIN`
+  * (only: no other command, and never the origin of CHRONICLE_URL, which a wrapper exports). One anonymous GET of the public versions route, to the
+  * validated origin, with no redirect, retry, credential or state: the versions body must decode, and the header must be exactly `legacy` or `shared`.
+  * Anything else, a failure included, is no answer: null, and nothing the server sent is shown. */
+async function archiveReader(args: Arguments, words: readonly string[]): Promise<ArchiveReader | null> {
+  const url = option(args, 'url');
+  if (url === null || words.length !== 1 || words[0] !== 'archive') return null;
+  try {
+    const reply = await new Http(origin(url, flag(args, 'allow-insecure-http')), new Deadline(PROBE_MS)).request('/api/versions', 'GET', null, null, false, { responseBytes: PROBE_BYTES });
+    decodeWire('VersionInfo', reply.data);
+    return archiveReaderOf(reply.headers.get(ARCHIVE_READER_HEADER));
+  } catch { return null; }
+}
 async function runOnce(args: Arguments, env: Environment, notify: (line: string) => Promise<void>): Promise<RunResult> {
   const [command, subcommand] = args.words;
   if (flag(args, 'help') || command === undefined || command === 'help') {
-    const text = help(command === 'help' ? args.words.slice(1) : args.words, command === 'help'); if (text === '') throw new CliError('usage', 'Unknown help command. Run chronicle --help.');
+    const words = command === 'help' ? args.words.slice(1) : args.words;
+    const text = help(words, command === 'help', await archiveReader(args, words)); if (text === '') throw new CliError('usage', 'Unknown help command. Run chronicle --help.');
     return args.json ? { value: { help: text }, text: false } : { value: text, text: true };
   }
   const spec = validateInvocation(args);

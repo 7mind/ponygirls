@@ -15,6 +15,7 @@ import { login } from '../src/account.js';
 import { CliError, definiteFailure, SERVER_TEXT_CHARACTERS } from '../src/errors.js';
 import { SessionStore, type Session } from '../src/files.js';
 import { parseJson, isObject } from '../src/json.js';
+import { bothHelp, legacyHelp, sharedHelp } from '../src/archive-reader-help.js';
 const CASE_CONCURRENCY = 16;
 const CLI = fileURLToPath(new URL('../src/main.js', import.meta.url));
 const ID = '11111111-1111-4111-8111-111111111111'; const GENERATION = '22222222-2222-4222-8222-222222222222';
@@ -367,6 +368,66 @@ test('invalid colour selectors are safe usage failures and JSON suppresses parse
 test('help/catalog are lazy and --json help remains one machine-readable document', async () => {
   for (const args of [['--help'], ['rpc', 'help'], ['rpc', 'help', 'ReadMcpTest']]) { const result = await cli(args, null, { CHRONICLE_TOKEN_FILE: '/unreadable', CHRONICLE_TOKEN: 'ambiguous' }, null); assert.equal(result.code, 0, result.stderr); assert.equal(result.stderr, ''); }
   const result = await cli(['--json', '--help'], null, {}, null); assert.equal(result.code, 0); assert.ok(isObject(parseJson(result.stdout)));
+});
+// Targeted Archive help: `archive --help --url ORIGIN` and `help archive --url ORIGIN` ask the origin's public versions route once,
+// anonymously, which Archive reader serves. The expected paragraph is the production definition of the reader the CASE has its
+// server name; a paragraph that is a part of another is not looked for in it.
+const READER_HEADER = 'X-Chronicle-Archive-Reader';
+const archiveHelpOf = (result: { stdout: string }, json: boolean): string => json ? (parseJson(result.stdout) as { help: string }).help : result.stdout;
+const absentFrom = (expected: string): string[] => [legacyHelp, sharedHelp, bothHelp].filter(text => text !== expected && !expected.includes(text));
+for (const [reader, expected] of [['legacy', legacyHelp], ['shared', sharedHelp], [null, bothHelp]] as const) test(`targeted Archive help shows the rule of the reader the origin names (${reader ?? 'none'}), in both spellings and in JSON, with one anonymous versions request`, async () => {
+  const f = await fixture((q, r) => { if (q.url === '/api/versions') reply(r, 200, VERSION, reader === null ? {} : { [READER_HEADER]: reader }); else r.destroy(); }, null);
+  try {
+    state(f);
+    for (const args of [['archive', '--help'], ['help', 'archive'], ['archive', '--help', '--json'], ['help', 'archive', '--json']]) {
+      const before = f.requests.length;
+      const result = await cli(args, f, { CHRONICLE_TOKEN: 'ambient-secret-0123456789' }, null);
+      assert.equal(result.code, 0, result.stderr); assert.equal(result.stderr, '');
+      const text = archiveHelpOf(result, args.includes('--json')); assert.ok(text.includes(expected), args.join(' '));
+      for (const other of absentFrom(expected)) assert.ok(!text.includes(other), args.join(' '));
+      assert.deepEqual(f.requests.slice(before).map(request => request.path), ['/api/versions']);
+      const request = f.requests[before]!; assert.equal(request.headers.authorization, undefined); assert.equal(request.headers.cookie, undefined);
+    }
+  } finally { await f.close(); }
+});
+test('a targeted Archive help that cannot learn the reader shows both rules, exits 0 and prints nothing the server sent', async () => {
+  const body = (value: unknown, headers: Record<string, string | string[]> = { [READER_HEADER]: 'legacy' }) => (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(200, { 'Content-Type': 'application/json', ...headers }); r.end(typeof value === 'string' ? value : JSON.stringify(value)); };
+  const failure = (status: number) => (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(status, { 'Content-Type': 'application/json', [READER_HEADER]: 'legacy' }); r.end(JSON.stringify({ code: status === 404 ? 'not-found' : 'unavailable', message: 'private-fixture-detail' })); };
+  const held: ServerResponse[] = [];
+  const cases: [string, (q: IncomingMessage, r: ServerResponse) => void][] = [
+    ['another case', body(VERSION, { [READER_HEADER]: 'Legacy' })], ['an unknown word', body(VERSION, { [READER_HEADER]: 'private-fixture-reader' })], ['an empty value', body(VERSION, { [READER_HEADER]: '' })],
+    ['a repeated header', body(VERSION, { [READER_HEADER]: ['legacy', 'legacy'] })], ['two words', body(VERSION, { [READER_HEADER]: 'legacy, shared' })],
+    ['a 404', failure(404)], ['a 503', failure(503)],
+    ['a redirect', (_q, r) => { r.writeHead(307, { Location: 'http://127.0.0.1:1/private-fixture-target', [READER_HEADER]: 'legacy' }); r.end(); }],
+    ['a body that is not versions', body({ private: 'fixture' })], ['a body that is not JSON', body('private-fixture-text')], ['a body of other members', body({ ...VERSION, private: 'fixture' })],
+    ['a body beyond the probe bound', body({ ...VERSION, supported: Array.from({ length: 2000 }, () => '1.9.0') })],
+    ['no answer', (_q, r) => { held.push(r); }],
+  ];
+  try {
+    for (const [name, handler] of cases) {
+      const f = await fixture(handler, null);
+      try {
+        const result = await cli(['archive', '--help'], f, {}, null);
+        assert.equal(result.code, 0, `${name}: ${result.stderr}`); assert.equal(result.stderr, '', name);
+        assert.ok(result.stdout.includes(bothHelp), name); assert.ok(!result.stdout.includes(legacyHelp), name); assert.ok(!result.stdout.includes('private-fixture'), name);
+        assert.equal(f.requests.length, 1, name);
+      } finally { for (const response of held.splice(0)) response.destroy(); await f.close(); }
+    }
+  } finally { for (const response of held) response.destroy(); }
+});
+test('Archive help probes only for an explicit valid --url: never for CHRONICLE_URL, another command, an argument or an invalid origin', async () => {
+  const f = await fixture((_q, r) => reply(r, 200, VERSION, { [READER_HEADER]: 'shared' }), null);
+  try {
+    state(f);
+    const ambient = { CHRONICLE_URL: f.origin, CHRONICLE_TOKEN: 'ambient-secret-0123456789', CHRONICLE_TOKEN_FILE: '/unreadable' };
+    for (const args of [['archive', '--help'], ['help', 'archive']]) {
+      const result = await cli(args, null, ambient, null); assert.equal(result.code, 0, result.stderr); assert.ok(result.stdout.includes(bothHelp));
+    }
+    for (const args of [['messages', '--help'], ['archive', 'needle', '--help'], ['search', '--help'], ['versions', '--help']]) { const result = await cli(args, f, {}, null); assert.equal(result.code, 0, `${args.join(' ')}: ${result.stderr}`); }
+    const invalid = await cli(['--url', 'https://example.org/path', 'archive', '--help'], null, {}, null);
+    assert.equal(invalid.code, 0, invalid.stderr); assert.equal(invalid.stderr, ''); assert.ok(invalid.stdout.includes(bothHelp));
+    assert.equal(f.requests.length, 0);
+  } finally { await f.close(); }
 });
 test('public versions and default human output do not read ambient bearer files', async () => {
   const f = await fixture((_q, r) => reply(r, 200, VERSION, {}), null); try {

@@ -3,7 +3,7 @@
 `chronicle` is a standalone Node24 application client, not the collector or server
 administration executable. No server/Graal dependency is installed. Run
 `chronicle --help` for commands/examples; help and `rpc help` need neither
-credentials nor a running service.
+credentials nor a running service, with one exception below.
 
 Human-readable, untruncated output is the default, even in pipes. Use
 `chronicle COMMAND --help` or `chronicle help COMMAND` for relevant options and
@@ -11,6 +11,21 @@ examples (including `chronicle groups invite --help`). Invalid commands, arity,
 unused flags and numeric bounds fail locally with usage guidance, without
 requiring an origin, credential file or service. Use `--` before literal
 option-like positional text, for example `chronicle search -- '--help'`.
+
+`chronicle archive --help --url ORIGIN` (and `chronicle help archive --url ORIGIN`)
+is the one help that is not local. The server serves the Archive from one of two
+readers (`search.index`: `legacy`, the default, or `shared`), and they match
+differently, so the help of `archive` shows the rule of the reader that serves. The
+CLI asks the explicit origin once: one anonymous `GET /api/versions` (no credential,
+session or token read or written, no redirect, no retry, a 2 s deadline, at most
+4 KiB), whose body must decode as the generated `VersionInfo` and whose response
+header `X-Chronicle-Archive-Reader` must be exactly `legacy` or `shared`. In every
+other case — no `--url` (a `CHRONICLE_URL` in the environment is not asked), an
+invalid origin, a timeout, a redirect, a status other than success, an oversized
+or invalid body, a missing, repeated or unknown header, an older server — the help
+shows both rules, exits 0 and prints nothing the server sent. `--json` carries the
+same text in `help`. No other command probes. The probe reveals to the origin only
+the caller's address and that the CLI asked for help.
 
 `--color auto|always|never` works before or after a command. Auto styles human
 output only when that output stream is a TTY, unless `NO_COLOR` is nonempty or

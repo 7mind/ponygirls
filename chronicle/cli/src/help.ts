@@ -1,3 +1,4 @@
+import { archiveReaderHelp, type ArchiveReader } from './archive-reader-help.js';
 export interface CommandSpec {
   readonly path: string;
   readonly usage: string;
@@ -14,6 +15,8 @@ function command(path: string, arguments_: string, description: string, options:
   return { path, usage: `chronicle ${path}${arguments_ === '' ? '' : ` ${arguments_}`}`, description, options, minimum, maximum, kind, notes, example };
 }
 const SESSION = 'Human session only. Use chronicle login first.';
+/** The notes of `archive`: the paragraph on Lexical matching is the rule of the reader a targeted invocation was told serves (`chronicle archive --help --url ORIGIN`), both rules otherwise. */
+const archiveNotes = (reader: ArchiveReader | null): string => `${SESSION} Page limit 1..10 (default 10). Sorting defaults to LastTimestamp. ${archiveReaderHelp(reader)}`;
 const JOBS = 'Human session by default; --auth bearer uses a token with the OperateJobs scope (with Read).';
 const PIN = 'Copy revision and generationId from the cited ContentView; no silent HEAD repinning.';
 const ID = '11111111-1111-4111-8111-111111111111';
@@ -28,7 +31,7 @@ const COMMANDS: readonly CommandSpec[] = [
   command('tokens revoke', 'TOKEN_UUID --yes', 'Revoke an issued account token.', [], 3, 3, 'direct', SESSION, `chronicle tokens revoke ${ID} --yes`),
   command('whoami', '', 'Show the identity of the selected credential.', [], 1, 1, 'operation', 'Auto uses a configured bearer token, otherwise the independent human session.', 'chronicle whoami'),
   command('search', "'TEXT'", 'Search indexed sessions; hybrid is the default mode.', ['mode', ...FILTER, ...SCOPE, ...PAGE], 2, 2, 'operation', 'Scope: repeat --session UUID (Chronicle ids) and --producer-session ID (the producing tool\'s ids, e.g. $PI_SESSION_ID) to search only the sessions they name; a server without scoped search refuses them. Without --mode, hybrid is sent; if the embedding service fails, one lexical retry runs with a stderr notice. An explicit --mode is never substituted. Counts retain ExactMatches/CandidateWindow and ranking limits.', "chronicle search 'deployment failure' --limit 20 --json"),
-  command('archive', "['EXPRESSION']", 'Search archived source evidence using the expression language.', [...CURSOR, 'sort', 'ascending', 'no-relevance'], 1, 2, 'operation', `${SESSION} Page limit 1..10 (default 10). Sorting defaults to LastTimestamp. Legacy Archive Lexical matches case-insensitive literal substrings in source and metadata. Shared Archive Lexical matches stemmed words in published piece text, summaries, tags and head metadata, not substrings within words; stop-only and punctuation-only operands match nothing. Unpublished titles can match, but unpublished, ahead-of-publication and context-only message text does not; Find remains literal.`, "chronicle archive '' --limit 10"),
+  command('archive', "['EXPRESSION']", 'Search archived source evidence using the expression language.', [...CURSOR, 'sort', 'ascending', 'no-relevance'], 1, 2, 'operation', archiveNotes(null), "chronicle archive '' --limit 10"),
   command('session', 'UUID', 'Show full session metadata, source provenance and ContentView.', VIEW, 2, 2, 'operation', PIN, `chronicle session ${ID}`),
   ...['messages', 'chunks'].map(path => command(path, 'UUID', `Read a page of ${path} without truncating source text.`, [...VIEW, ...PAGE], 2, 2, 'operation', PIN, `chronicle ${path} ${ID} --revision 3 --offset 20`)),
   command('passages', 'UUID --revision N', 'Read a page of passages from an explicit content view.', [...VIEW, ...PAGE], 2, 2, 'operation', `${SESSION} ${PIN}`, `chronicle passages ${ID} --revision 3`),
@@ -71,7 +74,8 @@ export function commandSpec(words: readonly string[]): CommandSpec | null {
   return COMMANDS.find(spec => spec.path === first) ?? null;
 }
 export function usage(words: readonly string[]): string { const spec = commandSpec(words); return spec === null ? 'Usage: chronicle [global options] COMMAND [options]' : `Usage: ${spec.usage}`; }
-export function help(words: readonly string[], exact: boolean): string {
+/** `reader`: the Archive reader a targeted invocation was told serves; null: both rules. Only `archive`'s notes depend on it. */
+export function help(words: readonly string[], exact: boolean, reader: ArchiveReader | null = null): string {
   if (words.length === 0) return HELP;
   const spec = commandSpec(words); const target = words.map((word, index) => index === 0 && word === 'call' ? 'rpc' : word).join(' ');
   if (spec === null || (exact && spec.path !== target)) return '';
@@ -79,7 +83,7 @@ export function help(words: readonly string[], exact: boolean): string {
   const nested = spec.kind === 'group' || spec.path === 'groups' ? `\n${COMMANDS.filter(child => child.path.startsWith(`${spec.path} `)).map(child => `  ${child.usage}`).join('\n')}\n` : '';
   const paging = spec.options.includes('offset') ? '\n--offset N >= 0; --limit 1..100 (default 20). Pages are explicit.\n' : '';
   const modes = spec.path === 'search' ? '\n--mode lexical|semantic|hybrid (default hybrid). Repeat --tag for filters.\n' : '';
-  return `${usage(words)}\n${spec.description}\n${options}${nested}${paging}${modes}\n${spec.notes}\n\nExamples:\n  ${spec.example}\n\nGlobal: --url ORIGIN, --auth auto|session|bearer, --timeout-ms N,\n        --color auto|always|never, --json, --help. See chronicle --help.\n`;
+  return `${usage(words)}\n${spec.description}\n${options}${nested}${paging}${modes}\n${spec.path === 'archive' ? archiveNotes(reader) : spec.notes}\n\nExamples:\n  ${spec.example}\n\nGlobal: --url ORIGIN, --auth auto|session|bearer, --timeout-ms N,\n        --color auto|always|never, --json, --help. See chronicle --help.\n`;
 }
 export function helpHint(words: readonly string[]): string { const spec = commandSpec(words); return spec === null ? 'Run chronicle --help for commands.' : `Run chronicle ${spec.path} --help for options and examples.`; }
 
@@ -151,6 +155,9 @@ Global options:
   --color auto|always|never     Auto: TTY human output only; honours NO_COLOR / TERM=dumb
   --json | --help               JSON is always plain; help is local, with no credentials
   help COMMAND [SUBCOMMAND]     Or COMMAND [SUBCOMMAND] --help: specific options/examples
+                                One exception: archive --help --url ORIGIN (or help archive --url ORIGIN)
+                                asks that origin once, anonymously, which Archive reader serves and shows
+                                its Lexical rule; without --url, or if it cannot tell, both rules are shown
 
 Examples:
   chronicle --url https://archive.example login --login alice --password-file /private/password
