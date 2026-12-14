@@ -23,13 +23,14 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     val offered=request(1,None,0)
     (f.archive.ingest(Owner,offered).sessionId,offered)
   }
-  private def publish(f: PublicationFixture,count: Int,indexed: Boolean): Key = {
+  private def publish(f: PublicationFixture,count: Int,indexed: Boolean): Key = publishing(f,count,indexed)._1
+  private def publishing(f: PublicationFixture,count: Int,indexed: Boolean): (Key,Claim) = {
     val id=f.archive.ingest(Owner,request(count,None,0)).sessionId
     val c=claim(f,config)
     assertEquals(c.sessionId,id)
     def switch(): Boolean = f.archive.publishProblems(c,rows(c,2,OrdinaryVector))
     assert(if(indexed) switch() else f.withoutPreparation(switch()))
-    Key(id,f.archive.session(Owner,id).view.generationId.get)
+    (Key(id,f.archive.session(Owner,id).view.generationId.get),c)
   }
   private def drop(unit: RetrievalUnit,id: UUID): Unit = { PiecesPurge.detach(unit,id.toString); () }
   private def withHeads[A](f: PublicationFixture)(work: RetrievalUnit => A): A = f.verifyWrite((_,heads) => work(heads))
@@ -193,7 +194,7 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
   }}
 
   test("pieces-content: a matching receipt does not prove a piece's projected content") { fixture { f =>
-    val key=publish(f,3,false)
+    val (key,published)=publishing(f,3,false)
     val (plan,payload,form)=f.read { reader =>
       val plan=reader.plan(PublicationPieces.Target.Fill(key.session,key.candidate))
       (plan,reader.pieces(plan,0,3,PublicationPieces.Selection.Whole),reader.vectorForm(plan))
@@ -203,19 +204,35 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
       val changed=if(piece.slot==1) chunk.copy(summary="altered synthetic summary") else chunk
       (SessionProjection.pieceChunk(changed),Some(piece.vector.widened.map(_.toDouble).toList))
     }
-    f.joined { (journal,unit) =>
+    // The installation and its receipt are those of the real publishing claim: its revision binding, owner, profile,
+    // epochs and request. Only the projection of slot 1 differs from the native publication.
+    val binding=Binding(Origin.PublishedFill,published.owner,published.targetEpoch,published.indexingEpoch,published.profile,
+      published.revision,published.revisionBinding.id,Some(key.candidate),plan.count,None)
+    val opening=pending(key,1,binding)
+    val (pin,attempt)=f.joined { (journal,unit) =>
       val profile=SearchUnits.profile(IndexProfileCatalog.current(config).preferred)
-      val binding=Binding(Origin.PublishedFill,Owner,0L,0L,config.profile,plan.publication.revision,UUID.randomUUID(),
-        Some(key.candidate),plan.count,None)
-      val opening=pending(key,1,binding)
-      val (token,pin,desc,progress)=plant(unit,key,projection,Some(ManifestMode.Vectors(profile,form)),f.verifyDescriptionRequest(opening))
+      val (token,pin,desc,progress)=plant(unit,key,projection,Some(ManifestMode.Vectors(profile,form)),f.verifyDescriptionRequest(opening),
+        opening.authority)
       val indexed=Indexed(token.incarnation,None,form,progress.digest,0,Wire.hash(""),None)
       val attempt=opening.copy(binding=binding.copy(indexed=Some(indexed)),state=State.Sealed,description=Some(desc),stage=Some(token),
         appended=progress,checked=plan.count)
       journal.beforeNewFill(key)
       journal.record(attempt,None)
       journal.switched(attempt,Receipt.Installed(pin))
+      (pin,attempt)
     }
+    // Before either verification: the native publication, the head, the life, the count and the receipt agree, and the
+    // Manifest sample differs from the native projection at slot 1 only.
+    val (head,life,sample)=f.readIndex((unit,_) => (unit.manifestHead(key.session.toString),unit.incarnation(key.session.toString),
+      unit.manifestPieces(key.session.toString,pin,0,plan.count)))
+    assertEquals(head.map(_.pin),Some(pin))
+    assertEquals(attempt.binding.indexed.map(_.incarnation),Some(life))
+    assertEquals(f.readTransition((j,_,_,_) => j.history(key).map(a => (a.binding,a.receipt))),
+      Vector((attempt.binding,Some(Receipt.Installed(pin)))))
+    assertEquals(sample.map(_.ordinal),payload.map(_.slot))
+    assertEquals(sample.size,plan.count)
+    assertEquals(payload.zip(sample).map((piece,seen) => StageProgress.pieceDigest(SessionProjection.pieceChunk(piece.value.chunk),
+      Some(piece.vector.widened.map(_.toDouble).toList))==seen.digest).toList,List(true,false,true))
     discrepancies(verify(f,false))
     only(verify(f,true),PiecesContent,s"session=${key.session} slot=1")
   }}
@@ -382,14 +399,14 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
   }}
 
   private def plant(unit: RetrievalUnit,key: Key,pieces: Vector[(InputChunk,Option[List[Double]])],mode: Option[ManifestMode],
-    descriptionRequest: => String = UUID.randomUUID().toString):
+    descriptionRequest: => String = UUID.randomUUID().toString,
+    authority: ManifestAuthority = ManifestAuthority("verify-contract",None)):
     (StageToken,ManifestPin,DescriptionToken,StageProgress) = {
     val id=key.session.toString
     val life=unit.createIncarnation(id,unit.incarnation(id))(true)
     val held=unit.manifestHead(id)
     val progress=pieces.foldLeft(StageProgress.Empty)((p,row) => StageProgress.append(p,row._1,row._2))
     val version=s"${key.candidate}.${progress.digest}"
-    val authority=ManifestAuthority("verify-contract",None)
     val owners=Set(Owner)
     val desc=unit.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,held,owners),descriptionRequest,
       ManifestDescription(Vector.empty,Set.empty,true,false,None),0))
