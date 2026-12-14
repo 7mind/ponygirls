@@ -70,7 +70,9 @@ private[mongodb] object MongoHeldProofLegFixture extends PiecesPreparationContra
     private var cleanup = List.empty[() => Unit]
     private def onClose(undo: () => Unit): Unit = { cleanup = undo :: cleanup }
 
-    private def attach(cfg: Config, seam: UnitSeam, start: Boolean): Deployment = {
+    /** `exact` is a prior occurrence's own kept resolution: reopening it is read-only and refuses once that
+      * occurrence was superseded. Without it the saved adoption is read and resolved now. */
+    private def attach(cfg: Config, seam: UnitSeam, start: Boolean, exact: Option[MongoSearchStartup.Resolved]): Deployment = {
       val startup = manager(MongoSearchStartup.open(db.db.endpoint, cfg, ServerSuite.Limits, seam = seam))
       def resolve() = {
         val saved = startup.saved()
@@ -83,7 +85,7 @@ private[mongodb] object MongoHeldProofLegFixture extends PiecesPreparationContra
             .foreach(c => direct.ensure(c.name, c.indexes))
         }
       }
-      val kept = resolve()
+      val kept = exact.getOrElse(resolve())
       val _ = startup.reopen(kept)
       new Deployment(startup.storage, cfg, startup.catalog, kept, physical, onClose)
     }
@@ -96,8 +98,13 @@ private[mongodb] object MongoHeldProofLegFixture extends PiecesPreparationContra
       new Deployment(base.archive, settings, catalog, joined.resolution, physical, onClose)
     }
     val competing: Deployment = new Deployment(base.competing, settings, catalog, archive.resolution, physical, onClose)
-    def start(cfg: Config, seam: UnitSeam = UnitSeam.none): Deployment = attach(cfg, seam, start = true)
-    def reopen(cfg: Config, seam: UnitSeam = UnitSeam.none): Deployment = attach(cfg, seam, start = false)
+    def start(cfg: Config, seam: UnitSeam = UnitSeam.none): Deployment = attach(cfg, seam, start = true, None)
+    /** A fresh handle on the occurrence `prior` kept: its settings and exact resolution, read-only. It refuses when a
+      * later start superseded that occurrence, even one that adopted the same space again. */
+    def reopen(prior: Deployment, seam: UnitSeam = UnitSeam.none): Deployment =
+      attach(prior.settings, seam, start = false, Some(prior.resolution))
+    /** A fresh handle on whatever occurrence is saved now (not an earlier one), without starting. */
+    def attachLatest(cfg: Config, seam: UnitSeam = UnitSeam.none): Deployment = attach(cfg, seam, start = false, None)
     def startTransitionProfile(cfg: Config): (SessionArchive, Auth) = {
       val active = start(cfg)
       active -> active.auth

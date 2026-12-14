@@ -34,7 +34,7 @@ final class MongoHeldProofLegTest extends HeldPiecesProofContract(MongoHeldProof
       assertEquals(declared, Vector(None, Some(37)))
       val active = f.start(next)
       val seal = proof(new HeldPiecesProducer(store(active)), held.id, 2)
-      val cold = new HeldPiecesProducer(store(f.reopen(next)))
+      val cold = new HeldPiecesProducer(store(f.reopen(active)))
       assertEquals(proof(cold, held.id, 1), seal)
       val saved = cold.withSeal(seal)(_.pieces(0, 2))
       assertEquals(saved.map(_.ordinal), declared.map(HeldOrdinal.Legacy.apply))
@@ -58,6 +58,16 @@ final class MongoHeldProofLegTest extends HeldPiecesProofContract(MongoHeldProof
         }
       } finally undo()
       assertEquals(producer.withSeal(seal)(_.pieces(0, 1)), committed)
+    }
+  }
+
+  test("reopening a kept occurrence refuses once a later start superseded it, though the same space was started again") {
+    Fixture.owned(config, IndexProfileCatalog.current(config)) { f =>
+      val first = f.start(next)
+      val _ = f.start(config)
+      val again = f.start(next)
+      assertEquals(intercept[DomainError](f.reopen(first)).code, "config")
+      val _ = f.reopen(again)
     }
   }
 }
