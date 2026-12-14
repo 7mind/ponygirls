@@ -5,6 +5,7 @@ import chronicle.storage.transfer.Manifest.{Run as _, *}
 import io.circe.Json
 import java.util.UUID
 import org.bson.BsonDocument
+import ponygirls.mongodb.Doc
 import ponygirls.retrieval.ManifestVectorForm
 import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
@@ -27,8 +28,8 @@ final class MongoTransferGenerationVectorFormTest extends munit.FunSuite with Mo
   private val otherGid = UUID.randomUUID()
   private val namespace = chronicle.SessionProjection.piecesNamespace
   private def named(g: UUID): IndexId = IndexId(namespace, sid, IndexSubject.Publication(g), s"$g.${Digest.hash(Vector.empty).hex}")
-  private def row(g: UUID, revision: Int = 1): Record.Generation =
-    Record.Generation(GenerationId(sid, g), revision, "profile", Some("ContextAwareProblems"), 0L, false, Some(UUID.randomUUID()), None)
+  private def row(g: UUID, run: Option[UUID] = Some(UUID.randomUUID())): Record.Generation =
+    Record.Generation(GenerationId(sid, g), 1, "profile", Some("ContextAwareProblems"), 0L, false, run, None)
   private def installation(id: IndexId, form: HeldVectorForm): Record.IndexInstallation = Record.IndexInstallation(id, 0L, Some("profile"), Some("space"),
     Vector("a"), Some("a"), InstallationState.Installed, 0, Digest.hash(Vector.empty), Description(true, false, None, Vector.empty, 0,
       Value.SemanticJson(Json.arr()), Digest.hash(Vector.empty)), None, LexicalRule.id, Some(form))
@@ -73,7 +74,8 @@ final class MongoTransferGenerationVectorFormTest extends munit.FunSuite with Mo
   test("the generation's document carries its mark as the importer's construction site states it, the wire record is the same either way, and every generation is priced in the marked form") {
     timed("document") {
       val record = row(gid)
-      def document(form: ManifestVectorForm): BsonDocument = MongoTransferPublicationImportCore.generation(record, None, None, Some(2), form)
+      val job = Some(UUID.randomUUID())
+      def document(form: ManifestVectorForm): BsonDocument = MongoTransferPublicationImportCore.generation(record, None, None, Some(2), form, job)
       val (plain, marked) = (document(ManifestVectorForm.Float32), document(ManifestVectorForm.Float16))
       assertEquals(GenerationDocs.pieceForm(plain), ManifestVectorForm.Float32)
       assertEquals(GenerationDocs.pieceForm(marked), ManifestVectorForm.Float16)
@@ -81,7 +83,13 @@ final class MongoTransferGenerationVectorFormTest extends munit.FunSuite with Mo
       assertEquals(encode(MongoTransferPublicationCore.generation(plain)), encode(MongoTransferPublicationCore.generation(marked)))
       // The census prices every generation in the form that the writer's cost uses: the larger document.
       val priced = MongoTransferPublicationImportCore.generation(record, None, None, Some(2))
-      assertEquals(priced, marked)
+      // The job of the Job record is stored beside the mark, and none is written for a generation without a run.
+      assertEquals(GenerationDocs.generation(marked).publishingJob, job)
+      assertEquals(GenerationDocs.generation(priced).publishingJob.nonEmpty, record.run.nonEmpty)
+      val runless = row(gid, None)
+      assertEquals(GenerationDocs.generation(MongoTransferPublicationImportCore.generation(runless, None, None, Some(2), ManifestVectorForm.Float32, None)).publishingJob, None)
+      val refused = try { MongoTransferPublicationImportCore.generation(runless, None, None, Some(2), ManifestVectorForm.Float32, job); None } catch { case e: TransferFailure => Some(e.code) }
+      assertEquals(refused, Some(Refusal.MissingLink))
       val (small, large) = (ContentRows.size(plain), ContentRows.size(marked))
       assert(large > small && ContentRows.size(priced) == large, s"$small $large")
       println(s"chronicle-mongodb generation form: the mark adds ${large - small} BSON bytes to a generation of $small")
@@ -137,6 +145,25 @@ final class MongoTransferGenerationVectorFormTest extends munit.FunSuite with Mo
       // Restored.
       stored(storage, historical, ManifestVectorForm.Float32)
       assertEquals(walked(storage).map(encode), clean.map(encode))
+      // The publishing job: the job that the Job record names for the generation's revision and profile, and none without a run. A job
+      // that differs, one that is absent where the record names it, and one that stands beside no run each prevent the readback.
+      Vector(pointed, historical).foreach { id =>
+        val before = raw(storage, id)
+        assert(before.get("job").isString && before.get("run").isString, s"the native writer left no job or run on $id")
+        Vector[(String, BsonDocument => Unit)](
+          "another job" -> ((d: BsonDocument) => { d.put("job", Doc.text(UUID.randomUUID().toString)); () }),
+          "no job" -> ((d: BsonDocument) => { d.put("job", org.bson.BsonNull.VALUE); () }),
+          "a job and no run" -> ((d: BsonDocument) => { d.put("run", org.bson.BsonNull.VALUE); () })).foreach { (label, change) =>
+          val planted = before.clone()
+          change(planted)
+          storage.writing(unit => GenerationDocs.collection.in(unit).put(planted))
+          assertEquals(raw(storage, id), planted, label)
+          assertEquals(refused(), (Refusal.ManifestMismatch, Some(Kind.Generation)), label)
+          storage.writing(unit => GenerationDocs.collection.in(unit).put(before))
+          assertEquals(raw(storage, id), before, label)
+          assertEquals(walked(storage).map(encode), clean.map(encode), label)
+        }
+      }
     } }
   }
 }
