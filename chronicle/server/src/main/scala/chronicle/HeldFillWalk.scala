@@ -54,6 +54,13 @@ private[chronicle] object HeldFillWalk {
         a.description.contains(DescriptionToken(SessionProjection.piecesNamespace,id,x.incarnation,a.request)) && a.appended==StageProgress(b.count,x.digest) &&
         a.stage.contains(StageToken(SessionProjection.piecesNamespace,id,x.incarnation,pin.version,pin.id)))
   }
+  // The receipt of an earlier, fenced life when a damaged posting leaves no binding to compare: its own tokens only.
+  private def historical(a: Attempt,id: UUID,g: UUID,pin: ManifestPin): Boolean =
+    a.state==State.Sealed && a.key==Key(id,g) && a.version.contains(pin.version) && a.binding.indexed.exists(x =>
+      x.incarnation.live && a.reason.isEmpty && a.pairs==x.pairCount &&
+        a.description.contains(DescriptionToken(SessionProjection.piecesNamespace,id.toString,x.incarnation,a.request)) &&
+        a.stage.contains(StageToken(SessionProjection.piecesNamespace,id.toString,x.incarnation,pin.version,pin.id)))
+  private def posting(s: Subject,g: UUID): Boolean = s==Subject.Bad(g,HeldPiecesProof.Reason.Posting)
   // Reconstruct the fresh mapping rather than treating an editable target or a version prefix
   // as the identity of this attempt. This authenticates neither page content nor an installation.
   private def maps(id: UUID,r: HeldRestoreJournal.Row): Boolean = {
@@ -118,7 +125,7 @@ private[chronicle] object HeldFillWalk {
               val valid=ready.exists(b => b.source.session==id && b.source.generation==generation && recorded(a,b,pin))
               if(valid && pt.head.exists(_.pin==pin) && a.binding.indexed.exists(_.incarnation==pt.life) &&
                   at.index.stageStatus(a.stage.get)==StageStatus(a.appended,Some(SealProgress(a.checked,true)),Some(pin))) Action.End(Result.OrdinaryCurrent)
-              else if(valid && pt.head.isEmpty && a.binding.indexed.exists(_.incarnation.epoch<pt.life.epoch)) Action.Prepare
+              else if((valid || posting(s,generation) && historical(a,id,generation,pin)) && pt.head.isEmpty && a.binding.indexed.exists(_.incarnation.epoch<pt.life.epoch)) Action.Prepare
               else Action.End(Result.ConflictingPoint)
             case _ if pt.head.nonEmpty => Action.End(Result.ConflictingPoint)
             case _ if ordinary.exists(a => a.open && a.binding.origin!=Origin.PublishedFill) => Action.End(Result.Moved)
@@ -234,7 +241,7 @@ private[chronicle] object HeldFillWalk {
         if(!s.ordinary(Key(id,g)).forall(a => a.receipt.forall {
           case Receipt.Installed(pin) => subject match {
             case Subject.Ready(b,_,_) => recorded(a,b,pin) && a.binding.indexed.exists(_.incarnation.epoch<life.epoch)
-            case _ => false
+            case bad => posting(bad,g) && historical(a,id,g,pin) && a.binding.indexed.exists(_.incarnation.epoch<life.epoch)
           }
           case _ => false
         })) PublicationPieces.stale()
