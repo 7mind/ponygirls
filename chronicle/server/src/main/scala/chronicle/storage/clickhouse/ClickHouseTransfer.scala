@@ -134,7 +134,13 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
             val retirement = Retirement(r, proof, done.retirement)
             val handoff = r.placement match {
               case Placement.Store => check(done.handoff.isEmpty, Refusal.JournalDivergence); None
-              case Placement.Files(binding) => Some(RootHandoff(binding, retirement, done.handoff.getOrElse(refuse(Refusal.JournalDivergence))))
+              case Placement.Files(binding) =>
+                check(done.handoff.nonEmpty, Refusal.JournalDivergence)
+                // The stored value is compared with the hand-off derived from this binding and this retirement, in
+                // full; a value that is not that is no receipt of the retirement and is not rebuilt into one.
+                val derived = RootAuthority.handoff(binding, retirement)
+                check(done.handoff.contains(derived.transition), Refusal.RootAuthority)
+                Some(derived)
             }
             TargetStanding.Complete(Complete(proof, retirement, witness(r, event, view.head), handoff))
           case None => verified.fold[TargetStanding](TargetStanding.Reserved(r, progress(view)))(TargetStanding.Verified.apply)
@@ -154,12 +160,14 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     result <- saved.fold(catalog(retained).flatMap(pristine(_, retained)).map[TargetStanding](TargetStanding.Empty.apply))(IO.pure)
   } yield result).recover { case e: TransferFailure if e.code == Refusal.TargetOccupied => TargetStanding.Occupied }
 
-  private def bindings(r: Reservation): Unit = {
+  /** `files` admits a Files placement, and only the exact completion of [[complete]] passes it: preflight, `reserve`
+    * and every other step keep refusing it. The placement is always the one this handle was selected with. */
+  private def bindings(r: Reservation, files: Boolean = false): Unit = {
     val h = r.frozen.header
     // The layout a frozen source carries is the last migration a completed start leaves, which the fence reads
     // from the same place; the fence's own marker was that migration only until a later one was added.
     check(h.sourceLayout == PostgresLifecycle.searchFillSchema._2, Refusal.SourceLayout)
-    check(r.placement == Placement.Store && r.placement == placement, Refusal.Placement)
+    check(r.placement == placement && (files || r.placement == Placement.Store), Refusal.Placement)
     check(h.accountKeyIdentity == accountKey, Refusal.AccountKey)
     check(h.deployment == deployment.identity && h.adoption == adoption && h.policy == policy, Refusal.Deployment)
   }
@@ -244,10 +252,10 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     }
   }
 
-  private def matching(view: ReadView, r: Reservation): Unit = {
+  private def matching(view: ReadView, r: Reservation, files: Boolean = false): Unit = {
     check(negative(view, r.id).isEmpty, Refusal.Disabled)
     check(view.get(State, Archive).exists(row => reservation(row) == r), Refusal.WrongReservation)
-    bindings(r); runBinding(view, r); ()
+    bindings(r, files); runBinding(view, r); ()
   }
   private def importing(view: ReadView, r: Reservation): Unit = {
     matching(view, r)
@@ -790,30 +798,34 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
 
   def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] = {
     val r = verified.reservation
+    // The one decision this call may deliver: the stored one, with its own historical head, and no other.
+    def same(saved: Complete): Complete = {
+      check(saved.verified == verified && saved.retirement == retirement && saved.handoff == root, Refusal.WrongRetirement); saved
+    }
     for {
       id <- physicalTarget
       _ <- IO {
         pins(r, id)
         check(retirement.reservation == r && retirement.verified == verified, Refusal.WrongRetirement)
+        // A Store placement brings no hand-off; a Files placement brings exactly the one derived from its binding and
+        // this retirement. Deriving it proves no commit: the decision below does.
         check(r.placement match {
           case Placement.Store => root.isEmpty
-          case Placement.Files(binding) => root.exists(p => p.root == binding && p.retirement == retirement)
+          case Placement.Files(binding) => root.contains(RootAuthority.handoff(binding, retirement))
         }, Refusal.RootAuthority)
       }
-      prior <- read { view => matching(view, r); readStanding(view, id, Some(r.id)) }
+      prior <- read { view => matching(view, r, files = true); readStanding(view, id, Some(r.id)) }
       result <- prior match {
-        case Some(TargetStanding.Complete(saved)) => IO {
-          check(saved.verified == verified && saved.retirement == retirement && saved.handoff == root, Refusal.WrongRetirement); saved
-        }
+        case Some(TargetStanding.Complete(saved)) => IO(same(saved))
         case Some(TargetStanding.Verified(saved)) if saved == verified => for {
           _ <- write({ view =>
-            matching(view, r)
+            matching(view, r, files = true)
             check(view.get(CompleteEvent, Archive).isEmpty && verifiedAt(view, r).contains(verified), Refusal.WrongRetirement)
             check(at(id, view) == verified.verifiedHead, Refusal.TargetChanged)
             CompleteRows(r, CompleteAt(retirement.transition, root.map(_.transition))).foreach(view.put)
           }, None)
           done <- read { view => readStanding(view, id, Some(r.id)) match {
-            case Some(TargetStanding.Complete(saved)) => saved
+            case Some(TargetStanding.Complete(saved)) => same(saved)
             case _ => refuse(Refusal.NotReady)
           }}
         } yield done
