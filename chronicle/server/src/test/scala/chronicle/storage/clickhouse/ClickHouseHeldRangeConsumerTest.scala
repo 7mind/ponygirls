@@ -161,8 +161,9 @@ final class ClickHouseHeldRangeConsumerTest extends munit.FunSuite {
     val e = new Earlier(f, w)
     val catalog = start(e)
     plants(f, w, key.session, n, token(w, key), lane(e.storage, catalog),
-      // The ordinary installation's tail probe names the surplus at the source walk and at the seek, before any count is read.
-      Vector.fill(2)(Finding(Address.Publication(key.session.toString, None, None), RangeSurplus)))
+      // The ordinary installation's tail probe meets the surplus at the source walk and at the seek, before any count is read;
+      // the two walks raise it identically and the verifier reports it once.
+      Vector(Finding(Address.Publication(key.session.toString, None, None), RangeSurplus)))
   }
 
   check("an escaped reading, another thread and another publication's position certify nothing") { f =>
