@@ -53,8 +53,9 @@ private[mongodb] final class MongoTransferSearchPhysicalEvidence(spaces: Vector[
     case e: RetrievalError if e.reason.contains(UnavailableReason.CapacityExceeded) => fail(at, Refusal.Limit)
   }
   private def canonical(text: String): Option[UUID] = scala.util.Try(UUID.fromString(text)).toOption.filter(_.toString == text)
-  private def expectation(space: Space, id: Option[UUID]): Key =
-    Key(Kind.IndexExpectation, Vector[Part](Part.Text(space.retrieval.namespace)) ++ id.map(Part.Id(_)).toVector)
+  private def named(space: Space, kind: Kind, id: Option[UUID]): Key =
+    Key(kind, Vector[Part](Part.Text(space.retrieval.namespace)) ++ id.map(Part.Id(_)).toVector)
+  private def expectation(space: Space, id: Option[UUID]): Key = named(space, Kind.IndexExpectation, id)
 
   /** Whether the namespace has its rule. A namespace that nothing was ever written to has none and holds no life and no
     * head (the first write binds it): it has nothing to sweep. A namespace without a rule that does hold rows is refused. */
@@ -80,10 +81,14 @@ private[mongodb] final class MongoTransferSearchPhysicalEvidence(spaces: Vector[
       val page = evidence(expectation(space, None))(reader.lives(unit, space.retrieval, after, request(limits.records.min(LifeRows))))
       if (page.isEmpty) run(unit, State.Roots(i, None), limits)
       else {
-        // A stored row of a source that is not in this archive is not the default the forward readers report.
+        // A stored row of a source that is not in this archive is not the default the forward readers report. With an
+        // installed head it is the orphan installation, which the page read of the installations refuses by that name.
         page.foreach { life =>
           val id = canonical(life.source)
-          need(id.exists(u => Sources.collection.in(unit).get(u.toString).nonEmpty), expectation(space, id), Refusal.MissingLink)
+          if (!id.exists(u => Sources.collection.in(unit).get(u.toString).nonEmpty)) {
+            val headed = space.retrieval.reads(unit).manifestHead(life.source).nonEmpty
+            fail(named(space, if (headed) Kind.IndexInstallation else Kind.IndexExpectation, id), Refusal.MissingLink)
+          }
         }
         Some(State.Lives(i, Some(page.last.position)))
       }
