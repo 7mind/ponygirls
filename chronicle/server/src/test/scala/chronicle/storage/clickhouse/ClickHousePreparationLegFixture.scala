@@ -11,7 +11,7 @@ import java.lang.reflect.{InvocationTargetException, Proxy}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import munit.Assertions.*
-import ponygirls.clickhouse.{ReadView, Row as NativeRow, SnapshotQuery, SnapshotTable, WriteView}
+import ponygirls.clickhouse.{ReadView, Row as NativeRow, WriteView}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
 
@@ -33,7 +33,7 @@ import ponygirls.retrieval.lexical.LexicalRule
   * A later sweep leg builds on this object: `use`/`withAlternate` give the contract's fixture, and the operations that leg needs
   * of the staged sweep and abandonment (`sweep`, `abandoned`, `expire`, `overlapping`, `retirements`) are real operations here. */
 private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPreparationContract.Backend {
-  import ChronicleKinds.{Job, Retire, RetirementTicket, SGen, Src}
+  import ChronicleKinds.{Job, SGen, Src}
 
   val forms = ClickHouseHeldProofLegFixture.forms
   val pieceCountSealCursor = ClickHouseHeldProofLegFixture.pieceCountSealCursor
@@ -97,6 +97,7 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
     @volatile private var seen = 0
     @volatile private var refusing = false
     @volatile private var damage = Option.empty[ReaderFault]
+    @volatile private var forgedFrom = Option.empty[Int]
     @volatile private var offeringRemoved = false
     @volatile private var removedObserved = false
     @volatile private var catching = false
@@ -127,16 +128,19 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
     }
     private def journalCall(name: String): Unit = if (name == "record" && stopped.exists(_._1 == Step.Record)) stop()
 
+    /** A reader that reports a forged count reports it everywhere: its own checks of a plan are made against the real one. */
+    private def actual(plan: PublicationPieces.Plan): PublicationPieces.Plan =
+      forgedFrom.filter(_ => plan.count == RetrievalUnit.MaxManifestPieces + 1).fold(plan)(count => plan.copy(count = count))
     private def faulty(r: PublicationPieces): PublicationPieces =
       if (damage.isEmpty && !offeringRemoved) r else new PublicationPieces {
         import PublicationPieces.*
         def plan(target: Target): Plan = {
           val p = r.plan(target)
-          if (damage.contains(ReaderFault.OverCount)) p.copy(count = RetrievalUnit.MaxManifestPieces + 1) else p
+          if (damage.contains(ReaderFault.OverCount)) { forgedFrom = Some(p.count); p.copy(count = RetrievalUnit.MaxManifestPieces + 1) } else p
         }
-        def vectorForm(plan: Plan): ManifestVectorForm = r.vectorForm(plan)
-        def recheck(plan: Plan): Unit = r.recheck(plan)
-        def pieces(plan: Plan, first: Int, limit: Int, selection: Selection): Vector[Piece] = r.pieces(plan, first, limit, selection).map { p =>
+        def vectorForm(plan: Plan): ManifestVectorForm = r.vectorForm(actual(plan))
+        def recheck(plan: Plan): Unit = r.recheck(actual(plan))
+        def pieces(plan: Plan, first: Int, limit: Int, selection: Selection): Vector[Piece] = r.pieces(actual(plan), first, limit, selection).map { p =>
           damage match {
             case Some(ReaderFault.Absent) => p.copy(vector = VectorBits.Absent)
             case Some(ReaderFault.NonFinite) => p.copy(vector = VectorBits.Piece(Vector(java.lang.Float.floatToRawIntBits(Float.NaN), 0, 0)))
@@ -148,13 +152,13 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
         def tags(plan: Plan, after: Option[String], limit: Int): TagPage =
           // A full page of removed parent tags comes before the surviving ones; the walk goes on from the page's own cursor.
           if (offeringRemoved && plan.parent.nonEmpty && after.isEmpty) {
-            val surviving = r.tags(plan, after, limit).tags
+            val surviving = r.tags(actual(plan), after, limit).tags
             Check(surviving.nonEmpty, "test", "removed tags must precede a surviving tag")
             removedObserved = true
             tagPage(Vector.tabulate(limit)(i => PiecesPreparationContract.removedTag(i + 1) -> false) ++ surviving.map(_ -> true), limit)
-          } else r.tags(plan, after, limit)
-        def facts(plan: Plan): Facts = r.facts(plan)
-        override def fillSegments(plan: Plan, after: Option[Long], limit: Int): Option[Vector[FillSegment]] = r.fillSegments(plan, after, limit)
+          } else r.tags(actual(plan), after, limit)
+        def facts(plan: Plan): Facts = r.facts(actual(plan))
+        override def fillSegments(plan: Plan, after: Option[Long], limit: Int): Option[Vector[FillSegment]] = r.fillSegments(actual(plan), after, limit)
       }
 
     private final class Decorated(real: PiecesPreparation.CandidateLane) extends PiecesPreparation.CandidateLane {
@@ -217,8 +221,11 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
       try work finally { stopped = None; seen = 0 }
     }
     def refuseSingleton(work: => Boolean): Boolean = { refusing = true; try work finally refusing = false }
-    def readWithFault(fault: ReaderFault)(work: => Boolean): Boolean = { damage = Some(fault); try work finally damage = None }
-    def afterCommit(action: () => Unit)(work: => Boolean): Boolean = { seam.afterCheckpoint = action; try work finally seam.afterCheckpoint = () => () }
+    def readWithFault(fault: ReaderFault)(work: => Boolean): Boolean = { damage = Some(fault); try work finally { damage = None; forgedFrom = None } }
+    def afterCommit(action: () => Unit)(work: => Boolean): Boolean = {
+      seam.afterCheckpoint = () => try action() catch { case error: Throwable => println(s"preparation leg: the action after a checkpoint ended with $error"); throw error }
+      try work finally seam.afterCheckpoint = () => ()
+    }
     def removedTagsPage(work: => Boolean): Boolean = {
       offeringRemoved = true; removedObserved = false
       try {
@@ -326,10 +333,10 @@ private[clickhouse] object ClickHousePreparationLegFixture extends PiecesPrepara
     def abandoned(key: Key): Boolean = peer.native.reading { view =>
       view.range(SGen.page()(None, 64)).map(SGenRow.value).exists(s => s.generation == key.candidate && s.abandoned)
     }
-    private def count(view: ReadView, kind: Kind): Long =
-      view.select(SnapshotQuery("SELECT count() AS n FROM entries", List(SnapshotTable("entries", kind.name, "")), Nil))(_.whole("n")).head
-    /** The retirement queues and tickets of the whole owned database (empty prefixes; visible rows, not versions). */
-    def retirements: Int = peer.native.reading(view => Math.toIntExact(count(view, Retire) + count(view, RetirementTicket)))
+    /** The lineages that the switches left to a retirement: a root's switch writes one for the lineage it replaces. The whole kind is
+      * read (an empty prefix) in the case's own database; a ticket of a prepare is not a retirement the switch left. */
+    def retirements: Int = peer.native.reading(view =>
+      Users.rest(view, RetireRow.kind, view.range(RetireRow.kind.page()(None, Users.PageRows))).map(RetireRow.value).count(_.what == RetireRow.Lineage))
     def reindex: OwnerReindex = peer.native.reindex
     def legacy(id: UUID, text: String): List[(ContentView, UUID)] = PiecesPreparationContract.searchLegacy(peer.native, id, text)
 
