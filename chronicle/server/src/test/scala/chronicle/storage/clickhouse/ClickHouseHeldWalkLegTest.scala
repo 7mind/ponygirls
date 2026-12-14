@@ -74,7 +74,7 @@ private object ClickHouseHeldWalkLegTest {
   * preparation, and the walk with the verifier over the same reading. One case for each consumer and plant, each in an
   * owned database of its own (the producer and the preparation write their checkpoint). Every answer is printed. */
 final class ClickHouseHeldWalkLegNativeTest extends munit.FunSuite {
-  import PiecesPreparationContract.{Fixture, Owner, claim, request, rows}
+  import PiecesPreparationContract.{Fixture as ArchiveFixture, Owner, claim, request, rows}
   import HeldPiecesProof.Reason
   override val munitTimeout = ClickHouseAdapter.LegBound
   private val leg = ClickHouseHeldWalkLegFixture
@@ -82,8 +82,8 @@ final class ClickHouseHeldWalkLegNativeTest extends munit.FunSuite {
   private val next = config.copy(embedding = config.embedding.copy(revision = "walk-other-space"))
   private val os = ManagementFactory.getOperatingSystemMXBean
 
-  private def historical(f: Fixture, c: Claim): Unit = assert(f.withoutPreparation(f.archive.publishProblems(c, rows(c, 2, List(3d, 4d, 0d)))))
-  private def published(f: Fixture, child: Boolean): UUID = {
+  private def historical(f: ArchiveFixture, c: Claim): Unit = assert(f.withoutPreparation(f.archive.publishProblems(c, rows(c, 2, List(3d, 4d, 0d)))))
+  private def published(f: ArchiveFixture, child: Boolean): UUID = {
     val id = f.archive.ingest(Owner, request(3, None, 0)).sessionId
     val first = claim(f, config)
     historical(f, first)
@@ -104,13 +104,13 @@ final class ClickHouseHeldWalkLegNativeTest extends munit.FunSuite {
     assert(left > 0, "the proof did not finish")
     out
   }
-  private def retire(f: Fixture, a: SessionArchive, generation: UUID): Unit = {
+  private def retire(f: ArchiveFixture, a: SessionArchive, generation: UUID): Unit = {
     assert(!leg.generationRetired(a, generation))
     f.retireFilled(generation)
     assert(leg.generationRetired(a, generation))
   }
 
-  private type Damage = (Fixture, SessionArchive, UUID) => Unit
+  private type Damage = (ArchiveFixture, SessionArchive, UUID) => Unit
   private val plants: List[(String, Reason, Boolean, Damage)] = List(
     ("the retired exact pointed generation", Reason.Form, false, (f, a, id) => retire(f, a, leg.nativePointer(a, id).get)),
     ("an absent pointed generation row", Reason.Lineage, false, (_, a, id) => leg.deleteGeneration(a, id)),
