@@ -122,30 +122,39 @@ private[chronicle] object PiecesCarryFixture {
       end=span(n-1).endPoint,spanCount=if(faithful) n.toLong else 1L,
       sourceBytes=if(faithful) (0 until n).iterator.map(slot => span(slot).end.toLong).sum else template.passage.sourceBytes)
     private val passage=extent(count)
-    private val cut=cutStarts.lastOption.map { tail =>
-      val from=parent.map(_.cut.state).filter(_.open.nonEmpty).getOrElse(initial)
-      val state=if(tail==0) State.start(claim.sessionId,claim.runId) else {
-        val json=stateJson(from).mapObject { root =>
-          val open=root("open").get.mapObject(o => o.add("passage",o("passage").get.mapObject(_.add("pieceCount",Json.fromInt(tail))
-            .add("spanCount",Json.fromLong(if(faithful) tail.toLong else 1L)))))
-          root.add("nextPieceOrdinal",Json.fromInt(tail)).add("open",open)
-        }
-        restore(json,claim.sessionId,claim.runId)
+    /** The state whose open passage (the parent's, or this publication's own) has reached piece `n`. */
+    private def reaching(n: Int): State = {
+      val json=stateJson(parent.map(_.cut.state).filter(_.open.nonEmpty).getOrElse(initial)).mapObject { root =>
+        val open=root("open").get.mapObject(o => o.add("passage",o("passage").get.mapObject(_.add("pieceCount",Json.fromInt(n))
+          .add("spanCount",Json.fromLong(if(faithful) n.toLong else 1L)))))
+        root.add("nextPieceOrdinal",Json.fromInt(n)).add("open",open)
       }
+      restore(json,claim.sessionId,claim.runId)
+    }
+    private val cut=cutStarts.lastOption.map { tail =>
+      val state=if(tail==0) State.start(claim.sessionId,claim.runId) else reaching(tail)
       ProblemRows.Cut(cutStarts.size-1,horizon,state,0,new ProblemRows.Validation(claim.sessionId).snapshot,cutStarts.map(_.toLong))
     }
+    /** The production producer's sequence (Models.Replay.passages) for this source. Its windows run from the parent's cut
+      * (its window and next piece) or from 0, split at this publication's own cut starts (a cut's first pieces are those of
+      * its windows), at absolute window indices; the step after the last window is the finishing step. The passage is
+      * offered as opened, with the extent it has reached, in the first window this publication has (a continued one too).
+      * ProblemRows.Spans releases a window's spans but the open passage's last, which the finishing step releases as it
+      * closes the passage with its final extent. */
     def passages(from: Int)(write: (Int,ProblemRows.Passages) => Unit): ProblemRows.Replayed = {
-      val start=parent.flatMap(_.cut.state.open).fold(0)(_.passage.spanCount.toInt-1)
-      val end=if(faithful) count else 1
-      val spans=(start until end).grouped(PiecesPreparation.WorkingRows).toVector
-      // As a producer writes it: the passage opens in the first step that has spans of it and closes, final, in the step of its last.
-      if(spans.isEmpty && from==0) write(0,ProblemRows.Passages(Vector.empty,Vector(passage),Vector.empty,Vector.empty))
-      spans.zipWithIndex.drop(from).foreach { (slots,step) =>
-        write(step,ProblemRows.Passages(if(step==0 && spans.size>1) Vector(passage) else Vector.empty,if(step==spans.size-1) Vector(passage) else Vector.empty,
-          slots.map(i => SpanUpdate(passage.id,i.toLong,span(i))).toVector,Vector.empty))
+      val first=parent.fold(0)(_.cut.window)
+      val start=parent.fold(0)(_.cut.state.nextPieceOrdinal.toInt)
+      val ends=(cutStarts.filter(_<count) :+ count).filter(_>start).distinct
+      val pending=new ProblemRows.Spans(parent.flatMap(_.cut.state.open).map(o => SpanUpdate(passage.id,o.passage.spanCount-1,span(o.passage.spanCount.toInt-1))).toVector)
+      (start +: ends).zip(ends).zipWithIndex.foreach { case ((lo,hi),i) =>
+        val updates=if(faithful) (lo until hi).map(slot => SpanUpdate(passage.id,slot.toLong,span(slot))).toVector else Vector(SpanUpdate(passage.id,0,span(0)))
+        val released=pending.step(Delta(reaching(hi),Vector.empty,updates,Vector.empty,Vector.empty))
+        if(first+i>=from) write(first+i,ProblemRows.Passages(if(i==0) Vector(extent(hi)) else Vector.empty,Vector.empty,released,Vector.empty))
       }
-      val spanSteps=spans.size
-      ProblemRows.Replayed(ProblemRows.Counts(written.size.max(spanSteps).max(1),1,count),cut)
+      val total=first+ends.size
+      val released=pending.step(Delta(State.start(claim.sessionId,claim.runId),Vector.empty,Vector.empty,Vector.empty,Vector.empty))
+      if(total>=from) write(total,ProblemRows.Passages(Vector.empty,Vector(passage),released,Vector.empty))
+      ProblemRows.Replayed(ProblemRows.Counts(total+1,1,count),cut)
     }
     def pieces(from: Int,stored: ProblemRows.Stored)(write: (Int,Vector[ProblemRows.Piece]) => Unit): Unit =
       written.zipWithIndex.drop(from).foreach { (interval,step) =>
