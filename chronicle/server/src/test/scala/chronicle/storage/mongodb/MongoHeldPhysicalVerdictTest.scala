@@ -1,12 +1,15 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
+import com.mongodb.client.MongoClients
 import chronicle.*
 import java.util.UUID
 import org.bson.BsonDocument
 import ponygirls.mongodb.Doc
-import ponygirls.retrieval.{ManifestHead, RestorePiece, UnavailableReason}
+import ponygirls.retrieval.{ManifestHead, RestorePiece, RetrievalError, UnavailableReason}
 import ponygirls.retrieval.mongodb.MongoRetrieval
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 final class MongoHeldPhysicalVerdictTest extends munit.FunSuite {
   import HeldSearchVerify.{Address, Failure, Finding, Lane, Reading, Step}
@@ -276,6 +279,103 @@ final class MongoHeldPhysicalVerdictTest extends munit.FunSuite {
           val where = Address.Publication(id.toString, None, Some(2))
           assertEquals(findings, Vector(Finding(where, Unproved(Step.Ranges, Failure.Port("unavailable", Some(UnavailableReason.Incomplete))))))
         }
+      }
+    }
+  }
+
+  private val badRange = Unproved(Step.Ranges, Failure.Port("unavailable", Some(UnavailableReason.Incomplete)))
+
+  private def singletonPartition(size: Int)(use: (Started, UUID, ManifestHead, Map[Int, BsonDocument]) => Unit): Unit = MongoFixture { db =>
+    val fixture = new MongoPiecesFixture.Case(db, earlier, IndexProfileCatalog.current(earlier))
+    // Each failed leaf is retried at half its actual width, down to one. Exercise the product's
+    // writer and rollback path: no range or install receipt is built by the fixture.
+    var refusals = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(size)
+    val id = fixture.observeTransitionWrites { (namespace, op) =>
+      if (namespace == SessionProjection.piecesNamespace && op == "stagePart" && refusals > 0) {
+        refusals -= 1
+        throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+      }
+    }(publish(fixture.archive, earlier, size)(run => run()))
+    started(db, earlier) { on =>
+      val head = on.head(id).get
+      val stored = ranges(on, head)
+      assertEquals(stored.iterator.map((first, row) => first -> row.getInt32("count").getValue).toMap,
+        (0 until size).iterator.map(_ -> 1).toMap)
+      use(on, id, head, stored)
+    }
+  }
+
+  private def deleteDuringSecondLook(size: Int, pageRows: Int, deleteAfter: Int): Unit =
+    singletonPartition(size) { (on, id, head, stored) =>
+      val where = Address.Publication(id.toString, None, Some(size))
+      assertEquals(stable(on)(checked(new HeldSearchVerify(on.lane, IO.unit, pageRows).run)),
+        true -> Vector(Finding(where, OrdinaryInstalled)))
+      val real = on.lane
+      var pages = 0
+      var image = Option.empty[Image]
+      val lane = new Lane {
+        def read[A](step: Step)(work: Reading => A): A = {
+          val answer = real.read(step)(work)
+          if (step == Step.Ranges) {
+            pages += 1
+            if (pages == deleteAfter) {
+              delete(on, stored(0))
+              require(on.head(id).contains(head))
+              require(ranges(on, head) == stored.removed(0))
+              image = Some(on.snapshot)
+            }
+          }
+          answer
+        }
+      }
+      val (clean, findings) = checked(new HeldSearchVerify(lane, IO.unit, pageRows).run)
+      assertEquals(image, Some(on.snapshot))
+      assert(!clean)
+      assertEquals(findings, Vector(Finding(where, badRange)))
+    }
+
+  test("second-look EOF refuses an earlier range deleted from the boundary page") {
+    timed("same-page range loss")(deleteDuringSecondLook(size = 2, pageRows = 2, deleteAfter = 3))
+  }
+
+  test("second-look EOF refuses an earlier range deleted from a previous page") {
+    timed("previous-page range loss")(deleteDuringSecondLook(size = 3, pageRows = 2, deleteAfter = 5))
+  }
+
+  private val RangeLimit = 128
+
+  for (size <- List(RangeLimit, RangeLimit + 1)) test(s"the ordinary range prefix verdict is bounded at $size singleton ranges") {
+    timed(s"range limit $size") {
+      singletonPartition(size) { (on, id, _, _) =>
+        val real = on.lane
+        var pages = 0
+        val profiled = new Lane {
+          def read[A](step: Step)(work: Reading => A): A = {
+            if (step == Step.Ranges) pages += 1
+            if (step != Step.Ranges || pages != 2) real.read(step)(work)
+            else Using.resource(MongoClients.create(on.db.db.server.uri)) { client =>
+              val db = client.getDatabase(on.db.db.name)
+              db.runCommand(Doc("profile" -> Doc.int(2)))
+              val start = System.nanoTime()
+              try real.read(step)(work) finally {
+                val elapsed = (System.nanoTime() - start) / 1e9
+                db.runCommand(Doc("profile" -> Doc.int(0)))
+                val kept = db.getCollection("system.profile", classOf[BsonDocument]).find().iterator()
+                val reads = try kept.asScala.toVector finally kept.close()
+                def sum(field: String): Long = reads.flatMap(r => Option(r.get(field))).map(_.asNumber().longValue()).sum
+                val docs = sum("docsExamined")
+                val keys = sum("keysExamined")
+                require(docs > 0 && keys > 0)
+                println(f"MongoDB held range prefix $size: borrow $elapsed%.3f s; docs=$docs keys=$keys")
+              }
+            }
+          }
+        }
+        val verdict = checked(new MongoHeldSearchVerify(profiled, IO.unit).run)
+        val where = Address.Publication(id.toString, None, Some(size))
+        if (size == RangeLimit) assertEquals(verdict, true -> Vector(Finding(where, OrdinaryInstalled)))
+        else assertEquals(verdict, false -> Vector(Finding(where,
+          Unproved(Step.Ranges, Failure.Port("unavailable", Some(UnavailableReason.CapacityExceeded))))))
       }
     }
   }
