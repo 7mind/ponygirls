@@ -475,7 +475,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
         if (old.isEmpty) fresh(view, r, expected)
         old
       }
-      result <- prior.fold(control.fold(IO.unit)(_.first(r, expected)) *> IO.defer {
+      result <- prior.fold(control.fold(IO.unit)(_.provide(r)) *> IO.defer {
         val projected = unit.page.records.map(ClickHouseTransferStage.prepare(_,r.binding,owner))
         priceCopy(r,expected,unit.page,projected)
         val payload = groups(projected.map(_.value), kind)

@@ -108,8 +108,10 @@ private[clickhouse] final class ClickHouseTransferFilesControl(val root: RootBin
     }
   })
 
-  /** The first copy unit installs the root; it needs the plan before it is priced. */
-  def first(r: Reservation, expected: Progress): IO[Unit] = if (expected == Progress.Initial) bound(r).void else IO.unit
+  /** Every copy unit of an invocation needs the plan of this reservation before it stages a frame (the first also installs
+    * the root and is priced with it): a process that resumes mid-copy plans, once, from a fresh reading of the frozen
+    * source before its first unit. */
+  def provide(r: Reservation): IO[Unit] = bound(r).void
   private def planFor(r: Reservation): Bound = planned.get().filter(_.reservation == r).getOrElse(throw TransferFailure(Refusal.NotReady))
   /** The ready root row that the first copy block installs, and what its charge is made of. */
   def rootProduct(r: Reservation): Row = planFor(r).rootProduct
@@ -137,12 +139,22 @@ private[clickhouse] final class ClickHouseTransferFilesControl(val root: RootBin
 
   // ---- the seam ----
 
-  def stage(row: Record): NativeRow = ClickHouseTransferArchiveImportFrames.stage(row)
-  def restore(kind: Logical, native: Json): Record = ClickHouseTransferArchiveImportFrames.restore(kind, native)
+  // A staged frame is made and restored by the family of the plan of this invocation, never without one and never by a plan
+  // of another reservation: the family reads no byte for it, and the plan is bound to its reservation.
+  private val framing = new AtomicReference[Option[(Bound, ClickHouseTransferArchiveFilesFamily)]](None)
+  private def framed(at: Key): ClickHouseTransferArchiveFilesFamily = {
+    val made = planned.get().getOrElse(throw TransferFailure(Refusal.NotReady, Some(at.kind), Some(rangeOf(at))))
+    framing.get().filter(_._1 eq made).map(_._2).getOrElse {
+      val f = made.family(closedReader, inventory, config, limits)
+      framing.set(Some(made -> f))
+      f
+    }
+  }
+  def stage(row: Record): NativeRow = framed(key(row)).stage(row)
+  def restore(kind: Logical, native: Json): Record = framed(Key(kind, Vector.empty)).restore(kind, native)
   def cost(row: Record, in: FrozenRecord): IO[Cost] = IO(refuse(key(row), Refusal.NotReady))
   def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] = IO.defer {
-    val made = planned.get().getOrElse(throw TransferFailure(Refusal.NotReady, Some(Logical.FileExtent)))
-    made.family(closedReader, inventory, config, limits).admitFrozen(source, manifest)
+    framed(witness).admitFrozen(source, manifest)
   }
   def validate(stage: StageView, row: Record, position: Option[Bytes]): Option[Bytes] =
     held(key(row)).family.validate(stage, row, position)
