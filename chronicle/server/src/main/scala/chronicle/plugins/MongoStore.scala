@@ -6,7 +6,7 @@ import distage.*
 import java.time.Clock
 import ponygirls.storage.Store
 
-/** Supplied only by the owned-process tests, not by the shipped store registry. */
+/** Registered for the MongoDB axis, which the public selector does not admit. */
 private[chronicle] object MongoStore extends ModuleDef {
   tag(Store.Mongo)
   make[StoreLaunch].from((selected: NativeStoreSettings) => MongoSelectedStore.launch(selected))

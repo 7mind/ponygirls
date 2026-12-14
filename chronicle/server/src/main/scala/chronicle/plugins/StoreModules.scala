@@ -33,6 +33,7 @@ private[chronicle] object StoreModules {
     include(ChroniclePlugin)
     include(PostgresStore)
     include(MemoryStore)
+    include(MongoStore)
   }
 
   def launch(file: ConfigFile,graph: Module,activation: Activation): Resource[IO,StoreLaunch] =
