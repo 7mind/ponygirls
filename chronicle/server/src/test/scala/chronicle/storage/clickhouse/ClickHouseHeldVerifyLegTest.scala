@@ -4,13 +4,18 @@ import cats.effect.unsafe.implicits.global
 import chronicle.*
 import java.lang.management.ManagementFactory
 import java.util.UUID
+import scala.concurrent.duration.*
 
 /** The whole store-neutral held verifier contract on ClickHouse's shipped verifier ([[ClickHouseHeldSearchVerify]] over
   * [[ClickHouseHeldReading]], with the contract's two-row pages), as several classes that select its cases by name prefix;
   * the last takes every case that no other selects. Every plant is made and read back by [[ClickHouseHeldVerifyLegFixture]]. */
 sealed abstract class ClickHouseHeldVerifyLegTest private[clickhouse] (backend: ClickHouseHeldVerifyLegFixture,
     part: Option[ClickHouseHeldVerifyLegTest.Part]) extends HeldSearchVerifyContract(backend, ClickHouseHeldVerifyLegFixture.invocation) {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // The Restores class holds the leg's longest case, "restores Piece/4 …": 100.4 s at a host load of 36 on 14 December 2026,
+  // the largest of six completed runs (others ran through loads of 40 to 95). Three times that, rounded up to 15 s (Q626).
+  // The next longest case, of the Stable class (97.8 s), stays within the leg bound. Set by the coordinator.
+  override val munitTimeout =
+    if (part.contains(ClickHouseHeldVerifyLegTest.Part.Restores)) 315.seconds else ClickHouseAdapter.LegBound
 
   protected def verifyLane(a: SessionArchive): HeldSearchVerify.Lane = backend.verifyLane(a)
   protected def switchLane(a: SessionArchive): HeldRestoreSwitch.Lane = backend.switchLane(a)
