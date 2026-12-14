@@ -102,6 +102,8 @@ private[chronicle] final class ClickHouseCollectionInventory(engine: ClickHouseE
     * the run row and seal were written in the same block. It does not validate the importer's own run identity,
     * which only the importer can judge when reopening a run. */
   private def retainedWidths(view: ReadView, physical: RuntimeInventory, saved: Reservation, run: Row, seal: Row): Vector[Int] = {
+    import ClickHouseTransferRows.{StagedSeal, unpack, given}
+    val _ = try unpack[StagedSeal](seal.body) catch { case _: TransferFailure => refuse(Reason.TransferStanding) }
     val stored = run.columns.a1
     if (stored.size > ClickHouseTransferRegistry.CensusRows) refuse(Reason.TransferStanding)
     val widths = stored.map(text => text.toIntOption.filter(n => n > 0 && n <= Vectors.maxDimensions && n.toString == text)
