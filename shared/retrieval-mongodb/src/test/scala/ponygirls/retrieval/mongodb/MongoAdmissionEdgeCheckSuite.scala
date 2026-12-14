@@ -1,11 +1,13 @@
 package ponygirls.retrieval.mongodb
 
-import org.bson.{BsonArray, BsonDocument, BsonInt32, BsonValue}
+import com.mongodb.client.MongoClients
+import org.bson.{BsonArray, BsonDocument, BsonInt32, BsonNull, BsonValue}
 import ponygirls.mongodb.{Doc, MongoFailure, MongoStore, ServerSuite, TestDatabase}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.StagePart.Chunks
 import ponygirls.retrieval.contract.ControlledFixtures.{provenance, query, source}
 import ponygirls.retrieval.lexical.LexicalRule
+import scala.jdk.CollectionConverters.*
 
 /** An admission edge authorizes a read only where both ends are bound to the account, group and key the writer
   * states: the contributing owner's edge and the matched reader's edge. Damage is planted in the store's own stored
@@ -263,7 +265,61 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
     val half = w.store.read(_.statementLimit).toMillis / 2
     println(s"m9d inventory page of $perPage edges at ${keyBytes}-byte keys: $elapsed ms, load ${java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage}")
     assert(elapsed < half, s"$elapsed ms against half of the statement deadline, $half ms")
-    assertEquals(w.inventory(first.toOption.flatMap(_.next), AdmissionPage.MaxLimit), Right(AdmissionPage(edges.drop(perPage), None)))
+    val next = first.toOption.flatMap(_.next)
+    assertEquals(w.inventory(next, AdmissionPage.MaxLimit), Right(AdmissionPage(edges.drop(perPage), None)))
+    // A row damaged beyond the byte cut is not part of the first page, which stays honest; the continuation names it.
+    val damaged = edges(perPage + 2)
+    w.rewrite(w.key(damaged.account, damaged.group), "group", Doc.text(Keys.base64("elsewhere")))
+    assertEquals(w.inventory(None, AdmissionPage.MaxLimit), first)
+    assertEquals(w.inventory(next, AdmissionPage.MaxLimit), Left(MongoFailure.Kind.StoredRow -> None))
+  }
+
+  database.test("the Direct join examines the documents and index entries it examined before, within half the statement deadline") { db =>
+    val w = world(db, RetrievalLayout.Direct)
+    w.enable("reader", "owner"); w.own("item", "owner")
+    val groups = Vector.tabulate(200)(i => f"g$i%03d")
+    w.write(view => groups.foreach(view.setAdmissionMembership("owner", _, true)))
+    w.join("reader", groups.last) // the witness is the last of the owner's edges that the account index yields
+    val q = Lexical.withReader("reader")
+    val current = w.store.read(unit => new RetrievalScopePlan(w.index.queries, w.index.ns, q.scope, None, unit, () => None).pipeline(Vector.empty))
+    // The join as it was before the edges were bound: the same lookups, no check.
+    val reader = w.accountKey("reader")
+    val exists = Doc("$exists" -> Doc.flag(true))
+    def lookup(from: String, local: String, foreign: String, as: String, pipeline: Vector[BsonDocument]): BsonDocument =
+      Doc("$lookup" -> Doc("from" -> Doc.text(from), "localField" -> Doc.text(local), "foreignField" -> Doc.text(foreign), "as" -> Doc.text(as), "pipeline" -> Doc.array(pipeline)))
+    val witness = Vector(Doc("$set" -> Doc("readerEdge" -> Doc("$concat" -> Doc.array(Vector(Doc.text(reader + "/"), Doc.text("$group")))))),
+      lookup(AdmissionEdges, "readerEdge", "_id", "shared", Vector.empty), Doc("$match" -> Doc("shared.0" -> exists)), Doc("$limit" -> Doc.int(1)), Doc("$project" -> Doc("_id" -> Doc.int(1))))
+    val before = current.dropRight(6) ++ Vector(Doc("$match" -> Doc("admissionOwner" -> Doc("$type" -> Doc.text("string")))),
+      lookup(AdmissionAccounts, "admissionOwner", "_id", "enabledOwner", Vector.empty), Doc("$match" -> Doc("enabledOwner.0" -> exists)),
+      Doc("$set" -> Doc("otherOwner" -> Doc("$cond" -> Doc.array(Vector(Doc("$ne" -> Doc.array(Vector(Doc.text("$admissionOwner"), Doc("$literal" -> Doc.text(reader))))), Doc.text("$admissionOwner"), BsonNull.VALUE))))),
+      lookup(AdmissionEdges, "otherOwner", "account", "commonGroup", witness),
+      Doc("$match" -> Doc("$or" -> Doc.array(Vector(Doc("admissionOwner" -> Doc.text(reader)), Doc("commonGroup.0" -> exists))))))
+    val client = MongoClients.create(db.server.uri)
+    try {
+      def examined(stages: Vector[BsonDocument]): Vector[(String, Long)] = {
+        val plan = client.getDatabase(db.name).runCommand(Doc("explain" -> Doc("aggregate" -> Doc.text(MongoRetrieval.Sources),
+          "pipeline" -> Doc.array(stages), "cursor" -> Doc()), "verbosity" -> Doc.text("executionStats")), classOf[BsonDocument])
+        def walk(value: BsonValue): Vector[(String, Long)] = value match {
+          case document: BsonDocument => document.entrySet.asScala.toVector.flatMap { entry =>
+            if (entry.getKey == "totalDocsExamined" || entry.getKey == "totalKeysExamined") Vector(entry.getKey -> entry.getValue.asNumber.longValue)
+            else walk(entry.getValue)
+          }
+          case array: BsonArray => array.getValues.asScala.toVector.flatMap(walk)
+          case _ => Vector.empty
+        }
+        walk(plan)
+      }
+      val (was, is) = (examined(before), examined(current))
+      println(s"m9d Direct join examined before=$was now=$is")
+      assert(is.exists(_._2 > 0L), s"the explain reports what was examined: $is")
+      assertEquals(is, was)
+    } finally client.close()
+    val started = System.nanoTime()
+    val granted = w.store.read(_.in(MongoRetrieval.Sources).aggregate(current :+ RetrievalScopePlan.keep("_id"), None).map(_.getString("_id").getValue))
+    val elapsed = (System.nanoTime() - started) / 1000000L
+    assertEquals(granted, Vector(Keys.source(w.index.ns, "item")))
+    println(s"m9d Direct join over 200 owner edges: $elapsed ms")
+    assert(elapsed < w.store.read(_.statementLimit).toMillis / 2)
   }
 
   database.test("the owner walk of a Manifest read refuses whole where the search byte budget binds") { db =>
