@@ -65,6 +65,12 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
       assertEquals(Option(stored(edge).get(field)), value, s"$field of $edge as stored")
     }
     def rewrite(edge: String, field: String, value: BsonValue): Unit = put(edge, field, Some(value))
+    /** `count` edges of an account no read here names, each damaged field by field through `put`, so each is read back as stored. */
+    def strays(count: Int, damage: Vector[(String, Option[BsonValue])]): Unit = (0 until count).foreach { i =>
+      val group = f"stray$i%03d"
+      join("stray", group)
+      damage.foreach((field, planted) => put(key("stray", group), field, planted))
+    }
     /** The stored edge as a client of the fixture's own reads it. */
     def stored(edge: String): BsonDocument = db.rows(AdmissionEdges).find(_.get("_id") == Doc.text(edge)).getOrElse(fail(s"no stored edge $edge"))
 
@@ -324,6 +330,61 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
     assertEquals(w.inventory(next, AdmissionPage.MaxLimit), Left(MongoFailure.Kind.StoredRow -> None))
   }
 
+  // Edges a read of a source its reader owns has no use for: an account-less document is what a lookup on a null owner joins.
+  private val Strays: Vector[(String, Vector[(String, Option[BsonValue])])] = Vector(
+    "neither account nor group" -> Vector("account" -> None, "group" -> None),
+    "null account, integer group" -> Vector("account" -> Some(BsonNull.VALUE), "group" -> Some(new BsonInt32(7))),
+    "missing account, non-canonical group" -> Vector("account" -> None, "group" -> Some(Doc.text("g!"))))
+
+  for ((plant, damage) <- Strays; count <- Vector(1, 200)) {
+    database.test(s"a read of a source its reader owns ignores $count stray admission edge(s): $plant (Direct)") { db =>
+      val w = world(db, RetrievalLayout.Direct)
+      w.enable("reader", "solo", "owner")
+      w.own("item", "owner"); w.own("mine", "reader"); w.own("alone", "solo")
+      w.join("owner", "g"); w.join("reader", "g") // "solo" holds no group at all
+      def answers = (w.asks("mine", "reader"), w.asks("alone", "solo"), w.asks("item", "reader"))
+      val honest = ((Right(true), Right(true)), (Right(true), Right(true)), (Right(true), Right(true)))
+      assertEquals(answers, honest)
+      w.strays(count, damage)
+      assertEquals(answers, honest)
+      assertEquals(attempt(w.hits("reader")), Right(Set("mine", "item")))
+      assertEquals(attempt(w.hits("solo")), Right(Set("alone")))
+    }
+  }
+
+  database.test("a read of a source its reader owns examines the same with none and with 200 stray edges (Direct)") { db =>
+    val w = world(db, RetrievalLayout.Direct)
+    w.enable("reader", "owner"); w.own("mine", "reader"); w.own("item", "owner")
+    w.join("owner", "g"); w.join("reader", "g")
+    val q = Lexical.withReader("reader")
+    val self = w.store.read(unit => new RetrievalScopePlan(w.index.queries, w.index.ns, q.scope, None, unit, () => None)
+      .pipeline(Vector(w.index.queries.keyed(Vector(Keys.source(w.index.ns, "mine"))))))
+    val client = MongoClients.create(db.server.uri)
+    try {
+      val none = examined(client, db, self)
+      w.strays(200, Strays.head._2)
+      val many = examined(client, db, self)
+      println(s"m9f self-access read examined with no stray edge=$none with 200=$many")
+      assert(none.exists(_._2 > 0L), s"the explain reports what was examined: $none")
+      assertEquals(many, none)
+    } finally client.close()
+  }
+
+  /** What the server reports as examined, documents and index keys, for the pipeline over the sources, as it runs it. */
+  private def examined(client: com.mongodb.client.MongoClient, db: TestDatabase, stages: Vector[BsonDocument]): Vector[(String, Long)] = {
+    val plan = client.getDatabase(db.name).runCommand(Doc("explain" -> Doc("aggregate" -> Doc.text(MongoRetrieval.Sources),
+      "pipeline" -> Doc.array(stages), "cursor" -> Doc()), "verbosity" -> Doc.text("executionStats")), classOf[BsonDocument])
+    def walk(value: BsonValue): Vector[(String, Long)] = value match {
+      case document: BsonDocument => document.entrySet.asScala.toVector.flatMap { entry =>
+        if (entry.getKey == "totalDocsExamined" || entry.getKey == "totalKeysExamined") Vector(entry.getKey -> entry.getValue.asNumber.longValue)
+        else walk(entry.getValue)
+      }
+      case array: BsonArray => array.getValues.asScala.toVector.flatMap(walk)
+      case _ => Vector.empty
+    }
+    walk(plan)
+  }
+
   database.test("the Direct join examines the documents and index entries it examined before, within half the statement deadline") { db =>
     val w = world(db, RetrievalLayout.Direct)
     w.enable("reader", "owner"); w.own("item", "owner")
@@ -346,20 +407,7 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
       Doc("$match" -> Doc("$or" -> Doc.array(Vector(Doc("admissionOwner" -> Doc.text(reader)), Doc("commonGroup.0" -> exists))))))
     val client = MongoClients.create(db.server.uri)
     try {
-      def examined(stages: Vector[BsonDocument]): Vector[(String, Long)] = {
-        val plan = client.getDatabase(db.name).runCommand(Doc("explain" -> Doc("aggregate" -> Doc.text(MongoRetrieval.Sources),
-          "pipeline" -> Doc.array(stages), "cursor" -> Doc()), "verbosity" -> Doc.text("executionStats")), classOf[BsonDocument])
-        def walk(value: BsonValue): Vector[(String, Long)] = value match {
-          case document: BsonDocument => document.entrySet.asScala.toVector.flatMap { entry =>
-            if (entry.getKey == "totalDocsExamined" || entry.getKey == "totalKeysExamined") Vector(entry.getKey -> entry.getValue.asNumber.longValue)
-            else walk(entry.getValue)
-          }
-          case array: BsonArray => array.getValues.asScala.toVector.flatMap(walk)
-          case _ => Vector.empty
-        }
-        walk(plan)
-      }
-      val (was, is) = (examined(before), examined(current))
+      val (was, is) = (examined(client, db, before), examined(client, db, current))
       println(s"m9d Direct join examined before=$was now=$is")
       assert(is.exists(_._2 > 0L), s"the explain reports what was examined: $is")
       assertEquals(is, was)
