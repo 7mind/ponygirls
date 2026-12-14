@@ -23,8 +23,10 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   private val reclaimCase = "a worker whose switch is still unresolved cannot record failure; after the lease expires the reclaimed job installs once"
   // Completed in 16.323 s at load 27.04 and 14.493 s at load 39.21 (1 ms timeout check) on 13 December; in 20.618 s
   // at load 30.00, 19.883 s at load 52.13, 17.918 s and 17.451 s on 14 December.
+  // The variant in which every unit before the switch takes 1.5 s completed in 31.6 s at a host load of 38 to 46 on
+  // 14 December (nine runs of the timing repair; the other variants 17.6 to 22.6 s).
   // Three times the largest measurement, rounded up to the next 15-second increment (Q619, Q626). Set by the coordinator.
-  private val reclaimBound = 75.seconds
+  private val reclaimBound = 105.seconds
   private var runningReclaim = false
   override def munitTimeout: Duration = if (runningReclaim) reclaimBound else ClickHouseAdapter.LegBound
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
