@@ -10,7 +10,10 @@ import HeldSearchVerify.Result.*
 import HeldRestorePreparation.Outcome
 import PiecesPreparationContract.{Fixture as PublicationFixture,Owner,claim,request,rows}
 
-private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
+/** `verification` is how a store's shipped verifier is invoked over the (possibly interposed) lane; the default is the neutral walk with the
+  * contract's two-row pages. A store whose verifier has another entrance passes its own: it runs the same walk and returns its answer. */
+private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPreparationContract.Backend,
+  verification: HeldSearchVerifyContract.Verification = HeldSearchVerifyContract.neutral) extends munit.FunSuite {
   protected val config=PiecesCarryFixture.config
   protected val next=config.copy(embedding=config.embedding.copy(revision="held-verify-other-space"))
   protected val components=List(3d,4d,0d)
@@ -59,7 +62,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
 
   protected def run(a: SessionArchive,pause: IO[Unit] = IO.unit,selected: HeldSearchVerify.Lane => HeldSearchVerify.Lane = identity): (Boolean,List[Finding]) = {
     val found=ListBuffer.empty[Finding]
-    val clean=new HeldSearchVerify(selected(verifyLane(a)),pause,2).run(f => { found+=f; () }).unsafeRunSync()
+    val clean=verification(selected(verifyLane(a)),pause,f => { found+=f; () }).unsafeRunSync()
     (clean,found.toList)
   }
   protected def only(a: SessionArchive,id: UUID,count: Int,result: Result): Unit =
@@ -288,6 +291,9 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
 }
 
 private[chronicle] object HeldSearchVerifyContract {
+  /** The lane, the pause before each second look, the report; the answer is whether the walk found nothing to report. */
+  type Verification = (HeldSearchVerify.Lane,IO[Unit],Finding => Unit) => IO[Boolean]
+  val neutral: Verification = (lane,pause,report) => new HeldSearchVerify(lane,pause,2).run(report)
   def prepare(lane: HeldRestoreSwitch.Lane,id: UUID,rows: Int): Outcome = {
     val writer=new HeldRestoreWriter(lane.preparation)
     var result=writer.open(id); var steps=0
