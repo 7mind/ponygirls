@@ -41,6 +41,10 @@ import ClickHouseArchiveCommonLegTest.Part.*
 final class ClickHouseArchiveCommonLegHeaderTest extends ClickHouseArchiveCommonLegTest(Some(Header))
 final class ClickHouseArchiveCommonLegTagsTest extends ClickHouseArchiveCommonLegTest(Some(Tags))
 final class ClickHouseArchiveCommonLegWindowTest extends ClickHouseArchiveCommonLegTest(Some(Window))
+final class ClickHouseArchiveCommonLegTagWalkTest extends ClickHouseArchiveCommonLegTest(Some(TagWalk)) {
+  // PROVISIONAL (ruling I, 14 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout = 30.minutes
+}
 final class ClickHouseArchiveCommonLegKernelTest extends ClickHouseArchiveCommonLegTest(Some(Kernel)) {
   // PROVISIONAL (ruling H, 14 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout = 35.minutes
@@ -51,7 +55,8 @@ private object ClickHouseArchiveCommonLegTest {
   enum Part(val prefixes: List[String]) {
     case Header extends Part(List("BG GoodCommunication specified: every global header sort"))
     case Kernel extends Part(List("same Archive kernel"))
-    case Tags extends Part(List("a row carries", "beside a term of several items"))
+    case Tags extends Part(List("a row carries"))
+    case TagWalk extends Part(List("beside a term of several items"))
     case Window extends Part(List("authorization precedes", "a restriction precedes", "under a required field"))
   }
   object Part {
