@@ -9,6 +9,7 @@ private abstract class MemoryHeldWalkCases(backend: PiecesPreparationContract.Ba
   def lane(a: SessionArchive): HeldFillWalk.Lane=new MemoryHeldFillWalk(a.asInstanceOf[MemoryArchive])
   protected def mixedInstall(a: SessionArchive): HeldMixedInstallFixture=storage.memory.MemoryMixedInstallFixture(a)
   protected def nativePointer(a: SessionArchive,id: UUID): Option[UUID]=storage.memory.MemoryMixedInstallFixture.pointer(a,id)
+  protected def installForeign(f: PiecesPreparationContract.Fixture,plant: HeldMixedInstallFixture.ForeignInstall): Unit=HeldMixedInstallFixture.genericForeignInstall(f,plant)
   protected def postingPresent(a: SessionArchive,id: UUID): Boolean=storage.memory.MemoryMixedInstallFixture.posting(a,id)
   protected def generationRetired(a: SessionArchive,generation: UUID): Boolean=storage.memory.MemoryMixedInstallFixture.retired(a,generation)
   for(removeKey <- List(false,true)) test(s"unfenced source-row loss is found with its directory key removed=$removeKey") {

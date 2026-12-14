@@ -29,6 +29,7 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     assertEquals(out.map(_._1).distinct.size,out.size); out.toMap
   }
   protected def rawClearPointer(a: SessionArchive,id: UUID): Unit
+  protected def installForeign(f: ArchiveFixture,plant: HeldMixedInstallFixture.ForeignInstall): Unit
   protected def runVerification(reading: HeldSearchVerify.Lane,beforeSecondLook: IO[Unit])
     (report: HeldSearchVerify.Finding => Unit): IO[Boolean] = new HeldSearchVerify(reading,beforeSecondLook,2).run(report)
   private def verification(l: HeldFillWalk.Lane): (Boolean,List[HeldSearchVerify.Finding]) = {
@@ -95,11 +96,19 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
     fixture { f =>
       val (id,_)=publish(f,1,true); val source=id.toString
       val prior=f.readIndex((i,_) => i.manifestHead(source).get.pin)
-      f.verifyWrite { (i,_) =>
-        PiecesPurge.detach(i,source)
-        val projection=SourceProjection(source,prior.version,List(InputChunk("foreign","other",ChunkProvenance("piece",None,None,None))),Vector(SessionProjection.Keys.publishedTag.pair("other")),Set.empty,true,false,None,Set(Owner),Some(Owner))
-        HeadDualWrite.install(i,projection,UUID.randomUUID().toString)
+      // The whole stored head, its pieces and its life, as the index itself answers them.
+      def stored=f.readIndex { (i,_) =>
+        val head=i.manifestHead(source)
+        (i.incarnation(source),i.manifestRecords(None,16).find(_.source==source),head.map(h => i.manifestPieces(source,h.pin,0,1)).getOrElse(Vector.empty))
       }
+      val original=stored
+      val projection=SourceProjection(source,prior.version,List(InputChunk("foreign","other",ChunkProvenance("piece",None,None,None))),Vector(SessionProjection.Keys.publishedTag.pair("other")),Set.empty,true,false,None,Set(Owner),Some(Owner))
+      installForeign(f,HeldMixedInstallFixture.ForeignInstall(id,projection,UUID.randomUUID().toString))
+      val planted=stored
+      assertNotEquals(planted,original,"the plant changed nothing")
+      assert(planted._1.live && planted._1.epoch>original._1.epoch,planted._1.toString)
+      assertEquals(planted._2.map(r => (r.head.pin.version,r.owners,r.admissionOwner,r.chunkCount)),Some((prior.version,Set(Owner),Some(Owner),1)))
+      assertEquals(planted._3.map(_.chunkId),Vector("foreign")); assertNotEquals(original._3.map(_.chunkId),planted._3.map(_.chunkId))
       val before=f.readIndex((i,_) => PiecesSwitch.point(i,source))
       assertEquals(before.head.map(_.pin.version),Some(prior.version)); assertNotEquals(before.head.map(_.pin),Some(prior))
       assertEquals(scan(lane(f.archive))(id),Result.ConflictingPoint); assertEquals(f.readIndex((i,_) => PiecesSwitch.point(i,source)),before)

@@ -19,6 +19,17 @@ private[chronicle] object HeldMixedInstallFixture extends munit.Assertions {
     def source: UUID = installedRow.cursor.session
   }
 
+  /** An ordinary head of `source` replaced, in one committing unit, by one in a new life with the given projection
+    * (the projection's version is the version it replaces; its pin is another). Each store plants it in its own form. */
+  final case class ForeignInstall(source: UUID,projection: SourceProjection,request: String)
+
+  /** The stores whose generic head install runs in one call (memory, opaque memory, PostgreSQL): detach and install on one writer. */
+  def genericForeignInstall(f: PiecesPreparationContract.Fixture,plant: ForeignInstall): Unit =
+    f.verifyWrite { (i,_) =>
+      PiecesPurge.detach(i,plant.source.toString)
+      HeadDualWrite.install(i,plant.projection,plant.request)
+    }
+
   /** Wrap the product's lane, not the lane used for plant readback. A refused snapshot (even
     * one that ran the callback) is not an observation returned to the switch. */
   final class Recovery(real: HeldRestoreSwitch.Lane,failure: StorageFailure) extends HeldRestoreSwitch.Lane {

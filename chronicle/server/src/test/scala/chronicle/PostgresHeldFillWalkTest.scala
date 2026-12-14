@@ -6,6 +6,7 @@ final class PostgresHeldFillWalkTest extends HeldFillWalkContract(PostgresPieces
   protected def nativePointer(a: SessionArchive,id: java.util.UUID): Option[java.util.UUID]=a.asInstanceOf[PostgresArchive].db.transaction { c =>
     Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",id)(r => Option(r.getObject(1,classOf[java.util.UUID]))).flatten
   }
+  protected def installForeign(f: PiecesPreparationContract.Fixture,plant: HeldMixedInstallFixture.ForeignInstall): Unit=HeldMixedInstallFixture.genericForeignInstall(f,plant)
   protected def postingPresent(a: SessionArchive,id: java.util.UUID): Boolean=a.asInstanceOf[PostgresArchive].db.transaction(c =>
     Sql.one(c,"SELECT 1 FROM ch_search_chunks WHERE id=?",id)(_.getInt(1)).nonEmpty)
   protected def generationRetired(a: SessionArchive,generation: java.util.UUID): Boolean=a.asInstanceOf[PostgresArchive].db.transaction(c =>
