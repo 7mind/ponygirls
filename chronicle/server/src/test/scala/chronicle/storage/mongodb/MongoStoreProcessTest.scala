@@ -222,8 +222,10 @@ final class MongoStoreProcessTest extends munit.FunSuite {
     timed("strict verification") { f => directory { dir =>
       val c = config()
       val path = file(dir.resolve("verify.json"), f, c, None)
-      val unsupported = intercept[Throwable](command(path, Command("search-fill", Nil), _ => fail("reported fill")).unsafeRunSync())
-      assert(unstage(unsupported)._3.isInstanceOf[NotBuilt])
+      // The fill reopens strictly like the verifications: an unprepared archive is refused, unwritten, for its preparation.
+      val unprepared = image(f)
+      refused(command(path, Command("search-fill", Nil), _ => fail("reported fill")), "search-fill", "migration-required")
+      assertEquals(image(f), unprepared)
       refused(command(path, Command(verify.name, List("unknown")), _ => fail("reported verify")), verify.name, "invalid")
       prepare(f, c)
       val session = serve(path).use { running => IO.blocking {
