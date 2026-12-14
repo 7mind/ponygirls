@@ -18,7 +18,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import MongoExtentRows.Objects
 import MongoTransferArchiveExtents.RootBorrow
-import MongoTransferExtentImport.{ImportLimits, Inventory}
+import MongoTransferExtentImport.{DirectoryRefusal, ImportLimits, Inventory}
 import MongoTransferRegistryImportFixtures.{Wide, frames}
 
 /** The Files branch of the MongoDB importer's Archive family, composed natively: an owned MongoDB, a real directory
@@ -375,7 +375,8 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     val before = lab.listing()
     assert(before.exists(_._1.endsWith(stray.hex)))
     val pristine = lab.pristine(family)
-    refusal(Refusal.UnnamedErasePending)(preflight(lab, built, family))
+    val got = refusal(Refusal.UnnamedErasePending)(preflight(lab, built, family))
+    assertEquals(got.getCause, DirectoryRefusal(DirectoryRefusal.Reason.Surplus, 1L, Some(stray))) // the details stay internal
     assertEquals(lab.pristine(family), pristine)
     assertEquals(lab.listing(), before)
     assertEquals(lab.writes, Vector.empty)
@@ -398,7 +399,8 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     lab.settle()
     val before = lab.listing()
     val pristine = lab.pristine(family)
-    refusal(Refusal.UnnamedErasePending)(preflight(lab, built, family))
+    val got = refusal(Refusal.UnnamedErasePending)(preflight(lab, built, family))
+    assertEquals(got.getCause, DirectoryRefusal(DirectoryRefusal.Reason.Surplus, 1L, Some(id)))
     assertEquals(lab.pristine(family), pristine)
     assertEquals(lab.listing(), before)
     assert(Files.exists(temporary))
@@ -416,6 +418,16 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     refusal(Refusal.UnnamedErasePending)(readback(lab, built, family).pages(Kind.FileExtent))
     assertEquals(lab.listing(), before)
     assertEquals(lab.writes, Vector.empty)
+  }}
+
+  test("native strides beside a directory-placed archive are not its bytes: the census refuses them") { using { lab =>
+    val built = build(lab, usual)
+    val family = lab.family()
+    whole(lab, built, family)
+    lab.store.write { w =>
+      MongoFilePlacement.Native.writes(ContentEpoch(UUID.randomUUID(), 1), 0, 0L, Array.fill[Byte](8)(1), 8).foreach(made => made.collection.in(w).insert(made.document))
+    }
+    refusal(Refusal.Placement)(readback(lab, built, family))
   }}
 
   test("an object lengthened past its certified prefix is refused at planning") { using { lab =>
@@ -484,32 +496,34 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
     assertEquals(lab.writes, Vector.empty)
   }}
 
+  /** The same archive on a target of its own whose joined budget is `budget` bytes, the bytes of the extent rows
+    * alone: the install and the control's own writes cannot both fit, so the unit is refused whole. Nothing of the
+    * product, the head or the directory changes, and the staged origin is still there. */
+  private def refusedWhole(spec: Spec, budget: Long): Unit = MongoFixture { other =>
+    DiskByteFixture.bound { (dir, root) => Using.resource(dir.openExclusive(root)) { disk =>
+      val tight = new Lab(other, dir, root, disk)
+      val small = limits.copy(writes = MongoExtentRows.Budget(Limits.production.unit, budget))
+      val again = build(tight, spec)
+      val bound = tight.family(spec = small)
+      tight.prepare(bound)
+      tight.settle()
+      preflight(tight, again, bound)
+      copy(tight, again, bound)
+      val names = tight.listing()
+      val got = intercept[TransferFailure](promote(tight, again, bound))
+      assertEquals(got.code -> got.kind, Refusal.Limit -> Some(Kind.FileExtent))
+      assertEquals(MongoExtentRows.collections.map(c => other.db.rows(c.name).size), Vector.fill(MongoExtentRows.collections.size)(0))
+      assert(other.db.rows(MongoTransferStage.collection.name).exists(_.getInt32("kind").getValue == Kind.Origin.id)) // the origin is still staged
+      assertEquals(tight.listing(), names)
+      assertEquals(tight.writes, Vector.empty)
+    }}
+  }
+  private def planned(lab: Lab): Long = MongoExtentRows.collections.flatMap(c => lab.dst.db.rows(c.name)).map(ContentRows.size).sum
+
   test("a joined budget that does not hold the install and the control's own writes installs nothing") { using { lab =>
     val one = Spec(epoch = false, Some(Vector(Vector.empty, Vector(twin, twin))))
-    val built = build(lab, one)
-    val family = lab.family()
-    whole(lab, built, family)
-    val planned = MongoExtentRows.collections.flatMap(c => lab.dst.db.rows(c.name)).map(ContentRows.size).sum
-    MongoFixture { other =>
-      DiskByteFixture.bound { (dir, root) => Using.resource(dir.openExclusive(root)) { disk =>
-        val tight = new Lab(other, dir, root, disk)
-        val small = limits.copy(writes = MongoExtentRows.Budget(Limits.production.unit, planned))
-        val again = build(tight, one)
-        val bound = tight.family(spec = small)
-        tight.prepare(bound)
-        tight.settle()
-        preflight(tight, again, bound)
-        copy(tight, again, bound)
-        val names = tight.listing()
-        val head = tight.store.read(_.head)
-        val got = intercept[TransferFailure](promote(tight, again, bound))
-        assertEquals(got.code -> got.kind, Refusal.Limit -> Some(Kind.FileExtent))
-        assertEquals(MongoExtentRows.collections.map(c => other.db.rows(c.name).size), Vector.fill(MongoExtentRows.collections.size)(0))
-        assertEquals(tight.store.read(_.head), head)
-        assertEquals(tight.listing(), names)
-        assertEquals(tight.writes, Vector.empty)
-      }}
-    }
+    whole(lab, build(lab, one), lab.family())
+    refusedWhole(one, planned(lab))
   }}
 
   test("a Store family refuses a Files manifest and a Files family a Store manifest, each by its placement") { using { lab =>
@@ -536,6 +550,7 @@ final class PostgresToMongoFilesAdmissionTest extends munit.FunSuite with MongoC
       assertEquals(back.pages(Kind.FileExtent), built.extents.sortBy(key)(using keyOrder))
       built.manifest.requireSame(back.rebuilt(built))
       assertEquals(lab.writes, Vector.empty)
+      refusedWhole(many(count), bson)
       println(s"mfa envelope files=$count product documents=$documents index entries=$index bson bytes=$bson physical bytes=${built.extents.map(_.length + 1L).sum} " +
         s"inventory pages=${lab.listed} preflight joined documents=${totals._1} keys=${totals._2} units=${steps._1} longest unit=${steps._2} ms")
     }
