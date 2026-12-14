@@ -17,6 +17,11 @@ private[chronicle] object PostgresManifestArchiveRead {
     def fetched(id: UUID): Unit = ()
   }
   private object Silent extends Observer
+  /** The shared index's own bound of a selective exact ranking. It was measured with this number (the shared
+    * library's `ManifestCompletionMeasurement` uses the same budget). The legacy reader's exact bound
+    * ([[SemanticLegBudget.exactPieces]]) moves by that reader's own measurements; this one follows only after the
+    * shared index has been measured at the new number. */
+  val selectiveExactSlots=125000
   private val active=new ThreadLocal[Boolean]
   private val timeout=ServerTimeout.tightenTransaction(ServerTimeout.Statement)
 
@@ -58,7 +63,7 @@ private[chronicle] final class PostgresManifestArchiveRead(archive: PostgresArch
     case SearchDoor.Scan.Exact => PostgresRetrieval.manifest(SessionProjection.piecesNamespace,profile,
       SearchPolicy.candidatesPerLeg,indexingControl,ManifestRankScan.Exact)
     case SearchDoor.Scan.Approximate => PostgresRetrieval.manifest(SessionProjection.piecesNamespace,profile,
-      SearchPolicy.candidatesPerLeg,indexingControl,ManifestCompletionBudget(SemanticLegBudget.exactPieces,SemanticLegBudget.completedPieces))
+      SearchPolicy.candidatesPerLeg,indexingControl,ManifestCompletionBudget(PostgresManifestArchiveRead.selectiveExactSlots,SemanticLegBudget.completedPieces))
   }
   private val heads=PostgresRetrieval.manifest(SessionProjection.headsNamespace,None,SearchPolicy.candidatesPerLeg,indexingControl)
 

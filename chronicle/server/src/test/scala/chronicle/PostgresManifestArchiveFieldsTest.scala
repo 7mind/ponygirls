@@ -86,7 +86,7 @@ final class PostgresManifestArchiveFieldsTest extends ManifestArchiveStoreContra
       val deployed=store.config.embedding
       val east=List(1d,0d,0d); val north=List(0d,1d,0d)
       val medium=PostgresCandidatePolicy.exactScanChunks+1
-      val broad=SemanticLegBudget.exactPieces+1
+      val broad=PostgresManifestArchiveRead.selectiveExactSlots+1
       val load=java.lang.management.ManagementFactory.getOperatingSystemMXBean
       val before=load.getSystemLoadAverage
       val started=System.nanoTime()
