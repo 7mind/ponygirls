@@ -133,6 +133,24 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
     def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(work)
   }
 
+  /** The in-memory source, with the hand-off that M1 requires of a Files completion: the one DERIVED from the binding and the
+    * retirement (the memory fixture's own is a random token). */
+  private final class Derived(base: StoreRetirement, pin: RootBinding) extends StoreRetirement {
+    def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = base.terminalEvidence(id).map { seen =>
+      seen.standing match {
+        case SourceStanding.Retired(r) => seen.copy(handoff = Some(RootAuthority.handoff(pin, r)))
+        case _ => seen
+      }
+    }
+    def finishPreparation(decision: TransferTerminal): IO[Unit] = base.finishPreparation(decision)
+    def standing: IO[SourceStanding] = base.standing
+    def freeze(request: FreezeRequest): IO[Frozen] = base.freeze(request)
+    def beginCancel(id: FreezeId): IO[Cancelling] = base.beginCancel(id)
+    def thaw(cancelling: Cancelling, disabled: Disabled, reclaim: Option[RootReclaim]): IO[SourceStanding] = base.thaw(cancelling, disabled, reclaim)
+    def retire(reservation: Reservation, verified: Verified): IO[Retirement] = base.retire(reservation, verified)
+    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(work)
+  }
+
   private def datum(json: io.circe.Json): Value = Value.SemanticJson(json)
   private def ref(bytes: Bytes): ValueRef = ValueRef(bytes.size.toLong, Digest.hash(bytes))
 
@@ -190,22 +208,32 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
     val target: TransferCommandConfig.Target = TransferCommandConfig.Target.Mongo(db.endpoint, 3.seconds)
     def request(frozen: Option[Frozen]): NativeRequest = new NativeRequest(trusted, archiveId, id, frozen, bounds)
     def placement: Placement = if (placed) Placement.Files(disk.root) else Placement.Store
-    def frozen: IO[Frozen] = pair.source.standing.map {
+    def frozen: IO[Frozen] = source.standing.map {
       case SourceStanding.Frozen(f) => f
       case SourceStanding.Retired(r) => r.reservation.frozen
       case other => throw new AssertionError(s"unexpected source $other")
     }
+    val source: StoreRetirement = new Derived(pair.source, disk.root)
     def roots(loan: Loan): StoreRootTransfer = new StoreRootTransfer {
       def exclusively[B](asked: FreezeRequest)(work: RootTransferView => IO[B]): IO[B] =
-        pair.roots.exclusively(asked)(view => loan.holding(work(view)))
+        pair.roots.exclusively(asked) { view =>
+          loan.holding(work(new RootTransferView {
+            def root: RootBinding = view.root
+            def requireUnchanged: IO[Unit] = view.requireUnchanged
+            def reclaim(cancelling: Cancelling, disabled: Disabled): IO[RootReclaim] = view.reclaim(cancelling, disabled)
+            def handoff(retirement: Retirement): IO[RootHandoff] = view.handoff(retirement).as(RootAuthority.handoff(view.root, retirement))
+          }))
+        }
     }
+    /** What a case does with the directory outside the runner: under the same exclusion, for the source it was frozen with. */
+    def exclusive[B](frozen: Frozen, loan: Loan)(work: IO[B]): IO[B] = roots(loan).exclusively(frozen.request)(_ => work)
     /** One invocation of the runner over a freshly opened importer (empty caches, a loan of its own), through the Files
       * entrance of the endpoint, pinned to `pin`. The outcome is the runner's, or the entrance's own refusal. */
     def attempt(resumed: Option[Frozen], hooks: Hooks, pin: RootBinding, notice: StoreMigration.Notice => IO[Unit]): IO[(Loan, Either[Throwable, StoreMigration.Result])] = {
-      val loan = new Loan(disk, pair.source)
+      val loan = new Loan(disk, source)
       val opened = MongoCommandEndpoint.filesOpener.open(target, request(resumed), new FilesPlacement(pin, loan)).use { native =>
         val asked = FreezeRequest(id, native.observed.identity, placement)
-        val runner = new StoreMigration(pair.source, new Tap(native.importer, hooks), Option.when(placed)(roots(loan)), archiveId, asked, bounds, IO.pure(false), notice)
+        val runner = new StoreMigration(source, new Tap(native.importer, hooks), Option.when(placed)(roots(loan)), archiveId, asked, bounds, IO.pure(false), notice)
         runner.run.attempt
       }
       opened.attempt.map(done => loan -> done.flatMap(inner => inner))
@@ -216,7 +244,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
       MongoCommandEndpoint.filesOpener.open(target, request(resumed), new FilesPlacement(pin, loan)).use(use)
     /** The standing a fresh opening observes: it takes no loan. */
     def observed(resumed: Option[Frozen]): IO[TargetStanding] = {
-      val loan = new Loan(disk, pair.source)
+      val loan = new Loan(disk, source)
       native(resumed, disk.root, loan)(n => IO.pure(n.observed.standing)).flatTap(_ => IO(assertEquals((loan.borrows.get, loan.readings.get), (0, 0))))
     }
     def inventory: MongoInventory.Database = MongoInventory.read(db.endpoint, limits)
@@ -229,11 +257,11 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
     /** The runner's verification walk of the target at its Ready head, as the runner makes it, without verifying. */
     def walk(importer: StoreImport, manifest: SealedManifest): IO[ReadbackWitness] =
       importer.exporting(bounds)(ReadbackWitness.scan(manifest, _, bounds))
-    def sealedSource: IO[SealedManifest] = pair.source.exporting(bounds)(ExportView.scan(_, bounds))
+    def sealedSource: IO[SealedManifest] = source.exporting(bounds)(ExportView.scan(_, bounds))
     /** A walk of a freshly opened importer under the runner's exclusion, with nothing verified. */
     def walked(frozen: Frozen, loan: Loan): IO[Either[Throwable, ReadbackWitness]] =
-      sealedSource.flatMap(manifest => loan.holding(native(Some(frozen), disk.root, loan)(n => walk(n.importer, manifest))).attempt)
-    def sourceIs(expected: SourceStanding): IO[Unit] = pair.source.standing.map(seen => assertEquals(seen, expected))
+      exclusive(frozen, loan)(sealedSource.flatMap(manifest => native(Some(frozen), disk.root, loan)(n => walk(n.importer, manifest)))).attempt
+    def sourceIs(expected: SourceStanding): IO[Unit] = source.standing.map(seen => assertEquals(seen, expected))
   }
 
   private def world[A](spec: Option[Vector[Vector[Array[Byte]]]])(use: Env => IO[A]): A = MongoFixture { fixture =>
@@ -323,7 +351,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
           stored <- MongoCommandEndpoint.opener.open(env.target, env.request(Some(frozen))).use(_ => IO.unit).attempt
           _ <- IO(assertEquals(code(stored), Some(Refusal.Placement)))
           // The Files opener with another pin than the header's refuses before it observes the target.
-          wrong <- env.native(Some(frozen), other(env.disk.root), new Loan(env.disk, env.pair.source))(_ => IO.unit).attempt
+          wrong <- env.native(Some(frozen), other(env.disk.root), new Loan(env.disk, env.source))(_ => IO.unit).attempt
           _ <- IO { assertEquals(code(wrong), Some(Refusal.RootAuthority)); assert(env.inventory.pristine, "a refused selection touched the target") }
           _ <- env.sourceIs(SourceStanding.Frozen(frozen))
         } yield () } }
@@ -421,7 +449,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         _ <- IO { assertEquals(code(one._2), Some(Refusal.Interrupted)); assertEquals(planted, expected) } // read back before the product reads it
         frozen <- env.frozen
         _ <- IO(env.disk.settle())
-        outcome <- env.walked(frozen, new Loan(env.disk, env.pair.source))
+        outcome <- env.walked(frozen, new Loan(env.disk, env.source))
         standing <- env.observed(Some(frozen))
         _ <- IO {
           assertEquals(refusal(outcome), Some(Refusal.ManifestMismatch -> Some(Kind.FileExtent)))
@@ -444,7 +472,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         frozen <- env.frozen
         _ <- IO(env.disk.settle())
         before = env.disk.listing()
-        outcome <- env.walked(frozen, new Loan(env.disk, env.pair.source))
+        outcome <- env.walked(frozen, new Loan(env.disk, env.source))
         _ <- IO {
           assertEquals(refusal(outcome), Some(Refusal.UnnamedErasePending -> Some(Kind.FileExtent)))
           assertEquals(env.disk.listing(), before) // the surplus stays untouched
@@ -463,10 +491,9 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         one <- env.attempt(None, hooks)
         _ <- IO(assertEquals(code(one._2), Some(Refusal.Interrupted)))
         frozen <- env.frozen
-        manifest <- env.sealedSource
-        loan = new Loan(env.disk, env.pair.source)
+        loan = new Loan(env.disk, env.source)
         // One importer, two walks at the unchanged head: the second lists the directory again and sees the change.
-        out <- loan.holding(env.native(Some(frozen), env.disk.root, loan) { n =>
+        out <- env.exclusive(frozen, loan)(env.sealedSource.flatMap { manifest => env.native(Some(frozen), env.disk.root, loan) { n =>
           for {
             _ <- IO(env.disk.settle())
             clean <- env.walk(n.importer, manifest).attempt
@@ -475,7 +502,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
             _ <- IO.blocking(env.disk.put(Array.fill(5)(7)))
             dirty <- env.walk(n.importer, manifest).attempt
           } yield (clean, listed, head, dirty)
-        })
+        } })
         _ <- IO {
           assert(out._1.isRight, s"the first walk failed: ${out._1}")
           assert(out._2 > 0, "the first walk did not list the directory")
@@ -501,7 +528,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         _ <- IO(rewritten.put("binding", new BsonString(UUID.randomUUID().toString)))
         _ <- IO.blocking(env.fixture.store().write(w => Revisions.collection.in(w).put(rewritten)))
         _ <- IO(assertNotEquals(env.rows(Revisions.collection).head.getString("binding").getValue, revisions.head.getString("binding").getValue))
-        loan = new Loan(env.disk, env.pair.source)
+        loan = new Loan(env.disk, env.source)
         out <- env.walked(frozen, loan)
         _ <- IO {
           // A cut that the target defines authorizes itself: the readback would end later, at the Revision kind, with a mismatch.
@@ -521,7 +548,7 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         one <- env.attempt(None, hooks)
         _ <- IO(assertEquals(code(one._2), Some(Refusal.Interrupted)))
         frozen <- env.frozen
-        loan = new Loan(env.disk, env.pair.source)
+        loan = new Loan(env.disk, env.source)
         walked <- env.walked(frozen, loan)
         witness = walked.toOption.get
         _ <- IO.blocking(env.fixture.store().write(_.in("after_readback").put(Doc("_id" -> Doc.text("serving")))))
@@ -580,8 +607,8 @@ final class MongoTransferFilesControlTest extends munit.FunSuite with MongoConte
         one <- env.attempt(None, first)
         _ <- IO(assertEquals(code(one._2), Some(Refusal.Interrupted)))
         frozen <- env.frozen
-        cancelling <- env.pair.source.beginCancel(env.id)
-        loan = new Loan(env.disk, env.pair.source)
+        cancelling <- env.source.beginCancel(env.id)
+        loan = new Loan(env.disk, env.source)
         out <- env.native(Some(frozen), env.disk.root, loan) { n => for {
           disabled <- n.importer.disable(cancelling)
           again <- n.importer.disable(cancelling)
