@@ -14,6 +14,9 @@ test("the retention claim follows the adapter and the model's compatibility flag
   const noLong = { ...model, compat: { supportsLongCacheRetention: false } };
   assert.equal(cacheControl(model), "1h");
   assert.equal(cacheControl({ ...model, api: "ai-gateway-anthropic-messages", provider: "ai-gateway-anthropic" }), "1h");
+  const bridge = { ...model, api: "claude-code-stream-json", provider: "claude-code", baseUrl: "process://claude-code" };
+  assert.equal(cacheControl(bridge), cacheControl(model));
+  assert.equal(cacheControl({ ...bridge, compat: noLong.compat }), "unsupported");
   assert.equal(cacheControl(codex), "unsupported");
   assert.equal(cacheControl(noLong), "unsupported");
   assert.equal(cacheControl({ ...model, provider: "openai", api: "openai-responses" }), "24h");

@@ -16,6 +16,7 @@ export function cacheControl(model: Model<Api>): CacheControl {
   switch (model.api) {
     case "anthropic-messages":
     case "ai-gateway-anthropic-messages":
+    case "claude-code-stream-json":
       return "1h";
     case "bedrock-converse-stream":
       return model.promptCache?.long === ONE_HOUR_SECONDS ? "1h" : "unknown";

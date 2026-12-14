@@ -8,4 +8,6 @@ Use Tab to select Session, Project or Global, Enter to choose **Long** or **Prov
 {"version":1,"providers":{"ai-gateway-anthropic":"short"}}
 ```
 
+For `claude-code`, **Long** sets `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` on the Claude Code process for that request. **Provider default** leaves the CLI’s own policy in place. The bridge follows the CLI’s current lifetime even when replaying earlier turns. [Claude Code’s cache controls](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself) still apply: `FORCE_PROMPT_CACHING_5M=1` forces five minutes and `DISABLE_PROMPT_CACHING=1` disables caching.
+
 Home Manager keeps `PI_CACHE_RETENTION=long` as the adapter baseline when none of these scopes supplies an override. The extension sets the typed request option before ordinary conversation requests are serialized in the patched Pi, including for the provider chosen by virtual routing. Subagents receive the governing session's preference per request (including resident workers). In-flight requests, existing cache entries, explicit request options, compaction/branch summaries, and independent SDK calls are not changed. Restart Pi to load the new package and its request hooks.

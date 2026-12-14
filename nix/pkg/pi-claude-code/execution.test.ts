@@ -7,7 +7,36 @@ import { InMemoryCredentialStore, normalizeContext, type AssistantMessageEventSt
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createClaudeCodeProvider } from "../src/provider.ts";
 import { EXECUTION_NAMESPACE, EXECUTION_SYMBOL, type ClaudeExecution } from "../src/execution.ts";
-import type { RunClaudeInput } from "../src/claude-cli.ts";
+import { rewriteInitialRequest, type RunClaudeInput } from "../src/claude-cli.ts";
+
+test("replay uses the current CLI cache policy, not the previous turn's markers or tool data", () => {
+  const long = { type: "ephemeral", ttl: "1h" };
+  const short = { type: "ephemeral" };
+  const user = { role: "user" as const, content: [{ type: "text", text: "probe" }] };
+  const next = { role: "user" as const, content: [{ type: "text", text: "continue" }] };
+  const frames = [user, next].map(message => ({ type: message.role, message }));
+  const schema = { properties: { cache_control: { type: "string" } } };
+  for (const [current, previous] of [[long, short], [short, long], [undefined, long]] as const) {
+    const history = [{ role: "system", content: [{ type: "text", text: "history", cache_control: previous }] }];
+    const body = {
+      system: [{ type: "text", text: "system", cache_control: current }],
+      tools: [{ name: "probe", input_schema: schema, cache_control: long }],
+      messages: [
+        user,
+        { role: "system", content: [{ type: "text", text: "now", cache_control: current }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        next,
+      ],
+    };
+    const result = JSON.parse(rewriteInitialRequest(Buffer.from(JSON.stringify(body)), frames, history, []).toString());
+    assert.deepEqual(result.messages[1].content[0].cache_control, current);
+    assert.deepEqual(result.messages[3].content[0].cache_control, current);
+    assert.deepEqual(result.system[0].cache_control, current);
+    assert.deepEqual(result.tools[0].cache_control, current);
+    assert.deepEqual(result.tools[0].input_schema, schema);
+    assert.deepEqual(history[0]!.content[0]!.cache_control, previous);
+  }
+});
 
 test("BG selected execution uses the original private discovery route, thinking and tool-change state through SDK auth", { timeout: 10_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "claude-preparation-seam-"));
@@ -60,7 +89,7 @@ await new Promise(resolve=>setTimeout(resolve,50));
     const model = registry.find(provider.id, id)!;
     assert.ok(model);
     assert.equal(model.compat, undefined);
-    const result = await registry.streamSimple(model, context, { reasoning: "high", metadata: { [EXECUTION_NAMESPACE]: { capability, execution } } }).result();
+    const result = await registry.streamSimple(model, context, { reasoning: "high", cacheRetention: "long", metadata: { [EXECUTION_NAMESPACE]: { capability, execution } } }).result();
     assert.match(result.errorMessage!, /controlled prepared request capture/);
   }
   assert.equal(prepared.length, 2);
@@ -72,7 +101,11 @@ await new Promise(resolve=>setTimeout(resolve,50));
   assert.equal(prepared[1]!.betas, undefined);
   assert.ok(prepared[0]!.nativeSystemInjections!.length > 0);
   assert.equal(prepared[1]!.nativeSystemInjections, undefined);
-  for (const input of prepared) { assert.equal(input.cwd, root); assert.equal(input.env!.PI_CLAUDE_CODE_COMMAND, executable); }
+  for (const input of prepared) {
+    assert.equal(input.cwd, root);
+    assert.equal(input.env!.PI_CLAUDE_CODE_COMMAND, executable);
+    assert.equal(input.env!.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h");
+  }
   assert.equal((await Promise.all(originals)).length, 2);
   assert.ok(assertions >= 4);
   assert.equal(await readFile(discovery, "utf8"), "discovery\n");

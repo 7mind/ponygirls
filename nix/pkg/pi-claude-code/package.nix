@@ -1,4 +1,4 @@
-{ lib, stdenvNoCC, fetchFromGitHub, nodejs, typescript, pi-coding-agent }:
+{ lib, stdenvNoCC, fetchFromGitHub, applyPatches, nodejs, typescript, pi-coding-agent }:
 let
   sdk = "${pi-coding-agent}/lib/node_modules/pi-monorepo";
 in
@@ -6,14 +6,19 @@ stdenvNoCC.mkDerivation {
   pname = "pi-claude-code";
   version = "0.1.0-unstable-2026-11-05";
 
-  src = fetchFromGitHub {
-    owner = "earendil-works";
-    repo = "pi-claude-code";
-    rev = "d5b5e04c314d3452d357174d16d10dda34daa2d2";
-    hash = "sha256-86zfGr9YoM+I/PmWHDJb8AbcxhYC1m8aOeghJjvN414=";
+  src = applyPatches {
+    name = "pi-claude-code-source";
+    src = fetchFromGitHub {
+      owner = "earendil-works";
+      repo = "pi-claude-code";
+      rev = "d5b5e04c314d3452d357174d16d10dda34daa2d2";
+      hash = "sha256-86zfGr9YoM+I/PmWHDJb8AbcxhYC1m8aOeghJjvN414=";
+    };
+    patches = [ ./prompt-cache.patch ];
   };
 
   patches = [ ./execution.patch ];
+  patchFlags = [ "-p1" "--fuzz=0" "--no-backup-if-mismatch" ];
 
   postPatch = ''
     substituteInPlace tests/{billing,claude-cli,model-discovery,stream}.test.ts \

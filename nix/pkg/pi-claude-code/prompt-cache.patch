@@ -1,0 +1,92 @@
+diff --git a/src/provider.ts b/src/provider.ts
+--- a/src/provider.ts
++++ b/src/provider.ts
+@@ -6,6 +6,7 @@
+ const PROVIDER_ENV_NAMES = [
+   "PI_CLAUDE_CODE_COMMAND",
+   "PI_CLAUDE_CODE_CONFIG_DIR",
++  "PI_CACHE_RETENTION",
+   "CLAUDE_CONFIG_DIR",
+   POWERSHELL_ENV,
+ ] as const;
+diff --git a/src/stream.ts b/src/stream.ts
+--- a/src/stream.ts
++++ b/src/stream.ts
+@@ -363,4 +363,5 @@
+       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
+       const preparedTools = prepareTools(tools);
++      const retention = options?.cacheRetention ?? options?.env?.PI_CACHE_RETENTION ?? process.env.PI_CACHE_RETENTION;
+       const extraBody = buildExtraBody(
+         model.id,
+@@ -379,7 +380,7 @@
+         extraBody,
+         signal: options?.signal,
+         timeoutMs: options?.timeoutMs,
+-        env: options?.env,
++        env: retention === "long" ? { ...options?.env, CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" } : options?.env,
+         initialSystemMessages,
+         nativeSystemInjections: nativeTranscript?.systemInjections,
+         betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
+diff --git a/src/claude-cli.ts b/src/claude-cli.ts
+--- a/src/claude-cli.ts
++++ b/src/claude-cli.ts
+@@ -847,6 +847,17 @@
+   }
+ }
+
++function* cacheBreakpoints(system: unknown, messages: NativeRequestMessage[], tools?: unknown) {
++  for (const blocks of [system, ...messages.map(message => message.content), tools]) {
++    if (!Array.isArray(blocks)) continue;
++    for (const block of blocks) {
++      if (isBlock(block) && isBlock(block.cache_control) && block.cache_control.type === "ephemeral") {
++        yield { block, marker: block.cache_control };
++      }
++    }
++  }
++}
++
+ export function rewriteInitialRequest(
+   body: Buffer,
+   frames: NativeFrame[],
+@@ -856,15 +867,17 @@
+   const payload = JSON.parse(body.toString("utf8")) as {
+     messages?: NativeRequestMessage[];
+     system?: unknown;
++    tools?: unknown;
+   };
+   let messages = payload.messages;
+   const first = messages?.[0];
+-  if (first?.role !== "user" || !Array.isArray(first.content)) {
++  if (!messages || first?.role !== "user" || !Array.isArray(first.content)) {
+     throw new Error("Claude Code request is missing its initial user message");
+   }
+-  if (messages) restoreCanonicalUserContent(messages, frames);
++  const [cli] = cacheBreakpoints(payload.system, messages);
++  restoreCanonicalUserContent(messages, frames);
+
+-  if (initialSystemMessages?.length && messages) {
++  if (initialSystemMessages?.length) {
+     let systemEnd = 1;
+     while (messages[systemEnd]?.role === "system") systemEnd += 1;
+     messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
+@@ -880,11 +893,18 @@
+   }
+
+   if (nativeSystemInjections) {
+-    messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
++    messages = injectNativeSystemMessages(messages, nativeSystemInjections);
+     payload.messages = messages;
+     normalizeLeadingSystemCache(payload.system);
+   }
+-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
++  if (initialSystemMessages?.length || nativeSystemInjections) {
++    setReplayCacheBreakpoints(messages);
++    for (const { block, marker } of cacheBreakpoints(payload.system, messages, payload.tools)) {
++      if (!cli) delete block.cache_control;
++      else if (cli.marker.ttl === undefined) delete marker.ttl;
++      else marker.ttl = cli.marker.ttl;
++    }
++  }
+
+   return Buffer.from(JSON.stringify(payload));
+ }

@@ -15,6 +15,8 @@ await writeFile(executable, `#!${process.execPath}\n${await readFile(fakeCli, "u
 await chmod(executable, 0o755);
 process.env.PI_CLAUDE_CODE_COMMAND = executable;
 process.env.PI_CLAUDE_CODE_CONFIG_DIR = config;
+process.env.PI_CACHE_RETENTION = "long";
+delete process.env.CLAUDE_CODE_PROMPT_CACHE_TTL;
 const { DefaultResourceLoader, SettingsManager } = await import(pathToFileURL(join(sdk, "dist/index.js")).href);
 const cwd = resolve("workspace");
 const agentDir = resolve("agent");
@@ -72,4 +74,17 @@ const launches = (await readFile(join(config, "launch.jsonl"), "utf8")).trim().s
 assert.equal(launches.length, 1);
 assert.equal(launches[0].model, "fixture-sonnet-route");
 assert.equal(launches[0].cwd, process.cwd());
+assert.equal(launches[0].promptCacheTtl, undefined);
+
+async function requestTtl(cacheRetention) {
+  const response = await registry.streamSimple(sonnet, { messages: [{ role: "user", content: "probe", timestamp: 0 }] }, { cacheRetention }).result();
+  assert.equal(response.stopReason, "stop", response.errorMessage);
+  return JSON.parse((await readFile(join(config, "launch.jsonl"), "utf8")).trim().split("\n").at(-1)).promptCacheTtl;
+}
+assert.equal(await requestTtl(undefined), "1h");
+assert.equal(await requestTtl("short"), undefined);
+process.env.PI_CACHE_RETENTION = "short";
+process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
+assert.equal(await requestTtl("long"), "1h");
+assert.equal(await requestTtl(undefined), "5m");
 console.log("Immutable original provider entrypoint and ordinary request verified without addon context");
