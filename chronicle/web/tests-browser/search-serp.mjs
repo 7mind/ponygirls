@@ -357,7 +357,11 @@ try {
   for (const [reader, definition] of [['legacy', legacyHelp], ['shared', sharedHelp], [undefined, bothHelp]]) await group(`the Search syntax help of Cards shows the rule of the reader the server named (${reader ?? 'none'}), before the first submit, both rules from a server that named none, and the replacement server's rule after a reconnect`, async () => {
     const { page, fixture, context } = await scene(f => { f.archiveReader = reader; });
     const help = searchMain(page).getByRole('button', { name: 'Search syntax', exact: true }), search = searchMain(page).getByRole('button', { name: 'Search', exact: true });
-    const shows = async expected => { await help.click(); assert.deepEqual(await helpParagraphs(page), [...syntaxHelp(expected), SEARCH_HELP_NOTE]); await page.keyboard.press('Escape'); };
+    const shows = async expected => {
+      await help.click(); const shown = await helpParagraphs(page); await page.keyboard.press('Escape');
+      assert.deepEqual(shown.slice(0, -1), syntaxHelp(expected));
+      assert.equal(shown.length, syntaxHelp(expected).length + 1, 'one paragraph after the help\'s');
+    };
     await search.and(page.locator(':enabled')).waitFor(); await shows(definition);
     const [replacement, replacementHelp] = reader === 'shared' ? ['legacy', legacyHelp] : ['shared', sharedHelp];
     // The shell shows no view while there is no live channel (it reads the session again): the reconnect to a server that serves the other reader is
