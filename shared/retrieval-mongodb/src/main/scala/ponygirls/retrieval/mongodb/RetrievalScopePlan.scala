@@ -246,7 +246,7 @@ private[mongodb] object RetrievalScopePlan {
     // and its key exactly their concatenation. The reader's edge: its account the reader's and its group the same.
     val ownerBound = Doc("$cond" -> Doc.array(Vector(typed("$account"),
       call("$and", is(call("$indexOfBytes", account, literal(ns + "/")), Doc.int(0)),
-        call("$regexMatch", Doc("input" -> group, "regex" -> Doc.text(MongoAdmissionEdgeCheck.CanonicalGroup))),
+        Doc("$regexMatch" -> Doc("input" -> group, "regex" -> Doc.text(MongoAdmissionEdgeCheck.CanonicalGroup))),
         call("$gte", call("$strLenBytes", group), Doc.int(1)),
         call("$lte", call("$strLenBytes", group), Doc.int(MongoAdmissionEdgeCheck.MaxEncodedGroup)),
         is(Doc.text("$_id"), call("$concat", account, literal("/"), group))),

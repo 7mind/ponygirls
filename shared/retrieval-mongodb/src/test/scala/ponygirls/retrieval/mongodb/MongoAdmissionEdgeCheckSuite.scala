@@ -119,7 +119,8 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
     // Direct finds an edge by its account field, Manifest by its key: each refuses where its own walk meets the row.
     val (reached, passed) = if (layout == RetrievalLayout.Direct) ("beside", "item") else ("item", "beside")
     assertEquals(w.asks(reached, "reader"), (refused(layout), refused(layout)))
-    assertEquals(w.seen(passed), Right(false))
+    // A search reads every source of the namespace and so meets the damaged row; the other source's own visibility does not.
+    assertEquals(w.asks(passed, "reader")._1, Right(false))
   }
 
   layouts("a reader edge whose group or account disagrees with its key is no authority and is refused") { (db, layout) =>
