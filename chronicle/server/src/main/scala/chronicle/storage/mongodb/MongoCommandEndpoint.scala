@@ -1,15 +1,16 @@
 package chronicle.storage.mongodb
 
 import cats.effect.{IO, Resource}
-import chronicle.{PostgresLifecycle, TransferCommandBindings}
+import chronicle.{PostgresLifecycle, TransferCommandBindings, TransferCommandConfig}
 import chronicle.storage.transfer.*
 import ponygirls.mongodb.{MongoEndpoint, MongoFailure, MongoInventory, MongoLimits}
 import ponygirls.runtime.DatabaseWait
 import scala.concurrent.duration.*
 
-/** Use the default installed families. No import operation is exposed to the command. */
+/** Use the default installed families. `inspect` exposes no import operation; `open` hands the command the one live
+  * importer that made the observation, so that the command never selects a second connection by URI. */
 private[chronicle] object MongoCommandEndpoint {
-  import TransferCommandBindings.{NativeRequest, ObservedTarget, observedTarget, sanitized}
+  import TransferCommandBindings.{Native, NativeRequest, ObservedTarget, Opener, observedTarget, sanitized}
 
   private val NamespaceNotFound = 26
 
@@ -37,12 +38,28 @@ private[chronicle] object MongoCommandEndpoint {
       poll
     }
 
-  def inspect(endpoint: MongoEndpoint, waitFor: FiniteDuration, request: NativeRequest): Resource[IO, ObservedTarget] = {
-    val limits = MongoLimits.production
+  private[mongodb] def deployment(request: NativeRequest): MongoTransfer.Deployment = {
     val expected = request.authority.bindings
-    val deployment = MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), expected.deployment,
+    MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), expected.deployment,
       expected.accountKeyIdentity, expected.adoption, expected.policy, request.authority.declaration.users,
       request.authority.keyId, request.authority.defaultIndexing.enabled, request.authority.declaration.profiles)
+  }
+
+  /** The observation alone: the importer is closed when the resource is released. */
+  def inspect(endpoint: MongoEndpoint, waitFor: FiniteDuration, request: NativeRequest): Resource[IO, ObservedTarget] =
+    open(endpoint, waitFor, request).map(_.observed)
+
+  /** The way a release opens a MongoDB target; registering it is the release's decision, not this object's. */
+  val opener: Opener = (target, request) => target match {
+    case TransferCommandConfig.Target.Mongo(endpoint, waitFor) => open(endpoint, waitFor, request)
+    case _ => Resource.eval(IO.raiseError(TransferFailure(Refusal.TargetChanged)))
+  }
+
+  /** Observe the target and, only when its standing is one the request can continue from, deliver its importer. A
+    * saved reservation, verification or completion is delivered after its own read-only check (MongoTransfer). */
+  def open(endpoint: MongoEndpoint, waitFor: FiniteDuration, request: NativeRequest): Resource[IO, Native] = {
+    val limits = MongoLimits.production
+    val expected = deployment(request)
     def inventory(budgets: MongoLimits) = IO.interruptibleMany(MongoInventory.read(endpoint, budgets)).adaptError {
       case e: MongoFailure if e.server.contains(NamespaceNotFound) => TransferFailure(Refusal.TargetChanged)
     }
@@ -54,7 +71,7 @@ private[chronicle] object MongoCommandEndpoint {
       _ <- Resource.eval(IO(request.frozen.foreach { f =>
         if (!identity(before).contains(f.request.successor)) throw TransferFailure(Refusal.TargetChanged)
       }))
-      importer <- MongoTransfer.open(endpoint, limits, deployment, request.bounds)
+      importer <- MongoTransfer.open(endpoint, limits, expected, request.bounds)
       result <- Resource.eval(sanitized(for {
         standing <- importer.standing(Some(request.freeze))
         // Observe the collection incarnation from the actual catalogue, not a stored reservation or the URI.
@@ -65,14 +82,18 @@ private[chronicle] object MongoCommandEndpoint {
         _ <- IO {
           if (opened != id || identity(before).exists(_ != id)) throw TransferFailure(Refusal.TargetChanged)
         }
-        // `standing` has no reservation inventory proof; `journal` is not that proof either. Do not
-        // call reserve to obtain one: on a concurrent loss of the reservation it has a write path.
-        _ <- standing match {
-          case _: TargetStanding.Reserved | _: TargetStanding.Verified | _: TargetStanding.Complete =>
-            IO.raiseError(TransferFailure(Refusal.NotReady))
-          case _ => IO.unit
+        // No reserve here: on a concurrent loss of the reservation it has a write path. A saved standing is
+        // delivered only after the importer's own read-only check of it.
+        checked <- standing match {
+          case TargetStanding.Reserved(reservation, progress) => importer.checkedReopen(reservation, progress).map { (target, reopened) =>
+            (target, reopened == standing)
+          }
+          case TargetStanding.Verified(witness) => importer.checkedVerified(witness).map((_, true))
+          case TargetStanding.Complete(witness) => importer.checkedComplete(witness).map((_, true))
+          case _ => IO.pure((id, true))
         }
-      } yield seen))
+        _ <- IO(if (checked._1 != id || !checked._2) throw TransferFailure(Refusal.TargetChanged))
+      } yield new Native(seen, importer)))
     } yield result
   }
 }

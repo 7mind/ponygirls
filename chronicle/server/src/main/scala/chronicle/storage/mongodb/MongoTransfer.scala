@@ -211,6 +211,58 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     observed
   }
 
+  /** The command's read-only reopen of a Reserved standing it has just observed. It matches the saved control state
+    * (reservation, progress, bounds, head, anchor), the deployment and the account key, and inspects the native
+    * layout exactly as an import unit would before it writes; it then reads the standing and the collection's
+    * incarnation again before it delivers either. It never reserves, prepares a catalogue or repairs anything: a
+    * disagreement is a typed refusal, and a Reserved standing without its native evidence is not delivered. */
+  def checkedReopen(reservation: Reservation, progress: Progress): IO[(TargetId, TargetStanding.Reserved)] = backend() {
+    val state = store.read { unit =>
+      val held = writable(unit, reservation)
+      check(held.progress == progress, Refusal.TargetChanged)
+      checkAnchor(unit, reservation)
+      checkDeployment(held)
+      held
+    }
+    val observed = inspectReserved(state)
+    val seen = inventory.identity(observed)
+    check(seen == reservation.target && seen == identity, Refusal.TargetChanged)
+    val expected = TargetStanding.Reserved(reservation, progress)
+    check(store.read(unit => standingIn(unit, Some(reservation.id))).contains(expected), Refusal.TargetChanged)
+    check(inventory.identity(inventory.inspect()) == seen, Refusal.TargetChanged)
+    seen -> expected
+  }
+
+  /** The command's read-only check of a Verified standing against its own witnesses: the saved verification, the
+    * head it produced and the catalogue it was read at. As `complete` does, it admits unowned empty collections. */
+  def checkedVerified(v: Verified): IO[TargetId] = backend() {
+    val held = store.read { unit =>
+      val state = matching(unit, v.reservation)
+      check(state.mode == Mode.Verified && state.verified == v, Refusal.TargetChanged)
+      boundHead(unit, state)
+      checkAnchor(unit, v.reservation)
+      checkDeployment(state)
+      state
+    }
+    val observed = inventory.inspect()
+    checkCatalogue(held, observed)
+    inventory.requireReserved(observed, v.reservation.target, v.verifiedHead.generation, afterRetirement = true)
+    check(inventory.identity(observed) == v.reservation.target, Refusal.TargetChanged)
+    identity
+  }
+
+  /** The command's read-only check of a Complete standing against the decision that was saved with it. A serving
+    * write moves today's head and the catalogue; neither is part of that decision, and neither is compared. */
+  def checkedComplete(c: Complete): IO[TargetId] = backend() {
+    store.read { unit =>
+      val state = matching(unit, c.verified.reservation)
+      check(state.mode == Mode.Complete && state.completed == c, Refusal.TargetChanged)
+      checkAnchor(unit, c.verified.reservation)
+      checkDeployment(state)
+    }
+    identity
+  }
+
   private def ensurePrepared(r: Reservation): Digest = prepared.get().collect { case (`r`, digest) => digest }.getOrElse {
     val seen = store.read { unit =>
       val state = writable(unit, r)
