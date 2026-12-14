@@ -52,9 +52,11 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
     requireFact(registered.profile == id && registered.space == space.id, Reason.Profile)
     HeldPiecesWork.profile(id, space.id, space.json, registered.policy, registered.descriptor)
   }
-  private def generation(view: ReadView, source: UUID, id: UUID): StoredGeneration = evidence(Reason.Lineage) {
+  /** An ancestor that is retired is a broken lineage. The generation the pointer names is only found here; whether it is
+    * retired is told after its pointer matched (`held`), as the unreadable form of an otherwise exact target. */
+  private def generation(view: ReadView, source: UUID, id: UUID, pointed: Boolean = false): StoredGeneration = evidence(Reason.Lineage) {
     val g = GenRow.value(need(view.get(Gen.name, Gen.key(source, id)), Reason.Lineage))
-    requireFact(g.source == source && g.id == id && g.published && g.current && !CohortRetirement.retired(view, g), Reason.Lineage)
+    requireFact(g.source == source && g.id == id && g.published && g.current && (pointed || !CohortRetirement.retired(view, g)), Reason.Lineage)
     g
   }
   private def version(view: ReadView, g: StoredGeneration): Int = evidence(Reason.Lineage) {
@@ -75,9 +77,10 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
       source: StoredSource, pointer: PublishedGeneration, use: Use): Inventory = {
     requireFact(source.id == session && Keys.fits(source.owner), Reason.Identity)
     val owner = source.owner
-    val g = generation(view, session, pointer.generation)
+    val g = generation(view, session, pointer.generation, pointed = true)
     requireFact(g.revision > 0 && g.revision <= source.head, Reason.Revision)
     requireFact(evidence(Reason.Lineage)(g.pointer) == pointer, Reason.Lineage)
+    requireFact(!CohortRetirement.retired(view, g), Reason.Form)
     val original = profile(view, g.profile)
     // Compare spaces, not profile names: annotation changes in one space are not earlier-space publications.
     if (use == Use.Prepare && original.embedding.id == deployed.embedding.id) return empty(Subject.SameSpace)
