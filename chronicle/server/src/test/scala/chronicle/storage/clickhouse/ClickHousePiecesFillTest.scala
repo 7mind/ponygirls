@@ -301,7 +301,12 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     }
-    val (_, result) = UploadHooks.started("published-fill-lost-ack")(fillHeld(w, key, storage))
+    // The lane resolves a finish only when its unit ended unknown; one that the engine resolved itself is never observed.
+    val resolving = new java.util.concurrent.atomic.AtomicInteger
+    val lane = new Borrow(splitting(w, key, storage)) {
+      override def observe(k: Key, attempt: Int): PiecesFill.Observed = { resolving.incrementAndGet(); super.observe(k, attempt) }
+    }
+    val (_, result) = UploadHooks.started("published-fill-lost-ack")(PiecesFill.run(key.session, lane, Limit))
     try {
       ClickHouseFixture.arriving(landed, result, munitTimeout)
       ClickHouseFixture.arriving(parked, result, munitTimeout)
@@ -309,6 +314,7 @@ final class ClickHousePiecesFillTest extends munit.FunSuite with ClickHouseConte
       assertEquals(ClickHouseFixture.ended(result, munitTimeout), Installed)
       installedOnce(w, key, seal)
       assertEquals(slots(f), at)
+      assertEquals(resolving.get, 1, "the finish ended unknown and the lane's resolving read settled it")
     } finally release.countDown()
   }
 
