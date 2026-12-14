@@ -1,9 +1,11 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import chronicle.*
 import java.lang.management.ManagementFactory
 import java.util.UUID
+import scala.collection.mutable.ListBuffer
 
 /** The whole held fill walk contract (its 21 cases) on the real ClickHouse walk and the real held verifier, as several
   * classes that select its cases by name prefix; the last takes every case that no other selects. The contract's own names
@@ -64,5 +66,92 @@ private object ClickHouseHeldWalkLegTest {
   }
   object Part {
     def of(name: String): Option[Part] = values.find(part => part.prefixes.exists(name.startsWith))
+  }
+}
+
+/** What each consumer of the held inventory answers for the exact pointed generation retired, and for the targets and
+  * ancestors that stay broken lineages: the stored subject of the install read, the proof producer, the restore
+  * preparation, and the walk with the verifier over the same reading. One case for each consumer and plant, each in an
+  * owned database of its own (the producer and the preparation write their checkpoint). Every answer is printed. */
+final class ClickHouseHeldWalkLegNativeTest extends munit.FunSuite {
+  import PiecesPreparationContract.{Fixture, Owner, claim, request, rows}
+  import HeldPiecesProof.Reason
+  override val munitTimeout = ClickHouseAdapter.LegBound
+  private val leg = ClickHouseHeldWalkLegFixture
+  private val config = PiecesCarryFixture.config
+  private val next = config.copy(embedding = config.embedding.copy(revision = "walk-other-space"))
+  private val os = ManagementFactory.getOperatingSystemMXBean
+
+  private def historical(f: Fixture, c: Claim): Unit = assert(f.withoutPreparation(f.archive.publishProblems(c, rows(c, 2, List(3d, 4d, 0d)))))
+  private def published(f: Fixture, child: Boolean): UUID = {
+    val id = f.archive.ingest(Owner, request(3, None, 0)).sessionId
+    val first = claim(f, config)
+    historical(f, first)
+    if (child) {
+      f.archive.ingest(Owner, request(2, Some(first.snapshot.source), 1))
+      historical(f, claim(f, config))
+    }
+    id
+  }
+  private def produced(a: SessionArchive, id: UUID): HeldPiecesProof.Outcome = {
+    val producer = new HeldPiecesProducer(ClickHouseHeldProofLegFixture.archive(a).proof.journalStore)
+    var out = producer.open(id)
+    var left = 500
+    while (out.isInstanceOf[HeldPiecesProof.Outcome.More] && left > 0) {
+      out = producer.advance(out.asInstanceOf[HeldPiecesProof.Outcome.More].cursor, 128)
+      left -= 1
+    }
+    assert(left > 0, "the proof did not finish")
+    out
+  }
+  private def retire(f: Fixture, a: SessionArchive, generation: UUID): Unit = {
+    assert(!leg.generationRetired(a, generation))
+    f.retireFilled(generation)
+    assert(leg.generationRetired(a, generation))
+  }
+
+  private type Damage = (Fixture, SessionArchive, UUID) => Unit
+  private val plants: List[(String, Reason, Boolean, Damage)] = List(
+    ("the retired exact pointed generation", Reason.Form, false, (f, a, id) => retire(f, a, leg.nativePointer(a, id).get)),
+    ("an absent pointed generation row", Reason.Lineage, false, (_, a, id) => leg.deleteGeneration(a, id)),
+    ("a pointer bound to another revision", Reason.Lineage, false, (_, a, id) => leg.misbindPointer(a, id)),
+    ("a retired ancestor of the pointed generation", Reason.Lineage, true, (f, a, id) => retire(f, a, leg.parentOfPointed(a, id))))
+
+  private type Consume = (SessionArchive, HeldFillWalk.Lane, UUID, UUID, Reason) => Unit
+  private val consumers: List[(String, Consume)] = List(
+    ("the install read's subject and the proof producer", (a, l, id, g, reason) => {
+      val subject = l.switch.read(id, None)(_.source.subject())
+      val outcome = produced(a, id)
+      println(s"held walk native: subject $subject, producer $outcome")
+      assertEquals(subject, HeldPiecesWork.Subject.Bad(g, reason))
+      assertEquals(outcome, HeldPiecesProof.Outcome.Omitted(id, g, reason))
+    }),
+    ("the restore preparation", (_, l, id, g, reason) => {
+      val outcome = new HeldRestoreWriter(l.switch.preparation).open(id)
+      println(s"held walk native: preparation $outcome")
+      assertEquals(outcome, HeldRestorePreparation.Outcome.Omitted(id, g, reason))
+    }),
+    ("the walk and the verifier", (_, l, id, _, reason) => {
+      val reported = ListBuffer.empty[(UUID, HeldFillWalk.Result)]
+      val ended = HeldFillWalk.run(l, 1, 128, 1)((who, result) => { reported += who -> result; () }).unsafeRunSync()
+      val findings = ListBuffer.empty[HeldSearchVerify.Finding]
+      val clean = leg.verify(l.reading, IO.unit)(found => { findings += found; () }).unsafeRunSync()
+      println(s"held walk native: walk $ended $reported, verifier $clean ${findings.map(_.result)}")
+      assertEquals(reported.toList, List(id -> HeldFillWalk.Result.HeldOmission(reason)))
+      assert(!clean)
+      assert(findings.map(_.result).contains(HeldSearchVerify.Result.HeldOmission(reason)))
+    }))
+
+  for ((label, reason, child, damage) <- plants; (consumer, consume) <- consumers) test(s"native: $consumer for $label answers $reason") {
+    val begin = System.nanoTime()
+    val before = os.getSystemLoadAverage
+    leg.use(config, SpaceForm.Piece) { f =>
+      val id = published(f, child)
+      val a = f.startTransitionProfile(next)._1
+      val g = leg.nativePointer(a, id).get
+      damage(f, a, id)
+      consume(a, leg.lane(a), id, g, reason)
+    }
+    println(f"held walk native: $label / $consumer ${(System.nanoTime() - begin) / 1e9}%.1f s, load $before%.2f to ${os.getSystemLoadAverage}%.2f")
   }
 }

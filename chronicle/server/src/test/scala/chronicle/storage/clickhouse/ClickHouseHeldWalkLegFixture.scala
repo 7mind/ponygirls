@@ -122,4 +122,42 @@ private[clickhouse] object ClickHouseHeldWalkLegFixture extends PiecesPreparatio
       PiecesPurge.detach(pieces, plant.source.toString)
       HeadDualWrite.install(pieces, plant.projection, plant.request)
     }
+
+  /** The exact pointed generation's row deleted, the pointer left as it is; both read back by a handle of its own. */
+  def deleteGeneration(a: SessionArchive, id: UUID): Unit = {
+    val d = deployment(a)
+    val g = nativePointer(a, id).getOrElse(fail("the source has no published pointer"))
+    val before = witness(d).reading(_.get(Gen.name, Gen.key(id, g))).getOrElse(fail("the pointed generation has no row"))
+    d.native.writing { view =>
+      assertEquals(view.get(Gen.name, Gen.key(id, g)), Some(before), "the generation row changed before the plant")
+      view.delete(Gen.name, Gen.key(id, g))
+    }
+    assertEquals(witness(d).reading(_.get(Gen.name, Gen.key(id, g))), None)
+    assertEquals(nativePointer(a, id), Some(g))
+  }
+
+  /** The pointer's revision moved to another number, its generation kept; the whole stored source row is read back. */
+  def misbindPointer(a: SessionArchive, id: UUID): Unit = {
+    val d = deployment(a)
+    val before = sourceRow(d, id).getOrElse(fail("the source row is absent"))
+    val source = SrcRow.value(before)
+    val pointer = source.published match {
+      case Some(p: PublishedGeneration.Lineage) => p
+      case other => fail(s"the pointer is not a lineage's: $other")
+    }
+    val moved = source.copy(published = Some(pointer.copy(revision = pointer.revision + 1)))
+    d.native.writing { view =>
+      assertEquals(view.get(Src.name, Src.key(id)), Some(before), "the source row changed before the plant")
+      view.put(SrcRow.row(moved))
+    }
+    assertEquals(sourceRow(d, id), Some(SrcRow.row(moved)))
+    assertEquals(nativePointer(a, id), Some(pointer.generation))
+  }
+
+  /** The parent of the generation the pointer names, as the stored generation row states it. */
+  def parentOfPointed(a: SessionArchive, id: UUID): UUID = {
+    val d = deployment(a)
+    val g = nativePointer(a, id).getOrElse(fail("the source has no published pointer"))
+    generations(d).find(_.id == g).flatMap(_.parent).getOrElse(fail("the pointed generation has no parent"))
+  }
 }
