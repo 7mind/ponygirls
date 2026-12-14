@@ -35,7 +35,7 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
   }
 
   /** One send of the engine, by its family: a statement of the standing fold carries the number of tables it reads. */
-  private final case class Sent(family: String, millis: Long, rows: Long, bytes: Long, reply: Long, refused: Boolean, caps: Long, limit: Option[Long]) {
+  private final case class Sent(family: String, millis: Long, rows: Long, bytes: Long, reply: Long, refused: Boolean, caps: Long, limit: Option[Long], kinds: List[String]) {
     def standing: Boolean = family.startsWith("standing")
   }
   private val Tables = "standing_rows(_[0-9]+)? AS \\(".r
@@ -55,7 +55,8 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
         def number(name: String): Long = summary.flatMap(_.get[String](name).toOption).flatMap(_.toLongOption).getOrElse(0L)
         val caps = request.query.collect { case (name, value) if Cap.matches(name) => value.toLong }.sum
         record.add(Sent(family, (System.nanoTime() - started) / 1000000L, number("read_rows"), number("read_bytes"), answer.fold(0L)(_.body.length.toLong),
-          answer.exists(_.exceptionCode.isDefined), caps, BytesLimit.findFirstMatchIn(text).map(_.group(1).toLong)))
+          answer.exists(_.exceptionCode.isDefined), caps, BytesLimit.findFirstMatchIn(text).map(_.group(1).toLong),
+          request.query.collect { case (name, value) if name.startsWith("param_snapshot_kind_") => value }))
       }
     }
   }
@@ -300,16 +301,18 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
 
     val mark = counted.sent.size
     val separate = outcome(storage.reading(view => unbatched(view, storage, deployment, "a", ClickHouseStandingRows.ReplyBytes)))
-    val alone = counted.sent.drop(mark).filter(sent => sent.standing && sent.bytes >= WideBytes)
+    val read = counted.sent.drop(mark).filter(_.standing)
+    // The bytes that each of the two kinds cost one statement of its own: the most that a statement of the separate fold read of it.
+    val alone = List(Profile.name, Src.name).map(kind => read.filter(_.kinds == List(kind)).map(_.bytes).max)
     val later = counted.sent.size
     val refusal = intercept[StorageFailure](storage.reading(view => new ClickHouseEmbeddingStanding(storage, deployment).on(view).visible("a")))
     val together = counted.sent.drop(later)
     val limit = together.flatMap(_.limit).distinct.head
-    println(s"standing batch bytes limit of one statement: $limit; read by the profile and by the canonical source as separate reads: ${alone.map(_.bytes)} (together ${alone.map(_.bytes).sum}); refused: ${together.filter(_.refused).map(_.family)}")
+    println(s"standing batch bytes limit of one statement: $limit; read by the profile and by the canonical source as separate reads: $alone (together ${alone.sum}); " +
+      s"the separate fold's statements by their tables and bytes read: ${read.map(sent => sent.kinds -> sent.bytes)}; refused: ${together.filter(_.refused).map(_.family)}")
     assertEquals(separate, s"answered/${Visible(false, EmbeddingProgress(1, 0, 0))}")
-    assertEquals(alone.size, 2)
-    assert(alone.forall(_.bytes < limit), "each branch alone reads less than the limit")
-    assert(alone.map(_.bytes).sum > limit, "the two together read more than the limit")
+    assert(alone.forall(_ < limit), "each branch alone reads less than the limit")
+    assert(alone.sum > limit, "the two together read more than the limit")
     assertEquals((refusal.failureClass, refusal.state), (StorageFailureClass.UnitTooLarge, Some("standing-scan")))
     assertEquals(together.filter(_.refused).map(_.family), Vector("standing(2)"))
   }}
