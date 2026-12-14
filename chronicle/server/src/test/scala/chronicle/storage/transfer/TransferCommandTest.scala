@@ -172,6 +172,7 @@ final class TransferCommandTest extends munit.FunSuite {
         val (code, out, err) = mainRun(List("migrate-store", written(config, name), "run", text))
         assertEquals(code, 1)
         assertEquals(out, "")
+        assert(err.contains(s"code=${Refusal.NotReady}"), err)
         assert(err.nonEmpty && !err.contains(PgFixtures.databasePassword) && !err.contains(w.scratch.toString) && !err.contains(w.f.config.jdbcUrl))
       }
       assertEquals(w.sourceStanding, SourceStanding.Active(w.archive): SourceStanding)
@@ -315,8 +316,10 @@ final class TransferCommandTest extends munit.FunSuite {
 final class TransferCommandCompletedRunTest extends munit.FunSuite {
   import TransferCommandWorld.*
 
-  // PROVISIONAL (ruling G, 14 Dec): replaced by the coordinator at the merge from the measured times.
-  override val munitTimeout = 5.minutes
+  // Each case holds a completed run against the real PostgreSQL. Completed on 14 December 2026 in 35.5 s (resume after
+  // the reservation), 31.7 s (run) and 30.1 s (lost Complete) at a host load of 8 to 15, and in 37.5 s and 41.3 s at
+  // load 30. Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 135.seconds
 
   private def timed[A](name: String)(body: => A): A = {
     val before = load; val started = System.nanoTime()

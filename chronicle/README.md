@@ -323,7 +323,8 @@ refused as `storage` of the serving configuration.
 
 **Configuration** is the serving file's flat PostgreSQL settings (`jdbcUrl`, `databaseUser`, `databasePasswordFile`,
 `databaseLimits`, users, embedding, indexing, accounts ...), one section `mongodb` or `clickhouse` (url, database, user,
-`passwordFile` and `startWaitMs`; credentials stay in files), and
+`passwordFile` and `startWaitMs`; a MongoDB login is `user`, `passwordFile` and `authSource` together or none of them;
+credentials stay in files), and
 
 ```json
 "transfer": {"sourceArchive": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "scratchDirectory": "/var/lib/chronicle-transfer"}
@@ -372,8 +373,10 @@ tokens or account key from the saved one; restore the original configuration. `S
 (`migrate`) before the first freeze; or the scratch holds something that is not this transfer's. `SourceChanged`: the UUID
 is consumed or the source is in another state; read the mode against the state. `SourceBusy`, `Interrupted`: retry.
 `LiveWork`: drain jobs and uploads. `TargetOccupied`, `TargetChanged`, `WrongReservation`: the target is not the empty
-database this transfer reserved (a replacement keeps the name, not the identity): `cancel`, discard the target and
-start with a new UUID. `Disabled`: the transfer was cancelled; start with a new UUID. `WrongRetirement`: it retired
+database this transfer reserved (a replacement keeps the name, not the identity). `resume` and `cancel` open the target
+the same way, so both are refused with the same code while it differs: put the reserved database back, or remove what
+does not belong to the transfer, and repeat the command. If the reserved database is lost, no command of this release
+returns the source to service (see Limits). `Disabled`: the transfer was cancelled; start with a new UUID. `WrongRetirement`: it retired
 already; `resume`. `UnrepresentableStaging` and `Limit`: the archive holds a shape or size that the target cannot
 represent, or the source has a current completed held restore; leave it on PostgreSQL, there is no remedy today.
 Other codes name the first mismatch (a kind and a range, never content): do not retry, `cancel` and report them.
