@@ -66,8 +66,9 @@ final class ClickHouseTransferFilesParentsTest extends munit.FunSuite with Click
 
   test("the job queue of a directory archive names its Files parents") {
     files { (fixture, storage) =>
-      storage.ingest(owner, request(dense(68)))
-      storage.ingest(owner, request(dense(70), None, 1))
+      val first = request(dense(68))
+      storage.ingest(owner, first)
+      storage.ingest(owner, request(dense(70), Some(first.source), 1))
       val at = target(fixture, storage)
       val page = storage.reading(ClickHouseTransferWorkQueue.page(_, at, Logical.Job, None, Bounds.Production))
       assertEquals(page.records.size, 2)
@@ -76,9 +77,10 @@ final class ClickHouseTransferFilesParentsTest extends munit.FunSuite with Click
 
   test("a publication older than the head of a directory archive is read against its own revision") {
     files { (fixture, storage) =>
-      storage.ingest(owner, request(dense(68)))
+      val first = request(dense(68))
+      storage.ingest(owner, first)
       assert(ModelFixtures.worker(storage, new Scripted, new Vectors, config, new WorkerLog().logger).once.unsafeRunSync())
-      storage.ingest(owner, request(dense(70), None, 1))
+      storage.ingest(owner, request(dense(70), Some(first.source), 1))
       val at = target(fixture, storage)
       val census = storage.reading(ClickHouseTransferPublicationCore.censusInView(at, limits, _))
       assertEquals(storage.reading(census.checkProducts(_, at, None, Bounds.Production)), None)
