@@ -235,7 +235,9 @@ object MongoManifestImportEvidence {
     private var bytes = grant
     private var leftDocuments = plan.documents
     private var leftKeys = plan.keys
-    // Reserved before anything is sent: a call that cannot afford its whole plan is refused whole.
+    // Reserved before anything is sent: a call that cannot afford its whole plan is refused whole. A unit's FIRST
+    // call that is then refused for its byte budget keeps this reservation: the unit's count errs on the conservative
+    // side for the calls that follow.
     if (account.reserve(plan)) {
       // The discarded first summary may be replayed; admit it as well as the one that reaches the reader.
       if (bytes < 2L * SizeReplyBytes) capacity()
@@ -390,8 +392,9 @@ object MongoManifestImportEvidence {
       }
     }
 
-    // A stored life row: the source decoded from the key must re-encode to the key's own text, and the row must have
-    // exactly the fields and types the writer gives it.
+    // A stored life row: the source decoded from the key must re-encode to the key's own text, and the fields the
+    // writer gives it must have the writer's types. The row is read through a projection of those fields (`LifeFields`):
+    // a further field of a raw-written row is not seen here.
     private def stored(namespace: MongoRetrieval, keys: StagedKeys, row: Stored, expected: String): StoredLife = {
       val prefix = keys.life("")
       val key = row.id
