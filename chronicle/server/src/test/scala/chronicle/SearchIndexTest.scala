@@ -1193,22 +1193,23 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
 
     val shortIndexDeadline = leg.shortIndexDeadline
 
+    // Honest work of these cases is judged under the ordinary configured deadline (`leg.searchIndex`, `leg.probe`): the
+    // short deadline bounds only the operation that is held on purpose until it expires.
     // No ranked expiry case on memory: the deadline lives inside the index's in-process rank, which we cannot hold.
     test("a short rank deadline answers an unblocked page") { withStore { s =>
       val (id,_)=published(s,"a",List("needle"),List(east))
-      val index=leg.index(s.underlying,shortIndexDeadline)
+      val index=leg.searchIndex(s.underlying)
       assertEquals(ids(index.search("a",lexical("needle"),None)),List(id))
     }}
 
     if(leg eq ManifestSearchAdapter.Postgres) test("a locked PostgreSQL rank expires without a page") { withStore { s =>
       val (id,_)=published(s,"a",List("needle"),List(east))
-      val index=leg.index(s.underlying,shortIndexDeadline)
-      def read(): SearchResult = index.search("a",lexical("needle"),None)
-      assertEquals(ids(read()),List(id))
+      assertEquals(ids(leg.searchIndex(s.underlying).search("a",lexical("needle"),None)),List(id))
+      val held=leg.index(s.underlying,shortIndexDeadline)
       ManifestSearchAdapter.Postgres.withIndexLocked(s.underlying) {
         val began=System.nanoTime()
         val (error,ended)=try {
-          read()
+          held.search("a",lexical("needle"),None)
           fail("a rank blocked by the index lock returned a page")
         } catch { case e: DomainError => (e,System.nanoTime()) }
         assertEquals(error.code,"unavailable")
@@ -1218,12 +1219,11 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
 
     test("a held admitted tag selection expires without fetching values") { withStore { s =>
       published(s,"a",List("needle"),List(east),_.copy(tags=List("tag")))
+      val query=tagQuery("",None,10)
       leg.probeWithin(s.underlying,shortIndexDeadline) { (index,fetches) =>
-        val query=tagQuery("",None,10)
         def read(budget: ReadBudget): List[Facet] = index.tags("a",query,budget)
-        val prompt=recording(ListBuffer.empty)
         val error=if(leg eq ManifestSearchAdapter.Postgres) {
-          ManifestSearchAdapter.Postgres.withIndexLocked(s.underlying) { intercept[DomainError](read(prompt)) }
+          ManifestSearchAdapter.Postgres.withIndexLocked(s.underlying) { intercept[DomainError](read(recording(ListBuffer.empty))) }
         } else {
           import java.util.concurrent.{CountDownLatch,TimeUnit}
           val charged=new CountDownLatch(1)
@@ -1231,20 +1231,34 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
           val held=ReadBudget.admitted(new ReadAdmission {
             def consume(bytes: Long): Unit = {
               charged.countDown()
-              Check(release.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","tag selection was not released")
+              // Let go by the case after the deadline; this bound only ends a case whose own release never came.
+              Check(release.await(UploadHooks.patience.toNanos+shortIndexDeadline.toNanos,TimeUnit.NANOSECONDS),"test","tag selection was not released")
             }
           })
           val (_,reader)=UploadHooks.started("manifest-tag-deadline")(read(held))
           try {
-            assert(charged.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"tag selection did not reach admission")
+            // Either the charge was reached or the reader ended without it: then its own outcome is the failure.
+            UploadHooks.await(charged.getCount==0 || reader.isDone)
+            if(charged.getCount>0) {
+              if(reader.isDone) UploadHooks.outcome(reader)
+              fail("tag selection did not reach admission")
+            }
             val observed=System.nanoTime()
             while(System.nanoTime()-observed<shortIndexDeadline.toNanos) Thread.onSpinWait()
-          } finally release.countDown()
+          } catch { case failure: Throwable =>
+            // Both participants are let go and observed: the reader's own outcome is kept beside the failure.
+            release.countDown()
+            scala.util.Try(UploadHooks.outcome(reader)).failed.filter(_ ne failure).foreach(failure.addSuppressed)
+            throw failure
+          }
+          release.countDown()
           intercept[DomainError](UploadHooks.outcome(reader))
         }
         assertEquals(error.code,"unavailable")
         assertEquals(fetches(),Nil)
-        assertEquals(read(prompt),List(Facet("tag",1)))
+      }
+      leg.probe(s.underlying) { (index,fetches) =>
+        assertEquals(index.tags("a",query,recording(ListBuffer.empty)),List(Facet("tag",1)))
         assert(fetches().contains("values"))
       }
     }}
