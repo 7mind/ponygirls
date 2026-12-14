@@ -2,16 +2,20 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
-import chronicle.{ArchiveDeclaration, Config, EmbeddingLedger, EmbeddingResolution, EmbeddingSpaceDescriptor, IndexProfileCatalog, PostgresLifecycle,
-  TransferCommandBindings, UserConfig, Fixtures as ChronicleFixtures}
+import chronicle.{AccountsConfig, ArchiveDeclaration, Config, EmbeddingLedger, EmbeddingResolution, EmbeddingSpaceDescriptor, EnrollmentConfig,
+  IndexProfileCatalog, PostgresLifecycle, SignupConfig, TransferCommandBindings, UserConfig, Fixtures as ChronicleFixtures}
 import chronicle.NativeStoreSettings.Placement as StorePlacement
+import chronicle.storage.files.{FileLayout, RootBinding}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
 import chronicle.storage.transfer.Fixtures as SourceFixture
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, EngineConfig, RuntimeInventory as Physical, TestDatabase}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, EngineConfig, Row, RuntimeInventory as Physical, TestDatabase}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
+import ponygirls.retrieval.RetrievalLayout
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval}
 
 /** The checked reopen of a completed Store import ([[ClickHouseImportedStoreStart]]) on an owned server. The import is
   * REAL: the product's default composition (`ClickHouseTransfer.resource`) reserves, copies, fills, reads back
@@ -107,7 +111,7 @@ final class ClickHouseImportedStoreStartTest extends ClickHouseTransferFixture {
     private val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
     val id: TargetId = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
     val source = new Source(id, records)
-    def importer: Resource[IO, StoreImport] = ClickHouseTransfer.resource(Engines.config(f.db, Engines.Units), trusted.declaration, Placement.Store,
+    def importer: Resource[IO, StoreImport] = ClickHouseTransfer.resource(settings, trusted.declaration, Placement.Store,
       expected.accountKeyIdentity, expected.adoption, expected.policy, batches, trusted.defaultIndexing.enabled)
     def reserve(): Unit = run(importer.use(t => IO.blocking { run(t.reserve(source.admit(t))); () }))
     def verify(): Verified = run(importer.use(t => IO.blocking {
@@ -121,15 +125,203 @@ final class ClickHouseImportedStoreStartTest extends ClickHouseTransferFixture {
     def complete(): Complete = { reserve(); finish(verify()) }
   }
 
-  test("RED: the declared start delivers a handle over a completed real Store import") {
-    ClickHouseFixture { f =>
+  private type Probe = ClickHouseImportedStoreStart.Probe
+  private type Reason = ClickHouseImportedStoreStart.Reason
+  private val Reason = ClickHouseImportedStoreStart.Reason
+
+  private def probe(w: World): Probe = run(ClickHouseImportedStoreStart.probe(w.settings))
+  private def reopen(w: World, probed: Probe, config: Config = deployed, bounds: Bounds = batches,
+      resolution: Option[EmbeddingResolution] = None): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
+    ClickHouseImportedStoreStart.start(w.settings, config, resolution.getOrElse(EmbeddingResolution.declared(config, Some(probed.adoption))), probed, bounds)
+  private def refusal(reason: Reason)(work: => Any): ClickHouseImportedStoreStart.Refused = {
+    val failed = intercept[ClickHouseImportedStoreStart.Refused](work)
+    assertEquals(failed.reason, reason)
+    failed
+  }
+  private def delivered(ready: ClickHouseDeclaredBootstrap.Ready): IO[Unit] = IO(fail("a handle was delivered"))
+
+  private type Image = (Vector[(String, String)], Vector[(Long, String, String, String, Long, Long, String, String)])
+  /** Every table definition and every physical row of `control`, as they are stored. */
+  private def image(db: TestDatabase): Image = (
+    db.rows("SELECT name, create_table_query FROM system.tables WHERE database = currentDatabase() ORDER BY name")
+      .map(row => row.text("name") -> row.text("create_table_query")),
+    db.rows("SELECT seq, kind, key, body, deleted, n1, commit_id, s1 FROM control ORDER BY seq, kind, key, commit_id")
+      .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.whole("n1"), row.text("commit_id"), row.text("s1"))))
+  /** `work` refuses by `reason` and the database is as it was, table by table and row by row. */
+  private def unchanged(db: TestDatabase, reason: Reason)(work: => Any): Unit = {
+    val before = image(db)
+    refusal(reason)(work)
+    assertEquals(image(db), before)
+  }
+  private def timed[A](what: String)(work: => A): A = {
+    val started = System.nanoTime()
+    def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+    val before = load
+    try work finally println(f"imported store: $what ${(System.nanoTime() - started) / 1e9}%.3f s; load $before%.2f -> $load%.2f")
+  }
+  private def servingFlag(db: TestDatabase): String = db.rows(
+    s"SELECT s1 FROM control WHERE kind = '${ClickHouseTransferRows.State}' AND key = '${ClickHouseTransferRows.Archive}' AND deleted = 0 ORDER BY seq DESC LIMIT 1").head.text("s1")
+  private def count(db: TestDatabase, kind: String): Long = db.rows(s"SELECT count() AS n FROM control WHERE kind = '$kind' AND deleted = 0").head.whole("n")
+  private def commitOf(db: TestDatabase, kind: String): String =
+    db.rows(s"SELECT commit_id FROM control WHERE kind = '$kind' AND key = '${ClickHouseTransferRows.Archive}' AND deleted = 0").head.text("commit_id")
+
+  private val RuleKind = "retrieval.lex-rule"
+  private val SourceKind = "retrieval.source"
+  private def namespaceKey(namespace: String): String = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(namespace.getBytes(UTF_8))
+  private def newest(db: TestDatabase, kind: String, key: String): Option[(String, Long)] =
+    db.rows(s"SELECT body, deleted FROM control WHERE kind = '$kind' AND key = '$key' ORDER BY seq DESC LIMIT 1").headOption.map(row => row.text("body") -> row.whole("deleted"))
+  private def bound(w: World): Boolean = run(w.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalogue)))
+
+  private def filesReservation(w: World, root: RootBinding): Reservation = {
+    val placement = Placement.Files(root)
+    val frozen = w.source.frozen
+    Reservation(Frozen(frozen.request.copy(placement = placement), frozen.header.copy(placement = placement)), w.source.manifest.root)
+  }
+
+  test("a reserved import, a planted Serving flag and a planted Files reservation are refused by type and change nothing") {
+    timed("reserved and planted standings") { ClickHouseFixture { f =>
       val w = new World(f)
-      w.complete()
-      val standing = ClickHouseDeclaredBootstrap.observe(w.settings, deployed, StorePlacement.InStore).unsafeRunSync()
-      val resolution = EmbeddingResolution.declared(deployed, standing.saved)
-      val security = ClickHouseDeclaredBootstrap.start(w.settings, deployed, resolution, StorePlacement.InStore)
-        .use(ready => IO.blocking(ready.native.security())).unsafeRunSync()
-      assertEquals(security, 53L)
-    }
+      w.reserve()
+      unchanged(f.db, Reason.Standing)(probe(w))
+      // A Serving flag on the reservation, with no Verified or Complete event at any physical commit: planted, read back.
+      run(w.engine.write(_.put(ClickHouseTransferRows.state(w.source.reservation, serving = true))))
+      assertEquals(servingFlag(f.db), ClickHouseTransferRows.Serving)
+      unchanged(f.db, Reason.Evidence)(probe(w))
+      // A Files reservation, not serving and serving: never a Store start, and no disk is named or touched by the probe.
+      val files = filesReservation(w, RootBinding(FileLayout.Version, UUID.randomUUID(), UUID.randomUUID(), 1L, 1L))
+      List(false, true).foreach { serving =>
+        run(w.engine.write(_.put(ClickHouseTransferRows.state(files, serving))))
+        assertEquals(servingFlag(f.db) == ClickHouseTransferRows.Serving, serving)
+        assertEquals(f.db.rows(s"SELECT body FROM control WHERE kind = '${ClickHouseTransferRows.State}' AND key = '${ClickHouseTransferRows.Archive}' AND deleted = 0 ORDER BY seq DESC LIMIT 1").head.text("body"),
+          ClickHouseTransferRows.state(files, serving).body)
+        unchanged(f.db, Reason.Placement)(probe(w))
+      }
+    }}
+  }
+
+  test("a verified import is refused; a completed one is probed, started, read, written, released and started again after the newer head") {
+    timed("verified and complete") { ClickHouseFixture { f =>
+      val w = new World(f)
+      w.reserve()
+      unchanged(f.db, Reason.Standing)(probe(w))
+      val verified = w.verify()
+      unchanged(f.db, Reason.Standing)(probe(w))
+      val done = w.finish(verified)
+
+      val probed = timed("probe")(probe(w))
+      assertEquals(probed.adoption, adopted)
+      val completed = head(f)
+      val security = 71L
+      val (user, epoch) = timed("first start")(run(reopen(w, probed).use(ready => IO.blocking {
+        val read = ready.native.reading(view => Users.get(view, "owner"))
+        val counter = ready.native.security()
+        // One ordinary write, which an imported archive permits: the security counter, as AccessEpochs advances it.
+        ready.native.writing(_.put(EpochRow.row(ChronicleKinds.SecurityKey, security)))
+        assertEquals(ready.native.security(), security)
+        (read, counter)
+      })))
+      assertEquals(epoch, 53L)
+      assertEquals(user.map(u => (u.login, u.enabled, u.admin)), Some(("owner", true, true)))
+      assert(head(f) > completed, "an ordinary write follows the completion")
+
+      // The import installed no heads or pieces, so both namespaces were unbound and empty and the start accepted that.
+      // The first ordinary start of a native store binds them; through the lent handle: the product's own initialization,
+      // then the proof again: both bound and exact, and the collection inventory (which needs both) passes.
+      assert(!bound(w), "the import left both namespaces unbound")
+      run(reopen(w, probed).use(ready => IO.blocking(ready.native.writing(ready.native.searchUnits.get.initialize))))
+      assert(bound(w), "the first start of the lent handle bound both namespaces")
+      val census = run(new ClickHouseCollectionInventory(w.engine, w.settings, catalogue, Placement.Store).read)
+      assertEquals(census.imported, Some(done.verified.reservation.id))
+
+      // Everything is closed. The completion is the same; only today's head moved.
+      val reopened = probe(w)
+      assertEquals(reopened.occurrence, probed.occurrence)
+      assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
+      val newer = head(f)
+      val (again, counter) = run(reopen(w, reopened).use(ready => IO.blocking {
+        (ready.native.reading(view => Users.get(view, "owner")), ready.native.security())
+      }))
+      assertEquals((again, counter), (user, security))
+      assertEquals(head(f), newer, "a start writes nothing")
+      // The declared start is not the entrance of an imported archive and still refuses it.
+      intercept[ClickHouseDeclaredBootstrap.Refused](run(ClickHouseDeclaredBootstrap.start(w.settings, deployed,
+        EmbeddingResolution.declared(deployed, None), StorePlacement.InStore).use(_ => IO.unit)))
+    }}
+  }
+
+  test("changed trusted inputs, a rewritten token, a changed adoption and file residue after a real completion refuse by type and change nothing") {
+    timed("real completion and refusals") { ClickHouseFixture { f =>
+      val w = new World(f)
+      val done = w.complete()
+      val probed = probe(w)
+      def starting(config: Config = deployed, bounds: Bounds = batches, stale: Probe = probed)(reason: Reason): Unit =
+        unchanged(f.db, reason)(run(reopen(w, stale, config, bounds).use(delivered)))
+
+      // Trusted inputs, each different from what the import was made under. None is read from the stored rows.
+      val key = Files.createTempDirectory("chronicle-imported-key-").resolve("key")
+      try {
+        Files.writeString(key, "A" * 43)
+        starting(deployed.copy(indexingPolicy = deployed.indexingPolicy.copy(defaultEnabled = !deployed.indexingPolicy.defaultEnabled)))(Reason.Declaration)
+        starting(deployed.copy(users = deployed.users.map(u => if (u.id == "zz134") u.copy(enabled = true) else u)))(Reason.Declaration)
+        starting(deployed.copy(accounts = Some(AccountsConfig(true, Some(key.toString), SignupConfig(true, false, AccountsConfig.defaultMaxUsers),
+          EnrollmentConfig(false, AccountsConfig.defaultEnrollmentTtlSeconds), None, Nil))))(Reason.Declaration)
+        starting(deployed.copy(embedding = deployed.embedding.copy(revision = "another revision")))(Reason.Declaration)
+      } finally { Files.deleteIfExists(key); Files.delete(key.getParent) }
+      starting(bounds = Bounds.Production)(Reason.Declaration)
+      unchanged(f.db, Reason.Declaration)(run(reopen(w, probed, resolution = Some(EmbeddingResolution.declared(deployed, None))).use(delivered)))
+
+      // Bindings, per namespace. Both are unbound and empty after the import, and that was accepted (the cases above reached
+      // the importer's standing through it). One bound by the product's own operation (`migrate` of the heads index) and
+      // the other not: accepted. A rule row with another digest: refused. An unbound namespace that holds one Manifest row: refused.
+      val pieces = chronicle.SessionProjection.piecesNamespace
+      val headsIndex = new ClickHouseRetrieval(chronicle.SessionProjection.headsNamespace, None, chronicle.SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
+      run(w.engine.write(view => headsIndex.migrate(view, None)))
+      assertEquals(count(f.db, RuleKind), 1L)
+      assert(!bound(w))
+      run(reopen(w, probed).use(ready => IO.blocking(ready.native.security())))
+      val rule = Row(RuleKind, namespaceKey(pieces), "another digest", Columns.empty.copy(n1 = ClickHouseRetrieval.Layout.toLong))
+      run(w.engine.write(_.put(rule)))
+      assertEquals(newest(f.db, RuleKind, namespaceKey(pieces)).map(_._1), Some("another digest"))
+      starting()(Reason.Registry)
+      run(w.engine.write(_.delete(RuleKind, namespaceKey(pieces))))
+      assertEquals(newest(f.db, RuleKind, namespaceKey(pieces)).map(_._2), Some(1L))
+      val planted = Row(SourceKind, namespaceKey(pieces) + "/planted", "", Columns.empty)
+      run(w.engine.write(_.put(planted)))
+      assertEquals(newest(f.db, SourceKind, planted.key).map(_._2), Some(0L))
+      starting()(Reason.Registry)
+      run(w.engine.write(_.delete(SourceKind, planted.key)))
+      assertEquals(newest(f.db, SourceKind, planted.key).map(_._2), Some(1L))
+      run(reopen(w, probed).use(ready => IO.blocking(ready.native.security())))
+
+      // The completion event's commit token rewritten alone, read back, and restored. The serving reservation's commit
+      // is the block that Complete wrote: the two disagree, and neither the probe nor a start with the old probe agrees.
+      val token = commitOf(f.db, ClickHouseTransferRows.CompleteEvent)
+      assertEquals(token, new String(done.head.token.toArray, UTF_8))
+      def rewrite(to: String): Unit = {
+        f.db.command(s"ALTER TABLE control UPDATE commit_id = '$to' WHERE kind = '${ClickHouseTransferRows.CompleteEvent}' AND key = '${ClickHouseTransferRows.Archive}' AND seq = ${done.head.generation} SETTINGS mutations_sync = 2")
+        assertEquals(commitOf(f.db, ClickHouseTransferRows.CompleteEvent), to)
+      }
+      rewrite(UUID.randomUUID().toString)
+      unchanged(f.db, Reason.Evidence)(probe(w))
+      starting()(Reason.Evidence)
+      rewrite(token)
+      assertEquals(probe(w).occurrence, probed.occurrence)
+
+      // A later adoption in the ledger: the old probe is another occurrence, the new probe's adoption is not the declared one.
+      val other = manifest.copy(space = manifest.space.copy(revision = "planted"))
+      run(w.engine.write(view => new ClickHouseManifestLedger(EmbeddingLedger.namespace).on(view).adopt(other, ManifestSource.Declared, SourceFixture.now)))
+      assertEquals(count(f.db, ClickHouseManifestLedger.Kind), 2L)
+      starting()(Reason.Moved)
+      val changed = probe(w)
+      assertEquals(changed.adoption.manifest, other)
+      unchanged(f.db, Reason.Declaration)(run(reopen(w, changed).use(delivered)))
+
+      // A file root: a Store import has none, and a Files placement is never started here.
+      run(w.engine.write(_.put(ClickHouseFileRows.rootRow(ClickHouseFileRows.Root(
+        RootBinding(FileLayout.Version, UUID.randomUUID(), UUID.randomUUID(), 1L, 1L), ready = true)))))
+      assertEquals(count(f.db, ChronicleKinds.FileRoot.name), 1L)
+      unchanged(f.db, Reason.Placement)(probe(w))
+      starting()(Reason.Placement)
+    }}
   }
 }
