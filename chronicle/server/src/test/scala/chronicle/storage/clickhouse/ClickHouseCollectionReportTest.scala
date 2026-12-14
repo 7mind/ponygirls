@@ -180,20 +180,20 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
     val show = s"SHOW ON ${db.name}.*"
     val policies = "SHOW ROW POLICIES ON *.*"
     val system = List("SELECT ON system.tables", "SELECT ON system.databases", "SELECT ON system.detached_tables", "SELECT ON system.row_policies")
-    val reading = s"SELECT ON ${db.name}.*"
+    val readControl = s"SELECT ON ${db.name}.control"
     def grant(grants: List[String]): Unit = {
       db.command(s"REVOKE ALL ON *.* FROM $user")
       db.command(s"GRANT ${grants.mkString(", ")} TO $user")
     }
     db.command(s"CREATE USER $user IDENTIFIED WITH no_password")
+    grant(readControl :: s"SHOW TABLES ON ${db.name}.incarnation" :: system)
+    val settings = Engines.config(db, Engines.Units).copy(endpoint = db.endpoint.copy(user = user, passwordFile = None))
+    val (restricted, release) = ClickHouseEngine.resource(settings).allocated.unsafeRunSync()
     try {
-      val settings = Engines.config(db, Engines.Units).copy(endpoint = db.endpoint.copy(user = user, passwordFile = None))
       def attempt: (Either[Throwable, Boolean], List[String]) = {
         val told = new ConcurrentLinkedQueue[String]
-        val result = ClickHouseEngine.resource(settings).use { restricted =>
-          val report = new ClickHouseCollectionReport(restricted, settings, catalog, Placement.Store)
-          command(selected(fixture), request, Some(holding(report)), line => { told.add(line); () }).use(identity)
-        }.attempt.unsafeRunSync()
+        val report = new ClickHouseCollectionReport(restricted, settings, catalog, Placement.Store)
+        val result = command(selected(fixture), request, Some(holding(report)), line => { told.add(line); () }).use(identity).attempt.unsafeRunSync()
         result -> told.asScala.toList
       }
       def denied(missing: String): Unit = {
@@ -205,10 +205,11 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
         assertEquals(told, Nil)
         assertEquals(state(fixture, engine), before)
       }
-      grant(s"SHOW TABLES ON ${db.name}.incarnation" :: reading :: system)
       denied(visibility)
-      grant(show :: policies :: reading :: system.filterNot(_ == "SELECT ON system.tables"))
-      denied("SELECT ON system.tables")
+      // No read privilege on the archive itself: named, never read as an empty archive.
+      grant(show :: policies :: system)
+      denied(readControl)
+      val reading = s"SELECT ON ${db.name}.*"
       grant(show :: policies :: reading :: system)
       val policy = s"mask_$user"
       db.command(s"CREATE ROW POLICY $policy ON system.tables FOR SELECT USING name != '${ChronicleTables.Messages.name}' TO $user")
@@ -218,7 +219,7 @@ final class ClickHouseCollectionReportTest extends munit.FunSuite {
       assertEquals(result.swap.toOption.collect { case ReportRefused(reason) => reason }, Some(ReportReason.DeletionDisabled))
       assertEquals(told.size, 1)
       assertEquals(state(fixture, engine), before)
-    } finally db.command(s"DROP USER $user")
+    } finally try release.unsafeRunSync() finally db.command(s"DROP USER $user")
   }}
 
   private final class Pace(waiting: Queue[IO, Deferred[IO, Unit]], asked: Queue[IO, FiniteDuration]) {
