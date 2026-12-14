@@ -353,7 +353,10 @@ private[clickhouse] object Publication {
         current.foreach { (job, _) => Authority.rely(view, job); Partials.superseded(view, Seq(job)) }
         false
       case PublicationRules.Switch.Abandoned =>
-        for ((job, _) <- current; staging <- own) { Authority.rely(view, job); view.put(SGenRow.row(staging.copy(abandoned = true))) }
+        // The call's own stage, though a part rewrote it after the call read it: the stored row, by generation and parent.
+        val abandoning = own.orElse(staged.filter(now => !now.abandoned && now.generation == generation && now.job == call.job && now.run == call.run &&
+          now.source == call.source && now.parent == call.parent))
+        for ((job, _) <- current; staging <- abandoning) { Authority.rely(view, job); view.put(SGenRow.row(staging.copy(abandoned = true))) }
         false
       case PublicationRules.Switch.Complete => (for {
         (job, _) <- current; (staging, rewritten) <- completionCandidate; row <- described if !row.published; source <- standing.source
