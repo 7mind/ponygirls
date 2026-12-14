@@ -355,5 +355,5 @@ private[clickhouse] final class ClickHouseHeldVerifyLegFixture extends PiecesPre
 private[clickhouse] object ClickHouseHeldVerifyLegFixture {
   /** The verifier that ships: its wrapper over the selected lane, the pause before each second look, the report and the
     * contract's two-row pages. */
-  val invocation: HeldSearchVerifyContract.Verification = (lane, pause, report) => new ClickHouseHeldSearchVerify(lane, pause, Some(2)).run(report)
+  val invocation: HeldSearchVerifyContract.Verification = (lane, pause, report) => new ClickHouseHeldSearchVerify(lane, pause, 2).run(report)
 }
