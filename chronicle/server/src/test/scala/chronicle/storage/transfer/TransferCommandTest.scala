@@ -3,6 +3,7 @@ package chronicle.storage.transfer
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as PgFixtures, *}
+import chronicle.storage.transfer.Admission
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
 import java.io.{ByteArrayOutputStream, PrintStream}
