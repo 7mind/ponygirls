@@ -150,6 +150,8 @@ buildNpmPackage (finalAttrs: {
     ./patches/reveal-entry.patch
     # Give opted-in extension panes a fixed terminal-sized root without displacing nested dialogs.
     ./patches/fullscreen-extension-dialog.patch
+    # Keep the input dock and status rows available while those dialogs are open.
+    ./patches/fullscreen-dock-focus.patch
   ] ++ lib.optional loginModelWorkaround ./patches/startup-model-refresh.patch;
 
   npmDepsHash = "sha256-Y9cQ9Ow4hC/nY7fxpDziEPU3BNVZXsWXYHvYQGI7X30=";

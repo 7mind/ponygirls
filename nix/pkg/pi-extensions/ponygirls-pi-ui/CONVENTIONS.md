@@ -45,8 +45,10 @@ implements the pane parts; use it instead of formatting by hand.
   viewport input.
 - If scrolling or changing the selection resizes a pane, open it with
   `CustomViewToggle("fullscreen")` (or `ScopedSettingsView("fullscreen")`
-  for settings). Pi gives the pane the whole viewport and restores the editor
-  on close. Leave stable inline views and short pickers as they are.
+  for settings). Pi gives the pane all space above the prompt and status dock.
+  The pane keeps focus initially; F6 or a prompt click switches focus without
+  closing it or losing draft edits. The ordinary editor returns on close.
+  Leave stable inline views and short pickers as they are.
 
 ## Commands
 
