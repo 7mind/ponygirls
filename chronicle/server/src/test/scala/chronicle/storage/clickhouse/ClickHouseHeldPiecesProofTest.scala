@@ -227,14 +227,30 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
     assertEquals(earlier.row(key.session), None)
   }
 
-  check("a lost reply confirms only the exact committed checkpoint, without a second logical submission") { f =>
+  private val lostReply = "a lost reply confirms only the exact committed checkpoint, without a second logical submission"
+  check(lostReply)(replyLost(_, delayed = false))
+  check(s"$lostReply: the read that confirms it took longer than the short unit lasts")(replyLost(_, delayed = true))
+
+  /** Holds the next data read that `proxy` passes for longer than the short unit lasts, as a slow disk or a cold JVM
+    * would; true once one was held. */
+  private def slowRead(proxy: FaultProxy): () => Boolean = {
+    val (slow, open) = (new CountDownLatch(1), new CountDownLatch(1))
+    proxy.arm(call => FaultProxy.pointRead(call) || FaultProxy.allRead(call) || call.text.startsWith("WITH ") || call.parameter("param_kind").nonEmpty,
+      Fault.Pause(slow, open))
+    Thread.ofPlatform().daemon().start(() => if (slow.await(20, TimeUnit.SECONDS)) { Thread.sleep(2500); open.countDown() })
+    () => slow.getCount == 0
+  }
+
+  private def replyLost(f: ClickHouseFixture, delayed: Boolean): Unit = {
     val w = world(f)
     val (key, _) = w.root(1)
     val earlier = new Earlier(f, w)
     val (engine, proxy) = f.proxied(Engines.Units.copy(duration = 2.seconds))
     val client = earlier.proof(earlier.handle(engine, UnitSeam.none))
     val parked = new CountDownLatch(1); val release = new CountDownLatch(1); val landed = new CountDownLatch(1)
-    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown()))
+    // The confirming read follows the lost reply: its first data read is held once the block has landed.
+    val slow = new java.util.concurrent.atomic.AtomicReference[() => Boolean](() => !delayed)
+    proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { if (delayed) slow.set(slowRead(proxy)); landed.countDown() }))
     proxy.arm(FaultProxy.commit, Fault.Pause(parked, release))
     val (_, result) = UploadHooks.started("held-checkpoint-landed")(client.open(key.session))
     try {
@@ -243,6 +259,7 @@ final class ClickHouseHeldPiecesProofTest extends munit.FunSuite with ClickHouse
       val answer = result.get(60, TimeUnit.SECONDS)
       assertEquals(answer, earlier.reopen().open(key.session))
       assertEquals(slots(f), at)
+      assert(slow.get()(), "the confirming read was held longer than the short unit lasts")
     } finally release.countDown()
   }
 
