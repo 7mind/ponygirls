@@ -74,13 +74,12 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
     assertEquals(seen.history.lastOption.flatMap(_.receipt), seen.point.head.map(h => Receipt.Installed(h.pin)))
   }
 
-  /** RULING C of the coordinator, the ONE place to flip. On this base the held verifier cannot inspect stored ranges: every
-    * installed publication ends with an `Unproved(Ranges)` finding at its address and the verdict is not clean. When the
-    * range consumer lands, this becomes: the verdict is clean and no such finding is printed. */
+  /** The held verifier reads the stored ranges of every installed stage: an installed publication is clean and no
+    * "unproved ranges" finding is printed at its address. */
   private def installedHeldVerdict(clean: Boolean, printed: Seq[String], sessions: Seq[UUID]): Unit = {
-    assert(!clean, "the held verifier of this base reports the ranges of an installed publication as unproved")
+    assert(clean, s"the held verifier does not find an installed publication clean: ${printed.mkString("; ")}")
     sessions.foreach { id =>
-      assert(printed.exists(line => line.contains("Unproved(step=Ranges") && line.contains(s"session=$id")), s"no unproved ranges for $id")
+      assert(!printed.exists(line => line.contains("Unproved(step=Ranges") && line.contains(s"session=$id")), s"unproved ranges for $id")
     }
   }
 
