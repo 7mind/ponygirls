@@ -20,8 +20,11 @@ import ponygirls.retrieval.mongodb.MongoManifestReverse.ByteBudget
   * cycle, one after each detach and zero after each settling, each settling is the one `collectManifest` call that
   * progresses the checkpoint by one with no part reclaimed, and any other answer aborts the unit, so that nothing of
   * it is stored. The result is what a native history of the same operations, collected, leaves: the life's row and a
-  * checkpoint that has advanced by one for each cycle. It is written by the promotion of the sealed expectation and by
-  * nothing else; installations and omissions find the life established and neither open nor detach it.
+  * checkpoint that has advanced by one for each cycle. It is written by the promotion of the sealed expectation;
+  * omissions, and installations in the pieces namespace, find the life established and neither open nor detach it.
+  * One life is NOT written here: the heads life of a session whose head is installed stays initial until the
+  * installation's own promotion, which requires the initial incarnation and opens the life itself
+  * (`MongoTransferSearchHeads.promote`, `MongoHeadDualWrite.install`).
   *
   * A life above [[MaxEpoch]] is refused (`Limit`, kind and range) at the preflight, before anything is reserved. No
   * operator action can lower an epoch, so an archive that holds such a life cannot be transferred by this importer. */
