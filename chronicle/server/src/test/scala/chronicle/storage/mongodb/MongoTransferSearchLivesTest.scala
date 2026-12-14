@@ -321,6 +321,31 @@ final class MongoTransferSearchLivesTest extends ServerSuite {
     }
   }
 
+  database.test("a stored initial life of a source whose sealed record has no pieces expectation prevents the verification; the restored store verifies") { db =>
+    timed("stray initial life") {
+      val other = F.id(805)
+      imported(db, seed(Vector(Purged(other, None, Some(dead(1)))))) { in =>
+        // The other source's life binds the pieces namespace; the kept source's sealed record has no expectation in it, and no head.
+        val stray = lifeRow(db, Pieces, other).clone()
+        stray.put("_id", Doc.text(s"l/${b64(Pieces)}/${b64(kept.toString)}"))
+        stray.put("epoch", Doc.long(0L))
+        stray.put("live", Doc.flag(false))
+        stray.put("guard", Doc.text("planted"))
+        for {
+          _ <- in.readback()
+          _ <- IO.blocking(put(db, stray))
+          // Read back through the shared evidence reader, before the importer is asked.
+          _ <- IO(assertEquals(livesNow(db, piecesIndex).get(kept), Some(Incarnation.Initial)))
+          _ <- refused(in.readback(), Refusal.ManifestMismatch)
+          _ <- in.unverified
+          _ <- IO.blocking(db.store().write(unit => { unit.in(Staged).delete(stray.getString("_id").getValue); () }))
+          _ <- IO(assertEquals(livesNow(db, piecesIndex).get(kept), None))
+          _ <- in.verify
+        } yield ()
+      }
+    }
+  }
+
   database.test("an interrupted promotion stores nothing of its unit; a reopened importer goes on from the saved progress") { db =>
     timed("interrupted") {
       val (first, second) = (F.id(830), F.id(831))
