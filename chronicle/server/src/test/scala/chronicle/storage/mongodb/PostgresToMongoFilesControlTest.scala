@@ -34,8 +34,10 @@ import MongoTransferProtocolTest.{authoritySeed, deployment}
   * outside the runner's work); the coordinator reruns this suite where the command's loan is merged. Every plant is made in
   * the target's own stored form or in the directory and read back before the product is called. */
 final class PostgresToMongoFilesControlTest extends ServerSuite {
-  // PROVISIONAL (ruling H, 14 Dec): replaced by the coordinator at the merge from the measured times.
-  override val munitTimeout = 5.minutes
+  // Eight cases; the slowest, the whole run to Complete, completed in 143.6 s at a host load of 53 to 41 and in 128.9 s at
+  // 29 to 59 on 14 December 2026 (stray 117.8 s, swap 114.9 s, moved head 100.3 s). Three times the largest, rounded up to
+  // 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 435.seconds
 
   import TransferCommandBindings.{Authority, FilesPlacement, Native, NativeRequest, RootLoan}
 
