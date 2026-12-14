@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.*
 import java.util.UUID
 import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored}
-import ponygirls.retrieval.{Incarnation, ManifestHead, ManifestVectorForm, RetrievalReads, StageToken}
+import ponygirls.retrieval.{Incarnation, ManifestHead, RetrievalReads, StageToken}
 
 private[mongodb] object ManifestArchiveMongoAuthority {
   import MongoRestoredPublicationRead.Installation
@@ -55,12 +55,12 @@ private[mongodb] final class ManifestArchiveMongoAuthority(unit: ReadUnit, state
           case Origin.PublishedFill =>
             // A jobless fill starts without an installed head and names this publication, not its predecessor.
             attempt.binding.pointer.contains(generation.id) && attempt.reason.isEmpty &&
-              attempt.binding.indexed.exists(i => i.expected.isEmpty && i.form == ManifestVectorForm.Float32) &&
+              attempt.binding.indexed.exists(_.expected.isEmpty) &&
               attempt.stage.contains(StageToken(SessionProjection.piecesNamespace, id.toString, life, head.pin.version, head.pin.id))
         }
         if (!life.live || !origin || attempt.key != attemptKey || attempt.state != State.Sealed || attempt.binding.owner != sourceRow.owner ||
           attempt.binding.revision != generation.revision || attempt.binding.revisionBinding != binding || attempt.binding.profile != generation.profile ||
-          attempt.binding.count != generation.pieces || !attempt.binding.indexed.exists(_.incarnation == life) ||
+          attempt.binding.count != generation.pieces || !attempt.binding.indexed.exists(i => i.incarnation == life && i.form == generation.pieceForm) ||
           !attempt.version.contains(head.pin.version) || !attempt.receipt.contains(Receipt.Installed(head.pin))) mismatch()
         Installation.Ordinary
       case None =>

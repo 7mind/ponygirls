@@ -5,7 +5,7 @@ import chronicle.HeldOmissionReconcile.{Publication, ReceiptProblem, Reader}
 import chronicle.PiecesPreparationJournal.Key
 import java.util.UUID
 import ponygirls.mongodb.{MongoFailure, ReadUnit, Stored}
-import ponygirls.retrieval.{Incarnation, ManifestVectorForm, StageToken}
+import ponygirls.retrieval.{Incarnation, StageToken}
 
 /** Dark settlement of an ordinary omission, one snapshot and no write. The ordinary switch borrows the reader
   * inside its own unit; the lane answers a caller outside any writer. */
@@ -62,5 +62,5 @@ private[mongodb] object MongoHeldOmissionReconcile {
     registered <- Registry.get(unit, g.profile)
     space <- Registry.spaces.in(unit).get(registered.space)
     profile <- declared(registered, space)
-  } yield Publication(HeldPiecesProof.Source(id, birth, source.owner, g.id, g.revision, revision, pin), profile, ManifestVectorForm.Float32, g.pieces)
+  } yield Publication(HeldPiecesProof.Source(id, birth, source.owner, g.id, g.revision, revision, pin), profile, g.pieceForm, g.pieces)
 }

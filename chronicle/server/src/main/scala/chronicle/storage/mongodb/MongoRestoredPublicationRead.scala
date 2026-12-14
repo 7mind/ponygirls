@@ -4,7 +4,7 @@ import chronicle.*
 import com.mongodb.client.model.Filters
 import java.util.UUID
 import ponygirls.mongodb.{MongoFailure, MongoLimits, Query, ReadUnit, Stored}
-import ponygirls.retrieval.{Incarnation, ManifestHead, ManifestVectorForm, RetrievalError, RetrievalReads, StageToken}
+import ponygirls.retrieval.{Incarnation, ManifestHead, RetrievalError, RetrievalReads, StageToken}
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 
@@ -64,7 +64,7 @@ private[mongodb] object MongoRestoredPublicationRead {
     val profile = try HeldPiecesWork.profile(g.profile, registered.space, Registry.decodeSpace(space)._3,
       registered.policy, registered.descriptor) catch { case _: HeldPiecesWork.Invalid => mismatch() }
     ManifestPublicationAuthority.Live(HeldPiecesProof.Source(source.id, birth, source.owner, g.id, g.revision, revision, lineage),
-      profile, ManifestVectorForm.Float32, g.pieces)
+      profile, g.pieceForm, g.pieces)
   }
 
   /** The receipt and anchor each borrow one point read; stage status is a fixed sequence of point reads

@@ -6,7 +6,7 @@ import com.mongodb.client.model.Filters
 import java.util.UUID
 import org.bson.BsonDocument
 import ponygirls.mongodb.{MongoFailure, Query, ReadUnit, Stored}
-import ponygirls.retrieval.RestorePiece
+import ponygirls.retrieval.{ManifestVectorForm, RestorePiece}
 import scala.collection.mutable
 
 /** Physical census on one snapshot. The lexical index orders by owner/word, not by the fields
@@ -118,11 +118,16 @@ private[mongodb] object MongoHeldPiecesInventory {
     PieceDocs.collection.in(unit).foreach(keys)(doc => requireFact(declared.contains(Stored(PieceDocs.collection.name, doc).id), Reason.Coverage))
   }
 
+  private def isExactHalf(x: Float): Boolean =
+    java.lang.Float.floatToRawIntBits(java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x))) == java.lang.Float.floatToRawIntBits(x)
+
   private def attributed(row: Stored, b: Binding, run: PieceRun, slot: Int): Boolean =
     row.text(SearchEntry.Owner) == b.source.owner && row.text(SearchEntry.Source) == b.source.session.toString &&
       row.text(SearchEntry.Generation) == run.origin.toString && row.int(SearchEntry.Ordinal) == slot
 
   def prove(unit: ReadUnit, b: Binding, m: Membership): Vector[RestorePiece] = {
+    // The binding's form is the generation's own mark: this proof never takes another from a receipt.
+    requireFact(b.form == m.generation.pieceForm, Reason.Form)
     val budget = new Budget
     val words = mutable.Map.empty[String, Stored]
     val vectors = mutable.Map.empty[String, Stored]
@@ -196,6 +201,9 @@ private[mongodb] object MongoHeldPiecesInventory {
         val archive = some(checked(Reason.Vector)(PieceDocs.projectionVector(body, Some(stored))), Reason.Vector)
         requireFact(bits(archive) == bits(stored) && stored.length == b.profile.embedding.dimensions &&
           stored.forall(java.lang.Float.isFinite) && stored.exists(_ != 0), Reason.Vector)
+        // The half form promises half bits: every word of the native archive, equal to its legacy word above, must be
+        // an exact half, sign of zero included. Nothing is rounded to make it one.
+        requireFact(b.form != ManifestVectorForm.Float16 || archive.forall(isExactHalf), Reason.Vector)
         val evidence = checked(Reason.Posting) {
           try some(SearchDocs.evidence(b.source.owner, b.source.session, id, b.profile.embedding.dimensions, Some(word), Some(vector)), Reason.Posting)
           catch { case _: TransferFailure => throw new Invalid(Reason.Posting) }

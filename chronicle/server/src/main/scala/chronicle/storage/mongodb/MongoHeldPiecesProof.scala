@@ -132,7 +132,7 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
             val fence = Fence(enabled, target, ChronicleIndexing.Eligibility(consent.allowed, consent.epoch), deployment.profile,
               index.incarnation(id.toString), index.manifestHead(id.toString))
             val origin = Source(id, birth, source.owner, g.id, g.revision, revision, pin)
-            val binding = Binding(origin, original, ManifestVectorForm.Float32, LexicalRule.id, g.pieces, fence)
+            val binding = Binding(origin, original, g.pieceForm, LexicalRule.id, g.pieces, fence)
             Right(Bound(binding, fixed(origin, metadata), m, s"/${deployment.ordinal}/${m.stamp}"))
           }
         } catch { case e: Invalid => Left(Subject.Bad(ptr.generation, e.reason)) }

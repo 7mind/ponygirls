@@ -84,7 +84,7 @@ private[mongodb] final class MongoManifestSearch(storage: MongoStorage, prepare:
           val revision = MongoPublicationPieces.binding(unit, session, gen.revision).getOrElse(mismatch())
           if (a.state != State.Sealed || a.binding.owner != source.owner || a.binding.revision != gen.revision ||
             a.binding.revisionBinding != revision || a.binding.profile != gen.profile || a.binding.count != gen.pieces ||
-            !a.binding.indexed.exists(_.incarnation == life) || !a.version.contains(pin.version) || !a.receipt.contains(Receipt.Installed(pin))) mismatch()
+            !a.binding.indexed.exists(i => i.incarnation == life && i.form == gen.pieceForm) || !a.version.contains(pin.version) || !a.receipt.contains(Receipt.Installed(pin))) mismatch()
           val address = Runs.ordinals(gen.holds.piece, slot, slot.toLong + 1L) match {
             case Vector(member) => PieceDocs.key(member.origin, slot)
             case _ => mismatch()
