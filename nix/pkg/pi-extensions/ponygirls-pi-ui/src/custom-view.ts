@@ -6,8 +6,9 @@ export interface InlinePane extends Component {
 }
 export type CustomViewFactory<Theme, Keys> = (tui: TUI, theme: Theme, keys: Keys, done: () => void) => InlinePane | Promise<InlinePane>;
 export interface CustomViewUI<Theme, Keys> {
-  custom<T>(factory: (tui: TUI, theme: Theme, keys: Keys, done: (value: T) => void) => InlinePane | Promise<InlinePane>, options?: { retainEditorBorders?: boolean; overlay?: boolean }): Promise<T>;
+  custom<T>(factory: (tui: TUI, theme: Theme, keys: Keys, done: (value: T) => void) => InlinePane | Promise<InlinePane>, options?: { retainEditorBorders?: boolean; overlay?: boolean; fullscreen?: boolean }): Promise<T>;
 }
+export type PanePresentation = "inline" | "fullscreen";
 
 interface Interaction {
   closing: boolean;
@@ -19,6 +20,9 @@ interface Interaction {
 export class CustomViewToggle {
   private interaction: Interaction | null = null;
   private disposed = false;
+  private readonly presentation: PanePresentation;
+
+  constructor(presentation: PanePresentation = "inline") { this.presentation = presentation; }
 
   get isDisposed(): boolean { return this.disposed; }
 
@@ -58,7 +62,7 @@ export class CustomViewToggle {
           return component;
         };
         return result instanceof Promise ? result.then(retain) : retain(result);
-      }, { retainEditorBorders: true });
+      }, this.presentation === "fullscreen" ? { fullscreen: true } : { retainEditorBorders: true });
     } finally {
       if (this.interaction === interaction) this.interaction = null;
     }

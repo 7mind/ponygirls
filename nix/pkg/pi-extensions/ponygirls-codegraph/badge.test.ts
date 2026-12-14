@@ -34,8 +34,7 @@ test("the badge opens the status pane without enabling Codegraph, /cg opens the 
   const ctx = { ...emptySettingsContext, cwd, mode: "tui", hasUI: true, ui: {
     notify(text: string) { notices.push(text); },
     setWidget(_key: string, factory: ((tui: object, activeTheme: typeof theme) => Badge) | undefined) { badge = factory === undefined ? undefined : factory({}, theme); },
-    custom(factory: PanelFactory, options: { retainEditorBorders: boolean }): Promise<void> {
-      assert.equal(options.retainEditorBorders, true);
+    custom(factory: PanelFactory): Promise<void> {
       return new Promise((resolve, reject) => {
         const view = { component: undefined as unknown as Component, closed: false }; views.push(view);
         Promise.resolve(factory({ terminal: { rows: 24 }, requestRender() {} }, theme,

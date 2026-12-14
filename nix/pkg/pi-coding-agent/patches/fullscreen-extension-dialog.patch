@@ -1,0 +1,509 @@
+diff --git a/packages/coding-agent/docs/tui.md b/packages/coding-agent/docs/tui.md
+index c92fbfa88..37fac9f69 100644
+--- a/packages/coding-agent/docs/tui.md
++++ b/packages/coding-agent/docs/tui.md
+@@ -149,6 +149,8 @@ Finish the interaction with the completion callback supplied to the component fa
+ 
+ For an inline detail view opened by an editor-border badge, pass `{ retainEditorBorders: true }` to `ctx.ui.custom()`. The editor's visible border widgets remain above/below the view, without showing the draft or moving keyboard focus to the hidden editor. A second badge click can call that interaction's completion callback to close it. Keep one pending/open interaction per badge and revoke its callback on session shutdown; repeated clicks must not stack duplicate views. Empty border rows take no space. The option is ignored for overlays and custom editors without `createBorderComponent()` support. Nested confirmation/input dialogs do not retain the rows. Mouse interaction requires fullscreen mode or regular mode with `regularMouse: true`; preserve command/shortcut and keyboard dismissal paths.
+ 
++Pass `{ fullscreen: true }` to `ctx.ui.custom()` for a pane that needs the entire terminal (for example, a list with previews of different heights). A `VStack` with fixed header and footer and a growable `ScrollView` body is allocated the full viewport. Editor border widgets are not shown. Standard dialogs opened from the pane use the same dialog stack and return to it when dismissed. In regular mode the pane temporarily uses the alternate screen, preserving native scrollback on return; close any active overlay first. Do not combine `fullscreen` with `overlay`.
++
+ In regular mode, retained inline views receive a bounded structural allocation after reserving the actual footer and below-editor widgets at the current width. Use `VStack` with fixed chrome (`shrink: 0`) and a shrinkable `ScrollView` body (`grow: 1, shrink: 1, minSize: 0`) so the body yields space to the retained badges. The allocation updates on resize and footer/widget changes; do not subtract those reservations again inside the view. Ordinary editors and custom views without this option keep their intrinsic rendering. This does not add regular-mode wheel-scroll defaults.
+ 
+ See [`retained-border-details.ts`](../examples/extensions/retained-border-details.ts) for a repeat-click detail view with a command and keyboard dismissal path. See [`overlay-qa-tests.ts`](../examples/extensions/overlay-qa-tests.ts) for positioning, stacking, focus, responsive visibility, and animation behavior.
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index 6ebec930f..c4bad92f1 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -289,7 +289,9 @@ export interface ExtensionUIContext {
+ 		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
+ 		options?: {
+ 			overlay?: boolean;
+-			/** Keep editor border widgets above/below an inline custom view. Ignored for overlays or editors without border-row support. Mouse clicks remain available in fullscreen mode without focusing the hidden editor. */
++			/** Give this dialog the whole terminal, using the alternate screen even in regular mode. Cannot be combined with overlay. */
++			fullscreen?: boolean;
++			/** Keep editor border widgets above/below an inline custom view. Ignored for fullscreen dialogs, overlays or editors without border-row support. Mouse clicks remain available in fullscreen mode without focusing the hidden editor. */
+ 			retainEditorBorders?: boolean;
+ 			/** Overlay positioning/sizing options. Can be static or a function for dynamic updates. */
+ 			overlayOptions?: OverlayOptions | (() => OverlayOptions);
+diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+index 7c2f201ff..deeae4fe1 100644
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -760,7 +760,13 @@ export class InteractiveMode {
+ 	// Extension UI state
+ 	// Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
+ 	// The last entry is visible; see pushExtensionDialog().
+-	private extensionDialogs: Array<{ component: ExtensionDialogComponent; blocked: BlockedStatus | undefined; retainEditorBorders: boolean }> = [];
++	private extensionDialogs: Array<{
++		component: ExtensionDialogComponent;
++		blocked: BlockedStatus | undefined;
++		retainEditorBorders: boolean;
++		fullscreen: boolean;
++	}> = [];
++	private returnToRegularAfterDialog = false;
+ 	/** Numbers the program status sources of blocking overlays, so closing one keeps the others. */
+ 	private nextBlockingOverlayId = 0;
+ 	/**
+@@ -1138,8 +1144,16 @@ export class InteractiveMode {
+ 	}
+ 
+ 	private stopInteractiveTui(fullscreenExitOutput: FullscreenExitOutput): void {
++		if (this.returnToRegularAfterDialog) {
++			this.ui.stop({ preserveScreen: true });
++			return;
++		}
+ 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
+ 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
++			if (this.hasFullscreenExtensionDialog()) {
++				this.editorContainer.clear();
++				this.editorContainer.addChild(this.editor);
++			}
+ 			this.switchTuiMode("regular", false, false);
+ 			this.renderer.renderNow();
+ 		}
+@@ -3098,9 +3112,18 @@ export class InteractiveMode {
+ 	 * the previous one again. Every dialog stays answerable, so no dialog promise is left pending,
+ 	 * and dialogs opened from inside another dialog (for example a confirm from a custom component) work.
+ 	 */
+-	private pushExtensionDialog(component: ExtensionDialogComponent, blocked: BlockedStatus | undefined, retainEditorBorders: boolean): void {
++	private pushExtensionDialog(
++		component: ExtensionDialogComponent,
++		blocked: BlockedStatus | undefined,
++		retainEditorBorders: boolean,
++		fullscreen = false,
++	): void {
++		if (fullscreen && this.renderer.mode === "regular") {
++			if (!this.switchTuiMode("fullscreen")) throw new Error("Close the active overlay before opening a full-screen pane");
++			this.returnToRegularAfterDialog = true;
++		}
+ 		this.disposeActiveSelector();
+-		this.extensionDialogs.push({ component, blocked, retainEditorBorders });
++		this.extensionDialogs.push({ component, blocked, retainEditorBorders, fullscreen });
+ 		this.showTopExtensionDialog();
+ 	}
+ 
+@@ -3108,29 +3131,60 @@ export class InteractiveMode {
+ 	private removeExtensionDialog(component: ExtensionDialogComponent): void {
+ 		const index = this.extensionDialogs.findIndex((dialog) => dialog.component === component);
+ 		if (index === -1) return;
+-		this.extensionDialogs.splice(index, 1);
+-		if (index === this.extensionDialogs.length) this.showTopExtensionDialog();
++		const [removed] = this.extensionDialogs.splice(index, 1);
++		if (removed!.fullscreen) {
++			const preserveOverlayFocus = this.renderer.retargetOverlayReturnFocus(
++				component,
++				this.extensionDialogs.at(-1)?.component ?? this.editor,
++			);
++			this.showTopExtensionDialog(preserveOverlayFocus);
++		} else if (index === this.extensionDialogs.length) {
++			this.showTopExtensionDialog();
++		}
+ 	}
+ 
+-	private showTopExtensionDialog(): void {
++	private hasFullscreenExtensionDialog(): boolean {
++		return this.extensionDialogs.some((dialog) => dialog.fullscreen);
++	}
++
++	private restoreAfterFullscreenDialog(): void {
++		if (!this.returnToRegularAfterDialog || this.hasFullscreenExtensionDialog() || this.isShuttingDown) return;
++		const renderer = this.renderer;
++		if (this.switchTuiMode("regular")) {
++			renderer.onLastOverlayClosed = undefined;
++			this.returnToRegularAfterDialog = false;
++		} else {
++			// An overlay can outlive the pane under it. Return only after it has really closed.
++			renderer.onLastOverlayClosed = () => queueMicrotask(() => {
++				if (this.renderer === renderer) this.restoreAfterFullscreenDialog();
++			});
++		}
++	}
++
++	private showTopExtensionDialog(preserveOverlayFocus = false): void {
+ 		const top = this.extensionDialogs.at(-1);
++		const fullscreen = this.extensionDialogs.some((dialog) => dialog.fullscreen);
+ 		const component = top?.component ?? this.editor;
+ 		const owner = {};
+ 		this.extensionDialogBorderOwner = owner;
+ 		this.editorContainer.clear();
+ 		const editor = this.editor;
+-		const retainBorders = top?.retainEditorBorders === true;
++		const retainBorders = !fullscreen && top?.retainEditorBorders === true;
+ 		const isActive = () =>
+ 			this.editor === editor &&
+ 			this.extensionDialogBorderOwner === owner &&
+ 			this.editorContainer.children.includes(component);
+ 		if (retainBorders && isBorderRowEditor(editor))
+ 			this.editorContainer.addChild(editor.createBorderComponent("top", isActive), { shrink: 0 });
+-		this.editorContainer.addChild(component);
++		this.editorContainer.addChild(component, fullscreen ? { basis: 0, grow: 1, minSize: 0 } : undefined);
+ 		if (retainBorders && isBorderRowEditor(editor))
+ 			this.editorContainer.addChild(editor.createBorderComponent("bottom", isActive), { shrink: 0 });
+-		this.ui.setFocus(component);
++		if (this.fullscreenLayoutRoot && TuiLayouts.isViewportTUI(this.renderer)) {
++			this.renderer.setLayoutRoot(fullscreen ? this.editorContainer : this.fullscreenLayoutRoot);
++		}
++		if (!preserveOverlayFocus) this.ui.setFocus(component);
+ 		this.programStatus.setBlocked("extension-dialog", top?.blocked);
++		if (this.returnToRegularAfterDialog && !fullscreen) this.restoreAfterFullscreenDialog();
+ 		this.ui.requestRender();
+ 	}
+ 
+@@ -3368,14 +3422,17 @@ export class InteractiveMode {
+ 		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
+ 		options?: {
+ 			overlay?: boolean;
++			fullscreen?: boolean;
+ 			retainEditorBorders?: boolean;
+ 			overlayOptions?: OverlayOptions | (() => OverlayOptions);
+ 			onHandle?: (handle: OverlayHandle) => void;
+ 			blocked?: BlockedStatus;
+ 		},
+ 	): Promise<T> {
++		const isOverlay = options?.overlay === true;
++		const fullscreen = options?.fullscreen === true;
++		if (isOverlay && fullscreen) throw new Error("A custom dialog cannot be both an overlay and full-screen");
+ 		const savedText = this.editor.getExpandedText?.() ?? this.editor.getText();
+-		const isOverlay = options?.overlay ?? false;
+ 
+ 		return new Promise((resolve, reject) => {
+ 			let component: ExtensionDialogComponent | undefined;
+@@ -3445,12 +3502,16 @@ export class InteractiveMode {
+ 						// Expose handle to caller for visibility control
+ 						options?.onHandle?.(overlayHandle);
+ 					} else {
+-						this.pushExtensionDialog(c, options?.blocked, options?.retainEditorBorders === true);
++						this.pushExtensionDialog(c, options?.blocked, options?.retainEditorBorders === true, fullscreen);
+ 					}
+ 				})
+ 				.catch((err) => {
+ 					if (closed) return;
+-					if (!isOverlay) restoreEditor();
++					closed = true;
++					if (!isOverlay) {
++						restoreEditor();
++						disposeComponent();
++					}
+ 					reject(err);
+ 				});
+ 		});
+@@ -4357,7 +4418,7 @@ export class InteractiveMode {
+ 	 * id yet: it is the entry's own message object, which the session stores as it was emitted.
+ 	 */
+ 	private revealEntry(entryId: string): RevealEntryResult {
+-		if (this.renderer.mode !== "fullscreen" || this.transcriptScrollView === undefined) return "unsupported";
++		if (this.renderer.mode !== "fullscreen" || this.returnToRegularAfterDialog || this.transcriptScrollView === undefined) return "unsupported";
+ 		const entry = this.sessionManager.getEntry(entryId);
+ 		const message = entry?.type === "message" ? entry.message : undefined;
+ 		const component = this.chatContainer.children.find(
+@@ -4365,7 +4426,14 @@ export class InteractiveMode {
+ 				child instanceof UserMessageComponent &&
+ 				(child.entryId === entryId || (message !== undefined && child.shownMessage === message)),
+ 		);
+-		const row = component === undefined ? undefined : this.documentContainer.lineOffsetOf(component);
++		if (component === undefined) return "not-rendered";
++		if (this.fullscreenLayoutRoot && this.hasFullscreenExtensionDialog()) {
++			const width = this.transcriptScrollView.getContentWidth(this.ui.terminal.columns);
++			const content = this.documentContainer.render(width);
++			// Stage the target without clamping to the old viewport. The restored transcript will clamp it to the new height.
++			this.transcriptScrollView.updateLayout(content.length, 1, () => this.ui.requestRender());
++		}
++		const row = this.documentContainer.lineOffsetOf(component);
+ 		if (row === undefined) return "not-rendered";
+ 		this.transcriptScrollView.scrollTo(row);
+ 		this.ui.requestRender();
+diff --git a/packages/coding-agent/test/fullscreen-extension-dialog.test.ts b/packages/coding-agent/test/fullscreen-extension-dialog.test.ts
+new file mode 100644
+index 000000000..32de08e71
+--- /dev/null
++++ b/packages/coding-agent/test/fullscreen-extension-dialog.test.ts
+@@ -0,0 +1,232 @@
++import {
++	type Component,
++	type Container,
++	ScrollView,
++	Text,
++	type TUI,
++	VStack,
++	isViewportTUI,
++} from "@earendil-works/pi-tui";
++import { describe, expect, it } from "vitest";
++import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
++import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
++import type { ExtensionUIContext } from "../src/core/extensions/types.ts";
++import { SessionManager } from "../src/core/session-manager.ts";
++import { SettingsManager, type TuiMode } from "../src/core/settings-manager.ts";
++import { createChatViewport } from "../src/modes/interactive/chat-viewport.ts";
++import type { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
++import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
++import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
++import { initTheme } from "../src/modes/interactive/theme/theme.ts";
++
++type Host = {
++	renderer: TUI;
++	editor: CustomEditor;
++	editorContainer: VStack;
++	footerContainer: VStack;
++	fullscreenLayoutRoot: Component;
++	documentContainer: Container;
++	chatContainer: Container;
++	transcriptScrollView: ScrollView;
++	revealEntry: ExtensionUIContext["revealEntry"];
++	showExtensionCustom: ExtensionUIContext["custom"];
++	showExtensionConfirm: ExtensionUIContext["confirm"];
++	programStatus: { setBlocked(): void };
++	themeController: { dispose(): void };
++	footer: { dispose(): void };
++	footerDataProvider: { dispose(): void };
++};
++
++const DRAFT = "previously typed and unsent";
++const CHAT = "previous message in transcript";
++const FOOTER = "conversation footer";
++const TITLE = "Audit specimen";
++const HINT = "Audit actions";
++
++function host(terminal: VirtualTerminal, tuiMode: TuiMode): Host {
++	initTheme("dark");
++	const runtime = {
++		session: {
++			settingsManager: SettingsManager.inMemory({ tuiMode, theme: "dark" }),
++			sessionManager: SessionManager.inMemory("/tmp"),
++			autoCompactionEnabled: false,
++			resourceLoader: { getThemes: () => ({ themes: [] }) },
++		},
++		setBeforeSessionInvalidate() {},
++		setRebindSession() {},
++	};
++	const result = new InteractiveMode(runtime as unknown as AgentSessionRuntime, {
++		terminal,
++		tuiMode,
++	}) as unknown as Host;
++	result.programStatus = { setBlocked() {} };
++	result.editor.setText(DRAFT);
++	result.footerContainer.clear();
++	result.footerContainer.addChild(new Text(FOOTER, 0, 0));
++	const document = result.documentContainer;
++	result.chatContainer.addChild(new Text(CHAT, 0, 0));
++	const { root, transcript } = createChatViewport({
++		document,
++		pendingMessages: new VStack(),
++		status: new VStack(),
++		editor: result.editorContainer,
++		footer: result.footerContainer,
++	});
++	result.fullscreenLayoutRoot = root;
++	result.transcriptScrollView = transcript;
++	result.renderer.addChild(document);
++	result.renderer.addChild(result.editorContainer);
++	result.renderer.addChild(result.footerContainer);
++	if (isViewportTUI(result.renderer)) result.renderer.setLayoutRoot(root);
++	result.renderer.setFocus(result.editor);
++	result.renderer.start();
++	return result;
++}
++
++function dispose(h: Host): void {
++	h.renderer.stop({ preserveScreen: true });
++	h.themeController.dispose();
++	h.footer.dispose();
++	h.footerDataProvider.dispose();
++}
++
++async function frame(h: Host, terminal: VirtualTerminal): Promise<string[]> {
++	h.renderer.renderNow();
++	return (await terminal.flushAndGetViewport()).map((line) => line.trimEnd());
++}
++
++function expectFullFrame(lines: readonly string[], rows: number): void {
++	expect(lines[0]).toBe(TITLE);
++	expect(lines[rows - 1]).toBe(HINT);
++	for (const hidden of [CHAT, FOOTER, DRAFT]) expect(lines.join("\n")).not.toContain(hidden);
++}
++
++describe("full-screen custom dialogs", () => {
++	it("reveals the requested chat entry after the terminal shrinks behind a dialog", async () => {
++		const terminal = new VirtualTerminal(68, 36);
++		const h = host(terminal, "fullscreen");
++		const id = "entry-in-the-middle";
++		const target = "Question in the middle of the retained transcript";
++		h.chatContainer.addChild(new Text("earlier message\n".repeat(21), 0, 0));
++		h.chatContainer.addChild(new UserMessageComponent(target, undefined, 1, [], id));
++		h.chatContainer.addChild(new Text("later message\n".repeat(25), 0, 0));
++		try {
++			expect((await frame(h, terminal)).join("\n")).toContain(target);
++			let done!: () => void;
++			const interaction = h.showExtensionCustom<void>(
++				(_tui, _theme, _keys, close) => {
++					done = close;
++					return new Text(TITLE, 0, 0);
++				},
++				{ fullscreen: true },
++			);
++			await Promise.resolve();
++			terminal.resize(68, 12);
++			const pane = await frame(h, terminal);
++			expect(pane[0]).toBe(TITLE);
++			expect(pane.join("\n")).not.toContain(target);
++			expect(h.revealEntry(id)).toBe("revealed");
++			done();
++			await interaction;
++			expect((await frame(h, terminal)).join("\n")).toContain(target);
++		} finally {
++			dispose(h);
++		}
++	});
++
++	it.each(["fullscreen", "regular"] as const)(
++		"keeps both frame edges fixed across selection in %s Pi",
++		async (mode) => {
++			const terminal = new VirtualTerminal(68, 16);
++			const h = host(terminal, mode);
++			try {
++				const before = await frame(h, terminal);
++				expect(before.join("\n")).toContain(DRAFT);
++				expect(before.join("\n")).toContain(CHAT);
++				let nested: Promise<boolean> | undefined;
++				const interaction = h.showExtensionCustom(
++					(_tui, _theme, _keys, close) => {
++						const preview = new Text("short preview", 0, 0);
++						const pane = new VStack([
++							{ component: new Text(TITLE, 0, 0), shrink: 0 },
++							{ component: new ScrollView(preview), basis: 0, grow: 1, shrink: 1, minSize: 0 },
++							{ component: new Text(HINT, 0, 0), shrink: 0 },
++						]);
++						return Object.assign(pane, {
++							handleInput(data: string) {
++								if (data === "\x1b[B") preview.setText("long preview\n" + "another row\n".repeat(30));
++								if (data === "c")
++									nested = h.showExtensionConfirm("Nested check", "Cancel to return to the same selection.");
++								if (data === "\x1b") close(undefined);
++							},
++						});
++					},
++					{ fullscreen: true },
++				);
++				await Promise.resolve();
++				const short = await frame(h, terminal);
++				expectFullFrame(short, terminal.rows);
++				expect(short).toContain("short preview");
++				terminal.sendInput("\x1b[B");
++				const long = await frame(h, terminal);
++				expectFullFrame(long, terminal.rows);
++				expect(long).toContain("long preview");
++				terminal.resize(51, 10);
++				expectFullFrame(await frame(h, terminal), terminal.rows);
++				terminal.sendInput("c");
++				const prompt = (await frame(h, terminal)).join("\n");
++				expect(prompt).toContain("Nested check");
++				expect(prompt).not.toContain(CHAT);
++				terminal.sendInput("\x1b");
++				await expect(nested).resolves.toBe(false);
++				const restoredPane = await frame(h, terminal);
++				expectFullFrame(restoredPane, terminal.rows);
++				expect(restoredPane).toContain("long preview");
++				terminal.sendInput("\x1b");
++				await interaction;
++				const after = await frame(h, terminal);
++				expect(h.renderer.mode).toBe(mode);
++				expect(h.renderer.getFocusedComponent()).toBe(h.editor);
++				expect(after.join("\n")).toContain(DRAFT);
++				expect(after.join("\n")).toContain(FOOTER);
++				expect(after.join("\n")).not.toContain(TITLE);
++			} finally {
++				dispose(h);
++			}
++		},
++	);
++
++	it.each(["fullscreen", "regular"] as const)(
++		"preserves the focus of an overlay that outlives the pane in %s Pi",
++		async (mode) => {
++			const terminal = new VirtualTerminal(68, 16);
++			const h = host(terminal, mode);
++			try {
++				await frame(h, terminal);
++				let done!: () => void;
++				const pane = h.showExtensionCustom<void>(
++					(_tui, _theme, _keys, close) => {
++						done = close;
++						return new Text(TITLE, 0, 0);
++					},
++					{ fullscreen: true },
++				);
++				await Promise.resolve();
++				const overlayText = "Independent overlay";
++				const overlay = h.renderer.showOverlay(new Text(overlayText, 0, 0));
++				done();
++				await pane;
++				expect(h.renderer.mode).toBe("fullscreen");
++				expect((await frame(h, terminal)).join("\n")).toContain(overlayText);
++				expect(overlay.isFocused()).toBe(true);
++				overlay.hide();
++				await Promise.resolve();
++				expect(h.renderer.mode).toBe(mode);
++				expect((await frame(h, terminal)).join("\n")).toContain(DRAFT);
++				expect(h.renderer.getFocusedComponent()).toBe(h.editor);
++			} finally {
++				dispose(h);
++			}
++		},
++	);
++});
+diff --git a/packages/tui/src/tui.ts b/packages/tui/src/tui.ts
+index 3e469b8ca..3713ffd35 100644
+--- a/packages/tui/src/tui.ts
++++ b/packages/tui/src/tui.ts
+@@ -996,6 +996,14 @@ export abstract class TuiBase extends Container implements TUI {
+ 		}
+ 	}
+ 
++	/** Retarget an overlay's return focus when its pane unmounts. Returns whether an overlay owns focus. */
++	retargetOverlayReturnFocus(from: Component, to: Component): boolean {
++		for (const overlay of this.overlayStack) {
++			if (overlay.preFocus === from) overlay.preFocus = to;
++		}
++		return this.isOverlayFocused();
++	}
++
+ 	protected getMountedRoots(): readonly Component[] {
+ 		return this.children;
+ 	}
+@@ -1010,6 +1018,16 @@ export abstract class TuiBase extends Container implements TUI {
+ 		return root.children.some((child) => this.containsComponent(child, target));
+ 	}
+ 
++	onLastOverlayClosed: (() => void) | undefined;
++
++	private overlayRemoved(): void {
++		if (this.overlayStack.length === 0) {
++			this.hideTerminalCursor();
++			this.onLastOverlayClosed?.();
++		}
++		this.requestRender();
++	}
++
+ 	/**
+ 	 * Show an overlay component with configurable positioning and sizing.
+ 	 * Returns a handle to control the overlay's visibility.
+@@ -1044,8 +1062,7 @@ export abstract class TuiBase extends Container implements TUI {
+ 						const topVisible = this.getTopmostVisibleOverlay();
+ 						this.setFocus(topVisible?.component ?? entry.preFocus);
+ 					}
+-					if (this.overlayStack.length === 0) this.hideTerminalCursor();
+-					this.requestRender();
++					this.overlayRemoved();
+ 				}
+ 			},
+ 			setHidden: (hidden: boolean) => {
+@@ -1127,8 +1144,7 @@ export abstract class TuiBase extends Container implements TUI {
+ 			const topVisible = this.getTopmostVisibleOverlay();
+ 			this.setFocus(topVisible?.component ?? overlay.preFocus);
+ 		}
+-		if (this.overlayStack.length === 0) this.hideTerminalCursor();
+-		this.requestRender();
++		this.overlayRemoved();
+ 	}
+ 
+ 	/** Hide the cursor while running. After stop(), the shell owns the cursor and it must stay visible. */

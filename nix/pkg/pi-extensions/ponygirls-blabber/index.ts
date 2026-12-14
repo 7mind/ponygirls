@@ -797,7 +797,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       tracked: hasBlabberRecord(entries, sessionId),
       delivered: deliveredCount(entries, sessionId), halted: null, reportedAgent: null, identityFailure: null, identityTimer: null,
       unsavedDisable: false, wakeUnsaved: false, lifetime: new AbortController(), queue: Promise.resolve(),
-      outage: false, waiting: 0, waitingDirect: 0, badge: null, paneView: new CustomViewToggle(), pane: null,
+      outage: false, waiting: 0, waitingDirect: 0, badge: null, paneView: new CustomViewToggle("fullscreen"), pane: null,
     };
     session = s;
     if (state.enabled && state.room !== null && state.nick !== null && state.endpoint !== null) resume(s, state.endpoint, state.room, entries);

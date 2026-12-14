@@ -363,7 +363,7 @@ export class CuckooQuestionsView {
   async show(context: QuestionsViewContext, createController: () => QuestionsController): Promise<void> {
     if (this.disposed) return;
     if (this.interaction !== null) { this.close(this.interaction); return; }
-    const interaction: QuestionsInteraction = { abort: new AbortController(), pane: new CustomViewToggle(), controller: null, closed: false };
+    const interaction: QuestionsInteraction = { abort: new AbortController(), pane: new CustomViewToggle('fullscreen'), controller: null, closed: false };
     this.interaction = interaction;
     try {
       const controller = createController();

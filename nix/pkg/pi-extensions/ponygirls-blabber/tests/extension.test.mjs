@@ -2922,7 +2922,6 @@ test("/blabber in the terminal interface opens the pane: the session's state fro
   const before = { entries: f.entries.length, notifications: f.notifications.length, accepted: f.enqueued.length + f.noticeMessages().length, after: f.lastPull().after };
   const command = await openPane(f);
   assert.equal(f.customs.length, 1);
-  assert.deepEqual(f.customs[0].options, { retainEditorBorders: true }, "the badge stays on the border while the pane is open");
   assert.deepEqual([f.calls("roster").length, f.calls("history").length], [1, 1]);
   const history = f.calls("history")[0].request;
   assert.deepEqual([history.room, history.before, history.after, history.limit, history.othersDirect], [ROOM, undefined, undefined, 5, false]);

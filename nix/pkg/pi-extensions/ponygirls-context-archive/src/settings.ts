@@ -134,4 +134,4 @@ export function createArchiveSettingsControllerWith(configuration: ArchiveSettin
     },
   });
 }
-export function newArchiveSettingsView(): ScopedSettingsView { return new ScopedSettingsView(); }
+export function newArchiveSettingsView(): ScopedSettingsView { return new ScopedSettingsView('fullscreen'); }

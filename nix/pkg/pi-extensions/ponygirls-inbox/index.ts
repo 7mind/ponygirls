@@ -475,7 +475,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       // An invalid receipt in the journal fails the start, before anything is published.
       ledger.read(journalOf(ctx.sessionManager));
       const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(), decided: new Map(), outcomeFault: false,
-        stop: () => {}, tick: null, pane: new CustomViewToggle(), retainedDrafts: new Map(), badge: null, failure: null };
+        stop: () => {}, tick: null, pane: new CustomViewToggle("fullscreen"), retainedDrafts: new Map(), badge: null, failure: null };
       binding = b;
       refresh(b);
       b.stop = deps.watch(() => refresh(b));

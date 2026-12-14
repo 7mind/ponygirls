@@ -223,7 +223,7 @@ test('badge repeat-click, keyboard close and disposal share one view', async () 
   const oldBadge = f.badge();
   assert.equal(oldBadge.handleMouse({ type: 'click', button: 'right' }), undefined);
   assert.equal(oldBadge.handleMouse(click).handled, true); await tick();
-  assert.equal(f.views.length, 1); assert.equal(f.views[0].options.retainEditorBorders, true);
+  assert.equal(f.views.length, 1);
   oldBadge.handleMouse(click); await tick(); assert.equal(f.views[0].closed, true);
   const showing = view.showReports(f.ctx, [], '', EMPTY_SET); await tick();
   f.views[1].component.handleInput('\x1b'); await showing; assert.equal(f.views[1].closed, true);
@@ -354,8 +354,7 @@ test('fullscreen Page Up and Page Down scroll the focused Cuckoo detail instead 
   const transcript = new ScrollView({ render: () => Array.from({ length: 100 }, (_, i) => `Chat row ${i + 1}`), invalidate() {} }, { follow: 'end', primary: true });
   const layout = new VStack([{ component: transcript, grow: 1 }]);
   const f = fixture(theme);
-  f.ctx.ui.custom = (factory, options) => new Promise(resolve => {
-    assert.equal(options.retainEditorBorders, true);
+  f.ctx.ui.custom = (factory) => new Promise(resolve => {
     const panel = factory(tui, theme, { matches: () => false }, () => {
       layout.removeChild(panel);
       tui.setFocus(transcript);
