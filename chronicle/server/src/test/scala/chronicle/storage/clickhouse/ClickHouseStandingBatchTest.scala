@@ -102,16 +102,17 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
     Visible(unknown, EmbeddingProgress(counts(0), counts(1), counts(2)))
   }
 
-  /** What a reader is told: the result, or the refusal's type and state. */
+  /** What a reader is told: the result, or the refusal's type and state, and for a refusal the row its cause names, which
+    * is all that tells one damaged row from another. */
   private def outcome(read: => Visible): String = try s"answered/$read" catch {
-    case refusal: StorageFailure => s"${refusal.failureClass}/${refusal.state}"
+    case refusal: StorageFailure => s"${refusal.failureClass}/${refusal.state}/${Option(refusal.getCause).map(_.getMessage)}"
     case error: DomainError => error.code
   }
 
   private def publish(f: ManifestArchiveClickHouseFixture, owner: String, title: String): UUID =
     ManifestArchiveClickHouseMeasurement.publish(f, owner, ManifestArchiveClickHouseMeasurement.request(title, s"a session about the $word of $title"))._1
 
-  test("the four requests of two published sessions answer completely and read their standing in no more statements than separate reads") { ClickHouseFixture { owned =>
+  test("the four requests of two published sessions answer completely and read their standing in fewer statements than separate reads") { ClickHouseFixture { owned =>
     val config = Fixtures.config()
     val counted = new Counted(owned.db.wire())
     val f = measured(counted, "construct the fixture")(new ManifestArchiveClickHouseFixture(owned, config, counted))._1
@@ -130,7 +131,7 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
     assertEquals(direct, separate)
     assertEquals(direct, Visible(false, EmbeddingProgress(2, 0, 0)))
     val separately = folded.count(_.standing)
-    assert(standing.count(_.standing) <= separately, "the fold sends no more standing statements than separate reads")
+    assert(standing.count(_.standing) < separately, "the fold reads its independent projections in fewer standing statements than separate reads")
 
     List("cold", "warm").foreach { pass =>
       val mcp = measured(counted, s"MCP semantic search ($pass)")(hits(search.search("a", asking(SearchMode.Semantic), Some(near))))
@@ -139,7 +140,7 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
       val progress = measured(counted, s"MCP progress ($pass)")(search.embeddingProgress("a"))
       assertEquals((mcp._1, table._1, clauses._1), (expected, expected, expected))
       assertEquals(progress._1, EmbeddingProgress(2, 0, 0))
-      List(mcp, table, clauses, progress).foreach((_, sent) => assert(sent.count(_.standing) <= separately, "a request reads its standing in no more statements than separate reads"))
+      List(mcp, table, clauses, progress).foreach((_, sent) => assert(sent.count(_.standing) < separately, "a request reads its standing in fewer statements than separate reads"))
     }
   }}
 
@@ -204,5 +205,24 @@ final class ClickHouseStandingBatchTest extends munit.FunSuite {
     val (one, other) = (intercept[StorageFailure](batched), intercept[StorageFailure](separate))
     assertEquals((one.failureClass, one.state), (StorageFailureClass.UnitTooLarge, Some("standing-heads")))
     assertEquals((one.failureClass, one.state), (other.failureClass, other.state))
+  }}
+
+  test("a malformed profile descriptor is refused before a canonical source that is missing, as separate reads refuse them, and a repaired one is not") { ClickHouseFixture { owned =>
+    val config = Fixtures.config()
+    val f = new ManifestArchiveClickHouseFixture(owned, config, owned.db.wire())
+    publish(f, "a", "kept")
+    val storage = f.nativeStore.storage
+    val deployment = IndexProfileCatalog.current(config).preferred
+    // A head that the census lists and the canonical sources do not hold, beside the profile of the owner's target.
+    storage.writing(view => view.put(SrcByRow.row(HeadDescription("a", new UUID(4L, 1L), 1, 1, None, ""))))
+    def batched: String = outcome(storage.reading(view => new ClickHouseEmbeddingStanding(storage, deployment).on(view).visible("a")))
+    def separate: String = outcome(storage.reading(view => unbatched(view, storage, deployment, "a", ClickHouseStandingRows.ReplyBytes)))
+    val held = storage.reading(_.get(Profile.name, Profile.key(deployment.profile))).getOrElse(fail("the owner's target names no registered profile"))
+    storage.writing(view => view.put(held.copy(body = "not a descriptor")))
+    assertEquals(batched, separate)
+    assert(batched.contains(Profile.name), "the profile is the row refused")
+    storage.writing(view => view.put(held))
+    assertEquals(batched, separate)
+    assert(batched.contains(SrcBy.name), "the head without a canonical source is the row refused")
   }}
 }
