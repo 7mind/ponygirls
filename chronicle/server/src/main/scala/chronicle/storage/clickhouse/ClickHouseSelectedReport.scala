@@ -28,6 +28,7 @@ private[clickhouse] object ClickHouseSelectedReport {
           placement <- held(selected, witness.root)
           catalog <- Resource.eval(IO(IndexProfileCatalog.current(config)))
         } yield new ClickHouseCollectionReport(engine, settings, catalog, placement)
+        case _: Standing.Changed => Resource.eval(IO.raiseError(ClickHouseSelectedFailures.declaration))
         case _: Standing.New | _: Standing.Prepared =>
           Resource.eval(IO.raiseError(DomainError("migration-required", "the ClickHouse archive has not been started; start it before a strict command")))
         case other => Resource.eval(IO.raiseError(ClickHouseSelectedFailures.probed(other)))

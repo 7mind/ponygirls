@@ -273,4 +273,87 @@ final class ClickHouseSelectedLaunchJoinTest extends ClickHouseAdmissionLoad {
       }
     }
   }
+
+  /** The same service under another declaration: its width is what changes (and so its space, and its profile). */
+  private def wider(config: Config, dimensions: Int): Config = config.copy(embedding = config.embedding.copy(dimensions = dimensions))
+  private def resolved(path: String): Config = {
+    val parsed = DarkStoreProcess.read(path)
+    parsed.embedding match {
+      case EmbeddingBlock.Declared(embedding) => parsed.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding), None))
+      case _: EmbeddingBlock.Reported => fail("the case requires a declared identity")
+    }
+  }
+
+  test("an adopted archive changes its declaration through the selected launcher, serves its own bytes, and returns; strict commands bind the occurrence after the change") {
+    ClickHouseFixture { fixture =>
+      val a = settings(Fixtures.config())
+      val b = wider(a, 5)
+      val request = Fixtures.snapshot()
+      EmberClientBuilder.default[IO].build.use { client =>
+        file(a, fixture.db.endpoint, None) { onA => file(b, fixture.db.endpoint, None) { onB =>
+          for {
+            first <- serve(onA).use(running => ingest(running, client, request))
+            _ <- IO(assertEquals(first._2, request.files.head.content))
+            // B: the old deployment is whole, the declaration differs: the start changes it, and the archive's bytes are the archive's.
+            _ <- serve(onB).use { running =>
+              val http = new Listener(running, client)
+              http.login().flatMap(http.raw(first._1, _)).map(raw => assertEquals(raw, request.files.head.content))
+            }
+            // Strict commands of the new declaration are bound to what the change committed; the old declaration is refused and writes nothing.
+            _ <- IO.blocking {
+              for ((name, arguments) <- List("search-verify" -> List("pieces"), "search-fill" -> Nil, "search-verify-held" -> Nil))
+                assert(run(onB, name, arguments*)._1.get, s"$name under the changed declaration")
+              val before = image(fixture)
+              for ((name, arguments) <- List("search-verify" -> List("pieces"), "search-fill" -> Nil, "search-verify-held" -> Nil))
+                assertEquals(code(refused(run(onA, name, arguments*)._1, name)), ClickHouseSelectedFailures.answer(Reason.Identity).code)
+              assertEquals(image(fixture), before)
+            }
+            // A again: an earlier declaration returns, the bytes are still the archive's.
+            again <- serve(onA).use { running =>
+              val http = new Listener(running, client)
+              http.login().flatMap(http.raw(first._1, _))
+            }
+          } yield assertEquals(again, request.files.head.content)
+        }}.unsafeRunSync()
+      }
+    }
+  }
+
+  test("a continuation of an earlier observation is refused after the archive changed and returned: typed, no block, no table, no adoption; a fresh selection serves") {
+    ClickHouseFixture { fixture =>
+      val a = settings(Fixtures.config())
+      val b = wider(a, 5)
+      file(a, fixture.db.endpoint, None) { onA => file(b, fixture.db.endpoint, None) { onB =>
+        serve(onA).use(_ => IO.unit).unsafeRunSync()
+        val parsed = DarkStoreProcess.read(onA)
+        val config = resolved(onA)
+        StoreModules.launch(parsed, StoreModules.production, Store.activation(parsed.storage)).use { launch =>
+          launch.waited.use(identity).flatMap { observed =>
+            val resolution = EmbeddingResolution.declared(config, observed.saved)
+            val open = observed.resolve(resolution)
+            // B is installed and A is returned before the old continuation is used.
+            IO.blocking { serve(onB).use(_ => IO.unit).unsafeRunSync(); serve(onA).use(_ => IO.unit).unsafeRunSync() } *> IO.blocking(image(fixture)).flatMap { before =>
+              val printed = ArrayBuffer.empty[String]
+              for {
+                started <- open.serving(config, EmbeddingIdentity.declared(resolution, _ => ())).start.use(_ => IO.unit).attempt
+                _ <- IO(started match {
+                  case Left(error: DomainError) => assertEquals(error.code, ClickHouseSelectedFailures.answer(Reason.Moved).code)
+                  case other => fail(s"the stale serving continuation was not refused by type: $other")
+                })
+                strict <- open.strict(config, StoreLaunch.Command("search-verify", List("pieces")), line => { printed += line; () }).use(identity).attempt
+                _ <- IO(strict match {
+                  case Left(error: DomainError) => assertEquals(error.code, ClickHouseHeldReading.OccurrenceChanged)
+                  case other => fail(s"the stale strict continuation was not refused by type: $other")
+                })
+              } yield {
+                assertEquals(printed.toList, Nil)
+                assertEquals(image(fixture), before)
+              }
+            }
+          }
+        }.unsafeRunSync()
+        serve(onA).use(_ => IO.unit).unsafeRunSync()
+      }}
+    }
+  }
 }

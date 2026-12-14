@@ -49,8 +49,8 @@ private[chronicle] object ClickHouseSelectedFailures {
   /** The typed refusal of one reason. */
   def refusal(reason: Reason): Throwable = typed(answer(reason))
 
-  /** The refusal of a standing at the probe. Only a bare, a prepared and a kept ordinary archive are routed (the caller
-    * asks [[routed]] first); everything else, a standing this release does not know included, is refused here. */
+  /** The refusal of a standing at the probe. Only a bare, a prepared, a kept ordinary and a changed archive are routed (the
+    * caller asks [[routed]] first); everything else, a standing this release does not know included, is refused here. */
   def probed(standing: Standing): Throwable = standing match {
     case Standing.Transfer(_, Mode.Reserved) => TransferFailure(Refusal.NotReady)
     case Standing.Transfer(_, Mode.Complete) => typed(Imported)
@@ -59,7 +59,7 @@ private[chronicle] object ClickHouseSelectedFailures {
   }
 
   def routed(standing: Standing): Boolean = standing match {
-    case _: Standing.New | _: Standing.Prepared | _: Standing.Archive => true
+    case _: Standing.New | _: Standing.Prepared | _: Standing.Archive | _: Standing.Changed => true
     case _ => false
   }
 

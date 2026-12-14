@@ -124,6 +124,8 @@ private[chronicle] object ClickHouseSelectedStore {
           case (Some(_), _) => refuse(ClickHouseSelectedFailures.declaration)
           case (None, _) => refuse(ClickHouseSelectedFailures.probed(probed.standing))
         }
+        // A changed declaration is the start's to make: a strict command never switches, it is refused as the declaration contradicting the adoption.
+        case _: ClickHouseDeclaredBootstrap.Standing.Changed => refuse(ClickHouseSelectedFailures.declaration)
         case _: ClickHouseDeclaredBootstrap.Standing.New | _: ClickHouseDeclaredBootstrap.Standing.Prepared =>
           refuse(DomainError("migration-required", "the ClickHouse archive has not been started; start it before a strict command"))
         case other => refuse(ClickHouseSelectedFailures.probed(other))
@@ -137,8 +139,9 @@ private[chronicle] object ClickHouseSelectedStore {
     for {
       engine <- ClickHouseEngine.resource(engineConfig)
       root <- Resource.eval(engine.read { view =>
-        confirm(view)
+        // The occurrence first: a ledger entry that was placed again is another occurrence, the one answer of a stale continuation.
         Check(ClickHouseStrictSearchCommands.occurrence(view) == probed, ClickHouseHeldReading.OccurrenceChanged, "the deployment moved after the launcher observed it")
+        confirm(view)
         ClickHouseFileRows.archiveRoot(view)
       })
       _ <- Resource.eval(IO(Check(root == witness.root, "conflict", "the ClickHouse file root changed after the probe")))
