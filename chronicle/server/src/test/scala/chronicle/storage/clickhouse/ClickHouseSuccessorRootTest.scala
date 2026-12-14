@@ -175,6 +175,41 @@ package clickhouse {
       }
     }
 
+    test("a row policy hiding a second completion event cannot authorize the stamped root") {
+      archiveWithFiles("hidden duplicate completion") { (a, dir, root, verified) =>
+        val r = retire(verified)
+        stamp(dir, root, r)
+        val done = a.complete(r, Some(RootAuthority.handoff(root, r)))
+        val duplicate = UUID.randomUUID()
+        val db = a.f.db
+        Planted.unfenced(db) {
+          db.command(s"INSERT INTO control SELECT * REPLACE ('$duplicate' AS commit_id) FROM control WHERE ${a.event(done)} SETTINGS insert_deduplicate = 0")
+        }
+        deny(a, dir, root)
+        val policy = "hide_" + UUID.randomUUID().toString.replace("-", "")
+        db.command(s"CREATE ROW POLICY $policy ON ${db.name}.control FOR SELECT USING commit_id != '$duplicate' TO CURRENT_USER")
+        try {
+          assertEquals(a.standing, TargetStanding.Complete(done))
+          deny(a, dir, root)
+        } finally db.command(s"DROP ROW POLICY $policy ON ${db.name}.control")
+      }
+    }
+
+    test("an event-only token rewrite before acquisition disagrees with the serving reservation after header collection") {
+      archiveWithFiles("stable event-only rewrite") { (a, dir, root, verified) =>
+        val r = retire(verified)
+        stamp(dir, root, r)
+        val done = a.complete(r, Some(RootAuthority.handoff(root, r)))
+        a.f.storage(a.engine).writing(_.put(EpochRow.row(ChronicleKinds.SecurityKey, 71L)))
+        a.removeHeader(done)
+        a.f.db.command(s"ALTER TABLE control UPDATE commit_id = '${UUID.randomUUID()}' WHERE ${a.event(done)} SETTINGS mutations_sync = 2")
+        val after = a.standing match { case TargetStanding.Complete(c) => c; case _ => fail("not Complete") }
+        assertEquals(after.head.generation, done.head.generation)
+        assertNotEquals(after.head.token, done.head.token)
+        deny(a, dir, root)
+      }
+    }
+
     private def duringSecondObservation(a: Archive, dir: DiskByteFixture.Root, root: RootBinding)(change: => Unit): Unit =
       Using.resource(new FaultProxy(a.f.db.server.uri)) { proxy =>
         val parked = new CountDownLatch(1)
