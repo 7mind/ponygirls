@@ -8,6 +8,7 @@ private abstract class MemoryHeldRestoreCases(backend: PiecesPreparationContract
   def lane(a: SessionArchive)=new MemoryHeldRestorePreparation(a.asInstanceOf[MemoryArchive])
   def maintenance(a: SessionArchive): Unit = { import cats.effect.unsafe.implicits.global; val m=a.asInstanceOf[MemoryArchive]; (m.sweepStaged *> m.collectIndex).unsafeRunSync() }
   def ordinals(a: SessionArchive,g: java.util.UUID,n: Int)=Vector.tabulate(n)(Some(_))
+  def completePhysicalCollection(a: SessionArchive,token: ponygirls.retrieval.StageToken): Unit = ()
   def firstPart(a: SessionArchive,token: ponygirls.retrieval.StageToken): () => Boolean = {
     import chronicle.storage.memory.MemorySearchUnits
     // The compiler may give the private member a qualified name (it does once an inner class reads it).

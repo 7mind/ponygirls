@@ -7,6 +7,7 @@ final class PostgresHeldRestorePreparationTest extends HeldRestorePreparationCon
     a.asInstanceOf[PostgresArchive].db.transaction { c => Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=CASE ordinal WHEN 1 THEN NULL WHEN 2 THEN 31 ELSE ordinal END WHERE generation=?",g) }
     Vector.tabulate(n) { case 1 => None; case 2 => Some(31); case i => Some(i) }
   }
+  def completePhysicalCollection(a: SessionArchive,token: ponygirls.retrieval.StageToken): Unit = ()
   def firstPart(a: SessionArchive,token: ponygirls.retrieval.StageToken): () => Boolean = {
     val db=a.asInstanceOf[PostgresArchive].db
     val ns=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(token.namespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))

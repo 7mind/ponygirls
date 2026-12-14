@@ -13,6 +13,8 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
   override val munitTimeout=2.minutes
   protected def lane(a: SessionArchive): HeldRestoreWork.Lane
   protected def maintenance(a: SessionArchive): Unit
+  /** Complete any physical collection still needed for this exact stage after ordinary maintenance. */
+  protected def completePhysicalCollection(a: SessionArchive,token: StageToken): Unit
   protected def firstPart(a: SessionArchive,token: StageToken): () => Boolean
   protected def damagePosting(a: SessionArchive,chunk: UUID): Unit
   protected def ordinals(a: SessionArchive,generation: UUID,count: Int): Vector[Option[Int]]
@@ -209,15 +211,18 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     // The consent changes invalidate authority; the named retirement and the ordinary collector are
     // separate committed steps. Read the actual old payload address, not just its retired status.
     f.indexing(false); f.indexing(true); val fresh=at(h.id,l,Phase.Description)
-    assertEquals(fresh.effective.target.replaces,Some(t)); maintenance(a); assert(!present())
+    assertEquals(fresh.effective.target.replaces,Some(t)); maintenance(a)
+    completePhysicalCollection(a,t); assert(!present())
+    assertEquals(saved(l,h.id),Some(fresh)); assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(t))
     val next=at(h.id,l,Phase.Append); val assigned=next.stage.get.stage; assertNotEquals(assigned,t)
     assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(assigned))
     f.indexing(false); f.indexing(true); assertEquals(at(h.id,l,Phase.Description).effective.target.replaces,Some(assigned))
   })}
   test("abandonment and physical collection before fresh binding preserve the exact predecessor") { fixture({ (f,h,a,l) =>
-    val old=at(h.id,l,Phase.Verify); val token=old.stage.get.stage; val present=firstPart(a,token)
+    val old=at(h.id,l,Phase.Verify); val token=old.stage.get.stage; val present=firstPart(a,token); assert(present())
     f.indexing(false); f.indexing(true)
-    f.verifyWrite((i,_) => i.abandonStage(token)); maintenance(a); assert(!present())
+    f.verifyWrite((i,_) => i.abandonStage(token)); maintenance(a)
+    completePhysicalCollection(a,token); assert(!present())
     assertEquals(saved(l,h.id),Some(old)); assertEquals(l.unit(h.id,false)(_.journal.anchor(token.incarnation,token.version)),Some(token))
     val fresh=at(h.id,l,Phase.Append); assertEquals(fresh.effective.target.replaces,Some(token)); assertNotEquals(fresh.stage,old.stage)
   })}
@@ -272,7 +277,9 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       assertEquals(resumed.advance(Cursor.Start(old.seal),2),Outcome.Stale)
       assertEquals(intercept[RetrievalError](f.readIndex((i,_) => i.stageStatus(token))).code,"stale-claim")
       assertEquals(f.readIndex((i,_) => i.manifestHead(h.id.toString)),None)
-      maintenance(a); assert(!present())
+      maintenance(a)
+      completePhysicalCollection(a,token); assert(!present())
+      assertEquals(saved(l,h.id),Some(ended)); assertEquals(l.unit(h.id,false)(_.journal.anchor(token.incarnation,token.version)),Some(token))
       val fresh=drive(resumed,resumed.open(h.id),16)(_ => false).asInstanceOf[Outcome.Prepared]
       assertNotEquals(fresh.row.seal.attempt,old.seal.attempt); assertNotEquals(fresh.token.stage,token)
       assertEquals(fresh.token.stage.incarnation,token.incarnation); assertEquals(fresh.row.effective.target.replaces,Some(token))
@@ -435,12 +442,20 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assertEquals(index,before); assertEquals(saved(l,h.id),Some(r))
   })}
   test("caught restore refusal is sticky and rolls back an earlier write to the same journal") { fixture({ (f,h,_,l) =>
-    val r=at(h.id,l,Phase.Append); val status=f.readIndex((i,_) => i.stageStatus(r.stage.get.stage))
+    val r=at(h.id,l,Phase.Append); val token=r.stage.get; val t=token.stage
+    val status=f.readIndex((i,_) => i.stageStatus(t))
+    val retired=r.copy(cursor=r.cursor.copy(sequence=Math.incrementExact(r.cursor.sequence)),phase=Phase.Retired)
+    var caughtSealRefusal=false
     val e=intercept[RetrievalError] { l.unit(h.id,false) { s =>
-      s.journal.save(r.copy(cursor=r.cursor.copy(sequence=r.cursor.sequence+1)))
-      try s.index.sealRestore(r.stage.get,r.appended,0)(None,new HeldProof { def verify(a: HeldAccess)=false }) catch { case _: RetrievalError => () }
+      s.journal.save(retired)
+      assertEquals(s.journal.current,Some(retired))
+      val sealRefusal=intercept[RetrievalError](s.index.sealRestore(token,r.appended,0)(None,new HeldProof { def verify(a: HeldAccess)=false }))
+      assertEquals(sealRefusal.code,"stale-claim")
+      caughtSealRefusal=true
     }}
-    assertEquals(e.code,"stale-claim"); assertEquals(saved(l,h.id),Some(r)); assertEquals(f.readIndex((i,_) => i.stageStatus(r.stage.get.stage)),status)
+    assert(caughtSealRefusal); assertEquals(e.code,"stale-claim")
+    assertEquals(saved(l,h.id),Some(r)); assertEquals(f.readIndex((i,_) => i.stageStatus(t)),status)
+    assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(t))
   })}
   test("two workers offered the same prefix cannot skip or allocate a second stage") { fixture({ (_,h,_,l) =>
     val row=at(h.id,l,Phase.Begin); val gate=new java.util.concurrent.CountDownLatch(1)
