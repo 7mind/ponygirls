@@ -42,8 +42,9 @@ import scala.util.Using
   * MongoDB's shared search door refuses every hit of an imported publication on this base (`projection`: the importer
   * seeds another profile id than the generation's); it is neither asserted nor worked around here. */
 final class PostgresToMongoPiecesEvidenceCommandTest extends ServerSuite {
-  // PROVISIONAL (ruling E, 14 Dec): replaced by the coordinator at the merge from the measured times.
-  override val munitTimeout = 5.minutes
+  // Two cases; the slower, the clean transfer, completed in 75.4 s at a host load of 39.8 to 36.4 on 14 December 2026
+  // (the damaged one in 55.2 s). Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 240.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def same(obtained: Any, expected: Any, clue: => Any = ""): Unit = assertEquals[Any, Any](obtained, expected, clue)
