@@ -416,7 +416,7 @@ final class PostgresToClickHouseSearchDispatchTest extends ClickHouseTransferFix
           val lives = slice.rows(Logical.IndexExpectation).collect { case e: Record.IndexExpectation => e }
           lives.foreach(e => println(s"dispatch purge source expectation: ${e.namespace} ${e.session} epoch=${e.incarnation} live=${e.live} policy=${e.policy}"))
           for {
-            _ <- IO(assert(lives.exists(e => e.namespace == heads && e.session == held && e.policy == IndexPolicy.Absent && !e.live &&
+            _ <- IO(assert(lives.exists(e => e.namespace == heads && e.session == held && e.policy == chronicle.storage.transfer.Manifest.IndexPolicy.Absent && !e.live &&
               e.incarnation == ponygirls.retrieval.Incarnation.Initial.epoch + 1L)))
             preflight <- open.use(t => slice.source.exporting(wide)(t.preflight(r, slice.manifest, _)).attempt)
             _ <- preflight match {
