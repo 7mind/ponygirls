@@ -41,7 +41,7 @@ private[mongodb] final class MongoTransferSearchPiecesRead(pieces: MongoTransfer
     val m = pieces.mode(unit, g, at, form(i.form))
     need(a.receipt.contains(J.Receipt.Installed(h.head.pin)) && a.state == J.State.Sealed && a.version.contains(named.version) &&
       h.head.pin == ManifestPin(t.version, t.id) && reads.manifestHead(h.source).contains(h.head) && h.incarnation == i.incarnation &&
-      reads.incarnation(h.source) == i.incarnation && h.incarnation.live && h.owners == Set(c.source.owner) &&
+      reads.incarnation(h.source) == i.incarnation && h.incarnation.live && i.form == g.pieceForm && h.owners == Set(c.source.owner) &&
       h.admissionOwner.contains(c.source.owner) && h.mode == m && b.owner == c.source.owner && b.revision == g.revision &&
       b.revisionBinding == c.revision.binding && b.profile == g.profile && (b.origin == J.Origin.PublishedFill) == b.pointer.contains(g.id) && h.digest == i.digest && b.count == h.chunkCount && b.count == g.pieces,
       at, Refusal.ManifestMismatch)
@@ -79,6 +79,8 @@ private[mongodb] final class MongoTransferSearchPiecesRead(pieces: MongoTransfer
     // A purged session: the tombstoned source has no publication, and its life is the dead one that the purge left.
     val purged = c.isEmpty && source.tombstone && !life.live && life.epoch > Incarnation.Initial.epoch
     need(life == Incarnation.Initial || pin.nonEmpty || omitted || purged, at, Refusal.ManifestMismatch)
+    // The mark stands on a pointed generation that has an installation of its form (`installed` compares it with the attempt's): a headless one is never marked.
+    need(pin.nonEmpty || c.forall(_.generation.pieceForm == ManifestVectorForm.Float32), at, Refusal.ManifestMismatch)
     val p = c.fold(IndexPolicy.Absent)(_.policy)
     val d = c.filter(_ => hasDescription(p)).map(_.desc)
     val r: Record.IndexExpectation = Record.IndexExpectation(namespace, sid, life.epoch, life.live, Some(owner), c.map(_.generation.id), c.map(_.generation.profile), p, pin, d)

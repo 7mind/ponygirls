@@ -7,6 +7,7 @@ import java.util.UUID
 import org.bson.BsonDocument
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, MongoFailure, MongoStore, Query, ReadUnit, Stored}
+import ponygirls.retrieval.ManifestVectorForm
 import scala.collection.mutable
 
 /** Readback only. The caller opens the short majority read and authenticates the target witness. No data
@@ -169,8 +170,15 @@ private[mongodb] object MongoTransferPublicationCore {
       val row = Stored(store.name, address)
       val id = ContentRows.uuid(store, "_id", row.id)
       val key = Key(Kind.Generation, Vector(Part.Id(PublicationRows.id(store, row, "source")), Part.Id(id)))
-      val record = generation(found(unit, store, row.id, key, Some(room)))
+      val document = found(unit, store, row.id, key, Some(room))
+      val record = generation(document)
       ensure(Manifest.key(record) == key, Refusal.InvalidRecord, key.kind, Some(key))
+      // A mark of the half form is the fact of a generation that its source POINTS at (the readback of the search family compares it with the
+      // installation); on any other generation, a historical or an orphan one, it is none that an import writes.
+      if (GenerationDocs.pieceForm(document) != ManifestVectorForm.Float32) {
+        val owner = Sources.source(found(unit, Sources.collection, record.id.session.toString, key, Some(room)))
+        ensure(!owner.tombstone && owner.published.exists(_.generation == record.id.id), Refusal.ManifestMismatch, key.kind, Some(key))
+      }
       record
     }
   }
