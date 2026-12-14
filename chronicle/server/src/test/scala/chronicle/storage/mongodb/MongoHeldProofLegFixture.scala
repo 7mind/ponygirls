@@ -232,6 +232,22 @@ private[mongodb] object MongoHeldProofLegFixture extends PiecesPreparationContra
     }
   }
 
+  /** Replaces only the stored vector bits of one slot of an ordinarily published generation (no independent archive
+    * vector exists there) and reads the whole row back; the piece body and the word posting stay as they were. */
+  def replaceVector(a: SessionArchive, generation: UUID, slot: Int, bits: Array[Float]): () => Unit = {
+    val h = deployment(a)
+    val key = PieceDocs.key(generation, slot)
+    val body = read(h, PieceDocs.collection, key).get
+    val word = read(h, SearchDocs.words, key).get
+    val undo = replace(h, SearchDocs.vectors, key) { row =>
+      val _ = row.put(SearchDocs.Embedding, Doc.vector(bits))
+      Some(row)
+    }
+    assertEquals(read(h, PieceDocs.collection, key), Some(body))
+    assertEquals(read(h, SearchDocs.words, key), Some(word))
+    undo
+  }
+
   def replaceRevisionBinding(a: SessionArchive, id: UUID, revision: Int, replacement: UUID): Unit = {
     val h = deployment(a)
     val birth = h.physical.read(MongoPublicationPieces.binding(_, id, 1))

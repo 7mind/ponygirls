@@ -1,9 +1,10 @@
 package chronicle.storage.mongodb
 
-import chronicle.{HeldPiecesProducer, HeldPiecesProofContract, HeldPiecesWork, IndexProfileCatalog, SessionArchive}
+import chronicle.{DomainError, HeldPiecesProducer, HeldPiecesProofContract, HeldPiecesWork, IndexProfileCatalog, SessionArchive}
 import ponygirls.retrieval.HeldOrdinal
 import java.lang.management.ManagementFactory
 import java.util.UUID
+import scala.util.{Failure, Success, Try}
 
 final class MongoHeldProofLegTest extends HeldPiecesProofContract(MongoHeldProofLegFixture) {
   import MongoHeldProofLegFixture as Fixture
@@ -38,6 +39,25 @@ final class MongoHeldProofLegTest extends HeldPiecesProofContract(MongoHeldProof
       val saved = cold.withSeal(seal)(_.pieces(0, 2))
       assertEquals(saved.map(_.ordinal), declared.map(HeldOrdinal.Legacy.apply))
       assertEquals(saved.map(_.components), Vector.fill(2)(Some(offered.map(_.toFloat.toDouble))))
+    }
+  }
+
+  test("a detached page returns the bits the seal committed or refuses as stale, never a replaced vector") {
+    Fixture.owned(config, IndexProfileCatalog.current(config)) { f =>
+      val held = plant(f, 1)
+      val producer = new HeldPiecesProducer(store(f.start(next)))
+      val seal = proof(producer, held.id, 1)
+      val committed = producer.withSeal(seal)(_.pieces(0, 1))
+      var undo = () => ()
+      try producer.withSeal(seal) { read =>
+        undo = Fixture.replaceVector(f.competing, held.generation, 0, Array(0.0f, 1.0f, 0.0f))
+        Try(read.pieces(0, 1)) match {
+          case Success(page) => assertEquals(page, committed)
+          case Failure(e: DomainError) => assertEquals(e.code, "stale-publication")
+          case Failure(e) => throw e
+        }
+      } finally undo()
+      assertEquals(producer.withSeal(seal)(_.pieces(0, 1)), committed)
     }
   }
 }
