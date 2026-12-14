@@ -53,12 +53,14 @@ const bar = page => page.locator('[data-view-bar]');
 const presentation = page => bar(page).getByRole('group', { name: 'Presentation', exact: true });
 const link = (scope, name) => scope.getByRole('link', { name, exact: true });
 async function ready(page) { await hits(page).first().waitFor(); }
-// The panel "How these results were found" of the result on the page, opened, read and closed: the values of its list in
-// their order (the first says the order, the second the retrieval) and its paragraph.
+// The panel "How these results were found" of the result on the page, opened, read and closed: the entries of its list in
+// their order, each as its value (`values`; the first says the order, the second the retrieval) and the term that stands
+// before that value (`terms`), and its paragraph.
 async function resultsInfo(page) {
   await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
   const panel = page.getByRole('dialog', { name: 'How these results were found', exact: true }); await panel.locator('dl').waitFor();
-  const shown = { values: await panel.locator('dd').allTextContents(), paragraph: await panel.locator('p').textContent() };
+  const entries = await panel.locator('dl').evaluate(list => { let term = null; return [...list.children].flatMap(item => { if (item.tagName === 'DT') { term = item.textContent; return []; } return [{ term, value: item.textContent }]; }); });
+  const shown = { terms: entries.map(entry => entry.term), values: entries.map(entry => entry.value), paragraph: await panel.locator('p').textContent() };
   await page.keyboard.press('Escape'); return shown;
 }
 async function barText(page, expected) {
@@ -230,7 +232,9 @@ try {
       fixture.archiveSearchScope = api.ArchiveTextScope.BoundedCandidateSets; fixture.archiveSearchBound = CANDIDATE_BOUND; fixture.archiveSearchCount = mode === 'semantic' ? 12 : 1003;
       await input(page).fill(`mode:${mode} source`); await submit(page); await ready(page);
       await barText(page, `${fixture.archiveSearchCount} conversations · ${FIRST_BATCH} loaded`);
-      assert.equal((await resultsInfo(page)).values.filter(value => SHOWS_BOUND.test(value)).length, 1, 'after an exact result the panel of a bounded one has the entry of its bound again');
+      const found = await resultsInfo(page);
+      assert.equal(found.values.filter(value => SHOWS_BOUND.test(value)).length, 1, `mode ${mode}: after an exact result the panel of a bounded one has the entry of its bound again`);
+      assert.match(found.paragraph, SHOWS_BOUND, `mode ${mode}: and its paragraph shows that bound`);
       if (mode === 'semantic') { await loadAll(page); assert.equal(await rows(page).count(), 12); assert.equal(await page.locator('[data-list-foot="end"]').textContent(), 'End of results · 12 conversations'); }
       else assert.equal(await page.locator('[data-list-foot="end"]').count(), 0, 'a long list is not at its end');
     }
@@ -358,9 +362,14 @@ try {
     const [order, retrieval] = bounded.values, [exactOrder, exactRetrieval] = exact.values;
     assert.notEqual(order, exactOrder, 'the order'); assert.match(order, /relevance/); assert.match(exactOrder, /activity/);
     assert.notEqual(retrieval, exactRetrieval, 'the retrieval'); assert.match(retrieval, /semantic/); assert.match(exactRetrieval, /exact/);
-    // The entry of the candidates is the bounded result's alone; it and the paragraph show the bound that the result carries.
+    // The entry of the candidates is the one that the bounded result has and the exact one has not: it is found by the two
+    // lists' terms, and no label is copied for it. That entry, and no other of the bounded result, shows the bound that the
+    // result carries, and so does the bounded result's paragraph; nothing of the exact result shows it.
+    const added = bounded.terms.filter(term => !exact.terms.includes(term));
     assert.equal(bounded.values.length, exact.values.length + 1, 'the bounded result has one entry more');
-    assert.equal(bounded.values.filter(value => SHOWS_BOUND.test(value)).length, 1, 'one entry of the bounded result shows its bound'); assert.match(bounded.paragraph, SHOWS_BOUND, 'and so does its paragraph');
+    assert.equal(added.length, 1, 'and one of its entries has a term that the exact result has not');
+    assert.deepEqual(bounded.values.map(value => SHOWS_BOUND.test(value)), bounded.terms.map(term => term === added[0]), 'that entry, and no other entry of the bounded result, shows its bound');
+    assert.match(bounded.paragraph, SHOWS_BOUND, 'and so does its paragraph');
     assert.equal(exact.values.filter(value => SHOWS_BOUND.test(value)).length, 0, 'no entry of the exact result shows a bound'); assert.doesNotMatch(exact.paragraph, SHOWS_BOUND, 'nor does its paragraph');
   });
   await group('the tooltip of a match of a term of several words carries the term\'s whole text', async () => {
