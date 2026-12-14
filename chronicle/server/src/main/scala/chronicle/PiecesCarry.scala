@@ -11,29 +11,29 @@ private[chronicle] object PiecesCarry {
   final case class Proven(pin: ManifestPin,progress: StageProgress)
   final case class ProofRefusal(source: String,life: Incarnation,pin: ManifestPin,error: RetrievalError) extends RuntimeException(error)
 
-  def proven(scope: PiecesPreparation.Scope,key: Key,plan: Plan,life: Incarnation,head: Option[ManifestHead],
+  def proven(scope: PiecesPreparation.CandidateRead,key: Key,plan: Plan,life: Incarnation,head: Option[ManifestHead],
     owner: String,form: ManifestVectorForm): Option[Proven] = {
     val inherited=plan.ranges.filter(_.kind==RangeKind.Inherited)
     if(inherited.isEmpty || !life.live || head.isEmpty) None else for {
       parent <- plan.parent
-      attempt <- scope.journal.history(Key(key.session,parent.generation)).lastOption
+      attempt <- scope.latest(Key(key.session,parent.generation))
       pin <- attempt.receipt.collect { case Receipt.Installed(pin) => pin }
       if head.exists(_.pin==pin)
       indexed=attempt.binding.indexed.getOrElse(throw DomainError("internal","installed parent has no pieces binding"))
       if indexed.incarnation==life
       proof=checkpoint(scope,key,plan,parent,attempt,indexed,life,pin)
       // Ordinary Chronicle installs use the namespace's executable lexical rule and the sole owner as both attributions.
-      if attempt.binding.owner==owner && scope.matchesSpace(attempt.binding.profile) && indexed.form==form
+      if attempt.binding.owner==owner && PiecesPreparation.matchesSpace(scope.catalog,scope.profile,attempt.binding.profile) && indexed.form==form
       if inherited.forall(_.end<=proof.progress.next)
     } yield proof
   }
 
-  private def checkpoint(scope: PiecesPreparation.Scope,key: Key,plan: Plan,parent: PublicationPieces.Identity,
+  private def checkpoint(scope: PiecesPreparation.CandidateRead,key: Key,plan: Plan,parent: PublicationPieces.Identity,
     attempt: PiecesPreparationJournal.Attempt,indexed: PiecesPreparationJournal.Indexed,life: Incarnation,pin: ManifestPin): Proven = {
     val source=key.session.toString
     val progress=StageProgress(attempt.binding.count,indexed.digest)
     Check(plan.basis.pointer.contains(parent.generation) && attempt.state==State.Sealed && attempt.version.contains(pin.version) &&
-      progress.next>=0 && PieceDigest.matches(progress.digest) && attempt.appended==progress && attempt.checked==progress.next,
+      progress.next>=0 && PieceDigest.matches(progress.digest) && attempt.appended==progress,
       "internal","inconsistent installed parent binding")
     val token=attempt.stage.getOrElse(throw DomainError("internal","installed parent has no pieces token"))
     Check(token.namespace==SessionProjection.piecesNamespace && token.source==source && token.incarnation==life &&
@@ -41,7 +41,7 @@ private[chronicle] object PiecesCarry {
     val status=try scope.index.stageStatus(token) catch {
       case e: RetrievalError if e.code=="stale-claim" => throw ProofRefusal(source,life,pin,e)
     }
-    if(status!=StageStatus(progress,Some(SealProgress(progress.next,true)),Some(pin)))
+    if(status!=StageStatus(progress,Some(SealProgress(attempt.checked,true)),Some(pin)))
       throw ProofRefusal(source,life,pin,RetrievalError("incomplete-generation","installed parent checkpoint disagrees with its receipt"))
     Proven(pin,progress)
   }

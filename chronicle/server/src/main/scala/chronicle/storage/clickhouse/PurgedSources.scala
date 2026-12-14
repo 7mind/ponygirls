@@ -15,10 +15,12 @@ private[clickhouse] object PurgedSources {
     view.get(Src.name, key).map(SrcRow.value) match {
       case Some(source) if source.owner == owner => view.required {
         val security = Epochs.security(view)
+        ClickHouseUploadMaintenance.abortForPurge(view, owner, source.key, id)
         view.delete(Src.name, key)
         view.delete(SrcBy.name, SrcBy.key(owner, id))
         view.put(Row(Tombstone.name, Tombstone.key(id), owner, Columns.empty))
-        view.put(Row(PurgeQ.name, PurgeQ.key(id), owner, Columns.empty))
+        // Private attempts can predate the committed source id. Keep their lookup key past erasure of the head.
+        view.put(Row(PurgeQ.name, PurgeQ.key(id), owner, Columns.empty.copy(s1 = source.key)))
         Epochs.secure(view, security, 1)
         true
       }
@@ -31,16 +33,22 @@ private[clickhouse] object PurgedSources {
 /** Erasure deletes control rows, not their versions or the staged bytes. Each step is its own unit; the rows
   * that name a job, generation or retirement stay as cursors until its children are gone. The first unfinished
   * source is rediscovered on every step, so an interruption or an unknown outcome needs no in-memory state. */
-private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (WriteView => Boolean) => Boolean) {
+private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (WriteView => Boolean) => Boolean, files: Option[() => ClickHouseFileRecovery]) {
   import ChronicleKinds.*
 
   private val bound = math.min(limits.maintenanceRows, limits.unitRows - 1)
   private val deleteBytes = limits.unitBytes - Measure.HeaderBytes
 
-  def complete(): IO[Unit] = IO.blocking(run(step)).iterateWhile(identity).void
+  def complete(): IO[Unit] = IO.blocking {
+    run(step) && files.forall(_().continuePurge())
+  }.iterateWhile(identity).void
 
   private def step(view: WriteView): Boolean = first(view, PurgeQ, "", "body" -> "body")(row => row.text("key") -> row.text("body")).exists { (marker, owner) =>
     val source = Stored.id(PurgeQ, marker)
+    RetirementCleanup.purgeStep(view, owner, source) || eraseRemaining(view, marker, owner, source)
+  }
+
+  private def eraseRemaining(view: WriteView, marker: String, owner: String, source: UUID): Boolean = {
     val erased = eraseSource(view, owner, source) ||
       first(view, Gen, Gen.prefix(source), "lineage" -> "JSONExtractString(body, 'lineage')")(row => row.text("key") -> row.text("lineage")).exists { (key, lineage) =>
         eraseGeneration(view, Stored.id(Gen, lineage), Stored.id(Gen, Stored.parts(Gen, key)(1))) || delete(view, Gen, key)
@@ -51,12 +59,13 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
         (if (entry.what == RetireRow.Staged) eraseGeneration(view, entry.lineage, entry.id) else eraseLineage(view, entry.lineage)) ||
           delete(view, Retire, row.key)
       }
-    if (!erased) delete(view, PurgeQ, marker)
+    if (!erased && !remove(view, Continue, Continue.prefix(source), bound)) delete(view, PurgeQ, marker)
     true
   }
 
   // Additional source-owned file kinds go here, before the queue entry can be retired.
   private def eraseSource(view: WriteView, owner: String, source: UUID): Boolean = {
+    if (ClickHouseUploadMaintenance.eraseSource(view, owner, source)) return true
     val firstRevision = RevRow.key(source, 1)
     // Keep the first revision until its producer index entry is gone, projecting only the digest that keys it.
     val digest = "ifNull(lower(hex(SHA256(JSONExtract(body, 'envelope', 'source', 'producerSessionId', 'Nullable(String)')))), '')"
@@ -64,7 +73,8 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
       if (producer.isEmpty) Stored.broken(Rev)
       remove(view, Producer, Producer.key(owner, producer, source), 1) || delete(view, Rev, firstRevision)
     } || remove(view, Pub, Pub.key(owner, source), 1) || remove(view, PubTag, PubTag.key(owner, source), 1) ||
-      List(Rev, RawSpan, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), if (kind == JobKey || kind == CkHash) 1 else bound))
+      List(Rev, RawSpan, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), if (kind == JobKey || kind == CkHash) 1 else bound)) ||
+      (files.nonEmpty && (remove(view, FileSpan, FileSpan.prefix(source), bound) || ClickHouseFileRecovery.waiting(view, source)))
   }
 
   private def eraseJob(view: WriteView, owner: String, job: UUID): Boolean =

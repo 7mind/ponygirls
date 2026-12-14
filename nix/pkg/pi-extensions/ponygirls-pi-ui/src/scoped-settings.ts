@@ -18,6 +18,7 @@ import type {
 import {
   CustomViewToggle,
   type CustomViewUI,
+  type PanePresentation,
 } from './custom-view.ts';
 
 import {
@@ -784,6 +785,9 @@ function waitForAction(
 export class ScopedSettingsView {
   private interaction: SettingsInteraction | null = null;
   private disposed = false;
+  private readonly presentation: PanePresentation;
+
+  constructor(presentation: PanePresentation = 'inline') { this.presentation = presentation; }
 
   private close(interaction: SettingsInteraction): void {
     if (interaction.closed) return;
@@ -823,7 +827,7 @@ export class ScopedSettingsView {
 
     const interaction: SettingsInteraction = {
       abort: new AbortController(),
-      pane: new CustomViewToggle(),
+      pane: new CustomViewToggle(this.presentation),
       controller: null,
       closed: false,
     };

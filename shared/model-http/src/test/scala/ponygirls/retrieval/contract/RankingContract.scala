@@ -38,6 +38,154 @@ private[retrieval] trait RankingContract extends BackendSuite {
     index.read(_.members(request,Vector.empty[MemberRef])(_ :+ _))
   private def evidence(answer: Ranked): List[(String,String,Int)] = answer.refs.map(r => (r.source,r.chunkId,r.placeInSource))
 
+  private def restricted(r: RankRequest,ids: String*): RankRequest = r.copy(restriction=Some(RankRestriction.of(ids)))
+
+  test("D3 empty and replayed restrictions keep validation, identity and counts") {
+    val index=fixture(Some(profile),2).index
+    val pins=publishRanked(index,List(projection("a","one"->"alpha") -> List(vector),projection("b","two"->"alpha") -> List(orthogonal)))
+    val r=requested(Semantic,"")
+    val a=RankedRef("a","version-1",Some(pins("a")),0,"one",false,0L,Some(0.0),1.0,1)
+    val b=RankedRef("b","version-1",Some(pins("b")),0,"two",false,0L,Some(1.0),0.0,1)
+    val one=Ranked(List(b),1L,CountScope.CandidateWindow,Some(2L),Some(1L))
+    val none=restricted(r)
+    val ids=scala.collection.mutable.ArrayBuffer("b","b")
+    val replay=r.copy(restriction=Some(RankRestriction.of(ids)))
+    ids.clear(); ids+="a"
+    index.read { u =>
+      assertEquals(u.rank(r,Some(vector)),Ranked(List(a,b),2L,CountScope.CandidateWindow,Some(2L),Some(2L)))
+      assertEquals(u.rank(none,Some(vector)),Ranked(Nil,0L,CountScope.CandidateWindow,Some(2L),Some(0L)))
+      assertEquals(u.rank(restricted(requested(Lexical,"alpha")),None),Ranked(Nil,0L,CountScope.ExactMatches,None,None))
+      for(request <- List(restricted(r,"b"),replay,replay)) assertEquals(u.rank(request,Some(vector)),one)
+    }
+    assertEquals(intercept[RetrievalError](rankAt(index,none.copy(perSource=0))).code,"invalid")
+    assertEquals(intercept[RetrievalError](index.read(_.rank(none,None))).reason,Some(UnavailableReason.EmbeddingFailed))
+    assertEquals(intercept[RetrievalError](index.read(_.rank(none,Some(List(1.0))))).code,"invalid")
+    assertEquals(intercept[RetrievalError](rankAt(fixture(None).index,none)).reason,Some(UnavailableReason.NotConfigured))
+    for(id <- List("","\uD800","\u03b1"*4097)) assertEquals(intercept[RetrievalError](restricted(r,id)).code,"invalid")
+  }
+
+  test("D3 internal IDs beyond 1000 intersect, not replace, explicit among") {
+    val index=fixture(Some(profile),3).index
+    val sources=List("internal","both","explicit").map(id => projection(id,"piece"->"alpha") -> List(vector))
+    publishRanked(index,sources)
+    val ids=(0 until 1050).map(i => s"absent-$i")++Vector("internal","both")
+    val r=requested(Semantic,"").copy(restriction=Some(RankRestriction.of(ids)),sourceOrder=SourceOrder.Utf8)
+    def seen(request: RankRequest): List[String] = rankAt(index,request).refs.map(_.source)
+    def among(names: String*) = r.copy(scope=r.scope.copy(among=Some(SourceIds.of(names.toSet))))
+    assertEquals(seen(r),List("both","internal"))
+    assertEquals(seen(among("explicit","both")),List("both"))
+    assertEquals(seen(among("explicit")),Nil)
+    assertEquals(intercept[RetrievalError](among(ids*)).code,"invalid")
+    assertEquals(intercept[RetrievalError](among("")).code,"invalid")
+  }
+
+  test("D3 global chunk and source cuts precede grouping but follow restriction") {
+    val index=fixture(Some(profile),2).index
+    val pins=publishRanked(index,List(projection("outside-1","p"->"quiet") -> List(vector),
+      projection("outside-2","p"->"quiet") -> List(vector),projection("a","first"->"quiet","second"->"quiet") -> List(orthogonal,orthogonal),
+      projection("b","only"->"quiet") -> List(opposite)))
+    val base=requested(Semantic,"")
+    val r=base.copy(sourceOrder=SourceOrder.Utf8,scope=base.scope.copy(among=Some(SourceIds.of(pins.keySet))))
+    assertEquals(rankAt(index,r).refs.map(_.source),List("outside-1","outside-2"))
+    val selected=restricted(r,"a","b")
+    val a=RankedRef("a","version-1",Some(pins("a")),0,"first",false,0L,Some(1.0),0.0,1)
+    val second=a.copy(ordinal=1,chunkId="second",placeInSource=2)
+    val b=RankedRef("b","version-1",Some(pins("b")),0,"only",false,0L,Some(2.0),-1.0,1)
+    assertEquals(rankAt(index,selected),Ranked(List(a,second),1L,CountScope.CandidateWindow,Some(2L),Some(2L)))
+    assertEquals(rankAt(index,selected.copy(window=SemanticWindow.Sources,scan=SemanticScan.BestEffort)),
+      Ranked(List(a,b),2L,CountScope.CandidateWindow,Some(2L),Some(2L)))
+  }
+
+  test("D3 current attributes, reader admission and owner consent still gate head and install") {
+    val f=fixture(Some(profile),5)
+    val policy=IndexingPolicy(true,allowOptIn=true,allowOptOut=true)
+    val index=f.open(Some(profile),5,Some(policy))
+    def owned(id: String,owner: String) = projection(id,"installed"->"alpha").copy(owners=Set(owner),admissionOwner=Some(owner))
+    val kept=owned("kept","d3-owner")
+    val sources=List(kept,owned("wrong","d3-owner").copy(attributes=Vector.empty),owned("hidden","d3-stranger"),owned("off","d3-retired"),owned("outside","d3-owner"))
+    index.unit { u =>
+      List("d3-reader","d3-owner","d3-retired","d3-stranger").foreach(u.setAdmissionEnabled(_,true))
+      List("d3-reader","d3-owner","d3-retired").foreach(u.setAdmissionMembership(_,"d3-shared",true))
+    }
+    val pins=publishRanked(index,sources.map(p => p -> List(vector)))
+    f.backend.choose(policy,"d3-retired",IndexingChoice.Disable)
+    val scope=query(Semantic).withReader("d3-reader").scope.copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("controlled"))))
+    def request(mode: RetrievalMode)=restricted(requested(mode,"alpha").copy(scope=scope),"kept","wrong","hidden","off")
+    val draft=kept.copy(version="head-2",chunks=List(InputChunk("draft","alpha alpha",provenance)))
+    index.unit { u =>
+      u.put(draft)
+      assertEquals(u.rank(request(Semantic),Some(vector)).refs,
+        List(RankedRef("kept","version-1",Some(pins("kept")),0,"installed",false,0L,Some(0.0),1.0,1)))
+      assertEquals(u.rank(request(Lexical),None).refs,List(RankedRef("kept","head-2",None,0,"draft",true,2L,None,2.0,1)))
+      u.describe(kept.id,draft.version,Vector.empty,draft.audience,true,false,None)
+      assertEquals(u.rank(request(Semantic),Some(vector)).refs,Nil)
+      u.describe(kept.id,draft.version,kept.attributes,draft.audience,true,false,None)
+      u.setAdmissionMembership("d3-reader","d3-shared",false)
+      assertEquals(u.rank(request(Lexical),None).refs,Nil)
+    }
+  }
+
+  test("D3 one common-word probe counts effective zero-credit pieces across restricted sources") {
+    val index=fixture(Some(profile),1).index
+    val word=projection("best","w"->"alpha alpha") -> List(opposite)
+    val near=projection("near","z"->"veto alpha") -> List(vector)
+    val outsider=projection("outsider","o"->"alpha alpha alpha") -> List(vector)
+    val pins=publishRanked(index,List(word,near,outsider))
+    val bulk=(0 until 10).map(i => projection(s"bulk-$i",(0 until 999).map(n => s"p$n"->"quiet")*) -> List.fill(999)(orthogonal))
+    val tail=projection("tail",(0 until 8).map(n => s"t$n"->"quiet")*) -> List.fill(8)(orthogonal)
+    val extra=projection("extra","x"->"quiet") -> List(orthogonal)
+    val r=requested(Hybrid,"alpha or -veto").copy(policy=WordCandidates.BoundedPieces,sourceOrder=SourceOrder.Utf8)
+    val ids=Vector("near","best","tail")++(0 until 1050).map(i => s"gap-$i")++bulk.map(_._1.id)
+    val best=RankedRef("best","version-1",Some(pins("best")),0,"w",true,2L,Some(2.0),1d/61+1d/62,1)
+    val close=RankedRef("near","version-1",Some(pins("near")),0,"z",true,1L,Some(0.0),1d/62+1d/61,1)
+    val rare=Ranked(List(best,close),2L,CountScope.CandidateWindow,Some(2L),Some(1L))
+    assertEquals(rankAt(index,restricted(r,ids*)),rare)
+    publishRanked(index,bulk++List(tail,extra))
+    assertEquals(rankAt(index,restricted(r,(ids :+ "extra")*)),
+      Ranked(List(close.copy(score=2d/61)),1L,CountScope.CandidateWindow,Some(2L),Some(1L)))
+    assertEquals(rankAt(index,restricted(r,ids*)),rare)
+  }
+
+  test("D3 veto on both cuts does not refill or lose the second witness on a source page") {
+    val index=fixture(Some(profile),3).index
+    val inputs=List(projection("a","first"->"alpha alpha alpha","second"->"quiet") -> List(orthogonal,orthogonal),
+      projection("b","word"->"alpha alpha") -> List(opposite),projection("v","nearest"->"veto") -> List(vector),
+      projection("w","winner"->"alpha alpha alpha alpha veto") -> List(opposite),projection("backup","backup"->"alpha") -> List(orthogonal),
+      projection("outside","o"->"alpha alpha alpha alpha alpha") -> List(vector))
+    val pins=publishRanked(index,inputs)
+    def inside(r: RankRequest) = restricted(r.copy(scope=r.scope.copy(among=Some(SourceIds.of(pins.keySet)))),"a","b","v","w","backup")
+    val r=inside(requested(Hybrid,"alpha").copy(excluded=Vector(term("veto")),sourceOrder=SourceOrder.Utf8))
+    val a=RankedRef("a","version-1",Some(pins("a")),0,"first",true,3L,Some(1.0),2d/61,1)
+    val second=RankedRef("a","version-1",Some(pins("a")),1,"second",false,0L,Some(1.0),1d/62,2)
+    val b=RankedRef("b","version-1",Some(pins("b")),0,"word",true,2L,Some(2.0),1d/62+1d/63,1)
+    val whole=Ranked(List(a,second,b),2L,CountScope.CandidateWindow,Some(6L),Some(3L))
+    assertEquals(rankAt(index,r),whole)
+    assertEquals(rankAt(index,r.copy(page=RankPage.Page(0,1))),whole.copy(refs=List(a,second)))
+    val lexical=rankAt(index,inside(requested(Lexical,"alpha").copy(page=RankPage.Page(0,1))))
+    assertEquals(lexical,Ranked(List(RankedRef("w","version-1",None,0,"winner",true,4L,None,4.0,1)),4L,CountScope.ExactMatches,None,None))
+  }
+
+  test("D3 expiring a restricted rank in flight refuses the whole selection") {
+    val index=fixture(Some(profile),3).index
+    val inputs=List("a","b","c","outside").map(id => projection(id,"piece"->"alpha") -> List(vector))
+    val pins=publishRanked(index,inputs)
+    val r=restricted(requested(Semantic,"").copy(sourceOrder=SourceOrder.Utf8),"a","b","c")
+    val within=5.seconds
+    val refs=List("a","b","c").map(id => RankedRef(id,"version-1",Some(pins(id)),0,"piece",false,0L,Some(0.0),1.0,1))
+    // Use this adapter's own interrupt points. The clock stands still on the control read; on the second
+    // it reaches the deadline partway through the same selection, never at entry.
+    var samples=0
+    def timed(expire: Int) = r.copy(deadline=ReadDeadline.within(within,() => {
+      samples+=1
+      if(samples>=expire) within.toNanos else 0L
+    }))
+    assertEquals(rankAt(index,timed(Int.MaxValue)),Ranked(refs,3L,CountScope.CandidateWindow,Some(3L),Some(3L)))
+    val halfway=(samples/2).max(4)
+    samples=0
+    val e=intercept[RetrievalError](rankAt(index,timed(halfway)))
+    assertEquals((e.code,e.reason),("unavailable",Some(UnavailableReason.DeadlineExceeded)))
+  }
+
   test("T3 chunk window and source window cut different candidates; completed exact scan reports rows, not sources") {
     val index=fixture(Some(profile),2).index
     val pins=publishRanked(index,Seq(projection("crowd","z"->"alpha","a"->"alpha","b"->"alpha") -> List.fill(3)(vector),
@@ -309,7 +457,7 @@ private[retrieval] trait RankingContract extends BackendSuite {
     assertEquals(rankAt(index,r.copy(policy=WordCandidates.AllMatches)).refs.map(_.source),List("best","near"))
   }
 
-  test("T3 bounded Lexical cuts to eight per source above 200000 exact matches, without changing source totals") {
+  test(RankingContract.BoundedLexical) {
     val index=fixture(None).index
     val featured=projection("featured",((0 until 8).map(i => s"p$i"->"alpha") :+ ("ninth"->"alpha alpha alpha"))*)
     index.put(featured)
@@ -409,4 +557,10 @@ private[retrieval] trait RankingContract extends BackendSuite {
     assertEquals(intercept[RetrievalError](rankAt(fixture(None).index,semantic)).reason,Some(UnavailableReason.NotConfigured))
     assertEquals(intercept[RetrievalError](index.read(_.rank(semantic,Some(List(1.0))))).code,"invalid")
   }
+}
+
+private[retrieval] object RankingContract {
+  /** The contract's name of its heaviest Lexical case, which plants more than 200,000 exact matches. A leg that
+    * declares a bound of its own for this case names it by this value (`PostgresRetrievalContractTest.CaseBounds`). */
+  val BoundedLexical = "T3 bounded Lexical cuts to eight per source above 200000 exact matches, without changing source totals"
 }

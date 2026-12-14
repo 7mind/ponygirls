@@ -83,18 +83,18 @@ private[clickhouse] final case class StoredContent(source: UUID, profile: String
 private[clickhouse] object CkHashRow extends RowCodec[StoredContent] {
   import Stored.*
   val kind: Kind = ChronicleKinds.CkHash
-  def row(value: StoredContent): Row = Row(kind.name, kind.key(value.source, value.profile, value.content, value.job, value.run, value.window, value.part),
-    Json.obj("revision" -> Json.fromInt(value.revision), "stage" -> Json.fromString(value.stage.toString), "output" -> Json.fromString(value.output)).noSpaces, Columns.empty)
+  def row(value: StoredContent): Row = Row(kind.name, kind.key(value.source, value.profile, value.content, value.stage.toString, value.job, value.run, value.window, value.part),
+    Json.obj("revision" -> Json.fromInt(value.revision), "output" -> Json.fromString(value.output)).noSpaces, Columns.empty)
   def value(row: Row): StoredContent = {
     val key = parts(kind, row.key)
     val body = fields(kind, row.body)
-    StoredContent(id(kind, key(0)), text(kind, key(1)), text(kind, key(2)), id(kind, key(3)), id(kind, key(4)), number(kind, key(5), 10), number(kind, key(6), 10),
-      body.number(kind, "revision"), CkptRow.stage(body.text(kind, "stage")), body.text(kind, "output"))
+    StoredContent(id(kind, key(0)), text(kind, key(1)), text(kind, key(2)), id(kind, key(4)), id(kind, key(5)), number(kind, key(6), 10), number(kind, key(7), 10),
+      body.number(kind, "revision"), CkptRow.stage(key(3)), body.text(kind, "output"))
   }
   def of(source: UUID, profile: String, revision: Int, checkpoint: StoredCheckpoint, content: String): StoredContent =
     StoredContent(source, profile, content, checkpoint.job, checkpoint.run, checkpoint.window, checkpoint.part, revision, checkpoint.stage, checkpoint.output)
   def key(source: UUID, profile: String, checkpoint: StoredCheckpoint, content: String): String =
-    kind.key(source, profile, content, checkpoint.job, checkpoint.run, checkpoint.window, checkpoint.part)
+    kind.key(source, profile, content, checkpoint.stage.toString, checkpoint.job, checkpoint.run, checkpoint.window, checkpoint.part)
 }
 
 /** A run's reference to the work another run accepted ([[ChronicleKinds.CkRef]]), at the run's own coordinates: the

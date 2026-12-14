@@ -12,6 +12,7 @@ import {
 	MemoryInboxStore,
 	SqliteInboxStore,
 	awaitsMarker,
+	blockerOf,
 	type Answer,
 	type AskInput,
 	type InboxItem,
@@ -136,8 +137,32 @@ for (const adapter of [
 			}
 			store.ask("p", input());
 			assert.throws(() => store.resolve("p", "Q1", 1, { status: "viewed" }), errorCode("validation"), "only answers are viewed");
-			assert.throws(() => store.discuss("p", "A1", 3, { kind: "comment", comment: "x" }), errorCode("validation"), "answers take no discussion");
 			assert.deepEqual(store.list("p").map((item) => item.id).sort(), ["A1", "A2", "Q1"], "all kinds in one list");
+		});
+
+		test("follow-ups on asked, unread and viewed answers preserve their text, reply and read state", (t) => {
+			const store = fresh(t);
+			const asked = store.pose("p", { question: "Why is the export shorter?", context: "Ran the export.", sessionId: "s", toolCallId: "question:export" });
+			const addFollowUp = (item: InboxItem, comment: string): InboxItem => {
+				const update = { kind: "comment", comment } as const;
+				const saved = store.discuss("p", item.id, item.revision, update);
+				assert.deepEqual(saved, { ...item, revision: item.revision + 1, updatedAt: saved.updatedAt,
+					activity: [...item.activity, { ...update, revision: item.revision + 1, at: saved.updatedAt }] });
+				assert.throws(() => store.discuss("p", item.id, item.revision, update), errorCode("conflict"));
+				assert.throws(() => store.discuss("p", item.id, saved.revision, { kind: "block", comment }), errorCode("validation"));
+				assert.deepEqual(store.get("p", item.id), saved);
+				return saved;
+			};
+			const initial = addFollowUp(asked, "This was the compact export.");
+			const late = store.respond("p", { id: asked.id, answer: "Blank lines are skipped.", entryId: "entry-7", sessionId: "s", toolCallId: "reply" });
+			assert.equal(late.revision, initial.revision + 1);
+			assert.deepEqual(late.activity, initial.activity);
+			assert.deepEqual(store.get("p", asked.id), late);
+			const unread = addFollowUp(late, "Only leading blank lines?");
+			const viewed = store.resolve("p", asked.id, unread.revision, { status: "viewed" });
+			assert.deepEqual(viewed.activity, unread.activity);
+			const followed = addFollowUp(viewed, "What about quoted empty fields?\nThose contain quotes.");
+			assert.deepEqual(store.list("p"), [followed]);
 		});
 
 		test("answer input is validated", (t) => {
@@ -505,9 +530,13 @@ for (const adapter of [
 				const closed = store.resolve("a", item.id, blocked.revision, item.kind === "question" ? answered("Yes") : done("Reported"));
 				assert.equal(closed.status, item.kind === "question" ? "answered" : "done");
 				assert.deepEqual(closed.activity, blocked.activity);
-				assert.throws(() => store.discuss("a", item.id, closed.revision, { kind: "comment", comment: "Too late" }), errorCode("validation"));
-				assert.throws(() => store.discuss("a", item.id, closed.revision, { kind: "block", comment: "Too late" }), errorCode("validation"));
-				const reopened = store.resolve("a", item.id, closed.revision, pending);
+				const followUp = { kind: "comment", comment: "Can we revisit this next week?" } as const;
+				const followed = store.discuss("a", item.id, closed.revision, followUp);
+				assert.deepEqual(followed, { ...closed, revision: closed.revision + 1, updatedAt: followed.updatedAt,
+					activity: [...closed.activity, { ...followUp, revision: followed.revision, at: followed.updatedAt }] });
+				assert.equal(blockerOf(followed), null, "a follow-up does not restore an earlier blocker");
+				assert.throws(() => store.discuss("a", item.id, followed.revision, { kind: "block", comment: "Too late" }), errorCode("validation"));
+				const reopened = store.resolve("a", item.id, followed.revision, pending);
 				assert.equal(reopened.status, "pending", "a cleared blocker does not reappear after reopening");
 				const commented = store.discuss("a", item.id, reopened.revision, { kind: "comment", comment: "Open again." });
 				assert.equal(commented.status, "pending", "old blockers stay cleared even after a new comment");
@@ -535,6 +564,9 @@ for (const adapter of [
 			assert.deepEqual([closed.status, closed.closedOnMarker, closed.revision, closed.activity], ["done", true, 3, commented.activity]);
 			assert.deepEqual(store.get("a", action.id), closed);
 			assert.throws(() => store.resolve("a", action.id, commented.revision, done(null)), errorCode("conflict"));
+			const followed = store.discuss("a", action.id, closed.revision, { kind: "comment", comment: "Where are the results?" });
+			assert.equal(asAction(followed).closedOnMarker, true, "a follow-up does not turn a marker into a user's report");
+			assert.equal(followed.status, "done");
 
 			const other = store.request("a", request({ toolCallId: "other", marker: "/x/review.done" }));
 			const blocked = store.discuss("a", other.id, other.revision, { kind: "block", comment: "Needs independent review." });
@@ -731,10 +763,11 @@ describe("SQLite durability and exact semantics", () => {
 		store.pose("p", { question: "Why?", context: "Before.", sessionId: "s", toolCallId: "question:1" });
 		const answered = store.respond("p", { id: "A1", answer: "Because.", entryId: "e1", sessionId: "s", toolCallId: "c1" });
 		const viewed = store.resolve("p", "A1", answered.revision, { status: "viewed" });
+		const followed = store.discuss("p", viewed.id, viewed.revision, { kind: "comment", comment: "Does this explanation cover the default?" });
 		store.close();
 		store = new SqliteInboxStore(path);
 		t.after(() => store.close());
-		assert.deepEqual(store.get("p", "A1"), viewed);
+		assert.deepEqual(store.get("p", "A1"), followed);
 		assert.equal(store.pose("p", { question: "Next?", context: "", sessionId: "s", toolCallId: "question:2" }).id, "A2", "the sequence continues");
 		const database = new DatabaseSync(path);
 		t.after(() => database.close());

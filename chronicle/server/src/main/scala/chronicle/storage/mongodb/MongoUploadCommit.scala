@@ -97,7 +97,7 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, start: MongoUpl
   }
   private def plan(unit: ReadUnit, selected: CutRevision, found: Option[StoredSource]): Naming =
     Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints,
-      owner, key, envelope, start.digest, target(unit, owner), found, selected)
+      owner, key, envelope, start.digest, target(unit, owner), found, selected, joined = storage.namingSearchUnits.nonEmpty)
 
   def run(): IngestReceipt = {
     val refusal = mismatch()
@@ -154,10 +154,13 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, start: MongoUpl
       val receipt = writing(MongoUploads.CommitUnit) { (unit, a, found) =>
         val named = plan(unit, selected, found)
         bounds.admit(named.documents + 2L, named.indexEntries + attempts.entries + Ingests.collection.entries)
-        named.write(unit)
-        Ingests.delete(unit, owner, key)
-        put(unit, a.end(unit.now, UploadPhase.Committed, None).copy(receipt = Some(named.receipt), cleaned = false, writer = None, partWriter = None))
-        named.receipt
+        MongoHeadDualWrite.naming(storage, unit, selected.revision, owner)(
+          (named.documents + 2L, named.indexEntries + EndedWrite + Ingests.collection.entries)) {
+          named.write(unit)
+          Ingests.delete(unit, owner, key)
+          put(unit, a.end(unit.now, UploadPhase.Committed, None).copy(receipt = Some(named.receipt), cleaned = false, writer = None, partWriter = None))
+          named.receipt
+        }
       }.fold(identity, identity)
       // Once, and no more: what a failure of the clearing leaves is the sweep's, and the receipt is the caller's.
       try new UploadSweep(storage).settle(id) catch { case failed: Throwable if StorageFailure.classOf(failed).nonEmpty => () }
@@ -176,9 +179,13 @@ private[mongodb] object UploadCommit {
 
   /** Uploads can take one large record, including a message whose fields other than text do not fit in a head.
     * Such a head keeps the size of its JSON rest, whose bytes follow the text/fold pieces in the same key range. */
-  def message(epoch: ContentEpoch, position: Int, message: Message, limits: ContentLimits): Iterator[Written] = {
+  def message(epoch: ContentEpoch, position: Int, message: Message, limits: ContentLimits): Iterator[Written] =
+    storedMessage(epoch, position, message.copy(text = SnapshotProjection.text(message.text)), limits)
+
+  /** The native message form for a value already in the stored display projection. */
+  def storedMessage(epoch: ContentEpoch, position: Int, message: Message, limits: ContentLimits): Iterator[Written] = {
     def written(collection: Collection, row: org.bson.BsonDocument): Written = Written(collection, row, ContentRows.size(row))
-    val (head, pieces) = Cut.message(position, message.copy(text = SnapshotProjection.text(message.text)), limits)
+    val (head, pieces) = Cut.message(position, message, limits)
     val row = written(Heads.collection, Heads.document(epoch, head))
     val text = pieces.iterator.map(piece => written(Pieces.collection, Pieces.document(epoch, piece)))
     if (row.bytes <= MongoStore.DocumentBytes) Iterator.single(row) ++ text else {

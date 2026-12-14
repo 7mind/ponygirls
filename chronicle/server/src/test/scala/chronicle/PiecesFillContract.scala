@@ -11,7 +11,8 @@ import scala.concurrent.duration.*
 
 private[chronicle] object PiecesFillFixture {
   // Recreate a publication from before either index preparation or its switch receipt existed.
-  def noPreparation(real: PiecesPreparation.Lane): PiecesPreparation.Lane = new PiecesPreparation.Lane {
+  def noPreparation(real: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = new PiecesPreparation.CandidateLane {
+    def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = PublicationPieces.stale()
     def unit[A](work: PiecesPreparation.Scope => A): A = PublicationPieces.stale()
     def requireStaging(): Unit = real.requireStaging()
   }
@@ -260,6 +261,83 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       assertEquals(history(f,filled).last.receipt,None)
       assertEquals(history(f,keyAfter).last.receipt,Some(Receipt.Installed(normal.pin)))
       assertEquals(unchanged(f,keyAfter)(f.fill(filled.session,Limit)),AlreadyInstalled)
+    }
+  }
+
+  for(failing <- List(false,true)) test(if(failing) "walk reports a pending stale publication on failure" else
+    "walk advances across pages, revisits a stale publication once, and paces only installs") {
+    fixture { f =>
+      import SearchFillWalk.{HeadOutcome,PieceDecision}
+      import scala.collection.mutable.ListBuffer
+      val publications=List.fill(3)(legacy(f,config,1,OrdinaryVector)).map((k,c) => k.session -> (k,c)).toMap
+      val verify=f.verifyLane(f.archive,config)
+      val ordered=verify.read(_.sources(None).map(_.id))
+      val stale=ordered.head
+      val (former,original)=publications(stale)
+      f.archive.ingest(Owner,request(2,Some(original.snapshot.source),1))
+      val successor=claim(f,config)
+      val hooks=new PiecesFillFixture.Hooks
+      var switched=false
+      hooks.committed=() => if(!switched && history(f,former).lastOption.exists(_.state==State.Sealed)) {
+        assert(f.withoutPreparation(f.archive.publishProblems(successor,rows(successor,2,OrdinaryVector))))
+        switched=true
+      }
+      val visits=ListBuffer.empty[UUID]
+      val lines=ListBuffer.empty[String]
+      var paced=0
+      val fault=StorageFailure(StorageFailureClass.Fault,None,DomainError("test","walk piece failure"))
+      if(failing) hooks.beforeIndex=Some(_ => if(visits.last==ordered(1)) throw fault)
+      val lane=new SearchFillWalk.Lane {
+        def preflight(): Unit = verify.preflight()
+        def heads(after: Option[UUID],limit: Int): List[(SearchFill.Source,Boolean)] = verify.read { at =>
+          at.sources(after).take(limit.min(1)).map(row => row -> at.headDiffers(row))
+        }
+        def repairHead(row: SearchFill.Source): HeadOutcome = throw DomainError("test","unexpected head repair")
+        def headBusy(error: Throwable): Boolean = false
+        def unsafeLineages(): Long = 0L // The fixture uses only dense, newly published roots.
+        private def decision(at: SearchVerify.Reading,row: SearchFill.Source): PieceDecision =
+          SearchFill.pieceDecision(row,at.index(SearchVerify.Namespace.Pieces))
+        def pieces(after: Option[UUID],limit: Int): List[(UUID,PieceDecision)] = verify.read { at =>
+          at.sources(after).take(limit.min(1)).map(row => row.id -> decision(at,row))
+        }
+        def piece(id: UUID): PieceDecision = verify.read(at => at.source(id).fold(PieceDecision.Absent)(decision(at,_)))
+        def installPieces(id: UUID): Outcome = f.fill(id,Limit)
+      }
+      def run(): Boolean = SearchFillWalk.run(lane,0,Duration.Zero,1.millis,line => { lines+=line; () },_ => IO.unit,
+        id => IO { visits+=id; () },_ => IO { paced+=1 }).unsafeRunSync()
+      def counters(): Map[String,Long] = lines.last.split(" ").iterator.drop(1).map { field =>
+        val Array(key,value)=field.split("=",2): @unchecked
+        key -> value.toLong
+      }.toMap
+      if(failing) {
+        val observed=intercept[StorageFailure](f.withFill(hooks)(run()))
+        assert(observed eq fault)
+        assert(switched)
+        assertEquals(visits.toList,ordered.take(2))
+        assertEquals(counters()("pieces-stale"),1L)
+        assertEquals(counters()("pieces-examined"),1L)
+        assertEquals(paced,0)
+        ordered.foreach(id => assertEquals(head(f,id),None))
+      } else {
+        val complete=f.withFill(hooks)(run())
+        assert(complete)
+        assert(switched)
+        assertEquals(visits.toList,ordered :+ stale)
+        assertEquals(counters()("pieces-installed"),3L)
+        assertEquals(counters()("pieces-stale"),0L)
+        assertEquals(paced,3)
+        val installed=ordered.map { id =>
+          val pin=head(f,id).get.pin
+          assertEquals(history(f,key(f,id)).last.receipt,Some(Receipt.Installed(pin)))
+          pin
+        }
+        val replay=run()
+        assert(replay)
+        assertEquals(counters()("pieces-current"),3L)
+        assertEquals(visits.toList,ordered :+ stale)
+        assertEquals(paced,3)
+        assertEquals(ordered.map(id => head(f,id).get.pin),installed)
+      }
     }
   }
 

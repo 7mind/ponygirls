@@ -68,10 +68,31 @@ private[mongodb] object ContentRows {
   def size(document: BsonDocument): Long = elements(document.entrySet.asScala.iterator.map(entry => entry.getKey -> entry.getValue))
 }
 
-/** A source's published generation as the source's document names it: the generation, its revision, and its lineage
-  * and version. The switch of a publication writes it and nothing of content does: a read of a session takes its
-  * default view from it, and a job finds its source's published lineage, each without a second read. */
-private[mongodb] final case class PublishedGeneration(generation: UUID, revision: Int, lineage: UUID, version: Int)
+/** The generation and its own revision that a source points to. A lineage pointer additionally locates the
+  * generation in its lineage; an older flat publication has no such coordinates. */
+private[mongodb] enum PublishedGeneration {
+  case Lineage(id: UUID, contentRevision: Int, lineageId: UUID, lineageVersion: Int)
+  case Flat(id: UUID, contentRevision: Int)
+
+  def generation: UUID = this match {
+    case Lineage(id, _, _, _) => id
+    case Flat(id, _) => id
+  }
+  def revision: Int = this match {
+    case Lineage(_, revision, _, _) => revision
+    case Flat(_, revision) => revision
+  }
+  /** Compatibility accessors for callers that require a position within a lineage. */
+  private def lineaged: Lineage = this match {
+    case point: Lineage => point
+    case _: Flat => throw DomainError("internal", "flat publication has no lineage coordinates")
+  }
+  def lineage: UUID = lineaged.lineageId
+  def version: Int = lineaged.lineageVersion
+}
+private[mongodb] object PublishedGeneration {
+  def apply(generation: UUID, revision: Int, lineage: UUID, version: Int): PublishedGeneration = Lineage(generation, revision, lineage, version)
+}
 
 /** A source as the store keeps it: its owner, the digest of its source key, its head revision, whether it was removed,
   * the producer's session id and the subagent id of its identity, and its published generation (none before a
@@ -90,7 +111,7 @@ private[mongodb] final case class StoredSource(id: UUID, owner: String, key: Str
   * | `head` | int | the head revision |
   * | `tombstone` | flag | whether the source was removed |
   * | `producer`, `subagent` | text; text or null | the identity's producer session id and subagent id |
-  * | `published` | document or null | `generation`, `lineage` text, `revision`, `version` int ([[PublishedGeneration]]) |
+  * | `published` | document or null | `generation` text and `revision` int, with either `lineage` text and `version` int, or `flat: true` ([[PublishedGeneration]]) |
   *
   * The index `keyed` (owner, key; unique) answers the source of a request, and its prefix an owner's sources; the
   * index `produced` (owner, producer) the sources that carry a producer's session id. A unit never meets the unique
@@ -100,8 +121,13 @@ private[mongodb] object Sources {
   val Produced: Index = Index("produced", Doc("owner" -> Doc.int(1), "producer" -> Doc.int(1)), unique = false)
   val collection: Collection = Collection("ch_sources", Vector(Keyed, Produced))
   private val Published = "published"
-  private def published(value: PublishedGeneration): BsonValue = Doc("generation" -> Doc.text(value.generation.toString), "lineage" -> Doc.text(value.lineage.toString),
-    "revision" -> Doc.int(value.revision), "version" -> Doc.int(value.version))
+  private val Flat = "flat"
+  private def published(value: PublishedGeneration): BsonValue = value match {
+    case PublishedGeneration.Lineage(id, revision, lineage, version) =>
+      Doc("generation" -> Doc.text(id.toString), "lineage" -> Doc.text(lineage.toString), "revision" -> Doc.int(revision), "version" -> Doc.int(version))
+    case PublishedGeneration.Flat(id, revision) =>
+      Doc("generation" -> Doc.text(id.toString), "revision" -> Doc.int(revision), Flat -> Doc.flag(true))
+  }
   def document(source: StoredSource): BsonDocument = Doc("_id" -> Doc.text(source.id.toString), "owner" -> Doc.text(source.owner), "key" -> Doc.text(source.key),
     "head" -> Doc.int(source.head), "tombstone" -> Doc.flag(source.tombstone), "producer" -> Doc.text(source.producer), "subagent" -> Doc.optional(source.subagent)(Doc.text),
     Published -> Doc.optional(source.published)(published))
@@ -112,7 +138,16 @@ private[mongodb] object Sources {
     val named = document.get(Published) match {
       case null => ContentRows.broken(collection, Published)
       case value if value.isNull => None
-      case _ => val of = stored.nested(Published); Some(PublishedGeneration(id(of, "generation"), of.int("revision"), id(of, "lineage"), of.int("version")))
+      case value if value.isDocument =>
+        val row = value.asDocument()
+        val of = stored.nested(Published)
+        val generation = id(of, "generation")
+        val revision = of.int("revision")
+        if (row.containsKey(Flat)) {
+          if (!of.flag(Flat) || row.containsKey("lineage") || row.containsKey("version")) ContentRows.broken(collection, Published)
+          Some(PublishedGeneration.Flat(generation, revision))
+        } else Some(PublishedGeneration(generation, revision, id(of, "lineage"), of.int("version")))
+      case _ => ContentRows.broken(collection, Published)
     }
     StoredSource(id(stored, "_id"), stored.text("owner"), stored.text("key"), stored.int("head"), stored.flag("tombstone"), stored.text("producer"), stored.textOption("subagent"), named)
   }
@@ -180,9 +215,10 @@ private[mongodb] final case class StoredFile(path: String, sha256: String, bytes
   * @param last the latest time of its messages as `Instant.toString` writes it, None where no message has a time
   * @param described what the members `metadata`, `source`, `completion` and `redacted` of its description cost a
   *                  read ([[Revisions.described]])
-  * @param envelope the request as it is stored, without messages and files, as JSON text (`EpochWriter.envelope`) */
+  * @param envelope the request as it is stored, without messages and files, as JSON text (`EpochWriter.envelope`)
+  * @param epochIdentity the portable identity of an origin from another store, on its base revision only */
 private[mongodb] final case class StoredRevision(source: UUID, revision: Int, binding: UUID, base: Int, messages: Int, files: List[StoredFile], chain: Vector[Byte],
-  extendable: Boolean, last: Option[String], described: Long, envelope: String) {
+  extendable: Boolean, last: Option[String], described: Long, envelope: String, epochIdentity: Option[UUID] = None) {
   def extent: RevisionExtent = RevisionExtent(source, revision, base, messages)
   /** The envelope as a request without messages and files. */
   def request: IngestRequest = Revisions.request(envelope)
@@ -198,6 +234,7 @@ private[mongodb] final case class DescribedRevision(source: UUID, revision: Int,
   * |---|---|---|
   * | `binding` | text | the binding's id |
   * | `base`, `messages` | int | the revision that began its epoch; its count of messages |
+  * | `epochIdentity` | optional text | the original identity of an imported epoch, on the extending base only |
   * | `files` | array of {`path` text, `sha256` text, `bytes` long} | its raw files |
   * | `chain` | bytes (32) | its message chain |
   * | `extendable` | flag | whether a later revision may extend it |
@@ -211,6 +248,7 @@ private[mongodb] object Revisions {
   val collection: Collection = Collection("ch_revisions", Vector.empty)
   private val Envelope = "envelope"
   private val Last = "last"
+  private val EpochIdentity = "epochIdentity"
   def key(source: UUID, revision: Int): String = Keys.of(Keys.id(source), Keys.number(revision))
   /** The source and the revision that the key of a document names. */
   def named(id: String): (UUID, Int) = {
@@ -224,11 +262,25 @@ private[mongodb] object Revisions {
     json <- io.circe.parser.parse(envelope).toOption
     request <- IngestRequest.codecJson.decode(chronicle.Wire.ctx, json.deepMerge(Json.obj("messages" -> Json.arr(), "files" -> Json.arr()))).toOption
   } yield request).getOrElse(ContentRows.broken(collection, Envelope))
-  def document(revision: StoredRevision): BsonDocument = Doc("_id" -> Doc.text(key(revision.source, revision.revision)), "binding" -> Doc.text(revision.binding.toString),
-    "base" -> Doc.int(revision.base), "messages" -> Doc.int(revision.messages),
-    "files" -> Doc.array(revision.files.map(file => Doc("path" -> Doc.text(file.path), "sha256" -> Doc.text(file.sha256), "bytes" -> Doc.long(file.bytes)))),
-    "chain" -> Doc.bytes(revision.chain.toArray), "extendable" -> Doc.flag(revision.extendable), Last -> Doc.optional(revision.last)(Doc.text),
-    "described" -> Doc.long(revision.described), Envelope -> Doc.text(revision.envelope))
+  private def checkEpochIdentity(number: Int, base: Int, extendable: Boolean): Unit =
+    if (number <= 0 || base != number || !extendable) ContentRows.broken(collection, EpochIdentity)
+  private def epochIdentity(document: BsonDocument, stored: Stored, number: Int, base: Int, extendable: Boolean): Option[UUID] =
+    Option.when(document.containsKey(EpochIdentity)) {
+      checkEpochIdentity(number, base, extendable)
+      ContentRows.uuid(collection, EpochIdentity, stored.text(EpochIdentity))
+    }
+  def document(revision: StoredRevision): BsonDocument = {
+    val row = Doc("_id" -> Doc.text(key(revision.source, revision.revision)), "binding" -> Doc.text(revision.binding.toString),
+      "base" -> Doc.int(revision.base), "messages" -> Doc.int(revision.messages),
+      "files" -> Doc.array(revision.files.map(file => Doc("path" -> Doc.text(file.path), "sha256" -> Doc.text(file.sha256), "bytes" -> Doc.long(file.bytes)))),
+      "chain" -> Doc.bytes(revision.chain.toArray), "extendable" -> Doc.flag(revision.extendable), Last -> Doc.optional(revision.last)(Doc.text),
+      "described" -> Doc.long(revision.described), Envelope -> Doc.text(revision.envelope))
+    revision.epochIdentity.foreach { id =>
+      checkEpochIdentity(revision.revision, revision.base, revision.extendable)
+      row.put(EpochIdentity, Doc.text(id.toString))
+    }
+    row
+  }
   /** The latest time of a revision's messages as its document holds it: the text that `Instant.toString` writes of
     * an instant, which is kept as it is, with every digit; None where no message has a time. Any other text is no
     * document of this storage. */
@@ -244,8 +296,10 @@ private[mongodb] object Revisions {
   def revision(document: BsonDocument): StoredRevision = {
     val stored = Stored(collection.name, document)
     val (source, number) = named(stored.id)
-    StoredRevision(source, number, ContentRows.uuid(collection, "binding", stored.text("binding")), stored.int("base"), stored.int("messages"), files(stored), stored.bytes("chain").toVector,
-      stored.flag("extendable"), last(stored), stored.long("described"), stored.text(Envelope))
+    val base = stored.int("base")
+    val extendable = stored.flag("extendable")
+    StoredRevision(source, number, ContentRows.uuid(collection, "binding", stored.text("binding")), base, stored.int("messages"), files(stored), stored.bytes("chain").toVector,
+      extendable, last(stored), stored.long("described"), stored.text(Envelope), epochIdentity(document, stored, number, base, extendable))
   }
   /** The fields of an extent, and the extent that a document of at least those fields holds. */
   val extentFields: Bson = ContentRows.only("base", "messages")
@@ -256,10 +310,13 @@ private[mongodb] object Revisions {
   }
   /** Every field of a revision's document but its envelope, its binding and what its description costs, and what a
     * document of at least those fields holds: what an ingest reads of a head that its request may extend. */
-  val layoutFields: Bson = ContentRows.only("base", "messages", "files", "chain", "extendable", Last)
+  val layoutFields: Bson = ContentRows.only("base", "messages", "files", "chain", "extendable", Last, EpochIdentity)
   def layout(document: BsonDocument): HeadLayout = {
     val stored = Stored(collection.name, document)
-    HeadLayout(extent(document), files(stored), stored.bytes("chain").toVector, stored.flag("extendable"), last(stored))
+    val extent = this.extent(document)
+    val extendable = stored.flag("extendable")
+    epochIdentity(document, stored, extent.revision, extent.base, extendable)
+    HeadLayout(extent, files(stored), stored.bytes("chain").toVector, extendable, last(stored))
   }
   /** The fields of a description, and the description that a document of at least those fields holds: the members
     * `metadata`, `source`, `completion` and `redacted` of its request are the revision's, as the wire wrote them. */
@@ -296,10 +353,22 @@ private[mongodb] object Receipts {
   def key(source: UUID, request: UUID): String = Keys.of(Keys.id(source), Keys.id(request))
   def document(stored: StoredReceipt): BsonDocument = Doc("_id" -> Doc.text(key(stored.receipt.sessionId, stored.receipt.requestId)), "digest" -> Doc.text(stored.digest),
     "revision" -> Doc.int(stored.receipt.revision), "job" -> Doc.text(stored.receipt.jobId.toString))
+  def address(id: String): (UUID, UUID) = {
+    val parts = ContentRows.parts(collection, id, 2)
+    ContentRows.uuid(collection, "_id", parts(0)) -> ContentRows.uuid(collection, "_id", parts(1))
+  }
+  def receipt(document: BsonDocument): StoredReceipt = {
+    val stored = Stored(collection.name, document)
+    val (source, request) = address(stored.id)
+    val revision = stored.int("revision")
+    if (revision <= 0) ContentRows.broken(collection, "revision")
+    StoredReceipt(stored.text("digest"), IngestReceipt(request, source, revision, ContentRows.uuid(collection, "job", stored.text("job"))))
+  }
   /** The receipt that `source` holds under the request id `request`, in the unit's state. */
   def get(unit: ReadUnit, source: UUID, request: UUID): Option[StoredReceipt] = collection.in(unit).get(key(source, request)).map { document =>
-    val stored = Stored(collection.name, document)
-    StoredReceipt(stored.text("digest"), IngestReceipt(request, source, stored.int("revision"), ContentRows.uuid(collection, "job", stored.text("job"))))
+    val found = receipt(document)
+    if (found.receipt.sessionId != source || found.receipt.requestId != request) ContentRows.broken(collection, "_id")
+    found
   }
   /** A receipt, with the unit that stores its revision. The unit has read that the request id is not bound. */
   def insert(unit: WriteUnit, stored: StoredReceipt): Unit = collection.in(unit).insert(document(stored))

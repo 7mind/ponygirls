@@ -22,7 +22,7 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
   private val retryable="model-timeout"
   private val terminal=UnmatchedDecision.code
   private val settings=List(ClaimOrderSetting.SourceId,ClaimOrderSetting.Waiting)
-  private val lane=ClaimLane.of(0,1)
+  private val lane=ClaimLane.of(0,1,1)
 
   private enum Stop {
     case Draft, OpenStage, Appended, Sealed

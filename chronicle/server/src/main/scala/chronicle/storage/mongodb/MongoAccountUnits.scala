@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccountReading, AccountUnit, AccountUnits, ChronicleAccounts, OwnerTarget, StorageFailure, StorageFailureClass}
+import chronicle.{AccountAdmission, AccountReading, AccountUnit, AccountUnits, ChronicleAccounts, OwnerTarget, StorageFailure, StorageFailureClass}
 import com.mongodb.MongoWriteException
 import java.time.Clock
 import ponygirls.auth.{AccountCredential, AccountEffects, AccountFailure, AccountGrant, AccountIssued, AccountReads, AccountSessions, AccountStore,
@@ -12,15 +12,22 @@ import scala.util.control.NonFatal
 
 private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clock, profile: () => String) extends AccountUnits {
   def read[A](work: AccountReading => A): A = storage.reading(joinReading(_)(work))
-  def write[A](work: AccountUnit => A): A = storage.writing(joinWriting(_)(work))
+  def write[A](work: AccountUnit => A): A = writeChanges((_, account, _) => work(account))
+
+  def writeChanges[A](work: (WriteUnit, AccountUnit, AccountWrites) => A): A = {
+    def run(view: WriteUnit, effects: MongoSearchAdmission.Effects): A =
+      joinChanges(view, effects)((account, changes) => work(view, account, changes))
+    storage.searchAdmission match {
+      case Some(admission) => admission.writing(run)
+      case None => storage.writing(view => run(view, MongoSearchAdmission.Effects.Absent))
+    }
+  }
 
   def joinReading[A](view: ReadUnit)(work: AccountReading => A): A =
     MongoAccounts.reading(view, clock, ChronicleAccounts.rules)(rows => work(new Projection(view) { val accounts = rows }))
 
-  def joinWriting[A](view: WriteUnit)(work: AccountUnit => A): A = joinChanges(view)((joined, _) => work(joined))
-
-  def joinChanges[A](view: WriteUnit)(work: (AccountUnit, AccountWrites) => A): A = {
-    val changes = new AccountWrites(view, storage.limits.unit)
+  def joinChanges[A](view: WriteUnit, admission: MongoSearchAdmission.Effects)(work: (AccountUnit, AccountWrites) => A): A = {
+    val changes = new AccountWrites(view, storage.limits.unit, admission)
     MongoAccounts.writing(view, clock, identity, ChronicleAccounts.rules, changes.effects(() => ())) { rows =>
       val joined = new Joined(view, rows, changes)
       val answer = work(joined, changes)
@@ -119,6 +126,7 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
           throw AccountFailure("username-unavailable")
       }
       Targets.insert(view, id, OwnerTarget(profile(), 0L))
+      changes.enlist(AccountAdmission.Fact.Enabled(id, true))
     }
     def updated(id: String, credential: String, enabled: Boolean): Boolean = projected(id).exists { before =>
       val after = before.copy(credential = credential, enabled = enabled)
@@ -126,6 +134,7 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
         changes.admit(2, Users.collection.entries + Epochs.collection.entries)
         Users.put(view, Some(before), after)
         Epochs.secure(view, 1)
+        if (before.enabled != after.enabled) changes.enlist(AccountAdmission.Fact.Enabled(id, enabled))
       }
       true
     }
@@ -149,7 +158,11 @@ private[mongodb] object MongoAccountUnits {
 
 /** Counts Chronicle's writes beside the account library's in the same unit. An effect required by an already
   * performed write must be allowed to abort the unit even if the caller catches its failure. */
-private[mongodb] final class AccountWrites(view: WriteUnit, bounds: UnitBounds) {
+private[mongodb] final class AccountWrites(view: WriteUnit, bounds: UnitBounds, admission: MongoSearchAdmission.Effects) {
+  def this(view: WriteUnit, bounds: UnitBounds) = this(view, bounds, MongoSearchAdmission.Effects.Absent)
+  def tracksAdmission: Boolean = admission.attached
+  def enlist(fact: AccountAdmission.Fact): Unit = required(admission.enlist(fact))
+  def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = admission.attempt(view)(step)(refusal)
   private var documents = 0L
   private var entries = 0L
   private var refused = Option.empty[Throwable]

@@ -612,13 +612,272 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
       }
     }
 
+  test("an omission prunes detached replacements beyond its predecessor without changing index state") {
+    backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      val first=claim(f,config)
+      val a=hold(f,first,distinctRows(first,1),Stop.Seal)
+      val token=a.stage.get
+      def replacement() = f.joined((j,_) => j.replacement(a.key,false,token.version,token.incarnation))
+      f.archive.discardCheckpoints(first,IndexingStage.Embedding,0)
+      store.sweepOnly
+      stale(f,a)
+      assert(f.archive.publishProblems(first,distinctRows(first,2)))
+      f.archive.ingest(Owner,request(2,Some(original.source),1))
+      val second=claim(f,config)
+      assert(f.archive.publishProblems(second,distinctRows(second,3)))
+      val b=publication(f,id)
+      store.sweepOnly
+      store.sweepOnly
+      assert(!history(f,a.key).exists(_.receipt.nonEmpty))
+      assertEquals(replacement().flatMap(_.stage),Some(token))
+      assertEquals(history(f,b).last.binding.indexed.get.incarnation,token.incarnation)
+
+      val neighbor=f.archive.ingest(Owner,request(2,None,0)).sessionId
+      val nearby=claim(f,config)
+      assert(f.archive.publishProblems(nearby,rows(nearby,1,leaseVector)))
+      val neighborHits=hits(f,neighbor)
+      assert(neighborHits.nonEmpty)
+      f.archive.ingest(Owner,request(2,Some(original.source),2))
+      val third=claim(f,config)
+      assert(f.limitCount(0)(f.archive.publishProblems(third,rows(third,1,leaseVector))))
+      val c=publication(f,id)
+      val omission=history(f,c).last
+      assert(omission.receipt.exists {
+        case Receipt.NotIndexed(Some(detached),_) => detached.incarnation==token.incarnation
+        case _ => false
+      })
+      val before=f.readIndex((i,_) => (PiecesSwitch.point(i,id.toString),PiecesSwitch.point(i,neighbor.toString)))
+      val backlog=store.backlog(PiecesCollection.Namespace.Pieces)
+      val writes=Vector.newBuilder[String]
+      store.observeSweep(op => { writes+=op; () }) {
+        store.sweepOnly
+        assertEquals(replacement(),None)
+        store.sweepOnly
+      }
+      assertEquals(history(f,a.key),Vector.empty)
+      assertEquals(writes.result(),Vector.empty)
+      assertEquals(publication(f,id),c)
+      assertEquals(history(f,c).last,omission)
+      assertEquals(f.readIndex((i,_) => (PiecesSwitch.point(i,id.toString),PiecesSwitch.point(i,neighbor.toString))),before)
+      assertEquals(store.backlog(PiecesCollection.Namespace.Pieces),backlog)
+      assertEquals(hits(f,neighbor),neighborHits)
+
+      f.archive.ingest(Owner,request(2,Some(original.source),3))
+      val fourth=claim(f,config)
+      assert(f.archive.publishProblems(fourth,rows(fourth,1,leaseVector)))
+      val next=publication(f,id)
+      installed(f,next)
+      assert(history(f,next).last.binding.indexed.get.incarnation.epoch>token.incarnation.epoch)
+    }
+  }
+
+  test("a detached historical replacement without a pending source notice stays named") {
+    backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      val c=claim(f,config)
+      val a=hold(f,c,distinctRows(c,1),Stop.Seal)
+      f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+      store.sweepOnly
+      assert(f.archive.publishProblems(c,distinctRows(c,2)))
+      f.archive.ingest(Owner,request(2,Some(original.source),1))
+      val next=claim(f,config)
+      assert(f.archive.publishProblems(next,rows(next,1,leaseVector)))
+      store.sweepOnly
+      store.sweepOnly
+      assert(!history(f,a.key).exists(_.receipt.nonEmpty))
+
+      // The old worklist is already drained. Model the post-upgrade state with no wake by moving only the fence.
+      val token=a.stage.get
+      f.joined((_,index) => index.purgeManifest(id.toString,token.incarnation))
+      store.restartSweep()
+      pass(store)
+      assertEquals(history(f,a.key),Vector(a.retired(true)))
+      assertEquals(f.joined((j,_) => j.replacement(a.key,false,token.version,token.incarnation)),Some(a.retired(true)))
+    }
+  }
+
+  test("a tombstone prunes an already-retired replacement only after its detach commits") {
+    backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val id=f.archive.ingest(Owner,request(2,None,0)).sessionId
+      val c=claim(f,config)
+      val a=hold(f,c,rows(c,1,leaseVector),Stop.Seal)
+      val token=a.stage.get
+      def anchor() = f.joined((j,_) => j.replacement(a.key,false,token.version,token.incarnation))
+      f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+      store.sweepOnly
+      assertEquals(anchor(),Some(a.retired(true)))
+      assert(intercept[RuntimeException] {
+        f.verifyOwners.mutate(Owner) { unit => assert(unit.purge(id)); throw stopped }
+      } eq stopped)
+      store.sweepOnly
+      assertEquals(anchor(),Some(a.retired(true)))
+      store.purge(id)
+      val before=f.readIndex((i,_) => PiecesSwitch.point(i,id.toString))
+      assert(!before.life.live && before.life.epoch>token.incarnation.epoch)
+      store.sweepOnly
+      assertEquals(anchor(),None)
+      assertEquals(history(f,a.key),Vector.empty)
+      assertEquals(f.readIndex((i,_) => PiecesSwitch.point(i,id.toString)),before)
+    }
+  }
+
+  test("a budget-one sweep preserves the ordinal of a detached latest replacement across restart") {
+    backend.use(config,1) { store =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      val first=claim(f,config)
+      assert(f.archive.publishProblems(first,rows(first,1,leaseVector)))
+      val predecessor=publication(f,id)
+      f.archive.ingest(Owner,request(2,Some(original.source),1))
+      val second=claim(f,config)
+      assert(f.archive.publishProblems(second,rows(second,1,leaseVector)))
+      val current=publication(f,id)
+      val receipt=history(f,current)
+      f.archive.ingest(Owner,request(2,Some(original.source),2))
+      val returning=claim(f,config)
+      val supplied=rows(returning,1,leaseVector)
+      val a=hold(f,returning,supplied,Stop.Seal)
+      val token=a.stage.get
+      def anchor() = f.joined((j,_) => j.replacement(a.key,false,token.version,token.incarnation))
+      f.archive.discardCheckpoints(returning,IndexingStage.Embedding,0)
+      store.sweepOnly
+      assertEquals(history(f,predecessor),Vector.empty)
+      assertEquals(anchor(),Some(a.retired(true)))
+
+      // Move only the pieces incarnation: the current legacy receipt and the returning staged UUID stay put.
+      f.joined((_,index) => index.purgeManifest(id.toString,token.incarnation))
+      val trace=new PiecesCarryFixture.Trace(PiecesCarry.WorkingSlots)
+      trace.readCommitted=() => {
+        trace.readCommitted=() => ()
+        store.sweepOnly
+        store.restartSweep()
+        (1 to 5).foreach(_ => store.sweepOnly)
+      }
+      val refusal=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(returning,supplied)))
+      assertEquals(refusal.failureClass,StorageFailureClass.ConflictWithWriter)
+      assertEquals(history(f,current),receipt)
+      assertEquals(anchor(),None)
+      assertEquals(history(f,a.key),Vector(a.retired(false)))
+      assert(f.archive.publishProblems(returning,supplied))
+      val next=history(f,a.key).last
+      assert(next.number>a.number && next.request!=a.request)
+      installed(f,a.key)
+    }
+  }
+
+  test("a source whose incarnation keeps moving cannot monopolize budget-one anchor pruning") {
+    backend.use(config,1) { store =>
+      val f=store.preparation
+      val ordered=Vector.fill(2) {
+        val original=request(2,None,0)
+        f.archive.ingest(Owner,original).sessionId -> original
+      }.sortBy(_._1.toString)
+      val (moving,movingSource)=ordered.head
+      val (waiting,waitingSource)=ordered.last
+      val retired=Vector.fill(2) {
+        val c=claim(f,config)
+        if(c.sessionId==waiting) {
+          val a=hold(f,c,distinctRows(c,1),Stop.Seal)
+          f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+          store.sweepOnly
+          assert(f.archive.publishProblems(c,distinctRows(c,2)))
+          Some(a)
+        } else {
+          assertEquals(c.sessionId,moving)
+          assert(f.archive.publishProblems(c,rows(c,1,leaseVector)))
+          None
+        }
+      }.flatten.head
+      val token=retired.stage.get
+      def anchor() = f.joined((j,_) => j.replacement(retired.key,false,token.version,token.incarnation))
+      def switch(original: chronicle.api.IngestRequest,previous: Int,omit: Boolean): Unit = {
+        f.archive.ingest(Owner,request(2,Some(original.source),previous))
+        val c=claim(f,config)
+        def publish() = f.archive.publishProblems(c,rows(c,1,leaseVector))
+        assert(if(omit) f.limitCount(0)(publish()) else publish())
+      }
+      switch(movingSource,1,false)
+      store.sweepOnly // Only the moving source is noticed, and its installed row begins the anchor walk.
+      switch(waitingSource,1,true)
+      val omission=history(f,publication(f,waiting)).last
+      assertEquals(anchor(),Some(retired.retired(true)))
+      for(pass <- 0 until 4) {
+        val previous=2+pass*3
+        val before=f.readIndex((i,_) => i.incarnation(moving.toString))
+        switch(movingSource,previous,false)
+        switch(movingSource,previous+1,false)
+        switch(movingSource,previous+2,true)
+        assert(f.readIndex((i,_) => i.incarnation(moving.toString)).epoch>before.epoch)
+        store.sweepOnly
+      }
+      assertEquals(anchor(),None)
+      assertEquals(history(f,publication(f,waiting)).last,omission)
+    }
+  }
+
+  test("the first publication withdrawing its own headless draft leaves its older detached replacement") {
+    backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val id=f.archive.ingest(Owner,request(publicationCount,None,0)).sessionId
+      val c=claim(f,config)
+      val older=hold(f,c,rows(c,manyTags,List(0.0,1.0,0.0)),Stop.Seal)
+      f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+      store.sweepOnly
+      val draftRows=rows(c,manyTags,leaseVector)
+      val draft=hold(f,c,draftRows,Stop.Draft)
+      assertEquals(draft.key,older.key)
+      val token=older.stage.get
+      assertEquals(draft.description.get.incarnation,token.incarnation)
+      assert(f.refuseSingleton(f.archive.publishProblems(c,draftRows)))
+      val first=publication(f,id)
+      assertEquals(first,older.key)
+      val omission=history(f,first).last
+      assert(omission.receipt.exists {
+        case Receipt.NotIndexed(Some(detached),_) => detached.incarnation==token.incarnation && detached.pin.isEmpty
+        case _ => false
+      })
+      pass(store)
+      assertEquals(history(f,first),Vector(omission))
+      assertEquals(f.joined((j,_) => j.replacement(older.key,false,token.version,token.incarnation)),Some(older.retired(true)))
+    }
+  }
+
+  for(stop <- List(Stop.Draft,Stop.Seal); stagedFirst <- List(false,true))
+    test(s"never-published $stop leaves a named residual after stage deletion first=$stagedFirst") {
+      backend.use(config,examinationBudget) { store =>
+        val f=store.preparation
+        val id=f.archive.ingest(Owner,request(publicationCount,None,0)).sessionId
+        val c=claim(f,config)
+        val a=hold(f,c,rows(c,manyTags,leaseVector),stop)
+        f.archive.fail(c,"model-timeout",IndexingStage.Publication)
+        if(stagedFirst) f.sweep(c)
+        else assertEquals(f.staged(c),a.key.candidate)
+        store.sweepOnly
+        if(!stagedFirst) f.sweep(c)
+        intercept[NoSuchElementException](f.staged(c))
+        store.restartSweep()
+        pass(store)
+        assertEquals(f.archive.session(Owner,id).view.generationId,None)
+        assertEquals(history(f,a.key),Vector(a.retired(stop==Stop.Seal)))
+        assertEquals(f.joined((j,_) => j.openCount(a.key)),0)
+        stale(f,a)
+      }
+    }
+
   test("verification is clean and the installed parent's earlier retired work does not prevent carry") {
     val settings=PiecesCarryFixture.config
     backend.use(settings,examinationBudget) { store =>
       import PiecesCarryFixture.{Line,OrdinaryVector,Trace}
       val f=store.preparation
       val count=620
-      val line=new Line(f,settings,OrdinaryVector,Vector(count,count+30),true)
+      val line=new Line(f,settings,OrdinaryVector,Vector(count,count+30,count+31),true)
       val parent=line.next(1)
       val supplied=line.root(parent,count,Vector(0,110,156,279,310,602))
       val changed=new ProblemRows {
@@ -651,6 +910,13 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
       val lines=Vector.newBuilder[String]
       val verifier=new SearchVerify(f.verifyLane(f.archive,settings),IO.unit)
       assert(SearchVerify.reporting(line => { lines+=line; () })(verifier.run(true,_)).unsafeRunSync())
+
+      store.sweepOnly
+      val omit=line.next(3)
+      assert(f.limitCount(0)(f.archive.publishProblems(omit,line.root(omit,count+31,Vector(0,491,628)))))
+      store.sweepOnly
+      val token=earlier.stage.get
+      assertEquals(f.joined((j,_) => j.replacement(earlier.key,false,token.version,token.incarnation)),None)
     }
   }
 

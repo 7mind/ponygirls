@@ -111,6 +111,7 @@
             : "${skills.package}"
             cp ${pkgs.writeText "context-with-env-body" (contexts.general + "\n\n" + skills.environmentContent)} "$out"
           '';
+          agy = pkgs.callPackage ./nix/pkg/agy/package.nix { };
           claude-code = pkgs.callPackage ./nix/pkg/claude-code/package.nix { };
           codex = pkgs.callPackage ./nix/pkg/codex/package.nix { };
           pi-coding-agent = pkgs.callPackage ./nix/pkg/pi-coding-agent/package.nix { };
@@ -184,6 +185,7 @@
           llm-skills-validation = import ./nix/tests/llm-skills-validation.nix { inherit pkgs; };
           agentic-services-credentials = import ./nix/tests/agentic-services-credentials.nix { inherit pkgs; };
           crawl4ai-hm-eval = import ./nix/tests/crawl4ai-hm-eval.nix { inherit pkgs nixpkgs; };
+          agy-hm-eval = import ./nix/tests/agy-hm-eval.nix { inherit pkgs; };
           codex-mcp-guard-hm-eval = import ./nix/tests/codex-mcp-guard-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           chronicle-web = self.packages.${system}.chronicle-web;
           chronicle-collector = self.packages.${system}.chronicle-collector;
@@ -1000,7 +1002,7 @@
           yolo-token-registrations-eval = import ./nix/tests/yolo-token-registrations-eval.nix {
             inherit pkgs nixpkgs;
           };
-          yolo-session-variables-eval = import ./nix/tests/yolo-session-variables-eval.nix {
+          yolo-profile-config-eval = import ./nix/tests/yolo-profile-config-eval.nix {
             inherit pkgs nixpkgs;
             yoloHmModule = import ./nix/hm/yolo.nix { inherit inputs; };
           };
@@ -1021,6 +1023,7 @@
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
             chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-mongodb-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
+            chronicle-postgres-mongodb-jvm chronicle-postgres-clickhouse-jvm
             blabber-clickhouse-jvm blabber-mongodb-jvm manure-clickhouse-jvm manure-mongodb-jvm shared-jvm
             clickhouse-runtime-jvm mongodb-runtime-jvm
             service-auth-clickhouse-jvm service-auth-mongodb-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
@@ -1161,6 +1164,7 @@
                 chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm
                 # The shared Models view, which all four dashboards mount (shared/models-web).
                 models-web-browser
+                chronicle-postgres-mongodb-jvm chronicle-postgres-clickhouse-jvm
                 # Chronicle's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
                 chronicle-clickhouse-jvm clickhouse-runtime-jvm

@@ -181,6 +181,49 @@ final class MongoFileCommitTest extends munit.FunSuite with MongoContentFixtures
     assertEquals(uploads.commit("a", id), receipt)
   }}
 
+  test("a retained terminal attempt retires sparse markers before its header without touching a competing intent") { MongoFixture { fixture =>
+    import MongoTransferArchiveReceiptsAdmission as Admission
+    import MongoTransferArchiveReceiptsCases.{ended, empty, marker, none, terminal}
+    import chronicle.storage.transfer.Manifest.Terminal
+    val storage = started(fixture)
+    val src = UploadFixtures.source()
+    val data = UploadFixtures.Content(List("{}"), Nil)
+    val old = UploadFixtures.declaration(src, 0, data, None)
+    val (header, supplied) = terminal(old, empty, data, Terminal.Aborted, 7, time = ended)
+    val a = Admission.terminal(header, supplied, none)
+    val ordinals = Vector(0, 2, 3, 5, 6)
+    val markers = ordinals.map(i => marker(a.id, i, if (i == 0) data else empty, data))
+    storage.writing { unit =>
+      UploadRows.insertTerminal(unit, a)
+      markers.foreach(p => UploadRows.insertTerminalPart(unit, a, Admission.marker(a, p)))
+    }
+    val other = storage.uploads(config, UploadPolicy.production)
+    var retained = Vector.empty[(Int, Option[String])]
+    var next = Option.empty[java.util.UUID]
+    val sent = UploadFixtures.part(0, data)
+    val seam = new UnitSeam {
+      def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = work
+      def part(part: StagedPart): Unit = ()
+      def left(name: String): Unit = if (name == UploadSweep.Unit) {
+        if (storage.reading(unit => UploadRows.get(unit, a.id).nonEmpty)) {
+          val remaining = fixture.db.rows(UploadRows.parts.name).count(_.getString("_id").getValue.startsWith(a.id.toString + "/"))
+          retained :+= remaining -> other.status("a", a.id).lastPartSha256
+          if (next.isEmpty) {
+            val competing = other.open("a", UploadFixtures.declaration(src, 0, data, None)).uploadId
+            UploadFixtures.send(other, "a", competing, sent)
+            next = Some(competing)
+          }
+        }
+      }
+    }
+    val narrow = beside(fixture, Limits.production.copy(unit = UnitBounds(4, 30)), seam)
+    narrow.maintenance.sweepUploads.unsafeRunSync()
+    assertEquals(retained, Vector(3 -> Some(markers.last.sha256), 1 -> Some(markers.last.sha256), 0 -> None))
+    assertEquals(intercept[DomainError](other.status("a", a.id)).code, "not-found")
+    assertEquals(other.status("a", next.get).lastPartSha256, Some(sent.sha256))
+    assertEquals(other.commit("a", next.get).revision, 1)
+  }}
+
   /** An upload of three parts, each a message whose timestamp is 12 MiB (supported, and 36 MiB with its siblings
     * beyond a unit's bytes), whose commit stopped after its second copy unit: three heads are in the unnamed tail. */
   private final class LargeTail(fixture: MongoFixture) {

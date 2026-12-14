@@ -97,6 +97,11 @@ private[clickhouse] object TargetRow extends RowCodec[(String, OwnerTarget)] {
     val body = fields(kind, row.body)
     text(kind, row.key) -> OwnerTarget(body.text(kind, "profile"), body.whole(kind, "epoch"))
   }
+  def checked(held: Row): (String, OwnerTarget) = {
+    val target = value(held)
+    if (target._2.epoch < 0 || !Keys.fits(target._1) || !Keys.fits(target._2.profile) || row(target) != held) broken(kind)
+    target
+  }
 }
 
 /** A registered embedding space ([[ChronicleKinds.Space]]): its descriptor as it was registered. A registered space
@@ -104,6 +109,15 @@ private[clickhouse] object TargetRow extends RowCodec[(String, OwnerTarget)] {
 private[clickhouse] object SpaceRow {
   val kind: Kind = ChronicleKinds.Space
   def row(profile: IndexProfile): Row = Row(kind.name, kind.key(profile.embedding.id), profile.embedding.json.noSpaces, Columns.empty)
+  def row(space: chronicle.EmbeddingSpaceDescriptor): Row = Row(kind.name, kind.key(space.id), space.json.noSpaces, Columns.empty)
+  def checked(held: Row): chronicle.EmbeddingSpaceDescriptor = {
+    val id = Stored.text(kind, held.key)
+    val descriptor = parse(held.body).getOrElse(Stored.broken(kind))
+    val space = try ponygirls.retrieval.EmbeddingSpace.verified(id, descriptor)
+      catch { case _: ponygirls.retrieval.RetrievalError => Stored.broken(kind) }
+    if (row(space) != held) Stored.broken(kind)
+    space
+  }
   def same(row: Row, profile: IndexProfile): Boolean = parse(row.body).getOrElse(Stored.broken(kind)) == profile.embedding.json
   /** The vector table is shared by spaces of the same dimension, even across deployments. */
   def dimensions(row: Row): Int = parse(row.body).toOption.flatMap(_.asArray) match {
@@ -128,6 +142,13 @@ private[clickhouse] object ProfileRow {
   val kind: Kind = ChronicleKinds.Profile
   def row(profile: IndexProfile): Row = Row(kind.name, kind.key(profile.profile), Json.obj("space" -> Json.fromString(profile.embedding.id),
     "policy" -> Json.fromString(profile.policy.toString), "descriptor" -> profile.descriptor).noSpaces, Columns.empty)
+  def row(profile: StoredProfile): Row = Row(kind.name, kind.key(profile.profile), Json.obj("space" -> Json.fromString(profile.space),
+    "policy" -> Json.fromString(profile.policy), "descriptor" -> profile.descriptor).noSpaces, Columns.empty)
+  def checked(held: Row): StoredProfile = {
+    val profile = value(held)
+    if (!Keys.fits(profile.profile) || !Keys.fits(profile.space) || row(profile) != held) broken(kind)
+    profile
+  }
   def same(row: Row, profile: IndexProfile): Boolean = {
     val body = fields(kind, row.body)
     body.text(kind, "space") == profile.embedding.id && body.text(kind, "policy") == profile.policy.toString && body.json(kind, "descriptor") == profile.descriptor
@@ -189,10 +210,22 @@ private[clickhouse] object Measure {
   }
 }
 
-/** A source's published generation as the source's row names it: the generation, its revision, and its lineage and
-  * version. The row repeats them so that the first statement of a read gives the session's view, a switch finds the
-  * lineage it replaces and the reuse of accepted work finds the published lineage, each without a second read. */
-private[clickhouse] final case class PublishedGeneration(generation: UUID, revision: Int, lineage: UUID, version: Int)
+/** A pointer names a generation and its published (not head) revision. Only a lineage publication has
+  * version coordinates. The four-argument constructor is the ordinary publisher's lineage pointer. */
+private[clickhouse] sealed trait PublishedGeneration {
+  def generation: UUID
+  def revision: Int
+  def lineage: UUID
+  def version: Int
+}
+private[clickhouse] object PublishedGeneration {
+  final case class Lineage(generation: UUID, revision: Int, lineage: UUID, version: Int) extends PublishedGeneration
+  final case class Flat(generation: UUID, revision: Int) extends PublishedGeneration {
+    def lineage: UUID = Stored.broken(ChronicleKinds.Src)
+    def version: Int = Stored.broken(ChronicleKinds.Src)
+  }
+  def apply(generation: UUID, revision: Int, lineage: UUID, version: Int): Lineage = Lineage(generation, revision, lineage, version)
+}
 /** A source as the store keeps it ([[ChronicleKinds.Src]]): its owner, the digest of its source key, its head revision
   * and the epoch that revision is in, its published generation (none before a publication's switch) and whether it
   * was purged. Written with its first revision, at every head switch and at every switch of a publication. */
@@ -200,15 +233,23 @@ private[clickhouse] final case class StoredSource(id: UUID, owner: String, key: 
 private[clickhouse] object SrcRow extends RowCodec[StoredSource] {
   import Stored.*
   val kind: Kind = ChronicleKinds.Src
-  private def published(value: PublishedGeneration): Json = Json.obj("generation" -> Json.fromString(value.generation.toString), "revision" -> Json.fromInt(value.revision),
-    "lineage" -> Json.fromString(value.lineage.toString), "version" -> Json.fromInt(value.version))
+  private def published(value: PublishedGeneration): Json = value match {
+    case PublishedGeneration.Lineage(id, revision, lineage, version) => Json.obj("generation" -> Json.fromString(id.toString), "revision" -> Json.fromInt(revision),
+      "lineage" -> Json.fromString(lineage.toString), "version" -> Json.fromInt(version))
+    case PublishedGeneration.Flat(id, revision) if id != null && revision > 0 => Json.obj("generation" -> Json.fromString(id.toString), "revision" -> Json.fromInt(revision), "flat" -> Json.True)
+    case _ => broken(kind)
+  }
   def row(source: StoredSource): Row = Row(kind.name, kind.key(source.id), Json.obj("owner" -> Json.fromString(source.owner), "key" -> Json.fromString(source.key),
     "head" -> Json.fromInt(source.head), "epoch" -> Json.fromString(source.epoch.toString), "published" -> source.published.fold(Json.Null)(published),
     "tombstone" -> Json.fromBoolean(source.tombstone)).noSpaces, Columns.empty.copy(s1 = source.owner, n1 = source.head.toLong))
   def value(row: Row): StoredSource = {
     val body = fields(kind, row.body)
-    val published = body("published").filterNot(_.isNull).map(_.asObject.getOrElse(broken(kind))).map(of =>
-      PublishedGeneration(of.id(kind, "generation"), of.number(kind, "revision"), of.id(kind, "lineage"), of.number(kind, "version")))
+    val published = body("published").filterNot(_.isNull).map(_.asObject.getOrElse(broken(kind))).map {
+      case of if of.contains("flat") =>
+        if (!of.flag(kind, "flat") || of.contains("lineage") || of.contains("version") || of.number(kind, "revision") <= 0) broken(kind)
+        PublishedGeneration.Flat(of.id(kind, "generation"), of.number(kind, "revision"))
+      case of => PublishedGeneration.Lineage(of.id(kind, "generation"), of.number(kind, "revision"), of.id(kind, "lineage"), of.number(kind, "version"))
+    }
     StoredSource(id(kind, row.key), body.text(kind, "owner"), body.text(kind, "key"), body.number(kind, "head"), body.id(kind, "epoch"), published, body.flag(kind, "tombstone"))
   }
 }
@@ -274,13 +315,29 @@ private[clickhouse] object RevRow extends RowCodec[StoredRevision] {
   def description(described: Long, owner: String, head: Int, indexed: Option[Int]): Long =
     described + ReadBudget.bytes(Json.obj("owner" -> Json.fromString(owner), "revision" -> Json.fromInt(head), "indexed" -> indexed.fold(Json.Null)(Json.fromInt)))
   def key(source: UUID, revision: Int): String = kind.key(source, revision)
-  def row(value: StoredRevision): Row = Row(kind.name, key(value.source, value.revision), Json.obj(
+  private val FileTag = "fs:"
+  def packedRaw(binding: chronicle.storage.files.RootBinding, state: Option[String]): Option[String] =
+    Some(FileTag + ClickHouseFileRows.rootText(binding) + ":" + state.getOrElse(""))
+  def rawEncoding(value: Option[String]): (Option[chronicle.storage.files.RootBinding], Option[String]) = value match {
+    case Some(tagged) if tagged.startsWith(FileTag) =>
+      val pieces = tagged.substring(FileTag.length).split(":", -1)
+      if (pieces.length != 2) ClickHouseFileRows.bindingFailure()
+      Some(ClickHouseFileRows.rootValue(pieces(0))) -> Option.when(pieces(1).nonEmpty)(pieces(1))
+    case native => None -> native
+  }
+  def row(value: StoredRevision): Row = {
+    val (root, state) = rawEncoding(value.rawState)
+    val body = Json.obj(
     "binding" -> Json.fromString(value.binding.toString), "epoch" -> Json.fromString(value.epoch.toString), "segments" -> Json.fromInt(value.segments),
     "messages" -> Json.fromInt(value.messages), "records" -> Json.fromInt(value.records), "messageBytes" -> Json.fromLong(value.messageBytes),
     "fragments" -> Json.fromLong(value.fragments),
     "files" -> Json.fromValues(value.files.map(file => Json.obj("path" -> Json.fromString(file.path), "sha256" -> Json.fromString(file.sha256), "bytes" -> Json.fromLong(file.bytes)))),
-    "chain" -> Json.fromString(value.chain), "rawState" -> maybe(value.rawState), "messageTime" -> maybe(value.messageTime), "described" -> Json.fromLong(value.described),
-    "envelope" -> value.envelope).noSpaces, Columns.empty.copy(s1 = value.epoch.toString, s2 = value.segments.toString, n1 = value.messages.toLong, n2 = value.described))
+      "chain" -> Json.fromString(value.chain), "rawState" -> maybe(state), "messageTime" -> maybe(value.messageTime), "described" -> Json.fromLong(value.described),
+      "envelope" -> value.envelope)
+    val placed = root.fold(body)(r => body.mapObject(_.add("rawRoot", Json.fromString(ClickHouseFileRows.rootText(r)))))
+    Row(kind.name, key(value.source, value.revision), placed.noSpaces,
+      Columns.empty.copy(s1 = value.epoch.toString, s2 = value.segments.toString, n1 = value.messages.toLong, n2 = value.described))
+  }
   /** The extent of the revision whose row is under `key`, from the row's typed columns as a statement answered them:
     * `s1` the epoch, `s2` the count of segments in digits, `n1` the count of messages, as [[row]] wrote them. A row
     * that holds anything else there is a broken row: one of the layout before this one has no count of segments. */
@@ -296,8 +353,10 @@ private[clickhouse] object RevRow extends RowCodec[StoredRevision] {
       val of = file.asObject.getOrElse(broken(kind))
       StoredFile(of.text(kind, "path"), of.text(kind, "sha256"), of.whole(kind, "bytes"))
     }
+    val state = body.maybeText(kind, "rawState")
+    val placed = body("rawRoot").fold(state)(raw => packedRaw(ClickHouseFileRows.rootValue(raw.asString.getOrElse(ClickHouseFileRows.bindingFailure())), state))
     StoredRevision(id(kind, key(0)), number(kind, key(1), 10), body.id(kind, "binding"), body.id(kind, "epoch"), body.number(kind, "segments"), body.number(kind, "messages"),
-      body.number(kind, "records"), body.whole(kind, "messageBytes"), body.whole(kind, "fragments"), files, body.text(kind, "chain"), body.maybeText(kind, "rawState"),
+      body.number(kind, "records"), body.whole(kind, "messageBytes"), body.whole(kind, "fragments"), files, body.text(kind, "chain"), placed,
       body.maybeText(kind, "messageTime"), body.whole(kind, "described"), body.json(kind, "envelope"))
   }
 }

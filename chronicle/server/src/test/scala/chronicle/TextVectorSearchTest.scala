@@ -90,7 +90,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
   }
   /** The search rows of `session`, in the contract's order of exact ties. */
   private def pieces(store: PostgresStore,session: UUID): List[UUID] = store.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_search_chunks WHERE session_id=? ORDER BY ordinal,id",session)(_.getObject(1,classOf[UUID])))
-  private def unavailable(read: => Any,clue: String): Unit = { val error=intercept[DomainError](read); assertEquals((error.code,error.detail),("unavailable",SemanticLeg.incompleteDetail),clue) }
+  private def unavailable(read: => Any,clue: String,detail: String=SemanticLeg.incompleteDetail): Unit = { val error=intercept[DomainError](read); assertEquals((error.code,error.detail),("unavailable",detail),clue) }
   /** An archive expression's page for reader a, every operand embedded as `vector`. */
   private def browse(index: PostgresArchiveIndex,expression: String,vector: List[Double]): ArchiveResult = {
     val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
@@ -154,7 +154,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     entries
   }
 
-  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning sends before its first leg two reads of the registry of the spaces, then each setting of the index's scan that the product holds in its list, once and in the list's order, and then the first pass's bound; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand is sent through the index, counted and ranked exactly, by meaning and in hybrid mode under a restriction; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place between the list's two page statements and its number, one; from the first statement of a request that a builder names to the last, every statement that the request sent is counted, whatever it reads") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
+  test("N7: what the searches of a space of the form piece send, by kind and in order: a read by meaning sends before its first leg two reads of the registry of the spaces, then each setting of the index's scan that the product holds in its list, once and in the list's order, and then the first pass's bound; a search whose pass through the vector index came back short sends that pass, the count and the exact pass, by meaning and in hybrid mode, with a text and without; under a filter the count and the exact pass and none through the index; under a scope the exact pass alone, which ranks the scope's pieces; the lexical search of the empty text and a search by the statement of before send one statement; a list's operand without a required field is sent through the index, counted and ranked exactly, and under a required field the list counts first (unit LC): it sends the count and then its page once, the operand ranked exactly, and no page through the index; and a search that is answered by clauses sends its clause's walk, count and exact ranking; each statement is told by the product's builder of it, and the count of a list's operand, which no builder names, by its place, between the list's two page statements or before its one, and its number, one; from the first statement of a request that a builder names to the last, every statement that the request sent is counted, whatever it reads") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
     (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
@@ -280,11 +280,15 @@ final class TextVectorSearchTest extends munit.FunSuite {
       holds("the statement of before, hybrid",before(worded),first++List("before"))(found(search.searchLegacy("a",worded,Some(east)),2))
       val word=asked("needle",SearchMode.Lexical,none)
       holds("the statement of before, lexical",before(word),List("before"))(found(search.searchLegacy("a",word,None),2))
-      // The Archive's list: its page statement with the operand's leg through the index, the count of the
-      // operand's visible set, and the page statement once more with the operand ranked exactly. The product's
-      // builder of a list's statement names the two page statements. The count has no builder
+      // The Archive's list without a required field: its page statement with the operand's leg through the index,
+      // the count of the operand's visible set, and the page statement once more with the operand ranked exactly.
+      // The product's builder of a list's statement names the two page statements. The count has no builder
       // (PostgresArchiveIndex.visibleCount builds it and sends it in one): it is the one statement that no builder
       // names among all that the request sends between the two page statements, whatever they read.
+      // Under a required field the list counts first (unit LC): the count, which has no builder either
+      // (PostgresArchiveIndex.gatedCount), and then the page statement once, with the operand ranked exactly; no
+      // page statement through the index. That count stands before the one statement that a builder names, where
+      // `sent` reads the statements of [[ofVectors]]: it is the one of them that no builder names.
       def operands(expression: String,limit: Int): (ArchiveQuery,ParsedArchiveExpression,List[ArchiveVector]) = {
         val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true); val parsed=ArchiveExpression.parse(query.expression)
         (query,parsed,parsed.textOperands.map(ArchiveVector(_,east)))
@@ -293,19 +297,20 @@ final class TextVectorSearchTest extends munit.FunSuite {
         is(index.statement("a",query,parsed,texts,None,Some(vectors),Map.empty[Int,LegPass]).text) -> "operand through the index",
         is(index.statement("a",query,parsed,texts,None,Some(vectors),Map(0 -> LegPass.Exact)).text) -> "operand exactly")
       val listed=first++List("operand through the index",unnamed,"operand exactly")
-      def list(expression: String): Unit = {
+      val countedFirst=first++List(unnamed,"operand exactly")
+      def list(expression: String,kinds: List[String]): Unit = {
         val (query,parsed,texts)=operands(expression,100)
-        holds(s"the list of `$expression`",ofOperand(query,parsed,texts),listed)(assertEquals(index.browse("a",query,parsed,texts).rows.size,2))
+        holds(s"the list of `$expression`",ofOperand(query,parsed,texts),kinds)(assertEquals(index.browse("a",query,parsed,texts).rows.size,2))
       }
-      list("mode:semantic needle")
+      list("mode:semantic needle",listed)
       // The Archive's search by meaning: answered by clauses, its one clause by the retrieval of pieces over the
       // web's admission, each statement ended by the web's final select. The kinds are the retrieval's ways.
       val (query,parsed,_)=operands("mode:semantic needle",ArchiveSearchPolicy.maximumPageSize)
       val clause=ArchiveClauses.route(query,parsed) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"`${query.expression}`: not one clause: $other") }
       val ofClause=retrieved(index.admitted("a",clause.filter),PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,Nil),plan => begins(plan.sql))
       holds("a search that is answered by clauses",ofClause,first++List("Index","count","Sessions"))(assertEquals(index.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted).page.rows.size,2))
-      // A hybrid operand under a restriction.
-      list("project:main needle")
+      // A hybrid operand under a required field: the list counts first.
+      list("project:main needle",countedFirst)
     }
   }}
 
@@ -521,7 +526,9 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val (owner,key)=store.db.transaction(c => Sql.one(c,s"DELETE FROM ${space.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => unavailable(store.search.search("a",meaning(mode,none),Some(east)),mode.toString))
     unavailable(browse(store.archiveIndex,"mode:semantic anything",east),"an Archive operand")
-    unavailable(browse(store.archiveIndex,"project:main mode:semantic anything",east),"an Archive operand under a restriction that admits the session")
+    // Under a restriction the Archive counts first and ranks the set exactly, with no scan of the index: the
+    // refusal of a ranking that returned fewer pieces than were counted has that route's own detail.
+    unavailable(browse(store.archiveIndex,"project:main mode:semantic anything",east),"an Archive operand under a restriction that admits the session",SemanticLeg.unrankedDetail)
     assertEquals(store.search.search("a",SearchQuery("",SearchMode.Lexical,none,100,0),None).total,1,"the lexical mode reads no vector")
     store.db.transaction(c => Sql.exec(c,s"INSERT INTO ${space.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
     assertEquals(store.search.search("a",semantic,Some(east)).total,1)

@@ -2,10 +2,10 @@ package chronicle.storage.transfer
 
 import chronicle.storage.files.{ObjectId, RootBinding}
 import io.circe.{Json, Printer}
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream, OutputStream}
 import java.nio.{ByteBuffer, CharBuffer}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.security.MessageDigest
+import java.security.{DigestOutputStream, MessageDigest}
 import java.time.Instant
 import java.util.{Base64, HexFormat, UUID}
 import ponygirls.auth.AccountRecord
@@ -196,6 +196,7 @@ private[chronicle] object Manifest {
   final case class LegacySearch(rank: Option[Int], vector: VectorBits, postings: PostingEvidence)
 
   /** A closed logical schema. The field order in each case is its v1 payload order after removing the key fields. */
+  @SerialVersionUID(8636741180330694125L) // ObjectStreamClass descriptor before adding transient frame state
   enum Record(val kind: Kind) {
     case User(id: String, login: String, enabled: Boolean, credentialIdentity: String) extends Record(Kind.User)
     case Group(id: UUID, owner: String, name: String) extends Record(Kind.Group)
@@ -268,6 +269,26 @@ private[chronicle] object Manifest {
     case IndexOmission(namespace: String, session: UUID, candidate: UUID, attempt: Int, binding: OmissionBinding,
       reason: Omission, receipt: OmissionReceipt) extends Record(Kind.IndexOmission)
     case ValueBlock(parent: Key, field: ValueField, offset: Long, bytes: Bytes) extends Record(Kind.ValueBlock)
+    // Derived only by validating this exact record. Not a product field or serialized state.
+    // Account fingerprints are mutable: their encoding must never use this cache.
+    @transient @volatile private var immutableFrame: Bytes = null
+    @transient private lazy val frameLock = new AnyRef
+    private[Manifest] final def frame(retainUpTo: Long): Bytes = this match {
+      case _: Record.Account => validatedFrame(this)
+      case _ =>
+        val cached = immutableFrame
+        if (cached ne null) cached
+        else if (retainUpTo <= 0) validatedFrame(this)
+        else frameLock.synchronized {
+          val found = immutableFrame
+          if (found ne null) found
+          else {
+            val bytes = validatedFrame(this)
+            if (bytes.size <= retainUpTo) immutableFrame = bytes
+            bytes
+          }
+        }
+    }
     final override def toString: String = s"Record($kind,<redacted>)"
   }
 
@@ -487,7 +508,7 @@ private[chronicle] object Manifest {
 
   /** All scalar numbers are big endian; option 0/1 is not an empty string or zero. UUIDs and SHA-256 are fixed width.
     * Strings and octets have a 32-bit byte length; sequences have a 32-bit element count. Closed sums have byte tags. */
-  private final class Wire(out: DataOutputStream) {
+  private class Wire(out: DataOutputStream) {
     def byte(n: Int): Unit = out.writeByte(n)
     def int(n: Int): Unit = out.writeInt(n)
     def long(n: Long): Unit = out.writeLong(n)
@@ -605,7 +626,9 @@ private[chronicle] object Manifest {
     binary { w => w.int(key.kind.id); w.seq(key.parts)(w.part) }
   }
 
-  def encode(row: Record): Bytes = binary { w =>
+  def encode(row: Record): Bytes = row.frame(Long.MaxValue)
+
+  private def validatedFrame(row: Record): Bytes = binary { w =>
     values(row).foreach { (field, value) =>
       val actual = value match {
         case _: Value.Opaque => ValueForm.Opaque
@@ -999,8 +1022,12 @@ private[chronicle] object Manifest {
   final case class Page(records: Vector[Record], next: Option[Cursor]) {
     def check(kind: Kind, after: Option[Cursor], snapshot: Digest, bounds: Bounds): Unit = {
       after.foreach(_.check(kind, snapshot)); next.foreach(_.check(kind, snapshot))
-      demand(records.size <= bounds.records && records.forall(_.kind == kind) &&
-        records.iterator.map(r => encode(r).size.toLong).sum <= bounds.bytes, Refusal.Limit, Some(kind))
+      demand(records.size <= bounds.records && records.forall(_.kind == kind), Refusal.Limit, Some(kind))
+      // A supplied page is not necessarily bounded yet. Retain at most the fitting prefix's frames,
+      // but validate *all* rows: a malformed later row precedes the aggregate byte refusal.
+      var remaining = bounds.bytes
+      records.foreach(r => remaining -= r.frame(remaining).size.toLong)
+      demand(remaining >= 0, Refusal.Limit, Some(kind))
       demand(next.isEmpty || next != after, Refusal.InvalidCursor, Some(kind))
       if (kind.accountKind.isEmpty) {
         val keys = records.map(key)
@@ -1061,9 +1088,9 @@ private[chronicle] object Manifest {
     * whole unfinished account kind, not a cursor with half a sum. Library uniqueness remains mandatory. */
   final class KindAccumulator(kind: Kind, resume: Vector[CompletedRange] = Vector.empty) {
     private final class Bucket(val number: Int) {
-      val hash = sha()
+      val hash = new HashWire
       var count = 0L; var bytes = 0L; var sum = BigInt(0)
-      def result(): RangeSummary = RangeSummary(number, count, bytes, if (kind.accountKind.isEmpty) Digest(hash.digest().toVector)
+      def result(): RangeSummary = RangeSummary(number, count, bytes, if (kind.accountKind.isEmpty) hash.result()
         else Digest.hash(binary { w => w.text("chronicle-transfer-account-bucket-v1"); w.int(kind.id); w.int(number); w.long(count); w.raw(word256(sum)) }))
     }
     demand(resume.isEmpty || kind.accountKind.isEmpty, Refusal.InvalidCursor, Some(kind))
@@ -1089,7 +1116,7 @@ private[chronicle] object Manifest {
           ordered = Some(new Bucket(number))
         }
         last = Some(k)
-        ordered.get.hash.update(encoded.toArray)
+        ordered.get.hash.raw(encoded)
         ordered.get
       }
       bucket.bytes = Math.addExact(bucket.bytes, encoded.size.toLong); bucket.count = Math.incrementExact(bucket.count)
@@ -1125,9 +1152,31 @@ private[chronicle] object Manifest {
     SealedManifest(header, summaries, root)
   }
 
-  private[transfer] def frameDigest(domain: String, fields: Bytes*): Digest = Digest.hash(binary { w =>
-    w.text(domain); w.int(fields.size); fields.foreach(w.bytes)
-  })
+  // Use the ordinary v1 Wire for lengths and metadata, but send bytes straight to a fresh SHA stream.
+  // One bounded scratch array per active stream, never a concatenated copy of a page or range.
+  private final class HashWire(hash: MessageDigest = sha())
+      extends Wire(new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), hash))) {
+    private lazy val scratch = new Array[Byte](8192)
+    override def raw(b: Bytes): Unit = {
+      val it = b.iterator
+      while (it.hasNext) {
+        val n = it.copyToArray(scratch)
+        hash.update(scratch, 0, n)
+      }
+    }
+    def result(): Digest = Digest(hash.digest().toVector)
+  }
+  private def writeFields(w: Wire, domain: String, count: Int, fields: Iterator[Bytes]): Unit = {
+    w.text(domain); w.int(count); fields.foreach(w.bytes)
+  }
+  private[transfer] def frameDigest(domain: String, fields: Bytes*): Digest =
+    Digest.hash(binary(w => writeFields(w, domain, fields.size, fields.iterator)))
+
+  private[transfer] def recordFieldsDigest(domain: String, metadata: Vector[Bytes], records: Vector[Record]): Digest = {
+    val w = new HashWire
+    writeFields(w, domain, metadata.size + records.size, metadata.iterator ++ records.iterator.map(encode))
+    w.result()
+  }
   private[transfer] def uuidBytes(id: UUID): Bytes = binary(_.uuid(id))
   private[transfer] def longBytes(n: Long): Bytes = binary(_.long(n))
   private[transfer] def targetBytes(instance: UUID, database: String, backend: Int): Bytes = binary { w =>

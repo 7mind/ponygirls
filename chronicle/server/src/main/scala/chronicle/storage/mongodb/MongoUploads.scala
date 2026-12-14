@@ -20,6 +20,9 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
   val limits: UploadLimits = UploadPolicy.limits(config)
 
   private def state(a: MongoUpload): UploadState = Uploads.state(a, limits)
+  private def terminalState(unit: ReadUnit, a: MongoUpload): UploadState =
+    if (a.retained.isEmpty) state(a)
+    else state(a.copy(lastPart = Option.when(a.parts > 0)(a.parts - 1).flatMap(terminalPart(unit, a, _)).map(_.digest)))
   private def known(unit: ReadUnit, owner: String, id: UUID): MongoUpload = {
     enabled(unit, owner)
     get(unit, id).filter(_.owner == owner).getOrElse(throw OwnerNotFound)
@@ -50,7 +53,9 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
       source.flatMap(s => Receipts.get(unit, s.id, open.requestId)) match {
         case Some(found) =>
           Uploads.committedAs(found.digest, digest)
-          state(earlier.filter(_.phase == UploadPhase.Committed).getOrElse(throw Uploads.committedElsewhere))
+          val committed = earlier.filter(a => a.phase == UploadPhase.Committed && a.digest == found.digest &&
+            a.source == found.receipt.sessionId && a.receipt.contains(found.receipt)).getOrElse(throw Uploads.committedElsewhere)
+          terminalState(unit, committed)
         case None =>
           earlier.foreach(a => Uploads.boundTo(a.digest, digest))
           val pending = UploadRows.open(unit, owner, key)
@@ -88,10 +93,10 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
     }
   }
 
-  def status(owner: String, id: UUID): UploadState = storage.writing(unit => state(current(unit, owner, id)))
+  def status(owner: String, id: UUID): UploadState = storage.writing(unit => terminalState(unit, current(unit, owner, id)))
   def abort(owner: String, id: UUID): UploadState = storage.writing { unit =>
     val a = current(unit, owner, id)
-    if (a.phase != UploadPhase.Open) state(a)
+    if (a.phase != UploadPhase.Open) terminalState(unit, a)
     else { val aborted = a.end(unit.now, UploadPhase.Aborted, None); put(unit, aborted); state(aborted) }
   }
 
@@ -223,7 +228,9 @@ private[mongodb] object MongoUploads {
   val PartAcceptUnit = "uploadPartAccept"
   val JudgeUnit = "uploadJudge"
   val CommitUnit = "uploadCommit"
-  def receiptDigest(digest: String): String = s"upload:$digest"
+  private val UploadDigestPrefix = "upload:"
+  def receiptDigest(digest: String): String = UploadDigestPrefix + digest
+  def bareUploadDigest(digest: String): Option[String] = Option.when(digest.startsWith(UploadDigestPrefix))(digest.substring(UploadDigestPrefix.length))
 
   /** Run the same JSONL line rule on streamed raw bytes, without joining a base into one String. CRLF contributes
     * one separator and empty lines contribute no record, so either delimiter can be handled independently. */

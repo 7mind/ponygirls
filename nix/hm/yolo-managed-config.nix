@@ -8,7 +8,7 @@ let
       ".claude"
       ".codex"
       ".pi/agent"
-    ];
+    ] || ((config.programs.agy.enable or false) && (path == ".gemini/config" || lib.hasPrefix ".gemini/config/" path));
 in
 {
   config.assertions = lib.mkIf (cfg.enable && !cfg.yolo.configureDefaultProfile) [

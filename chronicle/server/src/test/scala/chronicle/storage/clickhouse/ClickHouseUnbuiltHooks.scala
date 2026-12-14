@@ -7,17 +7,24 @@ import java.util.UUID
 trait ClickHouseUnbuiltHooks { self: ClickHouseStore =>
   protected def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
 
-  // A change of the embedding space (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R27): it
-  // is not built on this store, so its start retargets nobody, and the contracts of a change have no leg here.
-  def under(declared: Config): ContractStore = {
-    if (IndexProfileCatalog.current(declared).preferred.embedding.id != catalog.preferred.embedding.id)
-      later("a process of another embedding space", "A3-4")
-    else redeploy.getOrElse(throw DomainError("test", "this fixture opens no other configuration"))(declared)
+  def under(declared: Config): ContractStore =
+    redeploy.getOrElse(throw DomainError("test", "this fixture opens no other configuration"))(declared)
+  def register(declared: Config): Unit = storage.registerProfiles(IndexProfileCatalog.current(declared).profiles)
+  def continuations: Map[(UUID, UUID), (UUID, UUID)] = storage.reading { view =>
+    import ChronicleKinds.{Continue, Src}
+    val live = scala.collection.mutable.Map.empty[UUID, Boolean]
+    OwnerOperationRows.rows(view, Continue, "").map(ContinuedRunRow.value)
+      .filter(edge => live.getOrElseUpdate(edge.source, view.get(Src.name, Src.key(edge.source)).map(SrcRow.value).exists(!_.tombstone)))
+      .map(edge => edge.run -> edge.donor).toMap
   }
-  def register(declared: Config): Unit = later("a second registered embedding space", "A3-4")
-  def continuations: Map[(UUID, UUID), (UUID, UUID)] = later("the runs that a run continues", "A3-4")
-  def spaceChanges: List[EmbeddingSpaceChange.Record] = later("the record of a retargeting", "A3-4")
-  def references(job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = later("the runs that a run continues", "A3-4")
+  def spaceChanges: List[EmbeddingSpaceChange.Record] = storage.reading { view =>
+    OwnerOperationRows.rows(view, SpaceChangeRow.kind, "").map(SpaceChangeRow.value(_)._2).toList
+  }
+  def references(job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = storage.reading { view =>
+    val kind = CkRefRow.kind
+    OwnerOperationRows.rows(view, kind, kind.prefix(job, run)).map(CkRefRow.value)
+      .map(row => (row.stage, row.window, row.part) -> (row.sourceJob, row.sourceWindow, row.sourcePart)).toMap
+  }
 
   // Archive (slice A4b-2).
   def archiveIndex: ArchiveIndex = later("ArchiveIndex", "A4b-2")
@@ -28,9 +35,6 @@ trait ClickHouseUnbuiltHooks { self: ClickHouseStore =>
     * fault of a last phase is ([[failing]]). */
   def form: SpaceForm = throw DomainError("test", "an embedding space on this store has no stored form")
   def textVectors: Set[(String, String)] = throw DomainError("test", "an embedding space on this store has no stored form")
-
-  // OwnerRebuild (slice A5).
-  def reindex: OwnerReindex = later("OwnerReindex", "A5")
 
   // BulkRetry (slice A5).
   def retryFailed(owner: String): Long = later("OwnerMutations", "A5")

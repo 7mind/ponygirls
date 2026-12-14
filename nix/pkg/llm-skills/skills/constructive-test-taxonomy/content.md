@@ -240,7 +240,8 @@ Treat the formula as a mnemonic for the hierarchy, not a model of reality.
 3. **Move Good/Evil-Communication tests behind interfaces.** See the
    `dual-tests` skill — dual tests let you express business-logic tests as
    Blackbox-Atomic/Group while still retaining a small, slow set of
-   communication tests.
+   communication tests. `dual-tests-driven-design` is the application
+   design that puts most tests there from the start.
 4. **Every Regression-origin test is a gap report.** When you add one, ask
    what Specified-origin test was missing that let the bug through. Record
    Origin as metadata, not in the label.

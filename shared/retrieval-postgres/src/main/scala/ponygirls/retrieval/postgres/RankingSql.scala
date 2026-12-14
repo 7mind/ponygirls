@@ -20,10 +20,10 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     case SourceOrder.Encoded => "convert_to(s.id,'UTF8')"
     case SourceOrder.Utf8 => rawKey("s.id")
   }
-  private def scoped(scope: RetrievalScope,order: SourceOrder): RetrievalPlan = {
-    val sources=ScopeSql.rankedSources(ns,scope,manifest)
+  private def ordered(sources: RetrievalPlan,order: SourceOrder): RetrievalPlan =
     sources.copy(sql=s"SELECT s.*,${sourceKey(order)} AS source_key FROM (${sources.sql}) s")
-  }
+  private def scoped(request: RankRequest): RetrievalPlan = ordered(ScopeSql.rankedSources(ns,request,manifest),request.sourceOrder)
+  private def scoped(scope: RetrievalScope,order: SourceOrder): RetrievalPlan = ordered(ScopeSql.rankedSources(ns,scope,manifest),order)
   private val heads=s"SELECT s.* FROM scoped s WHERE ${allowed("s.owner_keys")}"
   private def publications(compatible: String): String = if(manifest)
     s"""SELECT g.*,g.published AS publication,g.version AS installed_version,g.profile AS installed_profile,$compatible AS compatible
@@ -108,7 +108,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
   private val compatible="g.profile=? AND g.space=?"
   private def profileArgs(profile: RetrievalProfile): List[Value] = List(profile.id,profile.space.id)
   private def completionBase(request: RankRequest,profile: RetrievalProfile): RetrievalPlan = {
-    val src=ScopeSql.rankedSources(ns,request.scope,manifest)
+    val src=ScopeSql.rankedSources(ns,request,manifest)
     RetrievalPlan(s"WITH scoped AS MATERIALIZED(${src.sql}),publications AS MATERIALIZED(${publications(s"($compatible)")})",
       src.args++profileArgs(profile))
   }
@@ -120,7 +120,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       SELECT p.chunk_count FROM publications p WHERE p.compatible AND p.chunk_count>0 LIMIT ?) bounded""",base.args++List(cap,cap))
   }
   def approximate(request: RankRequest,profile: RetrievalProfile,wanted: VectorText): RetrievalPlan = {
-    val sources=scoped(request.scope,request.sourceOrder)
+    val sources=scoped(request)
     val base=RetrievalPlan(s"""WITH scoped AS MATERIALIZED(${sources.sql})
       SELECT p.publication,p.source_key FROM (${publications(s"($compatible)")}) p WHERE p.compatible""",
       sources.args++profileArgs(profile))
@@ -139,6 +139,21 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
           AND r.first>=0 AND r.first::bigint+r.count<=s.chunk_count
           AND p.slot=r.part_first+(selected.ordinal-r.first) OFFSET 0
       ) ch ON true""",List(tokens,Ints(picks.map(_.ordinal))))
+  }
+  // Keep the left-to-right float8 additions of SUM over unnest, without making one tuple per
+  // coordinate. Each projection carries both running totals forward (a sum of block sums would
+  // round differently). OFFSET 0 keeps the coordinate casts and intermediate sums from inlining.
+  private def manifestDistance(dimensions: Int): String = {
+    val termsPerProjection=64
+    val input="SELECT ch.embedding::real[]::float8[] AS a,coords AS b,bb,0::float8 AS dot,0::float8 AS aa FROM wanted"
+    val totals=(1 to dimensions).grouped(termsPerProjection).foldLeft(input) { (prev,indices) =>
+      val dot=indices.map(i => s"a[$i]*b[$i]").mkString("dot+","+","")
+      val aa=indices.map(i => s"a[$i]*a[$i]").mkString("aa+","+","")
+      s"SELECT a,b,bb,$dot AS dot,$aa AS aa FROM ($prev OFFSET 0) partial"
+    }
+    s"""CASE WHEN vector_dims(ch.embedding)=$dimensions THEN
+      (SELECT 1::float8-greatest(-1::float8,least(1::float8,dot/denom)) FROM
+        (SELECT dot,sqrt(aa*bb) AS denom FROM ($totals OFFSET 0) sums OFFSET 0) norm WHERE denom>0) END"""
   }
   private def semantic(request: RankRequest,sources: RetrievalPlan,profile: RetrievalProfile,wanted: VectorText,
     selection: Option[Vector[RankCompletion.Pick]]): RetrievalPlan = {
@@ -164,9 +179,9 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
         AND count(distance)=${picks.size} FROM nearest)"""
     ).getOrElse(request.scan match {
       case RankRequest.SemanticScan.BestEffort => "true"
-      case RankRequest.SemanticScan.Completed =>
-        "NOT EXISTS(SELECT 1 FROM vector_universe WHERE distance IS NULL)" + (if(manifest)
-          " AND (SELECT count(*) FROM vector_universe)=(SELECT coalesce(sum(chunk_count),0) FROM publications WHERE compatible)" else "")
+      case RankRequest.SemanticScan.Completed if manifest =>
+        "(SELECT count(distance)=count(*) AND count(*)=(SELECT coalesce(sum(chunk_count),0) FROM publications WHERE compatible) FROM vector_universe)"
+      case RankRequest.SemanticScan.Completed => "NOT EXISTS(SELECT 1 FROM vector_universe WHERE distance IS NULL)"
     })
     val rankFrom=if(manifest) manifestRankFrom else installedPieces.from
     val rankColumns=if(manifest) s"s.namespace,ch.part,ch.slot,s.compatible,$manifestRankIdentity" else s"ch.id,${installedPieces.identity}"
@@ -182,15 +197,22 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       RetrievalPlan(s""",word_matches AS ${if(bounded) "MATERIALIZED" else "NOT MATERIALIZED"} (${found.sql}$probe),
         words AS (SELECT $pick FROM word_matches $guard ORDER BY $byCredit LIMIT $legSize)""",found.args)
     }
-    val nearest=if(manifest && words.isEmpty) s"$pick,distance" else pick
+    // A vector-only exact page returns the logical identity directly: it never dereferences
+    // the physical slot after the cut. Don't write origin addresses into its census spool.
+    val logicalOnly=manifest && selection.isEmpty && program.isEmpty && request.excluded.isEmpty
+    val censusColumns=if(logicalOnly) s"s.compatible,$manifestRankIdentity" else rankColumns
+    val nearest=if(logicalOnly) s"compatible,$pieceColumns,distance" else if(manifest && words.isEmpty) s"$pick,distance" else pick
+    val censusDistance=if(manifest && selection.isEmpty) manifestDistance(profile.space.dimensions) else distance
     val vectorLeg=selection match {
-      case None => RetrievalPlan(s"""vector_universe AS MATERIALIZED(SELECT $rankColumns,$distance AS distance FROM $rankFrom WHERE s.compatible),
+      case None => RetrievalPlan(s"""vector_universe AS MATERIALIZED(SELECT $censusColumns,$censusDistance AS distance FROM $rankFrom WHERE s.compatible),
         nearest AS MATERIALIZED(SELECT $nearest FROM ($vectorPool) pool ORDER BY $byDistance LIMIT $legSize)""",Nil)
       case Some(picks) =>
         val selected=retained(picks)
         RetrievalPlan(s"nearest AS MATERIALIZED(SELECT $rankColumns,$distance AS distance FROM ${selected.sql})",selected.args)
     }
-    val vectors=s"""publications AS MATERIALIZED($pub),wanted AS MATERIALIZED(SELECT (?::vector)::real[] AS coords),${vectorLeg.sql}"""
+    val queryCoords=if(manifest && selection.isEmpty) """SELECT coords,(SELECT sum(b*b) FROM unnest(coords) b) AS bb
+      FROM (SELECT (?::vector)::real[]::float8[] AS coords OFFSET 0) q""" else "SELECT (?::vector)::real[] AS coords"
+    val vectors=s"""publications AS MATERIALIZED($pub),wanted AS MATERIALIZED($queryCoords),${vectorLeg.sql}"""
     val unionPicks=s"SELECT $pick FROM nearest"+words.fold("")(_ => s" UNION SELECT $pick FROM words")
     val evaluation=program.fold(RetrievalPlan("NULL::bigint",Nil))(_.evaluation)
     val veto=exclusion(request.excluded)
@@ -243,10 +265,10 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
   }
 
   def completed(request: RankRequest,profile: RetrievalProfile,wanted: VectorText,picks: Vector[RankCompletion.Pick]): RetrievalPlan =
-    semantic(request,scoped(request.scope,request.sourceOrder),profile,wanted,Some(picks))
+    semantic(request,scoped(request),profile,wanted,Some(picks))
 
   def rank(request: RankRequest,profile: Option[RetrievalProfile],vector: Option[List[Double]]): RetrievalPlan = {
-    val sources=scoped(request.scope,request.sourceOrder)
+    val sources=scoped(request)
     if(request.mode==RetrievalMode.Lexical) lexical(request,sources)
     else {
       val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))

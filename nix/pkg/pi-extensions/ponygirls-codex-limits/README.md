@@ -4,9 +4,11 @@ Loaded by `nix/hm/pi.nix`. Overlays only `openai-codex` model metadata, retainin
 
 Requires this repository's Pi `model-metadata-overlay.patch`. The configuration-form `modelMetadata` hook preserves provider transport classification, so subagents receive the discovered limits through their existing bounded public model descriptor. Native/custom-stream providers remain rejected; worker catalog defaults do not replace discovered limits.
 
-At session startup and subsequent Pi model-catalog refreshes, query Codex's authenticated model catalog. Match exact model slugs already known to Pi; select `max_context_window` when present, otherwise `context_window`. Missing metadata leaves Pi's catalog value unchanged except for the two pinned rollout fallbacks below. New model IDs are not fabricated: they require Pi's remaining model/transport metadata. Configured models and unrelated fields are preserved; explicit user `models.json` `modelOverrides` take precedence.
+At session startup and subsequent Pi model-catalog refreshes, query Codex's authenticated model catalog. Match exact model slugs already known to Pi; select `max_context_window` when present, otherwise `context_window`. Missing metadata leaves Pi's catalog value unchanged except for the pinned rollout fallbacks below. New model IDs are not fabricated: they require Pi's remaining model/transport metadata. Configured models and unrelated fields are preserved; explicit user `models.json` `modelOverrides` take precedence.
 
-### GPT-6.2 rollout fallback
+### Rollout fallbacks
+
+For `gpt-6.3-astra`, successful authenticated discovery without a limit uses **872,000 tokens** (`max_context_window` from `codex debug models --bundled` in Codex 0.177.3).
 
 After a successful authenticated discovery against the official endpoint, missing limits for exact IDs `gpt-6.2-astra` and `gpt-6.2-sol` use **872,000 tokens**, from OpenAI's [bundled Codex catalog at `6c0cee502d215e5df2dd9a303cf2e252229c9e12`](https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json). Any defined live limit takes precedence, including a smaller value. `/codex-limits` identifies loaded bundled fallbacks separately from live limits. No other family members, aliases, or future versions inherit them.
 

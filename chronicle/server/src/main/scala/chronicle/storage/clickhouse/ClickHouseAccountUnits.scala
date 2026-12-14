@@ -86,7 +86,7 @@ private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorag
     }
     // The engine serializes writers in this process and checks the head on commit across processes.
     // Even a unit that only takes exclusion must send a block. One marker suffices for the entire unit.
-    def mutex(owner: String): Unit = view.put(Row(ChronicleKinds.AccountFence.name, ChronicleKinds.AccountFenceKey, "", Columns.empty))
+    def mutex(owner: String): Unit = view.put(AccountFenceRow.row)
     def shared(id: String): Boolean = { mutex(id); enabled(id) }
     def sharedActor(id: String): Boolean = shared(id)
     def taken(id: String): Option[String] = { mutex(id); projected(id).map(_.credential) }
@@ -113,6 +113,10 @@ private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorag
       true
     }
   }
+}
+
+private[clickhouse] object AccountFenceRow {
+  val row: Row = Row(ChronicleKinds.AccountFence.name, ChronicleKinds.AccountFenceKey, "", Columns.empty)
 }
 
 /** A required companion write must refuse the whole unit even if the caller catches its failure. All writes,

@@ -8,6 +8,8 @@
   vmStateDirectory ? null,
   mountsJson ? "[]",
   managedConfigHome ? null,
+  agyManagedAssets ? null,
+  agySettingsJson ? "",
   piSharedAssets ? [ ],
   allowTmuxWindowQuery ? false,
   promptJson ? "[]",
@@ -19,7 +21,8 @@
   validatedSessionVariables ? { },
   sandboxPackages ? [ ],
   sessionVariables ? { },
-  profileSessionVarsJson ? "",
+  profileConfigJson ? "",
+  tokenCaptureKeys ? "",
 }:
 
 let
@@ -69,8 +72,12 @@ let
       "validatedSessionVariables.${name}: the fallback path contains a newline"
       "${name}=${path}") validatedSessionVariables;
   validatedVarsExports = lib.optionalString (validatedSessionVariables != { }) ''
-    export YOLO_RUNTIME_TOKEN_HELPER=${import ../../lib/runtime-token.nix { inherit pkgs; }}
     export YOLO_VALIDATED_VARS=${lib.escapeShellArg (lib.concatStringsSep "\n" validatedVarLines)}
+  '';
+  # A profile may register runtime tokens the profile-wide set does not, so the
+  # helper is exported whenever any registration exists.
+  runtimeTokenHelperExport = lib.optionalString (validatedSessionVariables != { } || tokenCaptureKeys != "") ''
+    export YOLO_RUNTIME_TOKEN_HELPER=${import ../../lib/runtime-token.nix { inherit pkgs; }}
   '';
   # Extra packages exposed only inside the sandbox: collect them into one
   # buildEnv and hand yolo.sh its bin dir (already reachable via the ro-bound
@@ -136,6 +143,8 @@ pkgs.writeShellScriptBin "yolo" ''
   export YOLO_MOUNT_FINDMNT=${pkgs.util-linux}/bin/findmnt
   export YOLO_MOUNTS_JSON=${lib.escapeShellArg mountsJson}
   export YOLO_MANAGED_CONFIG_HOME=${lib.escapeShellArg (if managedConfigHome == null then "" else managedConfigHome)}
+  export YOLO_AGY_MANAGED_ASSETS=${lib.escapeShellArg (if agyManagedAssets == null then "" else toString agyManagedAssets)}
+  export YOLO_AGY_SETTINGS_JSON=${lib.escapeShellArg agySettingsJson}
   export YOLO_CLIPBOARD_PROXY="${clipboardProxy}/bin/yolo-clipboard-proxy"
   export YOLO_CLIPBOARD_SHIM_DIR="${clipboardProxy}/tmux-shim"
   export YOLO_TMUX="${pkgs.tmux}/bin/tmux"
@@ -145,9 +154,11 @@ pkgs.writeShellScriptBin "yolo" ''
   ${piSharedAssetsExports}
   ${secretVarsExports}
   ${validatedVarsExports}
+  ${runtimeTokenHelperExport}
   ${sandboxBinExports}
   ${sessionVarsExports}
-  export YOLO_PROFILE_SESSION_VARS_JSON=${lib.escapeShellArg profileSessionVarsJson}
+  export YOLO_PROFILE_CONFIG_JSON=${lib.escapeShellArg profileConfigJson}
+  export YOLO_TOKEN_CAPTURE_KEYS=${lib.escapeShellArg tokenCaptureKeys}
   ${promptJsonExports}
   ${prehooksJsonExports}
   ${sandboxHooksJsonExports}

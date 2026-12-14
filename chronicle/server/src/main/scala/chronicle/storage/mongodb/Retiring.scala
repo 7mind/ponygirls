@@ -44,6 +44,10 @@ private[mongodb] final class Removal(unit: WriteUnit, keys: Int, bounds: UnitBou
     }
   }
 
+  private var selectedPieces = Vector.empty[String]
+  def consumedSlice(origin: UUID, lo: Long, until: Long): Boolean =
+    selectedPieces.iterator.sameElements((lo until until).iterator.map(n => PieceDocs.key(origin, Math.toIntExact(n))))
+
   /** Removes what makes the pieces in `range` searchable, their documents of words and of vectors, and with `whole`
     * the pieces themselves, piece by piece in the order of their keys, as many as the unit may still take. Answers
     * the key of the last piece it removed. */
@@ -63,9 +67,13 @@ private[mongodb] final class Removal(unit: WriteUnit, keys: Int, bounds: UnitBou
       count += 1
     }
     if (count == 0 && taken == 0 && found.nonEmpty) bounds.admit(documents + 1L + others.size, entries + found.head._2)
+    selectedPieces = found.iterator.take(count).map(_._1).toVector
     if (count > 0) {
-      val all = span(found.head._1, found(count - 1)._1)
-      (SearchDocs.words :: others).foreach(_.in(unit).deleteAll(all))
+      import scala.jdk.CollectionConverters.*
+      // A wordless piece between two word rows was not charged. Its native rows go through the bounded
+      // single-key sweeps, not the span between those two rows.
+      val selected = Filters.in("_id", selectedPieces.asJava)
+      (SearchDocs.words :: others).foreach(_.in(unit).deleteAll(selected))
       taken += count
     }
     if (room <= 0 || count < found.size) left = true
@@ -142,7 +150,10 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
         List(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection, TagCounts.counts.collection).foreach(removal.rows(_, under))
         removal.more
       case Leftover.Lineage(source, lineage, next) =>
-        !Sources.get(unit, source).flatMap(_.published).exists(_.lineage == lineage) && (GenerationDocs.versionOf(unit, lineage, next) match {
+        !Sources.get(unit, source).flatMap(_.published).exists {
+          case PublishedGeneration.Lineage(_, _, id, _) => id == lineage
+          case _: PublishedGeneration.Flat => false
+        } && (GenerationDocs.versionOf(unit, lineage, next) match {
           case Some(generation) =>
             val under = Keys.under(Keys.id(generation))
             removal.pieces(under, whole = false)
@@ -156,10 +167,11 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
       case range @ Leftover.Range(_, origin, _, lo, hi) =>
         val until = math.min(hi, lo + rows)
         val keys = ContentRows.between(PieceDocs.key(origin, Math.toIntExact(lo)), PieceDocs.key(origin, Math.toIntExact(until)))
-        val last = removal.pieces(keys, whole = false)
+        removal.pieces(keys, whole = false)
         if (!removal.more) removal.rows(SearchDocs.vectors, keys)
-        // A unit that leaves something has removed something: one that could remove nothing was refused (Removal).
-        val reached = if (removal.more) last.map(key => PublicationRows.ordinal(SearchDocs.words, key, 2) + 1L).getOrElse(throw DomainError("internal", "a removal that took nothing and left something")) else until
+        // A word frontier cannot pass a vector-only key. On an incomplete slice the deletes themselves
+        // are progress: its indexed seeks start at the same lower bound but never revisit deleted keys.
+        val reached = if (removal.more && !removal.consumedSlice(origin, lo, until)) lo else until
         if (reached < hi && reached != lo) Leftovers.put(unit, range.copy(lo = reached))
         reached < hi
     }

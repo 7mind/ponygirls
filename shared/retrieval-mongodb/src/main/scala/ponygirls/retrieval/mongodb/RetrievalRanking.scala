@@ -20,7 +20,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
   def ranked(request: RankRequest, vector: Option[List[Double]], time: ReadDeadline.Running,
     open: (RetrievalScope, ReadDeadline.Running) => RankingInput, validate: Boolean): Ranked = {
     val limit = RankRequest.rankingLimit(request.mode, index.candidatesPerLeg)
-    if (validate) request.check(limit)
+    if (validate) request.checkWithRestriction(limit)
     val scan = open(request.scope, time)
     if (request.mode == Lexical) {
       scan.checkRule()
@@ -46,7 +46,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
     val first = new Top[Vector[Piece]](prefix)(using lexicalGroupOrder)
     var (matches, total) = (0L, 0L)
     if (plan.predicate != Predicate.NoChunks) {
-      scan.selected(false, None, Set.empty, request.sourceOrder, SourceOrder.Encoded).foreach { (_, source) =>
+      scan.selected(false, None, Set.empty, request.sourceOrder, SourceOrder.Encoded, request.restriction).foreach { (_, source) =>
         val best = new Top[Piece](request.perSource)(using wordOrder)
         val retained = new Top[Piece](WordCandidates.PerSession)(using Ordering.by(_.tie))
         var seen = 0
@@ -82,7 +82,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
     val words = new Top[Piece](perLeg)(using wordOrder)
     val bounded = request.policy == WordCandidates.BoundedPieces
     var (wordMatches, expected) = (0L, 0L)
-    scan.selected(true, Option.unless(every)(profile), Set.empty, request.sourceOrder, SourceOrder.Encoded).foreach { (_, source) =>
+    scan.selected(true, Option.unless(every)(profile), Set.empty, request.sourceOrder, SourceOrder.Encoded, request.restriction).foreach { (_, source) =>
       val compatible = source.publication.exists(_.compatible(profile))
       val distances = Option.when(compatible)(scan.distances(source, wanted))
       distances.foreach { found =>
@@ -153,7 +153,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
         time.run(RetrievalScopePlan.checkClause(clause.filters, index.searchLimits.scopeCommandBytes))
       }
       scan.checkRule()
-      val selected = if (clauses.isEmpty) Iterator.empty else scan.selected(!heads, None, filters.keys, request.sourceOrder, request.sourceOrder)
+      val selected = if (clauses.isEmpty) Iterator.empty else scan.selected(!heads, None, filters.keys, request.sourceOrder, request.sourceOrder, None)
       val found = selected.flatMap { (row, source) =>
         val holds = filters.holds(row)
         val admitted = if (holds(0)) clauses.filter(c => holds(c.index + 1)) else Vector.empty

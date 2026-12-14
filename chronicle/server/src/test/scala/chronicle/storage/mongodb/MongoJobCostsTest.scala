@@ -46,7 +46,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       // candidates of its order, of each step of a lane.
       val poll = List(jobs, jobs)
       cost("claim, a poll of all owners that finds no job", everyOwner ++ poll)(assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None))
-      cost("claimInLane, a lane's poll that finds no job: its two steps", everyOwner ++ poll :+ jobs)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle))
+      cost("claimInLane, a lane's poll that finds no job: its two steps", everyOwner ++ poll :+ jobs)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle))
       cost("claim, a poll of one owner that finds no job", oneOwner ++ poll)(assertEquals(owned(storage), None))
       val queued = ingested(storage, "a")
       var claim: Claim = null
@@ -147,7 +147,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
           check(s"$round: today's order ($large)", queued, today, 1, read, passed(kept, read, queuedOf("a"), bySource))
         }
         // The waiting order: a class lane's two steps, each one range, and lane 0's, three and six.
-        for ((lane, ranges) <- List(ClaimLane.of(1, 1) -> List(1, 1), ClaimLane.of(2, 1) -> List(1, 1), ClaimLane.of(0, 1) -> List(3, 6))) {
+        for ((lane, ranges) <- List(ClaimLane.of(1, 1, 1) -> List(1, 1), ClaimLane.of(2, 1, 1) -> List(1, 1), ClaimLane.of(0, 1, 1) -> List(3, 6))) {
           val found = candidates(Claims.Order.Waiting(lane))
           assertEquals(found.size, 3, s"the Running jobs and the lane's two steps: $found")
           ClaimRule.steps(lane).zip(found.tail).zip(ranges).foreach { case ((step, statement), merged) =>

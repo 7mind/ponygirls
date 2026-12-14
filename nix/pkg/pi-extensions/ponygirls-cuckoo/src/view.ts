@@ -181,7 +181,7 @@ export function cuckooOverview(status: CuckooOverviewStatus, nowMs: number): Pon
 }
 
 export class CuckooView {
-  private readonly pane = new CustomViewToggle();
+  private readonly pane = new CustomViewToggle('fullscreen');
   private active = true;
   private readonly inquire: (ctx: ExtensionContext) => void;
   private readonly comments: CommentHost;

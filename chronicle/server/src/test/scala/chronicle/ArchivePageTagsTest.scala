@@ -454,8 +454,15 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
   test("specified: the statement that counts a semantic leg's visible set builds no tag list for an expression without tag: and builds the corpus's for one with; every statement of a read that sends the corpus has the read's one form; a search that is answered by clauses sends no such count, and names a tag table in its statement of rows and, where its clauses' fields read the tags, in the statements that read the fields") { recorded { (s,r) =>
     val stored=corpus(s)
     def counted(view: View,q: ArchiveQuery): (List[Sent],List[Sent]) = { val sent=pages(r,view,"a",q,1)._2; (counts(sent),sent) }
-    /** The relation `corpus` of a count's statement, whole. */
-    def corpusOf(statement: Sent): String = statement.sql.substring(0,statement.sql.indexOf(") "+visibleCount)+1)
+    /** The relation `corpus` of a count's statement, whole: of the count up to a bound, in which the statement's
+      * select follows the relation, and of the count behind the gate, which a read under a required field sends
+      * since unit LC of the campaign of the embedding models (the list counts first; the expression joined to NOT
+      * tag: is under one) and in which the relation `gate` follows it. */
+    def corpusOf(statement: Sent): String = {
+      val ends=List(") "+visibleCount,"),gate AS MATERIALIZED(").map(statement.sql.indexOf(_)).filter(_>=0)
+      assertEquals(ends.size,1,s"a count's statement, up to a bound or behind the gate: ${statement.sql}")
+      statement.sql.substring(0,ends.head+1)
+    }
     for(view <- views; expression <- List("needle","mode:semantic needle","copper bridge OR amber","needle project:alpha"); relevance <- either; q=query(expression,relevance=relevance); if byClauses(view,q)) {
       // A search that is answered by clauses counts no visible set of a corpus: a clause counts its admitted sessions'
       // pieces. Of all it sends, the statement of its page's rows alone names a tag table. Where its clauses' fields
@@ -595,7 +602,25 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((probes(s,selectOf(sent.head)),probes(s,selectOf(taggedSent.head))),(limit.toLong,limit.toLong),s"$what: built for the page, a tag list for each of its rows, in both reads")
       } else {
         val (statements,taggedStatements)=(sent.filter(_.sql.contains(pageRelation)),taggedSent.filter(_.sql.contains(pageRelation)))
-        assert(statements.nonEmpty && statements.size==taggedStatements.size,what)
+        // Each read sent its page statement. With a semantic leg it is no longer asserted that both send it equally often:
+        // PostgreSQL plans the first pass as a walk of the vector index or a sort of the vector table, at another estimate
+        // in each form, and a short walk sends it once more (.local/embedding-models-20261205/evidence/PT/REPORT-PT.md).
+        assert(statements.nonEmpty && taggedStatements.nonEmpty,what)
+        if(vectors(ArchiveExpression.parse(q.expression)).isEmpty) assertEquals(statements.size,taggedStatements.size,what)
+        // How often each read executes its page statement, held for each read on its own and by no second
+        // execution of a statement: the plan of a first pass follows the statistics of the space's vector table,
+        // which an automatic ANALYZE changes while the case runs, so a first page statement that is executed again
+        // need not walk as it did (unit PT's report; ruling 1 of the port of unit LC onto main, with its control).
+        // The read without the field: with a leg once, or twice where its first pass came back short of the set
+        // that its count found (SemanticLeg.complete); without a leg once.
+        val leg=vectors(ArchiveExpression.parse(q.expression)).nonEmpty
+        assert(statements.size==1 || (leg && statements.size==2),s"$what: ${statements.size} executions of the page statement without the field, ${if(leg) "with a leg: one or two" else "without a leg: one"}")
+        // The expression joined to NOT tag: is under a required field. With a leg its read counts the legs' set
+        // first (unit LC of the campaign of the embedding models: the list counts first); on this fixture the
+        // count finds the set within the bound of its limit, and the read executes its page statement once, with
+        // the legs exact: it sends no first pass, so this number rests on no plan. Without a leg it sends its
+        // page once, as the read without the field does.
+        assertEquals(taggedStatements.size,1,s"$what: the executions of the page statement under the field")
         // Every execution of the page statement, the second of a leg that the first left short too.
         assertEquals(taggedStatements.map(probes(s,_)),taggedStatements.map(_ => visible.toLong),s"$what: built in the corpus, a tag list for every visible session")
         assertEquals(statements.map(probes(s,_)),statements.map(_ => limit+1L),s"$what: built for the page, a tag list for each of its rows and the lookahead")

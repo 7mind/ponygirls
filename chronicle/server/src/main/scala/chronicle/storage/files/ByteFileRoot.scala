@@ -11,6 +11,7 @@ import scala.util.Using
 
 private[files] enum DiskPoint {
   case ReservationReady, BeforeInstall, AfterInstall, AfterUnlink, MarkerLinked
+  case AfterUnnamedFinal, AfterUnnamedTemporary, AfterUnnamedForce
 }
 private[files] enum ForceTarget {
   case Inode, Marker, Shard, Objects, Root
@@ -144,6 +145,13 @@ private[files] object ByteFileRoot {
       throw ByteFailure.Binding("expected a private regular file")
   }
   def regular(dir: Dir, name: String): Unit = requireFile(attributes(dir, Path.of(name)), dir)
+  def regularKey(dir: Dir, name: String): AnyRef = {
+    val attrs = attributes(dir, Path.of(name))
+    requireFile(attrs, dir)
+    Option(attrs.fileKey()).getOrElse(throw ByteFailure.Binding("file keys required"))
+  }
+  // Point-only, descriptor-relative and NOFOLLOW: a symlink, directory or special entry is still present.
+  def entryExists(dir: Dir, name: String): Boolean = absent(attributes(dir, Path.of(name))).nonEmpty
   def child(dir: Dir, name: String): Dir = {
     val leaf = Path.of(name)
     val a = attributes(dir, leaf)

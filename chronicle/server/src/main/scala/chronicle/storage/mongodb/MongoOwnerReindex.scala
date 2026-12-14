@@ -2,12 +2,13 @@ package chronicle.storage.mongodb
 
 import chronicle.{Check, Claim, ClaimRule, DomainError, IndexProfileCatalog, OwnerProfileSwitch, OwnerReindex, OwnerReindexOutcome, OwnerReindexPreview, OwnerTarget, Wire}
 import chronicle.api.{JobState, ReindexStatusResult}
-import com.mongodb.client.model.{Accumulators, Aggregates, Filters}
+import com.mongodb.client.model.Filters
 import io.circe.Json
 import java.util.UUID
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
 
 private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: IndexProfileCatalog) extends OwnerReindex {
+  import MongoTransferWorkCohortsRows.{Request, bind, broken, memberDocument, requestDocument}
   import Rebuilds.*
 
   def preview(owner: String): OwnerReindexPreview = storage.reading(view => preview(view, owner))
@@ -55,7 +56,8 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
       val published = source.published.map(p => GenerationDocs.get(view, p.generation, None)
         .getOrElse(throw DomainError("internal", "a published source has no generation")))
       add(Json.arr(Json.fromString(source.id.toString), Json.fromInt(source.head), Json.fromString(Stored(Revisions.collection.name, head).text("binding")),
-        published.fold(Json.Null)(p => Json.arr(Json.fromString(p.id.toString), Json.fromString(p.profile), Json.fromInt(p.revision), Json.fromBoolean(p.retired), Json.fromString(p.run.toString)))).noSpaces)
+        published.fold(Json.Null)(p => Json.arr(Json.fromString(p.id.toString), Json.fromString(p.profile), Json.fromInt(p.revision), Json.fromBoolean(p.retired),
+          p.publishingRun.fold(Json.Null)(run => Json.fromString(run.toString))))).noSpaces)
     }
     jobs.foreach { job =>
       add(Json.arr(Json.fromString(job.id.toString), Json.fromString(job.source.toString), Json.fromInt(job.revision), Json.fromString(job.profile),
@@ -77,10 +79,9 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
     val current = target(view, owner)
     val key = requestKey(owner, request)
     requests.in(view).get(key).map { doc =>
-      val row = Stored(requests.name, doc)
-      Check(row.text("profile") == profile && row.text("hash") == hash, "conflict", "rebuild request ID bound to another selection")
-      val heads = row.long("heads")
-      OwnerReindexOutcome(request, profile, heads, heads, 0L, row.long("invalidated"))
+      val row = readRequest(doc)
+      Check(row.outcome.targetProfile == profile && row.hash == hash, "conflict", "rebuild request ID bound to another selection")
+      row.outcome
     }.getOrElse {
       val selection = selected(view, owner, current)
       val plan = selection.plan
@@ -94,7 +95,8 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
         val run = UUID.randomUUID()
         val next = job.fold(StoredJob(UUID.randomUUID(), source.id, owner, source.head, profile, JobState.Queued, 0L, run, 0, None, None, None,
           0, None, 0L, 0L, waiting, Some(true), 0, 0L))(job => job.copy(state = JobState.Queued, fence = job.fence + (if (job.unfinished) 2L else 1L),
-          run = run, attempts = 0, until = None, error = None, failureStage = None, completed = 0, total = None, waitingSince = waiting, bulk = Some(true), consecutive = 0))
+          run = run, attempts = 0, until = None, error = None, failureStage = None, completed = 0, total = None, waitingSince = waiting, bulk = Some(true), consecutive = 0,
+          retryEpoch = 0L))
         next -> job.fold(JobDocs.collection.entries)(JobDocs.changeEntries(_, next))
       }
       val nextIds = jobs.iterator.map(_._1.id).toSet
@@ -108,41 +110,45 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
       Targets.put(view, owner, OwnerTarget(profile, epoch))
       ended.foreach((_, job) => JobDocs.put(view, job))
       removal.write(view)
-      jobs.foreach { (job, _) =>
+      selection.sources.zip(jobs).foreach { (source, entry) =>
+        val job = entry._1
         JobDocs.put(view, job)
-        members.in(view).insert(Doc("_id" -> Doc.text(memberKey(key, job.source)), "source" -> Doc.text(job.source.toString), "requestKey" -> Doc.text(key), "job" -> Doc.text(job.id.toString),
-          "revision" -> Doc.int(job.revision), "run" -> Doc.text(job.run.toString), "epoch" -> Doc.long(epoch), "profile" -> Doc.text(profile),
-          "completed" -> Doc.flag(false), "retired" -> Doc.flag(false)))
+        members.in(view).insert(memberDocument(captured(owner, request, OwnerTarget(profile, epoch), job, source)))
       }
       val invalidated = unfinished.count(_.state == JobState.Running).toLong
-      requests.in(view).insert(Doc("_id" -> Doc.text(key), "owner" -> Doc.text(owner), "request" -> Doc.text(request.toString), "profile" -> Doc.text(profile),
-        "hash" -> Doc.text(hash), "created" -> Doc.instant(view.now), "heads" -> Doc.long(plan.heads), "invalidated" -> Doc.long(invalidated), "purgedComplete" -> Doc.long(0L), "purgedSuperseded" -> Doc.long(0L)))
-      OwnerReindexOutcome(request, profile, plan.heads, plan.heads, 0L, invalidated)
+      val outcome = OwnerReindexOutcome(request, profile, plan.heads, plan.heads, 0L, invalidated)
+      requests.in(view).insert(requestDocument(Request(owner, request, profile, hash, view.now, outcome, 0L, 0L)))
+      outcome
     }
   }
 
   def status(view: ReadUnit, owner: String, request: UUID): ReindexStatusResult = {
     enabled(view, owner)
     val key = requestKey(owner, request)
-    val row = requests.in(view).get(key).map(Stored(requests.name, _)).getOrElse(throw DomainError("not-found", "rebuild request not found"))
-    val profile = row.text("profile")
+    val row = requests.in(view).get(key).map(readRequest).getOrElse(throw DomainError("not-found", "rebuild request not found"))
     val current = target(view, owner)
     val judged = JobDocs.judged(view)
     val outcomes = members.in(view).all(Query(Keys.under(Keys.text(key)))).map { doc =>
-      val member = Stored(members.name, doc)
-      if (member.flag("completed")) "complete"
+      val member = bind(readMember(doc), row.binding)
+      if (member.completion.fulfilled) "complete"
       else {
-        val source = Sources.get(view, uuid(members, member, "source"))
-        val job = JobDocs.get(view, uuid(members, member, "job"))
-        val leases = job.exists(j => ClaimRule.leased(j.state, j.until, judged))
-        if (!source.exists(s => !s.tombstone && (s.head == member.int("revision") || leases)) ||
-            !job.exists(_.run == uuid(members, member, "run")) || current != OwnerTarget(profile, member.long("epoch"))) "superseded"
-        else if (job.exists(_.state == JobState.Failed)) "failed"
-        else "pending"
+        val source = Sources.get(view, member.source)
+        if (source.exists(_.owner != owner)) broken(members, "source")
+        source.filterNot(_.tombstone) match {
+          case None => "superseded"
+          case Some(live) =>
+            val job = JobDocs.get(view, member.job)
+            job.foreach(checkJob(member, _))
+            val leases = job.exists(j => ClaimRule.leased(j.state, j.until, judged))
+            if ((live.head != member.revision && !leases) || !job.exists(_.run == member.run) || current != OwnerTarget(row.profile, member.epoch)) "superseded"
+            else if (job.exists(_.state == JobState.Failed)) "failed"
+            else "pending"
+        }
       }
     }
-    ReindexStatusResult(request, profile, row.long("heads"), row.long("purgedComplete") + outcomes.count(_ == "complete"),
-      row.long("purgedSuperseded") + outcomes.count(_ == "superseded"), outcomes.count(_ == "failed").toLong, outcomes.count(_ == "pending").toLong)
+    val total = row.purgedComplete + row.purgedSuperseded + outcomes.size.toLong
+    ReindexStatusResult(request, row.profile, total, row.purgedComplete + outcomes.count(_ == "complete"),
+      row.purgedSuperseded + outcomes.count(_ == "superseded"), outcomes.count(_ == "failed").toLong, outcomes.count(_ == "pending").toLong)
   }
 
   def switchPlan(view: ReadUnit, owner: String): OwnerProfileSwitch.Preview = {
@@ -186,135 +192,150 @@ private[mongodb] object Rebuilds {
     * a cohort's request of the owner stands (`OwnerRetry.mass`). */
   val RequestHeld = "cohort-request-held"
 
-  /** The cohort of an owner's mass retry: the request's document and a member for each job that the mass retry
-    * renewed, `jobs`, each as the apply writes it, in its new run. They are the documents of a rebuild's cohort
-    * ([[MongoOwnerReindex.rebuild]] writes its own), which [[MongoOwnerReindex.status]], [[published]] and
-    * [[eraseSource]] read: the request with the plan's hash, the renewed jobs as its heads and no invalidated claim;
-    * a member neither completed nor retired, at `target`, the owner's target as it stands, which a mass retry does
-    * not move. So a source that was renewed before under the same target has another member at this epoch. */
-  def renewed(view: WriteUnit, owner: String, request: UUID, target: OwnerTarget, hash: String, jobs: Vector[StoredJob]): Unit = {
-    val key = requestKey(owner, request)
-    jobs.foreach { job =>
-      members.in(view).insert(Doc("_id" -> Doc.text(memberKey(key, job.source)), "source" -> Doc.text(job.source.toString), "requestKey" -> Doc.text(key), "job" -> Doc.text(job.id.toString),
-        "revision" -> Doc.int(job.revision), "run" -> Doc.text(job.run.toString), "epoch" -> Doc.long(target.epoch), "profile" -> Doc.text(target.profile),
-        "completed" -> Doc.flag(false), "retired" -> Doc.flag(false)))
-    }
-    requests.in(view).insert(Doc("_id" -> Doc.text(key), "owner" -> Doc.text(owner), "request" -> Doc.text(request.toString), "profile" -> Doc.text(target.profile),
-      "hash" -> Doc.text(hash), "created" -> Doc.instant(view.now), "heads" -> Doc.long(jobs.size.toLong), "invalidated" -> Doc.long(0L), "purgedComplete" -> Doc.long(0L), "purgedSuperseded" -> Doc.long(0L)))
+  import MongoTransferWorkCohortsRows.{Binding, Member, PublicationId, Request, bind, broken, memberDocument, readBinding, requestDocument}
+  export MongoTransferWorkCohortsRows.{insertingMember, insertingRequest, readMember, readRequest}
+
+  def checkJob(row: Member, job: StoredJob): Unit = {
+    if (row.job != job.id || row.source != job.source || row.owner != job.owner || row.revision != job.revision || row.profile != job.profile)
+      broken(members, "job")
   }
-  /** Every member of the claim's source at the claim's target, its profile and its epoch. A rebuild gives a source
-    * one member, at the epoch that it moves its owner's target to. An owner's mass retry gives the source of each job
-    * that it renews one more at the owner's unchanged epoch, which can be 0: a source can have several at one epoch,
-    * and what a publication completes and retires is decided over all of them. */
-  private def membersAt(view: ReadUnit, claim: Claim): Vector[Stored] =
-    members.in(view).all(Query(Filters.and(Filters.eq("source", claim.sessionId.toString), Filters.eq("epoch", Doc.long(claim.targetEpoch)))))
-      .map(Stored(members.name, _)).filter(_.text("profile") == claim.profile)
-  /** Whether the job in its run is a member at its owner's target: the one member of that job and run stands at
-    * the target's epoch and profile. */
-  def currentMember(view: ReadUnit, target: OwnerTarget, job: StoredJob): Boolean = target.profile == job.profile && members.in(view)
-    .first(Query(Filters.and(Filters.eq("job", job.id.toString), Filters.eq("run", job.run.toString))).projected(ContentRows.only("epoch", "profile")))
-    .map(Stored(members.name, _)).exists(row => row.long("epoch") == target.epoch && row.text("profile") == target.profile)
-  private def exact(row: Stored, claim: Claim): Boolean = row.text("job") == claim.jobId.toString && row.text("run") == claim.runId.toString
-  private def retiring(row: Stored, claim: Claim): Boolean = !row.flag("retired") && row.int("revision") <= claim.revision
-  // Exact run identity is independent of the target epoch, and is asked at every epoch: a rebuild's member stands
-  // above epoch zero, and the member that an owner's mass retry makes of a job stands at its owner's unchanged
-  // epoch, which is zero for an owner whose target nothing has moved.
-  def exact(view: ReadUnit, claim: Claim): Boolean = members.in(view)
-    .first(Query(Filters.and(Filters.eq("job", claim.jobId.toString), Filters.eq("run", claim.runId.toString))).projected(ContentRows.only("_id"))).nonEmpty
+  def captured(owner: String, request: UUID, target: OwnerTarget, job: StoredJob, source: StoredSource): Member = {
+    if (source.id != job.source || source.owner != owner || source.tombstone || job.profile != target.profile) broken(members, "source")
+    Member(owner, request, source.id, job.revision, job.id, job.run, target.epoch, target.profile, PublicationId.Recorded(source.published.map(_.generation)),
+      PublicationId.Recorded(None), PublicationId.Recorded(None))
+  }
+
+  /** A renewal names the actual source pointer at the unchanged epoch, including epoch zero. A mass retry
+    * without renewals does not call this writer and creates no cohort. */
+  def renewed(view: WriteUnit, owner: String, request: UUID, target: OwnerTarget, hash: String, jobs: Vector[StoredJob]): Unit = {
+    val sources = Sources.all(view, jobs.map(_.source))
+    jobs.foreach { job =>
+      val source = sources.getOrElse(job.source, broken(members, "source"))
+      members.in(view).insert(memberDocument(captured(owner, request, target, job, source)))
+    }
+    val heads = jobs.size.toLong
+    val outcome = OwnerReindexOutcome(request, target.profile, heads, heads, 0L, 0L)
+    requests.in(view).insert(requestDocument(Request(owner, request, target.profile, hash, view.now, outcome, 0L, 0L)))
+  }
+
+  private def parent(view: ReadUnit, row: Member): Binding =
+    requests.in(view).first(Query.id(row.parent).projected(ContentRows.only("owner", "request", "profile"))).map(readBinding)
+      .getOrElse(broken(members, "requestKey"))
+
+  /** Several requests can have members at a source's same epoch. The request's selected profile, not
+    * the receipt profile or today's target, binds the stored member to that epoch. */
+  private def at(view: ReadUnit, source: UUID, target: OwnerTarget): Vector[Member] = {
+    val parents = scala.collection.mutable.Map.empty[String, Binding]
+    members.in(view).all(Query(Filters.and(Filters.eq("source", source.toString), Filters.eq("epoch", Doc.long(target.epoch)))))
+      .map { doc =>
+        val row = readMember(doc)
+        bind(row, parents.getOrElseUpdate(row.parent, parent(view, row)))
+      }.filter(_.profile == target.profile)
+  }
+  private def membersAt(view: ReadUnit, claim: Claim): Vector[Member] =
+    at(view, claim.sessionId, OwnerTarget(claim.profile, claim.targetEpoch)).map { row =>
+      if (row.owner != claim.owner) broken(members, "source")
+      row
+    }
+  private def byRun(view: ReadUnit, job: UUID, run: UUID): Option[Member] = members.in(view)
+    .first(Query(Filters.and(Filters.eq("job", job.toString), Filters.eq("run", run.toString)))).map { doc =>
+      val row = readMember(doc)
+      bind(row, parent(view, row))
+    }
+  def currentMember(view: ReadUnit, target: OwnerTarget, job: StoredJob): Boolean = target.profile == job.profile &&
+    byRun(view, job.id, job.run).exists { row => checkJob(row, job); row.epoch == target.epoch }
+
+  private def exact(row: Member, claim: Claim): Boolean = row.job == claim.jobId && row.run == claim.runId
+  private def retiring(row: Member, claim: Claim): Boolean = !row.retirement.fulfilled && row.revision <= claim.revision
+  // Exact run identity affects root/reuse independently of target epoch, including epoch zero.
+  def exact(view: ReadUnit, claim: Claim): Boolean = byRun(view, claim.jobId, claim.runId).exists { row =>
+    if (row.owner != claim.owner || row.source != claim.sessionId || row.revision != claim.revision || row.profile != claim.profile) broken(members, "job")
+    true
+  }
   def requiresRoot(view: ReadUnit, claim: Claim): Boolean = exact(view, claim) || membersAt(view, claim).exists(retiring(_, claim))
 
   /** Keep aggregate rebuild history without retaining a purged source's cohort link. */
   def eraseSource(view: WriteUnit, source: UUID, bounds: UnitBounds): Boolean = members.in(view)
     .first(Query(Filters.eq("source", source.toString))).exists { doc =>
-      val member = Stored(members.name, doc)
-      val bucket = if (member.flag("completed")) "purgedComplete" else "purgedSuperseded"
+      val row = readMember(doc)
+      val request = requests.in(view).get(row.parent).map(readRequest).getOrElse(broken(members, "requestKey"))
+      bind(row, request.binding)
+      val bucket = if (row.completion.fulfilled) "purgedComplete" else "purgedSuperseded"
+      if (request.purgedComplete + request.purgedSuperseded >= request.outcome.heads) broken(requests, bucket)
       bounds.admit(2, requests.entries + members.entries)
-      Check(requests.in(view).update(Filters.eq("_id", member.text("requestKey")), Doc("$inc" -> Doc(bucket -> Doc.long(1L)))),
+      Check(requests.in(view).update(Filters.eq("_id", row.parent), Doc("$inc" -> Doc(bucket -> Doc.long(1L)))),
         "internal", "a cohort member has no rebuild request")
-      members.in(view).delete(member.id)
+      members.in(view).delete(row.id)
       true
     }
 
-  private val Source = "source"
-  private val RetirementCount = "publications"
-  private val SourcesPerStatement = 1000
-  private def unretired = Filters.and(Filters.gte("version", Doc.int(0)), Filters.eq("retired", false))
-  private def priorPublications(claim: Claim) = Filters.and(Filters.eq(Source, claim.sessionId.toString), unretired)
   val retirementEntries: Int = GenerationDocs.collection.entries + Leftovers.collection.entries
+  private final case class Pin(id: UUID, format: Option[String], flat: Boolean)
 
-  /** A rebuild that cannot retire one of its members' pins must not queue any member. The largest count in each
-    * batch is sufficient: the same monotone budget applies to every source's eventual retiring switch. */
+  /** Use the publication codec's eligibility for both forms. The held-type predicate just discards staged
+    * rows before fetching candidates. An admitted retirement can never write more than two rows per pin. */
+  private def prior(view: ReadUnit, source: UUID, bounds: UnitBounds, switching: Option[UUID], checkedPrevious: Option[StoredGeneration]): Vector[Pin] = {
+    val pins = GenerationDocs.collection
+    val select = Filters.and(Filters.eq("source", source.toString), Filters.eq("retired", false), Filters.`type`(GenerationDocs.HeldField, org.bson.BsonType.DOCUMENT))
+    val eligible = switching.fold(select)(id => Filters.and(select, Filters.ne("_id", id.toString)))
+    val maximum = math.min(bounds.documents / 2, bounds.indexEntries / retirementEntries)
+    val found = pins.in(view).all(Query(eligible).hinted(GenerationDocs.BySource.keys).projected(ContentRows.only("format", "version", "lineage")).limited(maximum + 1))
+    bounds.admit(found.size * 2L, found.size.toLong * retirementEntries)
+    found.map { doc =>
+      val row = Stored(pins.name, doc)
+      val id = ContentRows.uuid(pins, "_id", row.id)
+      val previous = checkedPrevious.filter(_.id == id)
+      val published = previous.fold(GenerationDocs.ownsPublishedPayload(view, id).contains(true))(_.published)
+      if (!published) broken(pins, GenerationDocs.HeldField)
+      Pin(id, row.textOption("format"), row.intOption("version").isEmpty && row.textOption("lineage").isEmpty)
+    }
+  }
+
+  /** Both admissions run before any cohort writes, and count the same published pins as the switch. */
   def admitRetirements(view: ReadUnit, sources: Vector[StoredSource], limits: PublicationLimits, bounds: UnitBounds): Unit =
-    sources.iterator.map(_.id.toString).grouped(SourcesPerStatement).foreach { batch =>
-      val largest = GenerationDocs.collection.in(view).aggregate(Seq(
-        Aggregates.`match`(Filters.and(Filters.in(Source, batch*), unretired)),
-        Aggregates.group(s"$$$Source", Accumulators.sum(RetirementCount, Doc.long(1L))),
-        Aggregates.sort(Doc(RetirementCount -> Doc.int(-1))), Aggregates.limit(1)), None)
-      // A rebuild gives each of its sources one member at its new epoch: that one is what the source's switch writes.
-      largest.headOption.foreach(row =>
-        Publication.admitRetirement(Stored(GenerationDocs.collection.name, row).long(RetirementCount), members = 1L, limits, bounds))
+    sources.foreach { source =>
+      val older = prior(view, source.id, bounds, None, None).size.toLong
+      Publication.admitRetirement(older, members = 1L, limits, bounds)
     }
 
-  /** A mass retry that cannot retire the pins of one of the sources whose job it renews must not queue any job, as
-    * a rebuild must not ([[admitRetirements]]). The publication of a renewed job is a root that retires its source's
-    * earlier publications and writes, with the job's own member, every member of the source at `target` that still
-    * waits for its retirement: the renewed job is of its source's head, so each of them waits at its revision or an
-    * earlier one. The reservation of each source's switch is admitted here by its own two numbers, since a source
-    * with the most earlier publications need not be the one with the most waiting members: two statements for
-    * every [[SourcesPerStatement]] sources. A source without an earlier publication and without another member that
-    * waits has no reservation ([[Publication.admitRetirement]]): the publication of its renewed job retires nothing
-    * and writes the job's own member alone, an ordinary root's switch with one document more, which is checked at
-    * that switch as every publication's is. */
   def admitRenewals(view: ReadUnit, sources: Vector[UUID], target: OwnerTarget, limits: PublicationLimits, bounds: UnitBounds): Unit =
-    sources.iterator.map(_.toString).grouped(SourcesPerStatement).foreach { batch =>
-      val older = GenerationDocs.collection.in(view).aggregate(Seq(
-        Aggregates.`match`(Filters.and(Filters.in(Source, batch*), unretired)),
-        Aggregates.group(s"$$$Source", Accumulators.sum(RetirementCount, Doc.long(1L)))), None)
-        .map(Stored(GenerationDocs.collection.name, _)).map(row => row.id -> row.long(RetirementCount)).toMap
-      val waiting = members.in(view).all(Query(Filters.and(Filters.in(Source, batch*), Filters.eq("epoch", Doc.long(target.epoch)))).projected(ContentRows.only(Source, "profile", "retired")))
-        .map(Stored(members.name, _)).filter(row => row.text("profile") == target.profile && !row.flag("retired")).groupMapReduce(_.text(Source))(_ => 1L)(_ + _)
-      batch.foreach(source => Publication.admitRetirement(older.getOrElse(source, 0L), members = 1L + waiting.getOrElse(source, 0L), limits, bounds))
+    sources.foreach { source =>
+      val older = prior(view, source, bounds, None, None).size.toLong
+      val waiting = at(view, source, target).count(row => !row.retirement.fulfilled)
+      Publication.admitRetirement(older, members = 1L + waiting, limits, bounds)
     }
 
-  /** What [[published]] will write for the cohorts at the switch of the claim's publication, as far as it is known
-    * before the publication: `members`, the members of the claim's source that it completes or retires, and
-    * `publications`, the source's earlier publications, which it retires where one of those members waits for
-    * its retirement. */
   final case class Retirement(members: Long, publications: Long)
-  private def completing(row: Stored, claim: Claim): Boolean = exact(row, claim) && !row.flag("completed")
+  private def completing(row: Member, claim: Claim): Boolean = exact(row, claim) && row.revision == claim.revision && !row.completion.fulfilled
   def retirement(view: ReadUnit, claim: Claim): Retirement = {
     val rows = membersAt(view, claim)
     Retirement(rows.count(row => completing(row, claim) || retiring(row, claim)).toLong,
-      if (rows.exists(retiring(_, claim))) GenerationDocs.collection.in(view).count(priorPublications(claim), None) else 0L)
+      if (rows.exists(retiring(_, claim))) prior(view, claim.sessionId, UnitBounds.production, None, None).size.toLong else 0L)
   }
 
-  /** The cohorts' part of a switch, decided over every member of the claim's source at the claim's target.
-    * Completion is of the one member of the claim's job and run. Retirement is of the source: every member that
-    * still waits for it at the claim's revision or an earlier one is fulfilled by this publication, whichever job
-    * publishes, and where there is one the publication must be a root and the source's earlier publications are
-    * retired, once. Each member that is written is one document of the unit. */
-  def published(view: ReadUnit, claim: Claim, root: Boolean): JobWrites = {
+  /** Exact completion and revision-or-later retirement are separate, write-once historical witnesses.
+    * The switch owns both the new ID and the checked pointer it replaces, even for an unversioned pin. */
+  def published(view: ReadUnit, claim: Claim, root: Boolean, generation: UUID, previous: Option[StoredGeneration]): JobWrites = {
     val rows = membersAt(view, claim)
-    val completed = rows.filter(completing(_, claim)).map(_.id).toSet
-    val retired = rows.filter(retiring(_, claim)).map(_.id).toSet
-    val written = rows.filter(row => completed(row.id) || retired(row.id))
+    val written = rows.flatMap { row =>
+      val complete = completing(row, claim)
+      val retire = retiring(row, claim)
+      Option.when(complete || retire)(row.copy(
+        completion = if (complete) PublicationId.Recorded(Some(generation)) else row.completion,
+        retirement = if (retire) PublicationId.Recorded(Some(generation)) else row.retirement))
+    }
     if (written.isEmpty) JobWrites.none
     else {
-      Check(retired.isEmpty || root, "internal", "an explicit rebuild's publication is not a root of its lineage")
-      val older = if (retired.nonEmpty) GenerationDocs.collection.in(view).all(Query(priorPublications(claim))
-        .projected(ContentRows.only("_id", "format"))).map { doc =>
-          val stored = Stored(GenerationDocs.collection.name, doc)
-          ContentRows.uuid(GenerationDocs.collection, "_id", stored.id) -> stored.text("format")
-        } else Vector.empty
+      val retires = rows.exists(retiring(_, claim))
+      Check(!retires || root, "internal", "an explicit rebuild's publication is not a root of its lineage")
+      val older = if (retires) prior(view, claim.sessionId, UnitBounds.production, Some(generation), previous) else Vector.empty
       JobWrites(written.size + older.size * 2L, written.size.toLong * members.entries + older.size.toLong * retirementEntries, write => {
-        older.foreach { (id, format) =>
-          GenerationDocs.mark(write, id, format, retired = true)
-          Leftovers.put(write, Leftover.Rebuilt(claim.sessionId, id))
+        older.foreach { pin =>
+          if (pin.flat) GenerationDocs.retireFlat(write, pin.id, pin.format)
+          else GenerationDocs.mark(write, pin.id, pin.format, retired = true)
+          Leftovers.put(write, Leftover.Rebuilt(claim.sessionId, pin.id))
         }
-        written.foreach { row =>
-          members.in(write).update(Filters.eq("_id", row.id), Doc("$set" -> Doc("completed" -> Doc.flag(completed(row.id) || row.flag("completed")),
-            "retired" -> Doc.flag(retired(row.id) || row.flag("retired")))))
-        }
+        written.foreach { row => members.in(write).put(memberDocument(row)) }
       })
     }
   }

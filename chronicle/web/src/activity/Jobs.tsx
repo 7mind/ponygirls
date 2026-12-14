@@ -237,7 +237,7 @@ function ClaimStrip({ claimSummary, user }: { claimSummary: ActivityClaimOrderSu
         <dl className="claim-lanes">
           <dt>Order</dt><dd>{waiting ? 'Oldest waiting first within each class' : 'Owner, then source ID (today\'s order)'}</dd>
           <dt>Running</dt><dd>{queue.activeRunning > 0n ? <span className="status status-run">{count(queue.activeRunning, 'of your jobs', 'of your jobs')}</span> : <span className="muted">None of your jobs</span>}</dd>
-          <dt>Large-job lane</dt><dd>{queue.awaitingLarge === 0n ? <span className="muted">None of your jobs waits for it</span> : <>{queue.awaitingLarge.toLocaleString()} of your jobs {queue.awaitingLarge === 1n ? 'waits' : 'wait'} for it{large !== null && <span className="muted"> · <span className="ahead" tabIndex={0} title={`${large.toLocaleString()} jobs (of all owners) will be claimed before the first of them. An order, not a time estimate.`}>{waiting ? `${count(large, 'large job', 'large jobs')} ahead` : `${large.toLocaleString()} ahead`}</span><NoteMark/></span>}</>}</dd>
+          <dt>Large-job lanes</dt><dd>{queue.awaitingLarge === 0n ? <span className="muted">None of your jobs waits for one</span> : <>{queue.awaitingLarge.toLocaleString()} of your jobs {queue.awaitingLarge === 1n ? 'waits' : 'wait'} for one{large !== null && <span className="muted"> · <span className="ahead" tabIndex={0} title={`${count(large, 'job', 'jobs')} (of all owners) ${large === 1n ? 'is' : 'are'} ahead of the first of them at this reading. An order, not a time estimate.`}>{waiting ? `${count(large, 'large job', 'large jobs')} ahead` : `${large.toLocaleString()} ahead`}</span><NoteMark/></span>}</>}</dd>
           <dt>Not counted</dt><dd className="muted">Running jobs with a valid lease; superseded and obsolete jobs (History)</dd>
         </dl>
       </div>
@@ -251,7 +251,7 @@ function ClaimNotes() {
       <dt><span className="chip chip-info">fresh</span></dt><dd>uploads and individual retries</dd>
       <dt><span className="chip">bulk</span></dt><dd>retry-all, mass retry and rebuild</dd>
       <dt><span className="chip chip-outline">unclassified</span></dt><dd>{UNCLASSIFIED_NOTE}</dd>
-      <dt>Large-job lane</dt><dd>the one lane that runs jobs indexing more than 100 windows</dd>
+      <dt>Large-job lanes</dt><dd>the lanes that run jobs indexing more than 100 windows</dd>
       <dt>Waiting since</dt><dd>when the job joined its order (upload, retry, retry-all apply, mass retry apply, rebuild); kept through claim, sizing, back-off and reclaim</dd>
     </dl>
   </section>;

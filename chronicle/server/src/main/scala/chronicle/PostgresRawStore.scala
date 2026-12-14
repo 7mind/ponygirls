@@ -52,17 +52,16 @@ private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresAr
     PostgresFileRows.requireBinding(stored.binding,PostgresFileWrites.binding(files))
     stored
   }
+  private def checkLegacyFrontier(c: Connection,stored: RawRevision,file: ManifestFile): Unit = stored.content match {
+    case _: RevisionContent.Legacy =>
+      // Unlike an epoch, every legacy file belongs exclusively to this revision's binding id.
+      PostgresFileRows.requireMeta(file.view.epoch==stored.id && PostgresFileRows.epoch(c,PostgresFileRows.key(file.view))
+        .exists(e => e.published && e.frontier==file.view.committedEnd),"legacy raw manifest differs from its revision")
+    case _: RevisionContent.Epoch => () // The placement also checks the authoritative epoch and frontier.
+  }
   private def externalFiles(c: Connection,stored: RawRevision): Option[Vector[ManifestFile]] = files.map { chosen =>
     val manifest=chosen.placement.manifest(c,stored.content.id,stored.id)
-    stored.content match {
-      case _: RevisionContent.Legacy =>
-        // Unlike an epoch, every legacy file belongs exclusively to this revision's binding id.
-        manifest.foreach { f =>
-          PostgresFileRows.requireMeta(f.view.epoch==stored.id && PostgresFileRows.epoch(c,PostgresFileRows.key(f.view))
-            .exists(e => e.published && e.frontier==f.view.committedEnd),"legacy raw manifest differs from its revision")
-        }
-      case _: RevisionContent.Epoch => () // placement.manifest checks the authoritative epoch and frontier.
-    }
+    manifest.foreach(checkLegacyFrontier(c,stored,_))
     manifest
   }
   private def locate(c: Connection,stored: RawRevision,file: Int): (RawFileInfo,Option[ManifestFile]) = {
@@ -111,9 +110,11 @@ private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresAr
       Check(stored==pinned.stored,"not-found","content view not found")
       pinned.remote match {
         case Some(f) =>
-          val (now,remote)=locate(c,stored,pinned.file.index)
-          Check(now==pinned.file && remote.contains(f),"not-found","raw file view not found")
-          externalWindow(c,files.get,f,from,until,allowEmpty=false)
+          val selected=files.get
+          val now=selected.placement.manifestFile(c,stored.content.id,stored.id,pinned.file.index)
+          now.foreach(checkLegacyFrontier(c,stored,_))
+          Check(now.contains(f),"not-found","raw file view not found")
+          externalWindow(c,selected,f,from,until,allowEmpty=false)
         case None => stored.content match {
           case epoch: RevisionContent.Epoch => epochWindow(c,epoch,from,until)
           case legacy: RevisionContent.Legacy => legacyWindow(c,legacy,pinned.file.index,from,until)

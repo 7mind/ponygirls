@@ -543,4 +543,57 @@ final class MongoStartTest extends munit.FunSuite {
     storage.refusing(StagedPart.Pieces(Set(1, 2)))
     assertEquals(events.last, "part Pieces(Set(1, 2))")
   }}
+
+  test("an independently reserved transfer target refuses start and ordinary writers without laying out or moving the head") { MongoFixture { fixture =>
+    MongoTransferProtocolTest.reserveOnly(fixture.db).unsafeRunSync()
+    val serving = fixture.storage(config)
+    val before = (state(fixture), head(serving), fixture.collections)
+    assertEquals(code(started(serving, base)), "transfer-reserved")
+    assertEquals(code(put(serving, "ordinary", Doc("_id" -> Doc.text("refused")))), "transfer-reserved")
+    assertEquals((state(fixture), head(serving), fixture.collections), before)
+  }}
+
+  test("an ordinary startup paused in its first writer cannot commit across a reservation of the same head") { MongoFixture { fixture =>
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val serving = fixture.storage(config)
+    val startedFirst = begun(started(serving, meanwhile(base) {
+      entered.countDown()
+      assert(release.await(30, TimeUnit.SECONDS))
+    }))
+    try {
+      assert(entered.await(30, TimeUnit.SECONDS))
+      val seam = new MongoTransfer.Seam {
+        override def after(step: MongoTransfer.Step): Unit = if (step == MongoTransfer.Step.Reserve)
+          throw chronicle.storage.transfer.TransferFailure(chronicle.storage.transfer.Refusal.Interrupted)
+      }
+      assertEquals(intercept[chronicle.storage.transfer.TransferFailure](MongoTransferProtocolTest.reserveOnly(fixture.db, seam).unsafeRunSync()).code,
+        chronicle.storage.transfer.Refusal.Interrupted)
+    } finally release.countDown()
+    assertEquals(intercept[CommonFailure](outcome(startedFirst)).failureClass, CommonClass.ConflictWithWriter)
+    assertEquals(code(started(fixture.storage(config), base)), "transfer-reserved")
+    assertEquals(code(put(serving, "ordinary", Doc("_id" -> Doc.text("refused")))), "transfer-reserved")
+    assertEquals(fixture.db.rows(Layout.collection.name), Vector.empty)
+  }}
+
+  test("an unknown first commit does not prove a serving layout for that handle") { MongoFixture { fixture =>
+    val connection = new com.mongodb.ConnectionString(fixture.db.server.uri)
+    val primaryPort = connection.getHosts.get(0).split(":")(1).toInt
+    val proxy = new ponygirls.mongodb.CutProxy(primaryPort)
+    val endpoint = MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true",
+      fixture.db.name, None)
+    val store = MongoStore.open(endpoint, ServerSuite.Limits.copy(commit = 2.seconds), "chronicle-test")
+    try {
+      val storage = fixture.storage(store, config, Limits.production, UnitSeam.none)
+      proxy.arm(ponygirls.mongodb.CutProxy.Cut.BeforeCommit)
+      assertEquals(intercept[StorageFailure](started(storage, base)).failureClass, StorageFailureClass.OutcomeUnknown)
+      proxy.heal()
+      // Settle the interrupted native transaction without letting this Chronicle handle learn from another writer.
+      store.write(_ => ())
+      assertEquals(head(storage), 0L)
+      MongoTransferProtocolTest.reserveOnly(fixture.db).unsafeRunSync()
+      assertEquals(code(put(storage, "ordinary", Doc("_id" -> Doc.text("refused")))), "transfer-reserved")
+      assertEquals(fixture.db.rows(Layout.collection.name), Vector.empty)
+    } finally { proxy.heal(); store.close(); proxy.close() }
+  }}
 }

@@ -73,7 +73,7 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
           stagedOwn(cut,written)
         case None =>
           val chunks=content(snapshot.publication.generation).chunks.iterator
-          runs(chunks.map(indexed => publications.entries.get(indexed.chunk.id).contains(snapshot.publication.generation)))
+          runs(chunks.map(indexed => publications.entries.get(indexed.chunk.id).exists(_.origin==snapshot.publication.generation)))
       }
     }
     val ranges=cover(snapshot.count,own)
@@ -100,8 +100,8 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
           (range.first until range.end).iterator.map { slot =>
             Check(at==slot && chunks.hasNext,"internal","missing published piece")
             val p=chunks.next(); at+=1
-            val origin=publications.entries.getOrElse(p.chunk.id,throw DomainError("internal","missing memory search entry for a published piece"))
-            Row(slot,origin,p.chunk,Some(p.vector),Some(slot))
+            val posting=publications.entries.getOrElse(p.chunk.id,throw DomainError("internal","missing memory search entry for a published piece"))
+            Row(slot,posting.origin,p.chunk,Some(p.vector),Some(slot))
           }
       }
     }

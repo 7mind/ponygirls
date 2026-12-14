@@ -7,7 +7,7 @@ import ponygirls.retrieval.Incarnation
 import ponygirls.retrieval.MemoryRetrieval.{Cell,Joint}
 
 private[memory] object MemoryPiecesPreparation {
-  import PiecesSweep.Position
+  import PiecesSweep.{AnchorPosition,Position}
   private val firstCandidate=new java.util.UUID(0,0)
 
   private final case class Replacement(fill: Boolean,version: String,life: Incarnation)
@@ -33,6 +33,13 @@ private[memory] object MemoryPiecesPreparation {
         else Replacement.of(a).fold(anchors)(r => if(anchors.get(r).contains(a)) anchors-r else anchors)
       new Candidate(shown,if(keepStage) inert.updated(a.number,retired) else inert,saved)
     }
+    def removeAnchor(a: Attempt,keepOrdinal: Boolean): Candidate = {
+      val replacement=Replacement.of(a).get
+      val saved=if(anchors.get(replacement).contains(a)) anchors-replacement else anchors
+      val shown=if(keepOrdinal) visible.updated(a.number,a.retired(false)) else visible
+      new Candidate(shown,inert-a.number,saved)
+    }
+    def anchorPosition(n: Int): Option[AnchorPosition] = visible.get(n).flatMap(AnchorPosition.of)
     def prune(n: Int): Candidate = {
       val a=visible(n)
       Check(a.receipt.nonEmpty || (a.state==chronicle.PiecesPreparationJournal.State.Abandoned && a.stage.isEmpty && a.description.isEmpty),
@@ -42,13 +49,14 @@ private[memory] object MemoryPiecesPreparation {
     }
   }
   object Candidate { def empty: Candidate = new Candidate(TreeMap.empty,TreeMap.empty,Map.empty) }
-  final case class State(candidates: Map[Key,Candidate],open: TreeMap[Position,Attempt],prunable: TreeSet[Position])
-  object State { val empty: State = State(Map.empty,TreeMap.empty,TreeSet.empty) }
+  final case class State(candidates: Map[Key,Candidate],open: TreeMap[Position,Attempt],prunable: TreeSet[Position],
+    stages: TreeMap[AnchorPosition,Attempt])
+  object State { val empty: State = State(Map.empty,TreeMap.empty,TreeSet.empty,TreeMap.empty) }
 }
 
 private[memory] final class MemoryPiecesPreparation(joint: Joint,cell: Cell[MemoryPiecesPreparation.State]) extends Journal {
   import MemoryPiecesPreparation.Candidate
-  import PiecesSweep.{Position,PruneKey,PruneResult,Selected}
+  import PiecesSweep.{AnchorPosition,Position,PruneKey,PruneResult,Selected}
 
   private def held(key: Key): Candidate = joint.get(cell).candidates.getOrElse(key,Candidate.empty)
   def history(key: Key): Vector[Attempt] = held(key).history
@@ -64,19 +72,41 @@ private[memory] final class MemoryPiecesPreparation(joint: Joint,cell: Cell[Memo
   }
   def open(p: Position): Option[Attempt] = joint.get(cell).open.get(p)
 
+  def nextAnchor(session: java.util.UUID,after: Option[AnchorPosition]): Option[(AnchorPosition,Attempt)] = {
+    val start=AnchorPosition(Position(Key(session,MemoryPiecesPreparation.firstCandidate),Int.MaxValue),false,"",Long.MinValue)
+    joint.get(cell).stages.iteratorFrom(after.getOrElse(start)).dropWhile((p,_) => after.contains(p))
+      .nextOption().filter(_._1.row.key.session==session)
+  }
+
+  def removeAnchor(row: AnchorPosition,a: Attempt,keepOrdinal: Boolean): Unit = {
+    val s=joint.get(cell)
+    val kept=held(a.key).removeAnchor(a,keepOrdinal)
+    val candidates=if(kept.latest.isEmpty) s.candidates-a.key else s.candidates.updated(a.key,kept)
+    joint.set(cell,s.copy(candidates=candidates,stages=s.stages-row,prunable=if(keepOrdinal) s.prunable+row.row else s.prunable))
+  }
+
+  private def from(key: PruneKey): Position = Position(Key(key.session,key.candidate.getOrElse(MemoryPiecesPreparation.firstCandidate)),0)
+  private def matches(key: PruneKey,p: Position): Boolean = p.key.session==key.session && key.candidate.forall(_==p.key.candidate)
+  def pendingPrune(key: PruneKey): Boolean = {
+    val s=joint.get(cell)
+    s.prunable.iteratorFrom(from(key)).nextOption().exists(matches(key,_)) || hasOpen(key)
+  }
+  private def hasOpen(key: PruneKey): Boolean =
+    joint.get(cell).open.iteratorFrom(from(key)).nextOption().exists((p,_) => matches(key,p))
+
   def prune(key: PruneKey,after: Option[Position]): PruneResult = {
     val s=joint.get(cell)
-    val lower=Position(Key(key.session,key.candidate.getOrElse(MemoryPiecesPreparation.firstCandidate)),0)
-    def matches(p: Position): Boolean = p.key.session==key.session && key.candidate.forall(_==p.key.candidate)
+    val lower=from(key)
     val remaining=after.fold(s.prunable.iteratorFrom(lower))(p => s.prunable.iteratorFrom(p).dropWhile(_==p))
-    remaining.nextOption().filter(matches) match {
+    remaining.nextOption().filter(matches(key,_)) match {
       case None =>
-        val earlier=after.nonEmpty && s.prunable.iteratorFrom(lower).nextOption().exists(matches)
-        if(earlier || s.open.iteratorFrom(lower).nextOption().exists((p,_) => matches(p))) PruneResult.Deferred else PruneResult.Unchanged
+        val earlier=after.nonEmpty && s.prunable.iteratorFrom(lower).nextOption().exists(matches(key,_))
+        if(earlier || hasOpen(key)) PruneResult.Deferred else PruneResult.Unchanged
       case Some(p) =>
-        val kept=held(p.key).prune(p.number)
+        val candidate=held(p.key)
+        val kept=candidate.prune(p.number)
         val candidates=if(kept.latest.isEmpty) s.candidates-p.key else s.candidates.updated(p.key,kept)
-        joint.set(cell,s.copy(candidates=candidates,prunable=s.prunable-p))
+        joint.set(cell,s.copy(candidates=candidates,prunable=s.prunable-p,stages=s.stages -- candidate.anchorPosition(p.number)))
         PruneResult.Removed
     }
   }
@@ -87,20 +117,23 @@ private[memory] final class MemoryPiecesPreparation(joint: Joint,cell: Cell[Memo
     val s=joint.get(cell)
     val open=s.open -- replaced.iterator.map(Position.of)
     val oldMarker=row.latest.filter(b => b.state==State.Abandoned && b.stage.isEmpty && b.number<a.number)
+    val stages=s.stages -- replaced.flatMap(AnchorPosition.of)
     joint.set(cell,s.copy(candidates=s.candidates.updated(a.key,row.record(a,replaced)),open=open.updated(Position.of(a),a),
-      prunable=s.prunable -- oldMarker.iterator.map(Position.of)))
+      prunable=s.prunable -- oldMarker.iterator.map(Position.of),stages=AnchorPosition.of(a).fold(stages)(stages.updated(_,a))))
   }
   def switched(a: Attempt,receipt: Receipt): Unit = {
     val row=held(a.key)
     Check(row.latest.contains(a) && a.open,"internal","pieces switch receipt not recorded")
     val s=joint.get(cell)
-    joint.set(cell,s.copy(candidates=s.candidates.updated(a.key,row.record(a.copy(receipt=Some(receipt)),None)),
-      open=s.open-Position.of(a),prunable=s.prunable+Position.of(a)))
+    val committed=a.copy(receipt=Some(receipt))
+    joint.set(cell,s.copy(candidates=s.candidates.updated(a.key,row.record(committed,None)),
+      open=s.open-Position.of(a),prunable=s.prunable+Position.of(a),stages=AnchorPosition.of(a).fold(s.stages)(s.stages.updated(_,committed))))
   }
   def settle(a: Attempt,last: Boolean,keepStage: Boolean): Unit = {
     val s=joint.get(cell)
     val p=Position.of(a)
+    val stages=AnchorPosition.of(a).fold(s.stages)(row => if(keepStage) s.stages.updated(row,a.retired(true)) else s.stages-row)
     joint.set(cell,s.copy(candidates=s.candidates.updated(a.key,held(a.key).settle(a,last,keepStage)),open=s.open-p,
-      prunable=if(last && !keepStage) s.prunable+p else s.prunable))
+      prunable=if(last && !keepStage) s.prunable+p else s.prunable,stages=stages))
   }
 }

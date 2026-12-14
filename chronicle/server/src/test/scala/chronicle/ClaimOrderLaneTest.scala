@@ -19,7 +19,7 @@ abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSu
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
-  protected val lane0=ClaimLane.of(0,1); protected val bulkLane=ClaimLane.of(1,1); protected val freshLane=ClaimLane.of(2,1)
+  protected val lane0=ClaimLane.of(0,1,1); protected val bulkLane=ClaimLane.of(1,1,1); protected val freshLane=ClaimLane.of(2,1,1)
   private def store(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private def store(c: Config)(f: ContractStore => Unit): Unit = adapter.store(c)(f)
   /** A queued job of a new source of `owner`, waiting since minute `minute` of a fixed hour, of class `bulk`, sized when
@@ -66,7 +66,7 @@ abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSu
       }
       val worker=new Worker(observed,new ProblemPassageFixtures.Dummy,embedder,config,IndexProfileCatalog.current(config),admission,log.logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
       assert(worker.onceInLane(lane0).unsafeRunSync())
-      assert(worker.onceInLane(ClaimLane.of(2,1)).unsafeRunSync())
+      assert(worker.onceInLane(ClaimLane.of(2,1,1)).unsafeRunSync())
       assert(!worker.onceInLane(bulkLane).unsafeRunSync())
       assertEquals(permitFree.toList,List(bulk -> false,fresh -> true))
       assertEquals(log.lines.filter(_.startsWith("job claimed")).map(_.split(' ').filter(f => f.startsWith("jobId=") || f.startsWith("lane=") || f.startsWith("step=")).mkString(" ")),
@@ -92,6 +92,37 @@ abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals((next.jobId,next.owner,next.targetEpoch,next.indexingEpoch),(later,"a",0L,0L))
     assertEquals(claim(s,freshLane),ClaimOutcome.Idle,"b's job leased under b's current epoch stays with its claim")
   }}
+  // ---- Several large lanes (`indexing.largeLanes`): lanes 0 and 1 large, lane 2 bulk, lane 3 fresh ----
+  private val secondLargeLane=ClaimLane.of(1,2,1); private val bulkOfTwoLarge=ClaimLane.of(2,2,1); private val freshOfTwoLarge=ClaimLane.of(3,2,1)
+  on(StorePart.Content,StorePart.Jobs)("claim order with two large lanes and one bulk lane: the fresh lane takes the oldest fresh job before an older bulk one and passes an older sized one; the bulk lane takes the oldest bulk job before an older fresh one; the second large lane takes the sized job by its first step, then the oldest job of either class") { store { s =>
+    val sized=job(s,"b",0,false,Some(150)); val bulkOld=job(s,"a",1,true); val freshOld=job(s,"b",2,false); val freshYoung=job(s,"c",3,false); val bulkYoung=job(s,"a",4,true)
+    val fresh=claimed(claim(s,freshOfTwoLarge))
+    assertEquals((fresh.jobId,fresh.facts.map(f => (f.lane,f.step))),(freshOld,Some((3,ClaimStep.Preferred))),"the fresh lane passes the older sized job and the older bulk job")
+    assertEquals(claimed(claim(s,bulkOfTwoLarge)).jobId,bulkOld)
+    val bulk=claimed(claim(s,bulkOfTwoLarge))
+    assertEquals((bulk.jobId,bulk.facts.map(f => (f.lane,f.step))),(bulkYoung,Some((2,ClaimStep.Preferred))),"the bulk lane passes the older fresh job")
+    val large=claimed(claim(s,secondLargeLane))
+    assertEquals((large.jobId,large.facts.map(f => (f.lane,f.step))),(sized,Some((1,ClaimStep.Preferred))))
+    val any=claimed(claim(s,secondLargeLane))
+    assertEquals((any.jobId,any.facts.map(f => (f.lane,f.step))),(freshYoung,Some((1,ClaimStep.Borrowed))))
+    assertEquals(claim(s,lane0),ClaimOutcome.Idle)
+  }}
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("claim order worker with two large lanes: the bulk lane's iteration counts a bulk job of 101 windows and defers it, sized, its attempt refunded, its age and class kept; the second large lane then takes it by its first step") {
+    val config=Fixtures.config().copy(indexing=IndexingCapacity.defaults.copy(annotationSessions=4,claimOrder=ClaimOrderSetting.Waiting,largeLanes=2))
+    store(config) { s =>
+      val windows=LargeJobs.windows+1; val since=Instant.parse("2026-11-25T10:01:00Z")
+      val id=s.archive.ingest("a",ClaimOrderFixtures.windows(windows,"deferred")).jobId
+      s.plant(id)(row => row.copy(waitingSince=Some(since),bulk=Some(true)))
+      val log=new WorkerLog
+      val worker=ClaimOrderFixtures.worker(s.archive,config,ModelAdmission.make(config.indexing).unsafeRunSync(),log)
+      assert(worker.onceInLane(bulkOfTwoLarge).unsafeRunSync())
+      assertEquals(log.lines.filter(_.startsWith("large job deferred")).map(_.split(' ').take(6).mkString(" ")),List(s"large job deferred jobId=$id totalWindows=$windows indexedWindows=$windows"))
+      val deferred=s.queueRow(id)
+      assertEquals((deferred.state,deferred.attempts,deferred.waitingSince,deferred.bulk,deferred.total),(JobState.Queued,0,Some(since),Some(true),Some(windows)))
+      val next=claimed(claim(s,secondLargeLane))
+      assertEquals((next.jobId,next.facts.map(f => (f.lane,f.step))),(id,Some((1,ClaimStep.Preferred))))
+    }
+  }
 }
 final class ClaimOrderLaneDummyTest extends ClaimOrderLaneContract(MemoryAdapter)
 /** The PostgreSQL leg, and what only PostgreSQL has: a held job lock passed within the step, and a candidate whose claim

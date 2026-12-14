@@ -26,14 +26,43 @@ private[chronicle] object PiecesCarryFixture {
     var beforeDescription: () => Unit = () => ()
     var refused: () => Unit = () => ()
     var committed: () => Unit = () => ()
-    var seals=0
+    var beforeRead: () => Unit = () => ()
+    var readCommitted: () => Unit = () => ()
+    var readRefused: () => Unit = () => ()
+    val sealRequests=ArrayBuffer.empty[(StageToken,Int)]
+    def seals: Int = sealRequests.size
     var sealedVersion=false
     var units=0
     private def proxy[A](cls: Class[A],real: A)(handle: (String,Array[AnyRef],() => AnyRef) => AnyRef): A =
       cls.cast(Proxy.newProxyInstance(cls.getClassLoader,Array(cls),( _,method,args) => handle(method.getName,args,() =>
         try method.invoke(real,Option(args).getOrElse(Array.empty[AnyRef])*) catch { case e: InvocationTargetException => throw e.getCause })))
 
-    def lane(real: PiecesPreparation.Lane): PiecesPreparation.Lane = new PiecesPreparation.Lane {
+    private def traced(original: PublicationPieces): PublicationPieces = new PublicationPieces {
+      import PublicationPieces.*
+      def plan(target: Target): Plan = { val p=original.plan(target); Trace.this.plan=Some(p); p }
+      def vectorForm(p: Plan): ManifestVectorForm = original.vectorForm(p)
+      def recheck(p: Plan): Unit = original.recheck(p)
+      def pieces(p: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece] = {
+        legacy+=((first,limit,selection)); original.pieces(p,first,limit,selection)
+      }
+      def tags(p: Plan,after: Option[String],limit: Int): TagPage = original.tags(p,after,limit)
+      def facts(p: Plan): Facts = original.facts(p)
+    }
+
+    def lane(real: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = new PiecesPreparation.CandidateLane {
+      def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = {
+        beforeRead()
+        val answer=try real.readCandidate { scope =>
+          val index=proxy(classOf[RetrievalReads],scope.index) { (name,args,run) => name match {
+            case "stageStatus" => status(args(0).asInstanceOf[StageToken],() => run().asInstanceOf[StageStatus])
+            case "manifestPieces" => sample(args(2).asInstanceOf[Int],args(3).asInstanceOf[Int],() => run().asInstanceOf[Vector[ManifestPiece]])
+            case _ => run()
+          }}
+          work(scope.copy(reader=traced(scope.reader),index=index,latest=key => scope.latest(key).map(journal)))
+        } catch { case scala.util.control.NonFatal(error) => readRefused(); throw error }
+        readCommitted()
+        answer
+      }
       override def carrySlots: Int = slots
       def requireStaging(): Unit = real.requireStaging()
       def unit[A](work: PiecesPreparation.Scope => A): A = {
@@ -43,7 +72,6 @@ private[chronicle] object PiecesCarryFixture {
             case "beginDescription" => beforeDescription(); run()
             case "beginStage" => begins+=args(0).asInstanceOf[StageSpec]; run()
             case "stageStatus" => status(args(0).asInstanceOf[StageToken],() => run().asInstanceOf[StageStatus])
-            case "manifestPieces" => sample(args(2).asInstanceOf[Int],args(3).asInstanceOf[Int],() => run().asInstanceOf[Vector[ManifestPiece]])
             case "stagePart" =>
               val append=args(1).asInstanceOf[StagePart] match {
                 case StagePart.Chunks(first,chunks,_) => Append(first,chunks.size,None)
@@ -51,21 +79,13 @@ private[chronicle] object PiecesCarryFixture {
               }
               parts+=append
               part(append,() => run().asInstanceOf[StageProgress])
-            case "sealStage" => val result=run().asInstanceOf[SealProgress]; seals+=1; sealedVersion=result.sealedVersion; result
+            case "sealStage" =>
+              val result=run().asInstanceOf[SealProgress]
+              sealRequests+=((args(0).asInstanceOf[StageToken],args(2).asInstanceOf[Int]))
+              sealedVersion=result.sealedVersion
+              result
             case _ => run()
           }}
-          val original=scope.reader
-          val read=new PublicationPieces {
-            import PublicationPieces.*
-            def plan(target: Target): Plan = { val p=original.plan(target); Trace.this.plan=Some(p); p }
-            def vectorForm(p: Plan): ManifestVectorForm = original.vectorForm(p)
-            def recheck(p: Plan): Unit = original.recheck(p)
-            def pieces(p: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece] = {
-              legacy+=((first,limit,selection)); original.pieces(p,first,limit,selection)
-            }
-            def tags(p: Plan,after: Option[String],limit: Int): TagPage = original.tags(p,after,limit)
-            def facts(p: Plan): Facts = original.facts(p)
-          }
           val j=proxy(classOf[Journal],scope.journal) { (name,_,run) =>
             name match {
               case "history" => run().asInstanceOf[Vector[Attempt]].map(journal)
@@ -73,7 +93,7 @@ private[chronicle] object PiecesCarryFixture {
               case _ => run()
             }
           }
-          work(scope.copy(reader=read,index=index,journal=j))
+          work(scope.copy(reader=traced(scope.reader),index=index,journal=j))
         }
         catch { case scala.util.control.NonFatal(error) => refused(); throw error }
         units+=1
@@ -236,7 +256,7 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       !(first until first+size).exists(inherited.contains) })
   }
 
-  for(form <- SpaceForm.values) test(s"$form: carry split origins through child and grandchild after legacy retirement") {
+  for(form <- backend.forms) test(s"$form: carry split origins through child and grandchild after legacy retirement") {
     fixture(form) { (f,line) =>
       val root=parent(f,line,Cut)
       val old=line.head.get.pin
@@ -291,7 +311,10 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       if(miss=="restored parent") assert(line.head.isDefined)
       val short=Option.when(miss=="compatible parent too short") {
         val shortVersion=s"${parentKey.candidate}.${StageProgress.Empty.digest}"
-        installAlternative(f,line,false,shortVersion)
+        val (token,pin)=installAlternative(f,line,false,shortVersion)
+        val checked=f.readIndex((index,_) => index.stageStatus(token).verification.get.checked)
+        if(backend.pieceCountSealCursor) assertEquals(checked,0)
+        (token,pin,checked)
       }
       val trace=new Trace(Working)
       trace.journal = a => if(a.key!=parentKey) a else miss match {
@@ -300,9 +323,9 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
         case "different executable profile" => a.copy(binding=a.binding.copy(profile="another profile"))
         case "different form" => a.copy(binding=a.binding.copy(indexed=a.binding.indexed.map(_.copy(form=ManifestVectorForm.Float16))))
         case "compatible parent too short" =>
-          val (token,pin)=short.get
+          val (token,pin,cursor)=short.get
           a.copy(binding=a.binding.copy(count=0,indexed=a.binding.indexed.map(_.copy(digest=StageProgress.Empty.digest))),
-            stage=Some(token),appended=StageProgress.Empty,checked=0,receipt=Some(Receipt.Installed(pin)))
+            stage=Some(token),appended=StageProgress.Empty,checked=cursor,receipt=Some(Receipt.Installed(pin)))
         case _ => a
       }
       val child=line.next(2)
@@ -382,7 +405,8 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
     }}
   }
 
-  for((where,slot) <- List("an inherited" -> 0,"a replaced" -> Rewritten.head.head)) test(s"a well-formed changed parent digest at $where slot cannot define the child's digest") {
+  for((where,slot) <- List("an inherited" -> 0,"a replaced" -> Rewritten.head.head,"a late replaced" -> Rewritten.last.head))
+    test(s"a well-formed changed parent digest at $where slot cannot define the child's digest") {
     fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
       val trace=new Trace(Working)
       trace.sample=(first,_,read) => {
@@ -430,6 +454,58 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
     }}
   }
 
+  test("a same-generation rewrite between read pages cannot journal a stale candidate prefix") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,parentPin) =>
+      import PiecesPreparationContract.Step
+      val trace=new Trace(Working)
+      var moved=Option.empty[Key]
+      trace.readCommitted=() => if(moved.isEmpty && trace.legacy.nonEmpty) {
+        val plan=trace.plan.get
+        val key=Key(line.session,plan.publication.generation)
+        moved=Some(key)
+        f.competing.discardCheckpoints(child,IndexingStage.Embedding,0)
+        // Finish the replacement's P2 and P3, but stop its real preparation before it can commit a prefix.
+        val stopped=intercept[StorageFailure](f.interrupted(Step.Pairs,1)(f.archive.publishProblems(child,rows)))
+        assertEquals(stopped.failureClass,StorageFailureClass.DeadlineExceeded)
+        val replacement=f.read(_.plan(PublicationPieces.candidate(child)))
+        assertEquals(replacement.publication.generation,key.candidate)
+        assertNotEquals(replacement.basis.staged,plan.basis.staged)
+      }
+      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
+      assertEquals(line.history(moved.get),Vector.empty)
+      assertEquals(line.head.map(_.pin),Some(parentPin))
+      assertEquals(line.view.revision,1)
+      assert(f.archive.publishProblems(child,rows))
+      assertEquals(line.history(moved.get).map(_.state),Vector(State.Sealed))
+    }}
+  }
+
+  for(change <- List("metadata","pin")) test(s"$change movement after preflight but before the first write leaves no candidate prefix") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,parentPin) =>
+      val trace=new Trace(Working)
+      var moved=Option.empty[ManifestHead]
+      trace.before=() => if(moved.isEmpty) {
+        val old=line.head.get
+        if(change=="pin") replacePin(f,line,false)
+        else f.joined { (_,index) =>
+          val source=line.session.toString
+          val description=index.manifestRecords(None,16).find(_.source==source).get.description
+          index.describeManifest(source,old,description.copy(audience=Set("new audience")))
+        }
+        moved=line.head
+        assertNotEquals(moved,Some(old))
+        assertEquals(moved.exists(_.pin==parentPin),change=="metadata")
+      }
+      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assertEquals(error.failureClass,StorageFailureClass.ConflictWithWriter)
+      assertEquals(line.history(Key(line.session,f.staged(child))),Vector.empty)
+      assert(trace.begins.isEmpty)
+      assertEquals(line.head,moved)
+      assertEquals(line.view.revision,1)
+    }}
+  }
+
   test("a metadata refresh replaces the uninstalled carry attempt under the same claim") {
     fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
       val trace=new Trace(Working)
@@ -464,11 +540,25 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
         val status=read()
         status.copy(appended=status.appended.copy(next=status.appended.next-1))
       } else throw RetrievalError("stale-claim","recover parent proof in a new unit")
-      trace.refused=() => if(change=="replaced" && line.head.exists(_.pin==old)) replacePin(f,line,false)
+      trace.readRefused=() => if(change=="replaced" && line.head.exists(_.pin==old)) replacePin(f,line,false)
       val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
       assertEquals(StorageFailure.classOf(error),Some(if(change=="replaced") StorageFailureClass.ConflictWithWriter else StorageFailureClass.Fault))
       assertEquals(line.view.revision,1)
       assert(trace.begins.isEmpty)
+    }}
+  }
+
+  test("a parent status refusal followed by claim loss does not report a fault at the unchanged pin") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+      val trace=new Trace(Working)
+      val token=line.history(line.key).last.stage.get
+      var expired=false
+      trace.status=(stage,read) => if(stage==token) throw RetrievalError("stale-claim","interrupted parent status") else read()
+      trace.readRefused=() => if(!expired) { expired=true; f.expire(child) }
+      assert(!f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assert(expired)
+      assertEquals(line.history(Key(line.session,f.staged(child))),Vector.empty)
+      assertEquals(line.head.map(_.pin),Some(old))
     }}
   }
 
@@ -499,6 +589,43 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       assert(trace.begins.forall(_.parent.contains(old)))
     }}
   }
+
+  protected final def carryFromResumedSeal(): Unit = fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+    var switches=Vector.empty[ManifestPin]
+    def publish(trace: Trace): Boolean = f.atSwitch(PiecesPreparationContract.SwitchStop.Committed)(() => switches :+= line.head.get.pin) {
+      f.traceCarry(trace)(f.archive.publishProblems(child,rows))
+    }
+    val stopped=new Trace(Working)
+    stopped.committed=() => if(stopped.seals>0 && !stopped.sealedVersion)
+      throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new IllegalStateException("lost nonfinal seal response"))
+    assertEquals(intercept[StorageFailure](publish(stopped)).failureClass,StorageFailureClass.OutcomeUnknown)
+    val key=Key(line.session,f.staged(child))
+    val saved=line.history(key).last
+    val token=saved.stage.get
+    assertEquals(saved.state,State.Preparing)
+    assert(saved.checked>0)
+    assertEquals(f.readIndex((i,_) => i.stageStatus(token)),StageStatus(saved.appended,Some(SealProgress(saved.checked,false)),None))
+    assertEquals(line.head.map(_.pin),Some(old))
+    assertEquals(switches,Vector.empty)
+
+    val resumed=new Trace(Working)
+    assert(publish(resumed))
+    assertEquals(resumed.sealRequests.headOption,Some(token -> saved.checked))
+    val pin=line.head.get.pin
+    assertEquals(switches,Vector(pin))
+    assertEquals(line.key,key)
+    assertEquals(line.history(key).last.stage,Some(token))
+    assertEquals(line.history(key).last.receipt,Some(Receipt.Installed(pin)))
+    assertEquals(f.readIndex((i,_) => i.stageStatus(token).installed),Some(pin))
+
+    val next=line.next(3)
+    val carried=new Trace(Working)
+    assert(f.traceCarry(carried)(f.archive.publishProblems(next,line.child(next,ChildCount+23,Vector.empty,Vector.empty))))
+    assertEquals(line.view.revision,3)
+    assertEquals(carried.begins.map(_.parent).toVector,Vector(Some(pin)))
+    assert(carried.parts.exists(_.parentFirst.isDefined))
+    compareAppends(carried)
+  }}
 
   for(point <- List("append rollback","lost append answer","lost seal answer")) test(s"$point replays the carried checkpoint without switching early") {
     fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>

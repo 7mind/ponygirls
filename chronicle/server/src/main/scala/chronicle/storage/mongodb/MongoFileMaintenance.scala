@@ -83,9 +83,18 @@ private[mongodb] final class UploadSweep(storage: StorageUnits) {
         true
       } else if (!a.cleaned && UploadSweep.cleanParts(unit, id, docs, entries, limits).nonEmpty) true
       else {
-        if (a.phase != UploadPhase.Committed && a.ended.exists(_.isBefore(unit.now.minusMillis(Uploads.retention.toMillis)))) attempts.in(unit).delete(id.toString)
-        else if (!a.cleaned) put(unit, a.copy(cleaned = true, writer = None))
-        false
+        val old = a.phase != UploadPhase.Committed && a.ended.exists(_.isBefore(unit.now.minusMillis(Uploads.retention.toMillis)))
+        if (old && a.retained.nonEmpty) {
+          // These markers are receipts, not staged bytes. Purge leaves them alone. Only this old
+          // attempt can retire its prefix, and the header stays until a unit sees it already empty.
+          val left = Ingest.clear(unit, Vector(parts -> Keys.under(Keys.id(id))), docs, entries, limits)
+          if (left.nonEmpty || unit.wrote) true
+          else { attempts.in(unit).delete(id.toString); false }
+        } else {
+          if (old) attempts.in(unit).delete(id.toString)
+          else if (!a.cleaned) put(unit, a.copy(cleaned = true, writer = None))
+          false
+        }
       }
     }
   }

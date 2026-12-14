@@ -143,7 +143,7 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
         val progress=StageProgress.append(StageProgress.Empty,chunk,components)
         val token=unit.beginStage(StageSpec(id,incarnation,"1",None,authority,LexicalRule.id,mode,1,desc,owners,Some(owner),None,progress.digest,None))(Some(authority))
         assertEquals(unit.stagePart(token,StagePart.Chunks(0,Vector(chunk),Vector(components)))(Some(authority)),progress)
-        assert(unit.sealStage(token,progress,0)(Some(authority)).sealedVersion)
+        StageSeals.finish(unit,token,progress)(Some(authority))
         unit.installStage(token)(Some(authority))
         ()
       }

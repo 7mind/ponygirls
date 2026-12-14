@@ -67,7 +67,11 @@ private[mongodb] object SearchPages {
     val needles = SearchWords.of(text).distinct
     if (text.isEmpty) {
       val (total, listed) = SearchStatements.listing(corpus, offset, limit).in(unit, within)
-      val pieces = if (listed.isEmpty) Map.empty[String, UUID] else SearchStatements.ids(listed.map(_._2)).in(unit, within)
+      val keys = listed.map(_._2)
+      val evidence = if (keys.isEmpty) Map.empty[String, UUID] else SearchStatements.ids(keys).in(unit, within)
+      val wordless = keys.filterNot(evidence.contains)
+      // Listing already chose authorized membership, not a match in the legacy index.
+      val pieces = if (wordless.isEmpty) evidence else evidence ++ SearchStatements.memberIds(wordless).in(unit, within)
       Page(total, listed.map((publication, key) => Found(publication, key, pieces.getOrElse(key, throw DomainError("projection", "search chunk projection missing")), 0.0)))
     } else if (needles.isEmpty) Page(0, Vector.empty)
     else SearchStatements.lexical(corpus, ordered(unit, corpus.owners, needles, within), offset, limit).in(unit, within)

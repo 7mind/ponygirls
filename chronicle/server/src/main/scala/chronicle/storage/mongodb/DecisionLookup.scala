@@ -31,24 +31,30 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
       job(decision.job).exists(of => stamp(of).exists((binding, digest) => matches(named, of, binding, digest, input)))
     }
 
-  private case class Version(generation: StoredGeneration, job: StoredJob, binding: UUID, digest: String, first: Int)
-  private def validVersion(generation: StoredGeneration, published: StoredGeneration, first: => Option[Int]): Option[Version] =
-    if (generation.source != claim.sessionId || generation.profile != published.profile || generation.lineage != published.lineage || generation.held.isEmpty) None
+  private case class Version(generation: StoredGeneration, job: StoredJob, run: UUID, binding: UUID, digest: String, first: Int)
+  private def validVersion(generation: StoredGeneration, published: StoredGeneration, first: UUID => Option[Int]): Option[Version] =
+    if (generation.source != claim.sessionId || generation.profile != published.profile || generation.lineage != published.lineage || !generation.published || generation.retired) None
     else for {
-      of <- job(generation.job) if of.revision == generation.revision && of.profile == generation.profile
+      run <- generation.publishingRun
+      of <- DecisionLookup.publishingJob(unit, generation) if identity.contains(of.profile)
       (binding, digest) <- stamp(of)
-      start <- first
-    } yield Version(generation, of, binding, digest, start)
+      start <- first(run)
+    } yield Version(generation, of, run, binding, digest, start)
+
+  private def matching(point: PublishedGeneration, generation: StoredGeneration): Boolean =
+    point.generation == generation.id && point.revision == generation.revision && (point match {
+      case _: PublishedGeneration.Flat => generation.flat && generation.lineageId.isEmpty
+      case PublishedGeneration.Lineage(id, _, lineage, version) =>
+        generation.lineageId.contains(lineage) && (generation.version.contains(version) || (generation.flat && id == lineage && version == 0))
+    })
 
   /** A pointed no-lineage generation is a singleton. For versioned publications, check every version, not just
     * the backwards links of the version we would take. A missing version or cut makes the whole chain unusable. */
   private def governing(point: PublishedGeneration, published: StoredGeneration, window: Int): Option[Version] = {
-    if (point.revision != published.revision || point.lineage != published.lineage) return None
-    if (published.version.isEmpty) {
-      Option.when(point.version == 0 && published.lineage == published.id && published.parent.isEmpty && window >= 0)(published)
-        .flatMap(validVersion(_, published, Some(0)))
+    if (!matching(point, published)) return None
+    if (published.flat) {
+      Option.when(window >= 0)(published).flatMap(validVersion(_, published, _ => Some(0)))
     } else {
-      if (!published.version.contains(point.version)) return None
       val versions = Generations.versions(unit, point.lineage, point.version)
       if (!versions.lastOption.exists(v => v.version == point.version && v.generation == point.generation)) return None
       var parent = Option.empty[Version]
@@ -59,8 +65,8 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
         if (version.version != index || (index == 0 && version.generation != point.lineage)) return None
         val generation = if (version.generation == published.id) Some(published) else Generations.get(unit, version.generation)
         val next = generation.filter(_.parent == parent.map(_.generation.id)).flatMap { current =>
-          validVersion(current, published, parent.fold(Option(0))(prior => GenerationDocs.cut(unit, prior.generation.id)
-            .map(GenerationDocs.restored(_, current.source, current.run).window).filter(_ >= prior.first)))
+          validVersion(current, published, run => parent.fold(Option(0))(prior =>
+            GenerationDocs.decisionStart(unit, prior.generation.id, current.source, run).filter(_ >= prior.first)))
         }
         if (next.isEmpty) return None
         parent = next
@@ -95,7 +101,7 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
   private def positional(point: PublishedGeneration, generation: StoredGeneration, key: CheckpointKey): Either[UnmatchedDecision, StoredCheckpoint] =
     governing(point, generation, key.window) match {
       case None => Left(UnmatchedDecision(generation.id, None, Held.Nothing, Matched.Nothing, false))
-      case Some(version) => held(version.job, version.generation.run, version.binding, version.digest, key).left.map { (found, matched, keyed) =>
+      case Some(version) => held(version.job, version.run, version.binding, version.digest, key).left.map { (found, matched, keyed) =>
         UnmatchedDecision(generation.id, Some(version.generation.version.getOrElse(0)), found, matched, keyed)
       }
     }
@@ -124,14 +130,14 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
     key.contentHash.filter(_.nonEmpty).flatMap { content =>
       val noPriority = (Set.empty[(UUID, UUID)], Option.empty[(UUID, UUID)])
       lazy val (lineageRuns, root) = point.fold(noPriority) { published =>
-        generation.filter(g => g.source == claim.sessionId && g.lineage == published.lineage && g.revision == published.revision).fold(noPriority) { current =>
-          if (current.version.isEmpty && published.version == 0 && current.lineage == current.id && current.parent.isEmpty) {
-            val at = current.job -> current.run
-            (Set(at), Some(at))
+        generation.filter(g => g.published && !g.retired && g.source == claim.sessionId && matching(published, g)).fold(noPriority) { current =>
+          if (current.flat) {
+            val at = for { job <- DecisionLookup.publishingJob(unit, current); run <- current.publishingRun } yield job.id -> run
+            (at.toSet, at)
           } else if (current.version.contains(published.version)) {
             val versions = Generations.versions(unit, published.lineage, published.version)
             versions.headOption.filter(v => v.version == 0 && v.generation == published.lineage).fold(noPriority)(root =>
-              (versions.map(v => v.job -> v.run).toSet, Some(root.job -> root.run)))
+              (versions.flatMap(DecisionLookup.versionCoordinates(unit, _)).toSet, DecisionLookup.versionCoordinates(unit, root)))
           } else noPriority
         }
       }
@@ -178,5 +184,37 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
       case Some(Left(missed)) if published => Left(WindowDecision.Unmatched(missed))
       case _ => Option.when(!published)(continued(key)).flatten.orElse(byContent(point, generation, key, pageSize)).toRight(WindowDecision.Undecided)
     }
+  }
+}
+
+private[mongodb] object DecisionLookup {
+  /** Generation records name a historical run, not the job. A present native job id must agree with
+    * its binding; with no id, the existing unique source/revision/profile index resolves that binding. */
+  def publishingJob(unit: ReadUnit, generation: StoredGeneration): Option[StoredJob] = {
+    import com.mongodb.client.model.Filters
+    import ponygirls.mongodb.Query
+    val found = generation.publishingJob match {
+      case Some(id) => JobDocs.get(unit, id)
+      case None => JobDocs.collection.in(unit).first(Query(Filters.and(Filters.eq("source", generation.source.toString),
+        Filters.eq("revision", generation.revision), Filters.eq("profile", generation.profile))).hinted(JobDocs.Key.keys)).map(JobDocs.job)
+    }
+    found.filter(job => job.source == generation.source && job.revision == generation.revision && job.profile == generation.profile)
+  }
+  def versionCoordinates(unit: ReadUnit, version: StoredVersion): Option[(UUID, UUID)] =
+    version.coordinates.orElse(for {
+      run <- version.publishingRun
+      gen <- Generations.get(unit, version.generation)
+      job <- publishingJob(unit, gen)
+    } yield job.id -> run)
+
+  /** Same-space work ranking also treats a flat pin as its own root. The current run of the job is
+    * not evidence of what the historical run accepted or took by reference. */
+  def flatWork(unit: ReadUnit, source: UUID, point: PublishedGeneration.Flat, stage: IndexingStage,
+    candidates: Vector[StoredCheckpoint]): StoredCheckpoint => Boolean = {
+    val generation = Generations.get(unit, point.id).filter(g => g.flat && g.lineageId.isEmpty && !g.retired && g.source == source && g.revision == point.contentRevision)
+    val coordinates = generation.flatMap(g => g.publishingRun.flatMap(run => publishingJob(unit, g).map(job => job.id -> run)))
+    val accepted = coordinates.map(_._2)
+    val named = coordinates.fold(Set.empty[Coordinates])((job, run) => Work.naming(unit, job, run, stage, candidates.map(_.at)).map(_.named).toSet)
+    candidate => accepted.contains(candidate.at.run) || named(candidate.at)
   }
 }

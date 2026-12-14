@@ -6,12 +6,17 @@ import java.util.concurrent.atomic.AtomicReference
 import ponygirls.auth.IndexingPreference
 
 final class MemorySearchUnitsTest extends SearchUnitsContract {
-  protected def fixture(run: JointStore => Unit): Unit = {
+  registerHeldMaintenance(fixtureWithHook)
+
+  protected def fixture(run: JointStore => Unit): Unit = fixtureWithHook((_,_) => (),run)
+
+  private def fixtureWithHook(afterMutation: (String,String) => Unit,run: JointStore => Unit): Unit = {
     val config=Fixtures.config().copy(indexingPolicy=indexing)
     val catalog=IndexProfileCatalog.current(config)
     val clock=new StoreClock(MemoryStore.start)
     val pause=new AtomicReference[Option[() => Unit]](None)
     val state=new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text) {
+      override protected def afterSearchMutation(namespace: String,operation: String): Unit = afterMutation(namespace,operation)
       override def indexing(): Long = {
         // The serialized snapshot has ended; the reader still owes its fresh check.
         pause.getAndSet(None).foreach(_())

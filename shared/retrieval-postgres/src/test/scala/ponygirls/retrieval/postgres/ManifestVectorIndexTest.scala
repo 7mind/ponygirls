@@ -208,6 +208,30 @@ class ManifestVectorIndexTest extends munit.FunSuite {
       assertEquals(fused.legRows,Some(2L))
       assertEquals(fused.refs.map(ref => (ref.source,ref.matched,ref.distance)),List(("word",true,Some(1d))))
 
+      def restricted(base: RankRequest,ids: String*): Ranked = {
+        phases=Vector.empty
+        approx.rank(observed,base.copy(restriction=Some(RankRestriction.of(ids))),Some(vector))
+      }
+      val onlyOther=restricted(r,"b")
+      assertEquals(onlyOther.refs.map(ref => (ref.source,ref.publication,ref.ordinal)),List(("b",Some(other.id),0)))
+      assertEquals(onlyOther.legRows,Some(1L))
+      assertEquals(phases,Vector("count","exact"))
+      val aliasAndPad=restricted(r,"b","padding")
+      assertEquals(aliasAndPad.refs.map(_.source),List("b","padding"))
+      assertEquals(aliasAndPad.refs.head.publication,Some(other.id))
+      assertEquals(phases,Vector("count","ann","finish"))
+      val ids=List("a","b","word","padding")
+      assertEquals(restricted(r,ids*).refs.map(_.source),List("a","b"))
+      // The aliases fill the vector cut and are both vetoed. Only the independent word cut can return this pin.
+      val wordOnly=restricted(hybrid,ids*)
+      assertEquals(wordOnly.refs.map(ref => (ref.source,ref.publication,ref.matched)),List(("word",Some(word.id),true)))
+      assertEquals(wordOnly.legRows,Some(2L))
+      assertEquals(phases,Vector("count","ann","finish"))
+      val pad=restricted(hybrid,"padding")
+      assertEquals(pad.refs.map(_.source).distinct,List("padding"))
+      assertEquals(pad.legRows,Some(2L))
+      assertEquals(phases,Vector("count","ann","finish"))
+
       // The farther word's vector is outside the selected window: ANN cannot certify its payload, while exact must.
       assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET embedding=NULL WHERE namespace=? AND chunk_id=?",
         key(exact.namespace),key("word")),1)
@@ -239,6 +263,135 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         } else sql
       })(_ => ())
       assertEquals(intercept[RetrievalError](approx.rank(duplicatePicks,r,Some(vector))).reason,Some(UnavailableReason.Incomplete))
+    }
+  }
+
+  test("D6 exact completion preserves the restricted cuts, current carry pin and evidence") {
+    val legSize=3
+    fixtureAtWindow(legSize) { (c,schema,exact,approx) =>
+      val ns=key(exact.namespace)
+      val admitted=Vector(row("one","plain",List(0d,1d,0d)),row("two","plain",List(0d,-1d,0d)))
+      val (carried,word)=unit(c,exact) { u =>
+        for(account <- List(reader,"denied")) {
+          u.setAdmissionEnabled(account,true)
+          u.setAdmissionMembership(account,group,true)
+        }
+        val origin=publish(u,"a",reader,row("clipped","plain",vector) +: admitted)
+        val pin=install(u,"a","carried",reader,description,mode,admitted,Vector(StagePart.Carried(0,2,1)),Some(origin))
+        publish(u,"veto",reader,Vector(row("veto","blocked",vector)))
+        publish(u,"outside",reader,Vector(row("outside","copper copper",vector)))
+        publish(u,"denied","denied",Vector(row("denied","copper copper",vector)))
+        val words=Vector(InputChunk("word","copper",provenance) -> None)
+        val word=install(u,"words","words-v1",reader,description,ManifestMode.WordsOnly,words,Vector(pieces(0,words)),None)
+        (pin,word)
+      }
+      padIdentical(c,exact,reader)
+      c.commit()
+      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      exec(c,s"SET LOCAL search_path TO $schema,public")
+      exec(c,"SET LOCAL enable_indexscan=off")
+      IndexingPreferenceSql.store(c,service,policy).setChoice("denied",IndexingChoice.Disable)
+      val restricted=request(reader).copy(mode=RetrievalMode.Hybrid,reach=HybridReach.Every,
+        policy=ponygirls.retrieval.lexical.WordCandidates.BoundedPieces,plan=Some(LexicalRule.compileWeb("copper")),
+        excluded=Vector(LexicalRule.compileTerm(Vector("blocked"))),
+        restriction=Some(RankRestriction.of(List("a","veto","words","padding","denied"))))
+      val first=RankedRef("a","carried",Some(carried.id),0,"one",false,0L,Some(1d),1d/61,1)
+      val second=first.copy(ordinal=1,chunkId="two",score=1d/62,placeInSource=2)
+      val words=RankedRef("words","words-v1",Some(word.id),0,"word",true,1L,None,1d/61,1)
+      val expected=Ranked(List(first,second,words),2L,CountScope.CandidateWindow,Some(6L),Some(3L))
+      val selective=PostgresRetrieval.manifest(exact.namespace,Some(profile),legSize,Some(service -> policy),
+        ManifestCompletionBudget(selectiveExactSlots=125000,exactRescueSlots=500000))
+      // A caller can keep the earlier threshold and opt into rescue on the very same install set.
+      val rescue=PostgresRetrieval.manifest(exact.namespace,Some(profile),legSize,Some(service -> policy),
+        ManifestCompletionBudget(selectiveExactSlots=20000,exactRescueSlots=500000))
+      var phases=Vector.empty[String]
+      def read(handle: PostgresRetrieval,r: RankRequest,short: Boolean = true): Ranked = {
+        phases=Vector.empty
+        val traced=RankCompletionTrace.connection(c,sql => {
+          if(short && sql.startsWith("DECLARE ") && RankCompletionTrace.phase(sql)=="ann") RankCompletionTrace.cut(sql,1) else sql
+        }) { sql =>
+          if(sql.startsWith("DECLARE ")) phases :+= RankCompletionTrace.phase(sql)
+          else if(sql.contains("pg_catalog.pg_index")) phases :+= "index"
+        }
+        handle.rank(traced,r,Some(vector))
+      }
+      val selectivePhases=Vector("count","exact")
+      val rescuePhases=Vector("count","index","ann","ann","exact")
+      assertEquals(read(exact,restricted),expected)
+      assertEquals(phases,Vector("exact"))
+      assertEquals(read(approx,restricted,short=false),expected)
+      assertEquals(phases,Vector("count","index","ann","finish"))
+      val deep=restricted.copy(page=RankPage.Page(1,2))
+      val exactPage=read(exact,deep)
+      assertEquals(exactPage,expected.copy(refs=List(words)))
+      for((handle,expectedPhases) <- List(selective -> selectivePhases,rescue -> rescuePhases)) {
+        assertEquals(read(handle,restricted),expected)
+        assertEquals(phases,expectedPhases)
+        assertEquals(read(handle,restricted.copy(page=RankPage.Page(0,1))),expected.copy(refs=List(first,second)))
+        assertEquals(phases,expectedPhases)
+        assertEquals(read(handle,deep),exactPage)
+        assertEquals(phases,expectedPhases)
+      }
+      assertEquals(intercept[RetrievalError](read(approx,restricted)).reason,Some(UnavailableReason.Incomplete))
+      assertEquals(phases,rescuePhases.dropRight(1))
+      assertEquals(intercept[RetrievalError](read(approx,deep)).reason,Some(UnavailableReason.Incomplete))
+      assertEquals(phases,rescuePhases.dropRight(1))
+      for(cancelWider <- List(false,true)) {
+        phases=Vector.empty
+        var scans=0
+        val traced=RankCompletionTrace.connection(c,sql => {
+          if(!sql.startsWith("DECLARE ") || RankCompletionTrace.phase(sql)!="ann") sql
+          else if(scans==1) RankCompletionTrace.cut(sql,1)
+          else if(cancelWider) sql.replace("SELECT gate.rule_ok,page.* FROM gate",
+            "SELECT gate.rule_ok,page.*,(SELECT pg_sleep(30)) AS injected_pause FROM gate")
+          else sql
+        }) { sql =>
+          if(sql.startsWith("DECLARE ")) {
+            val phase=RankCompletionTrace.phase(sql)
+            phases :+= phase
+            if(phase=="ann") scans+=1
+            if(phase=="exact") assertEquals(one(c,"SHOW statement_timeout")(_.getString(1)),Some("0"))
+          }
+        }
+        assertEquals(rescue.rank(traced,restricted,Some(vector)),expected)
+        assertEquals(phases,Vector("count","ann","ann",if(cancelWider) "exact" else "finish"))
+      }
+      locally {
+        import scala.concurrent.duration.*
+        val within=30.seconds
+        var now=0L
+        phases=Vector.empty
+        val traced=RankCompletionTrace.connection(c,sql => {
+          if(sql.startsWith("DECLARE ") && phases.last=="ann") RankCompletionTrace.cut(sql,1) else sql
+        }) { sql =>
+          if(sql.startsWith("DECLARE ")) phases :+= RankCompletionTrace.phase(sql)
+          if(sql.startsWith("FETCH ") && phases.last=="exact") now=within.toNanos
+        }
+        val r=restricted.copy(deadline=ReadDeadline.within(within,() => now))
+        assertEquals(intercept[RetrievalError](rescue.rank(traced,r,Some(vector))).reason,Some(UnavailableReason.DeadlineExceeded))
+        assertEquals(phases,Vector("count","ann","ann","exact"))
+      }
+      val among=restricted.copy(scope=restricted.scope.copy(among=Some(SourceIds.of(Set("a","outside")))))
+      assertEquals(read(rescue,among),expected.copy(refs=List(first,second),total=1L,legRows=Some(2L)))
+      assertEquals(phases,Vector("exact"))
+
+      def omit(chunk: String): Unit =
+        assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET embedding=NULL WHERE namespace=? AND chunk_id=?",ns,key(chunk)),1)
+      omit("outside")
+      for((handle,expectedPhases) <- List(selective -> selectivePhases,rescue -> rescuePhases)) {
+        assertEquals(read(handle,restricted),expected)
+        assertEquals(phases,expectedPhases)
+        val includingMissing=restricted.copy(restriction=Some(RankRestriction.of(restricted.restriction.get.values+"outside")))
+        assertEquals(intercept[RetrievalError](read(handle,includingMissing)).reason,Some(UnavailableReason.Incomplete))
+        assertEquals(phases,expectedPhases)
+        assertEquals(intercept[RetrievalError](read(handle,includingMissing.copy(page=deep.page))).reason,Some(UnavailableReason.Incomplete))
+        assertEquals(phases,expectedPhases)
+      }
+      drop(c)
+      assertEquals(read(selective,restricted),expected)
+      assertEquals(phases,selectivePhases)
+      assertEquals(intercept[RetrievalError](read(rescue,restricted)).code,"config")
+      assertEquals(phases,Vector("count","index"))
     }
   }
 

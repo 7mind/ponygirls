@@ -1,5 +1,5 @@
-# Portable home-manager module for the LLM coding-agent harness (Claude Code,
-# Codex, Pi) plus the shared asset-bundle / MCP infrastructure and the
+# Portable home-manager module for the LLM coding-agent harnesses (Claude Code,
+# Codex, Pi, Antigravity CLI) plus the shared asset-bundle / MCP infrastructure and the
 # bubblewrap `yolo` sandbox. It can be consumed without CQ through
 # `inputs.ponygirls.homeManagerModules.dev-llm`.
 #
@@ -25,6 +25,7 @@
     (import ./tools.nix { inherit inputs; })
     (import ./claude.nix { inherit inputs; })
     ./codex.nix
+    ./agy.nix
     ./notify.nix
     ./pi.nix
     (import ./yolo.nix { inherit inputs; })

@@ -2207,6 +2207,11 @@ run can still present a claim.
   the attempt charged. Held = Queued with `lease_until` 1, 2, 4, 8, then 15 minutes ahead by `transient_failures`, the
   count of failures in a row without saved progress shared with database holds; `error` keeps the provider code and
   `failure_stage` its stage; `waiting_since` and `bulk` are kept, so the job returns at its place in the waiting order.
+  A job of more than 100 windows returns without its window count: the lane that takes it next counts it again, and
+  defers it again unless it is a lane that runs such jobs (`waiting`: a large lane; `source-id`: a lane holding a
+  large-job permit). Under `waiting` that next lane is a class lane, one that prefers the job's class or one of the
+  other class that borrows it, or a large lane that finds no sized job available at its claim; until the job is
+  sized again a large lane prefers any sized job that is available to it, a younger one too.
   RetryJob clears a hold; Retry failed and the mass retry do not touch held (Queued) jobs. Other statuses are
   recorded as before.
 - **Record outcomes and their lines** (logstage renders each field as `name=argument=value`; the native server, e.g.
@@ -2222,8 +2227,9 @@ run can still present a claim.
   `model provider configuration alert …`.
 - **The lane cool-down.** After such a failure the lane that ran the job waits 1, 2, 4, 8, then 15 minutes before its next
   claim (`indexing lane paused lane=… upstream=… level=… pauseSeconds=…`); a completed answer of the upstream that failed
-  resets it (`indexing lane cool-down reset …`). In memory only: a restart clears it. Under the waiting order lane 0 keeps
-  the large-job permit while paused. Other lanes are not delayed.
+  resets it (`indexing lane cool-down reset …`). In memory only: a restart clears it. Under the waiting order a large
+  lane keeps its large-job permit while paused. Other lanes are not delayed: another large lane may take the held job
+  once its hold has ended.
 - **Switching it off** with jobs held: they stay Queued until their `lease_until`, then are claimed and recorded as before;
   the shared count and refunded attempts stay as they are. The Activity page reads every held row (database holds too)
   `Hold ends HH:MM (back-off)` with `Prior: <error>`. Rolling back only the image needs no order: an older release ignores
@@ -2232,6 +2238,76 @@ run can still present a claim.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
+
+## Large lanes (`indexing.largeLanes`)
+
+**The setting.** `indexing.largeLanes` in the server configuration (`server.json`; NixOS
+`smind.services.chronicle.indexing.largeLanes`), an integer, default 1: the lanes that run jobs indexing more than 100
+windows, and so the jobs of that size that run at once in one server. It is read once at start: a change takes effect
+only after a restart. It is not part of the index profile (no rebuild, no reuse change), and the NixOS module writes it
+into the file only when it is not 1. The server's start line names it: `claim order mode=waiting bulkLanes=B lanes=L
+largeLanes=N`, or `claim order mode=source-id lanes=L largeLanes=N`.
+
+- **What a large lane is.** Under `indexing.claimOrder` `waiting` the first `largeLanes` lanes are large. At each
+  claim a large lane prefers the oldest sized job that is available to it (sized: a class lane counted it at more
+  than 100 windows and deferred it; available: claimable, and not locked at that moment by another transaction,
+  another lane's claim for one) and, where no sized job is available, takes the oldest available job of all,
+  whatever its class or size. The next `indexing.bulkLanes` lanes prefer bulk work and the rest fresh work: these
+  are the class lanes. Each takes the other class's work where none of its own is available, and none of them runs
+  a job that indexes more than 100 windows: it counts such a job and defers it. The large lanes' preference is for
+  sized jobs: a job of more than 100 windows that no lane has counted yet, or none again since its last hold, is
+  not preferred to an available sized job, a younger one too. It is a preference of each claim, not an order
+  between two jobs. Under `source-id` the setting is the number of large-job permits: that many lanes at once,
+  whichever they are, run such a job.
+- **The bounds**, each refused at start with `config: indexing.largeLanes must be …`: at least 1; under `waiting`
+  `largeLanes + bulkLanes` at most `annotationSessions - 1`, so that one lane at least prefers fresh work (with 8
+  sessions and 1 bulk lane: 1 to 6); under `source-id` at most `annotationSessions`; an integer. The NixOS module
+  refuses the same values at evaluation. There is no other bound.
+- **What a large lane costs.** The lanes are `indexing.annotationSessions`, and the setting adds none. Under `waiting`
+  each large lane beyond the first is one lane fewer that prefers fresh work (8 sessions and 1 bulk lane: two large
+  lanes leave five such lanes, four leave three, six leave one). A large lane that finds no sized job available takes
+  other work, so it does not stand idle; a large lane that finds one runs it for as long as its windows take, and
+  the other work has the other lanes. Under `source-id` no lane is set aside: the setting bounds how many
+  lanes run such a job at once.
+- **Memory, as measured** on 2026-12-11, on the PostgreSQL storage: scripted models that answer at once; a scratch
+  archive made to production's sizes of a window, with eight conversations of 518 to 1,531 windows; the claim order
+  `waiting`; 1, 2, 3, 4 and 6
+  large lanes; a server bounded as the production pod is (8 GiB, a heap of at most 6,553 MiB). What the server held
+  after a full collection did not grow with a job's windows (0.0001 to 0.0023 MiB a window) and was at most 23.4 MiB
+  with one large lane, 34.3 with two, 46.9 with three, 60.5 with four and 64.3 with six; its resident size was 67 to
+  108 MiB at the median and at most 237 MiB (271 MiB in a run with six lanes and refusals of the scripted provider).
+  What is held goes with the jobs of more than 100 windows that publish at once (19 to 24 MiB at the median with
+  one, 28 to 32 with two, 35 to 43 with three, 39 to 46 with four) and, by about 2 MiB each, with those in their
+  windows. **Not measured:** more than four such publications at once (five were seen for 44 s, six never); small
+  work beside the large jobs; `source-id`; a provider that answers as a real one does (the scripted models answer at
+  once, so the server collected far more often than it does on production); anything beyond minutes.
+- **Holds and cool-downs** ("Provider back-off"): a held job is held for every lane. After its hold a job of more
+  than 100 windows has no window count. Under `waiting` a class lane counts it and defers it again, one that prefers
+  its class or one of the other class that borrows it, or a large lane that finds no sized job available at its
+  claim takes it as it takes any job then, the oldest available first. Once the job is sized again any large lane
+  may take it, also while the lane that ran it is still in its cool-down; until then a large lane prefers any sized
+  job that is available to it, a younger one too.
+- **A restart while such a job publishes.** A restart can meet a publication of a job of more than 100 windows, and
+  with several large lanes several can be in flight at once. A publication is one call of the worker that a stop does
+  not interrupt (read from the code), so the server ends when the publications in flight have ended, or is ended by
+  its supervisor at the stop's time limit (60 s in the NixOS unit). **Measured** on 2026-12-11, in the runs of the
+  memory measurement above (scripted models, the scratch archive; nine servers stopped by SIGTERM): with no
+  publication in flight the server ended within 2 s; in two stops with one in flight it ended at about the time
+  that publication was due to end, 7 s and 65 s after the stop was asked; in four stops with one to three in flight
+  it had not ended after 120 s and was killed. **Not measured:** whether a publication so waited for was switched,
+  and a stop with several in flight waited for to its end. What follows is read from the code and from the sections
+  named, and was not tried for this setting; it holds with the job's eligibility for a claim and its owner's
+  indexing epoch unchanged (the job still the current one of its conversation and profile, its owner still indexed,
+  the owner's indexing settings as they were). A job whose publication was cut is Running until its lease ends
+  (300 s after its last renewal) and may then be claimed again, unless the cut attempt was the last of its five:
+  the next claim then ends that job Failed (`lease-exhausted`), and a retry queues it again. The publication of a
+  job that is claimed again goes on from a staged generation of that run if one was committed and is still
+  compatible (the same publication parent, the same `indexing.metadataHorizonWindows`); otherwise it starts from
+  its beginning ("Upgrading to streamed indexing", "Publication after a database restart").
+- **Before a deployment sets it above 1**, the deployment's rollout tool must know the key.
+- **Rolling back.** Rolling back only the image needs no order: a release before the setting ignores the key and runs
+  one large lane. Rolling back the NixOS module itself needs the option removed from the host configuration before or
+  with it (an older module has no such option).
 
 ## Models
 
@@ -2865,9 +2941,9 @@ retargeting's own statement and with a job's own read of a published decision, o
   annotation request, at any attempt. For content beyond the publication (a head ahead of its publication, a session
   never published) it takes what a run of the session had accepted and not published, from the run it continues or by
   the content's hash across the profiles of its annotation identity, and asks the annotation model for a window for
-  which it finds no such decision. A job that indexes more than 100 windows is deferred to the large-job lane
-  (`waiting`) or permit (`source-id`) and runs there one at a time, so the sessions of more than 100 windows are
-  embedded again one after another.
+  which it finds no such decision. A job that indexes more than 100 windows is deferred to the large-job lanes
+  (`waiting`) or permits (`source-id`) and runs there, `indexing.largeLanes` at a time (one unless it is set: "Large
+  lanes"), so the sessions of more than 100 windows are embedded again that many at a time.
 - **A session that gets a new revision meanwhile.** The new head's job is queued under the new profile with the
   waiting time and the class of the queued job that it replaces, so the appended content of a session that waits as
   bulk work waits in the same place. It continues no run; for its windows of published content it takes the
@@ -3094,8 +3170,8 @@ retargeting's own statement and with a job's own read of a published decision, o
   known until one is. A reader who can read most of the archive is refused for about as long as the change takes.
   What bounds it: the embedding server's rate (one request for each `indexing.embeddingBatchSize` pieces of a
   window, at most 16); an insertion into the vector index for every piece of a `piece` space and, in a `text`
-  space, for every text that is new to its owner; the large-job lane, which takes the
-  sessions of more than 100 windows one after another; new sessions, which the lanes that prefer fresh work take
+  space, for every text that is new to its owner; the large-job lanes (`indexing.largeLanes`, one unless it is
+  set), which take the sessions of more than 100 windows that many at a time; new sessions, which the lanes that prefer fresh work take
   first under `waiting`; a hold, or the back-off of a failing model server; and, after each job that fails, its
   lane's wait of 2 s before the next claim. The sessions of the earlier revision format are the slow ones: where a
   published head is stored without an epoch (a whole snapshot, from before the epoch layout of migration 024), the
@@ -3225,14 +3301,14 @@ retargeting's own statement and with a job's own read of a published decision, o
   - *What it costs.* A renewed session costs at least one annotation request for each window that its job indexes
     (a rejected answer is asked again, within the five rejections of a window), and the embedding of every piece.
     The confirmation shows the windows that the failed jobs had recorded; a job without a recorded count (a carried
-    failure) is counted apart, and the number is then a known part. A session of more than 100 windows runs on the
-    large-job lane, one at a time ("The job of a session" above). On the team's production on 2026-12-09 the
+    failure) is counted apart, and the number is then a known part. A session of more than 100 windows runs on a
+    large-job lane, `indexing.largeLanes` of them at a time, one unless it is set ("The job of a session" above). On the team's production on 2026-12-09 the
     selection was 1,348 sessions to renew, of 6,919 windows, one of them above 100 windows, and 49 jobs to
     re-queue. At about 35 s a window while the annotation provider answers, as read there, that is about 67 hours
     on one lane, and about ten hours at the least under the claim order `waiting` with that deployment's lanes (one
     that takes bulk work first, and six that take it when no fresh work waits). Neither figure is measured on a
     mass retry. The time depends on the lanes and the claim order, on the fresh work that arrives meanwhile, on the
-    large-job lane, on rejected answers and on the provider's back-off.
+    large-job lanes, on rejected answers and on the provider's back-off.
   - *Failing again, and repeating.* A renewed job cannot fail `annotation-decision-unmatched`. One that fails with
     another code stays the member that it is: a later mass retry, **Retry failed** and **Retry indexing** queue
     it with its run, and it resumes from the windows that the run accepted. A re-queued job whose window of
@@ -4090,7 +4166,7 @@ run" or "a run" without one of the two names is of an earlier run.
     that represent them and their scores (in the hybrid mode the fused scores), their order and `total` can
     change, toward the exact ranking (in the timed rehearsal a first pass's answer under that filter held 7.70 and
     7.67 of the first ten sessions of the exact ranking, at the mean); for a leg that is walked first (a search
-    without a filter and without a scope, an operand of the archive search) the same
+    without a filter and without a scope, an operand of the archive search without a required field) the same
     holds only where its first pass came back short over a set of 20,001 to 125,000 pieces, which that release ran
     again through the index under the wider budget and this one ranks exactly; the bound changes nothing else of
     an answer. A clause of a dashboard Search that is answered by clauses has the same bounds, with a field as a
@@ -4101,7 +4177,88 @@ run" or "a run" without one of the two names is of an earlier run.
     exact ranking of a project's 99,905 pieces in 1.8 to 2.4 s, of another's 203,569 in 3.3 to 3.9 s) the exact
     ranking of a set within 125,000 pieces fits the 5 s that end a statement of a tool call of an MCP test run (an
     admitted read), and the exact ranking that completes a leg of more than about 250,000 pieces is ended there.
-    An operand of the archive search is as described here: it is walked first and counted after a short pass.
+    An operand of the archive search (the dashboard's list, and its search with evidence where that is not
+    answered by clauses) without a required field is as described here: it is walked first and counted after a
+    short pass.
+    Under a required field, in a mode that is not Lexical, the operands of the archive search are counted first,
+    as a filter of `search_sessions` is; this is of the PostgreSQL storage, the default (a server on the
+    in-memory store, `storage: memory`, ranks every qualifying piece and counts nothing; the Lexical mode ranks
+    nothing by meaning and sends no count).
+    A required field is a top-level conjunct of the expression that holds no text (`project:x text`,
+    `NOT tag:y text`, `(project:x OR project:z) text`); a field inside a group that holds a text
+    (`(project:x text) OR other`) is none, and the operands of such an expression are walked first. All operands of
+    an expression have one visible set, the pieces of the sessions that the reader may see whose owner's indexing
+    is on and that pass the required fields. The request counts it before any pass: to 125,001 where the pieces
+    that those sessions' publications recorded sum to at most 125,000, and to 20,001 where they sum to more, by the
+    sum described above, taken over the list's own sessions (the rows of the statement's corpus that pass the
+    fields, which the count reads too; the sum reads them as far as the session that takes it past 125,000, and
+    of each the published generation's row, its profile's space and the recorded number). Where the count finds at
+    most 125,000 pieces, or at most 20,000 where the sum was above, the page statement is sent once, every operand
+    ranked exactly over the search rows of those sessions, and no pass through the index is sent. Where that
+    statement returns fewer pieces of an operand than min(1,000, the count), a counted piece was not ranked: in a
+    space of the form `text` a piece that has lost its reference, or whose text has no vector, is counted and
+    gives the ranking no row. The request is then refused, `unavailable`, with a detail of that route's own,
+    "semantic candidates incomplete: the pieces under the filter were ranked exactly, with no index scan, and
+    fewer came back than were counted (a counted piece has no stored vector to rank it by); retry later or use
+    lexical mode": no scan was sent, and the scan's budget is not what to look at. (`search_sessions` and a
+    Search by clauses answer the detail of a scan that ended early there, as before.) Where the count finds
+    more, the operands go through the index as before. After a count to 125,001 that found more, an operand that
+    comes back short is run again under the wider budget, and where one is still short then the set is counted
+    once more, to 500,001: at most 500,000 pieces are ranked exactly, and more are refused. After a count that
+    stopped at 20,001 the request goes on as one without a required field does after its first pass: an operand
+    that comes back short is counted to 125,001 and, where the set holds at most 125,000 pieces, ranked exactly
+    at once, and only above that run again under the wider budget. The sum lets the first count stop early and
+    decides nothing of what follows a short pass. In the default mode a request whose first operand has a word sends one
+    statement before its count: `LOCK TABLE ch_revision_info,ch_lineage_segments,ch_search_chunks IN ACCESS SHARE
+    MODE`, the lock that any read of those tables takes, asked for in the order in which that request's page
+    statement names the three. The count names the search rows before the lineages' segments, and a start of
+    another process locks tables in an order of its own: the statement keeps the request asking for them in the
+    order in which it asked before it counted first. A request by meaning, and one whose first operand has no
+    word, names the search rows first in its page statement as in its count, and sends no such statement.
+    So an answer under a required field can differ from the one that the release before this one gave, which
+    walked every operand first, and only where the fields leave a set that is now ranked exactly: a request whose
+    first count is above the bound of its limit goes on with that release's statements, without the count after
+    a short pass where its first count already went to 125,001. The comparison
+    is by operand. An operand whose window that release's first pass filled from more than 1,000 pieces was as
+    the index gave it there and is exact now: the rows, their order, their evidence and `total` can change,
+    toward the exact ranking. An operand whose pass came back short was ranked exactly by that release too, and
+    its window is the same. So a request of one operand whose pass came back short is answered as before; a
+    request of several operands can differ although a pass of it came back short, because that release ranked
+    the short operands exactly and left a full one as the index gave it, and this release ranks every operand
+    exactly. Measured on the team's deployment on 2026-12-12 (a diagnostic: read-only, that
+    release's statements typed for the reader who sees most, three runs after a warm-up, not through the service
+    and not under load): under a project of 324 sessions and 100,596 pieces the first pass took 2.9 to 4.4 s by
+    meaning and 3.7 to 4.9 s in the default mode and returned its 1,000 pieces, where the count to 125,001 took
+    0.6 to 0.7 s and the page with the exact ranking 1.9 to 2.2 s; under a project of 34,153 pieces the pass took
+    5.0 s, the count 0.7 s and the exact page 2.1 s. Of the first 50 rows of the first pass's page 45 and 46 were
+    rows of the exact page (41 of 43 under the smaller project) and all of its first 10; the exact page's `total`
+    was the smaller, 241 against 250 and 41 against 43, the 1,000 exactly nearest pieces lying in fewer sessions
+    than the 1,000 that the index returned. With two terms under the larger project the first pass
+    ended in the statement timeout of 30 s in both modes (sent once in each), where the count took 0.6 to 0.75 s
+    and the page with both operands ranked exactly 3.4 to 3.5 s by meaning and 4.1 to 4.6 s in the default mode.
+    Under `user:` with the reader's own name, which admits nearly everything, the first pass took 0.64 to 0.83 s
+    and a count to 125,001 took 0.17 to 0.19 s, which is why the count takes the gate: a count to 20,001 took
+    0.075 to 0.083 s there. The count as built, behind the gate, was measured there the same day (read-only, one
+    reader, warm; medians of five rounds, by meaning and in the default mode): 92 and 83 ms under that field,
+    where it stopped at 20,001; 519 and 529 ms under the project of 100,596 pieces, which it counted whole; 144
+    and 136 ms under a project of 155,617 pieces in 101 sessions, where it stopped at 20,001. Against that
+    release's count with the same limit the gate's own reads took 0.5 to 17.4 ms; they went by the primary keys
+    of the generations and of their recorded numbers, and under that field the sum passed 125,000 after 231
+    sessions and read no more. Nothing was measured through the service, under load, on a cold index, or under a
+    project of 60,000 to 100,000 pieces. Each operand of a set within the bound is ranked exactly in the one statement, so the time of
+    the exact page grows with the number of operands (one: 1.9 to 2.2 s; two: 3.4 to 4.6 s, at 100,596 pieces). A
+    statement of the list is ended by the service's statement timeout (`databaseLimits.statementTimeoutMs`, 30 s in
+    the NixOS module unless set), and a statement of a search by the shorter of that timeout and 30 s; the wider
+    pass of either is ended after 5 s, or sooner where the statement timeout in force is shorter, and the request
+    goes on to the count that follows it. The browser waits 20 s for the list and 60 s for a search.
+    In the default mode a page statement has, for each operand with a word, a relation of the sessions whose
+    published pieces hold it, grouped by session, over all the sessions that the reader may see whose owner's
+    indexing is on, whatever the expression's fields; this is so of a first pass's statement and of an exact
+    page's alike. In the measured request with two operands the plan of the exact page sorted the rows of the two
+    word relations, 456,157 and 220,347 of them, in 30.1 MB and 14.8 MB of memory, and read or wrote no temporary
+    block under the role's 64 MB of `work_mem`. In that mode the service gives the transaction at least 16 MB of
+    `work_mem`, and no more where the role has less: a sort of 30 MB does not fit there and writes temporary
+    files. Measured at 64 MB alone.
   - *Where that time goes.* In the timed rehearsal it was the count's and the exact pass's, in both forms: each of the
     two statements read all 1,858,117 search rows of the sessions that the reader could see, of which 4,375 or 2,232
     passed the filter (seen in the rehearsal's log, for a `project` filter). The statements' text has the reason: each
@@ -4197,8 +4354,17 @@ run" or "a run" without one of the two names is of an earlier run.
     and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal that did. The release before
     this one builds the count and the exact pass of a `piece` space over the same join (read in its code; it answered
     no search in the rehearsal). The hybrid mode has the same count and exact pass (read in the code; not asked). The
-    archive search (the dashboard's list and its search with evidence) has a count and an exact pass of its own for an
-    operand whose first pass comes back short. Its restrictions are conditions on the session rows of the statement's
+    archive search (the dashboard's list, and its search with evidence where that is not answered by clauses) has a
+    count of its own for an operand whose first pass comes back with fewer than a window's 1,000 pieces, unless a
+    count to 125,001 went before that pass (below), and sends nothing more where the pass holds every piece
+    counted. Where pieces are missing and the count is within the bound of 125,000 pieces, it has an exact pass of
+    its own. Above the bound it sends a wider pass through the index, which is the answer where it fills the
+    window; where that pass stays short or is ended, a second count follows, and an exact pass where that count is
+    within the completion's bound of 500,000 pieces. The request is refused where an exact pass returns fewer
+    pieces than min(1,000, the count), and where the second count is above the completion's bound. Under a
+    required field in a mode that is not Lexical it has a count of its operands' set before any pass, to 125,001
+    or to 20,001, with the exact pass in the place of every pass where that count is within the bound of its limit
+    ("A filter that leaves too few pieces for a first pass" above). Its restrictions are conditions on the session rows of the statement's
     corpus and name no search row, so the lookup of metadata for each search row, which the rehearsal showed for
     `search_sessions`, is not in its statements; how often a restriction was evaluated, and which search rows its count
     and its exact pass read, was PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
@@ -4215,13 +4381,19 @@ run" or "a run" without one of the two names is of an earlier run.
     generic, for a role's working memory of 64 MB and of 4 MB (`NarrowFilterLegTest`). The plans of `mode:semantic` are
     planned under those; in the default mode the service first raises 4 MB to its floor of 16 MB, so those plans are of
     64 MB and of 16 MB. The exact pass is sent where the count is within the exact bound of 125,000 pieces: in eight of
-    the suite's nine requests, the widest of them the one without a restriction, for which the reader who sees most
-    has 28,800 pieces in 96 sessions. The ninth is that request under an exact bound of 20,000 pieces, the bound
-    before 2026-12-09: the count reaches its cap, the second pass goes through the index, no exact pass is sent, and
-    the suite holds the count's plan alone. How a session's rows are reached stays PostgreSQL's
+    the suite's ten requests, the widest of them the one without a restriction, for which the reader who sees most
+    has 28,800 pieces in 96 sessions. The other two are that request under an exact bound of 20,000 pieces, the bound
+    before 2026-12-09, and a request under a wide project under an exact bound of 10,000: the count reaches its cap,
+    the operand goes through the index, no exact pass is sent, and the suite holds the count's plan alone. The seven
+    requests under a required field send their count first, behind the gate, and the suite holds the gate's plan
+    beside the count's: the gate is made once and scans the admitted sessions once; of each it reads the published
+    generation's row, and of each that has one the space of its profile and its recorded number; it reads no search
+    row; and the limit that it gives the count is computed once and stands above the scan of the search rows. How a session's rows are reached stays PostgreSQL's
     choice by cost. What the two statements take on an archive of a deployment's size is not in this text: the suite
-    holds their plans, not their time. The pass through the index that precedes them is as it was, so a list under a
-    narrow restriction still pays for that walk.
+    holds their plans, not their time. Without a required field the pass through the index that precedes them is as it was.
+    Under a required field no pass precedes them since the release that counts such operands first ("A filter that
+    leaves too few pieces for a first pass" above): the walk that a list under a narrow restriction paid for is gone
+    where the count finds the set within its bound.
     The lexical mode has no such leg and sends neither statement (read in the code); the rehearsal
     asked no word search, and what a word search for a text of many matches does under a filter is in "Very frequent
     words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's deployment on 2026-12-07,
@@ -4272,8 +4444,10 @@ run" or "a run" without one of the two names is of an earlier run.
     count is gone where the filter leaves at most 125,000 pieces (at most 20,000 where the admitted sessions'
     recorded pieces sum to more than 125,000); and after it for an operand of the archive search,
     whose count and exact pass ask for the search rows of the sessions that pass the expression's required fields,
-    session by session ("Where that time goes" above). An operand is still walked through the index before it is
-    counted.
+    session by session ("Where that time goes" above), and for which, under a required field, the walk before the
+    count is gone too where the fields leave at most 125,000 pieces (at most 20,000 where those sessions' recorded
+    pieces sum to more than 125,000), since the release that counts such an operand first. An operand of an
+    expression without a required field is still walked through the index before it is counted.
   - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
   - *Leg H of the upload harness at its own size* (`chronicle/scripts/upload-bounds.py`). The leg is built for both
     forms: it runs in the one that `UPLOAD_BOUNDS_FORM` names, `piece` or `text`, with no default, its assertions

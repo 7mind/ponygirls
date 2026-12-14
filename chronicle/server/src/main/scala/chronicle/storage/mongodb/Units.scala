@@ -1,7 +1,12 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Config, IndexProfileCatalog}
-import ponygirls.mongodb.{Direct, ReadUnit, WriteUnit}
+import chronicle.{Config, IndexProfileCatalog, SearchUnitsViews}
+import java.time.Instant
+import org.bson.BsonDocument
+import org.bson.conversions.Bson
+import ponygirls.auth.{IndexingPreference, IndexingService}
+import ponygirls.auth.mongodb.MongoAccounts
+import ponygirls.mongodb.{Direct, Query, ReadUnit, Reads, WriteUnit, Writes}
 import scala.concurrent.duration.{Deadline, FiniteDuration}
 
 /** An owner's indexing as a unit finds it: whether it is on, and its indexing epoch. */
@@ -19,6 +24,8 @@ private[mongodb] trait StorageUnits {
   private[mongodb] def limits: Limits
   private[mongodb] def files: MongoFilePlacement = MongoFilePlacement.Native
   private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing
+  private[mongodb] def namingSearchUnits: Option[MongoSearchUnits] = None
+  private[mongodb] def searchAdmission: Option[MongoSearchAdmission] = None
   private[mongodb] def prepareAccounts(): Unit
   /** A unit that only reads: one state for all it reads, and no wait for a unit that writes. */
   private[mongodb] def reading[A](work: ReadUnit => A): A
@@ -39,6 +46,66 @@ private[mongodb] trait StorageUnits {
   /** Called inside the unit that records `part` of a publication, once the part's authority is decided and before
     * anything of it is written ([[UnitSeam.part]]). */
   private[mongodb] def refusing(part: StagedPart): Unit
+}
+
+/** Native operations for joined search callbacks. The runtime's units and collection views are sealed; never
+  * pass them on, even from a nested callback. Every operation on a retained borrow checks the same guard. */
+private[mongodb] object SearchNative {
+  private final class Guard {
+    private val thread = Thread.currentThread()
+    private var open = true
+    def close(): Unit = open = false
+    def apply[A](work: => A): A = {
+      if (Thread.currentThread() != thread || !open)
+        throw new IllegalStateException("native search unit used outside its callback")
+      work
+    }
+  }
+
+  private def borrowed[A](work: Guard => A): A = {
+    val guard = new Guard
+    try work(guard) finally guard.close()
+  }
+  def reading[A](unit: ReadUnit)(work: Reading => A): A = borrowed(guard => work(new Reading(unit, guard)))
+  def writing[A](unit: WriteUnit, scope: SearchUnitsViews.Scope)(work: Writing => A): A =
+    borrowed(guard => work(new Writing(unit, guard, scope)))
+
+  sealed class Reading private[SearchNative] (unit: ReadUnit, guard: Guard) {
+    def in(name: String): CollectionReading = new CollectionReading(guard(unit.in(name)), guard)
+    def statementLimit: FiniteDuration = guard(unit.statementLimit)
+    def now: Instant = guard(unit.now)
+    def head: Long = guard(unit.head)
+    def preference(owner: String): IndexingPreference = guard(MongoAccounts.preference(unit, IndexingService.Chronicle, owner))
+  }
+  final class Writing private[SearchNative] (unit: WriteUnit, guard: Guard, scope: SearchUnitsViews.Scope) extends Reading(unit, guard) {
+    override def in(name: String): CollectionWriting = new CollectionWriting(guard(unit.in(name)), guard)
+    def wrote: Boolean = guard(unit.wrote)
+    private[mongodb] def journalMutation[A](work: => A): A = guard(scope.mutate(work))
+    def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = guard(unit.attempt(step)(refusal))
+    // Outside a named attempt the runtime rejects the charge without dooming the unit. Do not let the earlier
+    // switches commit when a caller catches that refusal.
+    def admit(documents: Long, indexEntries: Long): Unit = guard(scope.mutate(unit.admit(documents, indexEntries)))
+  }
+  sealed class CollectionReading private[SearchNative] (rows: Reads, guard: Guard) {
+    def name: String = guard(rows.name)
+    def get(id: String): Option[BsonDocument] = guard(rows.get(id))
+    def all(query: Query): Vector[BsonDocument] = guard(rows.all(query))
+    def first(query: Query): Option[BsonDocument] = guard(rows.first(query))
+    def foreach(query: Query)(each: BsonDocument => Unit): Unit = guard(rows.foreach(query)(each))
+    def count(filter: Bson, within: Option[FiniteDuration]): Long = guard(rows.count(filter, within))
+    def aggregate(pipeline: Seq[Bson], within: Option[FiniteDuration]): Vector[BsonDocument] = guard(rows.aggregate(pipeline, within))
+  }
+  final class CollectionWriting private[SearchNative] (rows: Writes, guard: Guard) extends CollectionReading(rows, guard) {
+    def insert(document: BsonDocument): Unit = guard(rows.insert(document))
+    def insertAll(documents: Seq[BsonDocument]): Unit = guard(rows.insertAll(documents))
+    def put(document: BsonDocument): Unit = guard(rows.put(document))
+    def update(filter: Bson, update: Bson): Boolean = guard(rows.update(filter, update))
+    def updateAll(filter: Bson, update: Bson): Long = guard(rows.updateAll(filter, update))
+    def upsert(filter: Bson, update: Bson): Unit = guard(rows.upsert(filter, update))
+    def updated(filter: Bson, update: Bson): Option[BsonDocument] = guard(rows.updated(filter, update))
+    def delete(id: String): Boolean = guard(rows.delete(id))
+    def deleteAll(filter: Bson): Long = guard(rows.deleteAll(filter))
+  }
 }
 
 /** The names of the storage's named units, as [[UnitSeam]] is told them: those of the storage on ClickHouse. The unit

@@ -23,7 +23,7 @@ private[mongodb] final class MongoExternalIngest(storage: StorageUnits, external
     (ExtentOwner(identity, index), start, file.bytes)
   }.toVector
   private def naming(r: ReadUnit, admitted: Ingested.Admitted): Naming = Ingest.naming(r, storage.ownerIndexing(r, owner, None), limits.jobs.checkpoints,
-    owner, key, request, digest, admitted.target, admitted.source, cut)
+    owner, key, request, digest, admitted.target, admitted.source, cut, joined = storage.namingSearchUnits.nonEmpty)
   private def companion(r: ReadUnit, admitted: Ingested.Admitted, n: Naming): Cost = {
     val expiry = admitted.expiring.fold(Cost.empty) { a =>
       external.replaceCost(UploadRows.attempts, UploadRows.encode(a), UploadRows.encode(a.end(r.now, chronicle.api.UploadPhase.Expired, None)))
@@ -56,20 +56,20 @@ private[mongodb] final class MongoExternalIngest(storage: StorageUnits, external
         case Right(result) => Some(result)
       }
     }
-    def projected(w: WriteUnit, admitted: Ingested.Admitted, named: Naming, beforeReserve: Boolean): Unit = {
-      val cost = files.iterator.foldLeft(companion(w, admitted, named)) { case (cost, (o, from, end)) =>
+    def projected(w: WriteUnit, base: Cost, beforeReserve: Boolean): Cost = {
+      files.iterator.foldLeft(base) { case (cost, (o, from, end)) =>
         val tail = if (beforeReserve) external.plannedTail(o, token, view(cut.epoch, o.fileIndex, from)) else selected(w, o, from)
         val (charged, planned) = sizes(from, end).foldLeft((cost, tail)) { case ((sum, held), size) =>
           (sum + external.plannedName(held, size), held.copy(end = held.end + size))
         }
         charged + (if (beforeReserve) external.plannedInitialPublish(w, planned) else external.plannedPublish(w, planned))
       }
-      external.budget.admit(cost)
     }
     var clearing = judged(Ingest.FirstUnit, first = true) { (w, admitted) =>
       val named = naming(w, admitted)
-      counts(companion(w, admitted, named))
-      projected(w, admitted, named, beforeReserve = true)
+      val base = companion(w, admitted, named)
+      counts(base)
+      external.budget.admit(projected(w, base, beforeReserve = true))
       val old = Ingests.lease(w, owner, key)
       Ingests.put(w, owner, key, IngestLease(owned, old.flatMap(_.uploadTail)))
       old.fold(Vector.empty[(Collection, org.bson.conversions.Bson)])(_ => Ingest.unnamed(source, head, raw = false))
@@ -94,7 +94,9 @@ private[mongodb] final class MongoExternalIngest(storage: StorageUnits, external
     files.foreach { (file, from, _) => judged(MongoExternalIngest.ReserveUnit) { (w, _) =>
       external.joined(w, Cost.empty) { external.extent.reserve(w, file, token, view(cut.epoch, file.fileIndex, from), None) }
     }}
-    judged(MongoExternalIngest.AdmitUnit)((w, a) => projected(w, a, naming(w, a), beforeReserve = false))
+    judged(MongoExternalIngest.AdmitUnit) { (w, a) =>
+      external.budget.admit(projected(w, companion(w, a, naming(w, a)), beforeReserve = false))
+    }
     replay.getOrElse {
       try external.extent.staging(token) {
         val prepared = files.iterator.zip(input.deltas()).flatMap { case ((file, from, end), bytes) =>
@@ -108,14 +110,20 @@ private[mongodb] final class MongoExternalIngest(storage: StorageUnits, external
         }.toVector
         judged(Ingest.NamingUnit) { (w, admitted) =>
           val named = naming(w, admitted)
-          external.joined(w, companion(w, admitted, named)) {
-            prepared.foreach((o, at, made) => external.extent.name(w, o, at, made))
-            files.foreach((o, _, end) => external.extent.publish(w, o, token, end))
+          val base = companion(w, admitted, named)
+          MongoHeadDualWrite.naming(storage, w, cut.revision, owner) {
+            val cost = projected(w, base, beforeReserve = false)
+            (cost.documents, cost.entries)
+          } {
+            external.joined(w, base) {
+              prepared.foreach((o, at, made) => external.extent.name(w, o, at, made))
+              files.foreach((o, _, end) => external.extent.publish(w, o, token, end))
+            }
+            admitted.expiring.foreach(UploadRows.expire(w, _))
+            named.write(w)
+            Ingests.delete(w, owner, key)
+            named.receipt
           }
-          admitted.expiring.foreach(UploadRows.expire(w, _))
-          named.write(w)
-          Ingests.delete(w, owner, key)
-          named.receipt
         }.orElse(replay).getOrElse(throw DomainError("internal", "external ingest ended without naming"))
       } catch {
         case failed if StorageFailure.classOf(failed).contains(StorageFailureClass.OutcomeUnknown) =>

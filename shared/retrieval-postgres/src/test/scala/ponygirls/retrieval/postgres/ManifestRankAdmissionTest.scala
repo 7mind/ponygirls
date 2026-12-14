@@ -90,6 +90,9 @@ class ManifestRankAdmissionTest extends munit.FunSuite {
       val nextWhole=b.copy(ordinal=0,chunkId="word-only",distance=Some(1d),score=0d,placeInSource=2)
       assertEquals(rank(amongst(broad,whole,optedOut,hidden)),result(List(b,nextWhole),1,3,2))
       assertEquals(rank(amongst(broad)),result(Nil,0,3,0))
+      def restricted(ids: String*)=broad.copy(restriction=Some(RankRestriction.of(ids)))
+      assertEquals(rank(restricted(carried,optedOut,hidden)),result(List(a,a2),1,3,3))
+      assertEquals(rank(restricted(whole,optedOut,hidden)),result(List(b,nextWhole),1,3,2))
       val sources=broad.copy(window=SemanticWindow.Sources,scan=RankRequest.SemanticScan.BestEffort)
       assertEquals(rank(sources),result(List(a,b),2,3,2))
 
@@ -116,6 +119,93 @@ class ManifestRankAdmissionTest extends munit.FunSuite {
       assert(!reads.visible(search,hits.head.copy(version=parent.version,generation=parent.id)))
       assertEquals(reads.manifestPieces(carried,pin,1,2).map(p => (p.ordinal,p.chunkId)),Vector(1 -> "z-tie",2 -> "a-tie"))
       assertEquals(intercept[RetrievalError](reads.manifestPieces(carried,parent,1,2)).code,"conflict")
+    }
+  }
+
+  test("an admitted half-precision tie precedes a split carried group in either source order") {
+    fixture(4) { (c,adapter) =>
+      val mixed="a"; val second="🦄"; val near="nearest"
+      val carry=Vector(row("clip","plain",vector),row("unknown","plain",orthogonal),row("known","mute",orthogonal))
+      val (a,b,n,w)=unit(c,adapter) { u =>
+        allow(u,broadReader,broadGroup)
+        def whole(id: String,rs: Vector[(InputChunk,Option[List[Double]])])=
+          install(u,id,"whole",broadReader,active,mode,rs,Vector(pieces(0,rs)),None)
+        whole("outsider",Vector(row("closer","plain",vector),row("mixed","plain",orthogonal)))
+        val parent=whole(mixed,carry)
+        val a=install(u,mixed,"child",broadReader,active,mode,carry.tail,Vector(StagePart.Carried(0,2,1)),Some(parent))
+        val b=whole(second,Vector(row("other","plain",orthogonal)))
+        val n=whole(near,Vector(row("far","plain",List(1d,0.20001d,0d)),row("near","plain",List(1d,0.2d,0d))))
+        val wordRows=Vector(InputChunk("word","distant",provenance) -> None)
+        val word=install(u,"words","v",broadReader,active,ManifestMode.WordsOnly,wordRows,Vector(pieces(0,wordRows)),None)
+        (a,b,n,word)
+      }
+      assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET legacy_tie=true,tie_ordinal=NULL WHERE namespace=? AND chunk_id=?",
+        key(adapter.namespace),key("unknown")),1)
+      val requestIds=RankRestriction.of(List(near,mixed,second,"words"))
+      val q=request(broadReader).copy(restriction=Some(requestIds))
+      val ns=key(adapter.namespace)
+      val compiler=new RankingSql(ns,4,true,IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,_),manifest=true)
+      val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(vector,profile.space.dimensions))
+      def hit(id: String,p: ManifestPin,ordinal: Int,chunk: String,d: Double,place: Int)=
+        RankedRef(id,p.version,Some(p.id),ordinal,chunk,false,0L,Some(d),1d-d,place)
+      def d(y: Float)=1d-1d/math.sqrt(1d+y.toDouble*y.toDouble)
+      val leaders=List(hit(near,n,1,"near",d(0.2f),1),hit(near,n,0,"far",d(0.20001f),2))
+      val known=hit(mixed,a,1,"known",1d,1); val unknown=hit(mixed,a,0,"unknown",1d,2); val other=hit(second,b,0,"other",1d,1)
+      val veto=Vector(LexicalRule.compileTerm(Vector("mute")))
+      for((order,last) <- List(SourceOrder.Utf8 -> List(known,unknown),SourceOrder.Encoded -> List(other,known))) {
+        val req=q.copy(sourceOrder=order)
+        val expected=leaders++last
+        val ann=adapter.guardedPage(compiler.approximate(req,profile,wanted))
+        assertEquals(rows(c,ann.sql,ann.args*)(r => (r.getString("publication"),r.getInt("ordinal"))),expected.map(r => r.publication.get -> r.ordinal))
+        val groups=expected.map(_.source).distinct.size.toLong
+        assertEquals(adapter.rank(c,req,Some(vector)),result(expected,groups,4,4))
+        assertEquals(adapter.rank(c,req.copy(excluded=veto,page=RankPage.Page(1,1)),Some(vector)),
+          result(List(if(order==SourceOrder.Utf8) unknown.copy(placeInSource=1) else other),2,4,4))
+      }
+      val hybrid=q.copy(mode=Hybrid,plan=Some(LexicalRule.compileWeb("distant")),reach=HybridReach.Every,
+        policy=ponygirls.retrieval.lexical.WordCandidates.BoundedPieces,excluded=veto)
+      val witnesses=List(leaders.head.copy(score=1d/61),leaders.last.copy(score=1d/62))
+      val surviving=unknown.copy(score=1d/63,placeInSource=1)
+      val word=RankedRef("words","v",Some(w.id),0,"word",true,1L,None,1d/61,1)
+      // Adding the padding source to the restriction makes that same word common. Its independent
+      // cut then contributes nothing; neither the vetoed vector slot nor the missing word is refilled.
+      ManifestVectorIndexFixture.padIdentical(c,adapter,broadReader)
+      exec(c,ManifestAnnIndex.createSql(profile.space.dimensions))
+      val schema=one(c,"SELECT current_schema()")(_.getString(1)).get
+      c.commit(); c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      exec(c,s"SET LOCAL search_path TO $schema,public")
+      val approx=PostgresRetrieval.manifest(adapter.namespace,Some(profile),4,Some(service -> policy),ManifestRankScan.Approximate)
+      val common=hybrid.copy(restriction=Some(RankRestriction.of(requestIds.values+"padding")))
+      for(handle <- List(adapter,approx)) {
+        assertEquals(handle.rank(c,hybrid,Some(vector)),result(witnesses++List(word,surviving),3,8,4))
+        assertEquals(handle.rank(c,common,Some(vector)),result(witnesses:+surviving,2,8,4))
+      }
+    }
+  }
+
+  test("the widest inline vector keeps coordinate order across cancellation, and finite extremes stay searchable") {
+    fixture(2) { (c,existing) =>
+      val width=ponygirls.retrieval.Vectors.maxDimensions
+      val wide=profile.copy(space=profile.space.copy(dimensions=width))
+      val adapter=index(existing.namespace,wide,2)
+      val huge=math.scalb(1d,53)
+      val cancel=huge :: (List.fill(width-2)(1d) :+ -huge)
+      val axis=1d :: List.fill(width-1)(0d)
+      val rows=Vector(row("cancel","word",cancel),row("small","word",axis.map(_*1e-38)),row("large","word",axis.map(_*1e38)))
+      val pin=unit(c,adapter) { u =>
+        allow(u,broadReader,broadGroup)
+        install(u,"wide","v",broadReader,active,ManifestMode.Vectors(wide,ManifestVectorForm.Float32),rows,Vector(pieces(0,rows)),None)
+      }
+      val reads=adapter.reads(c)
+      val r=request(broadReader)
+      def hit(i: Int,id: String,place: Int,d: Double)=RankedRef("wide","v",Some(pin.id),i,id,false,0L,Some(d),1d-d,place)
+      assertEquals(reads.rank(r,Some(axis)),result(List(hit(1,"small",1,0d),hit(2,"large",2,0d)),1,2,2))
+      // Restrict the comparison to the cancellation vector: in coordinate order each 1 rounds
+      // away before the large terms cancel. Summing blocks independently changes this score.
+      assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET embedding=NULL WHERE namespace=? AND slot>0",key(existing.namespace)),2)
+      assertEquals(reads.rank(r.copy(scan=RankRequest.SemanticScan.BestEffort),Some(List.fill(width)(1d))),
+        result(List(hit(0,"cancel",1,1d)),1,2,1))
+      assertEquals(intercept[RetrievalError](reads.rank(r,Some(axis))).reason,Some(UnavailableReason.Incomplete))
     }
   }
 

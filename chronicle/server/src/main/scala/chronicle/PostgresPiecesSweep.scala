@@ -5,7 +5,7 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.storage.{StorageFailure as IndexFailure,StorageFailureClass as IndexFailureClass}
 
-private[chronicle] final class PostgresPiecesSweep(db: Database,units: PostgresSearchUnits) extends PiecesSweep.Lane {
+private[chronicle] final class PostgresPiecesSweep(db: Database,units: PostgresSearchUnits) extends PiecesSweep.AnchorLane {
   import PiecesPreparationJournal.*
   import PiecesSweep.*
   import PostgresPiecesSweep.*
@@ -36,39 +36,83 @@ private[chronicle] final class PostgresPiecesSweep(db: Database,units: PostgresS
     }
   } catch { case error if busy(error) => None }
 
+  private def withNotice[A](c: Connection,key: PruneKey,missing: A,deferred: A)(work: (Boolean,Option[UUID]) => A): A = {
+    Sql.exec(c,"LOCK TABLE ch_pieces_prune,ch_pieces_preparation IN ROW EXCLUSIVE MODE NOWAIT")
+    Sql.exec(c,"LOCK TABLE ch_sources IN ROW SHARE MODE NOWAIT")
+    Sql.exec(c,"LOCK TABLE ch_staged_generations IN ACCESS SHARE MODE NOWAIT")
+    // Switch, purge, tombstone repair and fill.finish all take this guard. A late *open* fill checkpoint
+    // can still commit; guarded retirement requeues any marker it leaves after acknowledgement.
+    val source=Sql.one(c,"SELECT tombstone,published FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",key.session)(
+      r => (r.getBoolean(1),PostgresPublicationPieces.uuid(r,2)))
+    if(Sql.one(c,s"SELECT 1 FROM ch_pieces_prune $matchNotice FOR UPDATE NOWAIT",notice(key)*)(_ => true).isEmpty) missing
+    else source match {
+      case None => acknowledge(c,key); missing // The journal itself has the source FK.
+      case Some((tombstone,published)) =>
+        val obsolete=tombstone || key.candidate.exists { old =>
+          // Notices prove former publication. The stage-to-pointer commit consumes that stage permanently.
+          !published.contains(old) && Sql.one(c,"SELECT 1 FROM ch_staged_generations WHERE generation=?",old)(_ => true).isEmpty
+        }
+        if(obsolete) work(tombstone,published) else deferred
+    }
+  }
+
   def prune(key: PruneKey,after: Option[Position]): PruneResult = {
     var selected=Option.empty[Position]
     try units.writePrune(lockWait) { c =>
-      Sql.exec(c,"LOCK TABLE ch_pieces_prune,ch_pieces_preparation IN ROW EXCLUSIVE MODE NOWAIT")
-      Sql.exec(c,"LOCK TABLE ch_sources IN ROW SHARE MODE NOWAIT")
-      Sql.exec(c,"LOCK TABLE ch_staged_generations IN ACCESS SHARE MODE NOWAIT")
-      // Both receipt writers (switch and fill.finish) hold this source row. Open fill checkpoints do not;
-      // if one commits after acknowledgement, its guarded retirement will requeue any new marker.
-      val source=Sql.one(c,"SELECT tombstone,published FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",key.session)(
-        r => (r.getBoolean(1),PostgresPublicationPieces.uuid(r,2)))
-      val args=notice(key)
-      val matchNotice="WHERE session_id=? AND specific=? AND candidate=?"
-      def acknowledge(): Unit = { Sql.exec(c,s"DELETE FROM ch_pieces_prune $matchNotice",args*); () }
-      if(Sql.one(c,s"SELECT 1 FROM ch_pieces_prune $matchNotice FOR UPDATE NOWAIT",args*)(_ => true).isEmpty) PruneResult.Unchanged
-      else source match {
-        case None => acknowledge(); PruneResult.Unchanged // The journal itself has the source FK.
-        case Some((tombstone,published)) =>
-          val obsolete=tombstone || key.candidate.exists { old =>
-            // Notices prove former publication. The stage-to-pointer commit consumes that stage permanently.
-            !published.contains(old) && Sql.one(c,"SELECT 1 FROM ch_staged_generations WHERE generation=?",old)(_ => true).isEmpty
-          }
-          if(!obsolete) PruneResult.Deferred
-          else {
-            val journal=new PostgresPiecesPreparation(c)
-            selected=journal.nextPrunable(key,after)
-            selected match {
-              case Some(row) => if(journal.removePrunable(row)) PruneResult.Removed else PruneResult.Deferred
-              case None if (after.nonEmpty && journal.nextPrunable(key,None).nonEmpty) || journal.hasOpenForPrune(key) => PruneResult.Deferred
-              case None => acknowledge(); PruneResult.Unchanged
-            }
-          }
+      withNotice(c,key,PruneResult.Unchanged,PruneResult.Deferred) { (_,_) =>
+        val journal=new PostgresPiecesPreparation(c)
+        selected=journal.nextPrunable(key,after)
+        selected match {
+          case Some(row) => if(journal.removePrunable(row)) PruneResult.Removed else PruneResult.Deferred
+          case None if (after.nonEmpty && journal.nextPrunable(key,None).nonEmpty) || journal.hasOpenForPrune(key) => PruneResult.Deferred
+          case None =>
+            // Fast path for a notice with no replacements. Otherwise the bounded source walk owns acknowledgement.
+            if(journal.nextAnchor(key.session,None).isEmpty) acknowledge(c,key)
+            PruneResult.Unchanged
+        }
       }
     }.getOrElse(PruneResult.Busy(None)) catch { case error if busy(error) => PruneResult.Busy(selected) }
+  }
+
+  def pruneAnchor(key: PruneKey,after: Option[AnchorWalk]): AnchorStep = {
+    var selected=Option.empty[(AnchorWalk,Boolean)]
+    try units.writeSweepJoined(lockWait) { (c,index) =>
+      withNotice[AnchorStep](c,key,AnchorStep.End,AnchorStep.End) { (tombstone,published) =>
+        val journal=new PostgresPiecesPreparation(c)
+        val life=index.incarnation(key.session.toString)
+        // New anchors behind this frontier can only name the current life. A detach invalidates the whole proof.
+        val prior=after.filter(_.at(life))
+        val moved=after.nonEmpty && prior.isEmpty
+        journal.nextAnchor(key.session,prior.map(_.after)) match {
+          case Some(row) =>
+            val next=AnchorWalk(row,life.epoch,prior.exists(_.skipped))
+            selected=Some((next,moved))
+            val anchor=if(row.epoch<life.epoch) journal.lockAnchor(row).filter(detached(_,life)) else None
+            anchor match {
+              case None => AnchorStep.Next(next,false,false,moved)
+              case Some(a) =>
+                val candidate=a.key.candidate
+                val knowsObsolete=tombstone || key.candidate.contains(candidate)
+                if(!knowsObsolete && !tryOrdinalGuard(c,a.key)) AnchorStep.Next(next.copy(skipped=true),false,true,moved)
+                else {
+                  val keepOrdinal= !knowsObsolete && journal.latest(a.key).exists(_.number==a.number)
+                  journal.removeAnchor(a,keepOrdinal)
+                  if(keepOrdinal && !published.contains(candidate) && Sql.one(c,"""SELECT 1 FROM ch_generations
+                      WHERE id=? AND session_id=? AND NOT EXISTS(SELECT 1 FROM ch_staged_generations WHERE generation=?)""",
+                      candidate,key.session,candidate)(_ => true).nonEmpty) requeue(c,PruneKey(key.session,Some(candidate)))
+                  AnchorStep.Next(next,true,false,moved)
+                }
+            }
+          case None =>
+            if(!prior.exists(_.skipped) && journal.nextPrunable(key,None).isEmpty && !journal.hasOpenForPrune(key)) acknowledge(c,key)
+            AnchorStep.End
+        }
+      }
+    }.getOrElse(AnchorStep.Busy) catch {
+      case error if busy(error) => selected.fold[AnchorStep](AnchorStep.Busy) { (walk,moved) =>
+        AnchorStep.Next(walk.copy(skipped=true),false,true,moved)
+      }
+    }
   }
 
   def examine(selected: Selected): Result = try units.writeSweepJoined(lockWait) { (c,index) =>
@@ -134,6 +178,11 @@ private[chronicle] object PostgresPiecesSweep {
   import PiecesSweep.{Position,PruneKey}
 
   private val lockWait=250.millis
+  private val matchNotice="WHERE session_id=? AND specific=? AND candidate=?"
+  private def acknowledge(c: Connection,key: PruneKey): Unit = {
+    Sql.exec(c,s"DELETE FROM ch_pieces_prune $matchNotice",notice(key)*)
+    ()
+  }
   private def notice(key: PruneKey): List[Sql.Param] = List(key.session,key.candidate.nonEmpty,key.candidate.getOrElse(key.session))
   private def requeue(c: Connection,key: PruneKey): Unit = {
     Sql.exec(c,"LOCK TABLE ch_pieces_prune_seed IN ROW SHARE MODE NOWAIT")
@@ -142,6 +191,17 @@ private[chronicle] object PostgresPiecesSweep {
     Sql.one(c,"SELECT 1 FROM ch_pieces_prune_seed WHERE only_row FOR SHARE NOWAIT")(_ => true)
     Sql.exec(c,"INSERT INTO ch_pieces_prune VALUES(?,?,?) ON CONFLICT DO NOTHING",notice(key)*)
     ()
+  }
+  /** KEY SHARE does not exclude a checkpoint insert under our source guard. Use the same candidate's
+    * fill gate and conflict with preparation's NO KEY UPDATE on the exact staged generation. A missing
+    * staged UUID cannot be recreated. No wait is allowed: these writers can already hold a journal lock. */
+  private def tryOrdinalGuard(c: Connection,key: Key): Boolean = {
+    if(!PostgresPiecesFill.tryCheckpoint(c,key)) false
+    else {
+      Sql.exec(c,"LOCK TABLE ch_staged_generations IN ROW SHARE MODE NOWAIT")
+      Sql.one(c,"SELECT 1 FROM ch_staged_generations WHERE generation=? FOR SHARE NOWAIT",key.candidate)(_ => true)
+      true
+    }
   }
   private def coordinates(p: Position): List[Sql.Param] = List(p.key.session,p.key.candidate,p.number)
   private def position(r: ResultSet,from: Int): Position =

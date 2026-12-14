@@ -118,7 +118,7 @@ run_script --help
 assert_zero "--help exits zero" "$STATUS"
 run_script bogus
 assert_nonzero "unknown subcommand exits non-zero" "$STATUS"
-assert_contains "unknown subcommand lists supported tools" "$OUT" "claude, codex, pi, shell, cmd"
+assert_contains "unknown subcommand names the rejected tool" "$OUT" 'Unknown tool: bogus'
 run_script --profile .. cmd true
 assert_nonzero "invalid profile '..' exits non-zero" "$STATUS"
 assert_contains "invalid profile '..' reports charset error" "$OUT" "invalid profile name"
@@ -369,6 +369,87 @@ chmod +x \
   "$FAKE_BIN/capture-sandbox" \
   "$FAKE_BIN/pi"
 
+# The launcher runs agy with its own HOME only after Seatbelt has been selected.
+AGY_MANAGED="$WORKDIR/agy-managed"
+AGY_RULE='fixture Antigravity rule'
+AGY_BACKING="$FAKE_HOME/.config/yolo/agy-fixture/agy/home"
+mkdir -p "$AGY_MANAGED" "$FAKE_HOME/.gemini/config"
+printf '%s\n' "$AGY_RULE" > "$AGY_MANAGED/AGENTS.md"
+printf '{}\n' > "$FAKE_HOME/.gemini/config/mcp_config.json"
+printf '%s\n' "#!$_bash_path" \
+  'printf "%s\n" "$HOME" "$XDG_CONFIG_HOME" "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-unset}" "$@"' \
+  > "$FAKE_BIN/agy"
+chmod +x "$FAKE_BIN/agy"
+run_agy() {
+  (cd "$PROJECT_DIR" && HOME="$FAKE_HOME" PATH="$FAKE_BIN:$PATH" \
+    YOLO_AGY_MANAGED_ASSETS="$AGY_MANAGED" YOLO_SANDBOX_EXEC="$FAKE_BIN/capture-sandbox" \
+    bash "$SCRIPT" --env "CAPTURE_PROFILE_FILE=$WORKDIR/agy-seatbelt" "$@" agy --model 'two words')
+}
+AGY_CFG_JSON='{"colorScheme":"dark","runningLightSpeed":"off","showTips":false}'
+AGY_PWD_REAL="$(cd -P -- "$PROJECT_DIR" && pwd -P)"
+OUT="$(YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_agy --profile agy-fixture --env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0)"
+assert_zero "named agy reaches the sandbox child" "$?"
+AGY_SETTINGS_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+assert_eq "named agy gets its own HOME, file OAuth, permission skip, and argv boundaries" \
+  "$AGY_BACKING"$'\n'"$AGY_BACKING/.config"$'\n1\n--dangerously-skip-permissions\n--settings\n'"$AGY_SETTINGS_ARG"$'\n--model\ntwo words' "$OUT"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! "$YOLO_JQ" -e --arg pwd "$AGY_PWD_REAL" '
+  .toolPermission == "always-proceed"
+  and .allowNonWorkspaceAccess == true
+  and .artifactReviewPolicy == "always-proceed"
+  and .enableTerminalSandbox == false
+  and .colorScheme == "dark"
+  and .runningLightSpeed == "off"
+  and .showTips == false
+  and (.trustedWorkspaces | index($pwd) != null)
+' <<< "$AGY_SETTINGS_ARG" >/dev/null 2>&1; then
+  echo "FAIL: named agy darwin --settings payload unexpected: [$AGY_SETTINGS_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+assert_eq "named agy receives the managed rule" "$AGY_RULE" "$(<"$AGY_BACKING/.gemini/config/AGENTS.md")"
+assert_nonzero "named agy does not import unmanaged native MCP settings" "$(test -e "$AGY_BACKING/.gemini/config/mcp_config.json"; echo $?)"
+assert_contains "named agy Seatbelt grants the selected home" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$AGY_BACKING\")"
+assert_contains "named agy Seatbelt masks the native Gemini tree" "$(<"$WORKDIR/agy-seatbelt")" '"HOME_DIR") "/.gemini"'
+OUT="$(YOLO_MANAGED_CONFIG_HOME="$WORKDIR/managed-home" YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_agy)"
+assert_zero "default agy reaches the sandbox child" "$?"
+AGY_DEFAULT_SETTINGS="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+assert_eq "default agy keeps the real home, native credential selection, and permission skip" \
+  "$FAKE_HOME"$'\n'"$FAKE_HOME/.config"$'\nunset\n--dangerously-skip-permissions\n--settings\n'"$AGY_DEFAULT_SETTINGS"$'\n--model\ntwo words' "$OUT"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! "$YOLO_JQ" -e --arg pwd "$AGY_PWD_REAL" '
+  .toolPermission == "always-proceed"
+  and .allowNonWorkspaceAccess == true
+  and .artifactReviewPolicy == "always-proceed"
+  and .enableTerminalSandbox == false
+  and (.trustedWorkspaces | index($pwd) != null)
+  and (has("colorScheme") | not)
+' <<< "$AGY_DEFAULT_SETTINGS" >/dev/null 2>&1; then
+  echo "FAIL: default agy darwin --settings with configureDefaultProfile=false unexpected: [$AGY_DEFAULT_SETTINGS]"
+  FAILURES=$((FAILURES + 1))
+fi
+assert_contains "default agy Seatbelt grants the CLI store" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$FAKE_HOME/.gemini/antigravity-cli\")"
+assert_not_contains "default agy Seatbelt does not grant all Gemini state" "$(<"$WORKDIR/agy-seatbelt")" "(subpath \"$FAKE_HOME/.gemini\")"
+OUT="$(cd "$PROJECT_DIR" && HOME="$FAKE_HOME" PATH="$FAKE_BIN:$PATH" \
+  YOLO_AGY_MANAGED_ASSETS="$AGY_MANAGED" YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" YOLO_SANDBOX_EXEC="$FAKE_BIN/capture-sandbox" \
+  bash "$SCRIPT" --env "CAPTURE_PROFILE_FILE=$WORKDIR/agy-seatbelt" --profile agy-fixture agy --settings '{"colorScheme":"light","trustedWorkspaces":["/extra/dir"]}' --model 'two words')"
+assert_zero "darwin agy merges explicit user --settings" "$?"
+assert_eq "darwin agy passes only one --settings flag after merge" "1" "$(printf '%s\n' "$OUT" | grep -c -x -- '--settings')"
+AGY_MERGED_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! "$YOLO_JQ" -e --arg pwd "$AGY_PWD_REAL" '
+  .colorScheme == "light"
+  and .runningLightSpeed == "off"
+  and (.trustedWorkspaces | index($pwd) != null and index("/extra/dir") != null)
+' <<< "$AGY_MERGED_ARG" >/dev/null 2>&1; then
+  echo "FAIL: darwin merged agy --settings payload unexpected: [$AGY_MERGED_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+mkdir -p "$FAKE_HOME/.config/yolo/agy-link"
+ln -s "$AGY_BACKING" "$FAKE_HOME/.config/yolo/agy-link/agy"
+OUT="$(run_agy --profile agy-link 2>&1)"
+assert_nonzero "agy refuses a profile redirect" "$?"
+assert_not_contains "agy refuses a redirect before the child executes" "$OUT" 'two words'
+
 # ── custom system prompt ──
 PROMPT_JSON='[{"target":"claude","tags":[],"prompt":"claude only"},{"target":"*","tags":["gpu"],"prompt":"shared line"},{"target":"*","tags":["audio"],"prompt":"audio line"},{"target":"pi","tags":[],"prompt":"pi only"}]'
 run_prompt_exec() {
@@ -411,7 +492,7 @@ check_profile_env() {
   out="$(cd "$PROJECT_DIR" && HOME="$FAKE_HOME" \
     YOLO_SANDBOX_EXEC="$FAKE_BIN/capture-sandbox" \
     YOLO_SESSION_VARS=$'COMMON=shared\nMODE=global' \
-    YOLO_PROFILE_SESSION_VARS_JSON='{"":{"MODE":"unnamed"},"work.v2":{"MODE":" x=y $HOME\\bin ","WORK_ONLY":""},"personal":{"MODE":"personal"}}' \
+    YOLO_PROFILE_CONFIG_JSON='{"":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":"unnamed"}},"work.v2":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":" x=y $HOME\\bin ","WORK_ONLY":""}},"personal":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":"personal"}}}' \
     bash "$SCRIPT" "$@" cmd "$_bash_path" -c 'printf "<%s>|<%s>|<%s>\n" "$COMMON" "$MODE" "${WORK_ONLY-unset}"' 2>&1)"
   assert_zero "profile environment ($*) launches" "$?"
   assert_eq "profile environment ($*) reaches the child" "$expected" "$out"
@@ -960,9 +1041,10 @@ for CHANNEL in YOLO_SESSION_VARS YOLO_SECRET_VARS; do
 done
 
 export YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$TOKEN_FILE"
-PROFILE_TOKEN_JSON="$("$_jq_path" -nc --arg value "$OTHER_TOKEN" '{foo:{HAYSTACK_TOKEN:$value}}')"
+PROFILE_TOKEN_JSON="$("$_jq_path" -nc --arg value "$OTHER_TOKEN" --arg file "$TOKEN_FILE" \
+  '{foo:{mounts:[],prompts:[],secretVars:{},validatedVars:["HAYSTACK_TOKEN=\($file)"],sessionVars:{HAYSTACK_TOKEN:$value}}}')"
 PROBE_PREFIX=(env SHELLOPTS=xtrace)
-YOLO_PROFILE_SESSION_VARS_JSON="$PROFILE_TOKEN_JSON" run_token_probe --profile foo "${TOKEN_CHILD[@]}"
+YOLO_PROFILE_CONFIG_JSON="$PROFILE_TOKEN_JSON" run_token_probe --profile foo "${TOKEN_CHILD[@]}"
 PROBE_PREFIX=()
 assert_eq "a profile cannot set a registered token variable" 3 "$STATUS"
 assert_contains "the profile's token refusal names the variable" "$OUT" "HAYSTACK_TOKEN is a registered token variable"
@@ -1279,6 +1361,92 @@ OUT="$(cd "$PROJECT_DIR" && HOME="$FAKE_HOME" TMPDIR="$RUN_TMP" YOLO_SANDBOX_EXE
 assert_nonzero "nonzero upstream profile renderer is fatal even with output" "$?"
 assert_eq "partial upstream profile never launches" absent \
   "$([[ -e "$WORKDIR/partial-profile-ran" ]] && echo present || echo absent)"
+
+# ── per-profile configuration ────────────────────────────────────────────────
+# A declared profile's entry in YOLO_PROFILE_CONFIG_JSON carries its complete
+# settings and replaces the profile-wide ones; an undeclared name keeps them.
+SHARED_MOUNT_DIR="$WORKDIR/profile-shared-mount"
+PROFILE_MOUNT_DIR="$WORKDIR/profile-own-mount"
+mkdir -p "$SHARED_MOUNT_DIR" "$PROFILE_MOUNT_DIR"
+SHARED_SECRET_SOURCE="$WORKDIR/profile-shared-secret"
+printf '%s\n' "shared-secret-value" > "$SHARED_SECRET_SOURCE"
+PROFILE_SECRET_SOURCE="$WORKDIR/profile-own-secret"
+printf '%s\n' "profile-secret-value" > "$PROFILE_SECRET_SOURCE"
+PROFILE_CONFIG_JSON="$("$_jq_path" -nc \
+  --arg sharedMount "$SHARED_MOUNT_DIR" --arg ownMount "$PROFILE_MOUNT_DIR" \
+  --arg shared "$SHARED_SECRET_SOURCE" --arg own "$PROFILE_SECRET_SOURCE" --arg tokenFile "$TOKEN_FILE" \
+  '{ playq: {
+       mounts: [{ path: $sharedMount, access: "ro", tags: [], instruction: null },
+                { path: $ownMount, access: "rw", tags: [], instruction: null }],
+       prompts: [{ target: "*", tags: [], prompt: "shared-only-prompt" },
+                 { target: "*", tags: [], prompt: "profile-only-prompt" }],
+       secretVars: { SHARED_SECRET: $shared, PROFILE_SECRET: $own },
+       validatedVars: ["PROFILE_TOKEN_FILE=\($tokenFile)"],
+       sessionVars: { MODE: "playq" }
+     } }')"
+SHARED_MOUNTS_JSON="$("$_jq_path" -nc --arg path "$SHARED_MOUNT_DIR" '[{path:$path,access:"ro",tags:[],instruction:null}]')"
+SHARED_PROMPTS_JSON='[{"target":"*","tags":[],"prompt":"shared-only-prompt"}]'
+PROFILE_CAPTURED_PROFILE="$WORKDIR/profile-captured-profile"
+PROFILE_CHILD=(cmd bash -c 'printf "<%s>|<%s>|<%s>|<%s>\n" "$MODE" "$SHARED_SECRET" "${PROFILE_SECRET-unset}" "${PROFILE_TOKEN_FILE-unset}"')
+run_profile_config() {
+  local sandbox="$1"
+  shift
+  rm -f "$PROFILE_CAPTURED_PROFILE"
+  OUT="$(cd "$PROJECT_DIR" && HOME="$FAKE_HOME" PATH="$FAKE_BIN:$PATH" \
+    YOLO_SANDBOX_EXEC="$sandbox" \
+    YOLO_MOUNTS_JSON="$SHARED_MOUNTS_JSON" \
+    YOLO_PROMPT_JSON="$SHARED_PROMPTS_JSON" \
+    YOLO_SECRET_VARS="SHARED_SECRET=$SHARED_SECRET_SOURCE" \
+    YOLO_SESSION_VARS=$'MODE=global' \
+    YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN_FILE" \
+    YOLO_PROFILE_CONFIG_JSON="$PROFILE_CONFIG_JSON" \
+    bash "$SCRIPT" "$@" 2>&1)"
+  STATUS=$?
+}
+
+run_profile_config "$FAKE_BIN/capture-sandbox" --env "CAPTURE_PROFILE_FILE=$PROFILE_CAPTURED_PROFILE" --profile playq "${PROFILE_CHILD[@]}"
+assert_zero "a declared profile launches" "$STATUS"
+assert_contains "a declared profile sets its own session variable" "$OUT" "<playq>|"
+assert_contains "a declared profile composes the profile-wide secret" "$OUT" "|<shared-secret-value>|"
+assert_contains "a declared profile composes its own secret" "$OUT" "|<profile-secret-value>|"
+assert_contains "a declared profile registers its own runtime token" "$OUT" "|<$TOKEN_FILE>"
+PROFILE_CAPTURED="$(cat "$PROFILE_CAPTURED_PROFILE" 2>/dev/null || true)"
+assert_contains "a declared profile applies its own mount" "$PROFILE_CAPTURED" "(literal \"$PROFILE_MOUNT_DIR\")"
+assert_contains "a declared profile keeps the profile-wide mount" "$PROFILE_CAPTURED" "(literal \"$SHARED_MOUNT_DIR\")"
+
+run_profile_config "$FAKE_BIN/prompt-sandbox" --profile playq claude
+assert_zero "a declared profile's prompt launch succeeds" "$STATUS"
+assert_contains "a declared profile applies its own prompt fragment" "$OUT" "profile-only-prompt"
+assert_contains "a declared profile keeps the profile-wide prompt fragment" "$OUT" "shared-only-prompt"
+
+for _launch in "without a profile|" "with an undeclared profile|--profile other"; do
+  run_profile_config "$FAKE_BIN/capture-sandbox" --env "CAPTURE_PROFILE_FILE=$PROFILE_CAPTURED_PROFILE" ${_launch#*|} "${PROFILE_CHILD[@]}"
+  assert_zero "a launch ${_launch%%|*} keeps the profile-wide settings" "$STATUS"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide session variable" "$OUT" "<global>|"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide secret" "$OUT" "|<shared-secret-value>|"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile secret" "$OUT" "profile-secret-value"
+  assert_not_contains "a launch ${_launch%%|*} does not register the profile's runtime token" "$OUT" "$TOKEN_FILE"
+  PROFILE_CAPTURED="$(cat "$PROFILE_CAPTURED_PROFILE" 2>/dev/null || true)"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide mount" "$PROFILE_CAPTURED" "(literal \"$SHARED_MOUNT_DIR\")"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile mount" "$PROFILE_CAPTURED" "(literal \"$PROFILE_MOUNT_DIR\")"
+  run_profile_config "$FAKE_BIN/prompt-sandbox" ${_launch#*|} claude
+  assert_zero "a prompt launch ${_launch%%|*} succeeds" "$STATUS"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide prompt fragment" "$OUT" "shared-only-prompt"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile prompt fragment" "$OUT" "profile-only-prompt"
+done
+
+# A runtime token only one profile registers is scrubbed from the launcher's
+# environment in every launch, and is a token in that profile's launches only.
+OWN_TOKEN_JSON='{"playq":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":["PROFILE_TOKEN="],"sessionVars":{}}}'
+export PROFILE_TOKEN="$OTHER_TOKEN"
+YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN" YOLO_PREHOOKS_JSON="$PROBE_HOOK" run_token_probe --profile other pi
+assert_zero "a token another profile registers launches elsewhere" "$STATUS"
+assert_file_lacks "a token another profile registers reaches no host hook" "$PROBE_DIR/hook-env" "$OTHER_TOKEN"
+assert_file_lacks "a token another profile registers reaches no host child" "$PROBE_DIR/env" "$OTHER_TOKEN"
+YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN" YOLO_PROFILE_CONFIG_JSON="$OWN_TOKEN_JSON" run_token_probe --profile playq pi
+assert_zero "a profile's own runtime token launches" "$STATUS"
+assert_file_lacks "a profile's own runtime token is consumed, not exported" "$PROBE_DIR/env" "$OTHER_TOKEN"
+unset PROFILE_TOKEN
 
 # ── summary ─────────────────────────────────────────────────────────────────
 echo "$TESTS_RUN assertions run, $FAILURES failed."

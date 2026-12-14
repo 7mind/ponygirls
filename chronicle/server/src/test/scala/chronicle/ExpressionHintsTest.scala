@@ -56,7 +56,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
   private def labels(f: HintFixture,reader: String,target: ExpressionHintTarget,expression: String): List[String] = f.index.hints(reader,query(target,expression,20)).hints.map(_.label)
   on()("Blackbox Atomic/GoodCommunication specified: format hints include Historian independently of corpus and preserve parser insertion contracts") { fixture(seed.copy(heads=Nil,jobs=Nil,reports=Nil)) { f =>
     List(archive,jobs(ActivityJobScope.Current,None),jobs(ActivityJobScope.Historical,Some("missing"))).foreach { target =>
-      assertEquals(labels(f,"a",target,"format:"),List("claude","codex","historian","pi"))
+      assertEquals(labels(f,"a",target,"format:"),SourceFormat.all.map(_.toString.toLowerCase(java.util.Locale.ROOT)).sorted)
       assertEquals(labels(f,"a",target,"project:missing AND format:HI"),List("historian"))
       val result=f.index.hints("a",query(target,"format:hi",20))
       assertEquals(result.hints.map(_.insertText),List("\"historian\""))

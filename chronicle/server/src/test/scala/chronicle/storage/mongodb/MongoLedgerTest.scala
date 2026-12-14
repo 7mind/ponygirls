@@ -114,8 +114,10 @@ final class MongoLedgerTest extends MongoCheckpointCases {
 
     val whole = StoredWindow(job, run, 2L, 7, Some(KeptPartial(profile, "content", "input", 4, 8, 6, 2, Vector(2, 6), chain, "annotation-partial-v1", "hash", 3)), Some(chain))
     val window = Windows.document(whole)
-    assertEquals((Windows.window(window), Windows.window(Windows.document(whole.copy(partial = None, active = None)))), (whole, whole.copy(partial = None, active = None)))
-    List("window", "active", "partial").foreach(field => unreadable(Windows.window(changed(window)(_.remove(field)))))
+    val cleared = whole.copy(partial = None, marker = ChainMarker.Cleared)
+    assertEquals((Windows.window(window), Windows.window(Windows.document(cleared))), (whole, cleared))
+    List("window", "partial").foreach(field => unreadable(Windows.window(changed(window)(_.remove(field)))))
+    unreadable(Windows.window(changed(Windows.document(cleared))(_.remove("active"))))
     List("profile", "content", "input", "chain", "format", "keptHash", "attempt", "fragments", "covered", "continuations", "stops", "chunks")
       .foreach(field => unreadable(Windows.window(changed(window)(_.getDocument("partial").remove(field)))))
     List[BsonDocument => Any](_.put("window", Doc.int(8)), _.put("active", Doc.text("no id")), _.put("partial", Doc.text("kept")), _.getDocument("partial").put("stops", Doc.array(List(Doc.long(2L)))),

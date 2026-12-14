@@ -249,7 +249,7 @@ export default function bgTasks(pi: ExtensionAPI): void {
     const noSessionShown = !sessionFile && ctx.sessionManager.getEntries().some((entry) =>
       entry.type === "custom_message" && entry.customType === STATUS_CUSTOM_TYPE && isNoSessionNotice(messageText(entry.content)));
     self.value = {
-      activation, dispatcher, ctx, view: new CustomViewToggle(), statusTimer: null, statusError: null, statusTurn: false, noSessionShown, tasks: new Map(),
+      activation, dispatcher, ctx, view: new CustomViewToggle("fullscreen"), statusTimer: null, statusError: null, statusTurn: false, noSessionShown, tasks: new Map(),
       // Without a turn pi appends the notice to the transcript: at once when idle, after the current turn otherwise.
       submitNotice: (notice) =>
         pi.sendMessage(

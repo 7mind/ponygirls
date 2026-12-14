@@ -382,6 +382,21 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(cards(s,"a",card(expression)).page.total,1L)
   }}
 
+  test("Antigravity CLI revisions share one source and the format filter separates it from another producer") { withStore { s =>
+    val initial=snapshot(List("common synthetic agy prompt"))
+    val agy=initial.copy(source=initial.source.copy(format=SourceFormat.AntigravityCli))
+    val first=s.archive.ingest("a",agy)
+    val other=s.archive.ingest("a",initial.copy(requestId=UUID.randomUUID()))
+    assertNotEquals(first.sessionId,other.sessionId)
+    val revised=snapshot(List("revised synthetic agy prompt")).copy(source=agy.source,expectedRevision=1)
+    val update=s.archive.ingest("a",revised)
+    assertEquals(update.sessionId,first.sessionId)
+    val found=cards(s,"a",card("mode:lexical format:antigravitycli revised"))
+    assertEquals(found.page.rows.map(row => (row.head.id,row.head.revision,row.head.source)),List((first.sessionId,2,agy.source)))
+    assertEquals(found.evidence.flatMap(_.matches).map(_.span.messageId),revised.messages.map(_.id))
+    assertEquals(browse(s,"a",query("format:pi",ArchiveSort.Title,SortDirection.Asc,None,10)).rows.map(_.head.id),List(other.sessionId))
+  }}
+
   private def format(s: ContractStore,reader: String): ArchiveResult = s.archiveIndex.browse(reader,ArchiveQuery("",ArchiveSort.Title,SortDirection.Asc,None,10,false),ArchiveExpression.parse(""),Nil)
   test("Blackbox GoodCommunication: published format survives queued running and failed same-revision replacement independently of job state") { withStore { s =>
     val archive=s.archive; val catalog=s.catalog
@@ -796,6 +811,39 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     }
     // Without the field the other session's pieces are in the window, which they more than fill.
     assert(browse(s,"a",card("mode:semantic needle")).rows.map(_.head.id).contains(crowd))
+  }}
+
+  test("under a required field that leaves more pieces than a window holds, a text operand's window is the nearest of them: a session is a row by its nearest pieces though its others lie outside the window, and a session all of whose pieces lie behind a window's number of nearer admitted pieces is no row, while for an operand that its pieces are nearest to it is one; the list's rows and count and a search's are of those sessions, in semantic and in hybrid mode") { withStore { s =>
+    val window=SearchPolicy.candidatesPerLeg
+    /** A session of reader a in the project `rare`, published with `count` pieces, each with a text of its own and
+      * farther from the vector `east` than the piece before it: the second component of the piece `index` is
+      * `from` and `index` steps. No piece and no head holds an operand's word. Each piece is at the place of the
+      * session's one message, which a search shows as the piece's evidence. */
+    def published(label: String,count: Int,from: Double,step: Double): UUID = {
+      val request=source(List(s"$label head"))
+      val session=s.archive.ingest("a",request.copy(metadata=request.metadata.copy(project=Some("rare")))).sessionId
+      val place=Fragments.split(request.messages).head.spans
+      s.storePublication(claim(s,"a"),List.tabulate(count)(index => IndexedChunk(Chunk(UUID.randomUUID(),session,s"$label piece $index","synthetic",Nil,place,0.0),List(1.0,from+step*index,0.0))))
+      session
+    }
+    // Seven tenths of a window in each of two sessions, the second's pieces all farther than the first's; and ten
+    // pieces of a third, farther than both: for `needle`, whose vector is `east`, the window is the first
+    // session's pieces and the nearest three tenths of a window of the second's. Exact on both stores, and no
+    // matter of what an approximate index returns: the in-memory index ranks every qualifying piece, and
+    // PostgreSQL counts the pieces that a required field leaves before it ranks any, and ranks a set within its
+    // exact bound exactly, with no pass through its vector index (unit LC of the campaign of the embedding models).
+    val part=window*7/10
+    val near=published("near",part,0.0001,0.0001)
+    val middle=published("middle",part,0.2,0.0001)
+    val far=published("far",10,1.0,0.01)
+    // For `west`, whose vector the third session's pieces are nearest to, the window is that session's pieces, the
+    // second's, and the farthest of the first's from `east`.
+    for(mode <- List("semantic","hybrid"); relevance <- List(true,false); (operand,sessions) <- List("needle" -> Set(near,middle),"west" -> Set(near,middle,far))) {
+      val q=card(s"mode:$mode project:rare $operand").copy(preferRelevance=relevance); val page=browse(s,"a",q)
+      assertEquals((page.rows.map(_.head.id).toSet,page.total),(sessions,sessions.size.toLong),s"$mode, by relevance $relevance, $operand: the list")
+      val found=cards(s,"a",q)
+      assertEquals((found.page.rows.map(_.head.id).toSet,found.page.total),(sessions,sessions.size.toLong),s"$mode, by relevance $relevance, $operand: a search")
+    }
   }}
 
   /** A session of reader a with more pieces than a window holds, each within 0.00001 of the vector `east`: of a piece

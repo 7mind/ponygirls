@@ -40,6 +40,28 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     storage.mutations.mutate(reader)(_.accepted(invitation, group))
   }
 
+  test("erasure resumes an older purge marker and drains the purge queued behind it") { ClickHouseFixture { fixture =>
+    import ChronicleKinds.{Job, PurgeQ, Rev}
+    val storage = started(fixture)
+    val requests = List(revision(identity(), 0, List("m1" -> "first")), revision(identity(), 0, List("m2" -> "second")))
+    val purges = requests.map(request => request -> storage.ingest(owner, request)).sortBy(_._2.sessionId.toString)
+    purges.foreach { (_, receipt) => assert(purge(storage, receipt.sessionId)) }
+    val older = purges.head._2.sessionId
+    // Before uploads the marker named the owner in its body, and kept no canonical source key.
+    storage.writing { view =>
+      val marker = view.get(PurgeQ.name, PurgeQ.key(older)).get
+      view.put(marker.copy(columns = ponygirls.clickhouse.Columns.empty))
+    }
+    val remaining = purges.flatMap { (_, receipt) =>
+      List(PurgeQ.name -> PurgeQ.key(receipt.sessionId), Rev.name -> Rev.key(receipt.sessionId, 1), Job.name -> Job.key(receipt.jobId))
+    }.toSet
+    assert(remaining.subsetOf(state(fixture).keySet))
+    val resumed = started(fixture)
+    resumed.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(state(fixture).keySet.intersect(remaining), Set.empty[(String, String)])
+    purges.foreach { (request, receipt) => assertEquals(resumed.ingest(owner, request), receipt) }
+  }}
+
   test("purge removes the owner's session and job at its commit and keeps the ingest receipt") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val request = Fixtures.snapshot()
@@ -81,6 +103,8 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
   test("source-bearing port inventory: a published source and a running claim are gone to all paths before erasure") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     share(storage)
+    val next = config.copy(annotation = config.annotation.copy(model = "purge-inventory-next"))
+    val deployed = started(fixture, fixture.engine(), next)
     val request = revision(Fixtures.snapshot().source, 0, List("m0" -> "copper bridge", "m1" -> "copper elsewhere"))
     val receipt = storage.ingest(owner, request)
     val current = take(storage).get
@@ -114,6 +138,13 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assertEquals(storage.security(), security + 1)
     val purged = state(fixture)
     assert(purged.contains(ChronicleKinds.Job.name -> ChronicleKinds.Job.key(running.jobId)), "no erasure has run")
+    val joinedRequest = UUID.randomUUID()
+    val directRequest = UUID.randomUUID()
+    val targetKey = ChronicleKinds.Target.name -> ChronicleKinds.Target.key(owner)
+    def target = storage.reading(_.get(targetKey._1, targetKey._2).map(TargetRow.value(_)._2).get)
+    val previousTarget = target
+    def noFailed = RetryFailedCounts(0L, 0L, 0L, 0L, 0L, 0L, 0L)
+    def noMass = MassRetryCounts(0L, 0L, 0L, 0L, noFailed)
     val inventory: List[(Class[?], List[(Signature, () => Any)])] = List(
       classOf[RawStore] -> List(
         sig("raw", stringType, uuidType, optionType) -> (() => fails("not-found")(raws.raw(reader, id, None))),
@@ -154,20 +185,11 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         sig("claimOrderJobs", stringType, classOf[ActivityClaimOrderJobsQuery]) -> (() => assertEquals(activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobList, None)).jobs, Nil))),
       classOf[JobClaims] -> List(
         sig("claim", classOf[Set[?]], classOf[ClaimScope], intType, classOf[LargeJobs]) -> (() => assertEquals(storage.claim(storage.knownProfiles, ClaimScope.Owner(owner), 300, LargeJobs.Skipped), None)),
-        sig("claimInLane", classOf[Set[?]], classOf[ClaimScope], intType, classOf[ClaimLane]) -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1)), ClaimOutcome.Idle))),
+        sig("claimInLane", classOf[Set[?]], classOf[ClaimScope], intType, classOf[ClaimLane]) -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1, 1)), ClaimOutcome.Idle))),
       classOf[ArchiveLifecycle] -> List(
         sig("start", classOf[ArchiveDeclaration], classOf[Function1[?, ?]]) -> (() => storage.start(declared(), _ => ())),
         sig("reseedClaimOrder") -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0)))),
       classOf[ClaimedMessages] -> List(sig("reader", classOf[MessageFetch]) -> (() => fails("stale-claim")(running.messages.decoded))),
-      classOf[OwnerMutations] -> List(sig("retryFailedPlan", stringType) -> (() =>
-        assertEquals(storage.mutations.retryFailedPlan(owner).counts, RetryFailedCounts(0L, 0L, 0L, 0L, 0L, 0L, 0L)))),
-      classOf[OwnerUnit] -> List(
-        sig("retryJob", uuidType) -> (() => fails("not-found")(storage.mutations.mutate(owner)(_.retryJob(running.jobId)))),
-        sig("retryFailed", uuidType, stringType, stringType, classOf[Boolean]) -> (() => {
-          val plan = storage.mutations.retryFailedPlan(owner)
-          assertEquals(storage.mutations.mutate(owner)(_.retryFailed(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)).retried, 0L)
-        }),
-        sig("purge", uuidType) -> (() => assert(purge(storage, id)))),
       classOf[SessionArchive] -> List(
         sig("ingest", stringType, classOf[IngestRequest]) -> (() => fails("gone")(storage.ingest(owner, again(request, 2)))),
         sig("session", stringType, uuidType) -> (() => fails("not-found")(storage.session(owner, id))),
@@ -196,7 +218,49 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         sig("windowWork", claimType, checkpointKeyType) -> (() => fails("stale-claim")(storage.windowWork(running, key))),
         sig("windowDecision", claimType, checkpointKeyType, classOf[Boolean]) -> (() => fails("stale-claim")(storage.windowDecision(running, key, published = true))),
         sig("publishedContent", claimType) -> (() => fails("stale-claim")(storage.publishedContent(running))),
-        sig("discardCheckpoints", claimType, classOf[IndexingStage], intType) -> (() => fails("stale-claim")(storage.discardCheckpoints(running, annotation, 0)))))
+        sig("discardCheckpoints", claimType, classOf[IndexingStage], intType) -> (() => fails("stale-claim")(storage.discardCheckpoints(running, annotation, 0)))),
+      // Probe the old deployment before the empty switch makes its profile non-executable for this owner.
+      classOf[OwnerMutations] -> List(
+        sig("retryFailedPlan", stringType) -> (() => assertEquals(storage.mutations.retryFailedPlan(owner).counts, noFailed)),
+        sig("massRetryPlan", stringType, classOf[Function1[?, ?]]) -> (() => assertEquals(storage.mutations.massRetryPlan(owner)(judged).counts, noMass)),
+        sig("reindexPlan", stringType, classOf[Function1[?, ?]]) -> (() => assertEquals(storage.mutations.reindexPlan(owner)(judged).heads, 0L)),
+        sig("profileSwitchPlan", stringType, classOf[Function1[?, ?]]) -> (() =>
+          assertEquals(deployed.mutations.profileSwitchPlan(owner)(judged).targetProfile, next.profile)),
+        sig("reindexStatus", stringType, uuidType, classOf[Function1[?, ?]]) -> (() =>
+          fails("not-found")(storage.mutations.reindexStatus(owner, joinedRequest)(judged)))),
+      classOf[OwnerUnit] -> List(
+        sig("retryJob", uuidType) -> (() => fails("not-found")(storage.mutations.mutate(owner)(_.retryJob(running.jobId)))),
+        sig("retryFailed", uuidType, stringType, stringType, classOf[Boolean]) -> (() => {
+          val plan = storage.mutations.retryFailedPlan(owner)
+          assertEquals(storage.mutations.mutate(owner)(_.retryFailed(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)).retried, 0L)
+        }),
+        sig("massRetry", uuidType, stringType, stringType, classOf[Boolean]) -> (() => {
+          val plan = storage.mutations.massRetryPlan(owner)(judged)
+          val result = storage.mutations.mutate(owner)(_.massRetry(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true))
+          assertEquals(result.counts, noMass)
+          fails("not-found")(storage.mutations.reindexStatus(owner, result.requestId)(judged))
+        }),
+        sig("reindex", uuidType, stringType, stringType, classOf[Boolean]) -> (() => {
+          val plan = storage.mutations.reindexPlan(owner)(judged)
+          assertEquals(storage.mutations.mutate(owner)(_.reindex(joinedRequest, plan.targetProfile, plan.selectionHash, true)).heads, 0L)
+        }),
+        sig("profileSwitch", classOf[OwnerProfileSwitch.Apply]) -> (() => {
+          val plan = deployed.mutations.profileSwitchPlan(owner)(judged)
+          deployed.mutations.mutate(owner)(_.profileSwitch(OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash)))
+          assertEquals(target.profile, next.profile)
+        }),
+        sig("purge", uuidType) -> (() => assert(purge(storage, id)))),
+      classOf[OwnerReindex] -> List(
+        sig("preview", stringType) -> (() => assertEquals(deployed.reindex.preview(owner).heads, 0L)),
+        sig("apply", stringType, uuidType, stringType, stringType, classOf[Boolean]) -> (() => {
+          val plan = deployed.reindex.preview(owner)
+          assertEquals(deployed.reindex(owner, directRequest, plan.targetProfile, plan.selectionHash, true).queued, 0L)
+        }),
+        sig("status", stringType, uuidType) -> (() => {
+          assertEquals(deployed.reindex.status(owner, directRequest).total, 0L)
+          assertEquals(storage.mutations.reindexStatus(owner, joinedRequest)(judged).total, 0L)
+        }),
+        sig("completed", stringType) -> (() => assert(deployed.reindex.completed(owner)))))
     val excluded = Map[Class[?], Set[Signature]](
       // Convenience overloads delegate to the inventoried members above.
       classOf[SessionReads] -> Set(sig("readSession", stringType, uuidType, optionType), sig("messages", stringType, uuidType, intType, intType, optionType),
@@ -207,17 +271,14 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         sig("facets", stringType, classOf[SearchFilter], classOf[ReadBudget]), sig("facets", stringType, classOf[SearchFilter]), sig("tags", stringType, classOf[TagSearchQuery]),
         sig("embeddingProgress", stringType)), // Deferred on this store.
       classOf[JobClaims] -> Set(sig("claim", classOf[Set[?]], classOf[ClaimScope], intType)),
-      // Not source reads/writes, or deferred owner-wide operations.
+      // Not source reads/writes.
       classOf[SessionArchive] -> Set(sig("knownProfiles")),
       classOf[ClaimedMessages] -> Set(sig("count")), // A count on a previously obtained handle, not a store read.
       classOf[ArchiveLifecycle] -> Set(sig("activeImperativeAccounts"), sig("imperativeAccountsSealedByAnotherKey", stringType), sig("requireApproximateSearch")),
-      classOf[OwnerMutations] -> Set(sig("mutate", stringType, classOf[Function1[?, ?]]), sig("groups", stringType), sig("receipt", stringType, uuidType),
-        sig("massRetryPlan", stringType, classOf[Function1[?, ?]]), sig("reindexPlan", stringType, classOf[Function1[?, ?]]),
-        sig("profileSwitchPlan", stringType, classOf[Function1[?, ?]]), sig("reindexStatus", stringType, uuidType, classOf[Function1[?, ?]])),
+      classOf[OwnerMutations] -> Set(sig("mutate", stringType, classOf[Function1[?, ?]]), sig("groups", stringType), sig("receipt", stringType, uuidType)),
       classOf[OwnerUnit] -> Set(sig("receipted", uuidType, stringType, optionType, classOf[Function0[?]]), sig("attempt", classOf[Function0[?]], classOf[PartialFunction[?, ?]]),
         sig("memberships", stringType), sig("created", uuidType, stringType), sig("held", uuidType), sig("owns", uuidType), sig("members", uuidType), sig("invitations", uuidType),
-        sig("invited", uuidType, uuidType, stringType), sig("invitation", uuidType), sig("accepted", uuidType, uuidType), sig("removed", uuidType, stringType), sig("deleted", uuidType),
-        sig("massRetry", uuidType, stringType, stringType, classOf[Boolean]), sig("reindex", uuidType, stringType, stringType, classOf[Boolean]), sig("profileSwitch", classOf[OwnerProfileSwitch.Apply])))
+        sig("invited", uuidType, uuidType, stringType), sig("invitation", uuidType), sig("accepted", uuidType, uuidType), sig("removed", uuidType, stringType), sig("deleted", uuidType)))
     inventory.foreach { (port, members) =>
       val declared = port.getDeclaredMethods.iterator.filter(method => Modifier.isPublic(method.getModifiers) && !Modifier.isStatic(method.getModifiers) && !method.isSynthetic)
         .map(method => Signature(method.getName, method.getParameterTypes.toList)).toSet
@@ -228,8 +289,12 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         try { read(); () } catch { case error: Throwable => throw new AssertionError(s"${port.getSimpleName}.$member", error) }
       }
     }
-    def sourceRows(rows: Map[(String, String), (String, Long)]) = rows.filterNot(_._1._1 == ChronicleKinds.AccountFence.name)
-    assertEquals(sourceRows(state(fixture)), sourceRows(purged), "none of the stale writers committed a change")
+    assertEquals(target, OwnerTarget(next.profile, previousTarget.epoch + 3L))
+    val ownerWrites = Set(targetKey, ChronicleKinds.ReindexLatest.name -> ChronicleKinds.ReindexLatest.key(owner),
+      ChronicleKinds.Reindex.name -> ChronicleKinds.Reindex.key(owner, joinedRequest), ChronicleKinds.Reindex.name -> ChronicleKinds.Reindex.key(owner, directRequest))
+    // These are the only owner-wide effects; no source, job, member or dependent row can be changed.
+    def sourceRows(rows: Map[(String, String), (String, Long)]) = rows.filterNot((key, _) => key._1 == ChronicleKinds.AccountFence.name || ownerWrites(key))
+    assertEquals(sourceRows(state(fixture)), sourceRows(purged), "none of the stale writers committed a source change")
   }}
 
   test("reseed and status use the live relation with identical SQL and round trips while purges await erasure") { ClickHouseFixture { fixture =>
@@ -270,7 +335,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       purged.foreach(receipt => assert(purge(storage, receipt.sessionId)))
       val before = state(fixture)
       assert(purged.forall(receipt => before.contains(ChronicleKinds.JobQ.name -> ChronicleKinds.JobQ.key(receipt.jobId))))
-      val taken = if (!waiting) take(storage) else storage.claimInLane(storage.knownProfiles, ClaimScope.Owner(owner), 300, ClaimLane.of(2, 1)) match {
+      val taken = if (!waiting) take(storage) else storage.claimInLane(storage.knownProfiles, ClaimScope.Owner(owner), 300, ClaimLane.of(2, 1, 1)) match {
         case ClaimOutcome.Claimed(claim) => Some(claim)
         case _ => None
       }
@@ -380,6 +445,55 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assertEquals(slots(fixture), done)
     assertEquals(resume.ingest(owner, request), first)
     assertEquals(take(resume).map(_.jobId), Some(live.jobId))
+  }}
+
+  test("purge folds a completed and a pending owner member before erasing witnesses, across reopening") { ClickHouseFixture { fixture =>
+    import ChronicleKinds.*
+    val steady = started(fixture)
+    val ingested = steady.ingest(owner, Fixtures.snapshot())
+    def publishTagged(): Unit = {
+      val claim = take(steady).get
+      assert(steady.publishProblems(claim, ProblemPublicationFixtures.oneProblem(claim)))
+    }
+    publishTagged()
+    val pin = steady.session(owner, ingested.sessionId).view
+    val judged: AccountReading => Unit = _ => ()
+    def rebuild(): UUID = {
+      val plan = steady.mutations.reindexPlan(owner)(judged)
+      val id = UUID.randomUUID()
+      steady.mutations.mutate(owner)(_.reindex(id, plan.targetProfile, plan.selectionHash, true))
+      id
+    }
+    val complete = rebuild()
+    publishTagged()
+    fails("indexed-view-retired")(steady.pageChunks(owner, ingested.sessionId, 0, 10, Some(pin)))
+    val pending = rebuild()
+    def status(storage: ClickHouseStorage) = List(complete, pending).map(id => storage.mutations.reindexStatus(owner, id)(judged))
+    assertEquals(status(steady).map(s => (s.total, s.complete, s.superseded, s.pending)), List((1L, 1L, 0L, 0L), (1L, 0L, 0L, 1L)))
+    assert(purge(steady, ingested.sessionId))
+    fails("not-found")(steady.pageChunks(owner, ingested.sessionId, 0, 10, Some(pin)))
+    val hidden = status(steady)
+    assertEquals(hidden.map(s => (s.total, s.complete, s.superseded, s.pending)), List((1L, 1L, 0L, 0L), (1L, 0L, 1L, 0L)))
+    val marked = slots(fixture)
+    val roots = state(fixture).filter((key, _) => key._1 == Gen.name && key._2.startsWith(Gen.prefix(ingested.sessionId)))
+    assert(roots.nonEmpty)
+    val gate = new UnitGate
+    val erasing = fixture.storage(fixture.engine(), config, fixture.limits, gate)
+    val stopped = new IllegalStateException("stop after the first cohort fold")
+    gate.inside = name => if (name == Units.DeletePurged && slots(fixture) > marked) throw stopped
+    assertEquals(intercept[IllegalStateException](erasing.maintenance.deletePurged.unsafeRunSync()), stopped)
+    assertEquals(status(steady), hidden)
+    assertEquals(state(fixture).filter((key, _) => roots.contains(key)), roots)
+    assertEquals(steady.reading(CohortRows.bySource(_, owner, ingested.sessionId).size), 1)
+    val resumed = fixture.storage(fixture.engine(), config)
+    resumed.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(status(resumed), hidden)
+    assertEquals(resumed.reading(CohortRows.bySource(_, owner, ingested.sessionId).size), 0)
+    assert(state(fixture).keysIterator.forall(key => !roots.contains(key)))
+    assert(!state(fixture).contains(PurgeQ.name -> PurgeQ.key(ingested.sessionId)))
+    val done = slots(fixture)
+    resumed.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(slots(fixture), done)
   }}
 
   test("purge erasure resumes after a revision batch bounded by a 24 KiB engine answer") { ClickHouseFixture { fixture =>

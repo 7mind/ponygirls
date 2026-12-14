@@ -145,6 +145,183 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
     assertEquals(f.draft(id),None)
   }}
 
+  private def collectablePart(f: FileIntegration): (UUID,PostgresFilePlacement.Candidate) = {
+    val identity=source()
+    val base=f.archive().ingest("a",request(identity,0,first))
+    val uploads=f.uploads()
+    val declared=declaration(identity,1,first++second,Some(first))
+    val ended=uploads.open("a",declared).uploadId
+    send(uploads,"a",ended,part(0,second))
+    uploads.abort("a",ended)
+    val tail=f.draft(ended).get
+    val placement=f.selection.placement
+    val candidate=f.db.transaction { c =>
+      placement.retire(c,tail.owner)
+      placement.next(c,tail.id).get
+    }
+    (uploads.open("a",declared.copy(requestId=uuid())).uploadId,candidate)
+  }
+  private def reclaim(f: FileIntegration,db: Database,candidate: PostgresFilePlacement.Candidate): PostgresFilePlacement.ReclaimResult = {
+    val units=new PostgresFilePlacement.EraseUnits {
+      def gate: PostgresFilePlacement.Gate = f.gate
+      def read[A](work: java.sql.Connection => A): A = db.transaction(work)
+      def write[A](step: PostgresFilePlacement.EraseUnit)(work: java.sql.Connection => A): A = db.transaction(work)
+    }
+    f.selection.placement.reclaim(units,candidate.id,Some(candidate.generation))
+  }
+
+  test("reclaim reaches erase first: a peer part waits without touching bytes, then succeeds") { fileIntegration { f => f.peer { peer =>
+    val (id,candidate)=collectablePart(f)
+    val stopped=new CountDownLatch(1); val release=new CountDownLatch(1)
+    f.bytes.before={ case Operation.Erase(candidate.id) => stopped.countDown(); release.await(); case _ => () }
+    val (_,collector)=UploadHooks.started("pause a committed reclaim at erase")(reclaim(f,peer,candidate))
+    try {
+      latch(stopped)
+      val before=f.bytes.operations
+      val (_,writer)=UploadHooks.started("stage behind reclaim") {
+        try Right(send(f.uploads(),"a",id,part(0,second)).receivedParts)
+        catch { case refused: StorageFailure => Left((refused.failureClass,refused.origin.getClass.getSimpleName)) }
+      }
+      try {
+        waitFor(writer.isDone || f.blockedSql("SELECT pg_advisory_"))
+        assertEquals(f.bytes.operations,before)
+      } finally release.countDown()
+      assertEquals(UploadHooks.outcome(writer),Right(1))
+    } finally { release.countDown(); assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Erased) }
+  }}}
+
+  test("staging reaches put first: a peer reclaim yields before the writer is released") { fileIntegration { f => f.peer { peer =>
+    import cats.effect.unsafe.implicits.global
+    val (id,candidate)=collectablePart(f)
+    val stopped=new CountDownLatch(1); val release=new CountDownLatch(1)
+    f.bytes.afterPrepare=_ => { stopped.countDown(); release.await() }
+    val (_,writer)=UploadHooks.started("pause staging after put")(send(f.uploads(),"a",id,part(0,second)))
+    try {
+      latch(stopped)
+      val (_,collector)=UploadHooks.started("try reclaim beside staging")(reclaim(f,peer,candidate))
+      assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Busy)
+      f.maintenance(peer).sweepUploads.unsafeRunSync()
+      assert(!f.bytes.operations.contains(Operation.Erase(candidate.id)))
+    } finally { release.countDown(); assertEquals(UploadHooks.outcome(writer).receivedParts,1) }
+    assertEquals(reclaim(f,peer,candidate),PostgresFilePlacement.ReclaimResult.Erased)
+  }}}
+
+  test("reclaim leaves a candidate when a metadata-only commit owns its placement source row") { fileIntegration { f =>
+    val (id,candidate)=collectablePart(f)
+    send(f.uploads(),"a",id,part(0,second))
+    val neighbor=source(); val initial=request(neighbor,0,first); val archive=f.archive()
+    val proposed=uuid()
+    val shard=f.selection.token(proposed,OwnerScope.Writer,UUID.randomUUID()).shard
+    val sameShard=new UUID(proposed.getMostSignificantBits,proposed.getLeastSignificantBits ^ (shard.value ^ candidate.id.shard.value).toLong)
+    f.seedSource("b",archive.sourceKey(initial),sameShard)
+    assertEquals(archive.ingest("b",initial).sessionId,sameShard)
+    f.controlled { (at,stop) =>
+      val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+      stop.onCommit(_ => { held.countDown(); release.await() })
+      val (_,publishing)=UploadHooks.started("pause a metadata-only publication")(f.uploads(at).commit("a",id))
+      var running=Option.empty[java.util.concurrent.Future[PostgresFilePlacement.ReclaimResult]]
+      try {
+        latch(held)
+        val (_,collector)=UploadHooks.started("try reclaim beside metadata publication")(reclaim(f,f.db,candidate))
+        running=Some(collector)
+        assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Busy)
+        val (_,staging)=UploadHooks.started("stage another source of the shard")(archive.ingest("b",request(neighbor,1,first++second)))
+        assertEquals(UploadHooks.outcome(staging).revision,2)
+        assertEquals(puts(f).last.token.shard,candidate.id.shard)
+      } finally {
+        release.countDown(); assertEquals(UploadHooks.outcome(publishing).revision,2)
+        running.foreach(collector => { val _=UploadHooks.outcome(collector) })
+      }
+      assertEquals(reclaim(f,f.db,candidate),PostgresFilePlacement.ReclaimResult.Erased)
+      assertEquals(reclaim(f,f.db,candidate),PostgresFilePlacement.ReclaimResult.Skipped)
+      assertEquals(f.bytes.operations.count(_==Operation.Erase(candidate.id)),1)
+    }
+  }}
+
+  private val unqueuedGate=Fixtures.databaseLimits.copy(maxConnections=2,maxQueued=0)
+
+  test("reclaim first, one request permit and no queue: a writer reaches the shared gate and succeeds") {
+    fileIntegrationWithGate(unqueuedGate) { f => f.peer { peer =>
+      val (id,candidate)=collectablePart(f)
+      val erasing=new CountDownLatch(1); val release=new CountDownLatch(1)
+      f.bytes.before={ case Operation.Erase(candidate.id) => erasing.countDown(); release.await(); case _ => () }
+      val (_,collector)=UploadHooks.started("hold reclaim at erase")(reclaim(f,peer,candidate))
+      try {
+        latch(erasing)
+        val (_,writer)=UploadHooks.started("write with the gate's only request slot") {
+          try Right(send(f.uploads(),"a",id,part(0,second)).receivedParts)
+          catch { case refused: StorageFailure => Left((refused.failureClass,refused.origin)) }
+        }
+        try waitFor(writer.isDone || f.blockedSql("SELECT pg_advisory_lock_shared")) finally release.countDown()
+        assertEquals(UploadHooks.outcome(writer),Right(1))
+      } finally { release.countDown(); assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Erased) }
+    }}
+  }
+
+  test("writer first, one request permit and no queue: reclaim reaches its try and leaves the cursor") {
+    fileIntegrationWithGate(unqueuedGate) { f => f.peer { peer =>
+      val (id,candidate)=collectablePart(f)
+      val staged=new CountDownLatch(1); val release=new CountDownLatch(1)
+      f.bytes.afterPrepare=_ => { staged.countDown(); release.await() }
+      val (_,writer)=UploadHooks.started("hold the gate's only request slot")(send(f.uploads(),"a",id,part(0,second)))
+      try {
+        latch(staged)
+        val (_,collector)=UploadHooks.started("try reclaim from the other lane")(reclaim(f,peer,candidate))
+        assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Busy)
+      } finally { release.countDown(); assertEquals(UploadHooks.outcome(writer).receivedParts,1) }
+      assertEquals(reclaim(f,peer,candidate),PostgresFilePlacement.ReclaimResult.Erased)
+    }}
+  }
+
+  test("constructing a gate without a separate reserved lane is refused") { fileIntegration { f =>
+    val before=f.bytes.operations
+    assertEquals(intercept[DomainError](f.constructGateWith(unqueuedGate.copy(maxConnections=1))).code,"config")
+    assertEquals(f.bytes.operations,before)
+  }}
+
+  test("a publication that enters during erase leaves acknowledgement pending and a same-shard writer can proceed") { fileIntegration { f =>
+    import cats.effect.unsafe.implicits.global
+    val (id,candidate)=collectablePart(f)
+    val whenErase=new CountDownLatch(1); val admitted=new CountDownLatch(1); val release=new CountDownLatch(1)
+    val (_,publisher)=UploadHooks.started("take the publication permit after claim") {
+      whenErase.await()
+      f.db.publication { _ => admitted.countDown(); release.await() }
+    }
+    f.bytes.before={ case Operation.Erase(candidate.id) => whenErase.countDown(); latch(admitted); case _ => () }
+    val maintenance=f.maintenance(f.db)
+    try {
+      val (_,collector)=UploadHooks.started("attempt acknowledgement with publication admission held")(maintenance.sweepUploads.unsafeRunSync())
+      try {
+        latch(admitted)
+        val (_,writer)=UploadHooks.started("stage while the publication still owns its permit")(send(f.uploads(),"a",id,part(0,second)))
+        assertEquals(UploadHooks.outcome(writer).receivedParts,1)
+        assertEquals(intercept[ByteFailure.Missing](f.bytes.read(candidate.id,0,1)).id,candidate.id)
+      } finally { release.countDown(); UploadHooks.outcome(collector) }
+    } finally { whenErase.countDown(); release.countDown(); UploadHooks.outcome(publisher) }
+    f.bytes.before=_ => ()
+    assertEquals(reclaim(f,f.db,candidate),PostgresFilePlacement.ReclaimResult.Erased)
+    assertEquals(reclaim(f,f.db,candidate),PostgresFilePlacement.ReclaimResult.Skipped)
+  }}
+
+  test("external retirement and a peer start agree on archive relation order") { fileIntegration { f =>
+    import cats.effect.unsafe.implicits.global
+    val receipt=f.archive().ingest("a",legacy(2))
+    assert(f.purge(f.db,receipt.sessionId))
+    val objects=f.fileState(receipt.sessionId).map(_._1)
+    f.controlled { (at,stop) => f.peer { peer =>
+      val readAttempt=new CountDownLatch(1); val release=new CountDownLatch(1); val pid=new AtomicInteger()
+      stop.afterSql("SELECT 1 FROM ch_uploads WHERE owner=") { c => pid.set(placementPid(c)); readAttempt.countDown(); release.await() }
+      val (_,cleanup)=UploadHooks.started("pause retirement after taking its attempt relation lock")(f.maintenance(at).deletePurged.unsafeRunSync())
+      try {
+        latch(readAttempt)
+        val (_,startup)=UploadHooks.started("start peer beside external retirement")(peer.initialize())
+        try waitFor(f.blockedBy(pid.get())) finally release.countDown()
+        try UploadHooks.outcome(cleanup) finally UploadHooks.outcome(startup)
+      } finally { release.countDown() }
+    }}
+    objects.foreach(id => assertEquals(intercept[ByteFailure.Missing](f.bytes.read(id,0,1)).id,id))
+  }}
+
   test("a failed physical put reports a store fault and rolls back the part's companions") { fileIntegration { f =>
     val uploads=f.uploads(); val id=uploads.open("a",declaration(source(),0,first,None)).uploadId
     val original=f.attempt(id)
@@ -204,32 +381,251 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
       assertEquals(f.draft(old),Some(tail))
       assertEquals(f.attempt(old)._5,None)
       assert(!f.attempt(old)._1)
+      val oldBytes=f.tailFiles(tail.id)
+      val pin=archive.pin("a",allow,head.sessionId,head.revision,0)
       assert(named.subsetOf(f.named) && f.named.size==named.size+1)
       val before=f.bytes.operations
       internal(f.nativeSweep(old))
       assert(!f.attempt(old)._1)
       assertEquals(f.draft(old),Some(tail))
       assertEquals(f.bytes.operations,before)
+      import cats.effect.unsafe.implicits.global
+      val maintenance=f.maintenance(peer)
+      maintenance.sweepUploads.unsafeRunSync()
+      assert(f.attempt(old)._1)
+      assertEquals(f.draft(old),None)
+      oldBytes.foreach(id => assertEquals(intercept[ByteFailure.Missing](f.bytes.read(id,0,1)).id,id))
+      assertEquals(raw(archive,appended),(first++replacement).raw)
+      assertEquals(archive.window("a",allow,pin,0,pin.file.bytes).toVector,utf8(first.raw))
+      val swept=f.bytes.operations
+      maintenance.sweepUploads.unsafeRunSync()
+      assertEquals(f.bytes.operations,swept)
     }}
   }
+
+  private def legacy(count: Int): IngestRequest = {
+    val files=List.tabulate(count)(i => {
+      val data=s"""{"value":"$i 🐎"}"""
+      RawFile(s"$i.jsonl",Wire.hash(data),data)
+    })
+    request(source(),0,Content(Nil,Nil)).copy(files=files,digest=Wire.hash(files.map(_.content).mkString))
+  }
+  test("a duplicate generated ID in a real multifile ingest cannot publish the revision") { fileIntegration { f =>
+    val input=legacy(2)
+    var used=Option.empty[ObjectId]
+    f.bytes.chooseId=shard => {
+      val fixed=ObjectId(shard.value.toLong << 56,19L)
+      used=Some(fixed)
+      Some(fixed)
+    }
+    val selecting=f.selection.archive(f.db,f.config,RevisionLayoutPolicy.Legacy,RawStream.Policy.production,logstage.IzLogger(),f.gate)
+    val failed=intercept[StorageFailure](selecting.ingest("a",input))
+    assertEquals(failed.failureClass,StorageFailureClass.Fault)
+    assertEquals(failed.getCause.asInstanceOf[ByteFailure.Collision].id,used.get)
+    assertEquals(f.reserved,Set(used.get))
+    assertEquals(f.names(used.get),(true,false))
+    f.bytes.chooseId=_ => None
+    val receipt=selecting.ingest("a",input)
+    assertJoined(f,receipt)
+    assertEquals(selecting.raw("a",receipt.sessionId,Some(receipt.revision)).files,input.files)
+    assertEquals(f.reserved,Set(used.get))
+    assert(!f.named(used.get))
+  }}
+
+  test("a legacy window's metadata work does not grow with siblings; only its own frontier must still match") { fileIntegration { f =>
+    f.controlled { (at,stop) =>
+      val archive=f.archive(at)
+      val revisions=List(2,f.config.maxFiles).map { count =>
+        val input=legacy(count); (input,archive.ingest("a",input))
+      }
+      val read=revisions.map { (input,receipt) =>
+        val pin=archive.pin("a",allow,receipt.sessionId,receipt.revision,0)
+        val (window,rows)=stop.countFileRows(archive.window("a",allow,pin,1,7))
+        assertEquals(window.toVector,utf8(input.files.head.content).slice(1,7))
+        assert(rows>0)
+        (pin,rows)
+      }
+      assertEquals(read.head._2,read.last._2)
+      val pin=read.last._1
+      val revision=f.db.transaction(c => placementRevisionBinding(c,pin.id,pin.revision).get)
+      f.db.transaction(c => placementMoveManifest(c,revision,LogicalView(pin.id,revision,1,1L)))
+      assertEquals(archive.window("a",allow,pin,1,7).toVector,utf8(revisions.last._1.files.head.content).slice(1,7))
+      internal(archive.manifest("a",allow,pin.id,Some(pin.revision)))
+      f.db.transaction(c => placementMoveManifest(c,revision,LogicalView(pin.id,revision,0,1L)))
+      val before=f.bytes.operations
+      internal(archive.window("a",allow,pin,0,1))
+      assertEquals(f.bytes.operations,before)
+    }
+  }}
+
+  test("deletePurged erases a legacy-only inventory, but not a neighbor; the same-root receipt survives") { fileIntegration { f =>
+    import cats.effect.unsafe.implicits.global
+    val archive=f.archive(); val input=legacy(2); val kept=legacy(2)
+    val target=archive.ingest("a",input); val neighbor=archive.ingest("a",kept)
+    val untouched=f.fileState(target.sessionId)
+    val objects=untouched.map(_._1)
+    val before=f.fileState(neighbor.sessionId)
+    assertEquals(objects.size,input.files.size)
+    f.controlled { (at,stop) =>
+      stop.rollback()
+      assertEquals(intercept[StorageFailure](f.purge(at,target.sessionId)).state,Some("23514"))
+    }
+    f.maintenance(f.db).deletePurged.unsafeRunSync()
+    assertEquals(f.fileState(target.sessionId),untouched)
+    assertEquals(archive.raw("a",target.sessionId,None).files,input.files)
+    assert(f.purge(f.db,target.sessionId))
+    assertEquals(code(archive.raw("a",target.sessionId,None)),"not-found")
+    f.maintenance(f.db).deletePurged.unsafeRunSync()
+    objects.foreach(id => assertEquals(intercept[ByteFailure.Missing](f.bytes.read(id,0,1)).id,id))
+    assertEquals(f.fileState(neighbor.sessionId),before)
+    assertEquals(archive.raw("a",neighbor.sessionId,None).files,kept.files)
+    val io=f.bytes.operations
+    assertEquals(archive.ingest("a",input),target)
+    internal(new PostgresArchive(f.db,f.config).ingest("a",input))
+    internal(f.archive(selected=new PostgresFileWrites.External(f.root.copy(nonce=uuid()),f.bytes)).ingest("a",input))
+    assertEquals(f.bytes.operations,io)
+  }}
+
+  test("a committed upload replays after its purged bytes are gone, only through the bound placement") { fileIntegration { f =>
+    import cats.effect.unsafe.implicits.global
+    val uploads=f.uploads(); val open=declaration(source(),0,first,None)
+    val id=uploads.open("a",open).uploadId
+    send(uploads,"a",id,part(0,first))
+    val receipt=uploads.commit("a",id)
+    val state=uploads.status("a",id)
+    val objects=f.fileState(receipt.sessionId).map(_._1)
+    assert(objects.nonEmpty)
+    assert(f.purge(f.db,receipt.sessionId))
+    f.maintenance(f.db).deletePurged.unsafeRunSync()
+    objects.foreach(objectId => assertEquals(intercept[ByteFailure.Missing](f.bytes.read(objectId,0,1)).id,objectId))
+    val before=f.bytes.operations
+    val foreign=f.uploads(selected=new PostgresFileWrites.External(f.root.copy(nonce=uuid()),f.bytes))
+    val native=new PostgresUploads(f.db,f.config,UploadPolicy.production)
+    List(native,foreign).foreach { other =>
+      internal(other.open("a",open)); internal(other.commit("a",id)); internal(other.status("a",id))
+    }
+    assertEquals((uploads.open("a",open),uploads.status("a",id),uploads.commit("a",id)),(state,state,receipt))
+    assertEquals(f.bytes.operations,before)
+  }}
+
+  test("native and wrong-root purge are refused before changing an attempt or touching bytes") { fileIntegration { f =>
+    val identity=source(); val archive=f.archive(); val uploads=f.uploads()
+    val receipt=archive.ingest("a",request(identity,0,first))
+    val upload=uploads.open("a",declaration(identity,1,first++second,Some(first))).uploadId
+    send(uploads,"a",upload,part(0,second))
+    val state=uploads.status("a",upload)
+    val named=f.fileState(receipt.sessionId)
+    val alien=new PostgresFileWrites.External(f.root.copy(nonce=uuid()),f.bytes)
+    List(None,Some(alien)).foreach { selected =>
+      val before=f.bytes.operations
+      internal(f.ownedPurge(f.db,receipt.sessionId,selected))
+      assertEquals(f.fileState(receipt.sessionId),named)
+      assertEquals(f.bytes.operations,before)
+      assertEquals(uploads.status("a",upload).phase,state.phase)
+      assertEquals(raw(archive,receipt),first.raw)
+    }
+  }}
+
+  test("a purge that misses a concurrent open leaves its later commit's content check intact across upkeep") { fileIntegration { f =>
+    import cats.effect.unsafe.implicits.global
+    val identity=source(); val archive=f.archive(); val uploads=f.uploads()
+    val receipt=archive.ingest("a",request(identity,0,first))
+    val upload=f.controlled { (at,stop) =>
+      val between=new CountDownLatch(1); val release=new CountDownLatch(1)
+      stop.onPurgeSwitch(() => { between.countDown(); release.await() })
+      val (_,purging)=UploadHooks.started("pause purge after it looks for an attempt")(f.purge(at,receipt.sessionId))
+      try {
+        latch(between)
+        val id=uploads.open("a",declaration(identity,1,first++second++third,Some(first))).uploadId
+        assertEquals(send(uploads,"a",id,part(0,second)).receivedParts,1)
+        id
+      } finally { release.countDown(); assert(UploadHooks.outcome(purging)) }
+    }
+    assertEquals(uploads.status("a",upload).phase,UploadPhase.Open)
+    val before=f.bytes.operations
+    val objects=f.fileState(receipt.sessionId)
+    val maintenance=f.maintenance(f.db)
+    maintenance.deletePurged.unsafeRunSync()
+    assertEquals(f.bytes.operations,before)
+    assertEquals(f.fileState(receipt.sessionId),objects)
+    assertEquals(code(uploads.commit("a",upload)),"content-mismatch")
+    maintenance.deletePurged.unsafeRunSync()
+    objects.foreach { case (id,_,_) => assertEquals(intercept[ByteFailure.Missing](f.bytes.read(id,0,1)).id,id) }
+    assert(f.fileState(receipt.sessionId).forall(_._3))
+  }}
+
+  test("ended upload cleanup is not acknowledged on an erase or SQL acknowledgement failure; another adapter resumes") { fileIntegration { f =>
+    import cats.effect.unsafe.implicits.global
+    import java.io.IOException
+    val identity=source(); val archive=f.archive(); val uploads=f.uploads()
+    val receipt=archive.ingest("a",request(identity,0,first))
+    val upload=uploads.open("a",declaration(identity,1,first++second,Some(first))).uploadId
+    send(uploads,"a",upload,part(0,second))
+    val tail=f.draft(upload).get
+    val objectId=f.tailFiles(tail.id).head
+    uploads.abort("a",upload)
+    f.bytes.before={ case Operation.Erase(`objectId`) => throw ByteFailure.Io("fixture erase",new IOException); case _ => () }
+    assertEquals(intercept[StorageFailure](f.maintenance(f.db).sweepUploads.unsafeRunSync()).failureClass,StorageFailureClass.Fault)
+    val pending=f.fileState(receipt.sessionId).find(_._1==objectId).get
+    assert(pending._2.nonEmpty && !pending._3 && !f.attempt(upload)._1)
+    assertEquals(f.bytes.read(objectId,0,1).toVector,utf8(second.raw).take(1))
+    f.controlled { (at,stop) =>
+      f.bytes.before={ case Operation.Erase(`objectId`) => stop.rollback(); case _ => () }
+      assertEquals(intercept[StorageFailure](f.maintenance(at).sweepUploads.unsafeRunSync()).state,Some("23514"))
+    }
+    assertEquals(f.fileState(receipt.sessionId).find(_._1==objectId),Some(pending))
+    assert(!f.attempt(upload)._1)
+    assertEquals(intercept[ByteFailure.Missing](f.bytes.read(objectId,0,1)).id,objectId)
+    f.peer { peer =>
+      val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+      val whenErase=new CountDownLatch(1)
+      val (_,locker)=UploadHooks.started("hold inventory during acknowledgement") {
+        whenErase.await()
+        f.holdInventory(peer,receipt.sessionId) { held.countDown(); release.await() }
+      }
+      f.bytes.before={ case Operation.Erase(`objectId`) => whenErase.countDown(); latch(held); case _ => () }
+      try {
+        f.maintenance(f.db).sweepUploads.unsafeRunSync()
+        assertEquals(f.fileState(receipt.sessionId).find(_._1==objectId),Some(pending))
+        assert(!f.attempt(upload)._1)
+      } finally { whenErase.countDown(); release.countDown(); UploadHooks.outcome(locker) }
+    }
+    f.bytes.before=_ => ()
+    f.peer { peer =>
+      f.maintenance(peer,new PostgresFileWrites.External(f.root,f.bytes)).sweepUploads.unsafeRunSync()
+    }
+    assertEquals(f.fileState(receipt.sessionId).find(_._1==objectId),Some(pending.copy(_3=true)))
+    assert(f.attempt(upload)._1)
+    assertEquals(raw(archive,receipt),first.raw)
+  }}
 
   test("definite rollbacks after part staging and joined whole publication leave only unnamed bytes") { fileIntegration { f =>
     f.controlled { (at,stop) =>
       val archive=f.archive(at); val uploads=f.uploads(at)
       val identity=source(); val snapshot=request(identity,0,first)
-      f.bytes.afterPrepare=_ => stop.rollback()
+      var prepared = Option.empty[storage.files.Prepared]
+      f.bytes.afterPrepare=p => { prepared=Some(p); stop.rollback() }
       val failure=intercept[StorageFailure](archive.ingest("a",snapshot))
       assertEquals(failure.state,Some("23514"))
+      val orphan=prepared.get
+      assertEquals(f.bytes.read(orphan.id,0L,orphan.length.toInt).toVector,utf8(first.raw))
+      assertEquals(f.names(orphan.id),(true,false))
+      assertEquals(f.reserved,Set(orphan.id))
       assertEquals(f.named,Set.empty[ObjectId]); assert(f.hidden(identity))
       assert(f.notPublished(puts(f).last.token.owner.source))
       val upload=uploads.open("a",declaration(identity,0,first,None)).uploadId
       val rejected=intercept[StorageFailure](send(uploads,"a",upload,part(0,first)))
       assertEquals(rejected.state,Some("23514"))
       assertEquals(uploads.status("a",upload).receivedParts,0)
+      val partOrphan=prepared.get.id
+      assertNotEquals(partOrphan,orphan.id)
+      assertEquals(f.names(partOrphan),(true,false))
+      assertEquals(f.reserved,Set(orphan.id,partOrphan))
       assertEquals(f.draft(upload),None); assertEquals(f.named,Set.empty[ObjectId]); assert(f.hidden(identity))
       assertEquals(puts(f).size,2)
       f.bytes.afterPrepare=_ => ()
       send(uploads,"a",upload,part(0,first))
+      assertEquals(f.reserved,Set(orphan.id,partOrphan))
       val named=f.named
       stop.loseReply(commits=false)
       intercept[StorageFailure](uploads.commit("a",upload))
@@ -280,8 +676,12 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
       val uploads=f.uploads(at)
       val id=uploads.open("a",declaration(source(),0,first++second,None)).uploadId
       send(uploads,"a",id,part(0,first)); val before=f.named; val tail=f.draft(id)
+      var installed=Option.empty[ObjectId]
+      f.bytes.afterPrepare=p => installed=Some(p.id)
       stop.expireAtRenewal(id)
       assertEquals(code(send(uploads,"a",id,part(1,second))),"upload-expired")
+      assertEquals(f.reserved,Set(installed.get))
+      assertEquals(f.names(installed.get),(true,false))
       assertEquals(puts(f).size,2); assertEquals(f.named,before); assertEquals(f.draft(id),tail)
       assertEquals(uploads.status("a",id).receivedParts,1)
     }

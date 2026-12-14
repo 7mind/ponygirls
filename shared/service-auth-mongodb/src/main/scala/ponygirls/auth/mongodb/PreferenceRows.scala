@@ -40,8 +40,9 @@ private[mongodb] object PreferenceRows {
     IndexingPreference(choice(Choice), choice(Override), epoch)
   }
   def read(rows: UnitRows, id: String): Option[IndexingPreference] = rows.call(rows.get(Preferences, id).map(decode))
+  def document(id: String, value: IndexingPreference): org.bson.BsonDocument = Doc("_id" -> Doc.text(id),
+    Choice -> Doc.optional(value.choice.setting)(Doc.flag), Override -> Doc.optional(value.overrideChoice.setting)(Doc.flag), Epoch -> Doc.long(value.epoch))
   def put(rows: UnitRows, id: String, value: IndexingPreference): Unit = rows.call {
-    rows.put(Preferences, Doc("_id" -> Doc.text(id), Choice -> Doc.optional(value.choice.setting)(Doc.flag),
-      Override -> Doc.optional(value.overrideChoice.setting)(Doc.flag), Epoch -> Doc.long(value.epoch)))
+    rows.put(Preferences, document(id, value))
   }
 }

@@ -16,10 +16,13 @@ private[chronicle] object PublicationPiecesContract {
     def stop(claim: Claim,rows: ProblemRows): Boolean
     def sweep(): Unit
     def legacy(plan: PublicationPieces.Plan): Vector[PublicationPieces.Piece]
-    /** A damaged store: one absent reference and one stored zero, restored after the read. */
+    /** A damaged store: one absent vector and one stored zero, restored after the read. */
     def damaged[A](absent: UUID,zero: UUID)(work: PublicationPieces => A): A
   }
-  trait Backend { def use(config: Config,form: SpaceForm)(work: Fixture => Unit): Unit }
+  trait Backend {
+    def forms: List[SpaceForm]
+    def use(config: Config,form: SpaceForm)(work: Fixture => Unit): Unit
+  }
 
   /** A real publication by the archive, for the adapter-specific read boundary cases. */
   def publishOne(archive: SessionArchive & SessionReads,config: Config,vector: List[Double]): (PublicationPieces.Target.Published,Chunk) = {
@@ -115,7 +118,7 @@ abstract class PublicationPiecesContract(backend: PublicationPiecesContract.Back
     plan
   }
 
-  for(form <- SpaceForm.values) {
+  for(form <- backend.forms) {
     test(s"$form: roots, bounded pages, zero pieces, and exact stored vectors across one owner’s separate sessions") {
       val c=config
       backend.use(c,form) { f =>
@@ -262,9 +265,10 @@ abstract class PublicationPiecesContract(backend: PublicationPiecesContract.Back
     }
   }
 
-  test("facts distinguish absent from a stored zero and measure an oversized UTF-8 encoded piece") {
+  private val damageCase="facts distinguish absent from a stored zero and measure an oversized UTF-8 encoded piece"
+  for(form <- backend.forms) test(if(form==SpaceForm.Text) damageCase else s"$form: $damageCase") {
     val c=config
-    backend.use(c,SpaceForm.Text) { f =>
+    backend.use(c,form) { f =>
       val text="界"*(ProblemPassages.maximumFragmentBytes/3)
       f.archive.ingest(owner,request(List(message("n0-large",0,text),message("n1-absent",1,"missing reference"),message("n2-zero",2,"stored zero"))))
       run(f,c,onePerMessage,offered) { (claim,rows,_) =>
@@ -272,7 +276,11 @@ abstract class PublicationPiecesContract(backend: PublicationPiecesContract.Back
         val expected=page(f,plan,2,Selection.Whole)
         f.damaged(expected(1).id,expected(2).id) { reader =>
           val read=Vector.tabulate(plan.count)(slot => reader.pieces(plan,slot,1,Selection.Whole).head)
-          assertEquals(read.map(_.vector),Vector(firstHalves,VectorBits.Absent,VectorBits.Text(Vector.fill(3)(0.toShort))))
+          val (intact,zero)=form match {
+            case SpaceForm.Text => (firstHalves,VectorBits.Text(Vector.fill(3)(0.toShort)))
+            case SpaceForm.Piece => (bits(offered),VectorBits.Piece(Vector.fill(3)(0)))
+          }
+          assertEquals(read.map(_.vector),Vector(intact,VectorBits.Absent,zero))
           val facts=reader.facts(plan)
           assert(facts.largestPieceBytes>ProblemPassages.maximumFragmentBytes)
           assertEquals(facts,Facts(read.head.encodedBytes,1,0,1))

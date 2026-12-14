@@ -49,7 +49,10 @@ QUERY = 'topicalpha'
 LEG_MARKS = ('<=>', 'ch_search_chunks', 'ch_text_vectors_', 'ch_text_pieces_', 'hnsw.')
 # The statements of the script's seven requests that have a mark and are of no leg, each whole: the lock statement of
 # a search of pieces through MCP (PostgresSearch.pieceLocks, Search.scala) and of a search by clauses by meaning
-# (PostgresArchiveIndex.semanticLocks, ArchiveIndex.scala). The Archive's list sends none.
+# (PostgresArchiveIndex.semanticLocks, ArchiveIndex.scala). The script's two requests of the Archive's list are by
+# meaning and send none. A list request under a required field whose first term has a word query, which is of the
+# default mode, sends PostgresArchiveIndex.hybridLocks before its count (PostgresArchiveIndex.execute): the script
+# sends no such request, and that statement is not among these.
 OTHER_STATEMENTS = ('LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE',
                     'LOCK TABLE ch_revision_info,ch_search_chunks,ch_lineage_segments IN ACCESS SHARE MODE')
 # The retrieval of pieces (PieceRetrieval.scala), which answers MCP search_sessions and the web's Search by clauses.
@@ -71,7 +74,9 @@ OPERAND_INDEX = 'ch.session_id IN (SELECT c.id FROM corpus c'
 # is asked for from the sessions' side: of each admitted session of the corpus its search rows, in a lateral subquery
 # (PostgresArchiveIndex.visibleRows).
 OPERAND_EXACT = 'AS distance FROM corpus c CROSS JOIN LATERAL'
-# The count of the operands' visible set, the same rows: PostgresArchiveIndex.visibleCount.
+# The count of the operands' visible set, the same rows: PostgresArchiveIndex.visibleCount, which follows a pass
+# through the index that came back short, and PostgresArchiveIndex.gatedCount, which a request under a required field
+# sends before its legs (the same rows behind the gate of the retrieval's count); both have this fragment.
 OPERAND_COUNT = 'SELECT 1 FROM corpus c CROSS JOIN LATERAL'
 # A setting of the index scan, `SET LOCAL hnsw.<name> = <value>`: CandidateSql.configureStatements, SemanticLeg.configure
 # and SemanticLeg.secondPass.
@@ -448,12 +453,10 @@ def due(door, crowded, filtered):
     then the leg exactly, and no pass through the index. That is so of the project of 10 sessions and of the one of
     300 sessions and 30,000 pieces: the second is above gatedScanChunks, the 20,000 pieces up to which alone a
     counted set was ranked exactly before 2026-12-09, when the count of such a filter was followed by the leg
-    through the index. The filter of 10 sessions on an operand of the Archive, whose passes keep the order of a
-    request without a filter (SemanticLeg.complete), in every phase: the leg through the index under the first
-    pass's scan settings, then the count, then the leg exactly. That holds the first pass to come back with fewer
-    pieces than the filter leaves: they are of other topics than the query's, so the walk is to end at its bound
-    before it has reached them all, and behind the invisible entries to reach none; a phase whose first pass
-    returned them all would send that pass alone, and fails the request's check. A request without a filter
+    through the index. The filter of 10 sessions on an operand of the Archive is a required field of the list's
+    expression, under which the list counts before it ranks too (PostgresArchiveIndex.execute, by the same
+    SemanticLeg.counted and behind the same gate): the count, then the leg exactly, and no pass through the index,
+    in every phase, whatever a walk would have returned. A request without a filter
     (SemanticLeg.complete): the leg through the index under the first pass's scan settings and nothing more where it
     came back full; where the invisible entries crowd it (`crowded`), then the count of its visible set, which is
     above exactScanChunks, and the leg through the index again under the second pass's two scan settings. Where
@@ -461,7 +464,6 @@ def due(door, crowded, filtered):
     visible set is counted once more, which finds it within completedScanChunks (it is the archive's pieces), and
     the leg is run exactly, whether the request is then answered or fails."""
     first, second = (f'{door} index ' + '/'.join(budget) for budget in (FIRST_PASS, SECOND_PASS))
-    if filtered and door == 'operand': return [[first, f'{door} count', f'{door} exact']], 'its leg through the index, the count of its visible set and then the leg exactly'
     if filtered: return [[f'{door} count', f'{door} exact']], 'the count of its visible set and then its leg exactly, with no pass through the index'
     if crowded: return [[first, f'{door} count', second], [first, f'{door} count', second, f'{door} count', f'{door} exact']], \
         'its leg through the index, the count of its visible set and the leg again under the second pass\'s two scan settings, and where that pass did not fill the leg the count once more and the leg exactly'

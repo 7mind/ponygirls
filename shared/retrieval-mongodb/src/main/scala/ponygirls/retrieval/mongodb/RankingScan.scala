@@ -11,7 +11,7 @@ private[mongodb] trait RankingInput {
   def checkScope(selection: RetrievalScope): Unit
   def checkRule(): Unit
   def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey], order: SourceOrder,
-    scanOrder: SourceOrder): Iterator[(Stored, RankingScan.Selected)]
+    scanOrder: SourceOrder, restriction: Option[RankRestriction]): Iterator[(Stored, RankingScan.Selected)]
   def pieces(head: Head, analysis: Boolean)(visit: (Int, Long, String, () => LexDoc) => Unit): Unit
   def distances(selected: RankingScan.Selected, wanted: Array[Double]): Array[Double]
 }
@@ -41,13 +41,16 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
   private def first(from: Reads, filter: BsonDocument, projection: Option[BsonDocument]): Option[BsonDocument] =
     fetch(from, Vector(matching(filter), Doc("$sort" -> queries.byKey), Doc("$limit" -> Doc.int(1))) ++
       projection.map(fields => Doc("$project" -> fields))).headOption
-  private def fetch(from: Reads, rows: Seq[BsonDocument]): Vector[BsonDocument] =
-    budget.fetchRank(from, rows)(pipeline => time.run(from.aggregate(pipeline, within())))
+  private def fetch(from: Reads, rows: Seq[BsonDocument], restricted: Boolean = false): Vector[BsonDocument] =
+    budget.fetchRank(from, rows)(pipeline => time.run {
+      if (restricted) checkRankCommand(from.name, pipeline, index.searchLimits.scopeCommandBytes)
+      views.rankAggregate(from, pipeline, within())
+    })
 
   def checkRule(): Unit = { MongoRetrieval.checkRuleWith(unit, index.namespace, index.ns)(first); () }
 
   def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey],
-    order: SourceOrder, scanOrder: SourceOrder): Iterator[(Stored, Selected)] = {
+    order: SourceOrder, scanOrder: SourceOrder, restriction: Option[RankRestriction]): Iterator[(Stored, Selected)] = {
     val field = if (publications) "pub" else "head"
     val owners = if (publications) "pub.owners" else "owners"
     val identity = if (publications) Vector("pub.id", "pub.version", "pub.job", "pub.profile", "pub.space", "pub.chunks") else Vector("head", "version")
@@ -60,22 +63,30 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
       projection.append("attributes", Doc("$filter" -> Doc("input" -> Doc.text("$attributes"),
         "cond" -> op("$in", Doc.text("$$this.k"), Doc.texts(attributes.map(_.value))))))
     }
-    val runs = scope.among match {
-      case None => Iterator.single(Vector.empty[BsonDocument])
-      case Some(ids) => views.runs(ids.values.toVector.sortBy(scanOrder.key).map(Keys.source(index.ns, _))).iterator
-        .map(keys => Vector(queries.keyed(keys)))
-    }
-    runs.flatMap { run =>
-      Iterator.unfold(Option.empty[String]) { after =>
-        val rows = identityPage(fixed ++ run, after, scanOrder)
-        val keys = fetch(sources, rows).map(Stored(Sources, _).id)
-        keys.lastOption.map { last =>
-          val rows = fetch(sources, Vector(matching(queries.keyed(keys))) ++ preferences :+ Doc("$project" -> projection))
-            .map(Stored(Sources, _)).map(row => row.id -> row).toMap
-          val page = keys.map(key => rows.getOrElse(key, throw MongoFailure.stored(Sources, "_id")))
-          page -> Some(last)
+    val pages: Iterator[Vector[String]] = restriction match {
+      case Some(ids) =>
+        restrictedIds(scope, ids, time).map(Keys.source(index.ns, _)).grouped(RetrievalViews.ScopeKeysPerRead).map { batch =>
+          val rows = plan.pipeline(fixed :+ queries.keyed(batch)) :+ keep("_id")
+          fetch(sources, rows, restricted = true).map(Stored(Sources, _).id)
+        }.filter(_.nonEmpty)
+      case None =>
+        val runs = scope.among match {
+          case None => Iterator.single(Vector.empty[BsonDocument])
+          case Some(ids) => views.runs(ids.values.toVector.sortBy(scanOrder.key).map(Keys.source(index.ns, _))).iterator
+            .map(keys => Vector(queries.keyed(keys)))
         }
-      }.flatten
+        runs.flatMap { run =>
+          Iterator.unfold(Option.empty[String]) { after =>
+            val rows = identityPage(fixed ++ run, after, scanOrder)
+            val keys = fetch(sources, rows).map(Stored(Sources, _).id)
+            keys.lastOption.map { last => keys -> Some(last) }
+          }
+        }
+    }
+    pages.flatMap { keys =>
+      val rows = fetch(sources, Vector(matching(queries.keyed(keys))) ++ preferences :+ Doc("$project" -> projection),
+        restricted = restriction.nonEmpty).map(Stored(Sources, _)).map(row => row.id -> row).toMap
+      keys.map(key => rows.getOrElse(key, throw MongoFailure.stored(Sources, "_id"))).iterator
     }.flatMap { row =>
       time.check()
       Option.when(plan.accepts(row) && index.preferences.forall(allows(row, _))) {
@@ -204,6 +215,32 @@ private[mongodb] object RankingScan {
   }
   final case class Selected(id: String, key: String, version: String, publication: Option[Publication], head: Head) {
     def pin: Option[String] = publication.map(_.id)
+  }
+
+  /** Neither probe nor cut is batch-local. Ranking's explicit tie keys, not batch order, order the answer.
+    * Keep one packet of encoded ids at a time, even when the caller supplied many missing or wide ids. */
+  def restrictedIds(scope: RetrievalScope, restriction: RankRestriction, time: ReadDeadline.Running): Iterator[String] = {
+    def checked(id: String): String = { time.check(); id }
+    val wanted = restriction.values
+    scope.among match {
+      case None => wanted.iterator.map(checked)
+      case Some(among) =>
+        val allowed = among.values
+        val (small, other) = if (wanted.size <= allowed.size) (wanted, allowed) else (allowed, wanted)
+        small.iterator.map(checked).filter(other)
+    }
+  }
+
+  // Reserve BSON space for the driver's $db, lsid, read concern or transaction fields, and cluster time.
+  private val RankCommandMetadataBytes = 1024L
+  def rankCommandBytes(collection: String, pipeline: Seq[BsonDocument]): Long =
+    Encoded.bytes(Doc("aggregate" -> Doc.text(collection), "pipeline" -> Doc.array(pipeline),
+      "cursor" -> Doc(), "maxTimeMS" -> Doc.long(0L))).toLong + RankCommandMetadataBytes
+
+  def checkRankCommand(collection: String, pipeline: Seq[BsonDocument], limit: Int): Unit = {
+    def capacity(): Nothing = throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+    val bytes = try rankCommandBytes(collection, pipeline) catch { case _: org.bson.BsonMaximumSizeExceededException => capacity() }
+    if (bytes > limit) capacity()
   }
 
   private val Exists = Doc("$exists" -> Doc.flag(true))

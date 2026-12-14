@@ -81,6 +81,8 @@ private[chronicle] object PiecesPreparationContract {
     def startTransitionProfile(config: Config): (SessionArchive,Auth)
   }
   trait Backend {
+    def forms: List[SpaceForm]
+    def pieceCountSealCursor: Boolean
     def use(config: Config,form: SpaceForm)(work: Fixture => Unit): Unit
     def withAlternate(config: Config,catalog: IndexProfileCatalog)(work: Fixture => Unit): Unit
   }
@@ -172,14 +174,14 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
     assertEquals(attempt.state,State.Sealed)
     assertEquals(attempt.version,Some(s"${key.candidate}.${progress.digest}"))
     assertEquals(attempt.appended,progress)
-    assertEquals(attempt.checked,plan.count)
+    if(backend.pieceCountSealCursor) assertEquals(attempt.checked,plan.count)
     assertEquals(attempt.pairs,pairs.size)
     // The port only exposes pairs of installed roots. Read them after a fixture-only install that always rolls back.
     intercept[ReadBack] {
       f.joined { (_,index) =>
         assertEquals(visiblePieces(index,key.session),before)
         val token=attempt.stage.get
-        assertEquals(index.stageStatus(token),StageStatus(progress,Some(SealProgress(plan.count,true)),None))
+        assertEquals(index.stageStatus(token),StageStatus(progress,Some(SealProgress(attempt.checked,true)),None))
         val pin=index.installStage(token)(Some(attempt.authority))
         val actual=index.manifestRecords(None,16).find(_.source==key.session.toString).get
         assertEquals(actual.description.attributes,pairs)
@@ -196,7 +198,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
     attempt
   }
 
-  for(form <- SpaceForm.values) test(s"$form: whole pieces, named metadata, several leaves, text first winner and empty seal") {
+  for(form <- backend.forms) test(s"$form: whole pieces, named metadata, several leaves, text first winner and empty seal") {
     val config=Fixtures.config()
     backend.use(config,form) { f =>
       val requests=List(request(1,None,0),request(2*PiecesPreparation.WorkingRows+7,None,0),request(0,None,0))
@@ -250,6 +252,11 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         assertEquals(error.failureClass,StorageFailureClass.DeadlineExceeded)
         key=Some(Key(current.sessionId,f.staged(current)))
         assertEquals(f.job(current.jobId),JobState.Running)
+        if(step==Step.Begin) {
+          val prefix=history(f,key.get).last
+          assert(prefix.pairs>0 && prefix.pairs<prefix.binding.indexed.get.pairCount)
+          assertEquals(prefix.stage,None)
+        }
         f.joined { (journal,index) =>
           checkUninstalled(index,current.sessionId)
           journal.history(key.get).lastOption match {
@@ -269,12 +276,14 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       }
       assert(seen eq lost)
       assertEquals(history(f,key.get).last.stage,Some(started))
-      assert(f.archive.publishProblems(current,offered))
+      var projected=Option.empty[Attempt]
+      assert(f.afterCommit(() => if(history(f,key.get).last.state==State.Sealed)
+        projected=Some(receipt(f,current,key.get,EmptyPieces)))(f.archive.publishProblems(current,offered)))
       val finished=history(f,key.get)
       assertEquals(finished.size,1)
       assertEquals(finished.head.stage,Some(started))
       assertEquals(finished.head.state,State.Sealed)
-      installed(f,finished.head.copy(receipt=None))
+      installed(f,projected.get)
     }
   }
 
@@ -342,12 +351,22 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val checkpoints=Vector.newBuilder[(Int,Int,State)]
       assert(f.afterCommit(() => {
         val attempt=history(f,Key(current.sessionId,f.staged(current))).last
+        val status=f.readIndex((i,_) => i.stageStatus(attempt.stage.get))
+        assertEquals(status.appended,attempt.appended)
+        assertEquals(status.verification.fold(0)(_.checked),attempt.checked)
+        assertEquals(status.verification.exists(_.sealedVersion),attempt.state==State.Sealed)
         checkpoints+=((attempt.appended.next,attempt.checked,attempt.state))
       })(f.archive.publishProblems(current,rows(current,count,List(1.0,0.0,0.0)))))
-      val Vector((first,0,State.Preparing),second,last)=checkpoints.result(): @unchecked
+      val pages=checkpoints.result()
+      val (first,initial,state)=pages.head
       assert(first>0 && first<count)
-      assertEquals(second,(count,first,State.Preparing))
-      assertEquals(last,(count,count,State.Sealed))
+      assertEquals((initial,state),(0,State.Preparing))
+      assertEquals(pages.last._3,State.Sealed)
+      pages.zip(pages.tail).foreach { case ((_,before,_),(appended,after,state)) =>
+        assertEquals(appended,count)
+        assert(after>before || (after==before && state==State.Sealed))
+      }
+      if(backend.pieceCountSealCursor) assertEquals(pages.tail,Vector((count,first,State.Preparing),(count,count,State.Sealed)))
     }
   }
 

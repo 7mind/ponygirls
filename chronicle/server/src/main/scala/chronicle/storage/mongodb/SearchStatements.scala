@@ -143,13 +143,20 @@ private[mongodb] object SearchStatements {
   /** Whether a run of `runs` holds the entry of that generation and ordinal. */
   private def held(runs: BsonValue, generation: BsonValue, ordinal: BsonValue): BsonDocument = Doc("$anyElementTrue" -> Doc.array(List(Doc("$map" -> Doc(
     "input" -> runs, "as" -> Doc.text("run"), "in" -> call("$and", call("$eq", Doc.text("$$run." + RunGeneration), generation), call("$lte", Doc.text("$$run." + RunFrom), ordinal), call("$lt", ordinal, Doc.text("$$run." + RunUntil))))))))
+  // Imported NULL rank sorts last, not at the membership ordinal. Ordinary rows have no separate rank field.
+  private val Rank = SearchDocs.Rank
+  private val Tie = "tie"
+  private val HasVector = SearchDocs.HasVector
+  private def ranked: BsonValue = conditional(typed(Rank, "missing"), Doc("$toLong" -> path(SearchEntry.Ordinal)),
+    Doc("$toLong" -> call("$ifNull", path(Rank), Doc.long(Int.MaxValue.toLong + 1L))))
   /** The entries of the corpus that hold every word of `ordered`, each with its lexical score for them and the
     * publication of its session (`p`). The index is read by the first word; the other words and the scope are asked
     * of each entry that holds it, and the filter of the entry's scope document, which is joined once an entry: two
     * entries of one source and generation can differ in being held. */
   private def matching(corpus: Corpus, ordered: Vector[String]): List[BsonDocument] = List(
     stage("$match", Doc(((corpus.owned :: (SearchEntry.Words -> Doc("$all" -> Doc.texts(ordered))) :: corpus.scoped(SearchEntry.Source)))*)),
-    stage("$project", Doc(SearchEntry.Source -> Yes, SearchEntry.Generation -> Yes, SearchEntry.Ordinal -> Yes, SearchEntry.Id -> Yes, "score" -> score(ordered))),
+    stage("$project", Doc(SearchEntry.Source -> Yes, SearchEntry.Generation -> Yes, SearchEntry.Ordinal -> Yes, SearchEntry.Id -> Yes,
+      Rank -> ranked, HasVector -> Yes, "score" -> score(ordered))),
     stage("$lookup", Doc("from" -> Doc.text(published.name), "localField" -> Doc.text(SearchEntry.Source), "foreignField" -> Doc.text("_id"), "as" -> Doc.text("p"),
       "pipeline" -> Doc.array((if (corpus.filtered.isEmpty) Nil else List(stage("$match", Doc(corpus.filtered*)))) :+ stage("$project", Doc((("_id" -> No) :: (Runs -> Yes) :: SearchPublication.shown.map(_ -> Yes))*))))),
     stage("$unwind", Doc.text("$p")),
@@ -169,7 +176,8 @@ private[mongodb] object SearchStatements {
     val shown = SearchPublication.shown.map(field => field -> path("p." + field))
     val pipeline = matching(corpus, ordered) ++ List(
       stage("$group", Doc("_id" -> path(SearchEntry.Source),
-        "best" -> Doc("$max" -> Doc("$concatArrays" -> Doc.array(List(Doc.array(List(path("score"), call("$multiply", path(SearchEntry.Ordinal), Doc.int(-1)), path("_id"), path(SearchEntry.Id))))))),
+        "best" -> Doc("$top" -> Doc("sortBy" -> Doc("score" -> Doc.int(-1), Rank -> Yes, SearchEntry.Id -> Yes, "_id" -> Yes),
+          "output" -> Doc.array(List(path("score"), path(Rank), path("_id"), path(SearchEntry.Id))))),
         "p" -> Doc("$first" -> Doc(shown*)), "unscored" -> Doc("$sum" -> conditional(call("$eq", path("score"), BsonNull.VALUE), One, Nought)))),
       stage("$set", Doc("score" -> element("best", 0))),
       stage("$facet", Doc("total" -> Doc.array(List(counted)),
@@ -209,6 +217,9 @@ private[mongodb] object SearchStatements {
   /** The chunks' ids of the entries under `keys`, each entry that there is. */
   def ids(keys: Vector[String]): SearchStatement[Map[String, UUID]] =
     SearchStatement(words, keyed(keys, Doc(SearchEntry.Id -> Yes)), found => rows(words, found).map(row => row.id -> id(row, SearchEntry.Id)).toMap)
+  /** References absent from the legacy words, projected from the already selected membership keys. */
+  def memberIds(keys: Vector[String]): SearchStatement[Map[String, UUID]] = SearchStatement(PieceDocs.collection,
+    keyed(keys, Doc(SearchEntry.Id -> PieceDocs.chunkIdText)), found => rows(PieceDocs.collection, found).map(row => row.id -> id(row, SearchEntry.Id)).toMap)
   /** The publications of `sessions`, each that has a scope document. */
   def publications(sessions: Vector[UUID]): SearchStatement[Map[UUID, SearchPublication]] = SearchStatement(published,
     keyed(sessions.map(_.toString), Doc(SearchPublication.shown.map(_ -> Yes)*)), found => rows(published, found).map(SearchPublication.of).map(of => of.source -> of).toMap)
@@ -216,7 +227,9 @@ private[mongodb] object SearchStatements {
   // The semantic leg, and what a hybrid search adds to it.
 
   /** A piece that a leg of a ranked search found: its session, its key and its ordinal. */
-  final case class Candidate(session: UUID, key: String, ordinal: Int)
+  final case class Place(rank: Long, tie: String)
+  object Place { given Ordering[Place] = Ordering.by(place => (place.rank, place.tie)) }
+  final case class Candidate(session: UUID, key: String, ordinal: Place)
   /** The similarity that a statement answered as `s`, a zero without its sign. */
   private def similarity(row: Stored): Double = row.double("s") + 0.0
   /** The digits that a piece's key holds its ordinal in. */
@@ -238,20 +251,22 @@ private[mongodb] object SearchStatements {
       stage("$set", Doc("from" -> keyOf(path(Runs + "." + RunFrom)), "until" -> keyOf(path(Runs + "." + RunUntil)))),
       stage("$lookup", Doc("from" -> Doc.text(vectors.name), "let" -> Doc("from" -> path("from"), "until" -> path("until")), "as" -> Doc.text("e"), "pipeline" -> Doc.array(List(
         stage("$match", Doc("$expr" -> call("$and", call("$gte", path("_id"), Doc.text("$$from")), call("$lt", path("_id"), Doc.text("$$until"))))),
-        stage("$project", Doc(SearchEntry.Ordinal -> Yes, "s" -> call("$similarityCosine", path(Embedding), Doc.vector(wanted)))))))),
+        stage("$project", Doc(Rank -> ranked, Tie -> call("$ifNull", path(SearchEntry.Id), path("_id")),
+          "s" -> call("$similarityCosine", path(Embedding), Doc.vector(wanted)))))))),
       stage("$unwind", Doc.text("$e")),
-      stage("$sort", Doc("e.s" -> Doc.int(-1), "_id" -> Yes, "e." + SearchEntry.Ordinal -> Yes)), stage("$limit", Doc.int(size)),
-      stage("$project", Doc("key" -> path("e._id"), "ord" -> path("e." + SearchEntry.Ordinal), "s" -> path("e.s"))))
-    SearchStatement(published, pipeline, found => rows(published, found).map(row => Candidate(id(row, "_id"), row.text("key"), row.int("ord")) -> similarity(row)))
+      stage("$sort", Doc("e.s" -> Doc.int(-1), "_id" -> Yes, "e." + Rank -> Yes, "e." + Tie -> Yes)), stage("$limit", Doc.int(size)),
+      stage("$project", Doc("key" -> path("e._id"), Rank -> path("e." + Rank), Tie -> path("e." + Tie), "s" -> path("e.s"))))
+    SearchStatement(published, pipeline, found => rows(published, found).map(row => Candidate(id(row, "_id"), row.text("key"), Place(row.long(Rank), row.text(Tie))) -> similarity(row)))
   }
   /** The lexical leg of a hybrid search: the `size` entries of the corpus that hold every word of `ordered` and
     * match best, by their lexical scores and then by session and ordinal. */
   def leg(corpus: Corpus, ordered: Vector[String], size: Int): SearchStatement[Vector[(Candidate, Double)]] = SearchStatement(words,
-    matching(corpus, ordered) ++ List(stage("$sort", Doc("score" -> Doc.int(-1), SearchEntry.Source -> Yes, SearchEntry.Ordinal -> Yes)), stage("$limit", Doc.int(size)),
-      stage("$project", Doc(SearchEntry.Source -> Yes, SearchEntry.Ordinal -> Yes, "score" -> Doc("$toDouble" -> path("score"))))),
+    matching(corpus, ordered) ++ List(stage("$match", Doc(HasVector -> Doc("$ne" -> Doc.flag(false)))),
+      stage("$sort", Doc("score" -> Doc.int(-1), SearchEntry.Source -> Yes, Rank -> Yes, SearchEntry.Id -> Yes)), stage("$limit", Doc.int(size)),
+      stage("$project", Doc(SearchEntry.Source -> Yes, Rank -> Yes, SearchEntry.Id -> Yes, "score" -> Doc("$toDouble" -> path("score"))))),
     found => rows(words, found).map { row =>
       if (unscored(row)) throw MongoFailure.stored(words.name, SearchEntry.Counts)
-      Candidate(id(row, SearchEntry.Source), row.id, row.int(SearchEntry.Ordinal)) -> row.double("score")
+      Candidate(id(row, SearchEntry.Source), row.id, Place(row.long(Rank), id(row, SearchEntry.Id).toString)) -> row.double("score")
     })
   /** The cosine similarity to `wanted` of the vectors under `keys`, each that there is. */
   def similarities(keys: Vector[String], wanted: Array[Float]): SearchStatement[Map[String, Double]] = SearchStatement(vectors,

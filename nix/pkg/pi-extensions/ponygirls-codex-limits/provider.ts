@@ -9,6 +9,7 @@ const OFFICIAL_BASE_URL = "https://chatgpt.com/backend-api";
 const BUNDLED_LIMITS: readonly CodexLimit[] = [
   { slug: "gpt-6.2-astra", contextWindow: 872000 },
   { slug: "gpt-6.2-sol", contextWindow: 872000 },
+  { slug: "gpt-6.3-astra", contextWindow: 872000 },
 ];
 
 export interface MaximumContextProvider {

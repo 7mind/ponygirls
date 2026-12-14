@@ -270,13 +270,13 @@ private[clickhouse] object ActivityQueueProjection {
     val preference = access.preferenceEpoch("owner_key")
     val largeReason = order.mode match {
       case ClaimOrderMode.SourceId => "AwaitingLargePermit"
-      case ClaimOrderMode.Waiting(_) => "AwaitingLargeLane"
+      case ClaimOrderMode.Waiting(_, _) => "AwaitingLargeLane"
     }
     val ranks = order.mode match {
       case ClaimOrderMode.SourceId =>
         val ranked = if (order.lanes <= 1) "candidate" else s"candidate AND (sized OR total_windows > ${LargeJobs.windows})"
         s"if($ranked, toInt64(sum(toInt64(candidate)) OVER (ORDER BY queue_owner, source_id, claim_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) - 1, -1)"
-      case ClaimOrderMode.Waiting(_) =>
+      case ClaimOrderMode.Waiting(_, _) =>
         "if(candidate AND preferred != '', toInt64(sum(toInt64(candidate)) OVER (PARTITION BY preferred ORDER BY isNull(waiting_ms), waiting_ms, source_id, claim_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) - 1, -1)"
     }
     val zeroIsAmbiguous = s"t1 = 0 AND (n1 = 1 OR $at < 0)"

@@ -47,7 +47,7 @@ let
     tokenFile = if cfg.collector.tokenFile == null then "" else toString cfg.collector.tokenFile;
     stateDir = cfg.collector.stateDirectory;
     inherit (cfg.collector) trustedHTTP uploadProtocol discoverNative discoverYolo excludeDefaultProfile excludedYoloProfiles roots exclusions redactions;
-  } // cfg.collector.limits));
+  } // lib.optionalAttrs cfg.collector.discoverAgy { discoverAgy = true; } // cfg.collector.limits));
   collectorCommand = "${cfg.collector.package}/bin/chronicle-collector --config ${collectorConfig}";
 in
 {
@@ -94,6 +94,7 @@ in
       };
       discoverNative = lib.mkOption { type = lib.types.bool; default = true; description = "Discover native Claude, Codex active/archived, and Pi/subagent stores."; };
       discoverYolo = lib.mkOption { type = lib.types.bool; default = true; description = "Reconcile all named yolo profile stores as profiles are added."; };
+      discoverAgy = lib.mkEnableOption "automatic Antigravity CLI transcript discovery in enabled native and named yolo stores (upgrade the server and read clients before collecting)";
       excludeDefaultProfile = lib.mkOption {
         type = lib.types.bool;
         default = false;
@@ -109,7 +110,7 @@ in
         type = lib.types.listOf (lib.types.submodule {
           options = {
             id = lib.mkOption { type = lib.types.str; description = "Stable discovery-root identity, independent of its filesystem location."; };
-            format = lib.mkOption { type = lib.types.enum [ "pi" "claude" "codex" ]; description = "Producer format."; };
+            format = lib.mkOption { type = lib.types.enum [ "pi" "claude" "codex" "agy" ]; description = "Producer format."; };
             path = lib.mkOption { type = lib.types.str; description = "Absolute session root."; };
           };
         });

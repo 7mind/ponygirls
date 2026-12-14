@@ -31,6 +31,12 @@ import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadLimits, ReadView,
 private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, bytes: Long) {
   import ChronicleKinds.*
   require(bound >= 1, "a unit of the maintenance changes at least one row")
+  private val parts = new ClickHousePartRetiring(storage, bound)
+  def embeddingParts(claim: Option[chronicle.Claim]): Unit = claim match {
+    case Some(of) => parts.claim(of)
+    case None => parts.pass()
+  }
+
   private def entries(prefix: String): Vector[Retirement] = storage.reading { view =>
     Paged.all(view, SnapshotTable("retirements", Retire.name, prefix), "body", bytes, None) { row =>
       RetireRow.value(Row(Retire.name, row.text("key"), row.text("body"), Columns.empty))
@@ -41,6 +47,17 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, byte
   def left(source: UUID, what: String): Unit = entries(Retire.prefix(source, what)).foreach(complete)
   /** The entries of every source of the kind `what`, each completed. */
   def all(what: String): Unit = entries("").filter(_.what == what).foreach(complete)
+
+  /** Retirement preparations are rediscovered from the log, never from the worker or from the current guard. */
+  def cohorts(source: Option[UUID]): Unit = {
+    val kind = RetirementTicketRow.kind
+    val entries = storage.reading { view =>
+      Paged.all(view, SnapshotTable("tickets", kind.name, source.fold("")(id => kind.prefix(id))), "body", bytes, None) { row =>
+        RetirementTicketRow.value(Row(kind.name, row.text("key"), row.text("body"), Columns.empty))
+      }
+    }
+    entries.foreach { entry => while (storage.unit(Units.Retire)(RetirementCleanup.step(_, entry, bound))) {} }
+  }
 
   /** One unit of an entry: whether another is to follow. */
   def step(view: WriteView, entry: Retirement): Boolean = {
@@ -58,7 +75,10 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, byte
           ranges.map(_.size).sum > rows.size || ranges.exists(_.size == bound)
         case _ =>
           // The vector names disappear only while the live pointer is off their lineage, in the same snapshot.
-          val published = found.rows(1).map(SrcRow.value).flatMap(_.published).exists(_.lineage == entry.id)
+          val published = found.rows(1).map(SrcRow.value).flatMap(_.published).exists {
+            case p: PublishedGeneration.Lineage => p.lineage == entry.id
+            case p: PublishedGeneration.Flat => p.generation == entry.id
+          }
           val named = if (published) Vector.empty else vectors(view, entry.id)
           named.foreach(batch => view.put(BatchRow.row(batch.copy(second = ""))))
           val counted = if (published) Vector.empty else found.ranges(0)
@@ -101,17 +121,27 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, byte
       }
     })
     all(RetireRow.Staged)
+    cohorts(None)
   }
 }
 
 /** Logical upkeep, independent of the engine's physical collection pass. */
 private[clickhouse] final class ClickHouseMaintenance(retiring: Retiring, purged: PurgedSources) extends StorageMaintenance {
+  def withUploadSweep(sweep: IO[Unit]): StorageMaintenance = new StorageMaintenance {
+    private val other = ClickHouseMaintenance.this
+    export other.{pruneCandidates, deletePurged, tune, sweepStaged, retire, collectIndex}
+    def sweepUploads: IO[Unit] = sweep
+  }
   def pruneCandidates: IO[Unit] = IO.unit
   def deletePurged: IO[Unit] = purged.complete()
   def sweepUploads: IO[Unit] = IO.unit
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())
-  def retire: IO[Unit] = IO.blocking(retiring.all(RetireRow.Lineage))
+  def retire: IO[Unit] = IO.blocking {
+    retiring.all(RetireRow.Lineage)
+    retiring.cohorts(None)
+    retiring.embeddingParts(None)
+  }
   // This store's Chronicle writes do not reach the shared retrieval index yet.
   def collectIndex: IO[Unit] = IO.unit
 }

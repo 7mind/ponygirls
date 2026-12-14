@@ -8,28 +8,37 @@ import java.util.UUID
 import ponygirls.runtime.JdbcFailure
 import scala.util.control.{NoStackTrace,NonFatal}
 
-/** Fixture-only placement selection. Staging guards precede SQL and span its outcome. Inside SQL the order is
+/** Fixture-only placement selection. The PostgreSQL shard gate precedes the physical staging guard;
+  * both precede archive SQL and span its outcome. Inside SQL the order is
   * owner admission, ingest advisory, attempt (where applicable), source switch, then job and retrieval guards
   * for a head switch. A part takes its late owner advisory after companion writes. Only after these archive
   * locks do writers take the placement source lock: a whole write then prepares and publishes; a part reserves
   * or fences, puts and names before fresh lease renewal; commit only promotes. Open and tail detachment don't
   * take the placement lock. No SQL unit waits for a physical guard. */
 private[chronicle] object PostgresFileWrites {
-  import PostgresFilePlacement.{ManifestFile,View}
+  import PostgresFilePlacement.{Gate,ManifestFile,View}
   import PostgresFileRows.{decodeBinding,hex,requireBinding,requireMeta}
 
-  final class External(val binding: RootBinding,bytes: ImmutableBytes) {
+  final class Staging(val selected: External,val gate: Gate) {
+    def apply[A](token: WriterToken)(work: => A): A =
+      writerBoundary(selected.placement.staging(token,gate)(work))
+  }
+
+  final class External(val binding: RootBinding,bytes: ReservedObjectBytes) {
     val placement=new PostgresFilePlacement(binding,bytes)
     val tag=hex(binding.encode)
 
-    def archive(db: Database,config: Config,layout: RevisionLayoutPolicy,raws: RawStream.Policy,logger: logstage.IzLogger): PostgresArchive =
-      new PostgresArchive(db,config,layout,raws,logger) { override private[chronicle] val filePlacement=Some(External.this) }
-    def uploads(db: Database,config: Config,policy: UploadPolicy): PostgresUploads = PostgresUploads.external(db,config,policy,this)
+    def unnamedReclaim(db: Database,gate: Gate): PostgresUnnamedFileReclaim =
+      new PostgresUnnamedFileReclaim(db,gate,binding,bytes.unnamedReclaimBytes.getOrElse(
+        throw DomainError("config","unnamed reclaim requires a filesystem serving root")))
+
+    def archive(db: Database,config: Config,layout: RevisionLayoutPolicy,raws: RawStream.Policy,logger: logstage.IzLogger,gate: Gate): PostgresArchive =
+      new PostgresArchive(db,config,layout,raws,logger) { override private[chronicle] val fileStaging=Some(new Staging(External.this,gate)) }
+    def uploads(db: Database,config: Config,policy: UploadPolicy,gate: Gate): PostgresUploads =
+      PostgresUploads.external(db,config,policy,new Staging(this,gate))
 
     def token(source: UUID,scope: OwnerScope,id: UUID): WriterToken =
       WriterToken(OwnerIdentity(source,scope,id),WriterGeneration(UUID.randomUUID()),Shard(source.hashCode() & 255))
-
-    def staging[A](token: WriterToken)(work: => A): A = writerBoundary(placement.staging(token)(work))
 
     def draft(c: Connection,source: UUID,id: UUID,epoch: UUID,base: Long,end: Long): Option[PostgresFileRows.Tail] = {
       val owner=ExtentOwner(OwnerIdentity(source,OwnerScope.Attempt,id),0)

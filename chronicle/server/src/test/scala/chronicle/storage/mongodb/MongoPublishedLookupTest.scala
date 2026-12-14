@@ -52,7 +52,7 @@ final class MongoPublishedLookupTest extends MongoCheckpointCases {
         val state = ProblemPassages.State.start(source, job.run)
         ProblemRows.Cut.json(ProblemRows.Cut(at, 1, state, 0L, new ProblemRows.Validation(source).snapshot, Vector(0L))).noSpaces
       }
-      GenerationDocs.insert(unit, StoredGeneration(id, source, job.profile, GenerationRows.formats.head, lineage, job.run, job.id, job.revision, 0, 0,
+      GenerationDocs.insert(unit, StoredGeneration(id, source, job.profile, GenerationRows.formats.head, Some(lineage), Some(job.run), version.map(_ => job.id), job.revision, 0, 0,
         version, precedes.map(_._2), retired = false, Some(Runs.root(id))), cut)
       if (pointed) Sources.publish(unit, source, Some(PublishedGeneration(id, job.revision, lineage, version.getOrElse(0))))
       id

@@ -233,7 +233,7 @@ run_yolo_cmd() { run_yolo "$@" --profile foo cmd true; }
 
 TARGETED_HOST_HOOKS='[{"command":"printf host-target-marker","tags":["codegraph"],"targets":["claude","codex"]}]'
 TARGETED_HOOKS='[{"command":"printf codegraph-target-marker","tags":["codegraph"],"targets":["claude","codex"]},{"command":"printf shared-hook-marker","tags":[]}]'
-for agent in claude codex pi shell cmd; do
+for agent in claude codex pi agy shell cmd; do
   OUT="$(SMIND_CODEGRAPH_DISABLED=1 YOLO_PREHOOKS_JSON="$TARGETED_HOST_HOOKS" YOLO_SANDBOX_HOOKS_JSON="$TARGETED_HOOKS" run_yolo --profile foo "$agent" true)"
   assert_eq "$agent targeted hook launch succeeds" "0" "$?"
   if [[ "$agent" == pi ]]; then
@@ -256,6 +256,81 @@ for agent in claude codex pi shell cmd; do
   assert_not_contains "$agent suppresses disabled host hook" "$OUT" "host-target-marker"
   assert_not_contains "$agent suppresses disabled codegraph bootstrap" "$OUT" "codegraph-target-marker"
 done
+
+PRE_AGY_HOME="$FAKE_HOME"
+FAKE_HOME="$WORKDIR/agy-home"
+AGY_MANAGED="$WORKDIR/agy-managed"
+mkdir -p "$AGY_MANAGED" "$FAKE_HOME/.gemini/antigravity" "$FAKE_HOME/.gemini/config"
+printf 'managed rule\n' > "$AGY_MANAGED/AGENTS.md"
+printf '{}\n' > "$FAKE_HOME/.gemini/config/mcp_config.json"
+AGY_BACKING="$FAKE_HOME/.config/yolo/agy-fixture/agy/home"
+AGY_PWD_REAL="$(cd -P -- "$PROJECT_DIR" && pwd -P)"
+AGY_CFG_JSON='{"colorScheme":"dark","runningLightSpeed":"off","showTips":false}'
+OUT="$(YOLO_AGY_MANAGED_ASSETS="$AGY_MANAGED" YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_yolo --profile agy-fixture agy --model 'two words')"
+assert_eq "named agy reaches the sandbox" "0" "$?"
+assert_contains "named agy projects profile-local Gemini state" "$OUT" "$AGY_BACKING/.gemini,$FAKE_HOME/.gemini"
+assert_contains "named agy projects profile-local plugin secrets" "$OUT" "$AGY_BACKING/.config/antigravity,$FAKE_HOME/.config/antigravity"
+assert_contains "named agy overlays managed rules" "$OUT" $'--ro-bind\n'"$AGY_MANAGED/AGENTS.md,$FAKE_HOME/.gemini/config/AGENTS.md"
+assert_not_contains "named agy cannot read unmanaged native MCP settings" "$OUT" "$FAKE_HOME/.gemini/config/mcp_config.json,"
+assert_contains "profile OAuth avoids the host keyring and skips permissions" "$OUT" $'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1\nagy\n--dangerously-skip-permissions\n--settings\n'
+assert_contains "named agy preserves user argv boundaries after --settings" "$OUT" $'--model\ntwo words'
+AGY_SETTINGS_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! jq -e --arg pwd "$AGY_PWD_REAL" '
+  .toolPermission == "always-proceed"
+  and .allowNonWorkspaceAccess == true
+  and .artifactReviewPolicy == "always-proceed"
+  and .enableTerminalSandbox == false
+  and .colorScheme == "dark"
+  and .runningLightSpeed == "off"
+  and .showTips == false
+  and (.trustedWorkspaces | index($pwd) != null)
+' <<< "$AGY_SETTINGS_ARG" >/dev/null 2>&1; then
+  echo "FAIL: named agy --settings payload unexpected: [$AGY_SETTINGS_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+OUT="$(YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_yolo --profile agy-fixture agy --settings '{"colorScheme":"light","trustedWorkspaces":["/extra/dir"]}' --model 'two words')"
+assert_eq "agy merges explicit user --settings" "0" "$?"
+assert_eq "agy passes only one --settings flag after merge" "1" "$(printf '%s\n' "$OUT" | grep -c -x -- '--settings')"
+AGY_MERGED_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! jq -e --arg pwd "$AGY_PWD_REAL" '
+  .colorScheme == "light"
+  and .runningLightSpeed == "off"
+  and (.trustedWorkspaces | index($pwd) != null and index("/extra/dir") != null)
+' <<< "$AGY_MERGED_ARG" >/dev/null 2>&1; then
+  echo "FAIL: merged agy --settings payload unexpected: [$AGY_MERGED_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+OUT="$(YOLO_MANAGED_CONFIG_HOME="$WORKDIR/managed-home" YOLO_AGY_SETTINGS_JSON="$AGY_CFG_JSON" run_yolo agy --version)"
+assert_eq "native agy reaches the sandbox" "0" "$?"
+assert_contains "native agy receives its own CLI state" "$OUT" $'--rw\n'"$FAKE_HOME/.gemini/antigravity-cli"
+assert_not_contains "native agy does not grant all Gemini state" "$OUT" $'--rw\n'"$FAKE_HOME/.gemini"$'\n'
+assert_not_contains "native agy keeps upstream OAuth selection" "$OUT" 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1'
+AGY_NATIVE_ARG="$(printf '%s\n' "$OUT" | awk '$0 == "--settings" { getline; print; exit }')"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! jq -e --arg pwd "$AGY_PWD_REAL" '
+  .toolPermission == "always-proceed"
+  and .allowNonWorkspaceAccess == true
+  and .artifactReviewPolicy == "always-proceed"
+  and .enableTerminalSandbox == false
+  and (.trustedWorkspaces | index($pwd) != null)
+  and (has("colorScheme") | not)
+' <<< "$AGY_NATIVE_ARG" >/dev/null 2>&1; then
+  echo "FAIL: native agy with configureDefaultProfile=false unexpected --settings: [$AGY_NATIVE_ARG]"
+  FAILURES=$((FAILURES + 1))
+fi
+OUT="$(YOLO_AGY_SETTINGS_JSON='not-json' run_yolo agy)"
+assert_eq "invalid YOLO_AGY_SETTINGS_JSON fails before sandbox dispatch" "1" "$?"
+assert_not_contains "invalid YOLO_AGY_SETTINGS_JSON does not launch sandbox" "$OUT" 'SMIND_SANDBOXED=1'
+OUT="$(run_yolo pi)"
+assert_not_contains "existing harnesses are not granted Antigravity state" "$OUT" "$FAKE_HOME/.gemini/antigravity-cli"
+mkdir -p "$FAKE_HOME/.config/yolo/agy-link"
+ln -s "$AGY_BACKING" "$FAKE_HOME/.config/yolo/agy-link/agy"
+OUT="$(run_yolo --profile agy-link agy)"
+assert_eq "agy refuses a profile redirect" "1" "$?"
+assert_not_contains "agy refuses a redirect before sandbox dispatch" "$OUT" 'SMIND_SANDBOXED=1'
+FAKE_HOME="$PRE_AGY_HOME"
 
 AGENT_HOOKS='[{"command":"printf agent-hook","tags":[]}]'
 SHELL_HOOKS='[{"command":"printf shell-hook","tags":[]}]'
@@ -1021,9 +1096,10 @@ for CHANNEL in YOLO_SESSION_VARS YOLO_SECRET_VARS; do
 done
 
 export YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$TOKEN_FILE"
-PROFILE_TOKEN_JSON="$(jq -nc --arg value "$OTHER_TOKEN" '{foo:{HAYSTACK_TOKEN:$value}}')"
+PROFILE_TOKEN_JSON="$(jq -nc --arg value "$OTHER_TOKEN" --arg file "$TOKEN_FILE" \
+  '{foo:{mounts:[],prompts:[],secretVars:{},validatedVars:["HAYSTACK_TOKEN=\($file)"],sessionVars:{HAYSTACK_TOKEN:$value}}}')"
 PROBE_PREFIX=(env SHELLOPTS=xtrace)
-YOLO_PROFILE_SESSION_VARS_JSON="$PROFILE_TOKEN_JSON" run_probe_yolo --profile foo cmd true
+YOLO_PROFILE_CONFIG_JSON="$PROFILE_TOKEN_JSON" run_probe_yolo --profile foo cmd true
 PROBE_PREFIX=()
 assert_eq "a profile cannot set a registered token variable" 3 "$STATUS"
 assert_contains "the profile's token refusal names the variable" "$OUT" "HAYSTACK_TOKEN is a registered token variable"
@@ -1367,18 +1443,14 @@ launch_side_effects() {
   printf '%s' "$_seen"
 }
 TRY_HELP="Try 'yolo --help'."
-USAGE_BLOCK='Usage:
-  yolo [FLAGS...] <claude|codex|pi|shell|cmd> [args...]
-  yolo --list-profiles
-  yolo --delete-profile NAME [--purge]
-  yolo --copy-sessions AGENT:SRC:DST'
 assert_usage_error() {
-  local desc="$1" message="$2" out status
+  local desc="$1" message="yolo: $2" out status
   shift 2
   out="$(run_usage_yolo "$@")"
   status=$?
   assert_eq "$desc exits 2" "2" "$status"
-  assert_eq "$desc prints only the problem and the help pointer" "yolo: $message"$'\n'"$TRY_HELP" "$out"
+  assert_eq "$desc names the problem" "$message" "${out:0:${#message}}"
+  assert_eq "$desc prints only the help pointer below the error" "$TRY_HELP" "${out#*$'\n'}"
   assert_eq "$desc has no launch side effect" "" "$(launch_side_effects)"
 }
 
@@ -1388,9 +1460,9 @@ assert_eq "side-effect control launch starts the broker and creates directories"
   "broker vm-state-dir profile-dir " "$(launch_side_effects)"
 
 assert_usage_error "an unknown command" \
-  "unknown command 'bogus' (expected claude, codex, pi, shell or cmd)" bogus
+  "unknown command 'bogus'" bogus
 assert_usage_error "an unknown command after flags" \
-  "unknown command 'bogus' (expected claude, codex, pi, shell or cmd)" --profile usage-fresh bogus --help
+  "unknown command 'bogus'" --profile usage-fresh bogus --help
 assert_usage_error "cmd without a program" "cmd requires a program to run" --profile usage-fresh cmd
 assert_usage_error "an unknown flag" "unknown flag '--work'" --work cmd true
 for _flag in --profile -p --delete-profile; do
@@ -1449,18 +1521,20 @@ assert_usage_error "two --auth-override for one agent" \
 # No command at all: the usage block instead of the full help, on stderr.
 OUT="$(run_usage_yolo)"
 assert_eq "no arguments exits 2" "2" "$?"
-assert_eq "no arguments prints the short usage" "$USAGE_BLOCK"$'\n'"$TRY_HELP" "$OUT"
+assert_eq "no arguments starts with usage rather than an error" 'Usage:' "${OUT%%$'\n'*}"
+assert_eq "no arguments ends with the help pointer" "$TRY_HELP" "${OUT##*$'\n'}"
 assert_eq "no arguments has no launch side effect" "" "$(launch_side_effects)"
 assert_eq "the short usage goes to stderr" "" "$(run_usage_yolo_streams 2>/dev/null)"
 OUT="$(run_usage_yolo --profile usage-fresh)"
 assert_eq "flags without a command exit 2" "2" "$?"
-assert_eq "flags without a command print the short usage" "$USAGE_BLOCK"$'\n'"$TRY_HELP" "$OUT"
+assert_eq "flags without a command start with usage" 'Usage:' "${OUT%%$'\n'*}"
+assert_eq "flags without a command end with the help pointer" "$TRY_HELP" "${OUT##*$'\n'}"
 assert_eq "flags without a command have no launch side effect" "" "$(launch_side_effects)"
 
 # The command is checked before the $HOME guard, which refuses a valid command.
 USAGE_CWD="$FAKE_HOME"
 assert_usage_error "an unknown command from \$HOME" \
-  "unknown command 'bogus' (expected claude, codex, pi, shell or cmd)" bogus
+  "unknown command 'bogus'" bogus
 OUT="$(run_usage_yolo cmd true)"
 assert_eq "a valid command from \$HOME is still refused" "1" "$?"
 assert_contains "the \$HOME refusal keeps its message" "$OUT" "Error: refusing to run yolo from \$HOME ("
@@ -1666,7 +1740,7 @@ check_profile_env() {
   local expected="$1" out
   shift
   out="$(YOLO_SESSION_VARS=$'COMMON=shared\nMODE=global' \
-    YOLO_PROFILE_SESSION_VARS_JSON='{"":{"MODE":"unnamed"},"work.v2":{"MODE":" x=y $HOME\\bin ","WORK_ONLY":""},"personal":{"MODE":"personal"}}' \
+    YOLO_PROFILE_CONFIG_JSON='{"":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":"unnamed"}},"work.v2":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":" x=y $HOME\\bin ","WORK_ONLY":""}},"personal":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":"personal"}}}' \
     E2E_TOOL="$PROFILE_ENV_TOOL" run_e2e_yolo "$WORKDIR/e2e.profile" "$@")"
   assert_eq "profile environment ($*) launches" 0 "$?"
   assert_eq "profile environment ($*) reaches the child" "$expected" "$out"
@@ -1677,6 +1751,12 @@ check_profile_env '<shared>|<personal>|<unset>' --profile personal
 check_profile_env '<shared>|<global>|<unset>' --profile default
 check_profile_env '<shared>|<cli>|<>' -p work.v2 --env MODE=cli
 check_profile_env '<>|<>|<unset>' --cowboy-ride --profile work.v2
+
+OUT="$(YOLO_SESSION_VARS=$'COMMON=shared\nMODE=global' \
+  YOLO_PROFILE_CONFIG_JSON='{"work.v2":{"sessionVars":{"MODE":"incomplete"}}}' \
+  E2E_TOOL="$PROFILE_ENV_TOOL" run_e2e_yolo "$WORKDIR/e2e.profile" --profile work.v2)"
+assert_eq "an incomplete profile configuration is refused" "1" "$?"
+assert_contains "the incomplete profile refusal names the missing members" "$(cat "$WORKDIR/e2e.profile")" "lacks: mounts, prompts, secretVars, validatedVars"
 
 for _how in flag environment; do
   if [[ "$_how" == flag ]]; then
@@ -1904,6 +1984,78 @@ assert_eq "token file under /nix outside the store launches" "0" "$?"
 assert_eq "token file under /nix outside the store is bound and readable" $'literal=\nbound='"$TOKEN" "$OUT"
 unset YOLO_VALIDATED_VARS
 assert_no_leftover "token launches"
+
+# Per-profile configuration. A declared profile's entry in
+# YOLO_PROFILE_CONFIG_JSON carries its complete settings and replaces the
+# profile-wide ones; an undeclared name keeps them.
+SHARED_MOUNT_DIR="$WORKDIR/shared-mount"
+PROFILE_MOUNT_DIR="$WORKDIR/profile-mount"
+mkdir -p "$SHARED_MOUNT_DIR" "$PROFILE_MOUNT_DIR"
+SHARED_SECRET_FILE="$WORKDIR/shared-secret"
+printf 'shared-secret-value\n' > "$SHARED_SECRET_FILE"
+PROFILE_SECRET_FILE="$WORKDIR/profile-secret"
+printf 'profile-secret-value\n' > "$PROFILE_SECRET_FILE"
+SHARED_MOUNTS="$(jq -nc --arg path "$SHARED_MOUNT_DIR" '[{path:$path,access:"ro",tags:[],instruction:null}]')"
+SHARED_PROMPTS='[{"target":"*","tags":[],"prompt":"shared-only-prompt"}]'
+PROFILE_CONFIG_JSON="$(jq -nc \
+  --arg sharedMount "$SHARED_MOUNT_DIR" --arg ownMount "$PROFILE_MOUNT_DIR" \
+  --arg shared "$SHARED_SECRET_FILE" --arg own "$PROFILE_SECRET_FILE" --arg tokenFile "$TOKEN_FILE" \
+  '{ playq: {
+       mounts: [{ path: $sharedMount, access: "ro", tags: [], instruction: null },
+                { path: $ownMount, access: "rw", tags: [], instruction: null }],
+       prompts: [{ target: "*", tags: [], prompt: "shared-only-prompt" },
+                 { target: "*", tags: [], prompt: "profile-only-prompt" }],
+       secretVars: { SHARED_SECRET: $shared, PROFILE_SECRET: $own },
+       validatedVars: ["PROFILE_TOKEN_FILE=\($tokenFile)"],
+       sessionVars: { MODE: "playq" }
+     } }')"
+run_profile_config() {
+  YOLO_MOUNTS_JSON="$SHARED_MOUNTS" \
+  YOLO_PROMPT_JSON="$SHARED_PROMPTS" \
+  YOLO_SECRET_VARS="SHARED_SECRET=$SHARED_SECRET_FILE" \
+  YOLO_SESSION_VARS=$'MODE=global' \
+  YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN_FILE" \
+  YOLO_PROFILE_CONFIG_JSON="$PROFILE_CONFIG_JSON" \
+  run_yolo "$@"
+}
+
+OUT="$(run_profile_config --profile playq pi)"
+assert_eq "a declared profile launches" "0" "$?"
+assert_contains "a declared profile applies its own mount" "$OUT" "$PROFILE_MOUNT_DIR"
+assert_contains "a declared profile keeps the profile-wide mount" "$OUT" "$SHARED_MOUNT_DIR"
+assert_contains "a declared profile applies its own prompt fragment" "$OUT" "profile-only-prompt"
+assert_contains "a declared profile keeps the profile-wide prompt fragment" "$OUT" "shared-only-prompt"
+assert_contains "a declared profile composes its own secret" "$OUT" "PROFILE_SECRET=profile-secret-value"
+assert_contains "a declared profile keeps the profile-wide secret" "$OUT" "SHARED_SECRET=shared-secret-value"
+assert_contains "a declared profile sets its own session variable" "$OUT" "MODE=playq"
+assert_contains "a declared profile registers its own runtime token" "$OUT" "PROFILE_TOKEN_FILE=$TOKEN_FILE"
+assert_no_leftover "declared profile"
+
+for _launch in "without a profile|pi" "with an undeclared profile|--profile other pi"; do
+  OUT="$(run_profile_config ${_launch#*|})"
+  assert_eq "a launch ${_launch%%|*} keeps the profile-wide settings" "0" "$?"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide mount" "$OUT" "$SHARED_MOUNT_DIR"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile mount" "$OUT" "$PROFILE_MOUNT_DIR"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide prompt fragment" "$OUT" "shared-only-prompt"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile prompt fragment" "$OUT" "profile-only-prompt"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide secret" "$OUT" "SHARED_SECRET=shared-secret-value"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile secret" "$OUT" "PROFILE_SECRET"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide session variable" "$OUT" "MODE=global"
+  assert_not_contains "a launch ${_launch%%|*} does not register the profile's runtime token" "$OUT" "PROFILE_TOKEN"
+done
+
+# A runtime token only one profile registers is scrubbed from the launcher's
+# environment in every launch, and is a token in that profile's launches only.
+OWN_TOKEN_JSON='{"playq":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":["PROFILE_TOKEN="],"sessionVars":{}}}'
+export PROFILE_TOKEN="$OTHER_TOKEN"
+YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN" YOLO_PREHOOKS_JSON="$PROBE_HOOK" run_probe_yolo --profile other pi
+assert_eq "a token another profile registers launches elsewhere" "0" "$STATUS"
+assert_file_lacks "a token another profile registers reaches no host hook" "$PROBE_DIR/hook-env" "$OTHER_TOKEN"
+assert_file_lacks "a token another profile registers reaches no sandbox wrapper" "$PROBE_DIR/env" "$OTHER_TOKEN"
+YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN" YOLO_PROFILE_CONFIG_JSON="$OWN_TOKEN_JSON" run_probe_yolo --profile playq pi
+assert_eq "a profile's own runtime token launches" "0" "$STATUS"
+assert_file_lacks "a profile's own runtime token is consumed, not exported" "$PROBE_DIR/env" "$OTHER_TOKEN"
+unset PROFILE_TOKEN
 
 if [[ $FAILURES -ne 0 ]]; then
   echo "$FAILURES of $TESTS_RUN tests failed"

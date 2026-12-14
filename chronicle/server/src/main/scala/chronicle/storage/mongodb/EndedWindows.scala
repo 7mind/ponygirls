@@ -16,6 +16,15 @@ private[mongodb] object EndedWindows {
     val stored = Stored(collection.name, doc)
     Scope(ContentRows.uuid(collection, "job", stored.text("job")), ContentRows.uuid(collection, "run", stored.text("run")), stored.long("epoch"))
   }
+  /** Readback may exclude only the exact deferred run/epoch named by the ticket, not another window of the job. */
+  def key(job: UUID, run: UUID, epoch: Long): String = Scope(job, run, epoch).key
+  def names(document: org.bson.BsonDocument, job: UUID, run: UUID, epoch: Long): Boolean = {
+    val stored = Stored(collection.name, document)
+    val expected = Scope(job, run, epoch)
+    val decoded = Scope(StoredKeys.id(collection, "job", stored.text("job")), StoredKeys.id(collection, "run", stored.text("run")), stored.long("epoch"))
+    if (decoded != expected || stored.id != expected.key) StoredKeys.broken(collection, "_id")
+    true
+  }
   def present(view: ReadUnit): Boolean = collection.in(view).first(Query.all.sorted(StoredKeys.ascending)).nonEmpty
 
   def ending(view: ReadUnit, jobs: Seq[StoredJob], bound: Int): JobWrites = {

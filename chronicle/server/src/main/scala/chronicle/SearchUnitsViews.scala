@@ -52,6 +52,8 @@ private[chronicle] object SearchUnitsViews {
     override def collectionCheckpoint: Long = view.collectionCheckpoint
     override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = view.manifestRecords(after,limit)
     override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = view.manifestPieces(id,pin,first,count)
+    override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+      view.publishedVectors(id,pin,first,count,deadline)(proof)
     def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = view.accepted(claim,firstOrdinal,count)
     def requireCurrent(claim: WorkClaim): Unit = view.requireCurrent(claim)
     def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = view.search(query,vector)
@@ -80,6 +82,14 @@ private[chronicle] object SearchUnitsViews {
       mutation("sealStage")(unit.sealStage(token,expected,checked)(authority))
     def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin =
       mutation("installStage")(unit.installStage(token)(authority))
+    override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken =
+      mutation("beginRestore")(unit.beginRestore(spec)(authority,proof))
+    override def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress =
+      mutation("restorePart")(unit.restorePart(token,part)(authority,proof))
+    override def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
+      mutation("sealRestore")(unit.sealRestore(token,expected,checked)(authority,proof))
+    override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
+      mutation("restore")(unit.restore(token)(authority,proof))
     def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit =
       mutation("describeManifest")(unit.describeManifest(id,expected,description))
     def beginDescription(spec: DescriptionSpec): DescriptionToken =

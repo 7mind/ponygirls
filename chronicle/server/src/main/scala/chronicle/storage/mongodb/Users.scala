@@ -18,9 +18,9 @@ private[mongodb] final case class StoredUser(id: String, login: String, enabled:
   * never meets, because it reads who holds a login before it writes one. */
 private[mongodb] object Users {
   val collection: Collection = Collection("ch_users", Vector(Index("login", Doc("login" -> Doc.int(1)), unique = true)))
-  private def document(user: StoredUser): BsonDocument = Doc("_id" -> Doc.text(user.id), "login" -> Doc.text(user.login), "enabled" -> Doc.flag(user.enabled),
+  def document(user: StoredUser): BsonDocument = Doc("_id" -> Doc.text(user.id), "login" -> Doc.text(user.login), "enabled" -> Doc.flag(user.enabled),
     "admin" -> Doc.flag(user.admin), "credential" -> Doc.text(user.credential))
-  private def user(document: BsonDocument): StoredUser = {
+  def user(document: BsonDocument): StoredUser = {
     val stored = Stored(collection.name, document)
     StoredUser(stored.id, stored.text("login"), stored.flag("enabled"), stored.flag("admin"), stored.text("credential"))
   }
@@ -60,16 +60,16 @@ private[mongodb] object Users {
   * the epoch of that choice. A start gives every user without one the preferred profile at epoch 0. */
 private[mongodb] object Targets {
   val collection: Collection = Collection("ch_targets", Vector.empty)
-  private def target(document: BsonDocument): (String, OwnerTarget) = {
+  def decode(document: BsonDocument): (String, OwnerTarget) = {
     val stored = Stored(collection.name, document)
     stored.id -> OwnerTarget(stored.text("profile"), stored.long("epoch"))
   }
-  def get(unit: ReadUnit, owner: String): Option[OwnerTarget] = collection.in(unit).get(owner).map(target(_)._2)
+  def get(unit: ReadUnit, owner: String): Option[OwnerTarget] = collection.in(unit).get(owner).map(decode(_)._2)
   /** The same under the statement's own time bound (`within`; None: the store's bound of a statement). */
   def get(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Option[OwnerTarget] =
-    collection.in(unit).first(within.fold(Query.id(owner))(Query.id(owner).within)).map(target(_)._2)
-  def all(unit: ReadUnit): Map[String, OwnerTarget] = collection.in(unit).all(Query.all).map(target).toMap
-  private def document(owner: String, target: OwnerTarget): BsonDocument =
+    collection.in(unit).first(within.fold(Query.id(owner))(Query.id(owner).within)).map(decode(_)._2)
+  def all(unit: ReadUnit): Map[String, OwnerTarget] = collection.in(unit).all(Query.all).map(decode).toMap
+  def document(owner: String, target: OwnerTarget): BsonDocument =
     Doc("_id" -> Doc.text(owner), "profile" -> Doc.text(target.profile), "epoch" -> Doc.long(target.epoch))
   def put(unit: WriteUnit, owner: String, target: OwnerTarget): Unit = collection.in(unit).put(document(owner, target))
   def insert(unit: WriteUnit, owner: String, target: OwnerTarget): Unit = collection.in(unit).insert(document(owner, target))

@@ -1,6 +1,6 @@
 # Transactional PostgreSQL retrieval
 
-`ponygirls.retrieval.postgres.PostgresRetrieval(namespace,profile: Option[RetrievalProfile])`. The constructors that take a `SemanticScan` name how the semantic leg chooses its candidates: `Adaptive(exactScanChunks)` is the behaviour described under "Worker and queries" (Haystack and Manure name `Adaptive(PostgresCandidatePolicy.exactScanChunks)`); `Exact` always ranks by the exact scan over the chunks in the query's scope, so that no row outside it chooses the path or takes part in an index walk (Blabber, whose hidden rows are other accounts' direct messages). The constructors without it are `Adaptive` with `PostgresCandidatePolicy.exactScanChunks` unless they take `exactScanChunks`.
+`ponygirls.retrieval.postgres.PostgresRetrieval(namespace,profile: Option[RetrievalProfile])`. The constructors that take a `SemanticScan` name how the semantic leg chooses its candidates: `Adaptive(exactScanChunks)` is the behaviour described under "Worker and queries" (Haystack and Manure name `Exact` instead, as an interim setting: `haystack/server/README.md` and `manure/backend/README.md`, "The semantic leg is the exact scan"); `Exact` always ranks by the exact scan over the chunks in the query's scope, so that no row outside it chooses the path or takes part in an index walk (Blabber, whose hidden rows are other accounts' direct messages). The constructors without it are `Adaptive` with `PostgresCandidatePolicy.exactScanChunks` unless they take `exactScanChunks`.
 Each connection-level operation requires a caller-owned **non-autocommit** `Connection`; none commits or opens a transaction. Initialize with `initialize(c)`. Namespace is bound data, not an SQL identifier. Library migrations and tables are `pony_retrieval_*`; `pony_retrieval_migrations` holds one checksummed row per version (v1 tables, v2 job back-off, v3 indexing-policy attribution, raw parking and claim epoch, v4 the ledger of adopted manifests, v5 the models' readings, v6 the lexical rule and positional postings, v7 scope, v8 staged versions, v9 carried ranges, v10 held publication maintenance, v11 collection backlog, v12 Manifest ANN entries). `PostgresRetrieval.migrate(c)` applies the migrations without an index and without a profile ("The ledger of adopted manifests" below).
 The Manifest ANN migration adds an empty table for distinct stored vectors and a nullable reference from each Manifest piece; it does not build an HNSW index. After locking the Manifest pieces table against writes, it validates a temporary constraint independently of the caller's snapshot and refuses any store with an existing Manifest piece holding a vector, without converting data or recording the migration. Words-only Manifest and Direct data are left intact.
 
@@ -607,6 +607,11 @@ These T3 reads do not change `search`, and require no migration. By default each
 
 Exact Manifest vector rank materializes the admitted installations once (current scope, consent, and profile/space compatibility). It joins their exact namespace and install keys to the flat ranges, then reads bounded origin slots by namespace and part. It ranks the translated logical ordinal of the current install, not the origin slot. The vector cut carries its references forward without reopening heads through the general chunk view; word evaluation and explicit exclusions read shortlisted payload by exact physical key. Completed still compares the number of resolved logical rows against the sum of the compatible installations' declared counts, so a missing piece anywhere in the admitted universe is not an empty or short answer. Join choice is left to PostgreSQL: a selective scope can seek ranges and slots without scanning the origin table. Ordinary `search`, lexical-only rank, and maintenance use their existing paths.
 
+An internal `RankRequest.restriction` intersects the admitted sources, including any explicit `among`,
+for the whole rank. The ID batches bind one relation on the caller's connection; each count, scan and
+Hybrid word probe sees the same restriction before cutting candidates. Present-empty selects no sources.
+Unlike `among`, the internal IDs have no 1,000-ID bound and do not request an exact scan.
+
 **Opt-in Manifest completion.** `PostgresRetrieval.manifest(..., ManifestRankScan.Approximate)` selects the
 multi-statement path only for semantic/Hybrid `Completed` rank without explicit `among`. It requires the caller's
 existing REPEATABLE READ or SERIALIZABLE transaction (including any earlier writes); READ COMMITTED refuses
@@ -636,6 +641,109 @@ leaves earlier caller writes intact. Failure to restore abandons the caller tran
 `unavailable/incomplete` unless the caller's deadline has elapsed. Completion guarantees exactly
 `min(legSize, admitted logical pieces)` **before** exclusions, fusion, grouping and paging, not ANN recall.
 Neither exclusions nor words refill the vector leg.
+
+The four-argument Manifest factory still defaults to exact. To opt into selective exact and exact rescue,
+construct a separate handle, for example
+`PostgresRetrieval.manifest(namespace, profile, legSize, indexing, ManifestCompletionBudget(125000, 500000))`.
+This changes only the opted-in handle's Completed Manifest rank; ordinary search and the scan-enum factory
+retain their existing behaviour. The selective threshold cannot be below the existing counted-exact threshold,
+and the rescue threshold must be at least as large as the selective threshold. The budget counts declared
+compatible logical slots in the same restricted and admitted population used by both cuts, once up to
+`1 + max(legSize, exactRescueSlots)`.
+Through the inclusive selective threshold it ranks exactly without checking the index. Above it a ready
+index is required. A complete first or wider cut is rescored normally, even above the rescue threshold.
+After a short wider cut or a wider DECLARE/FETCH cancelled after spending its armed statement timeout, the
+adapter discards both pick sets and runs the full exact rank only through the inclusive rescue threshold.
+It restores both scan scopes first and spends only the original read deadline's remaining time. An earlier
+operator cancellation propagates after rewind; cursor cleanup or failed recovery never starts rescue.
+PostgreSQL uses SQLSTATE `57014` for both timers and operator cancellation. If a cancel arrives after the
+armed interval has elapsed on the client clock but before the server timer fires, it is indistinguishable and
+is treated as a timeout. No diagnostic text is matched. A short exact result or missing required vector is a
+whole `unavailable/incomplete` refusal, not a smaller page. The caller still supplies the request deadline.
+
+To measure this intersection, run `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestRankRestrictionMeasurement`
+on a fresh local `chronicle` test database with the Chronicle ownership marker (`CHRONICLE_TEST_JDBC` and
+`PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT`).
+The runner pairs both handles on one synthetic corpus. The one-head sample includes a 20,001-slot install;
+`small` instead selects one singleton. `plans=true` records the actual bound cursor plans in the server log
+with `auto_explain`; `plans=false` reports elapsed times without that instrumentation.
+
+On the same kind of fresh owned database, `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestCompletionMeasurement`
+compares the default, old Approximate and budgeted handles over 256 half-rounded stored components. An optional
+piece count (20,000, 125,000 or 500,000) selects that row of the matrix. It logs unforced cursor estimates,
+executed plans and buffers (`server.log`), phase times, refusals and synthetic witness overlap. It removes
+each plant after its cell. The 20,000- and 125,000-slot cells completed on the budgeted counted-exact route;
+short and timed-out wider-pass rescue was exercised in the owned integration fixture. On the 500,000-slot
+unrestricted plant, at a one-minute host load of 89–109, the unchanged exact query and first ANN pass both
+exhausted the 30 s allowance and refused `unavailable/deadline-exceeded`. Neither widening nor rescue started.
+The thresholds select routes, not a latency guarantee or a plan speedup. Neither the timing nor the synthetic
+overlap establishes production ANN recall.
+
+Completeness is checked before exclusions and grouping, not by comparing final page lengths. In the 125,000-slot
+cell restricted to 5,000 IDs, the old ANN and budgeted exact routes both filled their 1,000-slot legs in one
+repeatable snapshot, but grouped into 907 and 901 sources respectively (worktree evidence:
+`.local/evidence-plans/measure-large.WCPYst/125000_5000/run.log`). A deep page follows the exact window on the exact
+route; its length is not tied to ANN's groups. That deep page was not separately measured.
+
+### Paired Manifest rank plan measurement (after the completion change)
+
+**At 500,000 unrestricted logical slots the exact handle still did not answer within 30 s on this host.**
+Both statements refused `unavailable/deadline-exceeded`; one-minute load was 83.6→75.7 for the frozen exact
+statement and 75.7→66.6 for its replacement. No serving bound, routing threshold, setting or refusal changed.
+
+Seconds below: **frozen→changed**, first pair / warm repeat. Measurements used PostgreSQL 18.7, pgvector 0.8.7,
+4 MiB `work_mem`, a 1,000-slot leg, and the 256-coordinate half-rounded completion plant. Each pair used the same
+repeatable snapshot and physical graph. The first pair ran after planting and analyzing, frozen first, with shared
+caches and no cache eviction; these are not independent disk-cold timings. Setup and timed plan executions are
+excluded. At 20,000 slots both approximate handles counted then ranked exactly. At 125,000 the enum handle counted,
+scanned and finished; the budgeted handle counted then ranked exactly. `D` = deadline, `—` = not run. Group counts
+are for the changed serving page (all successful legs had 1,000 pre-veto slots). ID count 0 denotes unrestricted.
+
+| Slots / IDs | Default exact | Enum Approximate | Budgeted | Groups: exact / enum / budget | Load range | Decomposed ref: seconds / graph entries |
+|---|---|---|---|---|---|---|
+| 20k / 0 | 2.14→1.47 / 1.81→1.32 | 2.79→1.76 / 2.32→1.97 | 2.36→1.87 / 2.25→1.77 | 1000 / 1000 / 1000 | 73–82 | 3.93 / 1000 |
+| 20k / 1 | 1.64→0.70 / 1.28→1.38 | 1.37→0.76 / 1.60→0.71 | 1.48→0.71 / 1.47→0.64 | 1 / 1 / 1 | 78–86 | 0.57 / 3048 |
+| 20k / 100 | 2.26→0.76 / 1.22→0.73 | 1.35→0.79 / 1.65→0.90 | 1.44→0.90 / 1.42→0.84 | 100 / 100 / 100 | 86–89 | 0.62 / 3048 |
+| 20k / 5000 | 1.70→1.05 / 1.81→1.42 | 1.49→1.38 / 1.55→1.22 | 1.64→1.28 / 1.48→1.26 | 919 / 919 / 919 | 88–94 | 1.85 / 3048 |
+| 20k / 24506 | 3.66→3.19 / 4.66→4.34 | 4.62→4.54 / 6.47→6.39 | 5.20→4.29 / 6.22→4.90 | 1000 / 1000 / 1000 | 97–127 | 6.75 / 3048 |
+| 125k / 0 | 15.13→11.43 / 15.78→14.04 | 12.90→2.30 / 12.13→2.18 | 13.84→14.03 / 14.77→12.96 | 988 / 987 / 988 | 72–87 | 5.13 / 1000 |
+| 125k / 1 | 13.02→8.59 / 12.87→7.75 | 0.55→0.57 / 0.45→0.69 | 14.81→12.54 / 9.96→6.99 | 1 / 1 / 1 | 84–103 | 0.72 / 3048 |
+| 125k / 100 | 13.20→12.12 / 10.46→7.21 | 0.71→0.46 / 0.45→0.42 | 13.05→11.56 / 11.01→7.28 | 100 / 100 / 100 | 61–79 | 0.78 / 3048 |
+| 125k / 5000 | 17.19→14.15 / 10.99→8.50 | 6.06→1.35 / 4.12→1.11 | 13.86→9.31 / 14.33→8.78 | 901 / 903 / 901 | 70–150 | 1.55 / 3048 |
+| 125k / 24506 | 9.25→7.80 / 9.25→6.84 | D→2.55 / D→5.69 | 8.59→6.89 / 12.42→9.26 | 988 / 987 / 988 | 52–71 | 6.41 / 3048 |
+| 500k / 0 | D→D / — | — | — | — | 67–84 | 5.22 / 1000 |
+
+At 125,000 unrestricted slots the exact statement formerly expanded 256 coordinate rows 125,000 times. It now
+computes the query sum of squares once and accumulates the inline dot product and squared norm in coordinate
+order using scalar binary64 additions. In the paired ANN plans, 3,830 reverse references used to scan 24,506
+admitted keys each, followed by two more scans per emitted-group reference. Now the count probes one membership
+hash; emission joins the positive-quota slots to the admitted keys once and orders them within each entry.
+
+Ordered picks and whole `Ranked` values (including distance and score bits) matched the frozen statements where
+those statements completed. At 125k / 24506 the comparison with the frozen ANN statement is **unmeasured: the
+frozen statement returned no page within either bound** (30 s serving, 180 s SQL-only diagnostic). On a fresh
+plant, its replacement's 1,000 picks matched a decomposed reference: an unrestricted distance-ordered graph walk,
+logical slot expansion and inline ordering, then the first 1,000 rows allowed by a separately read token set.
+This reference matched the frozen picks, including distance bits, on all nine smaller/completing cells first.
+At 500k / 0, separate SQL diagnostics returned the same ordered picks and bit-equal exact and ANN pages as the
+frozen statements. The ANN pick statements took 1.01 s changed vs 64.79 s frozen; the decomposed reference
+also matched. These are **not** completed 30 s serving requests.
+
+The cancelled 500k exact request produced no final plan and had no allowance left. Its separately bounded full
+exact profile on the same plant took 42.26 s: about 0.55 s admission and ranges, 1.47 s piece seeks, 19.5 s
+ordered arithmetic (0.039 ms × 500k), 1.09 s other universe production; then 19.09 s additional at the first
+materialized-universe scan (88,906 KiB on disk, not necessarily 19.09 s of disk I/O), 0.32 s top-N, checks and
+page assembly, and 0.24 s client overhead. Isolated censuses without/with the inline calculation took 8.50/43.46 s.
+**COMPUTED, not measured:** linear interpolation of the unrestricted full exact profiles (12.38 s at 125k,
+42.26 s at 500k) puts the 30 s crossing at about **346,000 slots**. This is neither a limit nor a guarantee.
+**PROPOSAL for a later unit, not implemented:** score byte-identical inline values once, never trusting an ANN
+entry for exact truth, and stream completeness counts and a bounded top-N over narrower logical references
+instead of spooling the whole universe. Both changes would need their own page and plan comparisons.
+
+The 500k exact deadline stopped the sweep: no warm or other 500k serving reads, short/timeout injections,
+restricted 500k cells or unrestricted 2M plant. Production's 7,335,236 published pieces and real-embedding ANN
+recall were not measured. Worktree evidence and per-cell commands: `.local/paired/README`, `requests.tsv`,
+`reference.tsv`, and the corresponding `.local/runs/` cursor plans and phase logs.
 
 ### Operating the Manifest vector index
 

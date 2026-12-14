@@ -48,6 +48,23 @@ class PostgresRankingTest extends munit.FunSuite {
     }
   }
 
+  test("a read-only rank stages and replays one wide ID restriction before its lexical cut") {
+    val f=new PgFixture(None)
+    f.store.unit(_.putAll(List(source("kept","alpha",Set("reader")),source("outside","alpha alpha",Set("reader")))))
+    val padding="x"*(RetrievalChecks.MaxSourceIdBytes-3)
+    val ids=RankRestriction.of((100 until 200).map(i => padding+i) :+ "kept")
+    val r=RankRequest(scope,RetrievalMode.Lexical,Some(LexicalRule.compileWeb("alpha")),Vector.empty,HybridReach.Every,
+      WordCandidates.AllMatches,SemanticWindow.Chunks,RankRequest.SemanticScan.BestEffort,SourceOrder.Utf8,1,RankPage.Page(0,1),
+      ReadDeadline.StoreDefault,Some(ids))
+    val answer=Ranked(List(RankedRef("kept","version-1",None,0,"first",true,1L,None,1d,1)),1,CountScope.ExactMatches,None,None)
+    f.tx { c =>
+      Jdbc.exec(c,"SET TRANSACTION READ ONLY")
+      val reads=f.index.reads(c)
+      assertEquals(reads.rank(r,None),answer)
+      assertEquals(reads.rank(r,None),answer)
+    }
+  }
+
   test("an indivisible scope beyond the PostgreSQL Bind envelope refuses before sending a statement") {
     val f=new PgFixture(None)
     val sixteenMiB=AttributeValue("x"*(16*1024*1024))

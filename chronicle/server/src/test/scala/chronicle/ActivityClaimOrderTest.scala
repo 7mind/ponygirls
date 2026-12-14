@@ -56,7 +56,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
   }
   /** Activity of a deployment with `lanes` worker lanes (the default four unless a case needs one), observing at the case's instant. */
   private def activity(f: Fixture,mode: ClaimOrderMode,lanes: Int=4): ActivityIndex = f.store.activity(ActivityClaimOrderView(mode,lanes),Clock.fixed(f.now,ZoneOffset.UTC))
-  protected val waiting=ClaimOrderMode.Waiting(1)
+  protected val waiting=ClaimOrderMode.Waiting(1,1)
   protected def query(scope: ActivityJobScope=ActivityJobScope.All): ActivityJobsQuery = ActivityJobsQuery(None,scope,"",ActivityJobSort.JobId,SortDirection.Asc,None,100)
   /** A job of the claim-order read: the job list's row and its claim-order entry (the dashboard merges them by job id). */
   private final case class Claimed(item: ActivityJob,claim: ActivityJobClaimOrder) {
@@ -251,7 +251,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     plantA(f); plantB(f)
     val read=List("a","b").flatMap(owner => jobs(f,waiting,owner).values).filter(_.ahead.nonEmpty)
     def group(j: Claimed): String = if(j.job.state==JobState.Queued && j.job.totalWindows.nonEmpty) "sized" else if(j.bulk.contains(true)) "bulk" else "fresh"
-    List("sized" -> ClaimLane.of(0,1),"bulk" -> ClaimLane.of(1,1),"fresh" -> ClaimLane.of(2,1)).foreach { (name,lane) =>
+    List("sized" -> ClaimLane.of(0,1,1),"bulk" -> ClaimLane.of(1,1,1),"fresh" -> ClaimLane.of(2,1,1)).foreach { (name,lane) =>
       val advertised=read.filter(j => group(j)==name).sortBy(_.ahead.get)
       assert(advertised.size>=2,name)
       assertEquals(advertised.map(_.ahead.get),advertised.indices.map(_.toLong).toList,s"$name ranks are 0..n-1")

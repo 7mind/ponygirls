@@ -25,7 +25,15 @@ trait ClickHouseCheckpointHooks { self: ClickHouseStore =>
     s"${row.state}|${row.attempts}|${row.fence}|${row.run}|${row.error}|${row.failureStage}|${row.consecutive}|${row.until}|${row.completed}|${row.total}" ::
       List(AttRow.kind, PartialRow.kind, CkptRow.kind, CkRefRow.kind).flatMap(kind => rowsOf(view, kind, job).map(found => s"${kind.name}|${found.key}|${found.body}|${found.columns.s2}").sorted)
   }
-  def acceptedParts(job: UUID, stage: IndexingStage): Int = storage.reading(view => checkpointsOf(view, job).count(_.stage == stage))
+  private def liveJob(view: ReadView, id: UUID): Boolean = {
+    import ChronicleKinds.{Job, Src}
+    view.get(Job.name, Job.key(id)).map(row => JobRows.value(Job, row.body)).exists { job =>
+      job.id == id && view.get(Src.name, Src.key(job.source)).map(SrcRow.value).exists(source => source.id == job.source && !source.tombstone && source.owner == job.owner)
+    }
+  }
+  def acceptedParts(job: UUID, stage: IndexingStage): Int = storage.reading { view =>
+    if (liveJob(view, job)) checkpointsOf(view, job).count(_.stage == stage) else 0
+  }
   def references(job: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = storage.reading { view =>
     val run = stored(view, job).run
     rowsOf(view, CkRefRow.kind, job).map(CkRefRow.value).filter(_.run == run).map(row => (row.stage, row.window, row.part) -> (row.sourceJob, row.sourceWindow, row.sourcePart)).toMap

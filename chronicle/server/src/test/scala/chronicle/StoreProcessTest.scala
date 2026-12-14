@@ -85,10 +85,9 @@ final class StoreProcessTest extends munit.FunSuite {
   }
 
   test("unknown, malformed and unbuilt store selectors fail in config without requiring any other settings") {
-    val invalid="storage must be one of: clickhouse, memory, mongodb, postgresql"
+    import StorageSelection.{clickhouse, invalid, mongo}
     val failures=List(Json.Null -> invalid,Json.fromInt(1) -> invalid,Json.fromString("unknown") -> invalid,
-      Json.fromString("clickhouse") -> "storage clickhouse is not built for serving: accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; a scalable Find index; serving wiring",
-      Json.fromString("mongodb") -> "storage mongodb is not built for serving: the archive index and embedding progress; second-space rules; serving wiring")
+      Json.fromString("clickhouse") -> clickhouse,Json.fromString("mongodb") -> mongo)
     failures.foreach { (value,message) => written(Json.obj("storage"->value))(path => assertEquals(command("serve",path),refusal("config","config",message))) }
   }
 

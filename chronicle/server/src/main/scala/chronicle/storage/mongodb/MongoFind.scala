@@ -46,27 +46,37 @@ private[mongodb] object Find {
   private val ExcerptFrame = 88L
 
   /** The first `most` messages after the position `after` whose text holds the literal of the fold `needle`, in the
-    * order of their positions, each with what its locator row costs a read. One statement over the pieces of the
-    * revision past `after`, in the order of their keys, which answers a key and a number a piece and nothing of a
-    * text; a message of several matching pieces counts once, and only where such a message filled the statement's
-    * limit the pieces past it are asked for by a further statement. */
+    * order of their positions, each with what its locator row costs a read. A statement over the pieces of the
+    * revision past `after` answers a key suffix and a cost per matching piece, not the shared epoch prefix or the
+    * text. Coalesce consecutive pieces as the cursor yields them. If duplicates fill the statement's limit, seek
+    * past the last message found, without evaluating the rest of that message's pieces. */
   def matches(unit: ReadUnit, extent: RevisionExtent, needle: String, after: Int, most: Int, within: Option[FiniteDuration]): Vector[(Int, Long)] = {
     val holds = Filters.expr(of("$gte", of("$indexOfBytes", Doc.text("$fold"), literal(needle)), Doc.int(0)))
+    // Every key inside the interval has the same ASCII source and epoch prefix. Retain both numeric components
+    // so the decoder still refuses a malformed piece key.
+    val key = Doc.text("$_id")
+    val prefixBytes = extent.epoch.key().length + Keys.Separator.length
+    val projected = Doc("_id" -> Doc.flag(false), "piece" -> of("$substrBytes", key, Doc.int(prefixBytes), Doc("$strLenBytes" -> key)), "idCost" -> Doc.int(1))
     val found = Vector.newBuilder[(Int, Long)]
-    var (from, count, ended) = (if (after >= extent.messages) extent.messages else after + 1, 0, false)
-    while (!ended && count < most && from < extent.messages) {
+    var (from, count) = (if (after >= extent.messages) extent.messages else after + 1, 0)
+    while (count < most && from < extent.messages) {
       val asked = most - count
-      val pieces = Pieces.collection.in(unit).all(ContentRows.bounded(Query(Filters.and(Pieces.between(extent.epoch, from, extent.messages), holds)).sorted(ContentRows.ascending)
-        .projected(ContentRows.only("idCost")).limited(asked), within)).map { document =>
+      var (rows, last) = (0, from - 1)
+      Pieces.collection.in(unit).foreach(ContentRows.bounded(Query(Filters.and(Pieces.between(extent.epoch, from, extent.messages), holds)).sorted(ContentRows.ascending)
+        .projected(projected).limited(asked), within)) { document =>
         val stored = Stored(Pieces.collection.name, document)
-        Pieces.named(stored.id)._1 -> stored.int("idCost")
+        val parts = ContentRows.parts(Pieces.collection, stored.text("piece"), 2)
+        val position = ContentRows.int(Pieces.collection, parts(0))
+        val _ = ContentRows.int(Pieces.collection, parts(1))
+        val idCost = stored.int("idCost")
+        if (position != last) {
+          found += position -> (LocatorFrame + idCost + digits(position))
+          count += 1
+          last = position
+        }
+        rows += 1
       }
-      // The pieces of a message follow one another in the order of the keys.
-      val messages = pieces.foldLeft(Vector.empty[(Int, Int)])((taken, piece) => if (taken.lastOption.exists(_._1 == piece._1)) taken else taken :+ piece)
-      messages.foreach((position, idCost) => found += position -> (LocatorFrame + idCost + digits(position)))
-      count += messages.size
-      ended = pieces.size < asked
-      from = messages.lastOption.fold(extent.messages)(_._1 + 1)
+      from = if (rows < asked) extent.messages else last + 1
     }
     found.result()
   }

@@ -843,7 +843,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   }
   /** `indexing.claimOrder` (read at start). */
   private val claimOrder = ClaimOrderMode.of(config)
-  /** One claim of `lane` in the waiting order (ClaimOrder); lane 0 runs it holding the large-job permit (`inLane`). A
+  /** One claim of `lane` in the waiting order (ClaimOrder); a large lane runs it holding its large-job permit (`inLane`). A
     * contended claim (its probes ran out) waits like an idle one. */
   private def laneIteration(lane: ClaimLane): IO[Worker.Iteration] = admission.annotationSession.use { _ =>
     claimed(archive.claimInLane(profiles.knownProfiles,ClaimScope.AllOwners,leaseSeconds,lane)).redeemWith(claimFailed,{
@@ -853,7 +853,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
           process(claim,lane.large,new AttemptLease(claimed)).map(Worker.Iteration.Processed(_))
     })
   }
-  /** Lane 0 of the waiting order owns the large-job permit while it runs; the other lanes never take it. */
+  /** A large lane of the waiting order owns a large-job permit while it runs; the other lanes never take one. */
   private def inLane[A](lane: ClaimLane)(work: IO[A]): IO[A] = (if(lane.kind==ClaimLane.Kind.Large) admission.largeJobOwned else Resource.unit[IO]).use(_ => work)
   /** One claim of `lane` in the waiting order (tests): true when a job was processed. */
   def onceInLane(lane: ClaimLane): IO[Boolean] = inLane(lane)(laneIteration(lane)).map(_.processed)
@@ -863,7 +863,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   }
   /** One iteration of `lane` (its claim of the waiting order, else today's) and how long the lane then waits before its next
     * claim: after an attempt nothing, or with `indexing.providerBackoff` its cool-down (Worker.LanePause); idle the idle
-    * delay; after a failed claim the failure back-off. Under the waiting order lane 0 holds the large-job permit throughout
+    * delay; after a failed claim the failure back-off. Under the waiting order a large lane holds its large-job permit throughout
     * (`inLane` around the whole loop), its pause included. While embedding is held (Embedder.onHold: the embedding service
     * reports another manifest than the bound one) the lane makes no claim and waits the idle delay, and it claims as
     * before once the hold has ended. The lane asks before each claim, and a claim that had begun when the hold began is
@@ -873,7 +873,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     case true => IO.pure(idleDelay)
     case false => (claimOrder match {
       case ClaimOrderMode.SourceId => iteration
-      case ClaimOrderMode.Waiting(bulkLanes) => laneIteration(ClaimLane.of(lane.index,bulkLanes))
+      case ClaimOrderMode.Waiting(largeLanes,bulkLanes) => laneIteration(ClaimLane.of(lane.index,largeLanes,bulkLanes))
     }).flatMap {
       case Worker.Iteration.Processed(attempt) => if(providerBackoff) paused(lane,attempt) else IO.pure(Duration.Zero)
       case Worker.Iteration.Idle => IO.pure(idleDelay)
@@ -894,7 +894,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     val loop=step(value).flatMap(delay => if(delay==Duration.Zero) IO.unit else IO.sleep(delay)).foreverM
     claimOrder match {
       case ClaimOrderMode.SourceId => loop
-      case ClaimOrderMode.Waiting(bulkLanes) => inLane(ClaimLane.of(index,bulkLanes))(loop)
+      case ClaimOrderMode.Waiting(largeLanes,bulkLanes) => inLane(ClaimLane.of(index,largeLanes,bulkLanes))(loop)
     }
   }
   def run: IO[Nothing] = {

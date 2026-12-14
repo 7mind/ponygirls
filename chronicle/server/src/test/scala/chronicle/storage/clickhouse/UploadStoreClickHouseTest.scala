@@ -1,0 +1,3 @@
+package chronicle.storage.clickhouse
+
+final class UploadStoreClickHouseTest extends chronicle.UploadStoreContract(ClickHouseAdapter)

@@ -38,6 +38,7 @@ private[transfer] object PostgresTransferFenceFixture {
     val database = s"fence_db_$suffix"
     val schema = s"fence_$suffix"
     val outside = s"Behind $suffix"
+    val quiet = s"quiet $suffix"
     val jdbcUrl = initial.jdbcUrl.take(initial.jdbcUrl.lastIndexOf('/')+1) + database
     def asAdmin[A](url: String)(run: Connection => A): A = Using.resource(DriverManager.getConnection(url,initial.databaseUser,PgFixtures.databasePassword))(run)
     def admin[A](run: Connection => A): A = asAdmin(initial.jdbcUrl)(run)
@@ -50,6 +51,20 @@ private[transfer] object PostgresTransferFenceFixture {
           Sql.exec(c,"CREATE EXTENSION pg_trgm")
           Sql.exec(c,s"CREATE SCHEMA ${quote(schema)} AUTHORIZATION $role")
           Sql.exec(c,s"CREATE SCHEMA ${quote(outside)} AUTHORIZATION $role")
+          // No table of this database is visited by automatic ANALYZE or VACUUM: a visit holds SHARE UPDATE EXCLUSIVE on the
+          // table, and a freeze that meets it for longer than its 250 ms is refused as busy. Every ordinary table the case or
+          // the product creates, at any time, gets the option when its CREATE TABLE ends. The function lives in a schema of
+          // the administrator, outside the archive's schema and the role's search path; the event trigger is no relation.
+          Sql.exec(c,s"CREATE SCHEMA ${quote(quiet)}")
+          Sql.exec(c,"CREATE FUNCTION " + quote(quiet) + """.no_autovacuum() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+            DECLARE created oid;
+            BEGIN
+              FOR created IN SELECT d.objid FROM pg_event_trigger_ddl_commands() d JOIN pg_class r ON r.oid = d.objid
+                WHERE d.classid = 'pg_class'::regclass AND NOT d.in_extension AND r.relkind = 'r' AND r.relpersistence <> 't'
+              LOOP EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)', created::regclass);
+              END LOOP;
+            END $$""")
+          Sql.exec(c,"CREATE EVENT TRIGGER no_autovacuum ON ddl_command_end WHEN TAG IN ('CREATE TABLE','CREATE TABLE AS','SELECT INTO') EXECUTE FUNCTION " + quote(quiet) + ".no_autovacuum()")
           Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET search_path TO ${quote(schema)},${quote(outside)},public")
           Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET statement_timeout TO '1000ms'")
           Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET lock_timeout TO '250ms'")
@@ -69,6 +84,323 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
   private def refusal(code: Refusal)(io: IO[?]): Unit = assertEquals(intercept[TransferFailure](run(io)).code,code)
   private def guarded(f: PostgresTransferFenceFixture.Fixture, sql: String): Unit = Using.resource(f.connection()) { c =>
     assertEquals(intercept[SQLException](Sql.exec(c,sql)).getSQLState,PostgresTransferFence.GuardState,sql)
+  }
+
+
+  /** Thread-confined observer connection. Arm one read, then cut before the next statement
+    * on a backend independently observed holding its granted transaction's advisory ShareLock.
+    * No dependency on statement text, packing or connection checkout order.
+    */
+  private final class CutAfterGrant(observer: Connection) extends JdbcConnectionFactory {
+    private val armed = new java.util.concurrent.atomic.AtomicReference[() => Unit]()
+    def during[A](change: => Unit)(read: => A): A = {
+      assert(armed.compareAndSet(null,() => change))
+      try read finally assert(armed.getAndSet(null) == null,"reader never reached the post-grant cut")
+    }
+    def open(url: String, props: Properties): Connection = {
+      val c = DriverManager.getConnection(url,props)
+      val pid = c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID
+      Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,m,args) => {
+        val cut = armed.get()
+        if (cut != null && m.getName == "prepareStatement" && Sql.one(observer,"""SELECT EXISTS(
+          SELECT 1 FROM pg_catalog.pg_locks WHERE pid=? AND locktype='advisory' AND mode='ShareLock' AND granted)""",pid)(_.getBoolean(1)).contains(true) && armed.compareAndSet(cut,null)) cut()
+        try m.invoke(c,Option(args).getOrElse(Array.empty[Object])*) catch { case e: InvocationTargetException => throw e.getCause }
+      }).asInstanceOf[Connection]
+    }
+  }
+  private def intercepted[A](f: PostgresTransferFenceFixture.Fixture)(use: (Database,CutAfterGrant) => A): A =
+    Using.resource(f.connection()) { observer =>
+      val cut = new CutAfterGrant(observer)
+      Using.resource(Database.withFactory(f.config,f.db.profiles,cut))(db => use(db,cut))
+    }
+
+  test("system relation kinds are observed after a blocked marker read") {
+    owned { f =>
+      import scala.jdk.CollectionConverters.*
+      f.db.initialize(); val frozen = run(current(f.db).freeze(request()))
+      val pids = java.util.concurrent.ConcurrentHashMap.newKeySet[Integer]()
+      val pool = new JdbcConnectionFactory {
+        def open(url: String, props: Properties): Connection = {
+          val c = DriverManager.getConnection(url,props)
+          pids.add(c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID)
+          c
+        }
+      }
+      Using.resource(Database.withFactory(f.config,f.db.profiles,pool)) { db =>
+        val reader = current(db)
+        def empty(s: PostgresTransferFence.ReadSession) = Sql.rows(s.connection,s"SELECT id FROM ONLY ${s.table("ch_groups")}")(_.getString(1))
+        assertEquals(run(reader.readFrozen(frozen)(empty)),Nil)
+        Using.resource(f.connection()) { writer =>
+          writer.setAutoCommit(false)
+          Sql.exec(writer,"LOCK TABLE ONLY ch_schema_migrations IN ACCESS EXCLUSIVE MODE")
+          Sql.exec(writer,"CREATE TABLE new_receipts (LIKE ch_transfer_cancellations INCLUDING ALL) PARTITION BY HASH(freeze_id)")
+          Sql.exec(writer,"DROP TABLE ch_transfer_cancellations")
+          Sql.exec(writer,"ALTER TABLE new_receipts RENAME TO ch_transfer_cancellations")
+          val entered = new java.util.concurrent.atomic.AtomicBoolean(false)
+          val pending = beside(run(reader.readFrozen(frozen) { s => entered.set(true); empty(s) }.attempt))
+          def waiting: Boolean = {
+            val readers = pids.asScala.iterator.map(_.intValue).toVector
+            Sql.one(writer,s"""SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks w JOIN pg_catalog.pg_locks h USING(locktype,database,relation)
+              WHERE w.locktype='relation' AND w.relation='ch_schema_migrations'::regclass AND h.pid=pg_catalog.pg_backend_pid()
+              AND h.mode='AccessExclusiveLock' AND h.granted AND w.mode='AccessShareLock' AND NOT w.granted
+              AND w.pid IN (${readers.map(_ => "?").mkString(",")}))""",readers*)(_.getBoolean(1)).get
+          }
+          val until = System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
+          var blocked = waiting
+          while (!blocked && !pending.isDone && System.nanoTime() < until) blocked = waiting
+          assert(blocked,"reader did not wait for this transaction's ledger lock")
+          writer.commit()
+          val reply = pending.get(10,TimeUnit.SECONDS)
+          assertEquals((reply.left.toOption.collect { case e: TransferFailure => e.code },entered.get),
+            (Some(Refusal.SourceLayout),false))
+        }
+      }
+    }
+  }
+
+  test("bounded reads observe the complete ledger and preserve control precedence after the grant") {
+    owned { f =>
+      f.db.initialize()
+      val (_,layout,required) = PostgresLifecycle.searchFillSchema
+      val marker = PostgresTransferFence.Marker
+      val requiredMiddle = required.filter(v => v != marker && v < layout).min
+      val optional = (required.min until layout).find(v => !required(v)).get
+      f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES (?) ON CONFLICT DO NOTHING",optional))
+      val frozen = run(current(f.db).freeze(request()))
+      def ledger(sql: String,n: Int): Unit = f.db.transaction { c =>
+        Sql.exec(c,"ALTER TABLE ch_schema_migrations DISABLE TRIGGER ch_transfer_frozen")
+        Sql.exec(c,sql,n)
+        Sql.exec(c,"ALTER TABLE ch_schema_migrations ENABLE ALWAYS TRIGGER ch_transfer_frozen")
+      }
+      val drop = "DELETE FROM ch_schema_migrations WHERE version=?"; val add = "INSERT INTO ch_schema_migrations VALUES (?)"
+      intercepted(f) { (db,cut) =>
+        val fence = current(db)
+        val seen = new java.util.concurrent.atomic.AtomicInteger
+        def read = fence.readFrozen(frozen) { s => seen.incrementAndGet(); Sql.rows(s.connection,s"SELECT id FROM ONLY ${s.table("ch_groups")}")(_.getString(1)) }
+        assertEquals(run(read),Nil)
+        Vector((drop,requiredMiddle,add),(drop,marker,add),(add,layout+1,drop)).foreach { (change,n,undo) =>
+          val before = seen.get()
+          cut.during(ledger(change,n))(refusal(Refusal.SourceLayout)(read))
+          assertEquals(seen.get,before)
+          ledger(undo,n); assertEquals(run(read),Nil)
+        }
+        // Fault injection, not a lifecycle transition. Even with this valid but moved standing,
+        // lack of the installed marker still takes precedence; optional history is no replacement.
+        cut.during(f.db.transaction(c => Sql.exec(c,"UPDATE ch_transfer_control SET phase='Active',witness=NULL")))(refusal(Refusal.SourceChanged)(read))
+        cut.during(ledger(drop,marker))(refusal(Refusal.SourceLayout)(read))
+      }
+    }
+  }
+
+  test("bounded reads distinguish native control shape and multiplicity from moved bindings") {
+    owned { f =>
+      f.db.initialize(); val frozen = run(current(f.db).freeze(request()))
+      def write(sql: String,args: Sql.Param*): Unit = f.db.transaction(c => Sql.exec(c,sql,args*))
+      val witness = f.db.transaction(c => Sql.one(c,"SELECT witness::text FROM ch_transfer_control")(_.getString(1)).get)
+      intercepted(f) { (db,cut) =>
+        def page(b: PostgresTransferFence.Bindings) = new PostgresFrozenTransferRegistry(current(db,b),frozen).page(Kind.Group,None,Bounds.Production)
+        assertEquals(run(page(stored)).page,Page(Vector.empty,None))
+        val foreign = Placement.Files(RootBinding(FileLayout.Version,frozen.header.archive,uuid(),11,13))
+        Vector(stored.copy(deployment=digest("other deployment")),stored.copy(accountKeyIdentity=digest("other key")),
+          stored.copy(adoption=digest("other adoption")),stored.copy(policy=digest("other policy")),stored.copy(placement=foreign))
+          .foreach(b => refusal(Refusal.SourceChanged)(page(b)))
+        def layout(change: => Unit)(restore: => Unit): Unit = {
+          cut.during(change)(refusal(Refusal.SourceLayout)(page(stored))); restore
+          assertEquals(run(page(stored)).page,Page(Vector.empty,None))
+        }
+        layout(write("UPDATE ch_transfer_control SET archive=?",uuid()))(write("UPDATE ch_transfer_control SET archive=?",frozen.header.archive))
+        layout(write("UPDATE ch_transfer_control SET witness=witness || '{\"unknown\":0}'::jsonb"))(write("UPDATE ch_transfer_control SET witness=?::jsonb",witness))
+        layout(write("UPDATE ch_transfer_control SET witness='{}'"))(write("UPDATE ch_transfer_control SET witness=?::jsonb",witness))
+        layout(write("ALTER TABLE ch_transfer_control ALTER COLUMN archive TYPE text USING archive::text"))(
+          write("ALTER TABLE ch_transfer_control ALTER COLUMN archive TYPE uuid USING archive::uuid"))
+        layout(write("DELETE FROM ch_transfer_control"))(write("INSERT INTO ch_transfer_control VALUES(true,?,'Frozen',?::jsonb)",frozen.header.archive,witness))
+        cut.during(f.db.transaction { c =>
+          Sql.exec(c,"ALTER TABLE ch_transfer_control DROP CONSTRAINT ch_transfer_control_pkey")
+          Sql.exec(c,"INSERT INTO ch_transfer_control SELECT * FROM ONLY ch_transfer_control")
+        })(refusal(Refusal.SourceLayout)(page(stored)))
+      }
+    }
+  }
+
+  test("unguarded, foreign and substituted catalog members do not disappear behind a packed subset") {
+    owned { f =>
+      f.db.initialize()
+      val member = quote("bounded \"member"); val shadow = s"${quote(f.outside)}.$member"
+      def write(sql: String): Unit = f.db.transaction(c => Sql.exec(c,sql))
+      write(s"CREATE TABLE $member (value int)"); write(s"INSERT INTO $member VALUES (19)")
+      write(s"CREATE TABLE $shadow (value int)"); write(s"INSERT INTO $shadow VALUES (73)")
+      write(s"CREATE TABLE ${quote(f.outside)}.behind_only (value int)")
+      write(s"CREATE FUNCTION ${quote(f.outside)}.ch_transfer_reject_write() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN RETURN NULL; END $$$$")
+      val frozen = run(current(f.db).freeze(request()))
+      intercepted(f) { (db,cut) =>
+        val fence = current(db)
+        assertEquals(run(fence.readFrozen(frozen)(s => Sql.rows(s.connection,s"SELECT value FROM $member")(_.getInt(1)))),List(19))
+        refusal(Refusal.SourceLayout)(fence.readFrozen(frozen)(_.table("behind_only")))
+        refusal(Refusal.SourceLayout)(fence.readFrozen(frozen)(s => Sql.rows(s.connection,"SELECT value FROM behind_only")(_.getInt(1))))
+        val read = new PostgresFrozenTransferRegistry(fence,frozen).page(Kind.Group,None,Bounds.Production)
+        assertEquals(run(read).page,Page(Vector.empty,None))
+        val verbs = "BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE"; val guard = "ch_transfer_frozen"
+        def install(c: Connection,fn: String): Unit = {
+          Sql.exec(c,s"CREATE TRIGGER $guard $verbs ON $member FOR EACH STATEMENT EXECUTE FUNCTION $fn()")
+          Sql.exec(c,s"ALTER TABLE $member ENABLE ALWAYS TRIGGER $guard")
+        }
+        val own = s"${quote(f.schema)}.ch_transfer_reject_write"
+        def fault(change: => Unit)(restore: => Unit): Unit = {
+          cut.during(change)(refusal(Refusal.SourceLayout)(read)); restore
+          assertEquals(run(read).page,Page(Vector.empty,None))
+        }
+        fault(write("CREATE TABLE additional_heap (value int)"))(write("DROP TABLE additional_heap"))
+        fault(write(s"DROP TRIGGER $guard ON $member"))(f.db.transaction(install(_,own)))
+        fault(write(s"ALTER TABLE $member DISABLE TRIGGER $guard"))(write(s"ALTER TABLE $member ENABLE ALWAYS TRIGGER $guard"))
+        fault(f.db.transaction { c => Sql.exec(c,s"DROP TRIGGER $guard ON $member"); install(c,s"${quote(f.outside)}.ch_transfer_reject_write") })(
+          f.db.transaction { c => Sql.exec(c,s"DROP TRIGGER $guard ON $member"); install(c,own) })
+        cut.during(f.db.transaction { c =>
+          Sql.exec(c,s"DROP TABLE $member"); Sql.exec(c,s"CREATE TABLE $member (value int)"); install(c,own)
+        })(refusal(Refusal.SourceLayout)(read))
+        assertEquals(f.db.transaction(c => Sql.rows(c,s"SELECT value FROM $shadow")(_.getInt(1))),List(73))
+      }
+    }
+  }
+
+  Vector(Kind.User,Kind.ValueBlock).foreach { first =>
+    test(s"a rewrite after the granted observation lock refuses a resumed $first read and invalidates publication") {
+      owned { f =>
+        import chronicle.storage.files.DiskByteFixture
+        f.db.initialize(); val frozen = run(current(f.db).freeze(request()))
+        val users = f.db.transaction(c => Sql.rows(c,"SELECT id,login,enabled,credential FROM ch_users ORDER BY id COLLATE \"C\"")(r =>
+          Record.User(r.getString(1),r.getString(2),r.getBoolean(3),r.getString(4))).toVector)
+        assert(users.size > 2)
+        intercepted(f) { (db,cut) => DiskByteFixture.fresh { path =>
+          val open = PostgresTransferPreparation.open(current(db),frozen,path,db.profiles,f.config.indexingPolicy.defaultEnabled,None)
+          val narrow = Bounds(1,Bounds.Production.bytes)
+          run(open.use { p => p.prepareForSeal(Bounds.Production,Bounds.Production) *> IO {
+            val a = run(p.page(Kind.User,None,narrow)); assertEquals(a.records,users.take(1))
+            val b = run(p.page(Kind.User,a.next,narrow)); assertEquals(b.records,users.slice(1,2))
+            val after = Some(decodeCursor(encodeCursor(b.next.get)))
+            assertEquals(run(p.page(Kind.User,after,narrow)).records,users.slice(2,3))
+            assertEquals(run(p.page(Kind.ValueBlock,None,narrow)),Page(Vector.empty,None))
+            Using.resource(f.connection()) { c =>
+              def file() = Sql.one(c,"""SELECT oid::bigint,pg_catalog.pg_relation_filenode(oid)::bigint FROM pg_catalog.pg_class
+                WHERE oid='pony_retrieval_enabled_accounts'::regclass""")(r => r.getLong(1) -> r.getLong(2)).get
+              val prior = file()
+              cut.during {
+                Sql.exec(c,"VACUUM FULL pony_retrieval_enabled_accounts"); val now = file()
+                assertEquals(now._1,prior._1); assertNotEquals(now._2,prior._2)
+              }(refusal(Refusal.SourceChanged)(p.page(first,if (first == Kind.User) after else None,narrow)))
+            }
+            refusal(Refusal.NotReady)(p.page(Kind.ValueBlock,None,narrow))
+          }})
+          refusal(Refusal.NotReady)(open.use(_.page(Kind.User,None,narrow)))
+        }}
+      }
+    }
+  }
+
+  test("live coverage damage and a foreign directory refuse the assembled empty block seek") {
+    owned { f =>
+      import chronicle.storage.files.DiskByteFixture
+      f.db.initialize(); val fence = current(f.db); val frozen = run(fence.freeze(request()))
+      DiskByteFixture.fresh { path =>
+        def open(w: Frozen) = PostgresTransferPreparation.open(fence,w,path,f.db.profiles,f.config.indexingPolicy.defaultEnabled,None)
+        val wide = Bounds.Production
+        val coverage = path.resolve("coverage")
+        val saved = run(open(frozen).use { p => p.prepareForSeal(wide,wide) *> IO {
+          assertEquals(run(p.page(Kind.ValueBlock,None,wide)),Page(Vector.empty,None))
+          val original = java.nio.file.Files.readAllBytes(coverage)
+          Using.resource(java.nio.channels.FileChannel.open(coverage,java.nio.file.StandardOpenOption.WRITE))(_.truncate(0))
+          refusal(Refusal.JournalDivergence)(p.page(Kind.ValueBlock,None,wide)); original
+        }})
+        java.nio.file.Files.write(coverage,saved)
+        val cancelling = run(fence.beginCancel(frozen.request.id)); run(fence.thaw(cancelling,negative(cancelling),None))
+        val other = run(fence.freeze(request()))
+        refusal(Refusal.SourceChanged)(open(other).use(_.page(Kind.ValueBlock,None,wide)))
+        assert(java.nio.file.Files.readAllBytes(coverage).sameElements(saved))
+      }
+    }
+  }
+
+  test("a real but differently bound Files handle cannot answer an empty assembly read") {
+    import chronicle.storage.files.DiskByteFixture
+    owned { f =>
+      f.db.initialize(); val archive = run(current(f.db).standing).asInstanceOf[SourceStanding.Active].archive
+      DiskByteFixture.unbound { disk => DiskByteFixture.unbound { other =>
+        val binding = disk.reserve().copy(archive=archive); disk.adopt(binding)
+        val foreign = other.reserve().copy(archive=archive); other.adopt(foreign)
+        val placement = Placement.Files(binding); val fence = current(f.db,stored.copy(placement=placement))
+        val frozen = run(fence.freeze(request(placement)))
+        DiskByteFixture.fresh { volume => Using.resource(disk.openExclusive(binding)) { bytes =>
+          val held = PostgresTransferPreparation.RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(binding,bytes),
+            IO.blocking { bytes.candidates(chronicle.storage.files.Shard(0),None,1); () })
+          val ready = PostgresTransferPreparation.open(fence,frozen,volume,f.db.profiles,f.config.indexingPolicy.defaultEnabled,Some(held))
+          assertEquals(run(ready.use(p => p.prepareForSeal(Bounds.Production,Bounds.Production) *>
+            p.page(Kind.ValueBlock,None,Bounds.Production))),Page(Vector.empty,None))
+        }}
+        DiskByteFixture.fresh { volume => Using.resource(other.openExclusive(foreign)) { bytes =>
+          val held = PostgresTransferPreparation.RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(foreign,bytes),
+            IO.blocking { bytes.candidates(chronicle.storage.files.Shard(0),None,1); () })
+          refusal(Refusal.RootAuthority)(PostgresTransferPreparation.open(fence,frozen,volume,f.db.profiles,
+            f.config.indexingPolicy.defaultEnabled,Some(held)).use(_.page(Kind.ValueBlock,None,Bounds.Production)))
+          assert(java.nio.file.Files.readAllBytes(other.path.resolve(FileLayout.Marker)).sameElements(foreign.encode))
+        }}
+      }}
+    }
+  }
+
+  test("an empty callback holds the shared exclusion until consumed, and a waiting EOF refuses after committed cancellation") {
+    owned { f =>
+      f.db.initialize(); val fence = current(f.db); val frozen = run(fence.freeze(request()))
+      f.reopened { cancel =>
+        assertEquals(run(fence.readFrozen(frozen) { s =>
+          refusal(Refusal.SourceBusy)(cancel.beginCancel(frozen.request.id))
+          Sql.rows(s.connection,s"SELECT id FROM ONLY ${s.table("ch_groups")}")(_.getString(1))
+        }),Nil)
+      }
+      Using.resource(f.connection()) { observer =>
+        Sql.exec(observer,"ALTER ROLE CURRENT_USER SET default_transaction_isolation TO 'repeatable read'")
+        // Observe the exact waiter/holder pair before letting the real decision commit.
+        import scala.jdk.CollectionConverters.*
+        val readerPids = java.util.concurrent.ConcurrentHashMap.newKeySet[Integer]()
+        val pool = new JdbcConnectionFactory {
+          def open(url: String, props: Properties): Connection = {
+            val c = DriverManager.getConnection(url,props)
+            readerPids.add(c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID)
+            c
+          }
+        }
+        Using.resource(Database.withFactory(f.config,f.db.profiles,pool)) { db =>
+          val reader = current(db)
+          val empty = new PostgresFrozenTransferRegistry(reader,frozen).page(Kind.Group,None,Bounds.Production)
+          assertEquals(run(empty).page,Page(Vector.empty,None))
+          var waiting: Option[FutureTask[Either[Throwable,PostgresFrozenTransferRead.ReadPage]]] = None
+          val stop = new JdbcConnectionFactory {
+            def open(url: String, props: Properties): Connection = {
+              val c = DriverManager.getConnection(url,props); val holder = c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID
+              Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,m,args) => {
+                if (m.getName == "commit") {
+                  val pending = beside(run(empty.attempt)); waiting = Some(pending)
+                  def blocked: Boolean = {
+                    val pids = readerPids.asScala.iterator.map(_.intValue).toVector
+                    pids.nonEmpty && Sql.one(observer,s"""SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks w JOIN pg_catalog.pg_locks h
+                      USING(locktype,database,classid,objid,objsubid) WHERE h.pid=? AND w.pid IN (${pids.map(_ => "?").mkString(",")})
+                      AND w.locktype='advisory' AND w.mode='ShareLock' AND NOT w.granted AND h.granted AND h.mode='ExclusiveLock')""",
+                      (holder +: pids)*)(_.getBoolean(1)).get
+                  }
+                  val until = System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
+                  var saw = blocked
+                  while (!saw && !pending.isDone && System.nanoTime() < until) saw = blocked
+                  assert(saw,"no reader observed waiting for this decision")
+                }
+                try m.invoke(c,Option(args).getOrElse(Array.empty[Object])*) catch { case e: InvocationTargetException => throw e.getCause }
+              }).asInstanceOf[Connection]
+            }
+          }
+          val decision = Using.resource(Database.withFactory(f.config,f.db.profiles,stop))(db => run(current(db).beginCancel(frozen.request.id)))
+          val reply = waiting.get.get(10,TimeUnit.SECONDS)
+          assertEquals(reply.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.SourceChanged))
+          assertEquals(run(fence.standing),SourceStanding.Cancelling(decision))
+        }
+      }
+    }
   }
 
   test("an older layout ignores a marked archive behind it on the search path and starts upgrades without replacing application rows") {
@@ -147,6 +479,28 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
       run(fence.freeze(asked))
       assertEquals(f.db.transaction(c => Sql.one(c,"SELECT value FROM zz_busy")(_.getInt(1))),Some(29))
       guarded(f,"DELETE FROM zz_busy")
+    }
+  }
+
+  test("an ANALYZE relation lock refuses the freeze without fencing the active archive") {
+    owned { f =>
+      f.db.initialize()
+      val fence = current(f.db)
+      val active = run(fence.standing)
+      val asked = request()
+      Using.resource(f.connection()) { maintenance =>
+        maintenance.setAutoCommit(false)
+        try {
+          // ANALYZE keeps its ShareUpdateExclusiveLock until this transaction ends. Hold it
+          // through the product's bounded refusal instead of racing a timed release.
+          Sql.exec(maintenance,"ANALYZE ch_archive_fragments")
+          refusal(Refusal.SourceBusy)(fence.freeze(asked))
+          assertEquals(run(fence.standing),active)
+          f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_archive_fragments WHERE false"))
+        } finally maintenance.rollback()
+      }
+      val frozen = run(fence.freeze(asked))
+      assertEquals(run(fence.standing),SourceStanding.Frozen(frozen))
     }
   }
 

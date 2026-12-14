@@ -151,7 +151,16 @@ private[postgres] object RankingRead {
 
   def checkInputs(plan: RetrievalPlan): Unit = { new BindPlan(plan); () }
 
-  def stream(c: Connection,plan: RetrievalPlan,order: String,time: ReadDeadline.Running)(row: ResultSet => Unit): Unit = {
+  enum StreamFailure {
+    case Selection(error: SQLException,elapsedNanos: Long,armedMillis: Long)
+    case Cleanup(error: Throwable)
+  }
+  final case class Observe(initialTimeoutMillis: Long,report: StreamFailure => Unit)
+
+  def stream(c: Connection,plan: RetrievalPlan,order: String,time: ReadDeadline.Running)(row: ResultSet => Unit): Unit =
+    stream(c,plan,order,time,None)(row)
+
+  def stream(c: Connection,plan: RetrievalPlan,order: String,time: ReadDeadline.Running,observer: Option[Observe])(row: ResultSet => Unit): Unit = {
     val binds=time.run(new BindPlan(plan))
     val cursor="pony_rank_"+UUID.randomUUID().toString.replace("-","")
     var failedSql=false
@@ -175,6 +184,17 @@ private[postgres] object RankingRead {
       sql(one(c,s"SELECT (extract(epoch FROM current_setting('$Timeout')::interval)*1000)::bigint")(_.getLong(1))).get
     })
     var timeoutChanged=false
+    var armedMillis=observer.fold(0L)(_.initialTimeoutMillis)
+    def selection[A](send: => A): A = observer match {
+      case None => send
+      case Some(observe) =>
+        val started=System.nanoTime()
+        try send catch {
+          case e: SQLException =>
+            observe.report(StreamFailure.Selection(e,System.nanoTime()-started,armedMillis))
+            throw e
+        }
+    }
     def command[A](run: => A): A = time.run {
       original.foreach { limit =>
         val left=time.remainingNanos.get
@@ -182,6 +202,7 @@ private[postgres] object RankingRead {
         val millis=((left-1)/1.millis.toNanos+1).min(Int.MaxValue.toLong)
         val target=if(limit==0L) millis else limit.min(millis)
         sql(exec(c,s"SET LOCAL $Timeout = $target"))
+        armedMillis=target
         timeoutChanged=true
       }
       time.run(run)
@@ -192,7 +213,17 @@ private[postgres] object RankingRead {
     try {
       val staged=inputs.bind(binds)
       val ordered=if(order.isEmpty) staged.sql else s"${staged.sql} ORDER BY $order"
-      command { sql(exec(c,s"DECLARE $cursor NO SCROLL CURSOR FOR $ordered",staged.args*)); declared=true }
+      command {
+        val declare=s"DECLARE $cursor NO SCROLL CURSOR FOR $ordered"
+        sql {
+          if(observer.isEmpty) exec(c,declare,staged.args*)
+          else Using.resource(c.prepareStatement(declare)) { p =>
+            bind(p,staged.args)
+            selection(p.executeUpdate())
+          }
+        }
+        declared=true
+      }
       var more=true
       while(more) {
         command(resetResultBuffer())
@@ -200,7 +231,7 @@ private[postgres] object RankingRead {
           // JDBC exposes no maxResultBuffer getter on the caller's connection. With opaque version/id widths,
           // only one indivisible row can be fetched safely at a time for every configured byte envelope.
           Using.resource(c.prepareStatement(s"FETCH FORWARD 1 FROM $cursor")) { p =>
-            Using.resource(sql(p.executeQuery())) { r =>
+            Using.resource(sql(selection(p.executeQuery()))) { r =>
               time.check()
               val found=sql(r.next())
               if(found) time.run(row(r))
@@ -216,7 +247,9 @@ private[postgres] object RankingRead {
         if(inputs.size>0) exec(c,s"SELECT 1 FROM generate_series(0,?) AS staged(idx) WHERE set_config('$Input'||idx::text,'',true) IS NULL",inputs.size-1)
         if(timeoutChanged) exec(c,s"SET LOCAL $Timeout = ${original.get}")
       } catch {
-        case NonFatal(e) if error!=null => error.addSuppressed(e)
+        case NonFatal(e) =>
+          observer.foreach(_.report(StreamFailure.Cleanup(e)))
+          if(error!=null) error.addSuppressed(e) else throw e
       }
     }
     time.check()

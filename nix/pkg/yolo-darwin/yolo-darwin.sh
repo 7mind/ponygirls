@@ -21,19 +21,62 @@ end_credential_section() {
 }
 
 # Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
-# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Before anything else runs, the
-# caller's NAME_TOKEN and NAME_TOKEN_FILE of every registration are captured
-# into arrays (bash never exports an array) and removed from the launcher's
-# environment, so no host-side child of the launcher sees them. Two
-# registrations of one base name are refused.
+# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Which registrations apply
+# depends on the selected profile, which is known only after the flags are
+# parsed, and no host-side child of the launcher may see a registered token's
+# environment. So before anything else runs, the caller's NAME_TOKEN and
+# NAME_TOKEN_FILE of every key any profile registers — the profile-wide
+# YOLO_VALIDATED_VARS lines and YOLO_TOKEN_CAPTURE_KEYS, the keys of every
+# declared profile's own registrations — are captured into arrays (bash never
+# exports an array) and removed from the launcher's environment.
+# select_registered_tokens later keeps the registrations of the selected profile.
 TOKEN_NAMES=()
 TOKEN_KEYS=()
 TOKEN_FALLBACKS=()
 TOKEN_LITERALS=()
 TOKEN_FILES=()
-capture_registered_tokens() {
+CAPTURED_NAMES=()
+CAPTURED_LITERALS=()
+CAPTURED_FILES=()
+capture_token_environment() {
   credential_section
-  local +x line key base partner i
+  local +x line key base partner i seen
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    key="${line%%=*}"
+    if [[ ! "$key" =~ ^[A-Z_][A-Z0-9_]*_TOKEN(_FILE)?$ ]]; then
+      echo "Error: invalid registered token variable '$key'" >&2
+      exit 3
+    fi
+    base="${key%_FILE}"
+    partner="${base}_FILE"
+    seen=0
+    for i in "${!CAPTURED_NAMES[@]}"; do
+      [[ "${CAPTURED_NAMES[i]}" == "$base" ]] && seen=1
+    done
+    [[ $seen -eq 1 ]] && continue
+    CAPTURED_NAMES+=("$base")
+    CAPTURED_LITERALS+=("${!base:-}")
+    CAPTURED_FILES+=("${!partner:-}")
+  done <<< "${YOLO_VALIDATED_VARS:-}"$'\n'"${YOLO_TOKEN_CAPTURE_KEYS:-}"
+  for base in "${CAPTURED_NAMES[@]}"; do
+    unset "$base" "${base}_FILE"
+  done
+  end_credential_section
+}
+capture_token_environment
+unset YOLO_TOKEN_CAPTURE_KEYS
+
+# The registrations of the selected profile, read from YOLO_VALIDATED_VARS as
+# select_profile_config left it (a declared profile's complete list, else the
+# profile-wide one). Two registrations of one base name are refused. A base
+# name only another profile registers is not a token in this launch, and its
+# captured values are dropped. A key the capture above did not see — a caller
+# that supplies YOLO_PROFILE_CONFIG_JSON without YOLO_TOKEN_CAPTURE_KEYS — is
+# read from the environment here.
+select_registered_tokens() {
+  credential_section
+  local +x line key base partner i found
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     key="${line%%=*}"
@@ -52,15 +95,23 @@ capture_registered_tokens() {
     TOKEN_NAMES+=("$base")
     TOKEN_KEYS+=("$key")
     TOKEN_FALLBACKS+=("${line#*=}")
-    TOKEN_LITERALS+=("${!base:-}")
-    TOKEN_FILES+=("${!partner:-}")
+    found=0
+    for i in "${!CAPTURED_NAMES[@]}"; do
+      if [[ "${CAPTURED_NAMES[i]}" == "$base" ]]; then
+        TOKEN_LITERALS+=("${CAPTURED_LITERALS[i]}")
+        TOKEN_FILES+=("${CAPTURED_FILES[i]}")
+        found=1
+        break
+      fi
+    done
+    if [[ $found -eq 0 ]]; then
+      TOKEN_LITERALS+=("${!base:-}")
+      TOKEN_FILES+=("${!partner:-}")
+    fi
   done <<< "${YOLO_VALIDATED_VARS:-}"
-  for base in "${TOKEN_NAMES[@]}"; do
-    unset "$base" "${base}_FILE"
-  done
+  unset CAPTURED_NAMES CAPTURED_LITERALS CAPTURED_FILES
   end_credential_section
 }
-capture_registered_tokens
 
 : "${YOLO_SANDBOX_EXEC:?must be set}"
 : "${YOLO_JQ:?must be set}"
@@ -144,7 +195,7 @@ print_help() {
   cat <<'EOF'
 yolo — LLM tool launcher inside a macOS Seatbelt sandbox.
 
-Usage: yolo-darwin [FLAGS...] <claude|codex|pi|shell|cmd> [args...]
+Usage: yolo-darwin [FLAGS...] <claude|codex|pi|agy|shell|cmd> [args...]
        yolo-darwin --list-profiles
        yolo-darwin --delete-profile NAME [--purge]
        yolo-darwin --copy-sessions AGENT:SRC:DST
@@ -188,7 +239,7 @@ Profile management (no subcommand; runs outside the sandbox):
                          already has are never replaced or removed.
 
 Subcommands:
-  claude | codex | pi    Launch the named coding agent (bypass approvals).
+  claude | codex | pi | agy  Launch the named coding agent (bypass approvals).
   shell                  Interactive shell inside the sandbox.
   cmd <program> [args…]  Run an arbitrary command inside the sandbox.
 
@@ -206,7 +257,7 @@ fi
 
 # With tokens registered, an argument may carry one (it is refused below):
 # the flags are parsed untraced.
-[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || credential_section
+[[ ${#CAPTURED_NAMES[@]} -eq 0 ]] || credential_section
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile|-p)
@@ -256,7 +307,7 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
-[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || end_credential_section
+[[ ${#CAPTURED_NAMES[@]} -eq 0 ]] || end_credential_section
 
 # Tag state helpers, mirroring the Linux wrapper: a built-in feature asks
 # `tag_active TAG on|off` with its default state, --disable=TAG always wins, and
@@ -479,7 +530,7 @@ SUBCMD="$1"; shift
 CMD_ARGS=("$@")
 
 case "$SUBCMD" in
-  claude|codex|pi|shell) ;;
+  claude|codex|pi|agy|shell) ;;
   cmd)
     if [[ ${#CMD_ARGS[@]} -eq 0 ]]; then
       echo "Usage: yolo-darwin [flags...] cmd <program> [args...]" >&2
@@ -488,22 +539,39 @@ case "$SUBCMD" in
     ;;
   *)
     echo "Unknown tool: $SUBCMD" >&2
-    echo "Supported: claude, codex, pi, shell, cmd" >&2
+    echo "Supported: claude, codex, pi, agy, shell, cmd" >&2
     exit 1
     ;;
 esac
 
-# Append only the selected profile, before checking the declarative inputs
-# against registered token names.
-credential_section
-if [[ -n "${YOLO_PROFILE_SESSION_VARS_JSON:-}" ]]; then
-  _profile_session_vars="$("$YOLO_JQ" -r --arg profile "$PROFILE" \
-    '(.[$profile] // {}) | to_entries[] | "\(.key)=\(.value)"' <<< "$YOLO_PROFILE_SESSION_VARS_JSON")" || exit 1
-  YOLO_SESSION_VARS+=$'\n'"$_profile_session_vars"
-  unset _profile_session_vars
-fi
-unset YOLO_PROFILE_SESSION_VARS_JSON
-end_credential_section
+# A declared profile (YOLO_PROFILE_CONFIG_JSON, keyed by profile name; the
+# empty name is the launch without --profile) carries its complete settings:
+# the profile-wide ones with its own entries layered on top. Replace the
+# profile-wide inputs with the selected profile's; an undeclared name keeps
+# them.
+select_profile_config() {
+  credential_section
+  local +x selected missing
+  if [[ -n "${YOLO_PROFILE_CONFIG_JSON:-}" ]]; then
+    selected="$("$YOLO_JQ" -c --arg profile "$PROFILE" '.[$profile] // empty' <<< "$YOLO_PROFILE_CONFIG_JSON")" || exit 1
+    if [[ -n "$selected" ]]; then
+      missing="$("$YOLO_JQ" -r '["mounts", "prompts", "secretVars", "validatedVars", "sessionVars"] - keys | join(", ")' <<< "$selected")" || exit 1
+      if [[ -n "$missing" ]]; then
+        echo "Error: the configuration of profile '$PROFILE' lacks: $missing" >&2
+        exit 1
+      fi
+      YOLO_MOUNTS_JSON="$("$YOLO_JQ" -c '.mounts' <<< "$selected")" || exit 1
+      YOLO_PROMPT_JSON="$("$YOLO_JQ" -c '.prompts' <<< "$selected")" || exit 1
+      YOLO_SECRET_VARS="$("$YOLO_JQ" -r '.secretVars | to_entries[] | "\(.key)=\(.value)"' <<< "$selected")" || exit 1
+      YOLO_VALIDATED_VARS="$("$YOLO_JQ" -r '.validatedVars[]' <<< "$selected")" || exit 1
+      YOLO_SESSION_VARS="$("$YOLO_JQ" -r '.sessionVars | to_entries[] | "\(.key)=\(.value)"' <<< "$selected")" || exit 1
+    fi
+  fi
+  end_credential_section
+}
+select_profile_config
+unset YOLO_PROFILE_CONFIG_JSON
+select_registered_tokens
 
 # Registered runtime tokens captured at the start: their sources are checked
 # here, early; the token files are read after the host pre-start hooks (one
@@ -1137,6 +1205,111 @@ compose_credentials() {
   end_credential_section
 }
 
+prepare_agy_home() {
+  AGY_HOME="$HOME"
+  if [[ -n "$PROFILE" ]]; then
+    local managed="${YOLO_AGY_MANAGED_ASSETS:-}" agent_dir asset path
+    agent_dir="$(profile_dir agy)"
+    AGY_HOME="$agent_dir/home"
+    for path in "${agent_dir%/*}" "$agent_dir" "$AGY_HOME" "$AGY_HOME/.gemini" "$AGY_HOME/.gemini/config" "$AGY_HOME/.config" "$AGY_HOME/.config/antigravity"; do
+      if [[ -L "$path" ]]; then
+        echo "Error: agy profile directory is a symlink: $path" >&2
+        return 1
+      fi
+    done
+    (umask 077; mkdir -p "$AGY_HOME/.gemini/config" "$AGY_HOME/.config/antigravity") || return 1
+    for asset in AGENTS.md mcp_config.json skills; do
+      [[ -n "$managed" ]] || break
+      sync_profile_asset "$managed/$asset" "$AGY_HOME/.gemini/config/$asset" || return 1
+    done
+    CLI_PATH_GRANTS+=($'rw\t'"$AGY_HOME")
+  else
+    local gemini="$HOME/.gemini" xdg="$HOME/.config/antigravity"
+    (umask 077; mkdir -p "$gemini/antigravity-cli" "$gemini/config" "$xdg") || return 1
+    CLI_PATH_GRANTS+=($'rw\t'"$gemini/antigravity-cli" $'rw\t'"$gemini/config" $'rw\t'"$xdg")
+    BUILTIN_RO_PATHS+=("$gemini/AGENTS.md" "$gemini/GEMINI.md")
+  fi
+}
+
+# Build agy launch flags: skip tool permission prompts and pass session-only
+# --settings (including canonical $PWD in trustedWorkspaces so the startup
+# workspace trust prompt does not block) without rewriting settings.json.
+build_agy_launch_args() {
+  local agy_pwd base_json configured_json settings_json
+  agy_pwd="$(pwd -P 2>/dev/null || printf '%s' "$PWD")"
+  base_json='{"toolPermission":"always-proceed","allowNonWorkspaceAccess":true,"artifactReviewPolicy":"always-proceed","enableTerminalSandbox":false}'
+  configured_json='{}'
+  if [[ -n "${YOLO_AGY_SETTINGS_JSON:-}" && ( -n "$PROFILE" || -z "${YOLO_MANAGED_CONFIG_HOME:-}" ) ]]; then
+    configured_json="$YOLO_AGY_SETTINGS_JSON"
+  fi
+  if ! settings_json="$("$YOLO_JQ" -cn \
+    --argjson base "$base_json" \
+    --argjson cfg "$configured_json" \
+    --arg pwd "$agy_pwd" '
+    ($base * $cfg)
+    | .trustedWorkspaces = (((.trustedWorkspaces // []) + [$pwd]) | unique)
+  ')"; then
+    echo "Error: invalid YOLO_AGY_SETTINGS_JSON" >&2
+    return 1
+  fi
+
+  AGY_USER_ARGS=()
+  local i=0 argc=$# arg user_val merged_json after_dd=0
+  local argv=("$@")
+  while [[ $i -lt $argc ]]; do
+    arg="${argv[$i]}"
+    if [[ $after_dd -eq 1 ]]; then
+      AGY_USER_ARGS+=("$arg")
+      i=$((i + 1))
+      continue
+    fi
+    if [[ "$arg" == "--" ]]; then
+      after_dd=1
+      AGY_USER_ARGS+=("$arg")
+      i=$((i + 1))
+      continue
+    fi
+    user_val=""
+    if [[ "$arg" == "--settings" && $((i + 1)) -lt $argc ]]; then
+      user_val="${argv[$((i + 1))]}"
+      i=$((i + 2))
+    elif [[ "$arg" == --settings=* ]]; then
+      user_val="${arg#--settings=}"
+      i=$((i + 1))
+    else
+      AGY_USER_ARGS+=("$arg")
+      i=$((i + 1))
+      continue
+    fi
+
+    # agy applies only the last --settings flag; merge a readable JSON object
+    # on top of yolo's defaults so user overrides keep workspace trust intact.
+    if [[ "$user_val" == "{"* ]] && merged_json="$("$YOLO_JQ" -cn \
+      --argjson base "$settings_json" \
+      --argjson user "$user_val" '
+      if ($user | type) == "object" then
+        ($base * $user)
+        | .trustedWorkspaces = (((($base.trustedWorkspaces // []) + ($user.trustedWorkspaces // []))) | unique)
+      else error("not an object") end
+    ' 2>/dev/null)"; then
+      settings_json="$merged_json"
+    elif [[ -f "$user_val" && -r "$user_val" ]] && merged_json="$("$YOLO_JQ" -cn \
+      --argjson base "$settings_json" \
+      --slurpfile user "$user_val" '
+      if ($user | length) == 1 and ($user[0] | type) == "object" then
+        ($base * $user[0])
+        | .trustedWorkspaces = (((($base.trustedWorkspaces // []) + ($user[0].trustedWorkspaces // []))) | unique)
+      else error("not an object") end
+    ' 2>/dev/null)"; then
+      settings_json="$merged_json"
+    else
+      AGY_USER_ARGS+=(--settings "$user_val")
+    fi
+  done
+
+  AGY_LAUNCH_ARGS=(--dangerously-skip-permissions --settings "$settings_json")
+}
+
 yolo_exec_agent() {
   local subcmd="$1"; shift
   compose_credentials
@@ -1153,6 +1326,15 @@ yolo_exec_agent() {
     claude) agent_argv=(claude --permission-mode bypassPermissions --dangerously-skip-permissions --disallowed-tools AskUserQuestion) ;;
     codex)  agent_argv=(codex --dangerously-bypass-approvals-and-sandbox --search "${CODEX_LAUNCH_ARGS[@]}") ;;
     pi)     agent_argv=(pi) ;;
+    agy)
+      build_agy_launch_args "$@" || return 1
+      set -- "${AGY_USER_ARGS[@]}"
+      # Leave HOME real while Seatbelt is constructed, then redirect the
+      # CLI (not the sandbox launcher) and force profile-local Google OAuth.
+      local -a agy_env=("HOME=$AGY_HOME" "XDG_CONFIG_HOME=$AGY_HOME/.config")
+      [[ -z "$PROFILE" ]] || agy_env+=(AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1)
+      agent_argv=(env "${agy_env[@]}" agy "${AGY_LAUNCH_ARGS[@]}")
+      ;;
     shell)  agent_argv=("${SHELL:-/bin/sh}") ;;
     cmd)    agent_argv=() ;;
   esac
@@ -1173,7 +1355,7 @@ yolo_exec_agent() {
 
   local selected_sandbox_hooks_json=""
   case "$subcmd" in
-    claude|codex|pi) selected_sandbox_hooks_json="${YOLO_SANDBOX_HOOKS_JSON:-}" ;;
+    claude|codex|pi|agy) selected_sandbox_hooks_json="${YOLO_SANDBOX_HOOKS_JSON:-}" ;;
     shell) selected_sandbox_hooks_json="${YOLO_SHELL_HOOKS_JSON:-}" ;;
     cmd) selected_sandbox_hooks_json="${YOLO_CMD_HOOKS_JSON:-}" ;;
   esac
@@ -1264,9 +1446,10 @@ yolo_exec_agent() {
   return "$status"
 }
 
+if [[ "$SUBCMD" == agy ]]; then prepare_agy_home || exit 1; fi
 prepare_profile_assets
 case "$SUBCMD" in
-  claude|codex|pi) run_prestart_hooks ;;
+  claude|codex|pi|agy) run_prestart_hooks ;;
 esac
 
 case "$SUBCMD" in
@@ -1283,6 +1466,10 @@ case "$SUBCMD" in
 
   pi)
     yolo_exec_agent pi "${CMD_ARGS[@]}"
+    ;;
+
+  agy)
+    yolo_exec_agent agy "${CMD_ARGS[@]}"
     ;;
 
   shell)

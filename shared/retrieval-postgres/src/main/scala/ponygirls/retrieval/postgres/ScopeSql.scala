@@ -81,15 +81,25 @@ private[postgres] object ScopeSql {
     sources(ns,scope,byId,batched=false,manifest)
   def rankedSources(ns: String,scope: RetrievalScope,manifest: Boolean): RetrievalPlan = sources(ns,scope,byId=false,batched=true,manifest)
 
+  def rankedSources(ns: String,request: RankRequest,manifest: Boolean): RetrievalPlan = request.restriction match {
+    case None => rankedSources(ns,request.scope,manifest)
+    case Some(ids) =>
+      val source=sources(ns,request.scope,byId=true,batched=true,manifest)
+      // Use byte-sized batches here. At 24,506 UUIDs the small label/among batches would
+      // stage hundreds of settings per scan, leaving little direct bind space for retained slots.
+      val keys=keyRelation(ids.values,Int.MaxValue)
+      source.copy(sql=source.sql+s" AND s.id IN (${keys.sql})",args=source.args++keys.args)
+  }
+
   private val KeysPerBatch=64
   private val KeyBytesPerBatch=1024*1024
-  private def keyRelation(values: Set[String]): RetrievalPlan = {
+  private def keyRelation(values: Set[String],keysPerBatch: Int): RetrievalPlan = {
     val batches=Vector.newBuilder[String]
     val batch=new StringBuilder
     var keys=0
     def flush(): Unit = if(keys!=0) { batches+=batch.result(); batch.clear(); keys=0 }
     values.iterator.map(key).foreach { encoded =>
-      if(keys==KeysPerBatch || batch.length.toLong+1+encoded.length>KeyBytesPerBatch) flush()
+      if(keys==keysPerBatch || batch.length.toLong+1+encoded.length>KeyBytesPerBatch) flush()
       if(keys!=0) batch.append(',')
       batch.append(encoded); keys+=1
     }
@@ -108,7 +118,7 @@ private[postgres] object ScopeSql {
     val (from,fromArgs,admission,admissionArgs)=scope.admission match {
       case labels: Principals if batched =>
         Principals.check(labels)
-        val keys=keyRelation(labels.values)
+        val keys=keyRelation(labels.values,KeysPerBatch)
         val test=if(manifest) s" AND EXISTS(SELECT 1 FROM (${keys.sql}) labels(id) WHERE labels.id=ANY(s.audience))"
           else s" AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal IN (${keys.sql}))"
         (base,Nil,test,keys.args)
@@ -118,7 +128,7 @@ private[postgres] object ScopeSql {
     }
     val compiled=filters(scope.filters,batched,manifest)
     val among=scope.among.map { ids =>
-      val relation=if(batched) keyRelation(ids.values) else RetrievalPlan("SELECT id FROM unnest(string_to_array(?,',')) AS wanted_ids(id)",
+      val relation=if(batched) keyRelation(ids.values,KeysPerBatch) else RetrievalPlan("SELECT id FROM unnest(string_to_array(?,',')) AS wanted_ids(id)",
         List(ids.values.iterator.map(key).toList.sorted.mkString(",")))
       relation.copy(sql=s" AND s.id IN (${relation.sql})")
     }

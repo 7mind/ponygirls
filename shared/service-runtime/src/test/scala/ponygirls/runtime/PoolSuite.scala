@@ -474,6 +474,127 @@ final class PoolSuite extends FunSuite {
     }
   } }
 
+  test("a no-queue try leaves held and queued callers alone, then runs once the slot is free") { configured { base =>
+    val config=base.copy(limits=base.limits.copy(maxConnections=1,maxQueued=1))
+    val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+    val waiting=new AtomicReference[Thread]()
+    val next=new CountDownLatch(1); val finish=new CountDownLatch(1)
+    val executor=Executors.newFixedThreadPool(3)
+    Using.resource(new BlockingJdbcDatabase(config)) { db =>
+      try {
+        val first=executor.submit(new Callable[Int] {
+          def call(): Int = db.transaction { c => held.countDown(); release.await(); pid(c) }
+        })
+        assert(held.await(10,TimeUnit.SECONDS))
+        def noSlot(): Unit = {
+          val tried=executor.submit(new Callable[Option[Int]] {
+            def call(): Option[Int] = db.tryTransaction(_ => fail("the try took a held work slot"))
+          })
+          assertEquals(tried.get(10,TimeUnit.SECONDS),None)
+        }
+        noSlot()
+        val second=executor.submit(new Callable[Int] {
+          def call(): Int = {
+            waiting.set(Thread.currentThread())
+            db.transaction { c => next.countDown(); finish.await(); pid(c) }
+          }
+        })
+        eventually("the queued caller is in the admission") {
+          Option(waiting.get()).exists(t => t.getState==Thread.State.TIMED_WAITING &&
+            t.getStackTrace.exists(_.getClassName=="ponygirls.runtime.BlockingAdmission"))
+        }
+        noSlot()
+        release.countDown()
+        assert(next.await(10,TimeUnit.SECONDS))
+        noSlot()
+        finish.countDown()
+        val connection=first.get(10,TimeUnit.SECONDS)
+        assertEquals(second.get(10,TimeUnit.SECONDS),connection)
+        assertEquals(db.tryTransaction(pid),Some(connection))
+      } finally { release.countDown(); finish.countDown(); executor.shutdownNow() }
+    }
+  }}
+
+  test("a try paused before its work-slot decision leaves room for an arriving writer to queue") { configured { base =>
+    val config=base.copy(limits=base.limits.copy(maxConnections=1,maxQueued=1))
+    val held=new CountDownLatch(1); val releaseHolder=new CountDownLatch(1)
+    val deciding=new CountDownLatch(1); val releaseTry=new CountDownLatch(1)
+    val writerThread=new AtomicReference[Thread]()
+    val trace=new JdbcTransactionEngine.Trace {
+      override def beforeImmediateAdmission(): Unit = {
+        deciding.countDown()
+        if(!releaseTry.await(10,TimeUnit.SECONDS)) throw new IllegalStateException("test did not release the admission try")
+      }
+      def admission(left: FiniteDuration): Unit = ()
+      def borrow(remaining: FiniteDuration): Unit = ()
+    }
+    val executor=Executors.newFixedThreadPool(3)
+    Using.resource(BlockingJdbcDatabase.traced(config,JdbcConnectionFactory.driverManager,JdbcPoolSizing.compatible(config.limits),0,trace)) { db =>
+      try {
+        val first=executor.submit(new Callable[Int] {
+          def call(): Int = db.transaction { c => held.countDown(); releaseHolder.await(); pid(c) }
+        })
+        assert(held.await(10,TimeUnit.SECONDS))
+        val trying=executor.submit(new Callable[Option[Int]] {
+          def call(): Option[Int] = db.tryTransaction(_ => fail("the only work slot is still held"))
+        })
+        assert(deciding.await(10,TimeUnit.SECONDS))
+        val writer=executor.submit(new Callable[Either[RuntimeFailure,Int]] {
+          def call(): Either[RuntimeFailure,Int] = {
+            writerThread.set(Thread.currentThread())
+            try Right(db.transaction(c => integer(c,"SELECT 42"))) catch { case refused: RuntimeFailure => Left(refused) }
+          }
+        })
+        eventually("the writer is queued or refused while the try is paused") {
+          writer.isDone || Option(writerThread.get()).exists(t => t.getState==Thread.State.TIMED_WAITING &&
+            t.getStackTrace.exists(_.getClassName=="ponygirls.runtime.BlockingAdmission"))
+        }
+        releaseTry.countDown()
+        assertEquals(trying.get(10,TimeUnit.SECONDS),None)
+        releaseHolder.countDown()
+        val _=first.get(10,TimeUnit.SECONDS)
+        assertEquals(writer.get(10,TimeUnit.SECONDS),Right(42))
+      } finally { releaseTry.countDown(); releaseHolder.countDown(); executor.shutdownNow() }
+    }
+  }}
+
+  test("a try commits or rolls back as a configured transaction and returns the work slot after every outcome") { configured { base =>
+    val config=base.copy(limits=base.limits.copy(maxConnections=1,maxQueued=0))
+    val failRollback=new java.util.concurrent.atomic.AtomicBoolean()
+    val factory=new Counting((_,c) => proxy(classOf[Connection],c) { (m,a) =>
+      if(m.getName=="rollback" && a.isEmpty && failRollback.compareAndSet(true,false))
+        throw new java.sql.SQLException("injected rollback failure","08006")
+      None
+    })
+    Using.resource(new BlockingJdbcDatabase(base)) { admin =>
+      admin.transaction(c => execute(c,"CREATE TABLE try_admission_test (id int)"))
+      try Using.resource(BlockingJdbcDatabase.withConnectionFactory(config,factory)) { db =>
+        def insert(c: Connection,id: Int): Unit = execute(c,s"INSERT INTO try_admission_test VALUES ($id)")
+        def rows(): Int = admin.transaction(c => integer(c,"SELECT count(*)::int FROM try_admission_test"))
+        assertEquals(db.tryTransaction(c => insert(c,1)),Some(()))
+        assertEquals(rows(),1)
+        val stopped=new IllegalStateException("fixture callback")
+        assertEquals(intercept[IllegalStateException](db.tryTransaction { c => insert(c,2); throw stopped }),stopped)
+        assertEquals(db.tryTransaction(c => insert(c,3)),Some(()))
+        val timed=intercept[JdbcFailure](db.tryTransaction { c =>
+          insert(c,4)
+          // A real server timeout in this transaction, independent of any wait for its work slot.
+          execute(c,"SET LOCAL statement_timeout = '100ms'")
+          execute(c,"SELECT pg_sleep(30)")
+        })
+        assertEquals(timed.sqlState,Some("57014"))
+        assertEquals(db.tryTransaction(c => insert(c,5)),Some(()))
+        val refused=intercept[JdbcFailure](db.tryTransaction { c =>
+          insert(c,6); failRollback.set(true); raise(c)
+        })
+        assertEquals(refused.sqlState,Some("P0001"))
+        assertEquals(refused.getSuppressed.toList.collect { case JdbcFailure(code,_) => code },List("database-rollback-failed"))
+        assertEquals(db.tryTransaction(c => insert(c,7)),Some(()))
+        assertEquals(rows(),4)
+      } finally admin.transaction(c => execute(c,"DROP TABLE try_admission_test"))
+    }
+  }}
+
   test("D6 request and background admissions share one pool: a full background admission leaves requests served; closing closes the pool") { configured { config =>
     val limits = config.limits.copy(maxConnections = 4, maxQueued = 1)
     val sizing = JdbcPoolSizing.partitioned(limits, Some(1), Some(1), 0).toOption.get

@@ -8,12 +8,26 @@ import java.security.SecureRandom
 import java.util.UUID
 import scala.util.Using
 
+/** Internal placement capability; ordinary byte-store puts do not convey archive inventory authority. */
+private[chronicle] trait ReservedObjectBytes extends ImmutableBytes {
+  def putReserved(expected: RootBinding, token: WriterToken, input: BoundedBlocks)(authorize: ObjectId => Unit): Prepared
+  def unnamedReclaimBytes: Option[UnnamedReclaimBytes]
+}
+
+/** Private capability for reclaim backed by real serving-root and shard exclusion. */
+private[chronicle] trait UnnamedReclaimBytes {
+  def tryReclaim[A](shard: Shard)(work: => A): Option[A]
+  def withUnnamedMaintenance[A](expected: RootBinding)(work: (() => Boolean) => A): A
+  def probeUnnamed(expected: RootBinding, id: ObjectId): Unit
+  def eraseUnnamed(expected: RootBinding, id: ObjectId): Unit
+}
+
 private[chronicle] final class DiskImmutableBytes private (
     val binding: RootBinding,
     root: ByteFileRoot,
     service: FileChannel,
     objects: ByteFileRoot.Dir
-) extends ImmutableBytes with AutoCloseable {
+) extends ReservedObjectBytes with UnnamedReclaimBytes with AutoCloseable {
   import ByteFileRoot.*
 
   private final class ShardLock(val channel: FileChannel) {
@@ -112,10 +126,38 @@ private[chronicle] final class DiskImmutableBytes private (
   def put(writerToken: WriterToken, boundedBlocks: BoundedBlocks): Prepared =
     putWithId(writerToken, boundedBlocks, ObjectId.generate(writerToken.shard, random))
 
-  private[files] def putWithId(token: WriterToken, input: BoundedBlocks, id: ObjectId): Prepared = {
+  def putReserved(expected: RootBinding, token: WriterToken, input: BoundedBlocks)(authorize: ObjectId => Unit): Prepared =
+    putReservedWithId(expected, token, input, ObjectId.generate(token.shard, random))(authorize)
+
+  private[files] def putReservedWithId(expected: RootBinding, token: WriterToken, input: BoundedBlocks, id: ObjectId)
+      (authorize: ObjectId => Unit): Prepared = {
+    if (expected != binding) throw ByteFailure.Binding("reservation does not match the file root")
+    checkPut(token, input, id)
+    usingRoot("probe immutable byte names") {
+      checkBoundRoot()
+      confirmObjects()
+      absent(openShard(id.shard)).foreach { shard =>
+        Using.resource(shard) { dir =>
+          val finalExists = entryExists(dir, FileLayout.finalName(id))
+          val tempExists = entryExists(dir, FileLayout.temporaryName(id))
+          if (finalExists || tempExists) throw ByteFailure.Collision(id)
+        }
+      }
+      // A missing shard is an absence, not permission to create it until the archive owns this ID.
+      confirmObjects()
+    }
+    authorize(id)
+    putWithId(token, input, id)
+  }
+
+  private def checkPut(token: WriterToken, input: BoundedBlocks, id: ObjectId): Unit = {
     if (scopes.get() != Right(token)) throw ByteFailure.Busy("no matching staging scope")
     if (id.shard != token.shard) throw ByteFailure.Invalid("ID is not in the writer's shard")
     ImmutableBytes.checkLength(input.length)
+  }
+
+  private[files] def putWithId(token: WriterToken, input: BoundedBlocks, id: ObjectId): Prepared = {
+    checkPut(token, input, id)
     usingRoot("prepare immutable bytes") {
       checkBoundRoot()
       val temporary = FileLayout.temporaryName(id)
@@ -182,6 +224,72 @@ private[chronicle] final class DiskImmutableBytes private (
         case None => root.force(objectPath, objects, ForceTarget.Objects)
       }
     }
+  }
+
+  def unnamedReclaimBytes: Option[UnnamedReclaimBytes] = Some(this)
+
+  def withUnnamedMaintenance[A](expected: RootBinding)(work: (() => Boolean) => A): A = usingRoot("unnamed byte maintenance") {
+    checkUnnamedBinding(expected)
+    checkBoundRoot()
+    if (scopes.get() != null) throw ByteFailure.Busy("maintenance leadership precedes shard scopes")
+    // Acquire leadership inside discovery only after a fresh Active check. Keep it when that
+    // transaction ends, but do not create a lock file (even on a fresh root) on a frozen source.
+    var leader = Option.empty[ShardLock]
+    Using.resource(new AutoCloseable {
+      def close(): Unit = leader.foreach(_.release())
+    }) { _ => work(() => {
+      if (leader.nonEmpty) throw ByteFailure.Busy("unnamed maintenance leadership already held")
+      val local = synchronized { locks.getOrElseUpdate(FileLayout.MaintenanceLock,
+        new ShardLock(lockFile(root.dir, FileLayout.MaintenanceLock, mayCreate = true))) }
+      leader = Option.when(local.acquire(shared = false))(local)
+      leader.nonEmpty
+    }) }
+  }
+
+  private def checkUnnamedBinding(expected: RootBinding): Unit =
+    if (expected != binding) throw ByteFailure.Binding("unnamed reclaim does not match the file root")
+
+  private def withUnnamedShard[A](expected: RootBinding, id: ObjectId)(work: Option[Dir] => A): A = {
+    checkUnnamedBinding(expected)
+    if (scopes.get() != Left(id.shard)) throw ByteFailure.Busy("no matching reclaim scope")
+    usingRoot("inspect unnamed immutable bytes") {
+      checkBoundRoot()
+      confirmObjects()
+      absent(openShard(id.shard)) match {
+        case Some(shard) => Using.resource(shard)(dir => work(Some(dir)))
+        case None => work(None)
+      }
+    }
+  }
+
+  private def unnamedNames(dir: Dir, id: ObjectId): (String, String) = {
+    val finalName = FileLayout.finalName(id)
+    val tempName = FileLayout.temporaryName(id)
+    val destination = absent(regularKey(dir, finalName))
+    val temporary = absent(regularKey(dir, tempName))
+    if (destination.nonEmpty && temporary.nonEmpty && destination != temporary)
+      throw ByteFailure.Binding(s"unnamed file ${id.hex} has distinct final and temporary inodes")
+    (finalName, tempName)
+  }
+
+  def probeUnnamed(expected: RootBinding, id: ObjectId): Unit = withUnnamedShard(expected, id) { shard =>
+    shard.foreach(dir => { val _ = unnamedNames(dir, id) })
+  }
+
+  def eraseUnnamed(expected: RootBinding, id: ObjectId): Unit = withUnnamedShard(expected, id) { shard =>
+    shard.foreach { dir =>
+      val (finalName, tempName) = unnamedNames(dir, id)
+      absent(unlink(dir, finalName))
+      root.disk.point(DiskPoint.AfterUnnamedFinal)
+      absent(unlink(dir, tempName))
+      root.disk.point(DiskPoint.AfterUnnamedTemporary)
+      root.force(shardPath(id.shard), dir, ForceTarget.Shard)
+    }
+    // Force again on a retry even if both entries (or the shard) are absent. An interrupted install
+    // need not have forced the shard's name in objects or the objects directory's name in root.
+    root.force(objectPath, objects, ForceTarget.Objects)
+    root.force(rootPath, root.dir, ForceTarget.Root)
+    root.disk.point(DiskPoint.AfterUnnamedForce)
   }
 
   private def discard(shard: Shard): Unit = scans.remove(shard).foreach(_.dir.close())

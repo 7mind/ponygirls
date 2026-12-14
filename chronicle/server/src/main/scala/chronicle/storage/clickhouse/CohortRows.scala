@@ -1,7 +1,8 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Claim, Wire}
+import chronicle.{Claim, OwnerReindexOutcome, Wire}
 import io.circe.{Json, JsonObject}
+import java.time.Instant
 import java.util.UUID
 import ponygirls.clickhouse.{AnswerTooLarge, Columns, KeyRange, ReadLimits, ReadView, Row, WriteView}
 
@@ -9,10 +10,28 @@ private[clickhouse] enum RequestFamily {
   case Rebuild, MassRetry
 }
 private[clickhouse] final case class CohortRequest(owner: String, request: UUID, family: RequestFamily, profile: String, selectionHash: String,
-  acceptedTotal: Long, invalidations: Long, created: Long, purgedComplete: Long, purgedSuperseded: Long)
-private[clickhouse] final case class LatestRequest(created: Long, request: UUID) {
-  def after(other: LatestRequest): Boolean = created > other.created ||
-    (created == other.created && request.toString.compareTo(other.request.toString) > 0)
+  acceptedTotal: Long, invalidations: Long, created: Long, purgedComplete: Long, purgedSuperseded: Long,
+  receiptProfile: Option[String] = None, createdRemainder: Int = 0) {
+  def answer: OwnerReindexOutcome = OwnerReindexOutcome(request, receiptProfile.getOrElse(profile), acceptedTotal, acceptedTotal, 0L, invalidations)
+  def latest: LatestRequest = LatestRequest(created, request, createdRemainder)
+}
+private[clickhouse] final case class LatestRequest(created: Long, request: UUID, createdRemainder: Int = 0) {
+  def instant: Instant = Instant.ofEpochMilli(created).plusNanos(createdRemainder.toLong)
+  def after(other: LatestRequest): Boolean = created > other.created || (created == other.created &&
+    (createdRemainder > other.createdRemainder || (createdRemainder == other.createdRemainder && request.toString.compareTo(other.request.toString) > 0)))
+}
+private[clickhouse] object CohortStamp {
+  private val NanosPerMilli = java.time.Duration.ofMillis(1L).toNanos.toInt
+  private val Field = "createdRemainder"
+  def remainder(instant: Instant): Int = instant.getNano % NanosPerMilli
+  def valid(nanos: Int): Boolean = nanos >= 0 && nanos < NanosPerMilli
+  def field(nanos: Int): Option[(String, Json)] = Option.when(nanos != 0)(Field -> Json.fromInt(nanos))
+  // Older product rows store milliseconds only; absence is that exact instant, never a new time.
+  def read(kind: Kind, body: JsonObject): Int = body(Field).fold(0) { _ =>
+    val nanos = Stored.number(body)(kind, Field)
+    if (!valid(nanos) || nanos == 0) Stored.broken(kind)
+    nanos
+  }
 }
 private[clickhouse] final case class MemberRef(owner: String, request: UUID, source: UUID)
 private[clickhouse] final case class MemberWitness(materialized: Option[UUID], conditional: Option[TicketWitness])
@@ -20,7 +39,7 @@ private[clickhouse] object MemberWitness {
   val empty: MemberWitness = MemberWitness(None, None)
 }
 private[clickhouse] final case class CohortMember(ref: MemberRef, revision: Int, profile: String, targetEpoch: Long, job: UUID, run: UUID,
-  previousGeneration: Option[UUID], completion: MemberWitness, retirement: MemberWitness) {
+  previousGeneration: Option[UUID], completion: MemberWitness, retirement: MemberWitness, identityOnly: Boolean = false) {
   /** More restrictive than the run identity used to isolate reuse. No judgment of current claim authority here. */
   def matchesCompletion(claim: Claim): Boolean = ref.owner == claim.owner && job == claim.jobId && run == claim.runId &&
     ref.source == claim.sessionId && revision == claim.revision && profile == claim.profile && targetEpoch == claim.targetEpoch
@@ -52,16 +71,18 @@ private[clickhouse] object CohortRequestRow extends RowCodec[CohortRequest] {
   import OwnerOperationRows.*
   import Stored.*
   val kind: Kind = ChronicleKinds.Reindex
-  private def sane(value: CohortRequest): Boolean = isDigest(value.selectionHash) && value.created >= 0L && value.invalidations >= 0L &&
-    value.purgedComplete >= 0L && value.purgedComplete <= value.acceptedTotal && value.purgedSuperseded >= 0L &&
+  private def sane(value: CohortRequest): Boolean = isDigest(value.selectionHash) && value.created >= 0L && CohortStamp.valid(value.createdRemainder) &&
+    value.receiptProfile.forall(_ != value.profile) && value.invalidations >= 0L && value.purgedComplete >= 0L && value.purgedComplete <= value.acceptedTotal && value.purgedSuperseded >= 0L &&
     value.purgedSuperseded <= value.acceptedTotal - value.purgedComplete
   def row(value: CohortRequest): Row = {
     require(sane(value), "invalid cohort request")
-    Row(kind.name, kind.key(value.owner, value.request), Json.obj(
+    val fields = Vector(
       "family" -> Json.fromString(value.family match { case RequestFamily.Rebuild => "rebuild"; case RequestFamily.MassRetry => "mass-retry" }),
       "profile" -> Json.fromString(value.profile), "selectionHash" -> Json.fromString(value.selectionHash),
       "acceptedTotal" -> Json.fromLong(value.acceptedTotal), "invalidations" -> Json.fromLong(value.invalidations), "created" -> Json.fromLong(value.created),
-      "purgedComplete" -> Json.fromLong(value.purgedComplete), "purgedSuperseded" -> Json.fromLong(value.purgedSuperseded)).noSpaces, Columns.empty)
+      "purgedComplete" -> Json.fromLong(value.purgedComplete), "purgedSuperseded" -> Json.fromLong(value.purgedSuperseded))
+    Row(kind.name, kind.key(value.owner, value.request), Json.fromFields(fields ++ CohortStamp.field(value.createdRemainder) ++
+      value.receiptProfile.map(p => "receiptProfile" -> Json.fromString(p))).noSpaces, Columns.empty)
   }
   def value(row: Row): CohortRequest = {
     val key = parts(kind, row.key)
@@ -72,7 +93,8 @@ private[clickhouse] object CohortRequestRow extends RowCodec[CohortRequest] {
       case _ => broken(kind)
     }
     val value = CohortRequest(text(kind, key(0)), id(kind, key(1)), family, body.text(kind, "profile"), body.text(kind, "selectionHash"),
-      body.whole(kind, "acceptedTotal"), body.whole(kind, "invalidations"), body.whole(kind, "created"), body.whole(kind, "purgedComplete"), body.whole(kind, "purgedSuperseded"))
+      body.whole(kind, "acceptedTotal"), body.whole(kind, "invalidations"), body.whole(kind, "created"), body.whole(kind, "purgedComplete"),
+      body.whole(kind, "purgedSuperseded"), body("receiptProfile").map(_ => body.text(kind, "receiptProfile")), CohortStamp.read(kind, body))
     if (!sane(value)) broken(kind)
     value
   }
@@ -83,14 +105,15 @@ private[clickhouse] object LatestRequestRow extends RowCodec[(String, LatestRequ
   val kind: Kind = ChronicleKinds.ReindexLatest
   def row(value: (String, LatestRequest)): Row = {
     val (owner, latest) = value
-    require(latest.created >= 0L, "invalid cohort stamp")
-    Row(kind.name, kind.key(owner), Json.obj("created" -> Json.fromLong(latest.created), "request" -> OwnerOperationRows.uuid(latest.request)).noSpaces, Columns.empty)
+    require(latest.created >= 0L && CohortStamp.valid(latest.createdRemainder), "invalid cohort stamp")
+    val fields = Vector("created" -> Json.fromLong(latest.created), "request" -> OwnerOperationRows.uuid(latest.request))
+    Row(kind.name, kind.key(owner), Json.fromFields(fields ++ CohortStamp.field(latest.createdRemainder)).noSpaces, Columns.empty)
   }
   def value(row: Row): (String, LatestRequest) = {
     val body = fields(kind, row.body)
     val stamp = body.whole(kind, "created")
     if (stamp < 0L) broken(kind)
-    text(kind, row.key) -> LatestRequest(stamp, body.id(kind, "request"))
+    text(kind, row.key) -> LatestRequest(stamp, body.id(kind, "request"), CohortStamp.read(kind, body))
   }
 }
 
@@ -108,10 +131,11 @@ private[clickhouse] object CohortMemberRow extends RowCodec[CohortMember] {
   }
   def row(value: CohortMember): Row = {
     require(value.revision >= 0 && value.targetEpoch >= 0L, "invalid cohort revision or epoch")
-    Row(kind.name, key(value.ref), Json.obj("revision" -> Json.fromInt(value.revision), "profile" -> Json.fromString(value.profile),
+    require(!value.identityOnly || (value.completion.conditional.isEmpty && value.retirement.conditional.isEmpty), "conditional identity-only member")
+    val fields = Vector("revision" -> Json.fromInt(value.revision), "profile" -> Json.fromString(value.profile),
       "targetEpoch" -> Json.fromLong(value.targetEpoch), "job" -> uuid(value.job), "run" -> uuid(value.run),
-      "previousGeneration" -> maybe(value.previousGeneration.map(_.toString)), "completion" -> witness(value.completion),
-      "retirement" -> witness(value.retirement)).noSpaces, Columns.empty)
+      "previousGeneration" -> maybe(value.previousGeneration.map(_.toString)), "completion" -> witness(value.completion), "retirement" -> witness(value.retirement))
+    Row(kind.name, key(value.ref), Json.fromFields(fields ++ Option.when(value.identityOnly)("identityOnly" -> Json.True)).noSpaces, Columns.empty)
   }
   def value(row: Row): CohortMember = {
     val key = parts(kind, row.key)
@@ -119,8 +143,12 @@ private[clickhouse] object CohortMemberRow extends RowCodec[CohortMember] {
     val revision = body.number(kind, "revision")
     val epoch = body.whole(kind, "targetEpoch")
     if (revision < 0 || epoch < 0L) broken(kind)
+    val identityOnly = body("identityOnly").exists(v => if (v == Json.True) true else broken(kind))
+    val done = witness(body, "completion")
+    val retired = witness(body, "retirement")
+    if (identityOnly && (done.conditional.nonEmpty || retired.conditional.nonEmpty)) broken(kind)
     CohortMember(MemberRef(text(kind, key(0)), id(kind, key(1)), id(kind, key(2))), revision, body.text(kind, "profile"), epoch,
-      body.id(kind, "job"), body.id(kind, "run"), body.maybeText(kind, "previousGeneration").map(id(kind, _)), witness(body, "completion"), witness(body, "retirement"))
+      body.id(kind, "job"), body.id(kind, "run"), body.maybeText(kind, "previousGeneration").map(id(kind, _)), done, retired, identityOnly)
   }
 }
 
@@ -172,7 +200,7 @@ private[clickhouse] object CohortRows {
     val kind = LatestRequestRow.kind
     if (!Keys.fits(owner)) None else view.get(kind.name, kind.key(owner)).map { row =>
       val latest = LatestRequestRow.value(row)._2
-      if (!request(view, owner, latest.request).exists(_.created == latest.created)) broken(kind)
+      if (!request(view, owner, latest.request).exists(_.latest == latest)) broken(kind)
       latest
     }
   }
@@ -180,9 +208,9 @@ private[clickhouse] object CohortRows {
   def putLatest(view: WriteView, owner: String, candidate: LatestRequest): Unit =
     if (latest(view, owner).forall(candidate.after)) view.put(LatestRequestRow.row(owner -> candidate))
 
-  def memberRows(member: CohortMember): Vector[Row] = Vector(CohortMemberRow.row(member),
+  def memberRows(member: CohortMember): Vector[Row] = Vector(CohortMemberRow.row(member)) ++ (if (member.identityOnly) Vector.empty else Vector(
     RunMemberLinkRow.row(RunMemberLink(member.job, member.run, member.ref)),
-    SourceMemberLinkRow.row(SourceMemberLink(member.ref, digest(member.profile), member.targetEpoch)))
+    SourceMemberLinkRow.row(SourceMemberLink(member.ref, digest(member.profile), member.targetEpoch))))
 
   def member(view: ReadView, ref: MemberRef): Option[CohortMember] = {
     val kind = CohortMemberRow.kind
@@ -196,7 +224,7 @@ private[clickhouse] object CohortRows {
     val kind = RunMemberLinkRow.kind
     if (!Keys.fits(owner)) None else view.get(kind.name, kind.key(owner, job, run)).map { row =>
       val link = RunMemberLinkRow.value(row)
-      member(view, link.ref).filter(value => value.job == job && value.run == run).getOrElse(broken(kind))
+      member(view, link.ref).filter(value => !value.identityOnly && value.job == job && value.run == run).getOrElse(broken(kind))
     }
   }
   def bySource(view: ReadView, owner: String, source: UUID): Iterator[CohortMember] =
@@ -212,7 +240,8 @@ private[clickhouse] object CohortRows {
     val kind = SourceMemberLinkRow.kind
     rows(view, kind, prefix).map { row =>
       val link = SourceMemberLinkRow.value(row)
-      member(view, link.ref).filter(value => value.targetEpoch == link.targetEpoch && digest(value.profile) == link.profileDigest).getOrElse(broken(kind))
+      member(view, link.ref).filter(value => !value.identityOnly && value.targetEpoch == link.targetEpoch && digest(value.profile) == link.profileDigest)
+        .getOrElse(broken(kind))
     }
   }
 }

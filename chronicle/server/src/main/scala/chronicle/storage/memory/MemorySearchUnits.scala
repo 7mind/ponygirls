@@ -5,26 +5,34 @@ import java.time.Clock
 import ponygirls.retrieval.{AdmissionEdge,CollectionBacklog,ManifestCollection,MemoryRetrieval,RetrievalReads,RetrievalUnit}
 
 private[chronicle] final class MemorySearchUnits private[memory] (archive: MemoryArchive,profile: IndexProfile,clock: Clock,
-    state: MemorySearchUnits.State,afterMutation: (String,String) => Unit) extends SearchUnits {
+    state: MemorySearchUnits.State,afterMutation: (String,String) => Unit,decoratePieces: RetrievalUnit => RetrievalUnit) extends SearchUnits {
   import MemoryRetrieval.Joint
   import state.{policy,rows}
   private val pieces=MemoryRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(profile)),SearchPolicy.candidatesPerLeg,rows,() => clock.instant(),Some(policy))
   private[memory] val publicationProfile=SearchUnits.profile(profile)
   private val heads=MemoryRetrieval.manifest(SessionProjection.headsNamespace,None,SearchPolicy.candidatesPerLeg,rows,() => clock.instant(),Some(policy))
+  private def piecesView(joint: Joint): RetrievalUnit = decoratePieces(joint.view(pieces))
   private def refresh(joint: Joint): Unit = joint.set(policy,archive.searchManifestPolicy)
 
   def read[A](work: (AccountReading,RetrievalReads,RetrievalReads) => A): A =
     readJoined((_,account,pieces,heads) => work(account,pieces,heads))
   private[chronicle] def readJoined[A](work: (MemoryArchive,AccountReading,RetrievalReads,RetrievalReads) => A): A =
     readJoinedUsing(this,() => ()) { (selected,account,joint,scope) =>
-      work(archive,account,scope.reads(joint.view(selected.pieces)),scope.reads(joint.view(selected.heads)))
+      work(archive,account,scope.reads(selected.piecesView(joint)),scope.reads(joint.view(selected.heads)))
     }
 
   private[memory] def readManifestJoined[A](beforeFence: () => Unit)(work: (MemoryArchive,RetrievalReads,
       PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A =
     readJoinedUsing(archive.publicationSearchUnits,beforeFence) { (selected,_,joint,scope) =>
       val journal=new MemoryPiecesPreparation(joint,state.preparation)
-      work(archive,scope.reads(joint.view(selected.pieces)),journal.history)
+      work(archive,scope.reads(selected.piecesView(joint)),journal.history)
+    }
+
+  private[memory] def readArchiveJoined[A](beforeFence: () => Unit)(work: (MemoryArchive,RetrievalReads,RetrievalReads,
+      PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A =
+    readJoinedUsing(archive.publicationSearchUnits,beforeFence) { (selected,_,joint,scope) =>
+      val journal=new MemoryPiecesPreparation(joint,state.preparation)
+      work(archive,scope.reads(selected.piecesView(joint)),scope.reads(joint.view(selected.heads)),journal.history)
     }
 
   private def readJoinedUsing[A](selected: => MemorySearchUnits,beforeFence: () => Unit)
@@ -94,16 +102,39 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
     archive.committed {
       archive.accounts.read { _ =>
         scopedRows { (joint,scope) =>
-          work(scope.reads(joint.view(pieces)),new MemoryPiecesPreparation(joint,state.preparation))
+          work(scope.reads(piecesView(joint)),new MemoryPiecesPreparation(joint,state.preparation))
         }
       }
     }
+
+  private[memory] def heldProofUnit[A](session: java.util.UUID)(work: (RetrievalReads,MemoryHeldPiecesJournal) => A): A =
+    archive.admitHeldProof { scopedRows { (joint,scope) =>
+      val read=scope.reads(piecesView(joint))
+      // Checking the scoped layout is payload-free and shares this borrow's lifetime and thread guard.
+      work(read,new MemoryHeldPiecesJournal(joint,state.heldProof,session,() => { read.layout; () }))
+    }}
+
+  /** Caller has already tried archive admission and selected this deployment under that lock. */
+  private[memory] def heldRestoreUnit[A](id: java.util.UUID)(work: (RetrievalUnit,PiecesPreparationJournal.Journal,MemoryHeldPiecesJournal,MemoryHeldRestoreJournal) => A): A = scopedRows { (joint,scope) =>
+    refresh(joint)
+    val index=views(joint,scope)._1
+    val check=() => { index.layout; () }
+    work(index,new MemoryPiecesPreparation(joint,state.preparation),new MemoryHeldPiecesJournal(joint,state.heldProof,id,check),
+      new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
+  }
+
+  private[memory] def readCandidate[A](work: (PublicationPieces,RetrievalReads,
+    PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = archive.committed {
+    scopedRows { (joint,scope) =>
+      work(archive.publicationPieces,scope.reads(piecesView(joint)),new MemoryPiecesPreparation(joint,state.preparation).latest)
+    }
+  }
 
   private[memory] def readForVerify[A](work: (RetrievalReads,RetrievalReads,
     PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A = scopedRows { (joint,scope) =>
     val journal=new MemoryPiecesPreparation(joint,state.preparation)
     // No refresh or write view: the joint reads the already committed root.
-    work(scope.reads(joint.view(pieces)),scope.reads(joint.view(heads)),journal.history)
+    work(scope.reads(piecesView(joint)),scope.reads(joint.view(heads)),journal.history)
   }
 
   /** The caller holds the archive lock and undo scope (also the account undo for owner units).
@@ -141,11 +172,11 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
   }
 
   private[chronicle] def collectionBacklog(namespace: PiecesCollection.Namespace): CollectionBacklog = archive.committed {
-    val index=namespace match {
-      case PiecesCollection.Namespace.Pieces => pieces
-      case PiecesCollection.Namespace.Heads => heads
+    val index: Joint => RetrievalUnit = namespace match {
+      case PiecesCollection.Namespace.Pieces => piecesView
+      case PiecesCollection.Namespace.Heads => _.view(heads)
     }
-    rows.unit(_.view(index).collectionBacklog)
+    rows.unit(joint => index(joint).collectionBacklog)
   }
 
   private type ScopedJoint = (Joint,SearchUnitsViews.Scope)
@@ -154,7 +185,7 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
   }
 
   private def views(joint: Joint,scope: SearchUnitsViews.Scope): (RetrievalUnit,RetrievalUnit) =
-    (scope.writes(joint.view(pieces),op => afterMutation(SessionProjection.piecesNamespace,op)),
+    (scope.writes(piecesView(joint),op => afterMutation(SessionProjection.piecesNamespace,op)),
       scope.writes(joint.view(heads),op => afterMutation(SessionProjection.headsNamespace,op)))
 }
 
@@ -164,6 +195,8 @@ private[chronicle] object MemorySearchUnits {
     import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
     private[MemorySearchUnits] val rows=new MemoryRetrieval.Rows
     private[MemorySearchUnits] val preparation=rows.cell(MemoryPiecesPreparation.State.empty)
+    private[MemorySearchUnits] val heldProof=rows.cell(Map.empty[java.util.UUID,(HeldPiecesWork.Row,Set[java.util.UUID])])
+    private[MemorySearchUnits] val heldRestore=rows.cell(MemoryHeldRestoreJournal.empty)
     // Derived from the archive's preferences under its lock, at entry and on preference writes. Enablement
     // and groups are admission facts, not inputs to Manifest's consent check.
     private[MemorySearchUnits] val policy=rows.cell(ManifestPolicy(OwnerPolicy(false,0L),Map.empty))

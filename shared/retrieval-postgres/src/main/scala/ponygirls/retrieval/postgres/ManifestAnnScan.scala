@@ -9,13 +9,14 @@ private[postgres] object ManifestAnnScan {
 
   // One origin may be reached by several current installs or by none. Resolve and admit the logical
   // slot before counting it. Keeping the token test in the range probe permits a hashed membership plan.
-  private val expand="""FROM pony_retrieval_mf_pieces ch CROSS JOIN LATERAL (
+  private def ranges(admission: String): String = s"""CROSS JOIN LATERAL (
     SELECT r.token AS publication,r.first+(ch.slot-r.part_first) AS ordinal
     FROM pony_retrieval_mf_ranges r WHERE r.namespace=ch.namespace AND r.part=ch.part
       AND ch.slot>=r.part_first AND ch.slot<r.part_first+r.count
-      AND r.token IN (SELECT publication FROM admitted)
+      $admission
     OFFSET 0
   ) logical"""
+  private val membership="AND r.token IN (SELECT publication FROM admitted) IS TRUE"
   private def references(entry: String): String = s"ch.namespace=$entry.namespace AND ch.$EntryId=$entry.id"
   private val ties="source_key,tie_ordinal NULLS LAST,chunk_key"
 
@@ -41,7 +42,7 @@ private[postgres] object ManifestAnnScan {
         SELECT e.namespace,e.id,$distance AS distance,n.matches FROM $Entries e
         CROSS JOIN LATERAL (
           SELECT count(*)::integer AS matches FROM (
-            SELECT 1 $expand WHERE ${references("e")} LIMIT $L
+            SELECT 1 FROM pony_retrieval_mf_pieces ch ${ranges(membership)} WHERE ${references("e")} LIMIT $L
           ) bounded
         ) n
         WHERE e.namespace=? AND e.profile=? AND e.space=? AND ${predicate(dims,"e.embedding")} AND n.matches>0
@@ -50,14 +51,15 @@ private[postgres] object ManifestAnnScan {
         SELECT namespace,id,least(matches,greatest(0,$L::bigint-coalesce(sum(matches) OVER (
           ORDER BY distance,id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
         ),0))) AS slots FROM hits
+      ), resolved AS MATERIALIZED (
+        SELECT q.id,q.slots,logical.publication,logical.ordinal,ch.embedding,$chunkKey AS chunk_key,
+          CASE WHEN ch.legacy_tie THEN ch.tie_ordinal ELSE logical.ordinal END AS tie_ordinal
+        FROM quotas q CROSS JOIN LATERAL (SELECT pieces.* FROM pony_retrieval_mf_pieces pieces
+          WHERE pieces.namespace=q.namespace AND pieces.$EntryId=q.id OFFSET 0) ch
+        ${ranges("")} WHERE q.slots>0
       ), picked AS MATERIALIZED (
-        SELECT chosen.* FROM quotas q CROSS JOIN LATERAL (
-          SELECT logical.publication,logical.ordinal,s.source_key,ch.embedding,$chunkKey AS chunk_key,
-            CASE WHEN ch.legacy_tie THEN ch.tie_ordinal ELSE logical.ordinal END AS tie_ordinal
-          $expand JOIN admitted s ON s.publication=logical.publication
-          WHERE ${references("q")}
-          ORDER BY $ties LIMIT q.slots
-        ) chosen WHERE q.slots>0
+        SELECT * FROM (SELECT resolved.*,s.source_key,row_number() OVER (PARTITION BY id ORDER BY $ties) AS place
+          FROM resolved JOIN admitted s USING(publication)) numbered WHERE place<=slots
       ) SELECT publication,ordinal FROM picked ch ORDER BY $inlineDistance,$ties""",
       List(wanted)++base.args++List(ns,binding.id,binding.space.id))
   }

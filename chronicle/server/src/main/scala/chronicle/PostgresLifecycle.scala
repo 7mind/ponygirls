@@ -531,6 +531,21 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       migrate(c,PostgresTransferFence.Migration)
       PostgresTransferFence.register(c)
     }
+    val reservations=PostgresLifecycle.fileReservationsVersion
+    if(Sql.one(c,"SELECT 1 FROM ch_schema_migrations WHERE version=?",reservations)(_ => true).isEmpty) {
+      migrate(c,PostgresLifecycle.fileReservationsMigration)
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",reservations)
+    }
+    val proof=PostgresLifecycle.heldProofVersion
+    if(Sql.one(c,"SELECT 1 FROM ch_schema_migrations WHERE version=?",proof)(_ => true).isEmpty) {
+      migrate(c,PostgresLifecycle.heldProofMigration)
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",proof)
+    }
+    val restore=PostgresLifecycle.heldRestoreVersion
+    if(Sql.one(c,"SELECT 1 FROM ch_schema_migrations WHERE version=?",restore)(_ => true).isEmpty) {
+      migrate(c,PostgresLifecycle.heldRestoreMigration)
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",restore)
+    }
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
@@ -645,17 +660,23 @@ object PostgresLifecycle {
   private val piecesSweepMigration="064_pieces_sweep.sql"
   private val piecesPruneMigration="065_pieces_prune.sql"
   private val filePlacementMigration="066_file_placement.sql"
+  private val fileReservationsMigration="068_file_reservations.sql"
+  private val heldProofMigration="069_held_pieces_proof.sql"
+  private val heldRestoreMigration="070_held_restore_preparation.sql"
   private def versionOf(name: String): Int = name.takeWhile(_!='_').toInt
   /** The marker of the prune migration. It is not the latest migration: a start runs it once, when this marker is
     * absent, and a fixture that removes the prune schema removes this marker with it. */
   private[chronicle] val piecesPruneVersion: Int = versionOf(piecesPruneMigration)
   /** The marker of the file-placement migration: a fixture that removes its schema removes this marker with it. */
   private[chronicle] val filePlacementVersion: Int = versionOf(filePlacementMigration)
+  private[chronicle] val fileReservationsVersion: Int = versionOf(fileReservationsMigration)
+  private val heldProofVersion=versionOf(heldProofMigration)
+  private val heldRestoreVersion=versionOf(heldRestoreMigration)
   // The final registered migration and all markers a completed start leaves, including those from
   // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
   private[chronicle] val searchFillSchema = {
-    val version=PostgresTransferFence.Marker
-    (PostgresTransferFence.Migration,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 45) ++ (60 to version))
+    val version=heldRestoreVersion
+    (heldRestoreMigration,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 45) ++ (60 to version))
   }
   /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
     * library refused, or whose account tables are of a schema this release does not know. The library refuses with

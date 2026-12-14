@@ -148,6 +148,9 @@ trait StoreAdapter {
   /** How long one case on this leg may run (owner decision Q297): [[ChatSuite.Bound]] unless the leg states another
     * with its cost. */
   def bound: FiniteDuration = ChatSuite.Bound
+  /** The bound of a single case where this leg declares one, by the contract's name of the case, with its cost beside
+    * it (owner decisions Q327 and Q604); every other case of the leg has [[bound]]. */
+  def bounds: Map[String, FiniteDuration] = Map.empty
   /** A store whose index follows `indexing` with no account's preference set: every account's messages found when its
     * default is on, none when it is off. */
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore]

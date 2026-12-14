@@ -17,7 +17,7 @@ const plain = (text: string): string => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x
 const values = (prefix: string): string[] | null => completeInboxArguments(prefix, ITEMS, plain)?.map((item) => item.value) ?? null;
 
 test("first position: the verbs, then every item id", () => {
-  assert.deepEqual(values(""), ["answer ", "done ", "dismiss ", "reopen ", "comment ", "block ", "unblock ", "viewed ", "unread ", "Q1", "OA1", "Q2", "OA2", "Q3", "OA3"]);
+  assert.deepEqual(values("")!.filter((value) => !value.endsWith(" ")), ITEMS.map((item) => item.id));
   assert.deepEqual(values("q"), ["Q1", "Q2", "Q3"]);
   assert.deepEqual(values("oa"), ["OA1", "OA2", "OA3"]);
   assert.deepEqual(values("re"), ["reopen "]);
@@ -32,10 +32,12 @@ test("after a verb only the items it applies to are offered", () => {
   assert.deepEqual(values("reopen o"), ["reopen OA2", "reopen OA3"]);
 });
 
-test("new discussions target only open items; unblocking targets only blocked items", () => {
-  const items = [...ITEMS, question(4, "blocked", "Waiting?"), action(4, "blocked", "Wait")];
+test("follow-up targets all items, blocking targets open items, and unblocking targets blocked items", () => {
+  const viewed: Answer = { ...base, kind: "answer", id: "A1", number: 1, question: "Why?", answer: "So.", entryId: null, status: "viewed" };
+  const items = [...ITEMS, question(4, "blocked", "Waiting?"), action(4, "blocked", "Wait"), viewed];
   const offered = (verb: string) => completeInboxArguments(verb + " ", items, plain)!.map((item) => item.value);
-  for (const verb of ["block", "comment"]) assert.deepEqual(offered(verb), [`${verb} Q1 `, `${verb} OA1 `, `${verb} Q4 `, `${verb} OA4 `]);
+  for (const verb of ["follow-up", "comment"]) assert.deepEqual(offered(verb), items.map((item) => `${verb} ${item.id} `));
+  assert.deepEqual(offered("block"), ["block Q1 ", "block OA1 ", "block Q4 ", "block OA4 "]);
   assert.deepEqual(offered("unblock"), ["unblock Q4", "unblock OA4"]);
   assert.deepEqual(offered("answer"), ["answer Q1 ", "answer Q4 "]);
   assert.deepEqual(offered("done"), ["done OA1 ", "done OA4 "]);

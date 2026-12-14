@@ -75,10 +75,10 @@ enum SemanticScan {
   * `on(c)` is the same index as the backend-neutral [[RetrievalUnit]], `units(transactions)` as a [[RetrievalStore]];
   * the limits and the retry back-off are [[RetrievalUnit]]'s.
   */
-final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)],val layout: RetrievalLayout,manifestRankScan: ManifestRankScan) {
+final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)],val layout: RetrievalLayout,manifestRankScan: ManifestRankScan,manifestCompletion: Option[ManifestCompletionBudget]) {
   import Jdbc.*
   private[postgres] def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)]) =
-    this(namespace,profile,candidatesPerLeg,scan,indexing,RetrievalLayout.Direct,ManifestRankScan.Exact)
+    this(namespace,profile,candidatesPerLeg,scan,indexing,RetrievalLayout.Direct,ManifestRankScan.Exact,None)
   private[postgres] def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int,indexing: Option[(IndexingService,IndexingPolicy)]) =
     this(namespace,profile,candidatesPerLeg,SemanticScan.Adaptive(exactScanChunks),indexing)
   def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int) = this(namespace,profile,candidatesPerLeg,exactScanChunks,None)
@@ -692,7 +692,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       transaction(c)
       val lexical=request.mode==RetrievalMode.Lexical
       val limit=RankRequest.rankingLimit(request.mode,candidatesPerLeg)
-      request.check(limit)
+      request.checkWithRestriction(limit)
       val sql=new RankingSql(ns,candidatesPerLeg,controlsIndexing,allowed,isManifest)
       def exact(): Ranked = readRank(c,sql.rank(request,profile,vector),lexical,limit,time)
       if(!isManifest || lexical || request.scan!=RankRequest.SemanticScan.Completed || request.scope.among.nonEmpty ||
@@ -703,22 +703,23 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(values,p.space.dimensions))
         val ann=guardedPage(sql.approximate(request,p,wanted))
         RankingRead.checkInputs(ann)
-        def stream(plan: RetrievalPlan)(read: ResultSet => Unit): Unit = RankingRead.stream(c,plan,"",time) { r =>
-          requireRule(r.getBoolean("rule_ok")); read(r)
-        }
+        def stream(plan: RetrievalPlan,observer: Option[RankingRead.Observe])(read: ResultSet => Unit): Unit =
+          RankingRead.stream(c,plan,"",time,observer) { r =>
+            requireRule(r.getBoolean("rule_ok")); read(r)
+          }
         def count(cap: Long): Long = {
           var n=0L
-          stream(guardedPage(sql.countSlots(request,p,cap)))(r => n=r.getLong("slots"))
+          stream(guardedPage(sql.countSlots(request,p,cap)),None)(r => n=r.getLong("slots"))
           n
         }
-        def approximate(): Vector[RankCompletion.Pick] = {
+        def approximate(observer: Option[RankingRead.Observe]): Vector[RankCompletion.Pick] = {
           val picks=Vector.newBuilder[RankCompletion.Pick]
-          stream(ann) { r =>
+          stream(ann,observer) { r =>
             Option(r.getString("publication")).foreach(pin => picks+=RankCompletion.Pick(pin,r.getInt("ordinal")))
           }
           picks.result()
         }
-        RankCompletion.rank(c,candidatesPerLeg,time)(count,exact,() => ManifestAnnIndex.requireReady(c,p.space.dimensions),approximate,
+        RankCompletion.rank(c,candidatesPerLeg,time,manifestCompletion)(count,exact,() => ManifestAnnIndex.requireReady(c,p.space.dimensions),approximate,
           picks => readRank(c,sql.completed(request,p,wanted,picks),false,limit,time))
       }
     }
@@ -882,7 +883,13 @@ object PostgresRetrieval {
 
   def manifest(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,
     indexing: Option[(IndexingService,IndexingPolicy)],rankScan: ManifestRankScan): PostgresRetrieval =
-    new PostgresRetrieval(namespace,profile,candidatesPerLeg,SemanticScan.Exact,indexing,RetrievalLayout.Manifest,rankScan)
+    new PostgresRetrieval(namespace,profile,candidatesPerLeg,SemanticScan.Exact,indexing,RetrievalLayout.Manifest,rankScan,None)
+
+  /** Opt into counted selective exact and exact rescue for Completed Manifest rank, not ordinary search. */
+  def manifest(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,
+    indexing: Option[(IndexingService,IndexingPolicy)],completion: ManifestCompletionBudget): PostgresRetrieval =
+    new PostgresRetrieval(namespace,profile,candidatesPerLeg,SemanticScan.Exact,indexing,RetrievalLayout.Manifest,
+      ManifestRankScan.Approximate,Some(completion))
 
   /** The scope's exit must be the caller transaction's exit: do not catch a refusal there or continue after it. */
   def joint[A](c: Connection,indexes: Seq[PostgresRetrieval])(run: Joint => A): A = {
@@ -1061,6 +1068,9 @@ CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT 
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {
+    migrate(c,migrations)
+  }
+  private[postgres] def migrate(c: Connection,migrations: List[(Int,String)]): Unit = {
     import Jdbc.*
     exec(c,"SELECT pg_advisory_xact_lock(71393722)")
     exec(c,"CREATE EXTENSION IF NOT EXISTS vector")

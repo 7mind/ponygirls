@@ -47,12 +47,13 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private val lock=new ReentrantLock()
   private val units=new MemoryUnit.Scope
   private lazy val searchState=new MemorySearchUnits.State
-  private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState,afterSearchMutation)
+  private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState,afterSearchMutation,piecesView)
   private lazy val ingestSearchUnits=searchUnits(built.preferred)
   protected def afterHeadWrite(): Unit = ()
   protected def afterSearchMutation(namespace: String,operation: String): Unit = ()
   protected def afterPiecesPreparationUnit(): Unit = ()
-  protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane = lane
+  protected def piecesView(unit: RetrievalUnit): RetrievalUnit = unit
+  protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = lane
   protected def piecesCountLimit: Int = RetrievalUnit.MaxManifestPieces
   protected def afterPiecesSwitchUnit(): Unit = ()
   protected def installPreparedPieces(work: => Unit): Unit = work
@@ -1008,6 +1009,44 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     SearchHit(info,List(manifestChunk(ref).copy(score=ref.score)),ref.score)
   }
 
+  private[memory] def archiveDoorRows(reader: String,ids: Option[Set[String]]): Iterator[ManifestArchiveFields.Entry] = {
+    val byJob=jobs.valuesIterator.map(j => (j.claim.sessionId,j.claim.revision,j.claim.profile) -> j).toMap
+    val selected=ids.fold(sources.valuesIterator)(_.iterator.flatMap(searchVerifyIds.get).flatMap(sources.get))
+    selected.filter(readable(_,reader)).map { h =>
+      val r=h.request; val view=indexedView(h).map(_._1); val generation=view.flatMap(_.generationId)
+      val info=SessionInfo(ContentView(h.revision,None),h.id,h.owner,h.revision,indexedRevision(h),r.metadata,r.source,r.completion,r.redacted)
+      val row=ArchiveRow(info,view,None,ArchiveProjection.latest(r.metadata,r.messages.iterator).map(_.toString),r.messages.size,Nil,
+        byJob.get((h.id,h.revision,storedTarget(h.owner).profile)).map(shown),generation.flatMap(generations.get).flatMap(_.format))
+      new ManifestArchiveFields.Entry(row,eligibility(h.owner)._1,() => ArchiveRows.tags(r.metadata.tags++generation.toList.flatMap(publications.generatedTags)))
+    }
+  }
+  private[memory] def archiveDoorAnchor(reader: String,id: UUID,revision: Int): Option[(String,Metadata)] =
+    for { k <- searchVerifyIds.get(id.toString); h <- sources.get(k) if readable(h,reader); r <- revisions.get((id,revision)) } yield (h.owner,r.metadata)
+  private[memory] def archiveDoorSource(reader: String,id: UUID): Option[ManifestArchiveHydration.Source] =
+    searchVerifyIds.get(id.toString).flatMap(sources.get).filter(readable(_,reader)).map { h =>
+      val serving=for { (view,_,profile) <- indexedView(h); g <- view.generationId; kept <- generations.get(g) if kept.sessionId==id && kept.view==view
+        binding <- revisionIdentities.get((id,view.revision)) if revisions.contains((id,view.revision)) } yield {
+        def slot(generation: Publication,n: Int): Option[Chunk]=generation.problems.flatMap(_.chunkSlots.lift(n)).map(_.chunk)
+        def member(n: Int): Option[ManifestArchiveHydration.Member]=for {
+          chunk <- slot(kept,n) if chunk.sessionId==id
+          posting <- heldPosting(chunk.id)
+          servingVersion <- publications.pieceVersion(g) if servingVersion.session==id
+          originVersion <- publications.pieceVersion(posting.origin)
+          if originVersion.session==id && originVersion.lineage==servingVersion.lineage && originVersion.version<=servingVersion.version
+          origin <- generations.get(posting.origin) if origin.sessionId==id
+          writer <- jobs.get(originVersion.job).map(_.claim) if writer.sessionId==id && writer.profile==profile && writer.revision==origin.view.revision
+          if slot(origin,n).exists(c=>c.id==chunk.id && c.sessionId==id)
+          // A descendant's realized slot may contain this ID but did not write it.
+          if originVersion.parent.fold(originVersion.version==0)(p=>generations.get(p).flatMap(_.problems)
+            .exists(parent=> !parent.chunkSlots.lift(n).exists(_.chunk.id==chunk.id)))
+        } yield ManifestArchiveHydration.Member(chunk.id,posting.ordinal)
+        ManifestArchiveHydration.Publication(view,binding,profile,retired(g),kept.format.contains(PassageFormat.ContextAwareProblems),
+          member,n => slot(kept,n).map(c=>ReadBudget.bytes(Json.obj("value"->Wire.encode(Chunk.codecJson,c)))),n=>slot(kept,n))
+      }
+      ManifestArchiveHydration.Source(h.owner,h.revision,eligibility(h.owner)._1,
+        ArchiveProjection.metadataValues(h.request.metadata,h.request.source).size,serving,() => viewBytes(h))
+    }
+
   /** The queue and the viewer's Activity corpus, authorized and copied under the same lock. */
   private[memory] def activityReading(owner: String,executed: Option[Set[String]]): ActivityReading = committed {
     // The clock may reenter the archive. Sample it before copying any part of the Activity state.
@@ -1121,7 +1160,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   /** Staged in memory part by part and switched (MemoryPublications.publish): resumable by the job's run, a root or
     * the next version of the parent's lineage. */
-  def publishProblems(c: Claim,rows: ProblemRows): Boolean = locked(valid(c) && publications.publish(c,rows,attemptOf(c)))
+  def publishProblems(c: Claim,rows: ProblemRows): Boolean = publications.publish(c,rows,attemptOf(c))
   /** What the switches left for retirement. Queued (`ch_generation_retirements`): the generation a root's switch
     * replaced, and the generations an explicit rebuild's publication retired (their rows, search entries and own tags
     * went at that switch). Not queued: the search entries that a switch left without a published generation to hold
@@ -1162,21 +1201,28 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** Opens a read-only publication view. The caller holds this archive's lock. */
   private[chronicle] def publicationPieces: PublicationPieces = publications.publicationPieces
   protected lazy val publications=makePublications(new MemoryPublications.Archive {
+    def staging[A](claim: Claim)(work: => Option[A]): Option[A] = locked {
+      if(valid(claim)) work else None
+    }
     def unit[A](work: => A): A = atomic(work)
     def current(claim: Claim): Boolean = valid(claim)
     def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Option[PiecesPreparationJournal.Attempt] = {
       val units=publicationSearchUnits
-      PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.Lane {
+      PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.CandidateLane {
+        private def authorized: Boolean = units.publicationProfile==SearchUnits.profile(catalog.preferred) && valid(claim)
+        def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = units.readCandidate { (reader,pieces,latest) =>
+          guard()
+          work(PiecesPreparation.CandidateRead(reader,pieces,units.publicationProfile,catalog,latest,() => authorized))
+        }
         def unit[A](work: PiecesPreparation.Scope => A): A = {
           val answer=units.writePublicationJoined { (reader,_,pieces,_,journal) =>
             guard()
-            work(PiecesPreparation.Scope(reader,pieces,units.publicationProfile,catalog,journal,() =>
-              units.publicationProfile==SearchUnits.profile(catalog.preferred) && valid(claim)))
+            work(PiecesPreparation.Scope(reader,pieces,units.publicationProfile,catalog,journal,() => authorized))
           }
           afterPiecesPreparationUnit()
           answer
         }
-        def requireStaging(): Unit = guard()
+        def requireStaging(): Unit = locked(guard())
       }),piecesCountLimit)
     }
     def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean = {
@@ -1673,6 +1719,32 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   } yield PiecesFill.Publication(source.owner,generation,view.revision,revisionIdentities.get((session,view.revision)),profile,
     !retired(generation) && kept.format.contains(PassageFormat.ContextAwareProblems) && kept.problems.isDefined,
     ownerTarget,ChronicleIndexing.Eligibility(on,epoch))
+
+  // Named reads for the held producer. Its caller holds the archive lock; no reader-triggered target creation.
+  private[memory] def admitHeldProof[A](work: => A): A = trySweep(work).getOrElse {
+    throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,DomainError("conflict-with-writer","archive busy during held proof"))
+  }
+  private[memory] def heldMetadata(id: UUID,revision: Int): Option[Metadata] = revisions.get((id,revision)).map(_.metadata)
+  // publishGeneration stores rows.chunks itself as the search list. Check that immutable root in O(1);
+  // the content walk then proves that filtering this very list by searchable drops no slot.
+  private[memory] def heldSearchSequence(generation: UUID): Boolean =
+    generations.get(generation).exists(p => p.problems.exists(rows => rows.chunks eq p.chunks))
+  private[memory] def heldBirth(id: UUID): Option[UUID] = revisionIdentities.get((id,1))
+  private[memory] def heldRegistry(name: String): Option[IndexProfile] = for {
+    (space,policy,annotation) <- registry._2.get(name)
+    descriptor <- registry._1.get(space)
+  } yield HeldPiecesWork.profile(name,space,descriptor,policy.toString,annotation)
+  private[memory] def heldTarget(owner: String): Option[OwnerTarget] = targets.get(owner)
+  private[memory] def heldForm(space: String): StoredVector = storedForm(space)
+  private[memory] def heldVersion(generation: UUID) = publications.pieceVersion(generation).map(v => HeldVersion(v.session,v.job,v.lineage,v.version,v.pieces))
+  private[memory] def heldPrevious(pin: SessionProjection.LineagePin): Option[UUID] = publications.previousPieceVersion(pin).map(_._1)
+  private[memory] def heldPosting(id: UUID): Option[MemoryPublications.Posting] = publications.entries.get(id)
+  private[memory] def heldVector(id: UUID,key: (String,String,String)): Option[List[Double]] =
+    publications.vectorReferences.get(id).filter(_==key).flatMap(publications.textVectors.get)
+  private[memory] def heldTagCounts(lineage: UUID) = publications.tagCounts.get(lineage)
+  private[memory] def heldView(generation: UUID) = generations.get(generation).map(p => (p.sessionId,p.view))
+  private[memory] def heldContent(generation: UUID): Option[MemoryPublication] = generations.get(generation).flatMap(_.problems)
+  private[memory] def heldJob(job: UUID): Option[(UUID,String)] = jobs.get(job).map(j => j.claim.sessionId -> j.claim.profile)
 
   private[memory] def piecesFillCatalog: IndexProfileCatalog = catalog
   private[memory] def piecesFillRegisteredSpace(profile: String): Option[String] = registeredSpace(profile)

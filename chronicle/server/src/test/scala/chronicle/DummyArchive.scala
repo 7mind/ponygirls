@@ -234,8 +234,8 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     * its pieces' entries in the place of every entry of the session, and its tags; `job` and `run` published it. */
   private def planted(generation: UUID,replaced: Set[UUID],chunks: List[IndexedChunk],job: UUID,run: UUID): Unit = {
     publishers(generation)=(job,run)
-    publications.entries.filterInPlace((_,origin) => !replaced(origin))
-    chunks.foreach(indexed => publications.entries(indexed.chunk.id)=generation)
+    publications.entries.filterInPlace((_,posting) => !replaced(posting.origin))
+    chunks.zipWithIndex.foreach((indexed,ordinal) => publications.entries(indexed.chunk.id)=MemoryPublications.Posting(generation,Some(ordinal)))
     plantedTags(generation)=chunks.flatMap(_.chunk.tags).distinct
   }
   /** What the store keeps to answer searches from (ContractStore.searchRows): its search entries, and the generated

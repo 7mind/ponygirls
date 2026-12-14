@@ -3,6 +3,8 @@ package chronicle
 import cats.effect.{Deferred,IO,Ref,Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.api.JobState
+import io.circe.Json
+import java.nio.file.{Files,Path}
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.duration.*
@@ -20,7 +22,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   private def on(needed: StorePart*)(options: munit.TestOptions)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(options)(body)
   import ClaimOrderFixtures.*
   /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]],
-    * [[restartFlagOnBound]], [[workerRunBound]]). */
+    * [[restartFlagOnBound]], [[workerRunBound]], [[twoLargeLanesBound]], [[leaseEndedRunBound]]). */
   private val startingBound=new ThreadLocal[Duration]
   /** The bound of a case of this suite: the suite's own, 5 minutes (sources of up to 9,600 messages indexed through
     * the worker, and queues of 702 sources), or, for a case that a leg gives a bound of its own, that bound;
@@ -53,13 +55,24 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   private object WorkerRun extends munit.Tag("WorkerRun")
   /** The bound that a leg declares for that case in the place of the suite's (None: the suite's), as [[restartFlagOffBound]]. */
   protected def workerRunBound: Option[FiniteDuration] = None
+  /** Marks the case of two large lanes at work ("large lanes, the server's loader on a configuration with
+    * indexing.largeLanes 2"), as [[RestartFlagOff]] marks its own. */
+  private object TwoLargeLanes extends munit.Tag("TwoLargeLanes")
+  /** The bound that a leg declares for that case in the place of the suite's (None: the suite's), as [[restartFlagOffBound]]. */
+  protected def twoLargeLanesBound: Option[FiniteDuration] = None
+  /** Marks the case of a lease-ended Running job that a class lane reclaims and runs ("T5: a Running incremental job
+    * whose lease ended"), as [[RestartFlagOff]] marks its own. */
+  private object LeaseEndedRun extends munit.Tag("LeaseEndedRun")
+  /** The bound that a leg declares for that case in the place of the suite's (None: the suite's), as [[restartFlagOffBound]]. */
+  protected def leaseEndedRunBound: Option[FiniteDuration] = None
   /** `test` under the bound a leg declares for it, read when the case starts. */
   private def bounded(test: Test,declared: => Option[FiniteDuration]): Test = test.withBody(() => declared match {
     case None => test.body()
     case Some(bound) => startingBound.set(bound); try test.body() finally startingBound.remove()
   })
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("a leg's own bound of a case",test =>
-    if(test.tags(RestartFlagOff)) bounded(test,restartFlagOffBound) else if(test.tags(RestartFlagOn)) bounded(test,restartFlagOnBound) else if(test.tags(WorkerRun)) bounded(test,workerRunBound) else test)
+    if(test.tags(RestartFlagOff)) bounded(test,restartFlagOffBound) else if(test.tags(RestartFlagOn)) bounded(test,restartFlagOnBound) else if(test.tags(WorkerRun)) bounded(test,workerRunBound)
+    else if(test.tags(TwoLargeLanes)) bounded(test,twoLargeLanesBound) else if(test.tags(LeaseEndedRun)) bounded(test,leaseEndedRunBound) else test)
   private val large=LargeJobs.windows+1
   protected def deferrals(log: WorkerLog): List[String] = log.lines.filter(_.startsWith("large job deferred"))
   protected def claimLine(log: WorkerLog,job: UUID): List[String] = log.lines.filter(_.startsWith(s"job claimed jobId=$job"))
@@ -104,7 +117,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(after.count(_=="released"),1,s"released by the cancellation: $events")
   }
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5: a Running incremental job whose lease ended, total 113 windows of which it indexes 10 (the incident's 1,013 and 10 scaled down), is reclaimed by a class lane and runs there without a deferral; today's lanes without the permit pass it") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5: a Running incremental job whose lease ended, total 113 windows of which it indexes 10 (the incident's 1,013 and 10 scaled down), is reclaimed by a class lane and runs there without a deferral; today's lanes without the permit pass it".tag(LeaseEndedRun)) { store(adapter) { s =>
     val c=s.config; val a=s.archive
     val request=windows(103,"live")
     val first=a.ingest("a",request)
@@ -177,6 +190,122 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
       assert(bigRuns.nonEmpty && bigRuns.forall((job,lane,_) => job==big && lane==0),s"only lane 0 runs more than ${LargeJobs.windows} windows: ${bigRuns.map(_._2).distinct}")
       assert(deferred.asScala.forall((job,lane) => job==big && lane!=0),s"only class lanes defer: ${deferred.asScala.toList}")
       assertEquals(bigCalls.get,large-50,"the reclaim keeps the 50 windows accepted before the cancellation and annotates the rest")
+    }
+  }
+
+  // ---- Several large lanes (`indexing.largeLanes`), on what the server's loader gives ----
+  /** The fixture's configuration with the capacity that the server's loader gives (Config.load, which decodes and
+    * validates as a start does) for a file of `config.example.json` with this `indexing` section. */
+  private def loaded(indexing: Json): Config = {
+    val example=Wire.parse(Files.readString(Path.of("config.example.json"))).asObject.get
+    val directory=Files.createTempDirectory("chronicle-config"); val file=directory.resolve("server.json")
+    try {
+      Files.writeString(file,Json.fromJsonObject(example.add("indexing",indexing)).noSpaces)
+      Fixtures.config().copy(indexing=Config.load(file.toString).indexing)
+    } finally { Files.deleteIfExists(file); Files.delete(directory) }
+  }
+  /** What a worker's lanes do on `s`, recorded at the archive's port: each claim of a lane (the lane, the job it took or
+    * none), each progress report (job, lane, total), each deferral (job, lane) and the jobs whose publication returned. */
+  private final class LaneRun(s: ContractStore) {
+    val claims=new ConcurrentLinkedQueue[(Int,Option[UUID])]()
+    val reports=new ConcurrentLinkedQueue[(UUID,Int,Int)]()
+    val deferred=new ConcurrentLinkedQueue[(UUID,Int)]()
+    val published=new ConcurrentLinkedQueue[UUID]()
+    val archive: SessionArchive = new ForwardingArchive(s.archive) {
+      override def claimInLane(profiles: Set[String],scope: ClaimScope,lease: Int,lane: ClaimLane): ClaimOutcome = {
+        val outcome=super.claimInLane(profiles,scope,lease,lane)
+        claims.add((lane.index,outcome match { case ClaimOutcome.Claimed(claim) => Some(claim.jobId); case _ => None })); outcome
+      }
+      override def progress(claim: Claim,done: Int,total: Int): Boolean = { reports.add((claim.jobId,claim.facts.fold(-1)(_.lane),total)); super.progress(claim,done,total) }
+      override def defer(claim: Claim,total: Int): Boolean = { deferred.add((claim.jobId,claim.facts.fold(-1)(_.lane))); super.defer(claim,total) }
+      override def publishProblems(claim: Claim,rows: ProblemRows): Boolean = { val result=super.publishProblems(claim,rows); published.add(claim.jobId); result }
+    }
+    def done(jobs: List[UUID]): Boolean = jobs.forall(published.contains)
+    /** Whether each of `lanes` has made a claim that took nothing after the first `mark` claims. */
+    def idleSince(mark: Int,lanes: Range): Boolean = { val later=claims.asScala.toList.drop(mark); lanes.forall(lane => later.contains((lane,None))) }
+    /** The lanes that reported progress of a job of more than LargeJobs.windows windows. */
+    def largeRuns: List[(UUID,Int)] = reports.asScala.toList.collect { case (job,lane,total) if total>LargeJobs.windows => (job,lane) }.distinct
+  }
+  /** Polls `value` until `done`, at most for `own`, or for what the case's leg gives in its place (`StoreAdapter.caseWait`
+    * with the bound the leg declares for the case); a wait that ends by its time fails the case saying `what` did not
+    * happen, with the value it last read. The wait only ends a hung run. On a leg that declares a bound for the case no
+    * wait is shorter than that bound, whatever the leg's adapter gives (the ClickHouse leg's gives the bound itself; a
+    * leg whose adapter gives a wait as it is gets the bound here): a wait begins after the case has begun, so one that
+    * ends by its time has outlasted the case's bound, and it is the bound that fails a slow run. */
+  private def awaited[A](what: String,own: FiniteDuration,declared: Option[FiniteDuration])(value: IO[A])(done: A => Boolean): IO[A] = {
+    val wait=declared.fold(adapter.caseWait(own,None))(bound => adapter.caseWait(own,declared).max(bound))
+    (IO.sleep(20.millis) *> value).iterateUntil(done).timeoutTo(wait,value.flatMap(last => IO.raiseError(new AssertionError(s"$what: $last"))))
+  }
+  private def claimedBy(log: WorkerLog,job: UUID): List[String] = claimLine(log,job).map(_.split(' ').filter(f => f.startsWith("lane=") || f.startsWith("step=")).mkString(" "))
+
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("large lanes, the server's loader on a configuration without indexing.largeLanes: the worker runs one sized job at a time, on lane 0: while the first stands in its window the second stays Queued without an attempt, every other lane claims and passes it, and the small jobs are published; released, lane 0 runs the second after the first") {
+    val config=loaded(Json.obj("claimOrder"->Json.fromString("waiting"),"annotationSessions"->Json.fromInt(5)))
+    store(adapter,config) { s =>
+      val c=s.config; val lanes=c.indexing.annotationSessions
+      val sized=List("a","b").zipWithIndex.map((owner,second) => job(s,owner,second,false,Some(150)))
+      val small=List(job(s,"c",2,false),job(s,"c",3,true))
+      val run=new LaneRun(s); val log=new WorkerLog
+      val standing=Ref.unsafe[IO,Set[String]](Set.empty); val release=Deferred.unsafe[IO,Unit]
+      // The sized jobs (owners a and b) stop in their window until the release; owner c's small ones are answered.
+      val model=new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+          (if(owner=="c") IO.unit else standing.update(_+owner) *> release.get) *> annotator.annotate(owner,window,previous)
+      }
+      worker(run.archive,c,admission(c),log,model).run.background.use { _ => for {
+        stood <- awaited("no sized job came to stand in its window with the small jobs published (standing owners, small jobs published)",2.minutes,None)(standing.get.map(now => (now,run.done(small))))((now,published) => now.nonEmpty && published).map(_._1)
+        _ <- IO(assertEquals(stood,Set("a"),"the oldest sized job stands, alone"))
+        mark <- IO(run.claims.size)
+        _ <- awaited("not every other lane claimed and took nothing while the first sized job stood (claims: lane, job)",2.minutes,None)(IO(run.claims.asScala.toList.drop(mark)))(_ => run.idleSince(mark,1 until lanes))
+        _ <- standing.get.map(now => assertEquals(now,Set("a"),"one sized job at a time"))
+        _ <- IO {
+          val waiting=s.queueRow(sized(1))
+          assertEquals((waiting.state,waiting.attempts,waiting.total),(JobState.Queued,0,Some(150)),"the second sized job waits, no attempt charged")
+          assertEquals(claimedBy(log,sized(1)),Nil)
+        }
+        _ <- release.complete(())
+        _ <- awaited("released, the sized jobs were not both published (published jobs)",2.minutes,None)(IO(run.published.asScala.toList))(_ => run.done(sized))
+      } yield () }.unsafeRunSync()
+      assertEquals(sized.map(claimedBy(log,_)),List.fill(2)(List("lane=0 step=Preferred")),"lane 0 took both, each by its first step")
+      assertEquals((sized++small).map(s.queueRow(_).state),List.fill(4)(JobState.Complete))
+    }
+  }
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("large lanes, the server's loader on a configuration with indexing.largeLanes 2: the worker runs two large jobs at once and no more: two of three jobs of 101 windows stand in their windows, on lanes 0 and 1, while the third is Queued, sized and without an attempt, every other lane claims and passes it, and the small jobs are published; only lanes 0 and 1 ever report more than 100 windows and only the other lanes defer; released, all three are published".tag(TwoLargeLanes)) {
+    val config=loaded(Json.obj("claimOrder"->Json.fromString("waiting"),"annotationSessions"->Json.fromInt(5),"largeLanes"->Json.fromInt(2)))
+    store(adapter,config) { s =>
+      val c=s.config; val a=s.archive; val lanes=c.indexing.annotationSessions
+      val tags=List("one","two","three")
+      val big=tags.zip(owners).zipWithIndex.map { case ((tag,owner),second) => val id=a.ingest(owner,windows(large,tag)).jobId; order(s,id,second,false); tag -> id }.toMap
+      val small=List(job(s,"a",3,false),job(s,"b",4,true))
+      val run=new LaneRun(s); val log=new WorkerLog
+      val standing=Ref.unsafe[IO,Set[String]](Set.empty); val release=Deferred.unsafe[IO,Unit]
+      // A job of 101 windows stops in the first window it asks about until the release; the small jobs are answered.
+      val model=new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = {
+          val source=window.sourceJson.noSpaces
+          tags.find(tag => source.contains(s"$tag message ")).fold(IO.unit)(tag => standing.update(_+tag) *> release.get) *> annotator.annotate(owner,window,previous)
+        }
+      }
+      def waiting(stood: Set[String]): List[(JobState,Int,Option[Int])] = tags.filterNot(stood).map(tag => s.queueRow(big(tag))).map(row => (row.state,row.attempts,row.total))
+      val settled=standing.get.map(stood => (stood,waiting(stood),run.done(small)))
+      worker(run.archive,c,admission(c),log,model).run.background.use { _ => for {
+        // What needs no publication of a large job comes first.
+        state <- awaited("two large jobs did not come to stand in their windows with the third deferred and the small jobs published (standing; the others' state, attempts, windows; small jobs published)",2.minutes,twoLargeLanesBound)(settled) {
+          (stood,others,published) => stood.size==tags.size || (stood.size==2 && others==List((JobState.Queued,0,Some(large))) && published)
+        }
+        stood=state._1
+        _ <- IO(assertEquals(stood.size,2,s"no more than indexing.largeLanes large jobs stand in their windows at once: $stood"))
+        _ <- IO(assertEquals(run.largeRuns.sortBy(_._2).map((job,lane) => (stood.map(big).contains(job),lane)),List((true,0),(true,1)),s"the two that stand report their windows on lanes 0 and 1, one each: ${run.largeRuns}"))
+        mark <- IO(run.claims.size)
+        _ <- awaited("not every other lane claimed and took nothing while two large jobs stood (claims: lane, job)",2.minutes,twoLargeLanesBound)(IO(run.claims.asScala.toList.drop(mark)))(_ => run.idleSince(mark,2 until lanes))
+        _ <- settled.map(now => assertEquals((now._1,now._2),(stood,List((JobState.Queued,0,Some(large)))),"the third still waits, sized and without an attempt, and has not reached a window"))
+        _ <- release.complete(())
+        _ <- awaited("released, the three large jobs were not all published (published jobs)",5.minutes,twoLargeLanesBound)(IO(run.published.asScala.toList))(_ => run.done(big.values.toList))
+      } yield () }.unsafeRunSync()
+      assertEquals((big.values.toList++small).map(s.queueRow(_).state).distinct,List(JobState.Complete))
+      assertEquals(run.largeRuns.map(_._1).toSet,big.values.toSet,"each of the three reported its windows")
+      assert(run.largeRuns.forall((_,lane) => lane<2),s"only lanes 0 and 1 run more than ${LargeJobs.windows} windows: ${run.largeRuns}")
+      assert(run.deferred.asScala.forall((job,lane) => big.values.toSet(job) && lane>=2),s"only the other lanes defer, and only the jobs of 101 windows: ${run.deferred.asScala.toList}")
+      assertEquals(deferrals(log).size,run.deferred.size)
     }
   }
 
@@ -300,4 +429,51 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
     * before the bound has passed: it is the bound that fails a slow run of the case. */
   private val workerRunOnClickHouse: FiniteDuration=10.minutes
   override protected def workerRunBound: Option[FiniteDuration] = Some(workerRunOnClickHouse)
+  /** The bound of "large lanes, the server's loader on a configuration with indexing.largeLanes 2: …" on this leg: 15
+    * minutes. It is declared ahead of a failure, not after one: the case fit this leg's 5 minutes in both of its
+    * measurements. So it is no instance of the owner's standing rule, which is for a contract case that does not
+    * fit a leg's bound (Q328: "that one case gets a declared bound there of three times its time measured at a load
+    * of about 50, rounded up to a multiple of 5 minutes, stated beside it with the measurement"). It takes its value
+    * from that rule's arithmetic and is declared by the precedent of "T5 worker run" above (the coordinator's
+    * rulings 3 and 5 of unit LL, open to the owner's objection: the alternative is no declared bound, and the case
+    * then fails by the leg's bound alone when the host is loaded).
+    *
+    * Measured on 2026-12-11, passing each time. Alone on this leg at f003c7648, to its end under a scratch bound of
+    * 30 minutes: 225.9 s, at a 1-minute load of 30.3 to 54.6 during the case with a median of 37.7, below the rule's
+    * "about 50"; one run, not repeated. In this leg's whole lane at 4638db9fd, under this bound: 240.0 s; the lane
+    * ran from 15:23:44 to 15:58:01 UTC, began at a load of 47 and ended at 58, with one reading of 85 between. Three
+    * times either time (678 s, 720 s), rounded up to a multiple of 5 minutes, is 15 minutes.
+    *
+    * Why it is declared although the case fit: in the lane, at a load of about 50, the case took four fifths of the
+    * 5 minutes; the note of "T11 … flag on" above records 406.8 s in a lane at a load of 60 to 128 for a case of
+    * 282.6 s alone, a ratio by which this case would not fit; and "T5 worker run" above was given its bound in the
+    * same position (148 to 178 s in the lane, each run inside the 5 minutes). The case has a worker of five lanes
+    * index and publish three jobs of 101 windows, two of them at once and the third after them, where that case has
+    * one such job. Nothing of the case's body is changed for the bound; the in-memory, the PostgreSQL and the
+    * MongoDB leg keep the suite's bound (on the MongoDB leg the case took 16.8 s alone and 22.9 s in that leg's
+    * lane).
+    *
+    * Each of the case's waits for the worker has a bound of its own in the case, two minutes and, for the publication
+    * of the three jobs, five, which only ends a hung run (`awaited`). On this leg each of them is this bound
+    * (`StoreAdapter.caseWait`): a wait begins after the case has begun, so none ends by its time before the bound has
+    * passed, and it is the bound that fails a slow run of the case. */
+  private val twoLargeLanesOnClickHouse: FiniteDuration=15.minutes
+  override protected def twoLargeLanesBound: Option[FiniteDuration] = Some(twoLargeLanesOnClickHouse)
+  /** The bound of "T5: a Running incremental job whose lease ended, ..." on this leg: 15 minutes, by the owner's rule
+    * for a case of a ClickHouse or MongoDB leg that exceeds its limit or comes within a tenth of it in an otherwise
+    * passing run (decision Q604, 12 December 2026: such a case "gets a limit of about three times its largest measured
+    * time, stated beside it with the measurements and reported each time. First use: T5 gets 15 minutes.").
+    *
+    * Measured, the case on this leg under the suite's 5 minutes, in whole runs of the leg's lane or of a verification
+    * on a host shared with other suites and lanes (11 and 12 December 2026): it passed after 282.4 s, 288.2 s and
+    * 289.6 s, each within a tenth of the bound; the bound failed it after 306.7 s, 325.3 s, 348.4 s and 369.3 s in
+    * such runs and after 319.3 s run alone (one-minute load 86 at its start), and cut it at 301.3 s in a verification
+    * at a load of about 100. Three times the longest passing time, 289.6 s, is 869 s: 15 minutes, which is also more
+    * than twice the longest time seen. Nothing of the case's body is changed for the bound; the in-memory and the
+    * PostgreSQL leg keep the suite's bound.
+    *
+    * The case waits for nothing by a time of its own: it runs the worker twice on the calling thread, so it is the
+    * bound that fails a slow run of it. */
+  private val leaseEndedRunOnClickHouse: FiniteDuration=15.minutes
+  override protected def leaseEndedRunBound: Option[FiniteDuration] = Some(leaseEndedRunOnClickHouse)
 }

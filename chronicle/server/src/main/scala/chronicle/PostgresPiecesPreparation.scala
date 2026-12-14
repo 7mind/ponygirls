@@ -7,7 +7,7 @@ import ponygirls.retrieval.*
 private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends PiecesPreparationJournal.Journal {
   import PiecesPreparationJournal.*
   import PostgresPiecesPreparation.{Open,origin}
-  import PiecesSweep.{Position,PruneKey,Selected}
+  import PiecesSweep.{AnchorPosition,Position,PruneKey,Selected}
 
   private def state(value: String): State = value match {
     case "preparing" => State.Preparing
@@ -99,6 +99,31 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
   def hasOpenForPrune(key: PruneKey): Boolean = Sql.one(c,
     s"SELECT 1 FROM ch_pieces_preparation WHERE ${pruneMembership(key)} AND $Open LIMIT 1",
     (List(key.session)++key.candidate)*)(_ => true).nonEmpty
+
+  /** Seek all stage-bearing rows, even retained ones. Filtering by state or epoch here defeats the index bound. */
+  def nextAnchor(session: UUID,after: Option[AnchorPosition]): Option[AnchorPosition] = {
+    def seek(bound: String,args: List[Sql.Param]): Option[AnchorPosition] = Sql.one(c,s"""SELECT candidate,binding_kind,version,incarnation,attempt
+      FROM ch_pieces_preparation WHERE session_id=? AND stage_token IS NOT NULL $bound
+      ORDER BY candidate,binding_kind,version,incarnation,attempt DESC LIMIT 1""",(session::args)*)(r =>
+      AnchorPosition(Position(Key(session,r.getObject(1,classOf[UUID])),r.getInt(5)),r.getString(2)=="published-fill",r.getString(3),r.getLong(4)))
+    after match {
+      case None => seek("",Nil)
+      case Some(p) =>
+        val prefix=List[Sql.Param](p.row.key.candidate,if(p.fill) "published-fill" else "claimed",p.version,p.epoch)
+        seek("AND candidate=? AND binding_kind=? AND version=? AND incarnation=? AND attempt<?",prefix:+p.row.number)
+          .orElse(seek("AND (candidate,binding_kind,version,incarnation)>(?,?,?,?)",prefix))
+    }
+  }
+
+  def lockAnchor(p: AnchorPosition): Option[Attempt] = Sql.one(c,"""SELECT * FROM ch_pieces_preparation
+    WHERE session_id=? AND candidate=? AND attempt=? AND state='abandoned' AND stage_token IS NOT NULL FOR UPDATE NOWAIT""",
+    p.row.key.session,p.row.key.candidate,p.row.number)(attempt(p.row.key,_)).filter(a => AnchorPosition.of(a).contains(p))
+
+  def removeAnchor(a: Attempt,keepOrdinal: Boolean): Unit = {
+    val stmt=if(keepOrdinal) "UPDATE ch_pieces_preparation SET stage_token=NULL" else "DELETE FROM ch_pieces_preparation"
+    Check(Sql.exec(c,s"$stmt WHERE session_id=? AND candidate=? AND attempt=?",a.key.session,a.key.candidate,a.number)==1,
+      "internal","locked detached anchor disappeared")
+  }
 
   def lockOpen(p: Position): Option[Attempt] = Sql.one(c,s"""SELECT * FROM ch_pieces_preparation
     WHERE session_id=? AND candidate=? AND attempt=? AND $Open FOR UPDATE NOWAIT""",

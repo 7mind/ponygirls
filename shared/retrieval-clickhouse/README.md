@@ -94,6 +94,12 @@ lock, and physical collection by the normal inventory is not wired for Manifest 
 [`ClickHouseEngine.scala:66–79,125–140`](../clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala#L66)).
 Collection beside a writer has not been demonstrated by the owned-server capacity runs.
 
+`ManifestCollectionTables.in` is an opt-in inventory over the caller's snapshot. It validates each supplied Manifest
+binding and discovers fixed, current, historical and pre-created targets once in the service's own database. An owned
+server returned 0–3 vector widths in 87–183 bytes (11–19 ms); a response crossing the engine's 64 MiB answer bound
+was refused before either floor or any delete. A full catalogue and overlapping writers have not been tested.
+Chronicle does not call this helper yet; the Direct inventory and its callers are unchanged.
+
 ## What it guarantees
 
 The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence is kept here.
@@ -682,6 +688,71 @@ Only an engine with no usable explicit timeout keeps its default in that case. T
 interrupt points. HTTP request/answer waits and the separate floor check retain the engine's own bounds (20 s server execution and 25 s client wait in production); the adapter
 cannot interrupt them or a running callback. It checks the caller's clock after every read and callback,
 and `unavailable/deadline-exceeded` takes precedence over any failure arriving after expiry.
+
+### Internal rank restriction
+
+A present `RankRestriction` is intersected with explicit `among` before any ID lookup. Bounded namespace
+lookups apply current head eligibility, archive/expiry, attributes and live admission in the caller's snapshot,
+including own writes. The subsequent statements bind just the admitted head generations: one exact set of
+names, split across URL fields rather than into candidate windows. Direct reads admitted current heads for
+Lexical and joins their keys to publications for Semantic/Hybrid. Manifest resolves the admitted installed
+heads' logical ranges. The selected corpus still supplies consent and compatibility. Completion counts, both
+cuts, the common-word probe, vetoes, fusion and continuation frames all use this same population.
+
+There is no new source-count limit. In every phase the engine preflights the complete request including framing
+and any own-write transport. No lookup or selection is retried after sending a failed statement. A selection that
+cannot fit refuses whole with `unavailable/capacity-exceeded`; passing the lookups alone does not promise that
+later requests fit. Present-empty selects no candidates after the same validation; absence uses the old path.
+
+Restricted lookups are also batched against the engine's configured answer size before sending. Each admitted ID
+can return one 54-byte JSONEachRow record (36 UUID bytes plus field name, punctuation and newline). A 16 KiB
+answer bound thus permits at most 303 IDs per lookup even if more fit the request. This does not shrink the one
+global selection or change the default measurements below, where the request field fills first.
+
+**Measured, 12 December 2026.** On an owned server, `MeasureRankRestriction` planted 24,506 UUID heads per
+layout, with one attribute and one piece with a 256-component Float32 vector per head, one owner, and a reader
+admitted through its group. The optional overlay made one head ineligible. With 24,506 IDs offered, 24,506
+intersected and 24,506 admitted (24,505 with the overlay), both layouts finished exact selection. Binding, 11
+lookups, one final selection, the opening read and the intervening floor checks took 27 requests per call.
+
+| Layout, view | Lookup targets total / largest (bytes) | Final targets Lexical / Semantic (bytes) | Semantic lookup / final wire time (s) | Wall time Lexical / Semantic (s) |
+|---|---:|---:|---:|---:|
+| Direct, read | 1,417,049 / 132,880 | 908,416 / 909,907 | 1.06 / 2.96 | 2.90 / 4.43 |
+| Direct, own writes | 1,473,028 / 137,969 | 917,199 / 920,476 | 1.53 / 3.34 | 3.96 / 5.48 |
+| Manifest, read | 1,418,171 / 132,982 | 908,514 / 909,911 | 2.22 / 6.55 | 4.94 / 9.29 |
+| Manifest, own writes | 1,486,723 / 139,214 | 919,689 / 925,615 | 2.62 / 7.27 | 5.49 / 10.49 |
+
+Targets include URL framing and the SQL when carried beside an overlay. Multipart bodies including their framing
+were 725 bytes per lookup/frame in Direct and 767 in Manifest; without the overlay the bodies held SQL, at most
+7,876 and 12,001 bytes respectively. With 512 of the 24,506 heads selected, one lookup sufficed and Semantic wall
+time was 1.30 s in Direct and 4.74 s in Manifest. With all IDs offered and explicit `among` of 512, one lookup again
+sufficed. This is a measurement of the head restriction and these piece scans, not a capacity claim for millions of pieces.
+
+A direct bound head predicate with the existing array encoding fit 2,299 of these IDs (131,046 bytes in its
+field), but 2,300 required 131,103 bytes against the 131,072-byte field ceiling. The full array would need
+1,396,845 bytes in one field; even packed with a one-byte separator, the encoded source keys alone would need
+1,200,793 bytes against the 1,048,576-byte target ceiling. Admitted UUID generations instead need 906,721 bytes
+for all 24,506, before field and request framing. On 512 spaced IDs, namespace lookups took 0.21 s Direct and
+0.31 s Manifest; key-prefix lookups needed four batches and took 0.63 and 1.19 s, reading 212,554 and 480,860
+rows versus 81,292 and 156,255. On this spread, prefixes added requests without avoiding the granules.
+
+**Measured whole-refusal boundary (Q599).** Keeping the overlay and a single 90,000-byte exclusion term on
+Semantic rank, vary only the number of offered UUIDs. The successful near-limit path used the veto probe and
+then the final selection; one more ID still passed every lookup but could not send either the combined selection
+or its veto probe. The binding limit was the *target*, not the largest field or the multipart body:
+
+| Layout | Last pass / first refusal (offered IDs) | Last pass / first refusal (admitted IDs) | Largest sent / required unsent veto target (bytes) | Wall time pass / refusal (s) |
+|---|---:|---:|---:|---:|
+| Direct | 23,666 / 23,667 | 23,665 / 23,666 | 1,048,551 / 1,048,588 | 4.70 / 1.45 |
+| Manifest | 23,527 / 23,528 | 23,526 / 23,527 | 1,048,543 / 1,048,580 | 13.27 / 2.92 |
+
+These are boundaries of the stated request shapes, not a fixed cardinality cap. The engine's exact envelope
+applies to each continuation as well. Reproduce in the pinned shell on its owned server:
+
+```sh
+nix develop .#chronicle --command python3 nix/tests/with-owned-clickhouse.py bash scripts/backend-sbt.sh \
+  'retrievalClickhouse/Test/runMain ponygirls.retrieval.clickhouse.MeasureRankRestriction'
+```
 
 ## The queue of the jobs that can be claimed
 

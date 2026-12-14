@@ -51,8 +51,10 @@
 # state, through MCP the count and then the leg exactly, with no pass through the index (the medium project's 30,000
 # pieces are within the 125,000 up to which a counted set is ranked exactly, SemanticLegBudget.exactPieces, and above
 # the 20,000 of before 2026-12-09, when the count of such a filter was followed by the leg through the index), and of
-# the list, whose operand is walked before it is counted, the leg through the index, the count and then the leg
-# exactly. A statement that reads what a leg reads and that the script cannot name fails the
+# the list the same two statements, the count and then the leg exactly, with no pass through the index: the project is
+# a required field of the list's expression, under which its operand is counted before it is ranked (the list without
+# a filter keeps the walk first, as the requests without a filter above). A statement that reads what a leg reads and
+# that the script cannot name fails the
 # request's assertion, as a missing one does and a transaction without its end in the log, so a fixture that does not
 # crowd the leg fails it: with N = 20,000 (form piece, 64MB, 2026-12-08) every first pass came back full and the eight
 # assertions of the two crowded states failed. The budget and the assertions are the same in the four runs.

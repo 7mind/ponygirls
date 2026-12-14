@@ -92,13 +92,31 @@ private[clickhouse] object SGenRow extends RowCodec[StoredStaging] {
 /** A generation ([[ChronicleKinds.Gen]]). `published`: a switch made it its source's published generation; it stays
   * so for the views that name it when a later switch replaces it. `version`: its version of its lineage, from its
   * switch on. `cut`: where its lineage's next version continues, as `ProblemRows.Cut.json` wrote it. */
-private[clickhouse] final case class StoredGeneration(source: UUID, id: UUID, revision: Int, profile: String, format: String, lineage: UUID, version: Option[Int], run: UUID, job: UUID,
-  parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID] = None, retiredBy: Option[UUID] = None) {
+private[clickhouse] final case class StoredGeneration(source: UUID, id: UUID, revision: Int, profile: String, format: String | Null, lineage: UUID, version: Option[Int], publishingRun: Option[UUID], publishingJob: Option[UUID],
+  parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID], retiredBy: Option[UUID]) {
+  def formatLabel: Option[String] = Option(format)
+  // Ordinary staging always knows both. Historical work readers test their presence before use.
+  def run: UUID = publishingRun.getOrElse(Stored.broken(ChronicleKinds.Gen))
+  def job: UUID = publishingJob.getOrElse(Stored.broken(ChronicleKinds.Gen))
+  /** A flat's batch namespace is its own id, not a lineage claim. A staged description also lacks a
+    * version, but is never a pin. */
+  def flat: Boolean = published && version.isEmpty && parent.isEmpty && lineage == id
+  def pointer: PublishedGeneration = version match {
+    case Some(v) if published => PublishedGeneration.Lineage(id, revision, lineage, v)
+    case None if flat => PublishedGeneration.Flat(id, revision)
+    case _ => Stored.broken(ChronicleKinds.Gen)
+  }
+
   // A retired publishing root still activates its dependent markers until they are all materialized or folded.
   def activates(witness: TicketWitness): Boolean = published && id == witness.root && version.contains(0) && lineage == id && parent.isEmpty && publishedBy.contains(witness.ticket)
 
   /** In a format that this release's readers answer. */
-  def current: Boolean = GenerationRows.formats.contains(format)
+  def current: Boolean = formatLabel.exists(GenerationRows.formats.contains)
+}
+private[clickhouse] object StoredGeneration {
+  def apply(source: UUID, id: UUID, revision: Int, profile: String, format: String, lineage: UUID, version: Option[Int], run: UUID, job: UUID,
+    parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID] = None, retiredBy: Option[UUID] = None): StoredGeneration =
+    StoredGeneration(source, id, revision, profile, format, lineage, version, Some(run), Some(job), parent, passages, pieces, cut, retired, published, publishedBy, retiredBy)
 }
 private[clickhouse] object GenRow extends RowCodec[StoredGeneration] {
   import Stored.*
@@ -106,20 +124,33 @@ private[clickhouse] object GenRow extends RowCodec[StoredGeneration] {
   val Staged = "staged"
   val Published = "published"
   def key(source: UUID, generation: UUID): String = kind.key(source, generation)
+  /** The unique job of a pin's coordinates, with its HISTORICAL publishing run. A retry of
+    * that job can have a different run today. Missing evidence is not publishing authority. */
+  def publishingWork(view: ponygirls.clickhouse.ReadView, owner: String, gen: StoredGeneration): Option[(UUID, UUID)] = for {
+    run <- gen.publishingRun
+    index <- view.get(ChronicleKinds.JobKey.name, ChronicleKinds.JobKey.key(gen.source,gen.revision,gen.profile))
+    jobId = id(ChronicleKinds.JobKey,index.body) if gen.publishingJob.forall(_ == jobId)
+    row <- view.get(JobRows.kind.name,JobRows.kind.key(jobId))
+    job = JobRows.value(JobRows.kind,row.body) if job.id == jobId && job.source == gen.source && job.owner == owner && job.revision == gen.revision && job.profile == gen.profile
+  } yield job.id -> run
   def row(value: StoredGeneration): Row = Row(kind.name, key(value.source, value.id), Json.obj("revision" -> Json.fromInt(value.revision), "profile" -> Json.fromString(value.profile),
-    "format" -> Json.fromString(value.format), "lineage" -> Json.fromString(value.lineage.toString), "version" -> value.version.fold(Json.Null)(Json.fromInt),
-    "run" -> Json.fromString(value.run.toString), "job" -> Json.fromString(value.job.toString), "parent" -> maybe(value.parent.map(_.toString)),
+    "format" -> maybe(value.formatLabel), "lineage" -> Json.fromString(value.lineage.toString), "version" -> value.version.fold(Json.Null)(Json.fromInt),
+    "run" -> maybe(value.publishingRun.map(_.toString)), "job" -> maybe(value.publishingJob.map(_.toString)), "parent" -> maybe(value.parent.map(_.toString)),
     "passages" -> Json.fromInt(value.passages), "pieces" -> Json.fromInt(value.pieces), "cut" -> value.cut.getOrElse(Json.Null), "retired" -> Json.fromBoolean(value.retired)).mapObject { fields =>
       val publishing = value.publishedBy.fold(fields)(ticket => fields.add("publishedBy", Json.fromString(ticket.toString)))
       value.retiredBy.fold(publishing)(ticket => publishing.add("retiredBy", Json.fromString(ticket.toString)))
     }.noSpaces,
-    Columns.empty.copy(s1 = if (value.published) Published else Staged, s2 = value.run.toString))
+    Columns.empty.copy(s1 = if (value.published) Published else Staged, s2 = value.publishingRun.fold("")(_.toString)))
   def value(row: Row): StoredGeneration = {
     val key = parts(kind, row.key)
     val body = fields(kind, row.body)
     if (row.columns.s1 != Published && row.columns.s1 != Staged) broken(kind)
-    StoredGeneration(id(kind, key(0)), id(kind, key(1)), body.number(kind, "revision"), body.text(kind, "profile"), body.text(kind, "format"), body.id(kind, "lineage"),
-      body.maybeWhole(kind, "version").map(version => if (version.isValidInt) version.toInt else broken(kind)), body.id(kind, "run"), body.id(kind, "job"),
+    val format = body.json(kind, "format").as[Option[String]].getOrElse(broken(kind))
+    def optionalId(name: String): Option[UUID] = body.json(kind, name).as[Option[String]].getOrElse(broken(kind)).map(id(kind, _))
+    val (run, job) = optionalId("run") -> optionalId("job")
+    if (row.columns.s2 != run.fold("")(_.toString) || (row.columns.s1 == Staged && (run.isEmpty || job.isEmpty || format.isEmpty))) broken(kind)
+    StoredGeneration(id(kind, key(0)), id(kind, key(1)), body.number(kind, "revision"), body.text(kind, "profile"), format.orNull, body.id(kind, "lineage"),
+      body.maybeWhole(kind, "version").map(version => if (version.isValidInt) version.toInt else broken(kind)), run, job,
       body.maybeText(kind, "parent").map(id(kind, _)), body.number(kind, "passages"), body.number(kind, "pieces"), body("cut").filterNot(_.isNull), body.flag(kind, "retired"),
       row.columns.s1 == Published, body.maybeText(kind, "publishedBy").map(id(kind, _)), body.maybeText(kind, "retiredBy").map(id(kind, _)))
   }
@@ -136,8 +167,10 @@ private[clickhouse] object LSegRow extends RowCodec[Segment] {
   def value(row: Row): Segment = {
     val key = parts(kind, row.key)
     val (lo, hi) = Points.range(kind, row.columns.a1)
-    if (!row.columns.n1.isValidInt) broken(kind)
-    Segment(id(kind, key(0)), Points.kind(kind, text(kind, key(1))), row.columns.n1.toInt, lo, hi, id(kind, row.columns.s1), row.columns.n2)
+    if (!row.columns.n1.isValidInt || row.columns.n1 < 0 || lo._1 < 0 || lo._2 < 0) broken(kind)
+    val segment = Segment(id(kind, key(0)), Points.kind(kind, text(kind, key(1))), row.columns.n1.toInt, lo, hi, id(kind, row.columns.s1), row.columns.n2)
+    if (LSegRow.row(segment) != row) broken(kind)
+    segment
   }
 }
 private[clickhouse] object Segment {
@@ -169,15 +202,21 @@ private[clickhouse] object BatchRow extends RowCodec[StoredBatch] {
 }
 
 /** A version of a lineage ([[ChronicleKinds.LVer]]): the generation, and the run and job that published it. */
-private[clickhouse] final case class StoredVersion(lineage: UUID, version: Int, generation: UUID, run: UUID, job: UUID)
+private[clickhouse] final case class StoredVersion(lineage: UUID, version: Int, generation: UUID, publishingRun: Option[UUID], publishingJob: Option[UUID])
+private[clickhouse] object StoredVersion {
+  def apply(lineage: UUID, version: Int, generation: UUID, run: UUID, job: UUID): StoredVersion = StoredVersion(lineage, version, generation, Some(run), Some(job))
+}
 private[clickhouse] object LVerRow extends RowCodec[StoredVersion] {
   import Stored.*
   val kind: Kind = ChronicleKinds.LVer
-  def row(value: StoredVersion): Row = Row(kind.name, kind.key(value.lineage, value.version), Json.obj("job" -> Json.fromString(value.job.toString)).noSpaces,
-    Columns.empty.copy(s1 = value.run.toString, s2 = value.generation.toString, n1 = value.version.toLong))
+  def row(value: StoredVersion): Row = Row(kind.name, kind.key(value.lineage, value.version), Json.obj("job" -> maybe(value.publishingJob.map(_.toString))).noSpaces,
+    Columns.empty.copy(s1 = value.publishingRun.fold("")(_.toString), s2 = value.generation.toString, n1 = value.version.toLong))
   def value(row: Row): StoredVersion = {
     val key = parts(kind, row.key)
-    StoredVersion(id(kind, key(0)), number(kind, key(1), 10), id(kind, row.columns.s2), id(kind, row.columns.s1), fields(kind, row.body).id(kind, "job"))
+    val v = StoredVersion(id(kind, key(0)), number(kind, key(1), 10), id(kind, row.columns.s2), Option.when(row.columns.s1.nonEmpty)(id(kind, row.columns.s1)),
+      fields(kind, row.body).json(kind, "job").as[Option[String]].getOrElse(broken(kind)).map(id(kind, _)))
+    if (LVerRow.row(v) != row) broken(kind)
+    v
   }
   /** The newest version of a lineage: the last key under it. */
   def latest(lineage: UUID): ponygirls.clickhouse.KeyRange = ponygirls.clickhouse.KeyRange(kind.name, kind.prefix(lineage), None, 1, reverse = true)

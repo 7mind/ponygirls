@@ -39,14 +39,14 @@ final class ClaimOrderStartLineTest extends munit.FunSuite {
     }
     lines
   }
-  test("the server logs `claim order mode=source-id lanes=L` once it serves under today's order") {
+  test("the server logs `claim order mode=source-id lanes=L largeLanes=N` once it serves under today's order") {
     val lines=served(IndexingCapacity.defaults)
     assertEquals(lines.map(_.takeWhile(_!=' ')),List("chronicle","claim"))
-    assertEquals(lines.last,"claim order mode=source-id lanes=4")
+    assertEquals(lines.last,"claim order mode=source-id lanes=4 largeLanes=1")
   }
-  test("the server logs `claim order mode=waiting bulkLanes=B lanes=L` once it serves under the waiting order") {
+  test("the server logs `claim order mode=waiting bulkLanes=B lanes=L largeLanes=N` once it serves under the waiting order") {
     val lines=served(IndexingCapacity.defaults.copy(annotationSessions=5,claimOrder=ClaimOrderSetting.Waiting,bulkLanes=2))
     assertEquals(lines.map(_.takeWhile(_!=' ')),List("chronicle","claim"))
-    assertEquals(lines.last,"claim order mode=waiting bulkLanes=2 lanes=5")
+    assertEquals(lines.last,"claim order mode=waiting bulkLanes=2 lanes=5 largeLanes=1")
   }
 }

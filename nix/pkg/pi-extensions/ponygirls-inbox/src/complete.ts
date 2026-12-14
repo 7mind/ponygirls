@@ -10,7 +10,7 @@ const VERBS: readonly { verb: string; label: string; description: string; contin
   { verb: "done", label: "done OAn [note]", description: "report an operator action as done", continues: true, applies: (item) => item.kind === "action" && isOpen(item.status) },
   { verb: "dismiss", label: "dismiss Qn|OAn", description: "close an item without answering or doing it", continues: false, applies: (item) => item.kind !== "answer" && item.status !== "dismissed" },
   { verb: "reopen", label: "reopen Qn|OAn", description: "return a resolved item to the inbox", continues: false, applies: (item) => item.kind !== "answer" && !isOpen(item.status) },
-  { verb: "comment", label: "comment Qn|OAn text", description: "add a comment without resolving the item", continues: true, applies: (item) => isOpen(item.status) },
+  { verb: "follow-up", label: "follow-up Qn|OAn|An text", description: "add a follow-up without changing the item's status", continues: true, applies: () => true },
   { verb: "block", label: "block Qn|OAn reason", description: "mark an item blocked or update its blocker", continues: true, applies: (item) => isOpen(item.status) },
   { verb: "unblock", label: "unblock Qn|OAn", description: "clear a blocker and return an item to pending", continues: false, applies: (item) => item.status === "blocked" },
   { verb: "viewed", label: "viewed An", description: "mark an answer viewed", continues: false, applies: (item) => item.kind === "answer" && item.status !== "viewed" },
@@ -36,8 +36,10 @@ export function completeInboxArguments(argumentPrefix: string, items: readonly I
         ...items.map((item) => itemChoice(item, false, plain)),
       ];
     }
-    const verb = VERBS.find((candidate) => candidate.verb === previous[0]!.toLowerCase());
-    if (previous.length !== 1 || verb === undefined) return null;
+    if (previous.length !== 1) return null;
+    const token = previous[0]!.toLowerCase();
+    const verb = VERBS.find((candidate) => candidate.verb === (token === "comment" ? "follow-up" : token));
+    if (verb === undefined) return null;
     return items.filter((item) => verb.applies(item)).map((item) => itemChoice(item, verb.continues, plain));
   });
 }

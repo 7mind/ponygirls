@@ -30,10 +30,11 @@ import java.util.UUID
   *
   * Membership and purge intents are flushed to both search namespaces after the legacy locks and receipt,
   * in the same transaction. A rolled-back savepoint drops the intents it queued. */
-final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMutations {
+final class PostgresOwnerMutations private[chronicle](units: PostgresAccountUnits,files: Option[PostgresFileWrites.External]) extends OwnerMutations {
+  def this(units: PostgresAccountUnits) = this(units,None)
   private val db=units.db
   def mutate[A](owner: String)(work: OwnerUnit => A): A = units.writeOwner { (c,pending) =>
-    val unit=new PostgresOwnerMutations.Owning(c,owner,db,pending)
+    val unit=new PostgresOwnerMutations.Owning(c,owner,db,pending,files)
     unit.mutex(owner)
     work(unit)
   }
@@ -76,7 +77,9 @@ final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMut
 private object PostgresOwnerMutations {
   /** The unit of a transaction of one owner's mutations: the account unit of the transaction
     * (PostgresAccountUnits.Joined) with the owner's part. */
-  final class Owning(c: Connection,owner: String,db: Database,pending: PiecesPurge.Pending) extends PostgresAccountUnits.Joined(c,db.profiles.preferred.profile,pending.add) with OwnerUnit {
+  final class Owning(c: Connection,owner: String,db: Database,pending: PiecesPurge.Pending,files: Option[PostgresFileWrites.External])
+    extends PostgresAccountUnits.Joined(c,db.profiles.preferred.profile,pending.add) with OwnerUnit {
+    def this(c: Connection,owner: String,db: Database,pending: PiecesPurge.Pending) = this(c,owner,db,pending,None)
     /** The caller has the owner's mutation mutex: a request id cannot be bound by two units at once. */
     def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted =
       Sql.one(c,"SELECT digest,result,token FROM ch_mutations WHERE owner=? AND request_id=?",owner,request) { r => OwnerMutations.bound(r.getString(1),digest); Receipted(Wire.decode(Result.codecJson,Sql.json(r,"result")),true,Option(r.getObject("token",classOf[UUID]))) } match {
@@ -152,10 +155,24 @@ private object PostgresOwnerMutations {
       OwnerReindex(c,owner,request,targetProfile,selectionHash,confirm,db.profiles,db.indexingDefaultEnabled)
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = OwnerProfileSwitch(c,owner,request,db.profiles)
     def purge(source: UUID): Boolean = {
-      // First the source's live upload, in the writers' lock order (attempt row, then source row): it waits for a part
-      // or commit in flight, which then ends; a later part or commit finds the attempt aborted (gone).
-      Sql.exec(c,"UPDATE ch_uploads SET phase='Aborted',failure=?,terminal_at=clock_timestamp() WHERE owner=? AND source_key=(SELECT source_key FROM ch_sources WHERE id=? AND owner=?) AND phase='Open'",Uploads.purged,owner,source,owner)
-      Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND owner=?",source,owner)==1 && {
+      val selected=PostgresFileWrites.binding(files)
+      val rootArg=files.map(_.tag).toList
+      def matches(column: String): String = files.fold(s"$column IS NULL")(_ => s"$column IS NOT DISTINCT FROM decode(?,'hex')")
+      // Keep the first locks in the original order: attempt (wait for any part or commit), then source.
+      // The independent inventory binds a published source even after its revisions are deleted. The abort
+      // itself selects only the authorized source and attempt of that binding; no prior revision lock is needed.
+      Sql.exec(c,s"""UPDATE ch_uploads SET phase='Aborted',failure=?,terminal_at=clock_timestamp() WHERE owner=? AND source_key=(
+        SELECT s.source_key FROM ch_sources s LEFT JOIN ch_file_sources f ON f.source=s.id
+        WHERE s.id=? AND s.owner=? AND ${matches("f.binding")}) AND phase='Open' AND ${matches("files_binding")}""",
+        (Seq[Sql.Param](Uploads.purged,owner,source,owner) ++ rootArg ++ rootArg)*)
+      val authorized=Sql.one(c,"""SELECT f.binding,u.id,u.files_binding FROM ch_sources s
+        LEFT JOIN ch_file_sources f ON f.source=s.id
+        LEFT JOIN ch_uploads u ON u.owner=s.owner AND u.source_key=s.source_key AND u.phase='Open'
+        WHERE s.id=? AND s.owner=?""",source,owner) { r =>
+        PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(1)),selected)
+        if(r.getObject(2)!=null) PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(3)),selected)
+      }.nonEmpty
+      authorized && Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND owner=?",source,owner)==1 && {
         Sql.exec(c,"DELETE FROM ch_chunks WHERE generation IN(SELECT id FROM ch_generations WHERE session_id=?)",source); Sql.exec(c,"DELETE FROM ch_generations WHERE session_id=?",source); Sql.exec(c,"DELETE FROM ch_jobs WHERE session_id=?",source); Sql.exec(c,"DELETE FROM ch_revisions WHERE session_id=?",source)
         pending.purge(source)
         true

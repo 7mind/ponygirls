@@ -3,7 +3,7 @@ package chronicle.storage.memory
 import chronicle.*
 import chronicle.PiecesPreparationJournal.Origin
 
-private[memory] final class MemoryPiecesSweep(archive: MemoryArchive) extends PiecesSweep.Lane {
+private[memory] final class MemoryPiecesSweep(archive: MemoryArchive) extends PiecesSweep.AnchorLane {
   import PiecesSweep.*
 
   def seek(after: Option[Position],through: Option[Position],limit: Int): Option[Vector[Selected]] = archive.trySweep {
@@ -18,11 +18,39 @@ private[memory] final class MemoryPiecesSweep(archive: MemoryArchive) extends Pi
   def prune(key: PruneKey,after: Option[Position]): PruneResult = archive.trySweep {
     if(!archive.canPrunePieces(key)) PruneResult.Unchanged
     else {
-      val result=archive.publicationSearchUnits.sweepJoined((_,journal) => journal.prune(key,after))
-      if(result==PruneResult.Unchanged) archive.acknowledgePiecesPrune(key)
+      val (result,canAcknowledge)=archive.publicationSearchUnits.sweepJoined { (_,journal) =>
+        val result=journal.prune(key,after)
+        (result,result==PruneResult.Unchanged && journal.nextAnchor(key.session,None).isEmpty)
+      }
+      if(canAcknowledge) archive.acknowledgePiecesPrune(key)
       result
     }
   }.getOrElse(PruneResult.Busy(None))
+
+  def pruneAnchor(key: PruneKey,after: Option[AnchorWalk]): AnchorStep = archive.trySweep {
+    if(!archive.canPrunePieces(key)) AnchorStep.End
+    else archive.withPruneNoticeUndo {
+      archive.publicationSearchUnits.sweepJoined { (index,journal) =>
+        val life=index.incarnation(key.session.toString)
+        val prior=after.filter(_.at(life))
+        val moved=after.nonEmpty && prior.isEmpty
+        journal.nextAnchor(key.session,prior.map(_.after)) match {
+          case Some((row,a)) =>
+            val pruned=detached(a,life)
+            if(pruned) {
+              val keepOrdinal=key.candidate.nonEmpty && !key.candidate.contains(a.key.candidate) &&
+                !archive.searchVerifySource(key.session).exists(_.tombstone) && journal.latest(a.key).exists(_.number==a.number)
+              journal.removeAnchor(row,a,keepOrdinal)
+              if(keepOrdinal) archive.retiredPiecesMarker(a)
+            }
+            AnchorStep.Next(AnchorWalk(row,life.epoch,false),pruned,false,moved)
+          case None =>
+            if(!journal.pendingPrune(key)) archive.acknowledgePiecesPrune(key)
+            AnchorStep.End
+        }
+      }
+    }
+  }.getOrElse(AnchorStep.Busy)
 
   def examine(selected: Selected): Result = archive.trySweep {
     archive.withPruneNoticeUndo {

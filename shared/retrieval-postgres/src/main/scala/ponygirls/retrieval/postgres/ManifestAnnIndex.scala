@@ -72,6 +72,13 @@ object ManifestAnnIndex {
      LEFT JOIN pg_catalog.pg_opclass oc ON oc.oid=i.indclass[0]
      WHERE t.oid=pg_catalog.to_regclass(?)"""
 
+  /** Scalar catalog observation for readers that choose their branch in the statement's snapshot. */
+  private[postgres] def observation(dimensions: Int): RetrievalPlan = RetrievalPlan(
+    s"""coalesce((SELECT CASE WHEN own IS NOT TRUE THEN '${State.Foreign}'
+      WHEN usable IS NOT TRUE THEN '${State.Invalid}' WHEN eligible IS NOT TRUE THEN '${State.Pending}'
+      ELSE '${State.Ready}' END FROM ($catalogSql) observed),'${State.Absent}')""",
+    List(method,opclass,expression(dimensions,column),predicate(dimensions,column),name(dimensions),relation))
+
   /** Resolve the ANN entries relation as the rank statement does on this connection's search path, and the index by its
     * name within that relation's schema; the session's other schemas do not take part. Reads the catalog in the
     * transaction's snapshot. */

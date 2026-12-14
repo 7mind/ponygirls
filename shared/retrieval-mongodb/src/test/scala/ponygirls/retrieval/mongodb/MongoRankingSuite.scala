@@ -163,4 +163,57 @@ final class MongoRankingSuite extends ServerSuite {
     val members = index.read(_.members(membership(scope, "alpha beta"), Vector.empty[MemberRef])(_ :+ _))
     assertEquals(members.flatMap(_.matches), Vector(MemberMatch(0, 0, "split")))
   }
+
+  database.test("restricted rank shares one byte budget across individually affordable source batches") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "restricted-budget"
+    val writable = new IndexUnderTest(backend.index(namespace, None, 1, None))
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, None, 1, None, RetrievalLimits.production,
+      SearchLimits.production.copy(bytes = 250 * 1024L)).units(backend.store))
+    val ids = Vector.tabulate(256)(i => f"$i%04d" + "x" * 512)
+    writable.unit(_.putAll(ids.map(id => source(id, "alpha", Set("reader")))))
+    def request(names: Vector[String]) = ranked(scope, "alpha").copy(page = RankPage.Page(0, 1), restriction = Some(RankRestriction.of(names)))
+    val (left, right) = ids.splitAt(ids.size / 2)
+    def answer(index: IndexUnderTest, names: Vector[String]) = {
+      val result = index.read(_.rank(request(names), None))
+      (result.total, result.refs.map(_.source))
+    }
+    assertEquals(answer(capped, left), (128L, List(left.head)))
+    assertEquals(answer(capped, right), (128L, List(right.head)))
+    assertEquals(answer(writable, ids), (256L, List(ids.head)))
+    val refusal = intercept[RetrievalError](answer(capped, ids))
+    assertEquals((refusal.code, refusal.reason), ("unavailable", Some(UnavailableReason.CapacityExceeded)))
+  }
+
+  database.test("Manifest read-only rank sees only restricted current installs") { db =>
+    val store = db.store()
+    MongoRetrieval.prepare(store)
+    val index = new MongoRetrieval("restricted-installed", Some(ControlledFixtures.profile), 1, None,
+      RetrievalLimits.production, RetrievalLayout.Manifest)
+    val writer = ManifestAuthority("writer", None)
+    def write[A](operation: RetrievalUnit => A): A = store.write(unit => operation(index.on(unit)))
+    def installed(id: String, text: String): ManifestPin = {
+      val chunk = InputChunk(id, text, provenance)
+      val progress = StageProgress.append(StageProgress.Empty, chunk, None)
+      val version = id + "-v1"
+      val stage = write { u =>
+        val life = u.createIncarnation(id, Incarnation.Initial)(true)
+        val header = ManifestDescription(Vector.empty, Set("reader"), eligible = true, archived = false, None)
+        val desc = u.beginDescription(DescriptionSpec(id, life, DescriptionTarget.Install(version, None, Set.empty), version, header, 0))
+        val spec = StageSpec(id, life, version, None, writer, LexicalRule.id, ManifestMode.WordsOnly, 1, desc,
+          Set.empty, None, None, progress.digest, None)
+        u.beginStage(spec)(Some(writer))
+      }
+      write(_.stagePart(stage, StagePart.Chunks(0, Vector(chunk), Vector(None)))(Some(writer)))
+      assert(write(_.sealStage(stage, progress, 0)(Some(writer))).sealedVersion)
+      write(_.installStage(stage)(Some(writer)))
+    }
+    val kept = installed("kept", "alpha")
+    installed("outside", "alpha alpha alpha")
+    val request = ranked(scope, "alpha").copy(mode = RetrievalMode.Hybrid, reach = HybridReach.Every, page = RankPage.Page(0, 1),
+      restriction = Some(RankRestriction.of(Vector("kept", "absent"))))
+    val result = store.read(unit => index.reads(unit).rank(request, Some(ControlledFixtures.vector)))
+    val witness = RankedRef("kept", kept.version, Some(kept.id), 0, "kept", true, 1L, None, 1d / 61, 1)
+    assertEquals(result, Ranked(List(witness), 1L, CountScope.CandidateWindow, Some(2L), Some(0L)))
+  }
 }

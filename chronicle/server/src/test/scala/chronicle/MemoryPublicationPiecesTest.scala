@@ -29,6 +29,7 @@ final class MemoryPublicationPiecesTest extends PublicationPiecesContract(Memory
 }
 
 private object MemoryPublicationPiecesFixture extends PublicationPiecesContract.Backend {
+  val forms=List(SpaceForm.Piece,SpaceForm.Text)
   import PublicationPieces.*
   def use(config: Config,form: SpaceForm)(work: PublicationPiecesContract.Fixture => Unit): Unit = {
     val catalog=IndexProfileCatalog.current(config)
@@ -61,18 +62,30 @@ private object MemoryPublicationPiecesFixture extends PublicationPiecesContract.
     def legacy(plan: Plan): Vector[Piece] = locked {
       chunksOf(plan.publication.generation).iterator.zipWithIndex.map { (indexed,ordinal) =>
         val id=indexed.chunk.id
-        val origin=publications.entries(id)
+        val origin=publications.entries(id).origin
         val vector=if(form==MemoryVectorForm.Piece) VectorBits.Piece(indexed.vector.iterator.map(x => java.lang.Float.floatToRawIntBits(x.toFloat)).toVector)
           else VectorBits.Text(indexed.vector.iterator.map(x => java.lang.Float.floatToFloat16(x.toFloat)).toVector)
         Piece(ordinal,id,SessionProjection.Piece(SessionProjection.PiecePin(SessionProjection.PieceLocation(origin,ordinal),Some(ordinal)),indexed.chunk),vector)
       }.toVector
     }
     def damaged[A](absent: UUID,zero: UUID)(work: PublicationPieces => A): A = locked {
-      val lost=publications.vectorReferences.remove(absent).get
-      val key=publications.vectorReferences(zero)
-      val old=publications.textVectors(key)
-      publications.textVectors(key)=List.fill(old.size)(0.0)
-      try work(publicationPieces) finally { publications.vectorReferences(absent)=lost; publications.textVectors(key)=old }
+      if(form==MemoryVectorForm.Piece) {
+        // P3's uninstalled piece rows are private. Damage those rows under the archive lock, not the projection.
+        val field=classOf[MemoryPublications].getDeclaredField("stagings")
+        field.setAccessible(true)
+        val stage=field.get(publications).asInstanceOf[scala.collection.mutable.Map[UUID,AnyRef]](publications.entries(absent).origin)
+        val rows=stage.getClass.getMethod("pieces").invoke(stage).asInstanceOf[scala.collection.mutable.Map[Int,ProblemRows.Piece]]
+        val a=rows(publications.entries(absent).ordinal.get); val z=rows(publications.entries(zero).ordinal.get)
+        rows(a.ordinal)=a.copy(embedded=ProblemRows.Embedded.Rewritten(a.chunk.id,None))
+        rows(z.ordinal)=z.copy(embedded=ProblemRows.Embedded.Accepted(List.fill(z.vector.get.size)(0.0)))
+        try work(publicationPieces) finally { rows(a.ordinal)=a; rows(z.ordinal)=z }
+      } else {
+        val lost=publications.vectorReferences.remove(absent).get
+        val key=publications.vectorReferences(zero)
+        val old=publications.textVectors(key)
+        publications.textVectors(key)=List.fill(old.size)(0.0)
+        try work(publicationPieces) finally { publications.vectorReferences(absent)=lost; publications.textVectors(key)=old }
+      }
     }
   }
 }
