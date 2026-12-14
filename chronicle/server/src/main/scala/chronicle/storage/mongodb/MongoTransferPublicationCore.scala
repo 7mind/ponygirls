@@ -10,9 +10,13 @@ import ponygirls.mongodb.{Doc, MongoFailure, MongoStore, Query, ReadUnit, Stored
 import ponygirls.retrieval.ManifestVectorForm
 import scala.collection.mutable
 
-/** Readback only. The caller opens the short majority read and authenticates the target witness. No data
+/** `retiredWithoutJob`: whether a retired generation (identity only; no reader serves it) may be read without the publishing job that the
+  * transfer's Job record names. A reader that is only a codec check of a native store keeps it; the importer's own readback, which decides
+  * whether the source may be retired, passes `false` at both of its sites and then refuses it like any other generation.
+  *
+  * Readback only. The caller opens the short majority read and authenticates the target witness. No data
   * is read or written on the importer stage. The optional prepared order contains locators, not records. */
-private[mongodb] final class MongoTransferPublicationCore(order: Option[MongoTransferPublicationCore.Order] = None) {
+private[mongodb] final class MongoTransferPublicationCore(order: Option[MongoTransferPublicationCore.Order] = None, retiredWithoutJob: Boolean = true) {
   import MongoTransferPublicationCore.*
 
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page = checked(kind) {
@@ -26,7 +30,7 @@ private[mongodb] final class MongoTransferPublicationCore(order: Option[MongoTra
     val room = new NativeRoom
     val rows = kind match {
       case Kind.StagedGeneration => noStage(unit); Iterator.empty
-      case Kind.Generation => generations(unit, last, bounds.records + 1, room)
+      case Kind.Generation => generations(unit, last, bounds.records + 1, room, retiredWithoutJob)
       case Kind.Passage => passages(unit, last, bounds.records + 1, room)
       case Kind.Interval => directory.intervals.after(last).take(bounds.records + 1).map { (key, address) =>
         val row = GenerationDocs.locatedInterval(unit, address)
@@ -154,7 +158,7 @@ private[mongodb] object MongoTransferPublicationCore {
     }
     Record.Generation(GenerationId(gen.source, gen.id), gen.revision, gen.profile, gen.formatLabel, gen.passages.toLong, gen.retired, gen.publishingRun, lineage)
   }
-  private def generations(unit: ReadUnit, after: Option[Key], limit: Int, room: NativeRoom): Iterator[Record.Generation] = {
+  private def generations(unit: ReadUnit, after: Option[Key], limit: Int, room: NativeRoom, retiredWithoutJob: Boolean): Iterator[Record.Generation] = {
     val collection = GenerationDocs.collection.in(unit)
     def find(filter: Bson, count: Int): Vector[BsonDocument] = collection.all(Query(filter).sorted(GenerationDocs.BySource.keys)
       .hinted(GenerationDocs.BySource.keys).projected(ContentRows.only("source")).limited(count))
@@ -180,9 +184,8 @@ private[mongodb] object MongoTransferPublicationCore {
       // or stands beside no run is none that an import writes.
       val stored = GenerationDocs.generation(document)
       val named = record.run.flatMap(_ => DecisionLookup.publishingJob(unit, stored.copy(publishingJob = None)).map(_.id))
-      // A retired generation is identity only (no reader serves it and an import never serves it): it may carry no job where one is named,
-      // but never another job, and never one beside no run.
-      ensure(stored.publishingJob == named || (stored.retired && record.run.nonEmpty && stored.publishingJob.isEmpty), Refusal.ManifestMismatch, key.kind, Some(key))
+      // Only a reader that asks for it (not the importer's) lets a retired generation carry no job where one is named; another job, or one beside no run, never.
+      ensure(stored.publishingJob == named || (retiredWithoutJob && stored.retired && record.run.nonEmpty && stored.publishingJob.isEmpty), Refusal.ManifestMismatch, key.kind, Some(key))
       if (GenerationDocs.pieceForm(document) != ManifestVectorForm.Float32) {
         val owner = Sources.source(found(unit, Sources.collection, record.id.session.toString, key, Some(room)))
         ensure(!owner.tombstone && owner.published.exists(_.generation == record.id.id), Refusal.ManifestMismatch, key.kind, Some(key))

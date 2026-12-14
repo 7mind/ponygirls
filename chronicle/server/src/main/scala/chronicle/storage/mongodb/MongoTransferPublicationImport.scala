@@ -271,7 +271,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
 
   // Only completed locator directories survive the reads that prepared them. An export at a different
   // native head never uses either directory, and direct generation and passage seeks need no directory.
-  private val nativeCore = new MongoTransferPublicationCore()
+  private val nativeCore = new MongoTransferPublicationCore(None, retiredWithoutJob = false)
   private var coreOrder = Option.empty[(ExportWitness.Target, MongoTransferPublicationCore)]
   private var tagOrder = Option.empty[(ExportWitness.Target, MongoTransferPublicationTags)]
   private def orderedCore(at: ExportWitness.Target): Option[MongoTransferPublicationCore] =
@@ -279,7 +279,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
   private def orderedTags(at: ExportWitness.Target): Option[MongoTransferPublicationTags] =
     synchronized(tagOrder.collect { case (`at`, reader) => reader })
   private def rememberCore(at: ExportWitness.Target, order: MongoTransferPublicationCoreOrder): MongoTransferPublicationCore = synchronized {
-    val ready = new MongoTransferPublicationCore(Some(order.result()))
+    val ready = new MongoTransferPublicationCore(Some(order.result()), retiredWithoutJob = false)
     coreOrder = Some(at -> ready)
     ready
   }
