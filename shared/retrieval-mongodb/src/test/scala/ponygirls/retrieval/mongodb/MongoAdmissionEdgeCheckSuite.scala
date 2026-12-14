@@ -217,11 +217,11 @@ final class MongoAdmissionEdgeCheckSuite extends ServerSuite {
     // The row is keyed under "abc" but its account field names the owner of "abcd", whose reader holds g.
     near.rewrite(near.key("owner", "g"), "account", Doc.text(far.accountKey("owner")))
     assertEquals(near.stored(near.key("owner", "g")).getString("account").getValue, far.accountKey("owner"))
+    // Direct finds the row through its account field and refuses; Manifest walks the keys of "abcd" and never meets it.
+    assertEquals(far.seen("item"), if (layout == RetrievalLayout.Direct) refused(layout) else Right(false))
     val farHonest = Vector(AdmissionEdge("reader", "g"))
     assertEquals(far.inventory(None, 10), Right(AdmissionPage(farHonest, None)))
     assertEquals(near.inventory(None, 10), Left(MongoFailure.Kind.StoredRow -> None))
-    // Direct finds the row through its account field and refuses; Manifest walks the keys of "abcd" and never meets it.
-    assertEquals(far.seen("item"), if (layout == RetrievalLayout.Direct) refused(layout) else Right(false))
   }
 
   layouts("a read keeps the state of its snapshot across a later change of either edge, and the next read sees the change") { (db, layout) =>
