@@ -18,6 +18,11 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
     if (v.head != at.head.generation) throw TransferFailure(Refusal.TargetChanged)
     if (at.reservation.placement != Placement.Store) throw TransferFailure(Refusal.Placement)
   }
+  /** The Files entrances: a directory reservation and the parents built for exactly it; nothing else gets in. */
+  private def fixedFiles(v: ReadView, at: ExportWitness.Target, parents: ClickHouseTransferArchiveParents): Unit = {
+    if (v.head != at.head.generation) throw TransferFailure(Refusal.TargetChanged)
+    ClickHouseTransferUploadsChecks.filesScope(at.reservation.placement, parents, None, None)
+  }
   private def jobId(id: UUID): Key = Key(Logical.Job, Vector(Component.Id(id)))
   private def keyOf(native: String): Key = checked(scan.focus(Job),Refusal.InvalidRecord)(jobId(Stored.id(Job,native)))
   private def required(v: ReadView,k: Key,t: Kind,native: String): Row = scan.row(v,k,t,native).getOrElse(refuse(k,Refusal.MissingLink))
@@ -31,7 +36,7 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
   /** Validate all projections against the canonical job, by exact native keys. An unfinished purge
     * erases JobKey first, then JobQ/JobBy/Job and finally JobSrc. Only missing rows in this order
     * can be excused by the matching purge ticket and permanent tombstone. */
-  private def inspect(v: ReadView,k: Key,j: StoredJob): Option[Record.Job] = {
+  private def inspect(v: ReadView,k: Key,j: StoredJob,files: Option[ClickHouseTransferArchiveParents]): Option[Record.Job] = {
     check(k,j.id == k.parts.head.asInstanceOf[Component.Id].value)
     check(k, Keys.fits(j.owner) && Keys.fits(j.profile) && j.revision > 0)
     val live = scan.row(v,k,Src,Src.key(j.source))
@@ -49,6 +54,9 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
       val extent=scan.select(v,k,Rev,List(rev),"SELECT if(length(s1)=36,s1,'') AS epoch,if(length(s2)<=10,s2,'') AS segments,n1 FROM items WHERE key={wanted:String}",
         List("wanted" -> Parameter.Text(rev)))(r => checked(k,Refusal.InvalidRecord)(RevRow.extent(rev,r.text("epoch"),r.text("segments"),r.whole("n1")))).headOption
       check(k,extent.exists(_.source == source.id),Refusal.MissingLink)
+      // A directory archive: the revision the job names is also the one its Files parent says it is, not another one
+      // that happens to have the same extent. The native extent above stays the authority for the job's own coordinates.
+      for (p <- files; e <- extent) ClickHouseTransferUploadsChecks.identify(v,p,RevisionId(j.source,j.revision),e,k)
     }
     val result = Option.unless(absent)(record(j))
     val rows = checked(k,Refusal.InvalidRecord)(jobRows(j))
@@ -71,9 +79,9 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
     ClickHouseTransferRegistryBlocks.syntax(row.body,k)
     checked(k,Refusal.InvalidRecord)(JobRows.value(t,row.body))
   }
-  private def jobAt(v: ReadView,native: String): Option[Record.Job] = {
+  private def jobAt(v: ReadView,native: String,files: Option[ClickHouseTransferArchiveParents]): Option[Record.Job] = {
     val k = keyOf(native)
-    inspect(v,k,decoded(k,Job,required(v,k,Job,native)))
+    inspect(v,k,decoded(k,Job,required(v,k,Job,native)),files)
   }
   private def reportAt(v: ReadView,k: Key,native: String): Record.Collector = {
     val owner = k.parts.head.asInstanceOf[Component.Text].value
@@ -87,6 +95,14 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
     * rendering is bounded by ReportBytes; Page.check reuses the already validated frame. */
   def page(v: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): Page = {
     fixed(v,at)
+    pageIn(v,at,kind,after,bounds,None)
+  }
+  def page(v: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds, parents: ClickHouseTransferArchiveParents): Page = {
+    fixedFiles(v,at,parents)
+    pageIn(v,at,kind,after,bounds,Some(parents))
+  }
+  private def pageIn(v: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds,
+    files: Option[ClickHouseTransferArchiveParents]): Page = {
     val previous = after.map { c =>
       try c.check(kind,at.snapshot) catch { case _: TransferFailure => throw TransferFailure(Refusal.InvalidCursor,Some(kind)) }
       c.position match {
@@ -99,7 +115,7 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
         scan.census(v,Job)
         val raw = scan.jobIds(v,previous.map(_.parts.head.asInstanceOf[Component.Id].value.toString),scan.InspectPerPage + 1)
         raw.iterator.zipWithIndex.flatMap { (id,i) =>
-          check(keyOf(id),i < scan.InspectPerPage,Refusal.Limit); jobAt(v,id)
+          check(keyOf(id),i < scan.InspectPerPage,Refusal.Limit); jobAt(v,id,files)
         }
       case Logical.Collector => scan.collectorOrder(v).iterator.filter((k,_) => previous.forall(M.keyOrder.lt(_,k))).map((k,id) => reportAt(v,k,id))
       case _ => throw TransferFailure(Refusal.InvalidRecord,Some(kind))
@@ -118,7 +134,7 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
   }
 
   private val tables = scan.jobTables :+ Collector
-  private def reverse(v: ReadView,t: Kind,native: String): Unit = {
+  private def reverse(v: ReadView,t: Kind,native: String,files: Option[ClickHouseTransferArchiveParents]): Unit = {
     val at = scan.focus(t)
     val row = required(v,at,t,native)
     val id = checked(at,Refusal.InvalidRecord) {
@@ -133,12 +149,19 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
     }
     val expected = if (t == JobQ) Option.when(j.unfinished)(JobRows.queue(j)) else checked(k,Refusal.InvalidRecord)(jobRows(j)).find(_.kind == t.name)
     check(k,expected.contains(row),Refusal.MissingLink)
-    inspect(v,k,j); ()
+    inspect(v,k,j,files); ()
   }
   // The verifier's position is private to this fixed head and family, never a cached row or an order.
   private def position(at: ExportWitness.Target,index: Int,native: String): Bytes = at.snapshot.bytes ++ Vector(Logical.Job.id.toByte,index.toByte) ++ M.utf8(native)
   def checkProducts(v: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
     fixed(v,at)
+    audit(v,at,after,bounds,None)
+  }
+  def checkProducts(v: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, parents: ClickHouseTransferArchiveParents): Option[Bytes] = {
+    fixedFiles(v,at,parents)
+    audit(v,at,after,bounds,Some(parents))
+  }
+  private def audit(v: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, files: Option[ClickHouseTransferArchiveParents]): Option[Bytes] = {
     val (stage,last) = after.fold(0 -> Option.empty[String]) { bytes =>
       def bad(): Nothing = throw TransferFailure(Refusal.InvalidCursor,Some(Logical.Job))
       val n = at.snapshot.bytes.length
@@ -158,7 +181,7 @@ private[clickhouse] object ClickHouseTransferWorkQueue extends ClickHouseTransfe
         locators.slice(start,start+width).map { (k,native) => reportAt(v,k,native); native }
       } else {
         scan.census(v,t)
-        val keys = scan.keys(v,t,List(""),beyond,width); keys.foreach(reverse(v,t,_)); keys
+        val keys = scan.keys(v,t,List(""),beyond,width); keys.foreach(reverse(v,t,_,files)); keys
       }
       if (rows.nonEmpty) return Some(position(at,i,rows.last))
       i += 1
