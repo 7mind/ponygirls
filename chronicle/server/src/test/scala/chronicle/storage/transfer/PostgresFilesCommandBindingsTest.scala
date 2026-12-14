@@ -471,7 +471,8 @@ final class PostgresFilesCommandRunsTest extends FilesCommandSuite {
       val extents = new AtomicInteger(0)
       val ask = FreezeRequest(w.id, w.targetId, Placement.Files(w.pin))
       // The offline root must be built with the bindings the command froze with, or it refuses before it reaches the directory.
-      val frozenWith = run(TransferCommandBindings.source(w.spec(w.config(), "run")).use(s => IO.pure(s.authority.bindings)))
+      val frozenSpec = w.spec(w.config(), "run")
+      val frozenWith = run(TransferCommandBindings.source(frozenSpec, TransferCommandBindings.select(frozenSpec)).use(s => IO.pure(s.authority.bindings)))
       w.hooks.preflight = (_, view) => view.page(Kind.FileExtent, None).attempt.flatMap {
         case Right(page) => IO(extents.addAndGet(page.records.size)).void
         case Left(e) => IO { problems.add(s"copy page after the seal: $e"); () }
@@ -572,9 +573,10 @@ final class PostgresFilesCommandRunsTest extends FilesCommandSuite {
       val after = run(PostgresTransferRoot.source(w.root.location, w.pin, w.f.db, w.bindings).use(_ => IO.unit).attempt)
       assertEquals(codeOf(after), Some(Refusal.RootAuthority), after.toString)
       val v = w.verify(r)
-      // The same exclusion holds through the re-seal (a probe as the retirement starts) and after the hand-off stamp (a probe
-      // as the test target completes), each answered busy by the directory and by nothing else.
-      w.hooks.afterComplete = w.probeServing("serving opener after the hand-off")
+      // The same exclusion holds through the re-seal (a probe as the retirement starts) and after the retirement, before the
+      // hand-off stamp (a probe as it returns), each answered busy by the directory and by nothing else. After the stamp
+      // a serving opener is refused by the stamp itself (RootAuthority) whether or not the directory is held, so no probe
+      // there could prove the hold, and none is claimed.
       val probing = (base: StoreRetirement) => new StoreRetirement {
         def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(work)
         def terminalEvidence(id: FreezeId): IO[SourceTerminalEvidence] = base.terminalEvidence(id)
@@ -584,7 +586,7 @@ final class PostgresFilesCommandRunsTest extends FilesCommandSuite {
         def beginCancel(id: FreezeId): IO[Cancelling] = base.beginCancel(id)
         def thaw(c: Cancelling, d: Disabled, root: Option[RootReclaim]): IO[SourceStanding] = base.thaw(c, d, root)
         def retire(reservation: Reservation, verified: Verified): IO[Retirement] =
-          w.probeServing("serving opener at the re-seal") *> base.retire(reservation, verified)
+          w.probeServing("serving opener at the re-seal") *> base.retire(reservation, verified).flatTap(_ => w.probeServing("serving opener after the retirement"))
       }
       val done = w.command("resume", decorate = probing)
       assertEquals(w.problems.asScala.toList, Nil)
