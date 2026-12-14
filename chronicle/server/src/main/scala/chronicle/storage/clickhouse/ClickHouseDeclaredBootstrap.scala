@@ -310,7 +310,8 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
     private def unchanged(standing: Standing): IO[Unit] = observe.flatMap { now =>
       val same = (now, standing) match {
         case (Standing.Archive(a), Standing.Archive(b)) => a.identity == b.identity && a.occurrence == b.occurrence && a.root == b.root
-        case (Standing.Prepared(a, missing), Standing.New(b) | Standing.Prepared(b, _)) => a.identity == b.identity && missing.isEmpty
+        case (Standing.Prepared(a, missing), Standing.New(b)) => a.identity == b.identity && missing.isEmpty
+        case (Standing.Prepared(a, missing), Standing.Prepared(b, _)) => a.identity == b.identity && missing.isEmpty
         case _ => false
       }
       if (same) IO.unit else IO.raiseError(Refused(now match {
@@ -371,8 +372,8 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
           } yield Some(chosen)
         case (Placement.OnDisk(path), Some(ClickHouseFileRows.Root(binding, false))) =>
           // The reservation committed and the root is not ready: the same reservation, on the same directory.
-          Resource.eval(IO.blocking(DiskImmutableBytes.checkAdoptable(path, binding))) *>
-            Resource.fromAutoCloseable(IO(selection(path, binding))).map(Some(_))
+          Resource.eval(IO.blocking(DiskImmutableBytes.checkAdoptable(path, binding))).flatMap(_ =>
+            Resource.fromAutoCloseable(IO(selection(path, binding))).map(Some(_)))
         case _ => Resource.pure[IO, Option[ClickHouseFilePlacement.Selection]](None)
       }
       for {

@@ -61,7 +61,7 @@ final class ClickHouseDeclaredBootstrapTest extends ClickHouseAdmissionLoad {
     val control = if (!tables.exists(_._1 == "control")) Vector.empty else
       db.rows("SELECT seq, kind, key, body, deleted, n1 FROM control ORDER BY seq, kind, key")
         .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.whole("n1")))
-    (tables, control, directory.fold(Vector.empty)(listing))
+    (tables, control, directory.fold(Vector.empty[(String, Option[Vector[Byte]])])(listing))
   }
   private def listing(root: Path): Vector[(String, Option[Vector[Byte]])] = Using.resource(Files.walk(root)) { walk =>
     walk.iterator().asScala.toVector.map(entry => root.relativize(entry).toString -> Option.when(Files.isRegularFile(entry))(Files.readAllBytes(entry).toVector)).sortBy(_._1)
