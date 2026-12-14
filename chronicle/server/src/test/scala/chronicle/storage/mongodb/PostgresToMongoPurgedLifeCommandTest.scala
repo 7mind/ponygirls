@@ -391,10 +391,16 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
         new PostgresPiecesPreparation(c).latest(PiecesPreparationJournal.Key(id, generation)), generation)
     }
   }
-  /** An attempt as the wire carries it: a retired pin is its version, and the metadata revision of an expected head is not named. */
+  /** An attempt as the wire carries it: a retired pin is its version, the metadata revision of an expected head is not named, and
+    * neither is the staged identity of a claimed origin (the source holds a position of its staging, such as `1214/(0,24)`; the
+    * importer records the candidate's id: a named gap of the import, which no reader of a retired receipt looks at). */
   private def keptNormal(a: PiecesPreparationJournal.Attempt): PiecesPreparationJournal.Attempt = {
     def pinned(p: ponygirls.retrieval.ManifestPin) = ponygirls.retrieval.ManifestPin(p.version, "")
-    a.copy(binding = a.binding.copy(indexed = a.binding.indexed.map(i => i.copy(
+    val origin = a.binding.origin match {
+      case PiecesPreparationJournal.Origin.Claimed(job, run, fence, _) => PiecesPreparationJournal.Origin.Claimed(job, run, fence, "")
+      case other => other
+    }
+    a.copy(binding = a.binding.copy(origin = origin, indexed = a.binding.indexed.map(i => i.copy(
         expected = i.expected.map(h => ponygirls.retrieval.ManifestHead(pinned(h.pin), "")), carryParent = i.carryParent.map(pinned)))),
       description = None, stage = None, receipt = a.receipt.map {
         case PiecesPreparationJournal.Receipt.Installed(p) => PiecesPreparationJournal.Receipt.Installed(pinned(p))
@@ -500,27 +506,40 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
       same(frozen.get(later), Some((2L, false, false, Manifest.IndexPolicy.MetadataOnly(Manifest.Omission.Count))))
       same(frozen.get(retained), Some((1L, false, false, Manifest.IndexPolicy.MetadataOnly(Manifest.Omission.Count))))
       w.decision()
+      // Each of the checks below is made and its problem kept, so that one run tells every difference.
+      val problems = ListBuffer.empty[String]
+      def check(label: String)(body: => Unit): Unit = try body catch { case e: AssertionError => problems += s"$label: ${e.getMessage.take(3000)}" }
       // The lives and the receipts as the target stores them, read through fresh readers after the command.
-      same(lives(w, KeptPieces), Map(unrelated -> Incarnation(0L, true), again -> Incarnation(1L, true), later -> Incarnation(2L, false), retained -> Incarnation(1L, false)))
+      check("the lives") {
+        same(lives(w, KeptPieces), Map(unrelated -> Incarnation(0L, true), again -> Incarnation(1L, true), later -> Incarnation(2L, false), retained -> Incarnation(1L, false)))
+      }
       val journal = MongoPiecesJournalDocs.collection.name
       def attemptsOf(db: TestDatabase, id: UUID, generation: UUID): Vector[PiecesPreparationJournal.Attempt] =
         db.rows(journal).map(MongoPiecesJournalDocs.attempt).filter(_.key == PiecesPreparationJournal.Key(id, generation))
       Vector(later, retained).foreach { id =>
-        same(attemptsOf(mongo, id, facts(id).generation).map(keptNormal), facts(id).attempt.toVector.map(keptNormal), s"the omission of $id")
+        check(s"the omission of $id") {
+          same(attemptsOf(mongo, id, facts(id).generation).map(keptNormal), facts(id).attempt.toVector.map(keptNormal))
+        }
       }
-      val installed = attemptsOf(mongo, again, facts(again).generation).map(keptNormal)
-      same(installed.size, 1)
-      same(installed.head.binding.indexed, facts(again).attempt.map(keptNormal).get.binding.indexed)
-      same(installed.head.receipt, facts(again).attempt.map(keptNormal).get.receipt)
-      println(s"  installation attempt, imported: ${installed.head}\n  installation attempt, source:   ${facts(again).attempt.map(keptNormal).get}")
+      check("the installation attempt") {
+        val installed = attemptsOf(mongo, again, facts(again).generation).map(keptNormal)
+        same(installed.size, 1)
+        println(s"  installation attempt, imported: ${installed.head}\n  installation attempt, source:   ${facts(again).attempt.map(keptNormal).get}")
+        same(installed.head.binding.indexed, facts(again).attempt.map(keptNormal).get.binding.indexed)
+        same(installed.head.receipt, facts(again).attempt.map(keptNormal).get.receipt)
+      }
       // Served as the source served them: the installed sessions found, the denied reader and the omitted content not; the
       // metadata of an omitted session remains.
-      w.start(w.storage())
-      same(w.mongoSearch(index => (keptAnswers(index, owner), keptAnswers(index, stranger))), baseline)
-      infos.foreach((id, info) => same(w.storage().session(owner, id), info))
+      check("the search door") {
+        w.start(w.storage())
+        same(w.mongoSearch(index => (keptAnswers(index, owner), keptAnswers(index, stranger))), baseline)
+      }
+      check("the metadata of the omitted sessions") {
+        infos.foreach((id, info) => same(w.storage().session(owner, id), info))
+      }
 
       // The same histories by the store's own writers on a native MongoDB store: the documents of one session of each shape.
-      MongoFixture { fixture =>
+      check("the comparison with a native store") { MongoFixture { fixture =>
         val native = new MongoPiecesFixture.Case(fixture, w.config, IndexProfileCatalog.current(w.config))
         def nativeSteps(vector: List[Double]): (Boolean, chronicle.api.IngestRequest) => UUID = (installs, request) => {
           val id = native.archive.ingest(owner, request).sessionId
@@ -543,8 +562,9 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
           keptDiff(label, left, right).foreach(line => println(s"  native comparison $line"))
           assert(left.contains("l/") && right.contains("l/") && left.contains("attempt") && right.contains("attempt"), s"a document of the comparison is missing: $label")
         }
-      }
+      } }
       w.sanitized(done)
+      assert(problems.isEmpty, problems.mkString("\n"))
     } }
   }
 
