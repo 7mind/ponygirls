@@ -129,9 +129,11 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
     var bytes = 0L
     var reply = 0L
     var rawInserts = 0
-    def reset(): Unit = { queries = 0; rows = 0; bytes = 0; reply = 0 }
+    var complement = Map.empty[String, (Long, Long, Long)]
+    def reset(): Unit = { queries = 0; rows = 0; bytes = 0; reply = 0; complement = Map.empty }
     def send(request: WireRequest): WireAnswer = {
       val sql = ClickHouseFixture.text(request)
+      val before = System.nanoTime()
       val answer = underlying.send(request)
       if (sql.startsWith(s"INSERT INTO ${ChronicleTables.Raw.name} ")) rawInserts += 1
       if (sql.contains("extent_rows AS")) {
@@ -141,20 +143,33 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         rows += measure("read_rows")
         bytes += measure("read_bytes")
         reply = reply.max(answer.body.length.toLong)
+        val args = request.query.toMap
+        if (args.get("param_snapshot_prefix_0").contains("")) {
+          complement += args("param_snapshot_kind_0") -> ((measure("read_rows"), measure("read_bytes"), (System.nanoTime() - before) / 1000000))
+        }
       }
       answer
     }
   }
   private def native(fixture: ClickHouseFixture): RuntimeInventory = new RuntimeInventory(fixture.db.direct, fixture.db.name, Engines.Units)
-  private def witness(db: RuntimeInventory, binding: RootBinding): ExportWitness.Target = {
+  private def reserve(db: RuntimeInventory, engine: ClickHouseEngine, binding: RootBinding): Reservation = {
+    run(engine.createTables(ChronicleTables.SegmentTables))
     val id = TargetId(db.identity(), db.database, Backend.ClickHouse)
     val freeze = FreezeId(UUID.randomUUID())
     val placement = Placement.Files(binding)
     val proof = hash(Vector.empty)
     val frozen = Frozen(FreezeRequest(freeze, id, placement), Header(PostgresLifecycle.searchFillSchema._2, binding.archive,
       freeze.value, Instant.EPOCH, placement, proof, proof, proof, proof))
+    val reservation = Reservation(frozen, proof)
+    run(engine.write { v =>
+      assertEquals(v.head, 0L)
+      v.put(ClickHouseTransferRows.state(reservation, serving = false))
+    })
+    reservation
+  }
+  private def witness(db: RuntimeInventory, reservation: Reservation): ExportWitness.Target = {
     val head = db.current().get
-    ExportWitness.Target(Reservation(frozen, proof), NativeHead(id, head.sequence, utf8(head.id)))
+    ExportWitness.Target(reservation, NativeHead(reservation.target, head.sequence, utf8(head.id)))
   }
   private def planned(f: ClickHouseFixture, reader: Observed, inventory: DirectoryInventory, datasets: Data*): Prepared = {
     val extents = datasets.toVector.flatMap(_.extents).sortBy(key)(using keyOrder)
@@ -166,6 +181,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
     var versions = 2 // commit header + ready row
     var largest = RawFiles.maxControlLine(p.rootProduct)
     var bytes = Measure.HeaderBytes + Measure.of(p.rootProduct)
+    var complementBytes = 0L
     datasets.foreach { d =>
       d.rows.foreach { r =>
         val cut = p.revisions(r.id)
@@ -182,6 +198,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         versions += 1 + installed.size
         largest = largest.max(installed.map(RawFiles.maxControlLine).max)
         bytes += Measure.HeaderBytes + installed.map(Measure.of).sum
+        complementBytes += installed.filter(row => ClickHouseTransferExtentImport.InventoryKinds.exists(_.name == row.kind)).map(Measure.of).sum
       }
       val head = RevRow.value(p.revisions(d.rows.last.id).row)
       run(engine.write { v =>
@@ -190,6 +207,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         v.put(SrcByRow.row(HeadDescription(owner, head.source, head.revision, head.messages, head.messageTime, "")))
       })
     }
+    println(s"fl4 complement product charge: $complementBytes bytes")
     (versions, bytes, largest)
   }
 
@@ -207,8 +225,8 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
       val raw = base ++ second
       val meter = new Meter(fixture.db.wire())
       val writer = fixture.over(_ => meter)
-      started(fixture, writer)
       val db = native(fixture)
+      val reservation = reserve(db, writer, root)
       val (source, empty, plan) = Using.resource(directory.openExclusive(root)) { disk =>
         val made = put(disk, UUID.randomUUID(), base +: slices, Shard.apply)
         Files.createDirectory(directory.path.resolve(FileLayout.Objects).resolve(Shard(made.size).hex),
@@ -231,12 +249,15 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         val observed = new Observed(disk)
         val inventory = new Inventory(directory.path, disk)
         val reader = new ClickHouseTransferFileExtentsRead(reopened, db, observed)
-        val at = witness(db, root)
+        val at = witness(db, reservation)
         meter.reset()
         val before = System.nanoTime()
         run(plan.verify(at, reader, inventory))
         println(s"fl4 fit inverse: ${inventory.pages} inventory pages, ${meter.queries} extent scans, ${meter.rows} physical rows, " +
           s"${meter.bytes} physical bytes, ${meter.reply} peak reply bytes, ${observed.reads} requested disk bytes, ${(System.nanoTime() - before) / 1000000} ms")
+        meter.complement.toVector.sortBy(_._1).foreach { case (kind, (rows, bytes, ms)) =>
+          println(s"fl4 complement $kind: $rows physical rows, $bytes physical bytes, $ms ms")
+        }
         assert(meter.rows > 0 && meter.bytes > 0)
         val old = source.cut(0)
         val head = source.cut(1)
@@ -280,8 +301,8 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
       val root = directory.reserve()
       directory.adopt(root)
       val engine = fixture.engine()
-      started(fixture, engine)
       val db = native(fixture)
+      val reservation = reserve(db, engine, root)
       val (source, plan) = Using.resource(directory.openExclusive(root)) { disk =>
         val d = data(disk, Vector(Vector(base)), put(disk, UUID.randomUUID(), Vector(base), _ => Shard(0)), hasMessage = false)
         val p = planned(fixture, new Observed(disk), new Inventory(directory.path, disk), d)
@@ -294,8 +315,11 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         val reader = new ClickHouseTransferFileExtentsRead(fixture.engine(), db, observed)
         val extent = source.extents.head
         val objectFile = objectPath(directory.path, extent.objectId)
-        def check(inv: DirectoryInventory = inventory): Unit = run(plan.verify(witness(db, root), reader, inv))
+        def check(inv: DirectoryInventory = inventory): Unit = run(plan.verify(witness(db, reservation), reader, inv))
         check()
+        run(engine.write(_.put(ClickHouseTransferRows.state(reservation, serving = true))))
+        refusal(Refusal.WrongReservation)(check())
+        run(engine.write(_.put(ClickHouseTransferRows.state(reservation, serving = false))))
         val revision = plan.revisions(source.rows.head.id).row
         val r = RevRow.value(revision)
         val segment = run(engine.read(v => SegRow.value(v.get(SegRow.kind.name, SegRow.kind.key(r.source, r.epoch, 0)).get)))
@@ -322,7 +346,7 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         val other = UUID.randomUUID()
         val dangling = ClickHouseFileRows.objectRow(root, ClickHouseFileRows.Entry(ObjectId(other.getMostSignificantBits, other.getLeastSignificantBits),
           ClickHouseFileRows.Disposition.Erased, None, None))
-        val stray = Vector(dangling,
+        val stray = Vector(dangling, dangling.copy(key = "not-a-native-object-key"),
           ClickHouseFileRows.owned(other, extent.objectId),
           span(other, other, 0, SliceProof(extent.objectId, 0L, base.size, Sha256(hash(base).hex))),
           span(source.source.session, source.source.session, 0, SliceProof(extent.objectId, base.size, 1L, Sha256(hash(base).hex))))
@@ -368,6 +392,27 @@ final class ClickHouseTransferExtentImportTest extends munit.FunSuite with Click
         assertEquals(inv.pages, 0)
         assertEquals(observed.reads, 0L)
         assertEquals(made.map(e => disk.read(e.objectId, 0L, e.length.toInt).toVector).flatten, raw)
+      }
+      ClickHouseFilesystemAdapter.withDirectory { bytesDirectory =>
+        val bound = bytesDirectory.reserve()
+        bytesDirectory.adopt(bound)
+        Using.resource(bytesDirectory.openExclusive(bound)) { disk =>
+          val start = "{\"id\":\"next\",\"text\":\""
+          val end = "\"}\n"
+          // As at the fit, seven objects and eight proofs; one 10-byte short part instead of 3 widens only its length field.
+          val small = utf8("{\"x\":123}\n") +: Vector.fill(4)(utf8("{}\n"))
+          val large = utf8(start + ("x" * (ClickHouseTransferFileExtentsRead.MaxFileBytes.toInt - base.size -
+            small.flatten.size - utf8(start + end).size)) + end)
+          val extentParts = small :+ large
+          val d = data(disk, Vector(Vector(base), extentParts), put(disk, UUID.randomUUID(), base +: extentParts, Shard.apply), hasMessage = false)
+          val read = new Observed(disk)
+          val listing = new Inventory(bytesDirectory.path, disk)
+          val before = System.nanoTime()
+          refusal(Refusal.Limit)(planned(fixture, read, listing, d))
+          println(s"fl4 complement byte over: ${listing.pages} pages, ${read.reads} disk bytes, 0 physical rows/bytes and 0 versions, " +
+            s"${(System.nanoTime() - before) / 1000000} ms")
+          assertEquals(db.current(), original)
+        }
       }
     }
   }}

@@ -74,10 +74,11 @@ private[clickhouse] object ClickHouseTransferFileExtentsRead {
     val args = List("room" -> Parameter.Whole(textRoom)) ++ Option.when(points)(prefixes.zipWithIndex.map((p, i) => s"point$i" -> Parameter.Text(p))).toList.flatten
     val charge = "length(key)+length(body)+length(s1)+length(s2)+arraySum(arrayMap(x -> length(x)+8,a1))+arraySum(arrayMap(x -> length(x)+8,a2))"
     // The snapshot CTE already projects t1 as integer microseconds, like the point decoder.
+    val exclusive = if (prefixes == List("")) 1L else 0L // At a complement ceiling, refuse rather than answer clean.
     val sql = s"SELECT if(ok,key,'') AS locator,if(ok,body,'') AS payload,if(ok,s1,'') AS first,if(ok,s2,'') AS second, " +
       "n1,n2,t1,if(ok,a1,[]) AS a,if(ok,a2,[]) AS b,ok " +
       s"FROM (SELECT *,toUInt8($charge <= {room:UInt64}) AS ok FROM extent_rows$where ORDER BY key LIMIT ${limit + 1}) " +
-      s"SETTINGS max_threads=1,max_rows_to_read=$ScanRows,max_bytes_to_read=$ScanBytes,max_memory_usage=$ScanMemory,read_overflow_mode='throw'"
+      s"SETTINGS max_threads=1,max_rows_to_read=${ScanRows - exclusive},max_bytes_to_read=${ScanBytes - exclusive},max_memory_usage=${ScanMemory - exclusive},read_overflow_mode='throw'"
     val found = try {
       v.select(SnapshotQuery(sql, List(SnapshotTable.under("extent_rows", kind.name, prefixes)), args)) { row =>
         check(k, row.whole("ok") == 1, Refusal.Limit)
@@ -240,17 +241,28 @@ private[clickhouse] final class ClickHouseTransferFileExtentsRead(engine: ClickH
   private def inspecting[A](at: ExportWitness.Target, cut: Cut)(run: Inventory => A): IO[A] =
     checkedRoot(at, focus(cut))((v, root) => run(inventory(v, cut, root)))
 
-  /** Offline whole-kind complement: an empty prefix is intentional and even sees malformed keys outside every
-    * source/file prefix. Each scan still caps physical rows, bytes and memory, irrespective of active key count. */
-  private[clickhouse] def checkCoverage(at: ExportWitness.Target, binding: RootBinding, expected: Map[String, Set[String]],
+  /** Ruled whole-kind complement on a target reserved empty: a keyed read cannot see malformed or surplus keys
+    * under unrelated prefixes. Cap physical rows, bytes and memory even when only a few keys are live. */
+  private[clickhouse] def checkCoverage(at: ExportWitness.Target, binding: RootBinding, products: Vector[Row],
       directory: BoundReader => Unit): IO[Unit] = {
     val k = ClickHouseTransferArchiveFiles.fileKey(Logical.FileExtent, FileId(ArchiveOrigin.Epoch(binding.archive), 0), Some(0L))
     checkedRoot(at, k) { (v, root) =>
       check(k, root == binding, Refusal.RootAuthority)
-      val kinds = Vector(ChronicleKinds.FileObject, ChronicleKinds.FileOwned, ChronicleKinds.FileSpan)
-      kinds.foreach { kind =>
-        val actual = rows(v, k, kind, List("")).map(_.key).toSet
-        check(k, actual == expected.getOrElse(kind.name, Set.empty), Refusal.ManifestMismatch)
+      ClickHouseTransferExtentImport.requireReserved(v, k, at)
+      val expected = products.groupBy(_.kind).withDefaultValue(Vector.empty)
+      val revisions = expected(ChronicleKinds.Rev.name).map(row => RevRow.value(row) -> row)
+      revisions.groupMap(_._1.source)(_._2).foreach { (source, saved) =>
+        check(k, rows(v, k, ChronicleKinds.Rev, List(ChronicleKinds.Rev.prefix(source))) == saved.sortBy(_.key), Refusal.ManifestMismatch)
+      }
+      def shape(row: Row): Row = row.copy(columns = row.columns.copy(a1 = row.columns.a1.map(s => if (s.isEmpty) "" else "+")))
+      revisions.map((r, _) => ChronicleKinds.Seg.prefix(r.source, r.epoch)).distinct.foreach { prefix =>
+        val saved = expected(ChronicleKinds.Seg.name).filter(_.key.startsWith(prefix)).sortBy(_.key).map(shape)
+        check(k, rows(v, k, ChronicleKinds.Seg, List(prefix)).map(shape) == saved, Refusal.ManifestMismatch)
+      }
+      ClickHouseTransferExtentImport.InventoryKinds.foreach { kind =>
+        val actual = rows(v, k, kind, List(""))
+        check(k, actual.size < MaxKeys, Refusal.Limit)
+        check(k, actual.map(_.key).toSet == expected(kind.name).map(_.key).toSet, Refusal.ManifestMismatch)
       }
       directory(reader)
     }

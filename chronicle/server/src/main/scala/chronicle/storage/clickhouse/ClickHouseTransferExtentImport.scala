@@ -8,7 +8,7 @@ import chronicle.storage.transfer.{ExportWitness, Refusal}
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import java.security.MessageDigest
 import java.util.UUID
-import ponygirls.clickhouse.{Row, StagedRow}
+import ponygirls.clickhouse.{ReadView, Row, StagedRow}
 
 /** Offline Files products only. A caller supplies the bounded manifest input and the held read facets;
   * nothing here opens a directory, stages a statement, installs a row, or acknowledges a commit. */
@@ -23,6 +23,9 @@ private[clickhouse] object ClickHouseTransferExtentImport {
 
   // Whole-directory envelope, in addition to the existing Archive and per-file reader limits.
   val MaxProofRows = 8
+  private val MaxObjects = 7
+  private val MaxProductBytes = 17125L // Measured control charge of FileObject, FileOwned and FileSpan together.
+  private[clickhouse] val InventoryKinds = Vector(ChronicleKinds.FileObject, ChronicleKinds.FileOwned, ChronicleKinds.FileSpan)
   private val MaxCuts = 3
   private val MaxInventoryPages = 8
   private val InventoryPageSize = 4
@@ -80,6 +83,15 @@ private[clickhouse] object ClickHouseTransferExtentImport {
     check(k, expected.subsetOf(seen), Refusal.MissingLink)
   }
 
+  /** These four point prefixes are the reservation state, its negative receipt and the two terminal events.
+    * The controller establishes the empty starting inventory before writing this state. */
+  private[clickhouse] def requireReserved(v: ReadView, k: Key, at: ExportWitness.Target): Unit = {
+    import ClickHouseTransferRows.{Archive, CompleteEvent, Negative, State, VerifiedEvent, state}
+    check(k, v.get(State, Archive).contains(state(at.reservation, serving = false)), Refusal.WrongReservation)
+    check(k, v.get(Negative, at.reservation.id.value.toString).isEmpty, Refusal.Disabled)
+    check(k, v.get(VerifiedEvent, Archive).isEmpty && v.get(CompleteEvent, Archive).isEmpty, Refusal.NotImporting)
+  }
+
   private final case class FileCut(cut: ReadCut, extents: Vector[Record.FileExtent])
   final class Prepared private[ClickHouseTransferExtentImport] (val root: RootBinding, val revisions: Map[RevisionId, ImportCut],
       files: Vector[FileCut], products: Vector[Row], objects: Set[ObjectId]) {
@@ -91,8 +103,7 @@ private[clickhouse] object ClickHouseTransferExtentImport {
     def verify(at: ExportWitness.Target, read: ClickHouseTransferFileExtentsRead,
         inventory: DirectoryInventory): IO[Unit] = {
       val k = focus(root)
-      val expected = products.groupMap(_.kind)(_.key).view.mapValues(_.toSet).toMap
-      read.checkCoverage(at, root, expected, reader => directory(root, reader, inventory, objects)) *>
+      read.checkCoverage(at, root, products, reader => directory(root, reader, inventory, objects)) *>
         files.traverse_ { file =>
           read.page(at, file.cut, None, Bounds.Production).map { found =>
             check(k, found.next.isEmpty && found.records.map(key) == file.extents.map(key) &&
@@ -125,6 +136,7 @@ private[clickhouse] object ClickHouseTransferExtentImport {
       proofs += ClickHouseFilePlacement.proofCuts(e.offset, e.length).size
       check(key(e), proofs <= MaxProofRows, Refusal.Limit)
     }
+    check(k, extents.size <= MaxObjects, Refusal.Limit)
     val objectIds = extents.map(_.objectId).toSet
     directory(root, reader, inventory, objectIds)
     val byFile = extents.groupBy(_.file)
@@ -155,12 +167,10 @@ private[clickhouse] object ClickHouseTransferExtentImport {
       rows.foreach { r =>
         check(key(r), r.files >= 0 && r.files <= MaxCuts - fileCuts, Refusal.Limit)
         fileCuts += r.files
-        val (cut, observed, native) = planCut(in, root, reader, src, r, prior, byFile, storage)
+        val (cut, observed, ids, native) = planCut(in, root, reader, src, r, prior, byFile, storage)
         files ++= observed
-        native.foreach { case (id, rows) =>
-          check(key(r), used.add(id), Refusal.Duplicate)
-          products ++= rows
-        }
+        ids.foreach(id => check(key(r), used.add(id), Refusal.Duplicate))
+        products ++= native
         planned += (r.id -> cut)
         prior = Some(r -> RevRow.value(cut.row))
       }
@@ -168,12 +178,15 @@ private[clickhouse] object ClickHouseTransferExtentImport {
     check(k, objectIds.subsetOf(used), Refusal.MissingLink)
     bound(k, root, reader)
     charge(k, Vector(rootRow(Root(root, ready = true))), Vector.empty, storage, Bounds.Production.bytes)
-    new Prepared(root, planned.result(), files.result(), products.result(), objectIds)
+    val control = products.result()
+    val complement = control.filter(r => InventoryKinds.exists(_.name == r.kind))
+    check(k, complement.iterator.map(Measure.of).sum <= MaxProductBytes, Refusal.Limit)
+    new Prepared(root, planned.result(), files.result(), control, objectIds)
   }
 
   private def planCut(in: Input, root: RootBinding, reader: BoundReader, src: Record.Source, row: Record.Revision,
       previous: Option[(Record.Revision, StoredRevision)], byFile: Map[FileId, Vector[Record.FileExtent]],
-      storage: StorageLimits): (ImportCut, Vector[FileCut], Vector[(ObjectId, Vector[Row])]) = {
+      storage: StorageLimits): (ImportCut, Vector[FileCut], Vector[ObjectId], Vector[Row]) = {
     val k = key(row)
     val o = origin(in, row.origin)
     val envelope = body(in, row, ValueField.Envelope, row.envelope, limits.envelopeBytes)
@@ -311,6 +324,6 @@ private[clickhouse] object ClickHouseTransferExtentImport {
     val control = plan.control(priced)
     check(k, control.forall(ClickHouseTransferFileExtentsRead.readable(storage.answerBytes, _)), Refusal.Limit)
     charge(k, control, inserts, storage, Bounds.Production.bytes)
-    (ImportCut(revision, plan), selected.result(), names)
+    (ImportCut(revision, plan), selected.result(), names.map(_._1), control)
   }
 }
