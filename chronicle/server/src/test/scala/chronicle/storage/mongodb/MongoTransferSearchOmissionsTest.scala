@@ -24,6 +24,9 @@ final class MongoTransferSearchOmissionsTest extends ServerSuite {
       RevisionId(session, 1), UUID.randomUUID(), "prior profile", 11L, 7L, Some(candidate), 3, None), Omission.Count,
       OmissionReceipt(Some(Detached(previous, None)), remaining))
     val reopen = () => mongo.store()
+    // The expectation's promotion establishes the life; the omission's promotion finds it and neither opens nor detaches it.
+    store.write { unit => MongoTransferSearchLives.establish(unit, retrieval, session, MongoTransferSearchOmissions.life(record.receipt.remaining),
+      MongoTransferSearchPiecesRows.expectation(session)) }
     store.write { unit => MongoRetrieval.joint(unit, Vector(retrieval)) { views =>
       MongoTransferSearchOmissions.promote(unit, views.head, record)
     }}

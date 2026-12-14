@@ -15,7 +15,8 @@ final class MongoTransferSearchHeadsTest extends ServerSuite {
 
   private val namespace = SessionProjection.headsNamespace
   private val session = F.id(914)
-  private val life = Incarnation.Initial.copy(live = true)
+  // The life PostgreSQL's purge leaves a tombstoned source: dead, one epoch above the initial one.
+  private val life = Incarnation(Incarnation.Initial.epoch + 1L, false)
   private val source = Record.Source(session, F.owner, "deleted", 1, None, true)
   private val expectation: Record.IndexExpectation = Record.IndexExpectation(namespace, session, life.epoch, life.live, Some(F.owner), None, None,
     IndexPolicy.Absent, None, None)
@@ -80,7 +81,8 @@ final class MongoTransferSearchHeadsTest extends ServerSuite {
     } yield () }
   }
 
-  private val pieces = expectation.copy(namespace = SessionProjection.piecesNamespace)
+  // A live life of a tombstoned source is none that a purge leaves: refused in the pieces namespace beside the heads row.
+  private val pieces = expectation.copy(namespace = SessionProjection.piecesNamespace, incarnation = Incarnation.Initial.epoch, live = true)
   private val laterLife = expectation.copy(incarnation = life.epoch + 1)
   for ((label, good, wrong) <- Vector(("a pieces-namespace row beside a metadata head", Vector(expectation), pieces),
     ("a later incarnation requiring fabricated history", Vector.empty, laterLife))) {
