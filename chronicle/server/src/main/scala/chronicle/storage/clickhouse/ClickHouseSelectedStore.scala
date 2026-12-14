@@ -46,7 +46,6 @@ private[chronicle] final class ClickHouseSelectedStore private (private[clickhou
 
 private[chronicle] object ClickHouseSelectedStore {
   final class Activity(val index: ActivityIndex, val hints: ExpressionHintIndex)
-  private val Verify = "search-verify"
   private val ledger = new ClickHouseManifestLedger(EmbeddingLedger.namespace)
 
   private def requiredSearchUnits(native: ClickHouseStorage): ClickHouseSearchUnits =
@@ -66,22 +65,20 @@ private[chronicle] object ClickHouseSelectedStore {
       engine.laidOut.flatMap { tables =>
         if (!tables.control || !tables.incarnation)
           IO.raiseError(DomainError("migration-required", "ClickHouse physical tables must be prepared before this entrance"))
-        else engine.read(observe).map { saved =>
+        else engine.read(view => (observe(view), ClickHouseStrictSearchCommands.occurrence(view))).map { (saved, probed) =>
           // This entrance supports precisely the empty occurrence and never appends an adoption itself.
           Check(saved.isEmpty, "config", "adopted ClickHouse archives are not supported on this entrance")
           new StoreLaunch.Observation(saved, resolution => {
             Check(resolution.saved == saved, "config", "ClickHouse start did not resolve its observed ledger")
             val confirm = (view: ReadView) => Check(observe(view) == saved, "conflict", "the ClickHouse manifest ledger changed after the probe")
             new StoreLaunch.Open((deployment, _) => serve(config, selected.placement, deployment, confirm),
-              (deployment, operation, report) => strict(config, selected.placement, deployment, confirm, operation, report))
+              (deployment, operation, report) => strict(config, selected.placement, deployment, saved, probed, confirm, operation, report))
           })
         }
       }
     }
-    new StoreLaunch(probe, command => IO {
-      Check(command.name == Verify, "unavailable", "this ClickHouse entrance only supports ordinary search verification")
-      Check(command.arguments.isEmpty || command.arguments == List("pieces"), "invalid", "invalid search-verify arguments")
-    })
+    // The arguments are judged here, before readiness, identity or any contact with the store.
+    new StoreLaunch(probe, command => IO { ClickHouseStrictSearchCommands.parse(command); () })
   }
 
   /** Transfer state is a point read. The ledger reads the whole encoded Chronicle namespace prefix, including its
@@ -122,8 +119,20 @@ private[chronicle] object ClickHouseSelectedStore {
   private def finish(store: ClickHouseSelectedStore, lines: List[String], engine: ClickHouseEngine): StoreLaunch.Started[ClickHouseSelectedStore] =
     new StoreLaunch.Started(store, lines, engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault)))
 
-  private def strict(engineConfig: EngineConfig, selected: Placement, config: Config, confirm: ReadView => Unit,
-      operation: StoreLaunch.Command, print: String => Unit): Resource[IO, IO[Boolean]] = for {
+  /** `search-verify` runs on either placement. The two held commands act on a held deployment: on a file-placed archive they
+    * are refused by type before any ordinary work (the serial Files unit owns them), never run natively. */
+  private def strict(engineConfig: EngineConfig, selected: Placement, config: Config, saved: Option[AdoptedManifest],
+      probed: ClickHouseStrictSearchCommands.Occurrence, confirm: ReadView => Unit, operation: StoreLaunch.Command,
+      print: String => Unit): Resource[IO, IO[Boolean]] = {
+    val verb = ClickHouseStrictSearchCommands.parse(operation)
+    val filed = selected.isInstanceOf[Placement.OnDisk] && !verb.isInstanceOf[ClickHouseStrictSearchCommands.Verb.Verify]
+    if (filed) Resource.eval(IO.raiseError[IO[Boolean]](DomainError("file-placement", "this command requires native ClickHouse placement")))
+    else reopen(engineConfig, selected, config, saved, probed, confirm, verb, print)
+  }
+
+  private def reopen(engineConfig: EngineConfig, selected: Placement, config: Config, saved: Option[AdoptedManifest],
+      probed: ClickHouseStrictSearchCommands.Occurrence, confirm: ReadView => Unit, verb: ClickHouseStrictSearchCommands.Verb,
+      print: String => Unit): Resource[IO, IO[Boolean]] = for {
     engine <- ClickHouseEngine.resource(engineConfig)
     root <- Resource.eval(engine.read { view =>
       confirm(view)
@@ -139,8 +148,10 @@ private[chronicle] object ClickHouseSelectedStore {
     native <- Resource.eval(open(engine, StorageLimits.of(engineConfig), config, catalog, None))
     // The logical walk may never touch a vector table on an empty archive. Check its definition without DDL.
     _ <- Resource.eval(engine.verifyCollectionTables(requiredSearchUnits(native).tables))
-  } yield {
-    val verify = new SearchVerify(new ClickHouseSearchVerify(native, catalog), IO.sleep(SearchVerify.SecondLookPause))
-    SearchVerify.reporting(print)(verify.run(operation.arguments.nonEmpty, _))
+  } yield verb match {
+    case ClickHouseStrictSearchCommands.Verb.Verify(pieces) =>
+      val verify = new SearchVerify(new ClickHouseSearchVerify(native, catalog), IO.sleep(SearchVerify.SecondLookPause))
+      SearchVerify.reporting(print)(verify.run(pieces, _))
+    case held => ClickHouseStrictSearchCommands.run(held, native, catalog, saved, probed, confirm, print)
   }
 }

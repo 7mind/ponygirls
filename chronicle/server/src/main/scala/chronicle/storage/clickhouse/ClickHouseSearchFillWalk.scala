@@ -18,9 +18,11 @@ import scala.util.control.NonFatal
   * without an adoption ledger); preflight never adopts one or prepares either Manifest binding. The first preflight
   * also witnesses the deployment occurrence (the space change and the placed ledger entry, absence included): every
   * unit that decides afterwards confirms that same occurrence on its own snapshot or writer, and later preflights
-  * compare against it instead of replacing it. */
+  * compare against it instead of replacing it. A caller that already holds the occurrence (a strict command that goes
+  * on into the held walk) passes it as `kept`: every unit, the first preflight's included, compares that one. */
 private[clickhouse] class ClickHouseSearchFillWalk(storage: ClickHouseStorage, catalog: IndexProfileCatalog,
-    saved: Option[AdoptedManifest], countLimit: Int, retries: Int, retryPause: FiniteDuration) extends SearchFillWalk.Lane {
+    saved: Option[AdoptedManifest], countLimit: Int, retries: Int, retryPause: FiniteDuration,
+    kept: Option[ClickHouseHeldReading.Witness] = None) extends SearchFillWalk.Lane {
   import ChronicleKinds.*
   import ClickHouseSearchFillWalk.*
   import ClickHouseSearchFillRows.{Entry, generation, page, entry, unsafe}
@@ -28,7 +30,8 @@ private[clickhouse] class ClickHouseSearchFillWalk(storage: ClickHouseStorage, c
   import HeadOutcome.*
 
   private val plain = new ClickHouseSearchUnits(storage, catalog.preferred)
-  @volatile private var witnessed = Option.empty[ClickHouseSearchUnits]
+  @volatile private var witnessed: Option[ClickHouseSearchUnits] =
+    kept.map(ClickHouseSearchUnits.witnessed(storage, catalog.preferred, _))
   private def units: ClickHouseSearchUnits = witnessed.getOrElse(plain)
   private val verifier = new ClickHouseSearchVerify(storage, catalog)
   private val ledger = new ClickHouseManifestLedger(EmbeddingLedger.namespace)
