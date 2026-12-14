@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{HeldSearchVerify, PublicationPieces, SessionProjection}
+import chronicle.{HeldSearchVerify, PublicationPieces, SessionProjection, Wire}
 import ponygirls.mongodb.ReadUnit
 import ponygirls.retrieval.{Incarnation, ManifestHead, ManifestRecord, RetrievalError, RetrievalReads, StageToken, UnavailableReason}
 import ponygirls.retrieval.mongodb.{MongoManifestReverse, MongoRetrieval}
@@ -14,7 +14,16 @@ private[mongodb] object MongoHeldPhysicalEvidence {
   private def request(limit: Int): PageRequest = PageRequest(RowLimit(limit), PageBytes)
   private val BoundaryRows = 1
 
-  private final case class RangeBoundary(before: Option[RangePosition], position: RangePosition)
+  // Bound the complete replay in one borrow to one standard verifier page's worth of ranges.
+  private val MaxRanges = 128
+  private val ReplayRows = 64
+
+  private final case class RangePrefix(rows: Int, digest: String) {
+    def append(range: MongoManifestReverse.StoredRange): RangePrefix =
+      RangePrefix(Math.incrementExact(rows), Wire.hash(s"$digest:${range.first.value}:${range.count.value}"))
+  }
+  private val EmptyRanges = RangePrefix(0, Wire.hash("chronicle-mongo-held-ranges-v1"))
+  private final case class RangeBoundary(prefix: RangePrefix, position: RangePosition)
 
   def incomplete(): Nothing = throw RetrievalError.unavailable(UnavailableReason.Incomplete)
 
@@ -35,24 +44,35 @@ private[mongodb] object MongoHeldPhysicalEvidence {
     }
 
     def ranges(token: StageToken, after: Option[StoredRange], limit: Int): Vector[StoredRange] = checked {
-      val cursor = after.map { saved =>
-        val boundary = saved.seek match {
-          case found: RangeBoundary => found
-          case _ => incomplete()
-        }
-        // Replay just the boundary from its predecessor. An empty exclusive suffix alone says
-        // nothing about whether the partition still reaches this boundary.
-        val found = reader.ranges(unit, namespace, token, boundary.before, request(BoundaryRows)).headOption
-        if (!found.exists(r => r.first.value == saved.first && r.count.value == saved.count)) incomplete()
-        boundary.position
-      }
-      var before = cursor
+      val boundary = after.map(_.seek match {
+        case found: RangeBoundary => found
+        case _ => incomplete()
+      })
+      boundary.foreach(saved => verifyPrefix(token, saved.prefix))
+
+      var prefix = boundary.fold(EmptyRanges)(_.prefix)
+      val remaining = MaxRanges - prefix.rows
+      // The extra row distinguishes a genuine end at the limit from an unprovable suffix.
+      val next = reader.ranges(unit, namespace, token, boundary.map(_.position), request(limit.min(remaining + 1)))
+      if (next.size > remaining) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
       // The physical reader rejects overflowing endpoints; the partition walk compares ends widened to Long.
-      reader.ranges(unit, namespace, token, cursor, request(limit)).map { r =>
-        val observed = StoredRange(r.first.value, r.count.value, RangeBoundary(before, r.position))
-        before = Some(r.position)
-        observed
+      next.map { r =>
+        prefix = prefix.append(r)
+        StoredRange(r.first.value, r.count.value, RangeBoundary(prefix, r.position))
       }
+    }
+
+    /** The suffix (including EOF) belongs to this snapshot only if the whole preceding prefix still agrees. */
+    private def verifyPrefix(token: StageToken, expected: RangePrefix): Unit = {
+      var seen = EmptyRanges
+      var cursor = Option.empty[RangePosition]
+      while (seen.rows < expected.rows) {
+        val page = reader.ranges(unit, namespace, token, cursor, request(ReplayRows.min(expected.rows - seen.rows)))
+        if (page.isEmpty) incomplete()
+        seen = page.foldLeft(seen)((prefix, r) => prefix.append(r))
+        cursor = page.lastOption.map(_.position)
+      }
+      if (seen != expected) incomplete()
     }
   }
 
@@ -67,7 +87,8 @@ private[mongodb] object MongoHeldPhysicalEvidence {
     def matches(other: Head): Boolean = found.installed == other.installed && found.head == other.head
   }
 
-  /** Neither the borrowed views nor an unverified position survives the page. */
+  /** Neither the borrowed views nor an unverified position survives the page.
+    * The namespace inventory is proved per page and look, so damage after a head's last read is outside the verdict. */
   final class Seek {
     private var predecessor = Option.empty[HeadBoundary]
     private var following = Option.empty[HeadBoundary]
