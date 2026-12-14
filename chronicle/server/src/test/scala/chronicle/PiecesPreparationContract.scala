@@ -116,6 +116,10 @@ private[chronicle] object PiecesPreparationContract {
     def abortPublicationBeforeSubmit(failure: StorageFailure)(reached: () => Unit)(work: => Boolean): Boolean =
       atSwitch(SwitchStop.Written)(() => { reached(); throw failure })(work)
     def limitCount(limit: Int)(work: => Boolean): Boolean
+    /** Plant the damage of a recorded terminal attempt: the stored `recorded` with only its reason `reason`. The default is the
+      * journal's own write; a store whose journal refuses to rewrite a terminal attempt arranges it natively. The caller reads
+      * the whole changed attempt back before it publishes. */
+    def damageReason(recorded: Attempt,reason: Reason): Unit = joined((journal,_) => journal.record(recorded.copy(reason=Some(reason)),None))
     def refuseSingleton(work: => Boolean): Boolean
     def reindex: OwnerReindex
     def retirements: Int
@@ -719,7 +723,8 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val attempt=history(f,key).last
       assertEquals(attempt.reason,Some(Reason.Vector))
       val corrupt=attempt.copy(reason=Some(Reason.Count))
-      f.joined((journal,_) => journal.record(corrupt,None))
+      f.damageReason(attempt,Reason.Count)
+      assertEquals(history(f,key).last,corrupt)
       // Both the integrity check and a substituted reader error can surface DomainError("internal", …).
       // readWithFault(fault)(work) exposes no reader callback to witness the damaged vector.
       val failure=ProductCall.failed[DomainError](run => f.readWithFault(ReaderFault.NonFinite)(run()))(publish(c))(())
