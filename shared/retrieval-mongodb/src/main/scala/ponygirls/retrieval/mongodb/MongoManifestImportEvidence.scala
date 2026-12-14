@@ -277,7 +277,9 @@ object MongoManifestImportEvidence {
 
     def seek(collection: String, filter: BsonDocument, limit: Int, projection: BsonDocument, sort: BsonDocument = Ascending,
         stopKeys: Int = 1): Vector[BsonDocument] = {
-      val steps = Vector(Doc("$match" -> filter), Doc("$sort" -> sort), Doc("$limit" -> Doc.int(limit)), Doc("$project" -> projection))
+      // A projection of nothing but the key is `_id` alone; a point whose whole row is its key is read unprojected.
+      val steps = Vector(Doc("$match" -> filter), Doc("$sort" -> sort), Doc("$limit" -> Doc.int(limit))) ++
+        Option.unless(projection.isEmpty)(Doc("$project" -> projection))
       val rows = unit.in(collection)
       def read(stages: Vector[BsonDocument]): Vector[BsonDocument] = {
         val remaining = within()

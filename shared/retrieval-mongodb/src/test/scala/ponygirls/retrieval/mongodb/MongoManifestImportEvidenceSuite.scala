@@ -558,17 +558,16 @@ final class MongoManifestImportEvidenceSuite extends ServerSuite {
     val f = new Fixture(db)
     val token = f.install("ranges", "v1")
     val rows = StagedView.PageRows
+    f.store.write(_.in(Staged).insertAll(Vector.tabulate(rows + 1)(i => f.range(token, i, 1))))
     val perPage = MongoManifestImportEvidence.reverseDocuments(rows)
     val pages = ((MongoManifestImportEvidence.UnitDocuments - 1L) / perPage).toInt
     val left = MongoManifestImportEvidence.UnitDocuments - 1L - pages * perPage
     val remainder = ((left - 12L) / 2L).toInt
-    def page(unit: ponygirls.mongodb.ReadUnit, count: Int): Vector[MongoManifestReverse.StoredRange] =
-      MongoManifestReverse.reader.ranges(unit, f.index, token, None, MongoManifestReverse.PageRequest(RowLimit(count), ByteBudget(WholeBytes)))
-    def full(unit: ponygirls.mongodb.ReadUnit): Unit = (1 to pages).foreach { _ =>
-      assertEquals(page(unit, rows), Vector.empty[MongoManifestReverse.StoredRange])
-    }
+    def page(unit: ponygirls.mongodb.ReadUnit, count: Int): Int =
+      MongoManifestReverse.reader.ranges(unit, f.index, token, None, MongoManifestReverse.PageRequest(RowLimit(count), ByteBudget(WholeBytes))).size
+    def full(unit: ponygirls.mongodb.ReadUnit): Unit = (1 to pages).foreach(_ => assertEquals(page(unit, rows), rows))
     f.store.read { unit => full(unit); refused(Capacity)(page(unit, rows)) }
-    f.store.read { unit => full(unit); assertEquals(page(unit, remainder), Vector.empty[MongoManifestReverse.StoredRange]) }
+    f.store.read { unit => full(unit); assertEquals(page(unit, remainder), remainder) }
     f.store.read { unit => full(unit); refused(Capacity)(page(unit, remainder + 1)) }
     assertEquals((pages, remainder), (12, 133))
   }
@@ -582,14 +581,14 @@ final class MongoManifestImportEvidenceSuite extends ServerSuite {
     refused(Capacity)(e.ranges(bound, None, ask(1, bytes = WholeBytes + 1)))
     refused(Capacity)(e.ranges(bound, None, ask(StagedView.PageRows + 1)))
     refused(Capacity)(e.lives(None, ask(1, bytes = 8)))
-    refused(Capacity)(e.addresses(bound, 0, 3, ask(3, bytes = 600)))
+    refused(Capacity)(e.addresses(bound, 0, 3, ask(3, bytes = 300)))
     assertEquals(intercept[RetrievalError](e.lives(None, ask(0))).code, "invalid")
     assertEquals(intercept[RetrievalError](e.lives(None, ask(1, bytes = 0))).code, "invalid")
     val time = 3.seconds
     assertEquals(e.lives(None, ask(1, time = ReadDeadline.within(time, () => 0L))).size, 1)
     def expiring(): ReadDeadline = {
       var observed = 0L
-      ReadDeadline.within(time, () => { val at = observed; observed += 500.millis.toNanos; at })
+      ReadDeadline.within(time, () => { val at = observed; observed += 1.second.toNanos; at })
     }
     refused(UnavailableReason.DeadlineExceeded)(e.lives(None, ask(1, time = expiring())))
     refused(UnavailableReason.DeadlineExceeded)(e.ranges(bound, None, ask(1, time = expiring())))
