@@ -1,5 +1,6 @@
 package chronicle.storage.clickhouse
 
+import chronicle.api.IngestRequest
 import chronicle.storage.transfer.{ExportWitness, Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.ImportClosure.BlockObligation
@@ -7,16 +8,46 @@ import java.util.concurrent.atomic.AtomicReference
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Parameter, ReadLimits, ReadView, SnapshotQuery, SnapshotTable}
 
 private[clickhouse] object ClickHouseTransferPublicationCoreImportRead {
+  /** The request of the revision that a publication was made against, for a directory archive. The stored row says what
+    * the envelope is; the parents say which revision that row is and what it holds, and the two must agree on the
+    * revision's identity, binding, epoch, extent and envelope. The placement tag of the row only says where the bytes
+    * lie: it is dropped before the request is derived, as the request does not depend on it. */
+  def filesRequest(view: ReadView, parents: ClickHouseTransferArchiveParents, s: StoredSource, native: StoredRevision, k: Key): IngestRequest = {
+    import ClickHouseTransferPublicationCoreValues.need
+    val id = RevisionId(s.id, native.revision)
+    val (held, files) = parents.revision(view, id).getOrElse(throw TransferFailure(Refusal.MissingLink, Some(k.kind), Some(rangeOf(k))))
+    val bytes = canonicalJson(native.envelope)
+    val sameEnvelope = held.envelope match {
+      case Value.SemanticJson(json) => bytes.size <= BlockBytes && canonicalJson(json) == bytes
+      case Value.Blocked(ValueForm.SemanticJson, ref) => bytes.size > BlockBytes && ref == ValueRef(bytes.size.toLong, Digest.hash(bytes))
+      case _ => false
+    }
+    need(native.source == s.id && held.id == id && held.binding == native.binding && held.origin == ArchiveOrigin.Epoch(native.epoch) &&
+      held.messages == native.messages && held.files == files.size && files.size == native.files.size && sameEnvelope, k, Refusal.MissingLink)
+    ClickHouseTransferSources.request(s.id, s.key, native.copy(rawState = RevRow.rawEncoding(native.rawState)._2), ClickHouseTransferArchiveImportPlan.limits)
+  }
+
+  /** The Files entrance of the restored read: the census over a directory archive, through the parents. */
+  def files(limits: ClickHouseTransferPublicationCore.Limits, parents: ClickHouseTransferArchiveParents): ClickHouseTransferPublicationCoreImportRead =
+    new ClickHouseTransferPublicationCoreImportRead(limits, Some(parents))
+
+  def projection(view: ReadView, s: StoredSource, g: StoredGeneration, k: Key, limits: ClickHouseTransferPublicationCore.Limits): (String, String) =
+    projectionIn(view, s, g, k, limits, None)
+  def filesProjection(view: ReadView, s: StoredSource, g: StoredGeneration, k: Key, limits: ClickHouseTransferPublicationCore.Limits,
+    parents: ClickHouseTransferArchiveParents): (String, String) = projectionIn(view, s, g, k, limits, Some(parents))
+
   /** Derive the projection from the native pointer and its published revision, not the live head
     * metadata nor a staged generation. Pieces and Tags verify their respective added columns. */
-  def projection(view: ReadView, s: StoredSource, g: StoredGeneration, k: Key, limits: ClickHouseTransferPublicationCore.Limits): (String, String) = {
+  private def projectionIn(view: ReadView, s: StoredSource, g: StoredGeneration, k: Key, limits: ClickHouseTransferPublicationCore.Limits,
+    parents: Option[ClickHouseTransferArchiveParents]): (String, String) = {
     import ClickHouseTransferPublicationCoreValues.{local, need}
     def row(t: chronicle.storage.clickhouse.Kind, raw: String, max: Long): ponygirls.clickhouse.Row =
       ClickHouseTransferPublicationCoreInventory.point(view, t, raw, k, limits.scan, max)
         .getOrElse(throw TransferFailure(Refusal.MissingLink, Some(k.kind), Some(rangeOf(k))))
     val bytes = ponygirls.clickhouse.ReadLimits.of(view.maxAnswerBytes).answerBytes
     val revision = local(k)(RevRow.value(row(RevRow.kind, RevRow.key(s.id, g.revision), bytes)))
-    val request = ClickHouseTransferSources.request(s.id, s.key, revision, ClickHouseTransferArchiveImportPlan.limits)
+    val request = parents.fold(ClickHouseTransferSources.request(s.id, s.key, revision, ClickHouseTransferArchiveImportPlan.limits))(
+      filesRequest(view, _, s, revision, k))
     val pointer = s.published.getOrElse(throw TransferFailure(Refusal.MissingLink, Some(k.kind), Some(rangeOf(k))))
     val expected = ClickHouseTransferPublicationCoreImportRows.publish(s.owner, g, pointer, request, Vector.empty)
     val scope = row(PubRow.kind, expected.head.key, bytes)
@@ -56,11 +87,13 @@ private[clickhouse] object ClickHouseTransferPublicationCoreImportRead {
   }
 }
 
-private[clickhouse] final class ClickHouseTransferPublicationCoreImportRead(limits: ClickHouseTransferPublicationCore.Limits) {
+private[clickhouse] final class ClickHouseTransferPublicationCoreImportRead private (limits: ClickHouseTransferPublicationCore.Limits,
+    parents: Option[ClickHouseTransferArchiveParents]) {
+  def this(limits: ClickHouseTransferPublicationCore.Limits) = this(limits, None)
   // Retain locator facts and charges only, never source rows, product bodies, or a runtime unit.
   private val prepared = new AtomicReference[Option[(ExportWitness.Target, ClickHouseTransferPublicationCore)]](None)
   private def prepare(unit: ReadView, at: ExportWitness.Target): ClickHouseTransferPublicationCore = {
-    val next = ClickHouseTransferPublicationCore.censusInView(at, limits, unit)
+    val next = parents.fold(ClickHouseTransferPublicationCore.censusInView(at, limits, unit))(ClickHouseTransferPublicationCore.filesCensusInView(at, limits, unit, _))
     prepared.set(Some(at -> next))
     next
   }

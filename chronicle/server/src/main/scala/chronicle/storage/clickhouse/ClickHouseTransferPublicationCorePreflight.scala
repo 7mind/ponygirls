@@ -8,10 +8,12 @@ import scala.collection.mutable
 /** Handoff to B's frozen-closure pass. The caller streams every source and generation, then the
   * canonical interval groups; it has not reserved a target. B owns the archive-wide exact joins
   * (jobs, revisions, other families' payload), file-placement check and seal comparison. */
-private[clickhouse] final class ClickHouseTransferPublicationCorePreflight(placement: Placement, limits: ClickHouseTransferPublicationCore.Limits) {
+private[clickhouse] final class ClickHouseTransferPublicationCorePreflight private (placement: Placement, limits: ClickHouseTransferPublicationCore.Limits,
+    parents: Option[ClickHouseTransferArchiveParents]) {
+  def this(placement: Placement, limits: ClickHouseTransferPublicationCore.Limits) = this(placement, limits, None)
   import ClickHouseTransferPublicationCoreIntervals as Intervals
   import ClickHouseTransferPublicationCoreValues.*
-  effectivePlacement(placement)
+  parents.fold(effectivePlacement(placement))(filesPlacement(placement, _))
   private val pins = mutable.Map.empty[UUID,Intervals.Pin]
   private val pointers = mutable.Map.empty[UUID,(Int,Option[UUID],Boolean)]
   private var locators = 0L
@@ -69,4 +71,10 @@ private[clickhouse] final class ClickHouseTransferPublicationCorePreflight(place
     ids.lines.foreach { (line,ps) => if(ps.exists(!_.retired)) SegmentKind.values.foreach { lane =>
       need(groups(line->lane),Intervals.groupKey(line,lane),Refusal.MissingLink) } }
   }
+}
+
+private[clickhouse] object ClickHouseTransferPublicationCorePreflight {
+  /** The Files entrance: the census of a directory reservation, with the parents built for exactly it. */
+  def files(placement: Placement, limits: ClickHouseTransferPublicationCore.Limits, parents: ClickHouseTransferArchiveParents): ClickHouseTransferPublicationCorePreflight =
+    new ClickHouseTransferPublicationCorePreflight(placement, limits, Some(parents))
 }

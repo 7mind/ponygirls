@@ -22,6 +22,9 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
   }
   def generationKey(source: UUID, id: UUID): Key = Key(Logical.Generation, Vector(Part.Id(source), Part.Id(id)))
   def effectivePlacement(placement: Placement): Unit = if (placement != Placement.Store) throw TransferFailure(Refusal.Placement, Some(Logical.FileExtent), Some(0))
+  /** The Files entrances' gate: a directory reservation, served only by the parents built for exactly it. */
+  def filesPlacement(placement: Placement, parents: ClickHouseTransferArchiveParents): Unit =
+    ClickHouseTransferUploadsChecks.filesScope(placement, parents, Some(Logical.FileExtent), Some(0))
   def admitStage(row: Record.StagedGeneration): Nothing = throw TransferFailure(Refusal.UnrepresentableStaging, Some(row.kind), Some(rangeOf(key(row))))
 
   // Compact product JSON, canonical wire JSON, and extra bytes when compact JSON is itself a

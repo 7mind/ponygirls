@@ -71,13 +71,15 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadRead {
     check(k, found.size == 1 && found.head.id == p.session && !found.head.tombstone && found.head.head >= p.revision, Refusal.MissingLink)
     found.head.owner
   }
-  private def revision(view: ReadView, p: Pin): Unit = {
+  private def revision(view: ReadView, p: Pin, files: Option[ClickHouseTransferArchiveParents]): Unit = {
     val address = RevRow.key(p.session, p.revision)
     val sql = "SELECT key,s1,s2,n1 FROM revision_bind WHERE key = {held:String} LIMIT 2"
     val found = select(view, p.key, sql, List(SnapshotTable("revision_bind", Rev.name, address)), List("held" -> Parameter.Text(address))) { r =>
       decode(p.key)(RevRow.extent(r.text("key"), r.text("s1"), r.text("s2"), r.whole("n1")))
     }
     check(p.key, found.size == 1 && found.head.source == p.session, Refusal.MissingLink)
+    // A directory archive: the revision the publication was made against is also the one its Files parent says it is.
+    for (parents <- files) ClickHouseTransferUploadsChecks.identify(view, parents, RevisionId(p.session, p.revision), found.head, p.key)
   }
   private val PayloadOnly = "WHERE splitByChar('/',key)[2] != 'piece'"
   private def intervals(view: ReadView, limit: Long): Vector[Record.Interval] = {
@@ -170,10 +172,13 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadRead {
       values
     }
   }
-  def prove(view: ReadView, limit: Long): Unit = {
+  def prove(view: ReadView, limit: Long): Unit = proveIn(view, limit, None)
+  /** The Files entrance: the same proof, and each published revision also identified through the parents. */
+  def prove(view: ReadView, limit: Long, parents: ClickHouseTransferArchiveParents): Unit = proveIn(view, limit, Some(parents))
+  private def proveIn(view: ReadView, limit: Long, files: Option[ClickHouseTransferArchiveParents]): Unit = {
     val g = generations(view, PublicationKey, limit)
     val i = intervals(view, limit)
-    g.filterNot(_.retired).foreach { p => owner(view, p, p.key); revision(view, p) }
+    g.filterNot(_.retired).foreach { p => owner(view, p, p.key); revision(view, p, files) }
     val rows = lanes.flatMap { (kind, _) => products(view, kind, None, limit) }
     val census = new Census(limit)
     rows.foreach(r => census.record(r.record))
@@ -181,6 +186,11 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadRead {
     val descriptions = rows.flatMap(r => r.description.map(key(r.record) -> _)).toMap
     directory.prove(Some(descriptions))
     rows.foreach { r => check(key(r.record), point(r.record, directory.ordinal(r.record)) == r.at, Refusal.MissingLink) }
+  }
+  /** The Files entrance: a directory reservation and the parents built for exactly it. */
+  def fixed(view: ReadView, at: ExportWitness.Target, k: Key, parents: ClickHouseTransferArchiveParents): Unit = {
+    check(k, view.head == at.head.generation, Refusal.TargetChanged)
+    check(k, at.reservation.placement match { case files: Placement.Files => parents.placement == files; case _ => false }, Refusal.Placement)
   }
   def fixed(view: ReadView, at: ExportWitness.Target, k: Key): Unit = {
     check(k, view.head == at.head.generation, Refusal.TargetChanged)

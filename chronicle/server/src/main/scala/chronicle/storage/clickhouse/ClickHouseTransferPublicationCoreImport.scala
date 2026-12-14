@@ -13,6 +13,9 @@ import scala.collection.mutable
 import ponygirls.clickhouse.{EngineConfig, ReadView, Row, StagedTable}
 
 private[clickhouse] object ClickHouseTransferPublicationCoreImport {
+  /** The Files entrance: `parents` is built for the selected directory placement and reservation, not for a database one. */
+  def files(config: EngineConfig, bounds: Bounds, parents: ClickHouseTransferArchiveParents): ClickHouseTransferPublicationCoreImport =
+    new ClickHouseTransferPublicationCoreImport(config, bounds, Some(parents))
   import ClickHouseTransferPublicationCoreValues.*
   val kinds = Set(Logical.Generation, Logical.Interval)
   private[clickhouse] val CoreRows = 32
@@ -50,8 +53,12 @@ private[clickhouse] object ClickHouseTransferPublicationCoreImport {
   }
 }
 
-private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: EngineConfig, bounds: Bounds)
-    extends ClickHouseTransfer.FrozenAdmission {
+/** Two entrances. `new ClickHouseTransferPublicationCoreImport(config, bounds)` serves a database archive and refuses a
+  * directory reservation. [[ClickHouseTransferPublicationCoreImport.files]] takes the Archive family's reading of the
+  * revisions for the ONE selected placement and reservation that the controller built. */
+private[clickhouse] final class ClickHouseTransferPublicationCoreImport private (config: EngineConfig, bounds: Bounds,
+    parents: Option[ClickHouseTransferArchiveParents]) extends ClickHouseTransfer.FrozenAdmission {
+  def this(config: EngineConfig, bounds: Bounds) = this(config, bounds, None)
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferPublicationCore as Core
   import ClickHouseTransferPublicationCoreImport.*
@@ -65,7 +72,9 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
   val tables = Vector.empty[StagedTable]
   val groups: Map[Logical, GroupLimit] = Map(Logical.Interval -> GroupLimit(2, limits.scan.groupRows, limits.scan.groupBytes))
   private val nativeRowBytes = StorageLimits.of(config).rowBytes
-  private val product = new ClickHouseTransferPublicationCoreImportRead(limits)
+  private val product = parents.fold(new ClickHouseTransferPublicationCoreImportRead(limits))(ClickHouseTransferPublicationCoreImportRead.files(limits, _))
+  // The placement the restored joins are checked under is the reservation's selected one, not a fabricated database one.
+  private val selected: Placement = parents.fold[Placement](Placement.Store)(_.placement)
 
   def cost(r: Record, in: FrozenRecord): IO[Cost] =
     IO.raiseError(TransferFailure(Refusal.NotReady, Some(r.kind), Some(rangeOf(key(r)))))
@@ -117,7 +126,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
     sources: Vector[Record.Source], revisions: Map[Key, Record.Revision], jobs: Vector[Record.Job],
     pieces: UUID => Iterator[Record], links: UUID => Iterator[Record], tags: UUID => Vector[String],
     windows: (Key, ValueField, Long) => Record.ValueBlock): Map[Key, Cost] = {
-    val census = Core.frozenCensus(placement, limits)
+    val census = parents.fold(Core.frozenCensus(placement, limits))(Core.filesFrozenCensus(placement, limits, _))
     sources.foreach(census.source)
     val bySource = sources.map(s => s.session -> s).toMap
     val byCoordinates = mutable.Map.empty[(RevisionId, String), UUID]
@@ -176,7 +185,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
       }
     }
     for {
-      _ <- IO(effectivePlacement(manifest.header.placement))
+      _ <- IO(parents.fold(effectivePlacement(manifest.header.placement))(filesPlacement(manifest.header.placement, _)))
       g <- scan(Logical.Generation)(_ => true).map(_.map(_.asInstanceOf[Record.Generation]))
       i <- scan(Logical.Interval)(_ => true).map(_.map(_.asInstanceOf[Record.Interval]))
       subjects = g.map(_.id.session).toSet
@@ -235,7 +244,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
     val jobs = if (g.exists(_.run.nonEmpty)) read(Logical.Job).map(_.asInstanceOf[Record.Job]) else Vector.empty
     def dependents(kind: Logical, id: UUID) = walk(in, kind, Vector(Part.Id(id))).map { r => census.add(r); r }
     val windows = mutable.Map.empty[(Key, ValueField, Long), Record.ValueBlock]
-    plans(Placement.Store, g, intervals, sources, r, jobs, id => dependents(Logical.Piece, id), id => dependents(Logical.PieceLink, id),
+    plans(selected, g, intervals, sources, r, jobs, id => dependents(Logical.Piece, id), id => dependents(Logical.PieceLink, id),
       id => flatTags(in, id)(census.add), (k, f, n) => windows.getOrElseUpdate((k, f, n), { val b = in.block(k, f, n); census.add(b); b }))
     None
   }
@@ -269,7 +278,8 @@ private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: 
           frozenHead(r.id, r.retired)
           need(ptr == a.generation.pointer, k, Refusal.ManifestMismatch)
           val cut = local(k)(RevRow.value(needRow(unit, Rev, RevRow.key(s.id, r.revision), k)))
-          val request = ClickHouseTransferSources.request(s.id, s.key, cut, ClickHouseTransferArchiveImportPlan.limits)
+          val request = parents.fold(ClickHouseTransferSources.request(s.id, s.key, cut, ClickHouseTransferArchiveImportPlan.limits))(
+            ClickHouseTransferPublicationCoreImportRead.filesRequest(unit, _, s, cut, k))
           // Tags' restored coverage proved these exact facts from the staged own payload.
           // We read their prefix, but release no tag siblings with the generation.
           projection(k, s.owner, a.generation, ptr, request)(flatTags(in, r.id.id)(_ => ()))

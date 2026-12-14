@@ -24,6 +24,8 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
   export ClickHouseTransferPublicationCoreIntervals.{admitIntervals, intervalRow}
   def generationRows(g: Admitted): Vector[Row] = g.rows
   def frozenCensus(placement: Placement, limits: Limits): ClickHouseTransferPublicationCorePreflight = new ClickHouseTransferPublicationCorePreflight(placement, limits)
+  def filesFrozenCensus(placement: Placement, limits: Limits, parents: ClickHouseTransferArchiveParents): ClickHouseTransferPublicationCorePreflight =
+    ClickHouseTransferPublicationCorePreflight.files(placement, limits, parents)
   def cost(g: Admitted): ClickHouseTransferKindSeam.Cost = g.charge.seam
   def cost(interval: Record.Interval, units: ponygirls.clickhouse.UnitLimits, rowBytes: Long): ClickHouseTransferKindSeam.Cost = {
     val r = intervalRow(interval); val n = Measure.of(r); val price = Charge(1,n,n,RawFiles.maxControlLine(r)); price.fits(units,rowBytes,key(interval)); price.seam
@@ -37,8 +39,8 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
   private[clickhouse] val AddressCharge = 1024L
   private val families = Vector(Gen -> Logical.Generation,LVer -> Logical.Generation,SGen -> Logical.StagedGeneration,Src -> Logical.Source,LSeg -> Logical.Interval)
   private val partitions = families.filterNot(_._1 == LSeg).flatMap { (t,l) => Inventory.prefixes.map(p => (t,l,p)) }
-  private def checkAt(unit: ReadView, at: ExportWitness.Target): Unit = {
-    effectivePlacement(at.reservation.placement)
+  private def checkAt(unit: ReadView, at: ExportWitness.Target, parents: Option[ClickHouseTransferArchiveParents]): Unit = {
+    parents.fold(effectivePlacement(at.reservation.placement))(filesPlacement(at.reservation.placement, _))
     if (at.head.target != at.reservation.target || unit.head != at.head.generation) throw TransferFailure(Refusal.TargetChanged)
   }
   private def kindKey(kind: Logical, raw: String): Key = {
@@ -141,14 +143,21 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
   /** One short read per partition, pin, reverse join or interval group. The result retains only
     * small locator facts, bound to this reservation AND head, never a generation body or a ReadView. */
   def census(at: ExportWitness.Target, limits: Limits, provider: WitnessedReads): IO[ClickHouseTransferPublicationCore] = IO.defer {
-    collect[IO](at, limits, imported = false)([A] => (f: ReadView => A) => provider.read(at)(f))
+    collect[IO](at, limits, imported = false, None)([A] => (f: ReadView => A) => provider.read(at)(f))
   }
   def censusInView(at: ExportWitness.Target, limits: Limits, unit: ReadView): ClickHouseTransferPublicationCore =
-    collect[Id](at, limits, imported = true)([A] => (f: ReadView => A) => f(unit))
+    collect[Id](at, limits, imported = true, None)([A] => (f: ReadView => A) => f(unit))
+  /** The Files entrances: `parents` are those of the reservation's selected directory placement; the published revision
+    * is read through them, at this view, whichever revision the publication was made against. */
+  def filesCensus(at: ExportWitness.Target, limits: Limits, provider: WitnessedReads, parents: ClickHouseTransferArchiveParents): IO[ClickHouseTransferPublicationCore] = IO.defer {
+    collect[IO](at, limits, imported = false, Some(parents))([A] => (f: ReadView => A) => provider.read(at)(f))
+  }
+  def filesCensusInView(at: ExportWitness.Target, limits: Limits, unit: ReadView, parents: ClickHouseTransferArchiveParents): ClickHouseTransferPublicationCore =
+    collect[Id](at, limits, imported = true, Some(parents))([A] => (f: ReadView => A) => f(unit))
 
-  private def collect[F[_]: Monad](at: ExportWitness.Target, limits: Limits, imported: Boolean)
+  private def collect[F[_]: Monad](at: ExportWitness.Target, limits: Limits, imported: Boolean, parents: Option[ClickHouseTransferArchiveParents])
     (run: [A] => (ReadView => A) => F[A]): F[ClickHouseTransferPublicationCore] = {
-    def read[A](f: ReadView => A): F[A] = run(v => { checkAt(v,at); f(v) })
+    def read[A](f: ReadView => A): F[A] = run(v => { checkAt(v,at,parents); f(v) })
     def serial[A,B](xs: Vector[A])(f: A => F[B]): F[Vector[B]] = xs.foldLeft(Vector.empty[B].pure[F])((xs,a) => xs.flatMap(bs => f(a).map(bs :+ _)))
     var room = limits.locators.min((limits.locatorBytes / AddressCharge).min(Int.MaxValue).toInt)
     val kinds = Map(Gen -> Logical.Generation,LVer -> Logical.Generation,Src -> Logical.Source,SGen -> Logical.StagedGeneration)
@@ -173,7 +182,8 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
           val g = must(k,pins.byId.get(p.generation)); need(!s.tombstone && g.id.session == id,k,Refusal.MissingLink)
           val gen = generation(v,id,p.generation,limits); need(gen.pointer == p && p.revision <= s.head,k,Refusal.MissingLink)
           frozenHead(g.id,g.retired)
-          Option.when(imported)(ClickHouseTransferPublicationCoreImportRead.projection(v,s,gen,g.key,limits))
+          Option.when(imported)(parents.fold(ClickHouseTransferPublicationCoreImportRead.projection(v,s,gen,g.key,limits))(
+            ClickHouseTransferPublicationCoreImportRead.filesProjection(v,s,gen,g.key,limits,_)))
         }
         (id, (s.head,s.tombstone), projection)
       })
@@ -196,7 +206,7 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
       _ = { val actual = groups.map(g => (g.lineage,g.lane)).toSet
         for ((line,ps) <- pins.lines; if ps.exists(!_.retired); lane <- Points.kinds) need(actual(line -> lane),Intervals.groupKey(line,Intervals.lane(lane)),Refusal.MissingLink) }
       ends <- serial(groups)(g => read(v => group(v,g,pins,limits,imported).records.lastOption.map(key)))
-    } yield new ClickHouseTransferPublicationCore(at.snapshot,limits,imported,pins,prices,addresses,groups,groups.zip(ends).collect { case (g,Some(last)) => g -> last })
+    } yield new ClickHouseTransferPublicationCore(at.snapshot,limits,imported,pins,prices,addresses,groups,groups.zip(ends).collect { case (g,Some(last)) => g -> last },parents)
   }
   private def localNative(t: Kind,raw: String,kind: Logical): Key = {
     val prefix = raw.takeWhile(_!='/'); val id = try Stored.id(t,prefix) catch { case _: StorageFailure => throw TransferFailure(Refusal.InvalidRecord,Some(kind)) }
@@ -206,7 +216,7 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
 
 private[clickhouse] final class ClickHouseTransferPublicationCore private(binding: Digest, limits: ClickHouseTransferPublicationCore.Limits, imported: Boolean,
   pins: ClickHouseTransferPublicationCoreIntervals.Pins, prices: Map[GenerationId, ClickHouseTransferPublicationCore.Price], addresses: Map[(Kind,String),Vector[String]], groups: Vector[ClickHouseTransferPublicationCoreInventory.Group],
-  emitted: Vector[(ClickHouseTransferPublicationCoreInventory.Group, Key)]) {
+  emitted: Vector[(ClickHouseTransferPublicationCoreInventory.Group, Key)], parents: Option[ClickHouseTransferArchiveParents]) {
   import ClickHouseTransferPublicationCore.*
   import ClickHouseTransferPublicationCoreValues.*
   import ClickHouseTransferPublicationCoreInventory as Inventory
@@ -215,7 +225,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCore private(bindin
   import chronicle.storage.transfer.ImportClosure.BlockObligation
   val kinds = Set(Logical.Generation,Logical.Interval)
   private val generations = pins.byId.valuesIterator.toVector.sortBy(_.key)(using keyOrder)
-  private def check(unit: ReadView, at: ExportWitness.Target): Unit = { checkAt(unit,at); if (at.snapshot != binding) throw TransferFailure(Refusal.TargetChanged) }
+  private def check(unit: ReadView, at: ExportWitness.Target): Unit = { checkAt(unit,at,parents); if (at.snapshot != binding) throw TransferFailure(Refusal.TargetChanged) }
   private def product(v: ReadView,p: Intervals.Pin,framed: Boolean,left: Long,render: Long): Option[(Record.Generation,Long,Long,Option[Bytes])] = {
     val measured = prices(p.id); val charge = cutRenderBytes(measured.plain,framed)
     if ((framed && measured.frame > left) || charge > render) None else {
