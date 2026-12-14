@@ -25,8 +25,9 @@ import scala.util.Using
   * opener; the shipped entrance stays closed). The independent evidence is the source's own Retired standing in the other
   * database, which names the same reservation, verification and retirement as the target's stored decision. */
 final class PostgresToMongoImportedStoreStartTest extends ServerSuite {
-  // PROVISIONAL (ruling G, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 5.minutes
+  // One case: completed in 54.7 s at a host load of 36 to 53 and in 46.0 s on an earlier run, on 14 December 2026.
+  // Three times the larger, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 165.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def loadavg: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
