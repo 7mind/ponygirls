@@ -28,8 +28,8 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPromotion(index: C
     access => access == HeldAccess.Import(s) && exact(stage, key(i), key(i)) == i && s.checkpoint == stage.binding.hex
   private def begin(w: WriteView, target: ClickHouseRetrieval, i: Record.IndexInstallation, s: RestoreSpec, proof: HeldProof): RestoreToken = {
     val r = target.on(w); val t = s.target
-    need(r.manifestHead(t.source).isEmpty && r.incarnation(t.source) == Incarnation.Initial, key(i), Refusal.TargetChanged)
-    need(r.createIncarnation(t.source, Incarnation.Initial)(true) == t.incarnation, key(i), Refusal.ManifestMismatch)
+    // The expectation established this life; an installation neither opens nor purges it.
+    need(r.manifestHead(t.source).isEmpty && r.incarnation(t.source) == t.incarnation, key(i), Refusal.TargetChanged)
     val d = r.beginDescription(DescriptionSpec(t.source, t.incarnation, DescriptionTarget.Install(t.version, None, t.owners),
       t.description.request, Header, i.description.pairCount))
     need(d == t.description, key(i), Refusal.ManifestMismatch)
@@ -87,20 +87,27 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPromotion(index: C
     val c = read.archive(v, o.session, o.candidate, at)
     read.binding(v, c, a, at)
     need(c.attempt.isEmpty, at, Refusal.TargetChanged)
-    Promotion(Vector.empty, (w, _) => ClickHouseRetrieval.joint(w) { j =>
-      val r = j.view(index)
+    Promotion(Vector.empty, (w, _) => located(at) {
+      val r = index.on(w)
       val source = o.session.toString
-      need(r.manifestHead(source).isEmpty && r.incarnation(source) == Incarnation.Initial, at, Refusal.TargetChanged)
-      o.receipt.detached match {
-        case Some(d) =>
-          val opened = r.createIncarnation(source, Incarnation.Initial)(true)
-          need(opened == Omissions.native(d.life), at, Refusal.ManifestMismatch)
-          r.purgeManifest(source, opened)
-        case None if o.receipt.remaining.live => r.createIncarnation(source, Incarnation.Initial)(true)
-        case _ => ()
-      }
+      // The expectation established the life this receipt leaves: an omission neither opens nor purges it.
+      need(r.manifestHead(source).isEmpty && r.incarnation(source) == Omissions.native(o.receipt.remaining), at, Refusal.TargetChanged)
       ClickHousePiecesJournal.adopt(w, index, a)
     }, None, Vector.empty)
+  }
+
+  private val lifePricing = new ClickHouseRetrieval(namespace, None, 1, None, RetrievalLayout.Manifest)
+  /** The only writer of a life, and so of every life above the initial one (a purged source's dead life included):
+    * one unit that replays the native history; see `ClickHouseTransferSearchLives`. */
+  def establish(e: Record.IndexExpectation): Promotion = {
+    val at = key(e); val life = Incarnation(e.incarnation, e.live)
+    if (life == Incarnation.Initial) Promotion(Vector.empty, (_, _) => (), None, Vector.empty)
+    else Promotion(Vector.empty, (w, _) => located(at)(ClickHouseTransferSearchLives.install(index, w, e.session.toString, life, at)), None, Vector.empty)
+  }
+  def priceLife(e: Record.IndexExpectation): Cost = {
+    val at = key(e); val life = Incarnation(e.incarnation, e.live)
+    if (life == Incarnation.Initial) NoProduct
+    else located(at)(ClickHouseTransferSearchLives.price(lifePricing, config, e.session.toString, life, at))
   }
 
   // Use the real codec on a side-effect-free view for the append envelope. The bound also reserves
@@ -110,10 +117,13 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPromotion(index: C
     val k = key(i)
     val exportBytes = slots.iterator.map(r => bits(r).size.toLong * 16L + utf8(r.id).size + 512L).sum + 256L
     need(exportBytes <= ponygirls.clickhouse.ReadLimits.of(config.maxAnswerBytes.min(8L * BlockBytes)).answerBytes, k, Refusal.Limit)
-    val w = new ClickHouseTransferAuthority.Scratch(config.units, config.maxAnswerBytes, Vector.empty)
+    val scratch = new ClickHouseTransferAuthority.Scratch(config.units, config.maxAnswerBytes, Vector.empty)
+    val w = ClickHouseTransferSearchLives.projection(scratch)
     val pricing = new ClickHouseRetrieval(namespace, None, 1, None, RetrievalLayout.Manifest)
     val s = offer(i, stage.binding, m, a)
     val proof = verified(s, stage, i)
+    // The life this installation starts from is its expectation's, at the installation's own epoch.
+    ClickHouseTransferSearchLives.seed(pricing, w, i.id.session.toString, Incarnation(i.incarnation, true), k)
     val token = begin(w, pricing, i, s, proof)
     val inserts = if (slots.isEmpty) Vector.empty else {
       val part = StagedManifest.Append.Restore(token, RestorePart.Chunks(0, slots.map(restorePiece(_, m))), proof)
@@ -124,7 +134,7 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPromotion(index: C
         InsertCost(in.table, in.namespace, in.source, in.rows.size, chars, content.length, frames.map(_.length).max, RangeReferenceBytes)
       }
     }
-    val start = w.values
+    val start = scratch.values
     val terminal = ClickHousePiecesJournalRows.row(a.copy(description = Some(s.target.description), stage = Some(token.stage),
       checked = i.pieceCount, receipt = Some(J.Receipt.Installed(ManifestPin(i.id.version, token.stage.id)))))
     val largest = (terminal +: start).map(RawFiles.maxControlLine).max + OwnerEnvelope

@@ -27,7 +27,8 @@ private[clickhouse] object ClickHouseTransferSearchOmissions {
   // Retired versions in a terminal receipt are evidence, not references to any living physical pin.
   def attempt(r: Record.IndexOmission, scratch: Boolean = false): J.Attempt = {
     val at = key(r); val b = r.binding; val remaining = native(r.receipt.remaining)
-    val initial = Incarnation.Initial
+    need(remaining.epoch >= Incarnation.Initial.epoch, at, Refusal.InvalidRecord)
+    need(remaining.epoch <= ClickHouseTransferSearchLives.Cap.toLong, at, Refusal.Limit)
     def pin(p: LogicalPin): ManifestPin = {
       need(publication(p.version).nonEmpty && p.descriptionDigest.isEmpty && p.publication.forall(x => publication(p.version).contains(x)),
         at, Refusal.UnrepresentableStaging)
@@ -35,12 +36,15 @@ private[clickhouse] object ClickHouseTransferSearchOmissions {
     }
     need(r.attempt > 0 && b.revision.session == r.session && b.revision.revision > 0 && b.pieceCount >= 0 && b.targetEpoch >= 0L && b.indexingEpoch >= 0L,
       at, Refusal.InvalidRecord)
+    // A detach takes one live life to the next, dead; an omission that detached nothing retains whatever life it found.
     need(r.receipt.detached match {
-      case Some(d) => native(d.life) == initial.copy(live = true) && remaining == Incarnation(initial.epoch + 1L, false)
-      case None => remaining.epoch == initial.epoch
+      case Some(d) => native(d.life).live && native(d.life).epoch >= Incarnation.Initial.epoch && remaining == Incarnation(native(d.life).epoch + 1L, false)
+      case None => true
     }, at, Refusal.UnrepresentableStaging)
     val indexed = b.indexed.map { i =>
-      need(native(i.life) == initial.copy(live = true) && i.version == s"${r.candidate}.${i.digest.hex}" && i.pairCount >= 0 &&
+      // The life the attempt prepared in is one that was open, and the detached one when it was detached.
+      need(native(i.life).live && native(i.life).epoch >= Incarnation.Initial.epoch && native(i.life).epoch <= remaining.epoch &&
+        r.receipt.detached.forall(d => native(d.life) == native(i.life)) && i.version == s"${r.candidate}.${i.digest.hex}" && i.pairCount >= 0 &&
         i.carryParent.forall(i.expected.contains), at, Refusal.UnrepresentableStaging)
       J.Indexed(native(i.life), i.expected.map(p => ManifestHead(pin(p), "")), form(i.form), i.digest.hex, i.pairCount, i.pairDigest.hex, i.carryParent.map(pin))
     }

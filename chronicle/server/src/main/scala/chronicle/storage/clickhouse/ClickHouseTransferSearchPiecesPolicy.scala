@@ -86,6 +86,11 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPolicy(declaration
     val at = key(r)
     admissible(r)
     r match {
+      case e: Record.IndexExpectation if e.policy == IndexPolicy.Absent =>
+        // The source's own row and nothing else: its owner, no publication. A tombstone's life is dead because the
+        // purge detached it; a live source's, because an omission did and no publication has followed.
+        val s = exact(view, source(e.session), at).asInstanceOf[Record.Source]
+        need(e.owner.contains(s.owner) && s.published.isEmpty, at, Refusal.ManifestMismatch)
       case e: Record.IndexExpectation =>
         val s = scope(view, e.session, e.publication.get, at)
         val omitted = terminal(view, e.session, s.g.id.id, at)

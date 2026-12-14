@@ -70,6 +70,7 @@ private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: Arch
             need(read <= bounds.bytes / 3, at, Refusal.Limit)
             promotion.price(view, i, policy.mode(view, i), seeded(i, g.id.id, g.profile, g.lineage.flatMap(_.parent)), slots)
           case o: Record.IndexOmission => priceOmission(Omissions.attempt(o))
+          case e: Record.IndexExpectation => promotion.priceLife(e)
           case _ => NoProduct
         })
         prices.put(at, c)
@@ -118,7 +119,13 @@ private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: Arch
       case o: Record.IndexOmission =>
         need(pos.isEmpty, at, Refusal.InvalidCursor)
         promotion.omission(unit, o)
-      case _: Record.IndexExpectation | _: Record.IndexPiece =>
+      case e: Record.IndexExpectation =>
+        need(pos.isEmpty, at, Refusal.InvalidCursor)
+        // An absent life is written against the installed Archive: the row the staged validation proved, read again here.
+        // A published one is checked by its installation or omission, which require the life this writes.
+        if (e.policy == IndexPolicy.Absent) native.unpublished(unit, e.session, e.owner, at)
+        promotion.establish(e)
+      case _: Record.IndexPiece =>
         need(pos.isEmpty, at, Refusal.InvalidCursor)
         Promotion(Vector.empty, (_, _) => (), None, Vector.empty)
       case _ => refuse(at, Refusal.InvalidRecord)
@@ -156,10 +163,15 @@ private[clickhouse] final class ClickHouseTransferSearchPieces(declaration: Arch
       val life = Reverse.pageLives(unit, index, pos, lifePageRows, lifePageBytes)
       life.rows.foreach { r =>
         val k = observed.get(r.source).fold(First)(key)
-        need(pending.remove(r.source).contains(r.incarnation), k, Refusal.ManifestMismatch)
+        // Every stored life, dead ones included, equals the forward record read by point; the initial life is never stored.
+        need(r.incarnation != Incarnation.Initial && pending.remove(r.source).contains(r.incarnation), k, Refusal.ManifestMismatch)
         val e = observed(r.source)
-        val journal = native.archive(unit, e.session, e.publication.get, k).attempt
-        need(e.installation.nonEmpty || journal.exists(_.receipt.exists(_.isInstanceOf[Receipt.NotIndexed])), k, Refusal.ManifestMismatch)
+        // A source without a publication (Absent) holds a dead life and has no journal to join.
+        e.publication.foreach { g =>
+          val journal = native.archive(unit, e.session, g, k).attempt
+          need(e.installation.nonEmpty || journal.exists(_.receipt.exists(_.isInstanceOf[Receipt.NotIndexed])), k, Refusal.ManifestMismatch)
+        }
+        need(e.publication.nonEmpty || e.policy == IndexPolicy.Absent, k, Refusal.ManifestMismatch)
       }
       pos = life.next
       more = pos.nonEmpty

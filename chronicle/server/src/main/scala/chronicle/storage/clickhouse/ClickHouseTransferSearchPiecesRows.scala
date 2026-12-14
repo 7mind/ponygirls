@@ -33,6 +33,12 @@ private[clickhouse] object ClickHouseTransferSearchPiecesRows {
     case _: ponygirls.clickhouse.AnswerTooLarge => refuse(k, Refusal.Limit)
     case _: IllegalArgumentException => refuse(k, Refusal.InvalidRecord)
   }
+  /** A life above the measured cap is refused whole at preflight: an epoch never decreases, so no action of the
+    * operator makes such an archive transferable. */
+  def lifeCap(epoch: Long, at: Key): Unit = {
+    need(epoch >= Incarnation.Initial.epoch, at, Refusal.InvalidRecord)
+    need(epoch <= ClickHouseTransferSearchLives.Cap.toLong, at, Refusal.Limit)
+  }
   def expectation(session: UUID): Key = Key(Logical.IndexExpectation, prefix :+ Part.Id(session))
   def index(session: UUID, candidate: UUID, version: String): IndexId = IndexId(namespace, session, IndexSubject.Publication(candidate), version)
   def installation(id: IndexId): Key = Key(Logical.IndexInstallation,
@@ -128,13 +134,22 @@ private[clickhouse] object ClickHouseTransferSearchPiecesRows {
       case Value.SemanticJson(j) => need(canonicalJson(j).size <= BlockBytes, at, Refusal.InvalidBytes)
     }}
     r match {
+      case e: Record.IndexExpectation if e.policy == IndexPolicy.Absent =>
+        // A source without a publication and a dead life: a purge's, or a failed first preparation's detached draft.
+        // A live headless life is a draft nothing owns: retry or purge before the freeze.
+        need(e.owner.nonEmpty && e.publication.isEmpty && e.profile.isEmpty && e.installation.isEmpty && e.description.isEmpty, at, Refusal.InvalidRecord)
+        need(!e.live, at, Refusal.UnrepresentableStaging)
+        lifeCap(e.incarnation, at)
+        need(e.incarnation > Incarnation.Initial.epoch, at, Refusal.InvalidRecord)
       case e: Record.IndexExpectation =>
+        lifeCap(e.incarnation, at)
         need(e.owner.nonEmpty && e.publication.nonEmpty && e.profile.nonEmpty, at, Refusal.UnrepresentableStaging)
         e.installation.foreach(i => need(i.session == e.session && e.publication.contains(candidate(i, at)), at, Refusal.ManifestMismatch))
         e.description.foreach(pairs(_, at))
       case i: Record.IndexInstallation =>
         val g = candidate(i.id, at)
-        need(i.incarnation == Incarnation.Initial.epoch && Set(InstallationState.Installed, InstallationState.Held)(i.state), at, Refusal.UnrepresentableStaging)
+        lifeCap(i.incarnation, at)
+        need(Set(InstallationState.Installed, InstallationState.Held)(i.state), at, Refusal.UnrepresentableStaging)
         need(i.pieceCount >= 0 && i.pieceCount <= PieceLimit, at, Refusal.Limit)
         need(i.rule == LexicalRule.id && i.id.version == s"$g.${i.projectionDigest.hex}" && i.profile.nonEmpty && i.space.nonEmpty && i.vectorForm.nonEmpty &&
           i.owners.size == 1 && i.admissionOwner == i.owners.headOption, at, Refusal.ManifestMismatch)
@@ -173,11 +188,13 @@ private[clickhouse] object ClickHouseTransferSearchPiecesRows {
   private given Codec[WireRun] = Codec.forProduct2("job", "run")(WireRun.apply)(r => (r.job, r.run))
   private given Codec[IndexPolicy] = Codec.from(Decoder.instance(c => c.get[String]("kind").flatMap {
     case "install" => Right(IndexPolicy.Install)
+    case "absent" => Right(IndexPolicy.Absent)
     case "held" => c.get[Hold]("reason").map(IndexPolicy.Held.apply)
     case "metadata" => c.get[Omission]("reason").map(IndexPolicy.MetadataOnly.apply)
     case _ => Left(io.circe.DecodingFailure("policy", c.history))
   }), Encoder.instance {
     case IndexPolicy.Install => Json.obj("kind" -> Json.fromString("install"))
+    case IndexPolicy.Absent => Json.obj("kind" -> Json.fromString("absent"))
     case IndexPolicy.Held(r) => Json.obj("kind" -> Json.fromString("held"), "reason" -> summon[Codec[Hold]].apply(r))
     case IndexPolicy.MetadataOnly(r) => Json.obj("kind" -> Json.fromString("metadata"), "reason" -> summon[Codec[Omission]].apply(r))
     case _ => throw TransferFailure(Refusal.InvalidRecord, Some(Logical.IndexExpectation))

@@ -33,6 +33,20 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
     Current(s, g, r.binding, desc, user.enabled && target.nonEmpty, consent, target.map(_.epoch),
       ClickHousePiecesJournal.read(v).latest(J.Key(session, candidate)))
   }
+  /** The installed Archive row of a source that holds no publication, live or tombstoned, with the expectation's owner:
+    * the authority an absent life stands on, read where the life is written. */
+  def unpublished(v: ReadView, session: UUID, owner: Option[String], k: Key): Unit = {
+    val dead = ChronicleKinds.Tombstone
+    (v.get(SrcRow.kind.name, SrcRow.kind.key(session)), v.get(dead.name, dead.key(session))) match {
+      case (Some(raw), None) =>
+        val s = SrcRow.value(raw)
+        need(s.id == session && !s.tombstone && s.published.isEmpty && owner.contains(s.owner), k, Refusal.ManifestMismatch)
+      case (None, Some(raw)) =>
+        need(raw == ClickHouseTransferSources.tombstone(session, raw.body) && owner.contains(raw.body), k, Refusal.ManifestMismatch)
+      case (None, None) => refuse(k, Refusal.MissingLink)
+      case _ => refuse(k, Refusal.InvalidRecord)
+    }
+  }
   def registry(v: ReadView, profile: String, form: HeldVectorForm, k: Key): ManifestMode.Vectors = {
     val p = ProfileRow.checked(v.get(ProfileRow.kind.name, ProfileRow.kind.key(profile)).getOrElse(refuse(k, Refusal.MissingLink)))
     val s = SpaceRow.checked(v.get(SpaceRow.kind.name, SpaceRow.kind.key(p.space)).getOrElse(refuse(k, Refusal.MissingLink)))
@@ -69,6 +83,18 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
     need(rows.size <= Population, First, Refusal.Limit)
     rows.map(SrcRow.value)
   }
+  /** The whole tombstone kind (a purged source has no Src row): its life is read by point like any source's.
+    * Live and tombstoned sources together are within one population: each costs a point read of its life. */
+  private def tombstones(v: ReadView): Vector[(UUID, String)] = {
+    val kind = ChronicleKinds.Tombstone
+    val rows = v.range(kind.page()(None, Population + 1))
+    need(rows.size <= Population, First, Refusal.Limit)
+    rows.map { row =>
+      val id = try UUID.fromString(row.key) catch { case _: IllegalArgumentException => refuse(First, Refusal.InvalidRecord) }
+      need(kind.key(id) == row.key && row == ClickHouseTransferSources.tombstone(id, row.body), First, Refusal.InvalidRecord)
+      id -> row.body
+    }
+  }
   def journals(v: ReadView): Vector[J.Attempt] = {
     // Whole journal kind: probing only current Archive candidates would miss extra attempts.
     val kind = ClickHousePiecesJournalRows.kind
@@ -83,15 +109,26 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
   }
   def expected(v: ReadView, h: Map[UUID, ManifestRecord]): Vector[Record.IndexExpectation] = {
     val reads = index.reads(v)
-    sources(v).flatMap { s =>
-      val life = reads.incarnation(s.id.toString)
-      s.published.filterNot(_ => s.tombstone).map { p =>
+    val live = sources(v)
+    val dead = tombstones(v)
+    need(live.size + dead.size <= Population, First, Refusal.Limit)
+    def absent(id: UUID, owner: String): Option[Record.IndexExpectation] = {
+      val life = reads.incarnation(id.toString)
+      need(!h.contains(id), expectation(id), Refusal.ManifestMismatch)
+      Option.when(life != Incarnation.Initial)(new Record.IndexExpectation(namespace, id, life.epoch, life.live, Some(owner), None, None,
+        IndexPolicy.Absent, None, None))
+    }
+    live.flatMap { s =>
+      if (s.tombstone) Vector.empty
+      else if (s.published.isEmpty) absent(s.id, s.owner).toVector
+      else s.published.toVector.map { p =>
+        val life = reads.incarnation(s.id.toString)
         val c = archive(v, s.id, p.generation, expectation(s.id))
         val installed = h.get(s.id).map(a => indexId(c, a))
-        Record.IndexExpectation(namespace, s.id, life.epoch, life.live, Some(s.owner), Some(p.generation), Some(c.g.profile), c.decision,
+        new Record.IndexExpectation(namespace, s.id, life.epoch, life.live, Some(s.owner), Some(p.generation), Some(c.g.profile), c.decision,
           installed, Option.unless(c.decision.isInstanceOf[IndexPolicy.MetadataOnly])(c.desc))
       }
-    }
+    } ++ dead.flatMap((id, owner) => absent(id, owner).toVector)
   }
   def installed(v: ReadView, h: ManifestRecord): (Current, Record.IndexInstallation, HeldPublication) = {
     val session = UUID.fromString(h.source)
