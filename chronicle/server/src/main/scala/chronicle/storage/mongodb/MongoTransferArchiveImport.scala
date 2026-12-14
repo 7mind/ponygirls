@@ -125,6 +125,8 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
         }
         case r: Record.FileBlock if placement.nonEmpty => IO.raiseError(TransferFailure(Refusal.Placement, Some(r.kind), Some(rangeOf(key(r)))))
         case r: Record.FileExtent if placement.nonEmpty => IO {
+          // The readback hashes one object in one page: an object beyond what a page may hash is refused here, whole, before reserve.
+          need(r.length <= placement.get.limits.read.byteWork, r, Refusal.Limit)
           room(r, scratch + stageBytes(plan.files.getOrElse(r.file, refuse(key(r), Refusal.MissingLink))))
           Cost(0, 0, 0, 0)
         }
