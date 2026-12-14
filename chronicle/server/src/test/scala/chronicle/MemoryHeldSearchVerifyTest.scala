@@ -5,7 +5,7 @@ import java.util.UUID
 import ponygirls.retrieval.*
 import scala.collection.immutable.TreeMap
 
-final class MemoryHeldSearchVerifyTest extends HeldSearchVerifyContract(MemoryPiecesPreparationFixture) {
+final class MemoryHeldSearchVerifyTest extends HeldSearchVerifyContract(MemoryPiecesPreparationFixture) with HeldInventoryKeepsDamagedPostingReady {
   private def archive(a: SessionArchive): MemoryArchive = a.asInstanceOf[MemoryArchive]
   def verifyLane(a: SessionArchive): HeldSearchVerify.Lane = new MemorySearchVerify(archive(a)).heldLane
   def switchLane(a: SessionArchive): HeldRestoreSwitch.Lane = new MemoryHeldRestoreSwitch(archive(a))

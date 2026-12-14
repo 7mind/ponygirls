@@ -5,7 +5,7 @@ import HeldSearchVerify.{Address,Finding,Lane,Step}
 import HeldSearchVerify.Result.{InconsistentReceipt,Unproved}
 import ponygirls.retrieval.*
 
-final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(PostgresPiecesPreparationFixture) {
+final class PostgresHeldSearchVerifyTest extends HeldSearchVerifyContract(PostgresPiecesPreparationFixture) with HeldInventoryKeepsDamagedPostingReady {
   private def db(a: SessionArchive): Database = a.asInstanceOf[PostgresArchive].db
   def verifyLane(a: SessionArchive): HeldSearchVerify.Lane = PostgresSearchVerify.held(db(a))
   def switchLane(a: SessionArchive): HeldRestoreSwitch.Lane = new PostgresHeldRestoreSwitch(db(a))

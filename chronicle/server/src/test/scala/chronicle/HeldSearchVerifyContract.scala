@@ -17,6 +17,7 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
   protected val config=PiecesCarryFixture.config
   protected val next=config.copy(embedding=config.embedding.copy(revision="held-verify-other-space"))
   protected val components=List(3d,4d,0d)
+  protected final def heldBackend: PiecesPreparationContract.Backend = backend
   protected def verifyLane(a: SessionArchive): HeldSearchVerify.Lane
   protected def switchLane(a: SessionArchive): HeldRestoreSwitch.Lane
   protected def dropPosting(a: SessionArchive,id: UUID): Unit
@@ -131,21 +132,6 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
       assert(run(f.archive)._2.exists(f => f.address==Address.Publication(omitted.toString,None,Some(3)) && f.result==StaleInstallation))
       installHeads(f,omitted)
       assert(run(f.archive)._2.exists(f => f.address==Address.Publication(omitted.toString,None,Some(3)) && f.result==Unexpected))
-    }
-  }
-
-  test("a held proof omission is reported until its authority moves") {
-    backend.use(config,SpaceForm.Piece) { f =>
-      val id=f.archive.ingest(Owner,request(3,None,0)).sessionId; val c=claim(f,config)
-      assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,components))))
-      val piece=f.legacy(id,PiecesPreparationContract.Marker).head._2
-      val generation=f.archive.session(Owner,id).view.generationId.get
-      val a=f.startTransitionProfile(next)._1; dropPosting(a,piece)
-      val l=switchLane(a)
-      assertEquals(HeldSearchVerifyContract.prepare(l,id,8),Outcome.Omitted(id,generation,HeldPiecesProof.Reason.Posting))
-      only(a,id,3,HeldOmission(HeldPiecesProof.Reason.Posting))
-      f.indexing(false)
-      only(a,id,3,CheckpointMoved)
     }
   }
 
@@ -286,6 +272,27 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
       })
       assertEquals(observed,(false,List(Finding(Address.Manifest(None),Unproved(Step.ManifestSeek,
         Failure.Port("unavailable",Some(UnavailableReason.CapacityExceeded)))))))
+    }
+  }
+}
+
+/** For a store whose held inventory keeps a publication with a damaged posting ready: its proof records the omission itself, so the
+  * verifier reports it at the publication's count and then as moved when the owner's policy changes. A store that answers a
+  * damaged posting as a bad subject does not take this case (see its own native case). */
+private[chronicle] trait HeldInventoryKeepsDamagedPostingReady extends HeldSearchVerifyContract {
+  private def backend=heldBackend
+  test("a held proof omission is reported until its authority moves") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val id=f.archive.ingest(Owner,request(3,None,0)).sessionId; val c=claim(f,config)
+      assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,components))))
+      val piece=f.legacy(id,PiecesPreparationContract.Marker).head._2
+      val generation=f.archive.session(Owner,id).view.generationId.get
+      val a=f.startTransitionProfile(next)._1; dropPosting(a,piece)
+      val l=switchLane(a)
+      assertEquals(HeldSearchVerifyContract.prepare(l,id,8),Outcome.Omitted(id,generation,HeldPiecesProof.Reason.Posting))
+      only(a,id,3,HeldOmission(HeldPiecesProof.Reason.Posting))
+      f.indexing(false)
+      only(a,id,3,CheckpointMoved)
     }
   }
 }

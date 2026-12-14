@@ -8,7 +8,7 @@ import java.util.UUID
 /** The store-neutral held verifier contract, whole, on MongoDB's Piece layout: the verifier lane is a fresh
   * `MongoHeldReading.open` over the kept deployment of each archive, the switch its real switch, and every plant is
   * damage to MongoDB's own stored documents, read back through [[MongoHeldVerifyPlants]] before the verifier runs. */
-final class MongoHeldSearchVerifyContractTest private (backend: MongoHeldMixedBackend) extends HeldSearchVerifyContract(backend) {
+final class MongoHeldSearchVerifyContractTest private (backend: MongoHeldMixedBackend) extends HeldSearchVerifyContract(backend) with HeldInventoryKeepsDamagedPostingReady {
   def this() = this(new MongoHeldMixedBackend)
   private val plants = new MongoHeldVerifyPlants(backend)
 
