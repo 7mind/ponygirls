@@ -5,7 +5,7 @@ import chronicle.storage.clickhouse.ClickHouseSelectedStore
 import distage.*
 import ponygirls.storage.Store
 
-/** Dark: no shipped graph includes this module. */
+/** Registered for the ClickHouse axis, which the public selector does not admit. */
 private[chronicle] object ClickHouseStore extends ModuleDef {
   tag(Store.ClickHouse)
   make[StoreLaunch].from { (file: ConfigFile, settings: NativeStoreSettings) => settings match {

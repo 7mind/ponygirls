@@ -34,6 +34,7 @@ private[chronicle] object StoreModules {
     include(PostgresStore)
     include(MemoryStore)
     include(MongoStore)
+    include(ClickHouseStore)
   }
 
   def launch(file: ConfigFile,graph: Module,activation: Activation): Resource[IO,StoreLaunch] =
