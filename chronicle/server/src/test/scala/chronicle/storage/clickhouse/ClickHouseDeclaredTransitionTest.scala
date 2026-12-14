@@ -237,6 +237,19 @@ final class ClickHouseDeclaredTransitionTest extends ClickHouseAdmissionLoad {
     } {
       case Standing.Transfer(_, ClickHouseDeclaredBootstrap.Mode.Reserved) => true; case _ => false
     }
+    // The lost profile of an EARLIER width, after a return no owner targets it: the history is damaged, and neither the change to it nor a kept start passes.
+    ClickHouseFixture { fixture =>
+      started(fixture, a, Placement.InStore)(_ => ())
+      started(fixture, b, Placement.InStore)(_ => ())
+      started(fixture, a, Placement.InStore)(_ => ())
+      assert(deleted(fixture, Profile.name, Profile.key(profile(b))), "the plant is read back before the product is called")
+      val before = image(fixture.db, None)
+      List(b, a).foreach { requested =>
+        assert(unsafe(Reason.Registry)(probed(fixture, requested, Placement.InStore).standing))
+        assert(unsafe(Reason.Registry)(refusal(started(fixture, requested, Placement.InStore)(_ => fail("started over a lost profile")))))
+      }
+      assertEquals(image(fixture.db, None), before, "nothing is written, the profile is not made again")
+    }
   }
 
   test("on a disk: the confirmed root is held before the change; a substituted directory is refused; an interruption after the new tables leaves only them, which the same declaration resumes and another refuses") {

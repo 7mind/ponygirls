@@ -98,7 +98,9 @@ private[clickhouse] final class ClickHouseDeclaredTransition(engine: ClickHouseE
       lazy val spaces = spacesOf(view)
       lazy val profiles = ClickHouseDeclaredBootstrap.decoded(Users.rest(view, Profile, view.range(Registry.page)).map(ProfileRow.checked))
       lazy val registered: Boolean = (for { held <- spaces; known <- profiles; old <- adopted.map(_.manifest.space) } yield
-        held.contains(old) && known.exists(_.space == old.id) && known.forall(profile => held.exists(_.id == profile.space))).contains(true)
+        held.contains(old) && known.exists(_.space == old.id) && known.forall(profile => held.exists(_.id == profile.space)) &&
+        // A space is only ever registered with its profile: a space of the history without one lost it.
+        held.forall(space => known.exists(_.space == space.id))).contains(true)
       lazy val required = spaces.fold(List.empty[StagedTable])(expected)
       lazy val rules = try { adopted.foreach(held => ManifestCollectionTables.in(view, List(pieces(held.manifest.space), heads))); adopted.nonEmpty } catch {
         case error: RetrievalError if error.code == "config" => false
@@ -167,9 +169,7 @@ private[clickhouse] final class ClickHouseDeclaredTransition(engine: ClickHouseE
             proof match {
               case _ if !unchanged => unsafe(Reason.Identity)
               case Proof.Transferred(mode) => Some(Probe(Standing.Transfer(base, mode), None))
-              case Proof.Damaged(reason, adopted) =>
-                // The same space as the archive's adoption: the ordinary refusal is the answer, nothing is a change.
-                if (adopted.exists(_.manifest.space.id == requested.embedding.id)) None else unsafe(reason)
+              case Proof.Damaged(reason, _) => unsafe(reason)
               case Proof.Whole(_, _, _, held, _) if held != registry => unsafe(Reason.Moved)
               case Proof.Whole(head, adoption, root, _, owners) =>
                 val witness = base.copy(head = head, occurrence = Some(adoption), root = root)

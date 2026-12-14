@@ -432,7 +432,7 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
     /** A changed declaration: checked on its own, then only the tables of a new width (repeatable DDL). */
     private def provision(standing: Standing): IO[Unit] = standing match {
       case Standing.Changed(_, change) =>
-        IO.blocking(transition.validate(change)) *> IO.unlessA(change.tables.isEmpty)(engine.createTables(tables.filter(table => change.tables.contains(table.name))))
+        IO.blocking(transition.validate(change)) *> unchanged(standing) *> IO.unlessA(change.tables.isEmpty)(engine.createTables(tables.filter(table => change.tables.contains(table.name))))
       case _ => IO.unit
     }
 
