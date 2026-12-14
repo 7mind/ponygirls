@@ -143,7 +143,9 @@ final class TransferCommandBindingsTest extends munit.FunSuite {
 
   test("reject scratch mode bits invisible to the POSIX permissions view") {
     scratch { dir =>
-      Files.setAttribute(dir, "unix:mode", Integer.parseInt("2700", 8))
+      // The sticky bit: like set-group-id it is invisible to the POSIX permissions view, and a build sandbox allows it
+      // (the Nix sandbox refuses a chmod that sets set-user-id or set-group-id).
+      Files.setAttribute(dir, "unix:mode", Integer.parseInt("1700", 8))
       intercept[Invalid](checkedScratchWithin(dir, dir))
     }
   }
