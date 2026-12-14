@@ -389,39 +389,40 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
     }
   }
 
-  /** One legacy file of four objects whose lengths, one more for each, add up to `total`. Streaming digests: no byte of the file is held. */
+  /** One legacy revision of four files, one object each, whose lengths, one more for each, add up to `total`. Streaming digests: no
+    * file is held whole. */
   private def joined(disk: Disk, total: Long): (Vector[Record], Long) = {
     val lengths = Vector.fill(3)(64L * BlockBytes) :+ (total - 4L - 3L * 64L * BlockBytes)
-    val whole = MessageDigest.getInstance("SHA-256")
     val source = UploadFixtures.source()
     val id = RevisionId(UUID.randomUUID(), 1)
     val old = ArchiveOrigin.Legacy(id)
     val message = Message("old", None, "user", "legacy body", None, 0)
-    val file = FileId(old, 0)
-    val extents = Vector.newBuilder[Record]
+    val files = Vector.newBuilder[Record]
     var at = 0L
     lengths.zipWithIndex.foreach { (length, index) =>
       val data = Array.tabulate[Byte](length.toInt)(i => ((i * 31 + index * 7 + 1) & 0xff).toByte)
-      whole.update(data)
-      extents += Record.FileExtent(file, at, disk.put(data), 0L, length, Digest(MessageDigest.getInstance("SHA-256").digest(data).toVector), disk.root)
+      val digest = Digest(MessageDigest.getInstance("SHA-256").digest(data).toVector)
+      val file = FileId(old, index)
+      val reference = ValueRef(length, digest)
+      files += Record.RevisionFile(id, index, file, s"file-$index.txt", reference)
+      files += Record.File(file, reference)
+      files += Record.FileExtent(file, 0L, disk.put(data), 0L, length, digest, disk.root)
       at += length
     }
-    val reference = ValueRef(at, Digest(whole.digest().toVector))
     val request = UploadFixtures.request(source, 0, UploadFixtures.Content(List("{}"), List(message))).copy(files = Nil)
     val json = Wire.encode(IngestRequest.codecJson, request).mapObject(_.remove("messages").remove("files"))
     val rows = Vector[Record](Record.Source(id.session, Fixtures.owner, Uploads.sourceKey(source), 1, None, false),
-      Record.Origin(old, id.session, None, 1, 0), Record.Revision(id, UUID.randomUUID(), old, Some(request.digest), Value.SemanticJson(json), None, 1, 1),
-      Record.Message(old, 0, message.id, Value.SemanticJson(Wire.encode(Message.codecJson, message))),
-      Record.RevisionFile(id, 0, file, "file-0.txt", reference), Record.File(file, reference)) ++ extents.result()
+      Record.Origin(old, id.session, None, 1, 0), Record.Revision(id, UUID.randomUUID(), old, Some(request.digest), Value.SemanticJson(json), None, 1, lengths.size),
+      Record.Message(old, 0, message.id, Value.SemanticJson(Wire.encode(Message.codecJson, message)))) ++ files.result()
     // A live source carries its search head: the importer's own projection of the archived revision.
     val projected = MongoTransferSearchHeadsRows.projection(id.session, 1, Fixtures.owner, request, None)
-    val named = MongoTransferSearchHeadsRows.index(id.session, 1)
+    val searchId = MongoTransferSearchHeadsRows.index(id.session, 1)
     val described = MongoTransferSearchHeadsRows.description(projected)
     val search = Vector[Record](
-      Record.IndexExpectation(MongoTransferSearchHeadsRows.namespace, id.session, 0L, true, Some(Fixtures.owner), None, None, IndexPolicy.Install, Some(named), Some(described)),
-      Record.IndexInstallation(named, 0L, None, None, projected.owners.toVector, projected.admissionOwner, InstallationState.Installed,
+      Record.IndexExpectation(MongoTransferSearchHeadsRows.namespace, id.session, 0L, true, Some(Fixtures.owner), None, None, IndexPolicy.Install, Some(searchId), Some(described)),
+      Record.IndexInstallation(searchId, 0L, None, None, projected.owners.toVector, projected.admissionOwner, InstallationState.Installed,
         projected.chunks.size, Digest.parse(MongoTransferSearchHeadsRows.progress(projected).digest), described, None, LexicalRule.id, None)) ++
-      projected.chunks.zipWithIndex.map((c, slot) => MongoTransferSearchHeadsRows.piece(named, slot, c, Fixtures.owner))
+      projected.chunks.zipWithIndex.map((c, slot) => MongoTransferSearchHeadsRows.piece(searchId, slot, c, Fixtures.owner))
     (rows ++ search) -> at
   }
 
@@ -483,7 +484,7 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
     timed("joined limit") {
       val (longest, outcome) = crossing(mongo, MongoTransfer.FilesPhysicalBytes)
       val limits = MongoLimits.production
-      println(s"joined limit: origin of ${MongoTransfer.FilesPhysicalBytes} bytes (4 objects); longest link unit $longest ms (unit bound ${limits.unit.toMillis} ms, statement bound ${limits.statement.toMillis} ms)")
+      println(s"joined limit: origin of ${MongoTransfer.FilesPhysicalBytes} bytes (4 files of one object each); longest link unit $longest ms (unit bound ${limits.unit.toMillis} ms, statement bound ${limits.statement.toMillis} ms)")
       assert(outcome.isRight, s"the origin at the limit was refused: $outcome")
       assert(longest < limits.unit.toMillis / 2, s"the unit took $longest ms")
       assert(longest < limits.statement.toMillis / 2, s"the unit, and so every statement of it, took $longest ms")
