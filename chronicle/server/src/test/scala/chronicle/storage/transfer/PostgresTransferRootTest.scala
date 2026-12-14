@@ -832,22 +832,22 @@ final class PostgresTransferRootTest extends munit.FunSuite {
   test("a replaced objects directory or a foreign stamp refuses even the end-of-shard page of an empty shard") {
     planted() { (f,root,b,_,lab) =>
       val objects = root.path.resolve(FileLayout.Objects)
-      def attempt(change: => Unit): Option[Refusal] = {
-        val out = run(lab.roots.exclusively(lab.asked)(_ => lab.roots.borrowingInventory { (_,inv) => IO.blocking {
+      def attempt(change: => Unit): Either[Throwable,Unit] = run(lab.roots.exclusively(lab.asked)(_ => lab.roots.borrowingInventory { (_,inv) => IO.blocking {
           assertEquals(inv.page(lab.empty,None,3),CandidatePage(Vector.empty,None))
           change
           // each call is observed on its own inside the callback, so the borrow's exit check cannot supply the result
           refused(inv.page(lab.empty,None,3))
           refused(inv.shards())
         }}.attempt))
-        out.left.toOption.collect { case e: TransferFailure => e.code }
-      }
-      assertEquals(attempt { Files.createLink(root.path.resolve(".handoff-v1-" + "0" * 64),root.path.resolve(FileLayout.Marker)); () },Some(Refusal.RootAuthority))
+      // A foreign stamp also fails the borrow's own exit check; a replaced objects directory is seen only by the
+      // facet's calls (the exit check reads the root, not the objects inode), so there the callback's refusals are the proof.
+      assertEquals(attempt { Files.createLink(root.path.resolve(".handoff-v1-" + "0" * 64),root.path.resolve(FileLayout.Marker)); () }
+        .left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.RootAuthority))
       Files.delete(root.path.resolve(".handoff-v1-" + "0" * 64))
       assertEquals(attempt {
         Files.move(objects,root.base.resolve("aside-objects")); Files.createDirectory(objects,ownerDir)
         Files.createDirectory(objects.resolve(lab.empty.hex),ownerDir); ()
-      },Some(Refusal.RootAuthority))
+      },Right(()))
     }
   }
 
