@@ -55,11 +55,16 @@ private[chronicle] trait ClauseSearchFixtures { self: munit.FunSuite =>
     * in the window of a query at `east`, and what a search returns beside this session was found by words or by a
     * metadata value. Each piece has one span, as a piece that a search shows as evidence has
     * (ArchiveIndexContract's filler, which is only browsed, has none). No piece and no metadata value of it holds a
-    * word that a case searches for. */
+    * word that a case searches for. It is published as a producer publishes: the pieces of one message are
+    * consecutive, disjoint slices of its text, each inside one of its fragments (ProblemPassages.maximumFragmentBytes),
+    * each with the text of its span; the bytes that a fragment has left after its last whole piece are Context. */
   protected def filler(s: ContractStore,pieces: Int,project: String="project",time: Option[String]=Some(early)): UUID = {
-    val session=s.archive.ingest("a",head("filler",List("filler"),project,time)).sessionId
+    val perFragment=ProblemPassages.maximumFragmentBytes/6; val remainder="\n"*(ProblemPassages.maximumFragmentBytes%6)
+    def start(index: Int): Int = 6*index+remainder.length*(index/perFragment)
+    val text=List.tabulate(pieces)(index => (if(index>0 && index%perFragment==0) remainder else "")+"filler").mkString
+    val session=s.archive.ingest("a",head("filler",List(text),project,time)).sessionId
     val taken=claim(s,"a"); assertEquals(taken.sessionId,session)
-    s.storePublication(taken,List.tabulate(pieces)(index => IndexedChunk(Chunk(UUID.randomUUID(),session,"filler","filler",Nil,List(Span("m0",0,6)),0.0),List(1.0,(index+1)*0.00001,0.0))))
+    assert(s.archive.publish(taken,List.tabulate(pieces)(index => IndexedChunk(Chunk(UUID.randomUUID(),session,"filler","filler",Nil,List(Span("m0",start(index),start(index)+6)),0.0),List(1.0,(index+1)*0.00001,0.0)))))
     session
   }
   protected val beyondWindow: Int=SearchPolicy.candidatesPerLeg+200
