@@ -93,9 +93,9 @@ final class ClickHouseStoreProcessTest extends ClickHouseAdmissionLoad {
         def tables = db.rows("SELECT name, create_table_query FROM system.tables WHERE database = currentDatabase() ORDER BY name")
           .map(row => row.text("name") -> row.text("create_table_query"))
         val before = tables
-        refused(verify(path, _ => ()), "search-verify") {
-          case failure: ClickHouseFailure => assertEquals(failure.kind, ClickHouseFailure.Kind.Layout)
-          case other => fail(s"expected layout refusal, got $other")
+        refused(verify(path, _ => ()), "identity") {
+          case failure: DomainError => assertEquals(failure.code, ClickHouseSelectedFailures.answer(ClickHouseDeclaredBootstrap.Reason.Catalogue).code)
+          case other => fail(s"expected a catalogue refusal, got $other")
         }
         assertEquals(tables, before)
       }
