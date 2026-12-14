@@ -19,6 +19,34 @@ private[chronicle] object HeldMixedInstallFixture extends munit.Assertions {
     def source: UUID = installedRow.cursor.session
   }
 
+  /** Wrap the product's lane, not the lane used for plant readback. A refused snapshot (even
+    * one that ran the callback) is not an observation returned to the switch. */
+  final class Recovery(real: HeldRestoreSwitch.Lane,failure: StorageFailure) extends HeldRestoreSwitch.Lane {
+    private var lost=Option.empty[UUID]
+    private var observations=0
+    def preparation: HeldRestoreWork.Lane=real.preparation
+    def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A =
+      try real.write(id)(work)
+      catch { case e: StorageFailure if e eq failure => lost=Some(id); throw e }
+    def read[A](id: UUID,ended: Option[String])(work: HeldRestoreSwitch.Read => A): A =
+      if(!lost.contains(id)) real.read(id,ended)(work)
+      else {
+        var completed=0
+        val answer=real.read(id,ended) { at =>
+          val result=work(at)
+          completed+=1
+          result
+        }
+        observations+=completed
+        answer
+      }
+    def assertObserved(seen: StorageFailure): Unit = {
+      assert(seen eq failure)
+      assertEquals(seen.getSuppressed.toList,Nil,"secondary recovery read errors")
+      assertEquals(observations,1,"completed product recovery reads after the injected failure")
+    }
+  }
+
   private final case class Point(row: Option[Row],anchor: Option[StageToken],life: Incarnation,head: Option[ManifestHead],status: StageStatus)
   private def point(index: RetrievalReads,journal: HeldRestoreJournal.Reader,t: StageToken): Point =
     Point(journal.current,journal.anchor(t.incarnation,t.version),index.incarnation(t.source),index.manifestHead(t.source),index.stageStatus(t))

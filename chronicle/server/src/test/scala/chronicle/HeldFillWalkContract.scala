@@ -291,23 +291,25 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       val failure=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost switch reply"))
       val damage=Option.when(reply=="mixed")(mixedInstall(a))
       var writes=0
-      val lost=new Forward(real) {
-        override val switch: HeldRestoreSwitch.Lane=new HeldRestoreSwitch.Lane {
-          val origin=real.switch
-          export origin.{preparation,read}
-          def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
-            writes+=1
-            if(reply=="committed") {origin.write(id)(work); throw failure}
-            if(reply=="mixed") HeldMixedInstallFixture.receiptOnly(origin,id,damage.get,failure)(work)
-            origin.write(id) { (s,x) => work(s,x); throw failure }
-          }
+      val injected=new HeldRestoreSwitch.Lane {
+        val origin=real.switch
+        export origin.{preparation,read}
+        def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
+          writes+=1
+          if(reply=="committed") {origin.write(id)(work); throw failure}
+          if(reply=="mixed") HeldMixedInstallFixture.receiptOnly(origin,id,damage.get,failure)(work)
+          origin.write(id) { (s,x) => work(s,x); throw failure }
         }
+      }
+      val recovery=new HeldMixedInstallFixture.Recovery(injected,failure)
+      val lost=new Forward(real) {
+        override val switch: HeldRestoreSwitch.Lane=if(reply=="mixed") recovery else injected
       }
       reply match {
         case "mixed" =>
           val reported=ListBuffer.empty[(UUID,Result)]
           val seen=intercept[StorageFailure](HeldFillWalk.run(lost,1,128,0)((id,r) => { reported+=id->r; () }).unsafeRunSync())
-          assert(seen eq failure); assertEquals(reported.toList,Nil); assert(!verify(real)._1)
+          recovery.assertObserved(seen); assertEquals(reported.toList,Nil); assert(!verify(real)._1)
         case "committed" => assertEquals(scan(lost,revisits=0)(id),Result.Installed); assert(verify(real)._1)
         case _ => assertEquals(scan(lost,revisits=0)(id),Result.Busy); assertEquals(scan(real)(id),Result.Installed)
       }

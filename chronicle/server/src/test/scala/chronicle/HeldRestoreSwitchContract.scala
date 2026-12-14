@@ -243,7 +243,8 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
       override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A =
         HeldMixedInstallFixture.receiptOnly(real,id,mixedInstall(p.a),failure)(work)
     }
-    assert(intercept[StorageFailure](new HeldRestoreSwitch(broken).install(p.h)) eq failure)
+    val recovery=new HeldMixedInstallFixture.Recovery(broken,failure)
+    recovery.assertObserved(intercept[StorageFailure](new HeldRestoreSwitch(recovery).install(p.h)))
     val r=p.row.receipt.get; assertEquals(p.row,p.h.row.copy(receipt=Some(r))); assertEquals(p.head,None)
     assertEquals(p.read(_.index.incarnation(p.id.toString)),r.life); assertEquals(p.read(_.index.stageStatus(p.h.token.stage)).installed,None)
     assertEquals(intercept[DomainError](readonly(p).install(p.h)).code,"stale-publication")
@@ -269,7 +270,13 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
         case _ => p.f.indexing(false); p.f.indexing(true)
       }
     })
-    assert(intercept[StorageFailure](new HeldRestoreSwitch(broken).install(p.h)) eq failure); assert(written.nonEmpty)
+    val recovery=Option.when(event=="head only")(new HeldMixedInstallFixture.Recovery(broken,failure))
+    val seen=intercept[StorageFailure](new HeldRestoreSwitch(recovery.getOrElse(broken)).install(p.h))
+    recovery match {
+      case Some(r) => r.assertObserved(seen)
+      case None => assert(seen eq failure)
+    }
+    assert(written.nonEmpty)
     event match {
       case "authority" => assertEquals(readonly(p).install(p.h),written.get)
       case "head only" => assertEquals(p.head,written.map(_.head)); assertEquals(p.row.receipt,None)
