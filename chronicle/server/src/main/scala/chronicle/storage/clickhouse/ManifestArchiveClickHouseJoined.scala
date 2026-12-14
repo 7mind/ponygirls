@@ -87,7 +87,9 @@ private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHo
       val (answer, observed, charge) = units.readSnapshot { (native, account, pieces, heads) => borrowed {
         val allowance = new Allowance(deadline, cards, storage.limits.statement)
         try {
-          Check(allowance.checked(account.enabled(reader)), "unauthorized", "reader disabled")
+          val enabled = allowance.checked(account.enabled(reader))
+          // A disabled reader reads an empty universe on the table; cards and the semantic reads refuse it.
+          Check(enabled || !cards, "unauthorized", "reader disabled")
           val view = allowance.view(native)
           val before = Epochs.indexing(view)
           val sampled = EpochSeconds.fromInstant(clock.instant())
@@ -110,7 +112,7 @@ private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHo
               val bounded = request.copy(deadline = remaining)
               observer.retrieval(request.scope, bounded.deadline, None)
               val index = if (request.corpus == ValueCorpus.Heads) heads else pieces
-              index.members(bounded, initial) { (acc, ref) =>
+              if (!enabled) initial else index.members(bounded, initial) { (acc, ref) =>
                 allowance.pageLeft
                 facts.member(ref)
                 append(acc, ref)
@@ -123,7 +125,7 @@ private[clickhouse] final class ManifestArchiveClickHouseJoined(storage: ClickHo
               result.refs.foreach(facts.ranked)
               result
             }
-            def semantic(): (StoredVector, Int) = allowance.checked(standing(view, reader))
+            def semantic(): (StoredVector, Int) = allowance.checked { Check(enabled, "unauthorized", "reader disabled"); standing(view, reader) }
 
             private val fieldsOps = new Fields {
               def browse() = allowance.checked(nativeFields.browse())

@@ -33,12 +33,16 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     case Vector(value) => value
     case _ => projection()
   }
-  private lazy val access = {
+  private lazy val enabled = {
     Check(Keys.fits(reader), "unauthorized", "reader disabled")
     val key = User.key(reader)
-    val enabled = one(SnapshotQuery("SELECT countIf(JSONExtractBool(body,'enabled')) AS enabled FROM field_reader WHERE key={field_reader_key:String}",
-      List(SnapshotTable("field_reader", User.name, key)), List("field_reader_key" -> Parameter.Text(key))))(_.whole("enabled"))
-    Check(enabled == 1, "unauthorized", "reader disabled")
+    one(SnapshotQuery("SELECT countIf(JSONExtractBool(body,'enabled')) AS enabled FROM field_reader WHERE key={field_reader_key:String}",
+      List(SnapshotTable("field_reader", User.name, key)), List("field_reader_key" -> Parameter.Text(key))))(_.whole("enabled")) == 1
+  }
+  // A disabled reader reads an empty universe on the table (cards refuse it: the joined unit says so before any read).
+  private def empty: Boolean = page.surface == Surface.Table && !enabled
+  private lazy val access = {
+    Check(enabled, "unauthorized", "reader disabled")
     val shared = select(SnapshotQuery("SELECT 1 AS found FROM reader_groups LIMIT 1",
       List(SnapshotTable("reader_groups", MemberOf.name, MemberOf.prefix(reader))), Nil))(_.whole("found")).nonEmpty
     val (kind, pref) = OwnerAccess.preference(reader)
@@ -122,13 +126,15 @@ private[clickhouse] final class ManifestArchiveClickHouseFields(view: ReadView, 
     * Table reads are uncharged; the existing native reply/scan envelope still applies. */
   def operations(hydration: ManifestArchiveClickHouseHydration, budget: ReadBudget): Fields = new Fields {
     private val admission = if (page.surface == Surface.Cards) budget else ReadBudget.unrestricted
-    def browse(): ArchiveResult = ManifestArchiveClickHouseFields.this.browse(admission)
-    def qualifyingIds(fields: ArchiveExpression): QualifyingIds = ManifestArchiveClickHouseFields.this.qualifyingIds(fields)
+    private def nothing(ranked: Boolean): Selection = Selection(result(Nil, 0L, None, ranked), Map.empty)
+    def browse(): ArchiveResult = if (empty) ArchiveResult(Nil, 0L, None, ArchiveTextScope.ExactLexical, None, false) else ManifestArchiveClickHouseFields.this.browse(admission)
+    def qualifyingIds(fields: ArchiveExpression): QualifyingIds = if (empty) Vector.empty else ManifestArchiveClickHouseFields.this.qualifyingIds(fields)
     def finishList(facts: Facts): Selection = {
       if (page.route != ClauseRoute.Statements) projection()
+      if (empty) return nothing(ArchiveExpression.relevanceOrdered(query, page.parsed))
       finish(facts, None, hydration, admission)
     }
-    def finishClauses(facts: Facts): Selection = page.route match {
+    def finishClauses(facts: Facts): Selection = if (empty) nothing(true) else page.route match {
       case ClauseRoute.Clauses(Nil) =>
         remaining(); view.head; access
         if (facts.words.nonEmpty || facts.candidates.nonEmpty) projection()
