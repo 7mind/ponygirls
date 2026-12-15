@@ -2,10 +2,11 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
-import cats.syntax.all.*
 import chronicle.*
 import chronicle.PublicationFixtures.{message, request as ingestion}
 import chronicle.TransferCommandBindings.{Native, NativeRequest, Opener, Release}
+import chronicle.api.{ContentView, SearchFilter, SearchMode, SearchQuery, SessionInfo}
+import chronicle.plugins.{StoreLaunch, StoreModules}
 import chronicle.storage.clickhouse.StoreCommand.*
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Admission
@@ -19,82 +20,66 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Try, Using}
 
-/** A session that was published twice (an append, a replacement of its content, an incremental child that carries the first
-  * window's pieces), written through PostgreSQL's own product doors, moved to ClickHouse by the real, unsliced
-  * `migrate-store` command. The first revision of each is installed in PostgreSQL's pieces index when the second is
-  * published; the control sessions are the histories the importer has always admitted (one published revision; a second
-  * revision that is ingested and not published).
+/** A session that was published twice (an append, an append that changed the session's tags, a replacement of its content, an
+  * incremental child that carries the first window's pieces), written through PostgreSQL's own product doors, moved to ClickHouse
+  * by the real, unsliced `migrate-store` command and read through the dark selected launcher. The first revision of each is
+  * installed in PostgreSQL's pieces index when the second is published; the control sessions are the histories the importer
+  * admitted before (one published revision; a second revision that is ingested and not published).
   *
   * The preflight of the command is observed from the importer's own entrance: the spy reads the frozen export through the
   * exporter's readers before it hands the view to the importer, and prints the three values that the importer's pieces policy
-  * compares for each installation (the expectation's description, the installation's description and the importer's
-  * projection) and the verdict of the importer's own row check on the installation. It changes nothing: every call goes on
-  * to the importer. */
-final class PostgresToClickHouseRepublishedSessionTest extends munit.FunSuite {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  * compares for each installation (the expectation's description, the installation's description and the importer's projection)
+  * and the verdict of the importer's own row check on it. It changes nothing: every call goes on to the importer.
+  *
+  * Each class moves one archive: a manifest admits eight keyed raw records, so the histories are partitioned into transfers
+  * by the number of their messages. */
+private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit.FunSuite =>
+  /** One revision of a session: its messages, the session's tags and whether the in-process worker publishes it before the next. */
+  protected final case class Rev(messages: List[chronicle.api.Message], tags: List[String], publish: Boolean)
+  /** A history of one session. `found`: words that the published content holds (each finds exactly this session, and nothing
+    * else); `missing`: words that the session must not be found by (content that was replaced, a revision not published). */
+  protected final case class Script(name: String, revisions: List[Rev], found: List[String], missing: List[String])
+  /** The session as PostgreSQL's product answers after the whole history. */
+  protected final case class Story(script: Script, session: UUID, info: SessionInfo)
+  protected final case class Plant(owner: String, stories: Vector[Story])
 
-
-  /** The histories, each a session of its own under one owner: what the words of the first and of the second revision are. */
-  private final case class Story(name: String, session: UUID, first: String, second: Option[String])
-
-  private def choose(db: Database, config: Config, user: String, choice: IndexingChoice): Unit =
+  protected def choose(db: Database, config: Config, user: String, choice: IndexingChoice): Unit =
     db.transaction(c => IndexingPreferenceSql.store(c, IndexingService.Chronicle, config.indexingPolicy).setChoice(user, choice))
 
-  /** The product writes the archive: ingest, the in-process worker publishes (scripted annotator, a vector for each text),
-    * the owner chose indexing, the default `text` space. */
-  private def plant(enabled: Config, db: Database): Vector[Story] = {
+  /** The product writes the archive: ingest, the in-process worker publishes (scripted annotator, a vector for each text), the
+    * owner chose indexing, the default `text` space. Scripts whose last revision is not published go last. */
+  protected def plant(enabled: Config, db: Database, scripts: List[Script]): Plant = {
     val form = PostgresAdapter.stored(db, enabled)
     assert(form.isInstanceOf[StoredVector.Text], s"a fresh space is not in the form text: $form")
     val archive = new PostgresArchive(db, enabled)
     val worker = ModelFixtures.worker(archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors, enabled, logstage.IzLogger())
     val owner = enabled.users.head.id
     choose(db, enabled, owner, IndexingChoice.Enable)
-    def publish(): Unit = while (worker.once.unsafeRunSync()) ()
-    def put(messages: List[chronicle.api.Message], after: Option[(UUID, chronicle.api.SourceIdentity, Int)], title: String, tags: List[String]) = {
-      val base = ingestion(messages, after.map(_._2), after.fold(0)(_._3))
-      val request = base.copy(metadata = base.metadata.copy(title = title, tags = tags))
-      val receipt = archive.ingest(owner, request)
-      (receipt.sessionId, request.source, receipt.revision)
+    val ids = scripts.map { script =>
+      var at = Option.empty[(UUID, chronicle.api.SourceIdentity, Int)]
+      script.revisions.foreach { r =>
+        val base = ingestion(r.messages, at.map(_._2), at.fold(0)(_._3))
+        val request = base.copy(metadata = base.metadata.copy(title = script.name, tags = r.tags))
+        val receipt = archive.ingest(owner, request)
+        at = Some((receipt.sessionId, request.source, receipt.revision))
+        if (r.publish) while (worker.once.unsafeRunSync()) ()
+      }
+      at.get._1
     }
-    def first(word: String) = List(message("n0-alpha", 0, s"harbor $word one"), message("n1-beta", 1, s"meadow $word two"))
-    val padded = (word: String) => List(message("n0-alpha", 0, s"harbor $word one"), message("n1-beta", 1, s"meadow $word two"),
-      message("c2", 2, "\u0001" * (11 * ProblemPassages.maximumFragmentBytes)), message("n3-gamma", 3, s"quartz $word three"))
+    Plant(owner, scripts.zip(ids).toVector.map { (script, id) =>
+      val info = archive.session(owner, id)
+      val published = script.revisions.lastIndexWhere(_.publish) + 1
+      assertEquals((info.revision, info.indexedRevision), (script.revisions.size, Some(published)), s"the history of ${script.name} did not happen in PostgreSQL")
+      Story(script, id, info)
+    })
+  }
 
-    // One revision, published.
-    val (single, _, _) = put(first("onerev"), None, "one revision", List("red"))
-    publish()
-    // An append, published after the first.
-    val (appended, source, revision) = put(first("append"), None, "append", List("red"))
-    publish()
-    put(first("append") :+ message("n2-delta", 2, "falcon appendnew finding"), Some((appended, source, revision)), "append", List("red"))
-    publish()
-    // The same with the session's tags changed.
-    val (retagged, source2, revision2) = put(first("retag"), None, "retag", List("red"))
-    publish()
-    put(first("retag") :+ message("n2-delta", 2, "falcon retagnew finding"), Some((retagged, source2, revision2)), "retag", List("blue"))
-    publish()
-    // A replacement of the content.
-    val (replaced, source3, revision3) = put(first("replace"), None, "replace", List("red"))
-    publish()
-    put(List(message("n0-omega", 0, "quartz replacenew finding")), Some((replaced, source3, revision3)), "replace", List("red"))
-    publish()
-    // An append over a full first window: the child carries the first window's pieces.
-    val (carried, source4, revision4) = put(padded("carry"), None, "carry", List("red"))
-    publish()
-    put(padded("carry") :+ message("n4-delta", 4, "falcon carrynew finding"), Some((carried, source4, revision4)), "carry", List("red"))
-    publish()
-    // A second revision that is ingested and not published: the last, so that no worker pass above publishes it.
-    val (waiting, source5, revision5) = put(first("waiting"), None, "waiting", List("red"))
-    publish()
-    put(first("waiting") :+ message("n2-delta", 2, "falcon waitingnew finding"), Some((waiting, source5, revision5)), "waiting", List("red"))
-    Vector(
-      Story("one revision", single, "onerev", None),
-      Story("append", appended, "append", Some("appendnew")),
-      Story("append, tags changed", retagged, "retag", Some("retagnew")),
-      Story("replacement", replaced, "replace", Some("replacenew")),
-      Story("append over a full window", carried, "carry", Some("carrynew")),
-      Story("second revision not published", waiting, "waiting", None))
+  /** PostgreSQL's own walk of the same state, before the freeze: the exit code of each verb. */
+  protected def walk(config: Config): Vector[(String, Int)] = Vector(List("search-verify"), List("search-verify", "pieces")).map { verb =>
+    val (exit, out, err) = IdentityCases.written(IdentityCases.json(config, IdentityCases.declared(config)))(path =>
+      IdentityCases.command((verb.head :: path :: verb.tail)*))
+    println(s"  PostgreSQL ${verb.mkString(" ")}: exit $exit; ${out.linesIterator.size} lines; ${err.size} lines of the log")
+    verb.mkString(" ") -> exit
   }
 
   /** The importer, delegating every call; the preflight is observed first. */
@@ -117,63 +102,55 @@ final class PostgresToClickHouseRepublishedSessionTest extends munit.FunSuite {
     def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(work)
   }
 
-  private object Reads {
-    def drain(view: ExportView, kind: Logical): IO[Vector[Record]] = {
-      def loop(after: Option[Cursor], rows: Vector[Record], left: Int): IO[Vector[Record]] = IO.defer {
-        assert(left > 0, s"$kind did not exhaust")
-        view.page(kind, after).flatMap(page => page.next.fold(IO.pure(rows ++ page.records))(next => loop(Some(next), rows ++ page.records, left - 1)))
-      }
-      loop(None, Vector.empty, 256)
+  private def drain(view: ExportView, kind: Logical): IO[Vector[Record]] = {
+    def loop(after: Option[Cursor], rows: Vector[Record], left: Int): IO[Vector[Record]] = IO.defer {
+      assert(left > 0, s"$kind did not exhaust")
+      view.page(kind, after).flatMap(page => page.next.fold(IO.pure(rows ++ page.records))(next => loop(Some(next), rows ++ page.records, left - 1)))
     }
-    def text(d: Description, at: Key): String =
-      Try(ClickHouseTransferSearchPiecesRows.pairs(d, at)).fold(e => s"(unreadable: $e)",
-        ps => s"count=${d.pairCount} digest=${d.digest.hex.take(12)} " + ps.map(p => s"${p.key.value}=${p.value.value}").mkString("[", " ", "]"))
+    loop(None, Vector.empty, 256)
   }
+  private def text(d: Description, at: Key): String =
+    Try(ClickHouseTransferSearchPiecesRows.pairs(d, at)).fold(e => s"(unreadable: $e)",
+      ps => s"count=${d.pairCount} digest=${d.digest.hex.take(12)} " + ps.map(p => s"${p.key.value}=${p.value.value}").mkString("[", " ", "]"))
 
   /** What the importer's pieces policy compares for each installation of the frozen export, printed with the verdict of the
     * importer's own row check on it. */
-  private def observe(names: Map[UUID, String])(view: ExportView): IO[Unit] = {
-    import Reads.*
-    for {
-      expectations <- drain(view, Logical.IndexExpectation).map(_.collect { case e: Record.IndexExpectation => e.session -> e }.toMap)
-      installations <- drain(view, Logical.IndexInstallation).map(_.collect { case i: Record.IndexInstallation => i })
-      generations <- drain(view, Logical.Generation).map(_.collect { case g: Record.Generation => g.id.id -> g }.toMap)
-      revisions <- drain(view, Logical.Revision).map(_.collect { case r: Record.Revision => r.id -> r }.toMap)
-      lineageTags <- drain(view, Logical.LineageTag).map(_.collect { case t: Record.LineageTag => t })
-      publicationTags <- drain(view, Logical.PublicationTag).map(_.collect { case t: Record.PublicationTag => t })
-      blocks <- drain(view, Logical.ValueBlock).map(_.collect { case b: Record.ValueBlock => b })
-    } yield {
-      def envelope(r: Record.Revision): Json = r.envelope match {
-        case Value.SemanticJson(j) => j
-        case Value.Blocked(ValueForm.SemanticJson, _) =>
-          val bytes = blocks.filter(b => b.parent == key(r) && b.field == ValueField.Envelope).sortBy(_.offset).flatMap(_.bytes)
-          ClickHouseTransferArchiveValues.json(key(r), bytes)
-        case other => throw new AssertionError(s"envelope $other")
-      }
-      println(s"REPUBLISHED installations ${installations.size}, expectations ${expectations.size}, generations ${generations.size}")
-      installations.sortBy(i => names.getOrElse(i.id.session, "")).foreach { i =>
-        val session = i.id.session; val at = key(i); val name = names.getOrElse(session, session.toString)
-        val e = expectations(session)
-        val g = generations(ClickHouseTransferSearchPiecesRows.candidate(i.id, at))
-        val request = Wire.decode(api.IngestRequest.codecJson, envelope(revisions(RevisionId(session, g.revision)))
-          .deepMerge(Json.obj("messages" -> Json.arr(), "files" -> Json.arr())))
-        val fromLineage = g.lineage.map(l => lineageTags.filter(_.lineage == l.id).map(_.tag))
-        val fromPublication = publicationTags.filter(_.generation == g.id.id).map(_.tag)
-        val tags = fromLineage.getOrElse(fromPublication)
-        val projected = ClickHouseTransferSearchPiecesPolicy.projectedDescription(g.id.id, g.revision, request.metadata, tags)
-        val b = i.binding
-        println(s"REPUBLISHED [$name] generation revision=${g.revision} lineage=${g.lineage.map(l => s"version=${l.version} parent=${l.parent.nonEmpty} pieces=${l.pieces}")}")
-        println(s"REPUBLISHED [$name] tags lineage=${fromLineage.map(_.sorted)} publication=${fromPublication.sorted} metadata=${request.metadata.tags.sorted}")
-        println(s"REPUBLISHED [$name] (1) expectation's description: ${e.description.fold("none")(text(_, at))}")
-        println(s"REPUBLISHED [$name] (2) installation's description: ${text(i.description, at)}")
-        println(s"REPUBLISHED [$name] (3) importer's projection:      ${text(projected, at)}")
-        println(s"REPUBLISHED [$name] (1)==(2): ${e.description.contains(i.description)}; (2)==(3): ${i.description == projected}; (1)==(3): ${e.description.contains(projected)}")
-        println(s"REPUBLISHED [$name] binding.previous=${b.flatMap(_.previous).map(p => s"${p.subject} ${p.version.take(8)}")}; the importer's row check admissible(installation): " +
-          Try(ClickHouseTransferSearchPiecesRows.admissible(i)).fold({
-            case f: TransferFailure => s"refused ${f.code} ${f.kind} range=${f.range}"
-            case other => s"failed $other"
-          }, _ => "admits"))
-      }
+  private def observe(names: Map[UUID, String])(view: ExportView): IO[Unit] = for {
+    expectations <- drain(view, Logical.IndexExpectation).map(_.collect { case e: Record.IndexExpectation => e.session -> e }.toMap)
+    installations <- drain(view, Logical.IndexInstallation).map(_.collect { case i: Record.IndexInstallation if i.id.namespace == SessionProjection.piecesNamespace => i })
+    generations <- drain(view, Logical.Generation).map(_.collect { case g: Record.Generation => g.id.id -> g }.toMap)
+    revisions <- drain(view, Logical.Revision).map(_.collect { case r: Record.Revision => r.id -> r }.toMap)
+    lineageTags <- drain(view, Logical.LineageTag).map(_.collect { case t: Record.LineageTag => t })
+    publicationTags <- drain(view, Logical.PublicationTag).map(_.collect { case t: Record.PublicationTag => t })
+    blocks <- drain(view, Logical.ValueBlock).map(_.collect { case b: Record.ValueBlock => b })
+  } yield {
+    def envelope(r: Record.Revision): Json = r.envelope match {
+      case Value.SemanticJson(j) => j
+      case Value.Blocked(ValueForm.SemanticJson, _) =>
+        ClickHouseTransferArchiveValues.json(key(r), blocks.filter(b => b.parent == key(r) && b.field == ValueField.Envelope).sortBy(_.offset).flatMap(_.bytes))
+      case other => throw new AssertionError(s"envelope $other")
+    }
+    println(s"REPUBLISHED pieces installations ${installations.size}, expectations ${expectations.size}, generations ${generations.size}")
+    installations.sortBy(i => names.getOrElse(i.id.session, "")).foreach { i =>
+      val session = i.id.session; val at = key(i); val name = names.getOrElse(session, session.toString)
+      val e = expectations(session)
+      val g = generations(ClickHouseTransferSearchPiecesRows.candidate(i.id, at))
+      val request = Wire.decode(api.IngestRequest.codecJson, envelope(revisions(RevisionId(session, g.revision)))
+        .deepMerge(Json.obj("messages" -> Json.arr(), "files" -> Json.arr())))
+      val fromLineage = g.lineage.map(l => lineageTags.filter(_.lineage == l.id).map(_.tag))
+      val fromPublication = publicationTags.filter(_.generation == g.id.id).map(_.tag)
+      val projected = ClickHouseTransferSearchPiecesPolicy.projectedDescription(g.id.id, g.revision, request.metadata, fromLineage.getOrElse(fromPublication))
+      println(s"REPUBLISHED [$name] generation revision=${g.revision} lineage=${g.lineage.map(l => s"version=${l.version} parent=${l.parent.nonEmpty} pieces=${l.pieces}")}")
+      println(s"REPUBLISHED [$name] tags lineage=${fromLineage.map(_.sorted)} publication=${fromPublication.sorted} metadata=${request.metadata.tags.sorted}")
+      println(s"REPUBLISHED [$name] (1) expectation's description: ${e.description.fold("none")(text(_, at))}")
+      println(s"REPUBLISHED [$name] (2) installation's description: ${text(i.description, at)}")
+      println(s"REPUBLISHED [$name] (3) importer's projection:      ${text(projected, at)}")
+      println(s"REPUBLISHED [$name] (1)==(2): ${e.description.contains(i.description)}; (2)==(3): ${i.description == projected}; (1)==(3): ${e.description.contains(projected)}")
+      println(s"REPUBLISHED [$name] binding.previous=${i.binding.flatMap(_.previous).map(p => s"${p.subject} ${p.version.take(8)}")}; the importer's row check admissible(installation): " +
+        Try(ClickHouseTransferSearchPiecesRows.admissible(i)).fold({
+          case f: TransferFailure => s"refused ${f.code} ${f.kind} range=${f.range}"
+          case other => s"failed $other"
+        }, _ => "admits"))
     }
   }
 
@@ -182,21 +159,125 @@ final class PostgresToClickHouseRepublishedSessionTest extends munit.FunSuite {
       ClickHouseStoreCommandOpener.opener.open(selected, request).map(native => new Native(native.observed, new Spy(native.importer, observe(names))))
   }))
 
-  test("an archive in which sessions were published twice is moved by the real command to Complete") {
-    timed("republished sessions to Complete") { Pair.postgres { base =>
-      val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
-      val served = enabled.copy(indexingPolicy = enabled.indexingPolicy.copy(defaultEnabled = false))
-      Pair.started(served) { db =>
-        val stories = plant(enabled, db)
-        val names = stories.map(h => h.session -> h.name).toMap
-        ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
-          val w = new StoreCommand.World(served, db, f, dir)
-          try {
-            val ran = w.invoke("run", via = release(names))
-            same((ran.code, ran.refusal), (0, None), ran.text)
-          } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
-        }}
+  // ---- what the dark selected launcher serves of the import --------------------------------------------------------------
+
+  private def lexicalFor(word: String): SearchQuery = SearchQuery(word, SearchMode.Lexical, SearchFilter(None, None, None, None, Nil), 10, 0)
+
+  /** The shared search finds each session by the words of its published content and by no other; the Archive's Table shows
+    * the current revision and the published view; the publication detail names the current generation. All equal what
+    * PostgreSQL's product answered for the same history. */
+  protected def check(d: ClickHouseSelectedFixture, p: Plant, label: String): Unit = p.stories.foreach { s =>
+    val pg = s.info; val name = s"$label, ${s.script.name}"
+    val ch = d.reads.session(p.owner, s.session)
+    assertEquals((ch.view, ch.revision, ch.indexedRevision, ch.metadata), (pg.view, pg.revision, pg.indexedRevision, pg.metadata), s"$name: the session's default view")
+    s.script.found.foreach { word =>
+      val found = d.search.search(p.owner, lexicalFor(word), None)
+      assertEquals(found.hits.map(h => h.session.id -> h.session.view).toSet, Set(s.session -> pg.view), s"$name: the shared search for '$word'")
+      val rows = listed(d.archiveIndex, card(s"mode:lexical $word"), p.owner).rows
+      assertEquals(rows.map(r => (r.head.id, r.head.revision, r.publishedView, r.matchedView)).toSet,
+        Set[(UUID, Int, Option[ContentView], Option[ContentView])]((s.session, pg.revision, Some(pg.view), Some(pg.view))), s"$name: the Table for '$word'")
+    }
+    s.script.missing.foreach { word =>
+      assertEquals(d.search.search(p.owner, lexicalFor(word), None).total, 0, s"$name: the shared search for '$word'")
+      assert(listed(d.archiveIndex, card(s"mode:lexical $word"), p.owner).rows.isEmpty, s"$name: the Table for '$word'")
+    }
+  }
+
+  private def verb(path: String, name: String, arguments: String*): (Boolean, Vector[String]) = {
+    val printed = Vector.newBuilder[String]
+    val ok = DarkStoreProcess.command(path, StoreModules.production, StoreLaunch.Command(name, arguments.toList), EmbeddingIdentity.Watch.production,
+      line => { printed += line; () }).unsafeRunSync()
+    ok -> printed.result()
+  }
+
+  /** The import is served twice, the second time by a store opened after the first was released, and read through both
+    * handles; then the strict verbs run on it. */
+  protected def serve(w: StoreCommand.World, p: Plant): Unit = {
+    val config = ClickHouseSelectedFixture.settings(w.cfg)
+    ClickHouseSelectedFixture.file(config, w.f.db.endpoint, None) { path =>
+      ClickHouseSelectedFixture.serve(path).use(running => IO.blocking(check(running.root, p, "first serving"))).unsafeRunSync()
+      ClickHouseSelectedFixture.serve(path).use(running => IO.blocking(check(running.root, p, "second serving"))).unsafeRunSync()
+      Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify-held" -> Nil).foreach { (name, arguments) =>
+        val (ok, lines) = verb(path, name, arguments*)
+        println(s"  ClickHouse $name ${arguments.mkString(" ")}: ${if (ok) "clean" else "a finding"}; ${lines.size} lines")
+        assert(ok, s"$name found: ${lines.mkString(" | ")}")
       }
-    }}
+    }
+  }
+
+  /** The archive of `scripts` through the real command to Complete, then served, searched and walked. */
+  protected def moved(scripts: List[Script]): Unit = Pair.postgres { base =>
+    val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
+    val served = enabled.copy(indexingPolicy = enabled.indexingPolicy.copy(defaultEnabled = false))
+    Pair.started(served) { db =>
+      val p = plant(enabled, db, scripts)
+      val pg = walk(served)
+      val names = p.stories.map(s => s.session -> s.script.name).toMap
+      ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
+        val w = new StoreCommand.World(served, db, f, dir)
+        try {
+          val ran = w.invoke("run", via = release(names))
+          same((ran.code, ran.refusal), (0, None), ran.text)
+          w.decision()
+          serve(w, p)
+          same(pg.map(_._2), Vector(0, 0), s"PostgreSQL's walk of the same state: $pg")
+        } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
+      }}
+    }
+  }
+
+  // ---- the histories ----------------------------------------------------------------------------------------------------
+
+  private def first(word: String) = List(message("n0-alpha", 0, s"harbor$word one"))
+  protected val append: Script = Script("append", List(
+    Rev(first("app"), List("red"), publish = true),
+    Rev(first("app") :+ message("n1-delta", 1, "falconapp two"), List("red"), publish = true)), List("harborapp", "falconapp"), Nil)
+  protected val retag: Script = Script("retag", List(
+    Rev(first("ret"), List("red"), publish = true),
+    Rev(first("ret") :+ message("n1-delta", 1, "falconret two"), List("blue"), publish = true)), List("harborret", "falconret"), Nil)
+  protected val replace: Script = Script("replace", List(
+    Rev(first("rep"), List("red"), publish = true),
+    Rev(List(message("n0-omega", 0, "quartzrep two")), List("red"), publish = true)), List("quartzrep"), List("harborrep"))
+  // A full first window: the padding of a message holds more fragments than the first window takes, so the child carries the first window's pieces.
+  private val padded = List(message("n0-alpha", 0, "harborcar one"), message("n1-beta", 1, "meadowcar two"),
+    message("c2", 2, "\u0001" * (11 * ProblemPassages.maximumFragmentBytes)), message("n3-gamma", 3, "quartzcar three"))
+  protected val carried: Script = Script("carry", List(
+    Rev(padded, List("red"), publish = true),
+    Rev(padded :+ message("n4-delta", 4, "falconcar four"), List("red"), publish = true)), List("harborcar", "meadowcar", "quartzcar", "falconcar"), Nil)
+  protected val single: Script = Script("single", List(
+    Rev(List(message("n0-alpha", 0, "harboronerev one"), message("n1-beta", 1, "meadowonerev two")), List("red"), publish = true)), List("harboronerev", "meadowonerev"), Nil)
+  protected val waiting: Script = Script("waiting", List(
+    Rev(List(message("n0-alpha", 0, "harborwait one"), message("n1-beta", 1, "meadowwait two")), List("red"), publish = true),
+    Rev(List(message("n0-alpha", 0, "harborwait one"), message("n1-beta", 1, "meadowwait two"), message("n2-delta", 2, "falconwait three")), List("red"), publish = false)),
+    List("harborwait", "meadowwait"), List("falconwait"))
+}
+
+/** An append, an append that changed the session's tags and a replacement of the content: one transfer, three sessions. */
+final class PostgresToClickHouseRepublishedSessionTest extends munit.FunSuite with Republished {
+  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+
+  test("a session published twice (an append, an append with other tags, a replacement) is moved by the real command to Complete and served by the selected launcher") {
+    timed("republished sessions") { moved(List(append, retag, replace)) }
+  }
+}
+
+/** An append over a full first window: the child carries the first window's pieces. */
+final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite with Republished {
+  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+
+  test("an incremental child that carries the first window's pieces is moved by the real command to Complete and served by the selected launcher") {
+    timed("carried window") { moved(List(carried)) }
+  }
+}
+
+/** The histories the importer admitted before: one published revision, and a second revision that is ingested and not published. */
+final class PostgresToClickHouseRepublishedControlTest extends munit.FunSuite with Republished {
+  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+
+  test("one published revision and a second revision that is not published are moved by the real command to Complete and served by the selected launcher") {
+    timed("controls") { moved(List(single, waiting)) }
   }
 }
