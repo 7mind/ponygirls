@@ -9,6 +9,7 @@ import chronicle.PublicationFixtures.message
 import chronicle.api.*
 import java.util.UUID
 import ponygirls.retrieval.ValueCorpus
+import ClickHouseRestoredRoutesFixture.install
 
 /** A ClickHouse store whose publication writer carried a window: the child's batch of its own pieces spans the slots it inherited
   * (`ChroniclePublication.pieces` writes `(0, last + 1)` to `(0, fresh.max + 1)`, with `last` before the first piece at a child's
@@ -145,6 +146,24 @@ final class ClickHouseCarriedWindowSearchTest extends munit.FunSuite {
       assertEquals(refused(c.found("quokka")), "projection")
       plant(s, c.session, generation, root)
       assertEquals(List("quokka", "narwhal", "ibis").map(c.found), List.fill(3)(List(c.session)))
+    }
+  }
+
+  /** The same child, published natively with 253 own slots after 10 inherited ones and then installed in a pieces index by the held
+    * restore: the Archive's request binds its locators through `slotsAcross`, the shared search through `address`. */
+  test("a restored carried child's own slot is read by the shared search and by the Archive's request") {
+    ClickHouseFixture { f =>
+      val w = ClickHouseHeldInstallFixture.world(f)
+      val shape = w.carried()
+      val t = install(f, w, shape.child)
+      t.indexing(true)
+      val d = t.active
+      val phrase = "\"dense finding 200\""
+      val found = d.search.search(ClickHousePiecesFillFixtures.Owner, SearchQuery(phrase, SearchMode.Lexical, noFilter, 10, 0), None)
+      assertEquals(found.hits.map(_.session.view), List(t.view))
+      val q = ArchiveQuery(s"mode:lexical $phrase", ArchiveSort.LastTimestamp, SortDirection.Desc, None, ArchiveSearchPolicy.maximumPageSize, true)
+      val page = d.archive.browse(ClickHousePiecesFillFixtures.Owner, q, ArchiveExpression.parse(q.expression), Nil)
+      assertEquals(page.rows.map(_.matchedView), List(Some(t.view)))
     }
   }
 }
