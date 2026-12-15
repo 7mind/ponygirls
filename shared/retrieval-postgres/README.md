@@ -23,11 +23,11 @@ The conversion keeps every physical publication and its original float32 embeddi
 
 An already rebuilt store keeps its lexical constraint untouched, including its validation state. A store with outstanding lexical rows has only the recognized lexical check removed while their links are updated, and gets its catalog definition and validation state back under the same lock. The step fills no lexical field: the lexical rebuild still has to finish before readiness ("Lexical layout (v6)").
 
-A failure before commit rolls back the rows, the retired graphs, the lexical constraint and the ledger row together. A bad binding, an unverified byte match, a lock timeout, a cancel or a dropped connection commits nothing. If the outcome of the COMMIT is unknown, reconnect and look under the migration lock: the store is converted if the table `pony_retrieval_direct_ann_fence` exists, and is at its predecessor if it does not. Do not rewind the ledger. What was observed, in the library's tests and on an owned 50,000-chunk plant: a cancel during the link fill, a cancel after the `NOT NULL` work, a cancel after the foreign-key work and a termination after the reverse-index work (each before commit), a cancel during the reverse-index build, a dropped connection, and a lost COMMIT acknowledgement. **Not established:** a postmaster crash during the step, a cancel inside the `NOT NULL` or foreign-key validation scan, and the recovery of a native service start. For these only PostgreSQL's transaction atomicity speaks; rehearse them on a copy where the deployment depends on them.
+A failure before commit rolls back the rows, the retired graphs, the lexical constraint and the ledger row together. A bad binding, an unverified byte match, a lock timeout, a cancel or a dropped connection commits nothing. If the outcome of the COMMIT is unknown, reconnect and look under the migration lock: the store is converted if the table `pony_retrieval_direct_ann_fence` exists, and is at its predecessor if it does not. Do not rewind the ledger. What was observed, in the library's tests and on an owned 50,000-chunk plant: a cancel during the link fill, a cancel after the `NOT NULL` work, a cancel after the foreign-key work and a termination after the reverse-index work (each before commit), a cancel during the reverse-index build, a dropped connection, and a lost COMMIT acknowledgement. **Not established:** a cancel inside the `NOT NULL` or foreign-key validation scan; for it only PostgreSQL's transaction atomicity speaks, so rehearse it on a copy where the deployment depends on it. A postmaster crash during the step, and native service starts ended by a unit's limit, were observed on 15 December 2026: see "Interrupted starts of the native services" below.
 
 **Measured history of the first form of the step.** The first form updated every link in one statement. These cells did not complete, and none is a conversion time. On an isolated durable PostgreSQL 18 database with 50,000 768-dimensional physical chunks, about half singletons, that update exceeded the normal 30 s statement deadline both with equal groups of 400 and with groups of 4,000. Both starts ended with SQLSTATE `57014`; the caller rolled back, retaining the precursor ledger, the original chunks and no links or new entries. An explicit cancellation also rolled back cleanly, and after a clean server restart the next start attempted the conversion from the beginning. The service JDBC runtime reports database SQL exceptions as `database-unavailable` with their SQLSTATE. No deadline was extended and the old graph was not dropped in these two cells. At 10,000 rows, 768 dimensions and groups of 400, an isolated start committed in 11.57 s (6.98 s link update; the chunk lock was held for 11.47 s). At 20,000 it rolled back on the same deadline. On fresh 50,000-row controls planted without a chunk graph, the link updates finished in 7.69 s and 7.88 s (groups of 400 and 4,000); byte and coverage validation then exceeded the 30 s statement deadline in both, and they rolled back at 43.13 s and 46.24 s. The registered step links with a keyed statement and retires verified graphs inside the same transaction; its completed timings are under "Offline conversion of populated Direct stores".
 
-**Stop every process of an earlier build before the first start of the new build, and never start an earlier build against a converted store.** The library's ledger does not stop an earlier build: it checks the versions it knows and ignores later rows. Each of Haystack, Manure and Blabber writes a step of its own ledger that an earlier build of that service refuses at its start, no later than the conversion commits (each service's README says how). The tests of those refusals declare the earlier build's migrations; none ran an archived executable. An earlier build that got past the refusal would fail a fresh publication, because the link is required; it would recreate the per-dimension chunk graph; and its remove and purge would leave an entry without a reference, which keeps a vector of removed content. A process that already holds a handle of an earlier build when the conversion runs is not stopped by any of this. Stop it first.
+**Stop every process of an earlier build before the first start of the new build, and never start an earlier build against a converted store.** The library's ledger does not stop an earlier build: it checks the versions it knows and ignores later rows. Each of Haystack, Manure and Blabber writes a step of its own ledger that an earlier build of that service refuses at its start, no later than the conversion commits (each service's README says how). On 15 December 2026 archived executables were started on converted stores: the build deployed for Haystack and Manure (revision `74a2d5a33`) and Blabber's previous build (`9de0bf607`, not deployed). Each refused to start and changed nothing ("Interrupted starts of the native services" below). An earlier build that got past the refusal would fail a fresh publication, because the link is required; it would recreate the per-dimension chunk graph; and its remove and purge would leave an entry without a reference, which keeps a vector of removed content. A process that already holds a handle of an earlier build when the conversion runs is not stopped by any of this. Stop it first.
 
 The eight-axis diagnostic reproduced a wrong page on the unchanged chunk graph, **not its cause**. With only one chunk in place of its 400 equal chunks, the old graph still missed all eight planted first hits in the control: the tightly spaced ring of distractors can isolate the targets without duplicate crowding. The linked fixture is useful for checking conversion and exact control pages; it is not an approximate-recall acceptance test. A search plant that distinguishes crowding from this geometric failure is separate work.
 
@@ -602,10 +602,55 @@ conversion at 256 dimensions was timed. No Blabber inventory and no completed 20
 here ran under a deployed role, as a native service process or a systemd unit, with a lexical backlog, or through the
 drain to readiness. The migrate units of the three services under Home Manager, and Manure's under NixOS, end a start
 after 180 s for the whole command (`nix/hm/agentic-services-server.nix`, `nix/nixos/manure.nix`); a conversion whose
-statements each fit the 30 s statement deadline can still miss it. A unit that overruns fails as a systemd timeout, not
-as a library error, and what the database session does after its client is killed was not measured. For any store the
-only evidence is a rehearsal as the service README describes it. Raising a unit's limit for one upgrade is the owner's
+statements each fit the 30 s statement deadline can still miss it. NixOS Haystack's unit `haystack-setup` has no start limit
+(`systemctl show` reads `TimeoutStartUSec=infinity`). A unit that overruns fails as a systemd timeout, not as a library
+error; what the start leaves behind is described next. For any store the only evidence is a rehearsal as the service
+README describes it. Raising a unit's limit for one upgrade is the owner's
 decision.
+
+### Interrupted starts of the native services
+
+Observed on 15 December 2026 in an owned virtual machine without hardware acceleration. The CPU was emulated, so every
+time below is slower than on a real host and none is a production time. The units were the repository's Home Manager
+units `ivm-<service>-migrate` (start limit 180 s) and `ivm-<service>`; a start was `systemctl --user start
+ivm-<service>.service`, which runs the migrate unit first. NixOS Haystack's `haystack-setup` was run too. The new build
+was revision `3775a2512`. The store held 3,000 physical chunks of 768 dimensions (1,515 distinct vectors, groups of 100
+equal vectors) and the old chunk graph. The rows came from the fixture of the upgrade measurement, loaded into a database
+that the earlier executable had created and served on. Haystack and Manure were upgraded from the build deployed that
+day, revision `74a2d5a33`, whose library ledger ends at step 5: one start runs steps 6 to 13. Blabber is not deployed;
+its earlier build was `9de0bf607`, whose ledger ends at step 12. The planted chunks belong to a namespace that the
+service does not serve, so no lexical rebuild is in these times. Each case below was run at least twice, except on NixOS Haystack (once).
+
+- **The steps are one transaction.** Read from another connection, the library ledger went from 1 to 5 to 1 to 13 at one
+  moment. Steps 6 to 12 took 0.03 to 0.7 s each, about 1.8 to 1.9 s together; step 13 took 12 to 14 s. The transaction held the
+  lock on the chunks for 11 to 16 s. Haystack's own ledger step `0008-direct-ann-compat` committed at the same moment.
+  Manure's service steps (7, 8 and 9) and Blabber's (2) commit before it, in a transaction of their own.
+- **The unit's start limit ends the unit inside the transaction** (tested with limits of 11 to 14 s; production: 180 s).
+  At the limit systemd sends SIGTERM. The service does not stop its migration: it finished the transaction, committed,
+  and exited with status 143. The unit was `failed` with result `timeout`, the service printed no failure line, no port
+  was ever open, and the store was converted. A start that the unit calls failed can therefore have committed: read the
+  ledgers before anything else.
+- **The process outlives the unit's stop time** (90 s in these units; 2 s in the test). Then systemd sends SIGKILL
+  (status 9). The conversion's PostgreSQL backend kept running its statement for 0.6 to 3 s after its client was gone,
+  then rolled back. Haystack: both ledgers and every row were as before the start. Manure and Blabber: only the service
+  step was committed and the library was as before.
+- **The postmaster is killed with SIGKILL while the backend is in the link statement of step 13.** The service ended
+  within 0.3 s with exit status 1 and `code=jdbc-57014 error=JdbcFailure message="database-unavailable"`, the code that a
+  statement over its limit also prints; PostgreSQL's log says `terminating connection due to unexpected postmaster
+  exit`. The unit that runs PostgreSQL started it again (Home Manager: after 5 s). It logged `database system was not
+  properly shut down; automatic recovery in progress` and `redo done` after 0.4 to 1.0 s. The store was as before the
+  start (Manure and Blabber: with their service step), and no port opened. On NixOS Haystack systemd ended
+  `haystack-setup` with SIGTERM when PostgreSQL died and started it again when PostgreSQL returned; that second run
+  completed the upgrade and the service came up by itself.
+- **After any of these, the new build completed** with the same final state as an uninterrupted start. After a rollback
+  the start command returned after 17 to 21 s and the port opened 4 to 6 s later; where the transaction had committed,
+  the start returned after 4 to 7 s.
+- **The earlier build on the left-over state.** On a converted store each earlier executable refused and changed
+  nothing: Haystack `unknown database migration`, Manure and Blabber `migration-history-mismatch` (their lines are in
+  the service READMEs). Where the interruption had rolled everything back (Haystack after SIGKILL or a crash) the
+  deployed Haystack build started, opened its port and served. Where the service step had committed (Manure and Blabber
+  after SIGKILL or a crash) the earlier build refused; only the new build could finish.
+- **A step of 6 to 12 never took a second**, so no start limit was placed in one.
 
 ## The bound of a source id
 
