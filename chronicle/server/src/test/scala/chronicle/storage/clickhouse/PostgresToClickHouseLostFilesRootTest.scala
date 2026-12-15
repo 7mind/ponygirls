@@ -42,8 +42,10 @@ import scala.util.{Failure, Success, Try, Using}
   * inode); both databases are read on newly acquired connections. NOT attempted here: a Verified target (the ClickHouse
   * successor opener refuses every standing but Complete by one comparison, and a run to Verified costs about a whole run). */
 final class PostgresToClickHouseLostFilesRootTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The two cases completed in 164.6 s and 786.8 s (14 Dec, host load 15 to 22); the longer one is a whole
+  // completed transfer of a file-placed archive (the negative control).
+  override val munitTimeout: Duration = 2370.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')

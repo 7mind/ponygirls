@@ -41,8 +41,9 @@ import scala.util.{Failure, Success, Try, Using}
   * file's own that follows no link (names, device and inode, lengths, digests, modes, link counts, the marker and the service
   * inode); both databases are read on newly acquired connections. */
 final class PostgresToMongoLostFilesRootTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The three cases completed in 70.0 to 127.9 s over two runs (14 Dec, host load 23 to 53).
+  override val munitTimeout: Duration = 390.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
