@@ -4,8 +4,10 @@
 # nix/tests/chronicle-mongodb-expect.nix, its checks' independent expectation), never a common file.
 { lib }:
 {
-  # false: the modules veto a host that selects storage = "mongodb" until the hosted acceptance (vm below) is green.
-  released = false;
+  # true: the server these modules ship serves storage = "mongodb", and the hosted acceptance ran green under real service
+  # managers (vm below) with the bytes in the store. A host that selects files.placement = "filesystem" is rendered as for
+  # every native store; that start is refused by the server under the unit (store-binding, a named limit on the operator page).
+  released = true;
   # Options beside the shared ones that only MongoDB's hosting has: none. An inherited directory (the server's
   # `inheritedFiles`) is not hosted by the modules; the operator page says so.
   options = { };

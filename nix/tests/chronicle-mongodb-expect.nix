@@ -2,6 +2,6 @@
 # and not read from nix/lib/chronicle-mongodb-release.nix: a check that took its expectation from the leaf would pass
 # whatever the leaf said. MongoDB's release changes this file beside its leaf.
 {
-  # A valid MongoDB deployment is refused by MongoDB's release veto, and by nothing else.
-  vetoed = true;
+  # A valid MongoDB deployment is refused by nothing: MongoDB is released.
+  vetoed = false;
 }
