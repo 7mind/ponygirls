@@ -1,0 +1,517 @@
+package chronicle.storage.mongodb
+
+import cats.effect.{IO, Resource}
+import cats.effect.unsafe.implicits.global
+import chronicle.{Fixtures as Product, *}
+import chronicle.TransferCommandBindings.{Native, NativeRequest, Opener, Release}
+import chronicle.api.{ActivityClaimOrderJobsQuery, ActivityCollectorSort, ActivityJobScope, ActivityJobSort, ActivityJobsQuery, ActivityJobsResult, ActivityQuery,
+  Chunk, ClientEnvelope, CollectorProgressAck, ContentView, IngestReceipt, IngestRequest, Operation, Result, Scope, SortDirection, SourceIdentity, Span, UploadOpen,
+  UploadState, UserInfo}
+import chronicle.plugins.StoreLaunch
+import chronicle.storage.transfer.{Admission, Cancelling, Complete, Disabled, ExportView, FreezeId, Frozen, ImportUnit, JournalEntry, NegativeDecision,
+  Progress, ReadbackWitness, Reservation, Retirement, RootHandoff, Sequence, SourceStanding, StoreImport, TargetStanding, TransferCommandTestInputs,
+  TransferPairSupport, Verified}
+import chronicle.storage.transfer.Manifest.{Bounds, Kind, SealedManifest}
+import io.circe.Json
+import java.nio.file.{Files, Path}
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import org.bson.{BsonArray, BsonDocument, BsonValue}
+import ponygirls.auth.{AccountJson, AccountRequest, IndexingPolicy, Totp}
+import ponygirls.mongodb.{MongoInventory, MongoLimits, Query, ServerSuite, TestDatabase}
+import ponygirls.runtime.DatabaseWait
+import scala.collection.mutable
+import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.{Failure, Success, Try, Using}
+import scala.util.chaining.*
+
+/** The rehearsals of a real PostgreSQL archive moved by the real, unsliced `migrate-store` command to an owned MongoDB and
+  * then served by the dark selected launcher (`MongoSelectedFixture.serve`, never its `prepare`). Every door is asked of
+  * PostgreSQL BEFORE the freeze, through the product's own ports, and of the served MongoDB afterwards through the same
+  * function; what differs is a finding. One transfer is made for a class: its cases are the labelled sections of one test
+  * (`Rehearsed.World.section`), each ending in a recorded failure rather than a stop, so that one history's observations are
+  * all made. Nothing here is planted where a product writer exists, and no secret is ever printed: values that can carry one
+  * are compared and reported by the first eight characters of their digest. The collection authority of a stopped store is
+  * not used here (no provider ships). */
+private[mongodb] object Rehearsed extends munit.Assertions {
+  def run[A](io: IO[A]): A = io.unsafeRunSync()
+  def loadavg: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+  def digest(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.getBytes("UTF-8")).take(4).map(b => f"${b & 0xff}%02x").mkString
+  private val private0700 = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+
+  /** An answer of a door: its refusal told by code, or its value. */
+  type Answer = Either[String, Any]
+  type Obs = Vector[(String, Answer)]
+  def ans(work: => Any): Answer = try Right(work) catch { case e: DomainError => Left(e.code) }
+
+  /** The two observations equal label by label; a mismatch names the label and, where the value can carry a secret
+    * (`secret` is true for it), only the digest. */
+  def sameObs(what: String, expected: Obs, actual: Obs, secret: String => Boolean = _ => false): Unit = {
+    assertEquals(actual.map(_._1), expected.map(_._1), s"$what: labels")
+    val bad = expected.zip(actual).collect { case ((label, e), (_, a)) if e != a => (label, e, a) }
+    def shown(label: String, v: Answer): String = v match {
+      case Left(code) => s"refused $code"
+      case Right(value) if secret(label) => s"digest ${digest(value.toString)}"
+      case Right(value) => value.toString.take(300)
+    }
+    assert(bad.isEmpty, s"$what differs: " + bad.map((l, e, a) => s"[$l] expected ${shown(l, e)}; got ${shown(l, a)}").mkString(" | "))
+  }
+  /** Lists of texts equal element by element; a mismatch names the element and the text around the first character that differs. */
+  def sameText(what: String, expected: Vector[String], actual: Vector[String]): Unit = {
+    assertEquals(actual.size, expected.size, s"$what: the number of elements")
+    expected.zip(actual).zipWithIndex.foreach { case ((e, a), i) =>
+      if (e != a) {
+        val at = e.zip(a).indexWhere(_ != _) match { case -1 => math.min(e.length, a.length); case n => n }
+        fail(s"$what: element $i differs at character $at: expected [${e.slice(math.max(0, at - 90), at + 110)}] got [${a.slice(math.max(0, at - 90), at + 110)}]")
+      }
+    }
+  }
+  def get(obs: Obs, label: String): Answer = obs.collectFirst { case (`label`, v) => v }.getOrElse(throw new AssertionError(s"no observation $label"))
+
+  /** The sections of one test: a failure is recorded with its label and the next section goes on. */
+  final class Sections {
+    private val failed = ListBuffer.empty[String]
+    def apply(name: String)(body: => Unit): Unit = {
+      val before = loadavg; val started = System.nanoTime()
+      Try(body) match {
+        case Failure(e) => failed += s"$name: ${e.getClass.getSimpleName}: ${Option(e.getMessage).getOrElse("").take(1500)}"; println(s"  SECTION FAILED '$name': ${failed.last}")
+        case Success(_) =>
+      }
+      println(f"  section '$name' completed in ${(System.nanoTime() - started) / 1e9}%.1f s, load $before -> $loadavg")
+    }
+    def done(): Unit = assert(failed.isEmpty, failed.mkString("\n"))
+  }
+
+  // ---- the command, with a read-only observer of its manifest ------------------------------------------------------
+
+  /** The importer the opener observed, every method delegated; only the manifest that the preflight is given is kept. */
+  final class Tap(base: StoreImport, sealed0: AtomicReference[Option[SealedManifest]], hook: JournalEntry => Unit) extends StoreImport {
+    def standing(freeze: Option[FreezeId]): IO[TargetStanding] = base.standing(freeze)
+    def preflight(reservation: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] = IO(sealed0.set(Some(manifest))) *> base.preflight(reservation, manifest, source)
+    def reserve(admission: Admission): IO[TargetStanding] = base.reserve(admission)
+    def journal(reservation: Reservation): IO[Progress] = base.journal(reservation)
+    def committed(reservation: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = base.committed(reservation, sequence)
+    def commit(unit: ImportUnit): IO[JournalEntry] = base.commit(unit).flatTap(entry => IO(hook(entry)))
+    def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] = base.fill(reservation, progress, bounds)
+    def disable(cancelling: Cancelling): IO[Disabled] = base.disable(cancelling)
+    def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
+    def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] = base.verifyAt(reservation, witness)
+    def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] = base.complete(verified, retirement, root)
+    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(work)
+  }
+
+  /** The configuration's blocks that the command's own test inputs do not carry: the accounts, the configured tokens and the
+    * indexing policy (all three flags). */
+  def extras(c: Config): List[(String, Json)] = {
+    val accounts = c.accounts.map { a => "accounts" -> Json.obj("enabled" -> Json.fromBoolean(a.enabled),
+      "keyFile" -> a.keyFile.fold(Json.Null)(Json.fromString),
+      "signup" -> Json.obj("enabled" -> Json.fromBoolean(a.signup.enabled), "requireApproval" -> Json.fromBoolean(a.signup.requireApproval), "maxUsers" -> Json.fromInt(a.signup.maxUsers)),
+      "enrollment" -> Json.obj("enabled" -> Json.fromBoolean(a.enrollment.enabled), "ttlSeconds" -> Json.fromInt(a.enrollment.ttlSeconds))).deepDropNullValues }
+    val tokens = Option.when(c.staticTokens.nonEmpty)("staticTokens" -> Json.arr(c.staticTokens.map(t => Json.obj("id" -> Json.fromString(t.id.toString),
+      "userId" -> Json.fromString(t.userId), "name" -> Json.fromString(t.name), "scopes" -> Json.arr(t.scopes.map(s => Json.fromString(s.toString))*),
+      "tokenFile" -> Json.fromString(t.tokenFile)))*))
+    accounts.toList ++ tokens.toList
+  }
+  private def policyJson(c: Config): Json = Json.obj("defaultEnabled" -> Json.fromBoolean(c.indexingPolicy.defaultEnabled),
+    "allowOptIn" -> Json.fromBoolean(c.indexingPolicy.allowOptIn), "allowOptOut" -> Json.fromBoolean(c.indexingPolicy.allowOptOut))
+
+  final case class Ran(code: Int, err: List[String]) {
+    def refusal: Option[String] = err.find(_.contains(" refused code=")).toList.flatMap(_.split(" ").toList).find(_.startsWith("code=")).map(_.drop(5))
+  }
+
+  /** A PostgreSQL archive, its freeze and the real command that moves it to `mongo`. */
+  final class World(val mongo: TestDatabase, val config: Config, val db: Database, val dir: Path) {
+    val scratch: Path = Files.createDirectory(dir.resolve("transfer"), private0700)
+    val archive: UUID = run(new PostgresTransferFence(db, TransferPairSupport.inputs(config, db).binding).standing) match {
+      case SourceStanding.Active(a) => a
+      case other => throw new AssertionError(s"the fresh archive is not Active: $other")
+    }
+    val id: FreezeId = FreezeId(UUID.randomUUID())
+    val stop = new AtomicBoolean(false)
+    val sealedManifest = new AtomicReference[Option[SealedManifest]](None)
+    val sections = new Sections
+    @volatile var afterCommit: JournalEntry => Unit = _ => ()
+
+    def json: Json = {
+      val base = TransferCommandTestInputs.put(TransferCommandTestInputs.settings(config, archive, scratch), "mongodb",
+        Json.obj("url" -> Json.fromString(mongo.endpoint.uri), "database" -> Json.fromString(mongo.endpoint.database)))
+      (extras(config) :+ ("indexing" -> policyJson(config))).foldLeft(base)((json, member) => TransferCommandTestInputs.put(json, member._1, member._2))
+    }
+    private def spec(mode: String): TransferCommandConfig.Spec =
+      TransferCommandConfig.parse(TransferCommandConfig.arguments(TransferCommandTestInputs.invocation("config.json", mode, id)), json)
+    val authority: TransferCommandBindings.Authority = run(TransferCommandBindings.source(spec("run")).use(s => IO.pure(s.authority)))
+    private val checkScratch: Path => Path = {
+      val production = try { TransferCommandBindings.checkedScratch(scratch); true } catch { case TransferCommandConfig.Invalid(_) => false }
+      if (production) TransferCommandBindings.checkedScratch else (p: Path) => TransferCommandBindings.checkedScratchWithin(dir, p)
+    }
+    /** The real command with only MongoDB's opener registered, as the shipped entrance stays closed. */
+    private val release: Release = Release(Some(new Opener {
+      def open(target: TransferCommandConfig.Target, request: NativeRequest): Resource[IO, Native] =
+        MongoCommandEndpoint.opener.open(target, request).map(native => new Native(native.observed, new Tap(native.importer, sealedManifest, entry => afterCommit(entry))))
+    }), None)
+
+    def invoke(mode: String): Ran = {
+      val path = dir.resolve("config.json")
+      Files.writeString(path, json.noSpaces)
+      val err = ListBuffer.empty[String]
+      val started = System.nanoTime()
+      val code = run(TransferCommand.execute(TransferCommandTestInputs.invocation(path.toString, mode, id), release, IO(stop.get()),
+        _ => IO.unit, line => IO { err.synchronized { err += line }; () }, checkScratch)).code
+      println(f"  command '$mode' exit $code in ${(System.nanoTime() - started) / 1e9}%.1f s (load $loadavg)")
+      Ran(code, err.toList)
+    }
+    def sourceNow(): SourceStanding =
+      Using.resource(new Database(config, IndexProfileCatalog.current(config)))(d => run(new PostgresTransferFence(d, authority.bindings).standing))
+    def request(frozen: Option[Frozen]): NativeRequest = new NativeRequest(authority, archive, id, frozen, Bounds.Production)
+    def targetNow(frozen: Option[Frozen]): TransferCommandBindings.ObservedTarget =
+      run(MongoCommandEndpoint.inspect(mongo.endpoint, DatabaseWait.defaultBound, request(frozen)).use(IO.pure))
+    def head: Long = mongo.store(ServerSuite.Limits).read(_.head)
+    def inventory: MongoInventory.Database = MongoInventory.read(mongo.endpoint, MongoLimits.production)
+
+    /** The decision as both databases hold it now, each read through a fresh handle: the source Retired and the target
+      * Complete, naming one reservation, root and verification, with the heads in the order they were made. */
+    def decision(): (Retirement, Complete) = {
+      val SourceStanding.Retired(r) = sourceNow(): @unchecked
+      val TargetStanding.Complete(c) = targetNow(Some(r.reservation.frozen)).standing: @unchecked
+      assertEquals(c.retirement, r)
+      assertEquals(c.verified, r.verified)
+      assertEquals(c.handoff, None)
+      assert(r.verified.readHead.generation < r.verified.verifiedHead.generation && r.verified.verifiedHead.generation < c.head.generation,
+        "the read, verified and completion heads are not in the order they were made")
+      (r, c)
+    }
+    /** The command to Complete: exit 0, the phases ran, the source Retired and the target Complete. */
+    def migrate(): (Retirement, Complete) = {
+      val done = invoke("run")
+      assertEquals(done.code, 0, done.err.mkString("\n"))
+      val result = decision()
+      println(s"  sealed kinds: ${sealedManifest.get.map(m => m.kinds.filter(_.count > 0).map(k => s"${k.kind}=${k.count}").mkString(" ")).getOrElse("none")}")
+      result
+    }
+    def sealedCount(kind: Kind): Long = sealedManifest.get.getOrElse(throw new AssertionError("no manifest was observed")).kinds.find(_.kind == kind).fold(0L)(_.count)
+    def requireSealed(kinds: Kind*): Unit = kinds.foreach(k => assert(sealedCount(k) > 0, s"the sealed manifest holds no $k"))
+    def sanitized(ran: Ran): Unit = assert(!ran.err.mkString.contains(Product.databasePassword) && !ran.err.mkString.contains(mongo.endpoint.uri), "the lines name a secret")
+  }
+
+  /** `earlier`, when given, is a start of the same archive under another configuration, with the work it does, before the
+    * start under `tweak`'s. */
+  def inWorld[A](mongo: TestDatabase, tweak: Config => Config = identity, earlier: Option[(Config => Config, (Config, Database) => Unit)] = None)(use: World => A): A =
+    TransferPairSupport.postgres { base =>
+      val port = ModelsMountCases.freePort()
+      earlier.foreach((change, work) => { val c = change(base).copy(listenPort = port, allowedOrigin = s"http://127.0.0.1:$port"); TransferPairSupport.started(c)(db => work(c, db)) })
+      val config = tweak(base).copy(listenPort = port, allowedOrigin = s"http://127.0.0.1:$port")
+      TransferPairSupport.started(config) { db =>
+        val parent = Files.createDirectories(TransferCommandTestInputs.path.resolve("rm1").resolve("scratch"))
+        val dir = Files.createTempDirectory(parent, "rehearsal-", private0700)
+        try use(new World(mongo, config, db, dir))
+        finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.toVector).foreach(Files.delete)
+      }
+    }
+
+  // ---- the dark selected process ---------------------------------------------------------------------------------------
+
+  private val jdbc = List("jdbcUrl", "databaseUser", "databasePasswordFile", "databaseLimits")
+  /** The file of the dark process: the configuration of the transfer, the store MongoDB's, a shared search door. */
+  def file(dir: Path, mongo: TestDatabase, config: Config): Path = {
+    val port = ModelsMountCases.freePort()
+    val c = config.copy(listenPort = port, allowedOrigin = s"http://127.0.0.1:$port")
+    val base = IdentityCases.json(c.copy(accounts = None, staticTokens = Nil), IdentityCases.declared(c))
+    val content = base.mapObject { fields =>
+      val selected = jdbc.foldLeft(fields)((obj, name) => obj.remove(name))
+        .add("storage", Json.fromString("mongodb"))
+        .add("mongodb", Json.obj("url" -> Json.fromString(mongo.endpoint.uri), "database" -> Json.fromString(mongo.endpoint.database)))
+        .add("search", Json.obj("index" -> Json.fromString("shared"), "indexDeadlineMs" -> Json.fromInt(5000)))
+        .add("indexing", fields("indexing").getOrElse(Json.obj()).deepMerge(policyJson(c)))
+      extras(c).foldLeft(selected)((obj, member) => obj.add(member._1, member._2))
+    }
+    val path = dir.resolve(s"store-${UUID.randomUUID()}.json")
+    Files.writeString(path, content.noSpaces)
+  }
+  /** One serving of the completed import through the dark launcher, every port of `use` derived from that acquisition. */
+  def serve[A](w: World, config: Config)(use: MongoSelectedFixture.Ports => A): A = serveOn(w.dir, w.mongo, config)(use)
+  def serveOn[A](dir: Path, mongo: TestDatabase, config: Config)(use: MongoSelectedFixture.Ports => A): A =
+    run(MongoSelectedFixture.serve(file(dir, mongo, config).toString).use(process => IO.blocking(use(process.root))))
+  /** The same, on an ordinary native database of a fixture that no import ever touched, as its own launcher starts it. */
+  def serveNative[A](w: World, fixture: MongoFixture, config: Config)(use: Doors => A): A =
+    serveOn(w.dir, fixture.db, config)(p => use(mongoDoors(p, config)))
+
+  /** The doors of a store as a client sees them. */
+  final case class Doors(auth: Auth, archive: SessionArchive & SessionReads, epochs: AccessEpochs, raws: RawStore, uploads: UploadStore, config: Config,
+      producer: (String, String, ReadBudget) => List[ProducerSession], activity: ActivityIndex, collectors: CollectorProgressStore, reindex: OwnerReindex)
+  def pgDoors(db: Database, config: Config): Doors = {
+    val pg = new PostgresArchive(db, config)
+    val index = new PostgresArchiveIndex(db, pg, config)
+    Doors(new Auth(db, config), pg, new PostgresEpochs(db), pg, new PostgresUploads(db, config, UploadPolicy.production), config, (r, p, b) => index.producerSessions(r, p, b),
+      new PostgresActivity(db, java.time.Clock.systemUTC(), ActivityClaimOrderView.of(config)), new PostgresCollectorProgressStore(db), new PostgresOwnerReindex(db))
+  }
+  def mongoDoors(p: MongoSelectedFixture.Ports, config: Config): Doors = {
+    val s = p.selected.storage
+    val lookup = new ManifestArchiveMongoProducerLookup(s)
+    Doors(p.auth, s, s, s.raws(RawStream.Policy.production.epochWindowBytes), s.uploads(config, UploadPolicy.production), config, (r, q, b) => lookup.read(r, q, b),
+      s.activity(ActivityClaimOrderView.of(config), java.time.Clock.systemUTC()), p.collectors, s.reindex)
+  }
+  // ---- the stored rows, field by field ---------------------------------------------------------------------------------
+
+  private val uuidText = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+  private val idShape = s"$uuidText|[0-9a-f]{32,}"
+  private val instantText = "\\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z"
+  /** A field that holds a time as microseconds. */
+  private val timeish = ".*\\.(at|since|expires|until|received|created|totpLastStep|[a-z]+(At|Until|Since|Expires|Time))"
+  private val secretish = "(?i).*(hash|digest|secret|credential|token|salt|cookie|totp|password|key|code|nonce|fingerprint).*"
+  /** Every field path of a document with the types found there; the names of fields that are keys of a map (a UUID, a
+    * digest) are told by one name, `<id>`. Arrays count as `[]`; a document is itself a type at its path. */
+  private def shape(value: BsonValue, at: String, out: mutable.Map[String, mutable.Set[String]]): Unit = {
+    def mark(kind: String): Unit = { out.getOrElseUpdate(at, mutable.Set.empty) += kind; () }
+    value match {
+      case d: BsonDocument => mark("document"); d.entrySet.asScala.foreach(e => shape(e.getValue, s"$at.${e.getKey.replaceAll(idShape, "<id>")}", out))
+      case a: BsonArray => mark("array"); a.getValues.asScala.foreach(shape(_, s"$at[]", out))
+      case other => mark(other.getBsonType.toString)
+    }
+  }
+  /** One document as text with what differs between two writers of one history told by its role: generated identifiers and
+    * times by their kind, and a field that can carry a secret by its type and length alone (the two writers' secrets are
+    * their own: what the import keeps is the source's, and is read through the doors). */
+  private def normalized(value: BsonValue, at: String): String = value match {
+    case d: BsonDocument => d.entrySet.asScala.toVector.map(e => (e.getKey.replaceAll(idShape, "<id>"), e.getValue)).sortBy(_._1)
+      .map((k, v) => s"$k:${normalized(v, s"$at.$k")}").mkString("{", ",", "}")
+    case a: BsonArray => a.getValues.asScala.map(normalized(_, s"$at[]")).mkString("[", ",", "]")
+    case t: org.bson.BsonString =>
+      val text = t.getValue
+      if (at.matches(secretish) && text.length > 8) s"<secret:${text.length}>"
+      else "\"" + text.replaceAll(uuidText, "<uuid>").replaceAll(instantText, "<time>").replaceAll("change/[0-9]+", "change/<n>").replaceAll("[0-9a-f]{32,}", "<hex>") + "\""
+    case _: org.bson.BsonDateTime => "<time>"
+    case _: org.bson.BsonInt64 if at.matches(timeish) => "<time>"
+    case b: org.bson.BsonBinary => s"<binary:${b.getData.length}>"
+    case other => other.toString
+  }
+  final case class Shapes(documents: Int, fields: Map[String, Set[String]], values: Vector[String])
+  /** The collections of a database as `Shapes`, read by a client of the fixture's own: the product's collections that `kept` names. */
+  def shapes(db: TestDatabase, kept: String => Boolean): Map[String, Shapes] =
+    MongoInventory.read(db.endpoint, MongoLimits.production).objects.map(_.name).filter(kept).sorted.map { name =>
+      val rows = db.rows(name)
+      val out = mutable.Map.empty[String, mutable.Set[String]]
+      rows.foreach(shape(_, "", out))
+      name -> Shapes(rows.size, out.view.mapValues(_.toSet).toMap, rows.map(normalized(_, "")).sorted)
+    }.filter(_._2.documents > 0).toMap
+  /** The product's collections that a comparison with a native writer concerns: the shared search library's namespace belongs to
+    * the publication unit, and the transfer's own rows are the transfer's. */
+  def product(name: String): Boolean = !name.startsWith("retrieval_") && !name.contains("transfer")
+  /** The differences of two images, collection by collection, printed as a table: import-only fields, native-only fields,
+    * fields whose types differ, and the documents that differ once identifiers, times and secrets are told by their role. A
+    * collection only one holds is told by its document count. What a collection differs by is its entry of the result. */
+  def differences(imported: Map[String, Shapes], native: Map[String, Shapes]): Map[String, String] = {
+    val rows = (imported.keySet ++ native.keySet).toVector.sorted.map { name =>
+      (imported.get(name), native.get(name)) match {
+        case (Some(i), Some(n)) =>
+          val both = i.fields.keySet.intersect(n.fields.keySet)
+          val onlyImport = (i.fields.keySet -- n.fields.keySet).toVector.sorted
+          val onlyNative = (n.fields.keySet -- i.fields.keySet).toVector.sorted
+          val types = both.toVector.sorted.filter(f => i.fields(f) != n.fields(f)).map(f => s"$f ${i.fields(f).toVector.sorted.mkString("/")} vs ${n.fields(f).toVector.sorted.mkString("/")}")
+          val shape = if (onlyImport.isEmpty && onlyNative.isEmpty && types.isEmpty) "" else s"import-only [${onlyImport.mkString(",")}] native-only [${onlyNative.mkString(",")}] types [${types.mkString(",")}]"
+          val onlyIn = i.values.diff(n.values); val onlyNat = n.values.diff(i.values)
+          val values = if (onlyIn.isEmpty && onlyNat.isEmpty) "" else "documents differ"
+          println(f"    $name%-36s documents ${i.documents}%4d / ${n.documents}%4d, fields ${i.fields.size}%3d / ${n.fields.size}%3d: ${if (shape.isEmpty && values.isEmpty) "same fields, same documents by role" else shape + " " + values}")
+          onlyIn.zip(onlyNat).take(3).foreach { (d, e) =>
+            val ti = d.split(",(?=[A-Za-z_.<>]+:)").toSet; val tn = e.split(",(?=[A-Za-z_.<>]+:)").toSet
+            println(s"      differing fields: import ${(ti -- tn).mkString(" ").take(400)} | native ${(tn -- ti).mkString(" ").take(400)}")
+          }
+          name -> (shape + " " + values).trim
+        case (Some(i), None) => println(f"    $name%-36s documents ${i.documents}%4d / none: import only"); name -> "import only"
+        case (None, Some(n)) => println(f"    $name%-36s documents none / ${n.documents}%4d: native only"); name -> "native only"
+        case _ => name -> ""
+      }
+    }
+    rows.filter(_._2.nonEmpty).toMap
+  }
+
+  /** What every comparison with a native writer finds, with the consumer that explains it. */
+  val revisionIdentity: (String, (String, String)) = "ch_revisions" -> (("import-only [.epochIdentity] native-only [] types [] documents differ",
+    "epochIdentity is the portable identity of an origin from another store, on its base revision only (MongoContentRows.scala:219-237), read by the census and the import (MongoTransferArchiveCensus.scala:151-155)"))
+  val headCounter: (String, (String, String)) = "ponygirls_store" -> (("documents differ",
+    "the head's counter n counts committed units of work: the import commits hundreds, a native history a few dozen; the doors read its order, never its value"))
+  val accountExclusion: (String, (String, String)) = "ch_account_exclusion" -> (("native only",
+    "the exclusion document is made by the first account unit that takes it (MongoAccountUnits.scala:143-156); the imported rows were read before the served process ran one"))
+  /** What a comparison finds is exactly what the case explains: a difference not explained fails it, and so does an explanation
+    * whose difference is gone. */
+  def explained(found: Map[String, String], reasons: Map[String, (String, String)]): Unit = {
+    reasons.foreach((name, r) => println(s"    explained $name: ${r._1} -- ${r._2}"))
+    assertEquals(found, reasons.view.mapValues(_._1).toMap)
+  }
+}
+
+/** The accounts, tokens and authorization of a real PostgreSQL archive, read from the served MongoDB. */
+final class PostgresToMongoRehearsedAuthorityTest extends ServerSuite {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 10.minutes
+  import Rehearsed.*
+
+  private val password = AccountFixtures.imperativePassword
+  private val totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+  /** What the history leaves in hand: cookies, bearers and the request ids. Printed, it names nothing. */
+  private final case class Keys(ca: String, cb: String, cc: String, cp: String, ce: String, cg: String, kept: String, revoked: String,
+      configured: String, session: UUID, group: UUID, create: ClientEnvelope, mint: ClientEnvelope) {
+    override def toString: String = "Keys(<redacted>)"
+  }
+
+  private def configured(token: StaticTokenConfig)(base: Config): Config = {
+    val on = AccountFixtures.switchedOn(base)
+    on.copy(users = on.users :+ UserConfig("d", "d", on.users.head.passwordHashFile, false, false), staticTokens = List(token),
+      accounts = on.accounts.map(a => a.copy(signup = a.signup.copy(requireApproval = true), enrollment = EnrollmentConfig(true, AccountsConfig.defaultEnrollmentTtlSeconds))),
+      indexingPolicy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true))
+  }
+
+  private def indexing(x: Doors, method: String, path: String, session: String, actor: String, body: Option[Json]): (Int, String) = {
+    val reply = run(AccountPlane.resource(x.auth.accounts, x.auth.declared, x.auth.clock).use { plane =>
+      plane.api.handleIndexing(x.config.indexingPolicy, plane.declared, x.auth.indexing(plane),
+        AccountRequest(method, path, body, Vector(AccountJson.actor(actor)), x.auth.accountSession(session), Some(session), "192.0.2.251"))
+    })
+    (reply.status, digest(reply.body.noSpaces))
+  }
+
+  /** The history, made through the doors of `x` alone (PostgreSQL's before the freeze; the same function makes the native
+    * control's): two declared sessions and an outsider, a kept, a revoked and a configured bearer, a group with a member and
+    * a pending invitation, a session of the owner, an administrator's approval, rejection and enrollment of imperative
+    * accounts, one of them disabled, and the choices of two users about indexing. */
+  private def history(x: Doors, staticSecret: String): Keys = {
+    val auth = x.auth
+    val d = new AccountFixtures.Dispatcher(auth)
+    val (ca, ia) = AccountFixtures.session(auth, "a")
+    val (cb, ib) = AccountFixtures.session(auth, "b")
+    val (cc, _) = AccountFixtures.session(auth, "c")
+    def envelope(o: Operation): ClientEnvelope = ClientEnvelope(UUID.randomUUID(), o)
+    def entity(i: Identity, o: Operation): UUID = auth.mutate(i, envelope(o)).asInstanceOf[Result.Mutation].receipt.entityId.get
+    val mint = envelope(Operation.MintToken("kept", List(Scope.Read, Scope.Raw)))
+    val kept = auth.mutate(ia, mint).asInstanceOf[Result.Token].result
+    val spent = auth.mutate(ia, envelope(Operation.MintToken("revoked", List(Scope.Read)))).asInstanceOf[Result.Token].result
+    auth.mutate(ia, envelope(Operation.RevokeToken(spent.token.id)))
+    val session = x.archive.ingest("a", Product.snapshot()).sessionId
+    val group = entity(ia, Operation.CreateGroup("rehearsed readers"))
+    auth.mutate(ib, envelope(Operation.AcceptInvite(entity(ia, Operation.Invite(group, "b")), true)))
+    entity(ia, Operation.Invite(group, "c"))
+    val create = envelope(Operation.CreateGroup("replayed group"))
+    auth.mutate(ia, create)
+
+    def admin(path: String, body: Json) = d.request("POST", path, Some(body), Some(ca), Some("a"))
+    Vector("pending1", "rejected1", "gone1").foreach(n => assertEquals(d.signUpReply(n).status, 202))
+    Vector("pending1", "gone1").foreach(n => assertEquals(admin(s"/admin/users/$n/approve", Json.obj()).status, 200))
+    assertEquals(admin("/admin/users/rejected1/reject", Json.obj()).status, 200)
+    val cp = d.signIn("pending1", password)
+    val cg = d.signIn("gone1", password)
+    def enrollment(name: String): String = admin("/admin/enrollments", Json.obj("username" -> Json.fromString(name))).body.hcursor.get[String]("code").toOption.get
+    val code = enrollment("enrolled1")
+    enrollment("open1")
+    val totp = Totp.code(Totp.decodeSecret(totpSecret).get, Totp.stepAt(auth.clock.instant()))
+    assertEquals(d.request("POST", "/enrollments/redeem", Some(Json.obj("code" -> Json.fromString(code), "email" -> Json.fromString("enrolled1@example.test"),
+      "password" -> Json.fromString(password), "totpSecret" -> Json.fromString(totpSecret), "totpCode" -> Json.fromString(totp), "requireTotp" -> Json.False)), None, None).status, 200)
+    val ce = d.signIn("enrolled1", password)
+    d.setEnabled("a", ca, "gone1", false)
+    assertEquals(indexing(x, "POST", "/indexing", cb, "b", Some(Json.obj("choice" -> Json.fromString("disabled"))))._1, 200)
+    assertEquals(indexing(x, "POST", "/admin/indexing", ca, "a", Some(Json.obj("userId" -> Json.fromString("c"), "override" -> Json.fromString("disabled"),
+      "currentPassword" -> Json.fromString(AccountFixtures.password))))._1, 200)
+    Keys(ca, cb, cc, cp, ce, cg, kept.secret.get, spent.secret.get, staticSecret, session, group, create, mint)
+  }
+
+  private val authorityReasons = Map(revisionIdentity, headCounter, accountExclusion)
+
+  private def secretLabel(label: String): Boolean = label.startsWith("secret")
+
+  /** Every observation of the authority doors, each told by its value or its refusal code. */
+  private def observe(x: Doors, k: Keys): Obs = {
+    val d = new AccountFixtures.Dispatcher(x.auth)
+    val out = Vector.newBuilder[(String, Answer)]
+    def put(label: String)(work: => Any): Unit = out += label -> ans(work)
+    def who(i: Identity): Any = (i.user, i.browser, i.token)
+    Vector("a" -> k.ca, "b" -> k.cb, "c" -> k.cc, "pending1" -> k.cp, "enrolled1" -> k.ce, "gone1" -> k.cg, "forged" -> Wire.secret())
+      .foreach((n, c) => put(s"cookie $n")(who(x.auth.browser(c))))
+    Vector("kept" -> k.kept, "revoked" -> k.revoked, "configured" -> k.configured, "forged" -> Wire.secret())
+      .foreach((n, s) => put(s"bearer $n")(who(x.auth.bearer(s))))
+    Vector("kept" -> k.kept, "revoked" -> k.revoked).foreach((n, secret) =>
+      put(s"the owner's session read through the $n bearer")(x.archive.session(x.auth.bearer(secret).user.id, k.session)))
+    put("sign-in d, declared disabled")({ AccountFixtures.signIn(x.auth, "d"); "in" })
+    put("sign-in b, wrong password")({ AccountFixtures.signIn(x.auth, "b", "not the password"); "in" })
+    Vector("pending1", "rejected1", "gone1").foreach(n => put(s"sign-in $n")(d.signInReply(n, password).status))
+    put("tokens a")(x.auth.tokens(x.auth.browser(k.ca)))
+    Vector("a" -> k.ca, "b" -> k.cb, "c" -> k.cc).foreach((n, c) => put(s"groups $n")(x.auth.groups(x.auth.browser(c))))
+    put("secret mint replay")(x.auth.mutate(x.auth.browser(k.ca), k.mint))
+    put("receipt of the mint")(x.auth.receipt(x.auth.browser(k.ca), k.mint.requestId))
+    put("replay of the group")(x.auth.mutate(x.auth.browser(k.ca), k.create))
+    put("conflicting reuse of the group's request id")(x.auth.mutate(x.auth.browser(k.ca), k.create.copy(operation = Operation.CreateGroup("another name"))))
+    Vector("a", "b", "c").foreach { r =>
+      put(s"session read by $r")(x.archive.session(r, k.session))
+      put(s"messages read by $r")(x.archive.messages(r, k.session, 0, 100, None))
+      put(s"job statuses of $r")(x.archive.statuses(r, 0, 100))
+    }
+    Vector("pending1" -> k.cp, "enrolled1" -> k.ce, "gone1" -> k.cg).foreach { (n, c) =>
+      put(s"profile $n")(d.request("GET", "/profile", None, Some(c), Some(n)).pipe(r => (r.status, digest(r.body.noSpaces))))
+    }
+    put("profile a")(d.request("GET", "/profile", None, Some(k.ca), Some("a")).pipe(r => (r.status, digest(r.body.noSpaces))))
+    put("administrator's users")(d.request("GET", "/admin/users", None, Some(k.ca), Some("a")).pipe(r => (r.status, digest(r.body.noSpaces))))
+    Vector("a" -> k.ca, "b" -> k.cb, "c" -> k.cc).foreach((n, c) => put(s"indexing profile $n")(indexing(x, "GET", "/indexing", c, n, None)))
+    put("administrator's indexing users")(indexing(x, "GET", "/admin/indexing", k.ca, "a", None))
+    put("epochs")((x.epochs.security(), x.epochs.indexing()))
+    out.result()
+  }
+
+  database.test("a real PostgreSQL archive's accounts, tokens and authorization are answered by the served MongoDB as PostgreSQL answered them") { mongo =>
+    val (token, staticSecret) = AccountFixtures.configured("b", List(Scope.Read))
+    inWorld(mongo, configured(token)) { w =>
+      val pg = pgDoors(w.db, w.config)
+      val keys = history(pg, staticSecret)
+      val expected = observe(pg, keys)
+      // The observations distinguish: the valid credentials answer, the revoked, forged and disabled ones are refused.
+      Vector("cookie a", "cookie b", "cookie pending1", "cookie enrolled1", "bearer kept", "bearer configured", "session read by b", "groups c").foreach(l => assert(get(expected, l).isRight, s"PostgreSQL refused $l"))
+      Vector("cookie gone1", "cookie forged", "bearer revoked", "bearer forged", "session read by c", "sign-in d, declared disabled").foreach(l => assert(get(expected, l).isLeft, s"PostgreSQL answered $l"))
+      w.migrate()
+      w.requireSealed(Kind.User, Kind.Group, Kind.Member, Kind.Invite, Kind.Mutation, Kind.Epochs, Kind.Fingerprint, Kind.BrowserSession,
+        Kind.Token, Kind.ImperativeUser, Kind.Enrollment, Kind.Preference)
+
+      var imported = Map.empty[String, Shapes]
+      var written = Vector.empty[(String, Answer)]
+      serve(w, w.config) { p =>
+        val x = mongoDoors(p, w.config)
+        imported = shapes(w.mongo, product)
+        w.sections("the old cookies, bearers, groups, receipts and replays answer as PostgreSQL's did") {
+          sameObs("first serving", expected, observe(x, keys), secretLabel)
+        }
+        w.sections("a business write through the served door: a mint, a removed member, a disabled account") {
+          val ib = x.auth.browser(keys.cb)
+          val minted = x.auth.mutate(ib, ClientEnvelope(UUID.randomUUID(), Operation.MintToken("later", List(Scope.Read)))).asInstanceOf[Result.Token].result
+          assert(ans(x.auth.bearer(minted.secret.get)).isRight, "the new token is refused")
+          x.auth.mutate(x.auth.browser(keys.ca), ClientEnvelope(UUID.randomUUID(), Operation.RemoveMember(keys.group, "b")))
+          assertEquals(ans(x.archive.session("b", keys.session)).left.toOption, Some("not-found"))
+          new AccountFixtures.Dispatcher(x.auth).setEnabled("a", keys.ca, "enrolled1", false)
+          assertEquals(ans(x.auth.browser(keys.ce)).left.toOption, Some("unauthorized"))
+        }
+        written = observe(x, keys)
+      }
+      serve(w, w.config) { p =>
+        w.sections("after a restart the old cookies and bearers, and what the first serving wrote, answer as they did") {
+          sameObs("second serving", written, observe(mongoDoors(p, w.config), keys), secretLabel)
+        }
+      }
+      MongoFixture { f =>
+        var native = Map.empty[String, Shapes]
+        serveNative(w, f, w.config) { control =>
+          w.sections("a native ordinary start of the same declaration answers none of the imported credentials") {
+            val seen = observe(control, keys)
+            Vector("cookie a", "cookie b", "cookie pending1").foreach(l => assertEquals(get(seen, l).left.toOption, Some("unauthorized")))
+            assertEquals(get(seen, "bearer kept").left.toOption, Some("unauthorized"))
+          }
+          w.sections("the same history through the native doors") { observe(control, history(control, staticSecret)) }
+          native = shapes(f.db, product)
+        }
+        w.sections("the stored rows of the import are those the native writers store, field by field") {
+          println("  stored rows of the authority kinds, imported / native:")
+          explained(differences(imported, native), authorityReasons)
+        }
+      }
+      w.sections.done()
+    }
+  }
+}
