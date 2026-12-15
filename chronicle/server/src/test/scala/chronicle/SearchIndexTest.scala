@@ -1351,6 +1351,63 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }}
   }
 
+  /** A window holds 64 messages of one fragment each (ProblemPassages.maximumWindowFragments) and a publication carries the windows that
+    * precede its parent's last. Each passage here is one message and closes the one before it, so a carried window's pieces keep their
+    * metadata and are the parent's. Revision 1 has two windows, revision 2 appends two passages and its child carries the first window;
+    * revision 3 appends one and its child carries the first two. A word of each window and of each appended passage is found by the
+    * shared search after each carry; a replacement then leaves none of the carried windows' words. */
+  on(searched*)("after a carried first window the shared search finds the session by a word of the carried window and by a word of the appended passage") { withStore { s =>
+    final class Notes extends ScriptedAnnotator {
+      def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): cats.effect.IO[ProblemPassages.Decision] = cats.effect.IO {
+        var open=previous.nonEmpty
+        val decision=ProblemPassages.Decision(window.fragments.zipWithIndex.map { (fragment,i) =>
+          val (start,end)=(ProblemPassages.Point(i,0),ProblemPassages.Point(i+1,0))
+          val label=fragment.messageId.dropWhile(_!='-').drop(1)
+          if(fragment.messageId.head=='c') ProblemPassages.Part.context(start,end) else {
+            val continued=open && (fragment.messageId.head!='n' || fragment.byteStart>0)
+            open=true
+            ProblemPassages.Part(start,end,continued,label,List(label))
+          }
+        })
+        ProblemPassages.validate(window,previous.nonEmpty,decision)
+        decision
+      }
+    }
+    object Model extends Embedder {
+      def documents(owner: String,text: List[String]): cats.effect.IO[List[List[Double]]] = cats.effect.IO.pure(text.map(_ => east))
+      def query(owner: String,text: String): cats.effect.IO[List[Double]] = cats.effect.IO.pure(east)
+    }
+    val cuts=ListBuffer.empty[Option[Int]]
+    val archive=new ForwardingArchive(s.archive) {
+      override def publishProblems(claim: Claim,rows: ProblemRows): Boolean = { cuts+=rows.parent.map(_.cut.window); super.publishProblems(claim,rows) }
+    }
+    def publish(): Unit = { val worker=ModelFixtures.worker(archive,new Notes,Model,s.config,logstage.IzLogger()); while(worker.once.unsafeRunSync()) () }
+    val window=ProblemPassages.maximumWindowFragments
+    def filler(from: Int,until: Int): List[Message] = (from until until).map(i => PublicationFixtures.message(s"c$i",i,s"context $i")).toList
+    def passage(position: Int,word: String): Message = PublicationFixtures.message(s"n$position-$word",position,s"$word passage")
+    val firstWindow=PublicationFixtures.message("n0-quokka",0,"quokka passage")::filler(1,window)
+    val revision1=firstWindow:+passage(window,"narwhal")
+    val revision2=revision1++filler(window+1,2*window+1)++List(passage(2*window+1,"ibis"))
+    val revision3=revision2:+passage(2*window+2,"zebra")
+    val first=PublicationFixtures.request(revision1)
+    val session=s.archive.ingest("a",first).sessionId
+    def found(word: String): List[SearchHit] = s.search.search("a",lexical(word),None).hits
+    def grow(values: List[Message],previous: Int): Unit = { s.archive.ingest("a",PublicationFixtures.request(values,Some(first.source),previous)); publish() }
+    publish()
+    assertEquals(List("quokka","narwhal").map(word => found(word).map(_.session.id)),List(List(session),List(session)))
+    grow(revision2,1)
+    assertEquals(s.archive.session("a",session).view.revision,2)
+    assertEquals(List("quokka","narwhal","ibis").map(word => found(word).map(_.session.id)),List.fill(3)(List(session)))
+    assertEquals(cuts.toList,List(None,Some(1)),"the second revision continues the first and carries its first window")
+    grow(revision3,2)
+    assertEquals(s.archive.session("a",session).view.revision,3)
+    assertEquals(List("quokka","narwhal","ibis","zebra").map(word => found(word).map(_.session.id)),List.fill(4)(List(session)))
+    assertEquals(cuts.toList,List(None,Some(1),Some(2)),"the third revision carries the first two windows")
+    grow(List(PublicationFixtures.message("n0-ibex",0,"ibex passage")),3)
+    assertEquals(s.archive.session("a",session).view.revision,4)
+    assertEquals(List("quokka","narwhal","ibis","zebra","ibex").map(word => found(word).map(_.session.id)),List(Nil,Nil,Nil,Nil,List(session)))
+  }}
+
 }
 final class SearchIndexDummyTest extends SearchIndexContract(MemoryAdapter)
 final class SearchIndexPostgresTest extends SearchIndexContract(PostgresAdapter)
