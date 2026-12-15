@@ -288,6 +288,19 @@ private[clickhouse] object HeldReading {
       f.expected.map(e => s"expected slot=${e.slot} ranking=${e.ranking} cost=${e.cost}")
   }
 
+  /** What the importer and a native writer store alike, by value: the generation's count and pointer, the scope row's flags, the slots its runs
+    * cover, each slot's two postings (the held inventory's own comparison with the piece: digest, words, cost) and the piece's stored text.
+    * The partition of the slots into runs, the parts' numbers and steps and the generation's vector form are the import's own and are only reported. */
+  def common(f: Facts): Vector[String] = {
+    val g = f.generation
+    Vector(s"generation count=${g.pieces} version=${g.version} revision=${g.revision} published=${g.published}",
+      s"publication current=${f.pub.current} retired=${f.pub.retired} version=${f.pub.version} slots=${f.pub.runs.flatMap(r => r.lo until r.hi)}",
+      s"lexical=${f.lexical.map(p => (p.slot, p.cost))}", s"vectors=${f.vectors.map(p => (p.slot, p.cost))}",
+      s"postings agree with their pieces: ${f.lexical.zip(f.expected).map((l, e) => l.digest == e.chunk && l.words == e.words && l.cost == e.cost)} ${f.vectors.zip(f.expected).map((v, e) => v.digest == e.vector)}",
+      s"stored values are the codec's encoding: ${f.stored.map((o, t) => o -> (t == codecForm(t)))}") ++
+      f.expected.map(e => s"expected slot=${e.slot} ranking=${e.ranking} cost=${e.cost}")
+  }
+
   /** The values the inventory compares, both sides, for the deciding report. */
   def report(label: String, f: Facts): Unit = {
     println(s"  $label")
@@ -384,7 +397,7 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
       native.toVector.sortBy(_._1).foreach((role, f) => report(s"the native store, $role", f))
       val differing = native.keySet.toVector.sorted.flatMap { role =>
         imported(role).toOption.flatMap { i =>
-          val (n, m) = (shape(native(role)), shape(i))
+          val (n, m) = (common(native(role)), common(i))
           Option.when(n != m)(s"$role\n      native: ${n.diff(m).mkString("\n              ")}\n      import: ${m.diff(n).mkString("\n              ")}")
         }
       }
@@ -436,7 +449,7 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
       control.carriedFacts.foreach((role, f) => report(s"the native store, $role, carried", f))
       val disagreements = Vector(
         scala.util.Try(assertEquals(searches, control.searches, "the searches")),
-        scala.util.Try(assertEquals(imported.map(shape).toOption, control.carriedFacts.get("f1").map(shape), "the rows of the carried generation")),
+        scala.util.Try(assertEquals(imported.map(common).toOption, control.carriedFacts.get("f1").map(common), "the rows of the carried generation")),
         scala.util.Try {
           val (verdict, lines) = answers("search-verify-held")
           val (nativeVerdict, nativeLines) = control.carried("search-verify-held")
