@@ -7,6 +7,11 @@ import ponygirls.mongodb.{Doc, Stored}
 import scala.concurrent.duration.FiniteDuration
 
 final class MongoManifestSearchTest extends SearchIndexContract(MongoJoinedCapabilityAdapter.ManifestReader) {
+  // The contract's case "a scope names at most 1,000 sessions the reader may read" ingests 1,000 sessions on eight
+  // threads. On this store it completed in 27.0 s (the lane of 14 Dec 2026) and in 22.8 s, 26.6 s and 23.2 s (15 Dec,
+  // host load 30 to 45), and the default 30 s cut it off twice at a host load of 50 to 57. The other 54 cases
+  // complete within 9 s. The bound is three times the largest completed time, rounded up to 15 s.
+  override val munitTimeout = FiniteDuration(90, java.util.concurrent.TimeUnit.SECONDS)
   test("a substituted chunk at the right slot and pin refuses before payload fetch") { MongoFixture { fixture =>
     import PiecesPreparationContract.{Owner, claim, request, rows}
     val config = Fixtures.config()
