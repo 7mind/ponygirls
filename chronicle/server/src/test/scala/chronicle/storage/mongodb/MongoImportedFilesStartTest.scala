@@ -293,10 +293,11 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     println(s"  collections whose documents the first serving rewrote: ${rewrittenIn(before.db, after).toVector.sorted}")
     assertEquals(installationOf(before.db, after, owned, released, gained, Some(installationRewrites)), Vector.empty[String])
   }
-  /** The collections in which the installation of search rewrites a document that existed: the declared users and the counter of the
-    * security epoch it moves with them, and the accounts' own collections that its declared directory installs. The registry, the
-    * ledger, the transfer's control and the retrieval's rows are never rewritten by it. */
-  private val installationRewrites: Set[String] = Set(Users.collection.name, Epochs.collection.name) ++ ponygirls.auth.mongodb.MongoAccountTransferData.catalogue.keySet
+  /** The collections in which the first serving rewrites a document that existed, as the printed observation of its run shows them: the
+    * counters of the epochs (the security counter moves with the account installation), the accounts' fingerprint rows that the
+    * installation of the declared directory writes, and the store's own head document, which every committed unit moves. The users, the
+    * registry, the ledger, the transfer's control and journal and the retrieval's rows are not rewritten. */
+  private val installationRewrites: Set[String] = Set(Epochs.collection.name, "ponygirls_account_fingerprints", "ponygirls_store")
   private def settingsOf(w: World, limits: Limits, runtime: MongoLimits = MongoLimits.production): MongoSearchReady.Settings =
     MongoSearchReady.Settings(w.db.endpoint, w.config, runtime, limits, MongoSearchReady.Placement.Disk(w.dir.path))
   /** The checked acquisition alone (the start's proof, before any activation): the directory, the image and the write counters are the
@@ -745,11 +746,12 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       /** The damage is made and read back by `plant`, the serving is refused by `reason`, and nothing but the damage differs: `restore` undoes it. */
       def refusedAs(reason: MongoImportedStoreStart.Reason, plant: => Unit, restore: => Unit): Unit = {
         var planted = Option.empty[Mark]
-        seam.plant = () => { plant; planted = Some(mark(w)) }
+        var atPlant = Option.empty[BsonDocument]
+        seam.plant = () => { plant; planted = Some(mark(w)); atPlant = receipt(db) }
         assertEquals(intercept[MongoImportedStoreStart.Refused](serving(_ => fail("a handle was delivered"))).reason, reason)
         assert(planted.nonEmpty, "the unit was not reached")
         unchanged(w, planted.get)
-        assertEquals(receipt(db), None)
+        assertEquals(receipt(db), atPlant)
         assertEquals(ruled(db).size, 1)
         probe.assertAvailable(shared = false, available = true)
         restore
@@ -843,6 +845,50 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       val installed = receipt(db).getOrElse(fail("the first serving wrote no receipt"))
       cost("restart (the second serving)")(serveUnder(w, reader, MongoLimits.production)(_ => ()))
       assertEquals(receipt(db), Some(installed))
+    } }
+  }
+
+  database.test("the acquisition of an import holding the bare retrieval_sources is measured against one holding none; a unit too small for the installation leaves the finished shell, which the next serving continues") { db =>
+    timed("shell cost, tight unit") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      def inspected(label: String): Vector[String] = {
+        val was = serverCost(db); val started = System.nanoTime(); val untouched = (image(db), written(db))
+        val absent = acquired(w, reader)((_, ready) => ready.absent)
+        // The checked acquisition writes nothing: no collection, no index, no document, and no write command of the server.
+        assertEquals((image(db), written(db)), untouched)
+        println(f"  acquisition $label: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined; one serverStatus call included): ${serverCost(db).zip(was).map(_ - _).mkString(", ")}")
+        absent
+      }
+      assert(inspected("without a candidate").contains(sources))
+      val planted = bare(db, sources)
+      assert(inspected("with the shell").contains(sources))
+      // The collections are made before the installation's unit, which then needs more than a unit of one document: refused by its class,
+      // no handle, receipt or rule. The shell was finished by the statements that came before the unit, on its own identity.
+      val tight = MongoLimits.production.copy(unitDocuments = 1)
+      val narrow = Limits.production.copy(unit = UnitBounds(1, tight.unitIndexEntries))
+      val refused = intercept[Throwable](serveUnder(w, reader, tight, narrow)(_ => fail("a handle was delivered")))
+      assertEquals(StorageFailure.classOf(refused), Some(StorageFailureClass.UnitTooLarge), s"refused: $refused")
+      assertEquals(receipt(db), None)
+      assertEquals(ruled(db).size, 1)
+      assertEquals(held(db, sources).map(found => (found.uuid, found.indexes.map(_._1).toSet)), Some((planted, Set("_id_") ++ sourceIndexes.map(_.name))))
+      // The next serving continues, with the statements of the installation alone profiled by the server.
+      driver(db) { named =>
+        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(2)).append("slowms", new org.bson.BsonInt32(0)))
+        val started = System.nanoTime()
+        serveUnder(w, reader, MongoLimits.production)(_ => ())
+        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(0)))
+        val longest = Vector.newBuilder[(Int, String)]
+        named.getCollection("system.profile", classOf[BsonDocument]).find().forEach { entry =>
+          longest += entry.getNumber("millis", new org.bson.BsonInt32(0)).intValue -> s"${entry.getString("op", new org.bson.BsonString("?")).getValue} ${entry.getString("ns", new org.bson.BsonString("?")).getValue}"
+          ()
+        }
+        println(f"  the serving that continues the refused one: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; statements ${longest.result().size}; longest (ms, op, namespace): ${longest.result().sortBy(-_._1).take(3).mkString("; ")}")
+      }
+      assert(receipt(db).nonEmpty)
+      assertEquals(ruled(db).size, 2)
+      assertEquals(held(db, sources).map(_.uuid), Some(planted))
+      assertEquals(absentNames(db), Vector.empty[String])
     } }
   }
 
