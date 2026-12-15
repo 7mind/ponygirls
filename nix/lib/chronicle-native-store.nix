@@ -130,7 +130,7 @@ rec {
   } (map (leaf: leaf.options) (lib.attrValues leaves));
 
   # The one assertion per unreleased native store. Not an option: flipping `release` is the release unit's change.
-  vetoMessage = context: store: "${context}: storage = \"${store}\" is not released: the server this module ships refuses it at its start (its configuration reader names the store as not built for serving), so no host may select it yet. The release of that store flips `released` in its own leaf, nix/lib/chronicle-${store}-release.nix.";
+  vetoMessage = context: store: "${context}: storage = \"${store}\" is not released for hosting by this module: its hosted acceptance (the on-demand check chronicle-${store}-vm) has not been shown, so no host may select it here yet. The release of that store flips `released` in its own leaf, nix/lib/chronicle-${store}-release.nix.";
   veto = context: cfg: map (store: { assertion = cfg.storage != store || release.${store}; message = vetoMessage context store; }) native;
 
   # The rendered address of a MongoDB section, and its validity, for what reads the option alone.

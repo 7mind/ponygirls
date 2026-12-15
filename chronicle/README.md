@@ -273,7 +273,8 @@ folded substring matching in Archive Lexical. With `shared` both readers use the
 
 A native store that a revision refuses names the work that remains in its `config` refusal; the store's page lists it.
 
-ClickHouse has a dark native `UploadStore` as described below; neither selection nor filesystem upload placement is enabled by it.
+ClickHouse's native `UploadStore` is described below; whether a placement of it is served is on the
+[ClickHouse page](docs/clickhouse-operator.md).
 
 The dashboard's Search that is answered by clauses
 ([contract](CONTRACT.md#search-by-clauses-current-19-no-change-of-the-model); `ArchiveIndex.searchRanking`, and the
