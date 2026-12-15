@@ -23,12 +23,13 @@ case "$lane" in
     config=PostgresClickHouseSuites
     prefix=chronicle.storage.clickhouse.PostgresToClickHouse
     binary=CLICKHOUSE_BIN
-    # The fixture's bound on its command, in place of its default of an hour (the owner's rule for a lane's guard:
-    # about twice its largest measured whole-lane time). Measured on 13 December with 16 suites: about 40 minutes
-    # beside the PostgreSQL lane, 2,148 s of sbt on a quiet host. On 14 December the Files control suite joined the
-    # lane: its one case completed in 1,365 to 1,553 s (host load 33 to 48), which makes the lane about 62 minutes.
-    # PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from each part's measured whole time.
-    bound=(--child-timeout-seconds=7500)
+    # The fixture's bound on ONE PART's command, in place of its default of an hour (the owner's rule for a lane's
+    # guard: about twice its largest measured whole time). Measured on 15 December 2026 with 25 classes in three parts,
+    # built side by side in the Nix sandbox beside another landing's verification (host load 41 to 57): the parts'
+    # commands took 4,005 s, 3,858 s and 4,145 s, the compile included (3,815, 3,673 and 3,956 s of suite time). The
+    # same 25 classes run one after another on the host took 8,169 s. Set again by the coordinator at each cut,
+    # together with pair_parts and group_seed, when classes have joined the lane.
+    bound=(--child-timeout-seconds=8400)
     # The lane runs as pair_parts parts (--part 0 to pair_parts-1), each on its own source copy, PostgreSQL and ClickHouse:
     # the classes are split by one TestGroups.assign (build.sbt, chroniclePairPartSettings) over group_seed and a part
     # fails unless it ran exactly its group. nix/tests/jvm-suites.nix reads pair_parts to make one check a part.
