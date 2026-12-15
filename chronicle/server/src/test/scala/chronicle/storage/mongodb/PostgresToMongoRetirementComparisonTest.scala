@@ -47,8 +47,9 @@ import scala.util.{Try, Using}
   * Three cases (a profile's descriptor and policy, a message piece) pin a NAMED PROPERTY: the readback refuses, with every safety
   * assertion, but a reader refuses beside the comparison and the refusal names another place than the damaged row's own kind. */
 final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time of four runs: 129.2 s, 118.1 s, 110.8 s and 109.7 s (host load
+  // 25 to 50). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 390.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def same(obtained: Any, expected: Any, clue: => Any = ""): Unit = assertEquals[Any, Any](obtained, expected, clue)
