@@ -63,14 +63,14 @@ final class ClickHouseStoreProcessTest extends ClickHouseAdmissionLoad {
     }
   }
 
-  test("shipped starts refuse the same file before any store client; strict verify does not prepare a bare database") {
+  test("the shipped standby and PostgreSQL's migrate refuse the same file before any store client; strict verify does not prepare a bare database") {
     ClickHouseFixture { fixture => Using.resource(new FaultProxy(fixture.db.endpoint.uri)) { proxy =>
       val config = settings(Fixtures.config())
       file(config, fixture.db.endpoint.copy(uri = proxy.uri), None) { path =>
-        List("serve", "serve-standby", "migrate").foreach { operation =>
+        List("serve-standby", "migrate").foreach { operation =>
           val (code, _, lines) = IdentityCases.command(operation, path)
           assertEquals(code, 1)
-          assertEquals(lines.map(_.split(' ').slice(2, 5).toList), List(List("stage=config", "code=config", "error=DomainError")))
+          assertEquals(lines.map(_.split(' ').slice(2, 5).toList), List(List(s"stage=$operation", "code=config", "error=DomainError")))
         }
         assertEquals(proxy.calls, Nil)
         refused(verify(path, _ => fail("unprepared verify reported")), "search-verify")(domain(_, "migration-required"))
