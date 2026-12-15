@@ -989,7 +989,8 @@ start that a unit's limit ended is a failure of the unit, not a `config` error o
   - A killed postmaster: the server exited with status 1 within 0.3 s, `code=jdbc-57014 error=JdbcFailure
     message="database-unavailable"`, and no port opened. PostgreSQL restarted, its redo took under 1 s, both ledgers
     were as before, the deployed build started there, and the new build then completed. Under the NixOS module
-    systemd restarted `haystack-setup` and `haystack` by itself when PostgreSQL returned, and that run completed.
+    systemd restarted `haystack-setup` and `haystack` by itself when PostgreSQL returned, and that run completed
+    (seen once).
 - Never start the earlier build on a store whose ledgers show the conversion, never delete a ledger row, never drop a
   foreign index. The deployed build (`74a2d5a33`) started on a converted store ends at once with `haystack failure
   stage=migrate code=config error=Fault message="unknown database migration"` and exit status 1. Under the Home Manager

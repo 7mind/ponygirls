@@ -616,7 +616,8 @@ units `ivm-<service>-migrate` (start limit 180 s) and `ivm-<service>`; a start w
 ivm-<service>.service`, which runs the migrate unit first. NixOS Haystack's `haystack-setup` was run too. The new build
 was revision `3775a2512`. The store held 3,000 physical chunks of 768 dimensions (1,515 distinct vectors, groups of 100
 equal vectors) and the old chunk graph. The rows came from the fixture of the upgrade measurement, loaded into a database
-that the earlier executable had created and served on. Haystack and Manure were upgraded from the build deployed that
+that the earlier executable had created and served on; for the deployed build's layout the fixture's rows were reduced
+to the tables and columns that layout has. Haystack and Manure were upgraded from the build deployed that
 day, revision `74a2d5a33`, whose library ledger ends at step 5: one start runs steps 6 to 13. Blabber is not deployed;
 its earlier build was `9de0bf607`, whose ledger ends at step 12. The planted chunks belong to a namespace that the
 service does not serve, so no lexical rebuild is in these times. Each case below was run at least twice, except on NixOS Haystack (once).
