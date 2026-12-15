@@ -66,6 +66,6 @@ private[chronicle] object ClickHouseRelease extends NativeRelease {
   /** The failures of `settings` that name their member. */
   def namedFailures: Set[String] = Set(Malformed, Directory, Pin, Exclusive)
 
-  val storeTransfer: Option[Opener] = None
+  val storeTransfer: Option[Opener] = Some(ClickHouseStoreCommandOpener.opener)
   val filesTransfer: Option[FilesOpener] = None
 }

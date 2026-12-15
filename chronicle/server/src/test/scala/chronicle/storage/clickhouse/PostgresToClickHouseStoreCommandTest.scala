@@ -11,7 +11,7 @@ import scala.concurrent.duration.*
 
 /** The operator command of the store transfer for an archive in the ordinary placement, rehearsed end to end from a real
   * owned PostgreSQL to a real owned ClickHouse: `TransferCommand.execute` with a test release that registers the actual
-  * adapter (`TransferCommand.shipped` stays empty and refuses the same configuration). Every positive claim is read back
+  * adapter; the first case runs the shipped registry, which registers the same adapter. Every positive claim is read back
   * on fresh connections of both databases after the command ended, and through the product reads of each; the command's
   * own lines only tell which invocation ended how. Success of a case means that the history happened on this fixture, not
   * that ClickHouse is ready to release. */
@@ -20,30 +20,24 @@ final class PostgresToClickHouseStoreCommandTest extends munit.FunSuite {
   // 15 s). The slower of the two cases completed in 280.6 s (14 Dec, host load 27 to 26).
   override val munitTimeout: Duration = 855.seconds
 
-  test("an undisturbed run moves a product-written archive to ClickHouse; the shipped release refuses the same configuration") {
+  test("an undisturbed run of the shipped registry moves a product-written archive to ClickHouse") {
     timed("run") { inWorld { w =>
       val h = w.history()
       assert(h.facts.users.exists((_, login, _, credential) => login.nonEmpty || credential.nonEmpty), "no user of the source has a login or a credential")
-      // The shipped release, for the very configuration that succeeds below: refused before anything is frozen or opened.
-      val before = w.tables()
-      same(before, Vector.empty)
-      w.refused(w.invoke("run", via = TransferCommand.shipped), Refusal.NotReady)
-      same(w.sourceNow(), SourceStanding.Active(w.archive))
-      same(w.tables(), before)
-      same(w.opened.get(), 0)
+      same(w.tables(), Vector.empty)
       w.targetNow(None) match {
         case TargetStanding.Empty(_) => ()
         case other => fail(s"the target is not pristine: ${show(other)}")
       }
-      same(w.tables(), before)
 
-      val done = w.invoke("run")
+      // The shipped registry (ClickHouseRelease.storeTransfer), as every pair suite runs the command: the rehearsal's
+      // counting opener is not used.
+      val done = w.invoke("run", via = TransferCommand.shipped)
       same((done.code, done.out.size), (0, 1), done.text)
       val phases = phasesOf(done)
       println(s"  phases: ${phases.mkString(", ")}")
       assert(inOrder(phases, List("Inspect", "Freeze", "Seal", "Preflight", "Reserve", "Copy", "Readback", "Verify", "Retire", "Complete")) && !phases.contains("Handoff"), phases.toString)
-      // The importer that observed the target is the one the command used: one opening for the invocation.
-      same(w.opened.get(), 1)
+      same(w.opened.get(), 0)
       val (r, c) = w.decision()
       assert(done.out.head.contains(r.reservation.root.hex))
       w.sanitized(done)
