@@ -44,6 +44,11 @@ let
       'PONYGIRLS_TEST_DATABASE_BLABBER=$PONYGIRLS_TEST_DATABASE_HAYSTACK exec bash blabber/scripts/test-postgres.sh'
     rm -r unmarked-fixture refusal.log
   '';
+  # The number of parts is the runner's own (pair_parts of chronicle/scripts/test-transfer-pair.sh), not a second number here.
+  pairParts = let
+    lines = pkgs.lib.splitString "\n" (builtins.readFile ../../chronicle/scripts/test-transfer-pair.sh);
+    found = pkgs.lib.concatMap (line: let m = builtins.match " *pair_parts=([1-9][0-9]*)" line; in if m == null then [ ] else m) lines;
+  in assert builtins.length found == 1; pkgs.lib.toInt (builtins.head found);
 in {
   # Grouped runner: one forked JVM and one cluster per group, group count from NIX_BUILD_CORES.
   chronicle-backend-full = suite {
@@ -82,13 +87,17 @@ in {
     runner = "env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-postgres-mongodb.sh";
     reports = [ "chronicle/target/test-reports" ];
   };
-  chronicle-postgres-clickhouse-jvm = suite {
-    name = "chronicle-postgres-clickhouse-jvm";
-    source = sources.chroniclePostgresClickhouseJvmTests;
-    nativeBuildInputs = [ pkgs.util-linux ];
-    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-postgres-clickhouse.sh";
-    reports = [ "chronicle/target/test-reports" ];
-  };
+  # The ClickHouse pair lane, a part a check: its own source copy, PostgreSQL and ClickHouse, the classes serial inside.
+  chronicle-postgres-clickhouse-jvm-parts = builtins.listToAttrs (map (i: {
+    name = "chronicle-postgres-clickhouse-jvm-${toString i}";
+    value = suite {
+      name = "chronicle-postgres-clickhouse-jvm-${toString i}";
+      source = sources.chroniclePostgresClickhouseJvmTests;
+      nativeBuildInputs = [ pkgs.util-linux ];
+      runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-postgres-clickhouse.sh --part ${toString i}";
+      reports = [ "chronicle/target/test-reports" ];
+    };
+  }) (pkgs.lib.range 0 (pairParts - 1)));
   haystack-jvm = suite {
     name = "haystack-jvm";
     source = sources.haystackJvmTests;
