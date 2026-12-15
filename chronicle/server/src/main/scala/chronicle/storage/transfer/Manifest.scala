@@ -134,7 +134,9 @@ private[chronicle] object Manifest {
   final case class Description(eligible: Boolean, archived: Boolean, expiresAt: Option[BigDecimal], audience: Vector[String],
     pairCount: Int, attributes: Value, digest: Digest)
   /** Logical binding of a retained preparation/receipt. `appended` and `checked` are prefix coordinates, not
-    * physical stage cursors. Replace native pin tokens in a restore proof with the logical installation key. */
+    * physical stage cursors. Replace native pin tokens in a restore proof with the logical installation key.
+    * `previous` is the head a source's switch would replace, its compare-and-swap precondition: an INSTALLED binding
+    * is sealed without one (no target holds that head), and both importers refuse a binding that carries one. */
   final case class IndexBinding(revision: RevisionId, revisionBinding: UUID, targetEpoch: Long, indexingEpoch: Long,
     previous: Option[IndexId], resumed: Option[Run], fence: Option[Long], appended: Int, appendedDigest: Option[Digest], checked: Int)
   final case class IndexLife(epoch: Long, live: Boolean)
