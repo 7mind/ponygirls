@@ -218,6 +218,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       // A directory selected for an archive that lives in the store: the serving, the verification and the fill say so.
       assertEquals(misplaced.map((verb, found) => verb -> found.code),
         List("serve" -> "store-placement", "search-verify" -> "store-placement", "search-fill" -> "store-placement"))
+      assert(misplaced.forall(found => told(found._2)), misplaced.toString)
 
       val other = MongoFixture { g => directory { dir2 =>
         val d = config()
@@ -227,7 +228,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         serve(path).use(_ => IO.unit).unsafeRunSync()
         val binding = g.store().read(MongoFilePlacement.binding).get
         val unplaced = file(dir2.resolve("native.json"), g, d, None)
-        def codes(selection: String) = List("serve", "search-fill").map(verb => refusal(run(List(verb, selection))).code)
+        def codes(selection: String) = List("serve", "search-fill").map(verb => refusal(run(List(verb, selection))))
         val wrong = codes(unplaced)
         val held = Using.resource(DiskImmutableBytes.openExclusive(place, binding))(_ => codes(path))
         val original = Files.move(place, dir2.resolve("original"))
@@ -237,9 +238,10 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         Files.move(original, place)
         List(wrong, held, replaced)
       }}
-      assertEquals(other.map(_.head), List("store-placement", "store-busy", "store-binding"))
+      assert(other.flatten.forall(told), other.toString)
+      assertEquals(other.map(_.head.code), List("store-placement", "store-busy", "store-binding"))
       // The fill meets the same three standings with the same codes.
-      assertEquals(other.map(_(1)), other.map(_.head))
+      assertEquals(other.map(_(1).code), other.map(_.head.code))
     }}}
   }
 
