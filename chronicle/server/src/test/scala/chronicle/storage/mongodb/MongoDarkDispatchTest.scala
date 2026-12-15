@@ -108,6 +108,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         List("migrate", path, "more") -> ("migrate" -> "invalid"),
         List("migrate", path) -> ("migrate" -> "config"),
         List("reseed-claim-order", path) -> ("reseed-claim-order" -> "config"),
+        List("serve-standby", path) -> ("serve-standby" -> "config"),
         List("count-embedding-change", path) -> ("count-embedding-change" -> "config"))
       def answers(path: String) = judged(path).map((args, _) => args.head -> refusal(run(args)))
       Using.resource(new StatementLog(f)) { log =>
