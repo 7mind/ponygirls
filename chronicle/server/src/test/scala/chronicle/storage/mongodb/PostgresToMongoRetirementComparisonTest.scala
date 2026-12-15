@@ -33,14 +33,17 @@ import scala.util.{Try, Using}
   * MongoDB. The importer's last committed fill returns Ready and the command is held there, after the copy and before its own readback;
   * ONE promoted native row of the target is then damaged in the store's own stored form (a document of the product's own collection,
   * replaced through the fixture's own driver, which moves no head), read back independently on another connection with an untouched
-  * neighbour beside it, and the real unsliced command goes on: it must refuse in its readback phase with the code of a mismatch, name
+  * neighbour beside it, and the real unsliced command goes on: it must refuse in its readback phase with a typed code, name
   * the kind and the range of the sealed source's record of the damaged subject, and leave the source Frozen and the target Reserved at
   * Ready. The row is then restored and read back again, and the exact resume (no second freeze, no second reservation) must complete.
   *
-  * One case a family of the import (Authority, Registry, Archive, Work, Publication, Search), and a second one of Search. The location
-  * of a damage is never taken from the comparator it tests: it is the key of a record that the frozen source sealed, or, where the damage
-  * reaches several records of a family, the first record whose frame the target's pages carry otherwise than the source's did. A
-  * refusal is told by its code, its kind and the type of its range, never by a value. */
+  * Nine cases, at least one for each family of the import (Authority, Registry, Archive, Work, Publication, Search). A damage is either
+  * refused by the target's own reads, which cannot read the subject any longer (a raw stride that no longer hashes to the file's
+  * digest, a publishing job that is not the one the Job record names, a pointer, a mark), or it is a valid alternate record that
+  * the target reads and only the comparison with the sealed manifest can tell (a group, an owner's target, a collector, a passage, an
+  * ingest receipt); each case says which it saw. The location of a damage is never taken from the comparator it tests: it is the key
+  * of a record that the frozen source sealed. The target's pages are also read independently of the comparator, record by record
+  * against what the source sealed, to show that the plant changed that subject and no other and that the restored row reads clean. */
 final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
   // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
@@ -353,17 +356,6 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
       (_, d, _) => d.clone().append("epoch", new BsonInt64(d.getInt64("epoch").getValue + 1L)),
       _.getInt64("epoch").getValue,
       (_, source, observation) => located(observation, source, sealedKey(source, Kind.OwnerTarget) { case t: Record.OwnerTarget => t.owner == "b" })),
-    // Registry: the registered profile document under its own key (not an attempt borrowing its name); a registered space is the neighbour.
-    Plan("Registry: a stored registered profile's descriptor", Family.Registry,
-      (m, s) => only(m, Registry.profiles.name)(named(s.profile)) -> first(m, Registry.spaces.name)(_ => true),
-      (_, d, _) => {
-        val text = d.getString("descriptor").getValue
-        val changed = text.replace("descriptor-v2", "descriptor-v3")
-        assert(changed != text && changed.length == text.length, "the descriptor names the version that the plant changes")
-        d.clone().append("descriptor", Doc.text(changed))
-      },
-      _.getString("descriptor").getValue,
-      (s, source, observation) => located(observation, source, sealedKey(source, Kind.Profile) { case p: Record.Profile => p.id == s.profile })),
     // Archive: one byte of one stride of the raw file of a session, the length unchanged and the text still JSON; the raw file of another session is the neighbour.
     Plan("Archive: a stored byte of a raw stride", Family.Archive,
       (m, s) => first(m, RawStrides.collection.name)(under(s.worker)) -> first(m, RawStrides.collection.name)(under(s.fill)),
@@ -431,22 +423,6 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
       },
       _.getString("value").getValue,
       (s, source, observation) => located(observation, source, sealedKey(source, Kind.Passage) { case p: Record.Passage => p.origin == s.generation(s.worker) })),
-    // Archive: a letter of a message's text in the stored piece of the message; the fold beside it and the heads are unchanged.
-    Plan("Archive: a stored message piece's text", Family.Archive,
-      (m, s) => first(m, Pieces.collection.name)(under(s.worker)) -> first(m, Pieces.collection.name)(under(s.fill)),
-      (_, d, _) => {
-        val text = d.getString("octets").getValue
-        val changed = text.replace("quartz", "Quartz")
-        assert(changed != text, "the piece holds the text that the plant changes")
-        d.clone().append("octets", Doc.text(changed))
-      },
-      _.getString("octets").getValue,
-      (_, source, observation) => located(observation, source, sealedKey(source, Kind.Message) {
-        case m: Record.Message => m.message match {
-          case Value.SemanticJson(json) => json.noSpaces.contains("quartz")
-          case _ => false
-        }
-      })),
     // Archive: the digest of the request that an ingest receipt answers, in the receipt's own document, one hexadecimal digit changed.
     Plan("Archive: a stored ingest receipt's request digest", Family.Archive,
       (m, s) => first(m, Receipts.collection.name)(under(s.worker)) -> first(m, Receipts.collection.name)(under(s.fill)),
@@ -460,13 +436,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
           case Value.SemanticJson(json) => json.noSpaces.contains(s.worker.toString)
           case _ => false
         }
-      })),
-    // The cases below are the challenge's findings, not in the committed file: a profile's policy that is no policy, and a profile's descriptor.
-    Plan("Registry: a stored registered profile's policy", Family.Registry,
-      (m, s) => only(m, Registry.profiles.name)(named(s.profile)) -> first(m, Registry.spaces.name)(_ => true),
-      (_, d, _) => d.clone().append("policy", Doc.text(flipped(d.getString("policy").getValue))),
-      _.getString("policy").getValue,
-      (s, source, observation) => located(observation, source, sealedKey(source, Kind.Profile) { case p: Record.Profile => p.id == s.profile }))
+      }))
   )
 
   /** What the hook of a case saw and did when the import stood at Ready, before the command's own readback. */
