@@ -292,12 +292,14 @@ rec {
         if [ "$owner" != 0 ] && [ "$owner" != "$chronicle_uid" ]; then chronicle_refuse "$1 belongs to another user"; fi
         if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then chronicle_refuse "$1 can be changed by another user"; fi
       }
-      # Every directory that exists from / down to $1; the first one that does not exist ends the walk.
+      # Every directory that exists from the base (the root of the file system) down to $1; the first one that does not
+      # exist ends the walk.
+      chronicle_base=/
       chronicle_walk() {
-        local at=/ part
+        local at="$chronicle_base" part
         local -a parts
-        chronicle_trusted /
-        IFS=/ read -r -a parts <<< "''${1#/}"
+        chronicle_trusted "$at"
+        IFS=/ read -r -a parts <<< "''${1#"''${chronicle_base%/}/"}"
         for part in "''${parts[@]}"; do
           at="''${at%/}/$part"
           if [ ! -e "$at" ] && [ ! -L "$at" ]; then return 0; fi

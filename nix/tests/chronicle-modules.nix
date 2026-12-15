@@ -447,10 +447,11 @@ pkgs.runCommandLocal "chronicle-modules-test" {
   # Both stores' embedding block is the declared one, as before.
   jq -e --argjson block "$declaredEmbedding" '.embedding == $block' ${configFile mongoServer}
   # The directory of the bytes, by what the unit runs before the server (substituting the state directory for a disposable
-  # one): it makes the rendered directory private, makes it again unchanged, and repairs and replaces nothing.
+  # one; the walk of the ancestry starts at the root of the file system, which in the build sandbox is not the builder's
+  # to vouch for, so the copy that is run starts it at the build directory): it makes the rendered directory private, makes it again unchanged, and repairs and replaces nothing.
   ${lib.concatMapStrings (cfg: ''
     state="$(mktemp -d)"
-    substitute ${lib.head cfg.systemd.services.chronicle.serviceConfig.ExecStartPre} provision --replace-fail /var/lib/chronicle "$state"
+    substitute ${lib.head cfg.systemd.services.chronicle.serviceConfig.ExecStartPre} provision --replace-fail /var/lib/chronicle "$state" --replace-fail chronicle_base=/ "chronicle_base=$TMPDIR"
     root="$(jq -r --arg state "$state" '.data_dir | sub("^/var/lib/chronicle"; $state)' ${configFile cfg})"
     test "$root" != "$state"
     jq -e --arg dir "${cfg.systemd.services.chronicle.serviceConfig.StateDirectory}" '.data_dir | startswith("/var/lib/" + $dir + "/")' ${configFile cfg}

@@ -242,7 +242,9 @@ pkgs.runCommand "chronicle-hm-server" {
   rotated=$(cat "$TMPDIR/fixture/chronicle/credentials/alice.pbkdf2")
   test -n "$rotated"
   test "$rotated" != "$first"
-  # Native store hosting: the generated setup, run on disposable directories. The store has no directory to make and no
+  # Native store hosting: the generated setup, run on disposable directories. Its walk of the ancestry starts at the
+  # root of the file system; in the build sandbox that root is not the builder's to vouch for (it is root's, seen from the
+  # builder's user namespace as another user's), so the walk of the copy that is run starts at the build directory. The store has no directory to make and no
   # dump directory (an existing one is left alone). A directory of the bytes is made private where the rendered file says
   # it is, made again unchanged, and refused, without a change, where it is of the wrong mode, a link, or below an
   # ancestor that others can write.
@@ -251,7 +253,7 @@ pkgs.runCommand "chronicle-hm-server" {
     mkdir -p "$work/fixture"
     printf 'fixture-password\n' > "$work/fixture/password"
     printf 'revision-1\n' > "$work/fixture/revision"
-    substitute ${c.systemd.user.services.custom-archive-setup.Service.ExecStart} "$work/setup" --replace-fail /fixture "$work/fixture"
+    substitute ${c.systemd.user.services.custom-archive-setup.Service.ExecStart} "$work/setup" --replace-fail /fixture "$work/fixture" --replace-fail chronicle_base=/ "chronicle_base=$TMPDIR"
     bash "$work/setup"
     test "$(stat -c %a "$work/fixture/chronicle/credentials")" = 700
     test ! -e "$work/fixture/chronicle/backups"
