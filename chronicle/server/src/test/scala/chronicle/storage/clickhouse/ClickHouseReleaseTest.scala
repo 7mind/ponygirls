@@ -328,6 +328,42 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
     }
   }
 
+  test("an archive of the dark builds' layout, ordinary or imported, is refused unchanged by the public entrance with the store's answer for it") {
+    def dark(f: ClickHouseFixture): Unit = {
+      val engine = f.engine()
+      run(engine.write(_.put(LayoutRow.row(ChronicleKinds.DarkLayout))))
+      assertEquals(run(engine.read(_.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey))), Some(LayoutRow.row(ChronicleKinds.DarkLayout)))
+    }
+    def refusedWith(f: ClickHouseFixture, path: String, verbs: List[List[String]], expected: String): Unit = {
+      val before = (head(f), f.db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name")))
+      verbs.foreach { verb =>
+        val (exit, _, lines) = IdentityCases.command((verb.head :: path :: verb.tail)*)
+        assertEquals((exit, staged(lines).map(_._2)), (1, List(s"code=$expected")), verb)
+      }
+      assertEquals((head(f), f.db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))), before)
+    }
+    ClickHouseFixture { f =>
+      val config = settings(ChronicleFixtures.config())
+      ClickHouseSelectedFixture.prepare(config, f.db.endpoint)
+      file(config, f.db.endpoint, None) { path =>
+        ClickHouseSelectedFixture.serve(path).use(_ => IO.unit).unsafeRunSync()
+        dark(f)
+        refusedWith(f, path, List(List("serve"), List("search-verify", "pieces"), List("collect-store")),
+          ClickHouseSelectedFailures.answer(ClickHouseDeclaredBootstrap.Reason.LayoutNumber).code)
+      }
+    }
+    ClickHouseFixture { f =>
+      val config = settings(ClickHouseSelectedImportedFixture.configuration())
+      file(config, f.db.endpoint, None) { path =>
+        new ClickHouseSelectedImportedFixture.Import(f, resolved(path), Bounds.Production, None).complete()
+        dark(f)
+        // Its stopped report is the inventory's to refuse: its code is the report's, not asserted here.
+        refusedWith(f, path, List(List("serve"), List("search-verify", "pieces")),
+          ClickHouseSelectedFailures.importedAnswer(ClickHouseImportedStoreStart.Reason.Registry).code)
+      }
+    }
+  }
+
   // ---- a completed import whose uploads lie in a directory, made as the imported-Files start suites make theirs ----
 
   private final class FilesWorld(val f: ClickHouseFixture, val dir: DiskByteFixture.Root, val root: RootBinding, deployed: Config) {

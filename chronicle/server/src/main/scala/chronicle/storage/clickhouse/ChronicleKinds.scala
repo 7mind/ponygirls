@@ -387,8 +387,13 @@ object ChronicleKinds {
     * layout 5, and a start refuses such a store as it refuses any other layout.
     *
     * 7: purge removes both live head rows and keeps a separate irreversible tombstone and a bounded erasure queue.
-    * A layout 6 reader would show jobs and search results awaiting erasure, so it may not open this layout. */
-  val LayoutVersion = 7
+    * A layout 6 reader would show jobs and search results awaiting erasure, so it may not open this layout.
+    *
+    * The release ([[DarkLayout]] + 1): the first layout a public build serves, raised with the transfer search dispatch's
+    * persisted format. No archive of a dark build is started or resumed by it: no upgrade is built. */
+  /** The layout of the dark builds before the release (declared first: the layout is computed from it). */
+  private[clickhouse] val DarkLayout = 7
+  val LayoutVersion = DarkLayout + 1
 }
 
 /** Chronicle's staged tables (the design's section 2.3): bulk rows that a row of `control` names by its stage. Each has
