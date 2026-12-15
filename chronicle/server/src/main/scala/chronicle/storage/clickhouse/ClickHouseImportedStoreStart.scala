@@ -119,7 +119,7 @@ private[chronicle] object ClickHouseImportedStoreStart {
   } yield new Reader(engine, wire, settings)
 
   /** A failure of what was read, typed. An unknown outcome or an unavailable store is no verdict and passes unchanged. */
-  private val translate: PartialFunction[Throwable, Throwable] = {
+  private[clickhouse] val translate: PartialFunction[Throwable, Throwable] = {
     case _: CollectionNotPermitted => Refused(Reason.Grants)
     case _: ClickHouseCollectionInventory.MissingPrivileges => Refused(Reason.Grants)
     case failure: ClickHouseFailure if failure.kind == ClickHouseFailure.Kind.Layout => Refused(Reason.Catalogue)

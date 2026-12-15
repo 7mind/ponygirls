@@ -74,13 +74,13 @@ private[clickhouse] object ClickHouseSelectedImported {
       }
 
   /** The registry's spaces: kind Space, whole, in pages (the inventory's own read). A row that its codec rejects is damage. */
-  private def spaces(view: ReadView): Vector[EmbeddingSpace] =
+  private[clickhouse] def spaces(view: ReadView): Vector[EmbeddingSpace] =
     ClickHouseDeclaredBootstrap.decoded(Users.rest(view, ChronicleKinds.Space, view.range(ChronicleKinds.Space.page()(None, Users.PageRows))).map(SpaceRow.checked))
       .getOrElse(throw ClickHouseImportedStoreStart.Refused(ClickHouseImportedStoreStart.Reason.Registry, "a space row"))
 
   /** The tables of the database: its native identity and the names. A refusal of what cannot be read is typed as the
     * ordinary archive's. */
-  private def tables(settings: EngineConfig): IO[(UUID, Set[String])] =
+  private[clickhouse] def tables(settings: EngineConfig): IO[(UUID, Set[String])] =
     Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes))).use { wire =>
       IO.blocking {
         val client = new ClickHouseClient(wire, settings.endpoint.database, settings.statements, () => UUID.randomUUID().toString)
@@ -94,7 +94,7 @@ private[clickhouse] object ClickHouseSelectedImported {
 
   /** The inventory's condition, from the registry and the tables: the tables of both bound indexes and of each registered
     * width's pieces index (the serving profile in that space) all exist. */
-  private def covered(catalog: IndexProfileCatalog, registered: Vector[EmbeddingSpace], names: Set[String]): Boolean = {
+  private[clickhouse] def covered(catalog: IndexProfileCatalog, registered: Vector[EmbeddingSpace], names: Set[String]): Boolean = {
     val serving = SearchUnits.profile(catalog.preferred)
     def pieces(profile: RetrievalProfile) = new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(profile), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
     val heads = new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
