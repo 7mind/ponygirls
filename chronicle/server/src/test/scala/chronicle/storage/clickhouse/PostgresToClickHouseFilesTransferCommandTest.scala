@@ -92,6 +92,9 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
     @volatile var beforeVerify: () => Unit = () => ()
     @volatile var afterVerify: () => Unit = () => ()
     @volatile var beforeComplete: () => Unit = () => ()
+    /** The longest each kind of call of the importer took in the invocation, in milliseconds. */
+    val longest = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+    def note(name: String, took: Long): Unit = { longest.merge(name, took, (a, b) => java.lang.Long.valueOf(a.longValue.max(b.longValue))); () }
     def clear(): Unit = { afterCommit = (_, _) => (); afterFill = _ => (); afterPage = _ => (); beforeVerify = () => (); afterVerify = () => (); beforeComplete = () => () }
   }
   /** Delegates every call; a hook runs where the case asks, never in place of the product. */
@@ -101,22 +104,23 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
     def reserve(admission: Admission): IO[TargetStanding] = base.reserve(admission)
     def journal(reservation: Reservation): IO[Progress] = base.journal(reservation)
     def committed(reservation: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = base.committed(reservation, sequence)
-    def commit(unit: ImportUnit): IO[JournalEntry] = base.commit(unit).flatTap(entry => IO.blocking(hooks.afterCommit(unit, entry)))
+    private def measured[A](name: String)(work: IO[A]): IO[A] = work.timed.map { (took, result) => hooks.note(name, took.toMillis); result }
+    def commit(unit: ImportUnit): IO[JournalEntry] = measured("commit")(base.commit(unit)).flatTap(entry => IO.blocking(hooks.afterCommit(unit, entry)))
     def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] =
-      base.fill(reservation, progress, bounds).flatTap(entry => IO.blocking(hooks.afterFill(entry)))
+      measured("fill")(base.fill(reservation, progress, bounds)).flatTap(entry => IO.blocking(hooks.afterFill(entry)))
     def disable(cancelling: Cancelling): IO[Disabled] = base.disable(cancelling)
     def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
     def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] =
-      IO.blocking(hooks.beforeVerify()) *> base.verifyAt(reservation, witness).flatTap(_ => IO.blocking(hooks.afterVerify()))
+      IO.blocking(hooks.beforeVerify()) *> measured("verifyAt")(base.verifyAt(reservation, witness)).flatTap(_ => IO.blocking(hooks.afterVerify()))
     def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] =
       IO.blocking(hooks.beforeComplete()) *> base.complete(verified, retirement, root)
-    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(view => work(new ExportView {
+    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = measured("readback")(base.exporting(bounds)(view => work(new ExportView {
       def witness = view.witness
       def requireUnchanged = view.requireUnchanged
       def validateClosure = view.validateClosure
       def fileWindow(file: FileId, offset: Long, length: Int) = view.fileWindow(file, offset, length)
       def page(kind: Logical, after: Option[Cursor]) = view.page(kind, after).flatTap(_ => IO.blocking(hooks.afterPage(kind)))
-    }))
+    })))
   }
 
   final case class Ran(code: Int, out: List[String], err: List[String]) {
@@ -247,6 +251,8 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
       val spans = marks.toList.zip(marks.toList.drop(1).map(_._2) :+ ended).map { (m, next) => m._1 -> (next - m._2) / 1e9 }
       val totals = spans.groupMapReduce(_._1)(_._2)(_ + _)
       println(f"  command '$mode' exit ${code.code} in ${(ended - started) / 1e9}%.1f s (load $load): " + spans.map(_._1).distinct.map(p => f"$p ${totals(p)}%.1f").mkString(", "))
+      println(s"    longest call of the importer (ms): ${hooks.longest.asScala.toList.sortBy(_._1).mkString(", ")}")
+      hooks.longest.clear()
       Ran(code.code, out.toList, err.toList)
     }
 
@@ -409,7 +415,7 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
   }
 }
 
-import FilesTransferRehearsal.{ObjectName, Steps, World, counted, grew, inOrder, inWorld, isFresh, isStamp, listing, objectsOf, refusedWhole, run, seen, Seen, stampsOf, timed, uploads, windows, Unaligned}
+import FilesTransferRehearsal.{ObjectName, Ran, Seen, Steps, Unaligned, World, counted, doors, grew, inOrder, inWorld, isFresh, listing, objectsOf, refusedWhole, run, seen, stampsOf, timed, uploads, windows}
 
 /** FIRST history: one committed part upload of 233 raw bytes. Real command to Complete, then served by the dark entrance
   * under the operator's own binding, twice: inherited bytes read as PostgreSQL answered them before the freeze; a new upload
@@ -591,14 +597,22 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
       assert(originals.size >= 3 && originals.size <= 7, s"the rich history holds ${originals.size} objects")
       val journalRows = () => w.live(ClickHouseTransferRows.Journal).size.toLong
 
-      // 1. ONE lost reply of a stage INSERT (the real statement; the real command; only the endpoint is a proxy), then a cut a few units on.
+      // 1. ONE lost reply of a stage INSERT (the real statement; the real command; only the endpoint is a proxy). The run is also cut at
+      //    the first unit that copies revisions (the safety of step 2): whichever comes first stops the invocation.
+      var lostEntry = Option.empty[JournalEntry]
+      val revisionCut: (ImportUnit, JournalEntry) => Unit = (unit, entry) => unit.expected.phase match {
+        case Phase.Copy(Logical.Revision, _) if lostEntry.isEmpty => lostEntry = Some(entry); throw TransferFailure(Refusal.Interrupted)
+        case _ => ()
+      }
       val proxy = new FaultProxy(w.f.db.server.uri)
+      var lost0 = Ran(1, Nil, Nil)
       try {
         w.endpoint = w.endpoint.copy(uri = proxy.uri)
         proxy.arm(call => call.parameter("query").orElse(Some(call.text)).exists(_.startsWith("INSERT INTO ch_")), Fault.DropAnswer(() => ()))
-        w.hooks.afterCommit = (unit, _) => if (unit.expected.sequence.value == 3L) throw TransferFailure(Refusal.Interrupted)
+        w.hooks.afterCommit = revisionCut
         val lost = w.invoke("run")
-        println(s"  STORE'S OWN ANSWER (a stage INSERT reply lost): exit ${lost.code}, refusal ${lost.refusal}, kind ${lost.kind}, unknown ${lost.unknown}, unused faults ${proxy.unused}")
+        lost0 = lost
+        println(s"  STORE'S OWN ANSWER (a stage INSERT reply lost): exit ${lost.code}, refusal ${lost.refusal}, kind ${lost.kind}, unknown ${lost.unknown}, unused faults ${proxy.unused}, cut at the revision unit ${lostEntry.nonEmpty}")
         steps("a lost stage INSERT reply is reached; the journal holds exactly the receipts of the committed units, none of the lost stage") {
           assertEquals(proxy.unused, 0, "no stage INSERT statement was seen by the proxy: unreachable")
           assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
@@ -612,12 +626,8 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
       } finally { w.endpoint = w.f.db.endpoint; proxy.close() }
 
       // 2. Lose the reply of the first unit that copied revisions (committed and durable); compare the receipt independently.
-      var lostEntry = Option.empty[JournalEntry]
-      w.hooks.afterCommit = (unit, entry) => unit.expected.phase match {
-        case Phase.Copy(Logical.Revision, _) if lostEntry.isEmpty => lostEntry = Some(entry); throw TransferFailure(Refusal.Interrupted)
-        case _ => ()
-      }
-      val cut = w.invoke("resume")
+      w.hooks.afterCommit = revisionCut
+      val cut = if (lostEntry.nonEmpty) lost0 else w.invoke("resume")
       steps("the lost copy reply is the committed receipt: reservation, sequence, digest, named stages, physical commit, next cursor") {
         assertEquals((cut.code, cut.unknown, cut.refusal), (1, true, None), cut.text)
         val entry = lostEntry.getOrElse(fail("the revision unit never committed"))
@@ -637,6 +647,7 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
         }
         assertEquals(journalRows(), entry.next.sequence.value)
         assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
+        w.sourceWriteRefused()
         assertEquals(listing(w.root.path), untouched)
       }
       val reserved = w.targetNow()
