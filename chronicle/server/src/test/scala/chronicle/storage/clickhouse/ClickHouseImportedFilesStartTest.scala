@@ -571,12 +571,13 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
 
       // The largest: imported, probed, served and written, within the catalogue.
       val w = new World(f, dir, root, widthsOf(admitted))
-      val done = w.complete()
+      val done = timed(s"the whole import of $admitted retained widths")(w.complete())
       val tables = tableNames(f.db)
       println(s"imported files start: a database of ${tables.size} tables")
       assertEquals(widthsOf(admitted).map(widthTables).foldLeft(Set.empty[String])(_ ++ _).diff(tables), Set.empty[String])
-      run(reopen(w, probe(w)).use(ready => IO.blocking(ready.native.ingest("owner", input(raw("at the limit"))))))
+      timed("the first serving at the limit")(run(reopen(w, probe(w)).use(ready => IO.blocking(ready.native.ingest("owner", input(raw("at the limit")))))))
       assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
+      println("imported files start: the largest plan was carried to its end")
     }}}
   }
 
