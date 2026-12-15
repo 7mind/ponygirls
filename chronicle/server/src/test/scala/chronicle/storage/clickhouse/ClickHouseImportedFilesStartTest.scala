@@ -299,6 +299,7 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
       val recorded = versions(f.db, transfer)
       assert(recorded.nonEmpty)
       val first = input(raw("first 🐎"))
+      assert(!run(w.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalogue))), "the import left both namespaces unbound")
       val saved = timed("first start")(run(reopen(w, probed).use(ready => IO.blocking {
         assertEquals(ready.native.filePlacement.map(_.binding), Some(root))
         assertEquals(ready.native.reading(view => Users.get(view, "owner")).map(u => (u.login, u.enabled, u.admin)), Some(("owner", true, true)))
@@ -306,6 +307,7 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
         ready.native.ingest("owner", first)
       })))
       assertEquals(versions(f.db, transfer), recorded)
+      assert(run(w.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalogue))), "the first serving bound both namespaces")
       val afterFirst = listing(dir.path)
       assert(untouched.forall((name, entry) => afterFirst.get(name).contains(entry)), "nothing the import left in the directory changed")
       assertEquals(afterFirst.keySet.count(_.matches("objects/[0-9a-f]{2}/[0-9a-f]{32}")), 1)
@@ -350,7 +352,7 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
     assertEquals(newest(w.f.db, ChronicleKinds.FileRoot.name, ClickHouseFileRows.RootKey), Some(ClickHouseFileRows.rootRow(row).body -> 0L))
   }
 
-  test("a reserved, a ready and a verified import are refused by their standing before a directory is named; a Store import and an ordinary archive by theirs") {
+  test("a reserved, a ready and a verified import are refused by their standing before a directory is named") {
     timed("standings and presented archives") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
       val root = dir.reserve(archive)
       dir.adopt(root)
@@ -371,21 +373,28 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
       val probed = probe(w)
       assertEquals(probed.adoption, adopted)
     }}}
-    ClickHouseFixture { s =>
-      // A completed STORE import: the entrance of the Store route, not this one.
-      val store = new ClickHouseSelectedImportedFixture.Import(s, ClickHouseSelectedImportedFixture.configuration(), Bounds.Production, None)
-      store.complete()
-      val before = image(s.db)
-      assertEquals(code(run(ClickHouseImportedFilesStart.probe(store.settings))), placement)
-      assertEquals(image(s.db), before)
-    }
-    ClickHouseFixture { o =>
-      // An ordinary archive that no transfer ever touched.
-      val ordinary = o.storage(o.engine(), ClickHouseFixture.config)
-      ordinary.start(ArchiveDeclaration.of(ClickHouseFixture.config, IndexProfileCatalog.current(ClickHouseFixture.config)), _ => ())
-      val before = image(o.db)
-      assertEquals(code(run(ClickHouseImportedFilesStart.probe(EngineConfig.production(o.db.endpoint)))), moved)
-      assertEquals(image(o.db), before)
+  }
+
+  test("a completed Store import and an ordinary archive on a disk are refused by their standings, and neither refusal opens or activates a directory") {
+    timed("presented archives") {
+      ClickHouseFixture { s =>
+        // A completed STORE import: the entrance of the Store route, not this one.
+        val store = new ClickHouseSelectedImportedFixture.Import(s, ClickHouseSelectedImportedFixture.configuration(), Bounds.Production, None)
+        store.complete()
+        val before = image(s.db)
+        assertEquals(code(run(ClickHouseImportedFilesStart.probe(store.settings))), placement)
+        assertEquals(image(s.db), before)
+      }
+      ClickHouseFilesystemAdapter.withDisk { (o, diskRoot) =>
+        // An ordinary archive on a disk that no transfer ever touched, started and released.
+        Using.resource(ClickHouseFilesystemAdapter.diskSelection(diskRoot)) { selection =>
+          ClickHouseFilesystemAdapter.open(o.engine(), o.limits, plain, selection, UnitSeam.none)
+          ()
+        }
+        val before = (image(o.db), listing(diskRoot.path))
+        assertEquals(code(run(ClickHouseImportedFilesStart.probe(EngineConfig.production(o.db.endpoint)))), moved)
+        assertEquals((image(o.db), listing(diskRoot.path)), before)
+      }
     }
   }
 
