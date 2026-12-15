@@ -416,15 +416,17 @@ private[mongodb] object Republished extends munit.Assertions {
     * canonical (the stored key order of a text is the writer's). `_id` is left out: a key embeds generated identifiers. */
   def flat(doc: BsonDocument, ids: Map[String, String]): Map[String, String] = {
     val out = mutable.LinkedHashMap.empty[String, String]
-    def mask(text: String): String = {
+    def mask(text: String, at: String): String = {
       val canonical = if (text.startsWith("{") || text.startsWith("[")) io.circe.parser.parse(text).fold(_ => text, _.noSpacesSortKeys) else text
       val named = ids.foldLeft(canonical)((t, kv) => t.replace(kv._1, kv._2))
-      uuidText.replaceAllIn(named, "<uuid>").replaceAll("[0-9a-f]{32,}", "<hex>")
+      val uuids = uuidText.replaceAllIn(named, "<uuid>")
+      // A profile's identity is the same in two stores of one declaration; every other long hex text is a digest of content that carries generated identifiers.
+      if (at.endsWith("profile")) uuids else uuids.replaceAll("[0-9a-f]{32,}", "<hex>")
     }
     def walk(value: BsonValue, at: String): Unit = value match {
       case d: BsonDocument => d.entrySet.asScala.toVector.sortBy(_.getKey).foreach(e => walk(e.getValue, s"$at.${e.getKey}"))
       case a: org.bson.BsonArray => a.getValues.asScala.zipWithIndex.foreach((x, i) => walk(x, s"$at[$i]"))
-      case t: BsonString => out(at) = if (at == ".encoded") "<b64>" else if (at == ".meta") mask(t.getValue).replaceAll("[A-Za-z0-9_-]{24,}", "<b64>") else mask(t.getValue)
+      case t: BsonString => out(at) = if (at == ".encoded") "<b64>" else if (at == ".meta") mask(t.getValue, at).replaceAll("[A-Za-z0-9_-]{24,}", "<b64>") else mask(t.getValue, at)
       case b: org.bson.BsonBinary => out(at) = s"<binary:${b.getData.length}>"
       case n if n.isNull => out(at) = "null"
       case l: org.bson.BsonInt64 => out(at) = if (at.matches(timeish)) "<time>" else l.getValue.toString
@@ -658,13 +660,18 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
         compare("staged head of the pieces namespace", prefixed(w.mongo, s"h/$ns/"), prefixed(f.db, s"h/$ns/"), Some(held(written.chunks.last.size)))
         compare("staged life of the pieces namespace", prefixed(w.mongo, s"l/$ns/"), prefixed(f.db, s"l/$ns/"), Some(none))
         val heads = namespaceKey(SessionProjection.headsNamespace)
-        compare("staged head of the heads namespace", prefixed(w.mongo, s"h/$heads/"), prefixed(f.db, s"h/$heads/"), None)
-        compare("staged life of the heads namespace", prefixed(w.mongo, s"l/$heads/"), prefixed(f.db, s"l/$heads/"), None)
+        compare("staged head of the heads namespace", prefixed(w.mongo, s"h/$heads/"), prefixed(f.db, s"h/$heads/"), Some(none))
+        compare("staged life of the heads namespace", prefixed(w.mongo, s"l/$heads/"), prefixed(f.db, s"l/$heads/"), Some(none))
         def counted(db: TestDatabase): Map[String, Int] = db.rows(MongoRetrieval.Staged).groupBy(_.getString("_id").getValue.takeWhile(_ != '/')).view.mapValues(_.size).toMap
         val (i, n) = (counted(w.mongo), counted(f.db))
         val table = (i.keySet ++ n.keySet).toVector.sorted.map(k => k -> ((i.getOrElse(k, 0), n.getOrElse(k, 0)))).toMap
         println(s"    staged rows by family (import, native): ${table.toVector.sortBy(_._1).map((k, v) => s"$k $v").mkString(", ")}")
         assertEquals(table, families)
+      }
+      sections("for the record: the document counts of every collection of the product, where the two stores differ") {
+        def counts(db: TestDatabase): Map[String, Int] = Rehearsed.shapes(db, name => !name.contains("transfer")).view.mapValues(_.documents).toMap
+        val (i, n) = (counts(w.mongo), counts(f.db))
+        println(s"    collections whose document counts differ (import, native): ${(i.keySet ++ n.keySet).toVector.sorted.filter(k => i.getOrElse(k, 0) != n.getOrElse(k, 0)).map(k => s"$k (${i.getOrElse(k, 0)}, ${n.getOrElse(k, 0)})").mkString(", ")}")
       }
       sections("the installed attempt's expectation and carry parent are what the exporter's change removes") {
         val i = attemptOf(w.mongo, written.id, gens.last)
