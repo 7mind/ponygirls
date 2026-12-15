@@ -71,10 +71,13 @@ final class MongoScheduledRoleTest extends ServerSuite {
   }
 
   private def recording(w: World, real: StorageMaintenance): StorageMaintenance = new StorageMaintenance {
+    // A held step stays in flight until its fiber is cancelled: were it to go on with its work once the hold ends, it could
+    // finish and let the next step begin before the release reaches the loop, and the case would fail on a correct product.
     private def step(name: String, run: IO[Unit]): IO[Unit] =
       (IO.uncancelable(_ => IO(w.record(s"begin:$name")) *> IO.defer(
         if (w.holding.contains(name)) w.entered.complete(()) *> w.go.get else IO.unit)) *>
-        IO.defer(if (w.refuse.getAndUpdate(now => if (now.contains(name)) None else now).contains(name)) IO.raiseError[Unit](new RuntimeException("a refused step")) else run))
+        IO.defer(if (w.refuse.getAndUpdate(now => if (now.contains(name)) None else now).contains(name)) IO.raiseError[Unit](new RuntimeException("a refused step"))
+          else if (w.holding.contains(name)) IO.never[Unit] else run))
         .guarantee(IO(w.record(s"end:$name")))
     def pruneCandidates: IO[Unit] = step("pruneCandidates", real.pruneCandidates)
     def deletePurged: IO[Unit] = step("deletePurged", real.deletePurged)
@@ -247,7 +250,8 @@ final class MongoScheduledRoleTest extends ServerSuite {
     timed("cancelled during a pass") { placed(true) { (f, path, root) =>
       serve(new World, path, workers = false).use(running => IO.blocking(seed(running.root))).unsafeRunSync()
       val w = new World
-      // The pass is held in flight, as a long statement holds it, until the graph's last resource has been released.
+      // The pass is held in flight, as a long statement holds it, until the graph's last resource has been released; from
+      // then on only the cancellation of the loop ends it.
       w.holding = Some("retire")
       w.afterRoots = w.go.complete(()).void
       val upkeep = (for {

@@ -345,7 +345,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     }}}
   }
 
-  test("serve and serve-standby plan one serving graph without PostgreSQL's database and listen; a report is one final line, and a refusal still ends it") {
+  test("serve plans one serving graph without PostgreSQL's database and listen; a report is one final line, and a refusal still ends it") {
     timed("serving and reports") { MongoFixture { f => directory { dir =>
       val c = config()
       prepare(f, c)
