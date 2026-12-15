@@ -117,6 +117,8 @@ final class FilesSelectionRefusalTest extends munit.FunSuite {
           assertEquals(Files.list(held).iterator.asScala.toList, Nil)
           assertEquals((stub.manifestCalls.get, stub.embeddingCalls.get, stub.chatCalls.get), (0, 0, 0))
           assert(endpoint.accept() == null, "a verb connected to the endpoint of the file")
+          // The listener holds what connects to it: a connection made by a verb would have been seen above.
+          Using.resource(new java.net.Socket("127.0.0.1", endpoint.socket.getLocalPort))(_ => assert(endpoint.accept() != null, "the listener holds no connection"))
         }}}.unsafeRunSync()
       }
     }
