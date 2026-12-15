@@ -305,16 +305,15 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
   // ---- the destructive call and its two listings -----------------------------------------------------------------------------
 
   /** What one step did: the names it removed, by role, and the projection after it. */
-  private final case class CallRecord(name: String, removed: Map[String, Int], shape: Map[String, Set[String]], firstGone: Boolean)
+  private final case class CallRecord(name: String, removed: Map[String, Int], shape: Map[String, Set[String]])
   /** The unrelated final the test made after the transfer, and its entry as the first listing saw it. */
   private final case class Unowned(hex: String, entry: Entry)
 
   private def path(hex: String): String = s"objects/${hex.take(2)}/$hex"
   private val finals = "objects/[0-9a-f]{2}/[0-9a-f]{32}"
 
-  private final class Watch(a: Arena, val roles: Map[String, String], unowned: Unowned, safe: Set[String]) {
+  private final class Watch(a: Arena, val roles: Map[String, String], unowned: Unowned, var safe: Set[String]) {
     val records = Vector.newBuilder[CallRecord]
-    var firstGone = false
 
     /** The directory holds exactly the finals that the ownership rows name and the one unowned final, each a regular file of one link. */
     def ledger(listed: Vector[Entry], rows: Vector[Obj], context: String): Unit = {
@@ -353,7 +352,7 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
       assertEquals(mentioning(a.db, safe), keptBefore, s"$name: the rows of the neighbours are as they were")
       val removed = expected.toVector.map(h => roles.getOrElse(rowsBefore.find(_.hex == h).get.source, "?")).groupBy(identity).view.mapValues(_.size).toMap
       println(s"  ${a.label} '$name': removed ${expected.size} names by role $removed")
-      records += CallRecord(name, removed, shape(a.db, roles), firstGone)
+      records += CallRecord(name, removed, shape(a.db, roles))
     }
   }
 
@@ -362,7 +361,7 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
   /** What is inherited (or, on the ordinary store, written first): the session the workflow purges first, the survivor, their contents,
     * and the importer's own names of the first's objects where there is an importer. */
   private final case class Cast(first: UUID, firstContent: List[String], survivor: UUID, survivorContent: List[String], oracle: Option[Set[String]])
-  private final case class Outcome(watch: Watch, ended: UUID, live: UUID, neighbor: UUID, later: UUID, firstRefusal: Left[String, List[String]], laterRefusal: Left[String, List[String]],
+  private final case class Outcome(watch: Watch, dirAtEnd: Vector[Entry], debtAtEnd: Map[String, Vector[BsonDocument]], ended: UUID, live: UUID, neighbor: UUID, later: UUID, firstRefusal: Left[String, List[String]], laterRefusal: Left[String, List[String]],
       endedState: (UploadPhase, Int))
 
   private def refused(found: Either[String, List[String]], what: String): Left[String, List[String]] = found match {
@@ -396,7 +395,8 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
       val roles = Map(cast.first.toString -> "first", later.toString -> "later", attemptSource(ended) -> "ended", neighbor.toString -> "neighbor",
         attemptSource(live) -> "live", cast.survivor.toString -> "survivor")
       assertEquals(roles.size, 6, "six distinct sources")
-      val safe = Set(neighbor.toString, cast.survivor.toString, attemptSource(live), live.toString)
+      // The neighbours' rows are frozen for every call; the first session's too, until its purge is marked.
+      val safe = Set(neighbor.toString, cast.survivor.toString, attemptSource(live), live.toString, cast.first.toString)
       def rowsOf(role: String, kind: String): Set[String] = shape(a.db, roles).getOrElse(s"$role/$kind", Set.empty[String])
       val erased = "state=Erased proofEmpty=true claimed=true"
       val named = "state=Named proofEmpty=false claimed=false"
@@ -405,7 +405,8 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
       def finishedPurge(role: String): Unit = {
         assertEquals(rowsOf(role, "object"), Set(erased), s"the objects of the $role role are erased")
         assertEquals(rowsOf(role, "source"), Set("tombstone=true"), s"the $role source stays a tombstone")
-        assert(rowsOf(role, "cursor").subsetOf(Set("epochsDone=true done=true")), s"the purge cursor of the $role role is finished: ${rowsOf(role, "cursor")}")
+        assertEquals(rowsOf(role, "cursor"), Set("epochsDone=true done=true"), s"the purge cursor of the $role role is finished")
+        assert(rowsOf(role, "tail").forall(_.endsWith("cleaned=true")), s"every tail of the $role role is cleaned to its end: ${rowsOf(role, "tail")}")
         assertEquals(markedSources(a.db), Set.empty[String], s"the $role marker is completed")
       }
       def holds(step: String): Unit = {
@@ -448,9 +449,9 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
       holds("after the sweep"); assertEquals(read(served, owner, cast.first), Right(cast.firstContent), "the sweep left the first session served")
       val endedState = state(ended)
 
+      watch.safe = watch.safe - cast.first.toString
       watch.call("purge of the first session: the mark")(Set.empty)(purge(cast.first))
       watch.call("deletePurged: the first session", cast.oracle)(purgedNames(a.db))(deletePurged())
-      watch.firstGone = true
       finishedPurge("first")
       val firstRefusal = refused(read(served, owner, cast.first), "the purged first session")
       holds("after the first purge")
@@ -466,15 +467,18 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
       watch.call("deletePurged again: nothing is queued")(purgedNames(a.db))(deletePurged())
       holds("after the repeated passes")
       assertEquals(state(ended), endedState, "the ended attempt answers as it did after its sweep")
-      Outcome(watch, ended, live, neighbor, later, firstRefusal, laterRefusal, endedState)
+      Outcome(watch, listing(a.dir), debt(a.db), ended, live, neighbor, later, firstRefusal, laterRefusal, endedState)
     }
   }
 
   /** Release was done: serve AGAIN and read through the second handle. Still purged, the survivor and the neighbour served, the listing and the
     * rows of the debt equal to what the first handle left, nothing resurrected by the maintenance passes, and the live attempt commits. */
   private def afterRestart(a: Arena, cast: Cast, out: Outcome): Unit = {
+    // Across the release itself: what the first handle left at its end is what the directory and the rows hold after it.
     val dirAfter = listing(a.dir)
     val debtAfter = debt(a.db)
+    assertEquals(dirAfter, out.dirAtEnd, "the release changed the directory")
+    assertEquals(debtAfter, out.debtAtEnd, "the release changed the ownership and debt rows")
     val owner = a.d.owner
     serving(a) { served =>
       assertEquals(listing(a.dir), dirAfter, "the second serving left the directory as it was")
@@ -550,11 +554,8 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
     val theirs = ordinary.getOrElse(fail("the ordinary run did not finish"))
     assertEquals(ours.map(_.name), theirs.map(_.name))
     ours.zip(theirs).foreach { (i, o) =>
-      // The first session is inherited on one store and written on the other: its rows are compared from the step that purged it on.
       assertEquals(i.removed, o.removed, s"${i.name}: the names removed, by role")
-      def comparable(step: CallRecord): Map[String, Set[String]] =
-        step.shape.filterNot((key, _) => key.startsWith("survivor/") || (!step.firstGone && key.startsWith("first/")))
-      assertEquals(comparable(i), comparable(o), s"${i.name}: the live rows, by role and kind")
+      assertEquals(i.shape, o.shape, s"${i.name}: the live rows, by role and kind (the inherited roles included)")
     }
     // What was compared is not empty: every role that the workflow touched has rows of the kinds that carry the debt.
     val last = ours.last.shape
