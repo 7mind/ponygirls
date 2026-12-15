@@ -12,24 +12,50 @@ import scala.util.control.NonFatal
   * catalog as the joined storage. Bare startup must already have laid out the database. The caller closes this
   * handle and resolves the identity before calling `start`. This is not a selector or a proof of process readiness. */
 private[chronicle] final class MongoSearchStartup private (store: MongoStore, endpoint: MongoEndpoint, config: Config,
-    limits: Limits, seam: UnitSeam, files: MongoFilePlacement) extends AutoCloseable {
+    limits: Limits, seam: UnitSeam, files: MongoFilePlacement,
+    successor: Option[MongoSuccessorSearchPlacement.Authority]) extends AutoCloseable {
   private[mongodb] val catalog = IndexProfileCatalog.current(config)
   val storage: MongoStorage = MongoStorage.withSearchUnits(store, config, catalog, limits, seam,
     MongoSearchUnits.Hooks.none, files)
 
   def saved(): MongoSearchStartup.Saved = MongoSearchStartup.saved(store)
 
+  /** How a unit is judged to hold the placement this handle serves: the ordinary check for the root it was opened with (or for the
+    * database's own bytes), and, for the handle of a checked successor, only that checked successor's own (never the ordinary check's
+    * weaker or other reading of it). */
+  private val placed: ReadUnit => Unit = successor match {
+    case Some(authority) => authority.requirePlacement
+    case None => unit => MongoFilePlacement.requirePlacement(unit, MongoFilePlacement.rootOf(files))
+  }
+
+  /** What the first serving of a completed import makes of the catalogue where it is absent: the release's, and, for a directory-placed
+    * import, the file rows that its placement declares (the Store route's database holds no such collection and is not given one). */
+  private val completing: ponygirls.mongodb.Direct => Unit = successor match {
+    case Some(_) => direct => { Catalogue.ensure(direct); Catalogue.ensureExternal(direct) }
+    case None => Catalogue.ensure
+  }
+
   private def verifyBare(): Unit = {
     val observed = MongoInventory.read(endpoint, store.limits)
     Catalogue.requireBare(observed)
     MongoFilePlacement.rootOf(files).foreach { binding =>
       Catalogue.requireExternal(observed)
-      MongoFilePlacement.requireSelection(observed.runtime.flatMap(_.uuid).contains(binding.archive))
+      successor match {
+        case Some(authority) => authority.requireIncarnation(observed, endpoint)
+        case None => MongoFilePlacement.requireSelection(observed.runtime.flatMap(_.uuid).contains(binding.archive))
+      }
     }
   }
 
   def start(resolution: MongoSearchStartup.Resolved, report: String => Unit): MongoSearchStartup.Witness =
-    storage.startJoined(resolution, () => verifyBare(), () => MongoRetrieval.prepareCollections(store), report)
+    storage.startJoined(resolution, placed, () => verifyBare(), () => MongoRetrieval.prepareCollections(store), report)
+
+  /** The same handle, over the same store and the same bytes, judged as the successor of the transfer that `authority` was derived
+    * from (it must name the root this handle serves). The first handle is left to its caller: it holds nothing of its own. */
+  private[mongodb] def successorOf(authority: MongoSuccessorSearchPlacement.Authority): MongoSearchStartup = {
+    MongoFilePlacement.requireSelection(MongoFilePlacement.rootOf(files).contains(authority.root) && successor.isEmpty)
+    new MongoSearchStartup(store, endpoint, config, limits, seam, files, Some(authority))
+  }
 
   /** The store this handle owns: the checked start of an imported archive reads it again before it decides a write. */
   private[mongodb] def held: MongoStore = store
@@ -38,13 +64,13 @@ private[chronicle] final class MongoSearchStartup private (store: MongoStore, en
     * bare yet. `reconfirm` is the caller's reading of the occurrence, called before the catalogue is completed and again before
     * the installation unit. */
   private[mongodb] def activate(resolution: MongoSearchStartup.Resolved, reconfirm: () => Unit, report: String => Unit): MongoSearchStartup.Witness =
-    storage.activateImported(resolution, reconfirm, () => verifyBare(), () => MongoRetrieval.prepareCollections(store), report)
+    storage.activateImported(resolution, placed, reconfirm, completing, () => verifyBare(), () => MongoRetrieval.prepareCollections(store), report)
 
   def reopen(resolution: MongoSearchStartup.Resolved): MongoSearchStartup.Witness =
     storage.reading(confirm(_, resolution))
 
   private[mongodb] def confirm(unit: ReadUnit, resolution: MongoSearchStartup.Resolved): MongoSearchStartup.Witness =
-    MongoSearchStartup.reopenOn(unit, resolution, catalog, MongoFilePlacement.rootOf(files))
+    MongoSearchStartup.reopenOn(unit, resolution, catalog, MongoFilePlacement.rootOf(files), placed)
 
   def close(): Unit = store.close()
 }
@@ -69,7 +95,7 @@ private[chronicle] object MongoSearchStartup {
 
   private[mongodb] def on(store: MongoStore, endpoint: MongoEndpoint, config: Config, limits: Limits,
       seam: UnitSeam, files: MongoFilePlacement): MongoSearchStartup =
-    new MongoSearchStartup(store, endpoint, config, limits, seam, files)
+    new MongoSearchStartup(store, endpoint, config, limits, seam, files, None)
 
   private final case class Entry(ordinal: Long, adoption: AdoptedManifest)
 
@@ -186,10 +212,15 @@ private[chronicle] object MongoSearchStartup {
   /** Every search change, including the rules, adoption and receipt, commits with the registry, owner targets
     * and joined admission. The disk reservation, if selected, must already match this same archive. */
   private[mongodb] def installing[A](unit: WriteUnit, resolved: Resolved, profile: IndexProfile,
-      root: Option[RootBinding])(install: => A): (A, Witness) = {
+      root: Option[RootBinding])(install: => A): (A, Witness) =
+    installing(unit, resolved, profile, root, MongoFilePlacement.requirePlacement(_, root))(install)
+
+  /** [[installing]] where the caller names how the unit is judged to hold the placement (a checked successor's own). */
+  private[mongodb] def installing[A](unit: WriteUnit, resolved: Resolved, profile: IndexProfile,
+      root: Option[RootBinding], placed: ReadUnit => Unit)(install: => A): (A, Witness) = {
     MongoTransferJournal.guard(unit)
     Layout.require(unit)
-    MongoFilePlacement.requirePlacement(unit, root)
+    placed(unit)
     val _ = installed(unit, root)
     val saved = deciding(unit, resolved, profile)
     val resolution = resolved.choice
@@ -221,11 +252,16 @@ private[chronicle] object MongoSearchStartup {
     reopenOn(unit, resolved, catalog, None)
 
   private[mongodb] def reopenOn(unit: ReadUnit, resolved: Resolved, catalog: IndexProfileCatalog,
-      root: Option[RootBinding]): Witness = {
+      root: Option[RootBinding]): Witness =
+    reopenOn(unit, resolved, catalog, root, MongoFilePlacement.requirePlacement(_, root))
+
+  /** [[reopenOn]] where the caller names how the unit is judged to hold the placement (a checked successor's own). */
+  private[mongodb] def reopenOn(unit: ReadUnit, resolved: Resolved, catalog: IndexProfileCatalog,
+      root: Option[RootBinding], placed: ReadUnit => Unit): Witness = {
     val profile = catalog.preferred
     MongoTransferJournal.guard(unit)
     Layout.require(unit)
-    MongoFilePlacement.requirePlacement(unit, root)
+    placed(unit)
     val _ = installed(unit, root)
     compatible(MongoManifestNamespaceBinding.requireBound(unit, layouts(profile)))
     checkProfile(resolved.choice, profile)
