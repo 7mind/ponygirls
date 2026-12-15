@@ -494,7 +494,7 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
     }}}
   }
 
-  test("an admitted handle cannot claim, unlink or move a file of the directory: the scan of every populated shard, the purge of its source and the upload sweep leave the directory, the ownership rows and the head's restart as they were") {
+  test("an admitted handle cannot claim, unlink or move a file that no ticket names: the scan of every populated shard leaves the directory and the ownership rows as they were, and the purge of its source finishes and unlinks exactly the files that its postings name") {
     timed("sealed recovery") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
       val root = dir.reserve(archive)
       dir.adopt(root)
@@ -522,19 +522,25 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
         // The explicit scan of every populated shard, from the admitted storage: no scope is entered.
         val recovery = new ClickHouseFileRecovery(ready.native, placement)
         shards.foreach(shard => assertEquals(recovery.scan(shard, None), None))
-        // The purge of the source whose files these are, and the sweep, however often maintenance runs them.
+        // The purge of the source whose files these are, and the sweep, however often maintenance runs them: the purge FINISHES.
+        // The files it removes are the ones that the source's postings name, read before it; the unknown object stays.
+        val named = ready.native.reading(view => view.range(ChronicleKinds.FileOwned.page(saved.sessionId)(None, 100)).map(ClickHouseFileRows.ownedId(saved.sessionId, _)))
+        val predicted = named.map(id => dir.path.relativize(DiskByteFixture.finalPath(dir.path, id)).toString).toSet
+        assertEquals(predicted, objects.toSet)
         assert(ready.native.mutations.mutate("owner")(_.purge(saved.sessionId)))
         (1 to 3).foreach { _ =>
           run(ready.native.maintenance.deletePurged)
           run(ready.native.maintenance.sweepUploads)
         }
-        assertEquals(listing(dir.path), directory)
-        assertEquals(versions(f.db, Ownership), owners)
+        assertEquals(listing(dir.path), directory -- predicted)
+        assertEquals(ready.native.reading(view => view.range(ChronicleKinds.PurgeQ.page()(None, 100)).size), 0)
+        assertEquals(ready.native.reading(view => view.range(ChronicleKinds.FileOwned.page()(None, 100)).size), 0)
         assertEquals(count(f.db, ChronicleKinds.FileOrphan.name), 0L)
-        objects.foreach { name =>
-          val bytes = Files.readAllBytes(dir.path.resolve(name))
-          assertEquals(placement.bytes.read(ObjectId.fromHex(name.split('/').last), 0L, bytes.length).toVector, bytes.toVector)
-        }
+        assertEquals(versions(f.db, Set(ChronicleKinds.FileObserved.name)), owners.filter(_._2 == ChronicleKinds.FileObserved.name))
+        named.foreach(id => intercept[ByteFailure.Missing](placement.bytes.read(id, 0L, 1)))
+        // The scan, after the purge as before it, still enters no scope and the unknown object stays.
+        shards.foreach(shard => assertEquals(recovery.scan(shard, None), None))
+        assertEquals(listing(dir.path), directory -- predicted)
       }))
       // The head is later than the completion's, the source is purged, and the import still reopens.
       assertEquals(probe(w).occurrence, probed.occurrence)
@@ -544,9 +550,9 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
 
   private val plain: Config = ChronicleFixtures.config()
 
-  test("the same recovery over memory bytes: unsealed it unlinks the unknown object and the purged file, behind the seal it enters nothing") {
+  test("the same recovery over memory bytes: unsealed it unlinks the unknown object and the purged file, behind the seal only the purged file, which its ticket names") {
     timed("sealed against unsealed") {
-      def lifecycle(sealing: Boolean): (Set[ObjectId], Set[ObjectId], Boolean) = ClickHouseFixture { f =>
+      def lifecycle(sealing: Boolean): (Set[ObjectId], Set[ObjectId], ObjectId, Set[ObjectId]) = ClickHouseFixture { f =>
         val bytes = ObservedImmutableBytes.memory()
         val binding = RootBinding(FileLayout.Version, UUID.randomUUID(), UUID.randomUUID(), 0L, 0L)
         Using.resource(ClickHouseFilePlacement.withBytes(binding, if (sealing) ClickHouseImportedFilesStart.sealedBytes(bytes) else bytes)) { selection =>
@@ -566,16 +572,16 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
             run(storage.maintenance.sweepUploads)
           }
           val erased = bytes.operations.collect { case ObservedImmutableBytes.Operation.Erase(id) => id }.toSet
-          val kept = (named + unknown).forall(id => scala.util.Try(bytes.read(id, 0L, 1)).isSuccess)
-          (erased, named + unknown, kept)
+          val kept = (named + unknown).filter(id => scala.util.Try(bytes.read(id, 0L, 1)).isSuccess)
+          (erased, named, unknown, kept)
         }
       }
-      val (open, all, openKept) = lifecycle(sealing = false)
-      assertEquals(open, all)
-      assert(!openKept)
-      val (closed, _, closedKept) = lifecycle(sealing = true)
-      assertEquals(closed, Set.empty[ObjectId])
-      assert(closedKept)
+      val (open, openNamed, openUnknown, openKept) = lifecycle(sealing = false)
+      assertEquals(open, openNamed + openUnknown)
+      assertEquals(openKept, Set.empty[ObjectId])
+      val (closed, closedNamed, closedUnknown, closedKept) = lifecycle(sealing = true)
+      assertEquals(closed, closedNamed)
+      assertEquals(closedKept, Set(closedUnknown))
     }
   }
 }

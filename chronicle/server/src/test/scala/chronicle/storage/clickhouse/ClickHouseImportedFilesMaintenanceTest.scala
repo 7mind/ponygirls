@@ -568,4 +568,27 @@ final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFix
       }))
     }}}
   }
+
+  test("the named entry opens the scope of one object and unlinks only the object that its ticket names") {
+    val memory = ObservedImmutableBytes.memory()
+    val closed = ClickHouseImportedFilesStart.sealedBytes(memory)
+    val binding = RootBinding(FileLayout.Version, UUID.randomUUID(), UUID.randomUUID(), 0L, 0L)
+    val token = RawFiles.token(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID())
+    def put(text: String): ObjectId = memory.withStaging(token)(memory.put(token, BoundedBlocks(1L, None, Iterator(text.getBytes(UTF_8))))).id
+    val named = put("a")
+    val other = put("b")
+    assertEquals(closed.tryReclaim(named.shard)(fail("a reclaim scope was entered")), None)
+    intercept[ByteFailure.Invalid](closed.erase(named))
+    val answer = ClickHouseImportedFilesStart.named(closed, named) { unlink =>
+      // A ticket for another object of the very shard is no ticket of this scope.
+      intercept[ByteFailure.Invalid](unlink(EraseClaim.Ticket(binding, other, UUID.randomUUID())))
+      assertEquals(memory.read(other, 0L, 1).toVector, "b".getBytes(UTF_8).toVector)
+      unlink(EraseClaim.Ticket(binding, named, UUID.randomUUID()))
+      "done"
+    }
+    assertEquals(answer, Some("done"))
+    assertEquals(memory.operations.collect { case ObservedImmutableBytes.Operation.Erase(id) => id }.toSet, Set(named))
+    intercept[ByteFailure.Missing](memory.read(named, 0L, 1))
+    assertEquals(memory.read(other, 0L, 1).toVector, "b".getBytes(UTF_8).toVector)
+  }
 }
