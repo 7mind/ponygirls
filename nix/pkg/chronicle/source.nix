@@ -217,6 +217,12 @@ in {
   modelsWebBrowserTests = backendSource "models-web-browser-tests-source" [ "shared/models-web" "shared/account-web" "shared/ui-web"
     "shared/model-http/src/test/resources/models-answer-examples.json"
     "chronicle/web/package.json" "chronicle/web/package-lock.json" ];
+  # Chronicle's static image and the JDK's secure directory streams (nix/pkg/chronicle/native-streams.nix): the dlsym
+  # object with its self-test, the correction of the JDK class, and the probe of the image's streams.
+  chronicleStaticDlsym = backendSource "chronicle-static-dlsym-source" [ "chronicle/server/native-image/static_dlsym.c"
+    "chronicle/server/native-image/static_dlsym_test.c" ];
+  chronicleJdkCorrection = backendSource "chronicle-jdk-correction-source" [ "chronicle/server/native-image/UnixSecureDirectoryStream.patch" ];
+  chronicleNativeStreamsProbe = backendSource "chronicle-native-streams-probe-source" [ "chronicle/server/native-image/NativeStreamsProbe.java" ];
   manurePosix = backendSource "manure-posix-source" [ "manure/server/src/main/c"
     "manure/server/src/main/java/manure/storage/PosixNative.java"
     "manure/server/src/main/java/manure/storage/NativeFailure.java" ];
