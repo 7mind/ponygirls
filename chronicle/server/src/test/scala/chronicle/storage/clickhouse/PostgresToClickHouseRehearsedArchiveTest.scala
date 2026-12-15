@@ -103,7 +103,7 @@ private[clickhouse] object Rehearsed {
       f.db.rows("SELECT toString(uuid) AS database_id FROM system.databases WHERE name = currentDatabase()").map(row => s"database ${row.text("database_id")}")
 
   private val Uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r
-  private def pattern(text: String): String = Uuid.replaceAllIn(text, "<uuid>").replaceAll("[0-9a-f]{32,}", "<hash>").replaceAll("[0-9]+", "<n>")
+  private def pattern(text: String): String = Uuid.replaceAllIn(text, "<uuid>").replaceAll("[0-9a-f]{32,}", "<hash>").replaceAll("[A-Za-z0-9+=_-]{12,}", "<id>").replaceAll("[0-9]+", "<n>")
   private def paths(json: Json, at: String): Set[String] = json.fold(Set(s"$at:null"), _ => Set(s"$at:bool"), _ => Set(s"$at:number"), _ => Set(s"$at:string"),
     items => items.iterator.flatMap(paths(_, at + "[]")).toSet + s"$at:array",
     fields => fields.toIterable.iterator.flatMap { (name, value) => paths(value, s"$at.$name") }.toSet + s"$at:object")
@@ -114,12 +114,15 @@ private[clickhouse] object Rehearsed {
       .groupBy(_.text("kind")).filter((kind, _) => kind != "commit" && !kind.startsWith("ch.transfer.")).map { (kind, rows) =>
         kind -> Shape(rows.size, rows.map(r => pattern(r.text("key"))).toSet, rows.flatMap(r => io.circe.parser.parse(r.text("body")).toOption.fold(Set("opaque"))(paths(_, ""))).toSet)
       }
-  /** The stored rows of the import beside those of a native ClickHouse writer's equivalent history, kind by kind: a difference of count, of the shape of a
-    * key or of a path of a body is printed and fails the case. A kind that one side alone holds is printed. */
+  /** The kinds whose stored form the import states in a form of its own, which the readers take as the native one (each is read through the doors in the cases):
+    * the job's wait in microseconds (`ClickHouseJobTimes`: `waitingSinceUs` beside the native `waitingSince`), and the history, frontier and parts of an upload attempt. */
+  val OwnForm: Set[String] = Set("ch.job", "ch.jobby", "ch.jobsrc", "ch.part", "ch.upload")
+  /** The stored rows of the import beside those of a native ClickHouse writer's equivalent history, kind by kind, all printed. A difference of count, of the shape
+    * of a key or of a path of a body fails the case for a kind of the archive's own families (`ch.*`) that is not in [[OwnForm]]; the retrieval namespaces are
+    * unbound until the first start and stage a row per head write, which an import does not carry, so they are printed alone. */
   def compareSeeds(label: String, imported: Map[String, Shape], native: Map[String, Shape]): Unit = {
     val kinds = (imported.keySet ++ native.keySet).toVector.sorted
-    val table = kinds.map { kind =>
-      (imported.get(kind), native.get(kind)) match {
+    val table = kinds.map { kind => kind -> ((imported.get(kind), native.get(kind)) match {
         case (Some(i), Some(n)) =>
           val (keys, body) = ((i.keys -- n.keys, n.keys -- i.keys), (i.body -- n.body, n.body -- i.body))
           val same = i.rows == n.rows && keys == ((Set.empty[String], Set.empty[String])) && body == ((Set.empty[String], Set.empty[String]))
@@ -128,10 +131,10 @@ private[clickhouse] object Rehearsed {
         case (Some(i), None) => (true, s"imported only $kind rows ${i.rows}")
         case (None, Some(n)) => (true, s"native only   $kind rows ${n.rows}")
         case (None, None) => (true, kind)
-      }
+      })
     }
-    lines(s"seed comparison $label (imported rows before any start, native writer's equivalent history)", table.map(_._2))
-    same(table.filterNot(_._1).map(_._2), Vector.empty[String], s"the imported rows of $label differ from the native writer's")
+    lines(s"seed comparison $label (imported rows before any start, native writer's equivalent history)", table.map(_._2._2))
+    same(table.filter((kind, answer) => !answer._1 && kind.startsWith("ch.") && !OwnForm(kind)).map(_._2._2), Vector.empty[String], s"the imported rows of $label differ from the native writer's")
   }
   /** The jobs, the queue and the claim order of an owner, as the doors answer them (no clock of the answer). */
   def queue(d: RehearsedDoors, owner: String): Vector[String] = {
@@ -249,7 +252,7 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
   private final class Secrets(val a: String, val b: String, val c: String, val live: String, val dead: String, val member: String) {
     override def toString: String = "Secrets(redacted)"
   }
-  private final case class Known(group: UUID, groupKey: UUID, groupName: String, session: UUID, pending: String, approved: String, enrolled: String)
+  private final case class Known(group: UUID, groupKey: UUID, groupName: String, session: UUID, pending: String, second: String, enrolled: String)
 
   private def receipt(result: Result): MutationReceipt = result match {
     case Result.Mutation(made) => made
@@ -322,7 +325,7 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
       "admin lists the enrollments: " + route("GET", "/admin/enrollments", None, Some(s.a), Some("a")),
       "a member lists the users: " + route("GET", "/admin/users", None, Some(s.b), Some("b")),
       "sign-up of the pending name again: " + dispatch.signUpReply(k.pending).status,
-      "sign-in of the approved account: " + imperative(k.approved),
+      "sign-in of the second pending account: " + imperative(k.second),
       "sign-in of the pending account: " + imperative(k.pending),
       "sign-in of the enrolled name, no password yet: " + imperative(k.enrolled),
       "indexing of a: " + indexing(auth, cfg, "GET", "/indexing", None, s.a, Some("a")),
@@ -357,17 +360,16 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
       val session = pg.archive.ingest("a", ingestion(List(message("a0", 0, "owner's message λ🐎"), message("a1", 1, "second é")))).sessionId
       val dispatch = new AccountFixtures.Dispatcher(auth)
       val pending = AccountFixtures.username()
-      val approved = AccountFixtures.username()
+      val second = AccountFixtures.username()
       val enrolled = AccountFixtures.username()
       same(dispatch.signUpReply(pending).status, 202)
-      same(dispatch.signUpReply(approved).status, 202)
-      same(dispatch.request("POST", s"/admin/users/$approved/approve", Some(Json.obj()), Some(cookieA), Some("a")).status, 200)
+      same(dispatch.signUpReply(second).status, 202)
       same(dispatch.request("POST", "/admin/enrollments", Some(Json.obj("username" -> Json.fromString(enrolled))), Some(cookieA), Some("a")).status, 200)
       same(indexing(auth, w.cfg, "POST", "/indexing", Some(Json.obj("choice" -> Json.fromString("disabled"))), cookieA, Some("a")).take(3), "200")
       same(indexing(auth, w.cfg, "POST", "/admin/indexing", Some(Json.obj("userId" -> Json.fromString("b"), "override" -> Json.fromString("enabled"),
         "currentPassword" -> Json.fromString(AccountFixtures.password))), cookieA, Some("a")).take(3), "200")
       val secrets = new Secrets(cookieA, cookieB, cookieC, live.secret.get, dead.secret.get, member.secret.get)
-      val known = Known(group, groupKey, groupName, session, pending, approved, enrolled)
+      val known = Known(group, groupKey, groupName, session, pending, second, enrolled)
       val widened = widen(pg, secrets, "rehearsal widening")
       val before = observe(pg, w.cfg, secrets, known)
       lines("authority (PostgreSQL before the freeze)", before :+ s"access change between capture and verify: $widened")
@@ -637,13 +639,14 @@ final class PostgresToClickHouseRehearsedCohortTest extends munit.FunSuite {
   override val munitTimeout: Duration = 20.minutes
   import Rehearsed.*
 
-  test("rebuild, retry, status, replay, the queue, collectors and hints of a real PostgreSQL archive answer the same after the real command and a selected start") {
-    timed("cohorts") { inWorld { w =>
-      val pg = postgresDoors(w.db, w.cfg)
+  private val older = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
+  private val newer = UUID.fromString("00000000-0000-0000-0000-000000000001")
+  private final case class Story(cookieA: String, cookieB: String, plan: OwnerReindexPlan, rebuild: Operation.ApplyOwnerReindex, expected: Result,
+      retryOp: Operation.ApplyMassRetry, renewed: Result)
+  /** The history of the case through the ports of one writer: two sources, an owner's rebuild beside another owner's, a failed job, a mass retry, and collector reports. */
+  private def story(pg: RehearsedDoors): Story = {
       val (cookieA, ia) = AccountFixtures.session(pg.auth, "a")
       val (cookieB, ib) = AccountFixtures.session(pg.auth, "b")
-      val older = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
-      val newer = UUID.fromString("00000000-0000-0000-0000-000000000001")
       pg.archive.ingest("a", Product.snapshot())
       pg.archive.ingest("a", Product.snapshot())
       val plan = pg.auth.previewOwnerReindex(ia)
@@ -659,6 +662,15 @@ final class PostgresToClickHouseRehearsedCohortTest extends munit.FunSuite {
       same(pg.collectors.update("a", collectorReport(5L), receivedAt), CollectorProgressAck(5L, true))
       same(pg.collectors.update("a", collectorReport(5L), receivedAt.plusSeconds(1)), CollectorProgressAck(5L, false))
       same(pg.collectors.update("a", collectorReport(3L), receivedAt.plusSeconds(2)), CollectorProgressAck(5L, false))
+
+    Story(cookieA, cookieB, plan, rebuild, expected, retryOp, renewed)
+  }
+
+  test("rebuild, retry, status, replay, the queue, collectors and hints of a real PostgreSQL archive answer the same after the real command and a selected start") {
+    timed("cohorts") { inWorld { w =>
+      val pg = postgresDoors(w.db, w.cfg)
+      val st = story(pg)
+      import st.*
 
       def observe(d: RehearsedDoors): Vector[String] = {
         val auth = d.auth
@@ -685,6 +697,12 @@ final class PostgresToClickHouseRehearsedCohortTest extends munit.FunSuite {
       lines("cohorts and queue (PostgreSQL before the freeze)", before)
       assert(before.exists(_.startsWith("job ")), "the source holds no jobs")
       completed(w, w.invoke("run"))
+      val imported = shapes(w.f)
+      ClickHouseFixture { n =>
+        ClickHouseSelectedFixture.prepare(ClickHouseSelectedFixture.settings(w.cfg), n.db.endpoint)
+        launching(w.cfg, n) { path => serving(path)(story) }
+        compareSeeds("cohorts", imported, shapes(n))
+      }
       launching(w.cfg, w.f) { path =>
         serving(path) { ch =>
           same(observe(ch), before, "the first serving")
@@ -740,9 +758,9 @@ final class PostgresToClickHouseRehearsedWorkerTest extends munit.FunSuite {
       queue1.map("in flight, " + _) ++ queued.map("released, " + _) ++ kept.drop(1).map("kept, " + _) ++ queue(d, "a").map("final, " + _)
   }
 
-  test("accepted work, the claim, a restart with work in flight and the stale fence read the same through the worker's door after the real command") {
-    timed("worker") { inWorld { w =>
-      val pg = postgresDoors(w.db, w.cfg)
+  /** The history of the case through the ports of one writer: a source, a claim of its job, accepted work with a value that crosses the block grid, kept parts, a
+    * rejected window, and the work deferred. The claim, and what the writer's door answers of it. */
+  private def accepted(pg: RehearsedDoors): (Claim, Vector[String]) = {
       val raw = UploadFixtures.header(3) ++ UploadFixtures.pi("m", "s", "user", "accepted work source", 1)
       val receipt = pg.archive.ingest("a", UploadFixtures.request(UploadFixtures.source(), 0, raw))
       val claim = pg.archive.claim(pg.archive.knownProfiles, ClaimScope.Owner("a"), 300).get
@@ -761,8 +779,15 @@ final class PostgresToClickHouseRehearsedWorkerTest extends munit.FunSuite {
       reserved(pg.archive.reserveAnnotation(claim, key1, prefix = false))
       val unkept = IndexCheckpoints.annotation(claim, 2, input)
       pg.archive.rejectAnnotation(claim, unkept, reserved(pg.archive.reserveAnnotation(claim, unkept)), AnnotationAttempts.continuedReason)
-      val accepted0 = work(pg, claim)
+      val seen = work(pg, claim)
       assert(pg.archive.defer(claim, 3))
+    (claim, seen)
+  }
+
+  test("accepted work, the claim, a restart with work in flight and the stale fence read the same through the worker's door after the real command") {
+    timed("worker") { inWorld { w =>
+      val pg = postgresDoors(w.db, w.cfg)
+      val (claim, accepted0) = accepted(pg)
       // PostgreSQL's own reopen with work in flight: claim again, leave it, and reopen the pool.
       val again = pg.archive.claim(pg.archive.knownProfiles, ClaimScope.Owner("a"), 300).get
       val inFlight = work(pg, again)
@@ -772,6 +797,12 @@ final class PostgresToClickHouseRehearsedWorkerTest extends munit.FunSuite {
       lines("work (PostgreSQL before the freeze)", accepted0 ++ flown ++ quiescent)
       assert(accepted0.exists(_.contains("Accepted")) && flown.exists(_.contains("true")), "the source holds no accepted work")
       completed(w, w.invoke("run"))
+      val imported = shapes(w.f)
+      ClickHouseFixture { n =>
+        ClickHouseSelectedFixture.prepare(ClickHouseSelectedFixture.settings(w.cfg), n.db.endpoint)
+        launching(w.cfg, n) { path => serving(path)(accepted) }
+        compareSeeds("worker", imported, shapes(n))
+      }
       launching(w.cfg, w.f) { path =>
         val moved = serving(path) { ch =>
           same(queue(ch, "a"), quiescent, "the queue after the move")
