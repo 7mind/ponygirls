@@ -6,7 +6,8 @@
 # granted before the readiness unit is active. Observed on each: the server starts after its readiness unit and runs as
 # the service's own user with the ClickHouse password loaded at runtime; a login, a restart, the first session read back
 # and a new login through the second process. No PostgreSQL is provisioned, migrated or backed up, no standby instance
-# and no deletion grant exist. Passwords are generated in the VMs and never printed.
+# and no deletion grant exist. Passwords are generated in the VMs; no password or cookie is on a command line the driver
+# prints.
 # On demand only: `nix build .#onDemand.chronicle-clickhouse-vm` (never part of verify).
 { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:
 let
@@ -15,7 +16,6 @@ let
   hmTree = builtins.fetchTree { type = "tarball"; url = hmSrc.url; narHash = hmSrc.outputHash; };
   secrets = "/var/lib/chronicle-e2e";
   home = "/home/alice/e2e";
-  password = "vm-only-synthetic-login-password";
   # Unreachable models: a declared identity is never asked of them, and nothing here waits for an answer.
   models = credentials: {
     annotation = { endpoint = "http://127.0.0.1:9/v1/chat/completions"; model = "annotation-model"; revision = "vm-v1"; credentialFile = "${credentials}/annotation-key"; timeoutSeconds = 60; maxResponseBytes = 4194304;
@@ -49,7 +49,13 @@ let
     install -d -m 0700 -o ${owner} ${directory}
     [ -e ${directory}/clickhouse-password ] || { (umask 077; ${pkgs.openssl}/bin/openssl rand -hex 24 > ${directory}/clickhouse-password); chown ${owner} ${directory}/clickhouse-password; }
     for key in annotation-key embedding-key; do [ -e ${directory}/$key ] || install -m 0600 -o ${owner} /dev/null ${directory}/$key; done
-    [ -e ${directory}/alice.pbkdf2 ] || { printf '%s\n' '${password}' | ${chroniclePackage}/bin/chronicle-server password-hash > ${directory}/alice.pbkdf2; chown ${owner} ${directory}/alice.pbkdf2; chmod 0600 ${directory}/alice.pbkdf2; }
+    # The login's password, its hash for the server and the sign-in request's body (read by curl from the file).
+    if [ ! -e ${directory}/alice.pbkdf2 ]; then
+      (umask 077; ${pkgs.openssl}/bin/openssl rand -hex 16 > ${directory}/login-password
+       ${chroniclePackage}/bin/chronicle-server password-hash < ${directory}/login-password > ${directory}/alice.pbkdf2
+       printf '{"login":"alice","password":"%s"}' "$(cat ${directory}/login-password)" > ${directory}/login.json)
+      chown ${owner} ${directory}/login-password ${directory}/alice.pbkdf2 ${directory}/login.json
+    fi
   '';
   vm = { lib, ... }: {
     virtualisation.useNixStoreImage = true;
@@ -128,9 +134,7 @@ in pkgs.testers.runNixOSTest {
     systemd.services.home-manager-alice = { after = [ "user@1000.service" ]; requires = [ "user@1000.service" ]; };
   };
   testScript = ''
-    import json, shlex
-
-    PASSWORD = "${password}"
+    import shlex
 
     def as_user(machine, user, command):
         return command if user is None else "su - " + user + " -c " + shlex.quote("XDG_RUNTIME_DIR=/run/user/1000 " + command)
@@ -138,24 +142,23 @@ in pkgs.testers.runNixOSTest {
     def ctl(machine, user, args):
         return machine.succeed(as_user(machine, user, "systemctl " + ("--user " if user else "") + args)).strip()
 
-    def http(machine, method, path, body=None, cookie=None):
-        """Status, body and the session cookie of one request to the server, from inside the guest."""
-        parts = ["curl -sS -o /tmp/answer -D /tmp/headers -w '%{http_code}' -X", method, "-H 'Origin: http://127.0.0.1:47330' -H 'Content-Type: application/json'"]
-        if cookie: parts.append("-H " + shlex.quote("Cookie: " + cookie))
-        if body is not None: parts.append("--data-binary " + shlex.quote(json.dumps(body)))
-        status = int(machine.succeed(" ".join(parts) + " http://127.0.0.1:47330" + path))
-        headers = machine.succeed("cat /tmp/headers")
-        session = [l.split(":", 1)[1].strip().split(";")[0] for l in headers.splitlines() if l.lower().startswith("set-cookie:")]
-        return status, machine.succeed("cat /tmp/answer"), (session[0] if session else None)
+    def http(machine, path, data=None, read=None, write=None):
+        """The status of one POST to the server, from inside the guest. No secret is on the command line (the driver
+        echoes it): the body comes from a file, and the session cookie stays in curl's cookie jars."""
+        parts = ["curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:47330' -H 'Content-Type: application/json'"]
+        if data: parts.append("--data-binary @" + data)
+        if read: parts.append("-b " + read)
+        if write: parts.append("-c " + write)
+        return int(machine.succeed(" ".join(parts) + " http://127.0.0.1:47330" + path))
 
-    def login(machine):
-        status, body, cookie = http(machine, "POST", "/api/login", {"login": "alice", "password": PASSWORD})
-        assert status == 200 and cookie, (status, body)
-        return cookie
+    def login(machine, base, jar):
+        assert http(machine, "/api/login", data=base + "/login.json", write=jar) == 200
+        # The session cookie, HttpOnly: curl's jar writes its line with the prefix `#HttpOnly_`.
+        machine.succeed("grep -q '^#HttpOnly_127.0.0.1' " + jar)
+        return jar
 
-    def refreshed(machine, cookie):
-        status, body, _ = http(machine, "POST", "/api/session/refresh", cookie=cookie)
-        assert status == 200, (status, body)
+    def refreshed(machine, jar):
+        assert http(machine, "/api/session/refresh", read=jar) == 200
 
     def stamp(machine, user, unit, name):
         return int(ctl(machine, user, "show -P " + name + " " + unit))
@@ -164,7 +167,7 @@ in pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(as_user(machine, user, "systemctl " + ("--user " if user else "") + "is-active " + unit), timeout=1200)
         machine.wait_until_succeeds("curl -sf http://127.0.0.1:47330/api/versions", timeout=1200)
 
-    def accept(machine, user, unit, readiness, owner):
+    def accept(machine, user, unit, readiness, owner, base):
         serving(machine, user, unit)
         # The server started after its readiness unit was active.
         assert stamp(machine, user, readiness, "ActiveEnterTimestampMonotonic") <= stamp(machine, user, unit, "ExecMainStartTimestampMonotonic")
@@ -173,17 +176,17 @@ in pkgs.testers.runNixOSTest {
         # Nothing of PostgreSQL, no standby or backup unit.
         units = machine.succeed(as_user(machine, user, "systemctl " + ("--user " if user else "") + "list-unit-files --no-legend"))
         assert not any(word in units for word in ["postgres", "chronicle-migrate", "chronicle-backup", "standby"]), units
-        first = login(machine)
+        first = login(machine, base, "/tmp/first.jar")
         refreshed(machine, first)
         ctl(machine, user, "restart " + unit)
         serving(machine, user, unit)
         # The second process reads the session the first one wrote, and writes again.
         refreshed(machine, first)
-        login(machine)
+        login(machine, base, "/tmp/second.jar")
 
     start_all()
-    accept(system, None, "chronicle.service", "chronicle-clickhouse-admin.service", "chronicle")
+    accept(system, None, "chronicle.service", "chronicle-clickhouse-admin.service", "chronicle", "${secrets}")
     home.wait_for_unit("home-manager-alice.service")
-    accept(home, "alice", "chronicle.service", "clickhouse-chronicle-ready.service", "alice")
+    accept(home, "alice", "chronicle.service", "clickhouse-chronicle-ready.service", "alice", "${home}")
   '';
 }
