@@ -383,8 +383,6 @@ private[mongodb] object RehearsedReads {
   * worker's claim and by the product's fill with provable half-float words (a signed zero among them) and a rounding-sensitive query.
   * PostgreSQL's shared search and Archive door answer every probe before the freeze; the dark selected process answers them again. */
 final class PostgresToMongoRehearsedRankingTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
   import RehearsedSupport.*
   import RehearsedReads.*
 
@@ -540,8 +538,9 @@ final class PostgresToMongoRehearsedRankingTest extends ServerSuite {
   * first, and a head that is ahead of its published view. The versions are pinned as on PostgreSQL, and every read of a pinned view, of
   * the published view and of the head is compared with PostgreSQL's answer before the freeze. */
 final class PostgresToMongoRehearsedLineageTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Measured on 15 Dec 2026, largest completed case time of six runs: 47.8 s, 47.4 s, 42.0 s, 41.3 s, 40.6 s and 38.0 s
+  // (host load 24 to 50). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 150.seconds
   import RehearsedSupport.*
   import RehearsedReads.*
 
@@ -726,8 +725,6 @@ final class PostgresToMongoRehearsedLineageTest extends ServerSuite {
   * off. Every revision is the product's own: an installing publication, and a publication that a count limit of zero refuses its index.
   * PostgreSQL answers before the freeze, with the second owner's indexing on and off; the selected process answers the off state. */
 final class PostgresToMongoRehearsedLivesTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
   import RehearsedSupport.*
   import RehearsedReads.*
 
@@ -878,8 +875,6 @@ final class PostgresToMongoRehearsedLivesTest extends ServerSuite {
   * work) and an installed survivor. PostgreSQL's own ordinary verification runs on the pre-state before the freeze. The collection
   * authority of a stopped store is a FIXTURE: no shipping provider exists, and nothing here shows a deployed exclusion. */
 final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
   import RehearsedSupport.*
   import RehearsedReads.*
 
