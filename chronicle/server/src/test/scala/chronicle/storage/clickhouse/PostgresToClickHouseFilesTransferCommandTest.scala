@@ -9,6 +9,7 @@ import chronicle.api.{ContentView, MessagesResult, RawFileInfo, RawManifest, Raw
 import chronicle.storage.clickhouse.ImportedFilesObservations as Observations
 import chronicle.storage.files.{DiskByteFixture, FileLayout, ObjectId, RootBinding}
 import chronicle.storage.transfer.*
+import chronicle.storage.transfer.Admission
 import chronicle.storage.transfer.Manifest.{Kind as Logical, Wire as _, *}
 import chronicle.storage.transfer.TransferPairSupport as Pair
 import io.circe.Json
