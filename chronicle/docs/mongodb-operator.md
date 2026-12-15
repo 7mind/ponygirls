@@ -72,7 +72,8 @@ exact scans and an explicit positive deadline (no legacy or approximate reader).
 - The scheduled pass of the active `serve` sweeps uploads, removes what purges left and collects the index queues,
   at most 256 steps a namespace a turn; it reports backlog and the age of the oldest work, not reclaimable bytes,
   and promises no erasure deadline. On IF the pass is that of the served handle (the same graph binding); named
-  cleanup on an inherited directory is proved, a scheduled turn on IF is not observed in a case.
+  cleanup on an inherited directory is proved, and one scheduled turn on it is observed in a case: it erased what a
+  purge and an abandoned upload owed and left every object the import still names, byte for byte.
 - NixOS (`smind.services.chronicle`) and Home Manager (`smind.hm.services.chronicle`) host MongoDB with
   `storage = "mongodb"`, the `mongodb` options (`hosts`, `replicaSet`, `tls`, `database`, `login`, `startWaitMs`,
   `readinessUnit`: a `NAME.service` of the same service manager that is active once the replica set accepts the
