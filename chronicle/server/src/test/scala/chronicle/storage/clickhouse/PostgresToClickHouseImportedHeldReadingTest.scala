@@ -12,7 +12,7 @@ import distage.{Module, ModuleDef}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture, CountDownLatch, ExecutionException}
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import ponygirls.auth.{IndexingChoice, IndexingPreferenceSql, IndexingService}
 import ponygirls.clickhouse.{Endpoint, Row}
 import scala.concurrent.duration.*
@@ -339,6 +339,22 @@ private[clickhouse] object HeldReading {
     put(f, PubRow.row(stored.pub.copy(generation = UUID.randomUUID())))
     () => put(f, PubRow.row(stored.pub))
   }
+  /** The first slot's piece text with the same content in the reverse key order (the order of the source's JSON, not the codec's); the returned action puts the text back. */
+  def reorderValue(f: ClickHouseFixture, stored: Facts): () => Unit = {
+    val at = s"namespace = '${stored.pub.owner}' AND source = '${stored.pub.source}' AND stage = '${stored.pub.runs.head.stage}' AND ordinal = 0"
+    def text = f.db.rows(s"SELECT value FROM ${ChronicleTables.Pieces.name} WHERE $at").map(_.text("value"))
+    def write(value: String): Unit = {
+      val escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+      f.db.command(s"ALTER TABLE ${ChronicleTables.Pieces.name} UPDATE value = '$escaped' WHERE $at SETTINGS mutations_sync=2")
+      require(text == Vector(value))
+    }
+    val original = text
+    require(original.size == 1)
+    val reordered = Wire.parse(original.head).mapObject(o => JsonObject.fromIterable(o.toList.reverse)).noSpaces
+    require(reordered != original.head)
+    write(reordered)
+    () => write(original.head)
+  }
   /** The first slot's lexical posting removed, counted again on another connection. */
   def dropPosting(f: ClickHouseFixture, stored: Facts): Unit = {
     val at = s"namespace = '${stored.pub.owner}' AND source = '${stored.pub.source}' AND stage = '${stored.pub.runs.head.stage}' AND ordinal = 0"
@@ -564,6 +580,7 @@ final class PostgresToClickHouseImportedHeldReadingProofTest extends munit.FunSu
             }
             val restoreRun = moveRun(f, stored); refused("a run's bounds changed", Refusal.InvalidInterval); restoreRun()
             val restoreName = renameGeneration(f, stored); refused("the publication row names another generation", Refusal.ManifestMismatch); restoreName()
+            val restoreText = reorderValue(f, stored); refused("a piece's text in the key order of the source's JSON", Refusal.InvalidBytes); restoreText()
             dropPosting(f, stored); refused("a posting row removed", Refusal.InvalidDensity)
           } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
         }}
