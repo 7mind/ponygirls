@@ -342,7 +342,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     val view = store.session(owner, session).view
     val chunks = store.pageChunks(owner, session, 0, 100, Some(view)).chunks
     Seed(gens.map(g => normalized(g.toString, roles)), attempts, heads.map(h => normalized(h.toString, roles)),
-      chunks.map(c => normalized(c.copy(score = 0.0).toString, roles)).sorted, roles)
+      chunks.map(c => normalized(c.copy(score = 0.0).toString, roles)).sorted.toVector, roles)
   }
 
   /** The history of `script` written through the ClickHouse product's own doors on a database of its own: each revision is
