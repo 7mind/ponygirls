@@ -152,26 +152,6 @@ final class MongoStrictFillTest extends munit.FunSuite {
     }}}
   }
 
-  test("a file-placed archive refuses the combined fill before any repair, and its verification keeps working") {
-    timed("file placement") { MongoFixture { f => directory { dir =>
-      val c = config()
-      prepare(f, c)
-      val root = disk(dir, "data")
-      val path = file(dir.resolve("disk.json"), f, c, Some(root))
-      residue(path)
-      def bytes = Using.resource(Files.walk(root))(_.iterator().asScala.map(p => root.relativize(p) -> (if (Files.isRegularFile(p)) Files.size(p) else -1L)).toVector.sortBy(_._1.toString))
-      val damaged = image(f)
-      val stored = bytes
-      val (dirty, before) = ran(path, verifyPieces)
-      assert(!dirty, before.toString)
-      refused(command(path, fillAll, _ => fail("reported fill")), "search-fill", "file-placement")
-      assertEquals(image(f), damaged)
-      assertEquals(bytes, stored)
-      assertEquals(ran(path, verifyPieces), (dirty, before))
-      assertEquals(image(f), damaged)
-    }}}
-  }
-
   /** Whether the purged source of [[residue]] is detached from both indexes now, as a serving process reads it. */
   private def detached(path: String, id: UUID): Boolean = serve(path).use { running => IO.blocking {
     running.root.selected.storage.searchUnits.get.readForFill { (_, _, pieces, heads) =>

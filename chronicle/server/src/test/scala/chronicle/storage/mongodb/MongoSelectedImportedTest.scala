@@ -230,13 +230,13 @@ final class MongoSelectedImportedTest extends ServerSuite {
       refusing(db, "config")(serving(EmbeddingResolution.declared(other, observed.saved), other))
       refusing(db, "config")(serving(EmbeddingResolution.declared(w.config, None)))
 
-      // A disk placement for a Store import: refused before the database or the directory is touched; the verbs that need
-      // native placement refuse as they do for any Store archive.
+      // A disk placement for a Store import: refused before the database or the directory is touched, by the checked start's own
+      // `store-placement`, at serving and at a strict verb alike.
       val nowhere = Path.of("does-not-exist", UUID.randomUUID().toString)
       val disk = NativeStoreSettings.Mongo(db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(nowhere))
       val onDisk = run(MongoSelectedStore.launchOver(disk, None, w.reader.build).waited.use(identity))
       refusing(db, "store-placement")(run(onDisk.resolve(w.resolution(onDisk)).serving(w.config, EmbeddingIdentity.declared(w.resolution(onDisk), _ => ())).start.use(_ => IO(fail("a handle was delivered")))))
-      refusing(db, "file-placement")(run(onDisk.resolve(w.resolution(onDisk)).strict(w.config, Command("search-fill", Nil), _ => ()).use(identity)))
+      refusing(db, "store-placement")(run(onDisk.resolve(w.resolution(onDisk)).strict(w.config, Command("search-fill", Nil), _ => ()).use(identity)))
       assert(Files.notExists(nowhere) && Files.notExists(nowhere.getParent))
       assertEquals(w.reader.built.get, 0)
 
