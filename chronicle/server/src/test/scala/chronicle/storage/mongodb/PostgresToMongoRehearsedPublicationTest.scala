@@ -397,7 +397,7 @@ final class PostgresToMongoRehearsedRankingTest extends ServerSuite {
 
   private val readers = List("a", "b", "c", "d")
   private val Expressions = List("mode:lexical copper", "mode:hybrid harbour", "mode:hybrid copper NOT zinc", "mode:semantic copper",
-    "mode:hybrid (project:x AND copper) OR (project:y AND zinc)", "mode:hybrid copper OR zinc", "tag:metal", "mode:lexical title:harbour")
+    "(project:x AND copper) OR (project:y AND zinc)", "copper OR zinc", "mode:semantic copper OR zinc", "tag:metal", "mode:lexical project:x copper")
 
   private def history(w: World): History = {
     val (pg, cfg) = (w.pg, w.config)
@@ -495,9 +495,10 @@ final class PostgresToMongoRehearsedRankingTest extends ServerSuite {
       same(i.history.controls("copper as c"), Set(ids.hidden))
       same(i.history.controls("quartz as a"), Set(ids.worker))
       assert(sessionIds(i.history.before("lexical 'copper' as d")).isEmpty, s"the disabled reader is served by the source: ${clip(i.history.before("lexical 'copper' as d"))}")
-      assert(i.history.before("table 'mode:hybrid copper OR zinc' as a").isRight)
+      assert(i.history.before("table 'copper OR zinc' as a").isRight && i.history.before("cards 'copper OR zinc' as a").isRight, "the multi-clause request is refused by the source")
       assert(route("mode:lexical copper") == ClauseRoute.Statements, "the statement request is answered by clauses")
-      assert(route("mode:hybrid copper OR zinc").isInstanceOf[ClauseRoute.Clauses], "the multi-clause request is not answered by clauses")
+      assert(route("copper OR zinc").isInstanceOf[ClauseRoute.Clauses] && route("(project:x AND copper) OR (project:y AND zinc)").isInstanceOf[ClauseRoute.Clauses],
+        "the multi-clause request is not answered by clauses")
     }
   }
 
@@ -825,6 +826,8 @@ final class PostgresToMongoRehearsedLivesTest extends ServerSuite {
       same(stored.get(h.ids.gone), Some(Incarnation(1L, false)))
       // The preconditions that tell the probes apart: the held owner is served before its indexing is off and metadata-only after, and a purged session reads nowhere.
       assert(h.on("lexical finding as b") != h.off("lexical finding as b"), "turning the owner's indexing off changed no answer of the source")
+      Vector("lexical title word of the held owner's session as b", "table 'mode:hybrid held' as b", "table 'mode:lexical held' as b").foreach(label =>
+        println(s"  the held owner, indexing on:  $label -> ${clip(h.on(label)).take(260)}\n  the held owner, indexing off: $label -> ${clip(h.off(label)).take(260)}"))
       assert(h.off("lexical finding as a").isRight && h.off("lexical purged as a") != h.off("lexical finding as a"))
       assert(h.off("session purged").isLeft && h.off("session later").isRight, s"purged ${clip(h.off("session purged"))}")
     }
@@ -1234,6 +1237,9 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
         d => d.getDocument("binding").get("pointer").getBsonType.toString, () => attemptOf(i.mongo, id))
       println(s"  binding.pointer: $before -> $after")
       sentence("binding.pointer", base, got); assertEquals(got, base)
+      val (own, _, _) = planted(Journal, attemptOf(i.mongo, id)) { d => d.getDocument("binding").append("pointer", org.bson.BsonString(i.history.generation(id).toString)); () }(
+        d => d.getDocument("binding").get("pointer").getBsonType.toString, () => attemptOf(i.mongo, id))
+      println(s"  binding.pointer set to the attempt's own candidate: ${if (own == base) "unchanged" else "CHANGED (the held reconcile reads it for claimed origins; the imported null and a native predecessor are both accepted)"}")
     }
   }
   test("the detached pin's id of an omission: no product path reads it, or a door answers differently") {
