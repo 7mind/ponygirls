@@ -4,16 +4,19 @@
 # nix/tests/chronicle-clickhouse-expect.nix, its checks' independent expectation), never a common file.
 { lib }:
 {
-  # false: the server these modules ship refuses storage = "clickhouse" at its start, so the modules veto a host that selects
-  # it. Flipped only together with the server's leaf.
-  released = false;
+  # true: the server these modules ship serves storage = "clickhouse" (its leaf admits it), and the hosted acceptance is the
+  # VM check below: real units of both service managers, readiness, the service's user, the runtime password, the private
+  # upload directory, a restart and a directory of another owner.
+  released = true;
   # Options beside the shared ones that only ClickHouse's hosting has (its successor settings, validated): none yet.
   options = { };
   # Named checks of a ClickHouse selection beyond the shared ones (a feature the hosting refuses on request among them):
-  # none yet. Each is { assertion; message }, evaluated only when ClickHouse is selected.
+  # none. The modules render no backup and no standby instance for this store (the operator page says so; no option asks
+  # for either). Each is { assertion; message }, evaluated only when ClickHouse is selected.
   checks = { context, cfg, ... }: { };
   # Members it adds to the rendered file of a ClickHouse selection: none yet.
   render = { cfg, ... }: { };
-  # ClickHouse's on-demand VM check, `nix build .#onDemand.chronicle-clickhouse-vm` (never part of verify): null, none yet.
-  vm = { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }: null;
+  # ClickHouse's on-demand VM check, `nix build .#onDemand.chronicle-clickhouse-vm` (never part of verify).
+  vm = { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:
+    import ../tests/chronicle-clickhouse-vm.nix { inherit pkgs nixpkgs chronicleModule chronicleHmModule chroniclePackage; };
 }

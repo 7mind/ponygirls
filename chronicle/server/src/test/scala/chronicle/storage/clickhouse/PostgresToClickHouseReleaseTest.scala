@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{IdentityCases, TransferCommandTestInputs}
+import chronicle.IdentityCases
+import chronicle.storage.transfer.TransferCommandTestInputs
 import chronicle.storage.transfer.{FreezeId, SourceStanding}
 import io.circe.Json
 import java.nio.file.{Files, Path}

@@ -273,7 +273,7 @@ folded substring matching in Archive Lexical. With `shared` both readers use the
 
 A native store that a revision refuses names the work that remains in its `config` refusal; the store's page lists it.
 
-ClickHouse has a dark native `UploadStore` as described below; neither selection nor filesystem upload placement is enabled by it.
+ClickHouse's native `UploadStore` is described below; its placements and standing are on the [ClickHouse page](docs/clickhouse-operator.md).
 
 The dashboard's Search that is answered by clauses
 ([contract](CONTRACT.md#search-by-clauses-current-19-no-change-of-the-model); `ArchiveIndex.searchRanking`, and the
@@ -946,7 +946,7 @@ ClickHouseEngine.resource(engineConfig)                                         
 new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineConfig))   // ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads, as far as built
 ```
 
-**Offline successor (not wired).** The dark PostgreSQL-to-ClickHouse importer checks the frozen source's layout
+**Offline successor (`migrate-store`).** The PostgreSQL-to-ClickHouse importer checks the frozen source's layout
 witness without using JDBC. It binds the declared users (including administrator roles), configured tokens and
 profiles, account-key identity, adoption, policy, and placement. An indeterminate role, an unrepresentable record or
 an authority key collision refuses the import. The supported records are users, groups, memberships, invitations
@@ -955,7 +955,7 @@ results are assembled under a charge and re-emitted in 1 MiB windows from the na
 product table. Nonempty kinds 13–56 and filesystem placement (even without extents) are refused before reserve,
 not dropped. Registry, archive/files, work, publications and search have no registered import family.
 
-**Registry extension.** The default dark `ClickHouseTransfer.resource` also admits 13–16 (adoptions, spaces,
+**Registry extension.** The default `ClickHouseTransfer.resource` also admits 13–16 (adoptions, spaces,
 profiles and owner targets). This supersedes the authority-only kind list above for that entrance; explicit
 family vectors are replacements. Kind 17 (retarget history) is still refused before reservation. Adoptions keep
 place, compact bytes, provenance and microseconds, including a return to a formerly adopted manifest. Retained
@@ -1021,7 +1021,7 @@ reservation), validation/install and readback took 29.682, 84.030 and 16.086 s r
 sampled active parts peaked at 135,799 bytes across the fixture. A hardening review of the importers must
 precede any production transfer.
 
-**Store-placement Archive extension.** In addition to the authority-only control described above, the dark
+**Store-placement Archive extension.** In addition to the authority-only control described above, the
 import resource installs the Archive family (18–25 and 27). It has a bounded frozen census
 and a separate product readback. A live source uses its first revision's producer and its assigned head epoch;
 a tombstone keeps only the mapping and tombstone, and its head is proved by the greatest permanent receipt
@@ -1038,10 +1038,10 @@ The Archive receives at most five raw records per origin within the current chec
 include a message whose value and companions exceed an eighth of the engine's answer budget (refused `Limit` at that
 message before reservation, not at readback), the source reader's locator and receipt limits, the archive view's per-kind/per-origin limits, and a
 joint frozen proof no larger than the configured transfer byte allowance. These are admission ceilings, not
-production throughput or size claims. The importer remains dark, PostgreSQL stays in production, and a
+production throughput or size claims. PostgreSQL stays in production, and a
 hardening review and production-sized rehearsal are owed before any production transfer.
 
-An owned PostgreSQL → ClickHouse slice through the dark default resource, without the Registry kinds, carried 28
+An owned PostgreSQL → ClickHouse slice through the default resource, without the Registry kinds, carried 28
 Archive records, including a five-record raw origin, a split scalar, an empty file and out-of-order permanent
 receipts. With authority and empty-kind work included, copy took 41.66 s (0.67 Archive records/s), validation plus
 promotion 69.46 s (0.40/s) and readback 30.20 s (0.93/s). One-minute load was 49.00 at suite start and 53.65 at the
@@ -1063,7 +1063,7 @@ replay. A cleaned terminal never installs a writer, files or stage names. Native
 and rejects unexplained intents and markers even when there are no headers. Forgetting a history removes
 only its surviving markers and own intent. A hardening review of the importers must precede any production transfer.
 
-**Accepted-work extension (kinds 34–39).** The default dark entrance also registers run continuations,
+**Accepted-work extension (kinds 34–39).** The default entrance also registers run continuations,
 checkpoints, references, attempts, kept partials and active-chain markers. It does not supply their Job or
 Archive parents. Continuations derive the source from the receiving job and keep both exact run pairs,
 even if the ended job is absent. Checkpoints keep the original UTF-8 bytes and the nullable content hash;
@@ -1094,7 +1094,7 @@ of authority scratch, 6,243 in the product values table (including the unnamed a
 control (journal, scratch locators and products together). This is a compressed fixture footprint, not a
 production capacity or outage estimate.
 
-**Publication-tag extension.** The default dark entrance also registers the tag part of the Publication family.
+**Publication-tag extension.** The default entrance also registers the tag part of the Publication family.
 It has no generation, interval or payload writer of its own. Kind 48 compares the stored generation's tag
 membership in both directions against its own named closed passages and, for roots, its own pieces. This
 includes empty tag streams and older pins; metadata and carried pieces are not generation membership. There
@@ -1131,7 +1131,7 @@ parents, admission and copy ran at 1.62 records/s; validation and promotion ran 
 largest of the active-part samples at the interrupted promotion and at Ready was 117,414 bytes of scratch
 and products. These are small offline fixture measurements, not production throughput or peak estimates.
 
-**Publication payload extension.** The default dark entrance also dispatches kinds 43–45. These are one part
+**Publication payload extension.** The default entrance also dispatches kinds 43–45. These are one part
 of Publication: nonempty transfers still need the source/revision, generation and interval parents installed.
 Kind 40 (flat staging or an open resume) is not admitted. Closed passage rows keep their original opening bytes
 separately from the final description. Old rows still serve their final description, but the independent inverse
@@ -1210,7 +1210,7 @@ after Complete. A seven-piece probe (1,911 wire bytes in one-record pages) refus
 in 0.212 s, before reservation. These are fixture measurements, not an outage estimate. The proposed 32-piece
 run did not finish its payload promotion within the unchanged case bound under higher host load.
 
-**Work cohorts.** The same dark entrance admits rebuild and mass-retry request and member kinds (32–33).
+**Work cohorts.** The same entrance admits rebuild and mass-retry request and member kinds (32–33).
 The owner-qualified request keeps the original replay binding and result independently of current progress.
 The request profile supplies the member projection; replay uses the receipt profile if different. Latest uses
 creation instant then UUID, including two requests in one millisecond. Rows written by older ClickHouse builds
@@ -1370,7 +1370,7 @@ and commit ID and survive collection of an old header.
 
 **What exists.**
 
-`ClickHouseSearchUnits` is not wired to either search door. It joins archive, accounts and the pieces and heads
+`ClickHouseSearchUnits` is what the selected store's search and Archive doors use. It joins archive, accounts and the pieces and heads
 Manifest namespaces on one native snapshot or in one committing block. A reader-authorized answer also checks the
 indexing epoch in a fresh read. In the owned-server contract fixture, a joined switch fit a configured cap of 12 row
 versions (including the header): 8,681 encoded bytes, 378 ms. The same shape with one more preference row measured
@@ -1379,7 +1379,7 @@ reservations passed, but the engine refused that block as `unit-too-large` in 38
 readback found no archive, account or Manifest prefix. This measures the test shape, not a production-size limit;
 rollback leaves any unregistered immutable staging unreachable, not physically erased.
 
-The dark metadata producer joins the words-only Manifest head to the revision in the naming block for both
+The metadata producer joins the words-only Manifest head to the revision in the naming block for both
 whole-ingest and upload promotion, in either byte placement. Legacy-only handles still write only the archive.
 One filesystem append promoted in 836 ms (load 74.95): **42 versions including the header**, **40,168 measured
 bytes** and **32,186 encoded bytes**, against the engine's 1,048,448-version and 268,402,943-measured-byte
@@ -1405,7 +1405,7 @@ A prefix of 4,099 postings refused `read-budget` in 434 ms (load 71.47), without
 engine's unit, statement and answer limits still apply. ClickHouse remains unselectable, and a hardening review
 of the importers is required before any production transfer.
 
-The dark native publication reader binds a reusable plan to the source pointer and, before switch, the
+The native publication reader binds a reusable plan to the source pointer and, before switch, the
 claim and whole staged row. It reads named batches for exact logical slots, preserving raw per-piece Float32
 words (including signed zero) and distinguishing missing vectors. Tag pages continue in Unicode scalar order
 through removed keys. Flat batch membership can be proved, but the batch alone establishes neither historical
@@ -1465,7 +1465,7 @@ hardening review before any production transfer.
   suites). A store of layout 4 holds users, sources, revisions, jobs and accepted work, which this
   code would read as they are, no generation, and those three staged tables without the columns, which a start does
   not add (its statements leave an existing table as it is). No ClickHouse store of Chronicle exists outside the
-  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2 through 6,
+  suites before the release, so no upgrade is built: a start refuses a store of layout 2 through 6,
   `migration-required`, as it refuses any other layout, and writes nothing. Since 6 (slice A4b-1) a switch writes
   the scope row and the tags' row of a search (`ch.pub`, `ch.pubtag`), the two kinds that count the pieces of a tag
   are keyed by a digest of the tag (`ch.ltag`, `ch.gcount`; `ch.gtag` is gone), an ingest writes a source under its
@@ -2478,7 +2478,7 @@ now in 640 to 1 252 bytes, whoever asks; `ClickHouseSessionReadsTest`).
 revision's row, with the envelope (the request without messages and files) and the files' paths, and a dozen small
 rows. The storage keeps no row that a read of its engine could not return (`StorageLimits`).
 
-**Native raw files (dark).** The whole ingest takes at most 128 MiB of UTF-8 raw files combined, including
+**Native raw files.** The whole ingest takes at most 128 MiB of UTF-8 raw files combined, including
 an append's retained prefix. This ceiling binds only a deployment that raises `maxBodyBytes` above it
 (default 8 MiB, maximum 512 MiB); `maxFileBytes`, HTTP encoding, and the per-row and block limits still apply.
 Predictable excess is `UnitTooLarge` before any staged write. Raw payload in `ch_raw` is cut at UTF-8 scalar
@@ -2507,7 +2507,7 @@ between a revision's typed and bound extents fail `internal`, not by scanning pa
 bounded pages of unfinished jobs only after admission; a replay does not query job history. Logical purge
 removes offsets before segment names; collection reclaims their old control versions and eligible unnamed payload.
 
-**Native part uploads (dark).** The writer's queue admits a whole ingest after any in-flight upload commit, then the ingest
+**Native part uploads.** The writer's queue admits a whole ingest after any in-flight upload commit, then the ingest
 stages outside the queue and checks again on publication. Admission reads the live attempt by owner and canonical source
 key, even before a source exists. An ingest that actually switches the head also records any expired attempt it displaces.
 Each accepted part names its native messages, raw, record keys and fragments in one private ordinal row, with its frontier
@@ -2547,7 +2547,7 @@ Sweeping one expired attempt at the 128-part bound detached 256 private stages i
 (70,312 encoded bytes), in 232 ms; it did not perform physical deletion. With scaled blocks, a representative part,
 first promotion and sweep fit at five, 19 and four versions respectively, and each refused on an engine with one fewer.
 
-**Filesystem raw files (dark).** This placement is an explicit storage resource, not a configuration option.
+**Filesystem raw files.** This placement is selected by `files: "filesystem"` with `data_dir` (the [ClickHouse page](docs/clickhouse-operator.md)).
 The archive first commits a root reservation (`ch.fileroot`: archive ID, nonce, format, device and inode).
 Only that reservation can finish adoption on disk; once ready, a missing or different marker or directory is
 refused, not adopted again. An archive with any state (accounts, profiles, counters, sources: its layout row need not
@@ -2606,8 +2606,8 @@ tombstone) and the ordinary purge claims, erases and acknowledges it. The scan d
 unknown result, absence does not prove that a block the server has already judged will never name the object.
 No automatic reconciliation or operator tool clears such reservations in this cut.
 
-**Filesystem part uploads (dark).** The same explicit resource also supports uploads; no configuration selects it,
-no serving or standby is enabled, and transfer has no filesystem leg. A native handle cannot start or promote
+**Filesystem part uploads.** The same placement also supports uploads; a standby is not offered, and a directory
+that a transfer handed off is served by its own entrance (the ClickHouse page). A native handle cannot start or promote
 an upload into a filesystem archive, even for an empty revision; the filesystem handle must match the ready root
 and, on an append, the base revision. Committed receipts still replay without looking for the private bytes.
 
@@ -3348,7 +3348,7 @@ job), `ClickHousePublicationCostsTest` (a publication, a version's switch, a ret
 generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseActivityTest` (`ActivityIndex`,
 `ExpressionHintStore`) and `ClickHouseSearchCostsTest` (`SearchIndex`, and the hints' published tags).
 
-### ClickHouse source and tombstone readback (transfer kind 18, unwired)
+### ClickHouse source and tombstone readback (transfer kind 18)
 
 The offline PostgreSQL-to-ClickHouse transfer view reads product rows at one witnessed native head. It is not a
 new export direction, and it does not select a store or reserve a target. The caller supplies the import control's
@@ -3407,7 +3407,7 @@ no fragments. Control prices the reservation, intents, receipt and other journal
 costs, not an outage estimate or end-to-end admission: the already measured kind-27 archive ceiling (319 receipts)
 is unchanged. No index, layout or protocol is added to raise any ceiling.
 
-### ClickHouse publication core readback (transfer kinds 41 and 42, unwired)
+### ClickHouse publication core readback (transfer kinds 41 and 42)
 
 The publication verification reader is offline and unregistered; published flat pins own their batches but have
 no wire lineage or parent rights. Replaced pins remain pinnable until explicit retirement. Verification admits
