@@ -6,7 +6,8 @@ import chronicle.*
 import chronicle.ProblemPassages.{Decision, Part, Point}
 import chronicle.api.Message
 import chronicle.plugins.{StoreLaunch, StoreModules}
-import chronicle.storage.transfer.{TransferPairSupport as Pair}
+import chronicle.storage.transfer.{CommitEvidence, NativeCost, TransferPairSupport as Pair}
+import chronicle.storage.transfer.Manifest.Kind as Logical
 import distage.{Module, ModuleDef}
 import java.nio.file.{Files, Path}
 import java.util.UUID
@@ -181,7 +182,22 @@ private[clickhouse] object HeldReading {
         val w = new StoreCommand.World(served, db, f, dir)
         try configFile(ClickHouseSelectedFixture.settings(served), f.db.endpoint) { path =>
           val started = System.nanoTime()
+          // The units that copy pieces and their links: the cost each acknowledged beside the time since the previous unit's reply (the page's reading is in it).
+          val pieces = scala.collection.mutable.ArrayBuffer.empty[(Int, NativeCost.ClickHouse, Int, Double)]
+          var last = System.nanoTime()
+          w.hooks.afterCommit = (unit, entry) => {
+            val now = System.nanoTime()
+            val kinds = unit.page.records.map(_.kind).toSet
+            entry.evidence match {
+              case CommitEvidence.ClickHouse(_, cost, stages) if kinds.exists(k => k == Logical.Piece || k == Logical.PieceLink) =>
+                pieces += ((unit.page.records.size, cost, stages.size, (now - last) / 1e9))
+              case _ => ()
+            }
+            last = now
+          }
           val ran = w.invoke("run")
+          println(s"  the units that copy pieces: ${pieces.size}; records ${pieces.map(_._1).sum}; rowVersions ${pieces.map(_._2.rowVersions).sum}; chargedBytes ${pieces.map(_._2.chargedBytes).sum}; " +
+            f"stagedRows ${pieces.map(_._2.stagedRows).sum}; statementCharacters ${pieces.map(_._2.statementCharacters).sum}; staged statements ${pieces.map(_._3).sum}; seconds since the previous reply ${pieces.map(_._4).sum}%.1f")
           StoreCommand.same((ran.code, ran.out.size), (0, 1), ran.text)
           w.decision()
           w.sanitized(ran)
