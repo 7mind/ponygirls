@@ -121,8 +121,9 @@ completed the same transfer and served. Beyond serving the import needs `remove`
 
 - A missing privilege and a wrong password are answered `interrupted status=unknown` (exit 1), not by a code: read the
   source's standing. Before the freeze (a principal that can only read) the source is Active and the target untouched;
-  `resume` and `cancel` are refused (`SourceChanged`, `WrongReservation`): grant, then `run` again. A wrong password
-  leaves the same standing.
+  `resume` and `cancel` are refused (`SourceChanged`, `WrongReservation`): grant, then `run` again (observed with the
+  same UUID; see step 3 of the runbook). A wrong password leaves the same standing. The line names no cause: it is in
+  the server's log.
 - In the middle of the import (no `remove`: `phase=Link`) the source is Frozen and the target Reserved. After the grant
   the exact `resume UUID` completes, or `cancel UUID` returns the source to Active and disables the target.
 
@@ -137,7 +138,10 @@ completed the same transfer and served. Beyond serving the import needs `remove`
    `{"files": {"directory": ABS, "pin": {"version", "archive", "nonce", "device", "inode"}}}`.
    A target section with a login (`user`, `passwordFile`, `authSource`) was run into a replica set that enforces
    access; what it needs and what a refusal looks like are in the principal section.
-3. `migrate-store CONFIG run UUID` (a fresh UUID, never reused); on interruption the exact `resume UUID`; before
+3. `migrate-store CONFIG run UUID` (a fresh UUID for every transfer); on an interruption that names a phase the exact
+   `resume UUID`; an interruption that names NO phase froze nothing (the target could not be opened, or refused the
+   login or a privilege): correct the cause and `run` again, with the same UUID (observed) or a fresh one, since
+   `resume` and `cancel` then have nothing to act on (`SourceChanged`, `WrongReservation`); before
    retirement `cancel UUID`; a lost target only `cancel UUID --target-is-lost H` with the printed confirmation.
    Files transfers keep the objects in place and hand the directory off; nothing is served before Complete.
 4. Exit 0 with `completed source=retired target=complete`, `cancelled source=active target=disabled` or the
