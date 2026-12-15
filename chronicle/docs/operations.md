@@ -1055,7 +1055,8 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     (`CONTRACT.md`, "Archive-expression source cards") and not these 64 MB; where its word leg reads (the clause's
     text has a word after its normalization) it chooses between the two ways by the same conditions, so where the
     transaction's `work_mem` is below 64 MB (the session's value, raised to that floor where it is less, and to 64 MB
-    for the exact pass of a clause in an embedding space of the form `text`) it reads through the word index; and
+    for the exact pass of a clause of `search.index: legacy` in an embedding space of the form `text`) it reads
+    through the word index; and
     under a field, in the statement of the clause's walk, its word leg first has the
     bounded read of the word index that `search_sessions` has under a filter, unless a field of the clause is
     `tag:` (*Where that time goes*, as above). Production's role has 64 MB. Keep it so,
@@ -4349,7 +4350,8 @@ run" or "a run" without one of the two names is of an earlier run.
     either: its plan kept what its two lookups a piece returned in a cache (PostgreSQL's Memoize), which grows with
     the set up to `work_mem` times `hash_mem_multiplier`: above 64 MB in the read-only measurement on production of
     2026-12-15, where the two sets above 250,000 pieces filled it. `search_sessions` and a clause of the web's
-    Search send this exact pass under a floor of 64 MB of `work_mem`, for that one statement: a session that has
+    Search, both of `search.index: legacy`, send this exact pass under a floor of 64 MB of `work_mem`, for that one
+    statement: a session that has
     less is given 64 MB before it and its own value again after it, and a session that has more keeps what it has
     (in the Hybrid mode the pass's word leg then reads through both indexes where its other conditions hold:
     "Very frequent words in the MCP search", *Memory*). The floor is there
