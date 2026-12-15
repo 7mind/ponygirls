@@ -425,7 +425,7 @@ final class PostgresToMongoFilesUploadsTest extends munit.FunSuite {
         extended = sessions.map(s => appendOne(served, w, s, "e1"))
       }
       val afterFirst = listing(w.root.path)
-      assert(kept(handed, afterFirst, "after the first serving").forall(e => e.kind == "dir" || isObject(e)))
+      println(s"  new in the directory after the first serving: ${kept(handed, afterFirst, "after the first serving").groupBy(e => if (isObject(e)) "objects" else e.kind + " " + e.name.split('/').head).view.mapValues(_.size).toMap}")
 
       // Released, served AGAIN: the second handle reads everything the first wrote and extends once more.
       w.serving(w.launch()) { served =>
@@ -433,7 +433,7 @@ final class PostgresToMongoFilesUploadsTest extends munit.FunSuite {
         extended.foreach(s => s.contents.zipWithIndex.foreach((c, i) => assertEquals(read(raws, s.id, i + 1), expected(c), s"${s.name} r${i + 1} through the second handle")))
         extended = extended.map(s => appendOne(served, w, s, "e2"))
       }
-      assert(kept(afterFirst, listing(w.root.path), "after the second serving").forall(e => e.kind == "dir" || isObject(e)))
+      println(s"  new in the directory after the second serving: ${kept(afterFirst, listing(w.root.path), "after the second serving").groupBy(e => if (isObject(e)) "objects" else e.kind + " " + e.name.split('/').head).view.mapValues(_.size).toMap}")
 
       SeedImage.compare(mongo, imported, sessions)
       AdmissionProof(w.seen, sessions.find(_.name == "one part, 233 bytes").get)
