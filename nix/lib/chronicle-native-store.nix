@@ -126,12 +126,13 @@ rec {
   inherit mongoUrl hostPort runtimePath normalizedPath;
 
   # What a module can know of the selected store's options and of the options of the others. Each check is
-  # `{ assertion; message }` with a message that names an option and holds no value. `render` throws the first failing
-  # one of `renderChecks`, before anything of the section is built; the module's assertions are all of them.
+  # `{ assertion; message }` with a message that names an option and holds no value, and has a name that tells it
+  # apart (a test names the check that must refuse). `render` throws the first failing one of `renderChecksNamed`
+  # before anything of the section is built; the module's assertions are all of them.
   #   context: how the module names itself; cfg: its options; owned: the units of the module itself (a readiness unit
   #   is another unit's); forbidden: path prefixes a credential file must not be below; databaseSet: the names of the
   #   PostgreSQL options that were given.
-  renderChecks = { context, cfg, forbidden ? [ ], databaseSet ? [ ], ... }:
+  renderChecksNamed = { context, cfg, forbidden ? [ ], databaseSet ? [ ], ... }:
     let
       selected = cfg.storage;
       isNativeSelected = selected != postgresql;
@@ -143,84 +144,86 @@ rec {
       forMongo = selected != "mongodb" || mongo == null;
       forClickhouse = selected != "clickhouse" || clickhouse == null;
       credentialMessage = option: "${context}: ${option} must be an absolute runtime path outside the Nix store and outside the directories of this module (its credential directory and its file directory), never a password.";
-    in [
-      {
+    in {
+      selectedSection = {
         assertion = !isNativeSelected || section != null;
         message = "${context}: storage = \"${selected}\" requires the ${selected} options.";
-      }
-      {
+      };
+      postgresqlWithNative = {
         assertion = isNativeSelected || (cfg.mongodb == null && cfg.clickhouse == null);
         message = "${context}: the mongodb and clickhouse options belong to a native storage: with storage = \"${postgresql}\" they must stay null (nothing of an unselected store is rendered or loaded).";
-      }
-      {
+      };
+      unselectedSection = {
         assertion = !isNativeSelected || ((selected == "mongodb" || cfg.mongodb == null) && (selected == "clickhouse" || cfg.clickhouse == null));
         message = "${context}: the options of the store that is not selected must stay null (nothing of an unselected store is rendered or loaded).";
-      }
-      {
+      };
+      databaseOptions = {
         assertion = !isNativeSelected || databaseSet == [ ];
         message = "${context}: a native storage uses no PostgreSQL option: remove ${lib.concatStringsSep ", " (map (name: "database.${name}") databaseSet)}.";
-      }
-      {
+      };
+      postgresqlWithPlacement = {
         assertion = isNativeSelected || (cfg.files.placement == "store" && cfg.search.indexDeadlineMs == null);
         message = "${context}: files.placement and search.indexDeadlineMs belong to a native storage: with storage = \"${postgresql}\" they stay at their defaults.";
-      }
-      {
+      };
+      searchDeadline = {
         assertion = !isNativeSelected || cfg.search.indexDeadlineMs != null;
         message = "${context}: search.indexDeadlineMs is required on a native storage (the server serves the shared index and has no default deadline).";
-      }
-      {
+      };
+      filesDirectory = {
         assertion = !isNativeSelected || !filesystem cfg || (builtins.match "[A-Za-z0-9][A-Za-z0-9_-]*" cfg.files.directory != null && !(lib.elem cfg.files.directory reservedDirectories));
         message = "${context}: files.directory must be one name of letters, digits, `_` and `-` (starting with a letter or digit) that is not a directory of another purpose of the module (${lib.concatStringsSep ", " reservedDirectories}).";
-      }
-      {
+      };
+      mongodbHosts = {
         assertion = forMongo || (builtins.length mongo.hosts > 0 && lib.all hostPort mongo.hosts);
         message = "${context}: mongodb.hosts must list host or host:port entries (a name, an IPv4 address or an IPv6 address in brackets; a port from 1 to 65535) and nothing else: no user information, path or option; the login is mongodb.login.";
-      }
-      {
+      };
+      mongodbReplicaSet = {
         assertion = forMongo || builtins.match replicaSetName mongo.replicaSet != null;
         message = "${context}: mongodb.replicaSet must be the replica set's name: 1 to 64 of letters, digits, `_`, `.` and `-`.";
-      }
-      {
+      };
+      mongodbDatabase = {
         assertion = forMongo || builtins.match mongoName mongo.database != null;
         message = "${context}: mongodb.database must be 1 to 63 of letters, digits, `_` and `-`.";
-      }
-      {
+      };
+      mongodbLogin = {
         assertion = forMongo || login == null || (builtins.match mongoUser login.user != null && builtins.match mongoName login.authSource != null);
         message = "${context}: mongodb.login.user must be 1 to 128 visible ASCII characters and mongodb.login.authSource 1 to 63 of letters, digits, `_` and `-`.";
-      }
-      {
+      };
+      mongodbPasswordFile = {
         assertion = forMongo || login == null || credentialFile login.passwordFile;
         message = credentialMessage "mongodb.login.passwordFile";
-      }
-      {
+      };
+      clickhouseUrl = {
         assertion = forClickhouse || clickhouseLib.url.admits clickhouse.url;
         message = clickhouseLib.url.message context;
-      }
-      {
+      };
+      clickhousePasswordFile = {
         assertion = forClickhouse || clickhouse.passwordFile == null || credentialFile clickhouse.passwordFile;
         message = credentialMessage "clickhouse.passwordFile";
-      }
-    ];
+      };
+    };
+  renderChecks = args: lib.attrValues (renderChecksNamed args);
 
   # The checks of what hosting needs beyond a renderable section.
-  hostingChecks = { context, cfg, owned ? [ ], ... }:
+  hostingChecksNamed = { context, cfg, owned ? [ ], ... }:
     let
       section = if cfg.storage == postgresql then null else cfg.${cfg.storage};
       unit = if section == null then null else section.readinessUnit;
-    in lib.optionals (cfg.storage != postgresql) [
-      {
+    in lib.optionalAttrs (cfg.storage != postgresql) {
+      readinessRequired = {
         assertion = section == null || unit != null;
         message = "${context}: ${cfg.storage}.readinessUnit is required: the unit of this host's service manager that is active once the store accepts the login (a native store is not provisioned by this module).";
-      }
-      {
+      };
+      readinessName = {
         assertion = unit == null || builtins.match serviceUnit unit != null;
         message = "${context}: ${cfg.storage}.readinessUnit must be the name of a service unit (NAME.service).";
-      }
-      {
+      };
+      readinessOwned = {
         assertion = unit == null || !(lib.elem unit owned);
         message = "${context}: ${cfg.storage}.readinessUnit must be a unit that this module does not own: its own units cannot be the readiness they wait for.";
-      }
-    ];
+      };
+    };
+  hostingChecks = args: lib.attrValues (hostingChecksNamed args);
 
   # The assertions of a module, in the order: the veto of each unreleased store, the render checks, the hosting checks.
   assertions = args: veto args.context args.cfg ++ renderChecks args ++ hostingChecks args;
