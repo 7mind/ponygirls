@@ -355,11 +355,12 @@ private[clickhouse] object ClickHouseManifestPayload {
       List("choices" -> packed(requests.map(r => Json.arr(Json.fromInt(r.at), Json.fromInt(r.slot), Json.fromString(prefixes(r.at)))))))
     val batches = complete(work.read(q) { r =>
       val at = r.whole("wanted").toInt
-      val gen = byAt.getOrElse(at, mismatch()).gen
+      val forSlot = byAt.getOrElse(at, mismatch())
+      val gen = forSlot.gen
       val row = Row(Batch.name, r.text("key"), r.text("body"), Columns.empty.copy(s1 = r.text("s1"), s2 = r.text("s2"), a1 = r.texts("a1"), a2 = r.texts("a2")))
       val b = decode(BatchRow.value(row))
       requireProof(BatchRow.row(b) == row && b.lineage == gen.lineage && b.kind == Lane && b.origin == origins(at) &&
-        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && b.rows == b.hi._2 - b.lo._2 &&
+        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && holds(b, forSlot.slot) &&
         ClickHouseTransferSources.stageName(b.stage) && ClickHouseTransferSources.stageName(b.second))
       at -> b
     }, requests.map(_.at).toSet)
