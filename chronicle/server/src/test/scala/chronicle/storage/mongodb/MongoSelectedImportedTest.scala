@@ -467,7 +467,7 @@ final class MongoSelectedImportedTest extends ServerSuite {
 
   /** The queue as the server holds it, read by a client of the fixture's own: revision, state, error, whether it waits. */
   private def queue(db: TestDatabase): Vector[(Int, String, Option[String], Boolean)] = db.rows(JobDocs.collection.name).map { row =>
-    (row.getInt32("revision").getValue, row.getString("state").getValue, Option(row.get("error")).filter(_.isString).map(_.asString.getValue), !row.get("waitingSince").isNull)
+    (row.getInt32("revision").getValue, row.getString("state").getValue, Option(row.get("error")).filter(_.isString).map(_.asString.getValue), Option(row.get("waitingSince")).exists(!_.isNull))
   }.sortBy(job => (job._1, job._2))
 
   /** The whole import of `w` to Complete under another seed (the registry's history, with its earlier space). */
