@@ -29,9 +29,9 @@ case "$lane" in
     # the classes are split by one TestGroups.assign (build.sbt, chroniclePairPartSettings) over group_seed and a part
     # fails unless it ran exactly its group. nix/tests/jvm-suites.nix reads pair_parts to make one check a part.
     # group_seed is set by the coordinator at each cut from the classes' measured times. First value (15 Dec, 25 classes,
-    # times of .local/brief/PAIR-TIMES.md, Files control 1,300 s, lost root 1,047 s): parts of 2,576, 2,583 and 2,607 s.
+    # times of .local/brief/PAIR-TIMES.md, Files control 1,300 s, lost root 1,047 s): parts of 2,543, 2,658 and 2,565 s (estimates).
     pair_parts=3
-    group_seed=2742
+    group_seed=1473
     ;;
   *) refuse 'expected mongodb or clickhouse' ;;
 esac
