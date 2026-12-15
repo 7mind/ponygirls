@@ -115,8 +115,9 @@ private[clickhouse] object Rehearsed {
         kind -> Shape(rows.size, rows.map(r => pattern(r.text("key"))).toSet, rows.flatMap(r => io.circe.parser.parse(r.text("body")).toOption.fold(Set("opaque"))(paths(_, ""))).toSet)
       }
   /** The kinds whose stored form the import states in a form of its own, which the readers take as the native one (each is read through the doors in the cases):
-    * the job's wait in microseconds (`ClickHouseJobTimes`: `waitingSinceUs` beside the native `waitingSince`), and the history, frontier and parts of an upload attempt. */
-  val OwnForm: Set[String] = Set("ch.job", "ch.jobby", "ch.jobsrc", "ch.part", "ch.upload")
+    * the job's wait in microseconds (`ClickHouseJobTimes`: `waitingSinceUs` beside the native `waitingSince`), the microsecond remainder of an owner request's creation
+    * (`CohortRows`: `createdRemainder`, optional and 0 where absent), and the history, frontier and parts of an upload attempt. */
+  val OwnForm: Set[String] = Set("ch.job", "ch.jobby", "ch.jobsrc", "ch.part", "ch.upload", "ch.reindex", "ch.reindexlatest")
   /** The stored rows of the import beside those of a native ClickHouse writer's equivalent history, kind by kind, all printed. A difference of count, of the shape
     * of a key or of a path of a body fails the case for a kind of the archive's own families (`ch.*`) that is not in [[OwnForm]]; the retrieval namespaces are
     * unbound until the first start and stage a row per head write, which an import does not carry, so they are printed alone. */
