@@ -37,14 +37,15 @@ case "$lane" in
     # built side by side in the Nix sandbox beside another landing's verification (host load 41 to 57): the parts'
     # commands took 4,005 s, 3,858 s and 4,145 s, the compile included (3,815, 3,673 and 3,956 s of suite time). The
     # same 25 classes run one after another on the host took 8,169 s.
-    # PROVISIONAL (the coordinator, 15 Dec): for ONE measuring build of the six parts below; replaced at the cut by about
-    # twice the fullest part's measured whole time.
+    # Measured on 15 December 2026 with all 68 classes in six parts, built side by side in the Nix sandbox (host load 8
+    # to 47): the whole build took 6,551 s; under the earlier seed the fullest part ran 6,306 s of suite time, the six
+    # together 29,060 s. The bound is about twice the fullest part this seed projects (4,939 s) and 1.7 times the
+    # fullest part measured under any seed.
     bound=(--child-timeout-seconds=10800)
-    # Set on 15 Dec for 62 classes from each class's largest measured suite time (35,684 s together), the assignment
-    # simulated for seeds 1 to 40,000: parts of 5,902, 5,678, 6,055, 6,033, 6,066 and 5,949 s. The number of parts and
-    # the seed are re-picked at the cut with the classes merged until then.
+    # Set on 15 Dec for those 68 classes from that build's suite times, the assignment simulated for seeds 1 to
+    # 60,000: parts of 4,939, 4,743, 4,747, 4,803, 4,937 and 4,892 s.
     pair_parts=6
-    group_seed=14992
+    group_seed=8
     ;;
   *) refuse 'expected mongodb or clickhouse' ;;
 esac
