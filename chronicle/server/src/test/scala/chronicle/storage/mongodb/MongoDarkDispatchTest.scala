@@ -15,7 +15,7 @@ import java.nio.file.{Files, Path}
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import org.bson.BsonDocument
-import ponygirls.mongodb.Doc
+import ponygirls.mongodb.{Doc, MongoFailure}
 import ponygirls.runtime.StartFailure.unstage
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -95,6 +95,8 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     timed("admission") { MongoFixture { f => directory { dir =>
       val dead = unanswered(dir.resolve("dead.json"), f)
       val live = file(dir.resolve("live.json"), f, config(), None)
+      val root = disk(dir, "data")
+      val onDisk = file(dir.resolve("disk.json"), f, config(), Some(root))
       def judged(path: String) = List(
         List("collect-store", path, "now") -> ("collect-store" -> "invalid"),
         List("collect-store", path) -> ("collect-store" -> "collection-unavailable"),
@@ -110,7 +112,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       def answers(path: String) = judged(path).map((args, _) => args.head -> refusal(run(args)))
       Using.resource(new StatementLog(f)) { log =>
         val statements = log.during {
-          for (path <- List(dead, live)) {
+          for (path <- List(dead, live, onDisk)) {
             val seen = answers(path)
             assertEquals(seen.map((verb, found) => verb -> found.code), judged(path).map((args, expected) => args.head -> expected._2))
             assertEquals(seen.map(_._2.stage), judged(path).map(_._2._1))
@@ -119,6 +121,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         }
         assertEquals(statements, Vector.empty[Statement])
       }
+      assertEquals(Using.resource(Files.list(root))(_.count()), 0L, "the directory was touched before a refusal")
       // A verb that is not the store's, and a verb of no one, are the caller's.
       List(List("password-hash"), List("migrate-store", dead, "run"), List("bogus", dead)).foreach { args =>
         assertEquals(run(args).result.map(_.isDefined), Right(false), args.toString)
@@ -273,6 +276,22 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     }}}
   }
 
+  test("an unavailable or damaged store keeps the store's own code, and an unknown commit stays no verdict") {
+    val unknown = Failures.ofStore(ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.OutcomeUnknown, None))
+    assert(MongoSelectedFailures.process(false, unknown) eq unknown)
+    val kinds = List(MongoFailure.Kind.Unavailable, MongoFailure.Kind.Fault, MongoFailure.Kind.Layout, MongoFailure.Kind.StoredRow)
+    val codes = kinds.map { kind =>
+      val failure = MongoFailure(kind)
+      List(failure, Failures.ofStore(failure)).map { error =>
+        MongoSelectedFailures.process(false, error) match {
+          case domain: DomainError => domain.code
+          case other => fail(s"untyped $other")
+        }
+      }.distinct
+    }
+    assertEquals(codes, kinds.map(kind => List(kind.code)))
+  }
+
   test("a failed pass and an unknown outcome have codes of their own, told from a refusal of the authority") {
     val unit = "piecesCollection"
     val denied = Control.Failure(Control.Diagnostic(unit, Control.Cause.MissingPrivilege, None, None, Some(13)))
@@ -305,6 +324,23 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         }
         assertEquals(statements, Vector.empty[Statement])
       }
+    }}}
+  }
+
+  test("a verb's verdict is its exit: incomplete exits nonzero, complete exits zero, and the report is the verb's own line") {
+    timed("exit") { MongoFixture { f => directory { dir =>
+      val path = file(dir.resolve("store.json"), f, config(), None)
+      def verdict(complete: Boolean): Module = StoreModules.production.overriddenBy(new ModuleDef {
+        make[StoreLaunch].fromValue(new StoreLaunch(
+          Resource.pure(IO.pure(new StoreLaunch.Observation(None, _ => new StoreLaunch.Open(
+            (_, _) => throw new IllegalStateException("a strict verb does not serve"),
+            (_, _, told) => Resource.pure(IO(told("report")).as(complete)))))),
+          _ => IO.unit))
+      }) ++ new ModuleDef { make[Root] }
+      val incomplete = run(verdict(false), List("search-verify", path), neverServing)
+      val complete = run(verdict(true), List("search-verify", path), neverServing)
+      assertEquals((incomplete.result.toOption.flatten, incomplete.lines), (Some(ExitCode.Error), Vector("report")))
+      assertEquals((complete.result.toOption.flatten, complete.lines), (Some(ExitCode.Success), Vector("report")))
     }}}
   }
 
