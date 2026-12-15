@@ -27,6 +27,8 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetri
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success, Try, Using}
+import ponygirls.clickhouse.{Fault, FaultProxy}
+import java.util.concurrent.CountDownLatch
 
 /** What a case reads of a directory and of a database independently of the product (shared with the pair of the Files control). */
 private[clickhouse] object ImportedFilesObservations {
@@ -672,6 +674,346 @@ sealed abstract class ClickHouseImportedFilesStartCases(takes: String => Boolean
       assertEquals(closed, closedNamed)
       assertEquals(closedKept, Set(closedUnknown))
     }
+  }
+
+  // ---- the job queue of a serving: the same history on the inherited directory and on an ordinary disk store ----
+
+  /** A lease that outlasts every case by far. */
+  private val QueueLease = 3600
+  private type RowVersion = (Long, String, String, String, Long, String)
+  /** The physical rows of `control` that `where` selects, read back independently of the product. */
+  private def rowVersions(db: TestDatabase, where: String): Vector[RowVersion] =
+    db.rows(s"SELECT seq, kind, key, body, deleted, commit_id FROM control WHERE $where ORDER BY seq, kind, key, commit_id")
+      .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.text("commit_id")))
+  private def storeClock(db: TestDatabase): Long = db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp").head.whole("stamp")
+
+  /** Every entry under `dir`, without following a link: name, type, device and inode, and of a regular file its link count,
+    * length and digest. A regular file of no bytes (a lock, possibly live) is statted and never opened. */
+  private def statted(dir: Path): Map[String, (String, Long, Long, Long, Long, String)] = Using.resource(Files.walk(dir)) { walk =>
+    walk.iterator().asScala.map { p =>
+      val a = Files.readAttributes(p, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      val u = Files.readAttributes(p, "unix:dev,ino,nlink", LinkOption.NOFOLLOW_LINKS)
+      val kind = if (a.isSymbolicLink) "link" else if (a.isDirectory) "directory" else if (a.isRegularFile) "file" else "other"
+      val digest = if (!a.isRegularFile) "" else if (a.size == 0L) "empty"
+        else java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(p)))
+      dir.relativize(p).toString -> ((kind, number(u, "dev"), number(u, "ino"), if (a.isRegularFile) number(u, "nlink") else 0L,
+        if (a.isRegularFile) a.size else 0L, digest))
+    }.toMap
+  }
+
+  /** A job as the store keeps it, its source's head and its row of the queue, read by an engine that is not the product's. */
+  private final case class JobSeen(job: StoredJob, head: Int, queued: Boolean)
+  private def jobOf(reader: ClickHouseEngine, id: UUID): JobSeen = run(reader.read { view =>
+    val job = JobRows.value(JobRows.kind, view.get(JobRows.kind.name, JobRows.kind.key(id)).getOrElse(fail(s"no job $id")).body)
+    val source = SrcRow.value(view.get(SrcRow.kind.name, SrcRow.kind.key(job.source)).getOrElse(fail(s"no head of $id")))
+    JobSeen(job, source.head, view.get(ChronicleKinds.JobQ.name, ChronicleKinds.JobQ.key(id)).nonEmpty)
+  })
+  /** What two stores must agree on after the same history: a job's revision is its name's. */
+  private final case class QueueStanding(name: String, state: chronicle.api.JobState, error: Option[String], fence: Long, leased: Boolean, waiting: Boolean,
+      bulk: Option[Boolean], queued: Boolean)
+  private def queueStanding(reader: ClickHouseEngine, named: Vector[(String, UUID)]): Vector[QueueStanding] = named.map { (name, id) =>
+    val found = jobOf(reader, id)
+    QueueStanding(name, found.job.state, found.job.error, found.job.fence, found.job.until.isDefined, found.job.waitingSince.isDefined, found.job.bulk, found.queued)
+  }
+  private final case class StaleAnswers(progress: Boolean, renew: Boolean, defer: Boolean)
+  private def staleAnswers(archive: chronicle.SessionArchive, claim: chronicle.Claim): StaleAnswers =
+    StaleAnswers(archive.progress(claim, 0, 1), archive.renew(claim, QueueLease), archive.defer(claim, 1))
+  private def ended(reader: ClickHouseEngine, id: UUID): Boolean = {
+    val found = jobOf(reader, id)
+    (found.job.state, found.job.error, found.queued) == ((chronicle.api.JobState.Failed, Some(chronicle.Jobs.supersededRevision), false))
+  }
+  private def inFlight(reader: ClickHouseEngine, id: UUID): Boolean = {
+    val found = jobOf(reader, id)
+    (found.job.state, found.job.until.isDefined, found.queued) == ((chronicle.api.JobState.Running, true, true))
+  }
+
+  /** Takes a job's waiting time and class away, as an owned writer can: the two fields an ordinary start fills. */
+  private def queueUnfill(native: ClickHouseStorage, id: UUID): Unit = native.writing { view =>
+    val job = JobRows.value(JobRows.kind, view.get(JobRows.kind.name, JobRows.kind.key(id)).getOrElse(fail("no job to plant")).body)
+    JobRows.put(view, job.copy(waitingSince = None, bulk = None))
+  }
+  /** The same history on any store: a session's first revision, claimed with a live lease; its second revision, whose job
+    * waits behind the claimed one; a head job whose waiting time and class are then taken away; and a head job in order. */
+  private final case class QueueHistory(old: UUID, head: UUID, unfilled: UUID, control: UUID, claim: chronicle.Claim) {
+    def named: Vector[(String, UUID)] = Vector("old" -> old, "head" -> head, "unfilled" -> unfilled, "control" -> control)
+  }
+  private def queueHistory(archive: chronicle.SessionArchive, native: ClickHouseStorage): QueueHistory = {
+    val first = input(raw("a claimed first revision 🐎"))
+    val saved = archive.ingest("owner", first)
+    val claim = archive.claim(archive.knownProfiles, chronicle.ClaimScope.Owner("owner"), QueueLease).getOrElse(fail("the first job was not claimed"))
+    assertEquals(claim.jobId, saved.jobId)
+    val second = archive.ingest("owner", appended(first, "the revision that supersedes it"))
+    val bare = archive.ingest("owner", input(raw("a head that loses its wait")))
+    val control = archive.ingest("owner", input(raw("a head in order")))
+    queueUnfill(native, bare.jobId)
+    QueueHistory(saved.jobId, second.jobId, bare.jobId, control.jobId, claim)
+  }
+  /** What the history leaves, read independently before any restart. */
+  private def queueChecked(db: TestDatabase, reader: ClickHouseEngine, made: QueueHistory): Unit = {
+    val old = jobOf(reader, made.old)
+    assertEquals((old.job.state, old.queued), (chronicle.api.JobState.Running, true))
+    assert(old.job.until.exists(_ > ClickHouseJobTimes.fromMillis(storeClock(db))), "the claim's lease is live at the store's clock")
+    assert(old.head > old.job.revision, "a newer revision of the claimed job's source is the head")
+    val head = jobOf(reader, made.head)
+    assertEquals((head.job.state, head.job.revision, head.queued), (chronicle.api.JobState.Queued, old.head, true))
+    val unfilled = jobOf(reader, made.unfilled).job
+    assertEquals((unfilled.state, unfilled.waitingSince, unfilled.bulk), (chronicle.api.JobState.Queued, None, None))
+    val control = jobOf(reader, made.control).job
+    assertEquals((control.state, control.waitingSince.isDefined, control.bulk.isDefined), (chronicle.api.JobState.Queued, true, true))
+  }
+
+  test("a second serving of a completed Files import repairs its job queue as the restart of an ordinary disk store does: the same jobs and the same answers to the stale claim, the directory and the evidence as they were; a quiet serving writes nothing") {
+    timed("queue repair, imported against ordinary") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root)
+      val done = w.complete()
+      val completed = head(f)
+      val original = rowVersions(f.db, s"seq <= $completed")
+      val reader = w.engine
+
+      // The first serving binds the namespaces; the history is made through its ports, and everything is released.
+      val made = run(reopen(w, probe(w)).use(ready => IO.blocking(queueHistory(ready.native, ready.native))))
+      queueChecked(f.db, reader, made)
+      val unrepaired = queueStanding(reader, made.named)
+      val orderBefore = jobOf(reader, made.control).job
+
+      // What the second serving must leave as it is, read independently of the product.
+      val probed = probe(w)
+      val directory = statted(dir.path)
+      assert(directory.contains(w.stampPath.getFileName.toString), "the hand-off stamp is in the directory")
+      val before = head(f)
+      val prefix = rowVersions(f.db, s"seq <= $before")
+      val owners = versions(f.db, Ownership)
+      val rootRow = newest(f.db, ChronicleKinds.FileRoot.name, ClickHouseFileRows.RootKey)
+
+      val (imported, stale, claimable, order) = timed("the second serving")(run(reopen(w, probed).use(ready => IO.blocking {
+        val repaired = head(f)
+        val block = f.db.rows(s"SELECT count() AS versions, sum(length(key) + length(body)) AS bytes FROM control WHERE seq > $before AND seq <= $repaired").head
+        println(s"cq2 repair of the second serving: ${repaired - before} slots, ${block.whole("versions")} rows, ${block.whole("bytes")} bytes")
+        val state = queueStanding(reader, made.named)
+        val order = jobOf(reader, made.control).job
+        val told = staleAnswers(ready.native, made.claim)
+        val taken = (0 until 3).flatMap(_ => ready.native.claim(ready.native.knownProfiles, chronicle.ClaimScope.Owner("owner"), QueueLease)).map(_.jobId).toSet
+        (state, told, taken, order)
+      })))
+      val settled = head(f)
+
+      // The directory, the root row, the stamp and the transfer's evidence are what they were.
+      assertEquals(statted(dir.path), directory)
+      assertEquals(rowVersions(f.db, s"seq <= $before"), prefix)
+      assertEquals(rowVersions(f.db, s"seq <= $completed"), original)
+      assertEquals(versions(f.db, Ownership), owners)
+      assertEquals(newest(f.db, ChronicleKinds.FileRoot.name, ClickHouseFileRows.RootKey), rootRow)
+
+      // An ordinary store on a disk, the same history, restarted.
+      val (native, nativeStale) = ClickHouseFilesystemAdapter.withDisk { (o, diskRoot) =>
+        Using.resource(ClickHouseFilesystemAdapter.diskSelection(diskRoot)) { selection =>
+          val first = ClickHouseFilesystemAdapter.open(o.engine(), o.limits, deployed, selection, UnitSeam.none)
+          val twin = queueHistory(first, first)
+          queueChecked(o.db, o.engine(), twin)
+          val restarted = ClickHouseFilesystemAdapter.unopened(o.engine(), o.limits, deployed, selection, UnitSeam.none)
+          restarted.start(declared, _ => ())
+          queueStanding(o.engine(), twin.named) -> staleAnswers(restarted, twin.claim)
+        }
+      }
+      println(s"cq2 imported: $imported\ncq2 native:   $native\ncq2 answers imported: $stale; native: $nativeStale")
+      assertEquals(imported, native, "the second serving of the imported directory and the restart of an ordinary store show the same jobs")
+      assertEquals(stale, nativeStale, "and the same answers to the stale claim")
+      assertEquals(stale, StaleAnswers(progress = false, renew = false, defer = false))
+
+      // The consequences, read back: the superseded job ended and left the queue under a new fence, the unfilled head has its values,
+      // the head that was in order is as it was, and the newer revision's job is claimable.
+      val old = imported.find(_.name == "old").getOrElse(fail("no old job"))
+      assertEquals((old.state, old.error, old.fence, old.leased, old.queued),
+        (chronicle.api.JobState.Failed, Some(chronicle.Jobs.supersededRevision), unrepaired.find(_.name == "old").get.fence + 1, false, false))
+      assert(imported.exists(s => s.name == "unfilled" && s.waiting && s.bulk.isDefined), "the head got its missing waiting time and class")
+      assertEquals((order.waitingSince, order.bulk), (orderBefore.waitingSince, orderBefore.bulk), "a value that was filled changed")
+      assert(claimable(made.head), "the newer revision's job is claimable")
+
+      // A third serving finds the queue in order and sends no block. After a later ordinary write through a serving, the head
+      // is no longer the completion's, and the next serving is quiet again.
+      run(reopen(w, probe(w)).use(_ => IO.unit))
+      assertEquals(head(f), settled, "a quiet serving sent a block")
+      run(reopen(w, probe(w)).use(ready => IO.blocking { ready.native.ingest("owner", input(raw("a later write"))); () }))
+      val written = head(f)
+      assert(written > settled, "the later write was committed")
+      run(reopen(w, probe(w)).use(_ => IO.unit))
+      assertEquals(head(f), written, "a quiet serving after a later write sent a block")
+      assertEquals(rowVersions(f.db, s"seq <= $completed"), original)
+      assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
+    }}}
+  }
+
+  /** A checked start on `settings` (a unit's bounds, or the wire of a case's own), as `reopen` makes it on the world's own. */
+  private def reopenOn(w: World, settings: EngineConfig, probed: Probe): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
+    ClickHouseImportedFilesStart.start(settings, deployed, EmbeddingResolution.declared(deployed, Some(probed.adoption)), probed, batches, w.root, w.dir.location)
+  /** A session whose first revision is claimed with a live lease and whose second revision is then its head: the claimed job is
+    * superseded and in flight. Older jobs that stand before it in the queue are claimed first and stay as they are. */
+  private def queueSuperseded(archive: chronicle.SessionArchive): UUID = {
+    val first = input(raw(s"claimed first ${UUID.randomUUID()}"))
+    val saved = archive.ingest("owner", first)
+    val claimed = Iterator.continually(archive.claim(archive.knownProfiles, chronicle.ClaimScope.Owner("owner"), QueueLease)).take(8).flatten.exists(_.jobId == saved.jobId)
+    assert(claimed, "the new job was not claimed")
+    archive.ingest("owner", appended(first, "the newer revision"))
+    saved.jobId
+  }
+
+  test("a refused start of a completed Files import repairs nothing: a busy, a wrong or a changed directory, a wrong pin and a changed completion write no job row and leave no handle; the exact directory then repairs") {
+    timed("queue repair, refusals") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root)
+      val done = w.complete()
+      val reader = w.engine
+      val probed = probe(w)
+
+      // Another process holds the directory while a superseded claim is in flight: the busy refusal touches nothing.
+      val made = run(reopen(w, probed).use(held => IO.blocking {
+        val made = queueHistory(held.native, held.native)
+        queueChecked(f.db, reader, made)
+        val before = (image(f.db), statted(dir.path))
+        intercept[ByteFailure.Busy](run(reopen(w, probed).use(delivered)))
+        assertEquals((image(f.db), statted(dir.path)), before)
+        assert(inFlight(reader, made.old), "a busy start ended the job")
+        made
+      }))
+
+      // Released. The directory is free, and the repair is still owed: each refusal below leaves it so.
+      def refusedAs(expected: String)(work: => Any): Unit = {
+        val before = (image(f.db), statted(dir.path))
+        assertEquals(code(work), expected)
+        assertEquals((image(f.db), statted(dir.path)), before)
+        assert(inFlight(reader, made.old), "a refused start ended the job")
+        assertEquals((jobOf(reader, made.unfilled).job.waitingSince, jobOf(reader, made.unfilled).job.bulk), (None, None), "a refused start filled a job")
+      }
+      // A pin that is not the import's.
+      refusedAs(declaration)(run(reopen(w, probed, selected = Some(root.copy(nonce = UUID.randomUUID()))).use(delivered)))
+      // A directory without its hand-off stamp, and then another directory.
+      val stamp = w.stampPath
+      Files.delete(stamp)
+      refusedAs(rootCode)(run(reopen(w, probed).use(delivered)))
+      assert(!Files.exists(stamp), "a refused start recreated the hand-off stamp")
+      w.stamp()
+      DiskByteFixture.unbound { other =>
+        val untouched = statted(other.path)
+        refusedAs(rootCode)(run(reopen(w, probed, location = Some(other.location)).use(delivered)))
+        assertEquals(statted(other.path), untouched)
+      }
+      // A completion whose commit token was rewritten after the probe, and restored.
+      val token = commitOf(f.db, ClickHouseTransferRows.CompleteEvent)
+      assertEquals(token, new String(done.head.token.toArray, UTF_8))
+      def rewrite(to: String): Unit = {
+        f.db.command(s"ALTER TABLE control UPDATE commit_id = '$to' WHERE kind = '${ClickHouseTransferRows.CompleteEvent}' AND key = '${ClickHouseTransferRows.Archive}' AND seq = ${done.head.generation} SETTINGS mutations_sync = 2")
+        assertEquals(commitOf(f.db, ClickHouseTransferRows.CompleteEvent), to)
+      }
+      rewrite(UUID.randomUUID().toString)
+      val rewritten = (image(f.db), statted(dir.path))
+      assertEquals(code(run(reopen(w, probed).use(delivered))), evidence)
+      assertEquals((image(f.db), statted(dir.path)), rewritten)
+      rewrite(token)
+      assertEquals(probe(w).occurrence, probed.occurrence)
+      assert(inFlight(reader, made.old), "a refused start ended the job")
+
+      // The exact directory: the genuine start repairs, and every refusal above has left the lock free for it.
+      run(reopen(w, probed).use(ready => IO.blocking {
+        assert(ended(reader, made.old), "the exact directory was not repaired")
+        assert(jobOf(reader, made.unfilled).job.waitingSince.isDefined && jobOf(reader, made.unfilled).job.bulk.isDefined, "the head was not filled")
+        assert(ready.native.claim(ready.native.knownProfiles, chronicle.ClaimScope.Owner("owner"), QueueLease).nonEmpty, "nothing is claimable")
+      }))
+    }}}
+  }
+
+  test("a repair beyond one unit of the engine is refused whole on the Files route: nothing repaired, nothing written, no handle, the directory as it was; the next serving repairs it") {
+    timed("queue repair, a tight unit") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root)
+      w.complete()
+      val reader = w.engine
+      def within(rows: Int): EngineConfig = w.settings.copy(units = w.settings.units.copy(rows = rows))
+
+      // One superseded job, repaired under the production unit in ONE block, which is measured; the next is seeded in that serving.
+      val first = run(reopen(w, probe(w)).use(ready => IO.blocking(queueSuperseded(ready.native))))
+      assert(inFlight(reader, first))
+      val atFirst = head(f)
+      val (rowsOne, bytesOne, second) = run(reopen(w, probe(w)).use(ready => IO.blocking {
+        val repaired = head(f)
+        assertEquals(repaired - atFirst, 1L, "one repair is one block")
+        assert(ended(reader, first))
+        val block = f.db.rows(s"SELECT count() AS rows, sum(length(key) + length(body)) AS bytes FROM control WHERE seq = $repaired").head
+        (block.whole("rows"), block.whole("bytes"), queueSuperseded(ready.native))
+      }))
+
+      // The same repair under a unit of exactly that many rows is carried to its end ...
+      val atSecond = head(f)
+      timed("the largest repair that fits")(run(reopenOn(w, within(rowsOne.toInt), probe(w)).use(_ => IO.blocking {
+        assertEquals(head(f) - atSecond, 1L, "one repair is one block")
+        assert(ended(reader, second))
+      })))
+
+      // ... and under a unit one row short it is refused whole: the same repair, and beside the superseded job a head that has lost
+      // its waiting time and its class.
+      val (third, bare) = run(reopen(w, probe(w)).use(ready => IO.blocking {
+        val job = queueSuperseded(ready.native)
+        val unfilled = ready.native.ingest("owner", input(raw("a head that loses its wait"))).jobId
+        queueUnfill(ready.native, unfilled)
+        job -> unfilled
+      }))
+      assertEquals((jobOf(reader, bare).job.waitingSince, jobOf(reader, bare).job.bulk), (None, None))
+      val stored = rowVersions(f.db, "true")
+      val directory = statted(dir.path)
+      val refusal = timed("whole refusal beyond the unit")(Try(run(reopenOn(w, within(rowsOne.toInt - 1), probe(w)).use(delivered))))
+      refusal match {
+        case Failure(error) => assertEquals(chronicle.StorageFailure.classOf(error), Some(chronicle.StorageFailureClass.UnitTooLarge))
+        case Success(_) => fail("a repair beyond one unit was served")
+      }
+      assertEquals(rowVersions(f.db, "true"), stored, "a refused repair changed the database")
+      assertEquals(statted(dir.path), directory)
+      assert(inFlight(reader, third), "a refused repair ended a job")
+      assertEquals((jobOf(reader, bare).job.waitingSince, jobOf(reader, bare).job.bulk), (None, None), "a refused repair filled a job")
+
+      // A later serving acts on what it finds.
+      run(reopen(w, probe(w)).use(_ => IO.unit))
+      assert(ended(reader, third))
+      assert(jobOf(reader, bare).job.waitingSince.isDefined && jobOf(reader, bare).job.bulk.isDefined, "the later serving left the head unfilled")
+      println(s"cq2 limit: a superseded job is repaired by $rowsOne rows in one block ($bytesOne bytes); one row short is refused whole")
+    }}}
+  }
+
+  test("a serving whose repair reply was lost is told an unknown outcome and delivers no handle and no count; the repair is whole in the store, the directory is as it was, and the next serving finds it and writes nothing") {
+    timed("queue repair, a lost reply") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root)
+      w.complete()
+      val reader = w.engine
+      val job = run(reopen(w, probe(w)).use(ready => IO.blocking(queueSuperseded(ready.native))))
+      assert(inFlight(reader, job))
+      val (_, proxy) = f.proxied()
+      val faulty = Engines.config(f.db, Engines.Units.copy(duration = 10.seconds)).copy(endpoint = f.db.endpoint.copy(uri = proxy.uri))
+      val probed = probe(w)
+      val before = head(f)
+      val directory = statted(dir.path)
+      val killed = new CountDownLatch(1)
+      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { f.db.server.kill(); killed.countDown() }))
+      val told = Try(run(reopenOn(w, faulty, probed).use(delivered)))
+      Engines.await(killed)
+      f.db.server.start()
+      told match {
+        case Failure(error) => assertEquals(chronicle.StorageFailure.classOf(error), Some(chronicle.StorageFailureClass.OutcomeUnknown))
+        case Success(_) => fail("a repair whose answer was lost delivered a handle")
+      }
+      assertEquals(proxy.unused, 0)
+      // The block landed whole: the job ended, and the one block is the repair's; the directory was not touched.
+      assert(ended(reader, job))
+      assertEquals(head(f) - before, 1L)
+      assertEquals(statted(dir.path), directory)
+      // The next serving reads that state: nothing to repair, no block, and nothing counted of the earlier unit.
+      val settled = head(f)
+      run(reopen(w, probe(w)).use(_ => IO.unit))
+      assertEquals(head(f), settled, "a later serving wrote")
+    }}}
   }
 }
 
