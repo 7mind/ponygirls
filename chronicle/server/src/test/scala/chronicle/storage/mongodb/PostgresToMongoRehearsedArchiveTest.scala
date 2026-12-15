@@ -392,8 +392,9 @@ private[mongodb] object Rehearsed extends munit.Assertions {
 
 /** The accounts, tokens and authorization of a real PostgreSQL archive, read from the served MongoDB. */
 final class PostgresToMongoRehearsedAuthorityTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // The owner's rule for a new case of this campaign: three times its largest completed time, rounded up to 15 s; set by
+  // the coordinator. Its one case completed in 81.1, 80.0 and 82.8 s (host load 44, 30 and 36), on 15 December 2026.
+  override val munitTimeout: Duration = 255.seconds
   import Rehearsed.*
 
   private val password = AccountFixtures.imperativePassword
@@ -566,8 +567,9 @@ final class PostgresToMongoRehearsedAuthorityTest extends ServerSuite {
 
 /** The sessions, messages, raw files and uploads of a real PostgreSQL archive, read from the served MongoDB. */
 final class PostgresToMongoRehearsedContentTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // The owner's rule for a new case of this campaign: three times its largest completed time, rounded up to 15 s; set by
+  // the coordinator. Its one case completed in 84.5, 87.3 and 90.8 s (host load 29, 30 and 38), on 15 December 2026.
+  override val munitTimeout: Duration = 285.seconds
   import Rehearsed.*
   import UploadFixtures.Content
 
@@ -739,8 +741,9 @@ final class PostgresToMongoRehearsedContentTest extends ServerSuite {
 
 /** The job queue, the collectors and the workers of a real PostgreSQL archive, worked from the served MongoDB. */
 final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // The owner's rule for a new case of this campaign: three times its largest completed time, rounded up to 15 s; set by
+  // the coordinator. Its one case completed in 76.6, 74.5 and 73.8 s, and in 78.2 s with the native restart control (host load 29 to 38), on 15 December 2026.
+  override val munitTimeout: Duration = 240.seconds
   import Rehearsed.*
   import MongoTransferWorkImportFixtures.{Accepted, Input, report}
   import UploadFixtures.Content
@@ -965,8 +968,9 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
 
 /** What stops a business write at a target that is not Complete, and what lets it pass at one that is. */
 final class PostgresToMongoRehearsedGuardTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // The owner's rule for a new case of this campaign: three times its largest completed time, rounded up to 15 s; set by
+  // the coordinator. Its slower case (the Complete control) completed in 54.9, 56.4 and 52.8 s (host load 36, 30 and 32), on 15 December 2026.
+  override val munitTimeout: Duration = 180.seconds
   import Rehearsed.*
   import MongoTransferWorkImportFixtures.report
 
@@ -1040,8 +1044,9 @@ final class PostgresToMongoRehearsedGuardTest extends ServerSuite {
 
 /** A completed import that retains an earlier width of the embedding space, served twice. */
 final class PostgresToMongoRehearsedWidthTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // The owner's rule for a new case of this campaign: three times its largest completed time, rounded up to 15 s; set by
+  // the coordinator. Its one case completed in 73.3, 71.5 and 69.5 s (host load 30, 30 and 26), on 15 December 2026.
+  override val munitTimeout: Duration = 225.seconds
   import Rehearsed.*
 
   private val owner = "a"
