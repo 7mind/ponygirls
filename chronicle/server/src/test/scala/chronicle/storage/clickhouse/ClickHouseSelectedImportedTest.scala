@@ -15,8 +15,8 @@ import java.net.{InetAddress, ServerSocket}
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
-import ponygirls.clickhouse.{Columns, Row}
-import ponygirls.retrieval.{EmbeddingManifest, ManifestSource}
+import ponygirls.clickhouse.{Columns, EngineConfig, Row, TestDatabase}
+import ponygirls.retrieval.{EmbeddingManifest, ManifestSource, RetrievalLayout, RetrievalProfile}
 import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval}
 import ponygirls.runtime.StartFailure.unstage
 import ponygirls.storage.Store
@@ -344,11 +344,105 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
     }
   }
 
+  private val Earlier = 5
+  private def earlier(config: Config): Config = config.copy(embedding = config.embedding.copy(dimensions = Earlier, revision = "retained earlier width"))
+  private def tableNames(db: TestDatabase): Set[String] = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase()").map(_.text("name")).toSet
+
+  /** A native store of the product, started as the launcher starts it, released again. */
+  private def nativeStart(g: ClickHouseFixture, config: Config): Unit = {
+    val engine = EngineConfig.production(g.db.endpoint)
+    val seen = run(ClickHouseDeclaredBootstrap.probe(engine, config, NativeStoreSettings.Placement.InStore))
+    run(ClickHouseDeclaredBootstrap.start(engine, config, EmbeddingResolution.declared(config, seen.saved), NativeStoreSettings.Placement.InStore, seen,
+      ClickHouseDeclaredBootstrap.Seam.none).use(_ => IO.unit))
+  }
+  /** Every table of the database: its engine, settings, keys, definition and ordered columns, as the server stores them, with the
+    * database's own name the only thing normalized. */
+  private def physical(db: TestDatabase): Map[String, Vector[String]] = {
+    def plain(text: String): String = text.replace(db.name, "<database>")
+    val columns = db.rows("SELECT table, name, type, position FROM system.columns WHERE database = currentDatabase() ORDER BY table, position")
+      .groupMap(_.text("table"))(column => s"${column.whole("position")} ${column.text("name")} ${column.text("type")}")
+    db.rows("SELECT name, engine, engine_full, sorting_key, primary_key, partition_key, create_table_query FROM system.tables WHERE database = currentDatabase()")
+      .map(table => table.text("name") -> (List("engine", "engine_full", "sorting_key", "primary_key", "partition_key", "create_table_query").map(field => plain(table.text(field))).toVector ++
+        columns.getOrElse(table.text("name"), Vector.empty)))
+      .toMap
+  }
+  /** The registered spaces, as the registry stores them. */
+  private def spaces(db: TestDatabase): Vector[(String, String)] =
+    db.rows(s"SELECT key, argMax(body, seq) AS latest, argMax(deleted, seq) AS gone FROM control WHERE kind = '${ChronicleKinds.Space.name}' GROUP BY key HAVING gone = 0 ORDER BY key")
+      .map(row => row.text("key") -> row.text("latest"))
+  private type Rule = (String, String, String, String, String, Long, Long, Long, Vector[String], Vector[String], Long)
+  /** The latest version of every lexical rule, with every typed field; the sequence, the writer and the commit are not read. */
+  private def rules(db: TestDatabase): Vector[Rule] =
+    db.rows("SELECT kind, key, argMax(body, seq) AS r_body, argMax(s1, seq) AS r_s1, argMax(s2, seq) AS r_s2, argMax(n1, seq) AS r_n1, argMax(n2, seq) AS r_n2, " +
+      "toUnixTimestamp64Micro(argMax(t1, seq)) AS r_t1, argMax(a1, seq) AS r_a1, argMax(a2, seq) AS r_a2, argMax(deleted, seq) AS r_deleted " +
+      "FROM control WHERE kind = 'retrieval.lex-rule' GROUP BY kind, key ORDER BY key")
+      .map(row => (row.text("kind"), row.text("key"), row.text("r_body"), row.text("r_s1"), row.text("r_s2"), row.whole("r_n1"), row.whole("r_n2"), row.whole("r_t1"), row.texts("r_a1"), row.texts("r_a2"), row.whole("r_deleted")))
+
+  /** The tables of the pieces index of a space of `width` dimensions, as its adapter declares them, that no other width shares. */
+  private def widthTables(world: Import, width: Int): Set[String] = {
+    def declaredBy(dimensions: Int): Set[String] = new ClickHouseRetrieval(SessionProjection.piecesNamespace,
+      Some(RetrievalProfile(world.catalogue.preferred.embedding.copy(dimensions = dimensions), SessionProjection.retrievalPolicy)), SearchPolicy.candidatesPerLeg, None,
+      RetrievalLayout.Manifest).tables.map(_.name).toSet
+    declaredBy(width) -- declaredBy(world.catalogue.preferred.embedding.dimensions)
+  }
+
+  test("an intact import that retains an earlier width is what a native store taken through that width and then the configured one is: tables, definitions, registry and, once served, rules") {
+    ClickHouseFixture { f =>
+      val config = settings(ClickHouseSelectedImportedFixture.configuration())
+      file(config, f.db.endpoint, None) { path =>
+        val trusted = resolved(path)
+        // The reference: a native store at the earlier width and revision, released, then at the configured declaration.
+        val (nativeTables, nativeSpaces, nativeRules) = ClickHouseFixture { g =>
+          nativeStart(g, earlier(trusted))
+          nativeStart(g, trusted)
+          (physical(g.db), spaces(g.db), rules(g.db))
+        }
+        assertEquals(nativeSpaces.size, 2)
+        assertEquals(nativeRules.size, 2, "one rule of each namespace, none of a width")
+
+        // The subject: the real import, and nothing that the case made.
+        val world = new Import(f, trusted, production, Some(Earlier))
+        timed("real import with a retained width")(world.complete())
+        val imported = physical(f.db)
+        val transfer = Set(ClickHouseTransferRows.AuthorityTable.name, ClickHouseTransferRows.FamilyTable.name)
+        assert(transfer.subsetOf(imported.keySet), "the two tables of the transfer")
+        assertEquals(imported.keySet -- transfer, nativeTables.keySet)
+        assertEquals(imported -- transfer, nativeTables)
+        assertEquals(widthTables(world, Earlier).intersect(imported.keySet), widthTables(world, Earlier))
+        // The registry kept the earlier space as its descriptor was registered, and the configured one.
+        assertEquals(spaces(f.db), nativeSpaces)
+        // Unbound before the first serving; bound exactly as the native store is after it.
+        assertEquals(rules(f.db), Vector.empty[Rule])
+        serve(path).use(_ => IO.unit).unsafeRunSync()
+        assertEquals(rules(f.db), nativeRules)
+        assertEquals(physical(f.db) -- transfer, nativeTables, "the first serving changed a definition")
+      }
+    }
+  }
+
+  test("a Manifest table of a retained width that is missing from an intact import is refused by the width before any write, and nothing is repaired") {
+    ClickHouseFixture { f =>
+      val config = settings(ClickHouseSelectedImportedFixture.configuration())
+      file(config, f.db.endpoint, None) { path =>
+        val world = new Import(f, resolved(path), production, Some(Earlier))
+        world.complete()
+        val missing = widthTables(world, Earlier)
+        assertEquals(missing.size, 1)
+        assert(missing.subsetOf(tableNames(f.db)), "the import made the retained width's Manifest table")
+        f.db.command(s"DROP TABLE ${missing.head} SYNC")
+        assert(missing.intersect(tableNames(f.db)).isEmpty, "the table is gone")
+        refuses(f, path, code(ClickHouseSelectedFailures.widths), observation = true, report = true)
+        assert(missing.intersect(tableNames(f.db)).isEmpty, "a refusal repaired the table")
+        assert(!bound(world), "a refusal bound a namespace")
+      }
+    }
+  }
+
   test("a completed import that retains an earlier width is served, released, served again, read and written through the second handle") {
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
-        val world = new Import(f, resolved(path), production, Some(5))
+        val world = new Import(f, resolved(path), production, Some(Earlier))
         val done = world.complete()
         run(ClickHouseDeclaredBootstrap.probe(world.settings, resolved(path), chronicle.NativeStoreSettings.Placement.InStore)).standing match {
           case ClickHouseDeclaredBootstrap.Standing.Transfer(_, ClickHouseDeclaredBootstrap.Mode.Complete) => ()
