@@ -11,22 +11,36 @@ import ponygirls.retrieval.contract.ControlledFixtures
 private[postgres] object DirectAnnReadMeasurement {
   import Jdbc.*
   import DirectAnnReadFixture.*
-  private def nodes(node: Json): List[Json]=node :: node.hcursor.get[List[Json]]("Plans").getOrElse(Nil).flatMap(nodes)
   private def binding(x: Value): String = x match {
     case b: Array[Byte] => "bytea:"+java.util.HexFormat.of().formatHex(b)
     case BytesArray(xs) => "bytea[]:"+Json.fromValues(xs.map(b => Json.fromString(java.util.HexFormat.of().formatHex(b)))).noSpaces
+    case v: VectorText => v.text
     case other => other.toString
   }
-  private def observe(c: Connection,p: RetrievalProfile,route: String,sql: RetrievalPlan,path: Path): Unit = {
-    Files.writeString(Path.of(path.toString+".sql"),sql.sql+"\n-- bindings:\n"+sql.args.map(binding).mkString("\n"))
-    def decode(r: java.sql.ResultSet) = (Option(r.getString("source_id")).map(unkey),r.getInt("ordinal"),r.getLong("total"),r.getLong("pending"))
-    def page()=if(route=="entry") DirectAnnScan.read(c,p.space.dimensions,sql)(decode) else rows(c,sql.sql,sql.args*)(decode)
+  private def observe(c: Connection,index: PostgresRetrieval,q: RetrievalQuery,wanted: List[Double],path: Path): Either[ManifestAnnIndex.NotReady,RetrievalPage] = {
+    val plan=index.plan(c,q,Some(wanted))
+    Files.writeString(Path.of(path.toString+".sql"),plan.sql+"\n-- bindings:\n"+plan.args.map(binding).mkString("\n"))
+    def page()=try Right(index.search(c,q,Some(wanted))) catch {
+      case e: RetrievalError if e.code=="config" && e.getCause.isInstanceOf[ManifestAnnIndex.NotReady] =>
+        Left(e.getCause.asInstanceOf[ManifestAnnIndex.NotReady])
+    }
     val before=System.nanoTime(); val cold=page(); val middle=System.nanoTime(); val warm=page(); val after=System.nanoTime()
-    val raw=one(c,"EXPLAIN (ANALYZE, BUFFERS, SETTINGS, FORMAT JSON) "+sql.sql,sql.args*)(_.getString(1)).get
+    val raw=explain(c,plan)
     Files.writeString(Path.of(path.toString+".json"),raw)
-    val walks=nodes(io.circe.parser.parse(raw).toOption.get.hcursor.downArray.get[Json]("Plan").toOption.get).map(_.hcursor)
-      .filter(_.get[String]("Index Name").toOption.exists(_.contains("hnsw_"))).map(n => n.get[Double]("Actual Rows").toOption.get -> n.get[Int]("Actual Loops").toOption.get)
-    println(s"page ${path.getFileName} $route walk=$walks total=${warm.head._3} pending=${warm.head._4} hits=${warm.flatMap(x => x._1.map(_+":"+x._2)).mkString(",")} ms=${(middle-before)/1e6},${(after-middle)/1e6} stable=${warm==cold}")
+    val graph=nodes(raw).filter(_.get[String]("Index Name").contains(ManifestAnnIndex.name(index.profile.get.space.dimensions)))
+    val walks=graph.map(n => (n.get[Double]("Actual Rows").toOption.get,n.get[Int]("Actual Loops").toOption.get,
+      n.get[Int]("Shared Hit Blocks").toOption.get,n.get[Int]("Shared Read Blocks").toOption.get))
+    val settings=List("hnsw.ef_search","hnsw.iterative_scan","hnsw.max_scan_tuples","hnsw.scan_mem_multiplier").flatMap(k =>
+      one(c,"SELECT current_setting(?, true)",k)(r => Option(r.getString(1)).map(v => s"$k=$v")).flatten)
+    val hits=warm.fold(e => s"config/${e.state}",p => s"total=${p.total} pending=${p.pending} hits=${p.hits.map(h => h.id+":"+h.chunk.id).mkString(",")}")
+    println(s"page ${path.getFileName} walk(rows,loops,hit,read)=$walks ${settings.mkString(" ")} $hits ms=${(middle-before)/1e6},${(after-middle)/1e6} stable=${warm==cold}")
+    warm
+  }
+  private def compare(c: Connection,p: RetrievalProfile,q: RetrievalQuery,wanted: List[Double],budget: Int,path: Path): Unit = {
+    val exact=new PostgresRetrieval(namespace,Some(p),budget,SemanticScan.Exact)
+    val adaptive=new PostgresRetrieval(namespace,Some(p),budget,SemanticScan.Adaptive(0))
+    observe(c,exact,q,wanted,Path.of(path.toString+"-exact"))
+    observe(c,adaptive,q,wanted,Path.of(path.toString+"-adaptive"))
   }
 
   private def randomExperiment(out: Path): Unit = {
@@ -38,7 +52,7 @@ private[postgres] object DirectAnnReadMeasurement {
         plant(store,p,chunks)
         asks.foreach { a => store.tx { c =>
           val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",limit=a.limit)
-          plans(c,p,q,a.v,window).foreach { (route,plan) => observe(c,p,route,plan,out.resolve(s"$label-${a.id}-$route")) }
+          compare(c,p,q,a.v,window,out.resolve(s"$label-${a.id}"))
         } }
       }
     }
@@ -51,7 +65,7 @@ private[postgres] object DirectAnnReadMeasurement {
       plant(store,p,Vector(Chunk("prior",0,centre))++equal++rest++targets)
       for(label <- List("broad","selective")) store.tx { c =>
         val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",principals=Principals.one(if(label=="broad") "reader" else "duplicate-3"),limit=1)
-        plans(c,p,q,centre,1).foreach { (route,plan) => observe(c,p,route,plan,out.resolve(s"fixed-$group-$label-$route")) }
+        compare(c,p,q,centre,1,out.resolve(s"fixed-$group-$label"))
       }
     }
   }
@@ -72,7 +86,7 @@ private[postgres] object DirectAnnReadMeasurement {
       plant(store,p,tied++rest++targets)
       store.tx { c =>
         val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",limit=budget)
-        plans(c,p,q,wanted,budget).foreach { (route,plan) => observe(c,p,route,plan,out.resolve(s"shared-cut-$entries-$perEntry-$route")) }
+        compare(c,p,q,wanted,budget,out.resolve(s"shared-cut-$entries-$perEntry"))
         val ns=key(namespace); val w=vector(wanted); val g=DirectAnnScan.gate(d,"true")
         val l=DirectAnnScan.leg(ns,p,w,ScopeSql.sources(ns,q.scope,false),_ => "true",budget.toLong*PostgresCandidatePolicy.annChunksPerCandidate)
         val cuts=RetrievalPlan(s"""WITH wanted AS MATERIALIZED(SELECT ?::vector AS v),${g.sql},picked AS MATERIALIZED(${l.sql})
@@ -111,33 +125,31 @@ private[postgres] object DirectAnnReadMeasurement {
         val inventory=one(c,"SELECT count(*),count(DISTINCT source_id),count(DISTINCT ann_entry_id) FROM pony_retrieval_chunks WHERE namespace=?",key(namespace))(r => (r.getLong(1),r.getLong(2),r.getLong(3))).get
         println(s"inventory $label chunks,sources,entries=$inventory")
       }
+      val index=store.reader(namespace,p,SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks))
+      val exact=store.reader(namespace,p,SemanticScan.Exact)
+      val base=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",limit=window)
       for(scope <- List("broad","selective")) store.tx { c =>
-        val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",principals=Principals.one(if(scope=="broad") "reader" else "pad-0"),limit=window)
-        // Observe the actual guarded routing count too, with its parameters, in the owned server's log.
-        exec(c,"LOAD 'auto_explain'"); exec(c,"SET LOCAL auto_explain.log_analyze=on"); exec(c,"SET LOCAL auto_explain.log_buffers=on")
-        exec(c,"SET LOCAL auto_explain.log_settings=on"); exec(c,"SET LOCAL auto_explain.log_format=json")
-        exec(c,"SET LOCAL auto_explain.log_parameter_max_length=-1"); exec(c,"SET LOCAL auto_explain.log_min_duration=0")
-        val ordinary=store.reader(namespace,p,SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)).plan(c,q,Some(wanted))
-        exec(c,"SET LOCAL auto_explain.log_min_duration=-1")
-        observe(c,p,"production",ordinary,out.resolve(s"$label-$scope-production"))
-        plans(c,p,q,wanted,window).foreach { (route,plan) => observe(c,p,route,plan,out.resolve(s"$label-$scope-$route")) }
+        val q=base.copy(principals=Principals.one(if(scope=="broad") "reader" else "pad-0"))
+        val oracle=observe(c,exact,q,wanted,out.resolve(s"$label-$scope-exact"))
+        val adaptive=observe(c,index,q,wanted,out.resolve(s"$label-$scope-adaptive"))
+        if(chunkCount<=PostgresCandidatePolicy.exactScanChunks) require(adaptive==oracle,"inclusive count changed the exact page")
       }
       // Independent exact controls, with the entry index absent.
       store.tx { c =>
         exec(c,s"DROP INDEX ${ManifestAnnIndex.name(dimensions)}")
-        val index=store.reader(namespace,p,SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks))
         val name="one-owner"; index.setAdmissionEnabled(c,name,true)
         exec(c,"INSERT INTO pony_retrieval_source_admission(namespace,source_id,account) VALUES(?,?,?)",key(namespace),key("pad-0"),ScopeSql.account(name))
-        val base=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",limit=window)
-        val exact=store.reader(namespace,p,SemanticScan.Exact)
-        def record(route: String,handle: PostgresRetrieval,q: RetrievalQuery): Unit =
-          observe(c,p,route,handle.plan(c,q,Some(wanted)),out.resolve(s"$label-absent-$route"))
-        record("exact",exact,base)
-        if(chunkCount<=PostgresCandidatePolicy.exactScanChunks) record("inclusive",index,base)
+        def record(route: String,handle: PostgresRetrieval,q: RetrievalQuery) =
+          observe(c,handle,q,wanted,out.resolve(s"$label-absent-$route"))
+        val oracle=record("broad-exact",exact,base)
+        val broad=record("broad-adaptive",index,base)
+        if(chunkCount<=PostgresCandidatePolicy.exactScanChunks) require(broad==oracle,"inclusive count required an index")
+        else require(broad==Left(ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent)),"broad page did not refuse")
         for((scope,q) <- List("small-reader" -> base.withReader(name),
           "among-empty" -> base.copy(among=Some(SourceIds.of(Set.empty))),
           "among-one" -> base.copy(among=Some(SourceIds.of(Set("near-1")))))) {
-          record(s"$scope-exact",exact,q); record(scope,index,q)
+          val control=record(s"$scope-exact",exact,q)
+          require(record(scope,index,q)==control,s"$scope required an index or changed its exact page")
         }
       }
     }

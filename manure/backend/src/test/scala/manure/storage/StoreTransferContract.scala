@@ -27,7 +27,9 @@ private[manure] object TransferPostgresFixture:
     else Vector("public" -> BackendFixture.configuration,"role schema" -> BackendFixture.configurationInRoleSchema)
       .map((name,r) => name -> r.map((c,t,o) => (c,t,o,None)))
 
-  private def owned: Tracked =
+  private def owned: Tracked = ownedWith((binding,_) => binding.migrate())
+
+  private[manure] def ownedWith(migrate: (PostgresRootBinding,JdbcDatabase) => IO[Unit]): Tracked =
     for
       section <- Resource.eval(IO.blocking(descriptor))
       temp <- BackendFixture.temporary
@@ -41,12 +43,12 @@ private[manure] object TransferPostgresFixture:
         Config.load(path)
       })
       // No idle fixture session may remain open during the test's root-identity commands.
-      known <- Resource.make(prepare(config).map(new Identities(_))) { known =>
+      known <- Resource.make(prepare(config,migrate).map(new Identities(_))) { known =>
         JdbcDatabase.resource(config.database).use(_.transaction(c => cleanup(c,known.get)))
       }
     yield (config,token,other,Some(known))
 
-  private def prepare(config: Config): IO[Map[String,Long]] = JdbcDatabase.resource(config.database).use { db =>
+  private def prepare(config: Config,migrate: (PostgresRootBinding,JdbcDatabase) => IO[Unit]): IO[Map[String,Long]] = JdbcDatabase.resource(config.database).use { db =>
     val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
     search.open(None)
     val transactions = new JdbcTransactions:
@@ -54,7 +56,7 @@ private[manure] object TransferPostgresFixture:
     val binding = new PostgresRootBinding(db,transactions,search)
     db.transaction(c => require(PostgresTransfer.layout(c).relations.isEmpty,"transfer requires an empty owned source")) *>
       // Establish the table identities with the product bootstrap, without claiming a filesystem root.
-      binding.migrate() *> binding.initialize(_ => ()) *> db.transaction { c =>
+      migrate(binding,db) *> binding.initialize(_ => ()) *> db.transaction { c =>
         val layout = PostgresTransfer.layout(c)
         require(layout.missing.isEmpty && layout.unexpected.isEmpty,"bootstrap did not establish the owned source")
         layout.relations
@@ -229,6 +231,123 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
         stored <- RootDirectories.resource(config,true).use(files =>
           to.open(config.copy(store=to.settings),files.lease).use(_.exporting(view => TransferDigest.read(view,_ => ()))))
         _ = assertEquals(stored,current)
+      yield ()
+    }.unsafeToFuture()
+  }
+
+  test("the pre-fence service ledger with Manifest retrieval resumes without a serving migration") {
+    def migrate(db: JdbcDatabase) = db.migrate("manure",PostgresRootBinding.preFenceMigrations)
+    val source: TransferPostgresFixture.Tracked = if sys.env.contains("PONYGIRLS_OWNED_FIXTURE_ROOT") then
+      TransferPostgresFixture.ownedWith((_,db) => migrate(db))
+    else BackendFixture.configurationInRoleSchema.map((config,token,other) => (config,token,other,None))
+    (source,target).tupled.use { case ((config,token,_,known),to) =>
+      val runtime = JdbcDatabase.resource(config.database)
+      val ledger = runtime.use(_.transaction { c =>
+        Jdbc.rows(c,"SELECT version,name,checksum,applied_at FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(
+          r => (r.getInt(1),r.getString(2),r.getString(3),r.getTimestamp(4).toInstant))
+      })
+      val retrieval = runtime.use(_.transaction(c => Jdbc.rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(
+        r => r.getInt(1) -> r.getString(2))))
+      for
+        artifact <- RootDirectories.resource(config,true).use { dirs => runtime.use { db =>
+          val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
+          search.open(None)
+          val transactions = new manure.plugins.RuntimeTransactions(db,dirs.lease)
+          val binding = new PostgresRootBinding(db,transactions,search)
+          val auth = new Auth(config.users,config.accounts)
+          val meta = new PostgresMetadata(transactions,dirs.lease,search)
+          val identity = auth.authenticate(token).getOrElse(fail("fixture bearer was refused"))
+          for
+            _ <- migrate(db)
+            _ <- binding.initialize(_.adopt(RootBinding.physical(dirs.payload)))
+            _ <- new Accounts(meta,auth,LaterParts.classified).initialize()
+            gate <- cats.effect.std.Semaphore[IO](1L)
+            artifacts = new Artifacts(meta,new FilesystemPayloads(dirs.payload,config.limits),config.limits,
+              SystemDomainClock,auth,dirs.lease,gate,NoFaults)
+            _ <- artifacts.initialize()
+            upload <- artifacts.init(identity,InitUpload("pre-fence payload",ArtifactKind.File,Visibility.Public,
+              Vector(ManifestEntry(path,false,bytes.length,sha)),None,Vector("prior"),None,None))
+            _ <- artifacts.putChunk(identity,upload.artifact.id,path,0,bytes,sha)
+            ready <- artifacts.finish(identity,upload.artifact.id)
+            _ <- TransferPostgresFixture.historical(db,known,Historical.manifestAnnStore)
+          yield ready
+        }}
+        before <- ledger
+        oldRetrieval <- retrieval
+        seen <- IO.ref(Option.empty[(String,Vector[TransferDigest.Kind])])
+        snapshot <- runtime.use(db => new PostgresTransfer(db,config).freeze { (origin,_,view,_) =>
+          TransferDigest.read(view,_ => ()).flatMap(digest => seen.set(Some(origin -> digest))) *> IO.raiseError(Interrupted)
+        }).attempt
+        _ = assertEquals(snapshot,Left(Interrupted))
+        expected <- seen.get.map(_.get)
+        earlier = before.head
+        rename = (checksum: String) => runtime.use(_.transaction(c => Jdbc.exec(c,
+          "UPDATE ponygirls_runtime_migrations SET checksum=? WHERE namespace='manure' AND version=?",checksum,earlier._1)))
+        _ <- Resource.make(rename("0" * 64))(_ => rename(earlier._3)).use { _ => for
+          corrupt <- ledger
+          refused <- run(config,to,_ => IO(fail("altered history reached a transfer step"))).attempt
+          _ = assertEquals(code(refused),TransferFailure.SourceLayout.code)
+          empty <- targetState(config,to)
+          _ = assertEquals(empty,ImportState.Empty)
+          held <- ledger
+          _ = assertEquals(held,corrupt)
+        yield () }
+        stopped <- run(config,to,step => IO.raiseWhen(step == TransferStep.Retired)(Interrupted)).attempt
+        _ = assertEquals(stopped,Left(Interrupted))
+        reserved <- targetState(config,to)
+        mark = reserved match
+          case ImportState.Present(value) => value
+          case _ => fail("retirement did not preserve the reservation")
+        _ = assertEquals(mark.source.origin,expected._1)
+        _ = assertEquals(mark.source.digest,TransferDigest.id(expected._2))
+        retired <- ledger
+        _ = assertEquals(retired.dropRight(1),before)
+        suffix = retired.last
+        alter = (checksum: String) => runtime.use(_.transaction { c =>
+          Jdbc.exec(c,"ALTER TABLE ponygirls_runtime_migrations DISABLE TRIGGER manure_store_retired")
+          Jdbc.exec(c,"UPDATE ponygirls_runtime_migrations SET checksum=? WHERE namespace='manure' AND version=?",checksum,suffix._1)
+          Jdbc.exec(c,"ALTER TABLE ponygirls_runtime_migrations ENABLE ALWAYS TRIGGER manure_store_retired")
+        })
+        _ <- Resource.make(alter("0" * 64))(_ => alter(suffix._3)).use { _ => for
+          refused <- run(config,to,_ => IO(fail("altered retirement reached a transfer step"))).attempt
+          _ = assertEquals(code(refused),TransferFailure.SourceLayout.code)
+          unchanged <- targetState(config,to)
+          _ = assertEquals(unchanged,reserved)
+        yield () }
+        _ <- run(config,to,_ => IO.unit)
+        actual <- to.open(config.copy(store=to.settings),RootLease.processLocal()).use(_.exporting(view => TransferDigest.read(view,_ => ())))
+        _ = assertEquals(actual,expected._2)
+        completed <- targetState(config,to)
+        _ = assert(completed match
+          case ImportState.Present(value) => value.complete && value.source == mark.source
+          case _ => false)
+        _ <- Main.resources(config.copy(store=to.settings)).use(_.artifacts.openContent(artifact.id,path,None,None,None).use { (_,file) =>
+          IO.blocking(assert(file.read(0,bytes.length).sameElements(bytes)))
+        })
+        after <- ledger
+        _ = assertEquals(after,retired)
+        retained <- retrieval
+        _ = assertEquals(retained,oldRetrieval)
+      yield ()
+    }.unsafeToFuture()
+  }
+
+  transferTest("a fractional service fence cannot authorize copying or retirement") { source =>
+    (source,target).tupled.use { case ((config,token,_),to) =>
+      for
+        _ <- seed(config,token)
+        before <- targetState(config,to)
+        _ <- JdbcDatabase.resource(config.database).use(_.transaction { c =>
+          Jdbc.exec(c,"ALTER TABLE ponygirls_runtime_migrations ALTER COLUMN version TYPE numeric")
+          Jdbc.exec(c,"""UPDATE ponygirls_runtime_migrations SET version=version+0.5 WHERE namespace='manure'
+            AND version=(SELECT max(version) FROM ponygirls_runtime_migrations WHERE namespace='manure')""")
+        })
+        rejected <- run(config,to,_ => IO.unit).attempt
+        after <- targetState(config,to)
+        (_,retired) <- sourceOwnership(config)
+        _ = assertEquals(code(rejected),TransferFailure.SourceLayout.code)
+        _ = assertEquals(after,before)
+        _ = assertEquals(retired,None)
       yield ()
     }.unsafeToFuture()
   }

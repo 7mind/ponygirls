@@ -739,12 +739,16 @@ for required grants, restart steps and the limits of protection against a clock 
 
 #### Store cut-over
 
-1. The source must have the current Manure and account schemas, and a complete retrieval layout at its current or
-   immediately preceding checksummed ledger. The transfer does not upgrade the source. Stop every Manure process and
-   maintenance job that could use either store or the payload root. Take a consistent PostgreSQL backup **before retirement** and back
+1. The source needs a complete pre-fence or fenced Manure service ledger, current account tables, and a complete
+   checksummed backlog, Manifest ANN or registered Direct ANN retrieval layout. The transfer does not upgrade the source.
+   Stop and drain every Manure process, including workers and jobs that could use either store or the payload root.
+   For a serving upgrade do this before the first fenced start; never restart an earlier binary on that store. To roll
+   back, restore a consistent pre-upgrade backup and account for intervening writes; never remove migration rows.
+   Take a consistent PostgreSQL backup **before retirement** and back
    up the same payload root, including staged uploads, plus any offline import control directory and relevant
    credential configuration. Protect the backups as secrets. The PostgreSQL role running transfer must be able to
    install triggers on every table; use an authorized migration role if an offline receipt table has another owner.
+   The serving runtime role needs `TEMPORARY` on its database from this build on; the Nix provider grants it.
 2. In a separate config file keep the PostgreSQL `database` section and name a dedicated, empty ClickHouse or
    MongoDB database in the matching target section. Set `storage` to that target. Keep the same payload directory,
    credentials, and enforced root binding and authority settings, with `files: filesystem`.

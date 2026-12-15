@@ -85,7 +85,17 @@ final class LexicalLayoutTest extends munit.FunSuite {
   test("the adaptive scan refuses an incompatible rule while choosing its window, before the ranked statement") {
     val f=new PgFixture(Some(profile),1,0); f.store.put(source("one","alpha",Set("reader"))); f.store.publishAll()
     f.tx(c => Jdbc.exec(c,"UPDATE pony_retrieval_lex_rules SET ready=false WHERE namespace=?",Jdbc.key(f.index.namespace)))
-    assertEquals(intercept[RetrievalError](f.tx(c => f.index.plan(c,query(RetrievalMode.Hybrid),Some(vector)))).code,"config")
+    val d=profile.space.dimensions; val q=query(RetrievalMode.Hybrid)
+    f.tx { c =>
+      def refused(): Unit = {
+        val error=intercept[RetrievalError](f.index.search(c,q,Some(vector)))
+        assertEquals(error.code,"config"); assert(!error.getCause.isInstanceOf[ManifestAnnIndex.NotReady])
+        val nodes=DirectAnnReadFixture.nodes(DirectAnnReadFixture.explain(c,f.index.plan(c,q,Some(vector))))
+        assert(!nodes.exists(n => DirectAnnReadFixture.ran(n) && (n.get[String]("CTE Name").exists(Set("ranked","result_entities")) ||
+          n.get[String]("Relation Name").exists(Set(ManifestAnn.Entries,"pg_index")))),nodes.map(_.value))
+      }
+      DirectAnnReadFixture.ensureReady(c,d); refused(); Jdbc.exec(c,s"DROP INDEX ${ManifestAnnIndex.name(d)}"); refused()
+    }
   }
 
   test("the statements and their parameter types do not depend on the words or phrase offsets") {

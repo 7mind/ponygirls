@@ -47,6 +47,7 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
     val source = verifyCatalog(c)
     if !source.tables(RetirementTable) then throw TransferFailure.Invalid
     requireGuards(source)
+    verifyVersions(c,retired=true)
     (retirement(c),source.relations)
   }.flatMap { (opened,relations) => work(view(new JdbcTransactions:
     def transaction[B](read: Connection => B): IO[B] = database.transaction { c =>
@@ -167,11 +168,15 @@ private[manure] object PostgresTransfer:
     if !found.tables.subsetOf(found.guarded) then throw TransferFailure.SourceLayout
   private def verifyVersions(c: Connection,retired: Boolean): Unit =
     if !AccountExportSql.current(c) then throw TransferFailure.SourceLayout
-    val migrations = Jdbc.rows(c,s"SELECT version,name,checksum FROM $Ledger WHERE namespace='manure' ORDER BY version") { r =>
+    // Decode only an integer version: JDBC truncates a fractional numeric one, so it would read as a declared version.
+    val migrations = Jdbc.rows(c,s"""SELECT version,name,checksum FROM $Ledger WHERE namespace='manure'
+      AND pg_catalog.pg_typeof(version)='pg_catalog.int4'::pg_catalog.regtype ORDER BY version""") { r =>
       (r.getInt(1),r.getString(2),r.getString(3))
     }
-    val expected = PostgresRootBinding.migrations.map(m => (m.version,m.name,m.checksum)).toVector
-    if migrations != (if retired then expected :+ (Sentinel,Guard,Guard) else expected) then throw TransferFailure.SourceLayout
+    val retirementSuffix = Option.when(retired)((Sentinel,Guard,Guard)).toList
+    val supported = List(PostgresRootBinding.preFenceMigrations,PostgresRootBinding.migrations)
+    if !supported.exists(history => migrations == history.map(m => (m.version,m.name,m.checksum)).toVector ++ retirementSuffix)
+    then throw TransferFailure.SourceLayout
 
   private def retirement(c: Connection): ImportSource =
     Jdbc.rows(c,s"SELECT origin,digest,owner,target FROM $RetirementTable WHERE singleton") { r =>

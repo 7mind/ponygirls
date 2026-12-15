@@ -3,9 +3,11 @@ package ponygirls.retrieval.postgres
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
-import java.sql.{Connection,DriverManager,SQLException}
+import java.lang.reflect.{InvocationTargetException,Method,Proxy}
+import java.sql.{Connection,DriverManager,SQLException,SQLWarning,Statement}
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture,ExecutionException,FutureTask}
+import org.postgresql.util.PSQLWarning
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures
 import ponygirls.retrieval.lexical.LexicalRule
@@ -76,7 +78,9 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
       val after=snapshot(s)
       assertEquals(after.rows(Entries).size-old.rows(Entries).size,identities.size)
       assert(old.rows(Entries).subsetOf(after.rows(Entries)))
-      assertEquals(after.rows.updated(chunks,after.rows(chunks).map(beforeColumns))--Set(Entries,ledger),old.rows--Set(Entries,ledger))
+      val fence=DirectAnnMutation.FenceTable
+      assertEquals(after.rows.get(fence),Some(Set.empty[Json]))
+      assertEquals(after.rows.updated(chunks,after.rows(chunks).map(beforeColumns))--Set(Entries,ledger,fence),old.rows--Set(Entries,ledger))
       s.upgrade(); assertEquals(snapshot(s),after)
       val ns=key(Mixed.namespace); val other=got.find(_._1._1==key(Mixed.other)).get._2
       fails("23502")(s.tx(c => exec(c,s"UPDATE $chunks SET $EntryId=NULL WHERE namespace=?",ns)))
@@ -295,7 +299,9 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
       def convert()={
         val prior=snapshot(s); val old=s.tx(check); reject(); s.upgrade(); reject(); val state=s.tx(check)
         assertEquals((state._2,state._3,state._4),(old._2,old._3,old._4)); if(!linksFirst) assertEquals(state._1,old._1)
-        val after=snapshot(s); assertEquals(after.rows.updated(chunks,after.rows(chunks).map(beforeColumns))--Set(Entries,ledger),prior.rows--Set(Entries,ledger))
+        val after=snapshot(s); val fence=DirectAnnMutation.FenceTable
+        assertEquals(after.rows.get(fence),Some(Set.empty[Json]))
+        assertEquals(after.rows.updated(chunks,after.rows(chunks).map(beforeColumns))--Set(Entries,ledger,fence),prior.rows--Set(Entries,ledger))
       }
       if(linksFirst) { convert(); rebuild() } else { rebuild(); convert() }
       val state=s.tx(check)
@@ -377,5 +383,192 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
       assertEquals(nearest,List((ns,found.head._3,1L))); assertEquals(found.map(t => t._1 -> t._2),List(ns -> 5))
       val orphan=DirectAnnContracts.deletable(plan); assertEquals(rows(c,orphan.sql,orphan.args*)(_.getLong(EntryId)),Nil)
     }}
+  }
+
+  private val legacyDim=Mixed.profile.space.dimensions
+  private def graphName(d: Int)=s"pony_retrieval_hnsw_d$d"
+  private def graphCatalog(c: Connection,schemas: String*): List[List[String]] = rows(c,s"""SELECT n.nspname,idx.relname,idx.oid,
+    idx.relkind,pg_get_indexdef(i.indexrelid),i.indisvalid,i.indisready,i.indislive,idx.reloptions::text
+    FROM pg_class idx JOIN pg_namespace n ON n.oid=idx.relnamespace LEFT JOIN pg_index i ON i.indexrelid=idx.oid
+    WHERE n.nspname IN (${schemas.map(_ => "?").mkString(",")}) AND (i.indexrelid IS NOT NULL OR starts_with(idx.relname::text,'pony_retrieval_hnsw_d'))
+    ORDER BY n.nspname,idx.relname""",schemas*)(r => (1 to 9).map(r.getString).toList)
+
+  test("retirement recognizes an unused dimension and leaves Manifest and other schemas' indexes untouched") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val second=DirectAnnFixture.Window.profile
+      val other=s"${s.schema}_shadow"
+      s.tx { c =>
+        LegacyCutoverCorpus.registerProfile(c,key("unused"),second)
+        exec(c,"DELETE FROM pony_retrieval_profiles WHERE namespace=?",key("unused"))
+        exec(c,ManifestAnnIndex.createSql(legacyDim)); exec(c,s"CREATE SCHEMA $other")
+        exec(c,s"CREATE TABLE $other.unrelated(id integer)")
+        exec(c,s"CREATE INDEX ${graphName(legacyDim)} ON $other.unrelated(id)")
+      }
+      try {
+        val before=s.tx(c => graphCatalog(c,s.schema,other))
+        val retired=Set(graphName(legacyDim),graphName(second.space.dimensions))
+        val removable=before.filter(r => r.head==s.schema && retired(r(1)))
+        assertEquals(removable.map(_(1)).toSet,retired)
+        s.tx { c => exec(c,s"SET LOCAL search_path TO ${s.schema},$other,public"); exec(c,"SET LOCAL quote_all_identifiers=on"); DirectAnnMigration(c) }
+        val after=s.tx(c => graphCatalog(c,s.schema,other))
+        val predecessorObjects=before.map(_(2)).toSet
+        assertEquals(after.filter(r => predecessorObjects(r(2))),before.filterNot(removable.toSet))
+        assert(!after.exists(r => r.head==s.schema && retired(r(1))))
+        s.upgrade(); assertEquals(s.tx(c => graphCatalog(c,s.schema,other)),after)
+      } finally s.tx { c => exec(c,s"DROP SCHEMA $other CASCADE"); () }
+    }
+  }
+
+  List(
+    "table with the reserved name" -> "CREATE TABLE NAME(id integer)",
+    "wrong parent" -> "CREATE INDEX NAME ON pony_retrieval_sources(id)",
+    "wrong opclass" -> s"CREATE INDEX NAME ON $chunks USING hnsw ((l2_normalize(embedding)::halfvec($legacyDim)) halfvec_l2_ops) WHERE vector_dims(embedding)=$legacyDim",
+    "options" -> s"CREATE INDEX NAME ON $chunks USING hnsw ((l2_normalize(embedding)::halfvec($legacyDim)) halfvec_cosine_ops) WITH (m=8) WHERE vector_dims(embedding)=$legacyDim",
+    "lookalike function" -> s"CREATE INDEX NAME ON $chunks USING hnsw ((l2_normalize(embedding)::halfvec($legacyDim)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$legacyDim"
+  ).foreach { (kind,replacement) => test(s"refuse graph $kind without collateral retirement") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val authentic=Mixed.profile.copy(space=Mixed.profile.space.copy(dimensions=legacyDim-1))
+      s.tx { c =>
+        LegacyCutoverCorpus.registerProfile(c,key("unused"),authentic)
+        exec(c,s"DROP INDEX ${graphName(legacyDim)}")
+        if(kind=="lookalike function") exec(c,"""CREATE FUNCTION l2_normalize(public.vector) RETURNS public.vector
+          LANGUAGE sql IMMUTABLE STRICT AS 'SELECT public.l2_normalize($1)'""")
+        exec(c,replacement.replace("NAME",graphName(legacyDim)))
+      }
+      val prior=snapshot(s); val catalog=s.tx(c => graphCatalog(c,s.schema))
+      config(s.upgrade()); assertEquals(snapshot(s),prior); assertEquals(s.tx(c => graphCatalog(c,s.schema)),catalog)
+    }
+  }}
+
+  test("retirement refuses a later graph whose options change after enumeration") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val second=DirectAnnFixture.Window.profile
+      val firstName=s"${s.schema}.${graphName(legacyDim)}"
+      val secondName=s"${s.schema}.${graphName(second.space.dimensions)}"
+      val hook=s"${s.schema}_after_drop"
+      s.tx { c =>
+        LegacyCutoverCorpus.registerProfile(c,key("unused"),second)
+        exec(c,s"""CREATE FUNCTION $hook() RETURNS event_trigger LANGUAGE plpgsql AS $$$$ BEGIN
+          IF TG_TAG='DROP INDEX' AND to_regclass('$firstName') IS NULL AND to_regclass('$secondName') IS NOT NULL THEN
+            ALTER INDEX $secondName SET (m=8);
+          END IF;
+        END $$$$""")
+        exec(c,s"CREATE EVENT TRIGGER $hook ON ddl_command_end EXECUTE FUNCTION $hook()")
+      }
+      try {
+        val prior=snapshot(s); val catalog=s.tx(c => graphCatalog(c,s.schema))
+        config(s.upgrade())
+        assertEquals(snapshot(s),prior); assertEquals(s.tx(c => graphCatalog(c,s.schema)),catalog)
+      } finally s.tx(c => exec(c,s"DROP EVENT TRIGGER $hook"))
+      s.upgrade()
+      assert(!s.tx(c => graphCatalog(c,s.schema)).exists(r => Set(graphName(legacyDim),graphName(second.space.dimensions))(r(1))))
+    }
+  }
+
+  test("retirement waits for a concurrent options change on the index, then authenticates again") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val graph=graphName(legacyDim)
+      val prior=snapshot(s)
+      val task=s.tx { holder =>
+        exec(holder,s"ALTER INDEX $graph SET (m=8)")
+        val (pid,migration)=contender(s,holder)
+        assert(one(holder,s"""SELECT EXISTS(SELECT FROM pg_locks WHERE pid=? AND relation='$graph'::regclass AND NOT granted)
+          AND EXISTS(SELECT FROM pg_locks WHERE pid=? AND relation='$chunks'::regclass AND mode='AccessExclusiveLock' AND granted)""",
+          pid,pid)(_.getBoolean(1)).contains(true))
+        migration
+      }
+      config(result(task)); assertEquals(snapshot(s),prior)
+      assert(s.tx(c => graphCatalog(c,s.schema)).exists(r => r(1)==graph && Option(r(8)).exists(_.contains("m=8"))))
+    }
+  }
+
+  /** Keep the server warnings of a migration statement before the adapter closes it, even on failure. */
+  private def captureStatementWarnings(c: Connection)(record: SQLWarning => Unit): Connection = {
+    def invoke(target: AnyRef,method: Method,args: Array[AnyRef]): AnyRef =
+      try method.invoke(target,Option(args).getOrElse(Array.empty[AnyRef])*)
+      catch { case e: InvocationTargetException => throw e.getCause }
+    Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Connection]),(_,method,args) => {
+      val result=invoke(c,method,args)
+      if(method.getName!="createStatement") result else {
+        val statement=result.asInstanceOf[Statement]
+        Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Statement]),(_,method,args) => {
+          if(method.getName=="close") {
+            try Iterator.unfold(Option(statement.getWarnings))(_.map(w => w -> Option(w.getNextWarning))).foreach(record)
+            finally statement.close()
+            null
+          } else invoke(statement,method,args)
+        })
+      }
+    }).asInstanceOf[Connection]
+  }
+
+  test("an active concurrent builder blocks retirement; its abandoned authenticated index is recoverable") {
+    withPredecessor { s =>
+      s.plantMixed()
+      val g=graphName(legacyDim)
+      s.tx(c => exec(c,s"DROP INDEX $g"))
+      val peer=new CompletableFuture[Int]()
+      val task=new FutureTask[Unit](() => Using.resource(DriverManager.getConnection(PostgresBackend.url,"postgres","")) { c =>
+        exec(c,s"SET search_path TO ${s.schema},public"); peer.complete(backend(c))
+        exec(c,s"""CREATE INDEX CONCURRENTLY $g ON $chunks USING hnsw ((l2_normalize(embedding)::halfvec($legacyDim)) halfvec_cosine_ops)
+          WHERE vector_dims(embedding)=$legacyDim"""); ()
+      })
+      atIsolation(s,Connection.TRANSACTION_REPEATABLE_READ) { holder =>
+        val blocker=backend(holder)
+        assert(one(holder,"SELECT pg_current_snapshot()::text")(_.getString(1)).nonEmpty)
+        assert(one(holder,s"SELECT NOT EXISTS(SELECT FROM pg_locks WHERE pid=? AND relation='$chunks'::regclass)",blocker)(_.getBoolean(1)).contains(true))
+        val thread=new Thread(task,"predecessor-concurrent-index-builder"); thread.setDaemon(true); thread.start()
+        val builder=peer.get(waitBound.length,waitBound.unit)
+        s.tx { c =>
+          val until=waitBound.fromNow
+          def blocked(): Boolean=one(c,"""SELECT ?=ANY(pg_blocking_pids(?)) AND EXISTS (SELECT FROM pg_stat_progress_create_index
+            WHERE pid=? AND phase='waiting for old snapshots')""",blocker,builder,builder)(_.getBoolean(1)).get
+          var seen=blocked()
+          while(!seen && !task.isDone && until.hasTimeLeft()) { exec(c,"SELECT pg_stat_clear_snapshot()"); seen=blocked() }
+          if(task.isDone) result(task)
+          assert(seen)
+          try {
+            val (table,database)=one(c,s"""SELECT '$chunks'::regclass::oid::bigint,oid::bigint FROM pg_database
+              WHERE datname=current_database()""")(r => (r.getLong(1),r.getLong(2))).get
+            def chunkLockHolders(): Set[Int]=rows(c,"""SELECT pid FROM pg_locks WHERE locktype='relation'
+              AND relation=?::oid AND database=?::oid AND granted""",table,database)(_.getInt(1)).toSet
+            // The held old snapshot keeps the builder here, retaining the only granted lock on the chunks.
+            assertEquals(chunkLockHolders(),Set(builder))
+            val waiting=Vector.newBuilder[String]
+            val starting=new CompletableFuture[Int]()
+            val upgrade=new FutureTask[Unit](() => s.tx { migrator =>
+              // The fixture's default deadlock_timeout (1 s) emits the wait notice before the lock timeout (2 s).
+              exec(migrator,"SET LOCAL lock_timeout='2s'")
+              exec(migrator,"SET LOCAL log_lock_waits=on")
+              exec(migrator,"SET LOCAL client_min_messages=log")
+              starting.complete(backend(migrator))
+              DirectAnnMigration(captureStatementWarnings(migrator) {
+                case warning: PSQLWarning => waiting += warning.getServerErrorMessage.getMessage; ()
+                case _ => ()
+              })
+            })
+            val starter=new Thread(upgrade,"direct-ann-behind-index-builder"); starter.setDaemon(true); starter.start()
+            val migrator=starting.get(waitBound.length,waitBound.unit)
+            fails("55P03")(result(upgrade))
+            val notices=waiting.result()
+            val chunkWait=s"process $migrator still waiting for AccessExclusiveLock on relation $table of database $database after "
+            assert(notices.exists(_.startsWith(chunkWait)),s"missing chunk lock wait: $notices")
+            assertEquals(chunkLockHolders(),Set(builder))
+          } finally if(!task.isDone) assert(one(c,"SELECT pg_cancel_backend(?)",builder)(_.getBoolean(1)).contains(true))
+          fails("57014")(result(task))
+        }
+      }
+      val prior=snapshot(s); val abandoned=s.tx(c => graphCatalog(c,s.schema)).find(_(1)==g).get
+      assertEquals(abandoned.drop(5).take(3),List("f","t","t"))
+      s.upgrade()
+      assert(!s.tx(c => graphCatalog(c,s.schema)).exists(_(1)==g))
+      val after=snapshot(s)
+      assertEquals(after.rows(SchemaSnapshot.SourcesTable),prior.rows(SchemaSnapshot.SourcesTable))
+      s.upgrade(); assertEquals(snapshot(s),after)
+    }
   }
 }

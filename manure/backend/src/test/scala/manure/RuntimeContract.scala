@@ -5,7 +5,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
 import manure.storage.{ConfinedDirectory,PosixNative}
-import ponygirls.runtime.JdbcDatabase
+import ponygirls.runtime.{JdbcDatabase,RuntimeFailure,StartFailure}
 import munit.FunSuite
 
 /** A deployment across starts, on either store and a real physical root: `Main.resources` on PostgreSQL (the
@@ -215,17 +215,70 @@ final class RuntimeMemorySuite extends RuntimeContract(MemoryLeg)
   * columns of earlier schemas, which are written and read with SQL.
   */
 final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
+  private def serviceLedger(c: java.sql.Connection) = Jdbc.rows(c,
+    "SELECT version,name,checksum,applied_at FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(
+      r => (r.getInt(1),r.getString(2),r.getString(3),r.getTimestamp(4).toInstant))
+
+  test("a started predecessor keeps its payload and metadata after upgrade but cannot start again") {
+    BackendFixture.deployment(true).use { deployment =>
+      val config = deployment.config
+      val identity = new Auth(config.users).authenticate(deployment.ownerToken).get
+      def migrateOld = JdbcDatabase.resource(config.database).use(_.migrate("manure",PostgresRootBinding.preFenceMigrations))
+      def oldStart = deployment.store.startOver(config,stores => stores.copy(binding = new RootBindingStore:
+        def observe() = stores.binding.observe()
+        def migrate() = migrateOld
+        def initialize(work: RootBindingUnit => Unit) = stores.binding.initialize(work)
+      ),_ => IO.unit)
+      def ledger = JdbcDatabase.resource(config.database).use(_.transaction(serviceLedger))
+      val path = "prior.txt"
+      val bytes = Exact.utf8("unchanged by the service migration")
+      val sha = SecretCodec.sha256(bytes)
+      def read(artifacts: Artifacts,a: Artifact): IO[Unit] = for
+        found <- artifacts.info(identity,a.id)
+        _ = assertEquals(found,a)
+        _ <- artifacts.openContent(a.id,path,None,None,None).use { (_,file) =>
+          IO.blocking(assert(file.read(0,bytes.length).sameElements(bytes)))
+        }
+      yield ()
+      for
+        original <- oldStart.use { service => for
+          upload <- service.artifacts.init(identity,InitUpload("prior",ArtifactKind.File,Visibility.Public,
+            Vector(ManifestEntry(path,false,bytes.length,sha)),None,Vector.empty,None,None))
+          _ <- service.artifacts.putChunk(identity,upload.artifact.id,path,0,bytes,sha)
+          ready <- service.artifacts.finish(identity,upload.artifact.id)
+        yield ready }
+        _ <- oldStart.use(service => read(service.artifacts,original))
+        old <- ledger
+        content <- deployment.store.contents
+        owner <- deployment.store.observe
+        _ <- Main.resources(config).use(service => read(service.artifacts,original))
+        fenced <- ledger
+        denied <- oldStart.use(_ => IO.unit).attempt
+        _ = assertEquals(denied.left.toOption.map(StartFailure.unstage(_)._3),Some(RuntimeFailure("migration-history-mismatch")))
+        refused <- ledger
+        _ = assertEquals(refused,fenced)
+        _ = assertEquals(fenced.filter(row => old.exists(_._1 == row._1)),old)
+        _ <- Main.resources(config).use(service => read(service.artifacts,original))
+        repeated <- ledger
+        _ = assertEquals(repeated,fenced)
+        _ <- deployment.store.contents.map(after => assertEquals(after,content))
+        _ <- deployment.store.observe.map(after => assertEquals(after,owner))
+      yield ()
+    }.unsafeRunSync()
+  }
+
   test("production plugin graph acquires, migrates, reopens same physical root and releases claim") {
     BackendFixture.configuration.use { (config,token,_) =>
-      def initialize = Main.resources(config).use { services => for
-        _ <- IO(assert(services != null))
-        versions <- services.postgresDiagnostics.get.database.transaction(c => Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)))
-        _ <- IO(assertEquals(versions,Vector(1,2,3,4,5,6,7,8)))
-      yield () }
-      initialize *> initialize *> IO.blocking {
-        val root = ConfinedDirectory.open(config.dataDir,PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY")))
-        root.close()
-      }
+      def initialize = Main.resources(config).use(_.postgresDiagnostics.get.database.transaction(serviceLedger))
+      for
+        first <- initialize
+        repeated <- initialize
+        _ = assertEquals(repeated,first)
+        _ <- IO.blocking {
+          val root = ConfinedDirectory.open(config.dataDir,PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY")))
+          root.close()
+        }
+      yield ()
     }.unsafeRunSync()
   }
   test("a start of the service ends its answers before it releases the root: a file's answer that was made and never read holds its file until then and no longer, so the root closes and can be claimed again at once") {
@@ -270,9 +323,10 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
         _ <- Main.resources(config).use { services => for
           current <- services.artifacts.info(identity,original._1.id)
           _ <- IO(assertEquals(current,original._1))
+          historical <- JdbcDatabase.resource(config.database).use(_.migrate("manure",PostgresRootBinding.preFenceMigrations)).attempt
+          _ = assertEquals(historical,Left(RuntimeFailure("migration-history-mismatch")))
           _ <- services.postgresDiagnostics.get.database.transaction { c =>
             assertEquals(ledger(c),original._3)
-            assertEquals(Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)),Vector(1,2,3,4,5,6,7,8))
             val pinned=services.postgresDiagnostics.get.search.pinned(c,current.id,original._2)
             assertEquals(pinned.tags,Nil);assertEquals(pinned.hostname,None);assertEquals(pinned.projectPath,None)
             val stored=Jdbc.rows(c,"SELECT metadata FROM manure.search_versions WHERE artifact_id=? AND version=?",Exact.utf8(current.id),Exact.utf8(original._2))(r => CurrentWire.parse(Exact.string(r.getBytes(1)))).head

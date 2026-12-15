@@ -105,12 +105,14 @@ object PostgresTransfer {
       case _ => notCurrent
     }
     val retired = retirement(c)
-    val expected = PostgresBlabberStorage.migrations.map(m => (m.version, m.name, m.checksum)).toVector ++
-      retired.map(mark => (RetirementVersion, "retired", mark.source.digest))
-    val actual = Sql.rows(c, s"SELECT version,name,checksum FROM $Ledger WHERE namespace=? ORDER BY version", PostgresBlabberStorage.Namespace) { r =>
+    val retirementSuffix = retired.map(mark => (RetirementVersion, "retired", mark.source.digest))
+    val supported = List(PostgresBlabberStorage.preFenceMigrations, PostgresBlabberStorage.migrations)
+    // Decode only an integer version: JDBC truncates a fractional numeric one, so it would read as a declared version.
+    val actual = Sql.rows(c, s"""SELECT version,name,checksum FROM $Ledger WHERE namespace=?
+      AND pg_catalog.pg_typeof(version)='pg_catalog.int4'::pg_catalog.regtype ORDER BY version""", PostgresBlabberStorage.Namespace) { r =>
       (r.getInt(1), r.getString(2), r.getString(3))
     }
-    if (actual != expected) notCurrent
+    if (!supported.exists(history => actual == history.map(m => (m.version, m.name, m.checksum)).toVector ++ retirementSuffix)) notCurrent
     val origin = Sql.rows(c, s"""SELECT d.oid::text, d.datname, m.applied_at FROM pg_database d, $Ledger m
       WHERE d.datname=current_database() AND m.namespace=? AND m.version=1""", PostgresBlabberStorage.Namespace) { row =>
       "postgresql/" + hex(hash(io.circe.Json.arr(io.circe.Json.fromString(row.getString(1)), io.circe.Json.fromString(row.getString(2)),

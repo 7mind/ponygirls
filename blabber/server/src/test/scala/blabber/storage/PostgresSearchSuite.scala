@@ -19,7 +19,7 @@ import ponygirls.retrieval.*
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import ponygirls.retrieval.postgres.PostgresRetrieval
-import ponygirls.runtime.JdbcDatabase
+import ponygirls.runtime.{JdbcDatabase,RuntimeFailure}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -77,8 +77,16 @@ final class PostgresSearchSuite extends ChatSuite {
     }
   private def embedded(name: String)(body: Embedded => IO[Unit]): Unit = test(name)(run(fresh(embeddedIndex, othersDirectAllowed = true)(body)))
 
-  // The lexical identity belongs to the namespace, not to a message, so a purge leaves it bound.
-  private val BoundEmpty = Map("pony_retrieval_lex_rules" -> 1L)
+  // Both the lexical rule and the Direct write serializer belong to the namespace, not to a message.
+  private val LexicalRuleOnly = Map("pony_retrieval_lex_rules" -> 1L)
+  private val NamespaceFence = "pony_retrieval_direct_ann_fence"
+  private val BoundEmpty = LexicalRuleOnly + (NamespaceFence -> 1L)
+  private def checkNamespaceFence(database: JdbcDatabase): IO[Unit] = database.transaction { c =>
+    val fence = rows(c, s"SELECT to_jsonb(f)::text FROM $NamespaceFence f") { row =>
+      io.circe.parser.parse(row.getString(1)).fold(throw _, identity)
+    }
+    assertEquals(fence, Vector(io.circe.Json.obj("namespace" -> io.circe.Json.fromString(encoded(SearchIndex.Namespace)))))
+  }
   /** Rows of the namespace in every table of the library that has a namespace column, but its registered profiles and
     * its record of adopted manifests: a profile's row and an adoption's stay when every source is purged. */
   private def held(database: JdbcDatabase): IO[Map[String, Long]] = database.transaction { c =>
@@ -132,7 +140,7 @@ final class PostgresSearchSuite extends ChatSuite {
         _ = assert(lost.isLeft)
         _ = failing.set(false)
         nothing <- held(database)
-        _ = assertEquals(nothing.filter(_._2 > 0), BoundEmpty)
+        _ = assertEquals(nothing.filter(_._2 > 0), LexicalRuleOnly)
         _ <- e.world.post(Alice, "pi:a1", "harbour kept")
         _ = assertEquals(seenInside.get, Some(0L))
         after <- plain.transaction(_.searchIndex(query, None))
@@ -143,7 +151,7 @@ final class PostgresSearchSuite extends ChatSuite {
     })
   }
 
-  embedded("retention purges an embedded message from the index: only the namespace rule is left and no row names the message") { e => for {
+  embedded("retention purges an embedded message from the index: only namespace rows are left and no row names the message") { e => for {
     _ <- e.world.attach(Alice, "pi:a1", "api")
     _ <- e.world.attach(Bob, "pi:b1", "reviewer")
     _ <- e.world.post(Alice, "pi:a1", "harbour to purge", to = Vector("bob/reviewer"))
@@ -157,6 +165,7 @@ final class PostgresSearchSuite extends ChatSuite {
     _ = assertEquals(swept.messages, 1)
     after <- held(e.database)
     _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
+    _ <- checkNamespaceFence(e.database)
     named <- mentioning(e.database, encoded(SearchSource.id(MainRoom, 1)))
     _ = assertEquals(named, Vector.empty)
   } yield () }
@@ -231,8 +240,8 @@ final class PostgresSearchSuite extends ChatSuite {
       assertEquals(rows(c, "SELECT rolsuper::text FROM pg_roles WHERE rolname=current_user")(_.getString(1)), Vector("false"))
       assertEquals(rows(c, "SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations")(_.getString(1)), Vector(PostgresRetrieval.migrationVersions.mkString(",")))
       assertEquals(rows(c, "SELECT (extowner<>(SELECT oid FROM pg_roles WHERE rolname=current_user))::text FROM pg_extension WHERE extname='vector'")(_.getString(1)), Vector("true"))
-      // Blabber's own ledger and the library's, in one database.
-      assertEquals(rows(c, "SELECT count(*)::text FROM ponygirls_runtime_migrations WHERE namespace='blabber'")(_.getString(1)), Vector("1"))
+    } *> database.migrate(PostgresBlabberStorage.Namespace,PostgresBlabberStorage.preFenceMigrations).attempt.map { old =>
+      assertEquals(old,Left(RuntimeFailure("migration-history-mismatch")))
     }))
   }
 
@@ -253,6 +262,7 @@ final class PostgresSearchSuite extends ChatSuite {
       _ = assertEquals(swept.messages, 2)
       after <- held(e.database)
       _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
+      _ <- checkNamespaceFence(e.database)
     } yield () })
   }
 
@@ -279,6 +289,7 @@ final class PostgresSearchSuite extends ChatSuite {
           _ <- e.world.service.sweep
           after <- held(e.database)
           _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
+          _ <- checkNamespaceFence(e.database)
         } yield () }
       } yield ()
     })

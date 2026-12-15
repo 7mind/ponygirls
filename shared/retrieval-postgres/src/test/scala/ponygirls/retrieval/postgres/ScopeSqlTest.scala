@@ -40,6 +40,7 @@ class ScopeSqlTest extends munit.FunSuite {
       }
       u.put(visibleSource.copy(id="pending"))
     }
+    f.tx(c => DirectAnnReadFixture.ensureReady(c,profile.space.dimensions))
     val q=readerQuery(RetrievalMode.Semantic)
     val before=f.store.search(q)
     // Eleven admitted chunks take ANN. Its chunk window is eight, all from the nearest source.
@@ -159,8 +160,8 @@ class ScopeSqlTest extends munit.FunSuite {
       SELECT ?,'noise-'||n,?,?,?,1,'head-'||n,'generation-'||n FROM generate_series(1,?) n""",ns,key("one"),RetrievalChecks.hash("[]"),profile.id,LargeNamespace)
     exec(c,"""INSERT INTO pony_retrieval_generations(namespace,id,source_id,version,profile,space,policy)
       SELECT namespace,published,id,version,target_profile,?,? FROM pony_retrieval_sources WHERE namespace=? AND starts_with(id,'noise-')""",profile.space.id,bytes(profile.policy),ns)
-    exec(c,s"""INSERT INTO pony_retrieval_chunks(namespace,generation,source_id,id,chunk_id,ordinal,body,provenance,${LexicalColumns.columns},embedding,profile)
-      SELECT s.namespace,s.published,s.id,s.id||':'||ch.chunk_id,ch.chunk_id,ch.ordinal,ch.body,ch.provenance,${LexicalColumns.qualified("ch")},ch.embedding,ch.profile
+    exec(c,s"""INSERT INTO pony_retrieval_chunks(namespace,generation,source_id,id,chunk_id,ordinal,body,provenance,${LexicalColumns.columns},embedding,profile,${ManifestAnn.EntryId})
+      SELECT s.namespace,s.published,s.id,s.id||':'||ch.chunk_id,ch.chunk_id,ch.ordinal,ch.body,ch.provenance,${LexicalColumns.qualified("ch")},ch.embedding,ch.profile,ch.${ManifestAnn.EntryId}
       FROM pony_retrieval_sources s JOIN pony_retrieval_chunks ch ON ch.namespace=s.namespace AND ch.source_id=? WHERE s.namespace=? AND starts_with(s.id,'noise-')""",key(visibleSource.id),ns)
     exec(c,"""INSERT INTO pony_retrieval_audience SELECT namespace,id,? FROM pony_retrieval_sources WHERE namespace=? AND starts_with(id,'noise-')""",key(reader),ns)
     exec(c,"""INSERT INTO pony_retrieval_attributes SELECT namespace,id,?,convert_to(id,'UTF8') FROM pony_retrieval_sources WHERE namespace=? AND starts_with(id,'noise-')""",field.value,ns)

@@ -121,9 +121,9 @@ private[postgres] object PostgresExport {
   }
 
   /** `work` over an export of the database, inside one transaction of it: the transaction's first statement makes it
-    * one that only reads at one snapshot; the layout is then checked (the migrations of this binary, all of them and
-    * no other but the row that retires the store, the account tables at the account library's versions, and
-    * the full set of retrieval tables and views of a supported retrieval ledger if installed:
+    * one that only reads at one snapshot; the layout is then checked (the complete pre-fence or fenced service
+    * history, with at most its retirement row; the current account tables; and the full set of retrieval tables
+    * and views of a supported retrieval ledger if installed:
     * `SourceNotCurrent` otherwise, and nothing is changed), and the store's identity and activity project are read.
     * A retired store is exported as any other; the view says for what it was retired. The effects of `work` run to their end before the transaction does. */
   def open[A](database: JdbcDatabase, bounds: PieceBounds, outcome: String => Either[Fault, CommitSuccess])(work: ExportView => IO[A]): IO[A] =
@@ -133,11 +133,11 @@ private[postgres] object PostgresExport {
           Sql.update(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
           def notCurrent(): Nothing = throw TransferRefused(TransferRefusal.SourceNotCurrent)
           if (!Sql.rows(c, "SELECT to_regclass('schema_migrations') IS NOT NULL AND to_regclass('store_metadata') IS NOT NULL")(_.getBoolean(1)).head) notCurrent()
-          // The ledger as the transaction's snapshot has it: this binary's migrations, and whether the store is retired.
+          // The service history and retirement as recorded in this transaction's snapshot.
           // A store that is retired and not laid out as this binary reads it was retired by an earlier build: `migrate`
           // would refuse it, so it is told as that, with the one command that takes it.
           def retiredEarlier(): Nothing = throw TransferRefused(TransferRefusal.SourceRetiredEarlier)
-          val applied = Sql.rows(c, "SELECT version FROM schema_migrations")(_.getString(1)).toSet
+          val applied = Migrations.recordedOnce(c).getOrElse(notCurrent())
           val retirement = Migrations.laidOut(applied).getOrElse(
             if (Migrations.retiredEarlier(applied)) retiredEarlier() else if (Migrations.retiredByLater(applied).nonEmpty) throw TransferRefused(TransferRefusal.RetiredByLater) else notCurrent())
           // Account tables that are not this binary's: below its version an earlier build's, above it a later build's.

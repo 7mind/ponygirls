@@ -12,37 +12,35 @@ final class DirectAnnReclaimTest extends munit.FunSuite {
   import Jdbc.*
   import ManifestAnn.{Entries,EntryId}
 
-  private def erase(c: Connection,ns: String,source: String,purge: Boolean): Unit =
-    DirectAnnMutation.fenced(c,ns)(_.erase(source,purge))
-  private def change(c: Connection,j: Job,publish: Boolean): Unit = DirectAnnMutation.fenced(c,j.ns) { links =>
-    lock(c,j); if(publish) links.replace(j.source,j.fresh) else links.erase(j.source,true)
-  }
+  private def erase(c: Connection,index: PostgresRetrieval,source: String,purge: Boolean): Unit =
+    if(purge) index.purge(c,source) else index.remove(c,source)
+  private def change(c: Connection,j: Job,publish: Boolean): Unit =
+    if(publish) { j.uncontrolled.publish(c,j.claim); () } else j.uncontrolled.purge(c,j.claim.sourceId)
   private def entries(c: Connection)=rows(c,s"SELECT namespace,id FROM $Entries")(r => r.getString(1)->r.getLong(2)).toSet
   private def chunks(c: Connection)=rows(c,s"SELECT namespace,id,source_id,generation,$EntryId FROM pony_retrieval_chunks") { r =>
     (r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getLong(5))
   }.toSet
   test("remove and source-or-generation purge reclaim only the named, physically unreferenced parents") {
     withLinked { s =>
-      provision(s)
+      val index=s.reader(Mixed.namespace,Mixed.profile,SemanticScan.Exact)
       val ns=key(Mixed.namespace); val src=key("serving"); val gen=Mixed.publications.head.pin
       // Simulate cross-kind physical retention, not a second legal writer of this namespace.
       val held=s.tx { c =>
-        val id=one(c,s"SELECT $EntryId FROM pony_retrieval_chunks WHERE namespace=? AND source_id=? AND ordinal=1",ns,src)(_.getLong(1)).get
+        val id=one(c,s"SELECT $EntryId FROM pony_retrieval_chunks WHERE namespace=? AND source_id=? AND ordinal=2",ns,src)(_.getLong(1)).get
         exec(c,"INSERT INTO pony_retrieval_mf_parts VALUES(?,'held',1,'digest')",ns)
         exec(c,s"""INSERT INTO pony_retrieval_mf_pieces(namespace,part,slot,chunk_id,body,provenance,embedding,offered,${LexicalColumns.names.tail.mkString(",")},$EntryId)
-          SELECT namespace,'held',ordinal,chunk_id,body,provenance,embedding,body,${LexicalColumns.names.tail.mkString(",")},$EntryId FROM pony_retrieval_chunks
-          WHERE namespace=? AND source_id=? AND ordinal=1""",ns,src)
+          SELECT namespace,'held',0,chunk_id,body,provenance,embedding,body,${LexicalColumns.names.tail.mkString(",")},$EntryId FROM pony_retrieval_chunks
+          WHERE namespace=? AND source_id=? AND ordinal=2""",ns,src)
         exec(c,"UPDATE pony_retrieval_chunks SET source_id=? WHERE namespace=? AND source_id=? AND ordinal=2",key("foreign"),ns,src)
         exec(c,s"INSERT INTO $Entries(namespace,profile,space,digest,embedding) VALUES(?,'spare','spare','x','[1]')",ns)
         ns->id
       }
-      // The reverse direction of the same sweep. This is the predicate the Manifest collector will call
-      // after its exclusive try; the current (unregistered) collector still knows only about pieces.
+      // Exercise the reverse direction while the Direct chunk still physically holds the parent.
       s.tx { c =>
         exec(c,"DELETE FROM pony_retrieval_mf_parts WHERE namespace=? AND part='held'",ns)
-        assert(ManifestAnn.trySweepGate(c,ns))
-        val dead=DirectAnnContracts.deletable(RetrievalPlan(s"SELECT ?::text AS namespace,?::bigint AS $EntryId",List(ns,held._2)))
-        assertEquals(rows(c,dead.sql,dead.args*)(_.getLong(2)),Nil)
+        val before=entries(c)
+        assert(ManifestAnnCollection.sweepIfAvailable(c,ns,s"{${held._2}}"))
+        assertEquals(entries(c),before)
         c.rollback()
       }
       var physical=s.tx(chunks); var parents=s.tx(entries)
@@ -51,10 +49,10 @@ final class DirectAnnReclaimTest extends munit.FunSuite {
         physical--=deleted
         def refs(xs: Set[(String,String,String,String,Long)])=xs.map(r => r._1->r._5)
         parents--=(refs(deleted)--refs(physical)-held)
-        s.tx(c => erase(c,ns,key(id),purge))
+        s.tx(c => erase(c,index,id,purge))
         assertEquals(s.tx(chunks),physical); assertEquals(s.tx(entries),parents)
       }
-      s.tx { c => erase(c,ns,src,true); c.rollback() }
+      s.tx { c => erase(c,index,"serving",true); c.rollback() }
       assertEquals(s.tx(chunks),physical); assertEquals(s.tx(entries),parents)
       change("serving",false,gen); change("serving",true,gen); change("serving",true,gen)
       change("unknown",true,"absent"); change("detached",true,Mixed.publications.find(_.projection.id=="detached").get.pin)
@@ -62,9 +60,36 @@ final class DirectAnnReclaimTest extends munit.FunSuite {
       // A caller can issue several erases before commit. No stale named keys cross operations.
       val batch=List("retired","absent","retired","incompatible")
       val gone=physical.filter(r => r._1==ns && batch.map(key).contains(r._3))
-      s.tx(c => DirectAnnMutation.fenced(c,ns)(links => batch.foreach(id => links.erase(key(id),true))))
+      s.tx(c => index.purgeAll(c,batch))
       assertEquals(s.tx(chunks),physical--gone)
       assertEquals(s.tx(entries),parents--gone.map(r => ns->r._5))
+    }
+  }
+  test("a purge batch preserves input error order, while misses do not create or rewrite a fence") {
+    empty { s =>
+      val p=Mixed.publications.head
+      val index=s.reader(p.namespace,p.binding,SemanticScan.Exact)
+      val ns=key(p.namespace); val invalid="\ud800"
+      def fence=s.tx(c => one(c,s"SELECT xmin::text,ctid::text FROM ${DirectAnnMutation.FenceTable} WHERE namespace=?",ns)(r => r.getString(1)->r.getString(2)))
+      s.tx { c => index.purgeAll(c,Nil); index.remove(c,"absent"); index.purgeAll(c,List("absent","absent")) }
+      assertEquals(fence,None)
+      val job=s.tx(c => stage(c,p)); s.tx(c => job.uncontrolled.publish(c,job.claim))
+      s.tx { c =>
+        assertEquals(intercept[RetrievalError](index.purgeAll(c,List("absent",p.projection.id,invalid))).code,"invalid")
+      }
+      assertRefs(s,ns,Set.empty)
+      val last=fence
+      assert(last.nonEmpty)
+      s.tx(c => index.purgeAll(c,List(p.projection.id,"absent")))
+      assertEquals(fence,last)
+      s.tx(c => index.put(c,p.projection))
+      assertEquals(intercept[RetrievalError](s.tx(c => index.publish(c,job.claim))).code,"stale-claim")
+      assertRefs(s,ns,Set.empty)
+      val restored=s.tx(c => index.claim(c,30,java.time.Instant.now())).get
+      assertNotEquals(restored.jobId,job.claim.jobId)
+      s.tx(c => exec(c,"UPDATE pony_retrieval_lex_rules SET ready=false WHERE namespace=?",ns))
+      assertEquals(intercept[RetrievalError](s.tx(c => index.purgeAll(c,List("absent",invalid)))).code,"config")
+      assertEquals(fence,last)
     }
   }
   test("two legal layouts in distinct namespaces intern identical bytes independently") {
@@ -86,12 +111,11 @@ final class DirectAnnReclaimTest extends munit.FunSuite {
         VectorText(p.vectors.head.mkString("[",",","]")))(r => (r.getString(1),r.getLong(2),r.getBytes(3).toVector)))
       assertEquals(parents.map(r => r._1 -> r._3).sortBy(_._1),List(j.ns -> p.wire(0),key(other)->p.wire(0)).sortBy(_._1))
       assertEquals(parents.map(_._2).distinct.size,2)
-      s.tx(c => erase(c,j.ns,j.source,true)); assertEquals(s.tx(entries),parents.filter(_._1==key(other)).map(r => r._1->r._2).toSet)
+      s.tx(c => erase(c,j.uncontrolled,j.claim.sourceId,true)); assertEquals(s.tx(entries),parents.filter(_._1==key(other)).map(r => r._1->r._2).toSet)
     }
   }
   test("the restrictive link refuses null, a foreign namespace and parent deletion without disturbing either side") {
     withLinked { s =>
-      provision(s)
       val ns=key(Mixed.namespace); val other=key(Mixed.other); val old=s.tx(chunks); val parents=s.tx(entries)
       val row=old.find(_._1==ns).get; val foreign=old.find(_._1==other).get
       def state(f: Connection => Int)=intercept[SQLException](s.tx(f)).getSQLState
@@ -173,7 +197,8 @@ final class DirectAnnReclaimTest extends munit.FunSuite {
           case e: SQLException if e.getSQLState=="40001" => w.rollback(); false
         }
       }
-      assertRefs(s,b.ns,if(committed) Set(b.source) else Set.empty[String])
+      assert(!committed)
+      assertRefs(s,b.ns,Set.empty[String])
     }
   }
   test("competing deletions through different arms of the purge predicate cannot recreate a detached parent") {
@@ -181,7 +206,7 @@ final class DirectAnnReclaimTest extends munit.FunSuite {
       val jobs=stagePair(s,"two-arms"); val a=jobs.head; val b=jobs.last
       s.tx { c => a.replace(c); exec(c,"UPDATE pony_retrieval_chunks SET source_id=? WHERE namespace=? AND generation=?",b.source,a.ns,a.fresh.generation) }
       open(s,rc) { h => open(s,rc) { w =>
-        val hp=pid(h); val wp=pid(w); DirectAnnMutation.fenced(h,b.ns) { links => lock(h,b); links.erase(b.source,false) }
+        val hp=pid(h); val wp=pid(w); b.uncontrolled.remove(h,b.claim.sourceId)
         val work=start { change(w,a,false); w.commit() }
         try edge(s,hp,wp,work) finally h.commit()
         result(work)

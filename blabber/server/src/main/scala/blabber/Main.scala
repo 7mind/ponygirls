@@ -21,6 +21,7 @@ import ponygirls.auth.{ImperativeRuntime, PasswordHasher}
 import ponygirls.clickhouse.{ClickHouseStart, EngineConfig}
 import ponygirls.mongodb.MongoFailure
 import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
+import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import ponygirls.runtime.{CatsIOInjector, StartFailure}
 import scala.concurrent.duration.*
 
@@ -94,6 +95,7 @@ object Main extends IOApp {
   /** A configuration fault's text is fixed text and member names. The ClickHouse engine's own failures and its start
     * wait's are named by the engine's module, by their codes. */
   private val known: StartFailure.Known = StoreCollection.known.orElse(ClickHouseStart.known).orElse {
+    case MissingTemporaryPrivilege(cause) => ("config", cause.getMessage)
     case fault: ConfigFault => ("config", fault.message)
     case refusal: TransferRefused => (refusal.code, refusal.text)
     case failure: MongoFailure => (failure.code, failure.code)

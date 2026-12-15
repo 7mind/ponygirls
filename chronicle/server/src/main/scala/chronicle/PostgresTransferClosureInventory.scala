@@ -58,8 +58,10 @@ private[chronicle] object PostgresTransferClosureInventory {
     // used by frozen source preparation to refuse export.
     PrivateStage -> """ch_upload_parents ch_file_generations ch_held_pieces_proof ch_held_restore_preparation
       pony_retrieval_mf_verified""",
+    // pony_retrieval_direct_ann_fence is the Direct link serializer, created empty by the common ledger in every store.
+    // It carries no row of this archive; like its neighbours it is required, never optional.
     UnusedDirect -> """pony_retrieval_jobs pony_retrieval_accepted pony_retrieval_generations pony_retrieval_chunks
-      pony_retrieval_manifests""",
+      pony_retrieval_manifests pony_retrieval_direct_ann_fence""",
     Compatibility -> """ch_sessions ch_tokens pony_retrieval_mf_read_sources pony_retrieval_mf_read_source_admission
       pony_retrieval_mf_read_generations pony_retrieval_mf_read_chunks"""
   ).flatMap((use,names) => names.split("\\s+").toVector.map(Relation(_,use,Vector.empty))) :+

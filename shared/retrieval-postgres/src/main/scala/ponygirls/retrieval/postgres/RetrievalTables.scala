@@ -31,7 +31,8 @@ object RetrievalTables {
     "pony_retrieval_mf_read_sources"
   )
   // Anchor additions to their registered DDL, not to whichever migration happens to be newest.
-  private val Additions = Map(ManifestSchema.annDdl -> Inventory(Set(ManifestAnn.Entries), Set.empty))
+  private val Additions = Map(ManifestSchema.annDdl -> Inventory(Set(ManifestAnn.Entries), Set.empty),
+    DirectAnnMigration.step._2 -> Inventory(Set(DirectAnnMutation.FenceTable), Set.empty))
   private def inventory(migrations: List[(Int, String)]): Inventory = {
     val added = migrations.flatMap((_, ddl) => Additions.get(ddl))
     Inventory(BaseTables ++ added.flatMap(_.tables), BaseViews ++ added.flatMap(_.views))

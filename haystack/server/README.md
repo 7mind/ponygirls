@@ -507,22 +507,23 @@ nearest chunk and takes the nearest 1 000 records. A find reads semantic pages a
 `retrieve` also takes up to 1 000 chunks that match its words and fuses the two legs, and after its page a
 `retrieve` reads each hit once more, a statement of the index for each (`RetrievalReads.visible`, in
 `HaystackRetrieval.search`), to check that it may still be delivered. No count goes before a page, and no statement
-of this storage reads the HNSW index, which the library still creates with the index's profile and keeps at every
-publication. So the window that a nearest set is read from is the exact nearest 1 000 records at every size, and
+of this storage reads an approximate index: the library no longer creates a per-profile graph over the chunks, and
+each publication links its chunks to entries of the shared entries table, which an `Exact` page does not read. So the window that a nearest set is read from is the exact nearest 1 000 records at every size, and
 what a page costs grows with the chunks in its scope. `PostgresFindTest`, case X3, records the statements of a
 semantic and a hybrid find and retrieve through the storage as `Main` opens it: none is of the approximate path.
-Beside them it records the same reads over the adaptive scan above its bound, which send that path's count, its four
-settings and its page over the vector index's expression.
+Beside them it records the same reads through an adaptive handle on the same store, as a control. Before the entries
+index is built the first find is refused (`config`, `Absent`); once it is built the reads send that path's four
+settings, its count and its page over the entries graph.
 
 The scan this replaces, the adaptive one (`SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)`), counted the
-chunks in the query's scope before every page and answered a scope above 20 000 published chunks from the HNSW
-index. In this layout every chunk has an entry of its own in that index, and a group of more than about 320 chunks
-with one vector can end a scan of it early: a page then came back short, or full and not the nearest, without an
-error ("Above the exact scan's bound" below). The exact scan is the owner's decision of 2026-12-12 and an interim
-setting: it holds until the shared library's one-vector index covers this layout (one stored vector and one entry
-of the vector index for each distinct text of an owner, as Chronicle's text vectors have them:
-`chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies search across the
-services extends to Haystack, Manure and Blabber.
+chunks in the query's scope before every page and answered a scope above 20 000 published chunks from an HNSW graph
+over the chunks, in which every chunk had a node of its own. A group of more than about 320 chunks with one vector
+could end a scan of it early: a page then came back short, or full and not the nearest, without an error ("Above the
+exact scan's bound" below). The conversion that a start now runs retires that graph and gives equal stored vectors one
+entry; an adaptive handle would walk a graph of entries, not of chunks (`shared/retrieval-postgres/README.md`,
+"What a search reads"). This storage does not select it. The exact scan is the owner's decision of 2026-12-12 and stays
+until the owner decides otherwise, after the entries index is provisioned and checked ("Upgrading a PostgreSQL store"
+below). No configuration key chooses the scan; it is `PostgresStorage.apply`.
 
 **What a page costs.** Measured on 2026-12-12 in two synthetic runs of a harness that is not committed (unit XS).
 The runs were of the page statement as it stood at the commits named here; the statement has been rewritten since
@@ -908,6 +909,86 @@ embeddings; concurrent requests; a store above 20 000 records.
 
 Raw output with the load beside each figure, and the harnesses (not part of the suites):
 `.local/search-followups-20261205/evidence/S7/` of the main checkout (`tables.md`), outside git.
+
+### Upgrading a PostgreSQL store
+
+A start of this build converts a populated index in the shared library's tables. `shared/retrieval-postgres/README.md`
+("Direct entry upgrade") says what the conversion does and what it refuses. It is registered: nothing enables or skips
+it, and it does not make this server read the new entries index (the semantic leg stays exact, above).
+
+**Establish before the day, on an isolated copy of the real store.** None of this is known for the deployment.
+
+1. *The role's `TEMPORARY` privilege.* As the service's login, on this database, run
+   `SELECT has_database_privilege(current_user,current_database(),'TEMPORARY')`. If it is false, the administrator
+   grants `TEMPORARY` on this database to this role. The provider in this repository (`nix/postgres/provider.py`) grants
+   `CONNECT, TEMPORARY` to the role it creates, but whether the deployed role holds it has not been read. Without it
+   the start refuses after the conversion has committed (below). `check-config` and `migrate` alone are not a
+   probe: only `serve`, at stage `projection`, checks it.
+2. *The inventory.* The physical chunks (`SELECT count(*) FROM pony_retrieval_chunks`), their dimensions, the indexes
+   on that table that use `hnsw` (only `pony_retrieval_hnsw_d<dimension>` graphs are retired; any other refuses the
+   start) and the lexical rows still to rebuild.
+3. *The times.* With the real role, the pool's limits (by default statement 30 s, lock 5 s, idle in transaction 30 s,
+   socket 40 s) and the real start unit, time `check-config`, `migrate` to its exit and `serve` to `haystack: ready`,
+   separately. Under Home Manager the migrate unit ends a start after 180 s (`TimeoutStartSec`,
+   `nix/hm/agentic-services-server.nix`). The NixOS unit `haystack-setup` sets none in this repository
+   (`nix/nixos/haystack.nix`): read the effective unit with `systemctl show`. The only completed conversions are the
+   library's, at 6,564 chunks (the number of published chunks Haystack's index held on the day of the page measurements above)
+   1.806 s with no old graph and 1.725 s with one retired, plants of 768 dimensions (the recorded model has 256),
+   without lexical backlog, under a role with the ordinary deadlines
+   (`shared/retrieval-postgres/README.md`, "Offline conversion of populated Direct stores"). They are not this
+   service's start. **No stop-to-ready time of this service is established.** Do not schedule the upgrade unless the
+   owner accepts the rehearsed stop with margin. Raising the unit's limit for one upgrade is the owner's decision; no
+   database limit is lengthened.
+
+**Which transaction converts.** `SELECT to_regclass('pony_retrieval_migrations')` tells. If the index is installed,
+`migrate` converts it: the service's own ledger step (`0008-direct-ann-compat`) and the library's migrations are one
+transaction, and both commit or neither does. If it is not installed, `migrate` writes the service step and leaves the
+index alone; the first `serve` creates the index, with nothing to convert, at stage `embedding` or `projection`. Under
+Home Manager `serve` requires the migrate unit and then runs the migrate step again, which finds it done.
+
+**The order.**
+
+1. Stop `serve` and every other process that writes this database: a second Haystack, a stand-by, workers, the units
+   of `migrate-store` and `revert-store`, index builders. Keep the units from restarting by themselves (the NixOS
+   `haystack.service` has `Restart=on-failure`).
+2. Take a consistent backup and have it restored once, as the rehearsal.
+3. Install the new build. Start only it: the migrate unit (`check-config`, then `migrate`), then `serve`.
+4. Wait for `haystack: ready` on standard output. It follows the lexical rebuild, the privilege check and the
+   projection of every item (stage `projection`). A successful exit of `migrate` is not readiness.
+5. Search by words and by meaning. Both answer exactly; the new build reads no entries index.
+
+**If a start fails**, keep `serve` stopped and read its line, `haystack failure stage=… code=…`, and the unit status. A
+start that a unit's limit ended is a failure of the unit, not a `config` error of the library.
+
+- `code=config` with the message "Grant TEMPORARY on the database to the service role." at stage `projection`: on an
+  installed store the conversion and the service step have already committed. Grant the privilege and start the
+  new build again.
+- `code=config` with the message `config`, at `migrate`: the conversion refused a graph, the lexical constraint or a
+  profile's policy. `code=jdbc-23514`: a chunk does not match its generation and profile, or a link failed its byte
+  check. Nothing committed, the service step with it. The store is still the earlier build's, but do not start that
+  build. Do not drop the object a refusal names. The owner decides.
+- `code=jdbc-57014` (a statement over its limit) or `code=jdbc-55P03` (a lock wait over its limit): nothing committed;
+  both ledgers are at the earlier build's. A lock wait can clear once the blocker is found. A statement that ran past
+  its limit with no blocker will run past it again: repeating the start is not a remedy, and no limit is lengthened.
+  The owner decides.
+- A connection lost at the COMMIT, or a start killed by the unit's limit: the outcome is unknown. Look at both ledgers:
+  `SELECT to_regclass('pony_retrieval_direct_ann_fence')` and `SELECT 1 FROM schema_migrations WHERE
+  version='0008-direct-ann-compat'`. On an installed store both are present or neither is. Then start the new build
+  again. The step is one transaction, so a library run finds it done or runs it from the beginning. That was observed
+  for a cancel, a backend termination, a disconnect and a lost COMMIT acknowledgement. A native start killed by the
+  unit's limit was not observed, and what a database session does after its client was killed was not measured.
+- Never start the earlier build, never delete a ledger row, never drop a foreign index. An earlier build that meets the
+  service step refuses to start (`unknown database migration`, `Migrations.scala`); the refusal is tested with the
+  predecessor's declared migrations, not with an archived executable. After the commit a way back is the restore of
+  the backup, with the writes made since reconciled by hand.
+
+**Provisioning and activation are separate, and neither is part of this upgrade.** The conversion builds no entries
+index. An absent index does not stop a find or a retrieve on this release. Only on the owner's word, for each
+dimension in use: build the index concurrently, outside a transaction, analyze it, check `Ready` from the application's
+path and read an executed broad plan and its answers on an isolated copy
+(`shared/retrieval-postgres/README.md`, "Operating the Manifest vector index"). Choosing `Adaptive` then is a change of
+`PostgresStorage.apply` and a new build. Do not rebuild on `Pending`, do not drop a `Foreign` object, and do not drop
+a dimension's index because one namespace stopped using it.
 
 ## Selecting a store
 
@@ -1825,9 +1906,9 @@ before cut-over.
 
 **Before.**
 
-1. The PostgreSQL service and account schemas must be current; use this version's `haystack-server migrate CONFIG.json`
-   (with `storage` absent or `"postgresql"`) if they need an upgrade. `migrate-store` does not upgrade the source:
-   retrieval can be uninstalled, or complete at its current or immediately preceding checksummed ledger. If the
+1. The PostgreSQL source needs a complete service ledger from this build or its pre-fence predecessor, and current
+   account tables. `migrate-store` does not upgrade the source: retrieval can be uninstalled or complete at the
+   checksummed backlog, Manifest ANN, or registered Direct ANN history. If the
    store ever held Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
    write envelope is refused by the command, as the server answers it `unavailable`.
 2. Create the ClickHouse database and leave it empty. Do not run `migrate` or `serve` with `"storage": "clickhouse"`
@@ -1835,7 +1916,10 @@ before cut-over.
 3. Give the configuration both sections (`database` as it is, `clickhouse` as "Selecting it" says) and keep every
    other key: the credential files, `auth.accounts.keyFile` (the sealed TOTP secrets open with that key only) and
    `auth.activityProjectId` (another project is refused). `haystack-server check-config CONFIG.json`.
-4. Stop the server, and keep it stopped until the configuration says `"storage": "clickhouse"`.
+4. Stop every writer, including workers, and keep them stopped until the configuration says `"storage": "clickhouse"`.
+   For a PostgreSQL serving upgrade, drain and stop every earlier process before the first fenced start. From then on
+   never start an earlier binary on that store. Roll back with a consistent pre-upgrade restore, accounting for writes
+   made since the backup; never remove a migration row.
 
 **The run.** `haystack-server migrate-store CONFIG.json` prints one line for each step to standard error and exits 0:
 
@@ -1854,7 +1938,7 @@ haystack migrate-store complete pieces=10
 |---|---|---|
 | `config` | the file, as for a server; both sections | `code=config` |
 | `database-wait`, `database` | waits for PostgreSQL, then for ClickHouse, as a start waits (`startWaitMs` of each section), and opens the pool (connections on use) and the engine | the codes of a start on each store |
-| `source` | opens the export: one `REPEATABLE READ, READ ONLY` transaction, which stays open until the last piece is copied. Checks the layout (Haystack's migrations, all of this binary's and no other; the account tables at the account library's versions) and the activity project. Reads everything once and counts and digests it by kind: the *content* of the run | `source-not-current` (run `migrate` with this binary first); `config` `activity namespace mismatch`; `source-retired` (the store was retired by a migration to another store than the file names, or holds other content than was carried: the line names that store; nothing is written anywhere); `source-unreadable` (a text outside the write envelope, a recorded outcome that is none); `source-inconsistent` (an item's revisions are not 1 to its current one, a revision without its item, an item without revisions, an item's row that is not its current revision's); `jdbc-<SQLSTATE>` |
+| `source` | opens the export: one `REPEATABLE READ, READ ONLY` transaction, which stays open until the last piece is copied. Checks the layout (the complete pre-fence or fenced service ledger with only its applicable retirement row; current account tables; a supported retrieval inventory) and the activity project. Reads everything once and counts and digests it by kind: the *content* of the run | `source-not-current` (run `migrate` with this binary first); `config` `activity namespace mismatch`; `source-retired` (the store was retired by a migration to another store than the file names, or holds other content than was carried: the line names that store; nothing is written anywhere); `source-unreadable` (a text outside the write envelope, a recorded outcome that is none); `source-inconsistent` (an item's revisions are not 1 to its current one, a revision without its item, an item without revisions, an item's row that is not its current revision's); `jdbc-<SQLSTATE>` |
 | `target` | asks the target in which state it is. Empty: its first unit records where the records come from (the source's cluster, database and first migration, and the content) and makes it a store in the middle of a migration. In the middle of a migration of this source with this content: goes on after the last piece it holds | `target-not-empty` (rows of another origin, a layout row of `migrate` among them: empty the database); `target-other-source` (an unfinished migration of another store, or the source changed since it began: empty the database); `target-complete` (a completed migration: nothing is done); `target-retired` (`revert-store` left it: "Going back"); `target-other-build` (its migration is under another build's layout), in three lines that each say what to do: with a retired source, "…finish the migration with the build that began it, or go back with revert-store" ("With which build"); for an earlier build's run that ended before `retire`, "…an unfinished migration under the layout of an earlier build of this server, and the source is not retired: this binary does not go on with it; empty the target store and run the command again, or finish the migration with the build that began it"; for a target under a later build's layout and a source that is not retired, "…laid out by a later build of this server, and the source is not retired: this binary cannot tell whether that build's migration ended; use the build that laid the target out, and empty the target store only if that build's run is known not to have completed" (`revert-store` has nothing to go back from there); the engine's codes |
 | `copy` | piece by piece: at most 256 records and 8 MiB of texts, each one unit of the engine (one block) with the progress in it | the engine's codes (`store-unavailable`, `conflict-with-writer` beside another writer, …); `duplicate-record`, `revisions-out-of-order`, `invalid-record` if the target's own rules refuse a piece |
 | `verify` | reads the target back through its own readers, at one state of it, and compares its content with the source's, kind by kind; compares what `items` answers on both stores (all current items, each item's history and every revision, the four value sets); exports the source once more, outside the first transaction, and compares its content | `target-changed` (another writer committed to the target while it was read back: nothing was compared); `verification-failed`; `source-changed` |
@@ -1908,15 +1992,16 @@ PostgreSQL (the ledger is read by a start alone: stop the server, step 4 of "Bef
 backup taken before the run, which has no such row; and the Node server that the Scala one replaced on 2026-11-03,
 which read no row it did not write.
 
-**With which build.** A retired store is *completed* by the build that retired it, and *taken back* by that build
-or a later one. A build of another age is never sent in a circle: each line below names what works with this
-binary, or the build to use. "Completed" is a run that ended; "killed" one that ended between `retire` and
+**With which build.** This tool can finish a transfer of an otherwise supported pre-fence or fenced source. A source
+retired under an older unsupported service or account layout cannot resume with this tool; it can still be taken back
+as described below. An incompatible target layout still requires the build that began the transfer. Each line below
+names what works with this binary, or the build to use. "Completed" is a run that ended; "killed" one that ended between `retire` and
 `complete`, so that neither store starts. Every line is `haystack failure stage=… code=…`, exit 1, and changes
 nothing, unless it says "goes back".
 
 | This build, compared with the one that ran `migrate-store` | State | `migrate` (and `serve`) on PostgreSQL | `migrate-store` | `revert-store` |
 |---|---|---|---|---|
-| later by a PostgreSQL migration or the account tables' version | completed | `stage=migrate code=config`, "the store was migrated to … and retired: start the server on that store, or go back with revert-store" | `stage=target code=target-complete`, "the target holds a completed migration: nothing was done" | goes back; `migrate` then brings PostgreSQL's layout up |
+| later than the source's supported PostgreSQL service or account layouts | completed | `stage=migrate code=config`, "the store was migrated to … and retired: start the server on that store, or go back with revert-store" | `stage=target code=target-complete`, "the target holds a completed migration: nothing was done" | goes back; `migrate` then brings PostgreSQL's layout up |
 | | killed | the same line (the target's own start then says that it is in the middle of a migration) | `stage=source code=source-retired`, "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it: finish the migration with the build that began it, or go back with revert-store" | goes back, as above |
 | later by the ClickHouse layout number alone | completed | the same line | `target-complete` | goes back: the target is left by this build's mark (`4/retired`) |
 | | killed | the same line; the ClickHouse store's own start prints `unknown database migration` for this build (its layout row is the earlier build's, `2/importing`): `revert-store`, or the build that began the run, is the way | `stage=target code=target-other-build`, "the target holds a migration under the layout of another build of this server: this binary does not go on with it; finish the migration with the build that began it, or go back with revert-store", before any copy | goes back, as above |
