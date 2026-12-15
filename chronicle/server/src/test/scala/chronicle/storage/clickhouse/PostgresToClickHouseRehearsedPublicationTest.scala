@@ -525,8 +525,9 @@ private[clickhouse] object LineageHistory {
 }
 
 final class PostgresToClickHouseRehearsedRankingTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run (the first case holds the transfer): 1,159.7 s, 887.7 s and 877.2 s
+  // (host load 22 to 60). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 3480.seconds
   import Rehearsal.*
   private type Planted = (Roles, Vector[(String, Told)])
   private var held: Hold[Arranged[Planted]] = null
@@ -634,8 +635,9 @@ final class PostgresToClickHouseRehearsedRankingTest extends munit.FunSuite {
 }
 
 final class PostgresToClickHouseRehearsedLineageTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run (the first case holds the transfer): 854.5 s and 619.3 s
+  // (host load 22 to 60). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 2565.seconds
   import Rehearsal.*
   private type Planted = LineageHistory.Planted
   private var held: Hold[Arranged[Planted]] = null
@@ -862,8 +864,9 @@ private[clickhouse] object OmittedHistory {
 }
 
 final class PostgresToClickHouseRehearsedLivesTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run (the first case holds the transfer): 572.2 s, 530.3 s and 514.1 s
+  // (host load 22 to 60). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 1725.seconds
   import Rehearsal.*
   private type Planted = LivesHistory.Planted
   private var held: Hold[Arranged[Planted]] = null
@@ -959,8 +962,9 @@ final class PostgresToClickHouseRehearsedLivesTest extends munit.FunSuite {
 }
 
 final class PostgresToClickHouseRehearsedOmittedTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run (the first case holds the transfer): 628.7 s, 541.1 s and 521.3 s
+  // (host load 22 to 60). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 1890.seconds
   import Rehearsal.*
   private type Planted = OmittedHistory.Planted
   private var held: Hold[Arranged[Planted]] = null
@@ -1169,8 +1173,9 @@ private[clickhouse] object MaintenanceHistory {
 }
 
 final class PostgresToClickHouseRehearsedMaintenanceTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run (the first case holds the transfer): 1,158.3 s, 875.8 s, 809.8 s, 776.0 s and 762.2 s
+  // (host load 22 to 60). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 3480.seconds
   import Rehearsal.*
   private type Planted = MaintenanceHistory.Planted
   private var held: Hold[Arranged[Planted]] = null
