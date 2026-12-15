@@ -331,7 +331,7 @@ def chroniclePairSettings(lane: Configuration, accepts: String => Boolean): Seq[
     lane / fork := true,
     lane / parallelExecution := false,
     lane / testForkedParallel := false
-  )
+  ) ++ chroniclePairPartSettings(lane, accepts)
 // Set by chronicle/scripts/test-postgres.sh: CHRONICLE_TEST_GROUP_JDBC lists one JDBC URL per group.
 // Unset (plain sbt test/testOnly): sbt's single forked group against CHRONICLE_TEST_JDBC.
 lazy val chronicleTestGrouping: Option[TestGrouping] = sys.env.get("CHRONICLE_TEST_GROUP_JDBC").map { databases =>
@@ -366,26 +366,27 @@ lazy val chronicleClickHouseSerialSuites = Seq(
 // six groups the five that run side by side share 2,379 s of suites (the longest group 751 s), and a group for one of the longest (PublicationClickHouseTest
 // 297 s, ClaimOrderLargeContinuationClickHouseTest 243 s, ClickHousePublicationTest 241 s) would leave fewer for the rest; it pays from about ten groups on.
 lazy val chronicleClickHouseIsolatedSuites = chronicleClickHouseSerialSuites
-// Set by chronicle/scripts/test-transfer-pair.sh (--part): the classes of PostgresClickHouseSuites in CHRONICLE_PAIR_PARTS parts by one TestGroups.assign
-// (seed CHRONICLE_PAIR_SEED, no isolated suite); this run is part CHRONICLE_PAIR_PART, one forked group whose classes stay serial. The names of that group go to
-// the file CHRONICLE_PAIR_ASSIGNMENT, which the runner holds against the fresh JUnit XML. Unset: the lane's one unpartitioned group.
+// Set by chronicle/scripts/test-transfer-pair.sh (--part): the classes of a pair lane (its configuration and predicate, chroniclePairSettings)
+// in CHRONICLE_PAIR_PARTS parts by one TestGroups.assign (seed CHRONICLE_PAIR_SEED, no isolated suite); this run is part CHRONICLE_PAIR_PART, one forked group whose
+// classes stay serial. The names of that group go to the file CHRONICLE_PAIR_ASSIGNMENT, which the runner holds against the fresh JUnit XML. Unset: the lane's one
+// unpartitioned group.
 lazy val chroniclePairPart: Option[(Int, Int, Long, File)] = sys.env.get("CHRONICLE_PAIR_PART").map { _ =>
   def number(name: String): String = sys.env.get(name).filter(_.matches("[0-9]{1,15}")).getOrElse(sys.error("a part run needs " + name + " in decimal digits"))
   val (part, parts) = (number("CHRONICLE_PAIR_PART").toInt, number("CHRONICLE_PAIR_PARTS").toInt)
   require(part < parts, "part " + part + " is not one of " + parts)
   (part, parts, number("CHRONICLE_PAIR_SEED").toLong, file(sys.env.getOrElse("CHRONICLE_PAIR_ASSIGNMENT", sys.error("a part run needs CHRONICLE_PAIR_ASSIGNMENT"))))
 }
-lazy val chroniclePairPartSettings: Seq[Setting[?]] = chroniclePairPart.toSeq.flatMap { case (part, parts, seed, assignment) =>
-  Seq(PostgresClickHouseSuites / testGrouping := Def.uncached {
-    val tests = (PostgresClickHouseSuites / definedTests).value.filter(test => onChroniclePostgresClickHouse(test.name))
-    val fork = (PostgresClickHouseSuites / forkOptions).value
+def chroniclePairPartSettings(lane: Configuration, accepts: String => Boolean): Seq[Setting[?]] = chroniclePairPart.toSeq.map { case (part, parts, seed, assignment) =>
+  lane / testGrouping := Def.uncached {
+    val tests = (lane / definedTests).value.filter(test => accepts(test.name))
+    val fork = (lane / forkOptions).value
     val log = streams.value.log
     val groups = TestGroups.assign(tests, Nil, parts, seed)
     require(groups.size == parts, "the pair lane's " + tests.size + " classes fill " + groups.size + " of " + parts + " parts")
     groups.zipWithIndex.foreach { case (group, i) => log.info("chronicle-pair-part-" + i + ": " + group.map(_.name).mkString(" ")) }
     IO.writeLines(assignment, groups(part).map(_.name))
     Seq(Tests.Group("chronicle-pair-part-" + part, groups(part), Tests.SubProcess(fork)))
-  })
+  }
 }
 // Set by chronicle/scripts/test-clickhouse.sh: CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS names a directory that holds one file a group, 0 to n-1: the
 // variables of the group's owned ClickHouse server as its run of the fixture gave them, a line NAME=value each. Unset (plain sbt ClickHouseSuites/testFull or
@@ -450,4 +451,4 @@ lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, se
   assembly / mainClass := Some("chronicle.Main"),
   assembly / assemblyJarName := "chronicle-server.jar",
   assembly / assemblyMergeStrategy := { case PathList("META-INF", "services", _*) => MergeStrategy.concat; case PathList("META-INF", "native-image", _*) => MergeStrategy.first; case PathList("META-INF", _*) => MergeStrategy.discard; case path if path.startsWith("baboon/runtime/") => MergeStrategy.deduplicate; case _ => MergeStrategy.first }
-).settings(chronicleTestGroupingSettings).settings(chronicleClickHouseGroupingSettings).settings(chronicleMongoGroupingSettings).settings(chroniclePairPartSettings)
+).settings(chronicleTestGroupingSettings).settings(chronicleClickHouseGroupingSettings).settings(chronicleMongoGroupingSettings)
