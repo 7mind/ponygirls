@@ -3448,13 +3448,15 @@ sizing is inferred from this run.
 set, on the shared store of units of work (`shared/mongodb-runtime`; owner decision Q519). Its design is
 `docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It has archive startup, epochs, content, Find, the context
 of a message, jobs, publications, the search index, Activity, expression hints, collectors, publication upkeep,
-account units, run authorization, owner mutations with the rebuild and the mass retry of failed jobs, part uploads and raw files. Not yet built on MongoDB: the archive
-index, `SearchIndex.embeddingProgress`, the rule of a second registered
-embedding space, and the models' readings. Nor is the stored form of an embedding space's vectors built
+account units, run authorization, owner mutations with the rebuild and the mass retry of failed jobs, part uploads and raw files. The storage
+object itself answers `NotBuilt` for the archive index and `SearchIndex.embeddingProgress`; a serving process takes both
+from the shared index's doors (`ManifestArchiveMongoDoor`, `MongoManifestSearch`). Not built on MongoDB: the rule of a
+second registered embedding space, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
-Whether `storage: mongodb` is admitted: the [MongoDB page](docs/mongodb-operator.md).
+MongoDB is released: a declared `storage: mongodb` configuration serves, and `migrate-store` carries an archive to it;
+its standing, codes and every limit are on the [MongoDB page](docs/mongodb-operator.md).
 
-### MongoDB metadata heads and preparation evidence (not selected for serving)
+### MongoDB metadata heads and preparation evidence
 
 The joined assembly installs a words-only metadata head in the writer that names a native or filesystem
 revision, not while staging data or replaying a receipt. The install uses the index incarnation and its
@@ -3473,7 +3475,7 @@ retained. A history read above one BSON document's worth of data refuses instead
 This unit does not enable serving or install the journal collection at startup. The transfer importers need a
 hardening review before any production transfer.
 
-### MongoDB embedding standing (not selected for serving)
+### MongoDB embedding standing
 
 The native `EmbeddingStanding` reads the archive's authoritative users, memberships, preferences, targets, sources,
 registered profiles, generations and jobs in one majority snapshot. Visible follows direct sharing edges and
@@ -3523,9 +3525,9 @@ storage.maintenance; storage.collectors; storage.activity(order, clock); storage
 storage.uploads(config, UploadPolicy.production); storage.raws(windowBytes)
 ```
 
-### MongoDB Manifest collection (not selected for serving)
+### MongoDB Manifest collection
 
-The dark MongoDB collector paces both Manifest queues of the shared index in the adapter's queue order, up to
+The MongoDB collector paces both Manifest queues of the shared index in the adapter's queue order, up to
 256 steps a namespace a pass, on the owning runtime's writer queue. It reports the backlog and the ages of the
 oldest work and of the oldest purge from one majority snapshot; there is no erasure deadline. Serving
 constructs exactly one collection lane per MongoDB store in one process: the lane holds a permit of its own
@@ -3855,7 +3857,7 @@ its revision (`Content.claimed`).
   (`2 * 65 536 + 131 072 + 65 536`), 1 088 KiB for a stride and 4 096 for a name. The attempt is found by the index `uncleaned` (owner, source key, cleaned), which examines
   one entry whatever the cleaned history of the key holds. What stays is the attempt's document, its receipt and
   digests (see above). `MongoFilePurgeTest` (11 cases) holds each sentence.
-- **Mongo external file placement (dark).** The same raw, upload and maintenance contracts run on the native
+- **Mongo external file placement.** The same raw, upload and maintenance contracts run on the native
   and immutable-byte placements on owned MongoDB. External ingest joins its prepared raw objects to the same
   revision/head/job/receipt switch; uploads join the ordinal and bounded SHA state to their private extent tail and
   promote it at commit without another raw copy. Reads authenticate containing blocks after rejudging access and
@@ -5364,7 +5366,7 @@ not a promise of 9,938 for other shapes. Preflight counts both rows and bytes by
 an oversized group with `Limit`, kind and range, before reservation. Production's largest measured
 (lineage, segment kind) group was 1,595 (99th percentile 25); its largest lineage had 5,554 across kinds.
 
-#### MongoDB publication tag readback (unwired)
+#### MongoDB publication tag readback (of the transfer)
 
 Publication tags come from the closed passages that the generation wrote and, for parentless publications,
 its own pieces. Carried rows and the latest serving scope are not historical tag evidence. A flat publication
@@ -5399,7 +5401,7 @@ with 977,995 publication tags, 293,965 lineage tags, and 79,720 synthetic parent
 (1.26 s; sum of JVM heap-pool peaks 722,659,832 bytes). The directory charge is not a JVM heap cap. Neither
 sample measures production tag widths, full census time, or outage.
 
-#### MongoDB cohort readback (unwired)
+#### MongoDB cohort readback (of the transfer)
 
 The offline view of rebuild and mass-retry cohorts (kinds 32–33) reads product documents. A request replays
 its immutable receipt and keeps the selected profile separately for status. Its ordinary scalar representation
@@ -5840,7 +5842,7 @@ A hardening review is required before any production transfer.
 
 #### MongoDB import of rebuild and mass-renewal cohorts (kinds 32 and 33; offline)
 
-MongoDB's dark importer copies immutable rebuild and mass-renewal cohorts (kinds 32–33); it does not rerun
+MongoDB's importer copies immutable rebuild and mass-renewal cohorts (kinds 32–33); it does not rerun
 rebuilds. The frozen census retains the 16 KiB receipt, 24/16 KiB request/member BSON, 8 KiB locator, and
 10,240-locator and 24 MiB charged-order ceilings per kind. Oversized receipts return `Limit`; repeated native
 job/run identities return `Duplicate`. Both identify the kind and range before reservation.
@@ -5851,7 +5853,7 @@ PostgreSQL; an importer hardening review is required before any production trans
 
 #### MongoDB import of metadata heads (kinds 51 to 53; offline)
 
-Dark MongoDB transfer carries metadata heads, including expected-but-uninstalled revisions, alongside admission
+MongoDB transfer carries metadata heads, including expected-but-uninstalled revisions, alongside admission
 facts. One 34-slot promotion used 96 documents, 96 index entries, and 32,173 BSON bytes in 81 ms; a 70-document
 budget refused it before reservation. Blocked metadata shapes, unattainable lifetimes, publication search
 pieces, and omissions are unsupported. Sweep one verification view at a time. Serving activation is outside this
