@@ -40,9 +40,10 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   /** A history of one session. `found`: words that the published content holds (each finds exactly this session, and nothing
     * else); `missing`: words that the session must not be found by (content that was replaced, a revision not published). */
   protected final case class Script(name: String, revisions: List[Rev], found: List[String], missing: List[String], third: Option[Third] = None)
-  /** A third revision written through the ClickHouse product's own doors after the import was served: all its messages, the
-    * words that the session is found by afterwards and the words that it is not. */
-  protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String], carried: Boolean = false)
+  /** The next publication of a session, made through the ClickHouse product's own doors after the import was served: a third revision
+    * (all its messages) that is ingested and published, or, for a session whose second revision was waiting, that publication itself
+    * (`ingest = false`: the worker publishes the imported job). The words that the session is found by afterwards and those that it is not. */
+  protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String], carried: Boolean = false, ingest: Boolean = true, revision: Int = 3)
   /** The session as PostgreSQL's product answers after the whole history. */
   protected final case class Story(script: Script, session: UUID, info: SessionInfo, first: ContentView)
   protected final case class Plant(owner: String, stories: Vector[Story])
@@ -187,13 +188,13 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     val third = s.script.third.filter(_ => afterThird)
     third match {
       case None => assertEquals((ch.view, ch.revision, ch.indexedRevision, ch.metadata), (pg.view, pg.revision, pg.indexedRevision, pg.metadata), s"$name: the session's default view")
-      case Some(_) =>
+      case Some(t) =>
         // The publication detail names the generation that the native switch installed, not the imported one.
-        assertEquals((ch.view.revision, ch.revision, ch.indexedRevision), (3, 3, Some(3)), s"$name: the session after the third revision")
+        assertEquals((ch.view.revision, ch.revision, ch.indexedRevision), (t.revision, t.revision, Some(t.revision)), s"$name: the session after the next publication")
         assert(ch.view.generationId.nonEmpty && ch.view.generationId != pg.view.generationId, s"$name: the publication names ${ch.view}")
     }
     val view = third.fold(pg.view)(_ => ch.view)
-    val revision = third.fold(pg.revision)(_ => 3)
+    val revision = third.fold(pg.revision)(_.revision)
     third.fold(s.script.found)(_.found).foreach { word =>
       val found = d.search.search(p.owner, lexicalFor(word), None)
       assertEquals(found.hits.map(h => h.session.id -> h.session.view).toSet, Set(s.session -> view), s"$name: the shared search for '$word'")
@@ -265,7 +266,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
       if (p.stories.exists(_.script.third.nonEmpty)) {
         ClickHouseSelectedFixture.serve(path).use(running => IO.blocking {
           val worker = ModelFixtures.worker(running.root.archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors, config, logstage.IzLogger())
-          p.stories.foreach { s => s.script.third.foreach { t =>
+          p.stories.foreach { s => s.script.third.filter(_.ingest).foreach { t =>
             val base = ingestion(t.messages, Some(s.info.source), s.info.revision)
             val request = base.copy(metadata = base.metadata.copy(title = s.script.name, tags = s.script.revisions.last.tags))
             assertEquals(running.root.archive.ingest(p.owner, request).sessionId, s.session)
@@ -376,29 +377,34 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     def show(label: String, a: Vector[String], b: Vector[String]): Unit =
       if (a != b) println(s"  seed $label differs:\n    imported: ${a.mkString("\n              ")}\n    native:   ${b.mkString("\n              ")}")
     def stripped(a: J.Attempt): J.Attempt = a.copy(binding = a.binding.copy(indexed = a.binding.indexed.map(_.copy(expected = None, carryParent = None))))
+    // The space's own form, not republication's: PostgreSQL's default `text` space stores half values, which the import records (the
+    // generation's mark, the attempt's form, the head's mode) and a ClickHouse store of its own form never does. Read as the same word
+    // after it was asserted that the import says it and the native store does not.
+    def half(lines: Vector[String]): Vector[String] = lines.map(_.replace("Float16", "Float32"))
     val importedAttempts = imported.attempts.map(a => normalized(a.toString, imported.roles))
     val nativeStripped = native.attempts.map(a => normalized(stripped(a).toString, native.roles))
-    show("generation rows", imported.generations, native.generations)
-    show("journal attempts (the native ones without expected and carry parent)", importedAttempts, nativeStripped)
-    show("heads", imported.heads, native.heads)
+    assert(imported.generations.exists(_.contains("Float16")) && importedAttempts.exists(_.contains("Float16")) && imported.heads.exists(_.contains("Float16")), "the import carries no half form")
+    assert(!(native.generations ++ nativeStripped ++ native.heads).exists(_.contains("Float16")), "the native store holds a half form")
+    val (importedGens, importedAts, importedHeads) = (half(imported.generations), half(importedAttempts), half(imported.heads))
+    show("generation rows", importedGens, native.generations)
+    show("journal attempts (the native ones without expected and carry parent)", importedAts, nativeStripped)
+    show("heads", importedHeads, native.heads)
     show("published chunks", imported.chunks, native.chunks)
     // The difference itself, asserted both ways: absent on every imported attempt, present on every later native one.
     assert(imported.attempts.forall(a => a.binding.indexed.forall(i => i.expected.isEmpty && i.carryParent.isEmpty)), "an imported installed record names a head")
     val later = native.attempts.filter(a => a.binding.revision >= 2)
     assert(later.nonEmpty && later.forall(_.binding.indexed.exists(_.expected.nonEmpty)), "a native later publication does not name the head it replaced")
     assertEquals(later.exists(_.binding.indexed.exists(_.carryParent.nonEmpty)), carried, "carry parent of the native child")
-    assertEquals(imported.generations, native.generations, "generation rows")
-    assertEquals(importedAttempts, nativeStripped, "pieces journal attempts")
-    assertEquals(imported.heads, native.heads, "heads of the pieces namespace")
+    assertEquals(importedGens, native.generations, "generation rows")
+    assertEquals(importedAts, nativeStripped, "pieces journal attempts")
+    assertEquals(importedHeads, native.heads, "heads of the pieces namespace")
     assertEquals(imported.chunks, native.chunks, "published chunks")
   }
 
   protected def seeded(script: Script, carried: Boolean): Unit = Pair.postgres { base =>
     val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
     Pair.started(enabled) { db =>
-      // The single-precision form: the default `text` form would add the half form's mark and words, which republication does not make.
-      db.transaction(c => Sql.exec(c, "UPDATE ch_embedding_spaces SET vector_form=? WHERE id=?", StoredVector.Piece.form, db.profiles.preferred.embedding.id))
-      val p = plant(enabled, db, List(script), text = false)
+      val p = plant(enabled, db, List(script))
       val story = p.stories.head
       ClickHouseFixture { importedStore => TransferCommandTestInputs.scratch { dir =>
         val w = new StoreCommand.World(enabled, db, importedStore, dir)
@@ -443,7 +449,8 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected val waiting: Script = Script("waiting", List(
     Rev(List(message("n0-alpha", 0, "harborwait one"), message("n1-beta", 1, "meadowwait two")), List("red"), publish = true),
     Rev(List(message("n0-alpha", 0, "harborwait one"), message("n1-beta", 1, "meadowwait two"), message("n2-delta", 2, "falconwait three")), List("red"), publish = false)),
-    List("harborwait", "meadowwait"), List("falconwait"))
+    List("harborwait", "meadowwait"), List("falconwait"),
+    Some(Third(Nil, List("harborwait", "meadowwait", "falconwait"), Nil, ingest = false, revision = 2)))
 }
 
 /** An append and an append that changed the session's tags: one transfer, two sessions. */
