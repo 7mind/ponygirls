@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.bson.BsonDocument
 import ponygirls.mongodb.{OwnedMongo, ServerSuite, Stored, TestDatabase}
 import ponygirls.retrieval.{Incarnation, RetrievalUnit}
+import ponygirls.runtime.DatabaseWait
 import ponygirls.retrieval.mongodb.{MongoManifestImportEvidence as Evidence, MongoRetrieval}
 import ponygirls.retrieval.mongodb.MongoManifestReverse.{ByteBudget, PageRequest, RowLimit}
 import scala.collection.mutable.ListBuffer
@@ -101,7 +102,7 @@ private[mongodb] object RehearsedSupport {
     def selectedJson(port: Int): Json = json.mapObject { o =>
       List("jdbcUrl", "databaseUser", "databasePasswordFile", "databaseLimits", "transfer").foldLeft(o)((obj, name) => obj.remove(name))
         .add("storage", Json.fromString("mongodb")).add("mongodb", mongoJson)
-        .add("search", Json.obj("index" -> Json.fromString("shared"), "indexDeadlineMs" -> Json.fromInt(5000)))
+        .add("search", Json.obj("index" -> Json.fromString("shared"), "indexDeadlineMs" -> Json.fromLong(ManifestSearchAdapter.contractDeadline.toMillis)))
         .add("listenPort", Json.fromInt(port)).add("allowedOrigin", Json.fromString(s"http://127.0.0.1:$port"))
     }
     private def spec(mode: String): TransferCommandConfig.Spec =
@@ -132,7 +133,7 @@ private[mongodb] object RehearsedSupport {
     def sourceNow(): SourceStanding = fresh(_.standing)
     def request(frozen: Option[Frozen]): NativeRequest = new NativeRequest(authority, archive, id, frozen, Bounds.Production)
     def targetNow(frozen: Option[Frozen]): TransferCommandBindings.ObservedTarget =
-      run(MongoCommandEndpoint.inspect(mongo.endpoint, 3.seconds, request(frozen)).use(IO.pure))
+      run(MongoCommandEndpoint.inspect(mongo.endpoint, DatabaseWait.defaultBound, request(frozen)).use(IO.pure))
     /** The terminal decision as the two databases hold it now: the source's Retired and the target's Complete, agreeing on
       * reservation, root and verification, with the heads in the order they were made and no root handed over. */
     def decision(): (Retirement, Complete) = {
@@ -428,7 +429,7 @@ final class PostgresToMongoRehearsedRankingTest extends ServerSuite {
         probe("search", s"lexical '$text' as $reader")(found(_, reader, lexicalQuery(text), None)))
       probe("search", s"semantic east as $reader")(found(_, reader, SearchQuery("", SearchMode.Semantic, unfiltered, 10, 0), Some(east)))
       probe("search", s"semantic sensitive as $reader")(found(_, reader, SearchQuery("", SearchMode.Semantic, unfiltered, 10, 0), Some(sensitive)))
-      probe("search", s"hybrid copper as $reader")(found(_, reader, SearchQuery("copper", SearchMode.Hybrid, unfiltered, 10, 0), Some(east), ordered = false))
+      probe("search", s"hybrid copper as $reader")(found(_, reader, SearchQuery("copper", SearchMode.Hybrid, unfiltered, 10, 0), Some(east)))
       probe("facets", s"facets as $reader")(_.search.facets(reader, unfiltered, SessionScope.none, ReadBudget.unrestricted))
       probe("facets", s"tags as $reader")(_.search.tags(reader, TagSearchQuery("", unfiltered, None, 10, SessionScope.none), ReadBudget.unrestricted))
       Expressions.foreach { expression =>
@@ -642,7 +643,7 @@ final class PostgresToMongoRehearsedLineageTest extends ServerSuite {
     probe("search", "an installed session's unique word")(hits(_, "plain running 4", None, SearchMode.Lexical, true))
     probe("search", "a word of every piece")(d => { val r = d.search.search("a", lexicalQuery("running"), SessionScope.none, None, ReadBudget.unrestricted); (r.total, r.countScope, r.hits.size, r.hits.map(_.session.id).toSet) })
     probe("search", "the nearest pieces")(hits(_, "", Some(at(-0.3)), SearchMode.Semantic, true))
-    probe("search", "hybrid")(hits(_, "running 10", Some(at(-0.3)), SearchMode.Hybrid, false))
+    probe("search", "hybrid")(hits(_, "running 10", Some(at(-0.3)), SearchMode.Hybrid, true))
     probe("search", "facets")(_.search.facets("a", unfiltered, SessionScope.none, ReadBudget.unrestricted))
     probe("search", "facets of the lineage")(_.search.facets("a", unfiltered, SessionScope(List(lineage), Nil), ReadBudget.unrestricted))
     probe("search", "tags")(_.search.tags("a", TagSearchQuery("", unfiltered, None, 10, SessionScope.none), ReadBudget.unrestricted))
@@ -687,7 +688,9 @@ final class PostgresToMongoRehearsedLineageTest extends ServerSuite {
   test("the Context of anchors in carried, replaced and tail content, the places of messages and Find in a pinned view are read as on PostgreSQL") {
     timed("context")(checked("context"))
   }
-  test("the shared search over carried and replaced pieces, its facets and tag counts answer as PostgreSQL did") {
+  // The children of the lineage and of the swap are published with the index refused: only the plain session is served by content. Search and
+  // Archive content over an incremental child's pieces is NOT REACHED (an installed child over an installed parent is refused by the next case).
+  test("the shared search over the plain session and the metadata-only lineage and swap, its facets and tag counts answer as PostgreSQL did") {
     timed("search")(checked("search"))
   }
   test("the Archive's Table and Cards over the lineage page as PostgreSQL's door did") {
@@ -706,7 +709,7 @@ final class PostgresToMongoRehearsedLineageTest extends ServerSuite {
         val ran = w.invoke("run")
         println(s"  the command: exit ${ran.code}, refusal ${ran.refusal}, kind ${ran.kind}, range ${ran.range}, phase ${ran.phase}")
         same(ran.code, 1, ran.text)
-        same((ran.refusal, ran.kind, ran.phase), (Some("UnrepresentableStaging"), Some("IndexInstallation"), Some("Preflight")))
+        same((ran.refusal, ran.kind, ran.range, ran.phase), (Some("UnrepresentableStaging"), Some("IndexInstallation"), Some("99"), Some("Preflight")))
         val SourceStanding.Frozen(frozen) = w.sourceNow(): @unchecked
         w.targetNow(Some(frozen)).standing match {
           case TargetStanding.Empty(_) => ()
@@ -785,7 +788,7 @@ final class PostgresToMongoRehearsedLivesTest extends ServerSuite {
       probe("search", s"lexical purged as $reader")(found(_, reader, lexicalQuery("purged"), None))
       probe("search", s"lexical title word of the held owner's session as $reader")(found(_, reader, lexicalQuery("held"), None))
       probe("search", s"semantic as $reader")(found(_, reader, SearchQuery("", SearchMode.Semantic, unfiltered, 10, 0), Some(at(-0.3))))
-      probe("search", s"hybrid as $reader")(found(_, reader, SearchQuery("finding", SearchMode.Hybrid, unfiltered, 10, 0), Some(at(-0.3)), ordered = false))
+      probe("search", s"hybrid as $reader")(found(_, reader, SearchQuery("finding", SearchMode.Hybrid, unfiltered, 10, 0), Some(at(-0.3))))
       probe("search", s"facets as $reader")(_.search.facets(reader, unfiltered, SessionScope.none, ReadBudget.unrestricted))
       probe("search", s"tags as $reader")(_.search.tags(reader, TagSearchQuery("", unfiltered, None, 10, SessionScope.none), ReadBudget.unrestricted))
       Vector("mode:lexical finding", "mode:hybrid finding", "mode:semantic finding", "mode:hybrid held", "mode:lexical held").foreach { expression =>
@@ -882,8 +885,8 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
 
   private val Journal = MongoPiecesJournalDocs.collection.name
   private val Staged = MongoRetrieval.Staged
-  private final case class Ids(installed: UUID, again: UUID, later: UUID, bare: UUID, twin: UUID, held: UUID)
-  private final case class Verdict(pieces: Boolean, ok: Boolean, lines: Int)
+  private final case class Ids(installed: UUID, again: UUID, later: UUID, bare: UUID, twin: UUID, held: UUID, gone: UUID)
+  private final case class Verdict(pieces: Boolean, ok: Boolean, lines: List[String])
   private final case class History(ids: Ids, generation: Map[UUID, UUID], probes: List[Probe], on: Map[String, Either[String, Any]], off: Map[String, Either[String, Any]],
       walks: List[Verdict])
 
@@ -912,7 +915,7 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
     try {
       val lines = ListBuffer.empty[String]
       val ok = run(SearchVerify.reporting(line => { lines += line; () })(command.verify.run(pieces, _)))
-      Verdict(pieces, ok, lines.size)
+      Verdict(pieces, ok, lines.toList)
     } finally command.close()
   }
   private def shapes(answer: Either[String, Any]): Map[UUID, List[(String, String, List[String], List[Span])]] = answer match {
@@ -931,7 +934,11 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
     val twin = unprepared(w, "a", head("ridge twin", List("basalt ridge"), "y", "2026-03-03T00:00:00Z", "prod-twin"), _ => at(0.5))
     same(pg.fillPieces(twin, RetrievalUnit.MaxManifestPieces), PiecesFill.Outcome.Installed)
     val held = publish(pg, cfg, "b", head("held notes", List("original finding of the held owner"), "x", "2026-03-04T00:00:00Z", "prod-held"), _ => at(0.25), _ => Nil)
-    val ids = Ids(installed, again, later, bare, twin, held)
+    // A session published and then purged by its owner: the sweep's purge denial.
+    val gone = publish(pg, cfg, "a", head("purged notes", List("original purged finding"), "x", "2026-03-05T00:00:00Z", "prod-gone"), _ => at(0.2), _ => Nil)
+    assert(new PostgresOwnerMutations(new PostgresAccountUnits(w.db)).mutate("a")(_.purge(gone)))
+    new PostgresMaintenance(w.db.maintenance, logstage.IzLogger()).deletePurged.unsafeRunSync()
+    val ids = Ids(installed, again, later, bare, twin, held, gone)
     val generation = Vector(installed, again, later, bare, twin).map(id => id -> pg.session("a", id).view.generationId.get).toMap + (held -> pg.session("b", held).view.generationId.get)
 
     val collected = ListBuffer.empty[Probe]
@@ -944,6 +951,8 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
         probe("archive", s"cards '$expression' as $reader")(cards(_, reader, expression, 2))
       }
     }
+    probe("reads", "session purged")(_.reads.session("a", gone))
+    probe("search", "lexical purged as a")(found(_, "a", lexicalQuery("purged"), None))
     Vector("bare" -> bare, "twin" -> twin, "later" -> later).foreach { (name, id) =>
       probe("reads", s"session $name")(_.reads.session("a", id))
       probe("reads", s"chunks of $name")(_.reads.pageChunks("a", id, 0, 20, None).chunks.map(c => (c.text, c.summary, c.tags, c.spans)))
@@ -972,7 +981,7 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
     (verdict, lines.toList)
   }
   private def named(ids: Ids, line: String): String =
-    Vector("installed" -> ids.installed, "again" -> ids.again, "later" -> ids.later, "bare" -> ids.bare, "twin" -> ids.twin, "held" -> ids.held)
+    Vector("installed" -> ids.installed, "again" -> ids.again, "later" -> ids.later, "bare" -> ids.bare, "twin" -> ids.twin, "held" -> ids.held, "purged" -> ids.gone)
       .foldLeft(line.take(220))((text, entry) => text.replace(entry._2.toString, entry._1))
   private val Ordinary = Command("search-verify", Nil)
   private val Pieces = Command("search-verify", List("pieces"))
@@ -999,6 +1008,12 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
       println(s"  verdicts: ordinary ${ordinary._1} (${ordinary._2.size} lines), pieces ${pieces._1} (${pieces._2.size} lines), held ${held._1} (${held._2.size} lines)")
       println(s"  PostgreSQL's walks on the pre-state: ${h.walks}")
       held._2.foreach(line => println("  held: " + named(h.ids, line)))
+      // The findings by session, not only the verdict: the lines that name a session, with the sessions told by their roles.
+      def findings(lines: List[String]): Set[String] = lines.map(named(h.ids, _)).filter(_.contains("session=")).toSet
+      h.walks.foreach(w => println(s"  PostgreSQL's walk (pieces=${w.pieces}): ${w.lines.map(named(h.ids, _))}"))
+      println(s"  MongoDB's walks: ordinary ${ordinary._2.map(named(h.ids, _))}; pieces ${pieces._2.map(named(h.ids, _))}")
+      same(findings(ordinary._2), findings(h.walks.head.lines))
+      same(findings(pieces._2), findings(h.walks(1).lines))
       same(ordinary._1, Right(h.walks.head.ok))
       same(pieces._1, Right(h.walks(1).ok))
       assert(held._1.isRight, s"the held verification is refused: ${held._1}")
@@ -1011,7 +1026,7 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
       val (verdict, lines) = walk(i, Fill)
       println(s"  fill: $verdict, ${lines.size} lines")
       lines.foreach(line => println("  fill line: " + named(h.ids, line)))
-      assert(verdict.isRight, s"the fill is refused: $verdict")
+      same(verdict, Right(true))
       i.start()
       val basalt = i.doors.search.search("a", lexicalQuery("basalt"), None).hits
       val shape = shapes(coded(found(i.doors, "a", lexicalQuery("basalt"), None)))
@@ -1022,7 +1037,8 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
     }
   }
 
-  test("a held owner whose indexing is turned on again is restored by the fill, and its answers are the source's before its indexing was off") {
+  // The fill's held acquisition finds no held (earlier-space or off-owner) work to restore here: the owner's access comes back by consent at serving.
+  test("an owner whose indexing is turned on again is served as before the indexing was off, at serving and after a fill") {
     timed("restoration") {
       val i = imported; val h = i.history
       i.start()
@@ -1030,13 +1046,16 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
       i.root.selected.storage.accounts.write { unit =>
         unit.accounts.indexing(ponygirls.auth.IndexingService.Chronicle, config.indexingPolicy).setChoice("b", ponygirls.auth.IndexingChoice.Enable); ()
       }
+      // Between the choice and the fill: the access is already the source's answer from before the indexing was off.
+      same(coded(found(i.doors, "b", lexicalQuery("finding"), None)), h.on("lexical finding as b"))
       val (verdict, lines) = walk(i, Fill)
       println(s"  fill after the owner's choice: $verdict, ${lines.size} lines")
       lines.foreach(line => println("  fill line: " + named(h.ids, line)))
       val after = List(Ordinary, Pieces, Held).map(c => walk(i, c))
       println(s"  verdicts after the restoration: ${after.map(_._1)}")
       after.last._2.foreach(line => println("  held after the restoration: " + named(h.ids, line)))
-      assert(verdict.isRight, s"the fill is refused: $verdict")
+      same(verdict, Right(true))
+      same(after.map(_._1), List(Right(true), Right(true), Right(false)))
       i.start()
       val again = coded(found(i.doors, "b", lexicalQuery("finding"), None))
       same(sessionIds(again), sessionIds(h.on("lexical finding as b")))
@@ -1045,7 +1064,7 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
     }
   }
 
-  test("the logical sweep of the selected maintenance leaves every answer, and a purge's denial, as they were") {
+  test("the logical sweep of the selected maintenance, with a replaced revision to collect, leaves every answer as it was and a purged session denied by code") {
     timed("sweep") {
       val i = imported; val h = i.history
       i.stop(); i.start()
@@ -1066,7 +1085,9 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
       i.root.maintenance.collectIndex.unsafeRunSync()
       same(answers(h.probes, i.doors), before)
       same((sessionsOf("tourmaline"), sessionsOf("quartz")), (Set(h.ids.installed), Set.empty[UUID]))
-      assert(sessionIds(before("lexical finding as b")).nonEmpty || before("lexical finding as b").isRight)
+      assert(h.off("session purged").isLeft, "the source serves the purged session")
+      same(coded(i.doors.reads.session("a", h.ids.gone)), h.off("session purged"))
+      same(coded(found(i.doors, "a", lexicalQuery("purged"), None)), h.off("lexical purged as a"))
     }
   }
 
@@ -1086,6 +1107,8 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
   test("collect-store is unavailable on the launch without authority, and a pass under an explicit fixture authority is bounded and reported") {
     timed("collection") {
       val i = imported
+      i.start()
+      val before = answers(i.history.probes, i.doors)
       i.stop()
       val unaugmented = try { i.command(Command(MongoCollectionControl.CommandName, Nil), _ => ()); None } catch { case e: Throwable => reasonOf(e) }
       same(unaugmented, Some(MongoCollectionControl.Reason.Unavailable))
@@ -1102,7 +1125,7 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
       assert(authority.acquired.get > 0 && authority.acquired.get == authority.released.get)
       assert(told.forall(line => !line.contains(i.mongo.endpoint.uri) && !line.contains(Product.databasePassword)), "a line names a location or a secret")
       i.start()
-      same(answers(i.history.probes, i.doors).keySet, i.history.probes.map(_.label).toSet)
+      same(answers(i.history.probes, i.doors), before)
     }
   }
 
@@ -1116,46 +1139,87 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
     val prefixes = Vector(s"h/$ns/$hex", s"l/$ns/$id", s"s/$ns/$id/", s"i/$ns/$id/", s"d/$ns/$id/")
     db.rows(Staged).filter(d => prefixes.exists(prefix => d.getString("_id").getValue.startsWith(prefix)))
   }
-  private def mask(text: String): String = {
-    val plain = text.replaceAll("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<uuid>").replaceAll("[0-9a-f]{32,}", "<hex>")
-    if (plain.matches("[A-Za-z0-9_=/-]{40,}")) "<token>" else plain
-  }
-  private def fields(value: org.bson.BsonValue, path: String = ""): Map[String, String] = value match {
-    case d: BsonDocument => d.asScala.toMap.flatMap { (k, v) => fields(v, if (path.isEmpty) k else s"$path.$k") }
-    case s: org.bson.BsonString => Map(path -> mask(s.getValue))
+  private val UuidText = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+  private val EpochOf = "/([0-9]{19})".r
+
+  /** The pieces-namespace rows of one session on one side, the attempt and the generation document, with the identities that the history
+    * itself names (the session, its candidate generation, its earlier generations, its job and run) mapped to their roles. */
+  private final case class Side(raw: Map[String, Map[String, String]], epoch: Long, labels: Vector[(String, String)])
+  private def bsonFields(value: org.bson.BsonValue, path: String = ""): Map[String, String] = value match {
+    case d: BsonDocument => d.asScala.toMap.flatMap { (k, v) => bsonFields(v, if (path.isEmpty) k else s"$path.$k") }
+    case s: org.bson.BsonString => Map(path -> s.getValue)
     case other => Map(path -> other.toString)
   }
-  private def roles(docs: Vector[BsonDocument], attempt: Option[BsonDocument], generation: Option[BsonDocument]): Map[String, Map[String, String]] = {
-    def stripped(d: BsonDocument): BsonDocument = { val rest = d.clone(); rest.remove("_id"); rest }
-    def kind(id: String): String = { val parts = id.split("/"); parts.head + "/" + parts.drop(3).map(p => if (p.matches("[0-9]{19}")) p else "*").mkString("/") }
-    docs.map(d => kind(d.getString("_id").getValue) -> fields(stripped(d))).toMap ++
-      attempt.map(d => "attempt" -> fields(stripped(d))) ++ generation.map(d => "generation" -> fields(stripped(d)))
+  private def side(db: TestDatabase, session: UUID, candidate: UUID): Side = {
+    val generations = db.rows(GenerationDocs.collection.name).filter(d => d.containsKey("source") && d.get("source").isString && d.getString("source").getValue == session.toString)
+    def revision(d: BsonDocument): Int = d.getNumber("revision").intValue
+    val own = generations.find(_.getString("_id").getValue == candidate.toString).getOrElse(throw new AssertionError(s"no generation $candidate"))
+    val earlier = generations.filter(revision(_) < revision(own)).sortBy(revision)
+    def text(name: String): Vector[String] = Option(own.get(name)).filter(_.isString).map(_.asString.getValue).toVector
+    val labels = Vector(session.toString -> "<session>", candidate.toString -> "<candidate>") ++
+      earlier.zipWithIndex.map((d, n) => d.getString("_id").getValue -> s"<earlier ${n + 1}>") ++ text("job").map(_ -> "<job>") ++ text("run").map(_ -> "<run>")
+    def strip(d: BsonDocument): BsonDocument = { val rest = d.clone(); rest.remove("_id"); rest }
+    def keyOf(id: String): String = { val parts = id.split("/"); parts.head + "/" + parts.drop(3).map(p => if (p.matches("[0-9]{19}")) p else "*").mkString("/") }
+    val rows = docsOf(db, session).groupBy(d => keyOf(d.getString("_id").getValue)).toVector.flatMap { (key, docs) =>
+      docs.sortBy(_.getString("_id").getValue).zipWithIndex.map((d, n) => s"$key#$n" -> bsonFields(strip(d)))
+    }
+    val life = docsOf(db, session).filter(_.getString("_id").getValue.startsWith("l/")).map(_.getNumber("epoch").longValue)
+    same(life.size, 1)
+    Side((rows :+ ("attempt#0" -> bsonFields(strip(attemptOf(db, session)))) :+ ("generation#0" -> bsonFields(strip(own)))).toMap, life.head, labels)
   }
-  private def diff(label: String, imported: Map[String, Map[String, String]], native: Map[String, Map[String, String]]): Vector[String] =
-    (imported.keySet ++ native.keySet).toVector.sorted.flatMap { role =>
-      (imported.get(role), native.get(role)) match {
-        case (Some(a), Some(b)) => (a.keySet ++ b.keySet).toVector.sorted.flatMap { path =>
-          (a.get(path), b.get(path)) match {
-            case (Some(x), Some(y)) if x == y => Vector.empty[String]
-            case (x, y) => Vector(s"$label $role $path: imported ${x.getOrElse("(absent)")} | native ${y.getOrElse("(absent)")}")
-          }
-        }
-        case (a, b) => Vector(s"$label $role: imported ${a.fold("absent")(_ => "present")} | native ${b.fold("absent")(_ => "present")}")
+  private def olderLife(side: Side, role: String): Boolean = EpochOf.findFirstMatchIn(role).exists(_.group(1).toLong < side.epoch)
+  /** The side's current rows with every identity named by relation: a mapped id by its role, any other id or digest by the order in which
+    * the current rows first name it. The known differences are listed apart (`Known`) and do not take part in the numbering. */
+  private def named(side: Side): Map[String, Map[String, String]] = {
+    val seen = scala.collection.mutable.LinkedHashMap.empty[String, String]
+    def decoded(value: String): String = if (value.contains("/")) value.split("/").map(part =>
+      if (part.matches("[A-Za-z0-9_-]{16,}")) scala.util.Try(new String(java.util.Base64.getUrlDecoder.decode(part), java.nio.charset.StandardCharsets.UTF_8)).getOrElse(part) else part).mkString("/") else value
+    def canon(path: String, value: String): String = {
+      val mapped = side.labels.foldLeft(if (path == "meta") decoded(value) else value)((text, entry) => text.replace(entry._1, entry._2))
+      val tokens = s"$UuidText|[0-9a-f]{32,}".r
+      if (Known.exists(_(path))) tokens.replaceAllIn(mapped, "<id>")
+      else tokens.replaceAllIn(mapped, m => java.util.regex.Matcher.quoteReplacement(seen.getOrElseUpdate(m.matched, s"<id ${seen.size + 1}>")))
+    }
+    side.raw.toVector.filterNot((role, _) => olderLife(side, role)).sortBy(_._1).map((role, fs) => role -> fs.toVector.sortBy(_._1).map((path, v) => path -> canon(path, v)).toMap).toMap
+  }
+  /** The paths of the four known differences (and the stage's restoration authority) on the rows that carry them. */
+  private val Known: List[String => Boolean] = List(_ == "binding.origin.staged", _ == "binding.pointer", _.startsWith("receipt.detached."), _.startsWith("identity.held."),
+    p => p == "attempt.authority.build" || p == "attempt.authority.claim" || p == "attempt.checkpoint")
+  private def diffs(label: String, imported: Side, native: Side): Vector[(String, String, Option[String], Option[String])] = {
+    val (left, right) = (named(imported), named(native))
+    // The rows that only one side holds, by role: a current-life role missing on either side, or another count of a role, is a difference.
+    (left.keySet ++ right.keySet).toVector.sorted.flatMap { role =>
+      (left.get(role), right.get(role)) match {
+        case (Some(a), Some(b)) => (a.keySet ++ b.keySet).toVector.sorted.collect { case path if a.get(path) != b.get(path) => (role, path, a.get(path), b.get(path)) }
+        case (a, b) => Vector((role, "(row)", a.map(_ => "present"), b.map(_ => "present")))
       }
     }
+  }
+  /** What a difference is, by exact role and path: one of the four known ones, the form that follows the source's text space (DONE-m14b;
+    * the native fixture's space is the piece form), or nothing. */
+  private def explained(role: String, path: String, imported: Option[String], native: Option[String]): Option[String] = {
+    val kind = role.takeWhile(_ != '#')
+    def heldFamily = kind.startsWith("h/") || kind.startsWith("i/") || kind.startsWith("s/")
+    if (kind == "attempt" && path == "binding.origin.staged") Option.when(imported.contains("<candidate>") && native.exists(_ != "<candidate>"))("origin.staged")
+    else if (kind == "attempt" && path == "binding.pointer") Option.when(imported.contains("BsonNull") && native.exists(_.startsWith("<earlier")))("pointer")
+    else if (kind == "attempt" && path == "receipt.detached.pin.id") Option.when(imported.contains("") && native.exists(_.nonEmpty))("detached pin id")
+    else if (heldFamily && path.startsWith("identity.held.")) Option.when(imported.nonEmpty && native.isEmpty)("identity.held")
+    else if (kind.startsWith("s/") && Set("attempt.authority.build", "attempt.authority.claim", "attempt.checkpoint")(path)) Option.when(imported.nonEmpty)("restoration authority")
+    else if ((path == "binding.indexed.form" || path == "identity.mode.form") && imported.contains("Float16") && native.contains("Float32")) Some("form")
+    else if (kind == "generation" && path == "pieceForm" && imported.contains("Float16") && native.isEmpty) Some("mark")
+    else None
+  }
   private def attemptOf(db: TestDatabase, id: UUID): BsonDocument = {
     val found = db.rows(Journal).filter(d => MongoPiecesJournalDocs.attempt(d).key.session == id)
     assert(found.nonEmpty, s"no attempt of $id")
     found.maxBy(_.getDocument("binding").getInt32("revision").getValue)
   }
-  private val Accounted = List("origin.staged", "binding.pointer", "detached.pin", "held", "authority", "checkpoint")
-  /** Named by DONE-m14b: the form and the mark follow the source's text space, and the native fixture's space is the piece form. */
-  private val Formed = List("form", "Form", "pieceForm")
 
-  test("the imported rows of a kept session installed again and of one omitted after a detach are printed beside the native writer's, field by field") {
+  test("the imported rows of a kept session installed again and of one omitted after a detach are compared with the native writer's by identity relation, role and path") {
     timed("seed comparison") {
       val i = imported; val h = i.history; val owner = PiecesPreparationContract.Owner
       i.stop()
+      val found = ListBuffer.empty[(String, String, Option[String], Option[String])]
       val lines = ListBuffer.empty[String]
       MongoFixture { fixture =>
         val native = new MongoPiecesFixture.Case(fixture, i.config, IndexProfileCatalog.current(i.config))
@@ -1168,23 +1232,45 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
         }
         val nativeAgain = keptLife(List(true, false, true))(nativeSteps(List(1.0, 0.2, 0.0)))
         val nativeLater = keptLife(List(true, false, true, false))(nativeSteps(List(0.3, 0.9, 0.0)))
-        def role(db: TestDatabase, id: UUID, generation: UUID): Map[String, Map[String, String]] =
-          roles(docsOf(db, id), Some(attemptOf(db, id)), db.rows(GenerationDocs.collection.name).find(_.getString("_id").getValue == generation.toString))
-        Vector("installed again after a detach" -> ((h.ids.again, nativeAgain)), "omitted after a detach" -> ((h.ids.later, nativeLater))).foreach { (label, ids) =>
+        Vector("again" -> ((h.ids.again, nativeAgain)), "later" -> ((h.ids.later, nativeLater))).foreach { (label, ids) =>
           val (mine, made) = ids
-          val left = role(i.mongo, mine, h.generation(mine))
-          val right = role(fixture.db, made, native.archive.session(owner, made).view.generationId.get)
-          println(s"  seed $label: imported roles ${left.keySet.toVector.sorted.mkString(",")}; native roles ${right.keySet.toVector.sorted.mkString(",")}")
-          assert(left.contains("attempt") && right.contains("attempt") && left.contains("generation") && right.contains("generation"), s"a document of the comparison is missing: $label")
-          lines ++= diff(label, left, right)
+          val left = side(i.mongo, mine, h.generation(mine))
+          val right = side(fixture.db, made, native.archive.session(owner, made).view.generationId.get)
+          same(left.epoch, right.epoch, s"the live epoch of $label")
+          // Older lives: only the native writer keeps their rows, and only of the three retrieval families; the import holds none.
+          val olderLeft = left.raw.keys.filter(olderLife(left, _)).toVector
+          val olderRight = right.raw.keys.filter(olderLife(right, _)).toVector
+          same(olderLeft, Vector.empty[String], s"older-life rows of the import of $label")
+          assert(olderRight.forall(role => Set("d/", "i/", "s/").exists(role.startsWith)), s"older-life roles of the native $label: $olderRight")
+          println(s"  seed $label: current roles ${named(left).keys.toVector.sorted.mkString(",")}; native older-life roles ${olderRight.sorted.mkString(",")}")
+          same(named(left).keySet, named(right).keySet, s"current roles and row counts of $label")
+          // The identities by relation, on the import's own rows.
+          val raw = left.raw
+          val candidate = h.generation(mine).toString
+          def field(role: String, path: String): String = raw(role)(path)
+          if (label == "again") {
+            val digest = field("h/#0", "identity.digest")
+            same(field("h/#0", "head.pin.version"), s"$candidate.$digest", "the head's pin is its candidate and digest")
+            same(field("attempt#0", "receipt.pin.version"), s"$candidate.$digest", "the receipt's pin")
+            same(field("attempt#0", "binding.indexed.digest"), digest, "the attempt's digest")
+            same(field("h/#0", "identity.held.pin.version"), field("h/#0", "head.pin.version"), "the held identity's pin")
+            same(field("h/#0", "identity.held.digest"), digest, "the held identity's digest")
+            same(field("h/#0", "identity.held.source"), mine.toString, "the held identity's source")
+            same(field("h/#0", "identity.held.incarnation.epoch"), s"BsonInt64{value=${left.epoch}}", "the held identity's life")
+          }
+          same(field("attempt#0", "binding.origin.staged"), candidate, "origin.staged is the attempt's own candidate")
+          val these = diffs(label, left, right)
+          these.foreach { (role, path, a, b) => lines += s"$label ${explained(role, path, a, b).getOrElse("UNEXPLAINED")}: $role $path imported ${a.getOrElse("(absent)")} | native ${b.getOrElse("(absent)")}" }
+          found ++= these.map((role, path, a, b) => (label + " " + explained(role, path, a, b).getOrElse("UNEXPLAINED"), role + " " + path, a, b))
         }
       }
-      val (leaves, rest) = lines.partition(_.contains("identity.held."))
+      val (leaves, rest) = lines.partition(_.contains("identity.held:"))
       rest.foreach(line => println("  seed " + line))
-      println(s"  seed: ${leaves.size} leaf differences under identity.held (the imported rows carry the restore's held publication, the native writer's have none); first ${leaves.take(2)}")
-      val unaccounted = lines.filter(_.contains(": imported")).filterNot(line => (Accounted ++ Formed).exists(line.contains) || line.matches(".*: imported (absent|present) \\| native (absent|present)"))
-      println(s"  differences by the four known fields: ${Accounted.map(a => s"$a=${lines.count(_.contains(a))}").mkString(", ")}; unaccounted ${unaccounted.size}")
-      assert(unaccounted.isEmpty, unaccounted.mkString("\n"))
+      println(s"  seed: ${leaves.size} leaf differences under identity.held, each present on the import and absent on the native row")
+      val unexplained = found.filter(_._1.endsWith("UNEXPLAINED"))
+      assert(unexplained.isEmpty, unexplained.mkString("\n"))
+      val kinds = found.map(_._1).toSet
+      Vector("again origin.staged", "later origin.staged", "again pointer", "later detached pin id", "again identity.held", "again restoration authority").foreach(k => assert(kinds(k), s"the known difference $k was not found: $kinds"))
       i.start()
     }
   }
@@ -1251,10 +1337,13 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
       sentence("binding.pointer", base, got); assertEquals(got, base)
       val (own, _, _) = planted(Journal, attemptOf(i.mongo, id)) { d => d.getDocument("binding").append("pointer", org.bson.BsonString(i.history.generation(id).toString)); () }(
         d => d.getDocument("binding").get("pointer").getBsonType.toString, () => attemptOf(i.mongo, id))
-      println(s"  binding.pointer set to the attempt's own candidate: ${if (own == base) "unchanged" else "CHANGED (the held reconcile reads it for claimed origins; the imported null and a native predecessor are both accepted)"}")
+      println(s"  binding.pointer set to the attempt's own candidate: ${if (own == base) "unchanged" else "CHANGED"}")
+      assert(own != base, "a pointer that names the attempt's own candidate changed no answer: the control does not discriminate")
     }
   }
-  test("the detached pin's id of an omission: no product path reads it, or a door answers differently") {
+  // NOT REACHED: HeldOmissionReconcile.settled compares the whole detached pin, but only for an omission whose binding carries an index (reason Piece);
+  // this history's only omissions are of reason Count, whose indexed binding is empty, so this plant cannot reach that reader.
+  test("the detached pin's id of a Count omission: unchanged (the reader of Piece omissions is not reached by this history)") {
     timed("detached pin") {
       val i = imported; val id = i.history.ids.later
       def pin(d: BsonDocument): BsonDocument = d.getDocument("receipt").getDocument("detached").getDocument("pin")
