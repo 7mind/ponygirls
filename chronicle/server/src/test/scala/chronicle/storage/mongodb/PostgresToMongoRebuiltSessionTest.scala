@@ -19,10 +19,11 @@ import scala.util.Using
 
 /** What the classes of this file share: an owner's published sessions whose index REBUILD was requested in place and not yet worked when the archive
   * is frozen, written through the PostgreSQL product's own doors (`PostgresArchive.ingest`, the in-process worker `Worker.once` with a scripted
-  * annotator and a keyword embedder, `PostgresOwnerReindex.preview` then `apply`), beside a second owner whose published session has NO rebuild (the
+  * annotator and a keyword embedder, the rebuild through `Auth.previewOwnerReindex` and `Auth.mutate`, which commits the operation's receipt with the
+  * jobs and the cohort), beside a second owner whose published session has NO rebuild (the
   * control). The rebuild renews the job row of every head of its owner under a new run, a later fence and the state Queued; the installed publication
-  * still names the run that made it. History R has two installed sessions of the rebuilt owner; history O has one installed and one whose index was
-  * OMITTED by a claimed run before the rebuild (a count limit of zero, as the publication rehearsal's lives history arranges an omission). The real,
+  * still names the run that made it. History R has two installed sessions of the rebuilt owner; in history O the rebuilt owner has ONE session, whose
+  * index was OMITTED by a claimed run before the rebuild (a count limit of zero, as the publication rehearsal's lives history arranges an omission). The real,
   * unsliced `migrate-store` command moves each to an owned MongoDB (`Republished.Run`), served afterwards by the dark selected launcher. No secret is printed. */
 private[mongodb] object Rebuilt extends munit.Assertions {
   import Rehearsed.{Answer, Obs}
@@ -198,14 +199,15 @@ private[mongodb] object Rebuilt extends munit.Assertions {
 
   /** The strict verbs on the installed import, before any work. For a history without an omitted session they find nothing. Where a claimed run omitted a
     * session's index, the verbs say so and say nothing else: `search-verify` counts it (not-indexable-count=1), `search-verify-held` names that publication
-    * as an ordinary omission by count and the others as installed, and `search-fill` is printed. */
+    * as an ordinary omission by count and the others as installed, and `search-fill` answers that nothing is left to fill. */
   def verbsAfterImport(w: Run, h: Hist): Unit = h.omitted match {
     case None => Republished.verbsClean(w, w.config, "after the import")
     case Some(name) =>
       val omitted = h.named(name)
       val answers = Republished.verbs(w, w.config).map(v => v._1 -> v).toMap
       answers.values.foreach(v => println(s"  after the import: ${v._1} answered ${v._2}: ${v._3.mkString(" | ").take(700)}"))
-      val (verify, held) = (answers("search-verify"), answers("search-verify-held"))
+      val (verify, held, fill) = (answers("search-verify"), answers("search-verify-held"), answers("search-fill"))
+      assertEquals(fill._2, true, s"search-fill: ${fill._3}")
       assert(verify._2 && verify._3.exists(_.contains("not-indexable-count=1")), s"search-verify: ${verify._3}")
       assertEquals(held._2, false, "search-verify-held answers that it found something")
       val omissions = held._3.filter(_.contains("OrdinaryOmission"))
@@ -233,8 +235,8 @@ private[mongodb] object Rebuilt extends munit.Assertions {
   * is found by its words and by nothing it replaced, and the control owner's session is untouched; the store is released and served again, read and
   * written through the second handle (one more ingest and publication), and served once more. */
 final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 117.9 s (host load 22 to 44). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 360.seconds
   import Rebuilt.*
   import Rehearsed.{Sections, sameObs}
   import Republished.{generations, ingest, publishOne, serve, storedLineage, verbsClean, worker, keywords}
@@ -373,8 +375,8 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
   * a renewed job that is Complete under another run, and the same fence for an omitted session's job. Each is refused by the importer's validation of the
   * staged rows (code and phase), with the source Frozen and the target not Complete. */
 final class PostgresToMongoRebuiltProofTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 121.9 s (host load 22 to 44). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 375.seconds
   import Rebuilt.*
   import Republished.{attemptOf, Run}
 
@@ -503,8 +505,8 @@ final class PostgresToMongoRebuiltProofTest extends ServerSuite {
   * attempt of a rebuilt session, field by field, generated identifiers told by role (S the session, G1 its generation, J the job, R1 the run that
   * published, R2 the run the rebuild gave the job). The values both stores hold are asserted; each leaf where the two differ is printed and asserted. */
 final class PostgresToMongoRebuiltSeedTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 122.8 s (host load 22 to 44). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 375.seconds
   import Rebuilt.*
   import Republished.{attemptOf, differing, flat, roles, serve, serveOn, worker, keywords}
   import Rehearsed.Sections
