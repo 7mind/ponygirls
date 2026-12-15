@@ -41,9 +41,6 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
   import TransferCommandBindings.{FilesPlacement, NativeRequest, RootLoan}
   import ImportedFilesObservations.*
 
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 5.minutes
-
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private val production = Bounds.Production
   private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
