@@ -99,8 +99,11 @@ final class MongoReleaseTest extends munit.FunSuite {
       done <- IO.blocking(use).guarantee(fiber.cancel)
     } yield done).unsafeRunSync() finally System.setOut(original)
   }
-  private final class Client(c: Config, token: String) {
+  /** A browser and a token holder of one serving: its connections are closed before the listener is released (`close`), so the
+    * release does not wait for idle sockets to drain. */
+  private final class Client(c: Config, token: String) extends AutoCloseable {
     private val http = HttpClient.newHttpClient()
+    def close(): Unit = http.close()
     private def send(path: String, edit: HttpRequest.Builder => HttpRequest.Builder): HttpResponse[Array[Byte]] =
       http.send(edit(HttpRequest.newBuilder(URI.create(c.allowedOrigin + path)).header("Origin", c.allowedOrigin)).build(), HttpResponse.BodyHandlers.ofByteArray())
     private def post(path: String, body: Json, headers: (String, String)*) = send(path, b =>
@@ -125,8 +128,9 @@ final class MongoReleaseTest extends munit.FunSuite {
     }
   }
 
-  test("a declared MongoDB configuration serves through Main.run on either ordinary placement, is released and serves again; the stopped verbs answer") {
-    for (placement <- List("store", "filesystem")) timed(s"serve, release, serve again ($placement)") { MongoFixture { f => directory { dir =>
+  for (placement <- List("store", "filesystem"))
+  test(s"a declared MongoDB configuration serves through Main.run ($placement placement), is released and serves again; the stopped verbs answer") {
+    timed(s"serve, release, serve again ($placement)") { MongoFixture { f => directory { dir =>
       val c = config()
       val secret = Wire.secret()
       val tokenFile = Files.writeString(dir.resolve("token"), secret)
@@ -136,24 +140,23 @@ final class MongoReleaseTest extends munit.FunSuite {
       val base = native(json(c, IdentityCases.declared(c)), f.db.endpoint.uri, f.db.endpoint.database).mapObject(_.add("staticTokens", Json.arr(token)))
       val placed = if (placement == "store") base else base.mapObject(_.add("files", Json.fromString("filesystem")).add("data_dir", Json.fromString(disk(dir, "data").toString)))
       val path = Files.writeString(dir.resolve("store.json"), placed.noSpaces).toString
-      val client = new Client(c, secret)
       val (first, offered) = (Fixtures.snapshot(), Fixtures.snapshot())
-      val receipt = serving(path) {
+      val receipt = serving(path) { Using.resource(new Client(c, secret)) { client =>
         val receipt = client.ingest(first)
         assertEquals(client.raw("a", receipt), Right(first.files.head.content.getBytes(UTF_8).toVector))
         receipt
-      }
+      }}
       // Stopped: the strict verbs read what was served; collect-store has no stopped-store authority; standby is not offered.
       assertEquals(IdentityCases.command("search-verify", path)._1, 0)
       assertEquals(IdentityCases.command("search-verify-held", path)._1, 0)
       assertEquals(answer("collect-store", path), (1, Some("collect-store" -> "collection-unavailable")))
       assertEquals(answer("serve-standby", path), (1, Some("serve-standby" -> "config")))
-      serving(path) {
+      serving(path) { Using.resource(new Client(c, secret)) { client =>
         assertEquals(client.raw("a", receipt), Right(first.files.head.content.getBytes(UTF_8).toVector))
         assertEquals(client.raw("b", receipt), Left(404))
         val later = client.ingest(offered)
         assertEquals(client.raw("a", later), Right(offered.files.head.content.getBytes(UTF_8).toVector))
-      }
+      }}
       // The same database selected as an inherited directory takes the imported entrance, which finds no completed import.
       written(placed.mapObject(_.remove("files").remove("data_dir").add("inheritedFiles", pin(disk(dir, "inherited"))))) { inherited =>
         assertEquals(answer("search-verify", inherited), (1, Some("identity" -> "conflict")))
