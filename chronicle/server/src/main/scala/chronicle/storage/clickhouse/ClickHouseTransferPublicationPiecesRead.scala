@@ -120,6 +120,8 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesRead {
       val product = Rows.product(k, n.origin, n.session, n.owner, ordinal.toInt, raw, words, cost, link, vectors.getOrElse(ordinal, VectorBits.Absent))
       // The stored text is what a native writer stores: the codec's encoding of the chunk, which the held proof's posting digest is taken of.
       check(k, raw == chronicle.Wire.encode(chronicle.api.Chunk.codecJson, product.chunk).noSpaces, Refusal.InvalidBytes)
+      // And its words as they are written: the posting evidence above counts them in any order, the held proof hashes the text.
+      check(k, words == Generations.words(product.chunk), Refusal.InvalidPosting)
       product
     }
   }
