@@ -59,17 +59,17 @@ final class ClickHouseHeldFillWalkSecondLookTest extends munit.FunSuite {
     def detach(row: SearchFill.Source, point: PiecesSwitch.IndexPoint): Unit = real.detach(row, point)
   }
 
-  /** The stored legacy vector of the first slot, replaced in the store's own form and read back on another connection. */
+  /** The first component of the stored legacy vector of the first slot, moved by one half in the store's own form and read back on another connection. */
   private def plantVector(f: ClickHouseFixture, w: World, id: UUID): Unit = {
     val pub = PubRow.value(w.independent.readSnapshot((view, _, _, _) => view.get(ChronicleKinds.Pub.name, PubRow.key(Owner, id))).get)
     val table = ChronicleTables.vectors(w.config.embedding.dimensions).name
     val addr = s"namespace=${positive(Owner)} AND source=${positive(id.toString)} AND stage=${positive(pub.runs.head.vectors)} AND ordinal=0"
-    def stored = f.db.rows(s"SELECT embedding FROM $table WHERE $addr").map(_.wholes("embedding"))
+    def stored = f.db.rows(s"SELECT embedding FROM $table WHERE $addr").map(_.decimals("embedding").map(_.toDouble))
     val old = stored
     require(old.size == 1)
-    val changed = old.head.updated(0, Integer.toUnsignedLong(java.lang.Float.floatToRawIntBits(java.lang.Float.intBitsToFloat(old.head.head.toInt) + 0.5f)))
-    f.db.command(s"ALTER TABLE $table UPDATE embedding=[${changed.mkString(",")}] WHERE $addr SETTINGS mutations_sync=2")
-    require(stored == Vector(changed))
+    f.db.command(s"ALTER TABLE $table UPDATE embedding=arrayMap((x, i) -> if(i = 1, x + 0.5, x), embedding, arrayEnumerate(embedding)) WHERE $addr SETTINGS mutations_sync=2")
+    val now = stored
+    require(now.size == 1 && math.abs(now.head.head - old.head.head - 0.5) < 1e-4 && now.head.tail == old.head.tail)
   }
 
   check("damage to the legacy posting under an ordinarily installed head ends the walk as an unproved admission of that publication, not as the reading's own signal") { f =>

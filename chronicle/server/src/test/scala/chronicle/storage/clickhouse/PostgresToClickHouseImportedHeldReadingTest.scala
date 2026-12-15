@@ -90,9 +90,10 @@ private[clickhouse] object HeldReading {
   val D1: List[Message] = List(message("n0-alpha", 0, "slate ember lantern"))
   val B1: List[Message] = List(message("n0-alpha", 0, "quartz omitted one"), message("n1-beta", 1, "slate omitted two"))
   val M1: List[Message] = List(message("c0", 0, "context amber"))
-  /** One passage among Context over a full first window of 64 messages; its second revision appends a passage, so that the next publication carries the first window. */
-  val F1: List[Message] = PublicationFixtures.steady(64)
-  val F2: List[Message] = F1 :+ message("n64-zebra", 64, "zebra appended")
+  /** A passage and a Context message of 11 fragments of control characters, whose JSON is the full first window; the second revision appends a passage, so that
+    * the next publication carries the first window. */
+  val F1: List[Message] = List(message("n0-tie", 0, "shared finding zero"), message("c1", 1, "\u0001" * (11 * ProblemPassages.maximumFragmentBytes)))
+  val F2: List[Message] = F1 :+ message("n2-zebra", 2, "zebra appended")
   /** The roles of the history, each with its owner. */
   val Roles: Vector[(String, String)] = Vector("a1" -> "a", "d1" -> "d", "b1" -> "b", "m1" -> "a", "f1" -> "a")
   type Ids = Map[String, UUID]
