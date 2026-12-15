@@ -40,7 +40,9 @@ import scala.util.Using
 final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFixture {
   import ImportedFilesObservations.*
 
-  override val munitTimeout: scala.concurrent.duration.Duration = ClickHouseAdapter.LegBound
+  // Measured on 15 Dec 2026, completed case times of the unit's final run: 144.4 s (host load 36 to 49), 108.0 s and
+  // 85.1 s. The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(435, java.util.concurrent.TimeUnit.SECONDS)
 
   private val deployed: Config = {
     val made = ChronicleFixtures.config()
