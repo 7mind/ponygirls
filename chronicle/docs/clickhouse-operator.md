@@ -10,8 +10,8 @@ importer's receiving envelope, so no production archive can be moved to ClickHou
 | | Ordinary, in the store (`files: "store"`) | Ordinary, on a disk (`files: "filesystem"`, `data_dir`) | Completed Store import | Completed Files import (inherited directory) |
 |---|---|---|---|---|
 | Can serve | yes | not by the shipped executable (`store-binding`, see Hosting) | yes | not by the shipped executable (the same) |
-| Can import (`migrate-store` target) | yes, Store placement | — | — | yes, Files placement |
-| Can run a stopped command | yes | yes | yes, after its first serving | no (`store-serving-only`, `collection-unavailable`) |
+| Can import (`migrate-store` target) | registered, Store placement; not by the shipped executable (see Offline transfer) | — | — | registered, Files placement; not by the shipped executable |
+| Can run a stopped command | yes | not by the shipped executable (`store-binding`) | yes, after its first serving | no (`store-serving-only`, `collection-unavailable`) |
 | Can reclaim | no: the inventory is reported, nothing is deleted | same | same | same |
 
 **One serving process a ClickHouse database.** A second process on the same database is neither supported nor detected:
@@ -95,11 +95,14 @@ system.mutations`, `SELECT ON system.detached_tables`, `SELECT ON system.parts`,
 ClickHouse provider (`ponygirls.serviceClickhouse`) gives its users no read of the system tables: a store on such a user
 refuses its start `store-grants`.**
 
-**The shipped executable serves no directory placement (owner's rule, Q660):** with `files: "filesystem"` or an
-`inherited` directory its start is refused `store-binding`; the cause is the executable, not the modules.
+**The shipped executable serves no directory placement and runs no transfer (owner's rule, Q660):** with `files:
+"filesystem"` or an `inherited` directory its start and its stopped commands are refused `store-binding`, and every
+`migrate-store` is refused before anything is opened (`invalid member=transfer.scratchDirectory`, exit 2); the cause is
+the executable, not the modules.
 
 ## Offline transfer (`migrate-store`)
 
+**Not run by the shipped executable** (it refuses `invalid member=transfer.scratchDirectory`, exit 2: Hosting, above).
 Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
 `targetPlacement`, each `{"files":{"directory":ABS,"pin":{…}}}`). The command is the README's (`run|resume|cancel UUID`,
 `cancel UUID --target-is-lost H`); Files moves extent identity and the target inherits the directory by its hand-off.

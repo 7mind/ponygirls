@@ -273,7 +273,7 @@ folded substring matching in Archive Lexical. With `shared` both readers use the
 
 A native store that a revision refuses names the work that remains in its `config` refusal; the store's page lists it.
 
-ClickHouse's native `UploadStore` is described below; its placements and standing are on the [ClickHouse page](docs/clickhouse-operator.md).
+ClickHouse has a dark native `UploadStore` as described below; neither selection nor filesystem upload placement is enabled by it.
 
 The dashboard's Search that is answered by clauses
 ([contract](CONTRACT.md#search-by-clauses-current-19-no-change-of-the-model); `ArchiveIndex.searchRanking`, and the
@@ -1402,7 +1402,7 @@ all: postings, root references for the stage, and intermediate version locators.
 remaining prefix and full granules; this is a logical work limit, not a physical read or latency guarantee. In
 an owned-server fixture, 259 postings, with the winning reference beyond page one, took 285 ms (load 78.66).
 A prefix of 4,099 postings refused `read-budget` in 434 ms (load 71.47), without naming any reference. The
-engine's unit, statement and answer limits still apply. ClickHouse remains unselectable, and a hardening review
+engine's unit, statement and answer limits still apply. A hardening review
 of the importers is required before any production transfer.
 
 The native publication reader binds a reusable plan to the source pointer and, before switch, the
@@ -1454,7 +1454,7 @@ hardening review before any production transfer.
   the engine takes whatever they are: a start refuses a user or a profile beyond it (`config`), and a port asked
   for a longer id answers as for an id that names nothing. The other values of a request are in no key: a source's
   id, a request id and a job's id are UUIDs; a message's id (256 characters at the most) and a raw file's path (not
-  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is 7: since 3 a revision's row
+  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is the release's (the dark builds' 7, plus one): since 3 a revision's row
   holds its extent in typed columns; since 4 the rows of a job and of its work are as slice A2 writes them (a job's
   retry epoch and optional claim-order values, what `ch.jobq` and `ch.jobby` hold, the run in the keys of `ch.att`
   and `ch.partial`, the checkpoint in the key of `ch.ckhash`); since 5 the rows of a publication are as slice A3
@@ -1465,7 +1465,7 @@ hardening review before any production transfer.
   suites). A store of layout 4 holds users, sources, revisions, jobs and accepted work, which this
   code would read as they are, no generation, and those three staged tables without the columns, which a start does
   not add (its statements leave an existing table as it is). No ClickHouse store of Chronicle exists outside the
-  suites before the release, so no upgrade is built: a start refuses a store of layout 2 through 6,
+  suites before the release, so no upgrade is built: a start refuses a store of any earlier layout,
   `migration-required`, as it refuses any other layout, and writes nothing. Since 6 (slice A4b-1) a switch writes
   the scope row and the tags' row of a search (`ch.pub`, `ch.pubtag`), the two kinds that count the pieces of a tag
   are keyed by a digest of the tag (`ch.ltag`, `ch.gcount`; `ch.gtag` is gone), an ingest writes a source under its
@@ -2862,7 +2862,7 @@ root-referred decision was on the second page of 257 postings (877 ms including 
 measured case, not a row-count guarantee. The second-page registry discriminator used five statements and no
 block to exclude Annotation/1, which the same lookup took under the one-space rule. An expected miss never borrows
 a decision from replaced work. Retargeting at start, predecessors and ended embedding-part retirement remain
-unbuilt, and the store remains unselectable. The older inventory below predates these decision reads.
+unbuilt. The older inventory below predates these decision reads.
 `LVer` locates versions above zero: rows are removed only after generation retirement or during lineage purge,
 so a missing row for a live published generation above the root is corruption outside this guarantee.
 

@@ -140,8 +140,10 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
     val port = Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress))(_.getLocalPort)
     rewrite(path)(_.mapObject(_.add("listenPort", Json.fromInt(port)).add("allowedOrigin", Json.fromString(s"http://127.0.0.1:$port"))))
   }
-  /** The listener answers; an imported fixture's source has no accounts, so a sign-in is not made on it. */
-  private def answering(port: Int): Unit = assertEquals(ask(port, "GET", "/api/versions", None)._1, 200)
+  /** A sign-in (a session written in the store) and its session read back through the same handle. */
+  private def signedIn(port: Int): String = { val cookie = login(port); refreshed(port, cookie); cookie }
+  /** Through a later handle: the session the earlier one wrote, read back, and a new sign-in written. */
+  private def again(port: Int, cookie: String): Unit = { refreshed(port, cookie); login(port) }
   /** A static token of the user `a` with Ingest and Read, its secret in a private file beside the configuration. */
   private def tokened(path: String): String = {
     val secret = java.util.Base64.getEncoder.encodeToString(Array.tabulate[Byte](48)(i => (i * 37 + 11).toByte))
@@ -253,7 +255,7 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
-        val world = new ClickHouseSelectedImportedFixture.Import(f, resolved(path), Bounds.Production, None)
+        val world = new ImportWorld(f, None, resolved(path))
         timed("store import")(world.complete())
         val before = head(f)
         val verbs = List(List("search-fill"), List("search-verify"), List("search-verify", "pieces"))
@@ -270,7 +272,7 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
         assertEquals(head(f), before, "a stopped verb wrote")
 
         listened(path)
-        timed("first serving of the import")(Using.resource(new Served(path))(first => answering(first.port)))
+        val cookie = timed("first serving of the import")(Using.resource(new Served(path))(first => signedIn(first.port)))
         (verbs :+ List("search-verify-held")).foreach { verb =>
           val (done, _, lines) = IdentityCases.command((verb.head :: path :: verb.tail)*)
           assertEquals((done, lines), (0, Nil), verb)
@@ -280,7 +282,7 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
         assertEquals((reported, staged(refusal)), (1, refusedAt("collect-store", "collection-deletion-disabled")))
         assert(report.contains("placement=store imported=true"), report)
         assertEquals(head(f), settled, "the report wrote")
-        timed("second serving of the import")(Using.resource(new Served(path))(second => answering(second.port)))
+        timed("second serving of the import")(Using.resource(new Served(path))(second => again(second.port, cookie)))
       }
     }
   }
@@ -364,14 +366,16 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
     }
   }
 
-  // ---- a completed import whose uploads lie in a directory, made as the imported-Files start suites make theirs ----
+  // ---- a completed import, in the store or with its uploads in a directory, made as the imported start suites make theirs,
+  // with the account directory of its users (the shared account library's rows), so that its users can sign in ----
 
-  private final class FilesWorld(val f: ClickHouseFixture, val dir: DiskByteFixture.Root, val root: RootBinding, deployed: Config) {
+  private final class ImportWorld(val f: ClickHouseFixture, disk: Option[(DiskByteFixture.Root, RootBinding)], deployed: Config) {
+    private val placement: Placement = disk.fold[Placement](Placement.Store)((_, root) => Placement.Files(root))
     private val catalogue = IndexProfileCatalog.current(deployed)
     private val declared = ArchiveDeclaration.of(deployed, catalogue)
     private val manifest = EmbeddingManifest(EmbeddingSpaceDescriptor.from(deployed.embedding), None)
     private val adopted = AdoptedManifest(manifest, ManifestSource.Declared, SourceFixture.now)
-    val trusted: TransferCommandBindings.Authority = TransferCommandBindings.authority(deployed, adopted, Placement.Files(root))
+    val trusted: TransferCommandBindings.Authority = TransferCommandBindings.authority(deployed, adopted, placement)
     private val expected = trusted.bindings
     private val owned = catalogue.preferred
     private val space: Record.Space = Record.Space(owned.embedding.id, owned.embedding.dimensions, Value.SemanticJson(owned.embedding.json))
@@ -383,13 +387,22 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
         Record.Adoption(EmbeddingLedger.namespace, 1L, manifest.id, Value.Opaque(utf8(manifest.json.noSpaces)), false, SourceFixture.now)) ++
       declared.users.map(u => Record.OwnerTarget(u.id, owned.profile, 7L)) ++
       Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace).flatMap(ns =>
-        Record.AdmissionAccount(ns, first) +: members.toVector.map(user => Record.AdmissionMember(ns, user, group.toString)))
+        Record.AdmissionAccount(ns, first) +: members.toVector.map(user => Record.AdmissionMember(ns, user, group.toString))) ++
+      accounts
+    /** The account library's rows of the declared users, as a source's export gives them. */
+    private def accounts: Vector[Record] = {
+      import ponygirls.auth.{AccountOrigin, AccountUser, DeclaredDirectory, MemoryAccountStorage}
+      val people = declared.users.toVector.map(u => AccountUser(u.id, "human", u.login, Some(u.login), Some(u.credential), u.enabled, AccountOrigin.Declarative))
+      val stored = new MemoryAccountStorage(SourceFixture.clock)
+      run(stored.transaction(_.installDeclared(DeclaredDirectory(people, declared.users.filter(_.admin).map(_.id).toSet), people)))
+      SourceFixture.accountRows(stored).map(Record.Account(_))
+    }
     private val bounds = Bounds.Production
     private val target = TargetId(new Physical(f.db.direct, f.db.name, Engines.Units).identity(), f.db.name, Backend.ClickHouse)
     private object source extends ExportView {
       private val freeze = FreezeId(UUID.randomUUID())
-      val frozen = Frozen(FreezeRequest(freeze, target, Placement.Files(root)), Header(PostgresLifecycle.searchFillSchema._2,
-        archive, freeze.value, SourceFixture.now, Placement.Files(root), expected.deployment, expected.accountKeyIdentity, expected.adoption, expected.policy))
+      val frozen = Frozen(FreezeRequest(freeze, target, placement), Header(PostgresLifecycle.searchFillSchema._2,
+        archive, freeze.value, SourceFixture.now, placement, expected.deployment, expected.accountKeyIdentity, expected.adoption, expected.policy))
       val witness = ExportWitness.Source(frozen)
       private val issuer = UUID.randomUUID()
       def requireUnchanged: IO[Unit] = IO.unit
@@ -422,7 +435,7 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
       def reservation: Reservation = Reservation(frozen, sealedManifest.root)
     }
     /** The directory lent to the importer for one callback, read-only: a write is a failure of the case. */
-    private object loan extends RootLoan {
+    private final class Loan(dir: DiskByteFixture.Root, root: RootBinding) extends RootLoan {
       def borrowing[A](use: (RootBorrow, PostgresTransferRoot.RootInventory) => IO[A]): IO[A] = IO.defer {
         Resource.fromAutoCloseable(IO.blocking(dir.open(root))).use { disk =>
           val live = new AtomicBoolean(true)
@@ -445,21 +458,26 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
       }
       def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A] = IO.defer(use(source))
     }
-    /** The whole import under the transfer command's bounds: reserve, copy, fill, read back, verify, retire, hand off, complete. */
-    def complete(): Unit = run(ClickHouseTransfer.filesResource(settingsOf(f), trusted.declaration, root, expected.accountKeyIdentity, expected.adoption,
-        expected.policy, bounds, trusted.defaultIndexing.enabled, loan).use(t => IO.blocking {
-      run(t.reserve(run(t.preflight(source.reservation, source.sealedManifest, source))))
-      var at = run(t.journal(source.reservation))
-      while (at.phase.isInstanceOf[Phase.Copy]) at = at.phase match {
-        case Phase.Copy(kind, after) => run(t.commit(ImportUnit.prepare(source.reservation, at, run(source.page(kind, after)), bounds))).next
-        case _ => at
-      }
-      while (at.phase != Phase.Ready) at = run(t.fill(source.reservation, at, bounds)).next
-      val verified = run(t.verifyAt(source.reservation, run(t.exporting(bounds)(view => ReadbackWitness.scan(source.sealedManifest, view, bounds)))))
-      val retired = retire(verified)
-      dir.publishHandoff(root, Sha256(RootAuthority.handoffDigest(root, retired).hex))
-      run(t.complete(verified, retired, Some(RootAuthority.handoff(root, retired))))
-    }))
+    /** The whole import under the transfer command's bounds: reserve, copy, fill, read back, verify, retire, (hand off,) complete. */
+    def complete(): Unit = {
+      val settings = settingsOf(f)
+      val importer = disk.fold(ClickHouseTransfer.resource(settings, trusted.declaration, Placement.Store, expected.accountKeyIdentity, expected.adoption,
+        expected.policy, bounds, trusted.defaultIndexing.enabled))((dir, root) => ClickHouseTransfer.filesResource(settings, trusted.declaration, root,
+        expected.accountKeyIdentity, expected.adoption, expected.policy, bounds, trusted.defaultIndexing.enabled, new Loan(dir, root)))
+      run(importer.use(t => IO.blocking {
+        run(t.reserve(run(t.preflight(source.reservation, source.sealedManifest, source))))
+        var at = run(t.journal(source.reservation))
+        while (at.phase.isInstanceOf[Phase.Copy]) at = at.phase match {
+          case Phase.Copy(kind, after) => run(t.commit(ImportUnit.prepare(source.reservation, at, run(source.page(kind, after)), bounds))).next
+          case _ => at
+        }
+        while (at.phase != Phase.Ready) at = run(t.fill(source.reservation, at, bounds)).next
+        val verified = run(t.verifyAt(source.reservation, run(t.exporting(bounds)(view => ReadbackWitness.scan(source.sealedManifest, view, bounds)))))
+        val retired = retire(verified)
+        disk.foreach((dir, root) => dir.publishHandoff(root, Sha256(RootAuthority.handoffDigest(root, retired).hex)))
+        run(t.complete(verified, retired, disk.map((_, root) => RootAuthority.handoff(root, retired))))
+      }))
+    }
   }
   private def settingsOf(f: ClickHouseFixture) = ponygirls.clickhouse.EngineConfig.production(f.db.endpoint)
 
@@ -469,13 +487,13 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
       dir.adopt(root)
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
-        val world = new FilesWorld(f, dir, root, resolved(path))
+        val world = new ImportWorld(f, Some(dir -> root), resolved(path))
         timed("files import")(world.complete())
         val pin = Json.obj("version" -> Json.fromInt(root.version), "archive" -> Json.fromString(root.archive.toString),
           "nonce" -> Json.fromString(root.nonce.toString), "device" -> Json.fromLong(root.device), "inode" -> Json.fromLong(root.inode))
         rewrite(path)(_.mapObject(_.add("inherited", Json.obj("directory" -> Json.fromString(dir.path.toString), "pin" -> pin))))
         listened(path)
-        timed("first serving of the inherited directory")(Using.resource(new Served(path))(first => answering(first.port)))
+        val cookie = timed("first serving of the inherited directory")(Using.resource(new Served(path))(first => signedIn(first.port)))
         val settled = head(f)
         List(List("search-fill"), List("search-verify"), List("search-verify", "pieces"), List("search-verify-held")).foreach { verb =>
           val (exit, _, lines) = IdentityCases.command((verb.head :: path :: verb.tail)*)
@@ -484,7 +502,7 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
         val (exit, out, lines) = IdentityCases.command("collect-store", path)
         assertEquals((exit, out, staged(lines)), (1, "", refusedAt("collect-store", "collection-unavailable")))
         assertEquals(head(f), settled, "a refused verb wrote")
-        timed("second serving of the inherited directory")(Using.resource(new Served(path))(second => answering(second.port)))
+        timed("second serving of the inherited directory")(Using.resource(new Served(path))(second => again(second.port, cookie)))
         // Another pin: the directory is not this one's, and nothing serves.
         rewrite(path)(json => json.mapObject(_.add("inherited", Json.obj("directory" -> Json.fromString(dir.path.toString),
           "pin" -> pin.mapObject(_.add("nonce", Json.fromString(UUID.randomUUID().toString)))))))
