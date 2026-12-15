@@ -408,7 +408,8 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       w.completed()
       val reader = new Reader
       assertEquals(receipt(db), None)
-      assertEquals(ruled(db), Set.empty[String])
+      // The import itself bound one namespace's rule (the heads', which its search heads need); the pieces' is the serving's.
+      assertEquals(ruled(db).size, 1)
       val observed = observe(w.launch(reader))
       serveObserved(w, observed) { served =>
         // Before the first user write of this handle: what the serving left, as the database itself holds it. Every absence is named.
