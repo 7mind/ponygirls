@@ -1,8 +1,45 @@
 { mkChroniclePackage }:
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, options, ... }:
 let
   cfg = config.smind.services.chronicle;
   credentialDir = "/run/credentials/chronicle.service";
+  stateRoot = "/var/lib/chronicle";
+  # A native store (MongoDB or ClickHouse): its options, checks and rendering are those of nix/lib/chronicle-native-store.nix.
+  # PostgreSQL, the default, is rendered by the module itself as it always was.
+  native = import ../lib/chronicle-native-store.nix { inherit lib; };
+  isNative = native.isNative cfg;
+  filesRoot = "${stateRoot}/${cfg.files.directory}";
+  nativeArgs = {
+    context = "Chronicle";
+    inherit cfg;
+    # The units of this module; a readiness unit is another unit's.
+    owned = [ "chronicle.service" "chronicle-migrate.service" "chronicle-model-annotation.service" "chronicle-model-embedding.service" ];
+    # Not a source of a credential: the service's own credential directory, and the directory of the bytes.
+    forbidden = [ "/run/credentials/" ] ++ lib.optional (cfg.files.placement == "filesystem") "${filesRoot}/";
+    databaseSet = lib.optional options.smind.services.chronicle.database.passwordFile.isDefined "passwordFile"
+      ++ lib.optional (cfg.database.jdbcUrl != "") "jdbcUrl"
+      ++ lib.optional (cfg.database.readinessUnit != null) "readinessUnit";
+  };
+  nativeSettings = native.render (nativeArgs // {
+    passwordPath = source: if source == null then null else "${credentialDir}/${source.name}";
+    root = filesRoot;
+  });
+  databaseSettings = {
+    jdbcUrl = cfg.database.jdbcUrl;
+    databaseUser = cfg.database.user;
+    databasePasswordFile = "${credentialDir}/database-password";
+    databaseLimits = cfg.database.limits;
+  };
+  storeCredential = native.credentialSource cfg;
+  # Before the server: the PostgreSQL migration, or the readiness of the native store.
+  storeUnits = if isNative then native.readinessUnits cfg else [ "chronicle-migrate.service" ];
+  # The directory of the bytes is made by the unit itself, as its own user, before the server starts: only there it
+  # can be checked and created as the user the server's ancestry check is made for.
+  fileRoot = native.guarded (native.renderChecks nativeArgs) (pkgs.writeShellScript "chronicle-file-root" ''
+    set -euo pipefail
+    umask 077
+    ${native.provision { inherit pkgs; root = filesRoot; }}
+  '');
   staticTokenName = id: "static-token-${builtins.hashString "sha256" id}";
   maximumBodyBytes = 512 * 1024 * 1024;
   passwordName = id: "user-password-${builtins.hashString "sha256" id}";
@@ -33,10 +70,6 @@ let
     allowedOrigin = if cfg.publicUrl == null then "configuration-required" else cfg.publicUrl;
     secureCookies = !(cfg.loopbackDevelopment || (cfg.allowInsecureHttp && cfg.publicUrl != null && lib.hasPrefix "http://" cfg.publicUrl));
     inherit (cfg) allowInsecureHttp;
-    jdbcUrl = cfg.database.jdbcUrl;
-    databaseUser = cfg.database.user;
-    databasePasswordFile = "${credentialDir}/database-password";
-    databaseLimits = cfg.database.limits;
     users = lib.mapAttrsToList (id: user: {
       inherit id;
       inherit (user) login enabled;
@@ -61,10 +94,11 @@ let
       else endpointJson "embedding" cfg.embedding // {
         inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix;
       };
-  } // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts "${credentialDir}/${accountsKeyName}";
+  } // (if isNative then nativeSettings else databaseSettings)
+    // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts "${credentialDir}/${accountsKeyName}";
   serverConfig = pkgs.writeText "chronicle-server.json" (builtins.toJSON serverSettings);
   migrationConfig = pkgs.writeText "chronicle-migrate.json" (builtins.replaceStrings [ credentialDir ] [ "/run/credentials/chronicle-migrate.service" ] (builtins.toJSON serverSettings));
-  runtimeFiles = [ cfg.database.passwordFile cfg.annotation.credentialFile cfg.embedding.credentialFile ]
+  runtimeFiles = (if isNative then [ ] else [ cfg.database.passwordFile ]) ++ [ cfg.annotation.credentialFile cfg.embedding.credentialFile ]
     ++ map (u: u.passwordHashFile) (builtins.attrValues cfg.users)
     ++ map (t: t.tokenFile) cfg.staticTokens;
   loginList = map (u: u.login) (builtins.attrValues cfg.users);
@@ -158,7 +192,7 @@ in
       enable = lib.mkOption { type = lib.types.bool; default = true; };
       acmeHost = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Existing ACME certificate name; null means TLS termination is managed separately."; };
     };
-  };
+  } // native.options;
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
@@ -176,10 +210,11 @@ in
         { assertion = lib.all (p: lib.hasPrefix "/" p && !(lib.hasPrefix builtins.storeDir p)) runtimeFiles; message = "Chronicle: all credential files must be runtime paths outside the Nix store."; }
         { assertion = !cfg.database.ssdTuning; message = "Chronicle: database.ssdTuning has been retired; configure measured ponygirls.servicePostgres.randomPageCost, effectiveIoConcurrency and maintenanceIoConcurrency explicitly. Chronicle no longer owns cluster tuning."; }
         { assertion = !cfg.database.manageLocal; message = "Chronicle: implicit manageLocal has been retired. Migrate logically into the explicit shared servicePostgres provider and supply its connection fields/readinessUnit."; }
-        { assertion = cfg.database.manageLocal || cfg.database.jdbcUrl != ""; message = "Chronicle: external database requires jdbcUrl and a preinstalled vector extension."; }
+        { assertion = isNative || cfg.database.manageLocal || cfg.database.jdbcUrl != ""; message = "Chronicle: external database requires jdbcUrl and a preinstalled vector extension."; }
         { assertion = if embeddingReported then !(lib.any embeddingStates embeddingDeclared) && !cfg.embedding.sendDimensions else lib.all embeddingStates embeddingDeclared; message = "Chronicle: embedding states either manifestUrl (the embedding server reports its identity; sendDimensions stays false) or all of model, revision, dimensions, queryPrefix and documentPrefix (the configuration declares it), never both and never neither."; }
         { assertion = !(embeddingReported && cfg.models.embedding.enable); message = "Chronicle: embedding.manifestUrl is not set beside the managed embedding role (models.embedding.enable): the role derives the manifest it serves from this block's dimensions, sendDimensions, queryPrefix and documentPrefix and gives the block its model and revision, so the block stays declared."; }
-      ] ++ accounts.accountsAssertions {
+        { assertion = !isNative || (!embeddingReported && lib.all embeddingStates embeddingDeclared); message = "Chronicle: a native storage requires a declared embedding identity (model, revision, dimensions, queryPrefix and documentPrefix; manifestUrl stays null): an identity the embedding server reports is not hosted on a native store."; }
+      ] ++ native.assertions nativeArgs ++ accounts.accountsAssertions {
         context = "Chronicle";
         settings = cfg.accounts;
         users = cfg.users;
@@ -188,7 +223,7 @@ in
       };
       users.groups.chronicle = { };
       users.users.chronicle = { isSystemUser = true; group = "chronicle"; };
-      systemd.services.chronicle-migrate = {
+      systemd.services.chronicle-migrate = lib.mkIf (!isNative) {
         # A reported embedding block makes migrate ask the embedding server for its manifest (it fails
         # model-identity-unknown while no adoption is saved and the server cannot be asked); a declared one asks
         # nothing, and its unit is the unit it was.
@@ -206,15 +241,14 @@ in
       systemd.services.chronicle = {
         description = "Chronicle agent session archive and search";
         wantedBy = [ "multi-user.target" ];
-        after = [ "network-online.target" "chronicle-migrate.service" ];
+        after = [ "network-online.target" ] ++ storeUnits;
         wants = [ "network-online.target" ];
-        requires = [ "chronicle-migrate.service" ];
+        requires = storeUnits;
         serviceConfig = {
           User = "chronicle";
           Group = "chronicle";
           ExecStart = "${cfg.package}/bin/chronicle-server serve ${serverConfig}";
-          LoadCredential = [
-            "database-password:${cfg.database.passwordFile}"
+          LoadCredential = (if isNative then lib.optional (storeCredential != null) "${storeCredential.name}:${storeCredential.source}" else [ "database-password:${cfg.database.passwordFile}" ]) ++ [
             "annotation-key:${cfg.annotation.credentialFile}"
             "embedding-key:${cfg.embedding.credentialFile}"
           ] ++ lib.mapAttrsToList (id: u: "${passwordName id}:${u.passwordHashFile}") cfg.users
@@ -226,7 +260,7 @@ in
           RestartSec = 5;
           TimeoutStopSec = 60;
           StateDirectory = "chronicle";
-          WorkingDirectory = "/var/lib/chronicle";
+          WorkingDirectory = stateRoot;
           UMask = "0077";
           NoNewPrivileges = true;
           PrivateTmp = true;
@@ -234,7 +268,7 @@ in
           ProtectHome = true;
           RestrictSUIDSGID = true;
           CapabilityBoundingSet = "";
-        };
+        } // lib.optionalAttrs (isNative && cfg.files.placement == "filesystem") { ExecStartPre = [ "${fileRoot}" ]; };
       };
     }
     (lib.mkIf cfg.proxy.enable {
