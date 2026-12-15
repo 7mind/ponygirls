@@ -870,6 +870,8 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
       var imported = Map.empty[String, Shapes]
       var inflight: Option[(UUID, Claim, UUID)] = None
       var firstHandle = Option.empty[Doors]
+      var restarted = Vector.empty[(Int, Any, Int)]
+      var stale = Vector.empty[Answer]
       serve(w, w.config) { p =>
         val x = mongoDoors(p, w.config)
         firstHandle = Some(x)
@@ -892,11 +894,14 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
       }
       serve(w, w.config) { p =>
         val x = mongoDoors(p, w.config)
-        val (session, _, next) = inflight.getOrElse(throw new AssertionError("no claim was left in flight"))
+        val (session, claim, next) = inflight.getOrElse(throw new AssertionError("no claim was left in flight"))
         w.sections("after a restart: a real write through the second handle only") {
           val before = jobsOf(x, session)
           val total = x.archive.statuses(owner, 0, 100).total
           println(s"  imported, after the restart: ${before.mkString(", ")}")
+          restarted = before
+          stale = Vector(ans(x.archive.progress(claim, 1, 2)), ans(x.archive.renew(claim, 300)), ans(x.archive.defer(claim, 2)))
+          println(s"  imported, the old claim: ${stale.mkString(", ")}")
           val late = Try(firstHandle.get.archive.ingest(owner, UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1) ++ UploadFixtures.pi("late", "s", "user", "through the released handle", 1))))
           println(s"  a write through the released first handle: ${late.fold(e => e.getClass.getSimpleName, _ => "took effect")}")
           assert(late.failed.toOption.exists(_.isInstanceOf[StorageFailure]), s"a write through the released first handle was not refused as a store failure: $late")
@@ -915,13 +920,31 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
         }
       }
       MongoFixture { f =>
+        var control = (Vector.empty[(Int, Any, Int)], Vector.empty[Answer])
         var native = Map.empty[String, Shapes]
+        var session = Option.empty[UUID]; var held = Option.empty[Claim]
         serveNative(w, f, w.config) { c =>
           w.sections("the same history through the native doors") {
             val own = history(c, AccountFixtures.session(c.auth, owner)._2)
             observe(c, own); claims(c, own); claims(c, own); observe(c, own)
           }
           native = shapes(f.db, product)
+          w.sections("a claim left in flight beside a newer revision, through the native doors") {
+            val fresh = UploadFixtures.source()
+            val c1 = UploadFixtures.header(1) ++ UploadFixtures.pi("f1", "s", "user", "in flight", 1)
+            val r1 = c.archive.ingest(owner, UploadFixtures.request(fresh, 0, c1))
+            held = Some(claimFor(c.archive, r1.sessionId)); session = Some(r1.sessionId)
+            c.archive.ingest(owner, UploadFixtures.request(fresh, 1, c1 ++ UploadFixtures.pi("f2", "f1", "assistant", "superseding", 2)))
+          }
+        }
+        serveNative(w, f, w.config) { c =>
+          w.sections("a native ordinary restart leaves the queue as the imported serving's restart did") {
+            val claim = held.get
+            control = (jobsOf(c, session.get), Vector(ans(c.archive.progress(claim, 1, 2)), ans(c.archive.renew(claim, 300)), ans(c.archive.defer(claim, 2))))
+            println(s"  native, after the restart: ${control._1.mkString(", ")}; the old claim: ${control._2.mkString(", ")}")
+            assertEquals(restarted, control._1)
+            assertEquals(stale, control._2)
+          }
         }
         w.sections("the stored rows of the import are those the native writers store, field by field") {
           println("  stored rows of the work kinds, imported / native:")
