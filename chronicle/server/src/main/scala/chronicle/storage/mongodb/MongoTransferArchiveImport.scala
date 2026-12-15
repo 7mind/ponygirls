@@ -75,7 +75,7 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
       case Some(held) => IO.pure(held)
       case None =>
         def windows(row: Record): Long = values(row).map((field, value) => blocksCharge(row, field, value)).sum
-        MongoTransferArchiveImportReceiptsProof.prepare(plan, source, bounds, stageBytes, windows).flatTap(held => IO {
+        MongoTransferArchiveImportReceiptsProof.prepare(plan, source, bounds, stageBytes, windows, placement.nonEmpty).flatTap(held => IO {
           synchronized { frozenReceipts = Some(new WeakReference(source) -> held) }
         })
     }
@@ -302,7 +302,7 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
       case r if MongoTransferArchiveImportReceipts.kinds(r.kind) =>
         need(position.isEmpty, row, Refusal.InvalidCursor)
         MongoTransferArchiveImportReceipts.promote(unit, view, r, (owner, field, value) =>
-          MongoTransferArchiveImportReceipts.json(owner)(stagedBytes(view, owner, field, value)))
+          MongoTransferArchiveImportReceipts.json(owner)(stagedBytes(view, owner, field, value)), placement.nonEmpty)
         Finished
       case _ => refuse(key(row), Refusal.MissingLink)
     }

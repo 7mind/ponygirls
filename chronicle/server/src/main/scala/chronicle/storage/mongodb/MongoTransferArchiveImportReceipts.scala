@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import cats.{Applicative, Id}
 import cats.syntax.all.*
 import chronicle.Wire
-import chronicle.api.IngestReceipt
+import chronicle.api.{IngestReceipt, UploadOpen}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import com.mongodb.client.model.Filters
@@ -50,7 +50,21 @@ private[mongodb] object MongoTransferArchiveImportReceipts {
     }
   }
 
-  def promote(unit: WriteUnit, view: StageView, row: Record, resolve: Resolve[Id]): Unit = {
+  /** How the terminal's raw frontier is offered. A directory archive's is compact: the whole state is the staged revision's (the committed
+    * one, or the base where nothing was appended), which the archive proof proved against the files' bytes; the admission compares it. */
+  private def frontier(view: StageView, row: Record.TerminalUpload, resolve: Resolve[Id], files: Boolean): Admission.Frontier =
+    if (!files) Admission.Frontier.Whole
+    else {
+      val open = Admission.decode(UploadOpen.codecJson, resolved[Id](row, resolve).declaration, meter(row))._1
+      Admission.Frontier.Compact(Admission.continuing(row, open).flatMap { number =>
+        view.get(Link.Exact(MongoTransferArchiveNative.revisionKey(Kind.Revision, RevisionId(row.session, number)))) match {
+          case Some(found: Record.Revision) => found.prefix.map(_.rawState)
+          case _ => None
+        }
+      })
+    }
+
+  def promote(unit: WriteUnit, view: StageView, row: Record, resolve: Resolve[Id], files: Boolean): Unit = {
     Admission.charge(row)
     row match {
       case r: Record.IngestReceipt =>
@@ -61,7 +75,7 @@ private[mongodb] object MongoTransferArchiveImportReceipts {
           Admission.charge(a)
           // The entire frozen certificate, including available archive cuts, precedes any promotion.
           val binding = Admission.Binding(r.owner, r.sourceKey, r.digest, decoded)
-          Admission.terminal(a, resolved[Id](a, resolve), Admission.Related(None, None, Some(binding)))
+          Admission.terminal(a, resolved[Id](a, resolve), Admission.Related(None, None, Some(binding)), frontier(view, a, resolve, files))
         }
         Receipts.insert(unit, Admission.receipt(r, supplied, source, committed))
       case r: Record.TerminalUpload =>
@@ -73,7 +87,7 @@ private[mongodb] object MongoTransferArchiveImportReceipts {
           need(stored.digest == MongoUploads.receiptDigest(binding.digest), r, Refusal.MissingLink)
           binding
         }
-        UploadRows.insertTerminal(unit, Admission.terminal(r, supplied, Admission.Related(None, None, receipt)))
+        UploadRows.insertTerminal(unit, Admission.terminal(r, supplied, Admission.Related(None, None, receipt), frontier(view, r, resolve, files)))
       case r: Record.UploadPart =>
         val a = UploadRows.get(unit, r.upload).getOrElse(refuse(key(r), Refusal.MissingLink))
         UploadRows.insertTerminalPart(unit, a, Admission.marker(a, r))

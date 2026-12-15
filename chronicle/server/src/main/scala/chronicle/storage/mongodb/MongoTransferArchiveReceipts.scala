@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.Wire
+import chronicle.{ResumableSha256, Wire}
 import chronicle.api.{IngestReceipt, UploadOpen, UploadPhase}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.ImportClosure.BlockObligation
@@ -98,7 +98,9 @@ private[mongodb] final class MongoTransferArchiveReceipts(val plan: MongoTransfe
     val e = UploadRows.endMessages(cut)
     val declared = a.declaration.base
     val base = UploadBase(declared.fold(0)(_.messageCount), declared.fold(0L)(_.rawBytes), UploadRows.baseRecords(a, cut), b.bytes, b.fragments)
-    val end = Prefix(a.messageEnd, Math.toIntExact(a.recordEnd), a.rawEnd, e.bytes, e.fragments, UploadRows.terminalSha(a).state.toVector,
+    // A directory archive's manifest carries the frontier compact (the chaining words and the length); the stored state is whole.
+    val state = UploadRows.terminalSha(a).state
+    val end = Prefix(a.messageEnd, Math.toIntExact(a.recordEnd), a.rawEnd, e.bytes, e.fragments, (if (plan.compact) state.take(ResumableSha256().state.length) else state).toVector,
       Digest(a.chain.toVector), a.last)
     val digest = MongoUploads.bareUploadDigest(a.digest).getOrElse(meter.fail(Refusal.InvalidRecord))
     (Record.TerminalUpload(a.id, a.owner, a.key, a.requestId, a.attempt, a.source, cut.epoch, declared.nonEmpty, declaration.value, digest,
@@ -280,8 +282,11 @@ private[mongodb] object MongoTransferArchiveReceipts {
   final case class ReceiptSource(owner: String, key: String, id: UUID, last: UUID) {
     def lastKey: Key = receiptKey(owner, key, last)
   }
-  final case class Plan private[MongoTransferArchiveReceipts] (snapshot: Digest, sources: Vector[ReceiptSource], chargedBytes: Long, census: Work)
-  final class Census(at: ExportWitness.Target, capacity: Long = PlanBytes) {
+  final case class Plan private[MongoTransferArchiveReceipts] (snapshot: Digest, sources: Vector[ReceiptSource], chargedBytes: Long, census: Work, compact: Boolean)
+  /** `compact`: the target is a directory archive, whose terminal frontiers the readback returns as its manifest carries them. */
+  final class Census(at: ExportWitness.Target, capacity: Long, compact: Boolean) {
+    def this(at: ExportWitness.Target, capacity: Long) = this(at, capacity, false)
+    def this(at: ExportWitness.Target) = this(at, PlanBytes, false)
     require(capacity > 0L && capacity <= PlanBytes)
     private val slots = mutable.ArrayBuffer.empty[ReceiptSource]
     private var bytes = 0L
@@ -321,7 +326,7 @@ private[mongodb] object MongoTransferArchiveReceipts {
     }
     def finish(): Plan = {
       if (!ended) throw TransferFailure(Refusal.NotReady, Some(Kind.IngestReceipt))
-      Plan(at.snapshot, slots.toVector.sortBy(_.lastKey)(using keyOrder), bytes, census)
+      Plan(at.snapshot, slots.toVector.sortBy(_.lastKey)(using keyOrder), bytes, census, compact)
     }
   }
 
