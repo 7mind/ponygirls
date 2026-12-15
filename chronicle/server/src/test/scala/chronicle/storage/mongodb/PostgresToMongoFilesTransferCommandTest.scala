@@ -160,8 +160,8 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
     (pin.file, spans.map((from, until) => hex(raws.window(reader, judged, pin, from, until))))
   }
   /** The answers of one archive's own doors to the subjects: whole raw files, their manifests, byte windows (some begin inside a
-    * character), the messages, the session, and the jobs each reader may see. A refusal is the answer, by its code. */
-  def answers(reads: SessionReads, raws: RawStore, seeded: Seeded): Vector[Answer] =
+    * character), the messages, the session, the jobs and the groups each reader may see. A refusal is the answer, by its code. */
+  def answers(reads: SessionReads, raws: RawStore, mutations: OwnerMutations, seeded: Seeded): Vector[Answer] =
     seeded.subjects.flatMap { s =>
       val at = s"${s.reader}/${s.id}/${s.revision.fold("head")(_.toString)}"
       Vector[Answer](
@@ -170,7 +170,8 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
         s"manifest $at" -> told(raws.manifest(s.reader, judged, s.id, s.revision)),
         s"messages $at" -> told(reads.messages(s.reader, s.id, 0, 100, s.revision.map(ContentView(_, None)))),
         s"windows $at" -> told(s.revision.map(r => windows(raws, s.reader, s.id, r))))
-    } ++ Vector("a", "b", "c").map(r => s"statuses $r" -> told(reads.statuses(r, 0, 100).jobs.filter(j => seeded.sessions(j.sessionId))))
+    } ++ Vector("a", "b", "c").map(r => s"statuses $r" -> told(reads.statuses(r, 0, 100).jobs.filter(j => seeded.sessions(j.sessionId)))) ++
+      Vector("a", "b", "c").map(r => s"groups $r" -> told(mutations.groups(r)))
   def differences(expected: Vector[Answer], found: Vector[Answer]): Vector[String] =
     if (expected.map(_._1) != found.map(_._1)) Vector("the two archives were asked different questions")
     else expected.zip(found).collect { case ((label, a), (_, b)) if a != b => s"$label\n      PostgreSQL: ${clip(a)}\n      MongoDB:    ${clip(b)}" }
@@ -345,6 +346,7 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
       val epochs = new PostgresEpochs(db)
       Facts(read, targets, epochs.security(), epochs.indexing())
     }
+    def pgMutations(): OwnerMutations = new PostgresOwnerMutations(new PostgresAccountUnits(db))
     def pgSpace(): Vector[EmbeddingSpaceChange.Record] = db.transaction(c =>
       Sql.rows(c, s"SELECT ${EmbeddingSpaceChange.Record.columns} FROM ch_embedding_space_changes ORDER BY id")(EmbeddingSpaceChange.Record.read)).toVector
 
@@ -371,8 +373,12 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
       val twinRequest = UploadFixtures.request(UploadFixtures.source(), 0, c1)
       val twin = archive.ingest("a", twinRequest)
       val foreign = archive.ingest("b", UploadFixtures.request(UploadFixtures.source(), 0, cb)).sessionId
+      // Sharing: a's group, b invited and accepted. The members of a group read each other's sessions; c reads neither.
+      val group = UUID.randomUUID(); val invitation = UUID.randomUUID()
+      pgMutations().mutate("a") { u => u.created(group, "files rehearsal"); u.invited(invitation, group, "b") }
+      pgMutations().mutate("b")(_.accepted(invitation, group))
       val seeded = Seeded(r1.sessionId, identity1, twin.sessionId, foreign, UUID.randomUUID(), twinRequest, twin)
-      seeded -> answers(archive, archive, seeded)
+      seeded -> answers(archive, archive, pgMutations(), seeded)
     }
 
     // ---- MongoDB, read on newly acquired connections ----
@@ -483,7 +489,7 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
     }
     /** An archive that a start of the inherited directory serves: its answers equal PostgreSQL's from before the freeze. */
     def inheritedEqual(served: MongoSelectedStore, expected: Vector[Answer], seeded: Seeded): Unit = {
-      val found = answers(served.storage, served.storage.raws(1 << 20), seeded)
+      val found = answers(served.storage, served.storage.raws(1 << 20), served.storage.mutations, seeded)
       val d = differences(expected, found)
       assert(d.isEmpty, d.mkString("\n"))
     }
@@ -924,7 +930,7 @@ final class PostgresToMongoFilesTransferCancelTest extends munit.FunSuite {
       var wrote = Option.empty[UUID]
       w.source { (archive, uploads) =>
         soft.check("PostgreSQL's answers after the cancellation")({
-          val d = differences(expected, answers(archive, archive, seeded))
+          val d = differences(expected, answers(archive, archive, w.pgMutations(), seeded))
           assert(d.isEmpty, d.mkString("\n"))
         })
         val up = uploads.open("a", UploadFixtures.declaration(UploadFixtures.source(), 0, c4, None)).uploadId
