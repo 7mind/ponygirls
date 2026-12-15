@@ -347,12 +347,15 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
       (_, d, _) => d.clone().append("policy", Doc.text(flipped(d.getString("policy").getValue))),
       _.getString("policy").getValue,
       (s, source, observation) => located(observation, source, Kind.Profile, sealedKey(source, Kind.Profile) { case p: Record.Profile => p.id == s.profile })),
-    // Archive: one byte of one stride of the raw file of a session, the length unchanged; the raw file of another session is the neighbour.
+    // Archive: one byte of one stride of the raw file of a session, the length unchanged and the text still JSON; the raw file of another session is the neighbour.
     Plan("Archive: a stored byte of a raw stride", Family.Archive,
       (m, s) => first(m, RawStrides.collection.name)(under(s.worker)) -> first(m, RawStrides.collection.name)(under(s.fill)),
       (_, d, _) => {
+        // A letter of a message's text in the raw JSON line: the line stays valid JSON, of the same length, with the same ids.
         val bytes = d.getBinary("bytes").getData.clone()
-        bytes(0) = (bytes(0) ^ 1).toByte
+        val at = new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1).indexOf("quartz")
+        assert(at >= 0, "the stride holds the text that the plant changes")
+        bytes(at) = 'Q'.toByte
         d.clone().append("bytes", Doc.bytes(bytes))
       },
       _.getBinary("bytes").getData.toVector,
