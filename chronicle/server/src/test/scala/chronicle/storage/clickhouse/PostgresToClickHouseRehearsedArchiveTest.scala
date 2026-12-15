@@ -6,7 +6,7 @@ import chronicle.{Fixtures as Product, *}
 import chronicle.PublicationFixtures.{message, request as ingestion}
 import chronicle.TransferCommandBindings.{NativeRequest, Release}
 import chronicle.api.*
-import chronicle.plugins.{StoreLaunch, StoreModules}
+import chronicle.plugins.StoreModules
 import chronicle.storage.clickhouse.StoreCommand.*
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{BlockBytes, Bounds}
@@ -18,7 +18,6 @@ import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
 import java.util.UUID
-import ponygirls.runtime.StartFailure.unstage
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -37,7 +36,6 @@ private[clickhouse] object Rehearsed {
   private val graph: Module = StoreModules.production ++ new ModuleDef { make[RehearsedDoors] }
   private val watch = EmbeddingIdentity.Watch.production
   val allow: AccountReading => Unit = _ => ()
-  val Verbs: List[(String, List[String])] = List("search-verify" -> List("pieces"), "search-fill" -> List.empty[String], "search-verify-held" -> List.empty[String])
 
   def digest(text: String): String = Wire.hash(text).take(8)
   /** The answer of `body` as text, or its typed refusal by its code. */
@@ -78,21 +76,6 @@ private[clickhouse] object Rehearsed {
   /** One serving of the dark launcher on the file, as a process serves; the ports are those of its graph. No `.prepare`. */
   def serving[A](path: String)(use: RehearsedDoors => A): A =
     DarkStoreProcess.serve[RehearsedDoors](path, graph, false, watch, _ => IO.unit).use(running => IO.blocking(use(running.root))).unsafeRunSync()
-  /** The stage and the cause of a serving that is refused. */
-  def refusedServing(path: String): (String, Throwable) = Try(serving(path)(_ => ())) match {
-    case Failure(error) => val (where, _, cause) = unstage(error); where -> cause
-    case Success(_) => throw new AssertionError("the serving was not refused")
-  }
-  def code(cause: Throwable): String = cause match {
-    case typed: DomainError => typed.code
-    case other => throw new AssertionError(s"expected a typed refusal, got ${other.getClass.getName}")
-  }
-  /** A strict command of the process entrance: its answer and every line it printed. */
-  def command(path: String, name: String, arguments: String*): (Try[Boolean], Vector[String]) = {
-    val printed = Vector.newBuilder[String]
-    val answer = Try(DarkStoreProcess.command(path, StoreModules.production, StoreLaunch.Command(name, arguments.toList), watch, line => { printed += line; () }).unsafeRunSync())
-    answer -> printed.result()
-  }
 
   /** Every definition, every physical row of `control` and the database's identity, read by SQL on a connection of the fixture's,
     * each row by the digests of its text. */
@@ -432,17 +415,22 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
   }
   private def spaceChanges(db: Database): Int = db.transaction(c => Sql.one(c, "SELECT count(*) FROM ch_embedding_space_changes")(_.getInt(1)).get)
 
-  test("a completed import that retains an earlier width is refused before any write, twice and by the stopped commands, whole and typed (the stated limit store-import-widths)") {
+  test("a completed import that retains an earlier width is served, released and served again: the owner, its queue and the profile of new work answer what PostgreSQL answered") {
+    var cookie = ""
     timed("retained width") {
       // The archive is started under a space of one width, holds work under it, and is started again under a space of another width.
       inEvolvedWorld(c => c.copy(embedding = c.embedding.copy(dimensions = c.embedding.dimensions + 2, revision = "retained later space"))) { (cfg, db) =>
-        postgresDoors(db, cfg).archive.ingest("a", ingestion(List(message("w0", 0, "kept beside the later width"))))
+        val d = postgresDoors(db, cfg)
+        cookie = AccountFixtures.session(d.auth, "a")._1
+        d.archive.ingest("a", ingestion(List(message("w0", 0, "kept beside the later width"))))
       } { (w, base) =>
         val earlier = IndexProfileCatalog.current(base).preferred
         val current = IndexProfileCatalog.current(w.cfg).preferred
         assert(earlier.embedding.dimensions != current.embedding.dimensions && earlier.profile != current.profile)
         val sourceChanges = spaceChanges(w.db)
         println(s"  the source's registry holds both spaces; its space changes: $sourceChanges")
+        val before = serveLines(postgresDoors(w.db, w.cfg), cookie)
+        lines("registry and work under two widths (PostgreSQL before the freeze)", before)
         val done = w.invoke("run")
         completed(w, done)
         // The real transfer carried both registrations: the earlier space and its own profile, and the tables of its width.
@@ -452,25 +440,15 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
         assert(profiles.exists(_.contains(earlier.profile)) && profiles.exists(_.contains(current.profile)), s"the import holds ${profiles.size} profiles")
         assert(w.tables().contains(ChronicleTables.vectors(earlier.embedding.dimensions).name), "the importer made no table of the retained width")
         same(w.f.db.rows(s"SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = '${ChronicleKinds.SpaceChange.name}' GROUP BY key HAVING gone = 0").size, sourceChanges, "the import's space-change rows")
-        val SourceStanding.Retired(retirement) = w.sourceNow(): @unchecked
-        val before = image(w.f)
         launching(w.cfg, w.f) { path =>
-          val widths = code(ClickHouseSelectedFailures.widths)
-          for (attempt <- 1 to 2) {
-            val (stage, cause) = refusedServing(path)
-            same((stage, code(cause)), ("identity", widths), s"serving attempt $attempt")
-            same(image(w.f), before, s"serving attempt $attempt changed the database")
+          val afterNew = serving(path) { ch =>
+            same(serveLines(ch, cookie), before, "the first serving")
+            val fresh = ch.archive.ingest("a", ingestion(List(message("w2", 0, "work after the move"))))
+            val job = ch.activity.jobs("a", ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 100)).jobs.find(_.job.id == fresh.jobId)
+            same(job.map(_.profile), Some(current.profile))
+            serveLines(ch, cookie)
           }
-          for ((name, arguments) <- Verbs :+ ("collect-store" -> List.empty[String])) {
-            val (answer, printed) = command(path, name, arguments*)
-            answer match {
-              case Failure(error) => val (stage, _, cause) = unstage(error); same((stage, code(cause), printed), ("identity", widths, Vector.empty[String]), name)
-              case Success(clean) => throw new AssertionError(s"$name answered $clean on a retained-width import")
-            }
-          }
-          same(image(w.f), before, "the refused starts changed the database")
-          same(w.sourceNow(), SourceStanding.Retired(retirement), "the source's retirement")
-          println(s"  the retained-width import was refused twice and by four stopped commands with ${before.size} rows and tables unchanged")
+          serving(path) { ch => same(serveLines(ch, cookie), afterNew, "the second serving") }
         }
       }
     }
