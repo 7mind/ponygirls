@@ -4,6 +4,8 @@ let
   sources = callPackage ./source.nix { };
   nativeImageHeapGiB = 24;
   nativeImageMaximumThreads = 8;
+  # The JDK's secure directory streams: the options, the dlsym object and the corrected class (native-streams.nix).
+  streams = callPackage ./native-streams.nix { };
 in stdenv.mkDerivation {
   pname = "chronicle-native-development-artifact";
   version = "0.1.0";
@@ -22,8 +24,9 @@ in stdenv.mkDerivation {
     if (( nativeImageThreads > ${toString nativeImageMaximumThreads} )); then
       nativeImageThreads=${toString nativeImageMaximumThreads}
     fi
-    native-image -J-Xmx${toString nativeImageHeapGiB}g --parallelism="$nativeImageThreads" --no-fallback -march=compatibility --enable-url-protocols=http,https '-H:IncludeResources=.*\.sql|org/postgresql/.*|META-INF/services/.*' ${lib.escapeShellArgs environment.tools.nativeImageFlags} \
+    native-image -J-Xmx${toString nativeImageHeapGiB}g --parallelism="$nativeImageThreads" ${streams.arguments} \
       -jar chronicle/target/chronicle-server.jar chronicle-server
+    ${streams.checkLink "chronicle-server"}
     runHook postBuild
   '';
   installPhase = ''
