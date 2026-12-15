@@ -450,6 +450,15 @@ private[mongodb] object CensusHistories extends munit.Assertions {
   }
   val omittedAfterInstall: Work = lives(List(true, false))
   val omittedThenPublishedAgain: Work = lives(List(true, false, true))
+  /** A session installed again after as many detaches as the importer's cap of lives carries, and after one more. */
+  val installedAtTheCap: Work = lives(true :: List.fill(MongoTransferSearchLives.MaxEpoch.toInt)(List(false, true)).flatten)
+  val installedOverTheCap: Work = lives(true :: List.fill(MongoTransferSearchLives.MaxEpoch.toInt + 1)(List(false, true)).flatten)
+  /** One publication whose generated tags are more than a thousand and a half, as five of production's generations carry. */
+  val manyGeneratedTags: Work = (c, db) => {
+    val a = archive(c, db)
+    put(a, (0 until 1600).map(p => PublicationFixtures.message(s"n$p-t$p", p, s"finding $p")).toList, None, List("red"))
+    publishOnce(a, c)
+  }
   val publishedThenPurged: Work = (c, db) => {
     val a = archive(c, db); val (id, _) = put(a, first, None, List("red")); publishOnce(a, c)
     purge(c, db, id); sweep(db)
@@ -638,4 +647,15 @@ final class PostgresToMongoPreflightCensusSpacesTest extends PreflightCensusSuit
   admittedIn("H23b the same, and a rebuild to the current profile requested", indexed)(spaceChangeInProgress)
   admitted("H24b a publication in a space of the form piece", indexed)(pieceFormPublished)
   admitted("H26 an owner whose indexing is off by the deployment's default", unindexed)(ownerOffByDefault)
+}
+
+/** Publication and search: the lives of a session whose publications were omitted and made again, and a publication with very many tags. */
+final class PostgresToMongoPreflightCensusLivesTest extends PreflightCensusSuite {
+  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+  import CensusHistories.*
+
+  admitted("H20c a publication installed again after four detaches (the cap of lives)", indexed)(installedAtTheCap)
+  admitted("H20d a publication installed again after five detaches (over the cap of lives)", indexed)(installedOverTheCap)
+  admitted("H27 a publication with 1,600 generated tags", indexed)(manyGeneratedTags)
 }
