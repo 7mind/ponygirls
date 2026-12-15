@@ -336,6 +336,8 @@ final class MongoImportedFilesStartTest extends ServerSuite {
         assertEquals(raw(served, w.owner, w.session), inherited)
       }
       probe.assertAvailable(shared = false, available = true)
+      // What the write left of the catalogue: every collection of the release that now exists has exactly its declared shape.
+      MongoImportedStoreEvidence.catalogue(MongoInventory.read(db.endpoint, MongoLimits.production))
       val after = listing(w.dir.path)
       // Every entry the import left is there, the same inode and, for a file, the same links, length and bytes; objects were added.
       before.dir.foreach { kept =>

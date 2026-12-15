@@ -70,9 +70,7 @@ private[mongodb] object MongoImportedStoreEvidence {
     val target = incarnation(before, endpoint)
     selected match {
       case Placement.Store => ()
-      case _: Placement.Files => try Catalogue.requireExternal(before) catch {
-        case error: DomainError if error.code == "migration-required" => refuse(Reason.Catalogue, "the file extent catalogue is incomplete")
-      }
+      case _: Placement.Files => requireExtents(before)
     }
     val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected)) catch {
       case failure: MongoFailure if failure.kind == MongoFailure.Kind.Layout => refuse(Reason.NotImported, "the store has no head")
@@ -86,6 +84,15 @@ private[mongodb] object MongoImportedStoreEvidence {
       Serving(rules, installed, absent)
     }
     new Read(completion, serving, saved, head)
+  }
+
+  /** The collections the transfer itself makes for a directory-placed archive (the extent rows and the binding row) are held, each as
+    * a collection with an identity. The two other collections of the ordinary file catalogue (the structured upload rows and the purge
+    * queue) carry no index beyond `_id` and are made by a first use, as the ordinary joined start makes them; they are not demanded. */
+  private def requireExtents(observed: MongoInventory.Database): Unit = {
+    val held = observed.objects.filter(obj => obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation")).map(_.name).toSet
+    if (!(MongoExtentRows.collections :+ MongoFilePlacement.bindingRows).forall(c => held(c.name)))
+      refuse(Reason.Catalogue, "the file extent collections of the transfer are incomplete")
   }
 
   private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted], selected: Placement): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness])], MongoSearchStartup.Saved, Long) = {
