@@ -583,9 +583,9 @@ final class MongoImportedFilesStartTest extends ServerSuite {
   }
 
   /** The serving's handle over the runtime `runtime`, released unused, with the product's own entrance and no launcher. */
-  private def serveUnder[A](w: World, reader: Reader, runtime: MongoLimits)(body: MongoSelectedStore => A): A = {
+  private def serveUnder[A](w: World, reader: Reader, runtime: MongoLimits, limits: Limits = Limits.production)(body: MongoSelectedStore => A): A = {
     val probed = run(MongoImportedFilesStart.observe(w.db.endpoint, MongoLimits.production, w.pin))
-    run(MongoImportedFilesStart.serve(settingsOf(w, Limits.production, runtime), EmbeddingResolution.declared(w.config, Some(probed.adoption)), probed, production, w.dir.location, w.pin,
+    run(MongoImportedFilesStart.serve(settingsOf(w, limits, runtime), EmbeddingResolution.declared(w.config, Some(probed.adoption)), probed, production, w.dir.location, w.pin,
       reader.of(w.pin), _ => ()).use(startup => IO.blocking(body(new MongoSelectedStore(startup.storage, startup.catalog)))))
   }
 
@@ -603,9 +603,11 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       // A unit too small for the installation: refused whole by its class, with no handle. The collections that were made before the unit stay
       // (statements that leave what exists as it is, continued by the next serving); the unit's own writes, the rules and the receipt, were
       // never begun or are rolled back.
+      // The joined start requires the two bounds, Chronicle's and the runtime's, to match.
       val tight = MongoLimits.production.copy(unitDocuments = 1)
+      val narrow = Limits.production.copy(unit = UnitBounds(1, tight.unitIndexEntries))
       var delivered = false
-      val refused = intercept[Throwable](serveUnder(w, reader, tight)(_ => delivered = true))
+      val refused = intercept[Throwable](serveUnder(w, reader, tight, narrow)(_ => delivered = true))
       assert(!delivered, "a handle was delivered")
       assertEquals(StorageFailure.classOf(refused), Some(StorageFailureClass.UnitTooLarge), s"refused: $refused (${refused.getClass.getName}) cause ${refused.getCause}")
       assertEquals(receipt(db), None)
