@@ -104,6 +104,19 @@ also on `retrieval_staged` (these are observations, not a proved minimum for eve
   `store-fault` too. An empty or unreadable password file answers `credential-file`.
 - A denied scheduled pass is reported with the unit and the actions it needs; the next turn runs again.
 
+A transfer into a replica set that enforces access was run with that principal (a published session moved, the
+successor served twice under the same login). The server's own log showed the import issuing only `find`, `insert`,
+`update`, `remove` (a `findAndModify` that removes a staged row), `createCollection`, `createIndex`,
+`listCollections` and `listIndexes`; a principal that held exactly these on the database, and no built-in role,
+completed the same transfer and served. Beyond serving the import needs `remove`.
+
+- A missing privilege and a wrong password are answered `interrupted status=unknown` (exit 1), not by a code: read the
+  source's standing. Before the freeze (a principal that can only read) the source is Active and the target untouched;
+  `resume` and `cancel` are refused (`SourceChanged`, `WrongReservation`): grant, then `run` again. A wrong password
+  leaves the same standing.
+- In the middle of the import (no `remove`: `phase=Link`) the source is Frozen and the target Reserved. After the grant
+  the exact `resume UUID` completes, or `cancel UUID` returns the source to Active and disables the target.
+
 ## Offline transfer runbook
 
 1. PostgreSQL to one empty MongoDB database, Store or Files placement; no reverse, online or cross-placement
@@ -113,8 +126,8 @@ also on `retrieval_staged` (these are observations, not a proved minimum for eve
    `transfer.sourceArchive`, `transfer.scratchDirectory` (an existing private 0700 directory whose ancestry from `/`
    is trusted), and for Files both `transfer.sourcePlacement` and `targetPlacement` as
    `{"files": {"directory": ABS, "pin": {"version", "archive", "nonce", "device", "inode"}}}`.
-   A target section with a login (`user`, `passwordFile`, `authSource`) is read by the command, but no test runs a
-   transfer into a replica set that enforces access: the privileges an import needs are not established.
+   A target section with a login (`user`, `passwordFile`, `authSource`) was run into a replica set that enforces
+   access; what it needs and what a refusal looks like are in the principal section.
 3. `migrate-store CONFIG run UUID` (a fresh UUID, never reused); on interruption the exact `resume UUID`; before
    retirement `cancel UUID`; a lost target only `cancel UUID --target-is-lost H` with the printed confirmation.
    Files transfers keep the objects in place and hand the directory off; nothing is served before Complete.
