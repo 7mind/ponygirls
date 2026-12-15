@@ -40,11 +40,11 @@ case "$lane" in
     # PROVISIONAL (the coordinator, 15 Dec): for ONE measuring build of the six parts below; replaced at the cut by about
     # twice the fullest part's measured whole time.
     bound=(--child-timeout-seconds=10800)
-    # Set on 15 Dec for 53 classes from each class's largest measured suite time (28,959 s together), the assignment
-    # simulated for seeds 1 to 60,000: parts of 4,947, 4,786, 4,747, 4,825, 4,715 and 4,938 s. Re-picked at the cut with
-    # the classes merged until then.
+    # Set on 15 Dec for 62 classes from each class's largest measured suite time (35,684 s together), the assignment
+    # simulated for seeds 1 to 40,000: parts of 5,902, 5,678, 6,055, 6,033, 6,066 and 5,949 s. The number of parts and
+    # the seed are re-picked at the cut with the classes merged until then.
     pair_parts=6
-    group_seed=58704
+    group_seed=14992
     ;;
   *) refuse 'expected mongodb or clickhouse' ;;
 esac
