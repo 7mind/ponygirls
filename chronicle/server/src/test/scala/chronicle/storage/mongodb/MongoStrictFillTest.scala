@@ -124,6 +124,28 @@ final class MongoStrictFillTest extends munit.FunSuite {
     }}}
   }
 
+  test("a laid-out archive that no serving installed is refused as never started under a directory selection, as under a native one; once it lives in the store the directory selection is a wrong placement") {
+    timed("laid out, directory selection") { MongoFixture { f => directory { dir =>
+      val c = config()
+      prepare(f, c)
+      val root = disk(dir, "data")
+      val onDisk = file(dir.resolve("disk.json"), f, c, Some(root))
+      val native = file(dir.resolve("native.json"), f, c, None)
+      val bare = image(f)
+      for (operation <- List(fillAll, verifyPieces, Command("search-verify-held", Nil))) {
+        refused(command(native, operation, _ => fail("reported")), operation.name, "migration-required")
+        refused(command(onDisk, operation, _ => fail("reported")), operation.name, "migration-required")
+      }
+      assertEquals(image(f), bare)
+      assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
+      serve(native).use(_ => IO.unit).unsafeRunSync()
+      val installed = image(f)
+      for (operation <- List(fillAll, verifyPieces, Command("search-verify-held", Nil)))
+        refused(command(onDisk, operation, _ => fail("reported")), operation.name, "file-placement")
+      assertEquals(image(f), installed)
+    }}}
+  }
+
   test("the selected fill repairs an ordinary discrepancy and a replay writes nothing; verification judges before and after") {
     timed("ordinary repair") { MongoFixture { f => directory { dir =>
       val c = config()

@@ -392,6 +392,21 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     }}}
   }
 
+  test("on a laid-out disk-placed archive that no serving installed, a fill and a verification answer migration-required, as under a native selection, and write nothing") {
+    timed("disk-placed laid out, never installed") { MongoFixture { f => directory { dir =>
+      val c = config()
+      prepare(f, c)
+      val root = disk(dir, "data")
+      val path = file(dir.resolve("disk.json"), f, c, Some(root))
+      val before = image(f)
+      val seen = List("search-fill", "search-verify", "search-verify-held").map(verb => verb -> refusal(run(List(verb, path))))
+      assertEquals(seen.map((verb, found) => verb -> found.code), seen.map((verb, _) => verb -> "migration-required"))
+      assert(seen.forall(found => told(found._2)), seen.toString)
+      assertEquals(image(f), before)
+      assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
+    }}}
+  }
+
   test("a verb's verdict is its exit: incomplete exits nonzero, complete exits zero, and the report is the verb's own line") {
     timed("exit") { MongoFixture { f => directory { dir =>
       val path = file(dir.resolve("store.json"), f, config(), None)
