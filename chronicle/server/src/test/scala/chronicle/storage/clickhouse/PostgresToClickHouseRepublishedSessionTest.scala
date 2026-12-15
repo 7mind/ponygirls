@@ -17,6 +17,7 @@ import io.circe.Json
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import ponygirls.auth.{IndexingChoice, IndexingPreferenceSql, IndexingService}
+import ponygirls.retrieval.ManifestVectorForm
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Try, Using}
@@ -335,10 +336,10 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   /** What a store holds of the search state of `session` (named `name`): the generation rows, the pieces journal's attempts, the
     * pieces namespace's heads and the published chunks, each with the ids that differ between two stores replaced by roles and the
     * digests (of content that carries those ids) by a mark. */
-  protected final case class Seed(generations: Vector[String], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String], current: UUID)
+  protected final case class Seed(rows: Vector[StoredGeneration], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String], current: UUID)
 
   /** The same JSON with its members in key order: two stores print one cut with its members in another order. */
-  private def canonical(j: Json): Json = j.arrayOrObject(j, a => Json.fromValues(a.map(canonical)), o => Json.fromFields(o.toList.sortBy(_._1).map((k, v) => k -> canonical(v))))
+  protected def canonical(j: Json): Json = j.arrayOrObject(j, a => Json.fromValues(a.map(canonical)), o => Json.fromFields(o.toList.sortBy(_._1).map((k, v) => k -> canonical(v))))
 
   protected def seedOf(f: ClickHouseFixture, config: Config, owner: String, name: String, session: UUID): Seed = {
     val engine = f.engine()
@@ -351,12 +352,12 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     val store = f.storage(f.engine(), config)
     val view = store.session(owner, session).view
     val chunks = store.pageChunks(owner, session, 0, 100, Some(view)).chunks
-    Seed(gens.map(g => normalized(g.copy(cut = g.cut.map(canonical)).toString, roles)), attempts, heads.map(h => normalized(h.toString, roles)),
+    Seed(gens, attempts, heads.map(h => normalized(h.toString, roles)),
       chunks.map(c => normalized(c.copy(score = 0.0).toString, roles)).sorted.toVector, roles, gens.maxBy(_.revision).id)
   }
 
   /** The history of `script` written through the ClickHouse product's own doors on a database of its own: each revision is
-    * ingested and published by the in-process worker, and the search fill installs its pieces. Returns the session. */
+    * ingested and published by the in-process worker. Returns the session. */
   protected def writtenNatively(f: ClickHouseFixture, config: Config, owner: String, script: Script): UUID = {
     val settings = ClickHouseSelectedFixture.settings(config)
     ClickHouseSelectedFixture.prepare(settings, f.db.endpoint)
@@ -377,49 +378,69 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     }
   }
 
-  /** Imported against native, field by field. The ONE difference that republication makes: the installed record of a later
-    * publication names, natively, the head that it replaced (`expected`) and, for a carried child, the carry parent; the
-    * import holds neither, and the journal's attempt of the replaced publication, which only the native store kept, and, not republication's, the staged label of a claimed attempt (ruling J; `.local/ip1/READERS.md`: nothing reads them once the installation completed, and the product
-    * itself makes this shape: a head detached by a not-indexable publication and published again, and a fill, which starts
-    * headless). Every other field, row for row, is equal. */
+  /** Imported against native: the generation rows, the pieces journal's attempts, the heads of the pieces namespace and the Archive's
+    * published chunks of one session, written once through PostgreSQL and the real command and once through the ClickHouse product's
+    * own doors, with the ids that differ between two stores replaced by roles. NOT compared: the stage rows of the pieces namespace
+    * (`retrieval.stage-range`, `-attempt`, `-version`, `-piece-id`), `retrieval_manifest_chunks_v3` (terms, vectors, slots) and the
+    * lineage's segment and batch rows; nor the attempts' and heads' content digests, which carry piece ids. The pair digest, which
+    * carries none, is compared as a field. The differences, each asserted where it is named:
+    *  - ruling J: the installed record of a later publication names, natively, the head it replaced (`expected`) and, for a carried
+    *    child, the carry parent; the import holds neither, and holds no attempt of the replaced publication (the manifest carries the
+    *    current installation only). `.local/ip1/READERS.md`: nothing reads them once the installation completed.
+    *  - Q651 and `ClickHouseTransferGenerationVectorForm.decide`: the import of a default `text` space marks the installed generation,
+    *    its attempt and its head Float16; a native store is Float32. Pinned at those places, and nowhere else.
+    *  - ruling N: the members of the generation's cut are equal as parsed values; the order of their keys in the stored text is not
+    *    compared (no reader compares it across stores: the held inventory commits to the re-encoded body of one store's own rows).
+    *  - OPEN POINT (ruling N): the staged label of a claimed attempt is the generation id on the import (what the importer's readback
+    *    requires) and a stage digest natively. Not pinned as expected: the two facts are asserted and the field is left out of the
+    *    comparison of the attempts. */
   protected def compareSeed(imported: Seed, native: Seed, carried: Boolean): Unit = {
     def show(label: String, a: Vector[String], b: Vector[String]): Unit =
       if (a != b) println(s"  seed $label differs:\n    imported: ${a.mkString("\n              ")}\n    native:   ${b.mkString("\n              ")}")
     def stripped(a: J.Attempt): J.Attempt = a.copy(binding = a.binding.copy(indexed = a.binding.indexed.map(_.copy(expected = None, carryParent = None))))
-    // The space's own form, not republication's: PostgreSQL's default `text` space stores half values, which the import records (the
-    // generation's mark, the attempt's form, the head's mode) and a ClickHouse store of its own form never does. Read as the same word
-    // after it was asserted that the import says it and the native store does not.
-    def half(lines: Vector[String]): Vector[String] = lines.map(_.replace("Float16", "Float32"))
-    // The second difference: a native store keeps the journal's attempt of the publication that was replaced (history, prunable at any
-    // time: `PostgresPiecesSweep.seed`, `removePrunable`); the import holds only the installed head's, as no target held the other.
+    // Ruling J: the attempt of the replaced publication is natively kept, never imported.
     val replaced = native.attempts.filterNot(_.key.candidate == native.current)
     assert(replaced.nonEmpty && replaced.forall(_.receipt.exists(_.isInstanceOf[J.Receipt.Installed])), "the native store keeps no attempt of the replaced publication")
-    assert(imported.attempts.forall(_.key.candidate == imported.current), "an imported attempt names a replaced publication")
-    // The third difference is not republication's: the label of the claimed run's staged generation. The import seeds it as the generation's
-    // id (what its own readback demands of it), a native store holds the scratch stage's digest. Every attempt, first publications too.
+    assert(imported.attempts.nonEmpty && imported.attempts.forall(_.key.candidate == imported.current), "an imported attempt names a replaced publication")
+    // Q651: the half form, at its exact places.
+    val half = ManifestVectorForm.Float16; val single = ManifestVectorForm.Float32
+    assertEquals(imported.rows.filter(_.pieceForm == half).map(_.id), Vector(imported.current), "the generations the import marks")
+    assert(native.rows.forall(_.pieceForm == single), "a native generation is marked")
+    assert(imported.attempts.forall(_.binding.indexed.exists(_.form == half)) && native.attempts.forall(_.binding.indexed.forall(_.form == single)), "the attempts' form")
+    assert(imported.heads.nonEmpty && imported.heads.forall(_.split("Float16", -1).length == 2) && !native.heads.exists(_.contains("Float16")), "the heads' mode")
+    assert(!(imported.chunks ++ native.chunks).exists(_.contains("Float16")), "a published chunk names the half form")
+    def unhalf(a: J.Attempt): J.Attempt = a.copy(binding = a.binding.copy(indexed = a.binding.indexed.map(_.copy(form = single))))
+    // The OPEN POINT: the staged label of a claimed attempt (two checkable facts, no expected value).
     def staged(a: J.Attempt): Option[String] = a.binding.origin match { case J.Origin.Claimed(_, _, _, label) => Some(label); case _ => None }
     def unstaged(a: J.Attempt): J.Attempt = a.copy(binding = a.binding.copy(origin = a.binding.origin match {
       case J.Origin.Claimed(job, run, fence, _) => J.Origin.Claimed(job, run, fence, "")
       case other => other
     }))
-    assert(imported.attempts.forall(a => staged(a).contains(a.key.candidate.toString)), "an imported attempt's staged label is not its generation")
-    assert(native.attempts.forall(a => staged(a).exists(_ != a.key.candidate.toString)), "a native attempt's staged label is its generation")
-    val importedAttempts = imported.attempts.map(a => normalized(unstaged(a).toString, imported.roles))
-    val nativeStripped = native.attempts.filter(_.key.candidate == native.current).map(a => normalized(unstaged(stripped(a)).toString, native.roles))
-    assert(imported.generations.exists(_.contains("Float16")) && importedAttempts.exists(_.contains("Float16")) && imported.heads.exists(_.contains("Float16")), "the import carries no half form")
-    assert(!(native.generations ++ nativeStripped ++ native.heads).exists(_.contains("Float16")), "the native store holds a half form")
-    val (importedGens, importedAts, importedHeads) = (half(imported.generations), half(importedAttempts), half(imported.heads))
-    show("generation rows", importedGens, native.generations)
-    show("journal attempts (the native ones without expected and carry parent)", importedAts, nativeStripped)
+    assert(imported.attempts.forall(a => staged(a).contains(a.key.candidate.toString)), "an imported attempt's staged label is not its generation id")
+    assert(native.attempts.forall(a => staged(a).exists(label => Try(UUID.fromString(label)).isFailure)), "a native attempt's staged label is a generation id")
+    val nativeCurrent = native.attempts.filter(_.key.candidate == native.current)
+    // The pair digest of the installed description carries no id of a store: a field, not blanked.
+    def pairs(a: J.Attempt) = a.binding.indexed.map(i => (i.pairCount, i.pairDigest))
+    assert(imported.attempts.forall(a => pairs(a).nonEmpty), "an imported attempt holds no pair digest")
+    assertEquals(imported.attempts.map(pairs), nativeCurrent.map(pairs), "the pair digest and count of the installed description")
+    // Ruling N: the cut as a parsed value (members in key order), then every other member of the generation rows.
+    def cuts(rows: Vector[StoredGeneration], roles: Map[String, String]) = rows.map(g => g.cut.map(c => normalized(canonical(c).noSpaces, roles)))
+    def generations(rows: Vector[StoredGeneration], roles: Map[String, String]) = rows.map(g => normalized(g.copy(cut = None, pieceForm = single).toString, roles))
+    val importedAttempts = imported.attempts.map(a => normalized(unstaged(unhalf(a)).toString, imported.roles))
+    val nativeAttempts = nativeCurrent.map(a => normalized(unstaged(stripped(a)).toString, native.roles))
+    val importedHeads = imported.heads.map(_.replace("Float16", "Float32"))
+    show("generation rows", generations(imported.rows, imported.roles), generations(native.rows, native.roles))
+    show("journal attempts (the native ones without expected and carry parent)", importedAttempts, nativeAttempts)
     show("heads", importedHeads, native.heads)
     show("published chunks", imported.chunks, native.chunks)
-    // The difference itself, asserted both ways: absent on every imported attempt, present on every later native one.
+    // Ruling J, both ways: absent on every imported attempt, present on every later native one.
     assert(imported.attempts.forall(a => a.binding.indexed.forall(i => i.expected.isEmpty && i.carryParent.isEmpty)), "an imported installed record names a head")
     val later = native.attempts.filter(a => a.binding.revision >= 2)
     assert(later.nonEmpty && later.forall(_.binding.indexed.exists(_.expected.nonEmpty)), "a native later publication does not name the head it replaced")
     assertEquals(later.exists(_.binding.indexed.exists(_.carryParent.nonEmpty)), carried, "carry parent of the native child")
-    assertEquals(importedGens, native.generations, "generation rows")
-    assertEquals(importedAts, nativeStripped, "pieces journal attempts")
+    assertEquals(cuts(imported.rows, imported.roles), cuts(native.rows, native.roles), "the members of the generations' cuts")
+    assertEquals(generations(imported.rows, imported.roles), generations(native.rows, native.roles), "generation rows")
+    assertEquals(importedAttempts, nativeAttempts, "pieces journal attempts")
     assertEquals(importedHeads, native.heads, "heads of the pieces namespace")
     assertEquals(imported.chunks, native.chunks, "published chunks")
   }
@@ -507,17 +528,26 @@ final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite wit
   }
 }
 
-/** The importer's seed beside a natively republished session's: an append and a carried window, each written twice (PostgreSQL then
-  * the real command; the ClickHouse product's own doors on a database of its own). */
+/** The importer's seed beside a natively republished session's, for each of four histories (an append, an append with other tags, a
+  * replacement of the content, a carried window), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
+  * doors on a database of its own. What is compared, and what is not, is in `compareSeed`. */
 final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with Republished {
   // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
 
-  test("an imported append equals a natively republished one except the installed record's expected") {
+  test("an imported append: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
     timed("seed: append") { seeded(append, carried = false) }
   }
 
-  test("an imported carried child equals a natively republished one except the installed record's expected and carry parent") {
+  test("an imported append with other tags: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
+    timed("seed: retag") { seeded(retag, carried = false) }
+  }
+
+  test("an imported replacement of the content (root over root): its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
+    timed("seed: replace") { seeded(replace, carried = false) }
+  }
+
+  test("an imported carried child: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
     timed("seed: carried window") { seeded(carried, carried = true) }
   }
 }
