@@ -18,7 +18,7 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 import ponygirls.clickhouse.Row
-import ponygirls.retrieval.{ManifestVectorForm, ReadBudget}
+import ponygirls.retrieval.ManifestVectorForm
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
