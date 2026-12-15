@@ -74,11 +74,10 @@ final class MongoAuthenticatedStoreTest extends ServerSuite {
 
   /** The native configuration of a store on the owned server, declared as the dispatch's own cases declare it. Only the
     * fixture's directory holds it (mode 0600). */
-  private def configFile(base: Config, database: String, login: Option[Offered], startWaitMs: Option[Int] = None): String = {
+  private def configFile(base: Config, database: String, login: Option[Offered]): String = {
     val jdbc = List("jdbcUrl", "databaseUser", "databasePasswordFile", "databaseLimits")
     val section = List("url" -> Json.fromString(server.url), "database" -> Json.fromString(database)) ++
-      login.toList.flatMap(who => List("user" -> Json.fromString(who.user), "passwordFile" -> Json.fromString(who.passwordFile.toString), "authSource" -> Json.fromString(who.source))) ++
-      startWaitMs.toList.map("startWaitMs" -> Json.fromInt(_))
+      login.toList.flatMap(who => List("user" -> Json.fromString(who.user), "passwordFile" -> Json.fromString(who.passwordFile.toString), "authSource" -> Json.fromString(who.source)))
     val content = IdentityCases.json(base, IdentityCases.declared(base)).mapObject { fields =>
       jdbc.foldLeft(fields)((obj, name) => obj.remove(name))
         .add("storage", Json.fromString("mongodb"))
