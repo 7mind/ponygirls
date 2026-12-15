@@ -1,0 +1,581 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.{IO, Resource}
+import cats.effect.unsafe.implicits.global
+import chronicle.{ArchiveDeclaration, Config, DomainError, EmbeddingLedger, EmbeddingResolution, EmbeddingSpaceDescriptor, IndexProfileCatalog,
+  PostgresLifecycle, TransferCommandBindings, UserConfig, Fixtures as ChronicleFixtures, Wire as ChronicleWire}
+import chronicle.api.{IngestRequest, RawFile}
+import chronicle.PostgresFrozenTransferArchiveFiles.RootBytes
+import chronicle.PostgresTransferPreparation.RootBorrow
+import chronicle.TransferCommandBindings.RootLoan
+import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, DiskByteFixture, FileLayout, ImmutableBytes, ObjectId, ObservedImmutableBytes,
+  OwnerIdentity, OwnerScope, Prepared, RootBinding, Sha256, Shard, WriterGeneration, WriterToken}
+import chronicle.storage.files.{Cursor as DiskCursor}
+import chronicle.storage.transfer.*
+import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
+import chronicle.storage.transfer.Fixtures as SourceFixture
+import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, LinkOption, Path}
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, RuntimeInventory as Physical, TestDatabase}
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
+import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+
+/** What a case reads of a directory and of a database independently of the product (shared with the pair of the Files control). */
+private[clickhouse] object ImportedFilesObservations {
+  type Entries = Map[String, (String, Long, Long, Long, Option[(Long, String)])]
+  def number(found: java.util.Map[String, AnyRef], name: String): Long = found.get(name).asInstanceOf[java.lang.Number].longValue()
+  /** Every entry under `dir`, without following a link: its name, its type, device and inode, and of a regular file its link
+    * count, length and SHA-256. */
+  def listing(dir: Path): Entries = Using.resource(Files.walk(dir)) { walk =>
+    walk.iterator().asScala.map { p =>
+      val attributes = Files.readAttributes(p, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      val unix = Files.readAttributes(p, "unix:dev,ino,nlink", LinkOption.NOFOLLOW_LINKS)
+      val kind = if (attributes.isSymbolicLink) "link" else if (attributes.isDirectory) "directory" else if (attributes.isRegularFile) "file" else "other"
+      val content = Option.when(attributes.isRegularFile)(attributes.size -> java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(p))))
+      dir.relativize(p).toString -> ((kind, number(unix, "dev"), number(unix, "ino"), if (attributes.isRegularFile) number(unix, "nlink") else 0L, content))
+    }.toMap
+  }
+  type Image = (Vector[(String, String)], Vector[(Long, String, String, String, Long, Long, String, String)])
+  /** Every table definition and every physical row of `control`, as they are stored. */
+  def image(db: TestDatabase): Image = (
+    db.rows("SELECT name, create_table_query FROM system.tables WHERE database = currentDatabase() ORDER BY name")
+      .map(row => row.text("name") -> row.text("create_table_query")),
+    db.rows("SELECT seq, kind, key, body, deleted, n1, commit_id, s1 FROM control ORDER BY seq, kind, key, commit_id")
+      .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.whole("n1"), row.text("commit_id"), row.text("s1"))))
+  /** Every version of every row of the given kinds. */
+  def versions(db: TestDatabase, kinds: Set[String]): Vector[(Long, String, String, String, Long, String)] =
+    db.rows(s"SELECT seq, kind, key, body, deleted, commit_id FROM control WHERE kind IN (${kinds.toList.sorted.map(k => s"'$k'").mkString(",")}) ORDER BY seq, kind, key, commit_id")
+      .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.text("commit_id")))
+  /** What a file placement keeps in `control`: the ownership and the recovery rows of its objects (never the spans). */
+  val Ownership: Set[String] = Set(ChronicleKinds.FileRoot, ChronicleKinds.FileObject, ChronicleKinds.FileOwned, ChronicleKinds.FileObserved,
+    ChronicleKinds.FileOrphan, ChronicleKinds.UploadFileProof).map(_.name)
+}
+
+/** The start of a completed import whose upload bytes lie in a directory that the target inherited
+  * ([[ClickHouseImportedFilesStart]]) on an owned server and a real directory. The import is REAL: the importer of the Files
+  * placement reserves, copies, fills, reads back through the lent directory, verifies on its inventory, retires, hands the
+  * directory off by the stamp and completes. Named fixtures, nothing else: the source is a tiny frozen memory source whose
+  * header carries the trusted bindings, and the retirement is the fixture's (no PostgreSQL source is retired). The pair with a
+  * real PostgreSQL source and real inherited objects is `PostgresToClickHouseFilesControlTest`.
+  *
+  * The directory is compared through an independent recursive listing that follows no link (names, types, device and inode,
+  * lengths, digests, link counts of regular files) and the database through an independent image, before and after every
+  * probe, refusal, admission and scan. A refusal is told by its code. Plants are made in the stored form and read back. */
+final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
+  import ImportedFilesObservations.*
+
+  override val munitTimeout: scala.concurrent.duration.Duration = ClickHouseAdapter.LegBound
+
+  private val deployed: Config = {
+    val made = ChronicleFixtures.config()
+    val hash = made.users.head.passwordHashFile
+    made.copy(users = List("owner", "reserved", "zz134").map(id => UserConfig(id, id, hash, id == "owner", id == "owner")))
+  }
+  private val catalogue = IndexProfileCatalog.current(deployed)
+  private val declared = ArchiveDeclaration.of(deployed, catalogue)
+  private val manifest = EmbeddingManifest(EmbeddingSpaceDescriptor.from(deployed.embedding), None)
+  private val adopted = AdoptedManifest(manifest, ManifestSource.Declared, SourceFixture.now)
+  private val owned = catalogue.preferred
+  private val space: Record.Space = Record.Space(owned.embedding.id, owned.embedding.dimensions, Value.SemanticJson(owned.embedding.json))
+  private val registry: Vector[Record] = Vector[Record](space,
+    Record.Profile(owned.profile, space.id, owned.policy.toString, Value.SemanticJson(owned.descriptor)),
+    Record.Adoption(EmbeddingLedger.namespace, 1L, manifest.id, Value.Opaque(utf8(manifest.json.noSpaces)), false, SourceFixture.now)) ++
+    declared.users.map(u => Record.OwnerTarget(u.id, owned.profile, 7L))
+  private val admission: Vector[Record] = Vector(chronicle.SessionProjection.headsNamespace, chronicle.SessionProjection.piecesNamespace).flatMap { ns =>
+    Record.AdmissionAccount(ns, "owner") +: Vector("owner", "reserved").map(user => Record.AdmissionMember(ns, user, group.toString))
+  }
+  private val people: Vector[Record] = declared.users.toVector.map(u => Record.User(u.id, u.login, u.enabled, u.credential))
+  private def earlier(width: Int): Vector[Record] = {
+    val other = IndexProfileCatalog.current(deployed.copy(embedding = deployed.embedding.copy(dimensions = width, revision = "retained earlier width"))).preferred
+    val kept: Record.Space = Record.Space(other.embedding.id, other.embedding.dimensions, Value.SemanticJson(other.embedding.json))
+    Vector[Record](kept, Record.Profile("retained/earlier", kept.id, "retired policy", Value.SemanticJson(other.descriptor)))
+  }
+  private def records(retained: Option[Int]): Vector[Record] = people ++ Vector[Record](Record.Group(group, "owner", "friends"), Record.Member(group, "owner"),
+    Record.Member(group, "reserved"), Record.Epochs(53L, 28L)) ++ registry ++ retained.toVector.flatMap(earlier) ++ admission
+
+  // ---- what a case reads of the directory and of the database, independently of the product ----
+
+  private def count(db: TestDatabase, kind: String): Long = db.rows(s"SELECT count() AS n FROM control WHERE kind = '$kind' AND deleted = 0").head.whole("n")
+  private def commitOf(db: TestDatabase, kind: String): String =
+    db.rows(s"SELECT commit_id FROM control WHERE kind = '$kind' AND key = '${ClickHouseTransferRows.Archive}' AND deleted = 0").head.text("commit_id")
+  private def timed[A](what: String)(work: => A): A = {
+    val started = System.nanoTime()
+    def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+    val before = load
+    try work finally println(f"imported files start: $what ${(System.nanoTime() - started) / 1e9}%.3f s; load $before%.2f -> $load%.2f")
+  }
+
+  // ---- the frozen source and the lender of the directory (as the importer's Files control test lends it) ----
+
+  private final class Source(target: TargetId, root: RootBinding, trusted: TransferCommandBindings.Authority, all: Vector[Record]) extends ExportView {
+    private val limits = batches
+    private val expected = trusted.bindings
+    val freeze = FreezeId(UUID.randomUUID())
+    val frozen = Frozen(FreezeRequest(freeze, target, Placement.Files(root)), Header(PostgresLifecycle.searchFillSchema._2,
+      archive, freeze.value, SourceFixture.now, Placement.Files(root), expected.deployment, expected.accountKeyIdentity, expected.adoption, expected.policy))
+    val witness = ExportWitness.Source(frozen)
+    val issuer = UUID.randomUUID()
+    def requireUnchanged: IO[Unit] = IO.unit
+    def validateClosure: IO[Unit] = IO {
+      val keys = all.map(key).toSet
+      all.foreach { r => Manifest.links(r).foreach {
+        case Link.Exact(required) if keys(required) => ()
+        case _ => throw TransferFailure(Refusal.MissingLink, Some(r.kind))
+      }}
+    }
+    def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO.raiseError(TransferFailure(Refusal.InvalidBytes))
+    def page(kind: LogicalKind, after: Option[Cursor]): IO[Page] = IO {
+      val available = all.filter(_.kind == kind)
+      def cursor(position: CursorPosition): Cursor = Cursor(kind, witness.snapshot, position)
+      if (kind.accountKind.nonEmpty) {
+        val from = after.map(_.position match {
+          case CursorPosition.Account(id, bytes) if id == issuer => new String(bytes.toArray, UTF_8).toInt
+          case _ => throw TransferFailure(Refusal.InvalidCursor, Some(kind))
+        })
+        def at(index: Int): Cursor = cursor(CursorPosition.Account(issuer, utf8(index.toString)))
+        from match {
+          case None if available.nonEmpty => Page(Vector.empty, Some(at(0)))
+          case _ =>
+            val start = from.getOrElse(0)
+            val page = available.slice(start, start + limits.records)
+            Page(page, Option.when(start + page.size < available.size)(at(start + page.size)))
+        }
+      } else {
+        val last = after.map(_.position.asInstanceOf[CursorPosition.Keyset].last)
+        val found = available.sortBy(key)(using keyOrder).filter(r => last.forall(k => keyOrder.lt(k, key(r))))
+        val selected = found.take(limits.records)
+        Page(selected, Option.when(selected.size < found.size)(cursor(CursorPosition.Keyset(key(selected.last)))))
+      }
+    }
+    lazy val sealedManifest: SealedManifest = run(ExportView.scan(this, limits))
+    def reservation: Reservation = Reservation(frozen, sealedManifest.root)
+    def incoming(at: Progress): ImportUnit = at.phase match {
+      case Phase.Copy(kind, after) => ImportUnit.prepare(reservation, at, run(page(kind, after)), limits)
+      case _ => fail("not copying")
+    }
+    def admit(importer: StoreImport): Admission = run(importer.preflight(reservation, sealedManifest, this))
+  }
+
+  /** The directory lent to the importer for the duration of one callback: read-only, and a write is a failure of the case. */
+  private final class Loan(dir: DiskByteFixture.Root, root: RootBinding, source: ExportView) extends RootLoan {
+    private def shards: Vector[Shard] = {
+      val at = dir.path.resolve(FileLayout.Objects)
+      if (!Files.isDirectory(at)) Vector.empty
+      else Using.resource(Files.list(at))(_.iterator().asScala.map(p => Shard(Integer.parseInt(p.getFileName.toString, 16))).toVector.sortBy(_.value))
+    }
+    def borrowing[A](use: (RootBorrow, PostgresTransferRoot.RootInventory) => IO[A]): IO[A] = IO.defer {
+      Resource.fromAutoCloseable(IO.blocking(dir.open(root))).use { disk =>
+        val live = new AtomicBoolean(true)
+        def written(): Nothing = throw new AssertionError("the importer wrote the directory")
+        def check(): Unit = if (!live.get()) throw TransferFailure(Refusal.RootAuthority)
+        val bytes = new ImmutableBytes {
+          def read(id: ObjectId, offset: Long, count: Int): Array[Byte] = { check(); disk.read(id, offset, count) }
+          def withStaging[B](token: WriterToken)(body: => B): B = written()
+          def tryReclaim[B](shard: Shard)(body: => B): Option[B] = written()
+          def put(token: WriterToken, blocks: BoundedBlocks): Prepared = written()
+          def erase(id: ObjectId): Unit = written()
+          def candidates(shard: Shard, after: Option[DiskCursor], limit: Int): CandidatePage = written()
+        }
+        val listed = new PostgresTransferRoot.RootInventory {
+          def shards(): Vector[Shard] = { check(); Loan.this.shards }
+          def page(shard: Shard, after: Option[DiskCursor], limit: Int): CandidatePage = { check(); disk.candidates(shard, after, limit) }
+        }
+        val standing = IO(check())
+        use(RootBorrow(RootBytes(root, bytes), standing), listed).guarantee(IO(live.set(false)))
+      }
+    }
+    def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A] = IO.defer(use(source))
+  }
+
+  /** One database and one directory of their own, and the real import into them by the importer of the Files placement. */
+  private final class World(val f: ClickHouseFixture, val dir: DiskByteFixture.Root, val root: RootBinding, retained: Option[Int] = None) {
+    val trusted: TransferCommandBindings.Authority = TransferCommandBindings.authority(deployed, adopted, Placement.Files(root))
+    val expected = trusted.bindings
+    val settings: EngineConfig = EngineConfig.production(f.db.endpoint)
+    val engine: ClickHouseEngine = f.engine()
+    private val physical = new Physical(f.db.direct, f.db.name, Engines.Units)
+    val id: TargetId = TargetId(physical.identity(), f.db.name, Backend.ClickHouse)
+    val source = new Source(id, root, trusted, records(retained))
+    val loan = new Loan(dir, root, source)
+    def importer: Resource[IO, StoreImport] = ClickHouseTransfer.filesResource(settings, trusted.declaration, root, expected.accountKeyIdentity,
+      expected.adoption, expected.policy, batches, trusted.defaultIndexing.enabled, loan)
+    private var retirement: Option[Retirement] = None
+    def stampPath: Path = dir.path.resolve(".handoff-v1-" + RootAuthority.handoffDigest(root, retirement.getOrElse(fail("not retired"))).hex)
+    def stamp(): Unit = dir.publishHandoff(root, Sha256(RootAuthority.handoffDigest(root, retirement.getOrElse(fail("not retired"))).hex))
+
+    def reserve(t: StoreImport): Unit = { run(t.reserve(source.admit(t))); () }
+    def readied(t: StoreImport): ReadbackWitness = {
+      var at = run(t.journal(source.reservation))
+      while (at.phase.isInstanceOf[Phase.Copy]) at = run(t.commit(source.incoming(at))).next
+      while (at.phase != Phase.Ready) at = run(t.fill(source.reservation, at, batches)).next
+      run(t.exporting(batches)(view => ReadbackWitness.scan(source.sealedManifest, view, batches)))
+    }
+    def finished(t: StoreImport, verified: Verified): Complete = {
+      val retired = retire(verified)
+      retirement = Some(retired)
+      stamp()
+      run(t.complete(verified, retired, Some(RootAuthority.handoff(root, retired))))
+    }
+    /** The whole import, in one importer. */
+    def complete(): Complete = run(importer.use(t => IO.blocking {
+      reserve(t)
+      finished(t, run(t.verifyAt(source.reservation, readied(t))))
+    }))
+  }
+
+  private type Probe = ClickHouseImportedFilesStart.Probe
+  private val Why = ClickHouseImportedStoreStart.Reason
+
+  private def probe(w: World): Probe = run(ClickHouseImportedFilesStart.probe(w.settings))
+  private def reopen(w: World, probed: Probe, config: Config = deployed, bounds: Bounds = batches, resolution: Option[EmbeddingResolution] = None,
+      selected: Option[RootBinding] = None, location: Option[chronicle.storage.files.DiskImmutableBytes.Location] = None): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
+    ClickHouseImportedFilesStart.start(w.settings, config, resolution.getOrElse(EmbeddingResolution.declared(config, Some(probed.adoption))), probed,
+      bounds, selected.getOrElse(w.root), location.getOrElse(w.dir.location))
+  private def delivered(ready: ClickHouseDeclaredBootstrap.Ready): IO[Unit] = IO(fail("a handle was delivered"))
+  private def standing: String = ClickHouseSelectedFailures.importedAnswer(Why.Standing).code
+  private def placement: String = ClickHouseSelectedFailures.importedAnswer(Why.Placement).code
+  private def declaration: String = ClickHouseSelectedFailures.importedAnswer(Why.Declaration).code
+  private def evidence: String = ClickHouseSelectedFailures.importedAnswer(Why.Evidence).code
+  private def moved: String = ClickHouseSelectedFailures.importedAnswer(Why.Moved).code
+  private def widths: String = intercept[DomainError](throw ClickHouseSelectedFailures.widths).code
+  private def rootCode: String = ClickHouseSelectedFailures.filesImporting(TransferFailure(Refusal.RootAuthority)) match {
+    case failure: DomainError => failure.code
+    case other => fail(s"not a typed refusal: $other")
+  }
+  private def code(work: => Any): String = intercept[DomainError](work).code
+
+  /** `work` is refused by `expected`; the database and the directory are as they were, table by table, row by row and entry by
+    * entry, and the directory's service lock is free again. */
+  private def refuses(w: World, expected: String)(work: => Any): Unit = {
+    val before = (image(w.f.db), listing(w.dir.path))
+    assertEquals(code(work), expected)
+    assertEquals((image(w.f.db), listing(w.dir.path)), before)
+    SuccessorRootLockProbe.on(w.dir.path).assertAvailable(shared = false, available = true)
+  }
+
+  // ---- ordinary writes through an admitted handle ----
+
+  private val header = """{"type":"session","id":"s","version":3}"""
+  private def line(id: String, text: String): String = Json.obj("type" -> Json.fromString("message"), "id" -> Json.fromString(id), "text" -> Json.fromString(text)).noSpaces
+  private def raw(text: String): RawFile = {
+    val body = List(header, line("record", text)).mkString("\n") + "\n"
+    RawFile("raw.jsonl", ChronicleWire.hash(body), body)
+  }
+  private def input(file: RawFile): IngestRequest = ChronicleFixtures.snapshot().copy(digest = file.sha256, files = List(file), messages = Nil)
+  private def appended(previous: IngestRequest, text: String): IngestRequest = {
+    val body = previous.files.head.content + line("next", text) + "\n"
+    previous.copy(requestId = UUID.randomUUID(), expectedRevision = 1, digest = ChronicleWire.hash(body), files = List(RawFile("raw.jsonl", ChronicleWire.hash(body), body)))
+  }
+  private def contents(ready: ClickHouseDeclaredBootstrap.Ready, id: UUID, revision: Int): List[RawFile] =
+    ready.native.rawStore(64).raw("owner", id, Some(revision)).files
+
+  test("a completed Files import is probed, started under the directory's lease, read, written, released and started again, also after a later write") {
+    timed("started and restarted") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root)
+      val done = w.complete()
+      assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
+      val untouched = listing(dir.path)
+      assert(untouched.contains(w.stampPath.getFileName.toString), "the hand-off stamp is in the directory")
+      val imported = image(f.db)
+
+      // The probe is read-only and needs no directory.
+      val probed = probe(w)
+      assertEquals(probed.adoption, adopted)
+      assertEquals((image(f.db), listing(dir.path)), (imported, untouched))
+
+      // The first serving. The directory is only read; the database gains the first serving binding of the namespaces that
+      // the import left unbound, and nothing of the transfer or of the file ownership changes.
+      val transfer = Set(ClickHouseTransferRows.State, ClickHouseTransferRows.CompleteEvent, ClickHouseTransferRows.VerifiedEvent, ChronicleKinds.FileRoot.name)
+      val recorded = versions(f.db, transfer)
+      assert(recorded.nonEmpty)
+      val first = input(raw("first 🐎"))
+      assert(!run(w.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalogue))), "the import left both namespaces unbound")
+      val saved = timed("first start")(run(reopen(w, probed).use(ready => IO.blocking {
+        assertEquals(ready.native.filePlacement.map(_.binding), Some(root))
+        assertEquals(ready.native.reading(view => Users.get(view, "owner")).map(u => (u.login, u.enabled, u.admin)), Some(("owner", true, true)))
+        assertEquals(listing(dir.path), untouched)
+        ready.native.ingest("owner", first)
+      })))
+      assertEquals(versions(f.db, transfer), recorded)
+      assert(run(w.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalogue))), "the first serving bound both namespaces")
+      val afterFirst = listing(dir.path)
+      assert(untouched.forall((name, entry) => afterFirst.get(name).contains(entry)), "nothing the import left in the directory changed")
+      assertEquals(afterFirst.keySet.count(_.matches("objects/[0-9a-f]{2}/[0-9a-f]{32}")), 1)
+
+      // Everything is closed. The completion is the same occurrence; only today's head moved.
+      val reprobed = probe(w)
+      assertEquals(reprobed.occurrence, probed.occurrence)
+      assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
+      val newer = head(f)
+      val second = appended(first, "second 終")
+      val receipt = run(reopen(w, reprobed).use(ready => IO.blocking {
+        assertEquals(contents(ready, saved.sessionId, 1), first.files)
+        assertEquals(head(f), newer, "a start of a bound store writes nothing")
+        val next = ready.native.ingest("owner", second)
+        assertEquals(contents(ready, saved.sessionId, 2), second.files)
+        next
+      }))
+      assertEquals(receipt.revision, 2)
+
+      // After an ordinary later write the head is not the completion's, and the store starts a third time.
+      val third = probe(w)
+      assertEquals(third.occurrence, probed.occurrence)
+      run(reopen(w, third).use(ready => IO.blocking {
+        assertEquals(contents(ready, saved.sessionId, 1), first.files)
+        assertEquals(contents(ready, saved.sessionId, 2), second.files)
+        // The directory's bytes are the placement's own and cannot reclaim: nothing is entered, listed or erased.
+        val bytes = ready.native.filePlacement.get.bytes
+        assertEquals(bytes.tryReclaim(Shard(0))(fail("a reclaim scope was entered")), None)
+        intercept[ByteFailure.Invalid](bytes.erase(ObjectId(0L, 0L)))
+        intercept[ByteFailure.Invalid](bytes.candidates(Shard(0), None, 1))
+      }))
+      val last = listing(dir.path)
+      assert(afterFirst.filter(_._2._1 == "file").forall((name, entry) => last.get(name).contains(entry)), "no regular file of the directory changed")
+      assertEquals(w.stampPath.toFile.exists(), true)
+    }}}
+  }
+
+  private def newest(db: TestDatabase, kind: String, key: String): Option[(String, Long)] =
+    db.rows(s"SELECT body, deleted FROM control WHERE kind = '$kind' AND key = '$key' ORDER BY seq DESC LIMIT 1").headOption.map(row => row.text("body") -> row.whole("deleted"))
+  private def rootRowPlanted(w: World, row: ClickHouseFileRows.Root): Unit = {
+    run(w.engine.write(_.put(ClickHouseFileRows.rootRow(row))))
+    assertEquals(newest(w.f.db, ChronicleKinds.FileRoot.name, ClickHouseFileRows.RootKey), Some(ClickHouseFileRows.rootRow(row).body -> 0L))
+  }
+
+  test("a reserved, a ready and a verified import are refused by their standing before a directory is named") {
+    timed("standings and presented archives") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root)
+      def refusedBy(expected: String): Unit = {
+        val before = (image(f.db), listing(dir.path))
+        assertEquals(code(probe(w)), expected)
+        assertEquals((image(f.db), listing(dir.path)), before)
+      }
+      run(w.importer.use(t => IO.blocking(w.reserve(t))))
+      refusedBy(standing)
+      run(w.importer.use(t => IO.blocking { w.readied(t); () }))
+      refusedBy(standing)
+      val verified = run(w.importer.use(t => IO.blocking(run(t.verifyAt(w.source.reservation, w.readied(t))))))
+      refusedBy(standing)
+      // Verified is not Complete: the successor's own entrance refuses too, and a probe of it is no lease.
+      run(w.importer.use(t => IO.blocking(w.finished(t, verified))))
+      val probed = probe(w)
+      assertEquals(probed.adoption, adopted)
+    }}}
+  }
+
+  test("a completed Store import and an ordinary archive on a disk are refused by their standings, and neither refusal opens or activates a directory") {
+    timed("presented archives") {
+      ClickHouseFixture { s =>
+        // A completed STORE import: the entrance of the Store route, not this one.
+        val store = new ClickHouseSelectedImportedFixture.Import(s, ClickHouseSelectedImportedFixture.configuration(), Bounds.Production, None)
+        store.complete()
+        val before = image(s.db)
+        assertEquals(code(run(ClickHouseImportedFilesStart.probe(store.settings))), placement)
+        assertEquals(image(s.db), before)
+      }
+      ClickHouseFilesystemAdapter.withDisk { (o, diskRoot) =>
+        // An ordinary archive on a disk that no transfer ever touched, started and released.
+        Using.resource(ClickHouseFilesystemAdapter.diskSelection(diskRoot)) { selection =>
+          ClickHouseFilesystemAdapter.open(o.engine(), o.limits, plain, selection, UnitSeam.none)
+          ()
+        }
+        val before = (image(o.db), listing(diskRoot.path))
+        assertEquals(code(run(ClickHouseImportedFilesStart.probe(EngineConfig.production(o.db.endpoint)))), moved)
+        assertEquals((image(o.db), listing(diskRoot.path)), before)
+      }
+    }
+  }
+
+  test("changed trusted inputs, a wrong pin, a damaged root row, a rewritten completion, an absent, copied or other directory and a held lock refuse by code and change nothing; a later adoption makes a probe stale") {
+    timed("refusals after a real completion") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root)
+      val done = w.complete()
+      val probed = probe(w)
+      def starting(expected: String, config: Config = deployed, bounds: Bounds = batches, resolution: Option[EmbeddingResolution] = None,
+          selected: Option[RootBinding] = None, stale: Probe = probed): Unit =
+        refuses(w, expected)(run(reopen(w, stale, config, bounds, resolution, selected).use(delivered)))
+
+      // Trusted inputs, each different from what the import was made under; none is read from the rows.
+      starting(declaration, deployed.copy(indexingPolicy = deployed.indexingPolicy.copy(defaultEnabled = !deployed.indexingPolicy.defaultEnabled)))
+      starting(declaration, deployed.copy(users = deployed.users.map(u => if (u.id == "zz134") u.copy(enabled = true) else u)))
+      starting(declaration, deployed.copy(embedding = deployed.embedding.copy(revision = "another revision")))
+      starting(declaration, bounds = Bounds.Production)
+      starting(declaration, resolution = Some(EmbeddingResolution.declared(deployed, None)))
+      // The pin is the operator's own: a pin of another nonce or another archive is no pin of this import.
+      starting(declaration, selected = Some(root.copy(nonce = UUID.randomUUID())))
+      starting(declaration, selected = Some(root.copy(archive = UUID.randomUUID())))
+
+      // The ready root row, damaged in its stored form and read back: not ready, another pin, absent.
+      rootRowPlanted(w, ClickHouseFileRows.Root(root, ready = false))
+      refuses(w, evidence)(probe(w))
+      starting(evidence)
+      rootRowPlanted(w, ClickHouseFileRows.Root(root.copy(archive = UUID.randomUUID()), ready = true))
+      refuses(w, evidence)(probe(w))
+      run(w.engine.write(_.delete(ChronicleKinds.FileRoot.name, ClickHouseFileRows.RootKey)))
+      assertEquals(newest(f.db, ChronicleKinds.FileRoot.name, ClickHouseFileRows.RootKey).map(_._2), Some(1L))
+      refuses(w, evidence)(probe(w))
+      rootRowPlanted(w, ClickHouseFileRows.Root(root, ready = true))
+      assertEquals(probe(w).occurrence, probed.occurrence)
+
+      // The completion event's commit token rewritten alone, read back, and restored: the physical completion changed.
+      val token = commitOf(f.db, ClickHouseTransferRows.CompleteEvent)
+      assertEquals(token, new String(done.head.token.toArray, UTF_8))
+      def rewrite(to: String): Unit = {
+        f.db.command(s"ALTER TABLE control UPDATE commit_id = '$to' WHERE kind = '${ClickHouseTransferRows.CompleteEvent}' AND key = '${ClickHouseTransferRows.Archive}' AND seq = ${done.head.generation} SETTINGS mutations_sync = 2")
+        assertEquals(commitOf(f.db, ClickHouseTransferRows.CompleteEvent), to)
+      }
+      rewrite(UUID.randomUUID().toString)
+      refuses(w, evidence)(probe(w))
+      starting(evidence)
+      rewrite(token)
+      assertEquals(probe(w).occurrence, probed.occurrence)
+
+      // The directory. An absent stamp: refused, and a refusal never recreates it. Then restored.
+      val stampName = w.stampPath
+      assert(Files.isRegularFile(stampName))
+      Files.delete(stampName)
+      starting(rootCode)
+      assert(!Files.exists(stampName), "a refused start recreated the hand-off stamp")
+      // A copy of the marker under the stamp's name is another inode: no stamp.
+      Files.copy(dir.path.resolve(FileLayout.Marker), stampName)
+      starting(rootCode)
+      Files.delete(stampName)
+      assert(!Files.exists(stampName))
+      w.stamp()
+      assert(Files.isRegularFile(stampName))
+      // Another directory, empty: neither the pin's inode nor its marker.
+      DiskByteFixture.unbound { other =>
+        val untouched = listing(other.path)
+        refuses(w, rootCode)(run(reopen(w, probed, location = Some(other.location)).use(delivered)))
+        assertEquals(listing(other.path), untouched)
+      }
+      // Another process holds the directory: not a verdict about it, the root's own typed answer.
+      run(reopen(w, probed).use(_ => IO.blocking {
+        val before = (image(f.db), listing(dir.path))
+        intercept[ByteFailure.Busy](run(reopen(w, probed).use(delivered)))
+        assertEquals((image(f.db), listing(dir.path)), before)
+      }))
+      SuccessorRootLockProbe.on(dir.path).assertAvailable(shared = false, available = true)
+      assertEquals(probe(w).occurrence, probed.occurrence)
+
+      // A later adoption in the ledger: the old probe is another occurrence, and the new probe's adoption is not the declared one.
+      val later = manifest.copy(space = manifest.space.copy(revision = "planted"))
+      run(w.engine.write(view => new ClickHouseManifestLedger(EmbeddingLedger.namespace).on(view).adopt(later, ManifestSource.Declared, SourceFixture.now)))
+      assertEquals(count(f.db, ClickHouseManifestLedger.Kind), 2L)
+      starting(moved)
+      val changed = probe(w)
+      assertEquals(changed.adoption.manifest, later)
+      refuses(w, declaration)(run(reopen(w, changed).use(delivered)))
+    }}}
+  }
+
+  test("a completed import that retains an earlier width is refused before any write, as the Store route refuses it") {
+    timed("retained width") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root, Some(5))
+      w.complete()
+      val probed = probe(w)
+      refuses(w, widths)(run(reopen(w, probed).use(delivered)))
+    }}}
+  }
+
+  test("an admitted handle cannot claim, unlink or move a file of the directory: the scan of every populated shard, the purge of its source and the upload sweep leave the directory, the ownership rows and the head's restart as they were") {
+    timed("sealed recovery") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root)
+      w.complete()
+      val probed = probe(w)
+      val first = input(raw("kept 🐎"))
+      run(reopen(w, probed).use(ready => IO.blocking {
+        val saved = ready.native.ingest("owner", first)
+        ready.native.ingest("owner", appended(first, "also kept"))
+        val placement = ready.native.filePlacement.get
+        val objects = listing(dir.path).keys.filter(_.matches("objects/[0-9a-f]{2}/[0-9a-f]{32}")).toVector
+        assertEquals(objects.size, 2)
+        // An object that no row names, whose first observation is older than a week: what the scan would claim and unlink.
+        val unknown = ObjectId(ObjectId.fromHex(objects.head.split('/').last).high ^ 1L, 77L)
+        val planted = dir.path.resolve(objects.head).resolveSibling(unknown.hex)
+        Files.write(planted, "unknown".getBytes(UTF_8))
+        ready.native.writing(view => view.put(ClickHouseFileRows.observation(placement.binding, unknown, view.stamp - (ClickHouseFileRecovery.OrphanAge + 1.hour).toMillis)))
+        val directory = listing(dir.path)
+        val owners = versions(f.db, Ownership)
+        assert(owners.exists(_._2 == ChronicleKinds.FileObserved.name), "the observation was planted and read back")
+        val shards = directory.keys.filter(_.matches("objects/[0-9a-f]{2}")).map(n => Shard(Integer.parseInt(n.split('/').last, 16))).toVector
+        assert(shards.nonEmpty)
+
+        // The explicit scan of every populated shard, from the admitted storage: no scope is entered.
+        val recovery = new ClickHouseFileRecovery(ready.native, placement)
+        shards.foreach(shard => assertEquals(recovery.scan(shard, None), None))
+        // The purge of the source whose files these are, and the sweep, however often maintenance runs them.
+        assert(ready.native.mutations.mutate("owner")(_.purge(saved.sessionId)))
+        (1 to 3).foreach { _ =>
+          run(ready.native.maintenance.deletePurged)
+          run(ready.native.maintenance.sweepUploads)
+        }
+        assertEquals(listing(dir.path), directory)
+        assertEquals(versions(f.db, Ownership), owners)
+        assertEquals(count(f.db, ChronicleKinds.FileOrphan.name), 0L)
+        objects.foreach { name =>
+          val bytes = Files.readAllBytes(dir.path.resolve(name))
+          assertEquals(placement.bytes.read(ObjectId.fromHex(name.split('/').last), 0L, bytes.length).toVector, bytes.toVector)
+        }
+      }))
+      // The head is later than the completion's, the source is purged, and the import still reopens.
+      assertEquals(probe(w).occurrence, probed.occurrence)
+      run(reopen(w, probe(w)).use(_ => IO.unit))
+    }}}
+  }
+
+  private val plain: Config = ChronicleFixtures.config()
+
+  test("the same recovery over memory bytes: unsealed it unlinks the unknown object and the purged file, behind the seal it enters nothing") {
+    timed("sealed against unsealed") {
+      def lifecycle(sealing: Boolean): (Set[ObjectId], Set[ObjectId], Boolean) = ClickHouseFixture { f =>
+        val bytes = ObservedImmutableBytes.memory()
+        val binding = RootBinding(FileLayout.Version, UUID.randomUUID(), UUID.randomUUID(), 0L, 0L)
+        Using.resource(ClickHouseFilePlacement.withBytes(binding, if (sealing) ClickHouseImportedFilesStart.sealedBytes(bytes) else bytes)) { selection =>
+          val storage = ClickHouseFilesystemAdapter.open(f.engine(), f.limits, plain, selection, UnitSeam.none)
+          val saved = storage.ingest("a", input(raw("named")))
+          val placement = storage.filePlacement.get
+          val named = storage.reading(view => view.range(ChronicleKinds.FileObject.page()(None, 64)).map(ClickHouseFileRows.entry(placement.binding, _))).map(_.id).toSet
+          assert(named.nonEmpty)
+          val token = RawFiles.token(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID())
+          val unknown = bytes.withStaging(token)(bytes.put(token, BoundedBlocks(1L, None, Iterator(Array(42.toByte))))).id
+          storage.writing(view => view.put(ClickHouseFileRows.observation(placement.binding, unknown, view.stamp - (ClickHouseFileRecovery.OrphanAge + 1.hour).toMillis)))
+          val recovery = new ClickHouseFileRecovery(storage, placement)
+          (named + unknown).map(_.shard).foreach(shard => recovery.scan(shard, None))
+          assert(storage.mutations.mutate("a")(_.purge(saved.sessionId)))
+          (1 to 3).foreach { _ =>
+            run(storage.maintenance.deletePurged)
+            run(storage.maintenance.sweepUploads)
+          }
+          val erased = bytes.operations.collect { case ObservedImmutableBytes.Operation.Erase(id) => id }.toSet
+          val kept = (named + unknown).forall(id => scala.util.Try(bytes.read(id, 0L, 1)).isSuccess)
+          (erased, named + unknown, kept)
+        }
+      }
+      val (open, all, openKept) = lifecycle(sealing = false)
+      assertEquals(open, all)
+      assert(!openKept)
+      val (closed, _, closedKept) = lifecycle(sealing = true)
+      assertEquals(closed, Set.empty[ObjectId])
+      assert(closedKept)
+    }
+  }
+}

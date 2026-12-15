@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{EmbeddingLedger, IndexProfile, IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection, StorageFailure}
+import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.{Backend, NativeHead, Reservation, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.Placement
 import java.util.UUID
@@ -38,6 +39,12 @@ private[clickhouse] object ClickHouseImportedStoreEvidence {
     override def toString: String = "Facts(<opaque>)"
   }
 
+  /** The completion of a FILE-PLACED import: the common facts, the hand-off's transition that the completion recorded and
+    * the ready root row that the import installed (its binding is the reservation's pin). */
+  final case class FilesFacts(facts: Facts, handoff: UUID, root: RootBinding) {
+    override def toString: String = "FilesFacts(<opaque>)"
+  }
+
   private val FilesystemKinds: Set[String] = Set(FileRoot, FileObject, FileSpan, FileOwned, FileObserved, FileOrphan, UploadFileProof).map(_.name)
   /** The reply of the serving-commit read is two rows of about 100 bytes: `ClickHouseSuccessorRoot` measured the same
     * statement, 16,226 rows (two granules, 183 KB) read for a two-row reply beside 20,000 neighbouring keys. */
@@ -49,17 +56,35 @@ private[clickhouse] object ClickHouseImportedStoreEvidence {
 
   /** The reading of the completed import in `view`'s state, or a typed refusal. Order: what the store is (an import at
     * all, Store placement, serving), then the evidence of its completion, then the adoption. */
-  def facts(view: ReadView, native: Physical, client: ClickHouseClient, database: String, identity: UUID): Facts = {
+  def facts(view: ReadView, native: Physical, client: ClickHouseClient, database: String, identity: UUID): Facts =
+    completed(view, native, client, database, identity, files = false)._1
+
+  /** [[facts]] of a completed import whose upload bytes lie in a DIRECTORY that the target inherited: a Files reservation, its
+    * hand-off recorded by the Complete event, and the ready root row of the pin (read as the root row's point key; nothing of
+    * a disk is touched). A Store reservation is refused `Placement` here, as a Files one is by [[facts]]. */
+  def filesFacts(view: ReadView, native: Physical, client: ClickHouseClient, database: String, identity: UUID): FilesFacts = {
+    val (found, handoff) = completed(view, native, client, database, identity, files = true)
+    val pin = found.reservation.placement match {
+      case Placement.Files(binding) => binding
+      case Placement.Store => refuse(Reason.Placement, "a Store reservation")
+    }
+    val root = try ClickHouseFileRows.archiveRoot(view) catch { case _: chronicle.storage.files.ByteFailure => refuse(Reason.Evidence, "the file root row") }
+    if (!root.contains(ClickHouseFileRows.Root(pin, ready = true))) refuse(Reason.Evidence, "the ready file root row is not the reservation's pin")
+    FilesFacts(found, handoff.getOrElse(refuse(Reason.Evidence, "no hand-off")), pin)
+  }
+
+  private def completed(view: ReadView, native: Physical, client: ClickHouseClient, database: String, identity: UUID, files: Boolean): (Facts, Option[UUID]) = {
     val target = TargetId(identity, database, Backend.ClickHouse)
     val rows = view.getAll(Vector(State -> Archive, VerifiedEvent -> Archive, CompleteEvent -> Archive), Nil).rows
     val stateRow = rows(0).getOrElse(refuse(Reason.NotImported, "no reservation"))
     val reservation = try ClickHouseTransferRows.reservation(stateRow) catch { case _: TransferFailure => refuse(Reason.Evidence, "reservation") }
     reservation.placement match {
-      case Placement.Store => ()
-      case _: Placement.Files => refuse(Reason.Placement, "a Files reservation")
+      case Placement.Store => if (files) refuse(Reason.Placement, "a Store reservation")
+      case _: Placement.Files => if (!files) refuse(Reason.Placement, "a Files reservation")
     }
-    // Placement is known from the reservation alone. Only now are the filesystem kinds asked, one granule each.
-    if (view.hasAnyKind(FilesystemKinds)) refuse(Reason.Placement, "a file root or file residue")
+    // Placement is known from the reservation alone. Only now are the filesystem kinds asked, one granule each: a Store
+    // import has none. A Files import has them (its root row is checked by `filesFacts`) and none is asked for.
+    if (!files && view.hasAnyKind(FilesystemKinds)) refuse(Reason.Placement, "a file root or file residue")
     if (stateRow.columns.s1 != Serving) refuse(Reason.Standing, "a reservation that is not serving")
     val disabled = try ClickHouseTransferRows.negative(view, reservation.id).nonEmpty catch { case _: TransferFailure => refuse(Reason.Evidence, "negative decision") }
     if (disabled) refuse(Reason.Standing, "a negative decision")
@@ -68,7 +93,8 @@ private[clickhouse] object ClickHouseImportedStoreEvidence {
     val verifiedRow = rows(1).getOrElse(refuse(Reason.Evidence, "no verified event"))
     val completeRow = rows(2).getOrElse(refuse(Reason.Evidence, "no complete event"))
     val done = try ClickHouseTransferRows.unpack[CompleteAt](completeRow.body) catch { case _: TransferFailure => refuse(Reason.Evidence, "complete event") }
-    if (done.handoff.nonEmpty) refuse(Reason.Placement, "a hand-off")
+    if (!files && done.handoff.nonEmpty) refuse(Reason.Placement, "a hand-off")
+    if (files && done.handoff.isEmpty) refuse(Reason.Evidence, "the completion records no hand-off")
     val read = try ClickHouseTransferRows.readbackHead(verifiedRow) catch { case _: TransferFailure => refuse(Reason.Evidence, "verified event") }
     val (verified, complete) = try { (native.event(VerifiedEvent, Archive, view.head), native.event(CompleteEvent, Archive, view.head)) } catch {
       case failure: ClickHouseFailure if failure.kind == ClickHouseFailure.Kind.Layout => refuse(Reason.Evidence, "an event row that is not exactly one")
@@ -79,7 +105,7 @@ private[clickhouse] object ClickHouseImportedStoreEvidence {
         verified.sequence + 1L != complete.sequence || complete.sequence > view.head) refuse(Reason.Evidence, "the chain of the read-back, verified and complete blocks")
     servingCommit(client, view.head, complete)
     val adoption = adopted(view)
-    Facts(database, identity, reservation, done.retirement, read, verified, complete, adoption._1, adoption._2)
+    Facts(database, identity, reservation, done.retirement, read, verified, complete, adoption._1, adoption._2) -> done.handoff
   }
 
   /** The newest version of the serving reservation at `at` is the block of the Complete event: its sequence and commit
@@ -190,8 +216,8 @@ private[clickhouse] object ClickHouseImportedStoreEvidence {
     * the layout the source ended at, the Store placement, the account key, the deployment, the adoption and the policy. */
   def bound(reservation: Reservation, expected: chronicle.PostgresTransferFence.Bindings): Unit = {
     val header = reservation.frozen.header
-    val agreed = header.sourceLayout == chronicle.PostgresLifecycle.searchFillSchema._2 && header.placement == Placement.Store &&
-      reservation.frozen.request.placement == Placement.Store && header.freeze == reservation.id.value &&
+    val agreed = header.sourceLayout == chronicle.PostgresLifecycle.searchFillSchema._2 && header.placement == expected.placement &&
+      reservation.frozen.request.placement == expected.placement && header.freeze == reservation.id.value &&
       header.accountKeyIdentity == expected.accountKeyIdentity && header.deployment == expected.deployment &&
       header.adoption == expected.adoption && header.policy == expected.policy
     if (!agreed) refuse(Reason.Declaration, "the reservation's header is not the trusted deployment's")

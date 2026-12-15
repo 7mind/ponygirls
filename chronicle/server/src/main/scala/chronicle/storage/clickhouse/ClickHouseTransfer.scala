@@ -337,6 +337,17 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   def committed(r: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = physicalTarget.flatMap(id => read { view =>
     pins(r, id); matching(view, r); receipt(view, r, sequence)
   })
+  /** The journal's progress and the receipt of its last block (the one before the Ready progress), read of a transfer that is
+    * ALREADY Complete: the historical record that a checked reopen compares with the read-back head. It is the one reader of
+    * the journal that a Files importer without a loan has: the checks are those of [[complete]] (`matching` with the files
+    * admission: the reservation, the bindings, the run), no directory is read, nothing is written, and a transfer that is not
+    * Complete is refused `NotReady`. It unlocks no operation of the importer. */
+  def historical(r: Reservation): IO[(Progress, Option[JournalEntry])] = physicalTarget.flatMap(id => read { view =>
+    pins(r, id); matching(view, r, files = true)
+    check(view.get(CompleteEvent, Archive).nonEmpty, Refusal.NotReady)
+    val done = progress(view)
+    done -> Option.when(done.sequence.value > 0L)(Sequence(done.sequence.value - 1L)).flatMap(receipt(view, r, _))
+  })
   private def receipt(view: ReadView, r: Reservation, sequence: Sequence): Option[JournalEntry] = view.get(Journal, slot(sequence)).map { row =>
     val saved = unpack[Receipt](row.body)
     check(saved.expected.sequence == sequence && saved.next.sequence == sequence.next, Refusal.JournalDivergence)

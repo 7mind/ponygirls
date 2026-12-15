@@ -70,6 +70,18 @@ private[chronicle] object ClickHouseSelectedFailures {
     case other => started(other)
   }
 
+  /** The one standing of a completed Files import that a Store import has not: the inherited directory is not exactly the one
+    * the import handed off (another inode, a copied marker, a missing, wrong or aliased hand-off stamp, a root that is not the
+    * selected one), or the hand-off that the completion recorded is not the selected pin's. Nothing was written or unlinked. */
+  private val Root = Answer("store-import-root", "the directory is not exactly the one that the ClickHouse import handed off: it is not started, and nothing was written")
+
+  /** [[importing]] for the entrance of an import whose upload bytes lie in a directory ([[ClickHouseImportedFilesStart]]): the
+    * directory's own standing is [[Root]]; every other reason is the same standing as for a Store import and has its code. */
+  def filesImporting(error: Throwable): Throwable = error match {
+    case TransferFailure(Refusal.RootAuthority, _, _) | _: ByteFailure.Binding => typed(Root)
+    case other => importing(other)
+  }
+
   private val Imported = Answer("store-imported", "a completed import is not started by this entrance")
   private val Unknown = Answer(Unsafe, "the ClickHouse archive is in a state this release does not start")
   private val Moved = answer(Reason.Moved)
