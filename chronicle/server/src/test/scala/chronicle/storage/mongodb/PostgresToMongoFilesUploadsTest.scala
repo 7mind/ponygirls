@@ -449,8 +449,8 @@ final class PostgresToMongoFilesUploadsTest extends munit.FunSuite {
       }
       println(s"  new in the directory after the second serving: ${kept(afterFirst, listing(w.root.path), "after the second serving").groupBy(e => if (isObject(e)) "objects" else e.kind + " " + e.name.split('/').head).view.mapValues(_.size).toMap}")
 
-      SeedImage.compare(mongo, imported, sessions)
       AdmissionProof(w.seen, sessions.find(_.name == "one part, 233 bytes").get)
+      SeedImage.compare(mongo, imported, sessions)
     } })
   }
 }
@@ -474,7 +474,7 @@ private[mongodb] object SeedImage {
   /** The two sessions compared: one committed part upload of 233 bytes, and an append over a base revision. */
   private def chosen(sessions: Vector[Session]): Vector[Session] = sessions.filter(s => s.name == "one part, 233 bytes" || s.name == "append over a base")
   private def uploadsOf(mongo: MongoFixture, s: Session): Vector[Map[String, String]] =
-    mongo.db.rows(UploadRows.attempts.name).filter(d => d.getString("key").getValue == Uploads.sourceKey(s.identity)).sortBy(_.getInt32("attempt").getValue).map(normal)
+    mongo.db.rows(UploadRows.attempts.name).filter(d => d.getString("key").getValue == Uploads.sourceKey(s.identity)).sortBy(d => "\"expectedRevision\":(\\d+)".r.findFirstMatchIn(d.getString("declaration").getValue).get.group(1).toInt).map(normal)
   private def revisionsOf(mongo: MongoFixture, id: UUID): Vector[Map[String, String]] =
     mongo.db.rows("ch_revisions").filter(d => d.get("_id").toString.contains(id.toString)).map(normal).sortBy(_.getOrElse("_id", ""))
   def of(mongo: MongoFixture, sessions: Vector[Session]): Vector[(String, Vector[Map[String, String]], Vector[Map[String, String]])] =
