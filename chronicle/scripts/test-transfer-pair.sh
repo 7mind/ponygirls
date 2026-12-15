@@ -13,7 +13,11 @@ case "$lane" in
     config=PostgresMongoSuites
     prefix=chronicle.storage.mongodb.PostgresToMongo
     binary=MONGODB_BIN
-    bound=()
+    # The fixture's bound on its command, in place of its default of an hour (the owner's rule for a lane's guard:
+    # about twice its largest measured whole-lane time). Measured on 15 December 2026: 2,453 s whole with 18 suites
+    # and 2,662 s with 19 (host load 23 and 34); five rehearsal classes merged since add 402 s of measured suite
+    # time: about 3,065 s. Set again by the coordinator when the lane's measured time changes.
+    bound=(--child-timeout-seconds=6150)
     ;;
   clickhouse)
     config=PostgresClickHouseSuites
