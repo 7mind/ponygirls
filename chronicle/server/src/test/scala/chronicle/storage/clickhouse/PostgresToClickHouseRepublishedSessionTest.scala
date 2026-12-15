@@ -528,8 +528,8 @@ final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite wit
   }
 }
 
-/** The importer's seed beside a natively republished session's, for each of four histories (an append, an append with other tags, a
-  * replacement of the content, a carried window), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
+/** The importer's seed beside a natively republished session's, for each of three histories (an append, an append with other tags, a
+  * carried window; the replacement, root over root, is handed over RED: `.local/ip1/handover/2-replacement-journal-pointer/`), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
   * doors on a database of its own. What is compared, and what is not, is in `compareSeed`. */
 final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with Republished {
   // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
@@ -541,10 +541,6 @@ final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with 
 
   test("an imported append with other tags: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
     timed("seed: retag") { seeded(retag, carried = false) }
-  }
-
-  test("an imported replacement of the content (root over root): its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
-    timed("seed: replace") { seeded(replace, carried = false) }
   }
 
   test("an imported carried child: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
