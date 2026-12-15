@@ -408,6 +408,10 @@ private[mongodb] object Republished extends munit.Assertions {
 
   // ---- the stored documents of two stores -----------------------------------------------------------------------------------------
 
+  /** A field that holds a time as microseconds. */
+  private val timeish = ".*\\.(at|since|expires|until|received|created|[a-z]+(At|Until|Since|Expires|Time))"
+  /** The key of the library's namespace in its staged rows. */
+  def namespaceKey(namespace: String): String = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(namespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
   /** The leaf texts of a document by path: its known identifiers named, every other identifier and digest told by its kind, JSON texts
     * canonical (the stored key order of a text is the writer's). `_id` is left out: a key embeds generated identifiers. */
   def flat(doc: BsonDocument, ids: Map[String, String]): Map[String, String] = {
@@ -423,6 +427,9 @@ private[mongodb] object Republished extends munit.Assertions {
       case t: BsonString => out(at) = mask(t.getValue)
       case b: org.bson.BsonBinary => out(at) = s"<binary:${b.getData.length}>"
       case n if n.isNull => out(at) = "null"
+      case l: org.bson.BsonInt64 => out(at) = if (at.matches(timeish)) "<time>" else l.getValue.toString
+      case i: org.bson.BsonInt32 => out(at) = i.getValue.toString
+      case f: org.bson.BsonBoolean => out(at) = f.getValue.toString
       case other => out(at) = other.toString
     }
     doc.entrySet.asScala.toVector.filter(_.getKey != "_id").sortBy(_.getKey).foreach(e => walk(e.getValue, s".${e.getKey}"))
@@ -555,7 +562,7 @@ final class PostgresToMongoRepublishedSessionTest extends ServerSuite {
 /** The stored documents of a session published twice and imported, against those of a NATIVE MongoDB store after the same history written
   * natively through its own doors, document by document: generations, publications, pieces, the journal's attempts, the library's ledger
   * and its staged rows (the head and the life of the pieces namespace; the other rows by family). Identifiers the two histories do not share
-  * are told by role, digests by kind, every other leaf is compared; the table of differences is printed and asserted. */
+  * are told by role, digests by kind, every other leaf is compared. Each table of differences is asserted exactly; each entry has its reason. */
 final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
   // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 15.minutes
@@ -563,9 +570,29 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
   import Rehearsed.Sections
 
   private type Table = Map[String, (String, String)]
-  private def b64(text: String): String = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+  private val none: Table = Map.empty
 
-  private def seeded(mongo: TestDatabase, spec: Spec): Unit = timed(spec.label) { inWorld(mongo, spec) { w =>
+  /** What the import holds of a text-form space's installation that a native MongoDB publication does not write: the mark of the half form on
+    * its generation (`MongoTransferGenerationVectorForm`; read back by `MongoTransferSearchPiecesRead.installed`, which compares it with the
+    * attempt's form), which MongoDB's own publication never writes because it always installs Float32 (`MongoPublicationPieces.vectorForm`). */
+  private val mark: Table = Map(".pieceForm" -> (("Float16", "<absent>")))
+  /** The one difference that the exporter's change creates: the installed attempt's expectation (the head the replaced installation left) and
+    * carry parent. A native publication records them, the import cannot: no target held the head the source's switch replaced, and the manifest
+    * has no record of it. The same form difference as the mark. `origin.staged` is the candidate's identity text, where the source's staged
+    * identity is not on the wire (a gap `DONE-m14b` names). */
+  private val expectation: Table = Map(
+    ".binding.indexed.expected" -> (("null", "<absent>")),
+    ".binding.indexed.expected.metadata" -> (("<absent>", "<uuid>")),
+    ".binding.indexed.expected.pin.id" -> (("<absent>", "<uuid>")),
+    ".binding.indexed.expected.pin.version" -> (("<absent>", "G1.<hex>")),
+    ".binding.indexed.form" -> (("Float16", "Float32")),
+    ".binding.origin.staged" -> (("G2", "G2/2")))
+  /** An archive vector: the import writes the source's stored half vector of each piece of the head's publication and an explicit absence for a
+    * generation the source no longer indexes; a native writer leaves the field out (the coupled form, whose vector is borrowed from the
+    * parent while the parent is current: `PieceDocs.document`, `Generations.scala`). */
+  private def archive(generation: Int): Table = Map(".archive" -> ((if (generation == 0) "null" else "<binary:14>", "<absent>")))
+
+  private def seeded(mongo: TestDatabase, spec: Spec, attempt: Table, families: Map[String, (Int, Int)]): Unit = timed(spec.label) { inWorld(mongo, spec) { w =>
     val sections = new Sections
     val (_, written) = source(w, spec)
     w.migrate()
@@ -578,48 +605,50 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
       def named(of: Written): Map[String, String] = Map(of.id.toString -> "S") ++ of.generations.zipWithIndex.map((g, k) => g.toString -> s"G${k + 1}")
       val (ni, nn) = (named(written), named(own))
       def row(db: TestDatabase, collection: String, key: String): Option[BsonDocument] = db.rows(collection).find(_.getString("_id").getValue == key)
-      def compare(what: String, imported: Option[BsonDocument], native: Option[BsonDocument]): Table = {
+      def compare(what: String, imported: Option[BsonDocument], native: Option[BsonDocument], expected: Option[Table]): Unit = {
         val d = differing(imported.fold(Map.empty[String, String])(flat(_, ni)), native.fold(Map.empty[String, String])(flat(_, nn)))
         val shown = Vector(Option.when(imported.isEmpty)("not in the import"), Option.when(native.isEmpty)("not in the native store")).flatten ++
           d.toVector.sortBy(_._1).map((path, v) => s"$path: ${v._1} | ${v._2}")
         println(s"    $what: ${if (shown.isEmpty) "no difference" else shown.mkString("; ")}")
-        d
+        expected.foreach(table => assertEquals(d, table, what))
       }
       val gens = written.generations
-      sections("the generation documents") {
-        gens.indices.foreach(k => compare(s"generation G${k + 1}", row(w.mongo, GenerationDocs.collection.name, gens(k).toString), row(f.db, GenerationDocs.collection.name, own.generations(k).toString)))
+      sections("the generation documents: the first is the native one, the second has the mark besides") {
+        gens.indices.foreach(k => compare(s"generation G${k + 1}", row(w.mongo, GenerationDocs.collection.name, gens(k).toString), row(f.db, GenerationDocs.collection.name, own.generations(k).toString),
+          Some(if (k == gens.size - 1) mark else none)))
       }
       sections("the publication document") {
-        compare("publication", row(w.mongo, "ch_published", written.id.toString), row(f.db, "ch_published", own.id.toString))
+        compare("publication", row(w.mongo, "ch_published", written.id.toString), row(f.db, "ch_published", own.id.toString), Some(none))
       }
-      sections("the archive's pieces, row by row") {
+      sections("the archive's pieces, row by row: only the archive vector") {
         gens.indices.foreach(k => (0 until written.chunks(k).size).foreach(j => compare(s"piece G${k + 1}/$j",
-          row(w.mongo, PieceDocs.collection.name, PieceDocs.key(gens(k), j)), row(f.db, PieceDocs.collection.name, PieceDocs.key(own.generations(k), j)))))
+          row(w.mongo, PieceDocs.collection.name, PieceDocs.key(gens(k), j)), row(f.db, PieceDocs.collection.name, PieceDocs.key(own.generations(k), j)), Some(archive(k)))))
       }
-      sections("the journal's attempts") {
+      sections("the journal: the replaced installation's attempt is the native store's alone; the current one differs by the expectation and the forms") {
         def attemptRows(db: TestDatabase, generation: UUID): Vector[BsonDocument] =
           db.rows(MongoPiecesJournalDocs.collection.name).filter(d => MongoPiecesJournalDocs.attempt(d).key.candidate == generation)
-        gens.indices.foreach { k =>
-          val (i, n) = (attemptRows(w.mongo, gens(k)), attemptRows(f.db, own.generations(k)))
-          println(s"    attempts of G${k + 1}: ${i.size} in the import, ${n.size} in the native store")
-          i.zipAll(n, null, null).foreach((a, b) => compare(s"attempt of G${k + 1}", Option(a), Option(b)))
-        }
+        val counts = gens.indices.map(k => (attemptRows(w.mongo, gens(k)).size, attemptRows(f.db, own.generations(k)).size))
+        println(s"    attempts by generation (import, native): ${counts.mkString(", ")}")
+        assertEquals(counts.toList, List((0, 1), (1, 1)))
+        compare("attempt of G2", attemptRows(w.mongo, gens(1)).headOption, attemptRows(f.db, own.generations(1)).headOption, Some(attempt))
       }
-      sections("the library's ledger") {
+      sections("the library's ledger differs by its time only") {
         val (i, n) = (w.mongo.rows("retrieval_manifests"), f.db.rows("retrieval_manifests"))
-        println(s"    manifests: ${i.size} in the import, ${n.size} in the native store")
-        i.zipAll(n, null, null).foreach((a, b) => compare("manifest", Option(a), Option(b)))
+        assertEquals((i.size, n.size), (1, 1))
+        compare("manifest", i.headOption, n.headOption, Some(none))
       }
-      sections("the library's staged rows: the head and the life of the pieces namespace, the rows by family") {
+      sections("the library's staged rows: the replaced installation's rows and the native work rows are the native store's alone") {
         def prefixed(db: TestDatabase, prefix: String): Option[BsonDocument] = db.rows(MongoRetrieval.Staged).find(_.getString("_id").getValue.startsWith(prefix))
-        val ns = SessionProjection.piecesNamespace
-        compare("staged head", prefixed(w.mongo, s"h/$ns/"), prefixed(f.db, s"h/$ns/"))
-        compare("staged life", prefixed(w.mongo, s"l/$ns/"), prefixed(f.db, s"l/$ns/"))
-        def families(db: TestDatabase): Map[String, Int] = db.rows(MongoRetrieval.Staged).groupBy(_.getString("_id").getValue.takeWhile(_ != '/')).view.mapValues(_.size).toMap
-        val (i, n) = (families(w.mongo), families(f.db))
-        println(s"    staged rows by family (import / native): ${(i.keySet ++ n.keySet).toVector.sorted.map(k => s"$k ${i.getOrElse(k, 0)}/${n.getOrElse(k, 0)}").mkString(", ")}")
+        val ns = namespaceKey(SessionProjection.piecesNamespace)
+        compare("staged head", prefixed(w.mongo, s"h/$ns/"), prefixed(f.db, s"h/$ns/"), None)
+        compare("staged life", prefixed(w.mongo, s"l/$ns/"), prefixed(f.db, s"l/$ns/"), None)
+        def counted(db: TestDatabase): Map[String, Int] = db.rows(MongoRetrieval.Staged).groupBy(_.getString("_id").getValue.takeWhile(_ != '/')).view.mapValues(_.size).toMap
+        val (i, n) = (counted(w.mongo), counted(f.db))
+        val table = (i.keySet ++ n.keySet).toVector.sorted.map(k => k -> ((i.getOrElse(k, 0), n.getOrElse(k, 0)))).toMap
+        println(s"    staged rows by family (import, native): ${table.toVector.sortBy(_._1).map((k, v) => s"$k $v").mkString(", ")}")
+        assertEquals(table, families)
       }
-      sections("the installed attempt's expectation and carry parent are the one difference of the journal the exporter creates") {
+      sections("the installed attempt's expectation and carry parent are what the exporter's change removes") {
         val i = attemptOf(w.mongo, written.id, gens.last)
         val n = attemptOf(f.db, own.id, own.generations.last)
         println(s"  imported attempt: ${roles(i.toString)}\n  native attempt:   ${roles(n.toString)}")
@@ -630,8 +659,10 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
     sections.done()
   } }
 
-  database.test(append.label)(mongo => seeded(mongo, append))
-  database.test(root.label)(mongo => seeded(mongo, root))
+  database.test(append.label)(mongo => seeded(mongo, append, expectation + (".checked" -> (("4", "2"))),
+    Map("a" -> ((2, 4)), "b" -> ((10, 19)), "d" -> ((2, 4)), "h" -> ((2, 2)), "i" -> ((2, 4)), "l" -> ((2, 2)), "p" -> ((4, 4)), "r" -> ((4, 4)), "s" -> ((2, 4)), "u" -> ((10, 19)), "w" -> ((0, 4)))))
+  database.test(root.label)(mongo => seeded(mongo, root, expectation + (".binding.pointer" -> (("null", "G1"))),
+    Map("a" -> ((2, 4)), "b" -> ((8, 17)), "d" -> ((2, 4)), "h" -> ((2, 2)), "i" -> ((2, 4)), "l" -> ((2, 2)), "p" -> ((2, 4)), "r" -> ((2, 4)), "s" -> ((2, 4)), "u" -> ((8, 17)), "w" -> ((0, 4)))))
 }
 
 /** What the proof still refuses on an import of a session published twice (a replacement with changed tags, so that nothing of the first
@@ -704,7 +735,7 @@ final class PostgresToMongoRepublishedProofTest extends ServerSuite {
         planted += "piece restored" -> (row(PieceDocs.collection.name, PieceDocs.key(g2, 0)) == second)
         read("the piece restored")
         // 3. The installation named by the first generation: the stored head's version.
-        val headKey = s"h/${SessionProjection.piecesNamespace}/${hex(id.toString)}"
+        val headKey = s"h/${namespaceKey(SessionProjection.piecesNamespace)}/${hex(id.toString)}"
         val head = row(MongoRetrieval.Staged, headKey)
         val version = head.getDocument("head").getDocument("pin").getString("version").getValue
         assert(version.startsWith(s"$g2."), s"the stored head names another generation than the second: $version")
