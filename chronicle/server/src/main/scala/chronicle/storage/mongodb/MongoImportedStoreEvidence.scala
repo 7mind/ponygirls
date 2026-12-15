@@ -63,16 +63,13 @@ private[mongodb] object MongoImportedStoreEvidence {
   def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted]): Read = read(store, endpoint, wanted, Placement.Store)
 
   /** The same, for the placement the caller SELECTED (required: a Store import, or a Files import over the root the operator chose).
-    * A reservation of the other placement, or of another root, is [[MongoImportedStoreStart.Reason.Placement]] before anything else
-    * of the control document is believed. A Files import must hold the file extent catalogue the transfer made. */
+    * The decisions come in this order, each its own code: no reservation (`NotImported`), a reservation of the other placement or of
+    * another root (`Placement`), a mode that is not Complete (`Standing`); only then, for a Files import, the extent collections the
+    * transfer makes and the stored binding row (`Catalogue`, `Placement`), and the rest of the evidence. */
   def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted], selected: Placement): Read = {
     val before = physical(endpoint, store)
     val target = incarnation(before, endpoint)
-    selected match {
-      case Placement.Store => ()
-      case _: Placement.Files => requireExtents(before)
-    }
-    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected)) catch {
+    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected, () => requireExtents(before))) catch {
       case failure: MongoFailure if failure.kind == MongoFailure.Kind.Layout => refuse(Reason.NotImported, "the store has no head")
     }
     val after = physical(endpoint, store)
@@ -95,7 +92,7 @@ private[mongodb] object MongoImportedStoreEvidence {
       refuse(Reason.Catalogue, "the file extent collections of the transfer are incomplete")
   }
 
-  private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted], selected: Placement): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness])], MongoSearchStartup.Saved, Long) = {
+  private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted], selected: Placement, extents: () => Unit): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness])], MongoSearchStartup.Saved, Long) = {
     val head = unit.head
     val state = MongoTransferJournal.current(unit).getOrElse {
       if (MongoTransferJournal.anchored(unit)) refuse(Reason.Evidence, "an anchor without a control document")
@@ -110,9 +107,15 @@ private[mongodb] object MongoImportedStoreEvidence {
       case (Placement.Store, _: Placement.Files) => refuse(Reason.Placement, "a Store reservation under a Files selection")
       case (Placement.Files(held), Placement.Files(pin)) =>
         if (held != pin) refuse(Reason.Placement, "the reservation's root is not the selected one")
-        MongoFilePlacement.requireImported(unit, pin)
+        // The source archive the header names is the archive the selected root was reserved for.
+        if (reservation.frozen.header.archive != pin.archive) refuse(Reason.Placement, "the header's source archive is not the selected root's")
     }
     if (state.mode != MongoTransferJournal.Mode.Complete) refuse(Reason.Standing, "a transfer that is not complete")
+    // A Complete Files import holds the extent collections the transfer made and the binding row of the selected root.
+    selected match {
+      case Placement.Store => ()
+      case Placement.Files(pin) => extents(); MongoFilePlacement.requireImported(unit, pin)
+    }
     if (reservation.target != target) refuse(Reason.Evidence, "the reservation names another incarnation")
     MongoTransferJournal.checkAnchor(unit, reservation)
     if (MongoTransferJournal.negative(unit, reservation.id).nonEmpty) refuse(Reason.Standing, "a negative decision")

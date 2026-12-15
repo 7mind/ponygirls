@@ -25,7 +25,8 @@ import scala.util.control.NonFatal
   * handle only, it reads the occurrence again, makes the collections of the release's catalogue that the import left absent
   * (the guarded lifecycle requires a bare catalogue before joined preparation), reads it again, and installs the joined
   * rules, the registry's remainder and the receipt in the lifecycle's own unit (`MongoSearchStartup.installing`). A handle that
-  * already holds the receipt is lent without any write. [[strict]] only inspects: it consumes the checked resource, never
+  * already holds the receipt is lent with the one write an ordinary start makes on every launch, the queue's repair ([[repair]]:
+  * job rows, and none where the queue needs none). [[strict]] only inspects: it consumes the checked resource, never
   * activates it and never opens another store beside it; an import without a receipt is refused `migration-required` and nothing
   * is written. */
 private[mongodb] object MongoSelectedImported {
@@ -86,7 +87,10 @@ private[mongodb] object MongoSelectedImported {
     * that needs no repair is not written at all. */
   private[mongodb] def repair(startup: MongoSearchStartup, report: String => Unit): Unit = {
     val storage = startup.storage
-    report(ArchiveLifecycle.startFillLine(storage.startJobs(storage.reading(_.now))))
+    val (at, changed) = storage.reading(unit => unit.now -> SpaceChanges.latest(unit))
+    report(ArchiveLifecycle.startFillLine(storage.startJobs(at)))
+    // The ordinary start reports the latest embedding-space change on every launch, after its fill line.
+    changed.foreach(record => report(record.line))
   }
 
   /** The handle of a strict command: the checked one, installed already, or a refusal; nothing is written either way. */
