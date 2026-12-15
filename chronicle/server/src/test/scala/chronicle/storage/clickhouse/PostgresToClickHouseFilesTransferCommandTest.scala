@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.*
-import chronicle.PublicationFixtures.{Scripted, Vectors, context, request as publication}
+import chronicle.PublicationFixtures.{Scripted, Vectors, dense, request as publication}
 import chronicle.TransferCommandBindings.{FilesOpener, FilesPlacement, Native, NativeRequest, Release}
 import chronicle.api.{ContentView, MessagesResult, PassageSpansResult, PassagesResult, RawFileInfo, RawManifest, RawResult, SessionInfo, StatusResult, UploadPhase}
 import chronicle.storage.clickhouse.ImportedFilesObservations as Observations
@@ -569,12 +569,12 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
     * upload of two parts that ends inside a block. Three revisions, four objects. Returns S's id. */
   private def rich(w: World): (UUID, ContentView) = w.serving { s =>
     val worker = ModelFixtures.worker(s.archive, new Scripted, new Vectors, w.cfg, new WorkerLog().logger)
-    val one = publication(List(context(0)))
+    val one = publication(dense(3))
     val first = s.archive.ingest("a", one)
     assert(worker.once.unsafeRunSync(), "the worker published nothing")
     val published = s.archive.session("a", first.sessionId).view
     assert(published.generationId.nonEmpty, "the first revision is not published")
-    s.archive.ingest("a", publication(List(context(0), context(1)), Some(one.source), 1))
+    s.archive.ingest("a", publication(dense(4), Some(one.source), 1))
     val identity = UploadFixtures.source()
     val twoParts = Vector(UploadFixtures.header(1) ++ UploadFixtures.pi("u1", "s", "user", "question λ🐎", 1), UploadFixtures.pi("a1", "u1", "assistant", "answer é", 2))
     val opened = s.uploads.open("a", UploadFixtures.declaration(identity, 0, twoParts.reduce(_ ++ _), None))
@@ -865,15 +865,15 @@ final class PostgresToClickHouseFilesTransferWrongParentTest extends munit.FunSu
   // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 45.minutes
 
-  test("a substituted parent of the published revision is refused where it is read, nothing is retired; restored, the same world completes") {
+  test("a substituted parent of the published revision is refused where it is read, nothing is retired, and the refusal stays") {
     timed("wrong parent") { inWorld() { w =>
       val steps = new Steps
       val session = w.serving { s =>
         val worker = ModelFixtures.worker(s.archive, new Scripted, new Vectors, w.cfg, new WorkerLog().logger)
-        val one = publication(List(context(0)))
+        val one = publication(dense(3))
         val first = s.archive.ingest("a", one)
         assert(worker.once.unsafeRunSync(), "the worker published nothing")
-        s.archive.ingest("a", publication(List(context(0), context(1)), Some(one.source), 1))
+        s.archive.ingest("a", publication(dense(4), Some(one.source), 1))
         first.sessionId
       }
       val untouched = listing(w.root.path)
@@ -905,13 +905,16 @@ final class PostgresToClickHouseFilesTransferWrongParentTest extends munit.FunSu
         assertEquals(listing(w.root.path), untouched)
         assertEquals(w.observed, planted)
       }
-      // The control: the same row restored, the same resume completes.
-      run(engine.write(_.put(one)))
-      steps("restored, the exact resume completes") {
-        assertEquals(run(engine.read(_.get(one.kind, one.key))).map(_.body), Some(one.body))
-        val done = w.invoke("resume")
-        assertEquals((done.code, done.completed, done.refusal), (0, true, None), done.text)
-        w.checkedHandoff(untouched)
+      // The control of this world is the resume case: the same shape (an older published revision beside a newer head) completes there.
+      // The plant itself is a foreign write into the target's database, so restoring the row cannot repair this world (the target is
+      // then refused `TargetOccupied` at Verify): the veto stays, and stays the same.
+      steps("a second resume meets the same refusal and moves nothing") {
+        val again = w.invoke("resume")
+        assertEquals((again.code, again.refusal, again.kind), (1, refused.refusal, refused.kind), again.text)
+        assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
+        assertEquals(w.rootNow()._2, None)
+        assertEquals(listing(w.root.path), untouched)
+        assertEquals(w.observed, planted)
       }
       steps.finish()
     }}
@@ -923,7 +926,7 @@ final class PostgresToClickHouseFilesTransferExtentSwapTest extends munit.FunSui
   // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 45.minutes
 
-  test("equal-content objects of two sources, their ids swapped in the spans, are refused at the extents; restored, the same world completes") {
+  test("equal-content objects of two sources, their ids swapped in the spans, are refused at the extents, nothing is retired, and the refusal stays") {
     timed("extent swap") { inWorld() { w =>
       val steps = new Steps
       val content = UploadFixtures.header(1) ++ UploadFixtures.pi("u1", "s", "user", "equal bytes λ🐎", 1)
@@ -963,13 +966,14 @@ final class PostgresToClickHouseFilesTransferExtentSwapTest extends munit.FunSui
         assertEquals(listing(w.root.path), untouched)
         assertEquals(w.observed, planted)
       }
-      run(engine.write { view => view.put(a); view.put(b) })
-      steps("restored, the exact resume completes and the successor reads both bytes") {
-        val now = run(engine.read(_.range(ChronicleKinds.FileSpan.page()(None, 100)))).toVector.sortBy(_.key)
-        assertEquals(now.map(r => r.key -> r.columns.s1), Vector(a.key -> a.columns.s1, b.key -> b.columns.s1))
-        val done = w.invoke("resume")
-        assertEquals((done.code, done.completed, done.refusal), (0, true, None), done.text)
-        w.checkedHandoff(untouched)
+      // As for the parent: the plant is a foreign write, the veto stays, and stays the same.
+      steps("a second resume meets the same refusal and moves nothing") {
+        val again = w.invoke("resume")
+        assertEquals((again.code, again.refusal, again.kind), (1, refused.refusal, refused.kind), again.text)
+        assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
+        assertEquals(w.rootNow()._2, None)
+        assertEquals(listing(w.root.path), untouched)
+        assertEquals(w.observed, planted)
       }
       steps.finish()
     }}
