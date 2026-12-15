@@ -5,7 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.Wire
 import chronicle.TransferCommandBindings.{Authority, FilesOpener, FilesPlacement, Native, NativeRequest, Release, RootLoan}
-import chronicle.api.{ContentView, IngestReceipt, IngestRequest, RawFile, RawFileInfo, SourceIdentity}
+import chronicle.api.{ContentView, GroupsResult, IngestReceipt, IngestRequest, RawFile, RawFileInfo, SourceIdentity}
 import chronicle.plugins.StoreLaunch
 import chronicle.storage.files.{DiskByteFixture, FileLayout, ObjectId, RootBinding, Shard}
 import chronicle.storage.transfer.*
@@ -31,7 +31,7 @@ import MongoExtentRows.Objects
   * real owned MongoDB, by the REAL unsliced `migrate-store` command (`TransferCommand.executeWith`) and the command's OWN loan of
   * the directory: the release carries only `mongoFiles` (the endpoint's own opener, handed the unchanged `FilesPlacement`); the
   * wrapper that observes the importer delegates every call and replaces no capability. Nothing positive is planted where a product
-  * writer exists: the history of the source (an earlier registered space, part uploads and a whole ingest, an earlier and the current
+  * writer exists: the history of the source (an earlier registered space, whole ingests and an append, an earlier and the current
   * revision, equal-content objects, non-ASCII bytes, an owner and readers that are denied) is written through the source's own
   * serving door; damage is planted in the store's own stored form or as a real file of the directory and read back.
   *
@@ -108,16 +108,20 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
   def stampsOf(l: Vector[Entry]): Vector[Entry] = l.filter(_.name.startsWith(".handoff-v1-"))
   def idOf(e: Entry): String = e.name.split('/').last
 
-  /** The entries that a successful write may add beside its objects: the shard directories and the shard locks of the shards that got an
-    * object. The name of the first entry that is anything else. */
-  def unexplained(born: Vector[Entry]): Option[String] = {
-    val shards = born.filter(isObject).map(e => e.name.split('/')(1)).toSet
-    born.find { e =>
+  /** What a directory gained beside the objects of the writes: the object files must be EXACTLY the ids `gained` that the store's own object
+    * rows gained since the earlier boundary, each with its shard directory and its shard lock, and nothing else (no second stamp, no
+    * temporary, no link, no unowned final). The first thing that is not so, told. */
+  def unexplained(born: Vector[Entry], gained: Set[String]): Option[String] = {
+    val objects = born.filter(isObject)
+    val shards = objects.map(e => e.name.split('/')(1)).toSet
+    if (objects.map(idOf).toSet != gained || objects.size != gained.size)
+      Some(s"the new object files ${objects.map(idOf).sorted} are not the ids the store's rows gained ${gained.toVector.sorted}")
+    else born.find { e =>
       val parts = e.name.split('/')
       val shardDir = e.kind == "dir" && parts.length == 2 && parts(0) == "objects" && shards(parts(1))
       val shardLock = e.kind == "file" && e.name.matches("\\.shard-[0-9a-f]{2}\\.lock") && shards(e.name.substring(7, 9))
       !(isObject(e) || shardDir || shardLock)
-    }.map(_.name)
+    }.map(e => s"an entry that no write explains: ${e.name}")
   }
 
   /** Every entry of `before` is in `after` as it was (type, device, inode, links, length, digest): the marker alone may gain
@@ -186,7 +190,7 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
   val c3: UploadFixtures.Content = c2 ++ d3
   val c4: UploadFixtures.Content = UploadFixtures.header(1) ++ UploadFixtures.pi("n1", "s", "user", "written after the transfer — ✓ 🐎", 1)
   val cb: UploadFixtures.Content = UploadFixtures.header(1) ++ UploadFixtures.pi("x1", "s", "user", "for b only — 秘密 🔐", 1)
-  /** What the source's serving door wrote: the session of two revisions (by part uploads), its twin of equal content (by ingest) and
+  /** What the source's serving door wrote: the session of two revisions (an ingest and its append), its twin of equal content and
     * another owner's session. */
   final case class Seeded(s1: UUID, identity1: SourceIdentity, s2: UUID, s3: UUID, ghost: UUID, twinRequest: IngestRequest, twinReceipt: IngestReceipt) {
     /** The sessions of the inherited history: the jobs of a session written afterwards are not part of what PostgreSQL answered. */
@@ -226,6 +230,10 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
 
   final class Hooks {
     @volatile var beforePreflight: IO[Unit] = IO.unit
+    /** The longest completed call of each importer operation, in milliseconds. */
+    private val longest = scala.collection.mutable.Map.empty[String, Long]
+    def timed[A](name: String)(work: IO[A]): IO[A] = work.timed.map { (took, a) => longest.synchronized { longest(name) = math.max(longest.getOrElse(name, 0L), took.toMillis) }; a }
+    def longestCalls: String = longest.synchronized(longest.toVector.sortBy(_._1).map((n, ms) => s"$n ${ms} ms").mkString(", "))
     @volatile var afterReserve: IO[Unit] = IO.unit
     @volatile var afterCommit: (ImportUnit, JournalEntry) => IO[Unit] = (_, _) => IO.unit
     @volatile var afterFill: JournalEntry => IO[Unit] = _ => IO.unit
@@ -242,26 +250,26 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
   final class Tap(base: StoreImport, hooks: Hooks) extends StoreImport {
     def standing(freeze: Option[FreezeId]): IO[TargetStanding] = base.standing(freeze)
     def preflight(reservation: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] =
-      IO.defer(hooks.beforePreflight) *> base.preflight(reservation, manifest, source)
+      IO.defer(hooks.beforePreflight) *> hooks.timed("preflight")(base.preflight(reservation, manifest, source))
     def reserve(admission: Admission): IO[TargetStanding] = base.reserve(admission).flatTap(_ => IO.defer(hooks.afterReserve))
     def journal(reservation: Reservation): IO[Progress] = base.journal(reservation)
     def committed(reservation: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = base.committed(reservation, sequence)
-    def commit(unit: ImportUnit): IO[JournalEntry] = base.commit(unit).flatTap(entry => IO.defer(hooks.afterCommit(unit, entry)))
+    def commit(unit: ImportUnit): IO[JournalEntry] = hooks.timed("commit")(base.commit(unit)).flatTap(entry => IO.defer(hooks.afterCommit(unit, entry)))
     def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] =
-      base.fill(reservation, progress, bounds).flatTap(entry => IO.defer(hooks.afterFill(entry)))
+      hooks.timed(progress.phase match { case _: Phase.Link => "link"; case _ => "fill" })(base.fill(reservation, progress, bounds)).flatTap(entry => IO.defer(hooks.afterFill(entry)))
     def disable(cancelling: Cancelling): IO[Disabled] = base.disable(cancelling)
     def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
     def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] =
-      IO.defer(hooks.beforeVerify) *> base.verifyAt(reservation, witness).flatTap(_ => IO.defer(hooks.afterVerify))
+      IO.defer(hooks.beforeVerify) *> hooks.timed("verifyAt")(base.verifyAt(reservation, witness)).flatTap(_ => IO.defer(hooks.afterVerify))
     def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] =
       base.complete(verified, retirement, root).flatTap(_ => IO.defer(hooks.afterComplete))
-    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = base.exporting(bounds)(view => work(new ExportView {
+    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = hooks.timed("readback")(base.exporting(bounds)(view => work(new ExportView {
       def witness: ExportWitness = view.witness
       def validateClosure: IO[Unit] = view.validateClosure
-      def page(kind: Kind, after: Option[Cursor]): IO[Page] = IO.defer(hooks.readbackPage(kind)) *> view.page(kind, after)
+      def page(kind: Kind, after: Option[Cursor]): IO[Page] = IO.defer(hooks.readbackPage(kind)) *> hooks.timed("readback page")(view.page(kind, after))
       def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = view.fileWindow(file, offset, length)
       def requireUnchanged: IO[Unit] = view.requireUnchanged
-    }))
+    })))
   }
 
   // ---- the world --------------------------------------------------------------------------------------------------------
@@ -373,9 +381,10 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
       val twinRequest = UploadFixtures.request(UploadFixtures.source(), 0, c1)
       val twin = archive.ingest("a", twinRequest)
       val foreign = archive.ingest("b", UploadFixtures.request(UploadFixtures.source(), 0, cb)).sessionId
-      // Sharing: a's group, b invited and accepted. The members of a group read each other's sessions; c reads neither.
+      // Sharing: a's group, b invited and accepted, c invited and left open. The members of a group read each other's sessions; c reads neither
+      // and sees one open invitation.
       val group = UUID.randomUUID(); val invitation = UUID.randomUUID()
-      pgMutations().mutate("a") { u => u.created(group, "files rehearsal"); u.invited(invitation, group, "b") }
+      pgMutations().mutate("a") { u => u.created(group, "files rehearsal"); u.invited(invitation, group, "b"); u.invited(UUID.randomUUID(), group, "c") }
       pgMutations().mutate("b")(_.accepted(invitation, group))
       val seeded = Seeded(r1.sessionId, identity1, twin.sessionId, foreign, UUID.randomUUID(), twinRequest, twin)
       seeded -> answers(archive, archive, pgMutations(), seeded)
@@ -615,6 +624,14 @@ final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
       // What makes every later equality distinguishing: positive answers and refusals, users with logins, an earlier space, owner targets.
       assert(expected.exists { case (label, Right(_)) => label.startsWith("raw"); case _ => false }, "PostgreSQL answered no raw file")
       assert(expected.exists { case (label, Left(_)) => label.startsWith("raw"); case _ => false }, "PostgreSQL refused no reader")
+      def positive(label: String)(test: PartialFunction[Any, Boolean]): Unit =
+        assert(expected.exists((l, a) => l == label && a.exists(v => test.applyOrElse(v, (_: Any) => false))), s"PostgreSQL's answer '$label' is not a nonempty positive one")
+      positive(s"windows a/${seeded.s1}/2") { case Some((_, windows: Vector[?])) => windows.nonEmpty }
+      positive(s"messages b/${seeded.s1}/head") { case m: chronicle.api.MessagesResult => m.messages.nonEmpty }
+      positive(s"session a/${seeded.s3}/head") { case _: chronicle.api.SessionInfo => true }
+      positive("statuses a") { case jobs: List[?] => jobs.nonEmpty }
+      positive("groups c") { case g: GroupsResult => g.invitations.nonEmpty }
+      positive("groups b") { case g: GroupsResult => g.groups.exists(_.members.size == 2) }
       assert(facts.users.exists(u => u._2.nonEmpty || u._4.nonEmpty), "no user of the source has a login or a credential")
       assert(facts.targets.nonEmpty && space.nonEmpty, "the source has no owner target or no earlier space")
       val zero = w.snapshot()
@@ -634,7 +651,7 @@ final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
       val done = w.command("run")
       assertEquals((done.code, done.refusal, done.out.size), (0, None, 1), done.text)
       assertEquals(phasesOf(done).filter(p => Steps.contains(p)).distinct, Steps)
-      println(s"  run: ${done.timings}")
+      println(s"  run: ${done.timings}; longest importer calls: ${w.hooks.longestCalls}")
       soft.check("loan revoked after its callback and after the run")(w.revoked())
       val (retired, handoff, complete) = w.decision()
       assert(done.out.head.contains(retired.reservation.root.hex))
@@ -653,6 +670,13 @@ final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
       assertEquals(w.invoke(List("cancel", w.id.value.toString), on = w.decoy).refusal, Some(Refusal.WrongRetirement.toString))
       assertEquals(w.invoke(List("run", w.id.value.toString), on = w.decoy).refusal, Some(Refusal.SourceChanged.toString))
       assertEquals((w.snapshot(), listing(w.decoy.path)), (mid, decoyBefore))
+
+      // The entrance given the operator's pin of another root: refused by its code, nothing of the directory or the target moves.
+      soft.check("a wrong independent pin at the entrance")({
+        val before = w.snapshot()
+        assertEquals(w.startRefusal(RootBinding(w.pin.version, w.pin.archive, UUID.randomUUID(), w.pin.device, w.pin.inode)), Some("store-placement"))
+        assertEquals(w.snapshot(), before)
+      })
 
       // The first serving, through the entrance with the operator's own pin and a real path.
       var written = Option.empty[UUID]
@@ -675,8 +699,10 @@ final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
       val session = written.getOrElse(fail("the first serving wrote nothing"))
       val afterFirst = listing(w.root.path)
       val born = kept(handed, afterFirst, "after the first serving")
-      assert(born.exists(isObject), "the first serving allocated no object")
-      assertEquals(unexplained(born), None)
+      // The new files are tied to the write by a fresh read of the target's own object rows: exactly the ids that its rows gained.
+      val rowsFirst = w.objectRows().map(_._1.hex).toSet
+      assert(pgObjects.subsetOf(rowsFirst) && rowsFirst != pgObjects, "the first serving's write left no new object row")
+      assertEquals(unexplained(born, rowsFirst -- pgObjects), None)
       assertEquals(w.decision(), (retired, handoff, complete))
 
       // Released: a second handle reads the inherited and the new bytes, then writes and reads once more (an append to an inherited revision).
@@ -684,6 +710,8 @@ final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
         soft.check("directory at the second admission")(assertEquals(listing(w.root.path), afterFirst))
         soft.check("inherited answers, second serving")(w.inheritedEqual(served, expected, seeded))
         soft.check("earlier space, second serving")(assertEquals(w.mongoSpace(), space))
+        soft.check("authority facts, second serving")(assertEquals(w.mongoFacts(served.storage), facts))
+        soft.check("the adoption, second serving")(assertEquals(w.mongoAdoption(), adoption))
         assertEquals(w.rawOf(served, session, 1), List(c4.raw))
         val uploads = served.storage.uploads(w.cfg, UploadPolicy.production)
         val up = uploads.open("a", UploadFixtures.declaration(seeded.identity1, 2, c3, Some(c2))).uploadId
@@ -696,8 +724,9 @@ final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
       })
       val last = listing(w.root.path)
       val more = kept(afterFirst, last, "after the second serving")
-      assert(more.exists(isObject), "the second serving allocated no object")
-      assertEquals(unexplained(more), None)
+      val rowsSecond = w.objectRows().map(_._1.hex).toSet
+      assert(rowsFirst.subsetOf(rowsSecond) && rowsSecond != rowsFirst, "the second serving's write left no new object row")
+      assertEquals(unexplained(more, rowsSecond -- rowsFirst), None)
       assertEquals(w.decision(), (retired, handoff, complete))
       soft.check("the source's writer stays excluded")(w.writerExcluded(Some(Refusal.RootAuthority)))
       soft.done()
@@ -827,7 +856,7 @@ final class PostgresToMongoFilesTransferLostCompleteTest extends munit.FunSuite 
     MongoFixture(mongo => timed("lost complete") { inWorld(mongo) { w =>
       val soft = new Soft
       val (seeded, expected) = w.history()
-      val facts = w.pgFacts()
+      val facts = w.pgFacts(); val pgObjects = w.pgObjects()
       val zero = w.snapshot()
       w.authority
       w.hooks.afterComplete = dropped
@@ -855,7 +884,9 @@ final class PostgresToMongoFilesTransferLostCompleteTest extends munit.FunSuite 
       val serving = w.head
       assert(serving != completed, "the serving write did not advance the head")
       val mid = w.snapshot(); val decoyBefore = listing(w.decoy.path)
-      kept(handed, mid.directory, "after the serving write")
+      val gained = w.objectRows().map(_._1.hex).toSet -- pgObjects
+      assert(gained.nonEmpty, "the serving write left no new object row")
+      assertEquals(unexplained(kept(handed, mid.directory, "after the serving write"), gained), None)
 
       // The retry tells the original decision, whatever the rows say today, and opens no upload root (a decoy is what it is given).
       val replay = w.invoke(List("resume", w.id.value.toString), on = w.decoy)
@@ -926,6 +957,7 @@ final class PostgresToMongoFilesTransferCancelTest extends munit.FunSuite {
       assertEquals(w.invoke(List("resume", w.id.value.toString)).refusal, Some(Refusal.SourceChanged.toString))
       assertEquals(w.snapshot(), settled)
 
+      val pgBefore = w.pgObjects()
       // The directory is PostgreSQL's: a fresh serving resource reads what it answered before the freeze and writes more.
       var wrote = Option.empty[UUID]
       w.source { (archive, uploads) =>
@@ -942,8 +974,9 @@ final class PostgresToMongoFilesTransferCancelTest extends munit.FunSuite {
       }
       val served = listing(w.root.path)
       val born = kept(zero.directory, served, "after PostgreSQL served")
-      assert(born.exists(isObject), "PostgreSQL allocated no object")
-      assertEquals(unexplained(born), None)
+      val pgGained = w.pgObjects() -- pgBefore
+      assert(pgBefore.subsetOf(w.pgObjects()) && pgGained.nonEmpty, "PostgreSQL's writes left no new object row")
+      assertEquals(unexplained(born, pgGained), None)
       assertEquals(stampsOf(served), Vector.empty[Entry])
 
       // With the lease released and the root free, the target's entrances are refused and nothing moves anywhere.
@@ -964,7 +997,8 @@ final class PostgresToMongoFilesTransferCancelTest extends munit.FunSuite {
       unchanged("a handle that never started")
       // PostgreSQL serves once more and reads everything it wrote.
       w.source { (archive, _) => assertEquals(archive.raw("a", wrote.get, Some(1)).files.map(_.content), List(c4.raw)) }
-      kept(served, listing(w.root.path), "after PostgreSQL served again")
+      assertEquals(kept(served, listing(w.root.path), "after PostgreSQL served again"), Vector.empty[Entry])
+      assertEquals(w.pgObjects(), pgBefore ++ pgGained)
       soft.done()
     } })
   }
@@ -1072,7 +1106,7 @@ final class PostgresToMongoFilesTransferRefusalLateTest extends munit.FunSuite {
     } })
   }
 
-  test("a head moved before verifyAt, and after it: TargetChanged, the source stays Frozen, no hand-off is written, the moved head is not reopened") {
+  test("a head moved before verifyAt, and after it: TargetChanged, the source stays Frozen, no hand-off is written; after verifyAt the moved head is not reopened") {
     MongoFixture(mongo => timed("moved head, before verifyAt") { inWorld(mongo) { w =>
       w.history()
       val zero = w.snapshot()
@@ -1120,7 +1154,7 @@ final class PostgresToMongoFilesTransferLimitTest extends munit.FunSuite {
       val zero = w.snapshot()
       w.authority
       val done = w.command("run")
-      println(s"  origin of ${MongoTransfer.FilesPhysicalBytes} bytes (4 files of one object each): exit ${done.code}, ${done.timings}")
+      println(s"  origin of ${MongoTransfer.FilesPhysicalBytes} bytes (4 files of one object each): exit ${done.code}, ${done.timings}; longest importer calls: ${w.hooks.longestCalls}")
       assertEquals((done.code, done.refusal, done.out.size), (0, None, 1), done.text)
       val (retired, _, _) = w.decision()
       w.stamped(zero.directory, retired)
@@ -1134,7 +1168,8 @@ final class PostgresToMongoFilesTransferLimitTest extends munit.FunSuite {
       val zero = w.snapshot()
       w.authority
       val ran = w.command("run")
-      println(s"  origin over the limit: exit ${ran.code}, code ${ran.refusal}, phase ${ran.phase}, ${ran.timings}")
+      println(s"  origin over the limit: exit ${ran.code}, code ${ran.refusal}, phase ${ran.phase}, ${ran.timings}; longest importer calls: ${w.hooks.longestCalls}")
+      frozenOf(w)
       assertEquals((ran.code, ran.refusal, ran.kind), (1, Some(Refusal.Limit.toString), Some(Kind.FileExtent.toString)), ran.text)
       assert(MongoInventory.read(w.mongo.db.endpoint, MongoLimits.production).pristine, "a refused admission wrote to the target")
       assertEquals(w.snapshot().directory, zero.directory)
@@ -1148,7 +1183,8 @@ final class PostgresToMongoFilesTransferLimitTest extends munit.FunSuite {
       val zero = w.snapshot()
       w.authority
       val ran = w.command("run")
-      println(s"  object over the limit: exit ${ran.code}, code ${ran.refusal}, phase ${ran.phase}, ${ran.timings}")
+      println(s"  object over the limit: exit ${ran.code}, code ${ran.refusal}, phase ${ran.phase}, ${ran.timings}; longest importer calls: ${w.hooks.longestCalls}")
+      frozenOf(w)
       assertEquals((ran.code, ran.refusal, ran.kind), (1, Some(Refusal.Limit.toString), Some(Kind.FileExtent.toString)), ran.text)
       assert(MongoInventory.read(w.mongo.db.endpoint, MongoLimits.production).pristine, "a refused admission wrote to the target")
       assertEquals(w.snapshot().directory, zero.directory)
