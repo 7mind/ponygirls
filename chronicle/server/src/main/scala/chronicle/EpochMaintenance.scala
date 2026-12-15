@@ -21,6 +21,12 @@ final class EpochMaintenance private (maintenance: StorageMaintenance,logger: lo
 }
 object EpochMaintenance {
   val interval: FiniteDuration = 60.seconds
+  /** What a loop waits between two passes, and how it waits: the process's own value, so that a graph can be driven
+    * turn by turn without a clock. */
+  final case class Schedule(interval: FiniteDuration,sleep: FiniteDuration => IO[Unit])
+  object Schedule {
+    val production: Schedule = Schedule(EpochMaintenance.interval,IO.sleep)
+  }
   /** Runs a pass after every `interval` (waited by `sleep`) until released. */
   def resource(maintenance: StorageMaintenance,logger: logstage.IzLogger,interval: FiniteDuration,sleep: FiniteDuration => IO[Unit]): Resource[IO,EpochMaintenance] = for {
     supervisor <- Supervisor[IO](await=false)
@@ -30,6 +36,6 @@ object EpochMaintenance {
 }
 /** The server's maintenance loop, over the port the graph binds (PostgreSQL: long background work, every transaction
   * behind the publication gate; restart-robustness spec §5). */
-final class EpochMaintenanceResource(maintenance: StorageMaintenance,logger: logstage.IzLogger) extends Lifecycle.FromPair[IO,EpochMaintenance] {
-  def acquire: IO[(EpochMaintenance,IO[Unit])] = EpochMaintenance.resource(maintenance,logger,EpochMaintenance.interval,IO.sleep).allocated
+final class EpochMaintenanceResource(maintenance: StorageMaintenance,logger: logstage.IzLogger,schedule: EpochMaintenance.Schedule) extends Lifecycle.FromPair[IO,EpochMaintenance] {
+  def acquire: IO[(EpochMaintenance,IO[Unit])] = EpochMaintenance.resource(maintenance,logger,schedule.interval,schedule.sleep).allocated
 }
