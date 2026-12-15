@@ -6,7 +6,7 @@ import chronicle.*
 import chronicle.ProblemPassages.{Decision, Part, Point}
 import chronicle.api.{Message, SourceIdentity, SearchFilter, SearchMode, SearchQuery}
 import chronicle.plugins.{StoreLaunch, StoreModules}
-import chronicle.storage.transfer.{CommitEvidence, NativeCost, TransferPairSupport as Pair}
+import chronicle.storage.transfer.{CommitEvidence, NativeCost, TransferCommandTestInputs, TransferPairSupport as Pair}
 import chronicle.storage.transfer.Manifest.Kind as Logical
 import distage.{Module, ModuleDef}
 import java.nio.file.{Files, Path}
