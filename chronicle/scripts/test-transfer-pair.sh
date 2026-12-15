@@ -6,6 +6,8 @@ dir=$(dirname -- "$0")
 cd "$dir/../.."
 refuse() { printf 'Chronicle transfer runner refused: %s\n' "$1" >&2; exit 2; }
 lane=${1:-}
+pair_parts=0
+part=''
 case "$lane" in
   mongodb)
     config=PostgresMongoSuites
@@ -21,8 +23,15 @@ case "$lane" in
     # about twice its largest measured whole-lane time). Measured on 13 December with 16 suites: about 40 minutes
     # beside the PostgreSQL lane, 2,148 s of sbt on a quiet host. On 14 December the Files control suite joined the
     # lane: its one case completed in 1,365 to 1,553 s (host load 33 to 48), which makes the lane about 62 minutes.
-    # Set again when the lane's measured time changes.
+    # PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from each part's measured whole time.
     bound=(--child-timeout-seconds=7500)
+    # The lane runs as pair_parts parts (--part 0 to pair_parts-1), each on its own source copy, PostgreSQL and ClickHouse:
+    # the classes are split by one TestGroups.assign (build.sbt, chroniclePairPartSettings) over group_seed and a part
+    # fails unless it ran exactly its group. nix/tests/jvm-suites.nix reads pair_parts to make one check a part.
+    # group_seed is set by the coordinator at each cut from the classes' measured times. First value (15 Dec, 25 classes,
+    # times of .local/brief/PAIR-TIMES.md, Files control 1,300 s, lost root 1,047 s): parts of 2,543, 2,658 and 2,565 s (estimates).
+    pair_parts=3
+    group_seed=1473
     ;;
   *) refuse 'expected mongodb or clickhouse' ;;
 esac
@@ -31,16 +40,19 @@ if (( $# == 0 )); then
   task="chronicleServer/$config/testFull"
 elif (( $# == 2 )) && [[ $1 == --suite && $2 == "$prefix"* && ${2#"$prefix"} =~ ^[A-Za-z0-9_]+$ ]]; then
   task="chronicleServer/$config/testOnly $2"
+elif (( $# == 2 && pair_parts > 0 )) && [[ $1 == --part && $2 =~ ^(0|[1-9][0-9]?)$ ]] && (( $2 < pair_parts )); then
+  part=$2
+  task="chronicleServer/$config/testFull"
 else
-  refuse "expected no arguments or --suite ${prefix}<SuiteName>"
+  refuse "expected no arguments, --suite ${prefix}<SuiteName>, or --part <index> (clickhouse)"
 fi
 # Check presence, even for empty values. Keep PG_BIN (toolchain location), not libpq inputs.
-for name in "${!PG@}" "${!CHRONICLE_TEST_@}" "${!CHRONICLE_MONGODB_TEST_GROUP@}" "${!CHRONICLE_CLICKHOUSE_TEST_GROUP@}" \
+for name in "${!PG@}" "${!CHRONICLE_TEST_@}" "${!CHRONICLE_PAIR_@}" "${!CHRONICLE_MONGODB_TEST_GROUP@}" "${!CHRONICLE_CLICKHOUSE_TEST_GROUP@}" \
   "${!MONGODB_TEST_@}" "${!CLICKHOUSE_TEST_@}" "${!PONYGIRLS_OWNED_@}" CHRONICLE_REQUIRE_POSTGRES; do
   [[ -v $name ]] || continue
   case "$name" in
     PG_BIN) ;;
-    PG*|CHRONICLE_TEST_JDBC|CHRONICLE_REQUIRE_POSTGRES|CHRONICLE_TEST_GROUP*|CHRONICLE_MONGODB_TEST_GROUP*|CHRONICLE_CLICKHOUSE_TEST_GROUP*|MONGODB_TEST_*|CLICKHOUSE_TEST_*|PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT|PONYGIRLS_OWNED_MONGODB_ROOT|PONYGIRLS_OWNED_CLICKHOUSE_ROOT)
+    PG*|CHRONICLE_PAIR_*|CHRONICLE_TEST_JDBC|CHRONICLE_REQUIRE_POSTGRES|CHRONICLE_TEST_GROUP*|CHRONICLE_MONGODB_TEST_GROUP*|CHRONICLE_CLICKHOUSE_TEST_GROUP*|MONGODB_TEST_*|CLICKHOUSE_TEST_*|PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT|PONYGIRLS_OWNED_MONGODB_ROOT|PONYGIRLS_OWNED_CLICKHOUSE_ROOT)
       refuse "caller set $name" ;;
   esac
 done
@@ -115,6 +127,10 @@ export PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT="$base" CHRONICLE_REQUIRE_POSTGRE
 printf 'ponygirls-owned-chronicle-postgres-test-v1 %s\n' "$CHRONICLE_TEST_JDBC" > "$base/.owned-test-only"
 check_signal
 status=0
+if [[ -n $part ]]; then
+  assignment=$report/part-assignment
+  export CHRONICLE_PAIR_PART=$part CHRONICLE_PAIR_PARTS=$pair_parts CHRONICLE_PAIR_SEED=$group_seed CHRONICLE_PAIR_ASSIGNMENT=$assignment
+fi
 # Keep the fixture out of the runner's terminal process group: only the runner sends it TERM.
 in_session='import os, sys; os.setsid(); os.execv(sys.executable, [sys.executable, *sys.argv[1:]])'
 python3 -c "$in_session" "nix/tests/with-owned-$lane.py" "${bound[@]}" bash scripts/backend-sbt.sh "$task" >"$report/run.log" 2>&1 &
@@ -129,4 +145,22 @@ wait "$wrapper" || status=$?
 wrapper=''
 cat "$report/run.log"
 python3 scripts/junit-gate.py --counts "$report/counts.json" "$xml" || { if (( status == 0 )); then status=1; fi; }
+# A part ran its group: the classes the sbt run assigned to it, and no other, each with cases in one report.
+if [[ -n $part ]]; then
+  python3 - "$assignment" "$xml" <<'PY' || { if (( status == 0 )); then status=1; fi; }
+import collections, pathlib, sys
+import xml.etree.ElementTree as ET
+assigned = collections.Counter(pathlib.Path(sys.argv[1]).read_text().split())
+reported = collections.Counter()
+for report in sorted(pathlib.Path(sys.argv[2]).glob("*.xml")):
+    for suite in ET.parse(report).getroot().iter("testsuite"):
+        if suite.find("testcase") is not None: reported[suite.get("name")] += 1
+problems = [f"{name}: assigned {assigned[name]}, reported {reported[name]}" for name in sorted(assigned | reported) if assigned[name] != reported[name]]
+if not assigned: problems.append("the assignment is empty")
+if problems:
+    print("Part did not run its group:\n" + "\n".join(problems), file=sys.stderr)
+    sys.exit(1)
+print(f"Part ran its group: {sum(assigned.values())} classes")
+PY
+fi
 exit "$status"
