@@ -32,8 +32,10 @@ final class MongoReleaseTest extends munit.FunSuite {
           .add("storage", Json.fromString("mongodb")).add("mongodb", section).add("search", search))
         List(complete, Json.obj("storage" -> Json.fromString("mongodb"))).foreach { input => written(input) { path =>
           verbs.foreach { verb =>
-            val (code, _, lines) = IdentityCases.command((verb.head :: path :: verb.tail)*)
+            val (code, out, lines) = IdentityCases.command((verb.head :: path :: verb.tail)*)
             assertEquals((code, lines), (1, refusal), verb)
+            // Nothing on standard output but the report that search-verify always closes with.
+            if (verb.head != "search-verify") assertEquals(out, "", verb)
           }
           // MongoDB's own verbs are no verbs of the shipped entry point: its usage, and no failure line.
           List("search-verify-held", "collect-store").foreach { verb =>
