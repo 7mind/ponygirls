@@ -253,7 +253,7 @@ pkgs.runCommand "chronicle-hm-server" {
     mkdir -p "$work/fixture"
     printf 'fixture-password\n' > "$work/fixture/password"
     printf 'revision-1\n' > "$work/fixture/revision"
-    substitute ${c.systemd.user.services.custom-archive-setup.Service.ExecStart} "$work/setup" --replace-fail /fixture "$work/fixture" --replace-fail chronicle_base=/ "chronicle_base=$TMPDIR"
+    substitute ${c.systemd.user.services.custom-archive-setup.Service.ExecStart} "$work/setup" --replace-fail /fixture "$work/fixture"${lib.optionalString ((valueOf c).files == "filesystem") " --replace-fail chronicle_base=/ \"chronicle_base=$TMPDIR\""}
     bash "$work/setup"
     test "$(stat -c %a "$work/fixture/chronicle/credentials")" = 700
     test ! -e "$work/fixture/chronicle/backups"
