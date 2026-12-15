@@ -312,7 +312,7 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
       val enrolled = AccountFixtures.username()
       same(dispatch.signUpReply(pending).status, 202)
       same(dispatch.signUpReply(approved).status, 202)
-      same(dispatch.request("POST", s"/admin/users/$approved/approve", None, Some(cookieA), Some("a")).status, 200)
+      same(dispatch.request("POST", s"/admin/users/$approved/approve", Some(Json.obj()), Some(cookieA), Some("a")).status, 200)
       same(dispatch.request("POST", "/admin/enrollments", Some(Json.obj("username" -> Json.fromString(enrolled))), Some(cookieA), Some("a")).status, 200)
       same(indexing(auth, w.cfg, "POST", "/indexing", Some(Json.obj("choice" -> Json.fromString("disabled"))), cookieA).take(3), "200")
       same(indexing(auth, w.cfg, "POST", "/admin/indexing", Some(Json.obj("userId" -> Json.fromString("b"), "override" -> Json.fromString("enabled"),
@@ -333,7 +333,7 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
           same(widen(ch, secrets, "rehearsal widening on ClickHouse"), widened, "the verification after a change of access")
           // A decision on the imported account: approving the pending sign-up admits it.
           val dispatch = new AccountFixtures.Dispatcher(ch.auth)
-          same(dispatch.request("POST", s"/admin/users/${known.pending}/approve", None, Some(secrets.a), Some("a")).status, 200)
+          same(dispatch.request("POST", s"/admin/users/${known.pending}/approve", Some(Json.obj()), Some(secrets.a), Some("a")).status, 200)
           same(dispatch.signInReply(known.pending, AccountFixtures.imperativePassword).status, 200)
         }
         // A second serving keeps the decisions that the first made, and the old cookie and token are valid still.
