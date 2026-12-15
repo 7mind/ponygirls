@@ -303,12 +303,13 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
           b.revisionBinding == w.revisionBinding(b.revision) && a.state == "sealed" && b.pieceCount == i.head.count &&
           a.appended == i.head.count && a.checked == a.appended && a.appendedDigest.hex == i.head.digest && v.digest == a.appendedDigest &&
           v.form == f && v.life == IndexLife(i.head.incarnation.epoch,true),Refusal.ManifestMismatch)
-        val p = v.expected.flatMap(old => old.publication.map(id => IndexId(i.id.namespace,i.id.session,IndexSubject.Publication(id),old.version)))
+        // The head that the source's switch replaced is its compare-and-swap precondition: no target ever held it and the manifest has no
+        // record of it, so an installation carries no `previous` (the importers refuse one).
         val (run,fence) = b.origin match {
           case PreparationOrigin.Claimed(run,fence) => (Some(run),Some(fence))
           case PreparationOrigin.PublishedFill => (None,None)
         }
-        val binding = IndexBinding(b.revision,b.revisionBinding,b.targetEpoch,b.indexingEpoch,p,run,fence,a.appended,Some(a.appendedDigest),a.checked)
+        val binding = IndexBinding(b.revision,b.revisionBinding,b.targetEpoch,b.indexingEpoch,None,run,fence,a.appended,Some(a.appendedDigest),a.checked)
         val status = policy(w,i.source,g) match {
           case IndexPolicy.Held(_) => InstallationState.Held
           case _ => InstallationState.Installed
