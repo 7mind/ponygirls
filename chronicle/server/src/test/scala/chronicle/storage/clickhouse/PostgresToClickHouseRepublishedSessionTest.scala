@@ -530,9 +530,14 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   // A full first window: the padding of a message holds more fragments than the first window takes, so the child carries the first window's pieces.
   private val padded = List(message("n0-alpha", 0, "harborcar one"), message("n1-beta", 1, "meadowcar two"),
     message("c2", 2, "\u0001" * (11 * ProblemPassages.maximumFragmentBytes)), message("n3-gamma", 3, "quartzcar three"))
+  // The third revision is the store's own publication over the imported carried child: an incremental child of the imported generation
+  // that does NOT carry its pieces. A carry needs the parent's stored vector form to equal the publication's (`PiecesCarry.proven`), and
+  // a text-form import holds the half form: the first native publication after such an import rewrites the pieces (a named property).
   protected val carried: Script = Script("carry", List(
     Rev(padded, List("red"), publish = true),
-    Rev(padded :+ message("n4-delta", 4, "falconcar four"), List("red"), publish = true)), List("harborcar", "meadowcar", "quartzcar", "falconcar"), Nil)
+    Rev(padded :+ message("n4-delta", 4, "falconcar four"), List("red"), publish = true)), List("harborcar", "meadowcar", "quartzcar", "falconcar"), Nil,
+    Some(Third(padded :+ message("n4-delta", 4, "falconcar four") :+ message("n5-eps", 5, "zephyrcar five"),
+      List("harborcar", "meadowcar", "quartzcar", "falconcar", "zephyrcar"), Nil, child = true)))
   protected val single: Script = Script("single", List(
     Rev(List(message("n0-alpha", 0, "harboronerev one"), message("n1-beta", 1, "meadowonerev two")), List("red"), publish = true)), List("harboronerev", "meadowonerev"), Nil)
   protected val waiting: Script = Script("waiting", List(
@@ -567,9 +572,9 @@ final class PostgresToClickHouseRepublishedReplacementTest extends munit.FunSuit
 
 /** An append over a full first window: the child carries the first window's pieces. */
 final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite with Republished {
-  // Measured on 15 Dec 2026, largest completed case time: 423.0 s (host load 22 to 52). The limit is three times the largest,
-  // rounded up to 15 s.
-  override val munitTimeout: Duration = 1275.seconds
+  // Measured on 15 Dec 2026, largest completed case time: 435.1 s with the third revision (host load 17 to 28); 423.0 s before it
+  // (host load 22 to 52). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 1320.seconds
 
   test("an incremental child that carries the first window's pieces is moved by the real command to Complete and served by the selected launcher") {
     timed("carried window") { moved(List(carried)) }
@@ -580,8 +585,8 @@ final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite wit
   * replacement of the content, a carried window), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
   * doors on a database of its own. What is compared, and what is not, is in `compareSeed`. */
 final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with Republished {
-  // Measured on 15 Dec 2026, largest completed case time: 412.0 s; other cases and runs 393.7 s, 335.0 s, 315.1 s and 292.4 s (host load 21 to 53). The limit is three times the largest,
-  // rounded up to 15 s.
+  // Measured on 15 Dec 2026, largest completed case time: 412.0 s; other cases and runs 409.9 s, 393.7 s, 364.0 s, 335.0 s, 315.1 s, 292.4 s
+  // and the replacement's 301.2 s (host load 16 to 53). The limit is three times the largest, rounded up to 15 s.
   override val munitTimeout: Duration = 1245.seconds
 
   test("an imported append: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
