@@ -115,7 +115,7 @@ private[mongodb] object MongoImportedStoreStart {
       val installed: Option[MongoSearchStartup.Witness], val unbound: Vector[String], val absent: Vector[String])
 
   /** A failure of what was read, typed. An unknown outcome or an unavailable store is no verdict and passes unchanged. */
-  private val translate: PartialFunction[Throwable, Throwable] = {
+  private[mongodb] val translate: PartialFunction[Throwable, Throwable] = {
     case failure: TransferFailure if failure.code != Refusal.Interrupted => Refused(failure.code match {
       case Refusal.TargetOccupied | Refusal.Disabled | Refusal.NotImporting | Refusal.NotReady => Reason.Standing
       case Refusal.Placement | Refusal.RootAuthority => Reason.Placement
@@ -161,17 +161,18 @@ private[mongodb] object MongoImportedStoreStart {
     * @param bounds the bounds the import's run was made under (the transfer command's)
     * @param reader the default importer's composition over the store (see above); required, never defaulted */
   def start(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader): Resource[IO, Ready] =
-    started(settings, resolution, probed, bounds, reader, Placement.Store, MongoFilePlacement.Native)
+    started(settings, resolution, probed, bounds, reader, Placement.Store, MongoFilePlacement.Native, UnitSeam.none)
 
   /** [[start]] for the placement the caller selected, over the bytes it holds: `Placement.Store` over the database's own
     * (`MongoFilePlacement.Native`), or `Placement.Files(pin)` over the directory's bytes, which the caller has opened (and holds
-    * until it releases the handle). The settings' placement must be the selected one (a disk path for a Files import). */
+    * until it releases the handle). The settings' placement must be the selected one (a disk path for a Files import). `seam` is the place
+    * around the lent handle's units that a case names ([[UnitSeam]]); the entrances of a process that serves give [[UnitSeam.none]]. */
   private[mongodb] def started(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader,
-      selected: Placement, bytes: MongoFilePlacement): Resource[IO, Ready] =
+      selected: Placement, bytes: MongoFilePlacement, seam: UnitSeam): Resource[IO, Ready] =
     for {
       seen <- Resource.eval(observe(settings, resolution, probed, bounds, reader, selected))
       store <- MongoStore.resource(settings.endpoint, settings.runtime, "chronicle-imported-start")
-      ready <- Resource.eval(lend(store, settings, seen, selected, bytes))
+      ready <- Resource.eval(lend(store, settings, seen, selected, bytes, seam))
     } yield ready
 
   private final case class Seen(authority: TransferCommandBindings.Authority, wanted: MongoImportedStoreEvidence.Wanted, read: MongoImportedStoreEvidence.Read)
@@ -251,11 +252,11 @@ private[mongodb] object MongoImportedStoreStart {
   }
 
   /** On the store that will serve: the observation again, before the handle exists. */
-  private def lend(store: MongoStore, settings: MongoSearchReady.Settings, seen: Seen, selected: Placement, bytes: MongoFilePlacement): IO[Ready] =
+  private def lend(store: MongoStore, settings: MongoSearchReady.Settings, seen: Seen, selected: Placement, bytes: MongoFilePlacement, seam: UnitSeam): IO[Ready] =
     IO.blocking {
       val again = MongoImportedStoreEvidence.read(store, settings.endpoint, Some(seen.wanted), selected)
       if (!again.same(seen.read)) throw Refused(Reason.Moved, "the completed import changed before its acquisition")
-      val startup = MongoSearchStartup.on(store, settings.endpoint, settings.config, settings.limits, UnitSeam.none, bytes)
+      val startup = MongoSearchStartup.on(store, settings.endpoint, settings.config, settings.limits, seam, bytes)
       val serving = again.serving.get
       new Ready(startup, seen.wanted.resolved, again.completion.state.completed, serving.installed,
         serving.rules.collect { case (namespace, false) => namespace }, serving.absent)

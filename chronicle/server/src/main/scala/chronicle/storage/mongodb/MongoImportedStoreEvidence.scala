@@ -80,7 +80,7 @@ private[mongodb] object MongoImportedStoreEvidence {
   def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted], selected: Placement): Read = {
     val before = physical(endpoint, store)
     val target = incarnation(before, endpoint)
-    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected, () => requireExtents(before), candidates(before, selected))) catch {
+    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected, () => requireExtents(before), candidates(before))) catch {
       case failure: MongoFailure if failure.kind == MongoFailure.Kind.Layout => refuse(Reason.NotImported, "the store has no head")
     }
     val after = physical(endpoint, store)
@@ -91,7 +91,7 @@ private[mongodb] object MongoImportedStoreEvidence {
       val absent = judged(before, names)
       if (judged(after, names) != absent) refuse(Reason.Moved, "the catalogue changed during the observation")
       // The emptiness was read in the snapshot; the same collection, still bare and with no document, is held on the other side.
-      if (candidates(after, selected).filter(shell => names(shell.name)) != proven || after.objects.exists(obj => names(obj.name) && obj.hasDocuments))
+      if (candidates(after).filter(shell => names(shell.name)) != proven || after.objects.exists(obj => names(obj.name) && obj.hasDocuments))
         refuse(Reason.Moved, "a bare collection changed during the observation")
       Serving(rules, installed, absent, proven)
     }
@@ -222,22 +222,20 @@ private[mongodb] object MongoImportedStoreEvidence {
       declared.forall(index => indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique)))
   }
 
-  /** What the first serving makes and no transfer does, by the placement it serves. Both: `UploadRows.messageIds` and the queue of the
-    * purged sources, made by the completion (the transfer's families, the accounts, the authority and the extent rows are made, with
-    * their indexes, by the transfer and keep the strict rule; the structured rows and the external purge queue declare no index). A Store
-    * import also: `retrieval_sources`, which the activation makes before it writes the receipt (no transfer family makes it); nothing on
-    * a Files import makes it, so a bare one there stays refused. */
+  /** What the first serving makes and no transfer does, on either placement. `UploadRows.messageIds` and the queue of the purged sources,
+    * made by the completion (the transfer's families, the accounts, the authority and the extent rows are made, with their indexes, by the
+    * transfer and keep the strict rule; the structured rows and the external purge queue declare no index). And `retrieval_sources`, which
+    * the joined preparation makes before the receipt is written, on a Store import and on a Files import alike (no transfer family makes it;
+    * of the joined start's other collections the retrieval and journal ones that declare no index are shaped as they are made, and the rest are
+    * the transfer's). */
   private lazy val completionMade: Map[String, Vector[Index]] = Vector(UploadRows.messageIds, PurgedSources.queue).map(c => c.name -> c.indexes).toMap
   private lazy val activationMade: Map[String, Vector[Index]] = MongoRetrieval.Collections.collect { case (name, indexes) if name == MongoRetrieval.Sources => name -> indexes.toVector }.toMap
-  private def eligible(selected: Placement): Map[String, Vector[Index]] = selected match {
-    case Placement.Store => completionMade ++ activationMade
-    case _: Placement.Files => completionMade
-  }
+  private lazy val eligible: Map[String, Vector[Index]] = completionMade ++ activationMade
 
   /** The collections held bare, as an interrupted creation leaves them, among those the first serving makes: a plain collection with
     * an identity, default options and the implicit `_id_` index alone. Whether one is empty is read in the snapshot, not here. */
-  private def candidates(observed: MongoInventory.Database, selected: Placement): Vector[Shell] = observed.objects.flatMap { obj =>
-    eligible(selected).get(obj.name).filter(declared => declared.nonEmpty && obj.kind == "collection" && obj.options.isEmpty && obj.indexes.size == 1 &&
+  private def candidates(observed: MongoInventory.Database): Vector[Shell] = observed.objects.flatMap { obj =>
+    eligible.get(obj.name).filter(declared => declared.nonEmpty && obj.kind == "collection" && obj.options.isEmpty && obj.indexes.size == 1 &&
       obj.indexes.forall(matches(_, "_id_", Doc("_id" -> Doc.int(1)), false))).flatMap(_ => obj.uuid.map(Shell(obj.name, _)))
   }.sortBy(_.name)
 
