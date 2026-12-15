@@ -5,7 +5,8 @@ import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.PublicationFixtures.{message, request as ingestion}
 import chronicle.TransferCommandBindings.{Native, NativeRequest, Opener, Release}
-import chronicle.api.{ClientEnvelope, ContentView, Message, Operation, ReindexStatusResult, Result, SearchFilter, SearchMode, SearchQuery, SessionInfo}
+import chronicle.PiecesPreparationJournal as J
+import chronicle.api.{ClientEnvelope, ContentView, JobState as ProductState, Message, Operation, ReindexStatusResult, Result, SearchFilter, SearchMode, SearchQuery, SessionInfo}
 import chronicle.plugins.{StoreLaunch, StoreModules}
 import chronicle.storage.clickhouse.StoreCommand.*
 import chronicle.storage.transfer.*
@@ -32,8 +33,9 @@ import scala.util.{Try, Using}
   * A control owner's session is published and no rebuild is requested for it: its job stays Complete under its publishing run. */
 private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.FunSuite =>
   /** A session of `owner`: one message for each text, whose first word is what the session is found by. `omitted`: published by a
-    * store that admits one piece, so that its index is omitted (a claimed run's NotIndexed receipt) while the publication stands. */
-  protected final case class Sess(name: String, owner: String, texts: List[String], omitted: Boolean = false) {
+    * store that admits one piece, so that its index is omitted (a claimed run's NotIndexed receipt) while the publication stands.
+    * `waiting`: a second revision is ingested after the first was published and is not worked. */
+  protected final case class Sess(name: String, owner: String, texts: List[String], omitted: Boolean = false, waiting: Boolean = false) {
     def messages: List[Message] = texts.zipWithIndex.map((text, n) => message(s"n$n-${List("alpha", "delta", "gamma")(n % 3)}", n, text))
     def words: List[String] = texts.map(_.takeWhile(_ != ' '))
   }
@@ -74,10 +76,15 @@ private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.Fun
       while (worker.once.unsafeRunSync()) ()
       s -> id
     }
+    ids.filter(_._1.waiting).foreach { (s, id) =>
+      val info = archive.session(s.owner, id)
+      archive.ingest(s.owner, request(s, s.messages :+ message("n5-more", s.texts.size, "waiting extra"), Some(info.source), info.revision))
+    }
     ids.foreach { (s, id) =>
       val info = archive.session(s.owner, id)
       println(s"  PostgreSQL: ${s.name} revision ${info.revision}, indexed ${info.indexedRevision}")
-      if (!s.omitted) assertEquals(info.indexedRevision, Some(1), s"${s.name} is not published")
+      if (s.waiting) assertEquals((info.revision, info.indexedRevision), (2, Some(1)), s"${s.name} is not waiting")
+      else if (!s.omitted) assertEquals(info.indexedRevision, Some(1), s"${s.name} is not published")
       else assertEquals(info.revision, 1, s"${s.name}")
     }
     // The product's own door: the owner's session applies the rebuild, which commits the jobs, the cohort and the operation's receipt together.
@@ -279,6 +286,14 @@ private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.Fun
         assertEquals(status(running.root, p), ReindexStatusResult(p.request, p.status.targetProfile, heads, heads, 0L, 0L, 0L), "the rebuild's status after the work")
         found(running.root, p, "second serving, after the work", republished = !p.history.worked)
       }).unsafeRunSync()
+      // Ruling L: the claim stamps a job's epoch from the owner's target. The jobs that the import's worker worked carry it now.
+      if (!p.history.worked) {
+        val epoch = RebuiltSeed.ownerEpoch(w.f, p.history.rebuilt)
+        val jobs = w.f.engine().read(v => v.range(JobRows.kind.page()(None, 100)).map(r => JobRows.value(JobRows.kind, r.body))).unsafeRunSync()
+          .filter(j => p.stories.exists(st => st.id == j.source && st.sess.owner == p.history.rebuilt))
+        println(s"  the worked jobs' target epochs: ${jobs.map(_.targetEpoch)}; the owner's target epoch $epoch")
+        assertEquals((jobs.size, jobs.map(_.targetEpoch).distinct, epoch > 0L), (p.stories.count(_.sess.owner == p.history.rebuilt), Vector(epoch), true), "the worked jobs' target epoch")
+      }
       ClickHouseSelectedFixture.serve(path).use(running => IO.blocking {
         found(running.root, p, "third serving", republished = !p.history.worked)
         val ch = running.root.reads.session(first.sess.owner, first.id)
@@ -304,6 +319,24 @@ private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.Fun
     }
   }
 
+  /** The history of `s` written through the ClickHouse product's own doors on a store of its own: ingested, published by the in-process
+    * worker, the owner's rebuild applied through the product's door, nothing worked. Returns the session. */
+  protected def natively(f: ClickHouseFixture, config: Config, s: Sess): UUID = {
+    val settings = ClickHouseSelectedFixture.settings(config)
+    ClickHouseSelectedFixture.prepare(settings, f.db.endpoint)
+    ClickHouseSelectedFixture.file(settings, f.db.endpoint, None) { path =>
+      ClickHouseSelectedFixture.serve(path).use(running => IO.blocking {
+        val worker = ModelFixtures.worker(running.root.archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors, settings, logstage.IzLogger())
+        val id = running.root.archive.ingest(s.owner, request(s, s.messages, None, 0)).sessionId
+        while (worker.once.unsafeRunSync()) ()
+        val owner = AccountFixtures.session(running.root.auth, s.owner)._2
+        val plan = running.root.auth.previewOwnerReindex(owner)
+        running.root.auth.mutate(owner, ClientEnvelope(UUID.randomUUID(), Operation.ApplyOwnerReindex(plan.targetProfile, plan.selectionHash, true)))
+        id
+      }).unsafeRunSync()
+    }
+  }
+
   /** The history through the real command to Complete, then served, searched and walked. */
   protected def moved(history: History): Unit = Pair.postgres { base =>
     // One configuration for the source, the command and the launcher's file (whose rendering has the default `indexing`).
@@ -323,6 +356,70 @@ private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.Fun
         } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
       }}
     }
+  }
+}
+
+/** The rows that a rebuild requested over a published session concerns, as a store holds them: the session's renewed job, the publishing
+  * generation and the attempt that installed it. */
+private[clickhouse] final case class Held(job: StoredJob, generation: StoredGeneration, attempt: J.Attempt, ownerEpoch: Long)
+
+private[clickhouse] object RebuiltSeed {
+  private val uuidText = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r
+  private def normalized(text: String, roles: Map[String, String]): String =
+    "[0-9a-f]{64}".r.replaceAllIn(uuidText.replaceAllIn(text, m => java.util.regex.Matcher.quoteReplacement(roles.getOrElse(m.matched, "<uuid>"))), "<digest>")
+
+  def heldOf(f: ClickHouseFixture, session: UUID): Held = {
+    val engine = f.engine()
+    val jobs = engine.read(v => v.range(JobRows.kind.page()(None, 100)).map(r => JobRows.value(JobRows.kind, r.body))).unsafeRunSync().filter(_.source == session)
+    val gens = engine.read(v => v.range(GenRow.kind.page()(None, 100)).map(GenRow.value)).unsafeRunSync().filter(_.source == session)
+    val attempts = engine.read(v => v.range(ClickHousePiecesJournalRows.kind.page()(None, 100)).map(ClickHousePiecesJournalRows.value)).unsafeRunSync().filter(_.key.session == session)
+    munit.Assertions.assertEquals((jobs.size, gens.size, attempts.size), (1, 1, 1), "the rows of the session")
+    Held(jobs.head, gens.head, attempts.head, ownerEpoch(f, jobs.head.owner))
+  }
+
+  /** The owner's target epoch as the store holds it now. */
+  def ownerEpoch(f: ClickHouseFixture, owner: String): Long =
+    f.engine().read(_.get(TargetRow.kind.name, TargetRow.kind.key(owner)).map(TargetRow.value(_)._2.epoch)).unsafeRunSync().getOrElse(munit.Assertions.fail("the owner has no target"))
+
+
+  /** Imported against native, the rows of one rebuilt session (published, rebuild requested, nothing worked), with the ids that differ
+    * between two stores replaced by roles. The differences, each asserted where it is named:
+    *  - OPEN POINT (ruling N): the staged label of a claimed attempt is the generation's id on the import (what the importer's readback
+    *    requires) and a stage digest natively; the two facts are asserted and the field is left out of the comparison.
+    *  - Q651 and `ClickHouseTransferGenerationVectorForm.decide`: the imported attempt's index form is Float16, a native one's Float32.
+    *  - RULING L: the job's `targetEpoch`. The source's job row and the manifest's job record carry none, so the import writes 0 until a
+    *    claim stamps the job from the owner's target (`ChronicleClaims`, `targetEpoch = taken.pair.targetEpoch`); a native rebuild writes the
+    *    owner's new target epoch. Asserted exactly: imported 0, native the owner's target epoch read from the store (the rebuild raised it
+    *    above 0); every other field of the job row is equal. `ClickHousePiecesSweep` compares a job's epoch for a Running job only and the
+    *    queue selects a cohort's work by the member's epoch, which the manifest carries.
+    *  - The generation's and the job's times and the receipt's digests are the stores' own: the job's `waitingSince` is asserted present
+    *    on both and left out; the digests are replaced by a mark. */
+  def compare(imported: Held, native: Held): Unit = {
+    import munit.Assertions.*
+    def roles(h: Held, name: String) = Map(h.job.source.toString -> s"$name.session", h.job.id.toString -> s"$name.job", h.job.run.toString -> s"$name.run.renewed",
+      h.generation.id.toString -> s"$name.generation") ++ h.generation.publishingRun.map(_.toString -> s"$name.run.publishing")
+    // What the link is, on both stores: the attempt names the job and the run that published, the job carries another run and a later fence.
+    Vector("imported" -> imported, "native" -> native).foreach { (name, h) =>
+      val origin = h.attempt.binding.origin match { case c: J.Origin.Claimed => c; case other => fail(s"$name: the attempt's origin is $other") }
+      StoreCommand.same((origin.job, Option(origin.run), h.generation.publishingJob), (h.job.id, h.generation.publishingRun, Option(h.job.id)), s"$name: the attempt names the publishing job and run")
+      assertNotEquals(h.job.run, origin.run, s"$name: the job was renewed")
+      assertEquals((h.job.state, h.job.attempts, h.job.fence, origin.fence, h.job.bulk, h.job.revision), (chronicle.api.JobState.Queued, 0, 2L, 1L, Some(true), 1), s"$name: the renewed job and the attempt's origin")
+      assert(h.job.waitingSince.nonEmpty, s"$name: the renewed job waits")
+    }
+    val half = ponygirls.retrieval.ManifestVectorForm.Float16; val single = ponygirls.retrieval.ManifestVectorForm.Float32
+    assertEquals((imported.attempt.binding.indexed.map(_.form), native.attempt.binding.indexed.map(_.form)), (Some(half), Some(single)), "the attempts' index form")
+    def staged(a: J.Attempt): String = a.binding.origin match { case J.Origin.Claimed(_, _, _, label) => label; case _ => "" }
+    assertEquals(staged(imported.attempt), imported.generation.id.toString, "an imported attempt's staged label is not its generation id")
+    assert(Try(UUID.fromString(staged(native.attempt))).isFailure, "a native attempt's staged label is a generation id")
+    def attempt(h: Held, name: String): String = normalized(h.attempt.copy(binding = h.attempt.binding.copy(
+      origin = h.attempt.binding.origin match { case J.Origin.Claimed(job, run, fence, _) => J.Origin.Claimed(job, run, fence, ""); case other => other },
+      indexed = h.attempt.binding.indexed.map(_.copy(form = single)))).toString, roles(h, name))
+    assertEquals((imported.job.targetEpoch, native.job.targetEpoch), (0L, native.ownerEpoch), "the renewed job's target epoch")
+    assert(native.ownerEpoch > 0L && imported.ownerEpoch == native.ownerEpoch, s"the rebuild did not raise the owner's target epoch: ${imported.ownerEpoch}, ${native.ownerEpoch}")
+    def job(h: Held, name: String): String = normalized(h.job.copy(waitingSince = None, targetEpoch = 0L).toString, roles(h, name))
+    println(s"  imported job: ${job(imported, "x")}\n  native job:   ${job(native, "x")}\n  imported attempt: ${attempt(imported, "x")}\n  native attempt:   ${attempt(native, "x")}")
+    assertEquals(job(imported, "x"), job(native, "x"), "the renewed job's row")
+    assertEquals(attempt(imported, "x"), attempt(native, "x"), "the installed attempt")
   }
 }
 
@@ -369,5 +466,145 @@ final class PostgresToClickHouseRebuiltWorkedTest extends munit.FunSuite with Re
         Sess("rebuilt-one", "a", List("meadowwrk solo")),
         Sess("control-one", "b", List("quartzwrk solo"))), extended = "rebuilt-two", worked = true))
     }
+  }
+}
+
+/** The proof on a staged import of history R (the real command, interrupted at Ready; the target's own stored form changed by an
+  * independent engine and read back; `resume` refuses at the readback, before anything is verified or retired): the attempt that
+  * installed a rebuilt session, given a fence that is not earlier than its renewed job's, a run that is not the generation's publishing
+  * run, or the job of another revision of the session; and the control owner's job, no longer Complete under the run that published.
+  * The restored target then completes. The attempt's plants are in the pieces family's own rows, which no other family reads: the
+  * family's link check is what refuses them. The job's plant changes a row that the work family reads and that is read back first:
+  * the refusal of that one is the work family's, and the pieces check of that state is the native case of `ClickHouseTransferSearchPiecesTest`. */
+final class PostgresToClickHouseRebuiltProofTest extends munit.FunSuite with Rebuilt {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+
+  test("a staged rebuilt import refuses a link to a job that no rebuild writes before Verified") {
+    timed("proof on a staged rebuilt import") { Pair.postgres { base =>
+      val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
+      Pair.started(enabled) { db =>
+        val p = plant(enabled, db, History("a", "b", List(
+          Sess("rebuilt-two", "a", List("harborprf one", "falconprf two")),
+          Sess("rebuilt-one", "a", List("meadowprf solo")),
+          Sess("control-one", "b", List("quartzprf solo")),
+          Sess("waiting-one", "b", List("zephyrprf solo"), waiting = true)), extended = "rebuilt-two"))
+        def id(name: String): UUID = p.stories.find(_.sess.name == name).get.id
+        ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
+          val w = new StoreCommand.World(enabled, db, f, dir)
+          try {
+            w.hooks.afterFill = entry => if (entry.next.phase == Phase.Ready) throw TransferFailure(Refusal.Interrupted)
+            val interrupted = w.invoke("run")
+            same((interrupted.code, interrupted.unknown, interrupted.refusal), (1, true, None), interrupted.text)
+            w.hooks.afterFill = _ => ()
+            val SourceStanding.Frozen(frozen) = w.sourceNow(): @unchecked
+            val TargetStanding.Reserved(reservation, progress) = w.targetNow(Some(frozen)): @unchecked
+            same(progress.phase, Phase.Ready)
+
+            // What the target stores, read by an engine of its own each time.
+            def attempts(): Map[UUID, (ponygirls.clickhouse.Row, PiecesPreparationJournal.Attempt)] =
+              run(f.engine().read(_.range(ClickHousePiecesJournalRows.kind.page()(None, 100)))).map { r =>
+                val a = ClickHousePiecesJournalRows.value(r); a.key.session -> (r -> a)
+              }.toMap
+            def jobs(): Vector[StoredJob] = run(f.engine().read(_.range(JobRows.kind.page()(None, 100)))).map(r => JobRows.value(JobRows.kind, r.body))
+            def refusedAndUnmoved(what: String, code: Option[Refusal]): Unit = {
+              val planted = w.head(); val receipts = w.ledger()
+              val ran = w.invoke("resume")
+              println(s"  $what: refused code ${ran.refusal} kind ${ran.kind} at ${ran.phaseAtRefusal}")
+              same((ran.code, ran.phaseAtRefusal), (1, Some("Readback")))
+              code.fold(assert(ran.refusal.nonEmpty, ran.text))(c => same(ran.refusal, Some(c.toString), ran.text))
+              same(w.sourceNow(), SourceStanding.Frozen(frozen))
+              same(w.targetNow(Some(frozen)), TargetStanding.Reserved(reservation, progress))
+              same(w.head(), planted)
+              same(w.ledger(), receipts)
+              assert(!w.ledger().contains("ch.transfer.verified") && !w.ledger().contains("ch.transfer.complete"))
+              w.sanitized(ran)
+            }
+            // A plant is the body (and the columns) of a stored row changed where it is stored, by an independent engine's mutation in place: a
+            // new version of the row would be a foreign row of the target's control table. Each is read back before the command is asked.
+            def hex(text: String): String = java.util.HexFormat.of().formatHex(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            def held(row: ponygirls.clickhouse.Row): (Long, String, Long, Long) = {
+              val rows = f.db.rows(s"SELECT max(seq) AS last, argMax(body, seq) AS newest, argMax(n1, seq) AS a, argMax(n2, seq) AS b, argMax(deleted, seq) AS gone FROM control WHERE kind = '${row.kind}' AND key = '${row.key}' GROUP BY key HAVING gone = 0")
+              assertEquals(rows.size, 1, s"the stored row of ${row.kind}")
+              (rows.head.whole("last"), rows.head.text("newest"), rows.head.whole("a"), rows.head.whole("b"))
+            }
+            def change(was: ponygirls.clickhouse.Row, to: ponygirls.clickhouse.Row): Unit = {
+              val (seq, _, _, _) = held(was)
+              f.db.command(s"ALTER TABLE control UPDATE body = unhex('${hex(to.body)}'), n1 = ${to.columns.n1}, n2 = ${to.columns.n2} WHERE kind = '${was.kind}' AND key = '${was.key}' AND seq = $seq SETTINGS mutations_sync = 2")
+              assertEquals(held(was).productIterator.toVector.drop(1), Vector(to.body, to.columns.n1, to.columns.n2), s"the plant is not what the store holds in ${was.kind}")
+            }
+            /** The installing attempt of `session` with its origin changed, planted in the journal's stored form; restored after. */
+            def planted(what: String, session: UUID)(change0: J.Origin.Claimed => J.Origin): Unit = {
+              val (row, attempt) = attempts()(session)
+              val origin = attempt.binding.origin match { case c: J.Origin.Claimed => c; case other => fail(s"$what: the attempt's origin is $other") }
+              val row2 = ClickHousePiecesJournalRows.row(attempt.copy(binding = attempt.binding.copy(origin = change0(origin))))
+              assertNotEquals(row2.body, row.body, s"$what: the plant changes nothing")
+              change(row, row2.copy(columns = row.columns))
+              assertEquals(ClickHousePiecesJournalRows.value(row2.copy(columns = row.columns)).binding.origin, attempts()(session)._2.binding.origin, s"$what: the stored attempt")
+              refusedAndUnmoved(what, Some(Refusal.ManifestMismatch))
+              change(row2.copy(columns = row.columns), row)
+              assertEquals(attempts()(session)._1.body, row.body, s"$what: the restore is not what the store holds")
+            }
+            val renewed = jobs().find(_.source == id("rebuilt-two")).get
+            assertEquals((renewed.state, renewed.run == attempts()(id("rebuilt-two"))._2.binding.origin.asInstanceOf[J.Origin.Claimed].run), (ProductState.Queued, false))
+
+            // 1. A fence that is not earlier than the renewed job's: the one that the job holds now.
+            planted("a fence not before the renewed job's", id("rebuilt-two"))(o => J.Origin.Claimed(o.job, o.run, renewed.fence, o.staged))
+            // 2. A run that is not the one that published the generation.
+            planted("a run that did not publish the generation", id("rebuilt-two"))(o => J.Origin.Claimed(o.job, UUID.randomUUID(), o.fence, o.staged))
+            // 3. The job of another revision of the session (its second, waiting).
+            val second = jobs().find(j => j.source == id("waiting-one") && j.revision == 2).get
+            planted("a job of another revision", id("waiting-one"))(o => J.Origin.Claimed(second.id, o.run, o.fence, o.staged))
+
+            // 4. The control owner's job, no longer Complete under the run that published: a row the work family reads, which it refuses first.
+            val control = jobs().find(_.source == id("control-one")).get
+            assertEquals((control.state, control.run == attempts()(id("control-one"))._2.binding.origin.asInstanceOf[J.Origin.Claimed].run), (ProductState.Complete, true))
+            // Failed, not Queued: an ended job has no row of the queue, so the three rows of the job are all that a plant changes.
+            val moved = control.copy(state = ProductState.Failed)
+            val was = JobRows.rows(control); val to = JobRows.rows(moved)
+            was.zip(to).foreach((before, after) => change(before, after))
+            assertEquals(jobs().find(_.id == control.id), Some(moved), "the plant is not what the store holds")
+            refusedAndUnmoved("the control job no longer Complete under its run", None)
+            to.zip(was).foreach((before, after) => change(before, after))
+            assertEquals(jobs().find(_.id == control.id), Some(control), "the restore is not what the store holds")
+
+            // The values restored, the same target completes.
+            val done = w.invoke("resume")
+            same((done.code, done.refusal), (0, None), done.text)
+            w.decision()
+          } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
+        }}
+      }
+    }}
+  }
+}
+
+/** The renewed job's row and the attempt that installed the session, imported (PostgreSQL, the product's rebuild, the real command) beside
+  * a native store's after the same history written through the ClickHouse product's own doors (publish, request the rebuild, nothing
+  * worked). What differs between them is named in `RebuiltSeed.compare`. */
+final class PostgresToClickHouseRebuiltSeedTest extends munit.FunSuite with Rebuilt {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+
+  test("an imported renewed job and its installed attempt equal a native store's, the named differences apart") {
+    timed("seed: rebuilt session") { Pair.postgres { base =>
+      val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
+      Pair.started(enabled) { db =>
+        val one = Sess("rebuilt-two", "a", List("harborsed one", "falconsed two"))
+        val p = plant(enabled, db, History("a", "b", List(one), extended = one.name))
+        ClickHouseFixture { importedStore => TransferCommandTestInputs.scratch { dir =>
+          val w = new StoreCommand.World(enabled, db, importedStore, dir)
+          try {
+            val ran = w.invoke("run")
+            same((ran.code, ran.refusal), (0, None), ran.text)
+            w.decision()
+            val imported = RebuiltSeed.heldOf(importedStore, p.stories.head.id)
+            ClickHouseFixture { nativeStore =>
+              RebuiltSeed.compare(imported, RebuiltSeed.heldOf(nativeStore, natively(nativeStore, enabled, one)))
+            }
+          } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
+        }}
+      }
+    }}
   }
 }
