@@ -589,21 +589,45 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       reader.of(w.pin), _ => ()).use(startup => IO.blocking(body(new MongoSelectedStore(startup.storage, startup.catalog)))))
   }
 
-  database.test("the first serving and the restart are measured once; a unit too small for the installation is refused by its class: no handle, no receipt, no rule, and the next serving resumes") { db =>
-    timed("measure, tight unit") { worlds(db) { w =>
+  database.test("the first serving, with the collections it makes, and the restart are measured once") { db =>
+    timed("measure") { worlds(db) { w =>
       w.completed()
       val reader = new Reader
-      val before = mark(w)
       def cost[A](label: String)(work: => A): A = {
         val was = serverCost(db); val started = System.nanoTime()
         val answer = work
         println(f"  $label: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined; one serverStatus call included): ${serverCost(db).zip(was).map(_ - _).mkString(", ")}")
         answer
       }
-      // A unit too small for the installation: refused whole by its class, with no handle. The collections that were made before the unit stay
-      // (statements that leave what exists as it is, continued by the next serving); the unit's own writes, the rules and the receipt, were
-      // never begun or are rolled back.
-      // The joined start requires the two bounds, Chronicle's and the runtime's, to match.
+      println(s"  collections of the release's catalogue that the import left absent: ${absentNames(db).size}")
+      // The first serving (the collections, then the installation's unit) with the server's own profile, which records every statement; then the restart.
+      scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri)) { client =>
+        val named = client.getDatabase(db.name)
+        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(2)).append("slowms", new org.bson.BsonInt32(0)))
+        cost("first serving")(serveUnder(w, reader, MongoLimits.production)(_ => ()))
+        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(0)))
+        val statements = Vector.newBuilder[(Int, String)]
+        named.getCollection("system.profile", classOf[BsonDocument]).find().forEach { entry =>
+          statements += entry.getNumber("millis", new org.bson.BsonInt32(0)).intValue -> s"${entry.getString("op", new org.bson.BsonString("?")).getValue} ${entry.getString("ns", new org.bson.BsonString("?")).getValue}"
+          ()
+        }
+        println(s"  statements of the first serving: ${statements.result().size}; longest (ms, op, namespace): ${statements.result().sortBy(-_._1).take(3).mkString("; ")}")
+      }
+      assertEquals(absentNames(db), Vector.empty[String])
+      val installed = receipt(db).getOrElse(fail("the first serving wrote no receipt"))
+      cost("restart (the second serving)")(serveUnder(w, reader, MongoLimits.production)(_ => ()))
+      assertEquals(receipt(db), Some(installed))
+    } }
+  }
+
+  database.test("a unit too small for the installation is refused by its class: no handle, no receipt, no rule; the collections made before it stay and the next serving resumes") { db =>
+    timed("tight unit") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      val before = mark(w)
+      // The collections are statements that leave what exists as it is, made before the installation's unit and continued by the next serving;
+      // the unit's own writes, the rules and the receipt, commit together or not at all. The joined start requires Chronicle's bound and the
+      // runtime's to match.
       val tight = MongoLimits.production.copy(unitDocuments = 1)
       val narrow = Limits.production.copy(unit = UnitBounds(1, tight.unitIndexEntries))
       var delivered = false
@@ -614,25 +638,10 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       assertEquals(ruled(db).size, 1)
       assertEquals(listing(w.dir.path), before.dir)
       println(s"  collections of the release absent after the refused installation: ${absentNames(db).size}")
-
-      // The installation, measured with the server's own profile (every statement), then switched off; the restart after it.
-      scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri)) { client =>
-        val named = client.getDatabase(db.name)
-        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(2)).append("slowms", new org.bson.BsonInt32(0)))
-        cost("installation (the first serving after a refused one)")(serveUnder(w, reader, MongoLimits.production)(_ => ()))
-        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(0)))
-        val statements = Vector.newBuilder[(Int, String)]
-        named.getCollection("system.profile", classOf[BsonDocument]).find().forEach { entry =>
-          statements += entry.getNumber("millis", new org.bson.BsonInt32(0)).intValue -> s"${entry.getString("op", new org.bson.BsonString("?")).getValue} ${entry.getString("ns", new org.bson.BsonString("?")).getValue}"
-          ()
-        }
-        println(s"  statements of the installation: ${statements.result().size}; longest (ms, op, namespace): ${statements.result().sortBy(-_._1).take(3).mkString("; ")}")
-      }
+      serveUnder(w, reader, MongoLimits.production)(_ => ())
       assertEquals(absentNames(db), Vector.empty[String])
       assertEquals(ruled(db).size, 2)
-      val installed = receipt(db).getOrElse(fail("the serving after the refused one wrote no receipt"))
-      cost("restart (the second serving)")(serveUnder(w, reader, MongoLimits.production)(_ => ()))
-      assertEquals(receipt(db), Some(installed))
+      assert(receipt(db).nonEmpty)
     } }
   }
 
