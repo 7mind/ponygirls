@@ -333,8 +333,9 @@ import PostgresToMongoFilesUploads.{Fixed, Seen, Session, World, aligned, c1, de
   * raw length is 256. Each case prints the exported terminal record's `end.rawBytes`, the size of its `end.rawState` and the size that a
   * Store reservation's admission demands (the whole state). */
 final class PostgresToMongoFilesUploadsTest extends munit.FunSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time of three runs: 254.1 s, 126.7 s and 113.0 s (host load 21 to 41).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 765.seconds
 
   private def crossing(name: String, content: UploadFixtures.Content): Unit = MongoFixture(mongo => timed(name) { inWorld(mongo) { w =>
     uploaded(content)(w)
@@ -566,8 +567,9 @@ private[mongodb] object AdmissionProof {
 /** The proof is not weakened. Damage is planted in the source's own stored form (PostgreSQL's rows) or as a real file of the directory; each
   * is refused by code before the target is reserved, the source stays Frozen and the directory is as it was. */
 final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time of three runs: 50.3 s, 45.2 s and 35.5 s (host load 21 to 41).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 165.seconds
 
   private val flipBit = "set_bit(raw_state, 0, 1 - get_bit(raw_state, 0))"
   private val noTriggers = "ALTER TABLE ch_revisions DISABLE TRIGGER ch_immutable_revision"
@@ -630,8 +632,9 @@ final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
 /** The unit that admits a terminal upload of a directory archive, at the object limit of the Files join (64 MiB): MongoDB statements, bytes
   * and calls of the view's directory reads, and elapsed, of the importer's preflight. Reported, not asserted. */
 final class PostgresToMongoFilesUploadsMeasurementTest extends munit.FunSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time of three runs: 271.4 s, 251.7 s and 222.4 s (host load 21 to 41).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 825.seconds
 
   test("a committed upload of 64 MiB less 23 bytes (a literal tail): carried to Complete; the preflight's reads are reported") {
     MongoFixture(mongo => timed("64 MiB upload") { inWorld(mongo, c => c.copy(maxBodyBytes = 400 * 1024 * 1024, maxFileBytes = 80L * 1024 * 1024), measuring = true) { w =>
