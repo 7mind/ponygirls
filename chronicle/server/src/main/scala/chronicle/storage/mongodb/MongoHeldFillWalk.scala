@@ -5,16 +5,21 @@ import java.util.UUID
 import ponygirls.mongodb.ReadUnit
 import ponygirls.retrieval.RetrievalUnit
 
-/** Dark earlier-space maintenance. Only the joined writer may act on a walked key. */
+/** Dark earlier-space maintenance. Only the joined writer may act on a walked key. Every deciding snapshot and writer of the walk (the
+  * directory's pages, the reading lane, the restore's preparation and switch, the omission settlement, the ordinary fill, the cleanup
+  * and the detach) is judged by the acquired check `check` ([[MongoStrictCheck]]); the four-argument constructor is the fixtures'. */
 private[mongodb] final class MongoHeldFillWalk(storage: MongoStorage, catalog: IndexProfileCatalog,
-    resolution: MongoSearchStartup.Resolved, reader: MongoHeldReading) extends HeldFillWalk.Lane {
+    check: MongoStrictCheck, reader: MongoHeldReading) extends HeldFillWalk.Lane {
+  def this(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved, reader: MongoHeldReading) =
+    this(storage, catalog, MongoStrictCheck.direct(storage, catalog, resolution), reader)
+
   import MongoHeldFillWalk.*
   import MongoSearchUnits.Switches
 
   private val search = storage.searchUnits.getOrElse(throw new NotBuilt("held fill walk", None))
-  private val directory = new MongoHeldFillDirectory(storage, catalog, resolution)
-  private val installer = new MongoHeldRestoreSwitch(storage, catalog, resolution)
-  val reading: HeldSearchVerify.Lane = reader.open(storage, catalog, resolution)
+  private val directory = new MongoHeldFillDirectory(storage, catalog, check)
+  private val installer = new MongoHeldRestoreSwitch(storage, catalog, check)
+  val reading: HeldSearchVerify.Lane = reader.open(storage, catalog, check)
   val switch: HeldRestoreSwitch.Lane = installer
 
   def seek(after: Option[UUID], limit: Int): List[UUID] = directory.seek(after, limit)
@@ -25,7 +30,7 @@ private[mongodb] final class MongoHeldFillWalk(storage: MongoStorage, catalog: I
   def inheritedAdmission(binding: HeldPiecesProof.Binding): Boolean = false
 
   private def confirm(unit: ReadUnit): Unit = {
-    MongoSearchStartup.reopenOn(unit, resolution, catalog)
+    check(unit)
     ()
   }
 
@@ -37,10 +42,10 @@ private[mongodb] final class MongoHeldFillWalk(storage: MongoStorage, catalog: I
     }
   }
 
-  // The ordinary fill confirms this walk's ledger occurrence inside every unit that decides (MongoPiecesFill.walked),
+  // The ordinary fill judges every unit that decides by this walk's acquired check (MongoPiecesFill.walked),
   // beside its own publication and consent guards and the joined commit fence. The walk confirms again afterward.
   def ordinary(id: UUID): PiecesFill.Outcome =
-    PiecesFill.run(id, MongoPiecesFill.walked(storage, catalog, id, resolution), RetrievalUnit.MaxManifestPieces)
+    PiecesFill.run(id, MongoPiecesFill.walked(storage, catalog, id, check), RetrievalUnit.MaxManifestPieces)
 
   def cleanup(id: UUID, seen: HeldFillWalk.Seen): Unit = storage.unit(Retire) { unit =>
     search.jointOn(unit, Switches.Facts) { (scope, pieces, _) =>

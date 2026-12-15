@@ -94,8 +94,12 @@ private[chronicle] object MongoSelectedStore {
     *  - `selected`: the MongoDB endpoint with the directory (`NativeStoreSettings.Placement.OnDisk`);
     *  - `pin`: the ENTIRE root binding the operator selected, independently of the database, the marker and the header;
     *  - `bounds`: the bounds the import's run was made under.
-    * The trusted configuration arrives, as for every launch, when the observation's continuation is served. The route serves only:
-    * every strict command (and `collect-store`) is refused `store-serving-only`, at admission and again at the action. */
+    * The trusted configuration arrives, as for every launch, when the observation's continuation is served or a strict command is run.
+    * The strict commands (`search-fill`, `search-verify`, `search-verify pieces`, `search-verify-held`) of a stopped store are answered over
+    * the SAME checked acquisition ([[MongoImportedFilesStrict]]: the directory's lease, then the checked start under it, installed already
+    * or `migration-required`), once for every walk, without serving, repairing or adopting; a bad pace and invalid verification arguments
+    * keep their codes at admission, before the database is read. `collect-store` is answered as on every launch that has no stopped-store
+    * authority provider: `invalid` for arguments, otherwise `collection-unavailable`, at admission and again at the action. */
   private[mongodb] def launchImportedFiles(selected: NativeStoreSettings, pin: RootBinding, bounds: Bounds): StoreLaunch = selected match {
     case NativeStoreSettings.Mongo(_, _, NativeStoreSettings.Placement.OnDisk(path)) =>
       launchImportedFilesAt(selected, DiskImmutableBytes.location(path), pin, bounds,
@@ -112,13 +116,20 @@ private[chronicle] object MongoSelectedStore {
       val runtime = MongoLimits.production
       val probe = runtime.copy(selection = startWait, connect = runtime.connect.min(startWait))
       def settings(config: Config) = MongoSearchReady.Settings(endpoint, config, runtime, Limits.production, MongoSearchReady.Placement.Disk(path))
-      def open(probed: MongoImportedStoreStart.Probe, resolution: EmbeddingResolution): StoreLaunch.Open = new StoreLaunch.Open(
-        (config, _) => servingFiles(settings(config), resolution, probed, bounds, location, pin, reader),
-        (_, _, _) => Resource.raiseError[IO, IO[Boolean], Throwable](MongoSelectedFailures.servingOnly))
+      def open(probed: MongoImportedStoreStart.Probe, resolution: EmbeddingResolution): StoreLaunch.Open = {
+        lazy val resolved = probed.saved.resolve(resolution)
+        def checked(config: Config) = MongoImportedFilesStrict.resource(settings(config), resolution, probed, bounds, location, pin, reader)
+        new StoreLaunch.Open(
+          (config, _) => servingFiles(settings(config), resolution, probed, bounds, location, pin, reader),
+          (config, command, report) => strictVerb(command, report, new MongoSearchCommands(settings(config), resolved, checked(config)),
+            Resource.eval(MongoCollectionControl.admit(Some(selected), command, None)).map(_ => IO.pure(false))))
+      }
       val observe = MongoImportedFilesStart.observe(endpoint, probe, pin).map { probed =>
         new StoreLaunch.Observation(Some(probed.adoption), resolution => open(probed, resolution))
       }
-      new StoreLaunch(Resource.pure(observe), _ => IO.raiseError(MongoSelectedFailures.servingOnly))
+      new StoreLaunch(Resource.pure(observe), command =>
+        if (collecting(command)) MongoCollectionControl.admit(Some(selected), command, None).void
+        else IO { operation(command); () })
     case _ => throw DomainError("config", "an imported Files archive is selected with MongoDB settings and a directory")
   }
 
@@ -133,6 +144,21 @@ private[chronicle] object MongoSelectedStore {
 
   private def collecting(command: StoreLaunch.Command): Boolean = command.name == MongoCollectionControl.CommandName
 
+  /** The strict verbs, over the strict acquisition `commands` hold; the collection control judges its own arguments, store and
+    * provider again, so a caller that bypasses `admit` is still guarded. */
+  private def strictVerb(command: StoreLaunch.Command, report: String => Unit, commands: MongoSearchCommands,
+      collection: => Resource[IO, IO[Boolean]]): Resource[IO, IO[Boolean]] =
+    if (collecting(command)) collection
+    else {
+      val verify = operation(command)
+      Resource.pure(verify match {
+        case Verification.Ordinary(pieces) =>
+          IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
+        case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
+        case Verification.Fill(pace) => commands.fill(pace, report)
+      })
+    }
+
   /** The observation takes ONE route ([[MongoSelectedImported.observe]]): the ordinary declared one, or the checked start of a
     * completed import. The route is fixed by the observation; serving, the strict verbs and the collection control are
     * continuations of it and neither observes again nor tries the other route. */
@@ -146,20 +172,8 @@ private[chronicle] object MongoSelectedStore {
         case NativeStoreSettings.Placement.OnDisk(root) => MongoSearchReady.Placement.Disk(root)
       }
       def settings(config: Config) = MongoSearchReady.Settings(endpoint, config, runtime, Limits.production, bytes)
-      // The strict verbs, over the strict reopen the route gives; the collection control judges its own arguments, store and
-      // provider again, so a caller that bypasses `admit` is still guarded.
       def strict(command: StoreLaunch.Command, report: String => Unit, commands: MongoSearchCommands,
-          collection: => Resource[IO, IO[Boolean]]): Resource[IO, IO[Boolean]] =
-        if (collecting(command)) collection
-        else {
-          val verify = operation(command)
-          Resource.pure(verify match {
-            case Verification.Ordinary(pieces) =>
-              IO(report("search-verify scope=ordinary")) *> SearchVerify.reporting(report)(commands.verify(pieces, _))
-            case Verification.Held => commands.verifyHeld(finding => report(render(finding)))
-            case Verification.Fill(pace) => commands.fill(pace, report)
-          })
-        }
+          collection: => Resource[IO, IO[Boolean]]): Resource[IO, IO[Boolean]] = strictVerb(command, report, commands, collection)
       def ordinary(saved: MongoSearchStartup.Saved, resolution: EmbeddingResolution): StoreLaunch.Open = {
         val resolved = saved.resolve(resolution)
         // Only a declared identity may start a new archive; a reported one keeps the joined start's policy.

@@ -9,7 +9,10 @@ import ponygirls.retrieval.lexical.LexicalRule
 /** Dark entry on the joined MongoDB runtime. Every write, even only a proof checkpoint, commits through
   * the same runtime fence as publication, consent, target and incarnation writers. */
 private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog: IndexProfileCatalog,
-    resolution: MongoSearchStartup.Resolved) extends HeldPiecesWork.Store {
+    check: MongoStrictCheck) extends HeldPiecesWork.Store {
+  def this(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved) =
+    this(storage, catalog, MongoStrictCheck.direct(storage, catalog, resolution))
+
   import HeldPiecesProof.*
   import HeldPiecesWork.*
   import MongoHeldPiecesProof.*
@@ -69,7 +72,7 @@ private[mongodb] final class MongoHeldPiecesProof(storage: MongoStorage, catalog
     joined(unit, expected.binding.source.session, index, None, scope)(v => new HeldPiecesProducer(this).borrow(v, expected)(work))
 
   def joined[A](unit: ReadUnit, id: UUID, index: RetrievalReads, writing: Option[WriteUnit], scope: SearchUnitsViews.Scope)(work: View => A): A = {
-    val witness = MongoSearchStartup.reopenOn(unit, resolution, catalog)
+    val witness = check(unit)
     val journal = new MongoHeldPiecesJournal.Rows(unit, id)
     scoped(new ReadingUnit(unit, id, index, witness, journal, writing.map(_ -> scope), verifying = false), writing.nonEmpty)(work)
   }

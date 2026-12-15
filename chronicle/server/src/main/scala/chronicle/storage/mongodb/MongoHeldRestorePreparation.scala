@@ -8,8 +8,11 @@ import ponygirls.retrieval.RetrievalUnit
 /** Dark preparation, not a switch. proofWrite guards only ADH's checkpoint methods; actual restore
   * operations and their journal always run on the joined writer and share its commit. */
 private[mongodb] final class MongoHeldRestorePreparation(storage: MongoStorage, catalog: IndexProfileCatalog,
-    resolution: MongoSearchStartup.Resolved) extends HeldRestoreWork.Lane {
-  private val proof = new MongoHeldPiecesProof(storage, catalog, resolution)
+    check: MongoStrictCheck) extends HeldRestoreWork.Lane {
+  def this(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved) =
+    this(storage, catalog, MongoStrictCheck.direct(storage, catalog, resolution))
+
+  private val proof = new MongoHeldPiecesProof(storage, catalog, check)
   def writer: HeldRestoreWriter = new HeldRestoreWriter(this)
 
   def unit[A](id: UUID, proofWrite: Boolean)(work: HeldRestoreWork.Scope => A): A = storage.unit(MongoHeldRestorePreparation.Prepare) { unit =>
