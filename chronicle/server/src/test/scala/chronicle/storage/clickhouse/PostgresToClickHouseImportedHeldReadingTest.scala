@@ -1,0 +1,366 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.ProblemPassages.{Decision, Part, Point}
+import chronicle.api.Message
+import chronicle.plugins.{StoreLaunch, StoreModules}
+import chronicle.storage.transfer.{TransferPairSupport as Pair}
+import distage.{Module, ModuleDef}
+import java.nio.file.{Files, Path}
+import java.util.UUID
+import java.util.concurrent.{CompletableFuture, CountDownLatch, ExecutionException}
+import io.circe.Json
+import ponygirls.auth.{IndexingChoice, IndexingPreferenceSql, IndexingService}
+import ponygirls.clickhouse.Endpoint
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+
+/** A PostgreSQL archive whose history was written through the product's own doors (an installed publication of two pieces, one published
+  * without preparation and installed by the fill, an empty one and one omitted by a one-piece limit) is moved by the real unsliced
+  * `migrate-store` command to an owned ClickHouse and started through the dark selected launcher. The stopped verbs then run by the product's
+  * command path: `search-fill` answers what PostgreSQL's own answered for an equivalent history, and `search-verify-held` answers what a
+  * ClickHouse store answers after the same history written natively. A refusal is told by its type or code, never by its text. */
+private[clickhouse] object HeldReading {
+  def load: String = StoreCommand.load
+
+  /** The vector of a text, as the model gives it. */
+  object Model extends Embedder {
+    def vector(text: String): List[Double] = {
+      val t = text.toLowerCase
+      if (t.contains("harbor")) List(0.9013, 0.2234, 0.0517)
+      else if (t.contains("meadow")) List(0.0372, 0.8841, 0.3329)
+      else if (t.contains("quartz")) List(-0.0, -0.4521, 0.8873)
+      else List(0.4912, 0.5137, -0.5083)
+    }
+    def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(vector))
+    def query(owner: String, text: String): IO[List[Double]] = IO.pure(vector(text))
+  }
+
+  /** A passage for each message `n<k>-<label>` (the label is its summary and its tag), Context for `c<k>`. */
+  final class Notes extends ScriptedAnnotator {
+    def annotate(owner: String, window: ProblemPassages.Window, previous: Option[ProblemPassages.Carry]): IO[Decision] = IO {
+      var open = previous.nonEmpty
+      val decision = Decision(window.fragments.zipWithIndex.map { (fragment, i) =>
+        val (start, end) = (Point(i, 0), Point(i + 1, 0))
+        val label = fragment.messageId.dropWhile(_ != '-').drop(1)
+        fragment.messageId.head match {
+          case 'c' => Part.context(start, end)
+          case kind =>
+            val continued = open && (kind != 'n' || fragment.byteStart > 0)
+            open = true
+            Part(start, end, continued, if (label.isEmpty) "observation" else label, if (label.isEmpty) Nil else List(label))
+        }
+      })
+      ProblemPassages.validate(window, previous.nonEmpty, decision)
+      decision
+    }
+  }
+
+  def shaped(base: Config): Config = {
+    val hash = base.users.head.passwordHashFile
+    val users = List("a" -> true, "b" -> true, "d" -> true).map((id, on) => UserConfig(id, id, hash, on, false))
+    val on = base.copy(users = users)
+    on.copy(indexingPolicy = on.indexingPolicy.copy(defaultEnabled = true))
+  }
+  def off(config: Config): Config = config.copy(indexingPolicy = config.indexingPolicy.copy(defaultEnabled = false))
+
+  def choose(db: Database, config: Config, user: String, choice: IndexingChoice): Unit =
+    db.transaction(c => IndexingPreferenceSql.store(c, IndexingService.Chronicle, config.indexingPolicy).setChoice(user, choice))
+
+  def put(archive: SessionArchive, owner: String, producer: String, messages: List[Message], project: String, tags: List[String]): UUID = {
+    val base = PublicationFixtures.request(messages)
+    val request = base.copy(source = base.source.copy(producerSessionId = producer), metadata = base.metadata.copy(title = s"title $producer", project = Some(project), tags = tags))
+    archive.ingest(owner, request).sessionId
+  }
+  def publish(worker: Worker): Unit = {
+    var rounds = 0
+    while (worker.once.unsafeRunSync()) { rounds += 1; munit.Assertions.assert(rounds < 64, "the worker did not settle") }
+  }
+
+  import PublicationFixtures.message
+  val A1: List[Message] = List(message("n0-harbor", 0, "harbor amber lantern"), message("n1-meadow", 1, "meadow amber slate"))
+  val D1: List[Message] = List(message("n0-alpha", 0, "slate ember lantern"))
+  val B1: List[Message] = List(message("n0-alpha", 0, "quartz omitted one"), message("n1-beta", 1, "slate omitted two"))
+  val M1: List[Message] = List(message("c0", 0, "context amber"))
+  /** The roles of the history, each with its owner. */
+  val Roles: Vector[(String, String)] = Vector("a1" -> "a", "d1" -> "d", "b1" -> "b", "m1" -> "a")
+  type Ids = Map[String, UUID]
+
+  /** The history through PostgreSQL's product: d1 is published without its preparation and installed by the product's fill. */
+  def build(enabled: Config, db: Database): Ids = {
+    val archive = new PostgresArchive(db, enabled)
+    val small = new PostgresArchive(db, enabled) { override protected def piecesCountLimit: Int = 1 }
+    val bare = new PostgresArchive(db, enabled) {
+      override protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = PiecesFillFixture.noPreparation(lane)
+      override protected def installPreparedPieces(work: => Unit): Unit = ()
+    }
+    def worker(of: PostgresArchive): Worker = ModelFixtures.worker(of, new Notes, Model, enabled, logstage.IzLogger())
+    List("a", "b", "d").foreach(choose(db, enabled, _, IndexingChoice.Enable))
+    val d1 = put(bare, "d", "prod-d1", D1, "gamma", List("red")); publish(worker(bare))
+    val b1 = put(small, "b", "prod-b1", B1, "beta", List("omitted")); publish(worker(small))
+    val a1 = put(archive, "a", "prod-a1", A1, "alpha", List("red"))
+    val m1 = put(archive, "a", "prod-m1", M1, "beta", List("plain")); publish(worker(archive))
+    munit.Assertions.assertEquals(archive.fillPieces(d1, 64), PiecesFill.Outcome.Installed)
+    Map("a1" -> a1, "d1" -> d1, "b1" -> b1, "m1" -> m1)
+  }
+
+  /** One command of PostgreSQL's own, run on the equivalent history: its label, exit code and every line it printed. */
+  final case class Twin(label: String, exit: Int, lines: List[String])
+  def twins(served: Config): Vector[Twin] = {
+    val json = IdentityCases.json(served, IdentityCases.declared(served))
+    Vector("search-fill" -> List.empty[String], "search-verify" -> List("pieces"), "search-verify" -> List.empty[String]).map { (name, extra) =>
+      val (exit, out, err) = IdentityCases.written(json)(path => IdentityCases.command((name :: path :: extra)*))
+      Twin((name :: extra).mkString(" "), exit, out.linesIterator.toList ++ err)
+    }
+  }
+  final case class Planted(ids: Ids, twins: Vector[Twin])
+
+  // ---- the served store: the production graph with one more root --------------------------------------------------------------------------------
+
+  final class Root(val selected: ClickHouseSelectedStore, val search: SearchIndex)
+  private val graph: Module = StoreModules.production.overriddenBy(new ModuleDef {
+    make[Embedder].fromValue(Model: Embedder)
+    make[Root]
+  })
+  def serve(path: String): cats.effect.Resource[IO, DarkStoreProcess.Running[Root]] =
+    DarkStoreProcess.serve[Root](path, graph, false, EmbeddingIdentity.Watch.production, _ => IO.unit)
+
+  /** One command through the process entrance: its answer and every line it printed. */
+  def command(path: String, name: String, arguments: String*): (scala.util.Try[Boolean], Vector[String]) = {
+    val printed = Vector.newBuilder[String]
+    val answer = scala.util.Try(DarkStoreProcess.command(path, StoreModules.production, StoreLaunch.Command(name, arguments.toList), EmbeddingIdentity.Watch.production,
+      line => { printed += line; () }).unsafeRunSync())
+    val lines = printed.result()
+    val outcome = answer.fold(error => { val (stage, _, cause) = ponygirls.runtime.StartFailure.unstage(error)
+      s"failed at stage $stage with ${cause.getClass.getName}${cause match { case e: DomainError => s" code=${e.code}"; case _ => "" }}" }, done => s"answered $done")
+    println(s"  command $name ${arguments.toList}: $outcome; printed ${lines.size} lines:\n${lines.map(l => s"      | $l").mkString("\n")}")
+    answer -> lines
+  }
+
+  /** The configuration file of the selected launcher for `config`, as the process reads it. */
+  def configFile[A](config: Config, endpoint: Endpoint)(use: String => A): A = {
+    val root = Iterator.iterate(Path.of("").toAbsolutePath)(_.getParent).takeWhile(_ != null).find(p => Files.isRegularFile(p.resolve("build.sbt"))).get.resolve(".local")
+    Files.createDirectories(root)
+    val dir = Files.createTempDirectory(root, "ih1-owned-")
+    try {
+      val section = Json.obj("url" -> Json.fromString(endpoint.uri.toString), "database" -> Json.fromString(endpoint.database), "user" -> Json.fromString(endpoint.user))
+      val secret = endpoint.passwordFile.fold(section)(p => section.mapObject(_.add("passwordFile", Json.fromString(p.toString))))
+      val shared = Json.obj("index" -> Json.fromString("shared"), "indexDeadlineMs" -> Json.fromLong(ArchiveSearchPolicy.statementDeadlineMillis))
+      val input = IdentityCases.json(config, IdentityCases.declared(config)).mapObject { fields =>
+        val indexing = fields("indexing").getOrElse(Json.obj()).deepMerge(Json.obj("defaultEnabled" -> Json.fromBoolean(config.indexingPolicy.defaultEnabled)))
+        fields.add("indexing", indexing).add("storage", Json.fromString("clickhouse")).add("clickhouse", secret).add("search", shared)
+      }
+      use(Files.writeString(dir.resolve("chronicle.json"), input.noSpaces).toString)
+    } finally Using.resource(Files.walk(dir))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
+  }
+
+  /** One transfer for a class, held open on a thread of its own until the class ends. */
+  final class Hold[S](start: (S => Unit) => Unit) {
+    private val ready = new CompletableFuture[S]
+    private val done = new CountDownLatch(1)
+    private val thread = new Thread(() => try start { state => ready.complete(state); done.await() } catch { case t: Throwable => ready.completeExceptionally(t); () }, "held-reading")
+    thread.start()
+    def state: S = try ready.get() catch { case e: ExecutionException => throw e.getCause }
+    def release(): Unit = { done.countDown(); thread.join() }
+  }
+  final case class Arranged(w: StoreCommand.World, f: ClickHouseFixture, path: String, planted: Planted, served: Config)
+
+  /** The PostgreSQL archive of the history, moved by the real command; the selected launcher's configuration file for the same declaration. */
+  def arrange(publish: Arranged => Unit): Unit = Pair.postgres { base =>
+    val enabled = shaped(base); val served = off(enabled)
+    Pair.started(served) { db =>
+      val ids = build(enabled, db)
+      val twin = Pair.postgres { other =>
+        val equivalent = shaped(other); val serving = off(equivalent)
+        Pair.started(serving) { second => build(equivalent, second); twins(serving) }
+      }
+      ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
+        val w = new StoreCommand.World(served, db, f, dir)
+        try configFile(ClickHouseSelectedFixture.settings(served), f.db.endpoint) { path =>
+          val started = System.nanoTime()
+          val ran = w.invoke("run")
+          StoreCommand.same((ran.code, ran.out.size), (0, 1), ran.text)
+          w.decision()
+          w.sanitized(ran)
+          println(f"  the unsliced command: ${(System.nanoTime() - started) / 1e9}%.1f s, load $load")
+          publish(Arranged(w, f, path, Planted(ids, twin), served))
+        } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
+      }}
+    }
+  }
+
+  // ---- the native control: the same history written by ClickHouse's own writers --------------------------------------------------------------
+
+  /** What the held reading is asked of one stored publication; read through a fresh store over the database, before any serving. */
+  final case class Facts(pub: PublishedScope, derived: Vector[PieceRun], batches: Vector[StoredBatch], bodyCounts: Map[String, Long],
+      vectorCounts: Map[String, Long], lexical: Vector[ClickHouseHeldPiecesRows.Posting], vectors: Vector[ClickHouseHeldPiecesRows.Posting],
+      expected: Vector[Expected], generation: StoredGeneration)
+  /** The expected side of a slot's two postings: what the held inventory derives from the publication's own piece. */
+  final case class Expected(slot: Int, ranking: Option[Int], chunk: String, words: String, cost: Long, vector: String)
+
+  def facts(storage: ClickHouseStorage, deployed: IndexProfile, session: UUID): Facts = storage.reading { view =>
+    import ChronicleKinds.{Batch, Gen, Pub, Src}
+    val dims = deployed.embedding.dimensions
+    val source = SrcRow.value(view.get(Src.name, Src.key(session)).get)
+    val g = GenRow.value(view.get(Gen.name, Gen.key(session, source.published.get.generation)).get)
+    val pub = PubRow.value(view.get(Pub.name, PubRow.key(source.owner, session)).get)
+    val batches = ClickHouseHeldPiecesRows.directory(view, Batch, Batch.prefix(g.lineage, GenerationRows.Kind.Piece.sql), "1", Nil)(BatchRow.value).sortBy(_.lo)
+    val derived = batches.map(b => PieceRun(b.stage, b.second, b.lo._2, b.hi._2))
+    val native = new ClickHousePublicationPieces(view, storage.indexingPolicy, storage.knownProfiles)
+    val plan = native.plan(PublicationPieces.Target.Published(session, g.id))
+    val selected = native.pieces(plan, 0, g.pieces.max(1), PublicationPieces.Selection.Whole)
+    val expected = selected.map { p =>
+      val chunk = p.value.chunk
+      val encoded = Wire.encode(chronicle.api.Chunk.codecJson, chunk)
+      val vector = p.vector match {
+        case PublicationPieces.VectorBits.Piece(bits) => Wire.hash(bits.map(Integer.toUnsignedString).mkString(","))
+        case other => other.toString
+      }
+      Expected(p.slot, p.value.pin.rankingOrdinal, Wire.hash(encoded.noSpaces), Wire.hash(Generations.words(chunk)), ReadBudget.bytes(Json.obj("value" -> encoded)), vector)
+    }
+    Facts(pub, derived, batches, ClickHouseHeldPiecesRows.stagedCounts(view, source.owner, session, dims, batches, vectors = false),
+      ClickHouseHeldPiecesRows.stagedCounts(view, source.owner, session, dims, batches, vectors = true),
+      ClickHouseHeldPiecesRows.admitted(view, session, dims, vectors = false), ClickHouseHeldPiecesRows.admitted(view, session, dims, vectors = true), expected, g)
+  }
+
+  /** The values of a publication as its store holds them, with each generated stage name replaced by its place of first mention. */
+  def shape(f: Facts): Vector[String] = {
+    val names = scala.collection.mutable.LinkedHashMap.empty[String, String]
+    def stage(s: String): String = if (s.isEmpty) "-" else names.getOrElseUpdate(s, s"stage${names.size}")
+    val g = f.generation
+    Vector(s"generation count=${g.pieces} version=${g.version} revision=${g.revision} current=${g.published} form=${g.pieceForm}",
+      s"publication current=${f.pub.current} retired=${f.pub.retired} version=${f.pub.version} runs=${f.pub.runs.map(r => (stage(r.stage), stage(r.vectors), r.lo, r.hi))}",
+      s"derived runs=${f.derived.map(r => (stage(r.stage), stage(r.vectors), r.lo, r.hi))}",
+      s"batches=${f.batches.map(b => (b.n, stage(b.stage), stage(b.second), b.lo, b.hi, b.step, b.rows))}",
+      s"stage counts body=${f.bodyCounts.toVector.map((k, v) => stage(k) -> v).sortBy(_._1)} vectors=${f.vectorCounts.toVector.map((k, v) => stage(k) -> v).sortBy(_._1)}",
+      s"lexical=${f.lexical.map(p => (stage(p.stage), p.slot, p.cost))}",
+      s"vectors=${f.vectors.map(p => (stage(p.stage), p.slot, p.cost))}") ++
+      f.expected.map(e => s"expected slot=${e.slot} ranking=${e.ranking} cost=${e.cost}")
+  }
+
+  /** The values the inventory compares, both sides, for the deciding report. */
+  def report(label: String, f: Facts): Unit = {
+    println(s"  $label")
+    shape(f).foreach(line => println(s"      $line"))
+    println(s"      publication runs equal the batches' runs: ${f.pub.runs == f.derived}")
+    val expected = f.expected
+    f.lexical.zip(f.vectors).zipWithIndex.foreach { case ((l, v), i) =>
+      val e = expected.lift(i)
+      println(s"      slot $i: lexical slot=${l.slot} digest ${e.map(_.chunk == l.digest)} words ${e.map(_.words == l.words)} cost ${e.map(_.cost == l.cost)} (${l.cost} vs ${e.map(_.cost)}); " +
+        s"vector slot=${v.slot} digest ${e.map(_.vector == v.digest)} cost ${v.cost}")
+    }
+    println(s"      lexical postings ${f.lexical.size}, vector postings ${f.vectors.size}, expected pieces ${expected.size}, ranking ordinals ${expected.map(_.ranking)}")
+  }
+}
+
+final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+  import HeldReading.*
+
+  private var held: Hold[Arranged] = null
+  private def arranged: Arranged = { assume(held != null, "the transfer case did not start"); held.state }
+  override def afterAll(): Unit = try if (held != null) held.release() finally super.afterAll()
+  private def timed[A](name: String)(work: => A): A = {
+    val before = load; val started = System.nanoTime()
+    try work finally println(f"held reading case '$name' completed in ${(System.nanoTime() - started) / 1e9}%.1f s, load $before -> $load")
+  }
+  private def named(ids: Ids)(line: String): String = ids.foldLeft(line) { case (text, (role, id)) => text.replace(id.toString, role) }
+
+  /** The roles' ids, the facts and the stopped verbs of a ClickHouse store after the same history written by its own writers. */
+  private final case class NativeControl(ids: Ids, facts: Map[String, Facts], verbs: Map[String, (scala.util.Try[Boolean], Vector[String])])
+  private lazy val control: NativeControl = {
+    val equivalent = shaped(Fixtures.config())
+    ClickHouseFixture { nf =>
+      configFile(ClickHouseSelectedFixture.settings(equivalent), nf.db.endpoint) { path =>
+        val ids = serve(path).use { running => IO.blocking {
+          val native = running.root.selected.native
+          val ordinary = running.root.selected.archive
+          def worker(of: SessionArchive): Worker = ModelFixtures.worker(of, new Notes, Model, equivalent, logstage.IzLogger())
+          // The omission of a publication whose count is above the limit, and the publication whose preparation is not made: both as ClickHouse's own writers leave them.
+          val limited = new ForwardingArchive(ordinary) { override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = native.publishWithPieces(claim, rows, 1) }
+          val bare = new ForwardingArchive(ordinary) { override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = native.publishProblems(claim, rows) }
+          val d1 = put(bare, "d", "prod-d1", D1, "gamma", List("red")); publish(worker(bare))
+          val b1 = put(limited, "b", "prod-b1", B1, "beta", List("omitted")); publish(worker(limited))
+          val a1 = put(ordinary, "a", "prod-a1", A1, "alpha", List("red"))
+          val m1 = put(ordinary, "a", "prod-m1", M1, "beta", List("plain")); publish(worker(ordinary))
+          Map("a1" -> a1, "d1" -> d1, "b1" -> b1, "m1" -> m1)
+        }}.unsafeRunSync()
+        val verbs = Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify" -> Nil, "search-verify-held" -> Nil).map { (name, extra) =>
+          s"$name ${extra.mkString(" ")}".trim -> command(path, name, extra*)
+        }.toMap
+        val storage = nf.storage(nf.engine(), equivalent)
+        val deployed = IndexProfileCatalog.current(equivalent).preferred
+        val read = ids.map((role, id) => role -> scala.util.Try(facts(storage, deployed, id))).collect { case (role, scala.util.Success(f)) => role -> f }
+        NativeControl(ids, read, verbs)
+      }
+    }
+  }
+
+  test("a PostgreSQL archive of installed, filled, empty and omitted publications moves by the unsliced command") {
+    timed("transfer") {
+      held = new Hold[Arranged](publish => arrange(publish))
+      val a = held.state
+      assertEquals(a.planted.ids.keySet, Roles.map(_._1).toSet)
+    }
+  }
+
+  test("the held reading's facts of each imported publication beside those of a native store after the same history, before any serving") {
+    timed("facts") {
+      val a = arranged
+      val deployed = IndexProfileCatalog.current(a.served).preferred
+      val storage = a.f.storage(a.f.engine(), a.served)
+      val imported = a.planted.ids.map((role, id) => role -> scala.util.Try(facts(storage, deployed, id)))
+      val native = control.facts
+      imported.toVector.sortBy(_._1).foreach {
+        case (role, scala.util.Success(f)) => report(s"the import, $role", f)
+        case (role, scala.util.Failure(e)) => println(s"  the import, $role: no facts (${e.getClass.getName})")
+      }
+      native.toVector.sortBy(_._1).foreach((role, f) => report(s"the native store, $role", f))
+      val differing = native.keySet.toVector.sorted.flatMap { role =>
+        imported(role).toOption.flatMap { i =>
+          val (n, m) = (shape(native(role)), shape(i))
+          Option.when(n != m)(s"$role\n      native: ${n.diff(m).mkString("\n              ")}\n      import: ${m.diff(n).mkString("\n              ")}")
+        }
+      }
+      differing.foreach(d => println(s"  DIFFERENT $d"))
+      assertEquals(differing, Vector.empty[String])
+    }
+  }
+
+  test("the stopped verbs on the started import: the ordinary and the held fill walks and both verifiers answer what PostgreSQL and a native store answer after the same history") {
+    timed("stopped verbs") {
+      val a = arranged
+      serve(a.path).use(_ => IO.unit).unsafeRunSync()
+      val answers = Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify" -> Nil, "search-verify-held" -> Nil).map { (name, extra) =>
+        s"$name ${extra.mkString(" ")}".trim -> command(a.path, name, extra*)
+      }.toMap
+      a.planted.twins.foreach(t => println(s"  PostgreSQL ${t.label}: exit ${t.exit}; ${t.lines.size} lines:\n${t.lines.map(l => s"      | $l").mkString("\n")}"))
+      def counts(lines: Seq[String], prefix: String): Map[String, String] =
+        lines.reverseIterator.find(_.startsWith(prefix)).fold(Map.empty[String, String])(l => "(\\S+?)=(\\S+)".r.findAllMatchIn(l).map(m => m.group(1) -> m.group(2)).toMap)
+      // Each verb is judged on its own: a verb that disagrees does not hide the verdicts of the others.
+      val disagreements = a.planted.twins.flatMap { twin =>
+        val (answer, lines) = answers(twin.label)
+        scala.util.Try {
+          assertEquals(answer.toOption.contains(true), twin.exit == 0, s"the verdict of ${twin.label}")
+          val prefix = if (twin.label == "search-fill") "search-fill examined=" else "search-verify final"
+          val (mine, theirs) = (counts(lines, prefix), counts(twin.lines, prefix))
+          val shared = mine.keySet intersect theirs.keySet
+          assert(theirs.nonEmpty && shared.nonEmpty, s"the final line of ${twin.label} is not told by both stores")
+          assertEquals(mine.filter(kv => shared(kv._1)), theirs.filter(kv => shared(kv._1)), s"the counts of ${twin.label}")
+        }.failed.toOption.map(e => s"${twin.label}: ${e.getMessage.linesIterator.take(3).mkString(" / ")}")
+      }
+      // The held verifier is told by its findings, by role, and by its verdict.
+      val (importedHeld, importedLines) = answers("search-verify-held")
+      val (nativeHeld, nativeLines) = control.verbs("search-verify-held")
+      val verdict = scala.util.Try {
+        assertEquals(importedHeld.toOption, nativeHeld.toOption, "the verdict of search-verify-held")
+        assertEquals(importedLines.map(named(a.planted.ids)).toSet, nativeLines.map(named(control.ids)).toSet, "the findings of search-verify-held")
+      }.failed.toOption.map(e => s"search-verify-held: ${e.getMessage.linesIterator.take(6).mkString(" / ")}")
+      assertEquals(disagreements ++ verdict, Vector.empty[String])
+    }
+  }
+}
