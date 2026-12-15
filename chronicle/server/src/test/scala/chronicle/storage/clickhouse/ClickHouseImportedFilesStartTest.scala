@@ -1019,8 +1019,14 @@ sealed abstract class ClickHouseImportedFilesStartCases(takes: String => Boolean
 
 private[clickhouse] object ClickHouseImportedFilesStartCases {
   val AtTheLimit = "the largest number of retained widths"
+  /** The cases of the job queue's repair at a serving: a class of their own, the suite would run about thirteen minutes otherwise. */
+  val Queue: List[String] = List("a second serving of a completed Files import repairs its job queue", "a refused start of a completed Files import repairs nothing",
+    "a repair beyond one unit of the engine", "a serving whose repair reply was lost")
+  def ofQueue(name: String): Boolean = Queue.exists(name.startsWith)
 }
-final class ClickHouseImportedFilesStartTest extends ClickHouseImportedFilesStartCases(!_.startsWith(ClickHouseImportedFilesStartCases.AtTheLimit))
+final class ClickHouseImportedFilesStartTest
+    extends ClickHouseImportedFilesStartCases(name => !name.startsWith(ClickHouseImportedFilesStartCases.AtTheLimit) && !ClickHouseImportedFilesStartCases.ofQueue(name))
+final class ClickHouseImportedFilesStartQueueTest extends ClickHouseImportedFilesStartCases(ClickHouseImportedFilesStartCases.ofQueue)
 final class ClickHouseImportedFilesStartLimitTest extends ClickHouseImportedFilesStartCases(_.startsWith(ClickHouseImportedFilesStartCases.AtTheLimit)) {
   // Measured on 15 Dec 2026: the case ran 564.5 s and 749.6 s to its end in the unit's runs (host load 40 to 60) and
   // 553.8 s on the merged tree (host load 28 to 47). The limit is three times the largest, rounded up to 15 s.
