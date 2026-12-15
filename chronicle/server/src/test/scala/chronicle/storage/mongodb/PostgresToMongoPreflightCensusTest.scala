@@ -507,8 +507,6 @@ abstract class PreflightCensusSuite extends ServerSuite {
 /** The two histories that the ClickHouse importer refuses at its preflight (an approved sign-up account; every session
   * published twice) and the control, first. */
 final class PostgresToMongoPreflightCensusFirstTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
 
   admitted("H03 an approved sign-up account", accountsOn(approval = true, enrollment = false))(approvedSignUp)
@@ -517,8 +515,6 @@ final class PostgresToMongoPreflightCensusFirstTest extends PreflightCensusSuite
 
 /** Accounts and authority: sign-ups, declared users, bearer tokens, groups, the indexing choice, enrollments. */
 final class PostgresToMongoPreflightCensusAccountsTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
 
   admitted("H02 a pending sign-up", accountsOn(approval = true, enrollment = false))(pendingSignUp)
@@ -537,8 +533,6 @@ final class PostgresToMongoPreflightCensusAccountsTest extends PreflightCensusSu
 
 /** Content: sessions, appends, replacements, purges, raw files, uploads. */
 final class PostgresToMongoPreflightCensusContentTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
 
   admitted("H10 one session")(oneSession)
@@ -559,8 +553,6 @@ final class PostgresToMongoPreflightCensusContentTest extends PreflightCensusSui
 
 /** Work: queued, claimed, failed, retried, mass retry, rebuilds, a collector, a deferred run. */
 final class PostgresToMongoPreflightCensusWorkTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
 
   admitted("H16a a queued job", indexed)(queuedJob)
@@ -577,8 +569,6 @@ final class PostgresToMongoPreflightCensusWorkTest extends PreflightCensusSuite 
 
 /** Publication and search: one publication and the histories of a session published again, switched off and on, omitted. */
 final class PostgresToMongoPreflightCensusPublicationTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
 
   admitted("H17 a session published once", indexed)(publishedOnce)
@@ -590,8 +580,6 @@ final class PostgresToMongoPreflightCensusPublicationTest extends PreflightCensu
 
 /** Publication and search: purges, a profile switch, earlier embedding spaces, the form `piece`, a deployment default. */
 final class PostgresToMongoPreflightCensusSpacesTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
 
   admitted("H21a a session published and then purged", indexed)(publishedThenPurged)
@@ -603,8 +591,10 @@ final class PostgresToMongoPreflightCensusSpacesTest extends PreflightCensusSuit
 
 /** Publication and search: the lives of a session whose publications were omitted and made again, and a publication with very many tags. */
 final class PostgresToMongoPreflightCensusLivesTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time of three runs: 111.2 s, 102.6 s and 55.8 s (host load 23 to 54).
+  // The limit is three times the largest, rounded up to 15 s. The other six classes complete their slowest case in
+  // 28 to 40 s and run under the MongoDB server suite's own bound.
+  override val munitTimeout: Duration = 345.seconds
   import CensusHistories.*
 
   admitted("H20c a publication installed again after four detaches (the cap of lives)", indexed)(installedAtTheCap)
