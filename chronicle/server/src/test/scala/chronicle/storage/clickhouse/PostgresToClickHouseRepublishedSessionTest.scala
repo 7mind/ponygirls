@@ -336,7 +336,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   /** What a store holds of the search state of `session` (named `name`): the generation rows, the pieces journal's attempts, the
     * pieces namespace's heads and the published chunks, each with the ids that differ between two stores replaced by roles and the
     * digests (of content that carries those ids) by a mark. */
-  protected final case class Seed(rows: Vector[StoredGeneration], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String], current: UUID)
+  protected final case class Seed(name: String, rows: Vector[StoredGeneration], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String], current: UUID)
 
   /** The same JSON with its members in key order: two stores print one cut with its members in another order. */
   protected def canonical(j: Json): Json = j.arrayOrObject(j, a => Json.fromValues(a.map(canonical)), o => Json.fromFields(o.toList.sortBy(_._1).map((k, v) => k -> canonical(v))))
@@ -354,7 +354,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     val store = f.storage(f.engine(), config)
     val view = store.session(owner, session).view
     val chunks = store.pageChunks(owner, session, 0, 100, Some(view)).chunks
-    Seed(gens, attempts, heads.map(h => normalized(h.toString, roles)),
+    Seed(name, gens, attempts, heads.map(h => normalized(h.toString, roles)),
       chunks.map(c => normalized(c.copy(score = 0.0).toString, roles)).sorted.toVector, roles, gens.maxBy(_.revision).id)
   }
 
@@ -393,10 +393,16 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     *    its attempt and its head Float16; a native store is Float32. Pinned at those places, and nowhere else.
     *  - ruling N: the members of the generation's cut are equal as parsed values; the order of their keys in the stored text is not
     *    compared (no reader compares it across stores: the held inventory commits to the re-encoded body of one store's own rows).
+    *  - ruling O (G2), a root published over a root only: the installed generation's attempt holds no `binding.pointer` on the import
+    *    (`ClickHouseTransferSearchPiecesPromotion.seeded` stores the generation's parent, and a root has none) and, natively, the
+    *    generation that was published before. Asserted by role, then left out of the comparison of the attempts. By reading (ruling O
+    *    point 2, `.local/ip1/READERS.md`) a reader of an installed attempt uses the pointer only against the generation's parent
+    *    (`ClickHouseManifestSearch`: `gen.parent.forall(binding.pointer.contains)`, true for a root). Any other difference of that
+    *    history is not ruled and is not pinned.
     *  - OPEN POINT (ruling N): the staged label of a claimed attempt is the generation id on the import (what the importer's readback
     *    requires) and a stage digest natively. Not pinned as expected: the two facts are asserted and the field is left out of the
     *    comparison of the attempts. */
-  protected def compareSeed(imported: Seed, native: Seed, carried: Boolean): Unit = {
+  protected def compareSeed(imported: Seed, native: Seed, carried: Boolean, rootOverRoot: Boolean = false): Unit = {
     def show(label: String, a: Vector[String], b: Vector[String]): Unit =
       if (a != b) println(s"  seed $label differs:\n    imported: ${a.mkString("\n              ")}\n    native:   ${b.mkString("\n              ")}")
     def stripped(a: J.Attempt): J.Attempt = a.copy(binding = a.binding.copy(indexed = a.binding.indexed.map(_.copy(expected = None, carryParent = None))))
@@ -421,6 +427,17 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     assert(imported.attempts.forall(a => staged(a).contains(a.key.candidate.toString)), "an imported attempt's staged label is not its generation id")
     assert(native.attempts.forall(a => staged(a).exists(label => Try(UUID.fromString(label)).isFailure)), "a native attempt's staged label is a generation id")
     val nativeCurrent = native.attempts.filter(_.key.candidate == native.current)
+    // Ruling O (G2): the pointer of a root published over a root. Both generations are roots; the native attempt of the installed one
+    // names the FIRST, which the roles tell apart from the installed one.
+    def unpointed(a: J.Attempt): J.Attempt = if (rootOverRoot) a.copy(binding = a.binding.copy(pointer = None)) else a
+    if (rootOverRoot) {
+      assert(imported.rows.size == 2 && native.rows.size == 2 && (imported.rows ++ native.rows).forall(_.parent.isEmpty), "a root over a root: the generations' parents")
+      val first = native.rows.minBy(_.revision).id
+      assertNotEquals(first, native.current, "the first generation is the installed one")
+      assert(imported.attempts.nonEmpty && imported.attempts.forall(_.binding.pointer.isEmpty), "an imported attempt of the installed generation holds a pointer")
+      assert(nativeCurrent.nonEmpty && nativeCurrent.forall(_.binding.pointer.contains(first)), "the native pointer does not name the first generation")
+      assert(nativeCurrent.forall(_.binding.pointer.map(p => native.roles(p.toString)).contains(s"${native.name}.g1")), "the role of the native pointer is not the first generation's")
+    }
     // The pair digest of the installed description carries no id of a store: a field, not blanked.
     def pairs(a: J.Attempt) = a.binding.indexed.map(i => (i.pairCount, i.pairDigest))
     assert(imported.attempts.forall(a => pairs(a).nonEmpty), "an imported attempt holds no pair digest")
@@ -429,10 +446,10 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     def cuts(rows: Vector[StoredGeneration], roles: Map[String, String]) = rows.map(g => g.cut.map(c => normalized(canonical(c).noSpaces, roles)))
     def generations(rows: Vector[StoredGeneration], roles: Map[String, String]) = rows.map(g => normalized(g.copy(cut = None, pieceForm = single).toString, roles))
     val importedAttempts = imported.attempts.map(a => normalized(unstaged(unhalf(a)).toString, imported.roles))
-    val nativeAttempts = nativeCurrent.map(a => normalized(unstaged(stripped(a)).toString, native.roles))
+    val nativeAttempts = nativeCurrent.map(a => normalized(unstaged(unpointed(stripped(a))).toString, native.roles))
     val importedHeads = imported.heads.map(_.replace("Float16", "Float32"))
     show("generation rows", generations(imported.rows, imported.roles), generations(native.rows, native.roles))
-    show("journal attempts (the native ones without expected and carry parent)", importedAttempts, nativeAttempts)
+    show("journal attempts (the native ones without expected and carry parent, and for a root over a root without the pointer)", importedAttempts, nativeAttempts)
     show("heads", importedHeads, native.heads)
     show("published chunks", imported.chunks, native.chunks)
     // Ruling J, both ways: absent on every imported attempt, present on every later native one.
@@ -447,7 +464,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     assertEquals(imported.chunks, native.chunks, "published chunks")
   }
 
-  protected def seeded(script: Script, carried: Boolean): Unit = Pair.postgres { base =>
+  protected def seeded(script: Script, carried: Boolean, rootOverRoot: Boolean = false): Unit = Pair.postgres { base =>
     val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
     Pair.started(enabled) { db =>
       val p = plant(enabled, db, List(script))
@@ -461,7 +478,16 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
           val imported = seedOf(importedStore, enabled, p.owner, script.name, story.session)
           ClickHouseFixture { nativeStore =>
             val session = writtenNatively(nativeStore, enabled, p.owner, script)
-            compareSeed(imported, seedOf(nativeStore, enabled, p.owner, script.name, session), carried)
+            val native = seedOf(nativeStore, enabled, p.owner, script.name, session)
+            compareSeed(imported, native, carried, rootOverRoot)
+            // The values the equal heads and chunks hold, for the root over a root: the installed head names the second generation and the
+            // published chunks hold the replacing content, and not the replaced.
+            if (rootOverRoot) {
+              assert(imported.heads.nonEmpty && imported.heads.forall(h => h.contains(s"${script.name}.g2") && !h.contains(s"${script.name}.g1")), s"the heads: ${imported.heads}")
+              assert(imported.chunks.nonEmpty, "no published chunk")
+              script.found.foreach(word => assert(imported.chunks.exists(_.contains(word)), s"no published chunk holds '$word'"))
+              script.missing.foreach(word => assert(!imported.chunks.exists(_.contains(word)), s"a published chunk holds '$word'"))
+            }
           }
         } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
       }}
@@ -533,8 +559,8 @@ final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite wit
   }
 }
 
-/** The importer's seed beside a natively republished session's, for each of three histories (an append, an append with other tags, a
-  * carried window; the replacement, root over root, is handed over RED: `.local/ip1/handover/2-replacement-journal-pointer/`), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
+/** The importer's seed beside a natively republished session's, for each of four histories (an append, an append with other tags, a
+  * replacement of the content, a carried window), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
   * doors on a database of its own. What is compared, and what is not, is in `compareSeed`. */
 final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with Republished {
   // Measured on 15 Dec 2026, largest completed case time: 412.0 s; other cases and runs 393.7 s, 335.0 s, 315.1 s and 292.4 s (host load 21 to 53). The limit is three times the largest,
@@ -547,6 +573,10 @@ final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with 
 
   test("an imported append with other tags: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
     timed("seed: retag") { seeded(retag, carried = false) }
+  }
+
+  test("an imported replacement of the content (root over root): its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
+    timed("seed: replace") { seeded(replace, carried = false, rootOverRoot = true) }
   }
 
   test("an imported carried child: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
