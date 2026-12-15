@@ -47,6 +47,12 @@ MARKER='ponygirls-owned-mongodb-test-v1'
 CACHE_GIB='1'
 # The oplog of an owned server, in MiB: the server's least. Its default is a twentieth of the free disk.
 OPLOG_MIB='990'
+# The period of an owned server's logical session cache, in milliseconds: the fixture's longest run (a day). At its
+# default of five minutes the server itself sends `update` and `delete` to `config.system.sessions` for the sessions its
+# clients opened and ended, and those count in `serverStatus.metrics.commands`, by which suites tell that a refused
+# operation wrote nothing: a refresh inside such a window failed a case that wrote nothing (measured on 15 December
+# 2026: one session opened, no client write, `update` moved by one at 300 s). A parameter of the server's start only.
+SESSION_REFRESH_MILLIS='86400000'
 OP_MSG=2013
 SERVER_LOG='mongod.log'
 SERVER_OUTPUT='mongod.out'
@@ -246,7 +252,8 @@ def start_server(binary,root,port,name,test_commands):
     with open(root/SERVER_OUTPUT,'wb') as output:
         return subprocess.Popen([binary,'--dbpath',str(root/'data'),'--port',str(port),'--bind_ip','127.0.0.1','--nounixsocket',
             '--replSet',name,'--logpath',str(root/SERVER_LOG),'--wiredTigerCacheSizeGB',CACHE_GIB,'--oplogSize',OPLOG_MIB,
-            '--setParameter','diagnosticDataCollectionEnabled=false',*extra],stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
+            '--setParameter','diagnosticDataCollectionEnabled=false',
+            '--setParameter',f'logicalSessionRefreshMillis={SESSION_REFRESH_MILLIS}',*extra],stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
 
 
 def await_set(servers,roots,ports,name,termination):
