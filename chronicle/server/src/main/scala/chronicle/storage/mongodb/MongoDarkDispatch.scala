@@ -36,9 +36,10 @@ private[chronicle] object MongoDarkDispatch {
 
   /** The failure of a verb after its configuration was read, with the process answer of what raised it
     * ([[MongoSelectedFailures.process]]), in the stage it was raised in. The stage `config` is the reader's own fixed words. */
-  private val mapped: PartialFunction[Throwable, Throwable] = { case error =>
+  private def mapped(verb: String, principal: Boolean): PartialFunction[Throwable, Throwable] = { case error =>
     val (name, port, cause) = unstage(error)
-    if (name == "config") error else StageFailure(name, port, MongoSelectedFailures.process(cause))
+    if (name == "config") error
+    else StageFailure(name, port, if (verb == "serve") MongoSelectedFailures.start(cause, principal) else MongoSelectedFailures.process(cause))
   }
 
   /** The route of the released store: `Main` read the file, judged what it judges of the verb's arguments before that, and hands the
@@ -89,7 +90,7 @@ private[chronicle] object MongoDarkDispatch {
 
   private def on(verb: String, extras: List[String], file: ConfigFile, serve: ConfigFile => IO[ExitCode],
       command: (ConfigFile, StoreLaunch.Command) => IO[Boolean]): IO[ExitCode] = file.nativeStore match {
-    case Some(_: NativeStoreSettings.Mongo) =>
+    case Some(selected: NativeStoreSettings.Mongo) =>
       if (PostgresOnly(verb)) stage(verb, IO.raiseError(DomainError("config", PostgresVerb)))
       else if (verb == "serve-standby") stage(verb, IO.raiseError(DomainError("config", Standby)))
       else if (!file.embedding.isInstanceOf[EmbeddingBlock.Declared]) stage("config", IO.raiseError(DomainError("config", Reported)))
@@ -97,7 +98,7 @@ private[chronicle] object MongoDarkDispatch {
         (verb match {
           case "serve" => serve(file)
           case _ => command(file, StoreLaunch.Command(verb, extras)).map(done => if (done) ExitCode.Success else ExitCode.Error)
-        }).adaptError(mapped)
+        }).adaptError(mapped(verb, selected.endpoint.login.nonEmpty))
       }
     case _ => stage("config", IO.raiseError(DomainError("config", "the MongoDB dispatch takes a MongoDB configuration")))
   }
