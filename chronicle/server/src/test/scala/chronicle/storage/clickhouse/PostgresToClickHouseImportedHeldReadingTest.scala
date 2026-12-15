@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.ProblemPassages.{Decision, Part, Point}
-import chronicle.api.Message
+import chronicle.api.{Message, SourceIdentity, SearchFilter, SearchMode, SearchQuery}
 import chronicle.plugins.{StoreLaunch, StoreModules}
 import chronicle.storage.transfer.{CommitEvidence, NativeCost, TransferPairSupport as Pair}
 import chronicle.storage.transfer.Manifest.Kind as Logical
@@ -71,11 +71,15 @@ private[clickhouse] object HeldReading {
   def choose(db: Database, config: Config, user: String, choice: IndexingChoice): Unit =
     db.transaction(c => IndexingPreferenceSql.store(c, IndexingService.Chronicle, config.indexingPolicy).setChoice(user, choice))
 
-  def put(archive: SessionArchive, owner: String, producer: String, messages: List[Message], project: String, tags: List[String]): UUID = {
-    val base = PublicationFixtures.request(messages)
-    val request = base.copy(source = base.source.copy(producerSessionId = producer), metadata = base.metadata.copy(title = s"title $producer", project = Some(project), tags = tags))
-    archive.ingest(owner, request).sessionId
+  private val sources = scala.collection.concurrent.TrieMap.empty[String, SourceIdentity]
+  /** Revision `revision` + 1 of the session of `producer` (the first when `revision` is 0). */
+  def requestOf(messages: List[Message], producer: String, revision: Int, project: String, tags: List[String]) = {
+    val source = sources.getOrElseUpdate(producer, Fixtures.snapshot().source.copy(producerSessionId = producer))
+    val base = PublicationFixtures.request(messages, Some(source), revision)
+    base.copy(metadata = base.metadata.copy(title = s"title $producer", project = Some(project), tags = tags))
   }
+  def put(archive: SessionArchive, owner: String, producer: String, messages: List[Message], project: String, tags: List[String]): UUID =
+    archive.ingest(owner, requestOf(messages, producer, 0, project, tags)).sessionId
   def publish(worker: Worker): Unit = {
     var rounds = 0
     while (worker.once.unsafeRunSync()) { rounds += 1; munit.Assertions.assert(rounds < 64, "the worker did not settle") }
@@ -86,8 +90,11 @@ private[clickhouse] object HeldReading {
   val D1: List[Message] = List(message("n0-alpha", 0, "slate ember lantern"))
   val B1: List[Message] = List(message("n0-alpha", 0, "quartz omitted one"), message("n1-beta", 1, "slate omitted two"))
   val M1: List[Message] = List(message("c0", 0, "context amber"))
+  /** One passage among Context over a full first window of 64 messages; its second revision appends a passage, so that the next publication carries the first window. */
+  val F1: List[Message] = PublicationFixtures.steady(64)
+  val F2: List[Message] = F1 :+ message("n64-zebra", 64, "zebra appended")
   /** The roles of the history, each with its owner. */
-  val Roles: Vector[(String, String)] = Vector("a1" -> "a", "d1" -> "d", "b1" -> "b", "m1" -> "a")
+  val Roles: Vector[(String, String)] = Vector("a1" -> "a", "d1" -> "d", "b1" -> "b", "m1" -> "a", "f1" -> "a")
   type Ids = Map[String, UUID]
 
   /** The history through PostgreSQL's product: d1 is published without its preparation and installed by the product's fill. */
@@ -103,9 +110,10 @@ private[clickhouse] object HeldReading {
     val d1 = put(bare, "d", "prod-d1", D1, "gamma", List("red")); publish(worker(bare))
     val b1 = put(small, "b", "prod-b1", B1, "beta", List("omitted")); publish(worker(small))
     val a1 = put(archive, "a", "prod-a1", A1, "alpha", List("red"))
-    val m1 = put(archive, "a", "prod-m1", M1, "beta", List("plain")); publish(worker(archive))
+    val m1 = put(archive, "a", "prod-m1", M1, "beta", List("plain"))
+    val f1 = put(archive, "a", "prod-f1", F1, "alpha", List("tie")); publish(worker(archive))
     munit.Assertions.assertEquals(archive.fillPieces(d1, 64), PiecesFill.Outcome.Installed)
-    Map("a1" -> a1, "d1" -> d1, "b1" -> b1, "m1" -> m1)
+    Map("a1" -> a1, "d1" -> d1, "b1" -> b1, "m1" -> m1, "f1" -> f1)
   }
 
   /** One command of PostgreSQL's own, run on the equivalent history: its label, exit code and every line it printed. */
@@ -118,6 +126,20 @@ private[clickhouse] object HeldReading {
     }
   }
   final case class Planted(ids: Ids, twins: Vector[Twin])
+
+  /** The sessions a lexical search of `reader` finds, or the code the search answered instead. */
+  def finds(search: SearchIndex, reader: String, text: String): Either[String, Set[UUID]] =
+    try Right(search.search(reader, SearchQuery(text, SearchMode.Lexical, SearchFilter(None, None, None, None, Nil), 10, 0), SessionScope.none, None, ReadBudget.unrestricted).hits.map(_.session.id).toSet)
+    catch { case e: DomainError => Left(e.code) }
+
+  /** The store's own next publication of `f1`: an append over its full first window, published by a worker over the handle, so that the new
+    * generation carries the first window from the head the store holds; then a search by a word of each revision. */
+  def carry(root: Root, config: Config): Map[String, Either[String, Set[UUID]]] = {
+    val archive = root.selected.archive
+    archive.ingest("a", requestOf(F2, "prod-f1", 1, "alpha", List("tie")))
+    publish(ModelFixtures.worker(archive, new Notes, Model, config, logstage.IzLogger()))
+    Vector("finding", "zebra").map(word => word -> finds(root.search, "a", word)).toMap
+  }
 
   // ---- the served store: the production graph with one more root --------------------------------------------------------------------------------
 
@@ -298,8 +320,22 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
   }
   private def named(ids: Ids)(line: String): String = ids.foldLeft(line) { case (text, (role, id)) => text.replace(id.toString, role) }
 
-  /** The roles' ids, the facts and the stopped verbs of a ClickHouse store after the same history written by its own writers. */
-  private final case class NativeControl(ids: Ids, facts: Map[String, Facts], verbs: Map[String, (scala.util.Try[Boolean], Vector[String])])
+  private type Verbs = Map[String, (scala.util.Try[Boolean], Vector[String])]
+  private def runVerbs(path: String, all: Vector[(String, List[String])]): Verbs =
+    all.map((name, extra) => s"$name ${extra.mkString(" ")}".trim -> command(path, name, extra*)).toMap
+  private val Stopped = Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify" -> Nil, "search-verify-held" -> Nil)
+  private val Carried = Vector("search-verify" -> List("pieces"), "search-verify-held" -> Nil)
+  private def roleSets(ids: Ids)(found: Map[String, Either[String, Set[UUID]]]): Map[String, Either[String, Set[String]]] =
+    found.map((word, answer) => word -> answer.map(_.map(id => ids.collectFirst { case (role, `id`) => role }.getOrElse(id.toString))))
+  private def factsOf(f: ClickHouseFixture, config: Config, ids: Ids): Map[String, Facts] = {
+    val storage = f.storage(f.engine(), config)
+    val deployed = IndexProfileCatalog.current(config).preferred
+    ids.map((role, id) => role -> scala.util.Try(HeldReading.facts(f, storage, deployed, id))).collect { case (role, scala.util.Success(x)) => role -> x }
+  }
+
+  /** What a ClickHouse store answers after the same history written by its own writers, and after the next publication of `f1` that carries its first window. */
+  private final case class NativeControl(ids: Ids, facts: Map[String, Facts], stopped: Verbs, carriedFacts: Map[String, Facts], carried: Verbs,
+      searches: Map[String, Either[String, Set[String]]])
   private lazy val control: NativeControl = {
     val equivalent = shaped(Fixtures.config())
     ClickHouseFixture { nf =>
@@ -314,16 +350,15 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
           val d1 = put(bare, "d", "prod-d1", D1, "gamma", List("red")); publish(worker(bare))
           val b1 = put(limited, "b", "prod-b1", B1, "beta", List("omitted")); publish(worker(limited))
           val a1 = put(ordinary, "a", "prod-a1", A1, "alpha", List("red"))
-          val m1 = put(ordinary, "a", "prod-m1", M1, "beta", List("plain")); publish(worker(ordinary))
-          Map("a1" -> a1, "d1" -> d1, "b1" -> b1, "m1" -> m1)
+          val m1 = put(ordinary, "a", "prod-m1", M1, "beta", List("plain"))
+          val f1 = put(ordinary, "a", "prod-f1", F1, "alpha", List("tie")); publish(worker(ordinary))
+          Map("a1" -> a1, "d1" -> d1, "b1" -> b1, "m1" -> m1, "f1" -> f1)
         }}.unsafeRunSync()
-        val verbs = Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify" -> Nil, "search-verify-held" -> Nil).map { (name, extra) =>
-          s"$name ${extra.mkString(" ")}".trim -> command(path, name, extra*)
-        }.toMap
-        val storage = nf.storage(nf.engine(), equivalent)
-        val deployed = IndexProfileCatalog.current(equivalent).preferred
-        val read = ids.map((role, id) => role -> scala.util.Try(facts(nf, storage, deployed, id))).collect { case (role, scala.util.Success(f)) => role -> f }
-        NativeControl(ids, read, verbs)
+        val stopped = runVerbs(path, Stopped)
+        val first = factsOf(nf, equivalent, ids)
+        val found = serve(path).use(running => IO.blocking(carry(running.root, equivalent))).unsafeRunSync()
+        val carried = runVerbs(path, Carried)
+        NativeControl(ids, first, stopped, factsOf(nf, equivalent, ids).filter(_._1 == "f1"), carried, roleSets(ids)(found))
       }
     }
   }
@@ -339,9 +374,7 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
   test("the held reading's facts of each imported publication beside those of a native store after the same history, before any serving") {
     timed("facts") {
       val a = arranged
-      val deployed = IndexProfileCatalog.current(a.served).preferred
-      val storage = a.f.storage(a.f.engine(), a.served)
-      val imported = a.planted.ids.map((role, id) => role -> scala.util.Try(facts(a.f, storage, deployed, id)))
+      val imported = a.planted.ids.map((role, id) => role -> scala.util.Try(factsOf(a.f, a.served, Map(role -> id))(role)))
       val native = control.facts
       imported.toVector.sortBy(_._1).foreach {
         case (role, scala.util.Success(f)) => report(s"the import, $role", f)
@@ -363,9 +396,7 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
     timed("stopped verbs") {
       val a = arranged
       serve(a.path).use(_ => IO.unit).unsafeRunSync()
-      val answers = Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify" -> Nil, "search-verify-held" -> Nil).map { (name, extra) =>
-        s"$name ${extra.mkString(" ")}".trim -> command(a.path, name, extra*)
-      }.toMap
+      val answers = runVerbs(a.path, Stopped)
       a.planted.twins.foreach(t => println(s"  PostgreSQL ${t.label}: exit ${t.exit}; ${t.lines.size} lines:\n${t.lines.map(l => s"      | $l").mkString("\n")}"))
       def counts(lines: Seq[String], prefix: String): Map[String, String] =
         lines.reverseIterator.find(_.startsWith(prefix)).fold(Map.empty[String, String])(l => "(\\S+?)=(\\S+)".r.findAllMatchIn(l).map(m => m.group(1) -> m.group(2)).toMap)
@@ -383,12 +414,37 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
       }
       // The held verifier is told by its findings, by role, and by its verdict.
       val (importedHeld, importedLines) = answers("search-verify-held")
-      val (nativeHeld, nativeLines) = control.verbs("search-verify-held")
+      val (nativeHeld, nativeLines) = control.stopped("search-verify-held")
       val verdict = scala.util.Try {
         assertEquals(importedHeld.toOption, nativeHeld.toOption, "the verdict of search-verify-held")
         assertEquals(importedLines.map(named(a.planted.ids)).toSet, nativeLines.map(named(control.ids)).toSet, "the findings of search-verify-held")
       }.failed.toOption.map(e => s"search-verify-held: ${e.getMessage.linesIterator.take(6).mkString(" / ")}")
       assertEquals(disagreements ++ verdict, Vector.empty[String])
+    }
+  }
+
+  test("the store's own next publication of a session over a full first window, which carries that window from the imported head: the shared search finds it by a word of each revision, the verifiers answer what a native store's do, and its rows are a native store's") {
+    timed("carried publication") {
+      val a = arranged
+      val found = serve(a.path).use(running => IO.blocking(carry(running.root, a.served))).unsafeRunSync()
+      val searches = roleSets(a.planted.ids)(found)
+      println(s"  the searches after the carried publication, by role: $searches; a native store's: ${control.searches}")
+      val answers = runVerbs(a.path, Carried)
+      val imported = scala.util.Try(factsOf(a.f, a.served, a.planted.ids.filter(_._1 == "f1"))("f1"))
+      imported.foreach(f => report("the import, f1, carried", f))
+      control.carriedFacts.foreach((role, f) => report(s"the native store, $role, carried", f))
+      val disagreements = Vector(
+        scala.util.Try(assertEquals(searches, control.searches, "the searches")),
+        scala.util.Try(assertEquals(imported.map(shape).toOption, control.carriedFacts.get("f1").map(shape), "the rows of the carried generation")),
+        scala.util.Try {
+          val (verdict, lines) = answers("search-verify-held")
+          val (nativeVerdict, nativeLines) = control.carried("search-verify-held")
+          assertEquals(verdict.toOption, nativeVerdict.toOption, "the verdict of search-verify-held")
+          assertEquals(lines.map(named(a.planted.ids)).toSet, nativeLines.map(named(control.ids)).toSet, "the findings of search-verify-held")
+        },
+        scala.util.Try(assertEquals(answers("search-verify pieces")._1.toOption, control.carried("search-verify pieces")._1.toOption, "the verdict of search-verify pieces"))
+      ).flatMap(_.failed.toOption.map(e => e.getMessage.linesIterator.take(6).mkString(" / ")))
+      assertEquals(disagreements, Vector.empty[String])
     }
   }
 }
