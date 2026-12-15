@@ -539,7 +539,14 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       unchanged(reserved, before)
       another { second => worlds(second) { verified =>
         assertEquals(verified.complete(until = Some(StoreMigration.Step.Retire)), None)
-        refusing(verified, "transfer-reserved")(serve(verified, verified.launch(new Reader))(_ => fail("a handle was delivered")))
+        // A hand-off link is offered to a target that is not complete, with the service lock free: no route takes it.
+        verified.dir.publishHandoff(verified.pin, Sha256("ab" * Sha256.Size))
+        assert(Using.resource(Files.list(verified.dir.path))(_.iterator().asScala.toVector).exists(_.getFileName.toString.startsWith(".handoff-v1-")))
+        val reader = new Reader
+        refusing(verified, "transfer-reserved")(serve(verified, verified.launch(reader))(_ => fail("a handle was delivered")))
+        val onDisk = NativeStoreSettings.Mongo(second.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(verified.dir.path))
+        refusing(verified, "transfer-reserved")(serve(verified, MongoSelectedStore.launch(onDisk))(_ => fail("a handle was delivered")))
+        assertEquals(reader.built.get, 0)
       } }
     } }
   }
