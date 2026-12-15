@@ -136,6 +136,10 @@ private[clickhouse] final class ApprovedWorld(val cfg: Config, val db: Database,
     view.put(UserRow.row(user))
     view.put(LoginRow.row(user.login -> user.id))
   })
+  def targetOf(user: String): Option[OwnerTarget] =
+    run(f.engine().read(_.get(ChronicleKinds.Target.name, ChronicleKinds.Target.key(user)))).map(row => TargetRow.value(row)._2)
+  def plantTarget(user: String, target: OwnerTarget): Unit = run(f.engine().write(_.put(TargetRow.row(user -> target))))
+  def removeTarget(user: String): Unit = run(f.engine().write(_.delete(ChronicleKinds.Target.name, ChronicleKinds.Target.key(user))))
   def remove(user: StoredUser): Unit = run(f.engine().write { view =>
     view.delete(UserRow.kind.name, UserRow.kind.key(user.id))
     view.delete(ChronicleKinds.Login.name, ChronicleKinds.Login.key(user.login))
@@ -297,11 +301,11 @@ private[clickhouse] object ApprovedWorld {
   def effective(of: ClickHouseFixture, id: String): Vector[Eff] = {
     val owner = digest(id)
     of.db.rows(
-      s"""SELECT kind, key, argMax(body, seq) AS body, argMax(s1, seq) AS s1, argMax(s2, seq) AS s2, argMax(n1, seq) AS n1, argMax(n2, seq) AS n2,
+      s"""SELECT kind, key, argMax(body, seq) AS v_body, argMax(s1, seq) AS v_s1, argMax(s2, seq) AS v_s2, argMax(n1, seq) AS v_n1, argMax(n2, seq) AS v_n2,
          |argMax(deleted, seq) AS gone FROM control
          |WHERE (position(key, '$id') > 0 OR position(key, '$owner') > 0 OR position(body, '$id') > 0) AND kind NOT LIKE 'ch.transfer.%'
          |GROUP BY kind, key HAVING gone = 0 ORDER BY kind, key""".stripMargin)
-      .map(r => Eff(r.text("kind"), r.text("key"), r.text("body"), r.text("s1"), r.text("s2"), r.whole("n1"), r.whole("n2"))).toVector
+      .map(r => Eff(r.text("kind"), r.text("key"), r.text("v_body"), r.text("v_s1"), r.text("v_s2"), r.whole("v_n1"), r.whole("v_n2"))).toVector
   }
   private def leaves(json: Json, path: String = ""): Map[String, Json] = json.asObject match {
     case Some(o) => o.toMap.flatMap((k, v) => leaves(v, if (path.isEmpty) k else s"$path.$k"))
@@ -529,7 +533,12 @@ final class PostgresToClickHouseApprovedAccountTest extends munit.FunSuite {
       val intruder = StoredUser("zz-not-in-the-manifest", "zz-not-in-the-manifest", false, false, "intruder-credential")
       planted("a user row for an id the manifest does not hold", w.plantWhole(intruder, None),
         { same(w.stored(intruder.id), Some(intruder)); same(w.storedLogin(intruder.login), Some(intruder.login -> intruder.id)) },
-        w.remove(intruder), Refusal.ManifestMismatch, Logical.User)
+        w.remove(intruder), Refusal.MissingLink, Logical.OwnerTarget)
+      // The same row with the owner's target that the approved account holds: nothing links it, and only the census can tell it.
+      val target = w.targetOf(story.name).getOrElse(throw new AssertionError("the approved account has no target"))
+      planted("a user row for an id the manifest does not hold, with its login and its target", { w.plantWhole(intruder, None); w.plantTarget(intruder.id, target) },
+        { same(w.stored(intruder.id), Some(intruder)); same(w.targetOf(intruder.id), Some(target)) },
+        { w.remove(intruder); w.removeTarget(intruder.id) }, Refusal.ManifestMismatch, Logical.User)
       checks("the source stays Frozen and nothing is retired") {
         same(w.stored(intruder.id), None)
         same(w.sourceNow(), SourceStanding.Frozen(frozen))
