@@ -495,6 +495,8 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
   }
   def authorization(auth: chronicle.Auth): chronicle.RunAuthorization = new ClickHouseRunAuthorization(this, (unit, identity) => auth.currentBrowser(unit, identity))
   private[clickhouse] def filePlacement: Option[ClickHouseFilePlacement] = files.map(_.placement)
+  /** The engine this storage was built with, read-only: the serving schedule's report runs on it (ClickHouseSelectedStore). */
+  private[clickhouse] def activeEngine: ClickHouseEngine = engine
   private[clickhouse] def rawStore(windowBytes: Int): chronicle.RawStore = new RawFiles.Store(this, config.maxRawReadBytes, windowBytes)
   private[clickhouse] def publishFiles[A](work: WriteView => A): A = {
     val name = ClickHouseFilePlacement.PublishUnit

@@ -11,8 +11,9 @@ import ponygirls.clickhouse.{EngineConfig, ReadView}
 
 /** An explicit, offline entrance. The two native search namespaces share wire kinds, not evidence. */
 private[clickhouse] object ClickHouseTransferSearchDispatch {
-  // Part of the persisted run identity, including the scratch frame format and sweep order.
-  val Format = "chronicle-transfer-search-dispatch-v1"
+  // Part of the persisted run identity, including the scratch frame format and sweep order. Raised with the layout at the
+  // release: a run that a dark build began is not resumed by it (`Deployment`).
+  val Format = "chronicle-transfer-search-dispatch-v2"
 
   def apply(declaration: ArchiveDeclaration, indexingDefault: Boolean, config: EngineConfig, bounds: Bounds): ClickHouseTransferKindSeam =
     ClickHouseTransferParts.compose(Vector(new ClickHouseTransferSearchDispatch(declaration, indexingDefault, config, bounds),

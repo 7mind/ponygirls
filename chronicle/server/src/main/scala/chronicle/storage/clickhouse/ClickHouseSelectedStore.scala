@@ -7,8 +7,9 @@ import chronicle.*
 import chronicle.NativeStoreSettings.Placement
 import chronicle.plugins.StoreLaunch
 import chronicle.storage.files.DiskImmutableBytes
-import chronicle.storage.transfer.Refusal
+import chronicle.storage.transfer.{Manifest, Refusal}
 import java.time.Clock
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseWait, EngineConfig, ReadView}
 import ponygirls.retrieval.{AdoptedManifest, Adoption, EmbeddingManifest}
@@ -47,6 +48,12 @@ private[chronicle] final class ClickHouseSelectedStore private (private[clickhou
 
 private[chronicle] object ClickHouseSelectedStore {
   final class Activity(val index: ActivityIndex, val hints: ExpressionHintIndex)
+  /** The serving process's collection schedule: the wait before each turn and where its lines go. */
+  final class Schedule(val interval: FiniteDuration, val log: String => IO[Unit])
+  object Schedule {
+    /** The interval of production ([[ClickHouseCollectionReport.Interval]]), its lines on the service's standard error. */
+    def production: Schedule = new Schedule(ClickHouseCollectionReport.Interval, line => IO.blocking(System.err.println(line)))
+  }
   private val ledger = new ClickHouseManifestLedger(EmbeddingLedger.namespace)
 
   private def requiredSearchUnits(native: ClickHouseStorage): ClickHouseSearchUnits =
@@ -59,7 +66,7 @@ private[chronicle] object ClickHouseSelectedStore {
     * is continued from that same observation ([[ClickHouseSelectedImported.observe]]), not observed by another choice.
     * Serving, the strict commands and the stopped report are separate continuations of the same immutable observation:
     * none of them observes again, and none holds an engine or a file root across the others. */
-  def launch(file: ConfigFile, selected: NativeStoreSettings.ClickHouse): StoreLaunch = {
+  def launch(file: ConfigFile, selected: NativeStoreSettings.ClickHouse, schedule: Schedule): StoreLaunch = {
     val engine = EngineConfig.production(selected.endpoint)
     val declared: IO[Config] = IO.defer {
       file.embedding match {
@@ -69,48 +76,73 @@ private[chronicle] object ClickHouseSelectedStore {
         }).as(file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding), None)))
       }
     }
-    def observe(config: Config): IO[StoreLaunch.Observation] =
+    def observe(config: Config): IO[StoreLaunch.Observation] = selected.placement match {
+      // Before the declared probe and its matches: an inherited directory is the imported Files entrance's alone.
+      case Placement.Inherited(location, pin, bounds) => ClickHouseImportedFilesStart.probe(engine).map { probed =>
+        new StoreLaunch.Observation(Some(probed.adoption), resolution => new StoreLaunch.Open(
+          (config, _) => new StoreLaunch.Serving(ClickHouseImportedFilesStart.start(engine, config, resolution, probed, bounds, pin,
+            DiskImmutableBytes.location(location)).flatMap(scheduled(engine, schedule)).map(finished(config))),
+          (_, _, _) => refuse(ClickHouseSelectedFailures.servingOnly)))
+      }
+      case _ => ordinary(config)
+    }
+    def ordinary(config: Config): IO[StoreLaunch.Observation] =
       ClickHouseDeclaredBootstrap.probe(engine, config, selected.placement).adaptError { case NonFatal(error) => ClickHouseSelectedFailures.started(error) }
         .flatMap { probed =>
           probed.standing match {
             case ClickHouseDeclaredBootstrap.Standing.Transfer(witness, ClickHouseDeclaredBootstrap.Mode.Complete) =>
               ClickHouseSelectedImported.observe(engine, IndexProfileCatalog.current(config), selected.placement, witness).map { found =>
-                new StoreLaunch.Observation(Some(found.probe.adoption), resolution => imported(engine, found, resolution))
+                new StoreLaunch.Observation(Some(found.probe.adoption), resolution => imported(engine, found, resolution, schedule))
               }
             case standing if ClickHouseSelectedFailures.routed(standing) =>
-              IO.pure(new StoreLaunch.Observation(probed.saved, resolution => opened(engine, selected.placement, probed, resolution)))
+              IO.pure(new StoreLaunch.Observation(probed.saved, resolution => opened(engine, selected.placement, probed, resolution, schedule)))
             case standing => IO.raiseError(ClickHouseSelectedFailures.probed(standing))
           }
         }
     // The arguments are judged here, before readiness, identity or any contact with the store.
+    // An inherited directory serves only (owner's rule, Q660): its stopped verbs are refused here, after their arguments.
+    val inherited = selected.placement.isInstanceOf[Placement.Inherited]
     new StoreLaunch(Resource.eval(declared).map(observe), command =>
       if (command.name == ClickHouseCollectionControl.CommandName)
-        ClickHouseCollectionReport.admit(Some(selected), command, Some(ClickHouseSelectedReport.unobserved)).void
-      else IO { ClickHouseStrictSearchCommands.parse(command); () })
+        ClickHouseCollectionReport.admit(Some(selected), command, Some(ClickHouseSelectedReport.unobserved)) *>
+          IO.raiseWhen(inherited)(ClickHouseCollectionControl.Refused(ClickHouseCollectionControl.Reason.Unavailable))
+      else IO { ClickHouseStrictSearchCommands.parse(command); () } *> IO.raiseWhen(inherited)(ClickHouseSelectedFailures.servingOnly))
   }
 
-  private def opened(engine: EngineConfig, placement: Placement, probed: ClickHouseDeclaredBootstrap.Probe, resolution: EmbeddingResolution): StoreLaunch.Open = {
+  private def opened(engine: EngineConfig, placement: Placement, probed: ClickHouseDeclaredBootstrap.Probe, resolution: EmbeddingResolution,
+      schedule: Schedule): StoreLaunch.Open = {
     Check(resolution.saved == probed.saved, "conflict", "the ClickHouse start did not resolve its observed ledger")
-    new StoreLaunch.Open((config, _) => serving(engine, placement, probed, resolution, config),
+    new StoreLaunch.Open((config, _) => serving(engine, placement, probed, resolution, config, schedule),
       (config, command, report) => strict(engine, placement, probed, resolution, config, command, report))
   }
 
   /** The declared start, on the probe's own observation; the store and the listener's fault signal are bound inside its
     * resource, which owns the engine and the root. A refusal the start raises is a change after the probe. */
   private def serving(engine: EngineConfig, placement: Placement, probed: ClickHouseDeclaredBootstrap.Probe, resolution: EmbeddingResolution,
-      config: Config): StoreLaunch.Serving[ClickHouseSelectedStore] =
+      config: Config, schedule: Schedule): StoreLaunch.Serving[ClickHouseSelectedStore] =
     new StoreLaunch.Serving(ClickHouseDeclaredBootstrap.start(engine, config, resolution, placement, probed)
       .adaptError { case NonFatal(error) => ClickHouseSelectedFailures.started(error) }
-      .map(finished(config)))
+      .flatMap(scheduled(engine, schedule)).map(finished(config)))
+
+  /** The collection schedule of a serving process (owner decision Q639: report, never delete): ONE schedule on the started
+    * store's own active engine, with its catalog and its confirmed placement (the root it holds, or the store). Each turn
+    * waits the interval first, then logs the inventory and the refusal to delete, or the read's own typed failure. It is
+    * cancelled before the start releases its root and its engine, which it never closes. */
+  private def scheduled(settings: EngineConfig, schedule: Schedule)(ready: ClickHouseDeclaredBootstrap.Ready): Resource[IO, ClickHouseDeclaredBootstrap.Ready] = {
+    val placement = ready.native.filePlacement.fold[Manifest.Placement](Manifest.Placement.Store)(held => Manifest.Placement.Files(held.binding))
+    val report = new ClickHouseCollectionReport(ready.native.activeEngine, settings, ready.catalog, placement)
+    ClickHouseCollectionReport.serving(Some(report), IO.sleep, schedule.interval, schedule.log).as(ready)
+  }
 
   private def finished(config: Config)(ready: ClickHouseDeclaredBootstrap.Ready): StoreLaunch.Started[ClickHouseSelectedStore] =
     new StoreLaunch.Started(new ClickHouseSelectedStore(ready.native, config, ready.catalog), ready.lines, ready.faulted)
 
   /** The continuations of the observation of a completed Store import: the checked start (the namespaces that the import
     * left unbound are bound once, on its handle), the strict commands on the same start, and the stopped report. */
-  private def imported(engine: EngineConfig, found: ClickHouseSelectedImported.Observed, resolution: EmbeddingResolution): StoreLaunch.Open = {
+  private def imported(engine: EngineConfig, found: ClickHouseSelectedImported.Observed, resolution: EmbeddingResolution, schedule: Schedule): StoreLaunch.Open = {
     Check(resolution.saved == Some(found.probe.adoption), "conflict", "the ClickHouse start did not resolve its observed ledger")
-    new StoreLaunch.Open((config, _) => new StoreLaunch.Serving(ClickHouseSelectedImported.start(engine, config, resolution, found).map(finished(config))),
+    new StoreLaunch.Open((config, _) => new StoreLaunch.Serving(ClickHouseSelectedImported.start(engine, config, resolution, found)
+        .flatMap(scheduled(engine, schedule)).map(finished(config))),
       (config, operation, print) =>
         if (operation.name == ClickHouseCollectionControl.CommandName)
           ClickHouseCollectionReport.command(config, operation, Some(ClickHouseSelectedReport.stopped(engine, found)), print)

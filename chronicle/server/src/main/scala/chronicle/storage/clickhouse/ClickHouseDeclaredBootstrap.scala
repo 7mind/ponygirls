@@ -279,6 +279,8 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
           (() => placement match {
             case Placement.InStore => saved.contains(None) && !view.hasAnyKind(FilesystemKinds)
             case Placement.OnDisk(_) => saved.exists(_.nonEmpty)
+            // An inherited directory is the imported Files entrance's (the launcher takes it before this start): never this one's.
+            case _: Placement.Inherited => false
           }, Reason.Placement))
         checks.collectFirst { case (holds, reason) if !holds() => reason } match {
           case Some(reason) => Verdict.Damaged(reason)
@@ -420,6 +422,7 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
             DiskImmutableBytes.checkAdoptable(path, binding)
             binding
           }).flatMap(binding => Resource.fromAutoCloseable(IO(selection(path, binding))).map(Some(_)))
+        case _: Placement.Inherited => Resource.eval(IO.raiseError(Refused(Standing.Unsafe(Reason.Placement, Some(witness)))))
       }
       for {
         _ <- Resource.eval(agree(standing, resolution))

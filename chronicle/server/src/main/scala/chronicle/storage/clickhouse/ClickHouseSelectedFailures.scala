@@ -83,6 +83,10 @@ private[chronicle] object ClickHouseSelectedFailures {
   }
 
   private val Imported = Answer("store-imported", "a completed import is not started by this entrance")
+  /** A directory that a completed file-placed import inherited serves, and nothing else (owner's rule, Q660): no stopped
+    * search command runs on it, and it is refused before the directory or the database is touched. */
+  private val ServingOnly = Answer("store-serving-only", "a directory that a ClickHouse import inherited serves; it runs no stopped search command")
+  def servingOnly: Throwable = typed(ServingOnly)
   private val Unknown = Answer(Unsafe, "the ClickHouse archive is in a state this release does not start")
   private val Moved = answer(Reason.Moved)
   private def typed(of: Answer): DomainError = DomainError(of.code, of.text)
@@ -129,5 +133,10 @@ private[chronicle] object ClickHouseSelectedFailures {
     case _: ByteFailure.Binding => "store-binding" -> "the file root is not the one of the archive"
     case _: ByteFailure.Busy => "store-busy" -> "the file root is held by another process"
   }
-  val launcher: StartFailure.Known = known.orElse(ClickHouseStart.known).orElse(ClickHouseCollectionReport.known)
+  /** A refusal of the search index's adapter that reaches a strict command (a binding that is not laid out: an imported store
+    * before its first serving): its own code, and fixed words, never its detail. */
+  private val index: StartFailure.Known = {
+    case refused: RetrievalError => refused.code -> "the ClickHouse search index is not bound as this command needs; an imported store is bound by its first serving"
+  }
+  val launcher: StartFailure.Known = known.orElse(ClickHouseStart.known).orElse(ClickHouseCollectionReport.known).orElse(index)
 }

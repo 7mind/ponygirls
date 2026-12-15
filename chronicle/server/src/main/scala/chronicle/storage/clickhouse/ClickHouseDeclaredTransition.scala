@@ -117,6 +117,8 @@ private[clickhouse] final class ClickHouseDeclaredTransition(engine: ClickHouseE
           case Placement.InStore => saved.contains(None) && !view.hasAnyKind(FilesystemKinds)
           // A root whose reservation is not yet ready belongs to the start that made it: no change is taken over it.
           case Placement.OnDisk(_) => saved.exists(_.exists(_.ready))
+          // An inherited directory is the imported Files entrance's alone.
+          case _: Placement.Inherited => false
         }, Reason.Placement),
         (() => registered, Reason.Registry),
         (() => (required.map(_.name) ++ List("incarnation", "control")).forall(present), Reason.Incomplete),

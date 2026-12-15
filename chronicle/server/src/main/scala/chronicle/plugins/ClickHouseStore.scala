@@ -5,11 +5,11 @@ import chronicle.storage.clickhouse.ClickHouseSelectedStore
 import distage.*
 import ponygirls.storage.Store
 
-/** Registered for the ClickHouse axis, which the public selector does not admit. */
+/** Registered for the ClickHouse axis, which the public selector admits (storage/clickhouse/ClickHouseRelease.scala). */
 private[chronicle] object ClickHouseStore extends ModuleDef {
   tag(Store.ClickHouse)
   make[StoreLaunch].from { (file: ConfigFile, settings: NativeStoreSettings) => settings match {
-    case selected: NativeStoreSettings.ClickHouse => ClickHouseSelectedStore.launch(file, selected)
+    case selected: NativeStoreSettings.ClickHouse => ClickHouseSelectedStore.launch(file, selected, ClickHouseSelectedStore.Schedule.production)
     case _ => throw DomainError("config", "the ClickHouse store requires its own settings")
   }}
   make[ArchiveLifecycle].from((store: ClickHouseSelectedStore) => store.lifecycle)
