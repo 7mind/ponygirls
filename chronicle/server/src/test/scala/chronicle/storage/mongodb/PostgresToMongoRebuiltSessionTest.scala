@@ -260,7 +260,7 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
         val x = s.doors
         val wk = worker(x.archive, w.config, keywords)
         var took = -1
-        sections("second serving: the import's worker works the renewed jobs and nothing else")(took = drain(wk))
+        sections("second serving: the import's worker works the renewed jobs and nothing else") { took = drain(wk) }
         println(s"  the import's worker took $took jobs")
         sections("second serving: it took one job for each head of the rebuilt owner")(assertEquals(took, h.renewed.size))
         sections("second serving: the rebuild's cohort completes") {
