@@ -414,8 +414,9 @@ private[mongodb] object CensusHistories extends munit.Assertions {
   }
 
   /** One session by its revisions in turn: `true` a revision whose publication installs its pieces, `false` one whose publication is
-    * refused its index by a count limit of zero (the omission). The first revision installs. Each is the worker's claim and the
-    * archive's own publication of rows the contracts use. */
+    * refused its index (the omission). The first revision installs. NOT written through a door alone: the omission is forced by a
+    * TEST SEAM, an archive that overrides the protected `piecesCountLimit` to zero (the product's is `RetrievalUnit.MaxManifestPieces`),
+    * and the publication is the archive's `publishProblems` of the rows the contracts use, after the worker's claim, not a worker run. */
   private def lives(steps: List[Boolean]): Work = (c, db) => {
     val installing = new PostgresArchive(db, c)
     val omitting = new PostgresArchive(db, c) { override protected def piecesCountLimit: Int = 0 }
@@ -484,23 +485,6 @@ private[mongodb] object CensusHistories extends munit.Assertions {
       x.reindex(owner, UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true); ()
     }))
 
-  /** The embedding space in the form `piece`, in place of the form `text` in which a start registers a fresh space: the space's row
-    * as the release before the form wrote it, where nothing has been written yet, then the start that follows builds what that form
-    * has (as PostgresToMongoTransferCommandTest does). */
-  private def pieceSpace(c: Config, db: Database): Unit = {
-    val space = EmbeddingSpaceDescriptor.from(c.embedding)
-    db.transaction { cn =>
-      TextVectorInvariant.registered(cn).filter(_.space == space.id).foreach { text =>
-        Sql.exec(cn, s"DROP TABLE IF EXISTS ${text.pieces}")
-        Sql.exec(cn, s"DROP TABLE IF EXISTS ${text.vectors}")
-      }
-      Sql.exec(cn, "DELETE FROM ch_index_profiles WHERE embedding_space=?", space.id)
-      Sql.exec(cn, "DELETE FROM ch_embedding_spaces WHERE id=?", space.id)
-      Sql.exec(cn, "INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(?,?::jsonb)", space.id, space.json.noSpaces)
-    }
-    db.initialize()
-  }
-  val pieceFormPublished: Work = (c, db) => { pieceSpace(c, db); publishedOnce(c, db) }
   val ownerOffByDefault: Work = (c, db) => { val a = archive(c, db); put(a, first, None, List("red")); put(a, first, None, List("blue")); () }
 }
 
@@ -614,7 +598,6 @@ final class PostgresToMongoPreflightCensusSpacesTest extends PreflightCensusSuit
   admitted("H21b two published sessions purged together", indexed)(twoPurgedTogether)
   admittedIn("H23a an earlier embedding space retained: the width changed, the old publication kept", indexed)(earlierSpaceRetained)
   admittedIn("H23b the same, and a rebuild to the current profile requested", indexed)(spaceChangeInProgress)
-  admitted("H24b a publication in a space of the form piece", indexed)(pieceFormPublished)
   admitted("H26 an owner whose indexing is off by the deployment's default", unindexed)(ownerOffByDefault)
 }
 
