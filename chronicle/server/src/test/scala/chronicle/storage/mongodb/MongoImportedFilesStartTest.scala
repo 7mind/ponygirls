@@ -1206,7 +1206,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     timed("public entrance") {
       val keys = Files.createTempDirectory("chronicle-imported-files-key-")
       try MongoSelectedFixture.directory { base =>
-        val w = new World(db, DiskByteFixture.Root(base, Files.createDirectory(base.resolve("root"), privateDirectory)), keys)
+        val w = new World(db, DiskByteFixture.Root(base, Files.createDirectory(base.resolve("root"), privateDirectory)), keys, IndexingPolicy.defaults)
         w.completed()
         val launch = MongoSelectedStore.launchImportedFiles(NativeStoreSettings.Mongo(db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(w.dir.path)), w.pin, production)
         serve(w, launch)(served => assertEquals(raw(served, w.owner, w.session), inherited))
