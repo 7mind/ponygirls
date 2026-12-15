@@ -204,7 +204,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     }}}
   }
 
-  test("a placement that is not the archive's, a replaced root and a held root each have a code of their own; a fill on a directory keeps its own") {
+  test("a placement that is not the archive's, a replaced root and a held root each have a code of their own, at a fill as at a serving") {
     timed("placement") { MongoFixture { f => directory { dir =>
       val c = config()
       prepare(f, c)
@@ -215,9 +215,9 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       val before = image(f)
       val misplaced = List("serve", "search-verify", "search-fill").map(verb => verb -> refusal(run(List(verb, onDisk))))
       assertEquals(image(f), before)
-      // A directory selected for an archive that lives in the store: the serving and the strict verb say so; the fill refuses a directory whatever the archive.
+      // A directory selected for an archive that lives in the store: the serving, the verification and the fill say so.
       assertEquals(misplaced.map((verb, found) => verb -> found.code),
-        List("serve" -> "store-placement", "search-verify" -> "store-placement", "search-fill" -> "file-placement"))
+        List("serve" -> "store-placement", "search-verify" -> "store-placement", "search-fill" -> "store-placement"))
 
       val other = MongoFixture { g => directory { dir2 =>
         val d = config()
@@ -226,16 +226,20 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         val path = file(dir2.resolve("disk.json"), g, d, Some(place))
         serve(path).use(_ => IO.unit).unsafeRunSync()
         val binding = g.store().read(MongoFilePlacement.binding).get
-        val wrong = refusal(run(List("serve", file(dir2.resolve("native.json"), g, d, None))))
-        val held = Using.resource(DiskImmutableBytes.openExclusive(place, binding))(_ => refusal(run(List("serve", path))))
+        val unplaced = file(dir2.resolve("native.json"), g, d, None)
+        def codes(selection: String) = List("serve", "search-fill").map(verb => refusal(run(List(verb, selection))).code)
+        val wrong = codes(unplaced)
+        val held = Using.resource(DiskImmutableBytes.openExclusive(place, binding))(_ => codes(path))
         val original = Files.move(place, dir2.resolve("original"))
         disk(dir2, "data")
-        val replaced = refusal(run(List("serve", path)))
+        val replaced = codes(path)
         Files.delete(place)
         Files.move(original, place)
-        List(wrong, held, replaced).map(_.code)
+        List(wrong, held, replaced)
       }}
-      assertEquals(other, List("store-placement", "store-busy", "store-binding"))
+      assertEquals(other.map(_.head), List("store-placement", "store-busy", "store-binding"))
+      // The fill meets the same three standings with the same codes.
+      assertEquals(other.map(_(1)), other.map(_.head))
     }}}
   }
 
@@ -308,7 +312,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     assertEquals(codes.distinct.size, codes.size)
   }
 
-  test("an imported Files directory serves only: a strict verb and collect-store are refused at admission, before any contact") {
+  test("an imported Files directory selected over a database with no completed import: each strict verb is refused by its own stage and code and writes nothing; collect-store is refused before any contact") {
     timed("imported files entrance") { MongoFixture { f => directory { dir =>
       val c = config()
       val root = disk(dir, "data")
@@ -317,14 +321,25 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       val graph = StoreModules.production.overriddenBy(new ModuleDef {
         make[StoreLaunch].from((selected: NativeStoreSettings) => MongoSelectedStore.launchImportedFiles(selected, pin, Bounds.Production))
       }) ++ new ModuleDef { make[Root] }
+      def entries = Using.resource(Files.list(root))(_.count())
+      val before = image(f)
+      // A strict verb reads the store before it answers, so the statements are not counted: what holds is that it writes nothing.
+      val strict = List("search-verify", "search-verify-held", "search-fill").map(verb => verb -> refusal(run(graph, List(verb, path), neverServing)))
+      assertEquals(strict.map((verb, found) => verb -> (found.stage -> found.code)), strict.map((verb, _) => verb -> ("identity" -> "conflict")))
+      assert(strict.forall(found => told(found._2)), strict.toString)
+      assertEquals(image(f), before)
+      assertEquals(entries, 0L)
+      // The collection control is refused at admission, before the store is contacted.
       Using.resource(new StatementLog(f)) { log =>
         val statements = log.during {
-          val seen = List("search-verify", "search-verify-held", "search-fill", "collect-store").map(verb => verb -> refusal(run(graph, List(verb, path), neverServing)))
-          assertEquals(seen.map((verb, found) => verb -> (found.stage -> found.code)), seen.map((verb, _) => verb -> (verb -> "store-serving-only")))
-          assert(seen.forall(found => told(found._2)), seen.toString)
+          val collecting = refusal(run(graph, List("collect-store", path), neverServing))
+          assertEquals(collecting.stage -> collecting.code, "collect-store" -> "collection-unavailable")
+          assert(told(collecting), collecting.toString)
         }
         assertEquals(statements, Vector.empty[Statement])
       }
+      assertEquals(image(f), before)
+      assertEquals(entries, 0L)
     }}}
   }
 
