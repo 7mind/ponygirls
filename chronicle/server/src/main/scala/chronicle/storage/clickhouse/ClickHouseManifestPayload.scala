@@ -4,7 +4,7 @@ import chronicle.{DomainError, GenerationRows, ManifestSearch, ReadBudget, Stora
 import chronicle.api.Chunk
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Columns, Parameter, ReadView, Record, Row, SnapshotQuery, SnapshotTable}
+import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, Columns, Found, Parameter, ReadLimits, ReadView, Record, Row, SnapshotQuery, SnapshotTable}
 import scala.concurrent.duration.FiniteDuration
 
 /** Native slot evidence. Directory cardinality is proved independently of staged rows: a second claim cannot
@@ -158,11 +158,53 @@ private[clickhouse] object ClickHouseManifestPayload {
     requireProof(ReadBudget.bytes(Json.obj("value" -> value)) == slot.cost)
     decode(Wire.decode(Chunk.codecJson, value))
   })
-  def lineage(view: ReadView, gen: StoredGeneration): Unit = gen.version.foreach { version =>
+  def lineage(view: ReadView, gen: StoredGeneration): Unit = lineage(gen)(view.get)
+  /** The lineage proof on the row that `read` finds at a kind and key: no row, or any row but the whole stored
+    * version of this generation, is a mismatch. A flat generation has no lineage point. */
+  def lineage(gen: StoredGeneration)(read: (String, String) => Option[Row]): Unit = gen.version.foreach { version =>
     requireProof(if (version == 0) gen.lineage == gen.id && gen.parent.isEmpty else version > 0 && gen.parent.nonEmpty)
-    val key = ChronicleKinds.LVer.key(gen.lineage, version)
-    requireProof(view.get(ChronicleKinds.LVer.name, key).map(row => decode(LVerRow.value(row)))
+    requireProof(read(ChronicleKinds.LVer.name, ChronicleKinds.LVer.key(gen.lineage, version)).map(row => decode(LVerRow.value(row)))
       .contains(StoredVersion(gen.lineage, version, gen.id, gen.publishingRun, gen.publishingJob)))
+  }
+  /** Whether the generation's pin is retired, as `CohortRetirement.retired` says it, on the marker row that `read`
+    * finds: the inline mark needs no row, and a marker is retirement only when its named root activates its ticket
+    * (that root is read on `view`, as it always was). */
+  def retired(view: ReadView, pinned: StoredGeneration)(read: (String, String) => Option[Row]): Boolean =
+    pinned.retired || read(ChronicleKinds.PinRetirement.name, ChronicleKinds.PinRetirement.key(pinned.source, pinned.id)).map(PinRetirementRow.value)
+      .exists(marker => CohortRetirement.active(view, pinned.source, marker.witness))
+  /** The kind and key of the lineage's version row that a versioned generation is proved by. */
+  def lineageKey(gen: StoredGeneration): Option[(String, String)] =
+    gen.version.filter(_ >= 0).map(v => ChronicleKinds.LVer.name -> ChronicleKinds.LVer.key(gen.lineage, v))
+  /** The kind and key of the marker row that a pin not retired inline is read by. */
+  def markerKey(gen: StoredGeneration): Option[(String, String)] =
+    Option.when(!gen.retired)(ChronicleKinds.PinRetirement.name -> ChronicleKinds.PinRetirement.key(gen.source, gen.id))
+
+  /** Exact points of a plan, read together on the borrow that holds them. A point that the plan names and that is
+    * not yet held is read with the next `ReadLimits.MaxKeys` points of the plan in ONE statement, where it is first
+    * asked: never earlier, so that a proof that fails or is not reached sends no more than it did point by point.
+    * Each key is a kind and a key of identities and numbers, a hundred bytes, so the call's count is what bounds its
+    * request. A point outside the plan is read by `scalar`, as is every point of a statement whose rows measure
+    * more than one call may be answered (the engine's `AnswerTooLarge`, not a failed read: nothing else is
+    * retried, and the engine's own refusals end the unit as they always did). The rows are the raw optional rows
+    * of the keys, one place for each key asked and never joined or mapped by anything but that key: what a row
+    * proves is decided by its caller, where the point was read before. */
+  final class Together(plan: Vector[(String, String)], together: Vector[(String, String)] => Found, scalar: (String, String) => Option[Row]) {
+    private val position = plan.zipWithIndex.reverseIterator.toMap
+    private val held = scala.collection.mutable.Map.empty[(String, String), Option[Row]]
+    private val separate = scala.collection.mutable.Set.empty[(String, String)]
+    def get(kind: String, key: String): Option[Row] = {
+      val point = kind -> key
+      if (!held.contains(point) && !separate(point)) position.get(point).foreach { at =>
+        val group = plan.slice(at, at + ReadLimits.MaxKeys).filterNot(p => held.contains(p) || separate(p)).distinct
+        bounded(evidence(try Some(together(group)) catch { case _: AnswerTooLarge => None })) match {
+          case Some(found) =>
+            requireProof(found.ranges.isEmpty && found.rows.size == group.size)
+            group.zip(found.rows).foreach((asked, row) => held(asked) = row)
+          case None => separate ++= group
+        }
+      }
+      held.getOrElse(point, scalar(kind, key))
+    }
   }
   def evidence[A](read: => A): A = try read catch {
     case error: StorageFailure if error.failureClass == StorageFailureClass.Fault && error.state.contains("stored-row") => mismatch()

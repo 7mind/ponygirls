@@ -31,7 +31,11 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
     private val journal = ClickHousePiecesJournal.read(view)
     private lazy val restored = new ClickHouseRestoredPublicationRead(view, () => bound)
     private final case class Selected(source: StoredSource, gen: StoredGeneration, revision: ClickHouseManifestPayload.Revision)
-    private val selected = scala.collection.mutable.Map.empty[Ref, Selected]
+    private val selected = scala.collection.mutable.LinkedHashMap.empty[Ref, Selected]
+    // The pin markers of every selected hit, read together where the first hit's retirement is first proved: all the
+    // hits are bound by then, in the order their views are checked. A hit bound later is read by itself.
+    private lazy val markers = new ClickHouseManifestPayload.Together(selected.valuesIterator.flatMap(at => ClickHouseManifestPayload.markerKey(at.gen)).toVector,
+      keys => view.getAll(keys, Vector.empty), view.get)
     private val slots = scala.collection.mutable.Map.empty[Ref, ClickHouseManifestPayload.Slot]
 
     override def values[A](read: RetrievalReads => List[A]): List[A] = {
@@ -153,7 +157,7 @@ private[clickhouse] final class ClickHouseManifestSearch(storage: ClickHouseStor
     def checkView(reader: String, ref: Ref): Unit = {
       val at = selected(ref)
       budget.admit(Reads.viewCharge(at.source, allowed = true))
-      Check(!evidence(CohortRetirement.retired(view, at.gen)), "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
+      Check(!evidence(ClickHouseManifestPayload.retired(view, at.gen)(markers.get)), "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
       Check(at.gen.current, "unavailable", "indexed content view is not in the current passage format")
       val _ = slots.getOrElseUpdate(ref, ClickHouseManifestPayload.slot(view, work, at.source, at.gen, ref))
     }
