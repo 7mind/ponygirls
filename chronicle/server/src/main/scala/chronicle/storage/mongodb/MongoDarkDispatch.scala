@@ -30,9 +30,9 @@ private[chronicle] object MongoDarkDispatch {
 
   /** The failure of a verb after its configuration was read, with the process answer of what raised it
     * ([[MongoSelectedFailures.process]]), in the stage it was raised in. The stage `config` is the reader's own fixed words. */
-  private def mapped(diskFill: Boolean): PartialFunction[Throwable, Throwable] = { case error =>
+  private val mapped: PartialFunction[Throwable, Throwable] = { case error =>
     val (name, port, cause) = unstage(error)
-    if (name == "config") error else StageFailure(name, port, MongoSelectedFailures.process(diskFill, cause))
+    if (name == "config") error else StageFailure(name, port, MongoSelectedFailures.process(cause))
   }
 
   def handles(verb: String): Boolean = Serving(verb) || Strict(verb) || PostgresOnly(verb)
@@ -62,15 +62,14 @@ private[chronicle] object MongoDarkDispatch {
 
   private def on[A: Tag](verb: String, extras: List[String], file: ConfigFile, graph: Module, watch: EmbeddingIdentity.Watch,
       out: String => Unit, hooks: Hooks[A]): IO[ExitCode] = file.nativeStore match {
-    case Some(selected: NativeStoreSettings.Mongo) =>
+    case Some(_: NativeStoreSettings.Mongo) =>
       if (PostgresOnly(verb)) stage(verb, IO.raiseError(DomainError("config", PostgresVerb)))
       else if (verb == "serve-standby") stage(verb, IO.raiseError(DomainError("config", Standby)))
       else {
-        val diskFill = verb == "search-fill" && selected.placement.isInstanceOf[NativeStoreSettings.Placement.OnDisk]
         (verb match {
           case "serve" => Main.servedOwned[A](file, true, watch, graph, hooks.inspect, hooks.listening)
           case _ => Main.strict(file, graph, StoreLaunch.Command(verb, extras), watch, out).map(done => if (done) ExitCode.Success else ExitCode.Error)
-        }).adaptError(mapped(diskFill))
+        }).adaptError(mapped)
       }
     case _ => stage("config", IO.raiseError(DomainError("config", "the MongoDB dispatch takes a MongoDB configuration")))
   }

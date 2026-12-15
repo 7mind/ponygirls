@@ -283,12 +283,12 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
 
   test("an unavailable or damaged store keeps the store's own code, and an unknown commit stays no verdict") {
     val unknown = Failures.ofStore(ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.OutcomeUnknown, None))
-    assert(MongoSelectedFailures.process(false, unknown) eq unknown)
+    assert(MongoSelectedFailures.process(unknown) eq unknown)
     val kinds = List(MongoFailure.Kind.Unavailable, MongoFailure.Kind.Fault, MongoFailure.Kind.Layout, MongoFailure.Kind.StoredRow)
     val codes = kinds.map { kind =>
       val failure = MongoFailure(kind)
       List(failure, Failures.ofStore(failure)).map { error =>
-        MongoSelectedFailures.process(false, error) match {
+        MongoSelectedFailures.process(error) match {
           case domain: DomainError => domain.code
           case other => fail(s"untyped $other")
         }
@@ -304,7 +304,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     val fault = Control.Failure(Control.Diagnostic(unit, Control.Cause.Fault, None, None, Some(2)))
     val refused = Control.Reason.values.toList.map(reason => Control.Refused(reason))
     val codes = (List(denied, unknown, fault) ++ refused).map { error =>
-      MongoSelectedFailures.process(false, error) match {
+      MongoSelectedFailures.process(error) match {
         case domain: DomainError => domain.code
         case other => fail(s"untyped $other")
       }
@@ -380,7 +380,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       val c = config()
       val root = disk(dir, "data")
       val path = file(dir.resolve("disk.json"), f, c, Some(root))
-      val words = MongoSelectedFailures.process(false, DomainError("migration-required", "text of the store")).getMessage
+      val words = MongoSelectedFailures.process(DomainError("migration-required", "text of the store")).getMessage
       val before = image(f)
       val seen = List("search-fill", "search-verify").map(verb => verb -> refusal(run(List(verb, path))))
       assertEquals(seen.map((verb, found) => verb -> found.code), seen.map((verb, _) => verb -> "migration-required"))
