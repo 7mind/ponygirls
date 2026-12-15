@@ -6,7 +6,7 @@ import chronicle.*
 import chronicle.ProblemPassages.{Decision, Part, Point}
 import chronicle.api.{Message, SourceIdentity, SearchFilter, SearchMode, SearchQuery}
 import chronicle.plugins.{StoreLaunch, StoreModules}
-import chronicle.storage.transfer.{CommitEvidence, NativeCost, TransferCommandTestInputs, TransferPairSupport as Pair}
+import chronicle.storage.transfer.{CommitEvidence, NativeCost, Phase, Refusal, SourceStanding, TargetStanding, TransferCommandTestInputs, TransferFailure, TransferPairSupport as Pair}
 import chronicle.storage.transfer.Manifest.Kind as Logical
 import distage.{Module, ModuleDef}
 import java.nio.file.{Files, Path}
@@ -14,7 +14,7 @@ import java.util.UUID
 import java.util.concurrent.{CompletableFuture, CountDownLatch, ExecutionException}
 import io.circe.Json
 import ponygirls.auth.{IndexingChoice, IndexingPreferenceSql, IndexingService}
-import ponygirls.clickhouse.Endpoint
+import ponygirls.clickhouse.{Endpoint, Row}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -318,6 +318,35 @@ private[clickhouse] object HeldReading {
     }
     println(s"      lexical postings ${f.lexical.size}, vector postings ${f.vectors.size}, expected pieces ${expected.size}, ranking ordinals ${expected.map(_.ranking)}")
   }
+
+  // ---- plants: a stored row of the target changed in the store's own stored form, read back on another connection before the product is asked ----------------
+
+  def put(f: ClickHouseFixture, row: Row): Unit = {
+    StoreCommand.run(f.engine().write(_.put(row)))
+    require(StoreCommand.run(f.engine().read(_.get(row.kind, row.key))).contains(row), "the planted row is not what the store holds")
+  }
+  /** The publication of a role as its store holds it now. */
+  def storedFacts(f: ClickHouseFixture, config: Config, id: UUID): Facts =
+    facts(f, f.storage(f.engine(), config), IndexProfileCatalog.current(config).preferred, id)
+  /** A run's bounds moved by one slot (the first part now reaches into the second); the returned action puts the row back. */
+  def moveRun(f: ClickHouseFixture, stored: Facts): () => Unit = {
+    val b = stored.batches.head
+    put(f, BatchRow.row(b.copy(hi = (b.hi._1, b.hi._2 + 1L))))
+    () => put(f, BatchRow.row(b))
+  }
+  /** The publication row naming another generation; the returned action puts the row back. */
+  def renameGeneration(f: ClickHouseFixture, stored: Facts): () => Unit = {
+    put(f, PubRow.row(stored.pub.copy(generation = UUID.randomUUID())))
+    () => put(f, PubRow.row(stored.pub))
+  }
+  /** The first slot's lexical posting removed, counted again on another connection. */
+  def dropPosting(f: ClickHouseFixture, stored: Facts): Unit = {
+    val at = s"namespace = '${stored.pub.owner}' AND source = '${stored.pub.source}' AND stage = '${stored.pub.runs.head.stage}' AND ordinal = 0"
+    def count = f.db.rows(s"SELECT count() AS n FROM ${ChronicleTables.Pieces.name} WHERE $at").head.whole("n")
+    require(count == 1)
+    f.db.command(s"ALTER TABLE ${ChronicleTables.Pieces.name} DELETE WHERE $at SETTINGS mutations_sync=2")
+    require(count == 0)
+  }
 }
 
 final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
@@ -460,5 +489,86 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
       ).flatMap(_.failed.toOption.map(e => e.getMessage.linesIterator.take(6).mkString(" / ")))
       assertEquals(disagreements, Vector.empty[String])
     }
+  }
+  test("serve, release, serve again: the verbs and a search through the second handle answer what the first answered") {
+    timed("restart") {
+      val a = arranged
+      def round(): (Map[String, Either[String, Set[String]]], Vector[(String, Vector[String])]) = {
+        val searched = serve(a.path).use(running => IO.blocking(Map("harbor" -> finds(running.root.search, "a", "harbor"), "slate" -> finds(running.root.search, "d", "slate"),
+          "finding" -> finds(running.root.search, "a", "finding")))).unsafeRunSync()
+        val lines = runVerbs(a.path, Stopped).toVector.sortBy(_._1).map((label, answered) => label -> (s"answered ${answered._1.toOption}" +: answered._2.map(named(a.planted.ids))))
+        (roleSets(a.planted.ids)(searched), lines)
+      }
+      val first = round()
+      val second = round()
+      assertEquals(second, first)
+      assertEquals(first._1, Map[String, Either[String, Set[String]]]("harbor" -> Right(Set("a1")), "slate" -> Right(Set("d1")), "finding" -> Right(Set("f1"))))
+    }
+  }
+
+  test("one planted loss on the completed import: the held verifier reports that publication, and only it") {
+    timed("planted loss") {
+      val a = arranged
+      val before = runVerbs(a.path, Stopped)("search-verify-held")._2.map(named(a.planted.ids)).toSet
+      dropPosting(a.f, storedFacts(a.f, a.served, a.planted.ids("a1")))
+      val (answer, lines) = runVerbs(a.path, Stopped)("search-verify-held")
+      val after = lines.map(named(a.planted.ids)).toSet
+      assertEquals(answer.toOption, Some(false))
+      assertEquals(after -- before, Set("search-verify-held Legacy(Posting) publication session=a1 slot=- count=-"))
+      assertEquals((before -- after).size, 1)
+      assert((before -- after).forall(_.contains("session=a1")), (before -- after).toString)
+    }
+  }
+}
+
+/** A staged import: the target at Ready, the source Frozen. One stored row of a publication is changed at a time, in the store's own stored form and read back
+  * before the command is resumed: each is refused before Verified, by its code, and nothing is verified, completed or retired. */
+final class PostgresToClickHouseImportedHeldReadingProofTest extends munit.FunSuite {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+  import HeldReading.*
+
+  test("a run's bounds, a publication row naming another generation and a lost posting are each refused before Verified, and nothing is retired") {
+    val before = load; val started = System.nanoTime()
+    Pair.postgres { base =>
+      val enabled = shaped(base); val served = off(enabled)
+      Pair.started(served) { db =>
+        choose(db, enabled, "a", IndexingChoice.Enable)
+        val archive = new PostgresArchive(db, enabled)
+        val a1 = put(archive, "a", "prod-a1", A1, "alpha", List("red"))
+        publish(ModelFixtures.worker(archive, new Notes, Model, enabled, logstage.IzLogger()))
+        ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
+          val w = new StoreCommand.World(served, db, f, dir)
+          try {
+            w.hooks.afterFill = entry => if (entry.next.phase == Phase.Ready) throw TransferFailure(Refusal.Interrupted)
+            val first = w.invoke("run")
+            StoreCommand.same((first.code, first.unknown, first.refusal), (1, true, None), first.text)
+            w.hooks.afterFill = _ => ()
+            val SourceStanding.Frozen(frozen) = w.sourceNow(): @unchecked
+            val TargetStanding.Reserved(reservation, progress) = w.targetNow(Some(frozen)): @unchecked
+            StoreCommand.same(progress.phase, Phase.Ready)
+            val stored = storedFacts(f, served, a1)
+            // What a refused readback leaves: the source Frozen, the target at the same Ready, nothing verified, retired or completed.
+            def refused(what: String): Unit = {
+              val head = w.head(); val receipts = w.ledger()
+              val ran = w.invoke("resume")
+              println(s"  $what: refused code=${ran.refusal} kind=${ran.kind} range=${ran.range} phase=${ran.phaseAtRefusal}")
+              StoreCommand.same(ran.code, 1, ran.text)
+              assert(ran.refusal.nonEmpty && !ran.unknown && ran.phaseAtRefusal.exists(Set("Readback", "Verify")), ran.text)
+              StoreCommand.same(w.sourceNow(), SourceStanding.Frozen(frozen))
+              StoreCommand.same(w.targetNow(Some(frozen)), TargetStanding.Reserved(reservation, progress))
+              StoreCommand.same(w.head(), head)
+              StoreCommand.same(w.ledger(), receipts)
+              assert(!w.ledger().contains("ch.transfer.verified") && !w.ledger().contains("ch.transfer.complete"))
+              w.sanitized(ran)
+            }
+            val restoreRun = moveRun(f, stored); refused("a run's bounds changed"); restoreRun()
+            val restoreName = renameGeneration(f, stored); refused("the publication row names another generation"); restoreName()
+            dropPosting(f, stored); refused("a posting row removed")
+          } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
+        }}
+      }
+    }
+    println(f"held reading proof case completed in ${(System.nanoTime() - started) / 1e9}%.1f s, load $before -> $load")
   }
 }
