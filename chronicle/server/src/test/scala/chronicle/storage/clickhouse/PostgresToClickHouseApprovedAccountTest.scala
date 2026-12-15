@@ -331,6 +331,9 @@ private[clickhouse] object ApprovedWorld {
       }
     }
   }
+  /** How each field of a row is compared. */
+  def compared(imported: Eff, native: Eff): Vector[(String, String)] =
+    (fieldsOf(imported).keySet ++ fieldsOf(native).keySet).toVector.sorted.map(path => path -> (if (salted(path)) "shape" else if (clocked(path)) "clock" else "exact"))
   /** The imported row with the text field `path` of its body replaced by another text of the same length (and the same shape). */
   def replaced(row: Eff, path: String): Eff = {
     val json = io.circe.parser.parse(row.body).toOption.getOrElse(throw new AssertionError("a row without a body to change"))
@@ -431,7 +434,9 @@ final class PostgresToClickHouseApprovedAccountTest extends munit.FunSuite {
       val imported = effective(w.f, owner)
       def importedRow(kind: String): Eff = imported.find(r => r.kind == kind && r.key == owner).getOrElse(throw new AssertionError(s"no imported row $kind for the account"))
       checks("the imperative row equals the source's, field by field") {
-        same(unequalFields(w.pgImperative(owner), canonical(importedRow("account.imperative-user").body)), Vector.empty[String])
+        val source = w.pgImperative(owner)
+        same(unequalFields(source, canonical(importedRow("account.imperative-user").body)), Vector.empty[String])
+        println(s"  the imperative row equals PostgreSQL's in every one of its ${source.size} fields (secrets by digest): ${source.keys.toVector.sorted.mkString(", ")}")
       }
       checks("the comparison fails on the one field replaced, and prints no value") {
         val row = importedRow("account.imperative-user")
@@ -458,19 +463,20 @@ final class PostgresToClickHouseApprovedAccountTest extends munit.FunSuite {
           effective(n, owner)
         }
         println(s"  seed comparison: the native store holds ${native.size} rows of the account: ${native.map(_.kind).mkString(", ")}; the import holds ${imported.size}: ${imported.map(_.kind).mkString(", ")}")
-        assert(native.exists(_.kind == "account.imperative-user") && native.exists(_.kind == "user") && native.exists(_.kind == "login"), "the native store lacks a row of the account")
-        native.foreach { row =>
+        val (userKind, loginKind, targetKind, accountKind) = (ChronicleKinds.User.name, ChronicleKinds.Login.name, ChronicleKinds.Target.name, "account.imperative-user")
+        same(native.map(_.kind).toSet, Set(userKind, loginKind, targetKind, accountKind), "the kinds of the rows that the native store holds for the account")
+        native.foreach { row => checks(s"the native ${row.kind} row, field by field") {
           val held = imported.find(r => r.kind == row.kind && r.key == row.key).getOrElse(throw new AssertionError(s"the import holds no ${row.kind} row that the native store holds"))
           val found = differences(held, row)
-          println(s"    ${row.kind}: ${if (found.isEmpty) "equal" else "differs in " + found.mkString(", ")}")
+          println(s"    ${row.kind}: ${if (found.isEmpty) "equal" else "differs in " + found.mkString(", ")}; fields ${compared(held, row).map((name, how) => s"$name($how)").mkString(" ")}")
           same(found, Vector.empty[String], s"the ${row.kind} row differs")
-        }
+        }}
         // A field replaced by another value of its shape fails the comparison on that field, by name, with no value printed.
-        val userRow = native.find(_.kind == "user").get
-        val held = imported.find(r => r.kind == "user" && r.key == userRow.key).get
+        val userRow = native.find(_.kind == userKind).get
+        val held = imported.find(r => r.kind == userKind && r.key == userRow.key).get
         same(differences(replaced(held, "login"), userRow), Vector("login"))
         same(differences(held.copy(s1 = held.s1.map(c => if (c == 'a') 'b' else 'a')), userRow), Vector("<s1>"))
-        val account = native.find(_.kind == "account.imperative-user").get
+        val account = native.find(_.kind == accountKind).get
         val heldAccount = imported.find(r => r.kind == account.kind && r.key == account.key).get
         same(differences(replaced(heldAccount, "email"), account), Vector("email"))
         same(differences(replaced(heldAccount, "approvedBy"), account), Vector("approvedBy"))
