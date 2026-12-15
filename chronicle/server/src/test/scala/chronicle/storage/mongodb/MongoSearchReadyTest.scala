@@ -112,8 +112,9 @@ final class MongoSearchReadyTest extends munit.FunSuite {
         val directory = diskImage(root.path)
         val target = diskSettings(f, root)
         val planned = resolution(target)
+        // A laid-out archive no serving installed is never started, under a directory selection as under a native one (ruling J).
         assertEquals(intercept[DomainError](reopenDisk(target, root, planned)
-          .use(_ => IO(fail("exposed a ready archive"))).unsafeRunSync()).code, "file-placement")
+          .use(_ => IO(fail("exposed a ready archive"))).unsafeRunSync()).code, "migration-required")
         intercept[ByteFailure.Binding] {
           startDisk(target, root, planned, _ => fail("reported ready")).use(_ => IO(fail("exposed a ready archive"))).unsafeRunSync()
         }

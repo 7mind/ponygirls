@@ -204,7 +204,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     }}}
   }
 
-  test("a placement that is not the archive's, a replaced root and a held root each have a code of their own; a fill on a directory keeps its own") {
+  test("a placement that is not the archive's, a replaced root and a held root each have a code of their own, at a fill as at a serving") {
     timed("placement") { MongoFixture { f => directory { dir =>
       val c = config()
       prepare(f, c)
@@ -215,9 +215,10 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       val before = image(f)
       val misplaced = List("serve", "search-verify", "search-fill").map(verb => verb -> refusal(run(List(verb, onDisk))))
       assertEquals(image(f), before)
-      // A directory selected for an archive that lives in the store: the serving and the strict verb say so; the fill refuses a directory whatever the archive.
+      // A directory selected for an archive that lives in the store: the serving, the verification and the fill say so.
       assertEquals(misplaced.map((verb, found) => verb -> found.code),
-        List("serve" -> "store-placement", "search-verify" -> "store-placement", "search-fill" -> "file-placement"))
+        List("serve" -> "store-placement", "search-verify" -> "store-placement", "search-fill" -> "store-placement"))
+      assert(misplaced.forall(found => told(found._2)), misplaced.toString)
 
       val other = MongoFixture { g => directory { dir2 =>
         val d = config()
@@ -226,16 +227,21 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         val path = file(dir2.resolve("disk.json"), g, d, Some(place))
         serve(path).use(_ => IO.unit).unsafeRunSync()
         val binding = g.store().read(MongoFilePlacement.binding).get
-        val wrong = refusal(run(List("serve", file(dir2.resolve("native.json"), g, d, None))))
-        val held = Using.resource(DiskImmutableBytes.openExclusive(place, binding))(_ => refusal(run(List("serve", path))))
+        val unplaced = file(dir2.resolve("native.json"), g, d, None)
+        def codes(selection: String) = List("serve", "search-fill").map(verb => refusal(run(List(verb, selection))))
+        val wrong = codes(unplaced)
+        val held = Using.resource(DiskImmutableBytes.openExclusive(place, binding))(_ => codes(path))
         val original = Files.move(place, dir2.resolve("original"))
         disk(dir2, "data")
-        val replaced = refusal(run(List("serve", path)))
+        val replaced = codes(path)
         Files.delete(place)
         Files.move(original, place)
-        List(wrong, held, replaced).map(_.code)
+        List(wrong, held, replaced)
       }}
-      assertEquals(other, List("store-placement", "store-busy", "store-binding"))
+      assert(other.flatten.forall(told), other.toString)
+      assertEquals(other.map(_.head.code), List("store-placement", "store-busy", "store-binding"))
+      // The fill meets the same three standings with the same codes.
+      assertEquals(other.map(_(1).code), other.map(_.head.code))
     }}}
   }
 
@@ -279,12 +285,12 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
 
   test("an unavailable or damaged store keeps the store's own code, and an unknown commit stays no verdict") {
     val unknown = Failures.ofStore(ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.OutcomeUnknown, None))
-    assert(MongoSelectedFailures.process(false, unknown) eq unknown)
+    assert(MongoSelectedFailures.process(unknown) eq unknown)
     val kinds = List(MongoFailure.Kind.Unavailable, MongoFailure.Kind.Fault, MongoFailure.Kind.Layout, MongoFailure.Kind.StoredRow)
     val codes = kinds.map { kind =>
       val failure = MongoFailure(kind)
       List(failure, Failures.ofStore(failure)).map { error =>
-        MongoSelectedFailures.process(false, error) match {
+        MongoSelectedFailures.process(error) match {
           case domain: DomainError => domain.code
           case other => fail(s"untyped $other")
         }
@@ -300,7 +306,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     val fault = Control.Failure(Control.Diagnostic(unit, Control.Cause.Fault, None, None, Some(2)))
     val refused = Control.Reason.values.toList.map(reason => Control.Refused(reason))
     val codes = (List(denied, unknown, fault) ++ refused).map { error =>
-      MongoSelectedFailures.process(false, error) match {
+      MongoSelectedFailures.process(error) match {
         case domain: DomainError => domain.code
         case other => fail(s"untyped $other")
       }
@@ -308,7 +314,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     assertEquals(codes.distinct.size, codes.size)
   }
 
-  test("an imported Files directory serves only: a strict verb and collect-store are refused at admission, before any contact") {
+  test("an imported Files directory selected over a database with no completed import: each strict verb is refused by its own stage and code and writes nothing; collect-store is refused before any contact") {
     timed("imported files entrance") { MongoFixture { f => directory { dir =>
       val c = config()
       val root = disk(dir, "data")
@@ -317,14 +323,87 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       val graph = StoreModules.production.overriddenBy(new ModuleDef {
         make[StoreLaunch].from((selected: NativeStoreSettings) => MongoSelectedStore.launchImportedFiles(selected, pin, Bounds.Production))
       }) ++ new ModuleDef { make[Root] }
+      def entries = Using.resource(Files.list(root))(_.count())
+      val before = image(f)
+      // A strict verb reads the store before it answers, so the statements are not counted: what holds is that it writes nothing.
+      val strict = List("search-verify", "search-verify-held", "search-fill").map(verb => verb -> refusal(run(graph, List(verb, path), neverServing)))
+      assertEquals(strict.map((verb, found) => verb -> (found.stage -> found.code)), strict.map((verb, _) => verb -> ("identity" -> "conflict")))
+      assert(strict.forall(found => told(found._2)), strict.toString)
+      assertEquals(image(f), before)
+      assertEquals(entries, 0L)
+      // The collection control is refused at admission, before the store is contacted.
       Using.resource(new StatementLog(f)) { log =>
         val statements = log.during {
-          val seen = List("search-verify", "search-verify-held", "search-fill", "collect-store").map(verb => verb -> refusal(run(graph, List(verb, path), neverServing)))
-          assertEquals(seen.map((verb, found) => verb -> (found.stage -> found.code)), seen.map((verb, _) => verb -> (verb -> "store-serving-only")))
-          assert(seen.forall(found => told(found._2)), seen.toString)
+          val collecting = refusal(run(graph, List("collect-store", path), neverServing))
+          assertEquals(collecting.stage -> collecting.code, "collect-store" -> "collection-unavailable")
+          assert(told(collecting), collecting.toString)
         }
         assertEquals(statements, Vector.empty[Statement])
       }
+      assertEquals(entries, 0L)
+    }}}
+  }
+
+  /** The residue of [[MongoStrictFillTest]]: a source purged through the serving process whose index entries are then made live
+    * again, as a purge interrupted after its commit would leave them. A fill has this to repair and a verification finds it. */
+  private def residue(path: String): Unit = serve(path).use { running => IO.blocking {
+    val storage = running.root.selected.storage
+    val id = running.root.worker.archive.ingest(PiecesPreparationContract.Owner, PiecesPreparationContract.request(1, None, 0)).sessionId
+    MongoAccountHooks.purge(storage, id)
+    storage.searchUnits.get.writeJoined(MongoSearchUnits.Switches.Facts) { (_, _, pieces, heads) =>
+      for (index <- List(pieces, heads)) index.createIncarnation(id.toString, index.incarnation(id.toString))(true)
+    }
+  }}.unsafeRunSync()
+
+  test("on a started disk-placed archive with work to repair, a verification finds it and a fill repairs it: each ends with its own final line, and the verification then passes") {
+    timed("disk-placed strict verbs") { MongoFixture { f => directory { dir =>
+      val c = config()
+      prepare(f, c)
+      val root = disk(dir, "data")
+      val path = file(dir.resolve("disk.json"), f, c, Some(root))
+      residue(path)
+      val damaged = image(f)
+      val found = run(List("search-verify", path))
+      assertEquals(found.result.toOption.flatten, Some(ExitCode.Error))
+      assertEquals(found.lines.count(_.startsWith("search-verify final")), 1)
+      assertEquals(image(f), damaged)
+      val filled = run(List("search-fill", path))
+      assertEquals(filled.result.toOption.flatten, Some(ExitCode.Success))
+      assertEquals(filled.lines.lastOption, Some(MongoSearchCommands.finalOutcome(true, true)))
+      assertNotEquals(image(f), damaged)
+      val verified = run(List("search-verify", path))
+      assertEquals(verified.result.toOption.flatten, Some(ExitCode.Success))
+      assertEquals(verified.lines.count(_.startsWith("search-verify final")), 1)
+    }}}
+  }
+
+  test("on a disk-placed archive that was never started, a fill and a verification answer migration-required in the dispatch's own words, and write nothing") {
+    timed("disk-placed never started") { MongoFixture { f => directory { dir =>
+      val c = config()
+      val root = disk(dir, "data")
+      val path = file(dir.resolve("disk.json"), f, c, Some(root))
+      val words = MongoSelectedFailures.process(DomainError("migration-required", "text of the store")).getMessage
+      val before = image(f)
+      val seen = List("search-fill", "search-verify").map(verb => verb -> refusal(run(List(verb, path))))
+      assertEquals(seen.map((verb, found) => verb -> found.code), seen.map((verb, _) => verb -> "migration-required"))
+      assert(seen.forall(found => told(found._2) && found._2.line.contains(words)), seen.toString)
+      assertEquals(image(f), before)
+      assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
+    }}}
+  }
+
+  test("on a laid-out disk-placed archive that no serving installed, a fill and a verification answer migration-required, as under a native selection, and write nothing") {
+    timed("disk-placed laid out, never installed") { MongoFixture { f => directory { dir =>
+      val c = config()
+      prepare(f, c)
+      val root = disk(dir, "data")
+      val path = file(dir.resolve("disk.json"), f, c, Some(root))
+      val before = image(f)
+      val seen = List("search-fill", "search-verify", "search-verify-held").map(verb => verb -> refusal(run(List(verb, path))))
+      assertEquals(seen.map((verb, found) => verb -> found.code), seen.map((verb, _) => verb -> "migration-required"))
+      assert(seen.forall(found => told(found._2)), seen.toString)
+      assertEquals(image(f), before)
+      assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
     }}}
   }
 

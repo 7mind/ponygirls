@@ -34,15 +34,11 @@ private[mongodb] object MongoSelectedFailures {
     case Reason.Busy => Answer("store-busy", "the directory of the imported MongoDB archive is held by another holder")
   }
 
-  /** A command (a strict verb, the collection control) given to the entrance that serves an imported Files archive and nothing else. */
-  val ServingOnly: Answer = Answer("store-serving-only", "an imported Files archive is served only: it takes no strict command")
-
   /** The strict command on an import that no serving start has installed. */
   val Inactive: Answer = Answer("migration-required", "the imported MongoDB archive has not been started; serve it once before a strict command")
 
   private def typed(of: Answer): DomainError = DomainError(of.code, of.text)
   def inactive: Throwable = typed(Inactive)
-  def servingOnly: Throwable = typed(ServingOnly)
   def refusal(reason: Reason): Throwable = typed(answer(reason))
 
   /** The failure of the observation or of a start over a completed import, as the callers of the launcher see it. Types only. */
@@ -95,13 +91,13 @@ private[mongodb] object MongoSelectedFailures {
   private def store(code: String): Throwable = DomainError(code, code)
 
   /** The process answer of a failure that a verb of the dark dispatch raised after its configuration was read, by type and never by
-    * text: ONE code for each standing, whichever stage met it. `diskFill` is the context of the one `file-placement` that is not a
-    * wrong placement: `search-fill` refuses every directory selection whatever the archive holds, before it reads it.
+    * text: ONE code for each standing, whichever stage met it. A `file-placement` is a wrong placement at every verb, the fill's
+    * included: the strict reopen found another binding, another root or bytes that lie in the store.
     *
     * What is not a standing of the store passes unchanged, and so does every typed code that is already one: an unavailable store, a
     * lost or unknown commit and a writer's conflict keep the store's own code ([[Failures.ofStore]] classifies them), never a layout
     * verdict. A `migration-required` is told in fixed words: its detail may hold the layout number that the store holds. */
-  def process(diskFill: Boolean, error: Throwable): Throwable = error match {
+  def process(error: Throwable): Throwable = error match {
     case refused: MongoDeclaredBootstrap.Refused => typed(ordinary(refused.standing))
     case MongoImportedStoreStart.Refused(reason, _) => refusal(reason)
     case _: ByteFailure.Binding => typed(Bound)
@@ -111,7 +107,7 @@ private[mongodb] object MongoSelectedFailures {
       DomainError(code, text)
     case domain: DomainError => domain.code match {
       case "migration-required" => typed(Stale)
-      case "file-placement" if !diskFill => typed(Located)
+      case "file-placement" => typed(Located)
       case _ => domain
     }
     case failure: MongoFailure => store(failure.code)

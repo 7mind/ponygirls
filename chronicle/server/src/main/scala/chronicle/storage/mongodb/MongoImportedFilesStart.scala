@@ -40,8 +40,9 @@ import scala.util.control.NonFatal
   * '''What it never does.''' The probe, the lease and the checked start write nothing. It adopts nothing, writes no journal or control
   * document, reserves or adopts no root, erases and moves nothing in the directory and starts no upkeep (the handle exposes
   * `storage.maintenance`; nothing here hands it to a scheduler). The serving's writes are the installation of the first serving and the
-  * queue repair that every serving of an ordinary archive makes ([[MongoSelectedImported.repair]], job rows only). Strict commands and
-  * the collection control are answered `store-serving-only` at admission and at the action. */
+  * queue repair that every serving of an ordinary archive makes ([[MongoSelectedImported.repair]], job rows only). The strict search commands do not
+  * run here: they walk the directory under the strict acquisition ([[MongoImportedFilesStrict]]), and an import that no serving has installed
+  * answers `migration-required`. The collection control is answered as on every launch without a stopped-store authority provider. */
 private[mongodb] object MongoImportedFilesStart {
   import MongoImportedStoreStart.{Probe, Reader, Reason, Refused}
 
