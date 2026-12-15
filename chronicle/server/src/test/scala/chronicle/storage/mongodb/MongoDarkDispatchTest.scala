@@ -343,6 +343,60 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
     }}}
   }
 
+  /** The residue of [[MongoStrictFillTest]]: a source purged through the serving process whose index entries are then made live
+    * again, as a purge interrupted after its commit would leave them. A fill has this to repair and a verification finds it. */
+  private def residue(path: String): Unit = serve(path).use { running => IO.blocking {
+    val storage = running.root.selected.storage
+    val id = running.root.worker.archive.ingest(PiecesPreparationContract.Owner, PiecesPreparationContract.request(1, None, 0)).sessionId
+    MongoAccountHooks.purge(storage, id)
+    storage.searchUnits.get.writeJoined(MongoSearchUnits.Switches.Facts) { (_, _, pieces, heads) =>
+      for (index <- List(pieces, heads)) index.createIncarnation(id.toString, index.incarnation(id.toString))(true)
+    }
+  }}.unsafeRunSync()
+
+  test("on a started disk-placed archive with work to repair, a verification finds it and a fill repairs it: each ends with its own final line, and the verification then passes") {
+    timed("disk-placed strict verbs") { MongoFixture { f => directory { dir =>
+      val c = config()
+      prepare(f, c)
+      val root = disk(dir, "data")
+      val path = file(dir.resolve("disk.json"), f, c, Some(root))
+      residue(path)
+      val damaged = image(f)
+      val found = run(List("search-verify", path))
+      assertEquals(found.result.toOption.flatten, Some(ExitCode.Error))
+      assertEquals(found.lines.count(_.startsWith("search-verify final")), 1)
+      assertEquals(image(f), damaged)
+      val filled = run(List("search-fill", path))
+      assertEquals(filled.result.toOption.flatten, Some(ExitCode.Success))
+      assertEquals(filled.lines.lastOption, Some(MongoSearchCommands.finalOutcome(true, true)))
+      assertNotEquals(image(f), damaged)
+      val verified = run(List("search-verify", path))
+      assertEquals(verified.result.toOption.flatten, Some(ExitCode.Success))
+      assertEquals(verified.lines.count(_.startsWith("search-verify final")), 1)
+    }}}
+  }
+
+  test("on a disk-placed archive that was never started, a fill and a verification answer migration-required in the dispatch's own words, and write nothing") {
+    timed("disk-placed never started") { MongoFixture { f => directory { dir =>
+      val c = config()
+      val root = disk(dir, "data")
+      val path = file(dir.resolve("disk.json"), f, c, Some(root))
+      val words = MongoSelectedFailures.process(false, DomainError("migration-required", "text of the store")).getMessage
+      def refused(): Unit = {
+        val before = image(f)
+        val seen = List("search-fill", "search-verify").map(verb => verb -> refusal(run(List(verb, path))))
+        assertEquals(seen.map((verb, found) => verb -> found.code), seen.map((verb, _) => verb -> "migration-required"))
+        assert(seen.forall(found => told(found._2) && found._2.line.contains(words)), seen.toString)
+        assertEquals(image(f), before)
+        assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
+      }
+      // Nothing was laid out in the database, and then the archive is laid out and its search is not installed.
+      refused()
+      prepare(f, c)
+      refused()
+    }}}
+  }
+
   test("a verb's verdict is its exit: incomplete exits nonzero, complete exits zero, and the report is the verb's own line") {
     timed("exit") { MongoFixture { f => directory { dir =>
       val path = file(dir.resolve("store.json"), f, config(), None)
