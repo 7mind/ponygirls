@@ -538,9 +538,9 @@ final class PostgresToMongoRehearsedRankingTest extends ServerSuite {
   * first, and a head that is ahead of its published view. The versions are pinned as on PostgreSQL, and every read of a pinned view, of
   * the published view and of the head is compared with PostgreSQL's answer before the freeze. */
 final class PostgresToMongoRehearsedLineageTest extends ServerSuite {
-  // Measured on 15 Dec 2026, largest completed case time of six runs: 47.8 s, 47.4 s, 42.0 s, 41.3 s, 40.6 s and 38.0 s
-  // (host load 24 to 50). The limit is three times the largest, rounded up to 15 s.
-  override val munitTimeout: Duration = 150.seconds
+  // Measured on 15 Dec 2026: the case that moves the installed lineage to Complete took 86.9 s (host load 13 to 14); the
+  // other cases' largest of six runs was 47.8 s (host load 24 to 50). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 270.seconds
   import RehearsedSupport.*
   import RehearsedReads.*
 
