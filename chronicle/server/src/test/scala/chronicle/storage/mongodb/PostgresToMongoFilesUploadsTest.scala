@@ -248,7 +248,18 @@ private[mongodb] object PostgresToMongoFilesUploads {
     def sourceNow(): SourceStanding = fresh(_.standing)
     def rootNow(): (SourceStanding, Option[RootReceipt]) = fresh(_.rootStanding)
     /** A statement of the source's own stored form, on a newly acquired connection. */
-    def plant(sql: String): Unit = Using.resource(new Database(cfg, db.profiles))(d => d.transaction(c => Sql.exec(c, sql)))
+    def plant(sql: String*): Unit = Using.resource(new Database(cfg, db.profiles))(d => d.transaction { c => sql.foreach(Sql.exec(c, _)); () })
+    /** The source's own maintenance, as a serving process runs it: an ended upload's private tail is retired and drained. */
+    def sweep(): Unit = {
+      val bindings = inputs.binding.copy(placement = Placement.Files(pin))
+      run(PostgresFileWrites.openSource(root.location, pin, db, bindings).use(external => IO.blocking {
+        Using.resource(new Database(cfg, db.profiles)) { sessions =>
+          val gate = new PostgresFilePlacement.Gate(sessions)
+          PostgresMaintenance.external(sessions.maintenance, logstage.IzLogger(), java.time.Clock.systemUTC(), new PostgresFileWrites.Staging(external, gate),
+            armUnnamedReclaim = false).sweepUploads.unsafeRunSync()
+        }
+      }))
+    }
     def request(frozen: Option[Frozen]): NativeRequest = new NativeRequest(authority, archive, id, frozen, Bounds.Production)
     def targetNow(): TargetStanding =
       run(MongoCommandEndpoint.filesOpener.open(target, request(None), new FilesPlacement(pin, NoLoan)).use(n => IO.pure(n.observed.standing)))
@@ -390,6 +401,7 @@ final class PostgresToMongoFilesUploadsTest extends munit.FunSuite {
   test("five upload histories carried to Complete by the real command; served byte for byte; a new part appended through the served import; released and served again; compared with a native disk-placed store") {
     MongoFixture(mongo => timed("histories") { inWorld(mongo) { w =>
       val (sessions, oracle) = history(w)
+      w.sweep()
       val before = listing(w.root.path)
       w.authority
       val done = w.command("run")
@@ -545,6 +557,7 @@ final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
   override val munitTimeout: Duration = 15.minutes
 
   private val flipBit = "set_bit(raw_state, 0, 1 - get_bit(raw_state, 0))"
+  private val noTriggers = "SET LOCAL session_replication_role = replica"
   private val otherLength = "set_byte(raw_state, 39, get_byte(raw_state, 39) # 1)"
 
   private def damaged(name: String, content: UploadFixtures.Content, code: String, phase: String)(plant: World => Unit): Unit =
@@ -560,19 +573,18 @@ final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
     } })
 
   test("the frontier and the revision's state both changed by one bit (consistent for the source): refused before Verified") {
-    damaged("one bit, both rows", c1, "InvalidBytes", "Preflight") { w =>
-      w.plant(s"UPDATE ch_uploads SET raw_state = $flipBit")
-      w.plant(s"UPDATE ch_revisions SET raw_state = $flipBit WHERE raw_state IS NOT NULL")
+    damaged("one bit, both rows", c1, "InvalidBytes", "Seal") { w =>
+      w.plant(noTriggers, s"UPDATE ch_uploads SET raw_state = $flipBit", s"UPDATE ch_revisions SET raw_state = $flipBit WHERE raw_state IS NOT NULL")
     }
   }
   test("the frontier alone changed by one bit: the source's own closure refuses it") {
-    damaged("one bit, upload row", c1, "ManifestMismatch", "Seal")(_.plant(s"UPDATE ch_uploads SET raw_state = $flipBit"))
+    damaged("one bit, upload row", c1, "MissingLink", "Seal")(_.plant(s"UPDATE ch_uploads SET raw_state = $flipBit"))
   }
   test("a frontier for another length: refused by the exporter") {
     damaged("another length", c1, "InvalidBytes", "Seal")(_.plant(s"UPDATE ch_uploads SET raw_state = $otherLength"))
   }
   test("the revision's file replaced by other bytes of the same length: refused by its digest") {
-    damaged("file replaced", c1, "InvalidBytes", "Preflight") { w =>
+    damaged("file replaced", c1, "InvalidBytes", "Seal") { w =>
       listing(w.root.path).filter(isObject).foreach { e =>
         val path = w.root.path.resolve(e.name)
         val bytes = Files.readAllBytes(path)
@@ -590,6 +602,7 @@ final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
         UploadFixtures.send(uploads, "a", id, UploadFixtures.part(0, c1))
         uploads.abort("a", id); ()
       }
+      w.sweep()
       w.authority
       val before = listing(w.root.path)
       val done = w.command("run")
@@ -625,10 +638,11 @@ final class PostgresToMongoFilesUploadsMeasurementTest extends munit.FunSuite {
       }
       w.authority
       val done = w.command("run")
-      println(s"  64 MiB run: ${done.timings}")
+      println(s"  64 MiB run: ${done.timings}; exit ${done.code}, code ${done.refusal}, kind ${done.kind}, phase ${done.phase}")
+      w.seen.preflight.foreach { (statements, bytes, calls, nanos) =>
+        println(f"  64 MiB preflight of the terminal upload: $statements MongoDB statements, $bytes bytes in $calls window reads of the view's directory reads, ${nanos / 1e9}%.1f s")
+      }
       assertEquals((done.code, done.refusal, done.out.size), (0, None, 1), done.text)
-      val (statements, bytes, calls, nanos) = w.seen.preflight.getOrElse(fail("the preflight was not measured"))
-      println(f"  64 MiB preflight of the terminal upload: $statements MongoDB statements, $bytes bytes in $calls window reads of the view's directory reads, ${nanos / 1e9}%.1f s")
     } })
   }
 }

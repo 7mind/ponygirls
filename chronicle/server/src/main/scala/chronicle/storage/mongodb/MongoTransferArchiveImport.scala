@@ -302,7 +302,7 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds, placemen
       case r if MongoTransferArchiveImportReceipts.kinds(r.kind) =>
         need(position.isEmpty, row, Refusal.InvalidCursor)
         MongoTransferArchiveImportReceipts.promote(unit, view, r, (owner, field, value) =>
-          MongoTransferArchiveImportReceipts.json(owner)(stagedBytes(view, owner, field, value)), placement.nonEmpty)
+          MongoTransferArchiveImportReceipts.json(owner)(stagedBytes(view, owner, field, value)), placement)
         Finished
       case _ => refuse(key(row), Refusal.MissingLink)
     }

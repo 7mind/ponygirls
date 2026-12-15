@@ -50,21 +50,23 @@ private[mongodb] object MongoTransferArchiveImportReceipts {
     }
   }
 
-  /** How the terminal's raw frontier is offered. A directory archive's is compact: the whole state is the staged revision's (the committed
-    * one, or the base where nothing was appended), which the archive proof proved against the files' bytes; the admission compares it. */
-  private def frontier(view: StageView, row: Record.TerminalUpload, resolve: Resolve[Id], files: Boolean): Admission.Frontier =
-    if (!files) Admission.Frontier.Whole
-    else {
+  /** How the terminal's raw frontier is offered. A directory archive's is compact, and its pending literal bytes are the last bytes of the
+    * committed revision (or of the base, where nothing was appended): the target's own extents hold them, and the admission binds them and the
+    * frontier to the digest the declaration states. A source that is a tombstone has no revision: only a frontier that is its own whole state stands. */
+  private def frontier(unit: WriteUnit, row: Record.TerminalUpload, resolve: Resolve[Id], files: Option[MongoTransferArchiveFiles.Placement]): Admission.Frontier =
+    files.fold[Admission.Frontier](Admission.Frontier.Whole) { held =>
       val open = Admission.decode(UploadOpen.codecJson, resolved[Id](row, resolve).declaration, meter(row))._1
-      Admission.Frontier.Compact(Admission.continuing(row, open).flatMap { number =>
-        view.get(Link.Exact(MongoTransferArchiveNative.revisionKey(Kind.Revision, RevisionId(row.session, number)))) match {
-          case Some(found: Record.Revision) => found.prefix.map(_.rawState)
-          case _ => None
-        }
+      val pending = (row.end.rawBytes % ShaBlock).toInt
+      val live = pending > 0 && Sources.keyed(unit, row.owner, row.sourceKey).exists(s => s.id == row.session && !s.tombstone)
+      Admission.Frontier.Compact(Admission.continuing(row, open).filter(_ => live).map { number =>
+        val revision = MongoTransferArchiveNative.revision(unit, RevisionId(row.session, number), meter(row))
+        need(revision.files.size == 1 && revision.files.head.bytes == row.end.rawBytes, row, Refusal.InvalidBytes)
+        row.end.rawState ++ held.window(unit, revision.extent.epoch, 0, row.end.rawBytes, row.end.rawBytes - pending, pending).toVector
       })
     }
+  private val ShaBlock = 64
 
-  def promote(unit: WriteUnit, view: StageView, row: Record, resolve: Resolve[Id], files: Boolean): Unit = {
+  def promote(unit: WriteUnit, view: StageView, row: Record, resolve: Resolve[Id], files: Option[MongoTransferArchiveFiles.Placement]): Unit = {
     Admission.charge(row)
     row match {
       case r: Record.IngestReceipt =>
@@ -75,7 +77,7 @@ private[mongodb] object MongoTransferArchiveImportReceipts {
           Admission.charge(a)
           // The entire frozen certificate, including available archive cuts, precedes any promotion.
           val binding = Admission.Binding(r.owner, r.sourceKey, r.digest, decoded)
-          Admission.terminal(a, resolved[Id](a, resolve), Admission.Related(None, None, Some(binding)), frontier(view, a, resolve, files))
+          Admission.terminal(a, resolved[Id](a, resolve), Admission.Related(None, None, Some(binding)), frontier(unit, a, resolve, files))
         }
         Receipts.insert(unit, Admission.receipt(r, supplied, source, committed))
       case r: Record.TerminalUpload =>
@@ -87,7 +89,7 @@ private[mongodb] object MongoTransferArchiveImportReceipts {
           need(stored.digest == MongoUploads.receiptDigest(binding.digest), r, Refusal.MissingLink)
           binding
         }
-        UploadRows.insertTerminal(unit, Admission.terminal(r, supplied, Admission.Related(None, None, receipt), frontier(view, r, resolve, files)))
+        UploadRows.insertTerminal(unit, Admission.terminal(r, supplied, Admission.Related(None, None, receipt), frontier(unit, r, resolve, files)))
       case r: Record.UploadPart =>
         val a = UploadRows.get(unit, r.upload).getOrElse(refuse(key(r), Refusal.MissingLink))
         UploadRows.insertTerminalPart(unit, a, Admission.marker(a, r))
