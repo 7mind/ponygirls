@@ -16,8 +16,9 @@ import scala.concurrent.duration.*
   * own lines only tell which invocation ended how. Success of a case means that the history happened on this fixture, not
   * that ClickHouse is ready to release. */
 final class PostgresToClickHouseStoreCommandTest extends munit.FunSuite {
-  // PROVISIONAL (ruling B, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The slower of the two cases completed in 280.6 s (14 Dec, host load 27 to 26).
+  override val munitTimeout: Duration = 855.seconds
 
   test("an undisturbed run moves a product-written archive to ClickHouse; the shipped release refuses the same configuration") {
     timed("run") { inWorld { w =>
@@ -159,8 +160,9 @@ final class PostgresToClickHouseStoreCommandTest extends munit.FunSuite {
 /** The decisions that do not complete: a changed target value that must prevent verification, a cancel before retirement, and
   * the archive just over the importer's bound. Each history is a small one of its own. */
 final class PostgresToClickHouseStoreCommandCancelTest extends munit.FunSuite {
-  // PROVISIONAL (ruling B, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The slowest of the three cases completed in 337.7 s (14 Dec, host load 19 to 39).
+  override val munitTimeout: Duration = 1020.seconds
 
   test("a target value changed at Ready is refused by the readback: nothing is verified or retired, and the restored values pass the readback but not the verification") {
     timed("changed value at Ready") { inWorld { w =>
@@ -185,6 +187,9 @@ final class PostgresToClickHouseStoreCommandCancelTest extends munit.FunSuite {
         val ran = w.invoke("resume")
         w.refused(ran, code)
         same(ran.kind, Some(kind.toString))
+        // it is the readback that refuses, and it names the record
+        same(ran.phaseAtRefusal, Some("Readback"))
+        assert(ran.range.nonEmpty, ran)
         println(s"  the readback refused the changed value: code ${ran.refusal.get}, kind ${ran.kind.get}, range ${ran.range}")
         same(w.sourceNow(), SourceStanding.Frozen(frozen))
         same(w.targetNow(Some(frozen)), TargetStanding.Reserved(reservation, progress))
@@ -328,8 +333,9 @@ final class PostgresToClickHouseStoreCommandCancelTest extends munit.FunSuite {
 
 /** A lost Complete reply, and the recovery of the decision. */
 final class PostgresToClickHouseStoreCommandRecoveryTest extends munit.FunSuite {
-  // PROVISIONAL (ruling B, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
+  // 15 s). The one case completed in 298.9 s (14 Dec, host load 47 to 31).
+  override val munitTimeout: Duration = 900.seconds
 
   test("a lost Complete reply is an unknown outcome; after a serving write the resume tells the original decision, and cancel cannot thaw the retired source") {
     timed("lost Complete") { inWorld { w =>
