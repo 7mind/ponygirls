@@ -6,7 +6,7 @@ import chronicle.{DomainError, EmbeddingResolution, IndexProfileCatalog}
 import chronicle.storage.files.{ByteFailure, DiskImmutableBytes, RootBinding}
 import chronicle.storage.transfer.{Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.{Bounds, Placement}
-import ponygirls.mongodb.{MongoEndpoint, MongoLimits}
+import ponygirls.mongodb.{MongoEndpoint, MongoFailure, MongoLimits}
 import scala.util.control.NonFatal
 
 /** The dark entrance that STARTS a completed import whose upload bytes lie in a DIRECTORY, the one the transfer inherited
@@ -30,7 +30,9 @@ import scala.util.control.NonFatal
   * nothing is lent. Every placement decision of that start is made by the scoped successor check ([[MongoSuccessorSearchPlacement]])
   * derived from this very acquisition; the ordinary check is not weakened and is not asked. A collection of the catalogue or of the
   * transfer's extent rows that exists and is not as the release declares it (a declared index missing included) is refused before any
-  * write, as ever: the installation is not a repair. An installation that stopped part way is continued by the next serving, on the
+  * write, as ever: the installation is not a repair. The one exception is the bare, empty shell of a first serving that was killed between
+  * the creation of a collection it makes and that collection's indexes (on a store that holds no receipt; [[MongoImportedStoreEvidence]]):
+  * it is the very collection the serving gives its indexes. An installation that stopped part way is continued by the next serving, on the
   * same leased directory only: what it made stays, and the receipt, written last, in the unit that commits the rest, says it is whole.
   * A handle that holds the receipt is served with the queue's repair only. (5) The ports are bound to the leased bytes, and are served
   * for as long as the lease is held: the lease is released after the ports' store.
@@ -59,10 +61,18 @@ private[mongodb] object MongoImportedFilesStart {
     case _: ByteFailure.Binding => Refused(Reason.Root, "the directory is not the transferred one")
   }
 
-  /** What the re-reading of a completed import that this entrance makes itself (outside the checked start's own translation) answers
-    * when the database or the directory's binding changed in the window: the standing's own code, as at the probe. */
-  private val reread: PartialFunction[Throwable, Throwable] = {
-    case error: DomainError if error.code == "file-placement" => Refused(Reason.Placement, "the binding row or the native bytes are not the selected root's")
+  private def stored(error: Throwable): Boolean = error match {
+    case failure: MongoFailure => failure.kind == MongoFailure.Kind.StoredRow
+    case other => other.getCause != null && stored(other.getCause)
+  }
+
+  /** What a failure of an EVIDENCE read answers in the window between the loan and the installation (the occurrence read again, and the unit's
+    * own decision of the placement and of the receipt): the checked start's own code for what was found, as at the probe. A write of the
+    * installation, an unknown commit, a cancellation and an unavailable store are no verdict and pass unchanged. */
+  private val window: PartialFunction[Throwable, Throwable] = {
+    case error @ (_: TransferFailure | _: IllegalArgumentException | _: NoSuchElementException) => MongoImportedStoreStart.translate.applyOrElse(error, _ => error)
+    case error: DomainError if error.code == "file-placement" => MongoImportedStoreStart.translate(error)
+    case error if stored(error) => Refused(Reason.Evidence, "a stored row")
   }
 
   /** The serving handle of a checked acquisition: the one that is judged as the successor of this import, installed, or installed now.
@@ -81,13 +91,13 @@ private[mongodb] object MongoImportedFilesStart {
       case None =>
         val wanted = MongoImportedStoreEvidence.Wanted(IndexProfileCatalog.current(settings.config), ready.resolved)
         def reconfirm(): Unit = {
-          val again = try MongoImportedStoreEvidence.read(serving.held, settings.endpoint, Some(wanted), Placement.Files(pin)) catch { case error if reread.isDefinedAt(error) => throw reread(error) }
+          val again = MongoImportedStoreEvidence.read(serving.held, settings.endpoint, Some(wanted), Placement.Files(pin))
           val state = again.serving.get
           if (again.completion != probed.occurrence.facts || state.installed != ready.installed ||
               state.rules.collect { case (namespace, false) => namespace } != ready.unbound)
             throw Refused(Reason.Moved, "the completed import changed before its installation")
         }
-        serving.activate(ready.resolved, () => reconfirm(), report)
+        try serving.activate(ready.resolved, () => reconfirm(), report) catch { case error if window.isDefinedAt(error) => throw window(error) }
         ()
     }
     serving
@@ -98,10 +108,16 @@ private[mongodb] object MongoImportedFilesStart {
     * `settings.placement` is the disk path of the selection. */
   def serve(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds,
       location: DiskImmutableBytes.Location, pin: RootBinding, reader: Reader, report: String => Unit): Resource[IO, MongoSearchStartup] =
+    serveAround(settings, resolution, probed, bounds, location, pin, reader, report, UnitSeam.none)
+
+  /** TEST-ONLY: [[serve]] with the place around the lent handle's units that a case names ([[UnitSeam]]), required. The entrance above, which
+    * every process that serves takes, gives it [[UnitSeam.none]]. */
+  private[mongodb] def serveAround(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds,
+      location: DiskImmutableBytes.Location, pin: RootBinding, reader: Reader, report: String => Unit, seam: UnitSeam): Resource[IO, MongoSearchStartup] =
     for {
       bytes <- MongoSuccessorRoot.resource(settings.endpoint, settings.runtime, location, pin).adaptError(lease)
       ready <- MongoImportedStoreStart.started(settings, resolution, probed, bounds, reader, Placement.Files(pin),
-        new MongoFilePlacement.External(pin, bytes, settings.limits))
+        new MongoFilePlacement.External(pin, bytes, settings.limits), seam)
       startup <- Resource.eval(IO.blocking(installed(settings, probed, ready, pin, report)))
     } yield startup
 }

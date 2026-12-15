@@ -21,7 +21,7 @@ import org.bson.BsonDocument
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, ServerSuite, TestDatabase}
+import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, ServerSuite, TestDatabase, WriteUnit}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
 import ponygirls.retrieval.lexical.LexicalRule
@@ -287,10 +287,17 @@ final class MongoImportedFilesStartTest extends ServerSuite {
   /** The first serving installed search: the directory is as the import left it, the head moved, no document of a collection that
     * existed is gone, what the transfer and the import own is exactly as it was, and every collection that was made is one of the release's.
     * The image `before` is the import's, `after` the store's with the first handle lent and no user write made. */
-  private def installedOnly(w: World, before: Mark): Unit = {
+  private def installedOnly(w: World, before: Mark, gained: Map[String, Set[String]] = Map.empty): Unit = {
     assertEquals(listing(w.dir.path), before.dir)
-    assertEquals(installationOf(before.db, image(w.db), owned, released), Vector.empty[String])
+    val after = image(w.db)
+    println(s"  collections whose documents the first serving rewrote: ${rewrittenIn(before.db, after).toVector.sorted}")
+    assertEquals(installationOf(before.db, after, owned, released, gained, Some(installationRewrites)), Vector.empty[String])
   }
+  /** The collections in which the first serving rewrites a document that existed, as the printed observation of its run shows them: the
+    * counters of the epochs (the security counter moves with the account installation), the accounts' fingerprint rows that the
+    * installation of the declared directory writes, and the store's own head document, which every committed unit moves. The users, the
+    * registry, the ledger, the transfer's control and journal and the retrieval's rows are not rewritten. */
+  private val installationRewrites: Set[String] = Set(Epochs.collection.name, "ponygirls_account_fingerprints", "ponygirls_store")
   private def settingsOf(w: World, limits: Limits, runtime: MongoLimits = MongoLimits.production): MongoSearchReady.Settings =
     MongoSearchReady.Settings(w.db.endpoint, w.config, runtime, limits, MongoSearchReady.Placement.Disk(w.dir.path))
   /** The checked acquisition alone (the start's proof, before any activation): the directory, the image and the write counters are the
@@ -300,7 +307,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     val settings = settingsOf(w, Limits.production)
     run(MongoSuccessorRoot.resource(w.db.endpoint, MongoLimits.production, w.dir.location, w.pin).use { bytes =>
       MongoImportedStoreStart.started(settings, EmbeddingResolution.declared(w.config, Some(probed.adoption)), probed, production, reader.of(w.pin),
-        Placement.Files(w.pin), new MongoFilePlacement.External(w.pin, bytes, settings.limits)).use(ready => IO.blocking(body(probed, ready)))
+        Placement.Files(w.pin), new MongoFilePlacement.External(w.pin, bytes, settings.limits), UnitSeam.none).use(ready => IO.blocking(body(probed, ready)))
     })
   }
 
@@ -475,24 +482,33 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     * is the first serving's own, the rules are as it left them, and nothing is made again. */
   private def restarted(db: TestDatabase, history: Boolean): Unit = worlds(db) { w =>
     w.complete(history = history).getOrElse(fail("the import was stopped"))
-    val reader = new Reader
+    servedTwice(w, new Reader, ())(())
+  }
+  /** The same over a world whose import is complete: `afterFirst` runs once the first handle is released and before the second serves. */
+  private def servedTwice(w: World, reader: Reader, installed: => Unit)(afterFirst: => Unit): Unit = {
     val probe = SuccessorRootLockProbe.on(w.dir.path)
     val identity = UploadFixtures.source()
     val first = serve(w, w.launch(reader)) { served =>
+      installed
       val ingested = served.storage.ingest(w.owner, UploadFixtures.request(identity, 0, question))
       assertEquals(raw(served, w.owner, ingested.sessionId), List(question.raw))
       ingested.sessionId
     }
     probe.assertAvailable(shared = false, available = true)
-    val installed = receipt(db).getOrElse(fail("the first serving wrote no installation receipt"))
+    val db = w.db
+    val receipted = receipt(db).getOrElse(fail("the first serving wrote no installation receipt"))
     val rules = ruled(db)
+    val standing = standingOf(db)
+    afterFirst
     assertEquals(rules.size, 2)
     val made = written(db).slice(4, 8) // create, createIndexes, drop, dropIndexes
     val mid = mark(w)
     serve(w, w.launch(reader)) { served =>
       // Nothing is installed again: the receipt and the rules are the first serving's, no collection or index is made, none is absent.
-      assertEquals(receipt(db), Some(installed))
+      assertEquals(receipt(db), Some(receipted))
       assertEquals(ruled(db), rules)
+      // The transfer's control and journal, the ledger and the registry are the first serving's: a restart re-adopts and re-registers nothing.
+      assertEquals(standingOf(db), standing)
       assertEquals(written(db).slice(4, 8), made)
       assertEquals(absentNames(db), Vector.empty[String])
       assertEquals(listing(w.dir.path), mid.dir)
@@ -507,8 +523,12 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       assertEquals(sessionsOf(served, w, "stranger"), List.empty[UUID])
     }
     probe.assertAvailable(shared = false, available = true)
-    assertEquals(receipt(db), Some(installed))
+    assertEquals(receipt(db), Some(receipted))
   }
+  /** The documents of the transfer's control, journal and anchor, of the manifest ledger and of the registry (spaces, profiles, owner targets, changes). */
+  private def standingOf(db: TestDatabase): Map[String, Set[BsonDocument]] =
+    Vector(MongoTransferJournal.control.name, MongoTransferJournal.journal.name, MongoTransferJournal.anchor.name, MongoRetrieval.Manifests, Registry.spaces.name,
+      Registry.profiles.name, Targets.collection.name, SpaceChanges.collection.name).map(name => name -> db.rows(name).toSet).toMap
 
   database.test("restart: serve, release, serve again; the inherited and the new bytes are read, a revision is written, the owner searches and a stranger is denied; the receipt is the first serving's") { db =>
     timed("restart, search") { restarted(db, history = false) }
@@ -516,6 +536,133 @@ final class MongoImportedFilesStartTest extends ServerSuite {
 
   database.test("restart of an import whose registry holds an earlier space: the same, through a second handle") { db =>
     timed("restart, earlier space") { restarted(db, history = true) }
+  }
+
+  // ---- a first serving killed between the two statements that make retrieval_sources ---------------------------------------------
+
+  private val sources = MongoRetrieval.Sources
+  /** `retrieval_sources` as the retrieval library declares it: two secondary indexes, made by the statement after its creation. */
+  private val sourceIndexes = MongoRetrieval.Collections.toMap.apply(sources)
+  private def driver[A](db: TestDatabase)(use: com.mongodb.client.MongoDatabase => A): A =
+    Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri))(client => use(client.getDatabase(db.name)))
+  /** A collection as a client of the fixture's own lists it now: its kind, identity, options, the name and key of each index, and its document count. */
+  private final case class Held(kind: String, uuid: UUID, options: BsonDocument, indexes: Vector[(String, BsonDocument)], rows: Long)
+  private def held(db: TestDatabase, name: String): Option[Held] = driver(db) { named =>
+    Option(named.listCollections(classOf[BsonDocument]).filter(new BsonDocument("name", new org.bson.BsonString(name))).first()).map { info =>
+      val indexes = Vector.newBuilder[(String, BsonDocument)]
+      named.getCollection(name, classOf[BsonDocument]).listIndexes(classOf[BsonDocument]).forEach { index => indexes += index.getString("name").getValue -> index.getDocument("key"); () }
+      Held(info.getString("type").getValue, info.getDocument("info").getBinary("uuid").asUuid(), info.getDocument("options"), indexes.result(), named.getCollection(name).countDocuments())
+    }
+  }
+  private val onlyId = Vector("_id_" -> new BsonDocument("_id", new org.bson.BsonInt32(1)))
+  /** The collection a creation killed before its indexes leaves, made by the fixture's own driver and read back: its identity. */
+  private def bare(db: TestDatabase, name: String): UUID = {
+    driver(db)(_.createCollection(name))
+    val found = held(db, name).getOrElse(fail(s"$name was not made"))
+    assertEquals((found.kind, found.options, found.indexes, found.rows), ("collection", new BsonDocument(), onlyId, 0L))
+    found.uuid
+  }
+
+  database.test("the bare empty retrieval_sources of a first serving killed between its two statements is finished by the next serving: the planted collection keeps its identity and gains its declared indexes, and it is served again") { db =>
+    timed("interrupted retrieval sources") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      // The first serving makes it and no transfer family does: listed as absent, then made alone as a creation killed after its first statement leaves it.
+      assertEquals(held(db, sources), None)
+      assertEquals(receipt(db), None)
+      val planted = bare(db, sources)
+      assertEquals(db.rows(sources), Vector.empty)
+      val before = mark(w)
+      // The first serving changes nothing that existed but the shell, which gains its declared indexes on its own identity.
+      try servedTwice(w, reader, installedOnly(w, before, Map(sources -> sourceIndexes.map(_.name).toSet))) {
+        val found = held(db, sources).getOrElse(fail("retrieval_sources is gone"))
+        assertEquals((found.uuid, found.options), (planted, new BsonDocument()))
+        assertEquals(found.indexes.map(_._1).toSet, Set("_id_") ++ sourceIndexes.map(_.name))
+        assertEquals(absentNames(db), Vector.empty[String])
+      } catch { case refused: DomainError => fail(s"the serving of the interrupted creation was refused: ${refused.code}") }
+      assertEquals(held(db, sources).map(_.uuid), Some(planted))
+      assertEquals(absentNames(db), Vector.empty[String])
+    } }
+  }
+
+  private def makeIndex(db: TestDatabase, name: String, keys: org.bson.conversions.Bson, index: String): Unit =
+    driver(db)(_.getCollection(name).createIndex(keys, new com.mongodb.client.model.IndexOptions().name(index)))
+  private def namesOf(db: TestDatabase, name: String): Option[Vector[String]] = held(db, name).map(_.indexes.map(_._1))
+
+  database.test("a bare retrieval_sources is finished only as exactly that: a document, one secondary index, an unrelated index, a collation and a receipt keep the refusal of the directory route") { db =>
+    timed("retrieval sources refused") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      var shell = bare(db, sources)
+      var original = held(db, sources)
+      def refused(): Unit = refusing(w, "store-catalogue")(serve(w, w.launch(reader))(_ => fail("a handle was delivered")))
+      def restored(): Unit = assertEquals(held(db, sources), original)
+      val planted = new BsonDocument("_id", new org.bson.BsonString("planted"))
+
+      // One document: refused, and the plant removed alone restores the bare shell.
+      driver(db)(_.getCollection(sources, classOf[BsonDocument]).insertOne(planted))
+      assertEquals(held(db, sources).map(_.rows), Some(1L))
+      refused()
+      driver(db)(_.getCollection(sources, classOf[BsonDocument]).deleteOne(planted))
+      restored()
+      // One of the two declared secondary indexes, either, but not both.
+      sourceIndexes.foreach { index =>
+        makeIndex(db, sources, index.keys, index.name)
+        assertEquals(namesOf(db, sources), Some(Vector("_id_", index.name)))
+        refused()
+        driver(db)(_.getCollection(sources).dropIndex(index.name))
+        restored()
+      }
+      // An unrelated index instead of the declared ones.
+      makeIndex(db, sources, new BsonDocument("other", new org.bson.BsonInt32(1)), "other")
+      assertEquals(namesOf(db, sources), Some(Vector("_id_", "other")))
+      refused()
+      driver(db)(_.getCollection(sources).dropIndex("other"))
+      restored()
+      // A collation: another collection of the same name, made so.
+      driver(db)(_.getCollection(sources).drop())
+      driver(db)(_.createCollection(sources, new com.mongodb.client.model.CreateCollectionOptions().collation(com.mongodb.client.model.Collation.builder().locale("en").build())))
+      assert(held(db, sources).exists(_.options.containsKey("collation")))
+      refused()
+      driver(db)(_.getCollection(sources).drop())
+      shell = bare(db, sources)
+      original = held(db, sources)
+
+      // Each refusal left the shell as it was: the serving that follows delivers, on the very collection that was planted.
+      serve(w, w.launch(reader))(_ => ())
+      assertEquals(held(db, sources).map(found => (found.uuid, found.indexes.map(_._1).toSet)), Some((shell, Set("_id_") ++ sourceIndexes.map(_.name))))
+      assert(receipt(db).nonEmpty)
+      assertEquals(absentNames(db), Vector.empty[String])
+      // The store now holds its receipt: the same missing indexes are damage, not an interrupted creation, each alone and both.
+      sourceIndexes.foreach { index =>
+        driver(db)(_.getCollection(sources).dropIndex(index.name))
+        assertEquals(namesOf(db, sources).map(_.contains(index.name)), Some(false))
+        refused()
+        makeIndex(db, sources, index.keys, index.name)
+        assertEquals(absentNames(db), Vector.empty[String])
+      }
+      sourceIndexes.foreach(index => driver(db)(_.getCollection(sources).dropIndex(index.name)))
+      assertEquals(held(db, sources).map(_.indexes), Some(onlyId))
+      refused()
+      sourceIndexes.foreach(index => makeIndex(db, sources, index.keys, index.name))
+      serve(w, w.launch(reader))(_ => ())
+      assertEquals(held(db, sources).map(_.uuid), Some(shell))
+    } }
+  }
+
+  database.test("a bare collection that the transfer makes and indexes is no interrupted creation, beside a bare retrieval_sources that is: the directory route keeps the refusal") { db =>
+    timed("transfer-made shell refused") { worlds(db) { w =>
+      w.completed()
+      val journal = MongoPiecesJournalDocs.collection
+      assertEquals(held(db, journal.name).map(_.indexes.map(_._1).toSet), Some(Set("_id_") ++ journal.indexes.map(_.name)))
+      // The collection as a killed creation would leave it, identity another's: bare and empty. Nothing of the transfer is left to find.
+      driver(db)(_.getCollection(journal.name).drop())
+      bare(db, journal.name)
+      def refused(): Unit = refusing(w, "store-catalogue")(serve(w, w.launch(new Reader))(_ => fail("a handle was delivered")))
+      refused()
+      bare(db, sources)
+      refused()
+    } }
   }
 
   database.test("the scoped successor check holds only for the import it was derived from, and the ordinary check still refuses that database") { db =>
@@ -575,6 +722,87 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     } }
   }
 
+  /** The place around the installing unit of the first serving: `plant` runs on the serving thread when the unit is about to begin, after the
+    * handle was lent and after every check before the unit, and before the unit's snapshot, so that the unit that decides sees it. */
+  private final class Installing extends UnitSeam {
+    @volatile var plant: () => Unit = () => ()
+    def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = work
+    def left(name: String): Unit = ()
+    def part(part: StagedPart): Unit = ()
+    override def archiveInstallation[A](work: WriteUnit => A): WriteUnit => A = { plant(); work }
+  }
+
+  database.test("damage planted at the installing unit, after the handle was lent and every check before it, is refused by the code of what was found: no handle, receipt or rule, and the lease is released") { db =>
+    timed("fault at the installing unit") { worlds(db) { w =>
+      val done = w.completed()
+      val reader = new Reader
+      val seam = new Installing
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+      def serving[A](body: MongoSelectedStore => A): A = {
+        val probed = run(MongoImportedFilesStart.observe(w.db.endpoint, MongoLimits.production, w.pin))
+        run(MongoImportedFilesStart.serveAround(settingsOf(w, Limits.production), EmbeddingResolution.declared(w.config, Some(probed.adoption)), probed, production, w.dir.location,
+          w.pin, reader.of(w.pin), _ => (), seam).use(startup => IO.blocking(body(new MongoSelectedStore(startup.storage, startup.catalog)))))
+      }
+      /** The damage is made and read back by `plant`, the serving is refused by `reason`, and nothing but the damage differs: `restore` undoes it. */
+      def refusedAs(reason: MongoImportedStoreStart.Reason, plant: => Unit, restore: => Unit): Unit = {
+        var planted = Option.empty[Mark]
+        var atPlant = Option.empty[BsonDocument]
+        seam.plant = () => { plant; planted = Some(mark(w)); atPlant = receipt(db) }
+        assertEquals(intercept[MongoImportedStoreStart.Refused](serving(_ => fail("a handle was delivered"))).reason, reason)
+        assert(planted.nonEmpty, "the unit was not reached")
+        unchanged(w, planted.get)
+        assertEquals(receipt(db), atPlant)
+        assertEquals(ruled(db).size, 1)
+        probe.assertAvailable(shared = false, available = true)
+        restore
+      }
+      val binding = MongoFilePlacement.bindingRows.name
+      val anchor = MongoTransferJournal.anchor.name
+      val receipted = Layout.collection.name
+      val stamp = "chronicle-search-installation"
+
+      // The anchor names another reservation: evidence.
+      val anchored = db.rows(anchor).head
+      val replaced = anchored.clone()
+      replaced.put("binding", new org.bson.BsonBinary(anchored.getBinary("binding").getData.map(b => (b ^ 1).toByte)))
+      refusedAs(MongoImportedStoreStart.Reason.Evidence, { put(db, anchor, replaced); assertEquals(db.rows(anchor).head, replaced) }, { put(db, anchor, anchored); assertEquals(db.rows(anchor).head, anchored) })
+      // The binding row is another root's: placement. A receipt that binds another root: placement.
+      val bound = row(db, binding, "archive")
+      refusedAs(MongoImportedStoreStart.Reason.Placement, { put(db, binding, MongoFilePlacement.bindingRow(other(w.pin))); assertNotEquals(row(db, binding, "archive"), bound) },
+        { put(db, binding, bound); assertEquals(row(db, binding, "archive"), bound) })
+      val foreign = Doc("_id" -> Doc.text(stamp), "fileRoot" -> Doc.bytes(other(w.pin).encode))
+      refusedAs(MongoImportedStoreStart.Reason.Placement, { put(db, receipted, foreign); assertEquals(row(db, receipted, stamp), foreign) }, { remove(db, receipted, stamp); assertEquals(receipt(db), None) })
+      // The journal's receipts cannot be read: evidence.
+      val journal = db.rows(MongoTransferJournal.journal.name)
+      assert(journal.nonEmpty)
+      val unread = journal.map { entry => val damaged = entry.clone(); damaged.remove("nonce"); damaged }
+      refusedAs(MongoImportedStoreStart.Reason.Evidence, { unread.foreach(put(db, MongoTransferJournal.journal.name, _)); assertEquals(db.rows(MongoTransferJournal.journal.name).toSet, unread.toSet) },
+        { journal.foreach(put(db, MongoTransferJournal.journal.name, _)); assertEquals(db.rows(MongoTransferJournal.journal.name).toSet, journal.toSet) })
+      // The control document is another occurrence's (a hand-off that is another's): the import moved.
+      val untouched = control(db)
+      val handed = untouched.clone()
+      handed.put("handoff", Doc.text(UUID.randomUUID().toString))
+      refusedAs(MongoImportedStoreStart.Reason.Moved, { put(db, MongoTransferJournal.control.name, handed); assertEquals(control(db), handed) },
+        { put(db, MongoTransferJournal.control.name, untouched); assertEquals(control(db), untouched) })
+      // A negative decision of the freeze: standing.
+      val frozen = done.verified.reservation.frozen
+      val negative = s"disabled/${frozen.request.id.value}"
+      refusedAs(MongoImportedStoreStart.Reason.Standing, {
+        db.store().write { unit =>
+          unit.admit(1L, 4L)
+          MongoTransferJournal.disable(unit, Cancelling(frozen, UUID.randomUUID()), Disabled(frozen.request.id, done.verified.reservation.target, UUID.randomUUID()))
+        }
+        assert(db.rows(MongoTransferJournal.control.name).exists(_.getString("_id").getValue == negative))
+      }, { remove(db, MongoTransferJournal.control.name, negative); assertEquals(control(db), untouched) })
+
+      // Undamaged, the same seam lets the unit through: the receipt binds the root, both rules are bound.
+      seam.plant = () => ()
+      serving(served => assertEquals(raw(served, w.owner, w.session), inherited))
+      assert(receipt(db).nonEmpty)
+      assertEquals(ruled(db).size, 2)
+    } }
+  }
+
   private def serverCost(db: TestDatabase): Vector[Long] = scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri)) { client =>
     val status = client.getDatabase("admin").runCommand(new BsonDocument("serverStatus", new org.bson.BsonInt32(1)), classOf[BsonDocument])
     def number(path: String*): Long = scala.util.Try(path.dropRight(1).foldLeft(status)((document, name) => document.getDocument(name)).getNumber(path.last).longValue).getOrElse(-1L)
@@ -617,6 +845,50 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       val installed = receipt(db).getOrElse(fail("the first serving wrote no receipt"))
       cost("restart (the second serving)")(serveUnder(w, reader, MongoLimits.production)(_ => ()))
       assertEquals(receipt(db), Some(installed))
+    } }
+  }
+
+  database.test("the acquisition of an import holding the bare retrieval_sources is measured against one holding none; a unit too small for the installation leaves the finished shell, which the next serving continues") { db =>
+    timed("shell cost, tight unit") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      def inspected(label: String): Vector[String] = {
+        val was = serverCost(db); val started = System.nanoTime(); val untouched = (image(db), written(db))
+        val absent = acquired(w, reader)((_, ready) => ready.absent)
+        // The checked acquisition writes nothing: no collection, no index, no document, and no write command of the server.
+        assertEquals((image(db), written(db)), untouched)
+        println(f"  acquisition $label: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined; one serverStatus call included): ${serverCost(db).zip(was).map(_ - _).mkString(", ")}")
+        absent
+      }
+      assert(inspected("without a candidate").contains(sources))
+      val planted = bare(db, sources)
+      assert(inspected("with the shell").contains(sources))
+      // The collections are made before the installation's unit, which then needs more than a unit of one document: refused by its class,
+      // no handle, receipt or rule. The shell was finished by the statements that came before the unit, on its own identity.
+      val tight = MongoLimits.production.copy(unitDocuments = 1)
+      val narrow = Limits.production.copy(unit = UnitBounds(1, tight.unitIndexEntries))
+      val refused = intercept[Throwable](serveUnder(w, reader, tight, narrow)(_ => fail("a handle was delivered")))
+      assertEquals(StorageFailure.classOf(refused), Some(StorageFailureClass.UnitTooLarge), s"refused: $refused")
+      assertEquals(receipt(db), None)
+      assertEquals(ruled(db).size, 1)
+      assertEquals(held(db, sources).map(found => (found.uuid, found.indexes.map(_._1).toSet)), Some((planted, Set("_id_") ++ sourceIndexes.map(_.name))))
+      // The next serving continues, with the statements of the installation alone profiled by the server.
+      driver(db) { named =>
+        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(2)).append("slowms", new org.bson.BsonInt32(0)))
+        val started = System.nanoTime()
+        serveUnder(w, reader, MongoLimits.production)(_ => ())
+        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(0)))
+        val longest = Vector.newBuilder[(Int, String)]
+        named.getCollection("system.profile", classOf[BsonDocument]).find().forEach { entry =>
+          longest += entry.getNumber("millis", new org.bson.BsonInt32(0)).intValue -> s"${entry.getString("op", new org.bson.BsonString("?")).getValue} ${entry.getString("ns", new org.bson.BsonString("?")).getValue}"
+          ()
+        }
+        println(f"  the serving that continues the refused one: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; statements ${longest.result().size}; longest (ms, op, namespace): ${longest.result().sortBy(-_._1).take(3).mkString("; ")}")
+      }
+      assert(receipt(db).nonEmpty)
+      assertEquals(ruled(db).size, 2)
+      assertEquals(held(db, sources).map(_.uuid), Some(planted))
+      assertEquals(absentNames(db), Vector.empty[String])
     } }
   }
 
@@ -892,17 +1164,14 @@ final class MongoImportedFilesStartTest extends ServerSuite {
         assertEquals(raw(served, w.owner, receipt.sessionId), List(content.raw))
         assert(served.storage.mutations.mutate(w.owner)(_.purge(receipt.sessionId)))
       }
-      // Every collection of the release that an ordinary joined disk start holds (Chronicle's, the file rows', the retrieval library's, the
-      // accounts' and the joined start's journals) is held here with the same options and indexes, listed independently. What this
-      // database holds beyond them is told, and is the transfer's own.
+      // The collections of the release (Chronicle's, the file rows', the retrieval library's, the accounts' and the joined start's journals) that
+      // this database holds are exactly those that an ordinary joined disk start holds, with the same options and indexes, listed independently.
       another { second => MongoSelectedFixture.directory { base =>
         val path = MongoSelectedFixture.disk(base, "root")
         serveWith(observe(MongoSelectedStore.launch(NativeStoreSettings.Mongo(second.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(path)))),
           w.config, None)(_ => ())
-        val ordinary = shapes(second, released)
-        val ours = shapes(db, released)
-        assertEquals(ours.filter((name, _) => ordinary.contains(name)), ordinary)
-        println(s"  collections of the release that an ordinary joined disk start leaves absent and this import holds: ${(ours.keySet -- ordinary.keySet).toVector.sorted}")
+        // Both directions: the first serving leaves no collection of the release that an ordinary joined disk start does not hold, and holds each as it does.
+        assertEquals(shapes(db, released), shapes(second, released))
       } }
       // The archive starts again, over what the upload and the purge wrote, and reads and writes through the second handle.
       serve(w, w.launch(reader)) { served =>
@@ -1000,14 +1269,19 @@ private[mongodb] object ImportedFilesObservations {
   def head(db: TestDatabase): Long = db.store().read(_.head)
 
   /** What the first serving of a Files import may do to the database (ruling K and the installation that follows it): the problems
-    * found, none when the serving did no more than install. The head moved; no document of a collection that existed is gone; each
-    * collection of `kept` (what the transfer and the import own) holds exactly the documents it held; and each collection that was
-    * made is one of the release's (`released`); only the declared accounts' sessions and tokens may lose documents. The writes of the installation itself (the receipt, the rules, the registry, the
-    * owner targets) are compared by their own cases, not listed here. */
-  def installationOf(before: Image, after: Image, kept: Set[String], released: Set[String]): Vector[String] = {
-    // The declared accounts' installation ends the sessions and the managed tokens that its declaration does not name, as every start does.
+    * found, none when the serving did no more than install. The head moved. Of every collection that existed before: the identity, the
+    * options and the indexes are those it had, except that a collection of `gained` (a shell of an interrupted creation, which keeps its
+    * identity) holds exactly its former indexes and the named ones; no document is gone, except the declared accounts' sessions and
+    * tokens, which the installation ends as every start does; each collection of `kept` (what the transfer and the import own) holds exactly
+    * the documents it held; and, given `rewrites`, a document is another's only in the collections named (the installation's own writes).
+    * Of every collection that was made: it is one of the release's (`released`). */
+  def installationOf(before: Image, after: Image, kept: Set[String], released: Set[String]): Vector[String] =
+    installationOf(before, after, kept, released, Map.empty, None)
+  def installationOf(before: Image, after: Image, kept: Set[String], released: Set[String], gained: Map[String, Set[String]], rewrites: Option[Set[String]]): Vector[String] = {
     val ended = Set("ponygirls_account_sessions", "ponygirls_account_tokens")
     val had = before._2.map(c => c._1 -> c).toMap
+    def names(indexes: Vector[BsonDocument]): Set[String] = indexes.map(_.getString("name").getValue).toSet
+    def ordered(indexes: Vector[BsonDocument]): Vector[BsonDocument] = indexes.sortBy(_.getString("name").getValue)
     val problems = Vector.newBuilder[String]
     if (after._1 == before._1) problems += "the head did not move"
     after._2.foreach { c =>
@@ -1015,12 +1289,27 @@ private[mongodb] object ImportedFilesObservations {
         case None =>
           if (!released(c._1)) problems += s"a collection that is not of the release: ${c._1}"
         case Some(was) =>
+          if (was._5 != c._5) problems += s"a collection was replaced: ${c._1}"
+          if (was._3 != c._3) problems += s"the options of ${c._1} changed"
+          gained.get(c._1) match {
+            case Some(added) =>
+              if (names(c._4) != names(was._4) ++ added || !was._4.forall(index => c._4.contains(index))) problems += s"${c._1} does not hold its former indexes and exactly the declared ones"
+            case None =>
+              if (ordered(c._4) != ordered(was._4)) problems += s"the indexes of ${c._1} changed"
+          }
           if (kept(c._1) && c._6.map(_.toString).toSet != was._6.map(_.toString).toSet) problems += s"a collection of the transfer or the import changed: ${c._1}"
           val gone = was._6.filterNot(d => c._6.exists(_.get("_id") == d.get("_id")))
           if (gone.nonEmpty && !ended(c._1)) problems += s"a document is gone from ${c._1}: ${gone.map(_.toString.take(160))}"
       }
     }
     had.keySet.diff(after._2.map(_._1).toSet).foreach(name => problems += s"a collection is gone: $name")
+    rewrites.foreach(allowed => (rewrittenIn(before, after) -- allowed).toVector.sorted.foreach(name => problems += s"a document of $name was rewritten"))
     problems.result()
+  }
+
+  /** The collections of `before` in which a document of the same `_id` is another after. */
+  def rewrittenIn(before: Image, after: Image): Set[String] = {
+    val now = after._2.map(c => c._1 -> c).toMap
+    before._2.filter(was => now.get(was._1).exists(c => was._6.exists(d => c._6.exists(e => e.get("_id") == d.get("_id") && e != d)))).map(_._1).toSet
   }
 }
