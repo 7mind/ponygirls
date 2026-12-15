@@ -5,8 +5,9 @@
 { lib }:
 {
   # true: the server these modules ship serves storage = "clickhouse" (its leaf admits it), and the hosted acceptance, the
-  # VM check below, is green: both service managers, readiness, the service's user, the runtime password, a restart that
-  # reads what the first process wrote, on a server whose user holds the privileges the operator page names.
+  # VM check below, is green: both service managers, each with the uploads in the store and in a directory, readiness, the
+  # service's user, the runtime password, a restart that reads what the first process wrote, on a server whose user holds
+  # the privileges the operator page names.
   released = true;
   # Options beside the shared ones that only ClickHouse's hosting has (its successor settings, validated): none yet.
   options = { };

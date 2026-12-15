@@ -1,13 +1,20 @@
 # Chronicle's ACTUAL exported NixOS module and Home Manager module with `storage = "clickhouse"`, with the packaged server
-# under real systemd, in two owned VMs: `system` (NixOS units) and `home` (the user manager of a lingering user), both with
-# the uploads in the store (the shipped executable serves no directory placement: the operator page). Each VM has a plain
-# ClickHouse server of the package set (services.clickhouse) that the test administers as an operator would: one Atomic
-# database and one user that holds EXACTLY the privileges chronicle/docs/clickhouse-operator.md names (`grants` below),
-# granted before the readiness unit is active. Observed on each: the server starts after its readiness unit and runs as
-# the service's own user with the ClickHouse password loaded at runtime; a login, a restart, the first session read back
-# and a new login through the second process. No PostgreSQL is provisioned, migrated or backed up, no standby instance
-# and no deletion grant exist. Passwords are generated in the VMs; no password or cookie is on a command line the driver
-# prints.
+# under real systemd, in four owned VMs: `system` and `systemfiles` (NixOS units), `home` and `homefiles` (the user manager
+# of a lingering user). `system` and `home` keep the uploads in the store (`files.placement = "store"`), `systemfiles` and
+# `homefiles` in a directory (`files.placement = "filesystem"`: `uploads` below the state directory, made by the modules'
+# checked provisioning). Each VM has a plain ClickHouse server of the package set (services.clickhouse) that the test
+# administers as an operator would: one Atomic database and one user that holds EXACTLY the privileges
+# chronicle/docs/clickhouse-operator.md names (`grants` below), granted before the readiness unit is active. Observed on
+# each: the server starts after its readiness unit and runs as the service's own user with the ClickHouse password loaded
+# at runtime. In the store: a login, a restart, the first session read back and a new login through the second process.
+# In the directory: the directory is the service's own with mode 0700; an upload ingested by a static token is read back
+# byte for byte through a login, and the directory gained a regular file holding exactly the upload's bytes, every entry
+# below it the service's own with no access for group or others; after a restart the second process renews the first
+# process's session, reads the first upload back, and a second upload is read back and lands as a new file beside the
+# first. Not observed here: the erase of a purged upload's file, a transfer, an inherited directory (the modules render no
+# `inherited` member). No PostgreSQL is provisioned, migrated or backed up, no standby instance and no deletion grant
+# exist. Passwords and the token are generated in the VMs; no password, token or cookie is on a command line the driver
+# prints (request bodies, the bearer header and the cookie jars are files).
 # On demand only: `nix build .#onDemand.chronicle-clickhouse-vm` (never part of verify).
 { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:
 let
@@ -57,6 +64,16 @@ let
       chown ${owner} ${directory}/login-password ${directory}/alice.pbkdf2 ${directory}/login.json
     fi
   '';
+  # The static token of the directory placement's uploads and the request header that carries it (curl reads it from
+  # the file), made once.
+  tokenId = "0b6c7f3e-9d2a-4f61-8e57-3a1d9c4b2e80";
+  tokens = owner: directory: ''
+    if [ ! -e ${directory}/token ]; then
+      (umask 077; ${pkgs.openssl}/bin/openssl rand -base64 36 > ${directory}/token
+       printf 'Authorization: Bearer %s\n' "$(cat ${directory}/token)" > ${directory}/auth.header)
+      chown ${owner} ${directory}/token ${directory}/auth.header
+    fi
+  '';
   vm = { lib, ... }: {
     virtualisation.useNixStoreImage = true;
     # Writable overlay is guest-owned tmpfs over the isolated EROFS disk image. No host store/dirs/devices are shared.
@@ -73,11 +90,13 @@ let
     # default CPU lacks; `max` is every feature the accelerator or the emulation has.
     virtualisation.qemu.options = [ "-cpu max" ];
   };
-  systemNode = { config, ... }: {
+  # The two nodes of each service manager: `files` false keeps the uploads in the store, true in a directory
+  # (files.placement = "filesystem"), written by a static token.
+  systemNode = files: { config, ... }: {
     imports = [ chronicleModule (administered "${secrets}/clickhouse-password") ];
     system.stateVersion = "26.11";
     environment.systemPackages = [ pkgs.curl ];
-    system.activationScripts.chronicleE2e = { deps = [ "users" "groups" ]; text = fixtures "root" secrets; };
+    system.activationScripts.chronicleE2e = { deps = [ "users" "groups" ]; text = fixtures "root" secrets + lib.optionalString files (tokens "root" secrets); };
     smind.services.chronicle = {
       enable = true;
       package = chroniclePackage;
@@ -87,23 +106,17 @@ let
       storage = "clickhouse";
       clickhouse = endpoint "${secrets}/clickhouse-password" "chronicle-clickhouse-admin.service";
       search.indexDeadlineMs = 5000;
-    } // models secrets;
+    } // models secrets // lib.optionalAttrs files {
+      files.placement = "filesystem";
+      staticTokens = [ { id = tokenId; userId = "alice"; name = "vm"; scopes = [ "Ingest" ]; tokenFile = "${secrets}/token"; } ];
+    };
   };
-in pkgs.testers.runNixOSTest {
-  name = "chronicle-on-clickhouse";
-  defaults = vm;
-  sshBackdoor.enable = false;
-  # Prefer acceleration if available; TCG is still a real VM, never a skip.
-  qemu.forceAccel = false;
-  requiredFeatures.kvm = false;
-  globalTimeout = 3000;
-  nodes.system = { config, ... }: { imports = [ systemNode ]; };
-  nodes.home = { ... }: {
+  homeNode = files: { ... }: {
     imports = [ "${hmTree.outPath}/nixos" (administered "${home}/clickhouse-password") ];
     system.stateVersion = "26.11";
     environment.systemPackages = [ pkgs.curl ];
     users.users.alice = { isNormalUser = true; uid = 1000; linger = true; };
-    system.activationScripts.chronicleE2e = { deps = [ "users" "groups" ]; text = fixtures "alice" home; };
+    system.activationScripts.chronicleE2e = { deps = [ "users" "groups" ]; text = fixtures "alice" home + lib.optionalString files (tokens "alice" home); };
     home-manager = { useGlobalPkgs = true; users.alice = { config, ... }: {
       imports = [ chronicleHmModule ];
       home.stateVersion = "26.11";
@@ -128,13 +141,27 @@ in pkgs.testers.runNixOSTest {
           listenHost = "127.0.0.1"; listenPort = 47330; allowedOrigin = "http://127.0.0.1:47330"; secureCookies = false; allowInsecureHttp = true;
           users = [ { id = "alice"; login = "alice"; enabled = true; passwordHashFile = "${home}/alice.pbkdf2"; } ];
           maxBodyBytes = 8388608; maxFiles = 16; maxFileBytes = 4194304; maxMessages = 10000; sessionTtlSeconds = 2592000;
-        } // models home;
-      };
+        } // models home // lib.optionalAttrs files {
+          staticTokens = [ { id = tokenId; userId = "alice"; name = "vm"; scopes = [ "Ingest" ]; tokenFile = "${home}/token"; } ];
+        };
+      } // lib.optionalAttrs files { files.placement = "filesystem"; };
     }; };
     systemd.services.home-manager-alice = { after = [ "user@1000.service" ]; requires = [ "user@1000.service" ]; };
   };
+in pkgs.testers.runNixOSTest {
+  name = "chronicle-on-clickhouse";
+  defaults = vm;
+  sshBackdoor.enable = false;
+  # Prefer acceleration if available; TCG is still a real VM, never a skip.
+  qemu.forceAccel = false;
+  requiredFeatures.kvm = false;
+  globalTimeout = 3000;
+  nodes.system = { config, ... }: { imports = [ (systemNode false) ]; };
+  nodes.systemfiles = { config, ... }: { imports = [ (systemNode true) ]; };
+  nodes.home = homeNode false;
+  nodes.homefiles = homeNode true;
   testScript = ''
-    import shlex
+    import hashlib, json, shlex, uuid
 
     def as_user(machine, user, command):
         return command if user is None else "su - " + user + " -c " + shlex.quote("XDG_RUNTIME_DIR=/run/user/1000 " + command)
@@ -184,9 +211,78 @@ in pkgs.testers.runNixOSTest {
         refreshed(machine, first)
         login(machine, base, "/tmp/second.jar")
 
+    origin = "-H 'Origin: http://127.0.0.1:47330'"
+
+    def upload(machine, base, name):
+        """An ingest of one session by the static token: the body from a file, the bearer header from the private file
+        curl reads it from. Its receipt and the upload's bytes."""
+        content = '{"type":"session","id":"session","version":3}\n{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"vm %s"}]}}\n' % name
+        sha = hashlib.sha256(content.encode()).hexdigest()
+        body = dict(requestId=str(uuid.uuid4()), source=dict(collectorNamespace=str(uuid.uuid4()), discoveryRootId="native", format="Pi", producerSessionId="session", subagentId=None),
+                    expectedRevision=0, digest=sha, completion="Quiescent", redacted=False,
+                    metadata=dict(title=name, project=None, workdir=None, gitRemote=None, gitBranch=None, gitCommit=None, producer="pi", model=None, startedAt=None, endedAt=None, tags=[]),
+                    messages=[dict(id="u", parentId=None, role="user", text="vm " + name, timestamp=None, recordIndex=1)],
+                    files=[dict(path="session.jsonl", sha256=sha, content=content)])
+        machine.succeed("printf '%s' " + shlex.quote(json.dumps(body)) + " > /tmp/" + name + ".json")
+        status = int(machine.succeed("curl -sS -o /tmp/" + name + ".receipt -w '%{http_code}' -X POST " + origin + " -H 'Content-Type: application/json' -H @" + base
+                                     + "/auth.header --data-binary @/tmp/" + name + ".json http://127.0.0.1:47330/api/ingest"))
+        assert status == 200, machine.succeed("cat /tmp/" + name + ".receipt")
+        return json.loads(machine.succeed("cat /tmp/" + name + ".receipt")), content
+
+    def read_back(machine, jar, receipt, content):
+        """The upload's bytes through a login's session, byte for byte."""
+        at = "http://127.0.0.1:47330/api/raw/" + receipt["sessionId"] + "/" + str(receipt["revision"])
+        manifest = json.loads(machine.succeed("curl -sSf " + origin + " -b " + jar + " " + at))
+        assert machine.succeed("curl -sSf " + origin + " -b " + jar + " " + at + "/" + str(manifest["files"][0]["index"])) == content
+
+    def objects(machine, root):
+        """The regular files below the directory, each with the SHA-256 of its bytes, by the guest's own listing (no link is followed)."""
+        listed = machine.succeed("find " + root + " -mindepth 1 -type f ! -name '*.lock' -exec sha256sum {} +")
+        return {line.split()[1]: line.split()[0] for line in listed.splitlines()}
+
+    def private(machine, root, owner):
+        """The directory is the service's own with mode 0700, and every entry below it the service's own with no access
+        for group or others."""
+        assert machine.succeed("stat -c '%U %a' " + root).strip() == owner + " 700"
+        assert machine.succeed("find " + root + " -mindepth 1 \\( ! -user " + owner + " -o -perm /077 \\) -print").strip() == ""
+
+    def landed(machine, root, before, content):
+        """What the directory gained since `before`: a regular file holding exactly the upload's bytes, and nothing of before went."""
+        now = objects(machine, root)
+        assert all(now.get(path) == sha for path, sha in before.items()), (before, now)
+        sha = hashlib.sha256(content.encode()).hexdigest()
+        assert [path for path in now if path not in before and now[path] == sha], (before, now)
+        return now
+
+    def accept_files(machine, user, unit, readiness, owner, base, root):
+        serving(machine, user, unit)
+        assert stamp(machine, user, readiness, "ActiveEnterTimestampMonotonic") <= stamp(machine, user, unit, "ExecMainStartTimestampMonotonic")
+        pid = ctl(machine, user, "show -P MainPID " + unit)
+        assert machine.succeed("stat -c %U /proc/" + pid).strip() == owner
+        private(machine, root, owner)
+        empty = objects(machine, root)
+        jar = login(machine, base, "/tmp/files.jar")
+        first = upload(machine, base, "first")
+        read_back(machine, jar, *first)
+        held = landed(machine, root, empty, first[1])
+        private(machine, root, owner)
+        ctl(machine, user, "restart " + unit)
+        serving(machine, user, unit)
+        # The second process renews the session the first wrote, reads the first upload back from the directory, and
+        # writes a second one beside it.
+        refreshed(machine, jar)
+        read_back(machine, jar, *first)
+        second = upload(machine, base, "second")
+        read_back(machine, jar, *second)
+        landed(machine, root, held, second[1])
+        private(machine, root, owner)
+
     start_all()
     accept(system, None, "chronicle.service", "chronicle-clickhouse-admin.service", "chronicle", "${secrets}")
     home.wait_for_unit("home-manager-alice.service")
     accept(home, "alice", "chronicle.service", "clickhouse-chronicle-ready.service", "alice", "${home}")
+    accept_files(systemfiles, None, "chronicle.service", "chronicle-clickhouse-admin.service", "chronicle", "${secrets}", "/var/lib/chronicle/uploads")
+    homefiles.wait_for_unit("home-manager-alice.service")
+    accept_files(homefiles, "alice", "chronicle.service", "clickhouse-chronicle-ready.service", "alice", "${home}", "/home/alice/.local/state/chronicle/uploads")
   '';
 }
