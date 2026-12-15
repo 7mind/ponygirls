@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import io.circe.Json
 import java.sql.ResultSet
 import java.util.UUID
 import scala.concurrent.duration.*
@@ -24,6 +25,12 @@ import scala.util.Try
   * A piece without a reference is a state that the fixtures' own invariant of a text space refuses at a case's
   * end ([[TextVectorInvariant]]), so the cases that need one take the reference away for their reads and give it
   * back ([[withoutReference]]), as PieceRetrievalTest's case of a lost reference does.
+  *
+  * ''The floor of working memory'' ([[SemanticLeg.underSetMemory]]): two more cases, one through each door on a
+  * pool of this suite's own ([[Watched]]) and over sessions published as the product publishes them, hold which
+  * `work_mem` is in force when a door sends its exact ranking and when it sends a walk of the index, and at the
+  * commit. The value is read on the door's own connection by a statement of this suite, at the moment the door
+  * prepares each of its statements; which of those is the ranking is told by the retrieval's own builder.
   *
   * No case asks anything of a plan, of a statement's text or of a time. PostgreSQL only: the statement is this
   * store's, of this form. */
@@ -262,5 +269,135 @@ class ExactSetRankingTest extends munit.FunSuite {
       assertEquals(much,want,roomy)
       assertEquals(little,much)
       assertEquals(withoutValues(s,"large",tight),want,s"$tight, without its values")
+    })
+
+  // ---- The floor of the ranking's working memory, through each door ----
+
+  /** What a door did in an open transaction: a statement that it prepared, or the commit (`sql` empty), and the
+    * `work_mem` in force at that moment. */
+  private final case class Seen(sql: String,memory: String)
+  /** Connections of sessions with `memory` of `work_mem` that read the value in force, by a statement of this
+    * suite's own on the same connection, whenever the pool's user prepares a statement in an open transaction and
+    * before it commits one. Nothing is read where no transaction is open: the first statement of a transaction is
+    * the pool's own. */
+  private final class Watched(memory: String) extends ponygirls.runtime.JdbcConnectionFactory {
+    private val seen=new java.util.concurrent.ConcurrentLinkedQueue[Seen]()
+    private def inForce(c: java.sql.Connection): Option[String] =
+      Option.when(c.unwrap(classOf[org.postgresql.core.BaseConnection]).getTransactionState==org.postgresql.core.TransactionState.OPEN) {
+        scala.util.Using.resource(c.createStatement())(statement => scala.util.Using.resource(statement.executeQuery("SELECT current_setting('work_mem')")) { r => r.next(); r.getString(1) })
+      }
+    def open(url: String,properties: java.util.Properties): java.sql.Connection = {
+      val own=new java.util.Properties(); own.putAll(properties); own.setProperty("options",s"-c work_mem=$memory")
+      val c=java.sql.DriverManager.getConnection(url,own)
+      java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[java.sql.Connection]),new java.lang.reflect.InvocationHandler {
+        def invoke(self: AnyRef,method: java.lang.reflect.Method,raw: Array[AnyRef]): AnyRef = {
+          val args=Option(raw).getOrElse(Array.empty[AnyRef])
+          method.getName match {
+            case "prepareStatement" => args.headOption.foreach { case sql: String => inForce(c).foreach(value => seen.add(Seen(sql,value))); case _ => () }
+            case "commit" => inForce(c).foreach(value => seen.add(Seen("",value)))
+            case _ => ()
+          }
+          try method.invoke(c,args*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+        }
+      }).asInstanceOf[java.sql.Connection]
+    }
+    /** What was seen since the last call. */
+    def taken(): List[Seen] = Iterator.continually(seen.poll()).takeWhile(_!=null).toList
+  }
+  /** Both doors as the service builds them, on a pool of sessions with `memory` of `work_mem`. */
+  private final class Doors(s: PostgresStore,memory: String) extends AutoCloseable {
+    private val watched=new Watched(memory)
+    private val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),watched)
+    private val archive=new PostgresArchive(db,s.config)
+    val agents: PostgresSearch = new PostgresSearch(db,archive,s.config,SemanticLegBudget.production,LexicalRanking.production)
+    val web: PostgresArchiveIndex = new PostgresArchiveIndex(db,archive,s.config,SemanticLegBudget.production,LexicalRanking.production)
+    /** `read`'s answer and what the pool saw of it, in order. */
+    def seen[A](read: => A): (A,List[Seen]) = { watched.taken(); val result=read; (result,watched.taken()) }
+    def close(): Unit = db.close()
+  }
+  private def doors[A](s: PostgresStore,memory: String)(run: Doors => A): A = { val opened=new Doors(s,memory); try run(opened) finally opened.close() }
+  /** PostgreSQL's least `work_mem`, and a value above the floor. */
+  private val least="64kB"
+  private val more="128MB"
+
+  /** Three sessions of reader `a`, three pieces each, published as the product publishes: one in the project
+    * `main`, two in `other`. */
+  private final case class Published(main: UUID,others: List[UUID])
+  private def publish(s: PostgresStore,title: String,name: String,theta: Double): UUID = {
+    val base=Fixtures.snapshot()
+    val messages=List("a copper kettle","a pipe of copper","plain words").zipWithIndex.map((text,index) => Message(s"m$index",None,"user",s"$title: $text",None,index))
+    val raw=messages.map(message => Json.obj("id"->Json.fromString(message.id),"text"->Json.fromString(message.text)).noSpaces+"\n").mkString
+    val request=base.copy(metadata=base.metadata.copy(title=title,project=Some(name),tags=Nil),messages=messages,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
+    val session=s.postgres.ingest("a",request).sessionId
+    val claim=Iterator.continually(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner("a"),300)).take(4).takeWhile(_.isDefined).flatten.find(_.sessionId==session).getOrElse(fail(s"no job of $session to claim"))
+    val pieces=Fragments.split(request.messages).zipWithIndex.map { (chunk,index) =>
+      val angle=theta+0.01*index
+      IndexedChunk(chunk.copy(sessionId=session),List(math.cos(angle),math.sin(angle)*math.cos(index*2.399),math.sin(angle)*math.sin(index*2.399)))
+    }
+    assert(s.postgres.publish(claim,pieces),s"the publication of $title")
+    session
+  }
+  private def published(s: PostgresStore): Published = Published(publish(s,"main notes","main",0.2),List(publish(s,"other notes","other",0.3),publish(s,"more notes","other",0.4)))
+  /** The cases of the doors, over one state of their own, made at the first of them that runs. */
+  private def atDoors(checks: (String,(PostgresStore,Published) => Unit)*): Unit = {
+    lazy val outcomes: Try[Map[String,Try[Unit]]] = Try {
+      var results=Map.empty[String,Try[Unit]]
+      PostgresAdapter.database(Fixtures.config(),SpaceForm.Text) { s =>
+        val made=published(s)
+        checks.foreach((name,check) => results+=name -> Try(check(s,made)))
+      }
+      results
+    }
+    checks.foreach((name,_) => test(name) { outcomes.get.getOrElse(name,fail("the fixture did not reach this case")).get })
+  }
+  /** What one door does in a session with the least `work_mem` and in one with more than the floor. `ask(d,under)`:
+    * the door's read, under the project `main` or under no filter. `built(d,under,way)`: the text that the
+    * retrieval builds for that read's leg in `way`, which the door's own statement begins with. `shown`: an
+    * answer's total and its sessions in order. */
+  private def floorAt[A](s: PostgresStore,f: Published,door: String)(ask: (Doors,Boolean) => A)(built: (Doors,Boolean,VectorWay) => String)(shown: A => (Long,List[UUID])): Unit = {
+    val answers=for((session,floored) <- List(least -> SemanticLegBudget.exactSetWorkMemory,more -> more)) yield doors(s,session) { d =>
+      val clue=s"$door, a session with $session of work_mem"
+      // Under the filter: the set is counted and ranked exactly, and no walk is sent.
+      val (underFilter,sent)=d.seen(ask(d,true))
+      val exact=built(d,true,VectorWay.Sessions)
+      val at=sent.indexWhere(_.sql.startsWith(exact))
+      assertEquals(sent.filter(_.sql.startsWith(exact)).map(_.memory),List(floored),s"$clue: the exact ranking is sent once, and the work_mem in force when it is sent")
+      assert(!sent.exists(_.sql.startsWith(built(d,true,VectorWay.Index))),s"$clue: no walk of the index is sent under the filter")
+      assertEquals(sent.take(at).map(_.memory).distinct,List(session),s"$clue: the work_mem in force at what the transaction sent before the ranking")
+      val after=sent.drop(at+1)
+      assertEquals(after.find(_.sql.isEmpty).map(_.memory),Some(session),s"$clue: the work_mem in force at the commit of the transaction that ranked")
+      assertEquals(after.drop(1).map(_.memory).distinct,List(session),s"$clue: after the ranking one statement, which gives the value back, is sent under the ranking's value, and whatever follows under the session's")
+      // Under no filter: the walk of the index, and nothing of its request under another value than the session's.
+      val (unfiltered,walked)=d.seen(ask(d,false))
+      val walk=built(d,false,VectorWay.Index)
+      assert(walked.exists(_.sql.startsWith(walk)) && !walked.exists(_.sql.startsWith(built(d,false,VectorWay.Sessions))),s"$clue: under no filter the walk is sent and no exact ranking")
+      assertEquals(walked.filter(_.sql.startsWith(walk)).map(_.memory).distinct,List(session),s"$clue: the work_mem in force when the walk is sent")
+      assertEquals(walked.map(_.memory).distinct,List(session),s"$clue: the work_mem in force at everything that a search which walks sends")
+      assertEquals(shown(underFilter)._2,List(f.main),s"$clue: the sessions under the filter")
+      assertEquals(shown(unfiltered)._2.toSet,(f.main::f.others).toSet,s"$clue: the sessions under no filter")
+      (shown(underFilter),shown(unfiltered))
+    }
+    assertEquals(answers.head,answers.last,s"$door: the answers of the session with $least and of the session with $more")
+  }
+  private def module(s: PostgresStore): PieceRetrieval = new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production)
+  private val noFilter=SearchFilter(None,None,None,None,Nil)
+
+  atDoors(
+    "the agents' door: in a session with PostgreSQL's least work_mem a search by meaning under a filter sends its exact ranking under the floor and its transaction has the session's value again after it, to its commit; a search under no filter walks the index under the session's own value; a session with more than the floor keeps what it has; and the answers of the two sessions are the same" -> { (s,f) =>
+      def asked(under: Boolean): SearchQuery = SearchQuery("copper",SearchMode.Semantic,if(under) project("main") else noFilter,100,0)
+      floorAt(s,f,"the agents' door")((d,under) => d.agents.search("a",asked(under),Some(east)))((d,under,way) =>
+        module(s).candidates(d.agents.admitted("a",asked(under).filter,None),semantic,stored(s),way).sql)(result => (result.total.toLong,result.hits.map(_.session.id)))
+    },
+    "the web's door: in a session with PostgreSQL's least work_mem a clause by meaning under a field sends its exact ranking under the floor and its transaction has the session's value again after it, to its commit; a clause under no field walks the index under the session's own value; a session with more than the floor keeps what it has; and the answers of the two sessions are the same" -> { (s,f) =>
+      def card(under: Boolean): ArchiveQuery = ArchiveQuery(if(under) "mode:semantic project:main copper" else "mode:semantic copper",ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+      def clause(under: Boolean): ArchiveClause = ArchiveClauses.route(card(under),ArchiveExpression.parse(card(under).expression)) match {
+        case ClauseRoute.Clauses(List(one)) => one
+        case other => fail(s"the fixture: not one clause: $other")
+      }
+      assertEquals((clause(true).text,clause(false).text,clause(true).excluded.size+clause(false).excluded.size),("copper","copper",0),"the fixture")
+      floorAt(s,f,"the web's door") { (d,under) =>
+        val parsed=ArchiveExpression.parse(card(under).expression)
+        d.web.sourceSearch("a",card(under),parsed,SearchTexts.of(card(under),parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted)
+      }((d,under,way) => module(s).candidates(d.web.admitted("a",clause(under).filter),semantic,stored(s),way).sql)(found => (found.page.total,found.page.rows.map(_.head.id)))
     })
 }

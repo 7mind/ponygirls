@@ -182,21 +182,31 @@ object StoredVector {
       *     for at most `limit` rows, whatever ties. The statement's order, by the distance and `ties`, stands
       *     once more above that last lookup, and `limit` with it.
       *
-      * How a table is reached is the planner's choice, and nothing here promises it. The planner knows the length
-      * of neither array (it assumes ten elements, with the statement's values as without them). On a table of
-      * more than a few pages it then reaches the references of step 1 and the vectors of step 2 through their
-      * keys, and PostgreSQL 18 answers a key among an array's values by walking the index in the key's order,
-      * descending it anew only where the next value lies far from the last, where a lookup a piece descends the
-      * index once a piece. Where it holds a table cheaper to read whole than to probe for ten keys, it reads it
-      * whole, and every row of the table is then compared with the array's elements one by one (an array that is
-      * computed in the statement is not hashed): the work is the table's rows by the array's elements. That
-      * stays small because the planner chooses it only for a small table, by the table's size at planning, and
-      * the arrays are bounded by the tables: an owner's distinct keys are at most that owner's rows of the vector
-      * table, so step 2 is at most the square of a small table's rows, whatever the set (with a key as often as
-      * its pieces it was the table's rows by the set's pieces); and the set's ids are of pieces of this space,
-      * each of which has its row in the reference table unless it has lost its reference, so step 1 is the
-      * table's rows by no more than about as many. The two lookups of step 4 are each asked once a row that
-      * reaches them, as those of [[keyed]] are, by the key or, for a small table, by a read of it.
+      * How a table is reached is the planner's choice, and nothing here promises it. Neither array is hashed:
+      * PostgreSQL hashes the values of a constant array alone, and both arrays are computed in the statement. And
+      * the planner knows the length of neither: it chooses the path to the references of step 1 and to the
+      * vectors of step 2 on an estimate of ten elements, with the statement's values as without them.
+      *
+      *  - Through the key in its order. PostgreSQL 18 answers a key among an array's values by walking the index
+      *    in the key's order, descending it anew only where the next value lies far from the last, where a lookup
+      *    a piece descends the index once a piece. The cost follows the set.
+      *  - Through a bitmap of the key. While the bitmap holds every page of its rows it reads those rows and no
+      *    other, and the cost follows the set. A bitmap that does not fit `work_mem` keeps whole pages, and every
+      *    row of such a page, of the set or not, is compared with the array's elements one by one: those pages'
+      *    rows by the set's pieces. So the statement is sent under a floor of `work_mem`, under which a bitmap of
+      *    any set that is ranked exactly keeps every page ([[SemanticLegBudget.exactSetWorkMemory]] has the
+      *    measurement and [[SemanticLegBudget.exactSetBitmapPages]] the arithmetic; [[PieceRetrieval.run]] gives
+      *    the floor to this statement and takes it back).
+      *  - A read of the whole table with the array as its filter. The planner takes it where it holds it cheaper
+      *    than ten lookups by the key: a table of fewer pages than about ten times `random_page_cost`, whatever
+      *    the set. It then costs at most the table's rows by the array's elements: for step 1 the set's ids, for
+      *    step 2 an owner's distinct keys, at most that owner's rows of the table. This is recorded, not
+      *    prevented: on a scratch database (2026-12-15) with `random_page_cost` at 50, two tables of 104 pages and
+      *    a set of 10,000 pieces of as many texts, the statement took 939 ms where the ranking by two lookups a
+      *    piece took 157.
+      *
+      * The two lookups of step 4 are each asked once a row that reaches them, as those of [[keyed]] are, by the
+      * key or, where the planner holds that cheaper, by a read of the table.
       *
       * Why the join of step 3 is a full join behind a fence. The estimate of the two relations says nothing of
       * a set of a hundred thousand pieces, and a nested loop over them would read one of them once for every row
