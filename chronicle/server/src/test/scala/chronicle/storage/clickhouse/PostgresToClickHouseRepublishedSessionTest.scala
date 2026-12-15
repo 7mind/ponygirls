@@ -499,8 +499,9 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
 
 /** An append and an append that changed the session's tags: one transfer, two sessions. */
 final class PostgresToClickHouseRepublishedSessionTest extends munit.FunSuite with Republished {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 551.2 s (host load 22 to 52). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 1665.seconds
 
   test("sessions published twice (an append, an append with other tags) are moved by the real command to Complete and served by the selected launcher") {
     timed("republished sessions") { moved(List(append, retag)) }
@@ -510,8 +511,9 @@ final class PostgresToClickHouseRepublishedSessionTest extends munit.FunSuite wi
 /** A replacement of the content, with the histories the importer admitted before beside it: one published revision, and a second
   * revision that is ingested and not published. */
 final class PostgresToClickHouseRepublishedReplacementTest extends munit.FunSuite with Republished {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 673.0 s (host load 22 to 52). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 2025.seconds
 
   test("a replacement of the content and the admitted controls are moved by the real command to Complete and served by the selected launcher") {
     timed("replacement and controls") { moved(List(replace, single, waiting)) }
@@ -520,8 +522,9 @@ final class PostgresToClickHouseRepublishedReplacementTest extends munit.FunSuit
 
 /** An append over a full first window: the child carries the first window's pieces. */
 final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite with Republished {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 423.0 s (host load 22 to 52). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 1275.seconds
 
   test("an incremental child that carries the first window's pieces is moved by the real command to Complete and served by the selected launcher") {
     timed("carried window") { moved(List(carried)) }
@@ -532,8 +535,9 @@ final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite wit
   * carried window; the replacement, root over root, is handed over RED: `.local/ip1/handover/2-replacement-journal-pointer/`), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
   * doors on a database of its own. What is compared, and what is not, is in `compareSeed`. */
 final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with Republished {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 412.0 s; other cases and runs 393.7 s, 335.0 s, 315.1 s and 292.4 s (host load 21 to 53). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 1245.seconds
 
   test("an imported append: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
     timed("seed: append") { seeded(append, carried = false) }
@@ -553,8 +557,9 @@ final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with 
   * description, a piece of the first revision that the second publication no longer holds, and an installation that names the first
   * generation. The restored target then completes. */
 final class PostgresToClickHouseRepublishedProofTest extends munit.FunSuite with Republished {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 397.0 s (host load 22 to 52). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 1200.seconds
 
   private def hex(text: String): String = java.util.HexFormat.of().formatHex(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
 

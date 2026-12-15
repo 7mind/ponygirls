@@ -456,8 +456,9 @@ private[mongodb] object Republished extends munit.Assertions {
   * import, a third revision written on the served import through its own doors (an incremental publication from the IMPORTED head), the verbs
   * again, and a second serving whose reads show what the first one's writes left. */
 final class PostgresToMongoRepublishedSessionTest extends ServerSuite {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 265.9 s (host load 14 to 55). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 810.seconds
   import Republished.*
   import Rehearsed.{Sections, sameObs}
 
@@ -573,8 +574,9 @@ final class PostgresToMongoRepublishedSessionTest extends ServerSuite {
   * ranges, seen markers counted and each checked against its piece, and the layout of ranges and parts). Identifiers the two histories do not share
   * are told by role, digests by kind, every other leaf is compared. Each table of differences is asserted exactly; each entry has its reason. */
 final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 237.2 s (host load 14 to 55). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 720.seconds
   import Republished.*
   import Rehearsed.Sections
 
@@ -863,8 +865,9 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
   * and read back through its reader, which is the one the readback uses. The
   * importer's refusal of an installation record with a `previous` is pinned directly on a copy of a real sealed record. */
 final class PostgresToMongoRepublishedProofTest extends ServerSuite {
-  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 15.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 93.7 s (host load 14 to 55). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 285.seconds
   import Republished.*
 
   private final case class Outcome(label: String, answer: Either[(Refusal, Option[Kind]), Unit], atReady: Boolean)
