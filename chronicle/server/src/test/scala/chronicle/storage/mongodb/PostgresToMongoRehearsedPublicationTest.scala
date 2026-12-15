@@ -1175,7 +1175,9 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
     def decoded(value: String): String = if (value.contains("/")) value.split("/").map(part =>
       if (part.matches("[A-Za-z0-9_-]{16,}")) scala.util.Try(new String(java.util.Base64.getUrlDecoder.decode(part), java.nio.charset.StandardCharsets.UTF_8)).getOrElse(part) else part).mkString("/") else value
     def canon(path: String, value: String): String = {
-      val mapped = side.labels.foldLeft(if (path == "meta") decoded(value) else value)((text, entry) => text.replace(entry._1, entry._2))
+      val readable = if (path == "meta") decoded(value) else if (value.matches("[A-Za-z0-9_-]{20,}") && !value.matches("[0-9a-f]+"))
+        scala.util.Try(new String(java.util.Base64.getUrlDecoder.decode(value), java.nio.charset.StandardCharsets.UTF_8)).toOption.filter(_.matches("[ -~]+")).getOrElse(value) else value
+      val mapped = side.labels.foldLeft(readable)((text, entry) => text.replace(entry._1, entry._2))
       val tokens = s"$UuidText|[0-9a-f]{32,}".r
       if (Known.exists(_(path))) tokens.replaceAllIn(mapped, "<id>")
       else tokens.replaceAllIn(mapped, m => java.util.regex.Matcher.quoteReplacement(seen.getOrElseUpdate(m.matched, s"<id ${seen.size + 1}>")))
