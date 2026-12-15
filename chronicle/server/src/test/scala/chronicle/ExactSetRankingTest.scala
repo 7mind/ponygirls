@@ -13,9 +13,11 @@ import scala.util.Try
   *
   * ''The fixture'' ([[plant]]), by SQL, made once: every piece lies at a level of angle from the query's vector,
   * [[step]] rad from the next, and the pieces of one level have one vector, so that they lie at one distance
-  * exactly, whatever a stored form rounds. The plan (each piece's id, session, place, owner, project and level) is
-  * read back from the planting's own table, and a case of its own holds that the stored distances are what the
-  * plan says: one distance a level, farther with each level.
+  * exactly, whatever a stored form rounds. Every stored vector is of length one but those of one group, which are
+  * four times and twice as long ([[lengthOf]]): the level says the angle, and so the cosine distance, of every
+  * piece, and the distance in space and the inner product of those pieces say another order. The plan (each
+  * piece's id, session, place, owner, project and level) is read back from the planting's own table, and a case of
+  * its own holds that the stored distances are what the plan says: one distance a level, farther with each level.
   *
   * ''The oracle'' ([[expected]]): the pieces of the project's sessions that the reader may read, without a piece
   * that a case has taken the reference from, in the order of level, session, place and id, cut at the window. It
@@ -66,20 +68,32 @@ class ExactSetRankingTest extends munit.FunSuite {
     *    nearer than, for its reads ([[withoutReference]]).
     *  - 6, `thousand`: exactly 1,000 pieces. 7, `thousand1`: 1,001.
     *  - 8, `large`: 90,000 pieces of 2,000 texts, 4,500 of them at the nearest level. Its references, three narrow
-    *    columns a piece, do not fit in 4 MB of working memory, and neither do the rows that are sorted. */
+    *    columns a piece, do not fit in 4 MB of working memory, and neither do the rows that are sorted.
+    *  - 9, `lengths`: 1,200 pieces, each of a text of its own, at three levels of their own. Of each session's
+    *    300 the first 150 lie at level 21 with a stored vector of length 4, the next 100 at level 22 with one of
+    *    length 1 and the last 50 at level 23 with one of length 2: 600, 400 and 200 pieces in four sessions. By
+    *    the angle the window is the 600 and the 400. In space the 400 are the nearest, then the 200, then the
+    *    600; by the inner product the 600 come first, then the 200, then the 400: either order has the 200 in
+    *    its first 1,000. */
   private val groups=List(Group("c","thousand",1,30),Group("a","tied",8,200),Group("a","same",3,20),Group("a","twin",2,10),Group("b","twin",2,10),Group("a","bare",1,12),
-    Group("a","thousand",5,200),Group("a","thousand1",7,143),Group("a","large",90,1000))
+    Group("a","thousand",5,200),Group("a","thousand1",7,143),Group("a","large",90,1000),Group("a","lengths",4,300))
   /** The level of a piece, in SQL over its group `g`, its session `n` and its place `o`. */
   private val levelOf="""CASE g WHEN 0 THEN 0 WHEN 1 THEN CASE WHEN o<50 THEN 1 WHEN o<190 THEN 2 ELSE 3 END WHEN 2 THEN 1+o%4 WHEN 3 THEN 1+o%3 WHEN 4 THEN 6+o%3
-    WHEN 5 THEN 1+o%5 WHEN 6 THEN 1+o%9 WHEN 7 THEN 1+o%9 ELSE 1+((n*1000+o)%2000)%20 END"""
+    WHEN 5 THEN 1+o%5 WHEN 6 THEN 1+o%9 WHEN 7 THEN 1+o%9 WHEN 9 THEN CASE WHEN o<150 THEN 21 WHEN o<250 THEN 22 ELSE 23 END ELSE 1+((n*1000+o)%2000)%20 END"""
+  /** The length of a piece's stored vector, in SQL over its group `g` and its place `o`: one, but in the group
+    * `lengths`. The lengths are powers of two, which a stored form rounds as it rounds the vector of length one.
+    * A vector of another length than one is data that the space's vector table takes (its check asks for a length
+    * above zero); the fixture writes it there itself, before the references are made, since the fixture's way to
+    * the form's vectors brings every vector to length one ([[PostgresAdapter.settled]]). */
+  private val lengthOf="""CASE WHEN g=9 THEN CASE WHEN o<150 THEN 4 WHEN o<250 THEN 1 ELSE 2 END ELSE 1 END"""
   /** The text of a piece, in SQL: pieces of one text of an owner have one level ([[levelOf]]), since the first of
     * them gives the owner's vector of the text ([[PostgresAdapter.settled]]). */
   private val textOf="""CASE g WHEN 2 THEN 'same text '||(o%4) WHEN 3 THEN 'twin text '||o WHEN 4 THEN 'twin text '||o WHEN 8 THEN 'large text '||((n*1000+o)%2000) ELSE 'own text '||place END"""
   private val plantedAtOnce=1000L
   private final case class Planned(id: UUID,session: UUID,ordinal: Int,owner: String,project: String,level: Int)
   /** The plan as it was planted, the piece of `bare` that a case takes the reference from, and each piece's stored
-    * distance from the query's vector. */
-  private final case class Fixture(plan: List[Planned],lost: UUID,distances: Map[UUID,Double])
+    * distance from the query's vector and the length of its stored vector. */
+  private final case class Fixture(plan: List[Planned],lost: UUID,distances: Map[UUID,Double],lengths: Map[UUID,Double])
 
   private def stored(s: PostgresStore): StoredVector.Text = PostgresAdapter.stored(s.db,s.config) match {
     case text: StoredVector.Text => text
@@ -95,7 +109,7 @@ class ExactSetRankingTest extends munit.FunSuite {
     val total=groups.map(group => group.sessions*group.pieces).sum
     s.db.transaction { c =>
       Sql.exec(c,s"""CREATE TABLE exact_set_plan AS SELECT g,n,o,place,owner,project,md5('exact-set-source-'||g||'-'||n)::uuid AS sid,md5('exact-set-generation-'||g||'-'||n)::uuid AS gid,
-          md5('exact-set-chunk-'||place)::uuid AS cid,$levelOf AS level,$textOf AS words
+          md5('exact-set-chunk-'||place)::uuid AS cid,$levelOf AS level,$textOf AS words,$lengthOf AS vlen
         FROM (SELECT g,n,o,owner,project,row_number() OVER(ORDER BY g,n,o) AS place FROM (VALUES $listed) grp(g,owner,project,sessions,pieces) CROSS JOIN LATERAL generate_series(0,sessions-1) n CROSS JOIN LATERAL generate_series(0,pieces-1) o) numbered""")
       Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT DISTINCT sid,owner,'exact-set-'||g||'-'||n,1,gid,false FROM exact_set_plan")
       Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT DISTINCT sid,1,'{}'::jsonb FROM exact_set_plan")
@@ -105,12 +119,18 @@ class ExactSetRankingTest extends munit.FunSuite {
     }
     // The pieces, `plantedAtOnce` places a transaction, as PieceArchive plants its own: a search row of the form
     // text is written without a vector, and the form's vectors and references are made from the chunks' vectors.
+    val text=stored(s)
     val (plan,lost)=try {
       (1L to total.toLong by plantedAtOnce).foreach { from =>
         s.db.transaction { c =>
           Sql.exec(c,s"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
             SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text',words),''::tsvector,ARRAY[cos(($first+$step*level)::float8),sin(($first+$step*level)::float8),0::float8]::vector,o FROM exact_set_plan WHERE place>=? AND place<? ORDER BY place""",chunk,from,from+plantedAtOnce)
           Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,NULL::vector,ch.ordinal FROM exact_set_plan f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation WHERE f.place>=? AND f.place<? ORDER BY f.place",from,from+plantedAtOnce)
+          // The vectors of another length than one, under the key that the form gives their texts: the form's
+          // vectors of the other texts, and every reference, are made after them and leave them as they are.
+          Sql.exec(c,s"""INSERT INTO ${text.vectors}(owner,text_key,embedding)
+            SELECT owner,sha256(convert_to(words,'UTF8')),ARRAY[vlen*cos(($first+$step*level)::float8),vlen*sin(($first+$step*level)::float8),0::float8]::${text.parameter}
+            FROM exact_set_plan WHERE vlen<>1 AND place>=? AND place<?""",from,from+plantedAtOnce)
           PostgresAdapter.settled(c,s.config)
         }
       }
@@ -119,13 +139,12 @@ class ExactSetRankingTest extends munit.FunSuite {
           Sql.one(c,"SELECT cid FROM exact_set_plan WHERE g=5 AND n=0 AND o=0")(uuid(_,1)).get)
       }
     } finally s.db.transaction { c => Sql.exec(c,"DROP TABLE IF EXISTS exact_set_plan"); () }
-    val text=stored(s)
-    val distances=s.db.transaction { c =>
+    val read=s.db.transaction { c =>
       Sql.exec(c,"ANALYZE")
-      Sql.rows(c,s"SELECT r.chunk,${text.distance("v.embedding")} FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key",PostgresSearch.queryVector(text,east,s.config))(r => uuid(r,1) -> r.getDouble(2)).toMap
+      Sql.rows(c,s"SELECT r.chunk,${text.distance("v.embedding")},l2_norm(v.embedding) FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key",PostgresSearch.queryVector(text,east,s.config))(r => (uuid(r,1),r.getDouble(2),r.getDouble(3)))
     }
     assertEquals((plan.size,plan.map(_.id).toSet.size,s.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_search_chunks")(_.getInt(1)).get)),(total,total,total),"the fixture's pieces and search rows")
-    Fixture(plan,lost,distances)
+    Fixture(plan,lost,read.map((id,distance,_) => id -> distance).toMap,read.map((id,_,length) => id -> length).toMap)
   }
   /** The cases of the one fixture, which is made at the first of them that runs; each is reported by itself. */
   private def cases(checks: (String,(PostgresStore,Fixture) => Unit)*): Unit = {
@@ -205,7 +224,7 @@ class ExactSetRankingTest extends munit.FunSuite {
       val distances=byLevel.map((level,found) => level -> found.head)
       assert(distances.zip(distances.drop(1)).forall { case ((_,nearer),(_,farther)) => farther-nearer>0.005 },s"a higher level lies farther: $distances")
       assert(distances.forall((level,distance) => math.abs(distance-(1-math.cos(first+step*level)))<0.002),s"the distance of the level's angle: $distances")
-      assertEquals((byLevel.map(_._1),f.distances.size),((0 to 20).toList,f.plan.size))
+      assertEquals((byLevel.map(_._1),f.distances.size),((0 to 23).toList,f.plan.size))
     },
     "a tie across the cut: where 1,120 pieces of eight sessions lie at one distance behind 400 nearer ones, the leg has the 400 and the first 600 of the tie in the order of session, place and id" -> { (s,f) =>
       val all=admitted(f,"tied")
@@ -269,6 +288,22 @@ class ExactSetRankingTest extends munit.FunSuite {
       assertEquals(much,want,roomy)
       assertEquals(little,much)
       assertEquals(withoutValues(s,"large",tight),want,s"$tight, without its values")
+    },
+    "vectors of different lengths: where the 600 pieces nearest by the angle have stored vectors four times as long as the 400 behind them, and the 200 farthest twice as long, the leg has the 600 and the 400, the nearest by the cosine distance, in the order of distance, session, place and id; the nearest in space and those of the largest inner product are other pieces" -> { (s,f) =>
+      val all=admitted(f,"lengths")
+      // The fixture, from what is stored: the three levels, and the length of each level's vectors.
+      assertEquals(all.groupBy(_.level).view.mapValues(pieces => (pieces.size,pieces.map(piece => math.round(f.lengths(piece.id)*100)).distinct)).toMap,Map(21 -> (600,List(400L)),22 -> (400,List(100L)),23 -> (200,List(200L))),"the fixture")
+      // What another distance would keep, from the planted angles and the stored lengths: the first 1,000 by the
+      // distance in space, and by the inner product, largest first, each with the tie's order. The three levels'
+      // values lie far apart; they are compared in millionths.
+      def angle(piece: Planned): Double = first+step*piece.level
+      def kept(by: Planned => Double): Set[UUID] = all.sortBy(piece => (math.round(by(piece)*1000000),piece.session.toString,piece.ordinal,piece.id.toString)).take(window).map(_.id).toSet
+      val inSpace=kept(piece => { val length=f.lengths(piece.id); math.sqrt(length*length-2*length*math.cos(angle(piece))+1) })
+      val byProduct=kept(piece => -f.lengths(piece.id)*math.cos(angle(piece)))
+      val want=expected(f,"lengths")
+      assertEquals((want.size,want.toSet.diff(inSpace).size,want.toSet.diff(byProduct).size),(window,200,200),"the fixture: of the window by the angle, the pieces that the window in space has not, and that the window by the inner product has not")
+      assertEquals(want.toSet,all.filter(_.level<=22).map(_.id).toSet,"the fixture: the window by the angle is the 600 and the 400")
+      assertEquals(executed(s,"lengths"),wanted(want))
     })
 
   // ---- The floor of the ranking's working memory, through each door ----
