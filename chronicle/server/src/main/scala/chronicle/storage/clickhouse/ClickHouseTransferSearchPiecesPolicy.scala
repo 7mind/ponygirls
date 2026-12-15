@@ -54,8 +54,8 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPolicy(declaration
     case PreparationOrigin.PublishedFill => ()
     case PreparationOrigin.Claimed(run, fence) =>
       val j = exact(view, Key(Logical.Job, Vector(Part.Id(run.job))), at).asInstanceOf[Record.Job]
-      need(s.g.run.contains(run.run) && j.run == run.run && j.revision == s.revision.id && j.profile == s.g.profile &&
-        fence >= 0L && fence <= j.fence && j.state == JobState.Complete, at, Refusal.ManifestMismatch)
+      need(s.g.run.contains(run.run) && j.revision == s.revision.id && j.profile == s.g.profile && fence >= 0L &&
+        linked(j.run == run.run, fence, j.fence, j.state == JobState.Complete), at, Refusal.ManifestMismatch)
   }
   private def epochs(view: StageView, s: Scope, target: Long, indexing: Long, at: Key): Unit = {
     val e = exact(view, Key(Logical.Epochs, Vector.empty), at).asInstanceOf[Record.Epochs]
@@ -167,6 +167,14 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesPolicy(declaration
 private[clickhouse] object ClickHouseTransferSearchPiecesPolicy {
   import ClickHouseTransferKindSeam.StageView
   import ClickHouseTransferSearchPiecesRows.*
+  /** The rule of both sites (the preflight's `origin`, the readback's `binding`) for the job that an installed or omitted publication's
+    * claimed origin names, given whether the job still carries the origin's run, its fence against the origin's, and whether it is Complete.
+    * A job that still carries the run is as the publication left it: Complete, its fence not before the origin's. A job that carries
+    * ANOTHER run was written again after the publication (an owner's rebuild, `ReindexCohort`, or the retry of a Complete job, `Jobs.retry`):
+    * its fence is strictly later (every such write and every later claim, park or retry raises it) and it is unfinished or failed: a job
+    * that completed under that run would have published and replaced this publication. (A Running job refuses the freeze.) */
+  def linked(carries: Boolean, fence: Long, jobFence: Long, complete: Boolean): Boolean =
+    if (carries) fence <= jobFence && complete else fence < jobFence && !complete
   def source(session: UUID): Key = Key(Logical.Source, Vector(Part.Id(session)))
   def generation(session: UUID, id: UUID): Key = Key(Logical.Generation, Vector(Part.Id(session), Part.Id(id)))
   def revision(session: UUID, rev: Int): Key = Key(Logical.Revision, Vector(Part.Id(session), Part.Num(rev)))

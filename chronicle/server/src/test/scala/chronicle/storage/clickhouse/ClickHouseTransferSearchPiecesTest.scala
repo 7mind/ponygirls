@@ -133,4 +133,51 @@ final class ClickHouseTransferSearchPiecesTest extends ClickHouseTransferFixture
       }
     })
   }}}
+
+  test("the readback links an installed publication to a job that still carries its run or was renewed after it, and to nothing else") { elapsed("job link") { ClickHouseFixture { f =>
+    import chronicle.PiecesPreparationJournal as J
+    import chronicle.api.JobState
+    import chronicle.storage.transfer.Refusal
+    import java.util.UUID
+    val engine = f.engine()
+    val index = new ClickHouseRetrieval(namespace, Some(chronicle.SearchUnits.profile(profile.preferred)), 1, None, RetrievalLayout.Manifest)
+    run(engine.createTables(index.tables))
+    val read = new ClickHouseTransferSearchPiecesRead(deployment, new ClickHouseTransferSearchPiecesPolicy(deployment, true), index)
+    val session, job, published, renewed, generation, revisionBinding = UUID.randomUUID()
+    val owner = "owner"
+    val g = StoredGeneration(session, generation, 1, "profile", null, generation, Some(1), Some(published), Some(job), None, 1, 1, None, false, true, Some(job), None,
+      ManifestVectorForm.Float32)
+    val current = read.Current(StoredSource(session, owner, "source", 1, UUID.randomUUID(), None, false), g, revisionBinding,
+      description(ClickHouseTransferSearchPiecesRows.Header), true, true, Some(0L), None)
+    val at = chronicle.storage.transfer.Manifest.Key(chronicle.storage.transfer.Manifest.Kind.IndexInstallation, Vector.empty)
+    run(engine.write(_.put(EpochRow.row(ChronicleKinds.IndexingKey, 0L))))
+    // The attempt that installed the publication: its origin names the job, the run that published and the job's fence then (1).
+    def attempt(origin: UUID, fence: Long) = J.pending(J.Key(session, generation), 1, J.Binding(J.Origin.Claimed(job, origin, fence, generation.toString), owner, 0L, 0L,
+      "profile", 1, revisionBinding, None, 1, None))
+    def stored(state: JobState, run: UUID, fence: Long, revision: Int = 1) = StoredJob(job, session, owner, revision, "profile", state, fence, run, 0, None, None, None, 0, None, 0L, 0L,
+      None, None, 0)
+    // The job as it is planted (in the store's own stored form), read back by an engine of its own before the readback is asked.
+    def judge(planted: StoredJob, origin: UUID = published, fence: Long = 1L): Unit = {
+      run(engine.write(w => JobRows.put(w, planted)))
+      assertEquals(run(f.engine().read(_.get(JobRows.kind.name, JobRows.kind.key(job)))).map(r => JobRows.value(JobRows.kind, r.body)), Some(planted))
+      run(engine.read(v => read.binding(v, current, attempt(origin, fence), at)))
+    }
+    def accepted(planted: StoredJob, origin: UUID = published, fence: Long = 1L): Unit = judge(planted, origin, fence)
+    def refusedLink(planted: StoredJob, origin: UUID = published, fence: Long = 1L): Unit = refused(Refusal.ManifestMismatch)(judge(planted, origin, fence))
+    // The job as the publication left it: Complete under the run, its fence not before the attempt's.
+    accepted(stored(JobState.Complete, published, 1L))
+    accepted(stored(JobState.Complete, published, 4L))
+    refusedLink(stored(JobState.Complete, published, 0L))
+    refusedLink(stored(JobState.Queued, published, 1L))
+    refusedLink(stored(JobState.Failed, published, 2L))
+    // Renewed after it (a rebuild queues it again, a worker's failure ends it, its retry queues it): another run, a later fence, not Complete.
+    accepted(stored(JobState.Queued, renewed, 2L))
+    accepted(stored(JobState.Failed, renewed, 5L))
+    refusedLink(stored(JobState.Complete, renewed, 3L))
+    refusedLink(stored(JobState.Queued, renewed, 1L))
+    refusedLink(stored(JobState.Queued, renewed, 0L))
+    // A job of another revision of the session, or an attempt that names a run that did not publish the generation.
+    refusedLink(stored(JobState.Queued, renewed, 2L, revision = 2))
+    refusedLink(stored(JobState.Queued, renewed, 2L), origin = renewed)
+  }}}
 }

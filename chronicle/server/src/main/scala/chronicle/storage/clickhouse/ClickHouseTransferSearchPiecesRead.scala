@@ -15,7 +15,7 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
   def this(declaration: ArchiveDeclaration, policy: ClickHouseTransferSearchPiecesPolicy, index: ClickHouseRetrieval) =
     this(declaration, policy, index, None)
   import ClickHouseTransferSearchPiecesRows.*
-  import ClickHouseTransferSearchPiecesPolicy.{installationState, projectedDescription}
+  import ClickHouseTransferSearchPiecesPolicy.{installationState, linked, projectedDescription}
   import ClickHouseTransferSearchOmissions as Omissions
 
   private def point[A](v: ReadView, codec: RowCodec[A], address: String, k: Key): A =
@@ -65,8 +65,9 @@ private[clickhouse] final class ClickHouseTransferSearchPiecesRead(declaration: 
       case J.Origin.PublishedFill => need(b.pointer.contains(g.id), k, Refusal.ManifestMismatch)
       case J.Origin.Claimed(job, run, fence, stage) =>
         val j = v.get(JobRows.kind.name, JobRows.kind.key(job)).map(r => JobRows.value(JobRows.kind, r.body)).getOrElse(refuse(k, Refusal.MissingLink))
-        need(g.publishingJob.contains(job) && g.publishingRun.contains(run) && j.run == run && j.revision == g.revision && j.source == g.source &&
-          j.profile == g.profile && fence >= 0L && fence <= j.fence && stage == g.id.toString, k, Refusal.ManifestMismatch)
+        need(g.publishingJob.contains(job) && g.publishingRun.contains(run) && j.revision == g.revision && j.source == g.source &&
+          j.profile == g.profile && fence >= 0L && linked(j.run == run, fence, j.fence, j.state == chronicle.api.JobState.Complete) &&
+          stage == g.id.toString, k, Refusal.ManifestMismatch)
     }
   }
   def checkInstall(v: ReadView, c: Current, i: Record.IndexInstallation, a: J.Attempt, fresh: Boolean): ManifestMode.Vectors = {
