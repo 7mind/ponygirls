@@ -622,7 +622,7 @@ its earlier build was `9de0bf607`, whose ledger ends at step 12. The planted chu
 service does not serve, so no lexical rebuild is in these times. Each case below was run at least twice, except on NixOS Haystack (once).
 
 - **The steps are one transaction.** Read from another connection, the library ledger went from 1 to 5 to 1 to 13 at one
-  moment. Steps 6 to 12 took 0.03 to 0.7 s each, about 1.8 to 1.9 s together; step 13 took 12 to 14 s. The transaction held the
+  moment. Steps 6 to 12 took 0.03 to 0.7 s each, 1.5 to 1.8 s together; step 13 took 11.8 to 14.2 s. The transaction held the
   lock on the chunks for 11 to 16 s. Haystack's own ledger step `0008-direct-ann-compat` committed at the same moment.
   Manure's service steps (7, 8 and 9) and Blabber's (2) commit before it, in a transaction of their own.
 - **The unit's start limit ends the unit inside the transaction** (tested with limits of 11 to 14 s; production: 180 s).
