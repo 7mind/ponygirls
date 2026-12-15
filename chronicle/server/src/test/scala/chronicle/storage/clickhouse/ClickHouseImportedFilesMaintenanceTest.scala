@@ -369,7 +369,9 @@ final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFix
     * bracketed by independent listings, and the names it must remove are those that the postings and the attempts name, read
     * before it. */
   private def exercise(storage: ClickHouseStorage, db: TestDatabase, dir: Path, inherited: Vector[UUID]): Exercised = {
-    val binding = storage.filePlacement.get.binding
+    val placement = storage.filePlacement.get
+    val binding = placement.binding
+    val recovery = new ClickHouseFileRecovery(storage, placement)
     val uploads = storage.uploadStore(policy)
     def objectOf(upload: UUID): ObjectId = entries(storage).find(_.upload.exists(_.id == upload)).get.id
     def attempt(upload: UUID): StoredUpload = storage.reading(view => ClickHouseUploadRows.required(view, upload))
@@ -400,6 +402,14 @@ final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFix
       assertEquals(entries(storage).find(_.id == id).map(_.disposition), Some(ClickHouseFileRows.Disposition.UploadNamed))
     }
     assertEquals((attempt(open).phase, partOf(open)), (UploadPhase.Open, Some(openPart)))
+
+    // Work that no ticket of this store stands behind: the open attempt's live part, and another object's id under an ended
+    // attempt's part. Each is refused by its type; nothing is claimed, unlinked or written.
+    val liveObject = ownedBy(storage, live).head
+    val unoffered = (exact(dir), shapeOf(storage))
+    intercept[DomainError](recovery.continueUpload(ClickHouseUploadMaintenance.PrivateErase(open, 0, openPart)))
+    intercept[DomainError](recovery.continueUpload(ClickHouseUploadMaintenance.PrivateErase(endedAttempts.head, 0, liveObject)))
+    assertEquals((exact(dir), shapeOf(storage)), unoffered)
 
     val purged = inherited :+ written
     purged.foreach(source => assert(storage.mutations.mutate(owner)(_.purge(source))))
@@ -439,6 +449,10 @@ final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFix
     assertEquals((attempt(open).phase, partOf(open)), (UploadPhase.Open, Some(openPart)))
     assertEquals(entries(storage).find(_.id == openPart).map(_.disposition), Some(ClickHouseFileRows.Disposition.UploadNamed))
 
+    // A stale work id (the part was swept) is no work: nothing is claimed, unlinked or written.
+    val stale = (exact(dir), shapeOf(storage))
+    recovery.continueUpload(ClickHouseUploadMaintenance.PrivateErase(ended.head._1, 0, ended.head._2))
+    assertEquals((exact(dir), shapeOf(storage)), stale)
     // Nothing is left to do, and nothing is recreated or owed by doing it again.
     val settled = (exact(dir), shapeOf(storage))
     (1 to 2).foreach { _ =>
