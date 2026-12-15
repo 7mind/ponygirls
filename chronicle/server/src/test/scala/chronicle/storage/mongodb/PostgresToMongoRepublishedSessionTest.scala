@@ -17,7 +17,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import org.bson.{BsonDocument, BsonString, BsonValue}
-import ponygirls.mongodb.{Doc, ServerSuite, TestDatabase}
+import ponygirls.mongodb.{Doc, ServerSuite, Stored, TestDatabase}
 import ponygirls.retrieval.{ManifestRecord, ProjectionAttribute}
 import ponygirls.retrieval.mongodb.MongoRetrieval
 import scala.collection.mutable
@@ -597,7 +597,7 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
   /** An archive vector: the import writes the source's stored half vector of each piece of the head's publication and an explicit absence for a
     * generation the source no longer indexes; a native writer leaves the field out (the coupled form, whose vector is borrowed from the
     * parent while the parent is current: `PieceDocs.document`, `Generations.scala`). */
-  private def archive(first: Boolean): Table = Map(".archive" -> ((if (first) "null" else "<binary:14>", "<absent>")))
+  private def archive(dropped: Boolean): Table = Map(".archive" -> ((if (dropped) "null" else "<binary:14>", "<absent>")))
 
   /** The held evidence of a restored installation, which the head row of the staged store carries beside the head: the restore's identity of
     * the publication (its pin, count, digest, rule, owners and vector mode). A native installation is not restored, so its head row has none; the
@@ -671,7 +671,9 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
         // A generation that carries holds rows of its own only for the pieces it wrote; both stores hold the same ones.
         gens.indices.foreach(k => (0 until written.chunks(k).size).foreach { j =>
           val (i, n) = (row(w.mongo, PieceDocs.collection.name, PieceDocs.key(gens(k), j)), row(f.db, PieceDocs.collection.name, PieceDocs.key(own.generations(k), j)))
-          if (i.nonEmpty || n.nonEmpty) compare(s"piece G${k + 1}/$j", i, n, pin(archive(k == 0 && !spec.piece)))
+          // The source holds an archive vector for the pieces of the head's publication; a piece that the head no longer holds has none.
+          val (doc, head) = i.map(_ -> written.chunks.last).orElse(n.map(_ -> own.chunks.last)).getOrElse((null, Set.empty[UUID]))
+          if (doc != null) compare(s"piece G${k + 1}/$j", i, n, pin(archive(!head.contains(PieceDocs.chunk(Stored(PieceDocs.collection.name, doc)).id))))
         })
       }
       sections("the journal: the replaced installation's attempt is the native store's alone; the current one differs by the expectation and the forms") {
