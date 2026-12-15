@@ -34,6 +34,9 @@ private[clickhouse] final class ClickHouseTransferPublicationPieces private (dec
   def cost(row: Record, in: FrozenRecord): IO[Cost] = IO.delay(refuse(key(row), Refusal.NotImporting))
   private val emptyCost = Cost(0, 0, 0, 0, 0, Vector.empty, 0, Set.empty, 0)
 
+  /** The text a native writer stores for a piece: the codec's own encoding of its chunk, not the key order of the source's JSON. */
+  private def stored(c: chronicle.api.Chunk): Json = chronicle.Wire.encode(chronicle.api.Chunk.codecJson, c)
+
   private def checkVector(p: Record.Piece, width: Int): Unit = {
     val k = key(p)
     p.vector match {
@@ -103,7 +106,7 @@ private[clickhouse] final class ClickHouseTransferPublicationPieces private (dec
             val c = Rows.chunk(k, p.id.id, par.session, j)
             val link = directory.link(p)
             val at = directory.message(p, link, c, par)
-            val native = Rows.insertion(p.id.ordinal, j, c, link.passageOrdinal, at)
+            val native = Rows.insertion(p.id.ordinal, stored(c), c, link.passageOrdinal, at)
             val proof = Rows.product(k, par.origin, par.session, par.owner, p.id.ordinal, j.noSpaces, Generations.words(c),
               chronicle.ReadBudget.bytes(Json.obj("value" -> j)).toString, s"${link.passageOrdinal} $at", p.vector)
             check(k, proof.link == link && encode(proof.piece) == encode(p), Refusal.InvalidPosting)
@@ -199,7 +202,7 @@ private[clickhouse] final class ClickHouseTransferPublicationPieces private (dec
         checkVector(p, width)
         val c = Rows.chunk(k, p.id.id, parent.session, j)
         val at = Read.locate(unit, parent, k, c, link.passageOrdinal)
-        val plans = inserts(p, parent.owner, session.toString, Rows.insertion(p.id.ordinal, j, c, link.passageOrdinal, at), width)
+        val plans = inserts(p, parent.owner, session.toString, Rows.insertion(p.id.ordinal, stored(c), c, link.passageOrdinal, at), width)
         def name(piece: String, vectors: String) = BatchRow.row(StoredBatch(parent.g.lineage, chronicle.GenerationRows.Kind.Piece, p.id.origin,
           p.id.ordinal, piece, vectors, (0, p.id.ordinal.toLong), (0, p.id.ordinal.toLong + 1L), 0, 1L))
         Promotion(plans, (out, ack) => {
