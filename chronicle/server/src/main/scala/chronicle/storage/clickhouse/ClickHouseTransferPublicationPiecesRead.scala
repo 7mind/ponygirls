@@ -117,7 +117,12 @@ private[clickhouse] object ClickHouseTransferPublicationPiecesRead {
     // supplies the cut. Reject missing resolved members below, not a gap outside the version's run.
     check(k, owned.lastOption.exists(_._1 + 1L == b.hi._2), Refusal.InvalidDensity)
     owned.map { case (ordinal, raw, words, cost, link) =>
-      Rows.product(k, n.origin, n.session, n.owner, ordinal.toInt, raw, words, cost, link, vectors.getOrElse(ordinal, VectorBits.Absent))
+      val product = Rows.product(k, n.origin, n.session, n.owner, ordinal.toInt, raw, words, cost, link, vectors.getOrElse(ordinal, VectorBits.Absent))
+      // The stored text is what a native writer stores: the codec's encoding of the chunk, which the held proof's posting digest is taken of.
+      check(k, raw == chronicle.Wire.encode(chronicle.api.Chunk.codecJson, product.chunk).noSpaces, Refusal.InvalidBytes)
+      // And its words as they are written, which the source's piece contradicts otherwise: the posting evidence above counts them in any order, the held proof hashes the text.
+      check(key(product.piece), words == Generations.words(product.chunk), Refusal.ManifestMismatch)
+      product
     }
   }
 

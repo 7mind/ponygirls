@@ -9,27 +9,9 @@ import chronicle.{DomainError, HeldPiecesWork, HeldSearchVerify, IndexProfileCat
 private[clickhouse] final class ClickHouseHeldSearchVerify private (lane: HeldSearchVerify.Lane, beforeSecondLook: IO[Unit], rows: Option[Int]) {
   def this(lane: HeldSearchVerify.Lane, beforeSecondLook: IO[Unit]) = this(lane, beforeSecondLook, None)
   def this(lane: HeldSearchVerify.Lane, beforeSecondLook: IO[Unit], rows: Int) = this(lane, beforeSecondLook, Some(rows))
-  import ClickHouseHeldReading.{Damage, NeedsSecondLook}
-  import HeldSearchVerify.{Failure, Finding, Reading, Result, Step}
+  import HeldSearchVerify.{Failure, Finding, Result}
 
-  // The neutral walk second-looks classified points; typed read exceptions otherwise bypass that path.
-  // Reopen only this damaged publication, not the seek (which could now name a different address).
-  private val checked = new HeldSearchVerify.Lane {
-    def read[A](step: Step)(work: Reading => A): A = try lane.read(step)(work) catch {
-      case first: NeedsSecondLook =>
-        val at = first.at
-        val same = try {
-          lane.read(at.step)(_.borrow(at.id)((legacy, _) => legacy.subject()))
-          false
-        } catch { case second: NeedsSecondLook => second.at == at }
-        if (!same) PublicationPieces.stale()
-        at.damage match {
-          case Damage.Legacy(reason) => throw new HeldPiecesWork.Invalid(reason)
-          case Damage.HeadToken => throw DomainError(ClickHouseHeldSearchVerify.HeadToken, "installed head token disagrees with its receipt")
-          case Damage.RangeSurplus => throw DomainError(ClickHouseHeldSearchVerify.RangeSurplus, "a stored range starts past the installed count")
-        }
-    }
-  }
+  private val checked = ClickHouseHeldSearchVerify.secondLook(lane)
 
   def run(report: Finding => Unit): IO[Boolean] = IO.defer {
     // The source walk and the inverse walk of one run raise a damaged publication independently; a finding they raise
@@ -49,6 +31,25 @@ private[clickhouse] final class ClickHouseHeldSearchVerify private (lane: HeldSe
 private[clickhouse] object ClickHouseHeldSearchVerify {
   private val HeadToken = "clickhouse-held-head-token"
   private val RangeSurplus = "clickhouse-held-ordinary-range-surplus"
+
+  /** The reading's signal of damage under an installed head, taken to its second look for every walk over it (the neutral walks do not know it); only the damaged publication is reopened, not the seek. */
+  private[clickhouse] def secondLook(lane: HeldSearchVerify.Lane): HeldSearchVerify.Lane = new HeldSearchVerify.Lane {
+    import ClickHouseHeldReading.{Damage, NeedsSecondLook}
+    def read[A](step: HeldSearchVerify.Step)(work: HeldSearchVerify.Reading => A): A = try lane.read(step)(work) catch {
+      case first: NeedsSecondLook =>
+        val at = first.at
+        val same = try {
+          lane.read(at.step)(_.borrow(at.id)((legacy, _) => legacy.subject()))
+          false
+        } catch { case second: NeedsSecondLook => second.at == at }
+        if (!same) PublicationPieces.stale()
+        at.damage match {
+          case Damage.Legacy(reason) => throw new HeldPiecesWork.Invalid(reason)
+          case Damage.HeadToken => throw DomainError(HeadToken, "installed head token disagrees with its receipt")
+          case Damage.RangeSurplus => throw DomainError(RangeSurplus, "a stored range starts past the installed count")
+        }
+    }
+  }
 
   def on(storage: ClickHouseStorage, catalog: IndexProfileCatalog, expected: ClickHouseHeldReading.Witness,
       beforeSecondLook: IO[Unit]): ClickHouseHeldSearchVerify =
