@@ -40,9 +40,14 @@ private[chronicle] object MongoCommandEndpoint {
       poll
     }
 
-  private[mongodb] def deployment(request: NativeRequest): MongoTransfer.Deployment = {
+  private[mongodb] def deployment(request: NativeRequest): MongoTransfer.Deployment =
+    deployment(request, PostgresLifecycle.transferReleaseLayout, PostgresLifecycle.searchFillSchema._2)
+
+  /** The deployment of the layouts from `released` to `current`: a completed transfer of any of them is served, one in flight only at `current`. */
+  private[mongodb] def deployment(request: NativeRequest, released: Int, current: Int): MongoTransfer.Deployment = {
+    require(released <= current, "the release layout is not above the current one")
     val expected = request.authority.bindings
-    MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), expected.deployment,
+    MongoTransfer.Deployment((released to current).toSet, expected.deployment,
       expected.accountKeyIdentity, expected.adoption, expected.policy, request.authority.declaration.users,
       request.authority.keyId, request.authority.defaultIndexing.enabled, request.authority.declaration.profiles)
   }

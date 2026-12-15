@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import cats.effect.{IO, Resource}
-import chronicle.{DomainError, EmbeddingResolution, IndexProfileCatalog, TransferCommandBindings, TransferCommandConfig}
+import chronicle.{DomainError, EmbeddingResolution, IndexProfileCatalog, PostgresLifecycle, TransferCommandBindings, TransferCommandConfig}
 import chronicle.storage.transfer.{Complete, FreezeId, Refusal, Sequence, TargetStanding, TransferFailure}
 import chronicle.storage.transfer.Manifest.{Bounds, Placement}
 import ponygirls.mongodb.{MongoEndpoint, MongoFailure, MongoLimits, MongoStore}
@@ -169,8 +169,14 @@ private[mongodb] object MongoImportedStoreStart {
     * around the lent handle's units that a case names ([[UnitSeam]]); the entrances of a process that serves give [[UnitSeam.none]]. */
   private[mongodb] def started(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader,
       selected: Placement, bytes: MongoFilePlacement, seam: UnitSeam): Resource[IO, Ready] =
+    started(settings, resolution, probed, bounds, reader, selected, bytes, seam, PostgresLifecycle.transferReleaseLayout, PostgresLifecycle.searchFillSchema._2)
+
+  /** [[started]] over the layouts a completed import's header may carry, from `released` to `current` ([[chronicle.storage.transfer.SourceLayouts]]);
+    * the entrance above passes the release layout and the build's current one. */
+  private[mongodb] def started(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader,
+      selected: Placement, bytes: MongoFilePlacement, seam: UnitSeam, released: Int, current: Int): Resource[IO, Ready] =
     for {
-      seen <- Resource.eval(observe(settings, resolution, probed, bounds, reader, selected))
+      seen <- Resource.eval(observe(settings, resolution, probed, bounds, reader, selected, released, current))
       store <- MongoStore.resource(settings.endpoint, settings.runtime, "chronicle-imported-start")
       ready <- Resource.eval(lend(store, settings, seen, selected, bytes, seam))
     } yield ready
@@ -208,17 +214,17 @@ private[mongodb] object MongoImportedStoreStart {
     * bindings, the default importer's standing, journal and decision, and the reading once more. Every disagreement between
     * two readings is [[Reason.Moved]]. */
   private def observe(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader,
-      selected: Placement): IO[Seen] =
+      selected: Placement, released: Int, current: Int): IO[Seen] =
     IO.blocking(trusted(settings, resolution, probed, selected)).flatMap { (authority, resolved) =>
       val wanted = MongoImportedStoreEvidence.Wanted(IndexProfileCatalog.current(settings.config), resolved)
       MongoStore.resource(settings.endpoint, settings.runtime, "chronicle-imported-observe").use { store =>
         (for {
           first <- IO.blocking(MongoImportedStoreEvidence.read(store, settings.endpoint, Some(wanted), selected))
           _ <- IO.raiseUnless(first.completion == probed.occurrence.facts)(Refused(Reason.Moved, "the completed import is not the probed one"))
-          _ <- IO(MongoImportedStoreEvidence.bound(first.completion.state.reservation, authority.bindings))
+          _ <- IO(MongoImportedStoreEvidence.bound(first.completion.state.reservation, authority.bindings, released, current))
           // The deployment the importer is built under is derived from the trusted authority, as the transfer command derives it.
           deployment = MongoCommandEndpoint.deployment(new TransferCommandBindings.NativeRequest(authority,
-            first.completion.state.reservation.frozen.header.archive, FreezeId(first.completion.state.reservation.frozen.header.freeze), None, bounds))
+            first.completion.state.reservation.frozen.header.archive, FreezeId(first.completion.state.reservation.frozen.header.freeze), None, bounds), released, current)
           importer <- IO(reader(store, settings.endpoint, deployment, bounds))
           _ <- prove(importer, first.completion)
           after <- IO.blocking(MongoImportedStoreEvidence.read(store, settings.endpoint, Some(wanted), selected))

@@ -165,7 +165,7 @@ private[chronicle] object ClickHouseImportedFilesStart {
         first <- reader.facts
         _ <- moved(first, probed.occurrence.facts)
         _ <- IO {
-          ClickHouseImportedStoreEvidence.bound(first.facts.reservation, expected)
+          ClickHouseImportedStoreEvidence.bound(first.facts.reservation, expected, ClickHouseImportedStoreStart.ReleasedLayout, ClickHouseImportedStoreStart.CurrentLayout)
           // The pin and the source archive that the operator selected are the ones the header and the root row name.
           if (first.root != selected || first.facts.reservation.frozen.header.archive != selected.archive)
             refused(Why.Declaration, "the selected root is not the import's")

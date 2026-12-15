@@ -428,4 +428,40 @@ final class MongoImportedStoreStartTest extends ServerSuite {
       start()
     } }
   }
+
+  database.test("a completed import one layout below the current layout is started; a transfer in flight at that layout, and a layout outside the range, are refused") { db =>
+    timed("source layouts below the current one") { worlds(db) { w =>
+      val reader = new Reader
+      val first = new TransferCommandBindings.NativeRequest(w.trusted, w.archive, w.id, None, production)
+      var layout: Option[Int] = None
+      /** The header's layout as the store holds it, read back through the importer; then the standing under a build whose current layout is one above. */
+      def inFlight(): Unit = {
+        val found = run(MongoTransfer.open(db.endpoint, limits, MongoCommandEndpoint.deployment(first), production).use(_.standing(Some(w.id))))
+        val header = found match {
+          case TargetStanding.Reserved(r, _) => r.frozen.header
+          case TargetStanding.Verified(v) => v.reservation.frozen.header
+          case other => throw new AssertionError(s"expected a standing in flight, got $other")
+        }
+        layout = Some(header.sourceLayout)
+        def reached(released: Int, current: Int): IO[Any] = MongoTransfer.open(db.endpoint, limits, MongoCommandEndpoint.deployment(first, released, current), production).use { importer =>
+          found match {
+            case TargetStanding.Reserved(r, p) => importer.checkedReopen(r, p).map(_ => ())
+            case TargetStanding.Verified(v) => importer.checkedVerified(v).map(_ => ())
+            case _ => IO.unit
+          }
+        }
+        assertEquals(intercept[TransferFailure](run(reached(header.sourceLayout, header.sourceLayout + 1))).code, Refusal.SourceLayout)
+        run(reached(header.sourceLayout, header.sourceLayout))
+      }
+      val done = w.complete(reserved = () => inFlight(), verified = () => inFlight())
+      val stored = layout.getOrElse(fail("no standing in flight was read"))
+      assertEquals(stored, done.verified.reservation.frozen.header.sourceLayout)
+      val probed = probe(db)
+      def start(released: Int, current: Int) = MongoImportedStoreStart.started(w.settings(), EmbeddingResolution.declared(w.config, Some(probed.adoption)), probed,
+        production, reader.build, Placement.Store, MongoFilePlacement.Native, UnitSeam.none, released, current)
+      use(start(stored, stored + 1))(ready => assertEquals(ready.completed, done))
+      refused(db, Reason.Declaration)(run(start(stored + 1, stored + 2).use(delivered)))
+      refused(db, Reason.Declaration)(run(start(stored - 2, stored - 1).use(delivered)))
+    } }
+  }
 }

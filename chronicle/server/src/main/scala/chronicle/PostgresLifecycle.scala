@@ -680,6 +680,9 @@ object PostgresLifecycle {
   private val heldProofVersion=versionOf(heldProofMigration)
   private val heldRestoreVersion=versionOf(heldRestoreMigration)
   private[chronicle] val rootReceiptVersion=versionOf(rootReceiptMigration)
+  /** The layout at which a transfer was released: the root-receipt migration, which stays put when a later migration is registered
+    * (`searchFillSchema._2` moves). A completed transfer of any layout from this one up to the current one is served. */
+  private[chronicle] val transferReleaseLayout: Int = rootReceiptVersion
   // The final registered migration and all markers a completed start leaves, including those from
   // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
   private[chronicle] val searchFillSchema = {

@@ -143,8 +143,9 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       case None => check(terminal, Refusal.Placement)
     }
   }
-  private def checkDeployment(header: Header, terminal: Boolean): Unit = {
-    check(config.sourceLayouts(header.sourceLayout), Refusal.SourceLayout)
+  /** `completed` is the standing's own mode (Complete), not `terminal`: the completion of a Verified standing is a transfer in flight. */
+  private def checkDeployment(header: Header, terminal: Boolean, completed: Boolean): Unit = {
+    check(SourceLayouts.admitted(header.sourceLayout, completed, config.sourceLayouts.min, config.sourceLayouts.max), Refusal.SourceLayout)
     checkPlacement(header, terminal)
     check(header.accountKeyIdentity == config.accounts, Refusal.AccountKey)
     check(header.deployment == config.declaration && header.adoption == config.adoption && header.policy == config.policy, Refusal.Deployment)
@@ -160,7 +161,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private def checkRun(state: State): Unit = check(state.admitted.bounds == runBounds, Refusal.Deployment)
   private def checkDeployment(state: State, terminal: Boolean): Unit = {
     checkRun(state)
-    checkDeployment(state.reservation.frozen.header, terminal)
+    checkDeployment(state.reservation.frozen.header, terminal, state.mode == Mode.Complete)
     check(state.admitted.declaration == declarationIdentity, Refusal.Deployment)
     check(state.admitted.accountKey == accountIdentity, Refusal.AccountKey)
   }
@@ -170,7 +171,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   def preflight(r: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] = for {
     admission <- backend() {
       r.matches(manifest)
-      checkDeployment(manifest.header, terminal = false)
+      checkDeployment(manifest.header, terminal = false, completed = false)
       check(source.witness == ExportWitness.Source(r.frozen) && r.target == identity, Refusal.WrongReservation)
       manifest.kinds.foreach { s =>
         if (s.count != 0 && !supported(s.kind)) throw TransferFailure(Refusal.UnrepresentableStaging, Some(s.kind), Some(s.ranges.head.range))
@@ -690,8 +691,13 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
 }
 
 private[mongodb] object MongoTransfer {
+  /** `sourceLayouts` are the layouts of the PostgreSQL source this build knows, from the one at which transfers were released to the
+    * current one (production passes the whole range): a COMPLETED transfer's header may carry any of them, one in flight only the greatest
+    * ([[SourceLayouts]]). A set of one layout admits that layout alone. */
   final case class Deployment(sourceLayouts: Set[Int], declaration: Digest, accounts: Digest, adoption: Digest, policy: Digest,
-    users: List[DeclaredUser], accountKeyId: Option[String], indexingDefault: Boolean, profiles: IndexProfileCatalog)
+    users: List[DeclaredUser], accountKeyId: Option[String], indexingDefault: Boolean, profiles: IndexProfileCatalog) {
+    require(sourceLayouts.nonEmpty, "a deployment names at least one source layout")
+  }
   enum Step { case Standing, AdmissionInventory, Reserve, Copy, Validate, Validated, Products, Link, Fill, Disable, Verify, Complete }
   trait Seam {
     def before(step: Step): Unit = ()
