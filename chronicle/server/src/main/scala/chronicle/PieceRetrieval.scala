@@ -162,9 +162,13 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
         (s"SELECT ${fields("v.embedding")} FROM ${text.nearest(s"${profile("ch")} AND $admitted",ties,window)}",List[Sql.Param](space)++tested++List[Sql.Param](queryVector))
       case (StoredVector.Piece,VectorWay.Sessions) =>
         (s"SELECT ${fields("ch.embedding")} FROM ${pieces(stored)} ORDER BY ch.embedding <=> ?::vector,$ties LIMIT $window",List[Sql.Param](space,queryVector))
+      // The admitted sessions' pieces of the form text, ranked exactly as a set ([[StoredVector.Text.ranked]]): the
+      // set is the ids of the pieces that [[pieces]] gives, the select of a count and of the form piece; their
+      // references and vectors are read in one pass each, and the search rows of the nearest alone a second time,
+      // by their key. The same rows in the same order as the ranking of each piece by two lookups, which the
+      // Archive's list and a scope's ranking keep. The space is the set's parameter, before the query's vector.
       case (text: StoredVector.Text,VectorWay.Sessions) =>
-        val referred=text.keyed("ch.id")
-        (s"SELECT ${fields("ch.embedding")} FROM ${text.exact(s"$listed,v.embedding",pieces(stored)+referred,ties,window)}",List[Sql.Param](queryVector,space))
+        (s"SELECT ${fields("ch.embedding")} FROM ${text.ranked(listed,s"SELECT ch.id FROM ${pieces(stored)}",ties,window)}",List[Sql.Param](space,queryVector))
       case (StoredVector.Piece,VectorWay.Scope) =>
         (s"SELECT ${fields("ch.embedding")} FROM ${visibleChunks(scoped.visible.sql,"")} AND vector_dims(ch.embedding)=$dimensions$within ORDER BY ch.embedding <=> ?::vector,$ties LIMIT $window",scoped.visible.args++List[Sql.Param](space,scoped.ids,queryVector))
       case (text: StoredVector.Text,VectorWay.Scope) =>
