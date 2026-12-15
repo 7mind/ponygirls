@@ -625,7 +625,8 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       assert(!absentNames(db).exists(name => made.exists(_.name == name)))
       val kept = made.map(c => c.name -> shapes(db)(c.name))
       serve(w, w.launch(reader))(_ => ())
-      assertEquals(absentNames(db), Vector.empty[String])
+      // Every collection of the catalogue is held; what the joined start alone makes (the held journals, the retrieval's) is not the completion's.
+      assertEquals(absentNames(db).filter(declared.contains), Vector.empty[String])
       assertEquals(made.map(c => c.name -> shapes(db)(c.name)), kept)
     } }
   }

@@ -84,8 +84,8 @@ private[mongodb] object MongoImportedStoreEvidence {
   }
 
   /** The collections the transfer itself makes for a directory-placed archive (the extent rows and the binding row) are held, each as
-    * a collection with an identity. The two other collections of the ordinary file catalogue (the structured upload rows and the purge
-    * queue) carry no index beyond `_id` and are made by a first use, as the ordinary joined start makes them; they are not demanded. */
+    * a collection with an identity. The others of the ordinary file catalogue (the structured upload rows and the purge queue) are
+    * made by the first serving's completion (`MongoImportedFilesStart`), as the ordinary start makes them; they are not demanded. */
   private def requireExtents(observed: MongoInventory.Database): Unit = {
     val held = observed.objects.filter(obj => obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation")).map(_.name).toSet
     if (!(MongoExtentRows.collections :+ MongoFilePlacement.bindingRows).forall(c => held(c.name)))
