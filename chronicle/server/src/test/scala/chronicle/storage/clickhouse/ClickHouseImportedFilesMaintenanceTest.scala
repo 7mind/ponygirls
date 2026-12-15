@@ -4,7 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.{ArchiveDeclaration, Config, DomainError, UploadFixtures, EmbeddingLedger, EmbeddingResolution, EmbeddingSpaceDescriptor, EpochWriter, IndexProfileCatalog,
   MessageChain, PostgresLifecycle, ResumableSha256, TransferCommandBindings, Uploads, UserConfig, Fixtures as ChronicleFixtures, Wire as ChronicleWire}
-import chronicle.api.{IngestReceipt, SourceFormat, SourceIdentity, UploadPhase}
+import chronicle.api.{IngestReceipt, IngestRequest, SourceFormat, SourceIdentity, UploadPhase}
 import chronicle.PostgresFrozenTransferArchiveFiles.RootBytes
 import chronicle.PostgresTransferPreparation.RootBorrow
 import chronicle.TransferCommandBindings.RootLoan
@@ -21,7 +21,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, RuntimeInventory as Physical, TestDatabase}
-import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, Incarnation, ManifestSource}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -198,6 +198,7 @@ final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFix
     val source = new Record.Source(session, owner, Uploads.sourceKey(identity), parts.size, None, false)
     var raw = Vector.empty[Byte]
     var parsed = 0
+    var tip = Option.empty[(IngestRequest, Prefix)]
     val keyed = Vector.newBuilder[Record]
     val revisionFiles = Vector.newBuilder[Record]
     val receipts = Vector.newBuilder[Record]
@@ -211,13 +212,20 @@ final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFix
       val revision = RevisionId(session, i + 1)
       revisionFiles += Record.RevisionFile(revision, 0, file, path, ref(raw))
       val ask = request.copy(requestId = UUID.randomUUID(), expectedRevision = i).copy(digest = Digest.hash(raw).hex, messages = Nil)
+      tip = Some(ask -> prefix)
       receipts += Record.IngestReceipt(owner, source.sourceKey, ask.requestId, Digest.hash(utf8(ask.requestId.toString)).hex,
         Value.SemanticJson(ChronicleWire.encode(IngestReceipt.codecJson, IngestReceipt(ask.requestId, session, i + 1, UUID.randomUUID()))))
       new Record.Revision(revision, UUID.randomUUID(), file.origin, Some(ask.digest),
         Value.SemanticJson(ChronicleWire.parse(EpochWriter.envelope(ask))), Some(prefix), 0, 1)
     }
     val origin = Record.Origin(file.origin, session, Some(path), rows.last.messages, parsed)
-    val records = Vector[Record](source, origin, Record.File(file, ref(raw))) ++ rows ++ revisionFiles.result() ++ keyed.result() ++ receipts.result()
+    // What the exporter says of a live head that no indexer has reached: the expectation that the importer derives from the head's
+    // projection, with no installation (the heads' evidence is demanded of every live source).
+    val (last, prefixed) = tip.get
+    val projection = ClickHouseTransferSearchHeadsRows.projected(session, parts.size, owner, source.sourceKey, last, prefixed.messageTime,
+      ClickHouseTransferSearchHeadsRows.expectationKey(session))
+    val expectation = ClickHouseTransferSearchHeadsRows.expect(session, owner, Some(projection), Incarnation.Initial, None).get
+    val records = Vector[Record](source, origin, expectation, Record.File(file, ref(raw))) ++ rows ++ revisionFiles.result() ++ keyed.result() ++ receipts.result()
     val contents = parts.scanLeft(Vector.empty[Byte])(_ ++ _).drop(1).map(bytes => new String(bytes.toArray, UTF_8))
     Inherited(session, records, extents, contents)
   }
