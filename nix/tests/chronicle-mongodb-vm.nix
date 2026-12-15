@@ -1,0 +1,210 @@
+# Chronicle on MongoDB under real service managers, in one owned VM (on demand: `nix build .#onDemand.chronicle-mongodb-vm`,
+# never part of verify). A real single-member replica set that ENFORCES authentication (key file, --auth), with one principal of
+# its own for each server; the shipped package as the NixOS system service and as the Home Manager user service of a lingering
+# user, both with the upload bytes in the store (files.placement = "store", the placement these modules host), each on its own
+# database and port. Observed: the server does not start before its readiness unit is released by the test; the order and the
+# requirement of the units; the service's actual user; the runtime password files (never in the store, the rendered file or the
+# journal); no migration unit and no backup timer; authenticated writes and reads through the API, a restart of each service,
+# and reads and writes after it. Every
+# secret is generated inside the guest; the password of the test's login is a fixed fake one. No host store, directory,
+# socket or network is shared.
+{ pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:
+let
+  lib = nixpkgs.lib;
+  hmSrc = pkgs.home-manager.src;
+  hmTree = builtins.fetchTree { type = "tarball"; url = hmSrc.url; narHash = hmSrc.outputHash; };
+  secrets = "/var/lib/vm-secrets";
+  userSecrets = "/home/alice/vm-secrets";
+  fakePassword = "vm-alice-password-not-a-secret";
+  # The hash of the fake password, made by the shipped package's own `password-hash` when the check is built.
+  aliceHash = pkgs.runCommand "chronicle-mongodb-vm-alice-hash" { } ''
+    printf '%s\n' ${fakePassword} | ${chroniclePackage}/bin/chronicle-server password-hash > $out
+  '';
+  python = pkgs.python3.withPackages (p: [ p.pymongo ]);
+  # Initiates the replica set over the localhost exception, then makes the administrator and one principal a database.
+  setup = pkgs.writeText "vm-mongodb-setup.py" ''
+    import pymongo, sys, time
+    secrets = sys.argv[1]
+    def read(name): return open(f"{secrets}/{name}").read().strip()
+    local = pymongo.MongoClient("mongodb://127.0.0.1:27017/?directConnection=true", serverSelectionTimeoutMS=900000)
+    local.admin.command("replSetInitiate", {"_id": "rs0", "members": [{"_id": 0, "host": "127.0.0.1:27017"}]})
+    while not local.admin.command("hello").get("isWritablePrimary"): time.sleep(0.5)
+    local.admin.command("createUser", "vm-admin", pwd=read("mongodb-admin"), roles=["root"])
+    admin = pymongo.MongoClient("mongodb://127.0.0.1:27017/?replicaSet=rs0", username="vm-admin", password=read("mongodb-admin"), authSource="admin")
+    for user, database in (("chronicle-system", "chronicle_system"), ("chronicle-user", "chronicle_user")):
+        admin.admin.command("createUser", user, pwd=read(user), roles=[{"role": r, "db": database} for r in ("readWrite", "dbAdmin")])
+  '';
+  # The API client of the test: an ingest by the static token, the stored bytes read back through a login, and a replay.
+  client = pkgs.writeText "vm-chronicle-client.py" ''
+    import hashlib, json, os, sys, urllib.request, uuid
+    base, token_file, state, name = sys.argv[1:5]
+    sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+    def call(path, body=None, headers={}):
+        request = urllib.request.Request(base + path, method="GET" if body is None else "POST", data=None if body is None else json.dumps(body).encode(),
+                                         headers={"Origin": base, "Content-Type": "application/json", **headers})
+        with urllib.request.urlopen(request) as response: return response.read(), response.headers
+    bearer = {"Authorization": "Bearer " + open(token_file).read().strip()}
+    cookie = {"Cookie": call("/api/login", {"login": "alice", "password": "${fakePassword}"})[1]["Set-Cookie"].split(";")[0]}
+    def raw(receipt):
+        manifest = json.loads(call(f"/api/raw/{receipt['sessionId']}/{receipt['revision']}", headers=cookie)[0])
+        return call(f"/api/raw/{receipt['sessionId']}/{receipt['revision']}/{manifest['files'][0]['index']}", headers=cookie)[0].decode()
+    seen = json.load(open(state)) if os.path.exists(state) else {}
+    for old, (body, receipt) in seen.items():
+        assert json.loads(call("/api/ingest", body, bearer)[0]) == receipt, old
+        assert raw(receipt) == body["files"][0]["content"], old
+    content = '{"type":"session","id":"session","version":3}\n{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"vm %s"}]}}\n' % name
+    body = dict(requestId=str(uuid.uuid4()), source=dict(collectorNamespace=str(uuid.uuid4()), discoveryRootId="native", format="Pi", producerSessionId="session", subagentId=None),
+                expectedRevision=0, digest=sha(content), completion="Quiescent", redacted=False,
+                metadata=dict(title=name, project=None, workdir=None, gitRemote=None, gitBranch=None, gitCommit=None, producer="pi", model=None, startedAt=None, endedAt=None, tags=[]),
+                messages=[dict(id="u", parentId=None, role="user", text="vm " + name, timestamp=None, recordIndex=1)],
+                files=[dict(path="session.jsonl", sha256=sha(content), content=content)])
+    receipt = json.loads(call("/api/ingest", body, bearer)[0])
+    assert raw(receipt) == content
+    seen[name] = (body, receipt)
+    json.dump(seen, open(state, "w"))
+    print(f"vm client: {len(seen) - 1} earlier sessions read back, one written")
+  '';
+  endpoints = credentials: {
+    annotation = { endpoint = "http://127.0.0.1:1/v1/chat/completions"; model = "annotation-model"; revision = "vm-v1"; credentialFile = "${credentials}/annotation-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; requestPolicy = { identity = "strict-json-schema:responseTokens2048"; responseTokens = 2048; body = { }; }; };
+    embedding = { endpoint = "http://127.0.0.1:1/v1/embeddings"; model = "embedding-model"; revision = "vm-v1"; credentialFile = "${credentials}/embedding-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; dimensions = 8; sendDimensions = false; queryPrefix = "query: "; documentPrefix = "document: "; };
+  };
+  mongodb = database: user: passwordFile: readinessUnit: { hosts = [ "127.0.0.1:27017" ]; replicaSet = "rs0"; inherit database readinessUnit; login = { inherit user passwordFile; authSource = "admin"; }; };
+  tokenId = "6f1f8f0e-3c55-4f8e-9a51-2b0c6f3f7a11";
+in pkgs.testers.runNixOSTest {
+  name = "chronicle-on-mongodb-service-managers";
+  requiredFeatures.kvm = false;
+  qemu.forceAccel = false;
+  sshBackdoor.enable = false;
+  defaults = { lib, ... }: {
+    virtualisation.useNixStoreImage = true;
+    virtualisation.writableStore = true;
+    virtualisation.writableStoreUseTmpfs = true;
+    virtualisation.mountHostNixStore = false;
+    virtualisation.useHostCerts = false;
+    virtualisation.sharedDirectories = lib.mkForce { };
+    virtualisation.vlans = lib.mkForce [ ];
+    virtualisation.interfaces = lib.mkForce { };
+    virtualisation.memorySize = 6144;
+    virtualisation.cores = 2;
+    # mongod needs AVX, which the emulated default CPU lacks: `max` is every feature the accelerator or the emulation has.
+    virtualisation.qemu.options = [ "-cpu max" ];
+  };
+  nodes.host = { config, lib, ... }: {
+    imports = [ chronicleModule "${hmTree.outPath}/nixos" ];
+    system.stateVersion = "26.11";
+    users.users.alice = { isNormalUser = true; uid = 1000; linger = true; };
+    users.users.mongodb = { isSystemUser = true; group = "mongodb"; };
+    users.groups.mongodb = { };
+    environment.systemPackages = [ python pkgs.curl ];
+    # The secrets, generated once in the guest: root's, mongod's key, and the lingering user's own.
+    system.activationScripts.vmSecrets = { deps = [ "users" "groups" ]; text = ''
+      gen() { (umask 077; ${pkgs.openssl}/bin/openssl rand -base64 36 > "$1"); }
+      install -d -m 0700 ${secrets} /var/lib/vm-mongodb-key
+      install -d -m 0700 -o alice -g users ${userSecrets}
+      if [ ! -e ${secrets}/mongodb-admin ]; then
+        for f in mongodb-admin chronicle-system token; do gen ${secrets}/$f; done
+        gen /var/lib/vm-mongodb-key/key; chown mongodb:mongodb /var/lib/vm-mongodb-key /var/lib/vm-mongodb-key/key; chmod 0400 /var/lib/vm-mongodb-key/key
+        install -m 0600 /dev/null ${secrets}/annotation-key; install -m 0600 /dev/null ${secrets}/embedding-key
+        install -m 0600 ${aliceHash} ${secrets}/alice.hash
+        for f in chronicle-user token; do gen ${userSecrets}/$f; done
+        cp ${userSecrets}/chronicle-user ${secrets}/chronicle-user
+        install -m 0600 /dev/null ${userSecrets}/annotation-key; install -m 0600 /dev/null ${userSecrets}/embedding-key
+        install -m 0600 ${aliceHash} ${userSecrets}/alice.hash
+        chown -R alice:users ${userSecrets}
+      fi
+    ''; };
+    systemd.services.vm-mongodb = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = { User = "mongodb"; Group = "mongodb"; StateDirectory = "vm-mongodb"; ExecStart = "${pkgs.mongodb-ce}/bin/mongod --replSet rs0 --bind_ip 127.0.0.1 --port 27017 --dbpath /var/lib/vm-mongodb --keyFile /var/lib/vm-mongodb-key/key --auth"; };
+    };
+    systemd.services.vm-mongodb-setup = {
+      wantedBy = [ "multi-user.target" ]; after = [ "vm-mongodb.service" ]; requires = [ "vm-mongodb.service" ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${python}/bin/python3 ${setup} ${secrets}"; };
+    };
+    # The readiness the system service waits for: active only once the test released it (and the principals exist).
+    systemd.services.vm-chronicle-ready = {
+      after = [ "vm-mongodb-setup.service" ]; requires = [ "vm-mongodb-setup.service" ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${pkgs.coreutils}/bin/test -e /run/vm-release"; };
+    };
+    smind.services.chronicle = {
+      enable = true;
+      package = chroniclePackage;
+      publicUrl = "http://127.0.0.1:47330";
+      loopbackDevelopment = true;
+      proxy.enable = false;
+      users.alice = { login = "alice"; passwordHashFile = "${secrets}/alice.hash"; };
+      staticTokens = [ { id = tokenId; userId = "alice"; name = "vm"; scopes = [ "Ingest" ]; tokenFile = "${secrets}/token"; } ];
+      annotation = builtins.removeAttrs (endpoints secrets).annotation [ "maxResponseBytes" "timeoutSeconds" ];
+      embedding = builtins.removeAttrs (endpoints secrets).embedding [ "maxResponseBytes" "timeoutSeconds" "sendDimensions" ];
+      storage = "mongodb";
+      mongodb = mongodb "chronicle_system" "chronicle-system" "${secrets}/chronicle-system" "vm-chronicle-ready.service";
+      search.indexDeadlineMs = 5000;
+    };
+    home-manager = { useGlobalPkgs = true; useUserPackages = true; users.alice = { ... }: {
+      imports = [ chronicleHmModule ];
+      home.stateVersion = "26.11";
+      systemd.user.startServices = "sd-switch";
+      # The user manager's own readiness unit, released by the test.
+      systemd.user.services.vm-user-ready = { Unit.Description = "VM readiness of the user's MongoDB"; Service = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${pkgs.coreutils}/bin/test -e /home/alice/vm-release"; }; };
+      smind.hm.services.chronicle = {
+        enable = true;
+        package = chroniclePackage;
+        stateDirectory = "/home/alice/.local/state/vm-chronicle";
+        storage = "mongodb";
+        mongodb = mongodb "chronicle_user" "chronicle-user" "${userSecrets}/chronicle-user" "vm-user-ready.service";
+        search.indexDeadlineMs = 5000;
+        settings = {
+          listenHost = "127.0.0.1"; listenPort = 47331; allowedOrigin = "http://127.0.0.1:47331"; secureCookies = false;
+          users = [ { id = "alice"; login = "alice"; passwordHashFile = "${userSecrets}/alice.hash"; enabled = true; admin = false; } ];
+          staticTokens = [ { id = tokenId; userId = "alice"; name = "vm"; scopes = [ "Ingest" ]; tokenFile = "${userSecrets}/token"; } ];
+          maxBodyBytes = 8388608; maxFiles = 16; maxFileBytes = 4194304; maxMessages = 10000; sessionTtlSeconds = 43200;
+        } // endpoints userSecrets;
+      };
+    }; };
+    systemd.services.home-manager-alice = { after = [ "user@1000.service" ]; requires = [ "user@1000.service" ]; };
+  };
+  testScript = ''
+    USER = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+    def user(command): return host.succeed(USER + command)
+    def client(port, token, state, name): return host.succeed(f"${python}/bin/python3 ${client} http://127.0.0.1:{port} {token} {state} {name}")
+    def leaked(name, journal): return host.execute(f"{journal} --no-pager | grep -F -q -f {name}")[0] == 0
+    host.start()
+    host.wait_for_unit("vm-mongodb-setup.service", timeout=1800)
+    host.wait_for_unit("multi-user.target", timeout=1800)
+    # Held by its readiness: the server has not started; no migration unit, no backup timer.
+    host.fail("systemctl is-active chronicle.service")
+    host.fail("systemctl cat chronicle-migrate.service")
+    assert "backup" not in host.succeed("systemctl list-unit-files --no-legend 'chronicle*'")
+    assert "vm-chronicle-ready.service" in host.succeed("systemctl show -p After --value chronicle.service")
+    assert "vm-chronicle-ready.service" in host.succeed("systemctl show -p Requires --value chronicle.service")
+    # Access control is enforced: a client without a login is refused by the server.
+    host.fail("${python}/bin/python3 -c 'import pymongo; pymongo.MongoClient(\"mongodb://127.0.0.1:27017/?replicaSet=rs0\").chronicle_system.x.find_one()'")
+    host.succeed("touch /run/vm-release && systemctl start chronicle.service")
+    host.wait_for_open_port(47330, timeout=1800)
+    pid = host.succeed("systemctl show -p MainPID --value chronicle.service").strip()
+    assert host.succeed(f"stat -c %U /proc/{pid}").strip() == "chronicle"
+    # For the hand-over of the directory placement's refusal under this unit (not hosted here): the ancestry as the unit sees it.
+    print(host.succeed("stat -c '%U %G %a %n' / /var /var/lib /var/lib/chronicle; findmnt -no FSTYPE,OPTIONS -T /var/lib/chronicle"))
+    rendered = host.succeed("systemctl show -p ExecStart --value chronicle.service").split("argv[]=")[1].split()[2]
+    host.fail(f"grep -F -q -f ${secrets}/chronicle-system {rendered}")
+    client(47330, "${secrets}/token", "/root/system.json", "first")
+    host.succeed("systemctl restart chronicle.service")
+    host.wait_for_open_port(47330, timeout=1800)
+    client(47330, "${secrets}/token", "/root/system.json", "after-restart")
+    # The user manager's service: held, released, served, restarted, served again.
+    host.wait_until_succeeds(USER + "systemctl --user cat chronicle.service", timeout=1800)
+    host.fail(USER + "systemctl --user is-active chronicle.service")
+    host.succeed("runuser -u alice -- touch /home/alice/vm-release")
+    user("systemctl --user start chronicle.service")
+    host.wait_for_open_port(47331, timeout=1800)
+    upid = user("systemctl --user show -p MainPID --value chronicle.service").strip()
+    assert host.succeed(f"stat -c %U /proc/{upid}").strip() == "alice"
+    client(47331, "${userSecrets}/token", "/root/user.json", "first")
+    user("systemctl --user restart chronicle.service")
+    host.wait_for_open_port(47331, timeout=1800)
+    client(47331, "${userSecrets}/token", "/root/user.json", "after-restart")
+    # No password of a principal in the journal of either manager.
+    for name in ("${secrets}/chronicle-system", "${secrets}/chronicle-user"):
+        assert not leaked(name, "journalctl -b"), name
+  '';
+}

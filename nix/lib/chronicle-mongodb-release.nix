@@ -4,16 +4,18 @@
 # nix/tests/chronicle-mongodb-expect.nix, its checks' independent expectation), never a common file.
 { lib }:
 {
-  # false: the server these modules ship refuses storage = "mongodb" at its start, so the modules veto a host that selects
-  # it. Flipped only together with the server's leaf.
+  # false: the modules veto a host that selects storage = "mongodb" until the hosted acceptance (vm below) is green.
   released = false;
-  # Options beside the shared ones that only MongoDB's hosting has (its successor settings, validated): none yet.
+  # Options beside the shared ones that only MongoDB's hosting has: none. An inherited directory (the server's
+  # `inheritedFiles`) is not hosted by the modules; the operator page says so.
   options = { };
-  # Named checks of a MongoDB selection beyond the shared ones (a feature the hosting refuses on request among them):
-  # none yet. Each is { assertion; message }, evaluated only when MongoDB is selected.
+  # Named checks of a MongoDB selection beyond the shared ones: none. The modules render no backup and no standby unit
+  # for a native store at all (chronicle-native-store.nix), so there is nothing to request and nothing to refuse here.
   checks = { context, cfg, ... }: { };
-  # Members it adds to the rendered file of a MongoDB selection: none yet.
+  # Members it adds to the rendered file of a MongoDB selection: none.
   render = { cfg, ... }: { };
-  # MongoDB's on-demand VM check, `nix build .#onDemand.chronicle-mongodb-vm` (never part of verify): null, none yet.
-  vm = { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }: null;
+  # MongoDB's on-demand VM check, `nix build .#onDemand.chronicle-mongodb-vm` (never part of verify): an authenticated
+  # replica set, the system service and the Home Manager user service, their readiness, restart and directory.
+  vm = { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:
+    import ../tests/chronicle-mongodb-vm.nix { inherit pkgs nixpkgs chronicleModule chronicleHmModule chroniclePackage; };
 }
