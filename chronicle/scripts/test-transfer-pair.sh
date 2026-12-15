@@ -8,16 +8,24 @@ refuse() { printf 'Chronicle transfer runner refused: %s\n' "$1" >&2; exit 2; }
 lane=${1:-}
 pair_parts=0
 part=''
+# A lane runs as pair_parts parts (--part 0 to pair_parts-1), each on its own source copy, PostgreSQL and target server: the
+# classes are split by one TestGroups.assign (build.sbt, chroniclePairPartSettings) over group_seed and a part fails unless it
+# ran exactly its group. nix/tests/jvm-suites.nix reads each lane's pair_parts below to make one check a part. pair_parts and
+# group_seed are set by the coordinator at each cut from the classes' measured times, with the projected sums beside them.
 case "$lane" in
   mongodb)
     config=PostgresMongoSuites
     prefix=chronicle.storage.mongodb.PostgresToMongo
     binary=MONGODB_BIN
-    # The fixture's bound on its command, in place of its default of an hour (the owner's rule for a lane's guard:
-    # about twice its largest measured whole-lane time). Measured on 15 December 2026: 2,453 s whole with 18 suites
-    # and 2,662 s with 19 (host load 23 and 34); five rehearsal classes merged since add 402 s of measured suite
-    # time: about 3,065 s. Set again by the coordinator when the lane's measured time changes.
+    # The fixture's bound on ONE PART's command, in place of its default of an hour (the owner's rule for a lane's guard:
+    # about twice its largest measured whole time). Measured before the parts, on 15 December 2026: 2,453 s whole with
+    # 18 suites and 2,662 s with 19 (host load 23 and 34).
+    # PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from each part's measured whole time.
     bound=(--child-timeout-seconds=6150)
+    # First values (15 Dec, 46 classes, 8,594 s of suite time by .local/brief/PAIR-TIMES-MG.md): parts of 2,158, 2,120, 2,152
+    # and 2,166 s (estimates).
+    pair_parts=4
+    group_seed=115830
     ;;
   clickhouse)
     config=PostgresClickHouseSuites
@@ -27,14 +35,10 @@ case "$lane" in
     # guard: about twice its largest measured whole time). Measured on 15 December 2026 with 25 classes in three parts,
     # built side by side in the Nix sandbox beside another landing's verification (host load 41 to 57): the parts'
     # commands took 4,005 s, 3,858 s and 4,145 s, the compile included (3,815, 3,673 and 3,956 s of suite time). The
-    # same 25 classes run one after another on the host took 8,169 s. Set again by the coordinator at each cut,
-    # together with pair_parts and group_seed, when classes have joined the lane.
+    # same 25 classes run one after another on the host took 8,169 s.
     bound=(--child-timeout-seconds=8400)
-    # The lane runs as pair_parts parts (--part 0 to pair_parts-1), each on its own source copy, PostgreSQL and ClickHouse:
-    # the classes are split by one TestGroups.assign (build.sbt, chroniclePairPartSettings) over group_seed and a part
-    # fails unless it ran exactly its group. nix/tests/jvm-suites.nix reads pair_parts to make one check a part.
-    # group_seed is set by the coordinator at each cut from the classes' measured times. First value (15 Dec, 25 classes,
-    # times of .local/brief/PAIR-TIMES.md, Files control 1,300 s, lost root 1,047 s): parts of 2,543, 2,658 and 2,565 s (estimates).
+    # First value (15 Dec, 25 classes, times of .local/brief/PAIR-TIMES.md, Files control 1,300 s, lost root 1,047 s):
+    # parts of 2,543, 2,658 and 2,565 s (estimates).
     pair_parts=3
     group_seed=1473
     ;;
@@ -49,7 +53,7 @@ elif (( $# == 2 && pair_parts > 0 )) && [[ $1 == --part && $2 =~ ^(0|[1-9][0-9]?
   part=$2
   task="chronicleServer/$config/testFull"
 else
-  refuse "expected no arguments, --suite ${prefix}<SuiteName>, or --part <index> (clickhouse)"
+  refuse "expected no arguments, --suite ${prefix}<SuiteName>, or --part <index> below pair_parts of the lane"
 fi
 # Check presence, even for empty values. Keep PG_BIN (toolchain location), not libpq inputs.
 for name in "${!PG@}" "${!CHRONICLE_TEST_@}" "${!CHRONICLE_PAIR_@}" "${!CHRONICLE_MONGODB_TEST_GROUP@}" "${!CHRONICLE_CLICKHOUSE_TEST_GROUP@}" \
