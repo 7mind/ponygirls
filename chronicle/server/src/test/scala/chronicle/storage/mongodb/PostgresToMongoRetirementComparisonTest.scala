@@ -304,7 +304,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     } yield Observation(closure.left.toOption, pages)
   })
 
-  private final case class Expected(kind: Kind, range: Int)
+  private final case class Expected(kind: Kind, range: Int, code: Refusal)
   private def sealedKey(source: Map[Kind, Vector[Record]], kind: Kind)(chosen: PartialFunction[Record, Boolean]): Manifest.Key =
     source.getOrElse(kind, Vector.empty).filter(r => chosen.applyOrElse(r, (_: Record) => false)) match {
       case Vector(one) => Manifest.key(one)
@@ -325,7 +325,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
         s"the plant is not one change of the subject: the pages differ at $differing, the reads were refused as $refused, the sealed subject is ${kind -> range}")
     }
     println(s"  the damage is read as ${if (refusal.isEmpty) "a record that differs (the comparison)" else "a record that cannot be read (a structural refusal)"} at kind $kind, range $range")
-    Expected(kind, range)
+    Expected(kind, range, refusal.getOrElse(Refusal.ManifestMismatch))
   }
 
   // ---- the six plants ----------------------------------------------------------------------------------------------------------
@@ -447,6 +447,20 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
           case _ => false
         }
       })),
+    // Archive: the digest of the request that an ingest receipt answers, in the receipt's own document, one hexadecimal digit changed.
+    Plan("Archive: a stored ingest receipt's request digest", Family.Archive,
+      (m, s) => first(m, Receipts.collection.name)(under(s.worker)) -> first(m, Receipts.collection.name)(under(s.fill)),
+      (_, d, _) => {
+        val text = d.getString("digest").getValue
+        d.clone().append("digest", Doc.text(text.init + (if (text.last == '0') '1' else '0')))
+      },
+      _.getString("digest").getValue,
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.IngestReceipt) {
+        case r: Record.IngestReceipt => r.result match {
+          case Value.SemanticJson(json) => json.noSpaces.contains(s.worker.toString)
+          case _ => false
+        }
+      })),
     // The cases below are the challenge's findings, not in the committed file: a profile's policy that is no policy, and a profile's descriptor.
     Plan("Registry: a stored registered profile's policy", Family.Registry,
       (m, s) => only(m, Registry.profiles.name)(named(s.profile)) -> first(m, Registry.spaces.name)(_ => true),
@@ -477,6 +491,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     val seen = new AtomicReference[Option[Try[Damage]]](None)
     w.observed.atReady = importer => seen.set(Some(Try(damage(w, mongo, plan, subjects, importer))))
     val ran = w.invoke("run")
+    println(s"  the command's last line: ${ran.err.lastOption.map(_.replaceAll(" id=[0-9a-f-]+", "")).getOrElse("(none)")}")
     val made = seen.get.getOrElse(throw new AssertionError(s"the import never stood at Ready:\n${ran.text}")).get
     w.observed.atReady = _ => ()
     val sealedKinds = w.observed.manifest.get.kinds.filter(_.count > 0)
@@ -496,15 +511,14 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     def planted(rows: Vector[BsonDocument]): Vector[BsonDocument] = rows.filterNot(_.get("_id") == made.row.document.get("_id"))
     same(planted(made.neighboursAfter), planted(made.neighbours))
     same(held(made.neighboursAfter, made.neighbour), made.neighbour.document)
-    ran.err.foreach(line => println(s"  stderr: $line"))
     println(s"  the command: exit ${ran.code}, code ${ran.refusal}, kind ${ran.kind}, range ${ran.range}, phase ${ran.phase}, phases ${phasesOf(ran)}")
     println(s"  the pages of the damaged target: differing ${made.observation.differing(w.observed.sources).map(k => k.kind -> Manifest.rangeOf(k))}, " +
       s"refused ${made.observation.refusals.map(f => (f.code, f.kind, f.range))}")
-    val Expected(kind, range) = plan.expect(subjects, w.observed.sources, made.observation)
+    val Expected(kind, range, code) = plan.expect(subjects, w.observed.sources, made.observation)
 
     // The real command refuses in its readback, by a mismatch, naming the kind and the range of the sealed source's record.
     same(ran.code, 1, ran.text)
-    same(ran.refusal, Some(Refusal.ManifestMismatch.toString))
+    same(ran.refusal, Some(code.toString))
     same((ran.kind, ran.range, ran.phase), (Some(kind.toString), Some(range.toString), Some("Readback")))
     val phases = phasesOf(ran)
     same(phases.lastOption, Some("Readback"))
