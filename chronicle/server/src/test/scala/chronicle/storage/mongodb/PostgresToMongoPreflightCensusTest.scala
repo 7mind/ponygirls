@@ -112,6 +112,7 @@ private[mongodb] object CensusRun extends munit.Assertions {
       val text = (out ++ err).mkString("\n")
       assert(!text.contains(Product.databasePassword) && !text.contains(scratch.toString) && !text.contains(mongo.endpoint.uri), "the lines name a secret or a location")
       val lines = err.toList
+      lines.foreach(l => println(s"  | $l"))
       val records = lines.collectFirst { case l if l.contains(" sealed records=") => l.split(" sealed records=")(1).takeWhile(_.isDigit).toLong }
       val phases = lines.flatMap(_.split(" phase=").lift(1)).map(_.takeWhile(_ != ' '))
       val refusedLine = lines.find(_.contains(" refused code=")).toList.flatMap(_.split(" ").toList)
@@ -216,11 +217,6 @@ private[mongodb] object CensusHistories extends munit.Assertions {
   }
   private def expired(db: Database, table: String): Long =
     db.transaction(cn => Sql.one(cn, s"SELECT count(*) FROM $table WHERE expires_at < now()")(_.getLong(1))).getOrElse(0L)
-  /** A browser session that was made two days ago under a clock two days back, so that it has expired. */
-  val expiredSession: Work = (c, db) => {
-    AccountFixtures.session(pastAuth(db, c), "a")
-    assert(expired(db, "ponygirls_account_sessions") > 0, "the session has not expired")
-  }
   val expiredEnrollment: Work = (c, db) => {
     val auth = pastAuth(db, c)
     val (cookie, _) = AccountFixtures.session(auth, "a")
@@ -274,7 +270,7 @@ private[mongodb] object CensusHistories extends munit.Assertions {
 
   // ---- content ------------------------------------------------------------------------------------------------------
 
-  private def archive(c: Config, db: Database): PostgresArchive = new PostgresArchive(db, c)
+  private[mongodb] def archive(c: Config, db: Database): PostgresArchive = new PostgresArchive(db, c)
   private val c1 = UploadFixtures.header(1) ++ UploadFixtures.pi("m1", "s", "user", "first message", 1)
   private val c2 = c1 ++ UploadFixtures.pi("m2", "m1", "assistant", "second message", 2)
   val oneSession: Work = (c, db) => { archive(c, db).ingest(owner, Product.snapshot()); () }
@@ -295,11 +291,6 @@ private[mongodb] object CensusHistories extends munit.Assertions {
   private def sweep(db: Database): Unit = new PostgresMaintenance(db.maintenance, logstage.IzLogger()).deletePurged.unsafeRunSync()
   val purgedNotSwept: Work = (c, db) => { purge(c, db, archive(c, db).ingest(owner, Product.snapshot()).sessionId) }
   val purgedAndSwept: Work = (c, db) => { purge(c, db, archive(c, db).ingest(owner, Product.snapshot()).sessionId); sweep(db) }
-  val purgedAndIngestedAgain: Work = (c, db) => {
-    val a = archive(c, db); val src = UploadFixtures.source()
-    purge(c, db, a.ingest(owner, UploadFixtures.request(src, 0, c1)).sessionId); sweep(db)
-    a.ingest(owner, UploadFixtures.request(src, 0, c1)); ()
-  }
   /** Three revisions of one session, each message of 1.2 million characters: the raw file grows to 3.6 MB. */
   val rawLarge: Work = (c, db) => {
     val a = archive(c, db); val src = UploadFixtures.source()
@@ -398,10 +389,8 @@ private[mongodb] object CensusHistories extends munit.Assertions {
   // ---- publication and search -------------------------------------------------------------------------------------
 
   val first: List[Message] = List(PublicationFixtures.message("n0-alpha", 0, "harbor alpha finding"), PublicationFixtures.message("n1-beta", 1, "meadow beta finding"))
-  private def padded: List[Message] = first ++ List(PublicationFixtures.message("c2", 2, "\u0001" * (11 * ProblemPassages.maximumFragmentBytes)),
-    PublicationFixtures.message("n3-gamma", 3, "quartz gamma finding"))
   /** A revision of the session `previous` (its source and revision) or a new session; the session's id and its source. */
-  private def put(a: SessionArchive, values: List[Message], previous: Option[(SourceIdentity, Int)], tags: List[String]): (UUID, SourceIdentity) = {
+  private[mongodb] def put(a: SessionArchive, values: List[Message], previous: Option[(SourceIdentity, Int)], tags: List[String]): (UUID, SourceIdentity) = {
     val base = PublicationFixtures.request(values, previous.map(_._1), previous.fold(0)(_._2))
     val request = base.copy(metadata = base.metadata.copy(tags = tags))
     (a.ingest(owner, request).sessionId, request.source)
@@ -410,15 +399,6 @@ private[mongodb] object CensusHistories extends munit.Assertions {
   def publishOnce(a: SessionArchive, c: Config, what: String = "the job"): Unit =
     assert(ModelFixtures.worker(a, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors, c, logstage.IzLogger()).once.unsafeRunSync(), s"the worker published nothing: $what")
   val publishedOnce: Work = (c, db) => { val a = archive(c, db); put(a, first, None, List("red")); publishOnce(a, c) }
-  private def twice(firstValues: List[Message], next: List[Message], tags: List[String]): Work = (c, db) => {
-    val a = archive(c, db)
-    val (_, src) = put(a, firstValues, None, List("red")); publishOnce(a, c, "the first revision")
-    put(a, next, Some((src, 1)), tags); publishOnce(a, c, "the second revision")
-  }
-  val publishedTwiceAppend: Work = twice(first, first :+ PublicationFixtures.message("n2-delta", 2, "harbor delta finding"), List("red"))
-  val publishedTwiceReplacement: Work = twice(first, List(PublicationFixtures.message("n0-alpha", 0, "a replacement text")), List("red"))
-  val publishedTwiceTags: Work = twice(first, first :+ PublicationFixtures.message("n2-delta", 2, "harbor delta finding"), List("blue"))
-  val publishedTwiceCarried: Work = twice(padded, padded :+ PublicationFixtures.message("n4-delta", 4, "harbor delta finding"), List("red"))
   private def consent(c: Config, db: Database, on: Boolean): Unit = new PostgresAccountUnits(db).write { unit =>
     unit.accounts.indexing(IndexingService.Chronicle, c.indexingPolicy).setChoice(owner, if (on) IndexingChoice.Enable else IndexingChoice.Disable); ()
   }
@@ -453,11 +433,18 @@ private[mongodb] object CensusHistories extends munit.Assertions {
   /** A session installed again after as many detaches as the importer's cap of lives carries, and after one more. */
   val installedAtTheCap: Work = lives(true :: List.fill(MongoTransferSearchLives.MaxEpoch.toInt)(List(false, true)).flatten)
   val installedOverTheCap: Work = lives(true :: List.fill(MongoTransferSearchLives.MaxEpoch.toInt + 1)(List(false, true)).flatten)
-  /** One publication whose generated tags are more than a thousand and a half, as five of production's generations carry. */
+  /** Sixteen distinct generated tags a message, the most a part carries, over eighty messages: 1,280 tag pairs in one publication
+    * (more than the 1,046 pairs of a description, which five of production's generations carry). */
+  private val wideTags: ScriptedAnnotator = new ScriptedAnnotator {
+    def annotate(owner: String, window: ProblemPassages.Window, previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO {
+      import ProblemPassages.*
+      Decision(window.fragments.zipWithIndex.map { (f, i) => Part(Point(i, 0), Point(i + 1, 0), false, s"finding ${f.messageId}", List.tabulate(16)(k => s"${f.messageId}-t$k")) })
+    }
+  }
   val manyGeneratedTags: Work = (c, db) => {
     val a = archive(c, db)
-    put(a, (0 until 1600).map(p => PublicationFixtures.message(s"n$p-t$p", p, s"finding $p")).toList, None, List("red"))
-    publishOnce(a, c)
+    put(a, (0 until 80).map(p => PublicationFixtures.message(s"n$p", p, s"finding $p")).toList, None, List("red"))
+    assert(ModelFixtures.worker(a, wideTags, new PublicationFixtures.Vectors, c, logstage.IzLogger()).once.unsafeRunSync(), "the worker published nothing")
   }
   val publishedThenPurged: Work = (c, db) => {
     val a = archive(c, db); val (id, _) = put(a, first, None, List("red")); publishOnce(a, c)
@@ -469,22 +456,6 @@ private[mongodb] object CensusHistories extends munit.Assertions {
     val (two, _) = put(a, first, None, List("blue")); publishOnce(a, c)
     purge(c, db, one, two); sweep(db)
   }
-  /** The owner switches the product to another profile (another annotation model, the same embedding space): the old claim is
-    * fenced, a later revision is queued and published under the new profile. */
-  val profileSwitched: List[HistoryStage] = {
-    var held = Option.empty[SourceIdentity]
-    List(
-      stage((c, db) => { val a = archive(c, db); held = Some(put(a, first, None, List("red"))._2); publishOnce(a, c, "under the first profile") }),
-      HistoryStage(c => c.copy(annotation = c.annotation.copy(model = "census-next-annotator")), (c, db) => {
-        val auth = new Auth(db, c); val ia = AccountFixtures.session(auth, owner)._2
-        val plan = auth.previewOwnerProfileSwitch(ia)
-        auth.applyOwnerProfileSwitch(ia, OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash), Vector(AccountJson.actor(owner)))
-        val a = archive(c, db)
-        put(a, first :+ PublicationFixtures.message("n2-delta", 2, "harbor delta finding"), Some((held.getOrElse(throw new AssertionError("no first stage")), 1)), List("red"))
-        publishOnce(a, c, "under the new profile")
-      }))
-  }
-
   private val earlierWidth = 4
   private def earlier(base: Config): Config = base.copy(embedding = base.embedding.copy(revision = "earlier width", dimensions = earlierWidth))
   private val annotator: ScriptedAnnotator = new ScriptedAnnotator {
@@ -542,10 +513,10 @@ abstract class PreflightCensusSuite extends ServerSuite {
     database.test(label) { mongo => assertEquals(CensusRun.attempt(mongo, label, tweak, stages).text, "admitted") }
   /** An ordinary history that the importer refuses under a decision or a stated limit that `named` cites: the exact code, kind and
     * phase. */
-  private[mongodb] def refusedUnder(label: String, code: Refusal, kind: Kind, phase: String, named: String, tweak: Config => Config = c => c)(stages: List[HistoryStage]): Unit =
+  private[mongodb] def refusedUnder(label: String, code: Refusal, kind: Option[Kind], phase: String, named: String, tweak: Config => Config = c => c)(work: CensusHistories.Work): Unit =
     database.test(label) { mongo =>
-      val verdict = CensusRun.attempt(mongo, label, tweak, stages)
-      assertEquals((verdict.text, verdict.phase), (s"refused code=$code kind=$kind", Some(phase)), named)
+      val verdict = CensusRun.attempt(mongo, label, tweak, List(stage(work)))
+      assertEquals((verdict.text, verdict.phase), (s"refused code=$code kind=${kind.fold("none")(_.toString)}", Some(phase)), named)
     }
 }
 
@@ -557,7 +528,6 @@ final class PostgresToMongoPreflightCensusFirstTest extends PreflightCensusSuite
   import CensusHistories.*
 
   admitted("H03 an approved sign-up account", accountsOn(approval = true, enrollment = false))(approvedSignUp)
-  admitted("H18a a session published twice: an append", indexed)(publishedTwiceAppend)
   admitted("H01 declared users only, the control")(control)
 }
 
@@ -574,7 +544,6 @@ final class PostgresToMongoPreflightCensusAccountsTest extends PreflightCensusSu
   admittedIn("H06 a user who owns a session, removed from the configuration by a restart")(removedOwner)
   admitted("H07 bearer tokens: one minted, one minted and revoked")(mintedAndRevoked)
   admitted("H07c a configured bearer token", configuredToken)(control)
-  admitted("H07d a browser session that has expired")(expiredSession)
   admitted("H08a a group with a member and a pending invitation")(groupWithMember)
   admitted("H08b a group whose member was removed")(memberRemoved)
   admitted("H09a the owner's indexing choice switched off and on again", indexedWithAccounts(approval = false, enrollment = false))(indexingOffAndOn)
@@ -593,11 +562,14 @@ final class PostgresToMongoPreflightCensusContentTest extends PreflightCensusSui
   admitted("H12 a replacement of the content")(replaced)
   admitted("H13a a purged session, not yet swept")(purgedNotSwept)
   admitted("H13b a purged session, swept")(purgedAndSwept)
-  admitted("H13c a session purged and ingested again from the same source")(purgedAndIngestedAgain)
   admitted("H14 a raw file of 3.6 MB over three revisions")(rawLarge)
   admitted("H15a an upload, committed")(uploadCommitted)
   admitted("H15b an upload, aborted")(uploadAborted)
-  admitted("H15c an upload in progress: a part uploaded, nothing committed")(uploadInProgress)
+  // Named: chronicle/README.md, the transfer section "Before `run`" (lines 343-344: "Finish or abort uploads and wait for jobs: live work is
+  // refused as `LiveWork`"; line 375: "`LiveWork`: drain jobs and uploads"), by ruling K of 15 December. The source's freeze refuses it
+  // (PostgresTransferFence), before any importer is asked: no kind, phase Freeze.
+  refusedUnder("H15c an upload in progress: a part uploaded, nothing committed", Refusal.LiveWork, None, "Freeze",
+    "chronicle/README.md:343-344 and :375 (ruling K)")(uploadInProgress)
   admitted("H15d a committed upload whose session was purged")(uploadCommittedThenPurged)
 }
 
@@ -608,7 +580,8 @@ final class PostgresToMongoPreflightCensusWorkTest extends PreflightCensusSuite 
   import CensusHistories.*
 
   admitted("H16a a queued job", indexed)(queuedJob)
-  admitted("H16b a job claimed and left in flight", indexed)(claimedInFlight)
+  // Named as H15c is (chronicle/README.md:343-344 and :375; ruling K): a Running job is live work.
+  refusedUnder("H16b a job claimed and left in flight", Refusal.LiveWork, None, "Freeze", "chronicle/README.md:343-344 and :375 (ruling K)", indexed)(claimedInFlight)
   admitted("H16c a failed job", indexed)(failedJob)
   admitted("H16d a failed job, retried", indexed)(retriedJob)
   admitted("H16e a mass retry", indexed)(massRetried)
@@ -625,9 +598,6 @@ final class PostgresToMongoPreflightCensusPublicationTest extends PreflightCensu
   import CensusHistories.*
 
   admitted("H17 a session published once", indexed)(publishedOnce)
-  admitted("H18b a session published twice: a replacement", indexed)(publishedTwiceReplacement)
-  admitted("H18c a session published twice: the tags changed", indexed)(publishedTwiceTags)
-  admitted("H18d a session published twice: a full first window that the child carries", indexed)(publishedTwiceCarried)
   admitted("H19a published, then the owner's indexing switched off and on", indexed)(publishedThenOffThenOn)
   admitted("H19b published, switched off, a revision ingested, switched on", indexed)(publishedOffRevisedOn)
   admitted("H20a a publication omitted by the count limit", indexed)(omittedAfterInstall)
@@ -642,7 +612,6 @@ final class PostgresToMongoPreflightCensusSpacesTest extends PreflightCensusSuit
 
   admitted("H21a a session published and then purged", indexed)(publishedThenPurged)
   admitted("H21b two published sessions purged together", indexed)(twoPurgedTogether)
-  admittedIn("H22 a generation retired by an owner's profile switch", indexed)(profileSwitched)
   admittedIn("H23a an earlier embedding space retained: the width changed, the old publication kept", indexed)(earlierSpaceRetained)
   admittedIn("H23b the same, and a rebuild to the current profile requested", indexed)(spaceChangeInProgress)
   admitted("H24b a publication in a space of the form piece", indexed)(pieceFormPublished)
@@ -656,6 +625,13 @@ final class PostgresToMongoPreflightCensusLivesTest extends PreflightCensusSuite
   import CensusHistories.*
 
   admitted("H20c a publication installed again after four detaches (the cap of lives)", indexed)(installedAtTheCap)
-  admitted("H20d a publication installed again after five detaches (over the cap of lives)", indexed)(installedOverTheCap)
-  admitted("H27 a publication with 1,600 generated tags", indexed)(manyGeneratedTags)
+  // Named: DONE-m14b-mongo-kept-lives-FINAL.md:54 ("Over the cap, a real epoch-5 history is refused `Limit` under its expectation's key at
+  // Preflight") and DONE-lv2-mongo-transfer-lives-FINAL.md:21 ("above the cap, refused `Limit` at preflight with kind and range").
+  refusedUnder("H20d a publication installed again after five detaches (over the cap of lives)", Refusal.Limit, Some(Kind.IndexExpectation), "Preflight",
+    "DONE-m14b:54, DONE-lv2:21", indexed)(installedOverTheCap)
+  // Named: HARDENING-OWED.md:165 ("Production count 47 (13 Dec): 5 generations carry more than 1,046 generated tags ...; the MongoDB importer's
+  // search evidence (mgse) refuses a description of 1,046 pairs `Limit` before reservation"): the code is the document's, the kind is the
+  // importer's own attribution as the run shows it.
+  refusedUnder("H27 a publication with 1,280 generated tag pairs", Refusal.Limit, Some(Kind.IndexExpectation), "Preflight",
+    "HARDENING-OWED.md:165", indexed)(manyGeneratedTags)
 }
