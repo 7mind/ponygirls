@@ -34,6 +34,17 @@ private[mongodb] object MongoTransferArchiveReceiptsAdmission {
   final case class Related(base: Option[Cut], committed: Option[Cut], ingest: Option[Binding])
   final case class Cost(documents: Long, indexEntries: Long, bsonBytes: Long, largestDocument: Long)
 
+  /** The form in which a terminal upload's raw frontier is offered. A Store reservation offers the WHOLE state (the chaining words, the
+    * length and the pending literal bytes). A directory archive's manifest carries it COMPACT (the chaining words and the length: the
+    * pending bytes lie in the files); `revision` is then the whole state of the committed revision (or of the unchanged base) that the
+    * archive proof proved against the directory bytes, and the frontier must be its compact part. A frontier that ends on a block boundary
+    * is its own whole state; any other without a revision has lost its tail and is refused. */
+  enum Frontier { case Whole; case Compact(revision: Option[Bytes]) }
+  /** The revision whose whole state continues this upload's frontier: the committed one, or else the base where nothing was appended. */
+  def continuing(record: Record.TerminalUpload, open: UploadOpen): Option[Int] =
+    if (record.terminal == Terminal.Committed) Some(open.expectedRevision + 1)
+    else Option.when(record.append && record.base.rawBytes == record.end.rawBytes)(open.expectedRevision)
+
   private def need(ok: Boolean, at: Key, code: Refusal = Refusal.InvalidRecord): Unit = if (!ok) refuse(at, code)
   private def instant(value: Instant, at: Key): Unit = {
     need(value.getNano % NanosPerMicro == 0, at)
@@ -163,7 +174,8 @@ private[mongodb] object MongoTransferArchiveReceiptsAdmission {
     need(actual.owner == record.owner && actual.key == record.sourceKey && actual.id == RevisionId(record.session, number) &&
       actual.epoch == record.epoch && actual.path == open.rawPath && actual.digest == digest, at, Refusal.MissingLink)
 
-  def terminal(record: Record.TerminalUpload, supplied: Values, related: Related): MongoUpload = {
+  def terminal(record: Record.TerminalUpload, supplied: Values, related: Related): MongoUpload = terminal(record, supplied, related, Frontier.Whole)
+  def terminal(record: Record.TerminalUpload, supplied: Values, related: Related, frontier: Frontier): MongoUpload = {
     val at = key(record)
     val meter = new Meter(at, limits)
     checked(meter, Refusal.InvalidRecord) {
@@ -175,8 +187,16 @@ private[mongodb] object MongoTransferArchiveReceiptsAdmission {
       coordinates(record, open, at)
       instant(record.expiresAt, at); instant(record.terminalAt, at)
       val b = record.base
-      val e = record.end
       val emptySha = ResumableSha256().state
+      val e = frontier match {
+        case Frontier.Whole => record.end
+        case Frontier.Compact(revision) =>
+          // The stored terminal holds the whole state; the comparison with the offered frontier is the proof, never a trust.
+          need(record.end.rawState.size == emptySha.length, at, Refusal.InvalidBytes)
+          val whole = revision.getOrElse(record.end.rawState)
+          need(whole.size == emptySha.length + (record.end.rawBytes % ShaBlockBytes).toInt && whole.startsWith(record.end.rawState), at, Refusal.InvalidBytes)
+          record.end.copy(rawState = whole)
+      }
       need(e.rawState.size == emptySha.length + (e.rawBytes % ShaBlockBytes).toInt, at, Refusal.InvalidBytes)
       val sha = try ResumableSha256.resume(e.rawState.toArray) catch { case _: DomainError => refuse(at, Refusal.InvalidBytes) }
       need(sha.length == e.rawBytes && (e.rawBytes != 0 || e.rawState == emptySha.toVector), at, Refusal.InvalidBytes)

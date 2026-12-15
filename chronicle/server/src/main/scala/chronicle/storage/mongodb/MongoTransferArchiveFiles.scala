@@ -202,7 +202,7 @@ private[mongodb] object MongoTransferArchiveFiles {
     * the raw reads of a directory-placed archive taken from the target's extents through the borrowed root. */
   final class Readback(at: ExportWitness.Target, placement: Option[Placement]) {
     private val archive = new MongoTransferArchiveCensus.Builder(at, MongoTransferArchiveNative.production, placement)
-    private val receipts = new MongoTransferArchiveReceipts.Census(at)
+    private val receipts = new MongoTransferArchiveReceipts.Census(at, MongoTransferArchiveReceipts.PlanBytes, placement.nonEmpty)
     private var content = Option.empty[MongoTransferArchiveContent]
     private var retained = Option.empty[MongoTransferArchiveReceipts]
     private var audit = Option.empty[Bytes]

@@ -18,8 +18,10 @@ private[mongodb] object MongoTransferArchiveImportProof {
 
   private val RequestIdentityBytes = 40L
 
+  /** `state`: of a directory archive's cut, the revision's WHOLE raw state (at most 103 bytes) that the raw pass proves against the files' bytes
+    * (its hash is `prefix.rawState`); empty for a Store archive, whose terminal frontiers are whole. */
   final class Cut(val id: RevisionId, val requestId: UUID, val origin: ArchiveOrigin, val messages: Int, val base: Int, val files: Vector[Record.RevisionFile],
-    val prefix: Option[Prefix], val envelopeStage: Long, val envelopeWindows: Long, val binding: UUID) {
+    val prefix: Option[Prefix], val state: Bytes, val envelopeStage: Long, val envelopeWindows: Long, val binding: UUID) {
     var observedMessages: Messages = emptyMessages
     var messageStageBytes: Long = 0L
   }
@@ -180,8 +182,9 @@ private[mongodb] object MongoTransferArchiveImportProof {
         // Hash the full SHA state proof: the logical cut keeps no pending raw bytes.
         val prefix = row.prefix.map(p => p.copy(rawState = Digest.hash(p.rawState).bytes))
         val windows = windowCharge(row, ValueField.Envelope, row.envelope)
-        val cut = new Cut(row.id, request.requestId, row.origin, row.messages, base, parts, prefix, stageBytes(row), windows, row.binding)
-        charge(row, 400L + RequestIdentityBytes, 304L + (if (windows > 0) 192L else 0L))
+        val state = if (placement.nonEmpty) row.prefix.fold(Vector.empty[Byte])(_.rawState) else Vector.empty[Byte]
+        val cut = new Cut(row.id, request.requestId, row.origin, row.messages, base, parts, prefix, state, stageBytes(row), windows, row.binding)
+        charge(row, 400L + RequestIdentityBytes + state.size, 304L + (if (windows > 0) 192L else 0L))
         cuts.put(row.id, cut)
         group += cut
         lastRevision = Some(cut)

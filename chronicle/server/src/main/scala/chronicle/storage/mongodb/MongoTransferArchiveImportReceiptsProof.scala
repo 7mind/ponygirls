@@ -66,7 +66,7 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
     }
   }
 
-  private final class Scan(archive: Archive, input: ExportView, bounds: Bounds, stageBytes: Record => Long, windows: Record => Long) {
+  private final class Scan(archive: Archive, input: ExportView, bounds: Bounds, stageBytes: Record => Long, windows: Record => Long, files: Boolean) {
     private val slots = mutable.ArrayBuffer.empty[Slot]
     private val owners = mutable.Map.empty[String, Long]
     private val binds = mutable.Map.empty[Key, Admission.Binding]
@@ -148,10 +148,11 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
         val prefix = candidate.prefix.getOrElse(refuse(at, Refusal.MissingLink))
         // Archive proof retains only a hash of the midstate. Supply the actual bytes after checking
         // that hash when the builder compares the committed or unchanged-base raw frontier.
-        val verified = if (compareState) {
+        // A directory archive's frontier is compact: the admission compares it with the whole state the cut keeps, which the raw pass proved.
+        val verified = if (!compareState) prefix else if (files) prefix.copy(rawState = candidate.state) else {
           need(Digest.hash(r.end.rawState).bytes == prefix.rawState, r, Refusal.InvalidBytes)
           prefix.copy(rawState = r.end.rawState)
-        } else prefix
+        }
         Admission.Cut(source.owner, source.key, id, epoch, file.path, file.prefix.sha256.hex, verified)
       }
 
@@ -174,7 +175,9 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
           need(open.expectedRevision < Int.MaxValue && archive.sources.contains(r.session), r, Refusal.MissingLink)
           cut(r, open.expectedRevision + 1, true)
         }.flatten
-        val checked = Admission.terminal(r, supplied, Admission.Related(base, committed, binding))
+        val tail = if (r.terminal == Terminal.Committed) committed else base.filter(_ => r.base.rawBytes == r.end.rawBytes)
+        val frontier = if (files) Admission.Frontier.Compact(tail.map(_.prefix.rawState)) else Admission.Frontier.Whole
+        val checked = Admission.terminal(r, supplied, Admission.Related(base, committed, binding), frontier)
         val cost = product(r, UploadRows.attempts, UploadRows.terminalDocument(checked))
         terminals.put(key(r), TerminalCost(Digest.hash(encode(r)), cost))
         checked
@@ -225,7 +228,7 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
     } yield new Plan(archive, bounds, stageBytes, windows, commits, terminals.toMap, markerPeak)
   }
 
-  def prepare(archive: Archive, input: ExportView, bounds: Bounds, stageBytes: Record => Long, windows: Record => Long): IO[Plan] = IO.defer {
-    new Scan(archive, input, bounds, stageBytes, windows).prove
+  def prepare(archive: Archive, input: ExportView, bounds: Bounds, stageBytes: Record => Long, windows: Record => Long, files: Boolean): IO[Plan] = IO.defer {
+    new Scan(archive, input, bounds, stageBytes, windows, files).prove
   }
 }
