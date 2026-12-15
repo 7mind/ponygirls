@@ -79,16 +79,19 @@ report. The inventory is logical queued work (items, age of the oldest) and gros
 not reclaimable bytes, not the age of garbage. Logical maintenance (queues, a purged source's named upload object) runs
 as on the other stores; an inherited directory is never scanned for unnamed files.
 
-## Hosting (NixOS `smind.services.chronicle`, Home Manager `smind.hm.services.chronicle`)
+## Hosting: NOT by the Nix modules in this release (owner's rule, Q660)
 
-`storage = "clickhouse"` with the `clickhouse` section (`readinessUnit` required: a `NAME.service` of the same service
-manager that is active once the database exists and the user signs in), `files.placement`, `search.indexDeadlineMs`.
-The password is loaded at runtime (NixOS `LoadCredential`, Home Manager a runtime file); nothing secret enters the store.
-The upload directory (`files.directory`, one plain component, not `credentials` or `backups`) is made private by the
-setup if absent; one that exists unsuitable is refused, never repaired. **The modules do not schedule backups or
-provision standbys**: backing this store up is the operator's task (a PostgreSQL dump is none; a copy of the directory
-alone is none), and they run one active server. They render no `inherited` member: an inherited directory is served
-from a hand-written file. The hosted acceptance is `nix build .#onDemand.chronicle-clickhouse-vm`.
+**The Nix modules do not host a ClickHouse store yet:** `smind.services.chronicle.storage = "clickhouse"` (NixOS) and
+`smind.hm.services.chronicle.storage = "clickhouse"` (Home Manager) are refused by the modules' release veto. The server
+itself is released: run it from a file of your own. The hosted acceptance (`nix build .#onDemand.chronicle-clickhouse-vm`,
+NixOS and Home Manager on the managed ClickHouse provider) is red: every start refused `store-grants`.
+
+**Grants.** Besides creating tables and reading and writing in its database, the store's checked start reads the
+catalogue and proves that no row policy filters its log: the user needs `SHOW TABLES ON <db>.*`, `SELECT ON
+system.mutations`, `SELECT ON system.detached_tables`, `SELECT ON system.parts`, `SELECT ON system.row_policies` and
+`SHOW ROW POLICIES ON *.*`. The managed provider (`ponygirls.serviceClickhouse`) grants none of the system ones, so a
+store on its user refuses `store-grants`. No deletion grant is needed. Backups and standbys are the operator's: nothing
+here schedules a backup (a PostgreSQL dump is none; a copy of the directory alone is none) or runs a second server.
 
 ## Offline transfer (`migrate-store`)
 
