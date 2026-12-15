@@ -162,9 +162,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     * when an earlier proof fails), and every proof is still made where `adopted` made it. */
   private def together(gens: Vector[StoredGeneration]): Witnesses = {
     val plan = gens.flatMap(g => ClickHouseManifestPayload.lineageKey(g).toVector ++ ClickHouseManifestPayload.markerKey(g))
-    // The borrowed view directly: `native` turns the engine's answer-too-large into a refusal, and here that
-    // answer only says that these points are read one by one.
-    val rows = new ClickHouseManifestPayload.Together(plan, keys => { check(); val found = view.getAll(keys, Vector.empty); check(); found }, native.get)
+    val rows = new ClickHouseManifestPayload.Together(plan, keys => native.getAll(keys, Vector.empty), native.get)
     new Witnesses(rows.get)
   }
   private def adopted(c: Chosen, revisionOf: Int => Revision, witnesses: Witnesses): Publication = {

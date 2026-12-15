@@ -183,25 +183,21 @@ private[clickhouse] object ClickHouseManifestPayload {
     * not yet held is read with the next `ReadLimits.MaxKeys` points of the plan in ONE statement, where it is first
     * asked: never earlier, so that a proof that fails or is not reached sends no more than it did point by point.
     * Each key is a kind and a key of identities and numbers, a hundred bytes, so the call's count is what bounds its
-    * request. A point outside the plan is read by `scalar`, as is every point of a statement whose rows measure
-    * more than one call may be answered (the engine's `AnswerTooLarge`, not a failed read: nothing else is
-    * retried, and the engine's own refusals end the unit as they always did). The rows are the raw optional rows
-    * of the keys, one place for each key asked and never joined or mapped by anything but that key: what a row
-    * proves is decided by its caller, where the point was read before. */
+    * request. A point outside the plan is read by `scalar`. Points whose rows together measure more than one call
+    * may be answered are refused whole, `read-budget` (the engine's `AnswerTooLarge` through `bounded`): there is no
+    * second read of them. The rows are the raw optional rows of the keys, one place for each key asked and never
+    * joined or mapped by anything but that key: what a row proves is decided by its caller, where the point was
+    * read before. */
   final class Together(plan: Vector[(String, String)], together: Vector[(String, String)] => Found, scalar: (String, String) => Option[Row]) {
     private val position = plan.zipWithIndex.reverseIterator.toMap
     private val held = scala.collection.mutable.Map.empty[(String, String), Option[Row]]
-    private val separate = scala.collection.mutable.Set.empty[(String, String)]
     def get(kind: String, key: String): Option[Row] = {
       val point = kind -> key
-      if (!held.contains(point) && !separate(point)) position.get(point).foreach { at =>
-        val group = plan.slice(at, at + ReadLimits.MaxKeys).filterNot(p => held.contains(p) || separate(p)).distinct
-        bounded(evidence(try Some(together(group)) catch { case _: AnswerTooLarge => None })) match {
-          case Some(found) =>
-            requireProof(found.ranges.isEmpty && found.rows.size == group.size)
-            group.zip(found.rows).foreach((asked, row) => held(asked) = row)
-          case None => separate ++= group
-        }
+      if (!held.contains(point)) position.get(point).foreach { at =>
+        val group = plan.slice(at, at + ReadLimits.MaxKeys).filterNot(held.contains).distinct
+        val found = bounded(evidence(together(group)))
+        requireProof(found.ranges.isEmpty && found.rows.size == group.size)
+        group.zip(found.rows).foreach((asked, row) => held(asked) = row)
       }
       held.getOrElse(point, scalar(kind, key))
     }

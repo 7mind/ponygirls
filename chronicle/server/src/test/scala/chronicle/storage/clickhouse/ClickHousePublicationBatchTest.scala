@@ -196,12 +196,14 @@ final class ClickHousePublicationBatchTest extends munit.FunSuite {
     "the lineage row of the second names another generation" -> ((p: Plant) => { val g = p.generation(1); p.put(LVerRow.row(StoredVersion(g.lineage, 0, ticket(9), g.publishingRun, g.publishingJob))) }),
     "the second installation without its receipt" -> ((p: Plant) => p.withoutReceipt(1)))
 
-  test("two markers that together measure more than one call may be answered: read one by one, the requests answer as they did") {
+  test("the stated limit: two markers that each fit and together measure more than one call may answer are refused whole by the requests that batch them") {
     withPlant { (plant, wire) =>
       val clean = plant.requests.map((name, request) => plant.observe(name)(request))
-      // Each row measures a little more than half of what one call of getAll may answer: alone it is read, and
-      // the two together are more than the engine answers in one statement. A marker that no root activates, with
-      // a member that the codec ignores, is a valid marker whatever it weighs: the requests are answered as before.
+      // Each row measures a little more than half of what one call of getAll may answer: alone it is read (the
+      // scalar reference reads both), and the two together are more than the engine answers in one statement. A
+      // marker that no root activates, with a member that the codec ignores, is a valid marker whatever it weighs:
+      // before the batching the requests answered. Now every request that reads the two rows together is refused
+      // whole, and no request is told a part of its answer.
       val pad = "x" * (ReadLimits.of(EngineConfig.ProductionAnswerBytes).answerBytes / 2 + 4096).toInt
       val markers = Vector(0, 1).map { i =>
         val g = plant.generation(i)
@@ -216,11 +218,10 @@ final class ClickHousePublicationBatchTest extends munit.FunSuite {
       println(s"Q2 two markers beyond one call: each row measures ${markers(0).body.length} bytes; one call answers at most ${ReadLimits.of(EngineConfig.ProductionAnswerBytes).answerBytes}")
       val after = plant.requests.map((name, request) => plant.observe(name)(request))
       clean.zip(after).foreach { (before, now) =>
-        println(f"${describe(now)}; two markers beyond one call (the same request, the plant as published: ${before.sends} sends)")
-        assertEquals(now.shown, before.shown, s"${now.label}: the complete answer")
-        assertEquals(now.charges, before.charges, s"${now.label}: the charges")
-        // The one statement more that the engine's refusal of the pair costs, and nothing else.
-        assert(now.sends <= EdgeSends(now.label) + 1, s"${now.label}: ${now.sends} sends against ${EdgeSends(now.label)} before")
+        println(f"${describe(now)}; two markers beyond one call (${now.shown}; the plant as published: ${before.sends} sends)")
+        if (now.label.contains("progress")) assertEquals(now.shown, before.shown, s"${now.label}: it proves no publication")
+        else assertEquals(now.outcome, Left("read-budget"), s"${now.label}: refused whole")
+        assert(now.sends <= EdgeSends(now.label), s"${now.label}: ${now.sends} sends against ${EdgeSends(now.label)} before")
       }
       assert(wire.sent.nonEmpty)
     }
@@ -316,7 +317,7 @@ private object ClickHousePublicationBatchTest {
     ("the second installation without its receipt", "MCP progress") -> Before(Answer4, Vector(), 23),
     ("the second installation without its receipt", "MCP semantic search, admitted") -> Before("refused projection", Vector(), 53),
     ("the second installation without its receipt", "Cards clause search, admitted") -> Before("refused projection", Vector(), 62))
-  /** The sends of the requests when the two markers of the edge case weigh more than one call may be answered, on the base. */
+  /** The sends of the requests when the two markers of the stated limit weigh more than one call may be answered, on the base, where they answered. */
   val EdgeSends: Map[String, Int] = Map(
     "MCP semantic search" -> 84,
     "Table list, mode:semantic" -> 98,
