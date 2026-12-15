@@ -18,14 +18,15 @@ case "$lane" in
     prefix=chronicle.storage.mongodb.PostgresToMongo
     binary=MONGODB_BIN
     # The fixture's bound on ONE PART's command, in place of its default of an hour (the owner's rule for a lane's guard:
-    # about twice its largest measured whole time). Measured before the parts, on 15 December 2026: 2,453 s whole with
-    # 18 suites and 2,662 s with 19 (host load 23 and 34).
-    # PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from each part's measured whole time.
-    bound=(--child-timeout-seconds=6150)
-    # First values (15 Dec, 46 classes, 8,594 s of suite time by .local/brief/PAIR-TIMES-MG.md): parts of 2,158, 2,120, 2,152
-    # and 2,166 s (estimates).
+    # about twice its largest measured whole time). Measured on 15 December 2026 with 49 classes in four parts, built side
+    # by side in the Nix sandbox (host load 27 to 65): 8,396 s of suite time together, the fullest part 3,118 s, all four
+    # built in 3,355 s with the compile. With the seed below the fullest part is projected at 2,919 s of suite time and
+    # about 250 s of compile and server start: the bound is about twice that.
+    bound=(--child-timeout-seconds=6300)
+    # Set on 15 Dec for 52 classes from each class's largest measured suite time (11,611 s together), the assignment
+    # simulated for seeds 1 to 60,000: parts of 2,905, 2,919, 2,880 and 2,907 s.
     pair_parts=4
-    group_seed=115830
+    group_seed=6564
     ;;
   clickhouse)
     config=PostgresClickHouseSuites
@@ -36,11 +37,14 @@ case "$lane" in
     # built side by side in the Nix sandbox beside another landing's verification (host load 41 to 57): the parts'
     # commands took 4,005 s, 3,858 s and 4,145 s, the compile included (3,815, 3,673 and 3,956 s of suite time). The
     # same 25 classes run one after another on the host took 8,169 s.
-    bound=(--child-timeout-seconds=8400)
-    # First value (15 Dec, 25 classes, times of .local/brief/PAIR-TIMES.md, Files control 1,300 s, lost root 1,047 s):
-    # parts of 2,543, 2,658 and 2,565 s (estimates).
-    pair_parts=3
-    group_seed=1473
+    # PROVISIONAL (the coordinator, 15 Dec): for ONE measuring build of the six parts below; replaced at the cut by about
+    # twice the fullest part's measured whole time.
+    bound=(--child-timeout-seconds=10800)
+    # Set on 15 Dec for 53 classes from each class's largest measured suite time (28,959 s together), the assignment
+    # simulated for seeds 1 to 60,000: parts of 4,947, 4,786, 4,747, 4,825, 4,715 and 4,938 s. Re-picked at the cut with
+    # the classes merged until then.
+    pair_parts=6
+    group_seed=58704
     ;;
   *) refuse 'expected mongodb or clickhouse' ;;
 esac
