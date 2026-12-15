@@ -89,6 +89,16 @@ private[clickhouse] object ClickHouseManifestPayload {
         (segment.hi == Points.Open || segment.hi._1 == 0) && (version != 0 || segment.origin == gen.id))
       segment.origin
   }
+  /** The batch's proof for the slot it is asked for: a point of its range. A flat or root batch (its origin is its lineage) holds a row for
+    * every point of its range. A child version's batch holds fewer: `ChroniclePublication.pieces` records a part's range as
+    * `(0, last + 1)` to `(0, fresh.max + 1)` with `last` before the first piece at a child's first part, so the range also spans the
+    * slots the child inherits (and those between its rewritten windows), whose rows are their origins' (`ChronicleGenerations.Held.query`
+    * clips every batch by its segment for the same reason). What this reader can check of such a batch without another read is that its
+    * stored count is at least one and no more than its range; the row of the slot itself is proved by the piece query that follows. */
+  private def holds(b: StoredBatch, slot: Int): Boolean = {
+    val range = b.hi._2 - b.lo._2
+    b.lo._2 <= slot && slot < b.hi._2 && (if (b.origin == b.lineage) b.rows == range else b.rows >= 1L && b.rows <= range)
+  }
   private def address(work: Work, gen: StoredGeneration, from: UUID, ordinal: Int): StoredBatch = {
     val q = SnapshotQuery(s"SELECT key, body, s1, s2, a1, a2 FROM batches WHERE $Covers LIMIT 2",
       List(SnapshotTable("batches", Batch.name, BatchRow.of(gen.lineage, Lane, from))), List("slot" -> Parameter.Whole(ordinal.toLong)))
@@ -96,7 +106,7 @@ private[clickhouse] object ClickHouseManifestPayload {
       val row = Row(Batch.name, r.text("key"), r.text("body"), Columns.empty.copy(s1 = r.text("s1"), s2 = r.text("s2"), a1 = r.texts("a1"), a2 = r.texts("a2")))
       val b = decode(BatchRow.value(row))
       requireProof(BatchRow.row(b) == row && b.lineage == gen.lineage && b.kind == Lane && b.origin == from &&
-        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && b.rows == b.hi._2 - b.lo._2 &&
+        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && holds(b, ordinal) &&
         ClickHouseTransferSources.stageName(b.stage) && ClickHouseTransferSources.stageName(b.second))
       b
     })
@@ -267,7 +277,7 @@ private[clickhouse] object ClickHouseManifestPayload {
       val row = Row(Batch.name, r.text("key"), r.text("body"), Columns.empty.copy(s1 = r.text("s1"), s2 = r.text("s2"), a1 = r.texts("a1"), a2 = r.texts("a2")))
       val b = decode(BatchRow.value(row))
       requireProof(BatchRow.row(b) == row && b.lineage == gen.lineage && b.kind == Lane && b.origin == origins(at) &&
-        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && b.rows == b.hi._2 - b.lo._2 &&
+        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && holds(b, at) &&
         ClickHouseTransferSources.stageName(b.stage) && ClickHouseTransferSources.stageName(b.second))
       at -> b
     }, asked)
@@ -345,11 +355,12 @@ private[clickhouse] object ClickHouseManifestPayload {
       List("choices" -> packed(requests.map(r => Json.arr(Json.fromInt(r.at), Json.fromInt(r.slot), Json.fromString(prefixes(r.at)))))))
     val batches = complete(work.read(q) { r =>
       val at = r.whole("wanted").toInt
-      val gen = byAt.getOrElse(at, mismatch()).gen
+      val forSlot = byAt.getOrElse(at, mismatch())
+      val gen = forSlot.gen
       val row = Row(Batch.name, r.text("key"), r.text("body"), Columns.empty.copy(s1 = r.text("s1"), s2 = r.text("s2"), a1 = r.texts("a1"), a2 = r.texts("a2")))
       val b = decode(BatchRow.value(row))
       requireProof(BatchRow.row(b) == row && b.lineage == gen.lineage && b.kind == Lane && b.origin == origins(at) &&
-        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && b.rows == b.hi._2 - b.lo._2 &&
+        b.lo._1 == 0 && b.hi._1 == 0 && b.lo._2 >= 0 && holds(b, forSlot.slot) &&
         ClickHouseTransferSources.stageName(b.stage) && ClickHouseTransferSources.stageName(b.second))
       at -> b
     }, requests.map(_.at).toSet)
