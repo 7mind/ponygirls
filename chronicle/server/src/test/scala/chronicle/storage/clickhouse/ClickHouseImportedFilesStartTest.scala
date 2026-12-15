@@ -28,6 +28,37 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
+/** What a case reads of a directory and of a database independently of the product (shared with the pair of the Files control). */
+private[clickhouse] object ImportedFilesObservations {
+  type Entries = Map[String, (String, Long, Long, Long, Option[(Long, String)])]
+  def number(found: java.util.Map[String, AnyRef], name: String): Long = found.get(name).asInstanceOf[java.lang.Number].longValue()
+  /** Every entry under `dir`, without following a link: its name, its type, device and inode, and of a regular file its link
+    * count, length and SHA-256. */
+  def listing(dir: Path): Entries = Using.resource(Files.walk(dir)) { walk =>
+    walk.iterator().asScala.map { p =>
+      val attributes = Files.readAttributes(p, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      val unix = Files.readAttributes(p, "unix:dev,ino,nlink", LinkOption.NOFOLLOW_LINKS)
+      val kind = if (attributes.isSymbolicLink) "link" else if (attributes.isDirectory) "directory" else if (attributes.isRegularFile) "file" else "other"
+      val content = Option.when(attributes.isRegularFile)(attributes.size -> java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(p))))
+      dir.relativize(p).toString -> ((kind, number(unix, "dev"), number(unix, "ino"), if (attributes.isRegularFile) number(unix, "nlink") else 0L, content))
+    }.toMap
+  }
+  type Image = (Vector[(String, String)], Vector[(Long, String, String, String, Long, Long, String, String)])
+  /** Every table definition and every physical row of `control`, as they are stored. */
+  def image(db: TestDatabase): Image = (
+    db.rows("SELECT name, create_table_query FROM system.tables WHERE database = currentDatabase() ORDER BY name")
+      .map(row => row.text("name") -> row.text("create_table_query")),
+    db.rows("SELECT seq, kind, key, body, deleted, n1, commit_id, s1 FROM control ORDER BY seq, kind, key, commit_id")
+      .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.whole("n1"), row.text("commit_id"), row.text("s1"))))
+  /** Every version of every row of the given kinds. */
+  def versions(db: TestDatabase, kinds: Set[String]): Vector[(Long, String, String, String, Long, String)] =
+    db.rows(s"SELECT seq, kind, key, body, deleted, commit_id FROM control WHERE kind IN (${kinds.toList.sorted.map(k => s"'$k'").mkString(",")}) ORDER BY seq, kind, key, commit_id")
+      .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.text("commit_id")))
+  /** What a file placement keeps in `control`: the ownership and the recovery rows of its objects (never the spans). */
+  val Ownership: Set[String] = Set(ChronicleKinds.FileRoot, ChronicleKinds.FileObject, ChronicleKinds.FileOwned, ChronicleKinds.FileObserved,
+    ChronicleKinds.FileOrphan, ChronicleKinds.UploadFileProof).map(_.name)
+}
+
 /** The start of a completed import whose upload bytes lie in a directory that the target inherited
   * ([[ClickHouseImportedFilesStart]]) on an owned server and a real directory. The import is REAL: the importer of the Files
   * placement reserves, copies, fills, reads back through the lent directory, verifies on its inventory, retires, hands the
@@ -39,6 +70,8 @@ import scala.util.Using
   * lengths, digests, link counts of regular files) and the database through an independent image, before and after every
   * probe, refusal, admission and scan. A refusal is told by its code. Plants are made in the stored form and read back. */
 final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
+  import ImportedFilesObservations.*
+
   override val munitTimeout: scala.concurrent.duration.Duration = ClickHouseAdapter.LegBound
 
   private val deployed: Config = {
@@ -70,36 +103,9 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
 
   // ---- what a case reads of the directory and of the database, independently of the product ----
 
-  private type Entries = Map[String, (String, Long, Long, Long, Option[(Long, String)])]
-  private def number(found: java.util.Map[String, AnyRef], name: String): Long = found.get(name).asInstanceOf[java.lang.Number].longValue()
-  /** Every entry under `dir`, without following a link: its name, its type, device and inode, and of a regular file its link
-    * count, length and SHA-256. */
-  private def listing(dir: Path): Entries = Using.resource(Files.walk(dir)) { walk =>
-    walk.iterator().asScala.map { p =>
-      val attributes = Files.readAttributes(p, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
-      val unix = Files.readAttributes(p, "unix:dev,ino,nlink", LinkOption.NOFOLLOW_LINKS)
-      val kind = if (attributes.isSymbolicLink) "link" else if (attributes.isDirectory) "directory" else if (attributes.isRegularFile) "file" else "other"
-      val content = Option.when(attributes.isRegularFile)(attributes.size -> java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(p))))
-      dir.relativize(p).toString -> ((kind, number(unix, "dev"), number(unix, "ino"), if (attributes.isRegularFile) number(unix, "nlink") else 0L, content))
-    }.toMap
-  }
-  private type Image = (Vector[(String, String)], Vector[(Long, String, String, String, Long, Long, String, String)])
-  /** Every table definition and every physical row of `control`, as they are stored. */
-  private def image(db: TestDatabase): Image = (
-    db.rows("SELECT name, create_table_query FROM system.tables WHERE database = currentDatabase() ORDER BY name")
-      .map(row => row.text("name") -> row.text("create_table_query")),
-    db.rows("SELECT seq, kind, key, body, deleted, n1, commit_id, s1 FROM control ORDER BY seq, kind, key, commit_id")
-      .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.whole("n1"), row.text("commit_id"), row.text("s1"))))
-  /** Every version of every row of the given kinds. */
-  private def versions(db: TestDatabase, kinds: Set[String]): Vector[(Long, String, String, String, Long, String)] =
-    db.rows(s"SELECT seq, kind, key, body, deleted, commit_id FROM control WHERE kind IN (${kinds.toList.sorted.map(k => s"'$k'").mkString(",")}) ORDER BY seq, kind, key, commit_id")
-      .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.text("body"), row.whole("deleted"), row.text("commit_id")))
   private def count(db: TestDatabase, kind: String): Long = db.rows(s"SELECT count() AS n FROM control WHERE kind = '$kind' AND deleted = 0").head.whole("n")
   private def commitOf(db: TestDatabase, kind: String): String =
     db.rows(s"SELECT commit_id FROM control WHERE kind = '$kind' AND key = '${ClickHouseTransferRows.Archive}' AND deleted = 0").head.text("commit_id")
-  /** What a file placement keeps in `control`: the ownership and the recovery rows of its objects (never the spans). */
-  private val Ownership: Set[String] = Set(ChronicleKinds.FileRoot, ChronicleKinds.FileObject, ChronicleKinds.FileOwned, ChronicleKinds.FileObserved,
-    ChronicleKinds.FileOrphan, ChronicleKinds.UploadFileProof).map(_.name)
   private def timed[A](what: String)(work: => A): A = {
     val started = System.nanoTime()
     def load = java.lang.management.ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage

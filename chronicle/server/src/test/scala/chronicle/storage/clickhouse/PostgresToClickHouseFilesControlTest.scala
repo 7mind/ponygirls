@@ -15,6 +15,8 @@ import java.nio.file.attribute.{BasicFileAttributes, PosixFilePermissions}
 import java.security.MessageDigest
 import java.util.UUID
 import ponygirls.clickhouse.{EngineConfig, Engines}
+import ponygirls.retrieval.EmbeddingManifest
+import chronicle.storage.clickhouse.ImportedFilesObservations as Observations
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -56,6 +58,8 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
   private final class Hooks {
     @volatile var afterCommit: (ImportUnit, JournalEntry) => Unit = (_, _) => ()
     @volatile var beforeVerify: () => Unit = () => ()
+    @volatile var afterVerify: () => Unit = () => ()
+    @volatile var beforeComplete: () => Unit = () => ()
   }
   private final class Tap(base: StoreImport, hooks: Hooks) extends StoreImport {
     def standing(freeze: Option[FreezeId]): IO[TargetStanding] = base.standing(freeze)
@@ -71,8 +75,10 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
     def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] = measured("fill")(base.fill(reservation, progress, bounds))
     def disable(cancelling: Cancelling): IO[Disabled] = base.disable(cancelling)
     def negativeDecision(id: FreezeId): IO[Option[NegativeDecision]] = base.negativeDecision(id)
-    def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] = IO(hooks.beforeVerify()) *> measured("verifyAt")(base.verifyAt(reservation, witness))
-    def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] = base.complete(verified, retirement, root)
+    def verifyAt(reservation: Reservation, witness: ReadbackWitness): IO[Verified] =
+      IO.blocking(hooks.beforeVerify()) *> measured("verifyAt")(base.verifyAt(reservation, witness)).flatTap(_ => IO.blocking(hooks.afterVerify()))
+    def complete(verified: Verified, retirement: Retirement, root: Option[RootHandoff]): IO[Complete] =
+      IO.blocking(hooks.beforeComplete()) *> base.complete(verified, retirement, root)
     def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = measured("readback")(base.exporting(bounds)(work))
   }
 
@@ -179,6 +185,82 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
       ClickHouseSuccessorRoot.resource(EngineConfig.production(f.db.endpoint), authority.declaration, b.accountKeyIdentity, b.adoption, b.policy,
         Bounds.Production, authority.defaultIndexing.enabled, root.location, pin)
     }
+    /** The config as the command resolved it from the file it was given: what its authority was derived from. */
+    lazy val resolved: Config = spec("run").source.embedding match {
+      case EmbeddingBlock.Declared(embedding) => spec("run").source.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding), None))
+      case _ => cfg
+    }
+    private def settings: EngineConfig = EngineConfig.production(f.db.endpoint)
+    private def observed = (Observations.listing(root.path), Observations.image(f.db))
+    /** Before the completion neither the successor's resource nor the dark entrance of the Files import (its probe, which every
+      * start needs first) admits anything, whatever the directory holds (a surplus object, the hand-off stamp): each refuses
+      * by its type from what the DATABASE says, before a directory is opened (the command may hold the directory's lock at the
+      * very moment: it is not what refuses), and the directory and the database are as they were. */
+    def refusedBeforeComplete(): Unit = {
+      val before = observed
+      assertEquals(intercept[TransferFailure](run(successor().use(_ => IO.unit))).code, Refusal.RootAuthority)
+      assertEquals(intercept[DomainError](run(ClickHouseImportedFilesStart.probe(settings))).code,
+        ClickHouseSelectedFailures.importedAnswer(ClickHouseImportedStoreStart.Reason.Standing).code)
+      assertEquals(observed, before)
+      assertEquals(recoveryRows, 0L)
+    }
+    /** After the completion: the dark entrance starts the import on the directory it inherited, twice; nothing reachable from the
+      * admitted storage claims, unlinks or moves an inherited file; the directory and the ownership rows are as they were. */
+    def admitted(inherited: Map[String, Long]): Unit = {
+      val config = resolved
+      val before = observed
+      val owners = Observations.versions(f.db, Observations.Ownership)
+      val probed = run(ClickHouseImportedFilesStart.probe(settings))
+      assertEquals(observed, before)
+      def serve[A](use: ClickHouseDeclaredBootstrap.Ready => A): A = {
+        val current = run(ClickHouseImportedFilesStart.probe(settings))
+        assertEquals(current.occurrence, probed.occurrence)
+        run(ClickHouseImportedFilesStart.start(settings, config, EmbeddingResolution.declared(config, Some(current.adoption)), current, Bounds.Production,
+          pin, root.location).use(ready => IO.blocking(use(ready))))
+      }
+      var sources = Set.empty[UUID]
+      serve { ready =>
+        val placement = ready.native.filePlacement.get
+        // Admission reads the directory and writes none of it.
+        assertEquals(Observations.listing(root.path), before._1)
+        val entries = ready.native.reading(view => view.range(ChronicleKinds.FileObject.page()(None, 1000)).map(ClickHouseFileRows.entry(placement.binding, _)))
+        assertEquals(entries.map(_.id).toSet, inherited.keySet.map(name => ObjectId.fromHex(name.split('/').last)))
+        assert(entries.forall(_.disposition == ClickHouseFileRows.Disposition.Named), "every inherited object is named by the import")
+        sources = entries.flatMap(_.owner.map(_.source)).toSet
+        inherited.foreach { (name, length) =>
+          val id = ObjectId.fromHex(name.split('/').last)
+          assertEquals(placement.bytes.read(id, 0, length.toInt).toVector, Files.readAllBytes(root.path.resolve(name)).toVector)
+        }
+        // The head's own read of a session that the import named: the first revision is a prefix of the second.
+        sources.foreach { source =>
+          val first = ready.native.rawStore(64).raw("a", source, Some(1)).files
+          val last = ready.native.rawStore(64).raw("a", source, None).files
+          assert(first.nonEmpty && last.nonEmpty && last.head.content.startsWith(first.head.content), "the inherited files are read through their revisions")
+        }
+        // Every populated shard, walked by the real scan of the admitted storage: no scope is entered.
+        val recovery = new ClickHouseFileRecovery(ready.native, placement)
+        before._1.keys.filter(_.matches(FileLayout.Objects + "/[0-9a-f]{2}")).foreach(shard => assertEquals(recovery.scan(chronicle.storage.files.Shard(Integer.parseInt(shard.split('/').last, 16)), None), None))
+        assertEquals(observed._1, before._1)
+        assertEquals(Observations.versions(f.db, Observations.Ownership), owners)
+        assertEquals(recoveryRows, 0L)
+      }
+      assertEquals(observed._1, before._1)
+      // A second admission, which purges every inherited source, and maintenance, which sweeps uploads: nothing is unlinked.
+      assert(sources.nonEmpty)
+      serve { ready =>
+        sources.foreach(source => assert(ready.native.mutations.mutate("a")(_.purge(source))))
+        (1 to 3).foreach { _ =>
+          run(ready.native.maintenance.deletePurged)
+          run(ready.native.maintenance.sweepUploads)
+        }
+      }
+      assertEquals(observed._1, before._1)
+      assertEquals(Observations.versions(f.db, Observations.Ownership), owners)
+      assertEquals(recoveryRows, 0L)
+      // The head is later than the completion's and the import starts a third time.
+      serve(_ => ())
+      assertEquals(observed._1, before._1)
+    }
     def recoveryRows: Long = f.db.rows(s"SELECT count() AS n FROM control WHERE deleted = 0 AND kind IN ('${ChronicleKinds.FileObserved.name}', '${ChronicleKinds.FileOrphan.name}')")
       .head.whole("n")
   }
@@ -214,7 +296,7 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
         val original = root.path.resolve(existing)
         val twin = ObjectId.fromHex(original.getFileName.toString)
         val surplus = original.resolveSibling(ObjectId(twin.high ^ 1L, twin.low ^ 0x5a5aL).hex)
-        w.hooks.beforeVerify = () => { Files.copy(original, surplus, StandardCopyOption.COPY_ATTRIBUTES); () }
+        w.hooks.beforeVerify = () => { Files.copy(original, surplus, StandardCopyOption.COPY_ATTRIBUTES); w.refusedBeforeComplete() }
         val held = w.invoke("resume")
         assertEquals((held.code, held.refusal, held.kind), (1, Some("UnnamedErasePending"), Some("FileExtent")), held.text)
         val planted = listing(root.path)
@@ -226,11 +308,14 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
           case other => fail(s"not Ready: $other")
         }
         assertEquals(w.recoveryRows, 0L)
+        w.refusedBeforeComplete()
         println("  step 2 held: a surplus object refused the verification typed; nothing was verified, retired, stamped, ticketed or erased")
 
         // 3. The unnamed object goes (this test's own file); a fresh resume verifies on the real inventory and completes.
         Files.delete(surplus)
         w.hooks.beforeVerify = () => ()
+        w.hooks.afterVerify = () => w.refusedBeforeComplete()
+        w.hooks.beforeComplete = () => w.refusedBeforeComplete()
         assertEquals(listing(root.path), untouched)
         val done = w.invoke("resume")
         assertEquals((done.code, done.out.exists(_.contains(" completed ")), done.refusal), (0, true, None), done.text)
@@ -257,6 +342,8 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
             assertEquals(placement.bytes.read(id, 0, length.toInt).toVector, Files.readAllBytes(root.path.resolve(name)).toVector)
           }
         }))
+        w.admitted(objects)
+        println("  step 4 (admission) held: the dark entrance started the import twice and a third time after a purge; no scan, purge or sweep claimed or unlinked an inherited file")
         println("  step 4 held: the source Retired, the target Complete with this hand-off, no recovery row, the successor reads what it inherited")
       } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).foreach(Files.delete))
     }}}}}
