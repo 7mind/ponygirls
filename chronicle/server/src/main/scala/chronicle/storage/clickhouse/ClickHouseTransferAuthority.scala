@@ -62,7 +62,9 @@ private[clickhouse] object ClickHouseTransferAuthority {
     requireSupported(record.kind)
     val rows = try record match {
       case r: Record.User =>
-        check(directory.contains(r.id), Refusal.Deployment, Some(r.kind))
+        // A user that no declaration holds (an imperative account that an administrator approved, or a declared user since
+        // removed) is stored as it is recorded and is never an administrator: `admins` holds declared ids only. Its login,
+        // flag and credential identity are bound by the manifest and, on readback, by this same projection.
         Vector(UserRow.row(StoredUser(r.id, r.login, r.enabled, directory.admins(r.id), r.credentialIdentity)), LoginRow.row(r.login -> r.id))
       case r: Record.Group => Vector(Sharing.groupRow(r.id, r.owner, r.name))
       case r: Record.Member => Sharing.transferredMember(r.group, r.user)
