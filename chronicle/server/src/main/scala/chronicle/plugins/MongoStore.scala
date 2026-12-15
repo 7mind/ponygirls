@@ -1,15 +1,16 @@
 package chronicle.plugins
 
 import chronicle.*
-import chronicle.storage.mongodb.MongoSelectedStore
+import chronicle.storage.mongodb.{MongoReleaseLaunch, MongoSelectedStore}
 import distage.*
 import java.time.Clock
 import ponygirls.storage.Store
 
-/** Registered for the MongoDB axis, which the public selector does not admit. */
+/** Registered for the MongoDB axis, which the public selector admits (`storage/mongodb/MongoRelease.scala`): the launcher of the
+  * selection the operator made (`MongoReleaseLaunch`), and every port from the one archive it acquired. */
 private[chronicle] object MongoStore extends ModuleDef {
   tag(Store.Mongo)
-  make[StoreLaunch].from((selected: NativeStoreSettings) => MongoSelectedStore.launch(selected))
+  make[StoreLaunch].from((selected: NativeStoreSettings) => MongoReleaseLaunch.launch(selected))
   make[ArchiveLifecycle].from((selected: MongoSelectedStore) => selected.storage: ArchiveLifecycle)
   make[SessionArchive].from((selected: MongoSelectedStore) => selected.storage: SessionArchive)
   make[SessionReads].from((selected: MongoSelectedStore) => selected.storage: SessionReads)

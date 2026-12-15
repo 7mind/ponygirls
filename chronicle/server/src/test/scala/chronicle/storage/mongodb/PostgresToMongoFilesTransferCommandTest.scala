@@ -641,9 +641,13 @@ final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
       assertEquals(w.sourceNow(), SourceStanding.Active(w.archive): SourceStanding)
       w.authority
 
-      // The shipped entrance is closed to the very same configuration: refused before anything is frozen or opened.
-      val shipped = w.invoke(List("run", w.id.value.toString), via = TransferCommand.shipped)
-      assertEquals((shipped.code, shipped.refusal), (1, Some(Refusal.NotReady.toString)), shipped.text)
+      // Main.run with the shipped registry, for this configuration with a scratch directory that does not exist: MongoDB's Files slot
+      // is passed and the scratch directory is refused (the next check in the command's order, with one answer on a host and in the
+      // build sandbox), before the directory, the target or the freeze is reached.
+      val transfer = w.json.hcursor.downField("transfer").focus.get.mapObject(_.add("scratchDirectory", Json.fromString(w.work.resolve("absent-scratch").toString)))
+      val absent = Files.writeString(w.work.resolve("config-absent-scratch.json"), TransferCommandTestInputs.put(w.json, "transfer", transfer).noSpaces)
+      val (exit, _, lines) = IdentityCases.command("migrate-store", absent.toString, "run", w.id.value.toString)
+      assertEquals((exit, lines.exists(_.endsWith(" invalid member=transfer.scratchDirectory"))), (2, true), lines.mkString("\n"))
       assertEquals(w.snapshot(), zero)
       assertEquals(w.real.get, 0)
 

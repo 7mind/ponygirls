@@ -413,7 +413,8 @@ final class MongoAuthenticatedStoreTest extends ServerSuite {
       assert(!server.exposes(List(raw, told).map(found => found.line + found.texts).mkString + rawOutput + toldOutput), "a refusal printed a credential")
       // The server's own refusal, told by its store code and its number, not by `internal` or by a driver's text.
       assertEquals(raw.store, Some("store-fault" -> Some(Unauthorized)))
-      assertEquals(told.code, "store-fault")
+      // The process line names the standing: the server's authorization refusal of a configured principal (ruling L).
+      assertEquals(told.code, "store-grants")
       // The residue is the standing the next start re-enters (MongoDeclaredBootstrap header, "What survives an interruption"): the bare
       // collections without their indexes, no document but the store's head at 0, in both databases (ruling J).
       for (name <- List(database, other)) {

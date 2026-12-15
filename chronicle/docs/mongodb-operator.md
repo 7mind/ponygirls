@@ -1,29 +1,154 @@
-**MongoDB is NOT released in this revision: no server, command or hosting module of it serves an archive on MongoDB.**
-
 # Chronicle on MongoDB: operator page
 
 This page is the one statement of what this revision does with `storage: "mongodb"` and with a MongoDB target of
-`migrate-store`; the [README](../README.md#selecting-a-store) states PostgreSQL and memory. The release of MongoDB fills it.
+`migrate-store`; the [README](../README.md#selecting-a-store) states PostgreSQL and memory. MongoDB is **released**:
+the shipped server serves a declared MongoDB configuration, and `migrate-store` carries a PostgreSQL archive to
+MongoDB on either placement. Production stays on PostgreSQL; no production transfer is planned. Where a command or a
+hosting feature needs a mechanism or an acceptance that does not exist, the server answers with a typed refusal and
+this page names it (the owner's rule); each such answer is marked **(rule)** below.
 
 ## Standing in this revision
 
-Can serve: no. Can import (`migrate-store` target): no. Can run a stopped command: no. Can reclaim: no.
+S = upload bytes in the store (`files` absent or `"store"`), F = an ordinary directory (`files: "filesystem"`,
+`data_dir`), IF = the directory a completed file-placed transfer handed off (`inheritedFiles`, below).
 
-| What the operator does | Answer today | Code |
+| | S | F | completed import, S | IF |
+|---|---|---|---|---|
+| Can serve (`serve`) | yes | yes | yes (checked first serving) | yes (checked first serving) |
+| Can import (`migrate-store` target) | yes | — | — | yes (Files placement) |
+| Can run a stopped command | `search-fill`, `search-verify [pieces]`, `search-verify-held` | the same | the same, after one serving | the same, after one serving |
+| Can reclaim | the scheduled upkeep of `serve` | the same | the same | the same handle's upkeep (see limits) |
+
+| What the operator runs | Answer | Code (stage) |
 |---|---|---|
-| `storage: "mongodb"` with any verb of `chronicle-server` (`serve`, `serve-standby`, `migrate`, `reseed-claim-order`, `search-fill`, `search-verify`, `count-embedding-change`) | refused while the file is read, before any other member is read and before anything is contacted; exit 1. The refusal names the work that remains: the archive index; second-space rules; serving wiring | `stage=config code=config` |
-| `search-verify-held`, `collect-store` | not a verb of the shipped server: its usage, exit 1 | none |
-| `migrate-store CONFIG run UUID` with a MongoDB target, Store or Files placement | refused before anything is frozen or opened at the target, for an empty archive too; exit 1. MongoDB has its endpoint and a checked, read-only reopen, but no released opener and no rehearsal on a restored representative database. A completed successor is not served either: the serving selection stays refused | `NotReady` |
-| `smind.services.chronicle.storage = "mongodb"` (NixOS) or `smind.hm.services.chronicle.storage = "mongodb"` (Home Manager) | the host is refused by the module's release veto | assertion |
+| `serve CONFIG` | serves; restart rechecks and never re-imports | failures below |
+| `serve-standby CONFIG` | **(rule)** refused before any contact: use one active MongoDB service; a writable standby is not offered | `config` (`serve-standby`) |
+| `migrate`, `reseed-claim-order`, `count-embedding-change CONFIG` | **(rule)** refused after the configuration is read, before any store, model or JDBC handle: these are PostgreSQL's tools (candidates are judged first, `invalid`) | `config` (the verb) |
+| `collect-store CONFIG` | **(rule)** there is no stopped-store authority: refused before any contact, whether the service runs or not; reclaim is the scheduled pass of `serve` | `collection-unavailable` (`collect-store`); an extra argument `invalid` |
+| a configuration whose embedding a provider reports (`embedding.manifestUrl`) | **(rule)** refused on the file read, before any store or provider is contacted, for a new and for an existing archive: declare the embedding | `config` (`config`) |
+| `search-fill CONFIG [PACE_MS]` | ordinary walk, then the held walk; reports each and their conjunction; incomplete exits 1 | a bad pace `config` (`config`) |
+| `search-verify CONFIG [pieces]`, `search-verify-held CONFIG` | independent verdicts, one final report, incomplete exits 1 | other arguments `invalid` |
+| a strict command on a laid-out archive no serving installed (any selection) | serve it once first | `migration-required` |
+| `search-verify-held`, `collect-store` with a file that cannot be read | the usage line, exit 1 (these verbs are MongoDB's own; without a readable MongoDB file the entry point does not know them) | none |
+| `password-hash` | as on every store | — |
 
 ## Select and start
 
-## Roles, commands, hosting and the scope rule
+The server's file is read by `ConfigFile.read`; it holds no JDBC member. `search` is required: the shared index,
+exact scans and an explicit positive deadline (no legacy or approximate reader).
+
+```json
+{ "storage": "mongodb",
+  "mongodb": { "url": "mongodb://db1:27017,db2:27017/?replicaSet=rs0", "database": "chronicle",
+               "user": "chronicle", "passwordFile": "/run/secrets/chronicle-mongodb", "authSource": "admin",
+               "startWaitMs": 120000 },
+  "search": { "index": "shared", "indexDeadlineMs": 5000 },
+  "embedding": { "model": "…", "revision": "…", "dimensions": 768, "queryPrefix": "…", "documentPrefix": "…", "…": "…" },
+  "…": "users, listen address, models as on PostgreSQL" }
+```
+
+- `url` names the replica set (units of work are transactions); credentials never go into it: `user`,
+  `passwordFile` and `authSource` are given together or not at all. `startWaitMs`: 1,000 to 3,600,000 (default 120 s).
+- F: add `"files": "filesystem", "data_dir": "/abs/dir"`. The directory is checked from `/`: every ancestor owned by
+  root or the service's user and not writable by others unless sticky; the directory itself the service's, mode
+  0700, a local Linux file system (no network, FUSE, 9p or virtiofs); it is never repaired.
+- IF: instead of `files`/`data_dir`, the dedicated member with the directory and its COMPLETE pin, copied from the
+  transfer's own `targetPlacement` (never read from the database, the marker or the directory):
+  `"inheritedFiles": {"directory": "/abs/dir", "pin": {"version": 1, "archive": "UUID", "nonce": "UUID", "device": N, "inode": N}}`.
+  It is served under the production bounds that the shipped `migrate-store` ran under. A malformed member, or one
+  beside `files`/`data_dir`, is refused `config` on the read. An inherited selection is never retried as an ordinary
+  one, nor the other way round: a wrong pin answers `store-placement`, another directory `store-binding`, a held
+  directory `store-busy`, a database without a completed import `conflict`.
+- A new archive starts only under the declared identity. The first serving of a completed import checks its evidence
+  and installs what the search needs; serve once, release, then run a stopped command. No automatic layout upgrade:
+  finish, or cancel and thaw, on the originating binary first.
+- There are no Models readings on MongoDB (the dashboard's Models view is absent).
+
+## Roles, commands, hosting
+
+- One serving process a database. A second `serve` on the same database is neither supported nor detected (read,
+  not tested): committed writes are fenced on the store head, but scheduled passes can overlap or be reported twice,
+  and on F the serving lock of the directory is a shard lock.
+- The scheduled pass of the active `serve` sweeps uploads, removes what purges left and collects the index queues,
+  at most 256 steps a namespace a turn; it reports backlog and the age of the oldest work, not reclaimable bytes,
+  and promises no erasure deadline. On IF the pass is that of the served handle (the same graph binding); named
+  cleanup on an inherited directory is proved, a scheduled turn on IF is not observed in a case.
+- NixOS (`smind.services.chronicle`) and Home Manager (`smind.hm.services.chronicle`) host MongoDB with
+  `storage = "mongodb"`, the `mongodb` options (`hosts`, `replicaSet`, `tls`, `database`, `login`, `startWaitMs`,
+  `readinessUnit`: a `NAME.service` of the same service manager that is active once the replica set accepts the
+  login) and `search.indexDeadlineMs`, with the upload bytes in the store (`files.placement = "store"`, the default).
+  NixOS loads the password with `LoadCredential`; Home Manager names the runtime file. No password enters the store,
+  the rendered file or the journal. The modules render no migration unit, no PostgreSQL credential and no backup unit
+  or timer; existing backups are left alone. Accepted under real service managers (the on-demand check
+  `nix build .#onDemand.chronicle-mongodb-vm`): an authenticated replica set, the system and the user service held
+  until their readiness unit is active, the service's own user, a restart of each, and reads and writes through the
+  second start.
+- **(rule)** Under these modules a MongoDB store with `files.placement = "filesystem"` refuses its start
+  (`store-binding`, observed in the VM check): nothing is served. The server outside the modules accepts a directory.
+- **(rule)** The modules create neither backups nor a standby: arrange a consistent backup of the database yourself.
+  An inherited directory (`inheritedFiles`) is not a module option.
 
 ## MongoDB principal and denial recovery
 
+The tested principal holds `readWrite` and `dbAdmin` on the store's database. Observed sufficient for a new start,
+ingest, publication and search: `find`, `insert`, `update`, `remove`, `listCollections`, `listIndexes`,
+`createCollection`, `createIndex` on that database; the scheduled pass needs `find`, `insert`, `update`, `remove`
+also on `retrieval_staged` (these are observations, not a proved minimum for every command).
+
+- A start that the server refuses for authorization (its number 13) under a configured login answers
+  **`store-grants`** (stage `migrate`, or `identity` where the first read is refused). Grant the missing privileges and
+  start again: the refused start leaves three empty collections (`ch_epochs`, `ch_layout`, `ch_users`) beside the
+  store head at 0, a standing the next start completes; do not erase it.
+- A wrong password, an unknown user or a wrong `authSource` answer `store-fault` (the driver's authentication failure
+  carries no server number); a configuration without a login against a server that enforces access answers
+  `store-fault` too. An empty or unreadable password file answers `credential-file`.
+- A denied scheduled pass is reported with the unit and the actions it needs; the next turn runs again.
+
 ## Offline transfer runbook
+
+1. PostgreSQL to one empty MongoDB database, Store or Files placement; no reverse, online or cross-placement
+   transfer. Keep the old binary, the same account key, users, declaration, deployment, indexing default and policy.
+   Stop every writer, standby and automatic restart on both sides first.
+2. The command file (separate from the server's): the PostgreSQL source, the `mongodb` target section,
+   `transfer.sourceArchive`, `transfer.scratchDirectory` (an existing private 0700 directory whose ancestry from `/`
+   is trusted), and for Files both `transfer.sourcePlacement` and `targetPlacement` as
+   `{"files": {"directory": ABS, "pin": {"version", "archive", "nonce", "device", "inode"}}}`.
+3. `migrate-store CONFIG run UUID` (a fresh UUID, never reused); on interruption the exact `resume UUID`; before
+   retirement `cancel UUID`; a lost target only `cancel UUID --target-is-lost H` with the printed confirmation.
+   Files transfers keep the objects in place and hand the directory off; nothing is served before Complete.
+4. Exit 0 with `completed source=retired target=complete`, `cancelled source=active target=disabled` or the
+   declared-lost line; 2 for an invalid invocation or member (e.g. `invalid member=transfer.scratchDirectory`);
+   1 for a refusal (`refused code=…`), an interruption (`status=unknown`, not a rollback) or pending cleanup.
+5. Then serve the successor: Store with the ordinary configuration, Files with `inheritedFiles` and the pin of step 2.
 
 ## Size and shape limits
 
+Each bound is refused whole when exceeded (no truncation); the first that applies wins.
+
+| Operation | Limit |
+|---|---|
+| Serving writes | 25,000 documents and 100,000 index entries a unit, 16 MiB a document, 45 s a unit, 20 s a statement; owner operations bounded by changed keys (e.g. 12,498 new jobs of a rebuild, 12,500 sessions revoked, 24,996 members of a deleted group); refusals `unit-too-large` / `unit-too-long` |
+| Search and upkeep | ≤256 collection steps a namespace a turn; 1,024 Float32 pieces a unit (1,026 refused); 16 open attempts a candidate; Cards fold 1,024 readable heads (1,025 `read-budget`); exact semantic or hybrid at 768 dimensions fits 20,000 pieces, refused at 21,846; word search scanned 32,769 refused |
+| Held and start | 256 legacy posting rows, 32 lineage runs, 8 MiB evidence; 128 restore prefixes a turn; reverse inventory 1,024 heads, 2 MiB reply |
+| Files import | Σ(length + 1) ≤ 256 MiB an origin and ≤ 64 MiB an object (`Limit kind=FileExtent` one byte beyond, before reserve); 128 names a page |
+| Import content and registry | 256 members a group, 256 admission facts a kind and namespace (257 `Limit`); revision or value 8 MiB, a raw line 4 MiB; manifest page 8 MiB |
+| Importer work and publication | collector report 128 KiB, 2,048 locators; 10,000 intervals a lane; 100,000 linked locators an origin; 12,000 tags a parent |
+| Search import | ≤1,024 ordered description pairs; 4 pieces advances (the fifth refused before reserve); heads initial or dead-absent at initial+1 |
+
+A measured fit is not an archive-size guarantee; a hardening review and a rehearsal on a production-sized copy
+precede any production transfer.
+
 ## Diagnostic index: code and operator action
+
+| Code | Action |
+|---|---|
+| `invalid`, `config`, `credential-file` | correct the arguments, the file, the declared identity, the placement member or the password file |
+| `store-grants` | grant the configured principal the privileges listed above on its database; start again |
+| `store-unavailable`, `admission-full`, `admission-timeout`, `runtime-closed`, `unit-too-long`, `conflict-with-writer`, `outcome-unknown`, `unit-too-large` | reach the replica set's primary, relieve contention or narrow the unit; an unknown commit is not a rollback |
+| `store-fault`, `store-layout`, `stored-row` | the store's own failure (incl. a refused login); inspect privately, it is no archive verdict |
+| `migration-required`, `store-unlaid`, `store-incomplete`, `store-catalogue`, `store-evidence`, `store-unsafe` | serve a genuinely new archive once; otherwise inspect or restore the database, never initialize over it |
+| `store-registry`, `store-ledger`, `store-limit` | the imported archive's registry, ledger or a checked read bound: restore a consistent store |
+| `conflict`, `transfer-reserved` | observe again; leave a reserved or verified database to its transfer |
+| `store-placement`, `store-binding`, `store-busy` | select the placement, pin and directory the archive has; stop the other holder |
+| `collection-unavailable` | no stopped-store authority: the scheduled pass of `serve` reclaims |
+| offline `NotReady` … `Interrupted` | `migrate-store`'s own codes, as in the README's transfer section |

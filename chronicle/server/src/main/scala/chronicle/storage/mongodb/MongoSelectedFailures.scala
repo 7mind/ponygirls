@@ -115,6 +115,22 @@ private[mongodb] object MongoSelectedFailures {
     case other => other
   }
 
+  /** The server's number of an authorization failure (`Unauthorized`): the principal lacks a privilege the statement needs, or
+    * holds none because it is not logged in. */
+  private val Unauthorized = 13
+  private val Grants = Answer("store-grants", "the MongoDB server refused the start for a privilege the configured principal lacks")
+
+  /** The process answer of a failure of a serving START (`serve`) under a configuration that names a login (`principal`):
+    * `store-grants` where the server refused a statement for authorization ([[MongoFailure]] of kind `Fault` with the server's
+    * number 13, by type and number, never by text). Without a login there is no principal to lack a privilege: the server's
+    * refusal of a client that did not log in keeps `store-fault`, as every other failure keeps what [[process]] tells. */
+  def start(error: Throwable, principal: Boolean): Throwable = error match {
+    case failure: MongoFailure if principal && unauthorized(failure) => typed(Grants)
+    case StorageFailure(_, _, failure: MongoFailure) if principal && unauthorized(failure) => typed(Grants)
+    case other => process(other)
+  }
+  private def unauthorized(failure: MongoFailure): Boolean = failure.kind == MongoFailure.Kind.Fault && failure.server.contains(Unauthorized)
+
   /** A start on the ordinary route found a completed import: the database changed after the observation selected that route. */
   def afterObservation(standing: MongoDeclaredBootstrap.Standing): Option[Throwable] = standing match {
     case MongoDeclaredBootstrap.Standing.Transfer(Some(MongoTransferJournal.Mode.Complete)) => Some(refusal(Reason.Moved))

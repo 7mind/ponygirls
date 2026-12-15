@@ -1,15 +1,17 @@
 package chronicle.storage.mongodb
 
 import cats.effect.{ExitCode, IO}
-import chronicle.{Check, ConfigFile, DomainError, EmbeddingIdentity, Main, NativeStoreSettings}
+import chronicle.{Check, ConfigFile, DomainError, EmbeddingBlock, EmbeddingIdentity, Main, NativeRelease, NativeStoreSettings}
 import chronicle.plugins.{CommandArchive, StoreLaunch}
 import distage.{DIKey, Module, Tag}
 import java.net.InetSocketAddress
+import ponygirls.runtime.StartFailure
 import ponygirls.runtime.StartFailure.{StageFailure, stage, unstage}
 
-/** The dark dispatch of the server's commands over a validated native MongoDB configuration: ONE entrance that takes the
-  * verb and the path of a configuration, reads it through the caller's reader (the dark entrance; the public selector
-  * still refuses MongoDB), and hands it to the existing owned paths: `servedOwned` for `serve`, `strict` for
+/** The dispatch of the server's commands over a validated native MongoDB configuration: the public route of the released
+  * store ([[Released]], over the file `Main` read and `Main.ownedServing` / `Main.ownedCommand`), and the test entrance that
+  * takes the verb and the path of a configuration and reads it through the caller's reader ([[run]]). Both hand the file to
+  * the existing owned paths: `servedOwned` for `serve`, `strict` for
   * the strict search commands and `collect-store`. `serve-standby` is refused typed, after the configuration is read and before anything is contacted. Nothing here opens a store, a JDBC handle or a second lifecycle: the
   * graph the caller gives is the one `StoreModules.launch` and `servedOwned` already build once.
   *
@@ -28,11 +30,35 @@ private[chronicle] object MongoDarkDispatch {
   /** What `serve-standby` answers on a MongoDB configuration: no acceptance exists of two serving processes on one MongoDB database. */
   private val Standby = "a standby is not offered on MongoDB: one serving process an archive"
 
+  /** What every verb answers on a MongoDB configuration whose embedding identity a provider reports: judged on the file read, before
+    * any store or provider is contacted, on a new archive and on an existing one alike. */
+  private val Reported = "MongoDB takes a declared embedding identity: declare the embedding; a reported identity is not offered on this store"
+
   /** The failure of a verb after its configuration was read, with the process answer of what raised it
     * ([[MongoSelectedFailures.process]]), in the stage it was raised in. The stage `config` is the reader's own fixed words. */
-  private val mapped: PartialFunction[Throwable, Throwable] = { case error =>
+  private def mapped(verb: String, principal: Boolean): PartialFunction[Throwable, Throwable] = { case error =>
     val (name, port, cause) = unstage(error)
-    if (name == "config") error else StageFailure(name, port, MongoSelectedFailures.process(cause))
+    if (name == "config") error
+    else StageFailure(name, port, if (verb == "serve") MongoSelectedFailures.start(cause, principal) else MongoSelectedFailures.process(cause))
+  }
+
+  /** The route of the released store: `Main` read the file, judged what it judges of the verb's arguments before that, and hands the
+    * verb here; serving and the strict commands are `Main`'s own production entrances. The verbs that only this store answers are
+    * `search-verify-held` and `collect-store`; a failure that reaches the process line without passing the dispatch (a background
+    * failure of the serving process) is told by the same mapping, by type. */
+  val Released: NativeRelease.Owned = new NativeRelease.Owned {
+    val verbs: Set[String] = Set("search-verify-held", MongoCollectionControl.CommandName)
+    def run(verb: String, arguments: List[String], file: ConfigFile): IO[ExitCode] =
+      on(verb, arguments, file, Main.ownedServing(_, true), Main.ownedCommand)
+    val known: StartFailure.Known = Function.unlift { (error: Throwable) =>
+      error match {
+        case _: DomainError => None
+        case other => MongoSelectedFailures.process(other) match {
+          case typed: DomainError => Some(typed.code -> typed.code)
+          case _ => None
+        }
+      }
+    }
   }
 
   def handles(verb: String): Boolean = Serving(verb) || Strict(verb) || PostgresOnly(verb)
@@ -57,19 +83,22 @@ private[chronicle] object MongoDarkDispatch {
         if (verb == "count-embedding-change") stage(verb, IO(CommandArchive.candidates(extras)).void)
         else if (Strict(verb)) IO.unit
         else stage(verb, IO(Check(extras.isEmpty, "invalid", s"$verb takes only the path of a configuration")))
-      judged *> stage("config", IO.blocking(read(path))).flatMap(file => on(verb, extras, file, graph, watch, out, hooks))
+      judged *> stage("config", IO.blocking(read(path))).flatMap(file => on(verb, extras, file,
+        Main.servedOwned[A](_, true, watch, graph, hooks.inspect, hooks.listening),
+        (selected, command) => Main.strict(selected, graph, command, watch, out)))
   }
 
-  private def on[A: Tag](verb: String, extras: List[String], file: ConfigFile, graph: Module, watch: EmbeddingIdentity.Watch,
-      out: String => Unit, hooks: Hooks[A]): IO[ExitCode] = file.nativeStore match {
-    case Some(_: NativeStoreSettings.Mongo) =>
+  private def on(verb: String, extras: List[String], file: ConfigFile, serve: ConfigFile => IO[ExitCode],
+      command: (ConfigFile, StoreLaunch.Command) => IO[Boolean]): IO[ExitCode] = file.nativeStore match {
+    case Some(selected: NativeStoreSettings.Mongo) =>
       if (PostgresOnly(verb)) stage(verb, IO.raiseError(DomainError("config", PostgresVerb)))
       else if (verb == "serve-standby") stage(verb, IO.raiseError(DomainError("config", Standby)))
+      else if (!file.embedding.isInstanceOf[EmbeddingBlock.Declared]) stage("config", IO.raiseError(DomainError("config", Reported)))
       else {
         (verb match {
-          case "serve" => Main.servedOwned[A](file, true, watch, graph, hooks.inspect, hooks.listening)
-          case _ => Main.strict(file, graph, StoreLaunch.Command(verb, extras), watch, out).map(done => if (done) ExitCode.Success else ExitCode.Error)
-        }).adaptError(mapped)
+          case "serve" => serve(file)
+          case _ => command(file, StoreLaunch.Command(verb, extras)).map(done => if (done) ExitCode.Success else ExitCode.Error)
+        }).adaptError(mapped(verb, selected.endpoint.login.nonEmpty))
       }
     case _ => stage("config", IO.raiseError(DomainError("config", "the MongoDB dispatch takes a MongoDB configuration")))
   }

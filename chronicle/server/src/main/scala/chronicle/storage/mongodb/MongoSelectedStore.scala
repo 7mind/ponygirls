@@ -170,6 +170,8 @@ private[chronicle] object MongoSelectedStore {
       val bytes = placement match {
         case NativeStoreSettings.Placement.InStore => MongoSearchReady.Placement.Native
         case NativeStoreSettings.Placement.OnDisk(root) => MongoSearchReady.Placement.Disk(root)
+        // An inherited directory takes the imported Files entrance (`MongoReleaseLaunch`), never this ordinary one.
+        case _: NativeStoreSettings.Placement.Inherited => throw MongoSelectedFailures.refusal(MongoImportedStoreStart.Reason.Placement)
       }
       def settings(config: Config) = MongoSearchReady.Settings(endpoint, config, runtime, Limits.production, bytes)
       def strict(command: StoreLaunch.Command, report: String => Unit, commands: MongoSearchCommands,
