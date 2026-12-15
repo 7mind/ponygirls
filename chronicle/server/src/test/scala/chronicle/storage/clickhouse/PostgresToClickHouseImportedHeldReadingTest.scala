@@ -185,7 +185,7 @@ private[clickhouse] object HeldReading {
           StoreCommand.same((ran.code, ran.out.size), (0, 1), ran.text)
           w.decision()
           w.sanitized(ran)
-          println(f"  the unsliced command: ${(System.nanoTime() - started) / 1e9}%.1f s, load $load")
+          println(f"  the unsliced command: ${(System.nanoTime() - started) / 1e9}%.1f s, load $load; physical rows/bytes (active parts): ${w.footprint()}; native units:\n    ${w.measure.summary}")
           publish(Arranged(w, f, path, Planted(ids, twin), served))
         } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
       }}
