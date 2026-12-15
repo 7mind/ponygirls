@@ -1,13 +1,19 @@
-# Chronicle on MongoDB under real service managers, in one owned VM (on demand: `nix build .#onDemand.chronicle-mongodb-vm`,
-# never part of verify). A real single-member replica set that ENFORCES authentication (key file, --auth), with one principal of
-# its own for each server; the shipped package as the NixOS system service and as the Home Manager user service of a lingering
-# user, both with the upload bytes in the store (files.placement = "store", the placement these modules host), each on its own
-# database and port. Observed for both services: the server is not active before the test releases its readiness unit; the
-# service's actual user; no principal's password in the journal; authenticated writes and reads through the API, a restart, and
-# reads and writes after it. Observed for the system service only: the order and the requirement of the units, the absent
-# migration unit and backup timer, and that the rendered file holds no password (the user unit's text is the subject of the
-# module check `chronicle-hm-server`). Every
-# secret is generated inside the guest; the password of the test's login is a fixed fake one. No host store, directory,
+# Chronicle on MongoDB under real service managers, in two owned VMs (on demand: `nix build .#onDemand.chronicle-mongodb-vm`,
+# never part of verify), one a placement of the upload bytes, each the same host: a real single-member replica set that ENFORCES
+# authentication (key file, --auth), with one principal of its own for each server; the shipped package as the NixOS system
+# service and as the Home Manager user service of a lingering user, each on its own database and port.
+#   host: the bytes in the store (files.placement = "store"). Observed for both services: the server is not active before the
+#   test releases its readiness unit; the service's actual user; no principal's password in the journal; authenticated writes
+#   and reads through the API, a restart, and reads and writes after it. Observed for the system service only: the order and
+#   the requirement of the units, the absent migration unit and backup timer, and that the rendered file holds no password (the
+#   user unit's text is the subject of the module check `chronicle-hm-server`).
+#   dirhost: the bytes in a directory (files.placement = "filesystem": `uploads` below the state directory, made by the
+#   modules' provisioning). Observed for both services: not active before the readiness unit is released, then started as the
+#   service's own user; an upload written and read back through the API; the directory the service's with mode 0700, and
+#   every object file in it the service's with no group or other access, the upload's bytes in one of them; a restart (a new
+#   main process), the first upload read back and a second one written through the second process, both in the directory; no
+#   principal's password in the journal. A refused start ends the wait for the port at once with the server's failure line.
+# Every secret is generated inside the guest; the password of the test's login is a fixed fake one. No host store, directory,
 # socket or network is shared.
 { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:
 let
@@ -90,7 +96,8 @@ in pkgs.testers.runNixOSTest {
     # mongod needs AVX, which the emulated default CPU lacks: `max` is every feature the accelerator or the emulation has.
     virtualisation.qemu.options = [ "-cpu max" ];
   };
-  nodes.host = { config, lib, ... }: {
+  # The same host twice, apart from where the upload bytes lie (the store placement's node is `host`).
+  nodes = lib.mapAttrs (_: placement: { config, lib, ... }: {
     imports = [ chronicleModule "${hmTree.outPath}/nixos" ];
     system.stateVersion = "26.11";
     users.users.alice = { isNormalUser = true; uid = 1000; linger = true; };
@@ -140,6 +147,7 @@ in pkgs.testers.runNixOSTest {
       storage = "mongodb";
       mongodb = mongodb "chronicle_system" "chronicle-system" "${secrets}/chronicle-system" "vm-chronicle-ready.service";
       search.indexDeadlineMs = 5000;
+      files.placement = placement;
     };
     home-manager = { useGlobalPkgs = true; useUserPackages = true; users.alice = { ... }: {
       imports = [ chronicleHmModule ];
@@ -154,6 +162,7 @@ in pkgs.testers.runNixOSTest {
         storage = "mongodb";
         mongodb = mongodb "chronicle_user" "chronicle-user" "${userSecrets}/chronicle-user" "vm-user-ready.service";
         search.indexDeadlineMs = 5000;
+        files.placement = placement;
         settings = {
           listenHost = "127.0.0.1"; listenPort = 47331; allowedOrigin = "http://127.0.0.1:47331"; secureCookies = false;
           users = [ { id = "alice"; login = "alice"; passwordHashFile = "${userSecrets}/alice.hash"; enabled = true; admin = false; } ];
@@ -163,13 +172,14 @@ in pkgs.testers.runNixOSTest {
       };
     }; };
     systemd.services.home-manager-alice = { after = [ "user@1000.service" ]; requires = [ "user@1000.service" ]; };
-  };
+  }) { host = "store"; dirhost = "filesystem"; };
   testScript = ''
     USER = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
     def user(command): return host.succeed(USER + command)
     def client(port, token, state, name): return host.succeed(f"${python}/bin/python3 ${client} http://127.0.0.1:{port} {token} {state} {name}")
     def leaked(name, journal): return host.execute(f"{journal} --no-pager | grep -F -q -f {name}")[0] == 0
     host.start()
+    dirhost.start()
     host.wait_for_unit("vm-mongodb-setup.service", timeout=1800)
     host.wait_for_unit("multi-user.target", timeout=1800)
     # Held by its readiness: the server has not started; no migration unit, no backup timer.
@@ -184,7 +194,7 @@ in pkgs.testers.runNixOSTest {
     host.wait_for_open_port(47330, timeout=1800)
     pid = host.succeed("systemctl show -p MainPID --value chronicle.service").strip()
     assert host.succeed(f"stat -c %U /proc/{pid}").strip() == "chronicle"
-    # For the hand-over of the directory placement's refusal under this unit (not hosted here): the ancestry as the unit sees it.
+    # The ancestry of the state directory as the unit sees it, for the record.
     print(host.succeed("stat -c '%U %G %a %n' / /var /var/lib /var/lib/chronicle; findmnt -no FSTYPE,OPTIONS -T /var/lib/chronicle"))
     rendered = host.succeed("systemctl show -p ExecStart --value chronicle.service").split("argv[]=")[1].split()[2]
     host.fail(f"grep -F -q -f ${secrets}/chronicle-system {rendered}")
@@ -207,5 +217,65 @@ in pkgs.testers.runNixOSTest {
     # No password of a principal in the journal of either manager.
     for name in ("${secrets}/chronicle-system", "${secrets}/chronicle-user"):
         assert not leaked(name, "journalctl -b"), name
+
+    # ---- dirhost: the bytes in a directory ----
+    import time
+    def dclient(port, token, state, name): return dirhost.succeed(f"${python}/bin/python3 ${client} http://127.0.0.1:{port} {token} {state} {name}")
+    def listening(port, journal):
+        # Tied to its two conditions: the port accepts a request, or the server told its failure line (which ends the wait at once).
+        deadline = time.monotonic() + 1800
+        while time.monotonic() < deadline:
+            told = dirhost.execute(f"{journal} --no-pager -o cat | grep -a -F 'chronicle failure'")
+            if told[0] == 0: raise Exception(f"the server refused its start: {told[1].strip()}")
+            if dirhost.execute(f"curl -s -o /dev/null http://127.0.0.1:{port}/api/versions")[0] == 0: return
+            time.sleep(1)
+        raise Exception(f"port {port} did not open")
+    def uploads(directory, owner, names):
+        # Found without following links: the directory the service's with mode 0700; every object file the service's, with no group
+        # or other access; each named upload's bytes in an object file of the directory itself.
+        assert dirhost.succeed(f"stat -c '%U %a' {directory}").strip() == f"{owner} 700"
+        listed = dirhost.succeed(f"find -P {directory}/objects -type f -printf '%u %m %p\\n'").strip().splitlines()
+        assert listed, f"no object file in {directory}"
+        for line in listed:
+            user, mode, _ = line.split(" ", 2)
+            assert user == owner and int(mode, 8) & 0o077 == 0, line
+        for name in names:
+            dirhost.succeed(f"grep -r -l -F 'vm {name}' {directory}/objects")
+        print(f"{directory}: " + "; ".join(listed))
+    dirhost.wait_for_unit("vm-mongodb-setup.service", timeout=1800)
+    dirhost.wait_for_unit("multi-user.target", timeout=1800)
+    # The system service: held by its readiness, then started as its own user.
+    dirhost.fail("systemctl is-active chronicle.service")
+    assert "vm-chronicle-ready.service" in dirhost.succeed("systemctl show -p Requires --value chronicle.service")
+    dirhost.succeed("touch /run/vm-release && systemctl start chronicle.service")
+    listening(47330, "journalctl -u chronicle.service")
+    first = dirhost.succeed("systemctl show -p MainPID --value chronicle.service").strip()
+    assert dirhost.succeed(f"stat -c %U /proc/{first}").strip() == "chronicle"
+    dclient(47330, "${secrets}/token", "/root/system.json", "first")
+    uploads("/var/lib/chronicle/uploads", "chronicle", ["first"])
+    dirhost.succeed("systemctl restart chronicle.service")
+    listening(47330, "journalctl -u chronicle.service")
+    second = dirhost.succeed("systemctl show -p MainPID --value chronicle.service").strip()
+    assert second != first and dirhost.succeed(f"stat -c %U /proc/{second}").strip() == "chronicle"
+    dclient(47330, "${secrets}/token", "/root/system.json", "after-restart")
+    uploads("/var/lib/chronicle/uploads", "chronicle", ["first", "after-restart"])
+    # The user manager's service: held, released, started as alice, restarted, served again.
+    dirhost.wait_until_succeeds(USER + "systemctl --user cat chronicle.service", timeout=1800)
+    dirhost.fail(USER + "systemctl --user is-active chronicle.service")
+    dirhost.succeed("runuser -u alice -- touch /home/alice/vm-release")
+    dirhost.succeed(USER + "systemctl --user start chronicle.service")
+    listening(47331, "journalctl --user-unit=chronicle.service")
+    ufirst = dirhost.succeed(USER + "systemctl --user show -p MainPID --value chronicle.service").strip()
+    assert dirhost.succeed(f"stat -c %U /proc/{ufirst}").strip() == "alice"
+    dclient(47331, "${userSecrets}/token", "/root/user.json", "first")
+    uploads("/home/alice/.local/state/vm-chronicle/uploads", "alice", ["first"])
+    dirhost.succeed(USER + "systemctl --user restart chronicle.service")
+    listening(47331, "journalctl --user-unit=chronicle.service")
+    usecond = dirhost.succeed(USER + "systemctl --user show -p MainPID --value chronicle.service").strip()
+    assert usecond != ufirst and dirhost.succeed(f"stat -c %U /proc/{usecond}").strip() == "alice"
+    dclient(47331, "${userSecrets}/token", "/root/user.json", "after-restart")
+    uploads("/home/alice/.local/state/vm-chronicle/uploads", "alice", ["first", "after-restart"])
+    for name in ("${secrets}/chronicle-system", "${secrets}/chronicle-user"):
+        assert dirhost.execute(f"journalctl -b --no-pager | grep -F -q -f {name}")[0] != 0, name
   '';
 }
