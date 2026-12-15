@@ -84,10 +84,10 @@ final class StoreProcessTest extends munit.FunSuite {
     }
   }
 
-  test("unknown, malformed and unbuilt store selectors fail in config without requiring any other settings") {
-    import StorageSelection.{clickhouse, invalid, mongo}
-    val failures=List(Json.Null -> invalid,Json.fromInt(1) -> invalid,Json.fromString("unknown") -> invalid,
-      Json.fromString("clickhouse") -> clickhouse,Json.fromString("mongodb") -> mongo)
+  // A native store's refusal by the selector is its release leaf's case (MongoReleaseTest, ClickHouseReleaseTest).
+  test("unknown and malformed store selectors fail in config without requiring any other settings") {
+    import StorageSelection.invalid
+    val failures=List(Json.Null -> invalid,Json.fromInt(1) -> invalid,Json.fromString("unknown") -> invalid)
     failures.foreach { (value,message) => written(Json.obj("storage"->value))(path => assertEquals(command("serve",path),refusal("config","config",message))) }
   }
 
