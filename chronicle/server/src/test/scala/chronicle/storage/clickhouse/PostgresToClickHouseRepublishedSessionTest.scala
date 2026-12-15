@@ -43,8 +43,9 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected final case class Script(name: String, revisions: List[Rev], found: List[String], missing: List[String], third: Option[Third] = None)
   /** The next publication of a session, made through the ClickHouse product's own doors after the import was served: a third revision
     * (all its messages) that is ingested and published, or, for a session whose second revision was waiting, that publication itself
-    * (`ingest = false`: the worker publishes the imported job). The words that the session is found by afterwards and those that it is not. */
-  protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String], carried: Boolean = false, ingest: Boolean = true, revision: Int = 3)
+    * (`ingest = false`: the worker publishes the imported job). The words that the session is found by afterwards and those that it is not.
+    * `child`: the third revision appends to the imported one, so the third generation's lineage parent is the imported generation. */
+  protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String], carried: Boolean = false, ingest: Boolean = true, revision: Int = 3, child: Boolean = false)
   /** The session as PostgreSQL's product answers after the whole history. */
   protected final case class Story(script: Script, session: UUID, info: SessionInfo, first: ContentView)
   protected final case class Plant(owner: String, stories: Vector[Story])
@@ -204,6 +205,16 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
       assertEquals(rows.map(r => (r.head.id, r.head.revision, r.publishedView, r.matchedView)).toSet,
         Set[(UUID, Int, Option[ContentView], Option[ContentView])]((s.session, revision, Some(view), Some(view))), s"$name: the Table for '$word'")
     }
+    // The tags of the installed description, read through the served index: a history that changed the session's tags is found by the
+    // tag of its published revision and not by a tag it replaced (`ch.metadata` comes from the revision, not from the index).
+    val published = s.script.revisions.filter(_.publish)
+    val current = published.last.tags
+    published.flatMap(_.tags).distinct.filterNot(current.contains).foreach { old =>
+      val word = s.script.found.head
+      def tagged(tag: String) = d.search.search(p.owner, SearchQuery(word, SearchMode.Lexical, SearchFilter(None, None, None, None, List(tag)), 10, 0), None)
+      current.foreach(tag => assertEquals(tagged(tag).hits.map(h => h.session.id -> h.session.view).toSet, Set(s.session -> view), s"$name: the shared search for '$word' under the tag '$tag'"))
+      assertEquals(tagged(old).total, 0, s"$name: the shared search for '$word' under the replaced tag '$old'")
+    }
     third.fold(s.script.missing)(_.missing).foreach { word =>
       assertEquals(d.search.search(p.owner, lexicalFor(word), None).total, 0, s"$name: the shared search for '$word'")
       assert(listed(d.archiveIndex, card(s"mode:lexical $word"), p.owner).rows.isEmpty, s"$name: the Table for '$word'")
@@ -217,8 +228,9 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     ok -> printed.result()
   }
 
-  /** The third publication is the store's own and incremental: its preparation named the IMPORTED head as the one it replaces (and, for
-    * a carried window, as the donor of the carried range), and it installed. */
+  /** The third publication is the store's own and installed over the imported head: its preparation named the IMPORTED head as the one it
+    * replaces (and, for a carried window, as the donor of the carried range), and it installed. Where the third revision appends to the
+    * imported one (`Third.child`), the third generation's lineage parent is the imported generation. */
   private def incremental(w: StoreCommand.World, p: Plant, d: ClickHouseSelectedFixture): Unit = p.stories.foreach { s => s.script.third.foreach { t =>
     val generation = d.reads.session(p.owner, s.session).view.generationId.getOrElse(fail(s"${s.script.name}: nothing is published"))
     val attempt = w.f.engine().read(view => ClickHousePiecesJournal.read(view).latest(PiecesPreparationJournal.Key(s.session, generation))).unsafeRunSync()
@@ -228,6 +240,11 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     println(s"  ${s.script.name}: third generation $generation expects ${indexed.expected.map(_.pin.version.take(8))} (imported $imported), carry parent ${indexed.carryParent.map(_.version.take(8))}")
     assert(indexed.expected.exists(_.pin.version.startsWith(imported.toString)), s"${s.script.name}: the third preparation did not replace the imported head")
     assertEquals(indexed.carryParent.nonEmpty, t.carried, s"${s.script.name}: carry from the imported head")
+    if (t.child) {
+      val row = w.f.engine().read(v => v.get(GenRow.kind.name, GenRow.key(s.session, generation)).map(GenRow.value)).unsafeRunSync()
+        .getOrElse(fail(s"${s.script.name}: no generation row of the third generation"))
+      assertEquals(row.parent, Some(imported), s"${s.script.name}: the lineage parent of the third generation")
+    }
     attempt.receipt match {
       case Some(PiecesPreparationJournal.Receipt.Installed(_)) => ()
       case other => fail(s"${s.script.name}: the third publication is not installed: $other")
@@ -336,7 +353,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   /** What a store holds of the search state of `session` (named `name`): the generation rows, the pieces journal's attempts, the
     * pieces namespace's heads and the published chunks, each with the ids that differ between two stores replaced by roles and the
     * digests (of content that carries those ids) by a mark. */
-  protected final case class Seed(rows: Vector[StoredGeneration], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String], current: UUID)
+  protected final case class Seed(name: String, rows: Vector[StoredGeneration], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String], current: UUID)
 
   /** The same JSON with its members in key order: two stores print one cut with its members in another order. */
   protected def canonical(j: Json): Json = j.arrayOrObject(j, a => Json.fromValues(a.map(canonical)), o => Json.fromFields(o.toList.sortBy(_._1).map((k, v) => k -> canonical(v))))
@@ -344,7 +361,9 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected def seedOf(f: ClickHouseFixture, config: Config, owner: String, name: String, session: UUID): Seed = {
     val engine = f.engine()
     val gens = engine.read(v => v.range(GenRow.kind.page()(None, 100)).map(GenRow.value)).unsafeRunSync().filter(_.source == session).sortBy(_.revision)
-    val roles = Map(session.toString -> name) ++ gens.map(g => g.id.toString -> s"$name.g${g.revision}") ++ gens.flatMap(g => Option(g.lineage).map(l => l.toString -> s"$name.lineage"))
+    // A root's lineage is its own id: a generation's role wins over its lineage's, so that two roots of one session have two roles.
+    val roles = Map(session.toString -> name) ++ gens.flatMap(g => Option(g.lineage).map(l => l.toString -> s"$name.lineage")) ++
+      gens.map(g => g.id.toString -> s"$name.g${g.revision}")
     val attempts = engine.read(v => v.range(ClickHousePiecesJournalRows.kind.page()(None, 100)).map(ClickHousePiecesJournalRows.value)).unsafeRunSync()
       .filter(_.key.session == session).sortBy(a => (gens.find(_.id == a.key.candidate).fold(0)(_.revision), a.number))
     val index = new ponygirls.retrieval.clickhouse.ClickHouseRetrieval(SessionProjection.piecesNamespace, None, 1, None, ponygirls.retrieval.RetrievalLayout.Manifest)
@@ -352,7 +371,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     val store = f.storage(f.engine(), config)
     val view = store.session(owner, session).view
     val chunks = store.pageChunks(owner, session, 0, 100, Some(view)).chunks
-    Seed(gens, attempts, heads.map(h => normalized(h.toString, roles)),
+    Seed(name, gens, attempts, heads.map(h => normalized(h.toString, roles)),
       chunks.map(c => normalized(c.copy(score = 0.0).toString, roles)).sorted.toVector, roles, gens.maxBy(_.revision).id)
   }
 
@@ -391,10 +410,16 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     *    its attempt and its head Float16; a native store is Float32. Pinned at those places, and nowhere else.
     *  - ruling N: the members of the generation's cut are equal as parsed values; the order of their keys in the stored text is not
     *    compared (no reader compares it across stores: the held inventory commits to the re-encoded body of one store's own rows).
+    *  - ruling O (G2), a root published over a root only: the installed generation's attempt holds no `binding.pointer` on the import
+    *    (`ClickHouseTransferSearchPiecesPromotion.seeded` stores the generation's parent, and a root has none) and, natively, the
+    *    generation that was published before. Asserted by role, then left out of the comparison of the attempts. By reading (ruling O
+    *    point 2, `.local/ip1/READERS.md`) a reader of an installed attempt uses the pointer only against the generation's parent
+    *    (`ClickHouseManifestSearch`: `gen.parent.forall(binding.pointer.contains)`, true for a root). Any other difference of that
+    *    history is not ruled and is not pinned.
     *  - OPEN POINT (ruling N): the staged label of a claimed attempt is the generation id on the import (what the importer's readback
     *    requires) and a stage digest natively. Not pinned as expected: the two facts are asserted and the field is left out of the
     *    comparison of the attempts. */
-  protected def compareSeed(imported: Seed, native: Seed, carried: Boolean): Unit = {
+  protected def compareSeed(imported: Seed, native: Seed, carried: Boolean, rootOverRoot: Boolean = false): Unit = {
     def show(label: String, a: Vector[String], b: Vector[String]): Unit =
       if (a != b) println(s"  seed $label differs:\n    imported: ${a.mkString("\n              ")}\n    native:   ${b.mkString("\n              ")}")
     def stripped(a: J.Attempt): J.Attempt = a.copy(binding = a.binding.copy(indexed = a.binding.indexed.map(_.copy(expected = None, carryParent = None))))
@@ -419,6 +444,17 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     assert(imported.attempts.forall(a => staged(a).contains(a.key.candidate.toString)), "an imported attempt's staged label is not its generation id")
     assert(native.attempts.forall(a => staged(a).exists(label => Try(UUID.fromString(label)).isFailure)), "a native attempt's staged label is a generation id")
     val nativeCurrent = native.attempts.filter(_.key.candidate == native.current)
+    // Ruling O (G2): the pointer of a root published over a root. Both generations are roots; the native attempt of the installed one
+    // names the FIRST, which the roles tell apart from the installed one.
+    def unpointed(a: J.Attempt): J.Attempt = if (rootOverRoot) a.copy(binding = a.binding.copy(pointer = None)) else a
+    if (rootOverRoot) {
+      assert(imported.rows.size == 2 && native.rows.size == 2 && (imported.rows ++ native.rows).forall(_.parent.isEmpty), "a root over a root: the generations' parents")
+      val first = native.rows.minBy(_.revision).id
+      assertNotEquals(first, native.current, "the first generation is the installed one")
+      assert(imported.attempts.nonEmpty && imported.attempts.forall(_.binding.pointer.isEmpty), "an imported attempt of the installed generation holds a pointer")
+      assert(nativeCurrent.nonEmpty && nativeCurrent.forall(_.binding.pointer.contains(first)), "the native pointer does not name the first generation")
+      assert(nativeCurrent.forall(_.binding.pointer.map(p => native.roles(p.toString)).contains(s"${native.name}.g1")), "the role of the native pointer is not the first generation's")
+    }
     // The pair digest of the installed description carries no id of a store: a field, not blanked.
     def pairs(a: J.Attempt) = a.binding.indexed.map(i => (i.pairCount, i.pairDigest))
     assert(imported.attempts.forall(a => pairs(a).nonEmpty), "an imported attempt holds no pair digest")
@@ -427,10 +463,10 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     def cuts(rows: Vector[StoredGeneration], roles: Map[String, String]) = rows.map(g => g.cut.map(c => normalized(canonical(c).noSpaces, roles)))
     def generations(rows: Vector[StoredGeneration], roles: Map[String, String]) = rows.map(g => normalized(g.copy(cut = None, pieceForm = single).toString, roles))
     val importedAttempts = imported.attempts.map(a => normalized(unstaged(unhalf(a)).toString, imported.roles))
-    val nativeAttempts = nativeCurrent.map(a => normalized(unstaged(stripped(a)).toString, native.roles))
+    val nativeAttempts = nativeCurrent.map(a => normalized(unstaged(unpointed(stripped(a))).toString, native.roles))
     val importedHeads = imported.heads.map(_.replace("Float16", "Float32"))
     show("generation rows", generations(imported.rows, imported.roles), generations(native.rows, native.roles))
-    show("journal attempts (the native ones without expected and carry parent)", importedAttempts, nativeAttempts)
+    show("journal attempts (the native ones without expected and carry parent, and for a root over a root without the pointer)", importedAttempts, nativeAttempts)
     show("heads", importedHeads, native.heads)
     show("published chunks", imported.chunks, native.chunks)
     // Ruling J, both ways: absent on every imported attempt, present on every later native one.
@@ -445,7 +481,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     assertEquals(imported.chunks, native.chunks, "published chunks")
   }
 
-  protected def seeded(script: Script, carried: Boolean): Unit = Pair.postgres { base =>
+  protected def seeded(script: Script, carried: Boolean, rootOverRoot: Boolean = false): Unit = Pair.postgres { base =>
     val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
     Pair.started(enabled) { db =>
       val p = plant(enabled, db, List(script))
@@ -459,7 +495,16 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
           val imported = seedOf(importedStore, enabled, p.owner, script.name, story.session)
           ClickHouseFixture { nativeStore =>
             val session = writtenNatively(nativeStore, enabled, p.owner, script)
-            compareSeed(imported, seedOf(nativeStore, enabled, p.owner, script.name, session), carried)
+            val native = seedOf(nativeStore, enabled, p.owner, script.name, session)
+            compareSeed(imported, native, carried, rootOverRoot)
+            // The values the equal heads and chunks hold, for the root over a root: the installed head names the second generation and the
+            // published chunks hold the replacing content, and not the replaced.
+            if (rootOverRoot) {
+              assert(imported.heads.nonEmpty && imported.heads.forall(h => h.contains(s"${script.name}.g2") && !h.contains(s"${script.name}.g1")), s"the heads: ${imported.heads}")
+              assert(imported.chunks.nonEmpty, "no published chunk")
+              script.found.foreach(word => assert(imported.chunks.exists(_.contains(word)), s"no published chunk holds '$word'"))
+              script.missing.foreach(word => assert(!imported.chunks.exists(_.contains(word)), s"a published chunk holds '$word'"))
+            }
           }
         } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
       }}
@@ -472,7 +517,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected val append: Script = Script("append", List(
     Rev(first("app"), List("red"), publish = true),
     Rev(first("app") :+ message("n1-delta", 1, "falconapp two"), List("red"), publish = true)), List("harborapp", "falconapp"), Nil,
-    Some(Third(first("app") :+ message("n1-delta", 1, "falconapp two") :+ message("n2-eps", 2, "zephyrapp three"), List("harborapp", "falconapp", "zephyrapp"), Nil)))
+    Some(Third(first("app") :+ message("n1-delta", 1, "falconapp two") :+ message("n2-eps", 2, "zephyrapp three"), List("harborapp", "falconapp", "zephyrapp"), Nil, child = true)))
   protected val retag: Script = Script("retag", List(
     Rev(first("ret"), List("red"), publish = true),
     Rev(first("ret") :+ message("n1-delta", 1, "falconret two"), List("blue"), publish = true)), List("harborret", "falconret"), Nil,
@@ -531,8 +576,8 @@ final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite wit
   }
 }
 
-/** The importer's seed beside a natively republished session's, for each of three histories (an append, an append with other tags, a
-  * carried window; the replacement, root over root, is handed over RED: `.local/ip1/handover/2-replacement-journal-pointer/`), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
+/** The importer's seed beside a natively republished session's, for each of four histories (an append, an append with other tags, a
+  * replacement of the content, a carried window), each written twice: PostgreSQL then the real command, and the ClickHouse product's own
   * doors on a database of its own. What is compared, and what is not, is in `compareSeed`. */
 final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with Republished {
   // Measured on 15 Dec 2026, largest completed case time: 412.0 s; other cases and runs 393.7 s, 335.0 s, 315.1 s and 292.4 s (host load 21 to 53). The limit is three times the largest,
@@ -547,6 +592,10 @@ final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with 
     timed("seed: retag") { seeded(retag, carried = false) }
   }
 
+  test("an imported replacement of the content (root over root): its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
+    timed("seed: replace") { seeded(replace, carried = false, rootOverRoot = true) }
+  }
+
   test("an imported carried child: its generation rows, journal attempts, heads and Archive chunks equal a natively republished session's, the named differences apart") {
     timed("seed: carried window") { seeded(carried, carried = true) }
   }
@@ -554,8 +603,9 @@ final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with 
 
 /** The proof on a staged import (the real command, interrupted at Ready; the target's own stored form changed by an independent
   * engine and read back; `resume` refuses at the readback, before anything is verified or retired): a changed installation
-  * description, a piece of the first revision that the second publication no longer holds, and an installation that names the first
-  * generation. The restored target then completes. */
+  * description, the replaced content's term in the installed piece, and an installation that names the first generation. The
+  * restored target then completes. What is planted of the first revision is that one term inside the second publication's own piece
+  * row; a whole first-revision piece row is not planted (see the comment at step 2). */
 final class PostgresToClickHouseRepublishedProofTest extends munit.FunSuite with Republished {
   // Measured on 15 Dec 2026, largest completed case time: 397.0 s (host load 22 to 52). The limit is three times the largest,
   // rounded up to 15 s.
@@ -563,7 +613,7 @@ final class PostgresToClickHouseRepublishedProofTest extends munit.FunSuite with
 
   private def hex(text: String): String = java.util.HexFormat.of().formatHex(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
 
-  test("a staged republished import refuses a changed description, a first-revision piece and an installation of the first generation before Verified") {
+  test("a staged republished import refuses a changed description, the replaced content's term in the installed piece and an installation of the first generation before Verified") {
     timed("proof on a staged import") { Pair.postgres { base =>
       val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
       Pair.started(enabled) { db =>
@@ -611,15 +661,18 @@ final class PostgresToClickHouseRepublishedProofTest extends munit.FunSuite with
             refusedAndUnmoved("a changed description", Refusal.ManifestMismatch)
             setBody("retrieval.stage-pair-page", pages, pages._3)
 
-            // 2. A piece of the first revision, where the second publication holds its own: the installed piece's terms are the
-            //    replaced content's.
+            // 2. The replaced content's term in the installed piece: the second publication's own piece row, its `terms` holding the
+            //    first revision's word. NOT a whole first-revision piece row (chunk id, body, vector) beside the correct one: the target
+            //    holds no first-revision piece, whose stored form exists only in PostgreSQL's retired generation, so such a row would be
+            //    assembled by hand from the chunk codec's columns and a vector in the vector table, and a refusal of it could not be
+            //    told from a refusal of a malformed row.
             def terms(from: String, to: String): Unit =
               f.db.command(s"ALTER TABLE retrieval_manifest_chunks_v3 UPDATE terms = arrayMap(t -> if(t = '$from', '$to', t), terms) WHERE has(terms, '$from') SETTINGS mutations_sync = 2")
             def holding(word: String): Long = f.db.rows(s"SELECT count() AS n FROM retrieval_manifest_chunks_v3 WHERE has(terms, '$word')").head.whole("n")
             assertEquals((holding("quartzrep"), holding("harborrep")), (1L, 0L))
             terms("quartzrep", "harborrep")
             assertEquals((holding("quartzrep"), holding("harborrep")), (0L, 1L))
-            refusedAndUnmoved("a piece of the first revision", Refusal.ManifestMismatch)
+            refusedAndUnmoved("the replaced content's term in the installed piece", Refusal.ManifestMismatch)
             terms("harborrep", "quartzrep")
             assertEquals((holding("quartzrep"), holding("harborrep")), (1L, 0L))
 
