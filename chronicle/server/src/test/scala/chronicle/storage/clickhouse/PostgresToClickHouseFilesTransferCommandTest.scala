@@ -427,8 +427,9 @@ import FilesTransferRehearsal.{ObjectName, Ran, Seen, Steps, Unaligned, World, c
   * (appending to the unaligned inherited head, and a new source); release; the second handle rereads both and writes again;
   * the terminal replay is the historical Complete and acquires no directory. */
 final class PostgresToClickHouseFilesTransferCommandTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 786.0 s; other runs 733.6 s and 703.8 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 2370.seconds
 
   test("an archive whose one committed part upload is 233 bytes crosses by the real command: admitted, verified, retired, complete and served, twice") {
     timed("command") { inWorld() { w =>
@@ -573,8 +574,9 @@ final class PostgresToClickHouseFilesTransferCommandTest extends munit.FunSuite 
   * stage reply lost, a copy reply lost after the durable revision unit, an interruption in the readback before `verifyAt`,
   * wrong deployment / target / pin, and the exact resume to Complete. */
 final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 1,993.5 s; another run 1,907.1 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 5985.seconds
 
   /** Source S: revision 1 published by the PostgreSQL worker, revision 2 the head (ingested only; its job retained). Source T: one
     * upload of two parts that ends inside a block. Three revisions, four objects. Returns S's id. */
@@ -762,8 +764,9 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
 
 /** The ordinary `cancel` of a reachable target before retirement: PostgreSQL wins and the directory stays its. */
 final class PostgresToClickHouseFilesTransferCancelTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 156.8 s; another run 155.7 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 480.seconds
 
   test("an ordinary cancel before retirement: Disabled and the archived reclaim, PostgreSQL Active, the directory its own, no stamp; the successor delivers no writer") {
     timed("cancel") { inWorld() { w =>
@@ -842,8 +845,9 @@ final class PostgresToClickHouseFilesTransferCancelTest extends munit.FunSuite {
 
 /** A genuine empty first page: the deployment declares no user, so the first copy unit holds nothing. */
 final class PostgresToClickHouseFilesTransferEmptyFirstTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 667.3 s; another run 665.6 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 2010.seconds
 
   test("an empty first User page installs the root and the sequence-zero receipt in one physical commit; a resume writes no second root") {
     timed("empty first") { inWorld(_.copy(users = Nil)) { w =>
@@ -884,8 +888,9 @@ final class PostgresToClickHouseFilesTransferEmptyFirstTest extends munit.FunSui
 
 /** A published revision whose parent is wrong in the target's stored form: the older revision's row is replaced by the head's. */
 final class PostgresToClickHouseFilesTransferWrongParentTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 1,246.8 s; another run 1,094.7 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 3750.seconds
 
   test("a substituted parent of the published revision is refused where it is read, nothing is retired, and the refusal stays") {
     timed("wrong parent") { inWorld() { w =>
@@ -944,8 +949,9 @@ final class PostgresToClickHouseFilesTransferWrongParentTest extends munit.FunSu
 
 /** Two sources of equal content: the object ids of their spans swapped in the target's stored form. */
 final class PostgresToClickHouseFilesTransferExtentSwapTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 1,212.1 s; another run 1,101.7 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 3645.seconds
 
   test("equal-content objects of two sources, their ids swapped in the spans, are refused at the extents, nothing is retired, and the refusal stays") {
     timed("extent swap") { inWorld() { w =>
@@ -1003,8 +1009,9 @@ final class PostgresToClickHouseFilesTransferExtentSwapTest extends munit.FunSui
 /** The capacity of this store's Files route, measured with the real command: seven objects and eight terminal headers fit
   * together, one more of either is refused `Limit` at Preflight, localized, with the source Frozen and nothing of the target. */
 final class PostgresToClickHouseFilesTransferFitTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 1,091.1 s; another run 820.9 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 3285.seconds
 
   test("seven objects and eight terminal headers fit together: complete, and served byte for byte") {
     timed("fit") { inWorld() { w =>
@@ -1034,8 +1041,9 @@ final class PostgresToClickHouseFilesTransferFitTest extends munit.FunSuite {
 }
 
 final class PostgresToClickHouseFilesTransferObjectLimitTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 84.9 s; another run 78.4 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 255.seconds
 
   test("eight objects (and eight headers, as the fit) are refused Limit on FileExtent at Preflight: Frozen, no reservation, no product, no stamp") {
     timed("eight objects") { inWorld() { w =>
@@ -1049,8 +1057,9 @@ final class PostgresToClickHouseFilesTransferObjectLimitTest extends munit.FunSu
 }
 
 final class PostgresToClickHouseFilesTransferHeaderLimitTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 78.0 s; another run 77.3 s (host load 14 to 50). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 240.seconds
 
   test("nine terminal headers (and seven objects, as the fit) are refused Limit on TerminalUpload at Preflight: Frozen, no reservation, no product, no stamp") {
     timed("nine headers") { inWorld() { w =>
