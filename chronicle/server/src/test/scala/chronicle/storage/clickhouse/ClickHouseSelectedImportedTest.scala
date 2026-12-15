@@ -298,6 +298,16 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
     }
   }
 
+  /** Puts the serving reservation row of `reserved` and reads it back from the table, independently of the product: the newest
+    * live row of the reservation's kind and key is the planted one, flagged Serving. */
+  private def planted(f: ClickHouseFixture, world: Import, reserved: chronicle.storage.transfer.Reservation): Unit = {
+    val row = ClickHouseTransferRows.state(reserved, serving = true)
+    run(world.engine.write(_.put(row)))
+    val stored = f.db.rows(s"SELECT s1, body FROM control WHERE kind = '${ClickHouseTransferRows.State}' AND key = '${ClickHouseTransferRows.Archive}' AND deleted = 0 ORDER BY seq DESC LIMIT 1").head
+    assertEquals(stored.text("s1"), ClickHouseTransferRows.Serving)
+    assertEquals(stored.text("body"), row.body)
+  }
+
   test("a reserved or verified import, a planted completion and a Files reservation are refused by their own types and change nothing") {
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
@@ -324,11 +334,11 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
         }
         assertEquals(image(f), verified)
         // A Serving flag with a verification and none of a completion's evidence is damaged evidence, not a completed import.
-        run(world.engine.write(_.put(ClickHouseTransferRows.state(world.reservation, serving = true))))
+        planted(f, world, world.reservation)
         refuses(f, path, Evidence, observation = true, report = true)
         // A Files reservation, serving: a transferred directory, which this entrance does not start and never touches.
         val files = world.filesReservation(RootBinding(FileLayout.Version, UUID.randomUUID(), UUID.randomUUID(), 1L, 1L))
-        run(world.engine.write(_.put(ClickHouseTransferRows.state(files, serving = true))))
+        planted(f, world, files)
         refuses(f, path, InheritedFiles, observation = true, report = true)
       }
     }

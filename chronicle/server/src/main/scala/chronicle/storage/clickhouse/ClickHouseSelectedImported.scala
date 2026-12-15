@@ -61,7 +61,7 @@ private[clickhouse] object ClickHouseSelectedImported {
       .flatMap { (probe, read) =>
         val (strict, registered) = read
         val facts = probe.occurrence.facts
-        tables(settings).flatMap { (database, names) =>
+        tables(settings).adaptError { case NonFatal(error) if !error.isInstanceOf[DomainError] => ClickHouseSelectedFailures.importing(error) }.flatMap { (database, names) =>
           IO {
             if (facts.database != witness.database || facts.identity != witness.identity || database != facts.identity)
               throw ClickHouseSelectedFailures.refusal(ClickHouseDeclaredBootstrap.Reason.Moved)
