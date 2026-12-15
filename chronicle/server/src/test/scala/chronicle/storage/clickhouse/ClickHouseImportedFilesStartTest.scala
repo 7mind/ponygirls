@@ -22,11 +22,11 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, RuntimeInventory as Physical, TestDatabase}
-import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
-import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource, RetrievalLayout, RetrievalProfile}
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import scala.util.Using
+import scala.util.{Failure, Success, Try, Using}
 
 /** What a case reads of a directory and of a database independently of the product (shared with the pair of the Files control). */
 private[clickhouse] object ImportedFilesObservations {
@@ -96,9 +96,9 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
   private def earlier(width: Int): Vector[Record] = {
     val other = IndexProfileCatalog.current(deployed.copy(embedding = deployed.embedding.copy(dimensions = width, revision = "retained earlier width"))).preferred
     val kept: Record.Space = Record.Space(other.embedding.id, other.embedding.dimensions, Value.SemanticJson(other.embedding.json))
-    Vector[Record](kept, Record.Profile("retained/earlier", kept.id, "retired policy", Value.SemanticJson(other.descriptor)))
+    Vector[Record](kept, Record.Profile(s"retained/earlier-$width", kept.id, "retired policy", Value.SemanticJson(other.descriptor)))
   }
-  private def records(retained: Option[Int]): Vector[Record] = people ++ Vector[Record](Record.Group(group, "owner", "friends"), Record.Member(group, "owner"),
+  private def records(retained: Seq[Int]): Vector[Record] = people ++ Vector[Record](Record.Group(group, "owner", "friends"), Record.Member(group, "owner"),
     Record.Member(group, "reserved"), Record.Epochs(53L, 28L)) ++ registry ++ retained.toVector.flatMap(earlier) ++ admission
 
   // ---- what a case reads of the directory and of the database, independently of the product ----
@@ -196,7 +196,7 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
   }
 
   /** One database and one directory of their own, and the real import into them by the importer of the Files placement. */
-  private final class World(val f: ClickHouseFixture, val dir: DiskByteFixture.Root, val root: RootBinding, retained: Option[Int] = None) {
+  private final class World(val f: ClickHouseFixture, val dir: DiskByteFixture.Root, val root: RootBinding, retained: Seq[Int] = Nil) {
     val trusted: TransferCommandBindings.Authority = TransferCommandBindings.authority(deployed, adopted, Placement.Files(root))
     val expected = trusted.bindings
     val settings: EngineConfig = EngineConfig.production(f.db.endpoint)
@@ -483,14 +483,101 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
     }}}
   }
 
-  test("a completed import that retains an earlier width is refused before any write, as the Store route refuses it") {
+  test("a completed import that retains an earlier width is served, released, served again, read and written through the second handle, as the Store route serves it") {
     timed("retained width") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
       val root = dir.reserve(archive)
       dir.adopt(root)
-      val w = new World(f, dir, root, Some(5))
+      val w = new World(f, dir, root, Seq(5))
+      val done = w.complete()
+      val first = input(raw("first 🐎"))
+      val saved = run(reopen(w, probe(w)).use(ready => IO.blocking(ready.native.ingest("owner", first))))
+      assert(run(w.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalogue))), "the first serving bound both namespaces")
+      // Released whole. The second acquisition rebinds nothing and runs no DDL: the database is as the first handle left it.
+      val settled = image(f.db)
+      val second = appended(first, "second 終")
+      run(reopen(w, probe(w)).use(ready => IO.blocking {
+        assertEquals(contents(ready, saved.sessionId, 1), first.files)
+        assertEquals(image(f.db), settled, "the second acquisition changed the database")
+        ready.native.ingest("owner", second)
+        assertEquals(contents(ready, saved.sessionId, 2), second.files)
+      }))
+      assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
+    }}}
+  }
+
+  private def tableNames(db: TestDatabase): Set[String] = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase()").map(_.text("name")).toSet
+  /** The tables of the pieces index of a space of `width` dimensions, as its adapter declares them, that no other width shares. */
+  private def widthTables(width: Int): Set[String] = {
+    def declaredBy(dimensions: Int): Set[String] = new ClickHouseRetrieval(chronicle.SessionProjection.piecesNamespace,
+      Some(RetrievalProfile(owned.embedding.copy(dimensions = dimensions), chronicle.SessionProjection.retrievalPolicy)), chronicle.SearchPolicy.candidatesPerLeg, None,
+      RetrievalLayout.Manifest).tables.map(_.name).toSet
+    declaredBy(width) -- declaredBy(owned.embedding.dimensions)
+  }
+
+  test("a Manifest table of a retained width that is missing from a completed import is refused by the width before any write, and nothing is repaired") {
+    timed("retained width, a table missing") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      val w = new World(f, dir, root, Seq(5))
       w.complete()
-      val probed = probe(w)
-      refuses(w, widths)(run(reopen(w, probed).use(delivered)))
+      val missing = widthTables(5)
+      assertEquals(missing.size, 1)
+      assert(missing.subsetOf(tableNames(f.db)), "the import made the retained width's Manifest table")
+      f.db.command(s"DROP TABLE ${missing.head} SYNC")
+      assert(missing.intersect(tableNames(f.db)).isEmpty, "the table is gone")
+      refuses(w, widths)(run(reopen(w, probe(w)).use(delivered)))
+      assert(missing.intersect(tableNames(f.db)).isEmpty, "a refusal repaired the table")
+      assert(!run(w.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalogue))), "a refusal bound a namespace")
+    }}}
+  }
+
+  /** The stated limit of retained widths. The registry's census (`ClickHouseTransferRegistry`) bounds the spaces of a plan long
+    * before the physical catalogue's table limit could matter; the case measures it once: the largest plan that the importer admits
+    * is imported, probed, served and written, and one more is refused whole by its code before any reservation. */
+  test("the largest number of retained widths that the importer admits is imported and served; one more is refused whole before any reservation") {
+    timed("catalogue limit") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val root = dir.reserve(archive)
+      dir.adopt(root)
+      def widthsOf(count: Int): Seq[Int] = (1 to count).map(owned.embedding.dimensions + _)
+      def preflight(on: ClickHouseFixture, count: Int): Try[Admission] = {
+        val w = new World(on, dir, root, widthsOf(count))
+        Try(run(w.importer.use(t => IO.blocking(w.source.admit(t)))))
+      }
+      def refusedAsLimit(answer: Try[Admission]): Boolean = answer match {
+        case Failure(failure: TransferFailure) if failure.code == Refusal.Limit => true
+        case Failure(other) => throw other
+        case Success(_) => false
+      }
+      // The registry's census bounds a plan well below 512 spaces; the search needs a width that is refused and one that is not.
+      var (admitted, refused) = (1, 511)
+      assert(!refusedAsLimit(preflight(f, admitted)) && refusedAsLimit(preflight(f, refused)), "the bounds of the search")
+      while (refused - admitted > 1) {
+        val middle = (admitted + refused) / 2
+        if (refusedAsLimit(preflight(f, middle))) refused = middle else admitted = middle
+      }
+      println(s"imported files start: the largest plan admitted retains $admitted widths; $refused are refused")
+
+      // One more: refused whole before a reservation, the target as it was and still empty.
+      ClickHouseFixture { g =>
+        assertEquals(tableNames(g.db), Set.empty[String])
+        val w = new World(g, dir, root, widthsOf(refused))
+        assertEquals(intercept[TransferFailure](run(w.importer.use(t => IO.blocking(w.source.admit(t))))).code, Refusal.Limit)
+        assertEquals(tableNames(g.db), Set.empty[String], "a refused plan made a table")
+        run(w.importer.use(_.standing(None))) match {
+          case TargetStanding.Empty(_) => ()
+          case other => fail(s"expected an empty target, got $other")
+        }
+      }
+
+      // The largest: imported, probed, served and written, within the catalogue.
+      val w = new World(f, dir, root, widthsOf(admitted))
+      val done = timed(s"the whole import of $admitted retained widths")(w.complete())
+      val tables = tableNames(f.db)
+      println(s"imported files start: a database of ${tables.size} tables")
+      assertEquals(widthsOf(admitted).map(widthTables).foldLeft(Set.empty[String])(_ ++ _).diff(tables), Set.empty[String])
+      timed("the first serving at the limit")(run(reopen(w, probe(w)).use(ready => IO.blocking(ready.native.ingest("owner", input(raw("at the limit")))))))
+      assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
+      println("imported files start: the largest plan was carried to its end")
     }}}
   }
 
