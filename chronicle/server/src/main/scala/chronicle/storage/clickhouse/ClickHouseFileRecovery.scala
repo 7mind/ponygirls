@@ -46,9 +46,19 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
       case _ => ()
     }
   }
-  private def erase(ticket: EraseClaim.Ticket, source: Option[UUID]): Unit = {
+  /** The scan's unlink of an orphan ticket: the raw byte store, which the seal of an inherited directory refuses. */
+  private def eraseOrphan(ticket: EraseClaim.Ticket): Unit = {
     check(ticket.root == binding)
     bytes.erase(ticket.id)
+    acknowledge(ticket, None)
+  }
+  /** A source's named object, by the ticket of its purge, through the named entry only. */
+  private def eraseNamed(ticket: EraseClaim.Ticket, source: UUID, unlink: ClickHouseImportedFilesStart.Unlink): Unit = {
+    check(ticket.root == binding)
+    unlink(ticket)
+    acknowledge(ticket, Some(source))
+  }
+  private def acknowledge(ticket: EraseClaim.Ticket, source: Option[UUID]): Unit = {
     storage.unit(AckUnit) { view =>
       checkRoot(view, binding)
       val current = get(view, binding, ticket.id).getOrElse(invalid())
@@ -89,7 +99,7 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
   }
 
   /** A bounded continuation after ending an attempt. A part remains the cursor through claim, unlink and ack. */
-  def continueUpload(work: ClickHouseUploadMaintenance.PrivateErase): Boolean = bytes.tryReclaim(work.id.shard) {
+  def continueUpload(work: ClickHouseUploadMaintenance.PrivateErase): Boolean = ClickHouseImportedFilesStart.named(bytes, work.id) { unlink =>
     val ticket = storage.unit(ClaimUnit) { view =>
       checkRoot(view, binding)
       val current = get(view, binding, work.id).getOrElse(invalid())
@@ -116,7 +126,7 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
     }
     ticket.foreach { access =>
       check(access.root == binding && access.id == work.id)
-      bytes.erase(access.id)
+      unlink(access)
       storage.unit(AckUnit) { view =>
         checkRoot(view, binding)
         val current = get(view, binding, access.id).getOrElse(invalid())
@@ -148,7 +158,7 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
     upload match {
       case Some(work) => continueUpload(work)
       case None => next.forall { (source, id) =>
-        bytes.tryReclaim(id.shard) {
+        ClickHouseImportedFilesStart.named(bytes, id) { unlink =>
           val ticket = storage.unit(ClaimUnit) { view =>
             checkRoot(view, binding)
             check(view.get(Tombstone.name, Tombstone.key(source)).nonEmpty)
@@ -162,7 +172,7 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
               }
             }
           }
-          ticket.foreach(erase(_, Some(source)))
+          ticket.foreach(eraseNamed(_, source, unlink))
         }.nonEmpty
       }
     }
@@ -205,7 +215,7 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
           claimed(id, current.ticket)
         }
       }
-      outstanding.foreach(erase(_, None))
+      outstanding.foreach(eraseOrphan)
       val page = bytes.candidates(shard, after, PageSize)
       page.entries.map(_.id).distinct.foreach { id =>
         val ticket = storage.unit(ClaimUnit) { view =>
@@ -228,7 +238,7 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
               }
           }
         }
-        ticket.foreach(erase(_, None))
+        ticket.foreach(eraseOrphan)
       }
       page.next
     }
