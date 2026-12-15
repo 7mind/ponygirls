@@ -884,3 +884,78 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
     "ch_ledger" -> (("documents differ", "the fence of an authorization row is the job's fence at that unit, which counts the history's own units")),
     "ch_values" -> (("documents differ", "the kept parts' text: PostgreSQL's jsonb text has sorted keys, a native writer's the insertion order; the consumer parses it and hashes the parsed value (ProblemPassages.resumable, ProblemPassages.scala:364)")))
 }
+
+/** What stops a business write at a target that is not Complete, and what lets it pass at one that is. */
+final class PostgresToMongoRehearsedGuardTest extends ServerSuite {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 10.minutes
+  import Rehearsed.*
+  import MongoTransferWorkImportFixtures.report
+
+  private val owner = "a"
+  private type Image = (Vector[org.bson.BsonDocument], Vector[(String, String, org.bson.BsonDocument, Vector[org.bson.BsonDocument], Option[UUID], Vector[org.bson.BsonDocument])])
+  /** The complete physical image of the database: catalogue, indexes, identities and every document. */
+  private def image(db: TestDatabase): Image = {
+    val observed = MongoInventory.read(db.endpoint, MongoLimits.production)
+    (observed.headRows, observed.objects.map(o => (o.name, o.kind, o.options, o.indexes, o.uuid, db.rows(o.name))).sortBy(_._1))
+  }
+  private def codeOf(t: Throwable): Option[String] = Iterator.iterate(t)(_.getCause).takeWhile(_ != null).collectFirst { case d: DomainError => d.code }
+  private def ordinary(w: World): MongoStorage =
+    new MongoStorage(w.mongo.store(ServerSuite.Limits), w.config, IndexProfileCatalog.current(w.config), Limits.production, UnitSeam.none)
+
+  /** A collector's report is a valid business write: its unit is entered before the owner is read, so that an early
+    * `unauthorized` cannot be taken for the guard. At a target that is not Complete it is refused `transfer-reserved`, and the
+    * target's head, catalogue, data and journal, and the source's standing, are as they were. */
+  private def refused(w: World, label: String, standing: SourceStanding): Unit = {
+    val before = image(w.mongo); val head = w.head
+    assertEquals(intercept[DomainError](ordinary(w).collectors.update(owner, report, Instant.now())).code, "transfer-reserved", s"$label: the report")
+    assertEquals(intercept[DomainError](ordinary(w).start(ArchiveDeclaration.of(w.config, IndexProfileCatalog.current(w.config)), _ => ())).code, "transfer-reserved", s"$label: the start")
+    assert(image(w.mongo) == before && w.head == head, s"$label: the target moved")
+    assertEquals(w.sourceNow(), standing)
+    val served = Try(serve(w, w.config)(_ => ()))
+    println(s"  $label: the dark launcher ${served.fold(e => s"refused, code ${codeOf(e)}", _ => "served")}")
+    assert(served.isFailure, s"$label: the dark launcher served the target")
+    assertEquals(served.failed.toOption.flatMap(codeOf), Some("transfer-reserved"), s"$label: the launcher's refusal")
+    assert(image(w.mongo) == before && w.head == head, s"$label: the target moved after the launcher")
+  }
+
+  database.test("a business write at a Reserved target and at a Disabled one is refused transfer-reserved and moves nothing") { mongo =>
+    inWorld(mongo) { w =>
+      new PostgresArchive(w.db, w.config).ingest(owner, Product.snapshot())
+      w.afterCommit = entry => if (entry.next.sequence.value >= 1) w.stop.set(true)
+      val stopped = w.invoke("run")
+      assertEquals(stopped.code, 1)
+      w.stop.set(false); w.afterCommit = _ => ()
+      val SourceStanding.Frozen(frozen) = w.sourceNow(): @unchecked
+      assert(w.targetNow(Some(frozen)).standing.isInstanceOf[TargetStanding.Reserved], "the target is not Reserved")
+      w.sections("Reserved")(refused(w, "reserved", SourceStanding.Frozen(frozen)))
+      w.sections("cancelled to Disabled") {
+        assertEquals(w.invoke("cancel").code, 0)
+        assertEquals(w.sourceNow(), SourceStanding.Active(w.archive))
+        assert(w.targetNow(Some(frozen)).standing.isInstanceOf[TargetStanding.Disabled], "the target is not Disabled")
+        refused(w, "disabled", SourceStanding.Active(w.archive))
+      }
+      w.sections("the source admits a business write again") {
+        val written = new PostgresArchive(w.db, w.config).ingest(owner, Product.snapshot())
+        assertEquals(new PostgresArchive(w.db, w.config).session(owner, written.sessionId).id, written.sessionId)
+      }
+      w.sections.done()
+    }
+  }
+
+  database.test("the same business write on a Complete import is accepted through the served launcher") { mongo =>
+    inWorld(mongo) { w =>
+      new PostgresArchive(w.db, w.config).ingest(owner, Product.snapshot())
+      w.migrate()
+      serve(w, w.config) { p =>
+        w.sections("a report is accepted, its repeat is stale, a later one is accepted") {
+          assert(p.collectors.update(owner, report, Instant.now()).accepted, "the report was refused")
+          assertEquals(p.collectors.status(owner).map(_._1.collectorId), List(report.collectorId))
+          assertEquals(p.collectors.update(owner, report, Instant.now()), CollectorProgressAck(report.sequence, false))
+          assert(p.collectors.update(owner, report.copy(sequence = report.sequence + 1), Instant.now()).accepted)
+        }
+      }
+      w.sections.done()
+    }
+  }
+}
