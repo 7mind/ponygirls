@@ -296,7 +296,7 @@ final class PostgresToMongoImportedFilesStartTest extends ServerSuite {
       val marker = w.dir.path.resolve(chronicle.storage.files.FileLayout.Marker)
       Files.delete(stamp)
       val before = (obs.listing(w.dir.path), obs.image(mongo))
-      assertEquals(domainCode(serving(w, observing(launching(w, reader, w.pin)))(_ => ())), "store-root")
+      assertEquals(domainCode(serving(w, observing(launching(w, reader, w.pin)))(_ => ())), "store-binding")
       assertEquals((obs.listing(w.dir.path), obs.image(mongo)), before)
       Files.createLink(stamp, marker)
       serving(w, observing(launching(w, reader, w.pin)))(served => assertEquals(raw(served, written.get), List(content.raw)))

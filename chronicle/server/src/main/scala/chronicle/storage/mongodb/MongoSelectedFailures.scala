@@ -29,8 +29,8 @@ private[mongodb] object MongoSelectedFailures {
     case Reason.Registry => Answer("store-registry", "the imported MongoDB archive's layout, counters, registry, rules or installation receipt are not as configured")
     case Reason.Adoption => Answer("store-ledger", "the imported MongoDB archive's manifest ledger holds no adoption or a damaged one")
     case Reason.Limit => Answer("store-limit", "reading the imported MongoDB archive exceeded a bound of its unit")
-    case Reason.Root => Answer("store-root", "the directory is not the one the transfer handed to this imported MongoDB archive")
-    case Reason.Busy => Answer("store-root-busy", "the directory of the imported MongoDB archive is held by another holder")
+    case Reason.Root => Answer("store-binding", "the directory is not the one the transfer handed to this imported MongoDB archive")
+    case Reason.Busy => Answer("store-busy", "the directory of the imported MongoDB archive is held by another holder")
   }
 
   /** A command (a strict verb, the collection control) given to the entrance that serves an imported Files archive and nothing else. */

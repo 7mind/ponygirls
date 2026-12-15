@@ -485,12 +485,12 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       // No stamp.
       Files.delete(stamp)
       assert(Files.notExists(stamp))
-      refusing(w, "store-root")(attempt())
+      refusing(w, "store-binding")(attempt())
       probe.assertAvailable(shared = false, available = true)
       // A byte-identical copy of the stamp on another inode.
       Files.copy(marker, stamp, StandardCopyOption.COPY_ATTRIBUTES)
       assertNotEquals(inodeOf(stamp), inodeOf(marker))
-      refusing(w, "store-root")(attempt())
+      refusing(w, "store-binding")(attempt())
       Files.delete(stamp)
       Files.createLink(stamp, marker)
       assertEquals(inodeOf(stamp), inodeOf(marker))
@@ -506,14 +506,14 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       }
       val copied = listing(target)
       val copy = DiskByteFixture.Root(w.dir.base, target)
-      refusing(w, "store-root")(attempt(w.launch(reader, location = copy.location, path = copy.path)))
+      refusing(w, "store-binding")(attempt(w.launch(reader, location = copy.location, path = copy.path)))
       assertEquals(listing(target), copied)
       assertEquals(reader.built.get, 0)
 
       // A second holder in the process is excluded while the first handle lives, and refused by its own code.
       serve(w, w.launch(reader)) { _ =>
         val second = new Reader
-        refusing(w, "store-root-busy")(attempt(w.launch(second)))
+        refusing(w, "store-busy")(attempt(w.launch(second)))
         assertEquals(second.built.get, 0)
       }
       probe.assertAvailable(shared = false, available = true)
