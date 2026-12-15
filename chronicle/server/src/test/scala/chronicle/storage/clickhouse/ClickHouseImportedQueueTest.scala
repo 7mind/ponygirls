@@ -65,6 +65,11 @@ final class ClickHouseImportedQueueTest extends ClickHouseAdmissionLoad {
   private def answers(archive: SessionArchive, claim: Claim): Answers =
     Answers(archive.progress(claim, 0, 1), archive.renew(claim, Lease), archive.defer(claim, 1))
 
+  /** Takes a job's waiting time and class away, as an owned writer can: the two fields an ordinary start fills. */
+  private def unfill(native: ClickHouseStorage, id: UUID): Unit = native.writing { view =>
+    val job = JobRows.value(JobRows.kind, view.get(JobRows.kind.name, JobRows.kind.key(id)).getOrElse(fail("no job to plant")).body)
+    JobRows.put(view, job.copy(waitingSince = None, bulk = None))
+  }
   /** The same history on any store: a source's first revision, claimed with a live lease; its second revision, whose job
     * waits behind the claimed one; a head job whose waiting time and class are then taken away (planted by an owned writer);
     * and a head job in order. */
@@ -77,13 +82,10 @@ final class ClickHouseImportedQueueTest extends ClickHouseAdmissionLoad {
     val claim = archive.claim(archive.knownProfiles, ClaimScope.Owner("a"), Lease).getOrElse(fail("the first job was not claimed"))
     assertEquals(claim.jobId, first.jobId)
     val second = archive.ingest("a", request.copy(requestId = UUID.randomUUID(), expectedRevision = 1))
-    val unfilled = archive.ingest("a", Fixtures.snapshot())
+    val bare = archive.ingest("a", Fixtures.snapshot())
     val control = archive.ingest("a", Fixtures.snapshot())
-    native.writing { view =>
-      val job = JobRows.value(JobRows.kind, view.get(JobRows.kind.name, JobRows.kind.key(unfilled.jobId)).getOrElse(fail("no job to plant")).body)
-      JobRows.put(view, job.copy(waitingSince = None, bulk = None))
-    }
-    History(first.jobId, second.jobId, unfilled.jobId, control.jobId, claim)
+    unfill(native, bare.jobId)
+    History(first.jobId, second.jobId, bare.jobId, control.jobId, claim)
   }
   /** What the history leaves, read independently before any restart. */
   private def checked(f: ClickHouseFixture, reader: ClickHouseEngine, made: History): Unit = {
@@ -254,7 +256,14 @@ final class ClickHouseImportedQueueTest extends ClickHouseAdmissionLoad {
         assert(ended(reader, second))
 
         // ... and under a unit one row short it is refused whole.
-        val third = seeded(path)
+        // (The same repair, and beside the superseded job a head that has lost its waiting time and its class.)
+        val (third, bare) = serve(path).use { running => IO.blocking {
+          val job = superseded(running.root.archive)._1
+          val head = running.root.archive.ingest("a", Fixtures.snapshot()).jobId
+          unfill(running.root.selected.native, head)
+          job -> head
+        }}.unsafeRunSync()
+        assertEquals((seen(reader, bare).job.waitingSince, seen(reader, bare).job.bulk), (None, None))
         val stored = rows(f, "true")
         val refusal = timed("whole refusal beyond the unit")(Try(served(within(rowsOne.toInt - 1), trusted)))
         refusal match {
@@ -263,10 +272,12 @@ final class ClickHouseImportedQueueTest extends ClickHouseAdmissionLoad {
         }
         assertEquals(rows(f, "true"), stored, "a refused repair changed the database")
         assert(inFlight(reader, third), "a refused repair ended a job")
+        assertEquals((seen(reader, bare).job.waitingSince, seen(reader, bare).job.bulk), (None, None), "a refused repair filled a job")
 
         // A later serving acts on what it finds.
         served(world.settings, trusted)
         assert(ended(reader, third))
+        assert(seen(reader, bare).job.waitingSince.isDefined && seen(reader, bare).job.bulk.isDefined, "the later serving left the head unfilled")
         println(s"cq1 limit: a superseded job is repaired by $rowsOne rows in one block ($bytesOne bytes); one unit of ${world.settings.units.rows} rows holds " +
           s"${(world.settings.units.rows - 1L) / (rowsOne - 1L)} such jobs, and the queue's census ${10000} sources")
       }
