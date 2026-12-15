@@ -164,6 +164,12 @@ private[clickhouse] object Rehearsal {
   })
   private[clickhouse] def serve(path: String): cats.effect.Resource[IO, DarkStoreProcess.Running[Root]] =
     DarkStoreProcess.serve[Root](path, graph, false, EmbeddingIdentity.Watch.production, _ => IO.unit)
+  /** The same process whose scheduled maintenance never takes a turn: for a case that reads what a publication left
+    * behind and then drives the collection by hand, and that a scheduled pass in between would empty first. */
+  private[clickhouse] def serveUnscheduled(path: String): cats.effect.Resource[IO, DarkStoreProcess.Running[Root]] =
+    DarkStoreProcess.serve[Root](path, graph.overriddenBy(new ModuleDef {
+      make[EpochMaintenance.Schedule].fromValue(EpochMaintenance.Schedule(EpochMaintenance.interval, _ => IO.never))
+    }), false, EmbeddingIdentity.Watch.production, _ => IO.unit)
 
   // ---- one transfer for a class, held open on a thread of its own until the class ends -----------------------------------------------
 
@@ -1320,14 +1326,14 @@ final class PostgresToClickHouseRehearsedMaintenanceTest extends munit.FunSuite 
       val probes = MaintenanceHistory.probes(roles(a)).filter(!_._1.startsWith("archive: producer"))
       // What an append to a1 does not change: the answers about the filled, the omitted, the held and the purged session.
       val untouched = Set("search: lexical purged, a", "search: lexical slate, d (installed by the fill)", "search: lexical omitted, b", "search: lexical harbor, c (held)")
-      val (grossBefore, grossAfter, queued, drained, started, before, after, passes) = serve(a.path).use(running => IO.blocking {
+      val (grossBefore, grossAfter, queued, drained, started, before, after, passes) = serveUnscheduled(a.path).use(running => IO.blocking {
         val root = running.root
         val started = observe(probes, root.doors)
         val head = root.reads.session("a", a1.id)
         val request = PublicationFixtures.request(MaintenanceHistory.a1Messages :+ PublicationFixtures.message("n1-zeta", 1, "zebra amber note"), Some(head.source), head.revision)
         root.archive.ingest("a", request.copy(metadata = request.metadata.copy(title = "title prod-a1", project = Some("alpha"), tags = List("red"))))
         publish(ModelFixtures.worker(root.worker.archive, new Notes, embedder, served, logstage.IzLogger()))
-        // The serving process may run its own scheduled sweep too: what it left is read here, and the port is called by hand until nothing is left.
+        // This process runs no scheduled pass: what the publication left is read here, and the port is called by hand until nothing is left.
         val left = (backlog(a, pieces), backlog(a, heads))
         val gross = a.w.footprint()
         val answered = observe(probes, root.doors)
