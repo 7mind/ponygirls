@@ -120,7 +120,7 @@ scratch directory under `/tmp`): the Store placement to `completed source=retire
 read Retired and its target Complete on fresh connections, its successor then served twice by its ordinary file
 (carried sessions read byte for byte, new ones written); the Files placement to Complete with the hand-off stamp as the
 directory's only addition, its successor served twice through `inherited`. **Not shown with the shipped executable:**
-`resume` after a lost reply, `cancel`, `--target-is-lost`, a refusal of the command, a transfer under a service
+`resume` of any kind, `cancel`, `--target-is-lost`, a refusal of the command, a transfer under a service
 manager. Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
 `targetPlacement`, each `{"files":{"directory":ABS,"pin":{…}}}`). The command is the README's (`run|resume|cancel UUID`,
 `cancel UUID --target-is-lost H`); Files moves extent identity and the target inherits the directory by its hand-off.
