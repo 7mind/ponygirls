@@ -23,7 +23,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, ServerSuite, TestDatabase}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
-import ponygirls.retrieval.mongodb.MongoManifestLedger
+import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
 import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -398,6 +398,38 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       assertEquals(queue(db).head, (1, JobState.Failed.toString, Some(Jobs.supersededRevision)))
     } }
   }
+  /** The installation of search, read by a client of the fixture's own and by the library's own checks, never by the product's start:
+    * the receipt row (its fields and the whole root it binds), the rules of both namespaces, and the collections the joined start makes. */
+  private def receipt(db: TestDatabase): Option[BsonDocument] = db.rows(Layout.collection.name).find(_.getString("_id").getValue == "chronicle-search-installation")
+  private def ruled(db: TestDatabase): Set[String] = db.rows(MongoRetrieval.Layouts).map(_.getString("_id").getValue).filter(_.startsWith("rule/")).toSet
+
+  database.test("the first serving installs search before any user write: the receipt binds the whole selected root, both namespace rules are exact, and the joined catalogue is held") { db =>
+    timed("installation at the first serving") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      assertEquals(receipt(db), None)
+      assertEquals(ruled(db), Set.empty[String])
+      val observed = observe(w.launch(reader))
+      serveObserved(w, observed) { served =>
+        // Before the first user write of this handle: what the serving left, as the database itself holds it. Every absence is named.
+        val problems = Vector.newBuilder[String]
+        receipt(db) match {
+          case None => problems += "no installation receipt"
+          case Some(row) =>
+            if (row.get("fileRoot") != Doc.bytes(w.pin.encode)) problems += "the receipt does not bind the whole selected root"
+            if (row.get("profile") != Doc.text(w.catalog.preferred.profile)) problems += "the receipt names another profile"
+            if (row.get("manifest") != Doc.text(Wire.hash(w.manifest.json.noSpaces))) problems += "the receipt names another manifest"
+        }
+        if (ruled(db).size != 2) problems += s"namespace rules held: ${ruled(db).size} of 2"
+        if (db.store().read(unit => MongoSearchStartup.rulesOn(unit, w.catalog.preferred)).map(_._2) != Vector(true, true)) problems += "a namespace rule is not bound and exact"
+        // Every collection of the release's catalogue is held with its declared shape: the joined start's journals and the retrieval's too.
+        problems ++= absentNames(db).map(name => s"collection absent: $name")
+        assertEquals(problems.result(), Vector.empty[String])
+        assertEquals(raw(served, w.owner, w.session), inherited)
+      }
+    } }
+  }
+
   private def other(root: RootBinding): RootBinding = RootBinding(root.version, root.archive, UUID.randomUUID(), root.device, root.inode)
   private def inodeOf(path: Path): Long = Files.getAttribute(path, "unix:ino", LinkOption.NOFOLLOW_LINKS).asInstanceOf[java.lang.Number].longValue
   private val privateDirectory = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
